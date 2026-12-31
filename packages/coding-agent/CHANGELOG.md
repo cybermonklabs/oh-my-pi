@@ -331,6 +331,9 @@
 
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A marketplace plugin whose cache name is too long for the filesystem to keep a reinstall copy beside it is refused at install with an error that says so, instead of installing and then failing every same-version reinstall.
+### Fixed
+
+- A subagent that a peer or its parent messages while every model it can use cools past `retry.maxDelayMs` answers the message once the cooldown ends, also when a prompt typed into the subagent took the message in. Before, the turn the message started ended on the cooldown before any request, the subagent parked, and nothing woke it again, so no one answered. The messages come again in the order they were sent. If the subagent is gone when the cooldown ends, or another subagent took its name, the sender is told that nobody answered the message.
 
 ## [19.9.0] - 2026-12-29
 

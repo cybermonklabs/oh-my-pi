@@ -43,8 +43,11 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
 export class IrcBridge {
-	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
-	readonly #parentSteers = new WeakSet<AgentMessage>();
+	/**
+	 * Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt, each with
+	 * the bus message it carries.
+	 */
+	readonly #parentSteers = new WeakMap<AgentMessage, IrcMessage>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -75,6 +78,11 @@ export class IrcBridge {
 	/** Identifies a consumed user-role steer as an actual parent IRC request, not another agent-authored steer. */
 	isParentSteer(message: AgentMessage): boolean {
 		return this.#parentSteers.has(message);
+	}
+
+	/** The bus message a parent IRC steer of this bridge carries (its id, sender and time sent); undefined otherwise. */
+	parentSteerSource(message: AgentMessage): IrcMessage | undefined {
+		return this.#parentSteers.get(message);
 	}
 
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
@@ -317,6 +325,7 @@ export class IrcBridge {
 				message: envelopeBody,
 				replyTo: msg.replyTo ?? "",
 				progress: msg.progress === true,
+				resent: msg.resent === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
 			}),
@@ -332,6 +341,7 @@ export class IrcBridge {
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
+				...(msg.resent ? { resent: true } : {}),
 				...(fromParent ? { fromParent: true } : {}),
 			},
 			attribution: "agent",
@@ -343,13 +353,17 @@ export class IrcBridge {
 			if (fromParent && !peerMessage) {
 				const steer: AgentMessage = {
 					role: "user",
-					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
+					content: prompt.render(parentIrcSteerTemplate, {
+						from: msg.from,
+						message: envelopeBody,
+						resent: msg.resent === true,
+					}),
 					parentIrc: { from: msg.from, body: msg.body },
 					attribution: "agent",
 					timestamp: msg.ts,
 					steering: true,
 				};
-				this.#parentSteers.add(steer);
+				this.#parentSteers.set(steer, msg);
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);
