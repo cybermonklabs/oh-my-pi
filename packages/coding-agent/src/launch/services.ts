@@ -549,9 +549,9 @@ export async function adoptService(
 	if (pid === process.pid) throw new ToolError(`pid ${pid} is this omp process`);
 	const retire =
 		session.asyncJobManager &&
-		shellJobController(session.asyncJobManager).prepareAdoption(pid, {
+		(await shellJobController(session.asyncJobManager).prepareAdoption(pid, {
 			ownerId: session.getAgentId?.() ?? undefined,
-		});
+		}));
 	const persist = cfgLaunchPersist.get(session.settings);
 	const { unit } = await request(
 		session,
@@ -568,7 +568,7 @@ export async function adoptService(
 		},
 		signal,
 	);
-	const retiredJobId = retire?.();
+	const retiredJobId = await retire?.();
 	track(session, unit);
 	trackUnownedLease(session, unit);
 	return { unit, retiredJobId };

@@ -43,7 +43,7 @@ import {
 	formatAsyncJobLabel,
 	type NotifyPattern,
 	OutputNotifier,
-	promoteRunningForegroundJob,
+	promoteRunningForegroundJobAsync,
 	raceJobSettlement,
 	resolveAutoBackgroundWaitMs,
 } from "../async";
@@ -1672,7 +1672,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return text + formatOutputNotice(result.details?.meta);
 	}
 
-	#startManagedBashJob(options: {
+	/**
+	 * Registers the command as a foreground-backed job unless main's manager is at capacity: undefined, registering
+	 * nothing, at capacity. One awaited call does the check and the register on main, so a subagent worker does not
+	 * park on main for either, and no job lands between them.
+	 */
+	async #startManagedBashJob(options: {
 		seconds?: number;
 		maxTimeout: number;
 		command: string;
@@ -1704,7 +1709,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onAwaitingVerdict?: () => () => void;
 		/** Receives each raw output chunk once, for a client's live terminal card. */
 		liveOutput?: (chunk: string) => void;
-	}): ManagedBashJobHandle {
+	}): Promise<ManagedBashJobHandle | undefined> {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
 			throw new ToolError("Background job manager unavailable for this session.");
@@ -1763,7 +1768,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			awaitingApproval: () => verdictWait(deadline),
 		};
 
-		const jobId = manager.register(
+		const jobId = await manager.registerUnlessAtCapacity(
 			"bash",
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
@@ -1843,7 +1848,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
 						ovnfs: ovnfsCommand(this.session.settings),
 						// Bound to the job's own signal: the job outlives the call that started it.
-						filesystem: this.#urlFilesystem(
+						filesystem: await this.#urlFilesystem(
 							runSignal,
 							{
 								tier: options.approvalTier,
@@ -1851,7 +1856,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								toolCallId: options.toolCallId,
 							},
 							access,
-						).shellFilesystem(),
+						).shellFilesystemAsync(),
 						speech: sessionShellSpeech(this.session),
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
@@ -1980,6 +1985,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				},
 			},
 		);
+		if (jobId === undefined) return undefined;
 
 		return {
 			jobId,
@@ -2291,36 +2297,39 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const liveOutput = sanitizeOutput ? undefined : this.session.getClientBridge?.()?.openToolOutput?.(toolCallId);
 
 		const autoBgManager = this.session.asyncJobManager;
+		// A tool command about to ask the user promotes the run to the background at once.
+		const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
+		const verdictHold = new VerdictHold();
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
-		if (!pty && autoBgManager && !autoBgManager.atCapacity) {
+		const job =
+			!pty && autoBgManager
+				? await this.#startManagedBashJob({
+						seconds: rawTimeout,
+						maxTimeout,
+						command,
+						commandCwd,
+						timeoutMs,
+						timeoutSec,
+						requestedTimeoutSec: rawTimeout,
+						notices: pendingNotices,
+						onUpdate,
+						notify,
+						approvalTier,
+						sessionId,
+						sessionEnv,
+						intent: this.session.getToolCallIntent?.(toolCallId),
+						toolCallId,
+						toolCommands: toolCommandNameList,
+						context: ctx,
+						onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
+						onAwaitingVerdict: () => verdictHold.acquire(),
+						liveOutput,
+					})
+				: undefined;
+		if (autoBgManager && job) {
 			const foregroundWaitMs =
 				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
-			// A tool command about to ask the user promotes the run to the background at once.
-			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
-			const verdictHold = new VerdictHold();
-			const job = this.#startManagedBashJob({
-				seconds: rawTimeout,
-				maxTimeout,
-				command,
-				commandCwd,
-				timeoutMs,
-				timeoutSec,
-				requestedTimeoutSec: rawTimeout,
-				notices: pendingNotices,
-				onUpdate,
-				notify,
-				approvalTier,
-				sessionId,
-				sessionEnv,
-				intent: this.session.getToolCallIntent?.(toolCallId),
-				toolCallId,
-				toolCommands: toolCommandNameList,
-				context: ctx,
-				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
-				onAwaitingVerdict: () => verdictHold.acquire(),
-				liveOutput,
-			});
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
 			// finishing within the wait never surfaces as a background job.
@@ -2367,13 +2376,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// still report the abort. The request decides, not which signal won the race.
 			const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
 			if (waitResult.kind === "aborted" && !detachRequested) {
-				autoBgManager.cancel(job.jobId);
+				await autoBgManager.cancelAsync(job.jobId);
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}
 			// Main may have cancelled the row, or the command may have settled, while the wait reported:
 			// promote only a row that still runs in the foreground.
-			const promotion = promoteRunningForegroundJob(autoBgManager, job.jobId, {
+			const promotion = await promoteRunningForegroundJobAsync(autoBgManager, job.jobId, {
 				foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
 			});
 			if (promotion === "settled") {
@@ -2465,7 +2474,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}),
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),
-					filesystem: this.#urlFilesystem(
+					filesystem: await this.#urlFilesystem(
 						signal,
 						{
 							tier: approvalTier,
@@ -2473,7 +2482,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							toolCallId,
 						},
 						access,
-					).shellFilesystem(),
+					).shellFilesystemAsync(),
 					speech: sessionShellSpeech(this.session),
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {

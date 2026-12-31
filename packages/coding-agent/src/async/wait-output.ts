@@ -32,11 +32,14 @@ interface JobCursor {
 	generation: number;
 	streams: Map<number, number>;
 }
+/** Reads the manager's current row for a job: at once in-process, by an awaited call on a subagent worker. */
+export type TailJobReader = (jobId: string) => AsyncJob | undefined | Promise<AsyncJob | undefined>;
+
 export class TailCursorStore {
 	readonly #readers = new Map<string, Map<string, JobCursor>>();
 	readonly #locks = new Map<string, Promise<void>>();
 
-	constructor(private readonly manager?: AsyncJobManagerApi) {}
+	constructor(private readonly readJob?: TailJobReader) {}
 
 	consumed({ readerId, jobId, generation, streamId }: TailCursorKey): number {
 		const cursor = this.#readers.get(readerId)?.get(jobId);
@@ -55,10 +58,13 @@ export class TailCursorStore {
 			lock.resolve();
 		};
 		try {
-			if (this.manager) {
+			if (this.readJob) {
 				for (const [reader, jobs] of this.#readers) {
-					for (const [id, cursor] of jobs)
-						if (this.manager.getJob(id)?.generation !== cursor.generation) jobs.delete(id);
+					for (const [id, cursor] of jobs) {
+						const read = this.readJob(id);
+						const job = read instanceof Promise ? await read : read;
+						if (job?.generation !== cursor.generation) jobs.delete(id);
+					}
 					if (!jobs.size && !this.#locks.has(reader)) this.#readers.delete(reader);
 				}
 			}
