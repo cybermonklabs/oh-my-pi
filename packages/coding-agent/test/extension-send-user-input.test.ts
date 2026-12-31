@@ -15,10 +15,12 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionAPI,
+	ExtensionContext,
 	InputEvent,
 	InputEventResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -48,6 +50,24 @@ interface Harness {
 	reports: string[];
 	/** Each turn-ownership task `initializeExtensions` reported for a `sendUserInput` call, in order. */
 	invoking: Promise<unknown>[];
+}
+
+type WithdrawalMembers = Pick<ExtensionContext, "withdrawQueued" | "withdrawsQueuedCards">;
+
+function contextCommand(onContext: (context: string, ctx: WithdrawalMembers) => void): LoadedCustomCommand {
+	return {
+		path: "read-context.ts",
+		resolvedPath: path.resolve("read-context.ts"),
+		source: "user",
+		command: {
+			name: "read-context",
+			description: "Read the command's context",
+			execute: (_args, ctx) => {
+				onContext("custom command", ctx);
+				return undefined;
+			},
+		},
+	};
 }
 
 function messageText(message: AgentMessage): string {
@@ -86,11 +106,13 @@ describe("pi.sendUserInput", () => {
 		promptTemplates?: PromptTemplate[];
 		/**
 		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
-		 * the interactive TUI's controller, or a host that leaves `sendUserInput` out.
+		 * the interactive TUI's controller, a host that leaves `sendUserInput` out, or a session without extensions.
 		 */
-		host?: "runtime-init" | "interactive" | "unwired";
+		host?: "runtime-init" | "interactive" | "unwired" | "no-runner";
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined;
+		/** Sees the context of each `before_agent_start` event, `/read-extension-context` and `/read-context` run. */
+		onContext?: (context: string, ctx: WithdrawalMembers) => void;
 		/** The model's scripted replies, one per turn. */
 		responses?: MockResponse[];
 	}): Promise<Harness> {
@@ -113,6 +135,16 @@ describe("pi.sendUserInput", () => {
 				pi.on("message_start", event => {
 					started.push(event.message);
 				});
+				const onContext = options?.onContext;
+				if (onContext) {
+					pi.on("before_agent_start", (_event, ctx) => {
+						onContext("handler", ctx);
+						return undefined;
+					});
+					pi.registerCommand("read-extension-context", {
+						handler: async (_args, ctx) => onContext("extension command", ctx),
+					});
+				}
 				const onInput = options?.onInput;
 				if (onInput) pi.on("input", event => onInput(event));
 			},
@@ -144,7 +176,8 @@ describe("pi.sendUserInput", () => {
 				"title.icons": "boring",
 			}),
 			modelRegistry,
-			extensionRunner: runner,
+			extensionRunner: options?.host === "no-runner" ? undefined : runner,
+			customCommands: options?.onContext && [contextCommand(options.onContext)],
 			skills: options?.skills,
 			skillsSettings: { enableSkillCommands: true },
 			promptTemplates: options?.promptTemplates,
@@ -197,7 +230,7 @@ describe("pi.sendUserInput", () => {
 				syncExtensionLinks: () => {},
 			} as unknown as InteractiveModeContext;
 			await new ExtensionUiController(ctx).initHooksAndCustomTools();
-		} else {
+		} else if (options?.host !== "no-runner") {
 			await initializeExtensions(created, {
 				reportSendError: (_action, error) => {
 					throw error;
@@ -461,6 +494,63 @@ describe("pi.sendUserInput", () => {
 
 		expect(await api.sendUserInput("hello there")).toEqual({ handled: "unavailable" });
 		expect(userTurns(started)).toHaveLength(0);
+	});
+
+	it.each([
+		{ host: "runtime-init", cards: true },
+		{ host: "interactive", cards: true },
+		{ host: "no-runner", cards: true },
+		{ host: "unwired", cards: undefined },
+	] as const)(
+		"every context of a $host session has withdrawsQueuedCards exactly where it has withdrawQueued",
+		async ({ host, cards }) => {
+			const seen: { context: string; withdrawsInput: boolean; withdrawsCards: true | undefined }[] = [];
+			const { session } = await start({
+				host,
+				onContext: (context, ctx) => {
+					const withdrawsInput = typeof ctx.withdrawQueued === "function";
+					seen.push({ context, withdrawsInput, withdrawsCards: ctx.withdrawsQueuedCards });
+				},
+			});
+			await session.prompt("/read-context");
+			if (host !== "no-runner") {
+				await session.prompt("/read-extension-context");
+				await session.prompt("hello there");
+			}
+			const contexts =
+				host === "no-runner" ? ["custom command"] : ["custom command", "extension command", "handler"];
+			expect(seen).toEqual(
+				contexts.map(context => ({ context, withdrawsInput: cards === true, withdrawsCards: cards })),
+			);
+		},
+	);
+
+	it("a retained context loses withdrawsQueuedCards when its session is bound again without withdrawQueued", async () => {
+		const retained: { context: string; ctx: WithdrawalMembers }[] = [];
+		const { session } = await start({ onContext: (context, ctx) => retained.push({ context, ctx }) });
+		await session.prompt("/read-context");
+		await session.prompt("/read-extension-context");
+		await session.prompt("hello there");
+		const runner = session.extensionRunner!;
+		const initialize = runner.initialize.bind(runner);
+		const rebind = spyOn(runner, "initialize").mockImplementation((actions, context, ...rest) =>
+			initialize(actions, { ...context, withdrawQueued: undefined }, ...rest),
+		);
+		try {
+			await initializeExtensions(session, {
+				reportSendError: (_action, error) => {
+					throw error;
+				},
+				reportRuntimeError: error => {
+					throw new Error(error.error);
+				},
+			});
+		} finally {
+			rebind.mockRestore();
+		}
+		expect(retained.map(({ context, ctx }) => [context, ctx.withdrawQueued, ctx.withdrawsQueuedCards])).toEqual(
+			["custom command", "extension command", "handler"].map(context => [context, undefined, undefined]),
+		);
 	});
 });
 

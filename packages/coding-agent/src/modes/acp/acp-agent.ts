@@ -3696,7 +3696,9 @@ export class AcpAgent implements Agent {
 			{
 				sendMessage: (message, options) => {
 					const held = extensionRunner.sends.holding;
-					const task = extensionRunner.sends.dispatch(() => record.session.sendCustomMessage(message, options));
+					const task = extensionRunner.sends.dispatchMessage(message, options?.deliverAs, () =>
+						record.session.sendCustomMessage(message, options),
+					);
 					task.catch((error: unknown) => {
 						logger.warn("ACP extension sendMessage failed", { error });
 					});

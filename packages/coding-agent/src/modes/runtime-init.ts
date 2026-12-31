@@ -108,7 +108,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			sendMessage: (message, sendOptions) => {
 				const held = runner.sends.holding;
-				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
+				const sendTask = runner.sends.dispatchMessage(message, sendOptions?.deliverAs, () =>
+					session.sendCustomMessage(message, sendOptions),
+				);
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn

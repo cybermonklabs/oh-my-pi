@@ -1937,8 +1937,9 @@ export class ExtensionUiController {
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
-		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
-		const task = this.#dispatchExtensionSend(async () => {
+		const sends = this.ctx.session.extensionRunner?.sends;
+		const held = sends?.holding === true;
+		const send = async (): Promise<void> => {
 			const wasStreaming = this.ctx.session.isStreaming;
 			const messageCountBefore = this.ctx.session.messages.length;
 			await this.ctx.session.sendCustomMessage(normalized, options);
@@ -1947,7 +1948,8 @@ export class ExtensionUiController {
 			// paints it and nothing else in the transcript changed.
 			const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
 			this.#applyCustomMessageDisplay(wasStreaming, normalized, messageCountBefore, silentAppend);
-		});
+		};
+		const task = sends ? sends.dispatchMessage(normalized, options?.deliverAs, send) : send();
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
 		});
