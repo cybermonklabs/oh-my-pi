@@ -92,7 +92,7 @@ export async function executeSend(
 			...(params.progress ? { progress: true } : {}),
 		}),
 	);
-	const receipts = await settledWithin(Promise.all(sends), answerWithinMs);
+	const receipts = await Promise.all(sends);
 	if (!receipts) {
 		sends.forEach((sending, index) => {
 			void sending.then(
