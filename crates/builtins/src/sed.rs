@@ -5817,13 +5817,33 @@ fn line_reader_slice_input(mut file: impl Read, separator: u8) -> io::Result<Lin
 	Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice, separator) })
 }
 
+/// The operand `-` when it names a file. GNU sed reads the standard input
+/// for an operand `-` only when it does not edit in place (`open_next_file`),
+/// so under -i `-` is a file in the working directory. [`input_operand`]
+/// puts this path in the place of such an operand. It is spelled `-`, so
+/// messages, `F` and the edited file still name `-`; [`reads_stdin`] tells
+/// it from the standard input by its address.
+static DASH_FILE: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| PathBuf::from("-"));
+
+/// The input operand `path` as the run opens it: under -i (`in_place`) an
+/// operand `-` names a file ([`DASH_FILE`]).
+pub fn input_operand(path: &PathBuf, in_place: bool) -> &PathBuf {
+	if in_place && path.as_os_str() == "-" { &DASH_FILE } else { path }
+}
+
+/// Whether the input operand `path` is the standard input: `-`, unless it
+/// names a file ([`input_operand`]).
+pub fn reads_stdin(path: &PathBuf) -> bool {
+	path.as_os_str() == "-" && !std::ptr::eq(path, &*DASH_FILE)
+}
+
 impl<'a> LineReader<'a> {
 	/// Open the specified file for line input; under -u (`unbuffered`) the
 	/// standard input and non-regular files are read without read-ahead, so
 	/// input past the last line read stays unread for the next reader.
 	// Use "-" to read from the standard input.
 	pub fn open_with_host(path: &PathBuf, host: &Host, separator: u8, unbuffered: bool) -> io::Result<Self> {
-		if path.as_os_str() == "-" {
+		if reads_stdin(path) {
 			return Ok(line_reader_read_input(host.stdin.file().clone(), separator, unbuffered));
 		}
 
@@ -9310,6 +9330,8 @@ fn open_next_input<'p>(
 ) -> (Vec<(&'p PathBuf, io::Error)>, Option<(&'p PathBuf, LineReader<'static>)>) {
 	let mut directories = Vec::new();
 	for path in paths.by_ref() {
+		// GNU reads `-` as the standard input only when not editing in place.
+		let path = crate::sed::fast_io::input_operand(path, context.in_place);
 		match LineReader::open_with_host(path, host, context.separator(), context.unbuffered) {
 			Ok(reader) if lookahead && reader.known_empty() => {},
 			Ok(reader) => return (directories, Some((path, reader))),
@@ -9393,7 +9415,7 @@ pub fn process_all_files(
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
-		if context.stop_processing && path.as_os_str() == "-" {
+		if context.stop_processing && crate::sed::fast_io::reads_stdin(path) {
 			let unread = reader.unread_bytes();
 			if unread != 0 {
 				// The shared stdin offset must point just past the last
@@ -10021,6 +10043,10 @@ fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	context.utf8 = crate::locale::ctype_is_utf8(host);
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
+	// GNU compiles the script first; -i with no operand has nothing to edit.
+	if files.is_empty() {
+		return Err(SedError::new(4, "no input files"));
+	}
 	process_all_files(executable, files, &mut context, host)?;
 	Ok(())
 }
@@ -10210,8 +10236,8 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 		files.extend(rest_files);
 	}
 
-	// Read from stdin if no file has been specified.
-	if files.is_empty() {
+	// Read from stdin if no file has been specified, unless editing in place.
+	if files.is_empty() && !matches.contains_id("in-place") {
 		files.push(PathBuf::from("-"));
 	}
 
@@ -10968,6 +10994,113 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(std::fs::read_to_string(dir.path().join("f1")).unwrap(), "a\nb\nc\n");
 		assert_eq!(std::fs::read_to_string(dir.path().join("f2")).unwrap(), "CH\nCH\n");
+	}
+
+	/// GNU sed reads the standard input for an operand `-` only when it does
+	/// not edit in place (`open_next_file`): under -i, `-` names a file in the
+	/// working directory, and -i with no operand fails with "no input files".
+	/// Expected output is GNU sed 4.9's (stdin `IN`, `f1` holds `a`). Failure
+	/// mode: -i read the standard input for `-` and wrote its edit over the
+	/// file `-`, or edited the standard input when no operand was given.
+	#[test]
+	fn in_place_reads_an_operand_dash_as_a_file() {
+		/// The file `-` before a row.
+		#[derive(Clone, Copy, Debug)]
+		enum Dash {
+			Absent,
+			Text(&'static str),
+			Dir,
+		}
+		let cant_read = "sed: can't read -: No such file or directory\n";
+		let no_input = "sed: no input files\n";
+		let both = "sed: can't read nope: No such file or directory\nsed: can't read -: No such file or directory\n";
+		let refused = "sed: couldn't edit -: not a regular file\n";
+		// args, the file `-` before, (code, stdout, stderr), and the text of
+		// `-` and `f1` after (None: no such file)
+		let rows = [
+			(&["-i", "p", "-"][..], Dash::Absent, (2, "", cant_read), None, "a\n"),
+			(&["-i", "p", "-"], Dash::Text("x\n"), (0, "", ""), Some("x\nx\n"), "a\n"),
+			(&["--in-place", "p", "-"], Dash::Text("x\n"), (0, "", ""), Some("x\nx\n"), "a\n"),
+			(&["-i", "p"], Dash::Absent, (4, "", no_input), None, "a\n"),
+			(&["--in-place=.bak", "p"], Dash::Absent, (4, "", no_input), None, "a\n"),
+			(&["-i", "p", "f1", "-"], Dash::Absent, (2, "", cant_read), None, "a\na\n"),
+			(&["-i", "p", "-", "f1"], Dash::Absent, (2, "", cant_read), None, "a\na\n"),
+			(&["-i", "p", "nope", "-"], Dash::Absent, (2, "", both), None, "a\n"),
+			(&["-i", "p", "--", "-"], Dash::Absent, (2, "", cant_read), None, "a\n"),
+			(&["-i", "q", "-"], Dash::Absent, (2, "", cant_read), None, "a\n"),
+			(&["-i", "2q", "-"], Dash::Text("x\ny\nz\n"), (0, "", ""), Some("x\ny\n"), "a\n"),
+			(&["-i", "F", "-"], Dash::Text("x\n"), (0, "", ""), Some("-\nx\n"), "a\n"),
+			(&["-n", "-i", "$p", "-", "f1"], Dash::Text("x\n"), (0, "", ""), Some("x\n"), "a\n"),
+			(&["-i", "-s", "p", "-", "-"], Dash::Text("x\n"), (0, "", ""), Some("x\nx\nx\nx\n"), "a\n"),
+			(&["-i", "w /dev/stdout", "-"], Dash::Text("x\n"), (0, "x\n", ""), Some("x\n"), "a\n"),
+			(&["-i.bak", "p", "-"], Dash::Text("x\n"), (0, "", ""), Some("x\nx\n"), "a\n"),
+			(&["-i", "p", "-"], Dash::Dir, (4, "", refused), None, "a\n"),
+			// not in place: `-` is the standard input
+			(&["-s", "p", "-"], Dash::Absent, (0, "IN\nIN\n", ""), None, "a\n"),
+			(&["-s", "F", "-"], Dash::Text("x\n"), (0, "-\nIN\n", ""), Some("x\n"), "a\n"),
+		];
+		let mut failures = Vec::new();
+		for (args, before, (code, out, err), after, f1) in rows {
+			// On Windows the open of a directory fails as "Permission denied"
+			// before sed sees a directory, as for every directory operand.
+			if cfg!(windows) && matches!(before, Dash::Dir) {
+				continue;
+			}
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+			let dash = dir.path().join("-");
+			match before {
+				Dash::Absent => {},
+				Dash::Text(text) => std::fs::write(&dash, text).unwrap(),
+				Dash::Dir => std::fs::create_dir(&dash).unwrap(),
+			}
+			let (got, capture) = crate::host::run_util::<Sed>(args, "IN\n", dir.path());
+			let got = (got, capture.out(), capture.err());
+			if got != (code, out.to_owned(), err.to_owned()) {
+				failures.push(format!("{args:?} with - {before:?}: {got:?}, GNU {:?}", (code, out, err)));
+			}
+			let text = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+			let files = (text("-"), text("f1"));
+			let gnu = (after.map(str::to_owned), Some(f1.to_owned()));
+			if files != gnu {
+				failures.push(format!("{args:?} with - {before:?}: files - and f1 {files:?}, GNU {gnu:?}"));
+			}
+			if args[0] == "-i.bak" && text("-.bak").as_deref() != Some("x\n") {
+				failures.push(format!("{args:?}: -.bak {:?}, GNU \"x\\n\"", text("-.bak")));
+			}
+		}
+
+		// `q` hands the standard input back the bytes its reader took past the
+		// last line only when it read the standard input. GNU leaves a seekable
+		// standard input where it was (`{ read l; sed -i 2q -; cat; } < in`
+		// prints the rest of `in`), so a file `-` read through a buffer, as on
+		// Windows, must not move it back.
+		use std::io::{Read as _, Seek as _, SeekFrom};
+		for (script, after) in [("q", "1\n"), ("2q", "1\n2\n")] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("-"), "1\n2\n3\n4\n5\n").unwrap();
+			// 64 bytes a reader took before sed, then the rest
+			std::fs::write(dir.path().join("in"), format!("{}\nrest\n", "x".repeat(63))).unwrap();
+			let mut stdin = std::fs::File::open(dir.path().join("in")).unwrap();
+			stdin.seek(SeekFrom::Start(64)).unwrap();
+			let (mut host, capture) = crate::host::Host::for_test("sed", "", dir.path());
+			host.set_test_stdin(crate::openfile::OpenFile::from(stdin.try_clone().unwrap()));
+			let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-i", script, "-"]).unwrap();
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			drop(host);
+			let offset = stdin.stream_position().unwrap();
+			let mut rest = String::new();
+			stdin.read_to_string(&mut rest).unwrap();
+			let dash = std::fs::read_to_string(dir.path().join("-")).ok();
+			let got = (code, capture.out(), capture.err(), dash, offset, rest);
+			let gnu = (0, String::new(), String::new(), Some(after.to_owned()), 64, "rest\n".to_owned());
+			if got != gnu {
+				failures.push(format!(
+					"[\"-i\", {script:?}, \"-\"] with stdin at 64: (code, stdout, stderr, -, stdin offset, rest) {got:?}, GNU {gnu:?}"
+				));
+			}
+		}
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
 	}
 
 	#[test]
