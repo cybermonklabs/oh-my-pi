@@ -3430,13 +3430,19 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	}));
 	let long = format!("printf '{}'", "hello\\n".repeat(200));
 	let hello = "hello\n".repeat(200);
-	let run = HashMap::from([("CI".to_owned(), "true".to_owned())]);
+	// A run variable the session inherits from nowhere else: a name this
+	// process's environment lacks (CI hosts and agent pods set `CI`).
+	let var = (0..u16::MAX)
+		.map(|n| format!("RUN_ONLY_{n}"))
+		.find(|name| std::env::var_os(name).is_none())
+		.expect("a name this process's environment lacks");
+	let run = HashMap::from([(var.clone(), "true".to_owned())]);
 	for (env, command, expected) in [
-		(Some(&run), format!("unset CI && {long}; echo \"${{CI-unset}}\""), "unset\n"),
-		(Some(&run), format!("read -r CI </dev/null; {long}; echo \"[$CI]\""), "[]\n"),
-		(Some(&run), format!("export CI=no; {long}; /bin/sh -c 'echo $CI'"), "no\n"),
+		(Some(&run), format!("unset {var} && {long}; echo \"${{{var}-unset}}\""), "unset\n"),
+		(Some(&run), format!("read -r {var} </dev/null; {long}; echo \"[${var}]\""), "[]\n"),
+		(Some(&run), format!("export {var}=no; {long}; /bin/sh -c 'echo ${var}'"), "no\n"),
 		// The session never had the variable.
-		(None, format!("{long}; echo \"${{CI-unset}}\""), "unset\n"),
+		(None, format!("{long}; echo \"${{{var}-unset}}\""), "unset\n"),
 	] {
 		let (tx, rx) = flume::unbounded::<String>();
 		let options =
