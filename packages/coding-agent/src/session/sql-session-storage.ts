@@ -977,6 +977,12 @@ interface LeaseQueries {
 	 * more than the expiry window behind the clock, so at heartbeat + window + 1.
 	 * A heartbeat more than one window ahead of the clock is expired already,
 	 * and its expiry is the clock's reading.
+	 * On MySQL `expiry` comes from that test against the clock the store
+	 * writes alone, as an earlier build runs it; this build's test
+	 * ({@link mysqlLeaseChecks}) holds only where that one does, so near an
+	 * hour that the session's time zone repeats it can find the heartbeat
+	 * expired later than `expiry`, or not expired when `expiry` is the clock's
+	 * reading.
 	 */
 	read: Statement;
 	/**
@@ -1443,7 +1449,12 @@ export function isLeaseHolder(value: string): boolean {
 export interface SqlSessionLease {
 	/** The holder token the row names. */
 	holder: string;
-	/** The first database-clock millisecond since the epoch at which another store may take the lease over, as decimal digits. */
+	/**
+	 * The first database-clock millisecond since the epoch at which another store may take the lease over, as decimal
+	 * digits. On MySQL it is where an earlier build's takeover test finds the heartbeat expired: near an hour that the
+	 * session's time zone repeats, this build's test ({@link mysqlLeaseChecks}) can keep the lease for up to about that
+	 * hour longer (see {@link LeaseQueries.read}).
+	 */
 	expiry: string;
 	/** The database clock, in milliseconds since the epoch as decimal digits, when the statement read the row. */
 	readAt: string;
@@ -1464,7 +1475,10 @@ export interface UnconfirmedLeaseRelease {
 	/**
 	 * Milliseconds since the epoch, by this host's clock, by which the row is expired and another store may take the
 	 * session over: when the release stopped waiting, or when a heartbeat this store sent before the release answered
-	 * later than that (it refreshed the row), plus the lease's expiry and 1 ms.
+	 * later than that (it refreshed the row), plus the lease's expiry and 1 ms. On MySQL that is where an earlier
+	 * build's takeover test finds the row expired: near an hour that the session's time zone repeats, this build's
+	 * test ({@link mysqlLeaseChecks}) can keep the row for up to about that hour longer, and the release leaves the
+	 * list at this time all the same.
 	 */
 	expiresBy: number;
 }
@@ -3416,6 +3430,60 @@ function foldIdentifier(name: string): string {
 	return name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 }
 
+/**
+ * A MySQL lease row's checks, as SQL: whether its heartbeat `column` is over `expiryMs` from the database's clock
+ * (`stale`), and whether it is at least `sweepAgeMs` old (`swept`).
+ *
+ * The store writes a heartbeat with `written`, `CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)`, as every earlier build
+ * does, so each build reads the other's heartbeats. That clock maps the session's local time back to the epoch. On
+ * MySQL, and on MariaDB before 11.7, a local time in an hour that the session's time zone repeats when its clocks go
+ * back maps to one of the hour's two passes, whichever pass it was written in: a named zone takes the first, the
+ * `SYSTEM` zone can take either. Earlier builds read a heartbeat against that clock too, so a heartbeat read in the
+ * other pass, or after the hour, looked an hour old or an hour ahead, and another store took a live lease.
+ *
+ * So each check holds only where it holds for an earlier build, against `written`, and also against the UTC time,
+ * which no session time zone shifts, for every instant with the heartbeat's local time: the heartbeat as stored, a step
+ * later when its local time comes round again within six hours, and a step earlier when it came round within the six
+ * hours before. This build never reads a lease as expired, or sweeps it, where an earlier build would keep it. The
+ * cost: a dead lease whose last heartbeat fell in a repeated hour can be held again for up to two expiries, about a
+ * step later.
+ */
+function mysqlLeaseChecks(
+	column: string,
+	written: string,
+	expiryMs: number,
+	sweepAgeMs: number,
+): { stale: string; swept: string } {
+	const expiry = Math.trunc(expiryMs);
+	const utc = "(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(3)) DIV 1000)";
+	// Each reading moves the clock, not `column`, and is written as `at + expiry`: arithmetic on a `bigint` heartbeat
+	// near its limits overflows.
+	const outside = (at: string) => `(${column} < ${at} - ${expiry} OR ${column} > ${at} + ${expiry})`;
+	const seconds = `(${column} DIV 1000)`;
+	// The session time zone's local time at `at` seconds since the epoch, as seconds since 1970-01-01 00:00:00; NULL
+	// outside FROM_UNIXTIME's range. Compared as numbers: MariaDB 11.7 and later compare two FROM_UNIXTIME values as
+	// instants, so the two passes of a repeated local time differ there.
+	const local = (at: string) => `TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', FROM_UNIXTIME(${at}))`;
+	// The zone's offset from UTC at `at`.
+	const offset = (at: string) => `(${local(at)} - ${at})`;
+	// The seconds the zone's clocks go back within six hours after the heartbeat, and within the six hours before it.
+	const later = `(${offset(seconds)} - ${offset(`(${seconds} + 21600)`)})`;
+	const earlier = `(${offset(`(${seconds} - 21600)`)} - ${offset(seconds)})`;
+	// Whether the heartbeat's local time comes round again `later` seconds on, or came round `earlier` seconds before.
+	const sameLocalTime = (step: string, sign: "+" | "-") =>
+		`COALESCE(${step} > 0 AND ${local(seconds)} = ${local(`(${seconds} ${sign} ${step})`)}, FALSE)`;
+	const comesRound = sameLocalTime(later, "+");
+	const cameRound = sameLocalTime(earlier, "-");
+	const stale =
+		`(${outside(written)} AND ${outside(utc)} ` +
+		`AND NOT (${comesRound} AND NOT ${outside(`(${utc} - ${later} * 1000)`)}) ` +
+		`AND NOT (${cameRound} AND NOT ${outside(`(${utc} + ${earlier} * 1000)`)}))`;
+	const swept =
+		`(${column} <= ${written} - ${sweepAgeMs} AND ${column} <= ${utc} - ${sweepAgeMs} ` +
+		`AND NOT (${comesRound} AND ${column} > ${utc} - ${later} * 1000 - ${sweepAgeMs}))`;
+	return { stale, swept };
+}
+
 function buildLeaseQueries(
 	adapter: "postgres" | "mysql",
 	leases: string,
@@ -3431,7 +3499,9 @@ function buildLeaseQueries(
 		throw new Error(`SqlSessionStorage: the ${fault} store fault is for PostgreSQL test images only`);
 	const sessionMatch = fault === "session_match";
 	// Milliseconds since the epoch on the database clock, read when the
-	// statement runs: PostgreSQL's now() would be the transaction's start. A
+	// statement runs: PostgreSQL's now() would be the transaction's start. The
+	// store writes lease times with it; on MySQL it is the clock every earlier
+	// build writes and reads, so each build reads the other's heartbeats. A
 	// `client_time` store fault uses the client's clock instead (`@client_now`, see `run`).
 	const now = mysql
 		? "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)"
@@ -3443,7 +3513,11 @@ function buildLeaseQueries(
 	// login wrote it, a clock jumped) is expired too. Written as `now + expiry`:
 	// subtracting `now` from a `bigint` heartbeat near its maximum overflows.
 	const future = `${now} + ${Math.trunc(expiryMs)}`;
-	const stale = (column: string) => `(${column} < ${expired} OR ${column} > ${future})`;
+	const sweepAge = Math.max(LEASE_SWEEP_AGE_MS, Math.trunc(expiryMs));
+	const stale = (column: string) =>
+		mysql
+			? mysqlLeaseChecks(column, now, expiryMs, sweepAge).stale
+			: `(${column} < ${expired} OR ${column} > ${future})`;
 	const columns = "session_id, holder, host, pid, acquired_at, heartbeat_at";
 	const values = `@sid, @holder, @host, @pid, ${now}, ${now}`;
 	const sessions = (count: number): string => Array.from({ length: count }, (_, index) => `@sid${index}`).join(", ");
@@ -3475,7 +3549,9 @@ function buildLeaseQueries(
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
 	// A lease the sweep deletes: expired, and its heartbeat at least 24 hours old.
-	const swept = `heartbeat_at <= ${now} - ${Math.max(LEASE_SWEEP_AGE_MS, Math.trunc(expiryMs))}`;
+	const swept = mysql
+		? mysqlLeaseChecks("heartbeat_at", now, expiryMs, sweepAge).swept
+		: `heartbeat_at <= ${now} - ${sweepAge}`;
 	return {
 		// `session_id` is declared as the session table declares `path`.
 		createTable: mysql
