@@ -212,6 +212,10 @@ anyhow = "1.0.105"
 omp-shell.workspace = true
 tempfile = "3"
 
+# A sed test removes the backup privileges from its own token.
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security"] }
+
 [features]
 default = ["utils"]
 
