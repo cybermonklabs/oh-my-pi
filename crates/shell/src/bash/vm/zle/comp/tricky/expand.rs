@@ -387,9 +387,7 @@ pub fn findcmd_path(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Vec<u8>>
 		.and_then(|v| v.as_scalar().map(BString::from))
 		.unwrap_or_default();
 	match entry {
-		Some((entry, pinned)) => {
-			crate::bash::vm::zsh::subst::findcmd_after(ex, name, &path, &entry, pinned)
-		},
+		Some((entry, _pinned)) => Ok(Some(entry)),
 		None => crate::bash::vm::zsh::subst::findcmd(ex, name, &path, None),
 	}
 }
