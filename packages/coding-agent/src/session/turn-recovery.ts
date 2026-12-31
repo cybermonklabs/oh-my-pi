@@ -3441,6 +3441,36 @@ export class TurnRecovery {
 		return candidates;
 	}
 
+	/** The last {@link routeReaders} list, and the inputs of the walk that built it. */
+	#keptRouteReaders: { key: string; catalog: readonly Model[]; models: readonly Model[] } | undefined;
+
+	/**
+	 * The models of {@link routeCandidates} for `requested`, kept between calls: compaction asks on every read of its
+	 * settings. The list is built again when an input of the walk changes: the requested model or its thinking level,
+	 * the settings (fallback chains, `retry.modelFallback`, offline mode, disabled providers), the catalog, the stored
+	 * logins, a spent quota, the pinned role, a disabled fallback, or the role the session's model was chosen as. The
+	 * session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) is asked only when the list is built.
+	 */
+	routeReaders(requested: Model): readonly Model[] {
+		const { settings, modelRegistry: registry } = this.#host;
+		const catalog = registry.getAll("all");
+		const key = JSON.stringify([
+			formatModelStringWithRouting(requested),
+			this.#host.requestedThinkingLevel() ?? null,
+			settings.revision,
+			registry.authStorage.credentials.generation,
+			this.#spentQuotaProvider !== undefined,
+			this.#pinnedRole ?? null,
+			this.#host.modelFallbackDisabled?.() === true,
+			this.#ownRole() ?? null,
+		]);
+		const kept = this.#keptRouteReaders;
+		if (kept?.key === key && kept.catalog === catalog) return kept.models;
+		const models = this.routeCandidates(requested).map(candidate => candidate.model);
+		this.#keptRouteReaders = { key, catalog, models };
+		return models;
+	}
+
 	/** Whether the session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) lets a request go to `model`. */
 	#dispatchAllows(model: Model): boolean {
 		try {
