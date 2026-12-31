@@ -1011,6 +1011,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
+	/** How many backend operations were queued ({@link #enqueuePaths}): {@link drainQueued} reads it as its cutoff. */
+	#queuedOps = 0;
+	/**
+	 * For each drain-tracked failure, the place in {@link #queuedOps} of the operation it failed on each of its paths
+	 * ({@link #noteFailure}). {@link drainQueued} leaves the failure of an operation queued after it was called for
+	 * the next drain of the path.
+	 */
+	readonly #failurePlaces = new WeakMap<Error, Map<string, number>>();
 	/**
 	 * Live optimistic index frames per path, oldest first. Every synchronous
 	 * index update whose backend op is still queued pushes a frame; settlement
@@ -1488,17 +1496,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
 		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
 		await this._settlePath(path);
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
-		const unconfirmed = this.#unconfirmedFailure;
-		if (own) {
-			unconfirmed?.reportedTo.add(path);
-			throw own;
-		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			throw unconfirmed.error;
-		}
+		this.#throwFailureOf(path);
 	}
 
 	/** {@link SessionStorage.drainSessions}. */
@@ -1540,6 +1538,67 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	protected async _settleQueuedNow(path: string): Promise<void> {
 		await Promise.allSettled([this.#awaitPath(path), this.#asyncWriteTail.get(path)]);
+	}
+
+	/**
+	 * {@link SessionStorage.drainQueued}: {@link drain} of `path` for the operations queued on it when this is called
+	 * ({@link _settleQueuedNow}). A write queued after the call is not waited for, so a session that keeps writing
+	 * cannot keep its own flush waiting; the failure of such a write stays for the next drain of `path`.
+	 * One wait can still reach past the call: an asynchronous write reserved before it waits, when its turn comes,
+	 * for the operations queued on `path` by then ({@link #reserveAsyncWrite}), later ones included. That adds at
+	 * most one such round for each reservation ahead at the call, and none for a write queued after the call.
+	 */
+	async drainQueued(path: string): Promise<void> {
+		const cutoff = this.#queuedOps;
+		await this._settleQueuedNow(path);
+		this.#throwFailureOf(path, cutoff);
+	}
+
+	/**
+	 * Throw the failure a drain of `path` reports ({@link drain}): the first on `path` not reported before, else one on
+	 * another path while no write has landed on the store since it, once per path. With `cutoff`, only the failure of an
+	 * operation queued at or before that place in {@link #queuedOps}: a later one stays for the next drain.
+	 */
+	#throwFailureOf(path: string, cutoff = Number.POSITIVE_INFINITY): void {
+		const own = this.#drainErrors.get(path);
+		const unconfirmed = this.#unconfirmedFailure;
+		if (own && this.#seenBy(own, cutoff, path)) {
+			this.#drainErrors.delete(path);
+			unconfirmed?.reportedTo.add(path);
+			throw own;
+		}
+		if (unconfirmed && !unconfirmed.reportedTo.has(path) && this.#seenBy(unconfirmed.error, cutoff)) {
+			unconfirmed.reportedTo.add(path);
+			throw unconfirmed.error;
+		}
+	}
+
+	/** Whether `error` failed an operation queued at or before place `cutoff` ({@link #failurePlaces}): on `path`, else on any. */
+	#seenBy(error: Error, cutoff: number, path?: string): boolean {
+		const places = this.#failurePlaces.get(error);
+		if (!places) return true;
+		const place = path === undefined ? Math.min(...places.values()) : places.get(path);
+		return place === undefined || place <= cutoff;
+	}
+
+	/**
+	 * Note `error` as seen at `place` on each of `paths` ({@link #failurePlaces}), where it was not seen before or, for
+	 * an operation that ran and failed with it, where it waits for no report. False for a `forwarded` failure, which
+	 * skipped the operation, when it was seen on every one of them: the failed operation ahead was noted with it.
+	 */
+	#noteFailure(error: Error, paths: readonly string[], place: number, forwarded: boolean): boolean {
+		let places = this.#failurePlaces.get(error);
+		if (!places) {
+			places = new Map();
+			this.#failurePlaces.set(error, places);
+		}
+		let fresh = !forwarded;
+		for (const path of paths) {
+			if (places.has(path) && (forwarded || this.#drainErrors.get(path) === error)) continue;
+			places.set(path, place);
+			fresh = true;
+		}
+		return fresh;
 	}
 
 	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
@@ -2736,6 +2795,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		const place = ++this.#queuedOps;
 		// A line queued after this operation must not join a batch ahead of it.
 		for (const path of unique) this.#gathering.delete(path);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
@@ -2751,9 +2811,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		const { onAbort } = options;
 		// A write queued while the open is deferred (see openOnFirstUse) waits for it; any other runs as it always did.
 		const settled = Promise.all(previous);
+		// Unset while the operation is skipped, which forwards the failure that skipped it.
+		let ran = false;
 		const operation = (this.#deferredOpen ? settled.then(() => this.pendingOpen()) : settled)
 			.then(
-				task,
+				() => {
+					ran = true;
+					return task();
+				},
 				// Skipped, by a failed predecessor or a failed deferred open: the caller hears why first.
 				onAbort &&
 					(err => {
@@ -2768,6 +2833,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
+			// A skipped operation forwards a failure noted where it was first seen, which a drain may have reported since.
+			if (options.trackDrain && !this.#noteFailure(error, unique, place, !ran)) throw error;
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {

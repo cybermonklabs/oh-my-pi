@@ -1330,6 +1330,17 @@ export interface SessionStorage {
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
+	 * {@link drain} of `path` for the writes queued on it when this is called:
+	 * a write queued after the call is not waited for, and its failure stays
+	 * for the next drain of `path`. Rejects as `drain(path)` does. For a
+	 * session that waits for its own writes while it keeps writing (a flush):
+	 * `drain(path)` waits until nothing is queued on `path`, which such a
+	 * session can put off for as long as it writes. A close, move, switch or
+	 * claim release, which must not miss a later write, uses `drain(path)`.
+	 * A store whose writes are complete when the call returns omits it.
+	 */
+	drainQueued?(path: string): Promise<void>;
+	/**
 	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
 	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.
 	 * Agent sessions wait before model requests and tool results, not from the writer that frees capacity.

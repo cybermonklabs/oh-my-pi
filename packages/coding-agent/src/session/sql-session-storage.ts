@@ -3754,6 +3754,19 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
 		return [...super._openWork(files), ...releases];
 	}
+
+	/**
+	 * {@link IndexedSessionStorage.drainQueued}, then the claim releases that fence `path` and were in flight when this
+	 * was called, as {@link drain} of `path` waits for those; a release begun later is not waited for.
+	 */
+	override async drainQueued(path: string): Promise<void> {
+		const releases = this.#backend.releasesInFlightFor(path);
+		try {
+			await super.drainQueued(path);
+		} finally {
+			await Promise.all(releases);
+		}
+	}
 }
 
 /**
@@ -4834,6 +4847,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	releaseInFlight(path: string): Promise<void> | undefined {
 		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
 		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+	}
+
+	/**
+	 * Every claim release in flight that fences `path` ({@link releaseInFlight}): the one that named it, and the latest
+	 * of its lease, which a later release of that lease can have begun under other paths.
+	 */
+	releasesInFlightFor(path: string): Promise<void>[] {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		const named = this.#releasesByPath.get(path);
+		const latest = leaseId === undefined ? undefined : this.#releases.get(leaseId);
+		return [...new Set([named, latest])].filter(release => release !== undefined);
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
