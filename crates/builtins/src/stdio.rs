@@ -325,7 +325,7 @@ enum Repr {
 	/// A descriptor read once the reactor reports it readable.
 	#[cfg(unix)]
 	Descriptor(descriptor::Descriptor),
-	/// A pipe read on the blocking pool.
+	/// A pipe or console read on the blocking pool.
 	#[cfg(windows)]
 	Blocking(Blocking),
 }
@@ -545,24 +545,31 @@ fn aliases_descriptor(path: &Path) -> bool {
 			.any(|alias| path.starts_with(alias))
 }
 
-/// A pipe read on the blocking pool, where the platform has no readiness API.
+/// A pipe or console read on the blocking pool, where the platform has no
+/// readiness API.
 #[cfg(windows)]
 struct Blocking {
 	file:    Option<OpenFile>,
 	scratch: Vec<u8>,
+	/// The reads of a console input, which wait for a key
+	/// ([`omp_vfs::ConsoleReads`]); `None` for a pipe or another file.
+	console: Option<omp_vfs::ConsoleReads>,
 }
 
 #[cfg(windows)]
 impl Blocking {
 	fn new(file: OpenFile) -> Self {
-		Self { file: Some(file), scratch: Vec::new() }
+		let console = crate::host::is_console_file(&file).then(omp_vfs::ConsoleReads::default);
+		Self { file: Some(file), scratch: Vec::new(), console }
 	}
 
-	/// Reads once the pipe has input ([`wait_unless_abandoned`]). A read
+	/// Reads once the pipe has input ([`wait_unless_abandoned`]), or the
+	/// console a key that gives input ([`omp_vfs::ConsoleReads`]). A read
 	/// dropped while it waits (a cancel) stops the wait on the blocking pool
 	/// and reads nothing, so the handle's next reader, the shell's next
 	/// command, gets that input; a plain `ReadFile` there would wait on, then
-	/// take it and drop it.
+	/// take it and drop it. A console read that started holds a cancel until
+	/// its line ends, as the synchronous stdin reader's does.
 	async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
 		/// Marks the read abandoned when its future is dropped.
 		struct Abandon(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -576,21 +583,30 @@ impl Blocking {
 		};
 		let mut scratch = std::mem::take(&mut self.scratch);
 		scratch.resize(buf.len().min(READ_CHUNK), 0);
+		let mut console = self.console.take();
 		let abandoned = Abandon(std::sync::Arc::default());
 		let flag = std::sync::Arc::clone(&abandoned.0);
-		let (file, scratch, result) = tokio::task::spawn_blocking(move || {
-			let ready = match &file {
-				OpenFile::File(native) if !scratch.is_empty() => {
-					wait_unless_abandoned(native, || flag.load(std::sync::atomic::Ordering::Relaxed))
-				},
-				_ => Ok(()),
+		let (file, scratch, console, result) = tokio::task::spawn_blocking(move || {
+			let is_abandoned = || flag.load(std::sync::atomic::Ordering::Relaxed);
+			let result = if let (OpenFile::File(native), Some(reads)) = (&file, console.as_mut())
+				&& !scratch.is_empty()
+			{
+				reads.read(native, &mut scratch, is_abandoned)
+			} else {
+				let ready = match &file {
+					OpenFile::File(native) if !scratch.is_empty() => {
+						wait_unless_abandoned(native, is_abandoned)
+					},
+					_ => Ok(()),
+				};
+				ready.and_then(|()| file.read(&mut scratch))
 			};
-			let result = ready.and_then(|()| file.read(&mut scratch));
-			(file, scratch, result)
+			(file, scratch, console, result)
 		})
 		.await
 		.map_err(io::Error::other)?;
 		self.file = Some(file);
+		self.console = console;
 		let count = result?;
 		buf[..count].copy_from_slice(&scratch[..count]);
 		self.scratch = scratch;

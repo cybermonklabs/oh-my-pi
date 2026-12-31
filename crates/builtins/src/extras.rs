@@ -644,6 +644,96 @@ mod tests {
 		);
 	}
 
+	/// grep reads the console's input through the async reader, as in an
+	/// interactive shell with no redirect: a cancel while no key is pressed
+	/// ends it with 130, and a line typed after the cancel goes to the
+	/// console's next reader (the shell). The read on the blocking pool once
+	/// started at once, held on in the console's line editor after the cancel
+	/// ended grep, and took that line.
+	#[cfg(all(windows, feature = "util.grep"))]
+	#[test]
+	fn a_cancelled_grep_leaves_a_later_console_line_to_the_next_reader() {
+		use std::{os::windows::io::AsRawHandle as _, sync::mpsc};
+
+		use windows_sys::Win32::System::Console::{
+			AllocConsole, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, FreeConsole, GetConsoleMode,
+			INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, SetConsoleMode, WriteConsoleInputW,
+		};
+
+		// This test's process gets a console of its own, so no other reader
+		// takes the queued keys.
+		// SAFETY: plain calls without arguments.
+		unsafe { FreeConsole() };
+		// SAFETY: as above.
+		if unsafe { AllocConsole() } == 0 {
+			panic!("UNKNOWN: no console for this test: {}", std::io::Error::last_os_error());
+		}
+		let console = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("open the console input");
+		let mut mode = 0;
+		// SAFETY: `console` owns the handle; only `mode` is written.
+		assert_ne!(unsafe { GetConsoleMode(console.as_raw_handle(), &raw mut mode) }, 0, "console mode");
+		// SAFETY: `console` owns the handle.
+		let set = unsafe {
+			SetConsoleMode(console.as_raw_handle(), mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)
+		};
+		assert_ne!(set, 0, "line input on");
+		let press = |virtual_key: u16, character: u16| {
+			// SAFETY: plain data, for which all zeros is a value.
+			let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+			record.EventType = u16::try_from(KEY_EVENT).expect("KEY_EVENT fits a u16");
+			// SAFETY: as above.
+			let mut key: KEY_EVENT_RECORD = unsafe { std::mem::zeroed() };
+			key.bKeyDown = 1;
+			key.wRepeatCount = 1;
+			key.wVirtualKeyCode = virtual_key;
+			key.uChar.UnicodeChar = character;
+			record.Event.KeyEvent = key;
+			let mut written = 0;
+			// SAFETY: one record, read for the call; `console` owns the handle.
+			let ok = unsafe {
+				WriteConsoleInputW(console.as_raw_handle(), &raw const record, 1, &raw mut written)
+			};
+			assert_eq!((ok != 0, written), (true, 1), "queue a key press");
+		};
+
+		let (mut invocation, _stdin, _stdout, _stderr) = piped(&["grep", "--line-buffered", "x"]);
+		invocation.stdio[0] = Fd::from(console.try_clone().expect("duplicate the console handle"));
+		let code = on_runtime(async move {
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			assert!(!running.is_finished(), "grep ended before the cancel");
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.expect("grep still ran 10 s after the cancel")
+				.expect("grep task")
+		});
+		assert_eq!(code, 130);
+		// Longer than a wait's slice (POLL_SLICE), so a wait that its drop
+		// stops has seen the drop before the line comes.
+		std::thread::sleep(Duration::from_millis(500));
+		press(u16::from(b'Y'), u16::from(b'y'));
+		press(0x0d, 0x0d);
+		let (send, got) = mpsc::channel();
+		let mut next = console;
+		std::thread::spawn(move || {
+			let mut line = [0u8; 16];
+			let read = next.read(&mut line).map(|count| line[..count].to_vec());
+			let _ = send.send(read);
+		});
+		let line = got
+			.recv_timeout(Duration::from_secs(5))
+			.expect("the console's next reader got no line within 5 s")
+			.expect("read the console");
+		assert_eq!(line, b"y\r\n", "the console's next reader got {:?}", String::from_utf8_lossy(&line));
+	}
+
 	/// `grep --line-buffered` echoes each line it reads from a pipe, a first
 	/// line of two bytes (`x\n`) too, before the next is written. It passes
 	/// without this branch's change too and keeps that behavior: grep once
@@ -756,5 +846,39 @@ mod tests {
 		for removed in ["kill", "timeout", "nohup", "echo", "cd"] {
 			assert_eq!(kind(removed), None, "{removed}");
 		}
+	}
+
+	/// cat reading the console's input, as in an interactive shell with no
+	/// redirect: a cancel while no key is pressed ends it with 130. The read
+	/// blocked in the console until a line ended, where no cancel reached it.
+	#[cfg(all(windows, feature = "util.cat"))]
+	#[test]
+	fn a_cancel_ends_a_read_of_the_console() {
+		let console = match std::fs::OpenOptions::new().read(true).write(true).open("CONIN$") {
+			Ok(console) if std::io::IsTerminal::is_terminal(&console) => console,
+			Ok(_) => panic!("UNKNOWN: CONIN$ is not a console here"),
+			Err(error) => panic!("UNKNOWN: no console to read here: {error}"),
+		};
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("test runtime");
+		let ended = runtime.block_on(async move {
+			let (mut invocation, _stdin, _stdout, _stderr) = piped(&["cat"]);
+			invocation.stdio[0] = Fd::from(console);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			if running.is_finished() {
+				return Err(format!("UNKNOWN: cat ended before the cancel, with {:?}", running.await));
+			}
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.map_err(|_| "cat still ran 10 s after the cancel".to_owned())
+				.map(|code| code.expect("cat task"))
+		});
+		assert_eq!(ended, Ok(130));
 	}
 }
