@@ -122,11 +122,19 @@ async function start(id: string, signal?: AbortSignal): Promise<string> {
 	}
 }
 
-/** One bare rcopy start (no lock, no check) into the state dir: what it returned, and whether its tree is registered. */
-async function bareStart(id: string): Promise<{ result: string; registered: boolean }> {
+/**
+ * One bare `git worktree add` of the stand-in into the state dir, with no omp code (an rcopy start takes the native
+ * registration lock and checks its registration): what it returned, and whether its tree is registered.
+ */
+async function bareAdd(id: string): Promise<{ result: string; registered: boolean }> {
 	const merged = path.join(state, "bare", id, "m");
 	await fs.mkdir(path.dirname(merged), { recursive: true });
-	const result = await settle(natives.isoStart(natives.IsoBackendKind.Rcopy, repo, merged));
+	const add = Bun.spawn(["git", "-C", repo, "worktree", "add", "--detach", merged, "HEAD"], {
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const [stderr, code] = await Promise.all([new Response(add.stderr).text(), add.exited]);
+	const result = code === 0 ? "ok" : `failed: git worktree add (exit ${code}): ${stderr.trim()}`;
 	const gitFile = await fs.readFile(path.join(merged, ".git"), "utf8").then(
 		text => text.trim(),
 		() => "",
@@ -245,14 +253,14 @@ switch (scenario) {
 		break;
 	}
 	case "bare-pair": {
-		// Control: two bare starts at once overlap, as nothing makes them take turns.
+		// Control: two bare adds at once overlap, as nothing makes them take turns.
 		await fs.writeFile(path.join(state, "hold-before-1"), "overlap\n");
-		report({ results: (await Promise.all(["a", "b"].map(id => bareStart(id)))).map(started => started.result) });
+		report({ results: (await Promise.all(["a", "b"].map(id => bareAdd(id)))).map(added => added.result) });
 		break;
 	}
 	case "bare": {
-		// Control: one bare start with the faults the test wrote.
-		report(await bareStart("a"));
+		// Control: one bare add with the faults the test wrote.
+		report(await bareAdd("a"));
 		break;
 	}
 	default:
