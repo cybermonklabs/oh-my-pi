@@ -23,12 +23,14 @@
 # To regenerate it from a release: dispatch platform-checks (--ref platform-checks) on the release
 # commit with platforms=windows, crates=omp-vcs (the test input; its default, pi-shell, is no
 # package of this tree) and clippy=omp-shell,omp-vcs,omp-vfs,omp-xfs,omp-builtins,omp-natives (the
-# Linux row's six crates), and download that run's pc-report artifact. With a valid list in the
-# tree, its clippy-lines-windows.txt holds a line for each finding the reader read and placed in
-# each crate linted whole (a log line not read is named in a comment, and its findings are missing),
-# and for a crate not linted whole a comment that says why and this file's lines for it, unchanged.
-# With no valid list it is empty: then take clippy.py list_lines, with an empty list, over the run's
-# pc-build-windows-head-a<N>/clippy logs. Drop the lines of findings being fixed, keep this header,
+# Linux row's six crates), and download that run's pc-report artifact. Its clippy-lines-windows.txt
+# holds a line for each finding the reader read and placed in each crate linted whole (a log line
+# not read is named in a comment, and its findings are missing). For a crate not linted whole it
+# holds a comment that says why and, with a valid list in the tree, this file's lines for it,
+# unchanged. With no valid list in the tree, the lines are against an empty list (platform-checks
+# f900a697 and later; before it, the file was empty). The file is empty when the run left no usable
+# clippy record (none, or one of another commit, platform or attempt) or cargo metadata failed: then
+# keep this file as it is and run again. Drop the lines of findings being fixed, keep this header,
 # and commit.
 #
 # From platform-checks run 52956290170 on 18449016: this list's first version (2af91919, on
