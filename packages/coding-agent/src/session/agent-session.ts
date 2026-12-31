@@ -10255,8 +10255,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!model || !isAppendOnlyModel(model)) return undefined;
 		const head = this.#tools.committedHead;
 		if (!head || head.modelKey !== wireModelKey(model)) return undefined;
-		const recorded = this.#persistedHeadFor(model);
-		if (recorded?.promptHash === head.promptHash && recorded.toolsHash === head.toolsHash) return undefined;
+		// A carried tool change moves the live head's tools and leaves its record as it was ({@link #onHeadFolded}).
+		if (this.#persistedHeadFor(model)?.promptHash === head.promptHash) return undefined;
 		return { ...head, changed: false, cause: "unrecorded" };
 	}
 
