@@ -9010,7 +9010,6 @@ export class SessionManager {
 			landed = true;
 			this.#expectFile(this.#expectedDiskSize, sessionFileIdentity(this.#storage, to));
 			// The rename carried the journal, and with it the title the store holds there.
-			if (this.#titleBase?.file === from) this.#titleBase = { file: to, title: this.#titleBase.title };
 		} finally {
 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
 			if (relocating) relocating.phase = landed === (mode === "move") ? "dest" : "source";
