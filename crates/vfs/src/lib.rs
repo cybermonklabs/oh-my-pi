@@ -43,6 +43,8 @@ pub mod dir_handle;
 mod error;
 #[cfg(unix)]
 mod fifo;
+#[cfg(target_os = "linux")]
+mod fifo_child;
 mod file;
 mod fs;
 mod metadata;
