@@ -3139,6 +3139,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? toolRepoContext.repoRoot
 					: undefined,
 			effectiveExtensionRoots: buildSessionExtensionRoots,
+			// The session's roots for the reads each turn makes: no call to main for them on a worker once read.
+			turnExtensionRoots: () => (session ? session.turnExtensionRoots() : buildSessionExtensionRoots()),
 			get costGate() {
 				return currentCostGate();
 			},
