@@ -375,6 +375,28 @@ export interface SessionWriteConflictRevision {
 	tagged?: boolean;
 }
 
+/** A write a store refused, as it reports it: the key the write went to and the store's error. */
+export interface SessionWriteRefusal {
+	readonly path: string;
+	readonly error: Error;
+}
+
+/**
+ * The rejection of a whole-store {@link SessionStorage.drain} that took several write failures. The drain takes
+ * each failure out of the store's record, so it carries every one with the key it was refused on
+ * ({@link failures}): one it took and dropped would be reported to nobody. A drain that took one failure rejects
+ * with that failure itself, so a caller reading its class (a lease loss, a conflict) still sees it.
+ */
+export class SessionWriteRefusalsError extends Error {
+	constructor(readonly failures: readonly SessionWriteRefusal[]) {
+		super(
+			`${failures.length} session writes were refused: ${failures.map(({ path, error }) => `${path}: ${error.message}`).join("; ")}`,
+			{ cause: failures[0]?.error },
+		);
+		this.name = "SessionWriteRefusalsError";
+	}
+}
+
 /**
  * The session changed after a writer loaded it, so replacing it would discard
  * another writer's durable entries.
@@ -1031,6 +1053,25 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 
 export interface SessionStorage {
 	/**
+	 * A subagent worker's client of the session storage thread (`./remote-session-storage`): hand entries a manager
+	 * made on `path` to the thread, which owns them until its own read of the store shows them; returns once the
+	 * thread answered. `prefix` is the title slot and header for a file the store does not hold yet; `materialize`
+	 * says whether the manager would write the file. Answers whether the thread kept them: `false` when the path's
+	 * session is being dropped, and the thread holds nothing of them. Absent on every other store.
+	 */
+	readonly spoolAccept?: (
+		path: string,
+		entries: readonly { readonly id: string; readonly parentId: string | null; readonly line: string }[],
+		prefix: string | undefined,
+		materialize: boolean,
+	) => boolean;
+	/**
+	 * What the session managers of one process share although they run on several threads (main and each subagent
+	 * worker), offered by a store those threads all reach (a client of the session storage thread). Absent on a store
+	 * only one thread uses.
+	 */
+	readonly coordination?: SessionCoordination;
+	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
 	 * gets them back; unset when the storage keeps none (file storage).
@@ -1502,9 +1543,17 @@ export interface SessionStorage {
 	/**
 	 * Give back every claim this process still holds through this storage, whoever took it, within the release's
 	 * bound: for a caller about to end the process by `process.exit`, which runs no asynchronous cleanup. A claim
-	 * found lost or never held deletes nothing. Only SQL storage implements it.
+	 * found lost or never held deletes nothing. Only SQL storage implements it. It answers `false` when a release it
+	 * waited for was not confirmed (the store could not delete a lease row within the bound, which then expires on its
+	 * own); `true` or nothing when every one was.
 	 */
-	releaseHeldClaims?(): Promise<void>;
+	releaseHeldClaims?(): Promise<boolean | undefined>;
+	/**
+	 * A commit guard of this storage's caller ({@link WriteTextAtomicOptions.commitGuard}) may have turned false with
+	 * no call of this storage after it (a manager's seal): a storage that reads the guards at its calls, not at the
+	 * commit, reads them now. A storage that calls each guard at its commit omits it.
+	 */
+	commitGuardsChanged?(): void;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a
@@ -1512,6 +1561,14 @@ export interface SessionStorage {
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: SessionWriterOptions): SessionStorageWriter;
+	/**
+	 * The key this store recorded `error` under, for a caller that caught it from a {@link drain}: a drain with no
+	 * path throws a single failure as itself, and the caller names the session that was refused, not the one that
+	 * drained. An error recorded under several keys answers `drained` when that is one of them, else the first.
+	 * `undefined` for an error this store never recorded. Absent on a store whose writes complete in their call (file,
+	 * memory).
+	 */
+	refusalPath?(error: unknown, drained?: string): string | undefined;
 	/**
 	 * Wait for every backing write scheduled by this storage, or with `path`
 	 * for those to that path alone, to become durably visible.
@@ -1523,8 +1580,10 @@ export interface SessionStorage {
 	 * waits for a write to another path: every in-process session shares the
 	 * store, so one session's flush would otherwise wait for all of them.
 	 * Rejects with a failure of such a publish not reported before: one to
-	 * `path`; with `path` omitted, the first to any path. Another session's
-	 * failed write is never reported to `path`'s drain.
+	 * `path`; with `path` omitted, every such failure: one as itself, several
+	 * as a {@link SessionWriteRefusalsError} ({@link refusalPath} names the key
+	 * of a single one). Another session's failed write is never reported to
+	 * `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
 	/**
@@ -3523,6 +3582,35 @@ export function defaultSessionStorage(): SessionStorage {
 /** Install the process-wide default storage. Call before any session is opened. */
 export function setDefaultSessionStorage(storage: SessionStorage): void {
 	defaultStorage = storage;
+}
+
+/**
+ * What the session managers of one process share although they run on several threads (main and each subagent
+ * worker); see {@link SessionStorage.coordination}.
+ */
+export interface SessionCoordination {
+	/** Set `key` of `table` to `value` for this thread (`undefined` deletes it), in order with its other calls. */
+	put(table: string, key: string, value: unknown): void;
+	/** The value any thread set for `key` of `table`. */
+	get(table: string, key: string): Promise<unknown>;
+	/** Resolves once no thread holds `key` of `table` (it deleted it, or its thread ended). */
+	whenClear(table: string, key: string): Promise<void>;
+	/** Deliver `topic` with `payload` to every other thread's coordination sink. */
+	publish(topic: string, payload: unknown): void;
+}
+
+/** Receives what other threads publish through `storage`'s {@link SessionCoordination}. */
+export type SessionCoordinationSink = (topic: string, payload: unknown, storage: SessionStorage) => void;
+let coordinationSink: SessionCoordinationSink | undefined;
+
+/** Where a store delivers the coordination events other threads publish (the session manager installs it). */
+export function setSessionCoordinationSink(sink: SessionCoordinationSink): void {
+	coordinationSink = sink;
+}
+
+/** Deliver an event another thread published through `storage` (called by the store's client). */
+export function deliverSessionCoordination(topic: string, payload: unknown, storage: SessionStorage): void {
+	coordinationSink?.(topic, payload, storage);
 }
 
 /**

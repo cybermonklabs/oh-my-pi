@@ -831,9 +831,7 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 /** Give back what the stores still hold and wait for their queued writes, each within its bound. */
 async function settle(stores: readonly SqlSessionStorage[]): Promise<void> {
 	for (const storage of stores) {
-		await within(storage.releaseHeldClaims?.() ?? Promise.resolve(), SETTLE_BOUND_MS, "release").catch(
-			() => undefined,
-		);
+		await within(Promise.resolve(storage.releaseHeldClaims?.()), SETTLE_BOUND_MS, "release").catch(() => undefined);
 		await within(storage.drain(), SETTLE_BOUND_MS, "drain").catch(() => undefined);
 	}
 }
