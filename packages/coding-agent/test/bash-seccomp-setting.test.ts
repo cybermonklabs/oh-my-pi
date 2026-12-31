@@ -1,9 +1,10 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as touchClient from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
 import { __resetShellConfigCacheForTests } from "@oh-my-pi/pi-utils/procmgr";
@@ -23,6 +24,13 @@ const inheritedFlag = linux && noNewPrivs(fsSync.readFileSync("/proc/self/status
 const sudo = Bun.which("sudo");
 const setuidSudo = sudo !== null && (fsSync.statSync(sudo).mode & 0o4000) !== 0;
 const python = Bun.which("python3");
+// Syscall tracking needs Linux 5.8. gVisor reports its own kernel, 4.4.0 built on this date.
+const [kernelMajor = 0, kernelMinor = 0] = os
+	.release()
+	.split(".")
+	.map(part => Number.parseInt(part, 10) || 0);
+const oldKernel = kernelMajor < 5 || (kernelMajor === 5 && kernelMinor < 8);
+const gvisor = os.version().includes("Sun Jan 10 15:06:54 PST 2016");
 
 describe.skipIf(!linux)("bash.seccompTracking", () => {
 	const made: string[] = [];
@@ -101,6 +109,23 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 
 		expect(noNewPrivs(text)).toEqual(["0", "0"]);
 	});
+
+	it.skipIf(inheritedFlag || oldKernel || gvisor || !hasSeccompTracking())(
+		"off, and no touch route opens: the launch still runs without no_new_privs",
+		async () => {
+			await init("bash:\n  seccompTracking: false\n");
+			// The daemon's touch channel can be down; the setting holds without it.
+			const route = spyOn(touchClient, "openDaemonTouch").mockResolvedValue(undefined);
+			try {
+				const text = await run(tracked(), "/bin/sh -c 'grep NoNewPrivs /proc/self/status'");
+
+				expect(route).toHaveBeenCalled();
+				expect(noNewPrivs(text)).toEqual(["0"]);
+			} finally {
+				route.mockRestore();
+			}
+		},
+	);
 
 	it.skipIf(inheritedFlag || !hasSeccompTracking())("unset: upstream's seccomp tracking stays on", async () => {
 		await init();
