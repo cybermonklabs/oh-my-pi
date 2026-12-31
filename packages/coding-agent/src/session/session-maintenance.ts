@@ -179,6 +179,7 @@ import {
 	isTranscriptEntry,
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
+	replayPointKeepingUnread,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
@@ -2436,6 +2437,13 @@ export class SessionMaintenance {
 						throw new Error("Conversation changed while compacting; discarded the summary");
 					}
 				}
+				this.#refuseUnreadable(preserveData, fromExtension);
+				providerReplayThroughEntryId = replayPointKeepingUnread(
+					manager.getBranchView(),
+					{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
+					// A hook's result may cover entries it saw after the pass read; only it can name its point.
+					compactionPrep.kind === "fromHook" ? undefined : pathEntries.at(-1)?.id,
+				);
 				markCommitted();
 				await this.#commitCompactionEntry({
 					summary,
@@ -3749,6 +3757,18 @@ export class SessionMaintenance {
 			return undefined;
 		}
 		return run.armed;
+	}
+
+	/**
+	 * Refuses, before a pass counts as committed, a compaction the live model cannot start its context from (the
+	 * rule `getReadableCompactionEntry` reads by): the model can change while the summary is made. Callers then go on
+	 * to their next method, as after any failed one. An extension's own compaction is stored as it gave it.
+	 */
+	#refuseUnreadable(preserveData: Record<string, unknown> | undefined, fromExtension: boolean): void {
+		const model = this.#model;
+		if (!fromExtension && model && !canReplayRemoteCompaction(preserveData, model)) {
+			throw new Error(`${model.provider}/${model.id} cannot replay this provider-native compaction`);
+		}
 	}
 
 	/**
@@ -8566,6 +8586,11 @@ export class SessionMaintenance {
 				preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, compactResult.preserveData);
 				providerReplayThroughEntryId = compactResult.providerReplayThroughEntryId;
 			}
+			providerReplayThroughEntryId = replayPointKeepingUnread(
+				this.#host.sessionManager.getBranchView(),
+				{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
+				compactionPrep.kind === "fromHook" ? undefined : pathEntriesForCompaction.at(-1)?.id,
+			);
 
 			const liveTriggerTokensBefore =
 				options.triggerContextTokens !== undefined
@@ -8773,6 +8798,7 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
+		this.#refuseUnreadable(args.preserveData, args.fromExtension);
 		args.onCommitted();
 		const journal = this.#host.sessionManager.getJournal();
 		const savedCompactionEntry = await this.#commitCompactionEntry({
