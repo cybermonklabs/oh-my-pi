@@ -1935,40 +1935,54 @@ describe("AgentSession tagged queue withdrawal", () => {
 		expect(result).toEqual(withdrawnCard("nextTurn"));
 	});
 
-	it("C10: a next-turn card withdrawn during a session switch stays out when the switch rolls back", async () => {
-		const { session, manager, mock, temp, streamStarted } = await createParkedSession();
-		const running = session.prompt("first task");
-		const reached = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
-			reached.resolve();
-			await release.promise;
-			throw new Error("forced switch failure");
-		});
-		let switching: Promise<boolean> | undefined;
-		try {
-			await streamStarted;
-			await sendCard(session, "nextTurn", TARGET, TAG);
-			await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
-			switching = session.switchSession(temp.join("target.jsonl"));
-			await reached.promise;
-			const result = withdraw(session, [TAG]);
-			release.resolve();
-			await expect(switching).rejects.toThrow("forced switch failure");
-			await running;
-			await session.waitForIdle();
-			await session.prompt("one more prompt");
-			expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
-			expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
-			expect(result).toEqual(withdrawnCard("nextTurn"));
-		} finally {
-			release.resolve();
-			await switching?.catch(() => {});
-			setSessionFile.mockRestore();
-			if (session.isStreaming) await session.abort(interrupt);
-			await running;
-		}
-	});
+	it.each([
+		{ asked: true, turns: 1 },
+		{ asked: false, turns: 0 },
+	])(
+		"C10: a next-turn card withdrawn during a session switch stays out when the switch rolls back, and the other gets $turns turns (it asked for one: $asked)",
+		async ({ asked, turns }) => {
+			const { session, manager, mock, temp, streamStarted } = await createParkedSession();
+			const running = session.prompt("first task");
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+				reached.resolve();
+				await release.promise;
+				throw new Error("forced switch failure");
+			});
+			let switching: Promise<boolean> | undefined;
+			try {
+				await streamStarted;
+				// A card that asked for no turn waits in the turn of the one sent after it.
+				if (!asked) {
+					await session.sendCustomMessage(
+						{ customType: "bridge-card", content: OTHER, display: true, tag: OTHER_TAG },
+						{ deliverAs: "nextTurn" },
+					);
+				}
+				await sendCard(session, "nextTurn", TARGET, TAG);
+				if (asked) await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
+				switching = session.switchSession(temp.join("target.jsonl"));
+				await reached.promise;
+				const result = withdraw(session, [TAG]);
+				release.resolve();
+				await expect(switching).rejects.toThrow("forced switch failure");
+				await running;
+				await settle(session);
+				expect(mock.calls).toHaveLength(1 + turns);
+				await session.prompt("one more prompt");
+				expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+				expect(cardCounts(mock, -1)).toEqual([0, 1, 0]);
+				expect(result).toEqual(withdrawnCard("nextTurn"));
+			} finally {
+				release.resolve();
+				await switching?.catch(() => {});
+				setSessionFile.mockRestore();
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
+			}
+		},
+	);
 
 	it.each(["steer", "nextTurn"] as const)(
 		"C11: a card appended to an idle session (%s) keeps its tag in the session file and is not withdrawn",
