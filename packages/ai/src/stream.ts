@@ -1797,6 +1797,7 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		toolFreeTurn: options?.toolFreeTurn,
 		...simpleProviderOptions,
 	};
 

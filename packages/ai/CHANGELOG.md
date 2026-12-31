@@ -10,6 +10,7 @@
 - `DeveloperMessage.promptChange` marks a hidden developer message that restates the system prompt. A model that reads its Responses input append-only (`isAppendOnlyModel` in `providers/openai-shared`: the GPT-6.2 class, which binds reasoning to the prompt prefix) receives it as a `developer` item; other models receive it as a user item, as before.
 - Model usage health names why an account is depleted (`depletedBy`: `usage`, `account-policy` or `auth`).
 - `addModelCallGuard({ refuse }, scope?)` registers a check that `stream`, `streamSimple` (so `complete` and `completeSimple` too) and native judges of a catalog model ask before they build a request. A held call sends nothing and ends with an error reply marked `heldByModelCallGuard`, or throws `ModelCallRefusedError`; it is not retried and does not count as a failure of the provider. `runInModelCallScope(scope, fn)` keeps a guard with a scope to that scope's calls, and `StreamOptions.routeChosen` passes a call whose model a router chose.
+- `StreamOptions.toolFreeTurn`: with `toolChoice: "none"`, the caller runs no tool call of the reply, so the Anthropic Messages adapter keeps the tools and sends no `tool_choice` (Anthropic keys its cached messages on it). It still sends `none` when the request after `onPayload` declares a tool the provider runs itself (a typed tool, an MCP server, or a gateway's own web search). Other adapters ignore it.
 
 ### Fixed
 

@@ -610,6 +610,25 @@ function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean
 	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
 }
 
+/**
+ * Whether a request's final body (after `onPayload`) declares a tool the provider runs itself, which no client that
+ * declines its call can stop: the gateway's own web search (`useUmansGatewayWebSearch`), a typed tool such as
+ * Anthropic's server `web_search_*` (a typed tool the client runs counts too, which only keeps `none`), or an MCP
+ * server the API connects to.
+ */
+function declaresHostRunTool(params: MessageCreateParamsStreaming, useUmansGatewayWebSearch: boolean): boolean {
+	const body = params as MessageCreateParamsStreaming & { mcp_servers?: unknown };
+	if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+	const tools: unknown = params.tools;
+	if (!Array.isArray(tools)) return false;
+	return tools.some(
+		tool =>
+			isRecord(tool) &&
+			((typeof tool.type === "string" && tool.type !== "custom") ||
+				(typeof tool.name === "string" && shouldUseUmansGatewayWebSearch(tool.name, useUmansGatewayWebSearch))),
+	);
+}
+
 function encodeAnthropicToolName(
 	name: string,
 	isOAuthToken: boolean,
@@ -1982,6 +2001,16 @@ const streamAnthropicOnce = (
 				if (killSwitchActive) withholdKillSwitchFields(nextParams);
 				if (nextParams.compaction) stripCompactionIncompatibleParams(nextParams);
 				if (!transport && model.compat.bedrockMessagesApi) fitBedrockAnthropicPayload(nextParams);
+				// A tool-free turn (`toolFreeTurn`: the caller runs no tool call of the reply) keeps `tool_choice: none`
+				// only while the request as sent, the hook's tools included, declares a tool the provider runs itself.
+				// Otherwise it sends none, as the requests before it did: the cached messages are keyed on it.
+				if (
+					options?.toolFreeTurn &&
+					nextParams.tool_choice?.type === "none" &&
+					!declaresHostRunTool(nextParams, umansGatewayWebSearchHeader !== undefined)
+				) {
+					delete nextParams.tool_choice;
+				}
 				// Vertex rawPredict carries betas in the body: the binding token follows the
 				// final params; a token the hook itself put there is left as it is.
 				const bodyBetas = nextParams.anthropic_beta ?? [];
@@ -4355,7 +4384,9 @@ function buildParams(
 		: undefined;
 	// Auto-only Anthropic endpoints (e.g. MiniMax) ignore `tool_choice: { type: "none" }`
 	// and still invoke attached tools; opt out by omitting both `tools` and `tool_choice`.
-	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
+	// A tool-free turn runs none of those calls itself, so it keeps the tools the cached prefix holds.
+	const suppressToolsForNone =
+		options?.toolChoice === "none" && !options.toolFreeTurn && model.compat.supportsNoneToolChoice === false;
 	const toolPlan = suppressToolsForNone
 		? { tools: undefined, inserts: [], record: undefined }
 		: planAnthropicToolControls(

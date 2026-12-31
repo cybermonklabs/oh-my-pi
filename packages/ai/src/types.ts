@@ -1113,6 +1113,14 @@ export interface StreamOptions {
 	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
+	/**
+	 * With a `none` tool choice: the caller runs no tool call the reply makes, so the Anthropic Messages adapter keeps
+	 * the tools and sends no `tool_choice`, as the requests before it did: Anthropic keys the cached messages on
+	 * `tool_choice`, so a `none` they did not send writes them all to the cache again. It sends `none` when the request
+	 * as sent, after `onPayload`, declares a tool the provider runs itself, which only `none` keeps from running.
+	 * Other adapters send `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**
