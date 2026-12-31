@@ -35,6 +35,8 @@ interface CleanupRegistration {
 	waitMessage: string | undefined;
 	/** Started only once every other callback of the pass has settled; see {@link CleanupRegistrationOptions.afterOthers}. */
 	afterOthers: boolean;
+	/** Told when an exit ends before this `afterOthers` callback started; see {@link CleanupRegistrationOptions.onNotStarted}. */
+	onNotStarted: ((reason: Reason) => void) | undefined;
 	cancelled: boolean;
 	lastPass: number;
 }
@@ -49,6 +51,27 @@ interface CleanupPassDeadline {
 	extend(pending: Promise<unknown>, deadlineMs: number, waitMessage?: string): void;
 	/** Whether a callback with its own deadline still holds the pass open. */
 	extended(): boolean;
+}
+
+/**
+ * The `afterOthers` callbacks of one cleanup pass that have not started, and how the pass tells their owners that
+ * they never will (see {@link CleanupRegistrationOptions.onNotStarted}).
+ */
+interface CleanupPassNotStarted {
+	/** The `afterOthers` callbacks registered while the pass runs that have not started yet. */
+	readonly lateLast: Set<CleanupRegistration>;
+	/**
+	 * An exit (a signal, a fatal error, {@link exitAfterCleanup}) joined this keep-alive pass: it ends the process once
+	 * the pass ends, and no pass runs the `exitOnly` callbacks this one skips. They are told when the pass ends.
+	 */
+	joinExit(reason: Reason): void;
+	/**
+	 * Tell each `afterOthers` callback of this pass that has not started, and that the pass would have run, that it
+	 * never will (its `onNotStarted`), once each. `exitReason` says the process exits past this call, and why: a
+	 * keep-alive pass skips its `exitOnly` callbacks, registered before it or while it runs, and no exit pass runs
+	 * them, so they are told too, with that reason.
+	 */
+	report(exitReason?: Reason): void;
 }
 
 // Active cleanup callbacks in registration order. Registrations survive
@@ -68,6 +91,10 @@ let activeLateOthers: Promise<void>[] | undefined;
 let activeOthersSettled: Promise<void> | undefined;
 // Deadline of the running pass, so callbacks invoked late can extend it too.
 let activePassDeadline: CleanupPassDeadline | undefined;
+// The not-started bookkeeping of the newest pass; see CleanupPassNotStarted.
+let activeNotStarted: CleanupPassNotStarted | undefined;
+// Registrations told at an exit that they never start: the process ends, so a later pass does not tell them again.
+const toldAtExit = new WeakSet<CleanupRegistration>();
 const CLEANUP_DEADLINE_MS = 10_000;
 /**
  * Symbol stamped by the extension-load guard onto the throwing replacement it
@@ -160,14 +187,18 @@ export interface FatalRecoveryHint {
 type FatalRecoveryHintProvider = () => FatalRecoveryHint | undefined;
 const fatalRecoveryHintProviders = new Set<FatalRecoveryHintProvider>();
 
+/** Whether pass `pass` invokes `registration`: a keep-alive pass skips an `exitOnly` callback, and none runs one twice. */
+function willInvoke(registration: CleanupRegistration, keepAlive: boolean, pass: number): boolean {
+	return !registration.cancelled && registration.lastPass !== pass && !(registration.exitOnly && keepAlive);
+}
+
 function invokeCleanup(
 	registration: CleanupRegistration,
 	reason: Reason,
 	keepAlive: boolean,
 	pass: number,
 ): Promise<void> | void {
-	if (registration.cancelled || registration.lastPass === pass) return;
-	if (registration.exitOnly && keepAlive) return;
+	if (!willInvoke(registration, keepAlive, pass)) return;
 	registration.lastPass = pass;
 	return registration.callback(reason);
 }
@@ -191,6 +222,9 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 			cleanupStage = "running";
 			break;
 		case "running":
+			// An exit that joins a keep-alive pass ends the process once that pass ends: the pass's skipped `exitOnly`
+			// callbacks are then told that no pass runs them.
+			if (!keepAlive && activeCleanupKeepAlive) activeNotStarted?.joinExit(reason);
 			return cleanupPromise ?? Promise.resolve();
 		case "complete":
 			return Promise.resolve();
@@ -224,9 +258,13 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 	let baseDeadlineElapsed = false;
 	let openExtensions = 0;
 	let passDone = false;
+	// The reason of an exit that joined this keep-alive pass (see CleanupPassNotStarted.joinExit).
+	let joinedExit: Reason | undefined;
 	const expireIfDue = (): void => {
 		if (passDone || !baseDeadlineElapsed || openExtensions > 0) return;
 		passDone = true;
+		// An `afterOthers` callback the deadline kept from starting is told so, before the exit goes on.
+		notStarted.report(joinedExit);
 		logger.error("Cleanup deadline exceeded; proceeding with exit", { reason });
 		settle();
 		deadline.resolve();
@@ -290,6 +328,41 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 	// one of them registers waits for them too.
 	const nonLast = Promise.withResolvers<void>();
 	activeOthersSettled = nonLast.promise;
+	const lastStarted = new Set<CleanupRegistration>();
+	const told = new Set<CleanupRegistration>();
+	const notStarted: CleanupPassNotStarted = {
+		lateLast: new Set(),
+		joinExit(exitReason) {
+			joinedExit ??= exitReason;
+		},
+		report(exitReason) {
+			// What such a callback would have given back (a lease row) is then named, not left behind in silence.
+			const exiting = !keepAlive || exitReason !== undefined;
+			const exitOnes =
+				keepAlive && exitReason !== undefined
+					? callbackList.filter(registration => registration.afterOthers && registration.exitOnly)
+					: [];
+			for (const registration of new Set([...lastOnes, ...notStarted.lateLast, ...exitOnes])) {
+				const leftToExit = exitReason !== undefined && registration.exitOnly;
+				if (
+					lastStarted.has(registration) ||
+					told.has(registration) ||
+					(exiting && toldAtExit.has(registration)) ||
+					!willInvoke(registration, keepAlive && !leftToExit, pass)
+				) {
+					continue;
+				}
+				told.add(registration);
+				if (exiting) toldAtExit.add(registration);
+				try {
+					registration.onNotStarted?.(leftToExit ? exitReason : reason);
+				} catch {
+					// A report that fails cannot replace the pass's outcome.
+				}
+			}
+		},
+	};
+	activeNotStarted = notStarted;
 	const otherPromises = others.map(invoke);
 	void (async () => {
 		await Promise.allSettled(otherPromises);
@@ -297,7 +370,13 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		nonLast.resolve();
 	})();
 	const lastPromises = lastOnes.map(registration =>
-		nonLast.promise.then(() => (passDone ? undefined : invoke(registration))),
+		nonLast.promise.then(() => {
+			if (passDone) return undefined;
+			// A callback this pass skips (an `exitOnly` one, in a keep-alive pass) has not started: an exit that comes
+			// while the pass still runs, or that joined it, names it.
+			if (willInvoke(registration, keepAlive, pass)) lastStarted.add(registration);
+			return invoke(registration);
+		}),
 	);
 	const promises = [...otherPromises, ...lastPromises];
 	// A hold's wait line is printed once every other callback without a `deadlineMs` of its own has settled.
@@ -333,6 +412,8 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		passDone = true;
 		for (const timer of deadlineTimers) clearTimeout(timer);
 		if (activePassDeadline === passDeadline) activePassDeadline = undefined;
+		// An exit joined this keep-alive pass and goes on now: no pass runs what this one skipped.
+		if (joinedExit !== undefined) notStarted.report(joinedExit);
 		// A re-armed pass must drop only its own settled promise; an older
 		// deadline-limited pass may finish after a newer one has already started.
 		if (keepAlive && cleanupPass === pass && cleanupPromise === passPromise) cleanupPromise = undefined;
@@ -777,6 +858,8 @@ async function exitAfterFatal(
 			forcedExit = setTimeout(forceExit, CLEANUP_DEADLINE_MS);
 			return;
 		}
+		// The pass has not ended: an `afterOthers` callback it has not started never will, and is told so here.
+		activeNotStarted?.report(reason);
 		reportAndExit();
 	};
 	let forcedExit = setTimeout(forceExit, CLEANUP_DEADLINE_MS);
@@ -814,6 +897,9 @@ export async function fatal(error: unknown): Promise<never> {
 // handlers change the process lifecycle, so only {@link installProcessHandlers} adds them.
 process.on("exit", () => {
 	void runCleanup(Reason.EXIT); // fire and forget (exit imminent)
+	// Nothing asynchronous runs past this handler: an `afterOthers` callback that has not started never will, nor an
+	// `exitOnly` one that a running keep-alive pass skips.
+	activeNotStarted?.report(Reason.EXIT);
 });
 
 let processHandlersInstalled = false;
@@ -968,6 +1054,18 @@ export interface CleanupRegistrationOptions {
 	 * the others settle. `afterOthers` callbacks start together.
 	 */
 	afterOthers?: boolean;
+	/**
+	 * With `afterOthers`: called, synchronously and once, when the process exits before this callback started, so
+	 * what it would have given back is still held and its owner says so (a lease row it leaves, named). That is when
+	 * a pass that would have run it ends at its deadline (another callback never settled), also a pass it joined by
+	 * registering while the pass ran; at a fatal error's forced exit; and in the `exit` event of a bare
+	 * `process.exit`, past which nothing asynchronous runs. With `exitOnly` it is called too when the process exits
+	 * during a keep-alive {@link cleanup}, which skips the callback: a bare `process.exit` while that pass runs (the
+	 * reason is then `EXIT`), or a signal, a fatal error or an {@link exitAfterCleanup} that joins the pass and ends
+	 * the process once it ends (that exit's reason). At a deadline it runs before the pass reports its deadline; an
+	 * error it throws is dropped.
+	 */
+	onNotStarted?: (reason: Reason) => void;
 }
 
 /**
@@ -1001,6 +1099,7 @@ export function register(
 		deadlineMs: options.deadlineMs,
 		waitMessage: options.waitMessage,
 		afterOthers: options.afterOthers ?? false,
+		onNotStarted: options.onNotStarted,
 		cancelled: false,
 		lastPass: 0,
 	};
@@ -1020,10 +1119,17 @@ export function register(
 				return pending;
 			};
 			// An `afterOthers` callback registered while a pass runs waits for that pass's others too,
-			// and does not start once the pass has ended.
+			// and does not start once the pass has ended. Until it starts, that pass names it where it ends
+			// or the process exits first (see CleanupPassNotStarted.report).
 			const othersSettled = registration.afterOthers ? activeOthersSettled : undefined;
+			const waitingIn = othersSettled ? activeNotStarted : undefined;
+			waitingIn?.lateLast.add(registration);
 			const pending = othersSettled
-				? othersSettled.then(() => (cleanupPass === pass && cleanupStage === "running" ? run() : undefined))
+				? othersSettled.then(() => {
+						if (cleanupPass !== pass || cleanupStage !== "running") return undefined;
+						waitingIn?.lateLast.delete(registration);
+						return run();
+					})
 				: run();
 			if (!pending) return;
 			const tracked = pending.catch(error => {
