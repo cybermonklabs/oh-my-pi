@@ -314,7 +314,8 @@ abstract class CommitHold {
 				(query.startsWith("INSERT IGNORE ") || query.endsWith(" ON CONFLICT (path) DO NOTHING RETURNING path"))
 			);
 		}
-		return query.startsWith("SELECT byte_len FROM ") && table.test(query) && query.endsWith(" FOR UPDATE");
+		// The size check's row lock, or the revision check's (a write whose owner pins the revision the row holds).
+		return /^SELECT byte_len(?:, .+? AS tag)? FROM /.test(query) && table.test(query) && query.endsWith(" FOR UPDATE");
 	}
 
 	/** The store heard its COMMIT answer was lost while the server holds the transaction, whose COMMIT is `commit`. */
@@ -1468,7 +1469,7 @@ describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 								} else if (
 									open &&
 									file &&
-									query.startsWith("SELECT byte_len FROM ") &&
+									/^SELECT byte_len(?:, .+? AS tag)? FROM /.test(query) &&
 									query.includes(db.table)
 								) {
 									target = (values ?? []).includes(file);
