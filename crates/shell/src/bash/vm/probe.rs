@@ -250,6 +250,10 @@ pub fn perform(
 					idx:           0,
 					checking_exec: false,
 					nonexec:       None,
+					relative:      Vec::new(),
+					run:           None,
+					entries:       Vec::new(),
+					hashed:        None,
 				}));
 			}
 			// zsh `findcmd` takes only a command (`iscom`, an executable
@@ -275,6 +279,38 @@ pub fn perform(
 					ProbeResult::Path(shown_candidate(path, name, idx))
 				},
 				Search::NotFound => ProbeResult::Path(None),
+				Search::Pending(key) => return Err(key),
+			}
+		},
+		Probe::ZshPath { name, path, entry } => {
+			let extensions = executable_extensions(k, cx, vp);
+			let platform = k.engine.config().platform;
+			let entry = entry.as_ref().map(|e| e.as_slice());
+			let cands = zsh_candidates(path, name, &vp.cwd, platform, &extensions, entry);
+			let io = sc.io();
+			if io.search.is_none() {
+				io.search = Some(Box::new(PathSearch {
+					cands:         cands.iter().map(|c| c.file.clone()).collect(),
+					idx:           0,
+					checking_exec: false,
+					nonexec:       None,
+					relative:      Vec::new(),
+					run:           None,
+					entries:       Vec::new(),
+					hashed:        None,
+				}));
+			}
+			// zsh `iscom`: only an executable regular file is a command.
+			match path_search(&mut tcx, cx, sc, true, true) {
+				Search::Found(_) => {
+					let idx = sc
+						.io
+						.as_ref()
+						.and_then(|io| io.search.as_ref())
+						.map_or(0, |s| s.idx);
+					ProbeResult::Path(cands.get(idx).map(|c| c.shown.clone()))
+				},
+				Search::Refused(_) | Search::NotFound => ProbeResult::Path(None),
 				Search::Pending(key) => return Err(key),
 			}
 		},
@@ -840,6 +876,252 @@ pub fn shown_candidate(path: &[u8], name: &[u8], idx: usize) -> Option<BString> 
 	}
 	p.extend_from_slice(name);
 	Some(p)
+}
+
+/// Whether `dir`, an element of `$PATH`, is relative on `platform`: zsh's
+/// test (`**pp != '/'`), the empty element (the working directory) too. On
+/// Windows a drive or UNC path is absolute and a drive-relative one
+/// (`C:bin`) is not; an MSYS drive alias (`/c/x`) starts with `/`.
+pub fn relative_dir(dir: &[u8], platform: Platform) -> bool {
+	!(dir.first() == Some(&b'/')
+		|| url_root_len(dir).is_some()
+		|| (platform == Platform::Windows && is_windows_absolute(dir)))
+}
+
+/// One file zsh tries for a command name ([`zsh_candidates`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZshCand {
+	/// The file, absolute against the working directory.
+	pub file:     BString,
+	/// How zsh's `findcmd` spells it: the `$PATH` element, a `/` and the
+	/// name (`b/p`, `./p`), the name alone for an empty element.
+	pub shown:    BString,
+	/// From a relative element ([`relative_dir`]): zsh hashes no such file.
+	pub relative: bool,
+}
+
+/// The files zsh tries, in order, for the command `name` (without a slash)
+/// over `$PATH` = `path` (zsh `findcmd` and `execute`). With `entry`, the
+/// file of the command table's entry for `name` that a search made (not
+/// `hash NAME=PATH`), they start with the relative elements before the
+/// entry's own, which the working directory `cwd` decides, and the entry;
+/// then come all the elements in order. `exts`: the Windows `PATHEXT`
+/// spellings ([`candidates`]). zsh joins an element and the name with a
+/// `/` whatever the element ends with: `/usr/bin/` gives `/usr/bin//sort`
+/// (zsh 5.9 `whence -v`, `hash` and `=sort` print it so).
+pub fn zsh_candidates(
+	path: &[u8],
+	name: &[u8],
+	cwd: &[u8],
+	platform: Platform,
+	exts: &[String],
+	entry: Option<&[u8]>,
+) -> Vec<ZshCand> {
+	let per_dir: Vec<Vec<ZshCand>> = path
+		.split(|&c| c == path_separator(platform))
+		.map(|dir| {
+			let relative = relative_dir(dir, platform);
+			candidates(dir, name, cwd, platform, exts)
+				.into_iter()
+				.map(|file| {
+					let file = zsh_join(file, dir);
+					let shown = if relative {
+						let tail = file
+							.rsplit(|&c| c == b'/' || c == b'\\')
+							.next()
+							.unwrap_or_default();
+						let mut s = BString::from(dir);
+						if !dir.is_empty() {
+							s.push(b'/');
+						}
+						s.extend_from_slice(tail);
+						s
+					} else {
+						file.clone()
+					};
+					ZshCand { file, shown, relative }
+				})
+				.collect()
+		})
+		.collect();
+	let mut out = Vec::new();
+	if let Some(entry) = entry {
+		let at = per_dir
+			.iter()
+			.position(|cs| cs.iter().any(|c| c.file == entry))
+			.unwrap_or(0);
+		out.extend(
+			per_dir[..at]
+				.iter()
+				.flatten()
+				.filter(|c| c.relative)
+				.cloned(),
+		);
+		out.push(ZshCand { file: entry.into(), shown: entry.into(), relative: false });
+	}
+	out.extend(per_dir.into_iter().flatten());
+	out
+}
+
+/// zsh's join of the `$PATH` element `dir` and a name: [`candidates`]
+/// writes one `/` between them, zsh always adds one, so an element ending
+/// in `/` gives `dir//name`.
+fn zsh_join(file: BString, dir: &[u8]) -> BString {
+	if !dir.ends_with(b"/") || file.is_empty() {
+		return file;
+	}
+	let Some(at) = file.iter().rposition(|&c| c == b'/') else {
+		return file;
+	};
+	let mut out = BString::from(&file[..=at]);
+	out.push(b'/');
+	out.extend_from_slice(&file[at + 1..]);
+	out
+}
+
+/// Whether `dir`, an element of `$PATH` or the directory of a hash entry,
+/// names the working directory as bash tests it (`*xpath == '.'` and the
+/// same file as `.`): empty (bash reads it as `.`), `.`, `./`, `./.`.
+pub fn names_cwd(dir: &[u8]) -> bool {
+	dir.is_empty()
+		|| (dir[0] == b'.'
+			&& dir
+				.split(|&c| c == b'/')
+				.all(|part| part.is_empty() || part == b"."))
+}
+
+/// bash's hash entry for each candidate of [`candidates`], in its order
+/// (`find_user_command_in_path`, `phash_insert`): the file of a relative
+/// element keeps that element's spelling (`b/p`, and `./p` for an empty
+/// or `.` element: `sh_makepath`), one of an absolute element is its path;
+/// and whether an element naming the working directory ([`names_cwd`])
+/// came before or with it (`dot_found_in_search`: `HASH_CHKDOT`).
+pub fn bash_entries(
+	path: &[u8],
+	name: &[u8],
+	cwd: &[u8],
+	platform: Platform,
+	exts: &[String],
+) -> Vec<(BString, bool)> {
+	let mut dot = false;
+	let mut out = Vec::new();
+	for dir in path.split(|&c| c == path_separator(platform)) {
+		dot |= names_cwd(dir);
+		let relative = relative_dir(dir, platform);
+		for file in candidates(dir, name, cwd, platform, exts) {
+			let entry = if relative && !file.is_empty() {
+				let tail = file
+					.rsplit(|&c| c == b'/' || c == b'\\')
+					.next()
+					.unwrap_or_default();
+				let mut s = BString::from(if dir.is_empty() { b".".as_slice() } else { dir });
+				if !s.ends_with(b"/") {
+					s.push(b'/');
+				}
+				s.extend_from_slice(tail);
+				s
+			} else {
+				file
+			};
+			out.push((entry, dot));
+		}
+	}
+	out
+}
+
+/// bash 5.3 with `PATH` unset (`search_for_command`): the command is the
+/// name itself, a file of the working directory. Each file it may be
+/// ([`candidates`] of an empty element: the name, then its Windows
+/// `PATHEXT` spellings) with the hash entry bash makes for it: the name as
+/// written (`p`), which a lookup tries as `./p` ([`bash_dotted`]).
+pub fn bash_unset_entries(
+	name: &[u8],
+	cwd: &[u8],
+	platform: Platform,
+	exts: &[String],
+) -> Vec<(BString, BString)> {
+	candidates(b"", name, cwd, platform, exts)
+		.into_iter()
+		.zip(bash_entries(b"", name, cwd, platform, exts))
+		.map(|(file, (entry, _))| {
+			let bare = entry
+				.strip_prefix(b"./")
+				.map_or_else(|| entry.clone(), BString::from);
+			(file, bare)
+		})
+		.collect()
+}
+
+/// The files bash's `phash_search` tries first for the hash entry `entry`
+/// of `name`, each with its spelling: `./` and the entry when the entry is
+/// relative (`HASH_RELPATH`: `b/p` tries `./b/p`), else `./NAME` when
+/// `chkdot` ([`Record::CMD_CHKDOT`](crate::bash::store::Record::CMD_CHKDOT)),
+/// with its Windows `PATHEXT` spellings; none for any other entry.
+pub fn bash_dotted(
+	name: &[u8],
+	entry: &[u8],
+	chkdot: bool,
+	cwd: &[u8],
+	platform: Platform,
+	exts: &[String],
+) -> Vec<(BString, BString)> {
+	if relative_dir(entry, platform) {
+		let shown = if entry.starts_with(b"./") {
+			BString::from(entry)
+		} else {
+			let mut s = BString::from("./");
+			s.extend_from_slice(entry);
+			s
+		};
+		return vec![(absolute_on(cwd, &shown, platform), shown)];
+	}
+	if !chkdot {
+		return Vec::new();
+	}
+	candidates(b".", name, cwd, platform, exts)
+		.into_iter()
+		.map(|file| {
+			let tail = file
+				.rsplit(|&c| c == b'/' || c == b'\\')
+				.next()
+				.unwrap_or_default();
+			let mut shown = BString::from("./");
+			shown.extend_from_slice(tail);
+			(file, shown)
+		})
+		.collect()
+}
+
+/// bash `phash_search` when no file of [`bash_dotted`] is an executable
+/// one: an entry spelled from `.` whose directory names the working
+/// directory (`./p`) gives no answer, and the name is searched for again;
+/// any other entry is the answer (`b/p` from `/` fails: `No such file or
+/// directory`).
+pub fn bash_entry_gone(entry: &[u8]) -> bool {
+	entry.first() == Some(&b'.')
+		&& entry
+			.iter()
+			.rposition(|&c| c == b'/')
+			.is_some_and(|i| names_cwd(&entry[..i]))
+}
+
+/// bash's hash entry and its `HASH_CHKDOT` mark ([`bash_entries`]) for
+/// `found`, the file or the spelling a search of `name` gave
+/// ([`Probe::Path`]): `found` itself without the mark when no candidate
+/// is it.
+pub fn bash_entry_for(
+	path: &[u8],
+	name: &[u8],
+	cwd: &[u8],
+	platform: Platform,
+	exts: &[String],
+	found: &[u8],
+) -> (BString, bool) {
+	candidates(path, name, cwd, platform, exts)
+		.into_iter()
+		.zip(bash_entries(path, name, cwd, platform, exts))
+		.find(|(file, (entry, _))| file == found || entry == found)
+		.map_or_else(|| (BString::from(found), false), |(_, e)| e)
 }
 
 pub use crate::bash::fs::url_root_len;

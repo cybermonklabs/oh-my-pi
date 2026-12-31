@@ -114,6 +114,59 @@ pub const fn user_end(s: &[u8], from: usize) -> usize {
 	i
 }
 
+/// The first code of each run of ten non-ASCII decimal digits (Unicode
+/// 15.1 `Nd`, digit zero).
+const WIDE_DIGIT_RUNS: [u32; 67] = [
+	0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6,
+	0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50,
+	0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0,
+	0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0,
+	0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50,
+	0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+];
+
+/// glibc's `iswalnum` in a UTF-8 locale, which zsh's `itype_end` asks for
+/// a non-ASCII character: a letter (`Alphabetic`) or a decimal digit
+/// (`Nd`), not another number. zsh 5.9 takes `hash -d pé=/tmp`, `p٣`
+/// and `pⅫ`, and refuses `p²`, `p½` and `p①`, which
+/// [`char::is_alphanumeric`] would take.
+pub fn wc_isalnum(c: char) -> bool {
+	let c32 = u32::from(c);
+	c.is_alphabetic() || WIDE_DIGIT_RUNS.iter().any(|&z| (z..z + 10).contains(&c32))
+}
+
+/// zsh `itype_end(s, IUSER, 0)` from `from` with `wide`, zsh's
+/// `MULTIBYTE` in a UTF-8 locale: a non-ASCII letter or digit
+/// ([`wc_isalnum`]) belongs to the name too, and a byte that starts no
+/// valid UTF-8 sequence ends it. Without `wide`, [`user_end`].
+pub fn user_end_mb(s: &[u8], from: usize, wide: bool) -> usize {
+	if !wide {
+		return user_end(s, from);
+	}
+	let mut i = from;
+	while i < s.len() {
+		if is_tok(s[i]) {
+			// Not untokenised yet: the token's own class.
+			if !iuser(s[i]) {
+				break;
+			}
+			i += 1;
+			continue;
+		}
+		let (n, wc) = mb_metacharlenconv(s, i, true);
+		let ok = match wc {
+			Some(w) if w <= 0x7f => u8::try_from(w).is_ok_and(iuser),
+			Some(w) => char::from_u32(w).is_some_and(wc_isalnum),
+			None => false,
+		};
+		if !ok || n == 0 {
+			break;
+		}
+		i += n;
+	}
+	i
+}
+
 /// zsh `ispecial`.
 pub fn ispecial(c: u8) -> bool {
 	SPECCHARS.contains(&c)

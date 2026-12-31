@@ -25,7 +25,7 @@ use super::{
 	Ctx, Need, R, done,
 	zsh_args::{Func, Ops, ZPat, builtin_pattern_arg, isset, zx},
 	zsh_print::charset,
-	zsh_quote::{niceformat, quotedzputs},
+	zsh_quote::{Charset, niceformat, quotedzputs},
 };
 use crate::bash::{
 	diag::Diag,
@@ -37,7 +37,7 @@ use crate::bash::{
 		state,
 		zsh::{
 			nameddir::{self, NamedDirs},
-			text::{user_end, word_list},
+			text::{user_end_mb, word_list},
 		},
 	},
 	zshopt::ZshOpt,
@@ -468,7 +468,13 @@ pub fn unhash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	let mut returnval = 0;
 	for n in args {
 		if !remove(ctx, ht, n)? && (func != Func::Unset || !posix) {
-			ctx.usage(format!("no such hash table element: {}", n.as_bstr()));
+			// zsh's `%s` (`nicezputs`) shows the name as the locale decodes
+			// it (`unhash -d p$'\xc3\xa9'` in the C locale: `p\M-C\M-)`).
+			let cs = charset(ctx)?;
+			let locale_utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+			let mut msg = BString::from("no such hash table element: ");
+			msg.extend_from_slice(&niceformat(n, false, Charset { utf8: locale_utf8, ..cs }));
+			ctx.err(Diag::Warning { msg });
 			returnval = 1;
 		}
 	}
@@ -571,24 +577,55 @@ fn iscom(ctx: &Ctx<'_, '_>, path: &[u8]) -> Result<bool, Need> {
 /// default path instead (`command -p`). Without `defpath` the command
 /// table's entry for `name` comes first while its file is still a
 /// command ([`iscom`]): the path `hash NAME=PATH` gave, or the one a
-/// search found.
+/// search found, after the relative `$PATH` elements before that one's
+/// directory (zsh 5.9: `PATH=b:$A; hash -f; whence -p p` prints `b/p`
+/// where `b/p` is).
 fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<BString>, Need> {
 	if name.contains(&b'/') {
 		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, name);
 		return Ok(iscom(ctx, &path)?.then(|| name.into()));
 	}
+	let mut entry = None;
 	if !defpath
-		&& let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(name)))?
+		&& let Some(Record::CmdHash { path, hits }) = ctx.record(Key::CmdHash(BStr::new(name)))?
 		&& iscom(ctx, &path)?
 	{
-		return Ok(Some(path));
+		if hits & Record::CMD_PINNED == 0 {
+			entry = Some(path);
+		} else {
+			return Ok(Some(path));
+		}
 	}
 	let path = if defpath {
 		default_path(ctx.k.engine.config().platform)
 	} else {
 		ctx.search_scalar(b"PATH")?.unwrap_or_default()
 	};
-	Ok(match ctx.probe(Probe::Path { name: name.into(), path })? {
+	Ok(match ctx.probe(Probe::ZshPath { name: name.into(), path, entry })? {
+		ProbeResult::Path(p) => p,
+		_ => None,
+	})
+}
+
+/// zsh `hashcmd`: `name` (without a slash) in the first absolute `$PATH`
+/// element that has it as a command, the file the command table can hold
+/// (one in a relative element depends on the working directory).
+fn hashcmd(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<BString>, Need> {
+	if name.contains(&b'/') {
+		return Ok(None);
+	}
+	let platform = ctx.k.engine.config().platform;
+	let separator = crate::bash::vm::probe::path_separator(platform);
+	let path = ctx.search_scalar(b"PATH")?.unwrap_or_default();
+	let dirs: Vec<&[u8]> = path
+		.split(|&c| c == separator)
+		.filter(|d| !crate::bash::vm::probe::relative_dir(d, platform))
+		.collect();
+	if dirs.is_empty() {
+		return Ok(None);
+	}
+	let path = BString::from(dirs.join(&[separator][..]));
+	Ok(match ctx.probe(Probe::ZshPath { name: name.into(), path, entry: None })? {
 		ProbeResult::Path(p) => p,
 		_ => None,
 	})
@@ -677,8 +714,17 @@ fn hash_dirs(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				returnval = 1;
 				continue;
 			}
-			if user_end(name, 0) != name.len() {
-				ctx.usage(format!("invalid character in directory name: {}", name.as_bstr()));
+			// zsh `itype_end(name, IUSER, 0)`: under `MULTIBYTE` in a UTF-8
+			// locale a non-ASCII letter or digit belongs to the name.
+			let cs = charset(ctx)?;
+			let meta = crate::bash::syntax::zsh::tok::metafy(name);
+			if user_end_mb(&meta, 0, cs.utf8) != meta.len() {
+				// zsh's `%s` (`nicezputs`) decodes with the locale alone, and
+				// `PRINT_EIGHT_BIT` passes bytes through as they are.
+				let locale_utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+				let mut msg = BString::from("invalid character in directory name: ");
+				msg.extend_from_slice(&niceformat(name, false, Charset { utf8: locale_utf8, ..cs }));
+				ctx.err(Diag::Warning { msg });
 				returnval = 1;
 				continue;
 			}
@@ -781,7 +827,11 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			if ops.isset(b'v') {
 				print_cmd(ctx, arg, &path, true, 0, &mut out)?;
 			}
-		} else if let Some(p) = findcmd(ctx, arg, false)? {
+		} else if let Some(p) = if arg.contains(&b'/') {
+			findcmd(ctx, arg, false)?
+		} else {
+			hashcmd(ctx, arg)?
+		} {
 			ctx.store_record(
 				KeyBuf::CmdHash(arg.clone()),
 				Some(Record::CmdHash { path: p.clone(), hits: 0 }),

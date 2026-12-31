@@ -386,6 +386,63 @@ fn files(names: &[&str]) -> Vec<String> {
 	names.iter().map(|&n| n.to_owned()).collect()
 }
 
+/// Run `src` as bash on a `platform` engine over `fs`: its stdout, its
+/// stderr, and the file each external it started runs, in order, without
+/// `.` steps; a file `fs` lacks does not start (`ENOENT`).
+fn bash_search(fs: &MemFs, platform: Platform, src: &str) -> (String, String, Vec<String>) {
+	bash_search_refusing(fs, platform, src, &[])
+}
+
+/// [`bash_search`] where the files `refused` do not start either
+/// (`EACCES`: files of mode 644).
+fn bash_search_refusing(
+	fs: &MemFs,
+	platform: Platform,
+	src: &str,
+	refused: &'static [&'static str],
+) -> (String, String, Vec<String>) {
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let files = Arc::clone(&seen);
+	let held = fs.clone();
+	let host =
+		FakeHost::new()
+			.with_fs(fs.clone())
+			.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+				let path = spec.path.to_string().replace("/./", "/");
+				if held.read(&path).is_none() {
+					return Err(io::Error::from_raw_os_error(2));
+				}
+				if refused.contains(&path.as_str()) {
+					return Err(io::Error::from_raw_os_error(13));
+				}
+				files.lock().unwrap().push(path);
+				Ok(Box::new(Ran) as Box<dyn ExtProc>)
+			}));
+	let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..ShellInit::default() };
+	let cfg = EngineConfig { platform, ..EngineConfig::default() };
+	let mut rig = Rig::with_config(host, init, cfg);
+	rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+	let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+	let err = String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned();
+	let ran = seen.lock().unwrap().clone();
+	(out, err, ran)
+}
+
+/// [`search_fs`] with `p` also in `/ww/bb` and `/xx/bb`, for a relative
+/// `$PATH` element `bb` read from `/ww` or `/xx` (`/cc` has none).
+fn relative_fs() -> MemFs {
+	let fs = search_fs();
+	for d in ["ww", "xx"] {
+		fs.add_file(&format!("/{d}/bb/p"), format!("#!/bin/sh\necho r{d}\n").as_bytes(), 0o755);
+	}
+	fs
+}
+
+/// A [`bash_search`] outcome.
+fn outcome(out: &str, err: &str, ran: &[&str]) -> (String, String, Vec<String>) {
+	(out.to_owned(), err.to_owned(), files(ran))
+}
+
 /// A command search reads the special `PATH`, past a zsh local that hides
 /// it (`local -h PATH`, an ordinary parameter): zsh 5.9 runs `$A/p` for
 /// `PATH=$A; f() { local -h PATH=$B; p; }; f; p` both times, and `f() {
@@ -1598,6 +1655,599 @@ fn a_zsh_local_path_over_a_hidden_path_is_the_array_itself() {
 			 path+=(/aa /cc); print -r -- $PATH $path; }; f; print -r -- $path",
 		);
 		assert_eq!(out, "/bb /aa /cc\n/bb /aa\n/aa\n", "from a called function on {platform:?}");
+	}
+}
+
+/// zsh 5.9 tries the relative `$PATH` elements before the directory of a
+/// command's hash entry, from the working directory, and spells what it
+/// finds there as `$PATH` spells it. With `PATH=bb:$A` in `/`, after `hash
+/// -f`, `whence -p p`, `=p` and `${x:c}` print `bb/p`, and an empty
+/// element spells `p`. Running `p` runs `bb/p` and hashes `$A/p` (zsh
+/// hashes no file in a relative element), so after `cd /cc` it runs
+/// `$A/p`; `hash p` hashes `$A/p`, and with no absolute element it fails
+/// (`no such command`) while `p` still runs `bb/p`. The join took the entry
+/// first, spelled an empty element `./p`, and hashed `/bb/p`, which it
+/// then ran from anywhere. The control: with `PATH=$B:$A` every spelling
+/// is `$B/p`.
+#[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "`${x:c}` is zsh's `:c` modifier, not a format argument"
+)]
+fn zsh_relative_path_elements_come_before_a_hash_entry() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			";"
+		} else {
+			":"
+		};
+		// Quoted: `;` separates the elements on Windows.
+		let run =
+			|path: &str, src: &str| zsh_search(&fs, platform, &format!("cd /; PATH='{path}'; {src}"));
+		let (out, _) = run(&format!("/bb{sep}/aa"), "hash -f; whence -p p; print -r -- =p");
+		assert_eq!(out, "/bb/p\n/bb/p\n", "control on {platform:?}");
+		let rel = format!("bb{sep}/aa");
+		let (out, _) = run(&rel, "hash -f; whence -p p; print -r -- =p; x=p; print -r -- ${x:c}");
+		assert_eq!(out, "bb/p\nbb/p\nbb/p\n", "spelling on {platform:?}");
+		let (out, ran) = run(&rel, "p; cd /cc; p; hash");
+		assert_eq!(
+			(out.as_str(), ran),
+			("p=/aa/p\n", files(&["/bb/p", "/aa/p"])),
+			"run on {platform:?}"
+		);
+		let (out, _) = run(&format!("{sep}/aa"), "cd /bb; whence -p p");
+		assert_eq!(out, "p\n", "an empty element on {platform:?}");
+		let (out, _) = run(&rel, "hash p; hash");
+		assert_eq!(out, "p=/aa/p\n", "hash p on {platform:?}");
+		let (out, ran) = run("bb", "hash p 2>&1; print st=$?; p; hash");
+		assert_eq!(
+			(out.as_str(), ran),
+			("zsh:hash:1: no such command: p\nst=1\n", files(&["/bb/p"])),
+			"no absolute element on {platform:?}"
+		);
+	}
+}
+
+/// zsh 5.9 runs a command's hash entry first and, when it cannot run (its
+/// file is gone, a directory, or a file it may not run), tries every
+/// `$PATH` element in turn, and the table keeps the entry: `hash
+/// p=/nonexist/p; p` runs `$A/p` and `hash` still lists `p=/nonexist/p`;
+/// so do `hash p=$C` (a directory) and `hash p=$A/scr` (mode 644), and an
+/// entry `hash -f` made for a directory `p` (`PATH=$D:$A`) runs `$A/p`
+/// and stays. When the search finds no command either, the entry stays
+/// too: `hash q=/nonexist/q; q` is `command not found` (127), and `hash
+/// scr=/nonexist/scr; scr` tries `$A/scr`, the file of mode 644 (zsh:
+/// `permission denied`, 126). The engine ran the entry alone (`command not
+/// found`, or the directory). The control: an entry that can run (`hash
+/// p=$B/p`) runs `$B/p`. One assertion holds every case.
+#[test]
+fn a_zsh_hash_entry_that_cannot_run_gives_way_to_the_path_search() {
+	let fs = search_fs();
+	fs.add_file("/dd/p/x", b"", 0o755);
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			';'
+		} else {
+			':'
+		};
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}; hash"));
+		let seen: Vec<(String, Vec<String>)> = [
+			"hash p=/bb/p; p; print st=$?".to_owned(),
+			"hash p=/nonexist/p; p; print st=$?".to_owned(),
+			"hash p=/cc; p; print st=$?".to_owned(),
+			"hash p=/aa/scr; p; print st=$?".to_owned(),
+			format!("PATH='/dd{sep}/aa'; hash -f; p; print st=$?"),
+			"hash q=/nonexist/q; q; print st=$?".to_owned(),
+			"hash scr=/nonexist/scr; scr".to_owned(),
+		]
+		.iter()
+		.map(|src| run(src))
+		.collect();
+		assert_eq!(
+			seen,
+			vec![
+				("st=0\np=/bb/p\n".to_owned(), files(&["/bb/p"])),
+				("st=0\np=/nonexist/p\n".to_owned(), files(&["/aa/p"])),
+				("st=0\np=/cc\n".to_owned(), files(&["/aa/p"])),
+				("st=0\np=/aa/scr\n".to_owned(), files(&["/aa/p"])),
+				("st=0\np=/dd/p\nscr=/aa/scr\n".to_owned(), files(&["/aa/p"])),
+				("st=127\nq=/nonexist/q\n".to_owned(), files(&[])),
+				("scr=/nonexist/scr\n".to_owned(), files(&["/aa/scr"])),
+			],
+			"control (an entry that runs), then a removed file, a directory, a file of mode 644, a \
+			 directory `hash -f` found, no command anywhere, and only a file of mode 644, on \
+			 {platform:?}"
+		);
+	}
+}
+
+/// zsh 5.9 joins a `$PATH` element and a command name with a `/` whatever
+/// the element ends with: with `PATH=$A/`, `p` runs and hashes `$A//p`,
+/// `whence -v p` prints `p is $A//p`, `hash p` hashes `$A//p` (`hash`,
+/// `hash -L`), `whence -p p` and `=p` print it; `whence -a` and `hash -f`
+/// spell every file so. The engine wrote one `/` (`$A/p`). The control:
+/// `PATH=$A` spells `$A/p`.
+#[test]
+fn a_zsh_path_element_ending_in_a_slash_spells_two() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |path: &str| {
+			let src = format!(
+				"PATH='{path}'; p; hash; hash -r; whence -v p; hash p; hash; hash -L; whence -p p; \
+				 print -r -- =p; p; hash -r; whence -a p; hash -f; hash"
+			);
+			zsh_search(&fs, platform, &src)
+		};
+		let spelled = |dir: &str| {
+			let file = format!("{dir}/p");
+			(
+				format!(
+					"p={file}\np is {file}\np={file}\nhash \
+					 p={file}\n{file}\n{file}\n{file}\np={file}\nscr={dir}/scr\n"
+				),
+				vec![file.clone(), file],
+			)
+		};
+		assert_eq!(run("/aa"), spelled("/aa"), "control on {platform:?}");
+		assert_eq!(run("/aa/"), spelled("/aa/"), "a trailing slash on {platform:?}");
+	}
+}
+
+/// bash 5.2 hashes a find in a relative `$PATH` element as spelled (`bb/p`,
+/// `./p` for `.` or an empty element: `HASH_RELPATH`), and `phash_search`
+/// tries it from the working directory: `PATH=bb:$A; p; cd /xx; p` runs
+/// `/xx/bb/p`; from `/cc` it runs `bb/p`, which fails (`bb/p: No such file
+/// or directory`, 127); a `./p` entry whose `./p` is gone is searched for
+/// again and hashed anew. The join hashed the absolute file and ran it from
+/// anywhere. The controls: absolute elements (`$B`, `/ww/bb`).
+#[test]
+fn a_bash_relative_path_element_is_hashed_as_spelled() {
+	let fs = relative_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			";"
+		} else {
+			":"
+		};
+		let run = |path: &str, src: &str| {
+			bash_search(&fs, platform, &format!("PATH='{}'; {src}", path.replace(':', sep)))
+		};
+		let seen = vec![
+			run("/bb:/aa", "cd /ww; p; cd /xx; p; hash"),
+			run("/ww/bb:/aa", "cd /ww; p; cd /xx; p; hash"),
+			run("bb:/aa", "cd /ww; p; cd /xx; p; hash"),
+			run(".:/aa", "cd /ww/bb; p; cd /xx/bb; p; hash"),
+			run(":/aa", "cd /ww/bb; p; cd /xx/bb; p; hash"),
+			run(".:/aa", "cd /ww/bb; p; cd /xx; p; hash"),
+			run("bb:/aa", "cd /ww; p; cd /cc; p; echo st=$?; hash"),
+		];
+		assert_eq!(
+			seen,
+			vec![
+				outcome("hits\tcommand\n   2\t/bb/p\n", "", &["/bb/p", "/bb/p"]),
+				outcome("hits\tcommand\n   2\t/ww/bb/p\n", "", &["/ww/bb/p", "/ww/bb/p"]),
+				outcome("hits\tcommand\n   2\tbb/p\n", "", &["/ww/bb/p", "/xx/bb/p"]),
+				outcome("hits\tcommand\n   2\t./p\n", "", &["/ww/bb/p", "/xx/bb/p"]),
+				outcome("hits\tcommand\n   2\t./p\n", "", &["/ww/bb/p", "/xx/bb/p"]),
+				outcome("hits\tcommand\n   1\t/aa/p\n", "", &["/ww/bb/p", "/aa/p"]),
+				outcome(
+					"st=127\nhits\tcommand\n   2\tbb/p\n",
+					"bash: line 1: bb/p: No such file or directory\n",
+					&["/ww/bb/p"],
+				),
+			],
+			"{platform:?}"
+		);
+	}
+}
+
+/// bash 5.2 marks an entry found after `.` in `$PATH` (`HASH_CHKDOT`):
+/// `phash_search` runs `./p` first when that is an executable file, and
+/// `hash -t`, `command -v` and `type` show `./p`; `hash -l` shows the
+/// entry. `hash p` marks its find too. The join ran the entry from
+/// anywhere. The control: `.` after the entry's directory.
+#[test]
+fn a_bash_hash_entry_found_after_dot_tries_dot_first() {
+	let fs = relative_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			";"
+		} else {
+			":"
+		};
+		let run = |path: &str, src: &str| {
+			bash_search(&fs, platform, &format!("PATH='{}'; {src}", path.replace(':', sep)))
+		};
+		let seen = vec![
+			run("/aa:.", "cd /xx; p; cd /ww/bb; p; hash -t p"),
+			run(".:/aa", "cd /xx; p; cd /ww/bb; p; hash; hash -t p; type p"),
+			run(":/aa", "cd /xx; p; cd /ww/bb; p; hash -l"),
+			run(".:/aa", "cd /; hash p; cd /ww/bb; p; hash -t p"),
+			run(".:/aa", "cd /xx; p; cd /ww/bb; command -v p; hash -t p; p"),
+		];
+		assert_eq!(
+			seen,
+			vec![
+				outcome("/aa/p\n", "", &["/aa/p", "/aa/p"]),
+				outcome("hits\tcommand\n   2\t/aa/p\n./p\np is hashed (./p)\n", "", &[
+					"/aa/p", "/ww/bb/p"
+				],),
+				outcome("builtin hash -p /aa/p p\n", "", &["/aa/p", "/ww/bb/p"]),
+				outcome("./p\n", "", &["/ww/bb/p"]),
+				outcome("./p\n./p\n", "", &["/aa/p", "/ww/bb/p"]),
+			],
+			"{platform:?}"
+		);
+	}
+}
+
+/// bash 5.2's `type`, `command -v` and `hash -t` show a relative entry as
+/// `phash_search` gives it: `./bb/p` where that is an executable file, the
+/// entry elsewhere, and nothing for a `./p` entry whose `./p` is gone
+/// (`hash: p: not found`; `type` searches `$PATH`). Each lookup counts one
+/// hit, `hash -t` too, also when the builtin runs again after a later
+/// name's probe (`type p nosuch`). `hash -l` and `hash` list the entry. The
+/// join showed and listed the absolute file, counted no `hash -t`, and
+/// counted a `type` lookup again at each later probe. The control: one
+/// `type` of an absolute entry.
+#[test]
+fn a_bash_hash_lookup_spells_a_relative_entry_from_the_working_directory() {
+	let fs = relative_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			";"
+		} else {
+			":"
+		};
+		let run = |path: &str, src: &str| {
+			bash_search(&fs, platform, &format!("PATH='{}'; {src}", path.replace(':', sep)))
+		};
+		let seen = vec![
+			run("/aa", "hash -p /aa/p p; type p; hash"),
+			run("/aa", "hash -p /aa/p p; type p nosuch; hash"),
+			run("bb:/aa", "cd /ww; p; cd /xx; type p; command -v p; hash -t p"),
+			run("bb:/aa", "cd /ww; hash -t p; hash p; hash -t p; hash"),
+			run("bb:/aa", "cd /ww; hash p; hash -t p; hash -t p; hash"),
+			run("bb:/aa", "cd /ww; hash p; cd /xx; p; hash -t p"),
+			run(".:/aa", "cd /ww/bb; p; cd /xx; hash -t p; echo st=$?; type p; hash"),
+			run("bb:/aa", "cd /ww; p; cd /cc; hash -t p; type p; command -v p; hash -l"),
+			run("bb:/aa", "cd /ww; p; cd /xx; hash -l; hash -p bb/p q; q; cd /ww; q"),
+		];
+		assert_eq!(
+			seen,
+			vec![
+				outcome("p is hashed (/aa/p)\nhits\tcommand\n   1\t/aa/p\n", "", &[]),
+				outcome(
+					"p is hashed (/aa/p)\nhits\tcommand\n   1\t/aa/p\n",
+					"bash: line 1: type: nosuch: not found\n",
+					&[],
+				),
+				outcome("p is hashed (./bb/p)\n./bb/p\n./bb/p\n", "", &["/ww/bb/p"]),
+				outcome(
+					"./bb/p\nhits\tcommand\n   1\tbb/p\n",
+					"bash: line 1: hash: p: not found\n",
+					&[],
+				),
+				outcome("./bb/p\n./bb/p\nhits\tcommand\n   2\tbb/p\n", "", &[]),
+				outcome("./bb/p\n", "", &["/xx/bb/p"]),
+				outcome(
+					"st=1\np is /aa/p\nhits\tcommand\n   3\t./p\n",
+					"bash: line 1: hash: p: not found\n",
+					&["/ww/bb/p"],
+				),
+				outcome("bb/p\np is hashed (bb/p)\nbb/p\nbuiltin hash -p bb/p p\n", "", &["/ww/bb/p"],),
+				outcome("builtin hash -p bb/p p\n", "", &["/ww/bb/p", "/xx/bb/p", "/ww/bb/p"]),
+			],
+			"{platform:?}"
+		);
+	}
+}
+
+/// bash 5.2 names a command that fails to start by the file it tried: a
+/// relative hash entry as spelled (`bb/p`, `./bb/p`: `No such file or
+/// directory` after a `cd` away from it). The join named the absolute file
+/// (`/cc/bb/p`). The control: a command name with `/`.
+#[test]
+fn a_bash_refused_hash_entry_is_named_as_spelled() {
+	let fs = relative_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| bash_search(&fs, platform, src);
+		let seen = vec![
+			run("cd /cc; bb/p; echo st=$?"),
+			run("cd /ww; hash -p bb/p q; cd /cc; q; echo st=$?; hash -t q; echo st=$?; type q"),
+			run("cd /ww; hash -p ./bb/p q; cd /cc; q; echo st=$?; hash -t q; echo st=$?"),
+		];
+		let missing = |name: &str| format!("bash: line 1: {name}: No such file or directory\n");
+		assert_eq!(
+			seen,
+			vec![
+				outcome("st=127\n", &missing("bb/p"), &[]),
+				outcome("st=127\nbb/p\nst=0\nq is hashed (bb/p)\n", &missing("bb/p"), &[]),
+				outcome("st=127\n./bb/p\nst=0\n", &missing("./bb/p"), &[]),
+			],
+			"{platform:?}"
+		);
+	}
+}
+
+/// bash 5.3's `type -a` reads no hash entry and lists every executable
+/// file of the `$PATH` search, each as its element spells it (`bb/p`,
+/// `./p`), the same file twice when two elements name it; `type -P` and
+/// `type` without `-a` show the hash entry, and `type -aP` shows it and
+/// then every file of the search. bash 5.2 stopped `type -aP` at the
+/// entry: `./bb/p\n./bb/p\n` for the sixth case, `/cc/p\nfile\n` for the
+/// ninth. The join showed the entry (`p is hashed (…)`) and then the first
+/// find only. The control: a name with one find and no entry.
+#[test]
+fn a_bash_type_a_lists_every_path_match_and_no_hash_entry() {
+	let fs = relative_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			";"
+		} else {
+			":"
+		};
+		let run = |path: &str, src: &str| {
+			bash_search(&fs, platform, &format!("PATH='{}'; {src}", path.replace(':', sep)))
+		};
+		let seen = vec![
+			run("/aa", "type -a p"),
+			run("/bb:/aa", "type -a p"),
+			run("/bb:/aa", "p; type -a p"),
+			run("/bb:/aa", "hash -p /cc/p p; type -a p; type -ap p; type p"),
+			run("bb:/aa", "cd /ww; p; type -a p; type -ap p; type -at p"),
+			run("bb:/aa", "cd /ww; p; type -aP p; type -P p"),
+			run(":/aa:.", "cd /ww/bb; type -a p"),
+			run("/bb:/aa", "p() { :; }; type -at p"),
+			run("/bb:/aa", "hash -p /cc/p p; type -aP p; type -aPt p"),
+		];
+		assert_eq!(
+			seen,
+			vec![
+				outcome("p is /aa/p\n", "", &[]),
+				outcome("p is /bb/p\np is /aa/p\n", "", &[]),
+				outcome("p is /bb/p\np is /aa/p\n", "", &["/bb/p"]),
+				outcome("p is /bb/p\np is /aa/p\n/bb/p\n/aa/p\np is hashed (/cc/p)\n", "", &[]),
+				outcome("p is bb/p\np is /aa/p\nbb/p\n/aa/p\nfile\nfile\n", "", &["/ww/bb/p"]),
+				outcome("./bb/p\nbb/p\n/aa/p\n./bb/p\n", "", &["/ww/bb/p"]),
+				outcome("p is ./p\np is /aa/p\np is ./p\n", "", &[]),
+				outcome("function\nfile\nfile\n", "", &[]),
+				outcome("/cc/p\n/bb/p\n/aa/p\nfile\nfile\nfile\n", "", &[]),
+			],
+			"{platform:?}"
+		);
+	}
+}
+
+/// bash 5.3 searches an empty `PATH` as `.`: the working directory's
+/// file runs and is hashed as `./p`, `type`, `command -v` and `hash` find
+/// it there, a temporary `PATH=` too, and a name it lacks is `command not
+/// found`. bash 5.2 took the name itself as the command, which its search
+/// hashed nowhere. Its output for the second to tenth cases, in order:
+/// - `hash: hash table empty\np is /ww/bb/p\n/ww/bb/p\n` (stderr `hash: p: not
+///   found`, `type: p: not found`);
+/// - `hash: hash table empty\n`;
+/// - `st=127\nhash: hash table empty\n` (`p: No such file or directory`);
+/// - `p is /ww/bb/p\n/ww/bb/p\n/ww/bb/p\nst=0\nhits\tcommand\n   0\tp\n`;
+/// - `p is /ww/bb/p\n/ww/bb/p\n`;
+/// - nothing (stderr `type: p: not found`);
+/// - `st=127\nhash: hash table empty\n` (`hash: p: not found`, `type: p: not
+///   found`, `p: No such file or directory`);
+/// - `st=126\nhash: hash table empty\nst=1\nst=1\n` (`np: Permission denied`,
+///   `type: np: not found`);
+/// - `st=127\nhits\tcommand\n   1\t./p\n` (`p: No such file or directory`).
+///
+/// The control: `PATH=.`, which both versions search.
+#[test]
+fn a_bash_empty_path_searches_the_working_directory() {
+	let fs = relative_fs();
+	fs.add_file("/ww/np", b"echo np\n", 0o644);
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| bash_search_refusing(&fs, platform, src, &["/ww/np"]);
+		let seen = vec![
+			run("cd /ww/bb; PATH=.; p; hash; type p"),
+			run("cd /ww/bb; PATH=; p; hash; hash -t p; type p; command -v p; type -a p"),
+			run("cd /ww/bb; PATH=; p; cd /xx/bb; p; hash"),
+			run("cd /ww/bb; PATH=; p; cd /xx; p; echo st=$?; hash"),
+			run("cd /ww/bb; PATH=''; type p; type -P p; command -v p; hash p; echo st=$?; hash"),
+			run("cd /ww/bb; PATH=/aa; PATH= type p; PATH= command -v p"),
+			run("cd /ww/bb; PATH=; type -a p; type -aP p; type -ap p; p; type -aP p"),
+			run("cd /ww/bb; PATH=; p; cd /; hash -t p; type p; p; echo st=$?; hash"),
+			run("cd /ww; PATH=; np; echo st=$?; hash; type np; echo st=$?; command -v np; echo st=$?"),
+			run("cd /ww/bb; PATH=; hash -p ./p p; cd /ww; p; echo st=$?; hash"),
+		];
+		let line = |m: &str| format!("bash: line 1: {m}\n");
+		assert_eq!(
+			seen,
+			vec![
+				outcome("hits\tcommand\n   1\t./p\np is hashed (./p)\n", "", &["/ww/bb/p"]),
+				outcome("hits\tcommand\n   1\t./p\n./p\np is hashed (./p)\n./p\np is ./p\n", "", &[
+					"/ww/bb/p"
+				],),
+				outcome("hits\tcommand\n   2\t./p\n", "", &["/ww/bb/p", "/xx/bb/p"]),
+				outcome("st=127\nhits\tcommand\n   2\t./p\n", &line("p: command not found"), &[
+					"/ww/bb/p"
+				],),
+				outcome("p is ./p\n./p\n./p\nst=0\nhits\tcommand\n   0\t./p\n", "", &[]),
+				outcome("p is ./p\n./p\n", "", &[]),
+				outcome("p is ./p\n./p\n./p\n./p\n./p\n", "", &["/ww/bb/p"]),
+				outcome(
+					"st=127\nhits\tcommand\n   4\t./p\n",
+					&[
+						line("hash: p: not found"),
+						line("type: p: not found"),
+						line("p: command not found")
+					]
+					.concat(),
+					&["/ww/bb/p"],
+				),
+				outcome(
+					"st=126\nhits\tcommand\n   1\t./np\nnp is ./np\nst=0\n./np\nst=0\n",
+					&line("./np: Permission denied"),
+					&[],
+				),
+				outcome("st=127\nhits\tcommand\n   1\t./p\n", &line("p: command not found"), &[]),
+			],
+			"control (`PATH=.`), then an empty `PATH`, on {platform:?}"
+		);
+	}
+}
+
+/// bash 5.3 with `PATH` unset runs the name itself, a file of the working
+/// directory, and hashes it as written (`p`) when it may run; a lookup
+/// tries `./p` for that entry, and the entry runs when `./p` is gone (`p:
+/// No such file or directory`). `type`, `command -v` and `hash` find the
+/// file there (`type` as a full path), `type -a` finds nothing, and a file
+/// that may not run, or none, fails as the name (`np: Permission denied`,
+/// `p: No such file or directory`). bash 5.2 hashed nothing. Its output for
+/// the second, third and ninth cases, in order (the others are the same in
+/// both):
+/// - `hash: hash table empty\np is /ww/bb/p\n/ww/bb/p\n/ww/bb/p\n` (stderr
+///   `hash: p: not found`, `type: p: not found`);
+/// - `st=127\nhash: hash table empty\n`;
+/// - `st=127\nhash: hash table empty\n`.
+///
+/// The engine searched the working directory and hashed `./p`, as for an
+/// empty `PATH`. The control: a `PATH` set again is searched (both
+/// versions).
+#[test]
+fn a_bash_unset_path_runs_the_name_in_the_working_directory() {
+	let fs = relative_fs();
+	fs.add_file("/ww/np", b"echo np\n", 0o644);
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| bash_search_refusing(&fs, platform, src, &["/ww/np"]);
+		let seen = vec![
+			run("cd /ww/bb; unset PATH; p; cd /ww; bb/p; PATH=/aa; p; hash"),
+			run(
+				"cd /ww/bb; unset PATH; p; hash; hash -t p; type p; command -v p; type -a p; type -P p",
+			),
+			run("cd /ww/bb; unset PATH; p; cd /xx/bb; p; cd /xx; p; echo st=$?; hash"),
+			run(
+				"cd /ww/bb; unset PATH; type p; command -v p; type -P p; type -t p; type -a p; echo \
+				 st=$?",
+			),
+			run("cd /ww/bb; unset PATH; hash p; echo st=$?; hash; type p"),
+			run("cd /; unset PATH; p; echo st=$?; hash"),
+			run(
+				"cd /ww; unset PATH; np; echo st=$?; hash; type np; echo st=$?; command -v np; echo \
+				 st=$?",
+			),
+			run("cd /ww; unset PATH; hash np; echo st=$?; hash"),
+			run("cd /ww/bb; unset PATH; p; cd /; p; echo st=$?; cd /ww/bb; hash -l; p; hash"),
+			run(
+				"cd /ww/bb; unset PATH; hash -p ./p p; cd /ww; p; echo st=$?; hash; type p; echo st=$?",
+			),
+		];
+		let line = |m: &str| format!("bash: line 1: {m}\n");
+		assert_eq!(
+			seen,
+			vec![
+				outcome("hits\tcommand\n   1\t/aa/p\n", "", &["/ww/bb/p", "/ww/bb/p", "/aa/p"]),
+				outcome(
+					"hits\tcommand\n   1\tp\n./p\np is hashed (./p)\n./p\n./p\n",
+					&line("type: p: not found"),
+					&["/ww/bb/p"],
+				),
+				outcome("st=127\nhits\tcommand\n   3\tp\n", &line("p: No such file or directory"), &[
+					"/ww/bb/p", "/xx/bb/p"
+				],),
+				outcome(
+					"p is /ww/bb/p\n/ww/bb/p\n/ww/bb/p\nfile\nst=1\n",
+					&line("type: p: not found"),
+					&[],
+				),
+				outcome("st=0\nhits\tcommand\n   0\tp\np is hashed (./p)\n", "", &[]),
+				outcome("st=127\nhash: hash table empty\n", &line("p: No such file or directory"), &[],),
+				outcome(
+					"st=126\nhash: hash table empty\nst=1\nst=1\n",
+					&[line("np: Permission denied"), line("type: np: not found")].concat(),
+					&[],
+				),
+				outcome("st=1\nhash: hash table empty\n", &line("hash: np: not found"), &[]),
+				outcome(
+					"st=127\nbuiltin hash -p p p\nhits\tcommand\n   3\tp\n",
+					&line("p: No such file or directory"),
+					&["/ww/bb/p", "/ww/bb/p"],
+				),
+				outcome(
+					"st=127\nhits\tcommand\n   1\t./p\nst=1\n",
+					&[line("p: No such file or directory"), line("type: p: not found")].concat(),
+					&[],
+				),
+			],
+			"control (`PATH` set again), then `PATH` unset, on {platform:?}"
+		);
+	}
+}
+
+/// bash 5.3's `hash`: a path with no name (`-p P`, with `-r`, `-l` or
+/// `--` too) is a usage error, status 2; `-d` of a name the table lacks is
+/// `not found`, status 1, also before any entry was made; `-t` and `-d`
+/// need a name; `hashing disabled` comes before the options. bash 5.2 took
+/// `hash -p /x` as `hash` and `hash -r -p /x` as `hash -r`, and passed
+/// `hash -d p` before any entry was made. Its output for the second to
+/// seventh cases and the ninth, in order: `hash: hash table
+/// empty\nst=0\n`, `st=0\n`, `st=0\n`, `hash: hash table empty\nst=0\n`,
+/// `st=0\n`, `st=0\n`, `st=0\nst=1\n` (stderr `hash: q: not found` alone).
+/// The join printed nothing for a path with no name (status 0), listed the
+/// table for `hash -t`, and named the missing `-d` argument before
+/// `hashing disabled`. The control: `-d` of an entry.
+#[test]
+fn a_bash_hash_needs_a_name_for_a_path_and_reports_a_missing_entry() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| bash_search(&fs, platform, &format!("PATH=/aa; {src}"));
+		let seen = vec![
+			run("hash p; hash -d p; echo st=$?; hash"),
+			run("hash -p /x; echo st=$?"),
+			run("hash -r -p /x; echo st=$?"),
+			run("hash -l -p /x; echo st=$?"),
+			run("hash -p /x --; echo st=$?"),
+			run("hash -d nosuch; echo st=$?"),
+			run("hash -r; hash -d p; echo st=$?"),
+			run("hash p; hash -r; hash -d p; echo st=$?"),
+			run("hash -d p q; echo st=$?; hash p; hash -d q p; echo st=$?"),
+			run("hash -t; echo st=$?; hash -d; echo st=$?"),
+			run("set +h; hash -d; echo st=$?; hash -z; echo st=$?"),
+		];
+		let line = |m: &str| format!("bash: line 1: {m}\n");
+		let usage = "hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\n";
+		let disabled = line("hash: hashing disabled");
+		assert_eq!(
+			seen,
+			vec![
+				outcome("st=0\nhash: hash table empty\n", "", &[]),
+				outcome("st=2\n", usage, &[]),
+				outcome("st=2\n", usage, &[]),
+				outcome("st=2\n", usage, &[]),
+				outcome("st=2\n", usage, &[]),
+				outcome("st=1\n", &line("hash: nosuch: not found"), &[]),
+				outcome("st=1\n", &line("hash: p: not found"), &[]),
+				outcome("st=1\n", &line("hash: p: not found"), &[]),
+				outcome(
+					"st=1\nst=1\n",
+					&[
+						line("hash: p: not found"),
+						line("hash: q: not found"),
+						line("hash: q: not found")
+					]
+					.concat(),
+					&[],
+				),
+				outcome(
+					"st=1\nst=1\n",
+					&[
+						line("hash: -t: option requires an argument"),
+						line("hash: -d: option requires an argument"),
+					]
+					.concat(),
+					&[],
+				),
+				outcome("st=1\nst=1\n", &[disabled.clone(), disabled.clone()].concat(), &[]),
+			],
+			"control (`-d` of an entry), then the other forms, on {platform:?}"
+		);
 	}
 }
 

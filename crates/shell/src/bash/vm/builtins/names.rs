@@ -297,20 +297,67 @@ enum Kind {
 	Hashed(BString),
 }
 
-/// The hashed path of `name`, counting the lookup as a hit, as bash's
-/// `phash_search` does.
+/// The hashed path of `name` as bash's `phash_search` gives it
+/// ([`phash_search`]), counting the lookup as a hit (`hash_search`).
 fn hashed(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<BString>, Need> {
 	if name.contains(&b'/') {
 		return Ok(None);
 	}
-	match ctx.record(Key::CmdHash(BStr::new(name)))? {
-		Some(Record::CmdHash { path, hits }) => {
-			let rec = Record::CmdHash { path: path.clone(), hits: Record::cmd_hit(hits) };
-			ctx.store_record(KeyBuf::CmdHash(name.into()), Some(rec));
-			Ok(Some(path))
-		},
-		_ => Ok(None),
+	let Some(Record::CmdHash { path, hits }) = ctx.record(Key::CmdHash(BStr::new(name)))? else {
+		return Ok(None);
+	};
+	let shown = phash_search(ctx, name, path.clone(), hits)?;
+	// After the probes, and once: a later probe runs the builtin again.
+	ctx.once(|ctx| {
+		let rec = Record::CmdHash { path, hits: Record::cmd_hit(hits) };
+		ctx.store_record(KeyBuf::CmdHash(name.into()), Some(rec));
+		Ok::<(), Need>(())
+	})?;
+	Ok(shown)
+}
+
+/// bash `phash_search`'s answer for `name`'s hash entry `path`: an entry
+/// of a relative element, or one found after `.` in `$PATH`
+/// (`HASH_CHKDOT`), is its `./` spelling when that is an executable file
+/// (`./b/p` after a `cd`), and a `./p` entry of the working directory
+/// that is not one gives none ([`probe::bash_dotted`],
+/// [`probe::bash_entry_gone`]); any other entry is itself.
+fn phash_search(
+	ctx: &mut Ctx<'_, '_>,
+	name: &[u8],
+	path: BString,
+	hits: u32,
+) -> Result<Option<BString>, Need> {
+	let platform = ctx.k.engine.config().platform;
+	let exts = probe::executable_extensions(ctx.k, ctx.cx, ctx.vp);
+	let chkdot = hits & Record::CMD_CHKDOT != 0;
+	let dotted = probe::bash_dotted(name, &path, chkdot, &ctx.vp.cwd, platform, &exts);
+	if dotted.is_empty() {
+		return Ok(Some(path));
 	}
+	for (file, shown) in dotted {
+		if executable_file(ctx, file)? {
+			return Ok(Some(shown));
+		}
+	}
+	if probe::bash_entry_gone(&path) {
+		return Ok(None);
+	}
+	Ok(Some(path))
+}
+
+/// bash's `executable_file`: `path` is a file that may be executed, not a
+/// directory.
+fn executable_file(ctx: &Ctx<'_, '_>, path: BString) -> Result<bool, Need> {
+	let ProbeResult::Stat(Some(stat)) =
+		ctx.probe(Probe::Stat { path: path.clone(), follow: true })?
+	else {
+		return Ok(false);
+	};
+	if stat.kind == crate::bash::fs::StatKind::Dir {
+		return Ok(false);
+	}
+	Ok(ctx.probe(Probe::Access { path, mode: 4 })? == ProbeResult::Ok(true))
 }
 
 /// bash's `sv_path` (`phash_flush`): any assignment to `PATH`, a command's
@@ -347,12 +394,33 @@ pub fn resets_hash(platform: crate::bash::ids::Platform, name: &[u8]) -> bool {
 }
 
 /// The `PATH` a lookup of `name` searches: bash's standard path for
-/// `command -p` (`std_path`), else `$PATH`.
-fn search_path(ctx: &mut Ctx<'_, '_>, std_path: bool) -> Result<BString, Need> {
+/// `command -p` (`std_path`), else `$PATH`; none when bash's `PATH` is
+/// unset (bash 5.3 `path_value`: the name itself is the command, a file of
+/// the working directory). An empty `PATH` is `.`, as in bash 5.3: its one
+/// empty element is the working directory ([`probe::candidates`]), spelled
+/// `./p` (bash 5.2 took the name itself there too).
+fn search_path(ctx: &mut Ctx<'_, '_>, std_path: bool) -> Result<Option<BString>, Need> {
 	if std_path {
-		return Ok(BString::from(probe::standard_path(ctx.k.engine.config().platform)));
+		return Ok(Some(BString::from(probe::standard_path(ctx.k.engine.config().platform))));
 	}
-	Ok(ctx.search_scalar(b"PATH")?.unwrap_or_default())
+	let path = ctx.search_scalar(b"PATH")?;
+	if path.is_none() && ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		return Ok(Some(BString::default()));
+	}
+	Ok(path)
+}
+
+/// bash with `PATH` unset: the first file of [`probe::bash_unset_entries`]
+/// that is an executable one, with its hash entry.
+fn unset_path_find(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<(BString, BString)>, Need> {
+	let platform = ctx.k.engine.config().platform;
+	let exts = probe::executable_extensions(ctx.k, ctx.cx, ctx.vp);
+	for (file, entry) in probe::bash_unset_entries(name, &ctx.vp.cwd, platform, &exts) {
+		if executable_file(ctx, file.clone())? {
+			return Ok(Some((file, entry)));
+		}
+	}
+	Ok(None)
 }
 
 /// Every meaning of `name` (`all`) or the first one; `path_only` skips
@@ -407,6 +475,8 @@ fn kinds(
 			_ => None,
 		};
 		let usable = super::misc::usable(ctx.k, ctx.cx.store, ctx.vp, name, intrinsic)?;
+		// bash's describe_command reads the hash table only without `-a`.
+		let from_hash = !all;
 		match resolved {
 			Resolved::Intrinsic(_) | Resolved::NotFound if usable.is_some() => {
 				if !special {
@@ -421,16 +491,18 @@ fn kinds(
 			},
 			Resolved::SelfShell => {
 				self_shell = !special;
-				if let Some(h) = hashed(ctx, name)? {
+				if from_hash && let Some(h) = hashed(ctx, name)? {
 					found.push(Kind::Hashed(h));
 				}
 			},
-			Resolved::External(p) => found.push(match hashed(ctx, name)? {
-				Some(h) => Kind::Hashed(h),
-				None => Kind::File(p),
-			}),
+			Resolved::External(p) => {
+				found.push(match from_hash.then(|| hashed(ctx, name)).transpose()?.flatten() {
+					Some(h) => Kind::Hashed(h),
+					None => Kind::File(p),
+				});
+			},
 			Resolved::NotFound => {
-				if let Some(h) = hashed(ctx, name)? {
+				if from_hash && let Some(h) = hashed(ctx, name)? {
 					found.push(Kind::Hashed(h));
 				}
 			},
@@ -439,20 +511,43 @@ fn kinds(
 			return Ok(found);
 		}
 	} else if let Some(h) = hashed(ctx, name)? {
-		// `type -P`: the hash table first, as bash's `find_user_command`.
+		// `type -P`: the hash table first, as bash's `describe_command`;
+		// with `-a` every file of the search follows (bash 5.3; 5.2 stopped
+		// at the entry: `hash -p /c/p p; type -aP p` printed `/c/p` alone).
 		found.push(Kind::Hashed(h));
-		return Ok(found);
+		if !all {
+			return Ok(found);
+		}
 	}
 	if name.contains(&b'/') {
 		let p = absolute(&ctx.vp.cwd, name);
 		if ctx.probe(Probe::Access { path: p, mode: 4 })? == ProbeResult::Ok(true) {
 			found.push(Kind::File(name.into()));
 		}
-	} else {
-		let path = search_path(ctx, std_path)?;
+	} else if all {
+		// bash `type -a` (`user_command_matches`): every executable file
+		// of the search, as its element spells it ([`probe::bash_entries`]);
+		// none with `PATH` unset.
+		if let Some(path) = search_path(ctx, std_path)? {
+			let platform = ctx.k.engine.config().platform;
+			let exts = probe::executable_extensions(ctx.k, ctx.cx, ctx.vp);
+			let cands = probe::candidates(&path, name, &ctx.vp.cwd, platform, &exts);
+			let spelled = probe::bash_entries(&path, name, &ctx.vp.cwd, platform, &exts);
+			for (file, (shown, _)) in cands.into_iter().zip(spelled) {
+				if !file.is_empty() && executable_file(ctx, file)? {
+					found.push(Kind::File(shown));
+				}
+			}
+		}
+	} else if let Some(path) = search_path(ctx, std_path)? {
 		if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.into(), path })? {
 			found.push(Kind::File(p));
 		}
+	} else if let Some((file, _)) = unset_path_find(ctx, name)? {
+		// bash with `PATH` unset: `find_user_command` gives the name, and
+		// `describe_command` the file of the working directory when it may
+		// be run, as a full path (`p is /w/p`).
+		found.push(Kind::File(file));
 	}
 	if self_shell
 		&& !found
@@ -850,17 +945,29 @@ pub fn hashed_commands(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(BString, BString)>,
 /// `hash [-lr] [-p path] [-dt] [name …]`: the command hash table, kept in
 /// the state store (`Table::CmdHash`).
 pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	// bash checks `hashall` before the options.
+	if !ctx.option(OptId::Hashall)? {
+		ctx.usage("hashing disabled");
+		return done(1);
+	}
 	let o = match opts(ctx, args, b"rdlt", b"p", false) {
 		Ok(o) => o,
 		Err(st) => return done(st),
 	};
-	if o.has(b'd') && o.rest.is_empty() {
-		ctx.usage("-d: option requires an argument");
+	if o.rest.is_empty() && (o.has(b'd') || o.has(b't')) {
+		let flag = if o.has(b'd') { "-d" } else { "-t" };
+		ctx.usage(format!("{flag}: option requires an argument"));
 		return done(1);
 	}
-	if !ctx.option(OptId::Hashall)? {
-		ctx.usage("hashing disabled");
-		return done(1);
+	let given = o
+		.flags
+		.iter()
+		.find_map(|(c, _, a)| (*c == b'p').then(|| a.clone()).flatten());
+	// bash 5.3: a path with no name to hash is a usage error (5.2 went on:
+	// `hash -p /x` printed the table, `hash -r -p /x` emptied it).
+	if given.is_some() && o.rest.is_empty() {
+		ctx.builtin_usage();
+		return done(2);
 	}
 	let reusable = o.has(b'l');
 	if o.has(b'r') {
@@ -870,7 +977,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	let mut out = Vec::new();
 	if o.rest.is_empty() {
-		if o.has(b'r') || o.has(b'p') {
+		if o.has(b'r') {
 			return done(0);
 		}
 		let entries = hashed_commands(ctx)?;
@@ -903,10 +1010,6 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(0);
 	}
 	let mut status = 0;
-	let given = o
-		.flags
-		.iter()
-		.find_map(|(c, _, a)| (*c == b'p').then(|| a.clone()).flatten());
 	if let Some(path) = given {
 		let abs = absolute(&ctx.vp.cwd, &path);
 		if let ProbeResult::Stat(Some(s)) = ctx.probe(Probe::Stat { path: abs, follow: true })?
@@ -925,13 +1028,8 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	let single = o.rest.len() == 1;
 	for name in o.rest {
-		let found = ctx.record(Key::CmdHash(BStr::new(name)))?;
-		let found = match found {
-			Some(Record::CmdHash { path, .. }) => Some(path),
-			_ => None,
-		};
 		if o.has(b'd') {
-			if found.is_some() {
+			if ctx.record(Key::CmdHash(BStr::new(name)))?.is_some() {
 				ctx.store_record(KeyBuf::CmdHash(name.clone()), None);
 			} else {
 				ctx.out(&std::mem::take(&mut out));
@@ -940,8 +1038,10 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			}
 			continue;
 		}
+		// bash `list_hashed_filename_targets`: `phash_search`, which
+		// counts a hit and prints a relative entry's `./` spelling.
 		if o.has(b't') {
-			match found {
+			match hashed(ctx, name)? {
 				Some(p) if reusable => {
 					writeln!(out, "builtin hash -p {} {}", p.as_bstr(), name.as_bstr())
 						.expect("writing to a Vec cannot fail");
@@ -965,11 +1065,34 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if name.contains(&b'/') {
 			continue;
 		}
-		let path = ctx.search_scalar(b"PATH")?.unwrap_or_default();
-		if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.clone(), path })? {
+		let Some(path) = search_path(ctx, false)? else {
+			// bash with `PATH` unset (`add_hashed_command`): the name itself,
+			// when it is an executable file of the working directory, hashed
+			// as written.
+			if let Some((_, entry)) = unset_path_find(ctx, name)? {
+				ctx.store_record(
+					KeyBuf::CmdHash(name.clone()),
+					Some(Record::CmdHash { path: entry, hits: 0 }),
+				);
+			} else {
+				ctx.out(&std::mem::take(&mut out));
+				ctx.err(Diag::NotFound { name: name.clone() });
+				status = 1;
+			}
+			continue;
+		};
+		if let ProbeResult::Path(Some(p)) =
+			ctx.probe(Probe::Path { name: name.clone(), path: path.clone() })?
+		{
+			// bash `add_hashed_command`: the find as spelled, with its
+			// `HASH_CHKDOT` mark ([`probe::bash_entry_for`]).
+			let platform = ctx.k.engine.config().platform;
+			let exts = probe::executable_extensions(ctx.k, ctx.cx, ctx.vp);
+			let (entry, chkdot) = probe::bash_entry_for(&path, name, &ctx.vp.cwd, platform, &exts, &p);
+			let hits = if chkdot { Record::CMD_CHKDOT } else { 0 };
 			ctx.store_record(
 				KeyBuf::CmdHash(name.clone()),
-				Some(Record::CmdHash { path: p, hits: 0 }),
+				Some(Record::CmdHash { path: entry, hits }),
 			);
 		} else {
 			ctx.out(&std::mem::take(&mut out));
