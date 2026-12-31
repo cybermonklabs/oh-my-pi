@@ -446,12 +446,17 @@ def judge(platform, d, crates, head, attempt=None):
         g = whole(f"{listed} in the tree: {why}, so no finding can be judged against it")
         if rec.get("metadata_exit") == 0:
             metadata = os.path.join(d, "metadata.json")
+            entries = rec.get("crates") if isinstance(rec.get("crates"), dict) else {}
             for x in g["crates"]:
-                c = rec.get("crates", {}).get(x["crate"])
-                if c:
+                c = entries.get(x["crate"])
+                if isinstance(c, dict):
                     x["exit"], x["seconds"] = str(c.get("exit", "-")), c.get("seconds", 0)
             for c in crates:
-                g["lines"] += list_lines(c, rec.get("crates", {}).get(c), d, {}, metadata)
+                e = entries.get(c)
+                if e is not None and not (isinstance(e, dict) and isinstance(e.get("log"), str)):
+                    g["lines"].append(f"# {c}: the clippy record names no log for it, so its findings are not read")
+                    continue
+                g["lines"] += list_lines(c, e, d, {}, metadata)
             g["note"] += f"; pc-report/clippy-lines-{platform}.txt gives the run's findings as list lines, against an empty list"
         return g
     if rec.get("metadata_exit") != 0:
@@ -906,6 +911,16 @@ def selftest():
                and bool(g["lines"])), ([9, 0], True))
         g = platform(dict(rec, known="absent", metadata_exit=101))
         check("no list and cargo metadata failed: UNKNOWN, no lines", (g["verdict"], g["lines"]), ("UNKNOWN", []))
+        for what, bad in (("a crate entry with no log", {"pi-shell": {k: v for k, v in entry.items() if k != "log"}}),
+                          ("crates that are not a map", None)):
+            try:
+                g = platform(dict(rec, known="absent", crates=bad))
+                got = (g["verdict"], g["lines"][:1])
+            except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
+                got = ("raised", repr(e))
+            check(f"no list and {what}: UNKNOWN, a comment and no line, nothing raised", got,
+                  ("UNKNOWN", ["# pi-shell: the clippy record names no log for it, so its findings are not read"]
+                   if bad else ["# pi-shell: not linted whole (it was not linted), so its lines are the list's, unchanged"]))
         platform(dict(rec, known="absent"))
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-nolist"),
                         {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
