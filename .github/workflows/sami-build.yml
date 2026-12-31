@@ -1,6 +1,6 @@
 name: Build sami branch
 
-# A dispatch's request_id, which `legion gh` sends and finds this run by after a lost answer; a run
+# A dispatch's request_id, which its caller sends and finds this run by after a lost answer; a run
 # of any other start, a push of sami or release-candidate among them, keeps GitHub's own title.
 run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 
@@ -58,7 +58,7 @@ on:
   workflow_dispatch:
     inputs:
       request_id:
-        description: "The id `legion gh` gives a dispatch, which this run's title carries; leave it empty"
+        description: "The id the caller gives a dispatch, which this run's title carries; leave it empty"
         required: false
         default: ""
         type: string
@@ -262,9 +262,15 @@ jobs:
           fetch-tags: true
       - name: Fetch upstream trunk
         run: git fetch --no-tags https://github.com/can1357/oh-my-pi.git main:refs/remotes/upstream/main
-      - name: Check carriage against the newest v*-sami.* tag
+      # This branch builds the darwin-arm64 archive of the published release
+      # v18.18.6-sami.20261230-220904 from that release's commit. The
+      # release's own candidate run compared it with
+      # v18.18.6-sami.20261230-200402, the newest release then. A later
+      # release now exists, and the default (the newest tag by date) would
+      # compare this commit with it, so the previous release is named here.
+      - name: Check carriage against v18.18.6-sami.20261230-200402, the release before this one
         run: |
-          bash .github/sami/carry-check.sh --new HEAD --upstream upstream/main --notes "$RUNNER_TEMP/carry-notes.md"
+          bash .github/sami/carry-check.sh --prev v18.18.6-sami.20261230-200402 --new HEAD --upstream upstream/main --notes "$RUNNER_TEMP/carry-notes.md"
           cat "$RUNNER_TEMP/carry-notes.md" >>"$GITHUB_STEP_SUMMARY"
       # publish takes the release notes from this artifact, and publishes
       # them only if the attest job of the candidate run attested them.
@@ -287,11 +293,29 @@ jobs:
       timestamp: ${{ steps.version.outputs.timestamp }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: sjawhar/.github/.github/actions/sami-version@v1
+      # The tag of the published release that this branch adds a darwin-arm64
+      # archive to. It is computed as sjawhar/.github's sami-version@v1
+      # computes it (the version from the manifest, then
+      # v<version>-sami.<timestamp>), with that release's own timestamp in
+      # place of the clock. A tree whose version gives another tag fails here.
+      - name: Compute version (the tag of release v18.18.6-sami.20261230-220904)
         id: version
-        with:
-          source: bun
-          manifest_path: packages/coding-agent/package.json
+        env:
+          RELEASE_TAG: v18.18.6-sami.20261230-220904
+          TIMESTAMP: 20261230-220904
+        run: |
+          VERSION=$(jq -r '.version' packages/coding-agent/package.json)
+          TAG="v${VERSION}-sami.${TIMESTAMP}"
+          if [ "$TAG" != "$RELEASE_TAG" ]; then
+            echo "::error::the tree's version gives the tag $TAG, not $RELEASE_TAG"
+            exit 1
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "timestamp=${TIMESTAMP}"
+          } >>"$GITHUB_OUTPUT"
+          echo "::notice::Computed version=${VERSION} tag=${TAG}"
 
   release_binary:
     # bazel_lock first: a candidate whose lock it regenerated is not built
@@ -306,6 +330,7 @@ jobs:
     # syntax, "Using Job Outputs in a Matrix Job").
     outputs:
       mise-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}
+      mise-darwin-arm64-artifact-id: ${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
     env:
       # The release build cache. The restore and save steps must name the
       # same paths. The bounds keep one entry per target small next to
@@ -336,7 +361,12 @@ jobs:
           - runner: ubuntu-22.04
             target: linux-x64
             native_targets: linux-x64-baseline linux-x64-modern
-          # No macOS leg in this release: GitHub had no macOS machine for it.
+          # GitHub retired the macOS 14 image on 2026-11-02, and refuses
+          # macos-14 since. macos-15 is the host upstream's CI builds
+          # darwin-arm64 on; a newer host can raise the binary's minimum macOS.
+          - runner: macos-15
+            target: darwin-arm64
+            native_targets: darwin-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -530,6 +560,81 @@ jobs:
         with:
           path: ${{ env.RELEASE_CACHE_PATHS }}
           key: ${{ steps.release-cache.outputs.cache-primary-key }}
+
+  darwin_asset_test:
+    # Tests the darwin-arm64 archive that release_binary uploaded, on a
+    # macOS runner of its own: the archive's layout and sidecar, the
+    # binary's --version and --smoke-test, and a print-mode run against a
+    # local stub chat server (.github/sami/darwin-asset-test). It holds no
+    # cache and no write permission, and runs no build.
+    name: Test the darwin-arm64 archive on macOS
+    needs: [version, release_binary]
+    if: ${{ !cancelled() && needs.release_binary.outputs.mise-darwin-arm64-artifact-id != '' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      # What the published linux-x64 binary of this release prints for
+      # --version and the sha256 of what it prints for --help.
+      EXPECTED_VERSION: omp/18.18.6
+      LINUX_HELP_SHA256: e8e71919e5fbbbb60f55feade4adbb2efe0f741faaaf6f5932e85bd58bc74938
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/sami/darwin-asset-test
+      - name: Download the darwin-arm64 archive and its sidecar
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }}
+          path: ${{ runner.temp }}/darwin
+      - name: Check the archive and its sidecar
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=darwin-arm64 archive::$1"; exit 1; }
+          sw_vers
+          asset="omp-${TAG}-darwin-arm64"
+          dir="$RUNNER_TEMP/darwin/mise-darwin-arm64"
+          ls -l "$dir"
+          (cd "$dir" && shasum -a 256 -c "${asset}.tar.gz.sha256") || fail "the sidecar does not match the archive"
+          listing="$(tar -tzf "$dir/${asset}.tar.gz" | LC_ALL=C sort | paste -sd ' ' -)"
+          echo "archive entries: $listing"
+          [ "$listing" = "${asset}/ ${asset}/bin/ ${asset}/bin/omp" ] || fail "the archive holds [$listing]"
+          x="$(mktemp -d)"
+          tar -xzf "$dir/${asset}.tar.gz" -C "$x"
+          bin="$x/${asset}/bin/omp"
+          file "$bin"
+          file "$bin" | grep -q 'Mach-O 64-bit executable arm64' || fail "the binary is not an arm64 Mach-O executable"
+          lipo -archs "$bin"
+          otool -l "$bin" | awk '/LC_BUILD_VERSION/ {f = 1} f && /minos|sdk/ {print} f && /ntools/ {exit}'
+          codesign -dv "$bin" 2>&1 | grep -E '^(Executable|Identifier|Format|CodeDirectory|Signature)' || true
+          codesign --verify --verbose=2 "$bin"
+          echo "BIN=$bin" >>"$GITHUB_ENV"
+      - name: omp --version, --help and --smoke-test
+        run: |
+          set -euo pipefail
+          rt="$(mktemp -d)"
+          version="$(HOME="$rt/home" XDG_DATA_HOME="$rt/data" "$BIN" --version)"
+          echo "omp --version: $version"
+          [ "$version" = "$EXPECTED_VERSION" ] || { echo "::error::omp --version prints '$version', not '$EXPECTED_VERSION'"; exit 1; }
+          help_sha="$(HOME="$rt/home" XDG_DATA_HOME="$rt/data" "$BIN" --help | shasum -a 256 | cut -d' ' -f1)"
+          echo "omp --help sha256: $help_sha (the linux-x64 release binary: $LINUX_HELP_SHA256)"
+          out="$(HOME="$rt/home" XDG_DATA_HOME="$rt/data" "$BIN" --smoke-test)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qxF 'smoke-test: ok'
+      - name: Print mode against a local stub chat server
+        timeout-minutes: 5
+        run: bash .github/sami/darwin-asset-test/print-test.sh "$BIN" .github/sami/darwin-asset-test/stub_openai.py
+      - name: Control, the print test fails when the reply differs
+        timeout-minutes: 5
+        run: |
+          if out="$(STUB_REPLY=SOME-OTHER-TEXT bash .github/sami/darwin-asset-test/print-test.sh "$BIN" .github/sami/darwin-asset-test/stub_openai.py)"; then
+            printf '%s\n' "$out"
+            echo "::error::the print test passed with a wrong reply"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qxF "PRINT-TEST FAIL: stdout does not hold the stub's reply as its own line"
 
   attest:
     # The only job that can sign: no other job, and not the workflow, holds
