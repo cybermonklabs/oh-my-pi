@@ -23,7 +23,7 @@ use strum::IntoEnumIterator;
 
 use super::{
 	Ctx, Need, R, done,
-	zsh_args::{Func, Ops, isset, pattern_arg, zx},
+	zsh_args::{Func, Ops, ZPat, builtin_pattern_arg, isset, zx},
 	zsh_print::charset,
 	zsh_quote::{niceformat, quotedzputs},
 };
@@ -109,6 +109,21 @@ fn get_alias(ctx: &mut Ctx<'_, '_>, name: &[u8], suffix: bool) -> Result<Option<
 		},
 		_ => None,
 	})
+}
+
+/// [`get_alias`] past the disabled ones (`disable -a`, `disable -s`), as
+/// zsh's `getnode` reads the table for `whence`: a disabled alias is no
+/// alias there, though `alias NAME` still prints it.
+fn enabled_alias(ctx: &mut Ctx<'_, '_>, name: &[u8], suffix: bool) -> Result<Option<Alias>, Need> {
+	let key = if suffix {
+		MiscKey::ZshDisabledSuffixAliases
+	} else {
+		MiscKey::ZshDisabledAliases
+	};
+	if words(ctx, key)?.iter().any(|w| w == name) {
+		return Ok(None);
+	}
+	get_alias(ctx, name, suffix)
 }
 
 /// Words of a [`MiscKey`] list record.
@@ -238,7 +253,7 @@ pub fn alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let mut returnval = 0;
 	if ops.isset(b'm') {
 		for p in args {
-			let Some(pat) = pattern_arg(ctx, p)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, p)? else {
 				returnval = 1;
 				continue;
 			};
@@ -436,7 +451,7 @@ pub fn unhash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	if ops.isset(b'm') {
 		let (mut matched, mut returnval) = (0, 0);
 		for p in args {
-			let Some(pat) = pattern_arg(ctx, p)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, p)? else {
 				returnval = 1;
 				continue;
 			};
@@ -495,18 +510,31 @@ fn print_cmd(
 		}
 		out.extend_from_slice(&quotedzputs(name, rc, cs));
 		out.push(b'=');
-		out.extend_from_slice(&quotedzputs(path, rc, cs));
+		// zsh keeps an entry a search made as its directory and the name,
+		// and quotes each (`hash '['=/usr/bin/'['`); a `hash NAME=PATH`
+		// entry is one path, quoted whole.
+		match path.strip_suffix(name).and_then(|d| d.strip_suffix(b"/")) {
+			Some(dir) if !hashed && !dir.is_empty() => {
+				out.extend_from_slice(&quotedzputs(dir, rc, cs));
+				out.push(b'/');
+				out.extend_from_slice(&quotedzputs(name, rc, cs));
+			},
+			_ => out.extend_from_slice(&quotedzputs(path, rc, cs)),
+		}
 		out.push(b'\n');
 	}
 	Ok(())
 }
 
-/// The hashed commands, sorted.
-fn hashed(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(BString, BString)>, Need> {
+/// The hashed commands, sorted: name, path, and whether `hash NAME=PATH`
+/// made the entry (zsh `HASHED`, [`Record::CMD_PINNED`]).
+fn hashed(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(BString, BString, bool)>, Need> {
 	Ok(state::scan(&ctx.k.root, ctx.cx.store, ctx.vp, Table::CmdHash)?
 		.into_iter()
 		.filter_map(|(k, r)| match (k, r) {
-			(KeyBuf::CmdHash(n), Record::CmdHash { path, .. }) => Some((n, path)),
+			(KeyBuf::CmdHash(n), Record::CmdHash { path, hits }) => {
+				Some((n, path, hits & Record::CMD_PINNED != 0))
+			},
 			_ => None,
 		})
 		.collect())
@@ -525,13 +553,35 @@ fn default_path(platform: crate::bash::ids::Platform) -> BString {
 /// zsh's `DEFAULT_PATH` (`command -p`) on a POSIX host.
 const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin:/usr/ucb:/usr/local/bin";
 
+/// zsh `iscom`: whether `path` (relative to the working directory) is a
+/// command, an executable regular file. A directory is none, though its
+/// execute bit is set.
+fn iscom(ctx: &mut Ctx<'_, '_>, path: &[u8]) -> Result<bool, Need> {
+	let abs = crate::bash::vm::probe::absolute(&ctx.vp.cwd, path);
+	if ctx.probe(Probe::Access { path: abs.clone(), mode: 4 })? != ProbeResult::Ok(true) {
+		return Ok(false);
+	}
+	Ok(matches!(
+		ctx.probe(Probe::Stat { path: abs, follow: true })?,
+		ProbeResult::Stat(Some(s)) if s.kind == crate::bash::fs::StatKind::File
+	))
+}
+
 /// `$PATH` search for `name` (zsh `findcmd`); `defpath`: search zsh's
-/// default path instead (`command -p`).
+/// default path instead (`command -p`). Without `defpath` the command
+/// table's entry for `name` comes first while its file is still a
+/// command ([`iscom`]): the path `hash NAME=PATH` gave, or the one a
+/// search found.
 fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<BString>, Need> {
 	if name.contains(&b'/') {
 		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, name);
-		return Ok((ctx.probe(Probe::Access { path, mode: 4 })? == ProbeResult::Ok(true))
-			.then(|| name.into()));
+		return Ok(iscom(ctx, &path)?.then(|| name.into()));
+	}
+	if !defpath
+		&& let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(name)))?
+		&& iscom(ctx, &path)?
+	{
+		return Ok(Some(path));
 	}
 	let path = if defpath {
 		default_path(ctx.k.engine.config().platform)
@@ -603,7 +653,7 @@ fn hash_dirs(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let mut returnval = 0;
 	for arg in args {
 		if ops.isset(b'm') {
-			let Some(pat) = pattern_arg(ctx, arg)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, arg)? else {
 				returnval = 1;
 				continue;
 			};
@@ -674,7 +724,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		}
 		if ops.isset(b'r') {
 			// zsh `emptycmdnamtable`: `pathchecked` goes back to the start.
-			for (n, _) in hashed(ctx)? {
+			for (n, ..) in hashed(ctx)? {
 				ctx.store_record(KeyBuf::CmdHash(n), None);
 			}
 			ctx.store_record(KeyBuf::Misc(MiscKey::ZshPathChecked), None);
@@ -688,8 +738,8 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let flags = if ops.isset(b'L') { LIST } else { 0 };
 	let mut out = Vec::new();
 	if args.is_empty() {
-		for (n, p) in hashed(ctx)? {
-			print_cmd(ctx, &n, &p, true, flags, &mut out)?;
+		for (n, p, pinned) in hashed(ctx)? {
+			print_cmd(ctx, &n, &p, pinned, flags, &mut out)?;
 		}
 		ctx.out(&out);
 		return done(0);
@@ -697,13 +747,13 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let mut returnval = 0;
 	for arg in args {
 		if ops.isset(b'm') {
-			let Some(pat) = pattern_arg(ctx, arg)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, arg)? else {
 				returnval = 1;
 				continue;
 			};
-			for (n, p) in hashed(ctx)? {
+			for (n, p, pinned) in hashed(ctx)? {
 				if pat.matches(&n) {
-					print_cmd(ctx, &n, &p, true, flags, &mut out)?;
+					print_cmd(ctx, &n, &p, pinned, flags, &mut out)?;
 				}
 			}
 			continue;
@@ -722,7 +772,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			}
 			ctx.store_record(
 				KeyBuf::CmdHash(name.into()),
-				Some(Record::CmdHash { path: path.into(), hits: 0 }),
+				Some(Record::CmdHash { path: path.into(), hits: Record::CMD_PINNED }),
 			);
 			if ops.isset(b'v') {
 				print_cmd(ctx, name, path, true, 0, &mut out)?;
@@ -1019,7 +1069,7 @@ pub fn functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], _func: Func
 	if ops.isset(b'm') {
 		let on = on.without(Attrs::ZSH_UNDEFINED);
 		for p in args {
-			let Some(pat) = pattern_arg(ctx, p)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, p)? else {
 				returnval = 1;
 				continue;
 			};
@@ -1424,7 +1474,7 @@ fn math_functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		}
 	} else if ops.isset(b'm') {
 		for p in args {
-			let Some(pat) = pattern_arg(ctx, p)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, p)? else {
 				returnval = 1;
 				continue;
 			};
@@ -1526,24 +1576,44 @@ struct WhenceHow {
 	/// `BIN_COMMAND` (`command -v`/`-V`): `-p` searches the default path
 	/// and shows a builtin first.
 	command:    bool,
+	/// zsh `allmatched`: the names are the commands `-am` matched, whose
+	/// aliases, reserved words, functions, builtins and `hash NAME=PATH`
+	/// entries are not looked up (only the path search lists them).
+	matched:    bool,
 }
 
-/// Whether `name` is an enabled builtin (or a precommand modifier) of the
-/// zsh dialect.
+/// Whether `name` is an enabled builtin (or a precommand modifier, which
+/// zsh's builtin table holds too) of the zsh dialect.
 fn is_builtin(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<bool, Need> {
-	if word_list(PREFIXES).any(|w| w == name) {
-		return Ok(true);
-	}
 	// A module builtin exists while its module provides it or a stub
 	// names it (a stub may name a builtin no module of the engine has).
-	let present = match IntrinsicId::lookup(name, ctx.vp.mode) {
-		Some(id) => super::zsh_module::builtin_present(ctx.cx.store, ctx.vp, id, name)?,
-		None => super::zsh_module::builtin_stub(ctx.cx.store, ctx.vp, name)?,
-	};
+	let present = word_list(PREFIXES).any(|w| w == name)
+		|| match IntrinsicId::lookup(name, ctx.vp.mode) {
+			Some(id) => super::zsh_module::builtin_present(ctx.cx.store, ctx.vp, id, name)?,
+			None => super::zsh_module::builtin_stub(ctx.cx.store, ctx.vp, name)?,
+		};
 	Ok(present
 		&& !words(ctx, MiscKey::DisabledBuiltins)?
 			.iter()
 			.any(|w| w == name))
+}
+
+/// The names zsh's builtin table holds: the precommand modifiers, each
+/// builtin a loaded module provides, and each builtin autoload stub's name
+/// (`zmodload -ab`), sorted; disabled ones too.
+fn builtin_names(ctx: &mut Ctx<'_, '_>) -> Result<Vec<BString>, Need> {
+	let mut b: Vec<BString> = word_list(PREFIXES).map(BString::from).collect();
+	for i in IntrinsicId::iter().filter(|i| i.available_in(Dialect::Zsh)) {
+		// A module builtin exists while its module provides it or a stub
+		// names it.
+		if super::zsh_module::builtin_state(ctx.cx.store, ctx.vp, i)?.is_some() {
+			b.push(BString::from(<&str>::from(i)));
+		}
+	}
+	b.extend(super::zsh_module::builtin_stub_names(ctx.cx.store, ctx.vp)?);
+	b.sort();
+	b.dedup();
+	Ok(b)
 }
 
 /// zsh's builtin table `printnode` for whence.
@@ -1560,54 +1630,113 @@ fn print_builtin(name: &[u8], printflags: u32, out: &mut Vec<u8>) {
 	});
 }
 
-/// What `whence` found for one name.
+/// zsh `printreswdnode` for whence.
+fn print_reswd(name: &[u8], printflags: u32, out: &mut Vec<u8>) {
+	out.extend_from_slice(name);
+	out.extend_from_slice(if printflags & WHENCE_WORD != 0 {
+		b": reserved\n".as_slice()
+	} else if printflags & WHENCE_CSH != 0 {
+		b": shell reserved word\n"
+	} else if printflags & WHENCE_VERBOSE != 0 {
+		b" is a reserved word\n"
+	} else {
+		b"\n"
+	});
+}
+
+/// Whether `name` is a reserved word of zsh that is not disabled.
+fn is_reswd(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<bool, Need> {
+	Ok(word_list(RESWDS).any(|w| w == name)
+		&& !words(ctx, MiscKey::ZshDisabledReswords)?
+			.iter()
+			.any(|w| w == name))
+}
+
+/// zsh `bin_whence -m` over its internal tables: the aliases, reserved
+/// words, functions and builtins that match `pat`, each table sorted and
+/// in that order, disabled ones left out, each printed as its table prints
+/// it (zsh `scanmatchtable`). Whether any matched.
+fn whence_internal(
+	ctx: &mut Ctx<'_, '_>,
+	pat: &ZPat,
+	printflags: u32,
+	expand: i32,
+	out: &mut Vec<u8>,
+) -> Result<bool, Need> {
+	let mut any = false;
+	let disabled = words(ctx, MiscKey::ZshDisabledAliases)?;
+	for a in aliases(ctx, false)? {
+		if pat.matches(&a.name) && !disabled.contains(&a.name) {
+			print_alias(ctx, &a, printflags, out)?;
+			any = true;
+		}
+	}
+	let mut reswds: Vec<&[u8]> = word_list(RESWDS).collect();
+	reswds.sort_unstable();
+	for w in reswds {
+		if pat.matches(w) && is_reswd(ctx, w)? {
+			print_reswd(w, printflags, out);
+			any = true;
+		}
+	}
+	let disabled = words(ctx, MiscKey::ZshDisabledFuncs)?;
+	let mut funcs = table_names(ctx, Ht::Func)?;
+	funcs.sort();
+	for f in funcs {
+		if pat.matches(&f)
+			&& !disabled.contains(&f)
+			&& let Some(r) = ctx.function(&f)?
+		{
+			print_func(ctx, &f, &r, printflags, expand, out)?;
+			any = true;
+		}
+	}
+	for b in builtin_names(ctx)? {
+		if pat.matches(&b) && is_builtin(ctx, &b)? {
+			print_builtin(&b, printflags, out);
+			any = true;
+		}
+	}
+	Ok(any)
+}
+
+/// zsh `bin_whence`'s loop body for one name: what it finds goes to
+/// `out`, and `informed`, the builtin's own across all its names, is set
+/// when it finds something. Whether the name makes the status 1.
 fn whence_one(
 	ctx: &mut Ctx<'_, '_>,
 	ops: &Ops,
 	name: &[u8],
 	how: WhenceHow,
+	informed: &mut bool,
 	out: &mut Vec<u8>,
 ) -> Result<bool, Need> {
 	let WhenceHow { printflags, expand, .. } = how;
 	let all = ops.isset(b'a');
-	let mut informed = false;
-	if !ops.isset(b'p') {
-		if let Some(a) = get_alias(ctx, name, false)? {
+	if !ops.isset(b'p') && !how.matched {
+		if let Some(a) = enabled_alias(ctx, name, false)? {
 			print_alias(ctx, &a, how.aliasflags, out)?;
-			informed = true;
+			*informed = true;
 			if !all {
-				return Ok(true);
+				return Ok(false);
 			}
 		}
 		if let Some(dot) = name.rfind_byte(b'.')
 			&& dot > 0
 			&& dot + 1 < name.len()
-			&& let Some(a) = get_alias(ctx, tail(name, dot + 1), true)?
+			&& let Some(a) = enabled_alias(ctx, tail(name, dot + 1), true)?
 		{
 			print_alias(ctx, &a, printflags, out)?;
-			informed = true;
+			*informed = true;
 			if !all {
-				return Ok(true);
+				return Ok(false);
 			}
 		}
-		let reserved = word_list(RESWDS).any(|w| w == name)
-			&& !words(ctx, MiscKey::ZshDisabledReswords)?
-				.iter()
-				.any(|w| w == name);
-		if reserved {
-			out.extend_from_slice(name);
-			out.extend_from_slice(if printflags & WHENCE_WORD != 0 {
-				b": reserved\n".as_slice()
-			} else if printflags & WHENCE_CSH != 0 {
-				b": shell reserved word\n"
-			} else if printflags & WHENCE_VERBOSE != 0 {
-				b" is a reserved word\n"
-			} else {
-				b"\n"
-			});
-			informed = true;
+		if is_reswd(ctx, name)? {
+			print_reswd(name, printflags, out);
+			*informed = true;
 			if !all {
-				return Ok(true);
+				return Ok(false);
 			}
 		}
 		if !words(ctx, MiscKey::ZshDisabledFuncs)?
@@ -1616,23 +1745,27 @@ fn whence_one(
 			&& let Some(r) = ctx.function(name)?
 		{
 			print_func(ctx, name, &r, printflags, expand, out)?;
-			informed = true;
+			*informed = true;
 			if !all {
-				return Ok(true);
+				return Ok(false);
 			}
 		}
 		if is_builtin(ctx, name)? {
 			print_builtin(name, printflags, out);
-			informed = true;
+			*informed = true;
 			if !all {
-				return Ok(true);
+				return Ok(false);
 			}
 		}
-		if let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(name)))? {
+		// Only an entry `hash NAME=PATH` made (zsh `HASHED`): the entry a
+		// search made is the external command [`findcmd`] reports below.
+		if let Some(Record::CmdHash { path, hits }) = ctx.record(Key::CmdHash(BStr::new(name)))?
+			&& hits & Record::CMD_PINNED != 0
+		{
 			print_cmd(ctx, name, &path, true, printflags, out)?;
-			informed = true;
+			*informed = true;
 			if !all {
-				return Ok(true);
+				return Ok(false);
 			}
 		}
 	}
@@ -1641,7 +1774,8 @@ fn whence_one(
 	let cs = charset(ctx)?;
 	let rc = isset(ctx, ZshOpt::Rcquotes)?;
 	let mut found: Vec<BString> = Vec::new();
-	if all && name.first() != Some(&b'/') {
+	let all_path = all && name.first() != Some(&b'/');
+	if all_path {
 		let path = ctx.search_scalar(b"PATH")?.unwrap_or_default();
 		let separator = crate::bash::vm::probe::path_separator(ctx.k.engine.config().platform);
 		for dir in path.split(|&c| c == separator) {
@@ -1650,15 +1784,15 @@ fn whence_one(
 			} else {
 				[dir, b"/", name].concat().into()
 			};
-			let abs = crate::bash::vm::probe::absolute(&ctx.vp.cwd, &full);
-			if ctx.probe(Probe::Access { path: abs, mode: 4 })? == ProbeResult::Ok(true) {
+			if iscom(ctx, &full)? {
 				found.push(full);
 			}
 		}
 	} else if defpath && is_builtin(ctx, name)? {
 		// `command -p[vV]` shows a builtin before an external command.
 		print_builtin(name, printflags, out);
-		return Ok(true);
+		*informed = true;
+		return Ok(false);
 	} else if let Some(p) = findcmd(ctx, name, defpath)? {
 		found.push(p);
 	}
@@ -1679,9 +1813,16 @@ fn whence_one(
 			}
 			out.push(b'\n');
 		}
-		informed = true;
+		*informed = true;
 	}
-	if !informed && (wd || v || csh) {
+	// zsh: under `-a` a name is reported, and sets the status, only while
+	// no name so far found anything; otherwise whenever its search failed.
+	let missed = if all_path {
+		!*informed
+	} else {
+		found.is_empty()
+	};
+	if missed && (wd || v || csh) {
 		out.extend_from_slice(name);
 		out.extend_from_slice(if wd {
 			b": none\n".as_slice()
@@ -1689,7 +1830,7 @@ fn whence_one(
 			b" not found\n"
 		});
 	}
-	Ok(informed)
+	Ok(missed && (!all_path || wd || v || csh))
 }
 
 /// zsh `print_if_link`: for an absolute `s`, ` -> ` and where it leads:
@@ -1827,40 +1968,52 @@ pub fn whence(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 		};
 		aliasflags = if verbose { WHENCE_VERBOSE } else { LIST };
 	}
-	let how = WhenceHow { printflags, aliasflags, expand, verbose, command };
+	let mut how = WhenceHow { printflags, aliasflags, expand, verbose, command, matched: false };
 	let mut out = Vec::new();
 	let mut returnval = 0;
 	let mut informed = false;
 	let names: Vec<BString> = if ops.isset(b'm') {
+		// zsh `cmdnamtab->filltable`: every command of `$PATH` goes in the
+		// command table first, where the patterns find it.
+		if let Err(d) = zx(ctx, crate::bash::vm::zsh::specials::fill_cmdnamtab)? {
+			ctx.diag(d);
+			return done(1);
+		}
+		let all = ops.isset(b'a');
 		let mut names = Vec::new();
 		for p in args {
-			let Some(pat) = pattern_arg(ctx, p)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, p)? else {
 				returnval = 1;
 				continue;
 			};
-			let mut cands: Vec<BString> = aliases(ctx, false)?.into_iter().map(|a| a.name).collect();
-			cands.extend(word_list(RESWDS).map(BString::from));
-			cands.extend(table_names(ctx, Ht::Func)?);
-			for i in IntrinsicId::iter().filter(|i| i.available_in(Dialect::Zsh)) {
-				// A module builtin exists while its module provides it or a
-				// stub names it.
-				if super::zsh_module::builtin_state(ctx.cx.store, ctx.vp, i)?.is_some() {
-					cands.push(BString::from(<&str>::from(i)));
+			if !ops.isset(b'p') && whence_internal(ctx, &pat, printflags, expand, &mut out)? {
+				informed = true;
+			}
+			// The command table: with `-a` the names go on to the path
+			// search below (zsh `fetchcmdnamnode`).
+			for (n, path, pinned) in hashed(ctx)? {
+				if !pat.matches(&n) {
+					continue;
+				}
+				informed = true;
+				if all {
+					names.push(n);
+				} else {
+					print_cmd(ctx, &n, &path, pinned, printflags, &mut out)?;
 				}
 			}
-			cands.extend(table_names(ctx, Ht::Cmd)?);
-			cands.sort();
-			cands.dedup();
-			names.extend(cands.into_iter().filter(|n| pat.matches(n)));
 		}
+		if !all {
+			ctx.out(&out);
+			return done(i32::from(returnval != 0 || !informed));
+		}
+		how.matched = true;
 		names
 	} else {
 		args.to_vec()
 	};
 	for n in &names {
-		if whence_one(ctx, ops, n, how, &mut out)? {
-			informed = true;
-		} else {
+		if whence_one(ctx, ops, n, how, &mut informed, &mut out)? {
 			returnval = 1;
 		}
 	}
@@ -1883,14 +2036,7 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	} else if ops.isset(b'a') {
 		(MiscKey::ZshDisabledAliases, table_names(ctx, Ht::Alias)?)
 	} else {
-		let mut b: Vec<BString> = word_list(PREFIXES).map(BString::from).collect();
-		for i in IntrinsicId::iter().filter(|i| i.available_in(Dialect::Zsh)) {
-			if super::zsh_module::builtin_state(ctx.cx.store, ctx.vp, i)?.is_some() {
-				b.push(BString::from(<&str>::from(i)));
-			}
-		}
-		b.sort();
-		(MiscKey::DisabledBuiltins, b)
+		(MiscKey::DisabledBuiltins, builtin_names(ctx)?)
 	};
 	let mut disabled = words(ctx, key)?;
 	if args.is_empty() {
@@ -1916,7 +2062,7 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	if ops.isset(b'm') {
 		let mut matched = 0;
 		for p in args {
-			let Some(pat) = pattern_arg(ctx, p)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, p)? else {
 				returnval = 1;
 				continue;
 			};
