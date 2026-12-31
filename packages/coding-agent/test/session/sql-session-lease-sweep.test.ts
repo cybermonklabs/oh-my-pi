@@ -267,7 +267,7 @@ describe("the sweep of expired lease rows", () => {
 				try {
 					await leaseRow(db, "stale-2d", 2 * DAY_MS);
 					const beats = () =>
-						sent.filter(statement => /^UPDATE \S+ SET heartbeat_at = /.test(statement.sql)).length;
+						sent.filter(statement => /UPDATE \S+ SET heartbeat_at = /.test(statement.sql)).length;
 					await until(() => beats() > 5, 10_000, { what: "six heartbeats" });
 					const attempts = sent.filter(statement => statement.values.includes(MARKER)).length;
 					expect(attempts).toBe(0);
