@@ -5092,7 +5092,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							this.#client.transaction(async transaction => {
 								held = false;
 								// MySQL's lock read waits for the table's metadata lock at most what is left of the bound.
-								const [row] = (await (this.#mysqlLocks === "mysql" && lease.lockWithin
+								const [row] = (await (false && lease.lockWithin
 									? run(
 											transaction,
 											lease.lockWithin(Math.max(0, deadline - performance.now()) / 1000),
