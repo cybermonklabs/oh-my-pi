@@ -914,8 +914,28 @@ interface LeaseQueries {
 	 * for an `INSERT`. Unset on PostgreSQL.
 	 */
 	insertWithin: ((seconds: number) => Statement) | undefined;
+	/**
+	 * MySQL's claim `lock` (see {@link nowait}), whose wait for the lease table's metadata lock ends after `seconds`
+	 * (rounded up to a whole second, at least one) for that statement alone (`SET_VAR(lock_wait_timeout = …)`, errno
+	 * 1205 when it ends). MySQL's `NOWAIT` refuses a row lock at once but waits for a metadata lock as long as the
+	 * server's `lock_wait_timeout` (a year by default): behind a `LOCK TABLES … WRITE` or DDL queued behind a holder's
+	 * write in flight, a claim waited until that lock was let go (8 s against an acquire's 3 s wait, measured on MySQL
+	 * 8.4). MariaDB's `NOWAIT` refuses that wait at once too (measured on MariaDB 11.8). Unset on PostgreSQL.
+	 */
+	lockWithin: ((seconds: number) => Statement) | undefined;
 	/** The holder of `@sid`'s lease and whether its heartbeat expired. */
 	probe: Statement;
+	/**
+	 * MySQL and MariaDB: the session setting under which the server ends a statement once it has run `@limit`, a wait
+	 * for a lock on the lease table included (MySQL 8's `max_execution_time`, a `SELECT`'s bound in milliseconds;
+	 * MariaDB's `max_statement_time`, in seconds), `value` turning milliseconds into its unit, and `reset`, which sets
+	 * it back to the server's default. An acquire's holder lookup sets it on a connection it holds alone to what is
+	 * left of its wait, sends `probe`, and resets it before the connection goes back to the pool. The bound is a bound
+	 * value, not part of the text: each text is one prepared statement on a connection for as long as the connection
+	 * lives, and the server's `max_prepared_stmt_count` counts every connection's, so a bound in the text would leave a
+	 * new one for each time left. Unset on PostgreSQL, whose lookup sets `statement_timeout` in its own read transaction.
+	 */
+	probeLimit: Record<MysqlLockForm, { set: Statement; value: (ms: number) => number; reset: string }> | undefined;
 	/**
 	 * The sweep of expired leases' marker row `@sid` ({@link LEASE_SWEEP_MARKER}), taken for `@holder`:
 	 * on PostgreSQL inserted, or taken over only when its heartbeat is over {@link LEASE_SWEEP_INTERVAL_MS}
@@ -1349,6 +1369,18 @@ function isLockTimeoutError(error: unknown): boolean {
 }
 
 /**
+ * The server ended a statement at the bound the store set for it, a wait for a lock included: PostgreSQL's
+ * `statement_timeout` (SQLSTATE 57014, `query_canceled`), MySQL's `max_execution_time` (errno 3024,
+ * `ER_QUERY_TIMEOUT`) and MariaDB's `max_statement_time` (errno 1969, `ER_STATEMENT_TIMEOUT`). Measured on
+ * PostgreSQL 16 and MySQL 8.4 behind a held `LOCK TABLE` and `LOCK TABLES ... WRITE`.
+ */
+function isStatementBoundEnd(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === "57014" || errno === 3024 || errno === 1969;
+}
+
+/**
  * Run `attempt`, one whole transaction that takes a lease lock with a MySQL
  * or MariaDB `NOWAIT` read, again from its start while a lock wait is
  * refused, until `boundMs` passed; the last refusal is thrown then. A
@@ -1418,10 +1450,62 @@ function withinBound(work: Promise<void>, ms: number): Promise<"done" | "timeout
 	);
 	return promise;
 }
+
+/** What {@link beforeDeadline} answers when the deadline passed first. */
+const PAST_DEADLINE = Symbol("past deadline");
+
+/**
+ * `work`'s value when it comes before `deadline` (a `performance.now()` time), else {@link PAST_DEADLINE} once the
+ * deadline has passed. `work` runs on: `late` gets its value when it comes after all (a reserved connection, given
+ * back before anything is sent on it), and a rejection after the deadline is dropped. A rejection before it is
+ * thrown. The timer never keeps the process alive.
+ */
+async function beforeDeadline<T>(
+	work: Promise<T>,
+	deadline: number,
+	late: (value: T) => unknown,
+): Promise<T | typeof PAST_DEADLINE> {
+	const passed = Promise.withResolvers<typeof PAST_DEADLINE>();
+	const timer = setTimeout(() => passed.resolve(PAST_DEADLINE), Math.max(0, deadline - performance.now()));
+	timer.unref();
+	try {
+		const first = await Promise.race([work, passed.promise]);
+		if (first !== PAST_DEADLINE && performance.now() < deadline) return first;
+		void work.then(value => late(value)).catch(() => undefined);
+		return PAST_DEADLINE;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * An acquire's wait ended before its holder lookup was sent: the lookup is not sent, and the claim is refused. Never
+ * leaves the store.
+ */
+class LeaseWaitOver extends Error {
+	constructor() {
+		super("SqlSessionStorage: an acquire's wait ended before its holder lookup was sent");
+	}
+}
+
+/**
+ * `statement_timeout` for the rest of a PostgreSQL transaction, `@ms` milliseconds as text. The bound is a bound
+ * value, so every bound sends one text: a text is one prepared statement on its connection while the connection lives.
+ */
+const PG_LOCAL_STATEMENT_TIMEOUT = statement(
+	"postgres",
+	"SELECT pg_catalog.set_config('statement_timeout', @ms, true)",
+);
 /** Bytes of a session's head a claim reads to check that the path still holds that session. */
 const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
 /** How often a claim waiting for another holder's lease reads that lease again. */
 const LEASE_WAIT_POLL_MS = 1000;
+/**
+ * The least time a claim's read of its lease row gets after its lock wait ran out an acquire's wait (see
+ * `#claimLockedOut`): a read by primary key, which answers in milliseconds unless a lock on the lease table (DDL,
+ * `LOCK TABLE`) or a full pool holds it, and which tells whether the lock was this store's own.
+ */
+const LEASE_LOCKED_OUT_LOOKUP_MS = 1000;
 /** How often a SQLite claim tries a lock another process holds again, within {@link SQLITE_CLAIM_RELEASE_WINDOW_MS}. */
 const SQLITE_CLAIM_RETRY_MS = 5;
 /** How often a write waiting for its claim's heartbeat to be confirmed again looks. */
@@ -3273,10 +3357,32 @@ function buildLeaseQueries(
 							`INSERT INTO ${leases} (${columns}) VALUES (${values})`,
 					)
 			: undefined,
+		// The optimizer hint goes right after SELECT, so it is put in front of the lock read's columns.
+		lockWithin: mysql
+			? seconds =>
+					sql(
+						`SELECT /*+ SET_VAR(lock_wait_timeout = ${Math.max(1, Math.ceil(seconds))}) */` +
+							`${lockRow.slice("SELECT".length)} FOR UPDATE NOWAIT`,
+					)
+			: undefined,
 		probe: sql(
 			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale, holder, ` +
 				`CASE WHEN ${swept} THEN 1 ELSE 0 END AS swept FROM ${leases} WHERE session_id = @sid`,
 		),
+		probeLimit: mysql
+			? {
+					mysql: {
+						set: sql("SET SESSION max_execution_time = @limit"),
+						value: ms => ms,
+						reset: "SET SESSION max_execution_time = DEFAULT",
+					},
+					mariadb: {
+						set: sql("SET SESSION max_statement_time = @limit"),
+						value: ms => ms / 1000,
+						reset: "SET SESSION max_statement_time = DEFAULT",
+					},
+				}
+			: undefined,
 		sweepMarker: mysql
 			? sql(
 					`SELECT CASE WHEN ${sweepDue("heartbeat_at")} THEN 1 ELSE 0 END AS due FROM ${leases} ` +
@@ -4127,6 +4233,12 @@ interface LeaseClaim {
 	confirming: Promise<void> | undefined;
 	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
+	/**
+	 * An acquire's deadline (a `performance.now()` time), when the claim was made for an acquire that waits: its first
+	 * claim statement's read of the lease row after a lock wait that ran out ends by then (see `#claimLockedOut`).
+	 * The first statement takes it and clears it, so a later run of the statement (a write's) reads the row unbounded.
+	 */
+	lookupBy: number | undefined;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
 	readonly lock: SqliteLock | undefined;
 	/** The release of this session's previous claim, in flight when this one was made: its delete lands first. */
@@ -4462,13 +4574,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Register a claim of `sessionId` at `file` and start its claim statement
 	 * unless this store already claimed the session; `null` when a SQLite
 	 * claim's OS lock is held by another process. `onLost` is called when the
-	 * claim is found lost, at once when it already is.
+	 * claim is found lost, at once when it already is. `lookupBy` is an
+	 * acquire's deadline, which a new claim's first statement keeps its read of
+	 * the lease row within (see {@link LeaseClaim.lookupBy}).
 	 */
 	claim(
 		sessionId: string,
 		file: string,
 		onLost: (() => void) | undefined,
 		lockBoundMs = LEASE_CLAIM_LOCK_BOUND_MS,
+		lookupBy?: number,
 	): LeaseClaim | null {
 		const leaseId = sessionLeaseId(file) ?? sessionId;
 		let claim = this.#leases.get(leaseId);
@@ -4493,6 +4608,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lapsed: false,
 				confirming: undefined,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
+				lookupBy,
 				lock,
 				after: this.#releases.get(leaseId),
 				listeners: new Set(),
@@ -4541,7 +4657,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim, and one whose statement fails for another reason (the database is
 	 * unreachable), refuses no session, as a file claim that cannot be probed
 	 * refuses none: it stays unanswered, the first write under it runs the
-	 * statement again, and no write goes out before that succeeds.
+	 * statement again, and no write goes out before that succeeds. The read
+	 * of a holder's lease after a refused claim is inside `waitMs` too, the
+	 * wait for a connection of the store's pool included: none once the wait
+	 * has passed, and the server ends one that waits for a lock on the lease
+	 * table when it passes, which refuses the claim.
 	 */
 	async acquire(
 		sessionId: string,
@@ -4562,7 +4682,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		for (;;) {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
-			const claim = this.claim(sessionId, file, options.onLost, lockBound);
+			// With a wait, the claim's read of the lease row after a lock wait that ran out ends with the wait too.
+			const lookupBy = options.waitMs === undefined ? undefined : deadline;
+			const claim = this.claim(sessionId, file, options.onLost, lockBound, lookupBy);
 			if (!claim) {
 				// Only a SQLite claim's OS lock refuses here: another process holds it, and may be letting it go.
 				const left = lockDeadline - performance.now();
@@ -4583,9 +4705,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.release(claim, file, options.onLost, settle);
 			await this.#releases.get(claim.sessionId);
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return refuse();
+			// The holder lookup is part of the wait: none once the wait is over, none once it ended while the lookup
+			// waited for a connection, and the server ends one that is still waiting (behind a lock on the lease
+			// table) when what was left of the wait runs out.
+			if (deadline - performance.now() <= 0) return refuse();
 			let holder: LeaseProbeRow | undefined;
 			try {
-				holder = (await this.#probeLease(claim.sessionId))[0];
+				const rows = await this.#probeLeaseWithin(claim.sessionId, deadline);
+				if (!rows) return refuse();
+				holder = rows[0];
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not read a session lease", {
 					sessionId,
@@ -4919,10 +5047,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}, and `until`): a claim that waited that long behind
 	 * another transaction (the holder's write in flight) is refused, the
 	 * session held by that process, unless the row names this holder (see
-	 * {@link #claimLockedOut}).
+	 * {@link #claimLockedOut}), whose read of the row ends by the claim's
+	 * `lookupBy` when the statement is the claim's first.
 	 */
 	async #runClaim(claim: LeaseClaim, until: number): Promise<boolean> {
 		const deadline = Math.min(performance.now() + claim.lockBoundMs, until);
+		const { lookupBy } = claim;
+		claim.lookupBy = undefined;
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		await claim.after;
@@ -4950,16 +5081,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The session's advisory lock was busy at each try until the claim's bound ran out: another claim of the
 				// session in flight, or a write made without its claim (one a process that died left open on the server,
 				// say) holds it. That is lock contention, as a lock timeout on the row is.
-				if (!answer) return await this.#claimLockedOut(claim, new Error(SESSION_LOCK_BUSY));
+				if (!answer) return await this.#claimLockedOut(claim, new Error(SESSION_LOCK_BUSY), lookupBy);
 				({ sentAt, wrote: held } = answer);
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {
-						// A refused lock read throws the transaction away and runs it again within the claim's bound.
-						await retryLockRefusals(Math.min(claim.lockBoundMs, until - performance.now()), deadline =>
+						// A refused lock read throws the transaction away and runs it again within what is left of the
+						// claim's bound, which a slow read of a path's header may have used up: then it tries once.
+						await retryLockRefusals(deadline - performance.now(), deadline =>
 							this.#client.transaction(async transaction => {
 								held = false;
-								const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
+								// MySQL's lock read waits for the table's metadata lock at most what is left of the bound.
+								const [row] = (await (this.#mysqlLocks === "mysql" && lease.lockWithin
+									? run(
+											transaction,
+											lease.lockWithin(Math.max(0, deadline - performance.now()) / 1000),
+											values,
+										)
+									: this.#lockingRead(transaction, "lock", values))) as LeaseLockRow[];
 								if (row && row.holder !== this.#holder && rowNumber(row.stale) !== 1) return;
 								// MariaDB's insert waits at most what is left of the bound.
 								const insert =
@@ -4984,7 +5123,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} catch (err) {
 			if (!isLockTimeoutError(err)) throw err;
 			// Another transaction holds the lease row (or the session's lock) for longer than a claim waits.
-			return this.#claimLockedOut(claim, err);
+			return this.#claimLockedOut(claim, err, lookupBy);
 		}
 		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 		return held;
@@ -5031,10 +5170,37 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link OwnLeaseLocked}) until its statement, which the next write runs again, takes the lock that such a write
 	 * holds. A row that cannot be read leaves it unanswered too. A row the sweep may delete, another holder's row, and no
 	 * row refuse it as contention (`lockedOut`).
+	 *
+	 * With `lookupBy` (an acquire's deadline, a `performance.now()` time), the read ends by then, or
+	 * {@link LEASE_LOCKED_OUT_LOOKUP_MS} from now when that is later: the claim's lock wait ran out the acquire's wait,
+	 * and a read held behind a lock on the lease table (DDL, `LOCK TABLE`) or a full pool would hold the acquire past it.
+	 * A read that the bound ends (see {@link #probeLeaseWithin}) refuses the claim as contention: a lock held the
+	 * session for the whole wait, and its holder cannot be named in time.
 	 */
-	async #claimLockedOut(claim: LeaseClaim, cause: unknown): Promise<boolean> {
+	async #claimLockedOut(claim: LeaseClaim, cause: unknown, lookupBy?: number): Promise<boolean> {
 		logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
-		const [row] = await this.#probeLease(claim.sessionId);
+		let row: LeaseProbeRow | undefined;
+		if (lookupBy === undefined) {
+			[row] = await this.#probeLease(claim.sessionId);
+		} else {
+			let rows: LeaseProbeRow[] | undefined;
+			try {
+				rows = await this.#probeLeaseWithin(
+					claim.sessionId,
+					Math.max(lookupBy, performance.now() + LEASE_LOCKED_OUT_LOOKUP_MS),
+				);
+			} catch (err) {
+				if (!isStatementBoundEnd(err)) throw err;
+			}
+			if (!rows) {
+				logger.debug("SqlSessionStorage refuses a claim whose lease row it could not read within the wait", {
+					sessionId: claim.sessionId,
+				});
+				claim.lockedOut = true;
+				return false;
+			}
+			row = rows[0];
+		}
 		if (row?.holder === this.#holder && rowNumber(row.swept) !== 1) throw new OwnLeaseLocked(cause);
 		claim.lockedOut = true;
 		return false;
@@ -5272,10 +5438,89 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return lease.nowait[this.#mysqlLocks];
 	}
 
+	/** The holder of `sessionId`'s lease. */
 	#probeLease(sessionId: string): Promise<LeaseProbeRow[]> {
 		const lease = this.#q.lease;
 		if (!lease) return Promise.resolve([]);
 		return this.#readOne("claimHolder", lease.probe, { sid: sessionId }) as Promise<LeaseProbeRow[]>;
+	}
+
+	/**
+	 * The holder of `sessionId`'s lease, read by `deadline` (a `performance.now()` time), the wait for a connection
+	 * included: `undefined` when the deadline passed before the read was sent. Nothing is sent after it: a connection
+	 * the pool hands over later goes back to the pool (on PostgreSQL once the read transaction it opened has rolled
+	 * back, the read unsent). The server ends a read that runs past the deadline, a wait for a lock on the lease table
+	 * included, and it rejects ({@link isStatementBoundEnd}). Its bound is what is left once the connection is the
+	 * store's: on PostgreSQL `statement_timeout` in the read's own transaction; on MySQL and MariaDB the session's bound
+	 * ({@link LeaseQueries.probeLimit}) on a connection the read holds alone, set back to the server's default before
+	 * the connection goes back to the pool, and the connection closed when that fails. A MySQL client without
+	 * `reserve()` reads in one `transaction()`, and sets the bound back inside it.
+	 */
+	async #probeLeaseWithin(sessionId: string, deadline: number): Promise<LeaseProbeRow[] | undefined> {
+		const lease = this.#q.lease;
+		if (!lease) return [];
+		const values = { sid: sessionId };
+		if (this.#adapter === "postgres") {
+			try {
+				const rows = await beforeDeadline(
+					this.#postgres("claimHolder", "read", async transaction => {
+						const left = deadline - performance.now();
+						if (left <= 0) throw new LeaseWaitOver();
+						await run(transaction, PG_LOCAL_STATEMENT_TIMEOUT, { ms: String(Math.ceil(left)) });
+						return run(transaction, lease.probe, values);
+					}),
+					deadline,
+					() => undefined,
+				);
+				return rows === PAST_DEADLINE ? undefined : (rows as LeaseProbeRow[]);
+			} catch (err) {
+				if (err instanceof LeaseWaitOver) return undefined;
+				throw err;
+			}
+		}
+		const limit = this.#mysqlLocks ? lease.probeLimit?.[this.#mysqlLocks] : undefined;
+		if (!limit) {
+			throw new Error("SqlSessionStorage: a MySQL lease lookup before start-up found how the server bounds one");
+		}
+		const reserving = this.#client.reserve?.();
+		if (reserving) {
+			const connection = await beforeDeadline(reserving, deadline, late => late.release());
+			if (connection === PAST_DEADLINE) return undefined;
+			// Whether the connection's bound is the server's default, so the connection may go back to the pool.
+			let settled = true;
+			try {
+				const left = deadline - performance.now();
+				if (left <= 0) return undefined;
+				settled = false;
+				await run(connection, limit.set, { limit: limit.value(Math.ceil(left)) });
+				try {
+					return (await run(connection, lease.probe, values)) as LeaseProbeRow[];
+				} finally {
+					await connection.unsafe(limit.reset);
+					settled = true;
+				}
+			} finally {
+				if (settled) await connection.release();
+				else await Promise.resolve(connection.close()).catch(() => undefined);
+			}
+		}
+		let rows: LeaseProbeRow[] | undefined;
+		const opened = Promise.withResolvers<void>();
+		const transaction = this.#client.transaction(async executor => {
+			opened.resolve();
+			const left = deadline - performance.now();
+			if (left <= 0) return;
+			await run(executor, limit.set, { limit: limit.value(Math.ceil(left)) });
+			try {
+				rows = (await run(executor, lease.probe, values)) as LeaseProbeRow[];
+			} finally {
+				await executor.unsafe(limit.reset);
+			}
+		});
+		transaction.catch((err: unknown) => opened.reject(err));
+		if ((await beforeDeadline(opened.promise, deadline, () => undefined)) === PAST_DEADLINE) return undefined;
+		await transaction;
+		return rows;
 	}
 
 	/**
