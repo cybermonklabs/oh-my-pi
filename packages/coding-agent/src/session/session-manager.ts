@@ -5379,9 +5379,8 @@ export class SessionManager {
 		if (this.#sameTitle(own, stored)) return;
 		const ownUser = this.#titleSource === "user";
 		const storedUser = stored.source === "user";
-		if (ownUser && !storedUser) return;
 		const ownChanged = !this.#sameTitle(own, base);
-		if (ownChanged && ownUser === storedUser && stored.updatedAt <= own.updatedAt) return;
+		if (ownChanged && stored.updatedAt <= own.updatedAt) return;
 		this.#sessionName = stored.title;
 		this.#titleSource = stored.source;
 		this.#titleUpdatedAt = stored.updatedAt;
