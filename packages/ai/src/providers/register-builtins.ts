@@ -7,6 +7,7 @@ import * as AIError from "../error";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
 import { type AbortSourceTracker, createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream as EventStreamImpl } from "../utils/event-stream";
+import type { SendPolicy } from "../utils/send-policy";
 import {
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
@@ -18,10 +19,12 @@ import {
 import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
 
+/** A provider's stream entry; `policy` is a guarded request's send policy, which a provider that picks a socket reads. */
 type ProviderStream<TApi extends Api> = (
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi>,
+	policy?: SendPolicy,
 ) => AsyncIterable<AssistantMessageEvent>;
 
 let cursorStreamOverride: typeof CursorProvider.streamCursor | undefined;
@@ -226,8 +229,8 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 	load: () => Promise<TModule>,
 	pick: (mod: TModule) => ProviderStream<TApi>,
 	limits?: StreamLimits,
-): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
-	return (model, context, options) => {
+): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>, policy?: SendPolicy) => EventStreamImpl {
+	return (model, context, options, policy) => {
 		const outer = new EventStreamImpl();
 		const streamOptions: OptionsForApi<TApi> = options ?? {};
 
@@ -237,7 +240,7 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 				const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
 				// The shared watchdog bounds the provider's silence: a request kept back at a dispatch hold is our own wait.
 				onRequestHeld(abortTracker.requestSignal, wait => void outer.trackLocalWork(wait).catch(() => {}));
-				const inner = pick(mod)(model, context, providerOptions);
+				const inner = pick(mod)(model, context, providerOptions, policy);
 				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
 			})
 			.catch(error => {
