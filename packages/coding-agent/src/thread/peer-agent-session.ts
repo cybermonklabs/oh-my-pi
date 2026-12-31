@@ -6,8 +6,9 @@
  * by the `"agent-session"` codec. Every synchronous member is a `callSync` to
  * the main thread's bridge, which answers from its local session or its
  * `RemoteAgentSession` mirror; commands go to main asynchronously and main
- * routes them to the home thread. `subscribe`/`subscribeRunState` keep one
- * main-side forwarding subscription each, shared by every local listener.
+ * routes them to the home thread. `subscribe`, `subscribeRunState` and
+ * `subscribeWakeState` keep one main-side forwarding subscription each, shared
+ * by every local listener.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -80,8 +81,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 	readonly sessionManager: AgentSessionManagerHandle;
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
+	readonly #wakeStateListeners = new Set<() => void>();
 	#unsubscribe: (() => void) | undefined;
 	#unsubscribeRunState: (() => void) | undefined;
+	#unsubscribeWakeState: (() => void) | undefined;
 
 	/** Use {@link peerAgentSession}; direct construction breaks identity. */
 	constructor(key: string, home: ThreadId) {
@@ -125,6 +128,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	get ircWakesPending(): boolean {
 		return this.#field("ircWakesPending");
+	}
+
+	ircWakesPendingNow(): Promise<boolean> {
+		return mainBridge().remote.call("ircWakesPendingNow", this);
 	}
 
 	get hasPendingWake(): boolean {
@@ -216,6 +223,21 @@ export class PeerAgentSession implements AgentSessionHandle {
 		};
 	}
 
+	subscribeWakeState(listener: () => void): () => void {
+		this.#wakeStateListeners.add(listener);
+		if (!this.#unsubscribeWakeState) {
+			this.#unsubscribeWakeState = mainBridge().remote.callSync("subscribeWakeState", this, () =>
+				this.#dispatchWakeState(),
+			);
+		}
+		return () => {
+			if (!this.#wakeStateListeners.delete(listener) || this.#wakeStateListeners.size > 0) return;
+			const unsubscribe = this.#unsubscribeWakeState;
+			this.#unsubscribeWakeState = undefined;
+			unsubscribe?.();
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return mainBridge().remote.call("deliverIrcMessage", this, msg);
 	}
@@ -291,6 +313,20 @@ export class PeerAgentSession implements AgentSessionHandle {
 				listener(state);
 			} catch (error) {
 				logger.warn("PeerAgentSession run-state listener threw", {
+					key: this.instanceKey,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	#dispatchWakeState(): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
+		for (const listener of [...this.#wakeStateListeners]) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("PeerAgentSession wake-state listener threw", {
 					key: this.instanceKey,
 					error: error instanceof Error ? error.message : String(error),
 				});
