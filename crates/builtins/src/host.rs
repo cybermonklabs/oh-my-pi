@@ -3595,6 +3595,13 @@ impl Read for Stdin {
 		if self.cancel.fired() {
 			return Err(omp_vfs::cancelled());
 		}
+		// A zero-byte read returns 0 at once, as read(2) does on a pipe,
+		// terminal or file: no readiness wait (one lasts until input comes),
+		// and no zero-byte `ReadFile`, which on an empty Windows pipe waits
+		// for data too.
+		if buf.is_empty() {
+			return Ok(0);
+		}
 		#[cfg(unix)]
 		if let Some(fd) = self.fd {
 			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
@@ -3603,7 +3610,6 @@ impl Read for Stdin {
 		}
 		#[cfg(windows)]
 		if self.pipe
-			&& !buf.is_empty()
 			&& let OpenFile::File(file) = &self.file
 		{
 			omp_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
@@ -6937,6 +6943,65 @@ mod testing {
 			.map(|dir| runner.cwd.join(dir).join(name))
 			.find(|candidate| candidate.is_file())
 			.ok_or_else(not_found)
+	}
+
+	/// The read end of `pipe` as a file.
+	#[cfg(any(unix, windows))]
+	fn pipe_file(pipe: std::io::PipeReader) -> std::fs::File {
+		#[cfg(unix)]
+		return std::os::fd::OwnedFd::from(pipe).into();
+		#[cfg(windows)]
+		return std::os::windows::io::OwnedHandle::from(pipe).into();
+	}
+
+	/// A zero-byte read of fd 0 returns 0 at once, as read(2) does: on a pipe
+	/// with no data whose writer is open, a closed pipe, a file and the
+	/// terminal (the console on Windows). Each read runs on a thread of its
+	/// own, so one that waits fails the row instead of hanging it. (The join
+	/// check builds fd 0 as the join's own `Stdin` construction does.)
+	#[cfg(any(unix, windows))]
+	#[test]
+	fn a_zero_byte_read_of_stdin_returns_at_once() {
+		fn zero_read(what: &str, file: std::fs::File) {
+			let cancel = CommandCancel {
+				flag:     Arc::new(AtomicBool::new(false)),
+				token:    None,
+				silences: true,
+			};
+			let file = OpenFile::from(file);
+			let mut stdin = Stdin {
+				fd: super::pollable_fd(&file),
+				pipe: super::is_pipe_file(&file),
+				file,
+				cancel,
+			};
+			let (done, result) = std::sync::mpsc::sync_channel(1);
+			std::thread::spawn(move || {
+				let _ = done.send(stdin.read(&mut []).map_err(|error| error.to_string()));
+			});
+			let read = result.recv_timeout(std::time::Duration::from_secs(3));
+			assert_eq!(read, Ok(Ok(0)), "a zero-byte read of {what}");
+		}
+		let (open, _writer) = std::io::pipe().expect("open pipe");
+		zero_read("a pipe with no data whose writer is open", pipe_file(open));
+		let (closed, writer) = std::io::pipe().expect("closed pipe");
+		drop(writer);
+		zero_read("a closed pipe", pipe_file(closed));
+		let dir = tempfile::tempdir().expect("file fixture");
+		std::fs::write(dir.path().join("input"), b"xyz").expect("write the file");
+		zero_read("a file", std::fs::File::open(dir.path().join("input")).expect("open the file"));
+		#[cfg(unix)]
+		let (terminal, _master) = {
+			let pty = nix::pty::openpty(None, None).expect("a terminal");
+			(std::fs::File::from(pty.slave), pty.master)
+		};
+		#[cfg(windows)]
+		let terminal = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("UNKNOWN: no console input to read on this runner");
+		zero_read("the terminal", terminal);
 	}
 
 	/// An in-memory [`openfile::Stream`]: a cursor over fixed input, or an
