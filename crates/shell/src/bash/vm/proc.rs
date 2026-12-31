@@ -3031,6 +3031,11 @@ pub enum Probe {
 	Access { path: BString, mode: u8 },
 	/// PATH search for a command name over `$PATH` = `path`.
 	Path { name: BString, path: BString },
+	/// zsh's search for a command name over `$PATH` = `path`, after the
+	/// command table's `entry` that a search made
+	/// ([`super::probe::zsh_candidates`]): [`ProbeResult::Path`] as zsh's
+	/// `findcmd` spells it, `None` when no candidate is an executable file.
+	ZshPath { name: BString, path: BString, entry: Option<BString> },
 	/// Whole-file read (`source`); past
 	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
 	/// bytes it answers `Bytes(Err(_))`.
@@ -3458,6 +3463,24 @@ pub struct PathSearch {
 	/// The first regular file that is not executable: bash's
 	/// `FS_EXEC_PREFERRED` finds it when no candidate is executable.
 	pub nonexec:       Option<usize>,
+	/// zsh: which candidates come from a relative `$PATH` element
+	/// ([`super::probe::ZshCand::relative`]); empty when none is.
+	#[serde(default)]
+	pub relative:      Vec<bool>,
+	/// zsh: the command runs this file, found in a relative element; the
+	/// search goes on only for the file to hash (zsh `hashcmd`).
+	#[serde(default)]
+	pub run:           Option<BString>,
+	/// bash: the hash entry for each candidate, with its `HASH_CHKDOT`
+	/// mark ([`super::probe::bash_entries`]); empty for zsh.
+	#[serde(default)]
+	pub entries:       Vec<(BString, bool)>,
+	/// bash `phash_search`: the hash entry whose `./` spellings are the
+	/// candidates ([`super::probe::bash_dotted`]); without an executable
+	/// one the command runs the entry, or searches `$PATH` again
+	/// ([`super::probe::bash_entry_gone`]).
+	#[serde(default)]
+	pub hashed:        Option<BString>,
 }
 
 /// What an `Exec` waits for in `Stage::Await`.

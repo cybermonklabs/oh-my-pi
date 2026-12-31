@@ -504,8 +504,9 @@ pub enum Record {
 		/// The command's path.
 		path: BString,
 		/// Lookups that found it (bash's `hits` column), in the low bits;
-		/// [`Record::CMD_PINNED`] marks zsh's `HASHED` entry. One `u32`,
-		/// so a saved store keeps its layout.
+		/// [`Record::CMD_PINNED`] marks zsh's `HASHED` entry and
+		/// [`Record::CMD_CHKDOT`] bash's `HASH_CHKDOT` one. One `u32`, so a
+		/// saved store keeps its layout.
 		hits: u32,
 	},
 	/// A scalar [`MiscKey`] value.
@@ -519,6 +520,14 @@ pub enum Record {
 }
 
 impl Record {
+	/// The bit of [`Record::CmdHash`]'s `hits` that marks bash's
+	/// `HASH_CHKDOT` entry: its search passed an element of `$PATH` that
+	/// names the working directory (`.`, an empty one) before or where it
+	/// found the file, so a lookup tries `./NAME` first (bash
+	/// `phash_search`).
+	pub const CMD_CHKDOT: u32 = 1 << 30;
+	/// The marks of [`Record::CmdHash`]'s `hits`, above its count.
+	const CMD_MARKS: u32 = Self::CMD_PINNED | Self::CMD_CHKDOT;
 	/// The bit of [`Record::CmdHash`]'s `hits` that marks zsh's `HASHED`
 	/// entry: one `hash NAME=PATH` made, which zsh's `whence -v` reports as
 	/// `NAME is hashed to PATH` and `whence -w` as `NAME: hashed`. An entry
@@ -527,22 +536,22 @@ impl Record {
 	pub const CMD_PINNED: u32 = 1 << 31;
 
 	/// [`Record::CmdHash`]'s `hits` after one more lookup: the count goes
-	/// up to its largest value and stops, and the mark stays.
+	/// up to its largest value and stops, and the marks stay.
 	#[must_use]
 	pub const fn cmd_hit(hits: u32) -> u32 {
-		let count = hits & !Self::CMD_PINNED;
-		let next = if count == !Self::CMD_PINNED {
+		let count = hits & !Self::CMD_MARKS;
+		let next = if count == !Self::CMD_MARKS {
 			count
 		} else {
 			count + 1
 		};
-		(hits & Self::CMD_PINNED) | next
+		(hits & Self::CMD_MARKS) | next
 	}
 
-	/// [`Record::CmdHash`]'s lookup count, without the mark.
+	/// [`Record::CmdHash`]'s lookup count, without the marks.
 	#[must_use]
 	pub const fn cmd_hits(hits: u32) -> u32 {
-		hits & !Self::CMD_PINNED
+		hits & !Self::CMD_MARKS
 	}
 }
 
