@@ -293,9 +293,11 @@ import {
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	SessionWriteRefusalsError,
 	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	setSessionCoordinationSink,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -420,6 +422,16 @@ export function isSessionExclusive(): boolean {
  * old session that writes after that forks to a session of its own.
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
+/**
+ * The tables and topics the managers of main and of each subagent worker share through a store all of them reach
+ * (`SessionStorage.coordination`): appends still running and move-offs by resolved path, and the copy of each
+ * move-off still running.
+ */
+const APPEND_TABLE = "append";
+const MOVE_OFF_TABLE = "move-off";
+const MOVE_OFF_COPY_TABLE = "move-off-copy";
+/** How often at most a thread tells the others that its store accepted a write. */
+const STORE_ACCEPTED_PUBLISH_MS = 250;
 
 /** How long an `OMP_SESSION_EXCLUSIVE=1` stop waits to learn who holds the session before it ends the process without naming them. */
 const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
@@ -2323,6 +2335,25 @@ type SessionRecovery =
 	| { kind: "live"; failure: Error };
 
 /**
+ * The store refused a write to a transcript this session manager left (a switch, a fork or a new session moved it to
+ * another file), so that transcript lacks the events the write held. Reported once the drain of the path left takes
+ * the refusal ({@link SessionManager.onPersistenceError}); the session goes on in its new file.
+ */
+export class LeftTranscriptWriteError extends Error {
+	constructor(
+		/** The transcript the session left. */
+		readonly sessionFile: string,
+		cause: Error,
+	) {
+		super(
+			`The store refused a write to ${sessionFile}, the transcript the session left, and that transcript lacks the events the write held: ${cause.message}`,
+			{ cause },
+		);
+		this.name = "LeftTranscriptWriteError";
+	}
+}
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -2382,6 +2413,17 @@ export class SessionManager {
 	 * lacks some: it holds one file for each session id, and none that a restored state took back.
 	 */
 	#leftFiles = new Set<string>();
+	/**
+	 * The drains of the paths a switch, a fork or a new session left that have not settled ({@link #drainLeftPaths}).
+	 * {@link flush} and {@link close} wait for them: a drain of the new file does not cover the writes still on their
+	 * way to the session left.
+	 */
+	readonly #leftPathDrains = new Set<Promise<void>>();
+	/**
+	 * The failures the close's queued drains took ({@link #drainKeepingFailure}), each with the path it drained: the
+	 * close names them with the failures its own drains take.
+	 */
+	readonly #closeDrainFailures: { path: string | undefined; error: unknown }[] = [];
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
 	#movedOffSessionIds: string[] = [];
 	/**
@@ -2646,6 +2688,8 @@ export class SessionManager {
 	#moveRollbackDirs?: string[];
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
+	/** The session file whose title slot and header went to the storage thread's spool with its first entry. */
+	#spooledPrefixFile: string | undefined;
 	// A move owns the journal descriptor, not the manager's lifetime claim. Async operations
 	// that retain a path across an await must settle before we can hand that descriptor over.
 	readonly #moveWriter = new ProjectMoveWriter();
@@ -3721,6 +3765,30 @@ export class SessionManager {
 	}
 
 	/**
+	 * The move-off of `from` this process made: this thread's, or one a manager of another thread published through
+	 * the shared store, whose copy ends when that thread clears it.
+	 */
+	async #findMoveOff(from: string): Promise<{ to: string; copied: Promise<void> } | undefined> {
+		const local = sessionMoveOffs.get(from);
+		const coordination = this.#storage.coordination;
+		if (local || !coordination) return local;
+		const to = await coordination.get(MOVE_OFF_TABLE, from);
+		return typeof to === "string" ? { to, copied: coordination.whenClear(MOVE_OFF_COPY_TABLE, from) } : undefined;
+	}
+
+	/** Publish a move-off and its running copy to the managers of the process's other threads. */
+	#shareMoveOff(from: string, to: string, copied: Promise<void>): void {
+		const coordination = this.#storage.coordination;
+		if (!coordination) return;
+		coordination.put(MOVE_OFF_TABLE, from, to);
+		coordination.put(MOVE_OFF_COPY_TABLE, from, true);
+		void copied.then(
+			() => coordination.put(MOVE_OFF_COPY_TABLE, from, undefined),
+			() => coordination.put(MOVE_OFF_COPY_TABLE, from, undefined),
+		);
+	}
+
+	/**
 	 * Wait, briefly, for the parent session `<parentStem>.jsonl` to go on in a
 	 * sibling in this process (it learns of the loss from the same lease, so
 	 * its move-off is recorded by then), follow any further move-offs of that
@@ -3744,17 +3812,17 @@ export class SessionManager {
 	): Promise<void> {
 		const parent = `${parentStem}.jsonl`;
 		const deadline = Date.now() + PARENT_MOVE_WAIT_MS;
-		let moveOff = sessionMoveOffs.get(parent);
+		let moveOff = await this.#findMoveOff(parent);
 		while (!moveOff && Date.now() < deadline) {
 			await Bun.sleep(20);
-			moveOff = sessionMoveOffs.get(parent);
+			moveOff = await this.#findMoveOff(parent);
 		}
 		const copies: Array<Promise<void>> = [];
 		let sibling: string | undefined;
 		for (
 			const seen = new Set<string>();
 			moveOff && !seen.has(moveOff.to);
-			moveOff = sessionMoveOffs.get(moveOff.to)
+			moveOff = await this.#findMoveOff(moveOff.to)
 		) {
 			seen.add(moveOff.to);
 			copies.push(moveOff.copied);
@@ -4696,6 +4764,7 @@ export class SessionManager {
 			: copySessionArtifacts(from, to, this.#storage);
 		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
+		this.#shareMoveOff(path.resolve(from), path.resolve(to), this.#pendingArtifactCopy.done);
 		this.#movedOffFrom.add(path.resolve(from));
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
@@ -5813,8 +5882,43 @@ export class SessionManager {
 		return this.#allEntriesHandedToStorage();
 	}
 
+	/**
+	 * On a subagent worker's client of the session storage thread: hand `entry` to the thread before it counts as made,
+	 * held or not, so the worker's death loses none of what its session made (the thread writes what its own read of
+	 * the store does not show; `./storage-thread-spool`). The call waits for the thread's acceptance.
+	 *
+	 * The spool gets the bytes this manager's own store write would write ({@link #lineFor}), never the raw entry: what
+	 * a takeover writes is this copy, so an unmasked one would put a held secret into the store in clear text.
+	 */
+	#spoolEntry(entry: SessionEntry, file: string): void {
+		const spoolAccept = this.#storage.spoolAccept;
+		if (!spoolAccept) return;
+		const prefix = this.#spooledPrefixFile === file ? undefined : this.#titleSlotLine() + this.#lineFor(this.#header);
+		const kept = spoolAccept(
+			file,
+			[{ id: entry.id, parentId: entry.parentId ?? null, line: this.#lineFor(entry) }],
+			prefix,
+			this.#shouldHaveSessionFile(),
+		);
+		if (kept) {
+			this.#spooledPrefixFile = file;
+			return;
+		}
+		// The thread holds nothing of this call, nor of the path's spool if another client dropped it: the next entry
+		// sends the title slot and header again. The path's session is being dropped; this manager's own drop of it
+		// expects that, and any other drop is told.
+		if (this.#spooledPrefixFile === file) this.#spooledPrefixFile = undefined;
+		if (file === this.#sessionFile && this.#pendingDropOfSessionFile()) return;
+		const error = new Error(
+			`The session store dropped ${file} while this session wrote to it: entry ${entry.id} is kept by no stored session.`,
+		);
+		logger.warn("A spooled session entry was cancelled by a drop of its session", { file, entry: entry.id });
+		this.#notifyPersistenceErrorObservers(error);
+	}
+
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		this.#spoolEntry(entry, this.#sessionFile);
 		// The delete of this file is running: the entry stays past the frontier.
 		if (this.#pendingDropOfSessionFile()) return;
 		if (this.#atomicEntryBatch && !this.#atomicEntryBatch.appendOnly) {
@@ -7139,11 +7243,57 @@ export class SessionManager {
 		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
 		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
 		// session's writes are waited for.
-		const leftPaths = new Set(this.getLeftSessions(leftMark).map(entry => entry.file));
-		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
-			leftPaths.add(previousSessionFile);
-		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
+		await this.#drainLeftPaths(leftMark, previousSessionFile);
 		this.#notifySessionFileChanged(previousSessionFile);
+	}
+
+	/**
+	 * Drain the paths a call that moved this manager to a new file left: `left` and each session left since `leftMark`
+	 * (a sibling a move off it made). A drain of one path waits for that path alone, so a flush of the new file does
+	 * not cover the writes still on their way to the session left: {@link flush} and {@link close} wait for these
+	 * drains ({@link #leftPathDrains}). A switch waits for them before it returns too; a fork and a new session do not.
+	 * Never rejects: each refusal a drain takes is reported ({@link #drainLeftPath}).
+	 */
+	#drainLeftPaths(leftMark: number, left: string | undefined): Promise<void> {
+		const leftPaths = new Set(this.getLeftSessions(leftMark).map(entry => entry.file));
+		if (left !== undefined) leftPaths.add(left);
+		if (this.#sessionFile !== undefined) leftPaths.delete(this.#sessionFile);
+		if (leftPaths.size === 0) return Promise.resolve();
+		const drains = Promise.all(Array.from(leftPaths, file => this.#drainLeftPath(file))).then(() => undefined);
+		this.#leftPathDrains.add(drains);
+		void drains.finally(() => this.#leftPathDrains.delete(drains));
+		return drains;
+	}
+
+	/**
+	 * Drain `file`, a path this manager left. The drain takes the refusal it reports out of the store's record, so a
+	 * refusal of a write to `file` is reported here, where the session goes on in its new file: the observers hear it
+	 * as a {@link LeftTranscriptWriteError} naming the transcript and the store's refusal. A refusal the store recorded
+	 * under another key is that key's (the store-wide hint a drain of any path carries while no write has landed):
+	 * that key's own drain reports it.
+	 */
+	async #drainLeftPath(file: string): Promise<void> {
+		try {
+			await this.#storage.drain(file);
+		} catch (error) {
+			const refusedOn = this.#storage.refusalPath?.(error, file);
+			if (refusedOn !== undefined && refusedOn !== file) {
+				logger.debug("A drain of a session this manager left reported another session's refused write", {
+					drained: file,
+					refusedOn,
+					error: toError(error).message,
+				});
+				return;
+			}
+			const reported = new LeftTranscriptWriteError(file, toError(error));
+			logger.error("Session persistence error.", { sessionFile: file, error: reported.message });
+			this.#notifyPersistenceErrorObservers(reported);
+		}
+	}
+
+	/** Wait for the drains of the paths this manager left ({@link #leftPathDrains}), also ones started meanwhile. */
+	async #leftPathsSettled(): Promise<void> {
+		while (this.#leftPathDrains.size > 0) await Promise.allSettled(Array.from(this.#leftPathDrains));
 	}
 
 	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
@@ -7187,6 +7337,7 @@ export class SessionManager {
 		// as the journal's writer: let it land before this switch takes the writer claim, or the two meet, and the
 		// append's session or this one moves to a sibling.
 		await SessionManager.#pendingAppends.get(path.resolve(key));
+		await storage.coordination?.whenClear(APPEND_TABLE, path.resolve(key));
 		const sessionId = await readSessionHeaderId(key, storage);
 		if (!sessionId) return this.#setSessionFile(key, { switched });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
@@ -7432,7 +7583,10 @@ export class SessionManager {
 			reread?: { sessionId: string; count: number };
 		},
 	): Promise<void> {
-		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+		if (!options?.appendsAwaited) {
+			await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+			await this.#storage.coordination?.whenClear(APPEND_TABLE, path.resolve(sessionFile));
+		}
 		await this.#drainBeforeSwitch(sessionFile);
 		const heldEntries = this.#entries;
 		const heldCount = heldEntries.length;
@@ -8208,9 +8362,13 @@ export class SessionManager {
 		if (options?.drop !== true && !this.isSavedForNewSession()) throw new SessionStillWrittenError();
 		if (options?.drop !== true) this.#logLostEdit();
 		this.#refusedSessionSwitch = undefined;
+		const leftMark = this.#leftSessionsMark;
+		const leftFile = this.#sessionFile;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
 		if (options?.drop !== true) await this.ensureOnDisk();
+		// A dropped session's writes are no one's to report; the session left otherwise settles in the background.
+		if (options?.drop !== true) void this.#drainLeftPaths(leftMark, leftFile);
 		return sessionFile;
 	}
 
@@ -8743,6 +8901,7 @@ export class SessionManager {
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		if (!oldSessionFile) return undefined;
+		const leftMark = this.#leftSessionsMark;
 		this.#recordLeftSession(parentSessionId, oldSessionFile);
 
 		const timestamp = nowIso();
@@ -8807,6 +8966,7 @@ export class SessionManager {
 			);
 		}
 		const artifactsCopied = reservedCopy?.done;
+		void this.#drainLeftPaths(leftMark, oldSessionFile);
 		this.#notifySessionFileChanged(oldSessionFile);
 		return { oldSessionFile, newSessionFile: this.#sessionFile, artifactsCopied };
 	}
@@ -9576,6 +9736,9 @@ export class SessionManager {
 			// A sibling's publish waits until the store has loaded its key.
 			await this.#scopeSettled();
 		}
+		// The writes still on their way to a session this manager left (a fork or a new session does not wait for
+		// them): each refusal among them is reported where its drain takes it.
+		await this.#leftPathsSettled();
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
@@ -9900,6 +10063,8 @@ export class SessionManager {
 					SessionManager.#giveUpClaim(this.#sessionClaim);
 					this.#sessionClaim = undefined;
 				}
+				// The writes still on their way to a session this manager left settle, and report, before the close.
+				await this.#leftPathsSettled();
 				const releasing = new Set([this.#closingPath()]);
 				for (const claim of this.#switchClaims.values()) {
 					releasing.add(claim.file);
@@ -9907,10 +10072,32 @@ export class SessionManager {
 					else SessionManager.#giveUpClaim(claim);
 				}
 				this.#switchClaims.clear();
+				// Every failure this close's drains take, with the key each was refused on: a drain TAKES the failure
+				// it reports, so one this close does not name is lost for good. A key the store named (`refusalPath`,
+				// or a whole-store drain's own keys) is the refused one; a store that cannot say (no `refusalPath`, or
+				// an error that crossed the storage thread frozen) may have reported another session's failure to this
+				// drain, and the line names the drained key as that, never as the refused one.
+				const refusals: { path: string | undefined; pathIs: "refused" | "drained"; error: Error }[] = [];
+				const takeDrainRefusal = (error: unknown, drained: string | undefined): void => {
+					if (error instanceof SessionWriteRefusalsError) {
+						for (const failure of error.failures)
+							refusals.push({ path: failure.path, pathIs: "refused", error: failure.error });
+						return;
+					}
+					const refused = this.#storage.refusalPath?.(error, drained);
+					refusals.push(
+						refused !== undefined
+							? { path: refused, pathIs: "refused", error: toError(error) }
+							: { path: drained, pathIs: "drained", error: toError(error) },
+					);
+				};
+				// What the close's queued drains already took out of the store.
+				for (const { path: drained, error } of this.#closeDrainFailures.splice(0)) takeDrainRefusal(error, drained);
 				// SQL storage deletes its lease row after the release, giving up after
 				// 2 s; waiting for it lets a clean exit free the session at once. The
 				// release reports its own failure, and every write settled above.
-				for (const file of releasing) await this.#storage.drain(file).catch(() => undefined);
+				for (const file of releasing)
+					await this.#storage.drain(file).catch((error: unknown) => takeDrainRefusal(error, file));
 				// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
 				// do those of each session this manager left, whose subagents may still write. On SQL such a write has
 				// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
@@ -9918,21 +10105,21 @@ export class SessionManager {
 				// queued on one while this close waits for another counts. A store that cannot look at them alone is
 				// drained as a whole. A failure that reports can be another session's, so the close does not fail; the
 				// drain has taken every failure stored, so no later drain reports it, and it is logged here.
+				const closed = [...releasing].filter(file => file !== undefined);
 				if (!borrowedClaim) {
-					const closed = [...releasing].filter(file => file !== undefined);
 					if (this.#storage.drainSessions)
 						await this.#storage.drainSessions(() => [...closed, ...this.#leftFiles]);
-					else
-						await this.#storage.drain().catch(error =>
-							logger.warn(
-								"The session store refused a write, maybe another session's, before a session closed",
-								{
-									closed,
-									error: toError(error).message,
-								},
-							),
-						);
+					else await this.#storage.drain().catch((error: unknown) => takeDrainRefusal(error, undefined));
 				}
+				// One line per failure and key: a line for the first of two sessions one error refused would leave the
+				// second with no record anywhere.
+				for (const { path: file, pathIs, error } of refusals)
+					logger.warn("The session store refused a write, maybe another session's, before a session closed", {
+						closed,
+						path: file,
+						pathIs,
+						error: error.message,
+					});
 				this.#forgetMoveOffs();
 			}
 		} finally {
@@ -10000,6 +10187,25 @@ export class SessionManager {
 		);
 	}
 
+	/** When each store last told the other threads it accepted a write. */
+	static readonly #storeAcceptedPublishedAt = new WeakMap<object, number>();
+
+	/** Tell the managers of the process's other threads the store accepted a write: their refused sessions try again. */
+	static #publishStoreAccepted(storage: SessionStorage): void {
+		const now = performance.now();
+		const last = SessionManager.#storeAcceptedPublishedAt.get(storage);
+		if (last !== undefined && now - last < STORE_ACCEPTED_PUBLISH_MS) return;
+		SessionManager.#storeAcceptedPublishedAt.set(storage, now);
+		storage.coordination?.publish("store-accepted", undefined);
+	}
+
+	static {
+		// What the managers of another thread publish through the shared store reaches this thread's.
+		setSessionCoordinationSink((topic, _payload, storage) => {
+			if (topic === "store-accepted") SessionManager.#storeAccepted(storage, undefined, false);
+		});
+	}
+
 	/**
 	 * A write just landed on `storage`: send the oldest session the store
 	 * refused, other than `sender`, once more, after the landing write returns.
@@ -10010,7 +10216,8 @@ export class SessionManager {
 	 * write lands, when its close lands, or when its held transcript is dropped.
 	 * A session whose close is running is never sent (see {@link close}).
 	 */
-	static #storeAccepted(storage: SessionStorage, sender: SessionManager): void {
+	static #storeAccepted(storage: SessionStorage, sender: SessionManager | undefined, publish = true): void {
+		if (publish && storage.coordination) SessionManager.#publishStoreAccepted(storage);
 		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
 		if (!queue) return;
 		for (const manager of queue) {
@@ -10295,7 +10502,10 @@ export class SessionManager {
 
 	/** Drop this manager's move-offs from `sessionMoveOffs`, and from its own record of files it moved off. */
 	#forgetMoveOffs(): void {
-		for (const from of this.#movedOffFrom) sessionMoveOffs.delete(from);
+		for (const from of this.#movedOffFrom) {
+			sessionMoveOffs.delete(from);
+			this.#storage.coordination?.put(MOVE_OFF_TABLE, from, undefined);
+		}
 		this.#movedOffFrom.clear();
 	}
 
@@ -10303,6 +10513,22 @@ export class SessionManager {
 	 * One pass of {@link #close}'s writes. With `oneSend` a write that a lock of the lease row refused is the pass's last:
 	 * the next pass sends again, so what a close waits for past the deadline is one lease check.
 	 */
+	/**
+	 * Keep what a drain of `path` took, inside the queued work and before the queue sees the rejection. `drain(path)`
+	 * TAKES the failures it reports, and the close's queued drains run under `.catch(() => undefined)`: the close's own
+	 * drain, which runs later, then finds nothing and names nothing. It is not a `.catch` on the queued promise: the
+	 * queue resolves a lease-fence refusal as nothing failed, and the path is read when the drain runs, not after the
+	 * wait, when a switch may have moved the session.
+	 */
+	async #drainKeepingFailure(path: string | undefined): Promise<void> {
+		try {
+			await this.#storage.drain(path);
+		} catch (error) {
+			this.#closeDrainFailures.push({ path, error });
+			throw error;
+		}
+	}
+
 	async #closeLocked(oneSend: boolean): Promise<void> {
 		const refusals = this.#lockWait?.refusals ?? 0;
 		const refused = (): boolean => oneSend && (this.#lockWait?.refusals ?? 0) > refusals;
@@ -10331,9 +10557,7 @@ export class SessionManager {
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#closingPath());
-		}).catch(() => undefined);
+		await this.#scheduleDiskWork(() => this.#drainKeepingFailure(this.#closingPath())).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
 		for (
@@ -10344,9 +10568,7 @@ export class SessionManager {
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 			await this.#pendingWholeRewrite;
-			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#closingPath());
-			}).catch(() => undefined);
+			await this.#scheduleDiskWork(() => this.#drainKeepingFailure(this.#closingPath())).catch(() => undefined);
 		}
 		const unread = this.#unreadFile;
 		const readsAgain =
@@ -11386,9 +11608,11 @@ export class SessionManager {
 			() => {},
 		);
 		SessionManager.#pendingAppends.set(resolvedPath, settled);
+		storage.coordination?.put(APPEND_TABLE, resolvedPath, true);
 		void settled.then(() => {
-			if (SessionManager.#pendingAppends.get(resolvedPath) === settled)
-				SessionManager.#pendingAppends.delete(resolvedPath);
+			if (SessionManager.#pendingAppends.get(resolvedPath) !== settled) return;
+			SessionManager.#pendingAppends.delete(resolvedPath);
+			storage.coordination?.put(APPEND_TABLE, resolvedPath, undefined);
 		});
 		return appended;
 	}
@@ -13313,7 +13537,10 @@ export class SessionManager {
 			| undefined,
 		awaitPendingAppends: boolean,
 	): Promise<SessionManager> {
-		if (awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
+		if (awaitPendingAppends) {
+			await SessionManager.#pendingAppends.get(path.resolve(filePath));
+			await storage.coordination?.whenClear(APPEND_TABLE, path.resolve(filePath));
+		}
 		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
 		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
 		// Restore through bounded streams before loading. In particular, a moved
