@@ -490,8 +490,19 @@ function answer(
 					],
 		);
 	}
-	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`)) {
-		return reply(strings.filter(path => server.sessions.has(path)).map(path => ({ path })));
+	// A row lock: the rows of the paths it names and, with a directory's range, every row under that directory (its
+	// value that ends with the separator), as the scoped load above. A directory delete names no path under it.
+	if (
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`) ||
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE (`)
+	) {
+		const dir = sql.includes(' COLLATE "C" >= ') ? strings.find(value => value.endsWith("/")) : undefined;
+		return reply(
+			[...server.sessions.keys()]
+				.filter(path => strings.includes(path) || (dir !== undefined && path.startsWith(dir)))
+				.sort()
+				.map(path => ({ path })),
+		);
 	}
 	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path = `)) {
 		return reply(session === undefined ? [] : [{ path: session }]);
