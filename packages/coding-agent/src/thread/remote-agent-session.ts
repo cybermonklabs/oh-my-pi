@@ -1006,7 +1006,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		try {
 			return await call;
 		} finally {
-			if (--this.#turnCalls === 0) this.#notifyWakeState();
+			--this.#turnCalls;
 		}
 	}
 
