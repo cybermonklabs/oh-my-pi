@@ -493,6 +493,27 @@ export function getOpenAiRemoteCompactionPayload(
 	};
 }
 
+/**
+ * The replay point for a compaction about to be appended at the end of `branch`, whose pass read the branch through
+ * `readLeafId`. A provider-native result that keeps no tail (OpenAI replacement history, an Anthropic summary with an
+ * empty `firstKeptEntryId`) starts its context after its replay point (see `buildSessionContext`), so `readLeafId`
+ * keeps the entries that arrived during the pass. A producer's own point is kept; a pass that read through the leaf,
+ * a read leaf off `branch` and any other result get none.
+ */
+export function replayPointKeepingUnread(
+	branch: readonly Pick<SessionEntry, "id">[],
+	result: Pick<CompactionEntry, "firstKeptEntryId" | "preserveData" | "providerReplayThroughEntryId">,
+	readLeafId: string | undefined,
+): string | undefined {
+	if (result.providerReplayThroughEntryId || !readLeafId) return result.providerReplayThroughEntryId;
+	const readIndex = branch.findLastIndex(entry => entry.id === readLeafId);
+	if (readIndex < 0 || readIndex === branch.length - 1) return undefined;
+	const keepsNoTail =
+		getOpenAiRemoteCompactionPayload(result) !== undefined ||
+		(result.firstKeptEntryId === "" && getAnthropicCompactionPayload(result.preserveData) !== undefined);
+	return keepsNoTail ? readLeafId : undefined;
+}
+
 /** Session entries that replay as transcript messages: persisted messages and custom messages. */
 export type TranscriptEntry = SessionMessageEntry | CustomMessageEntry;
 
