@@ -270,28 +270,46 @@ function collectSafely(kind: SessionStoreMaskSourceKind, collect: () => void): v
 }
 
 /**
- * Whether `label` contains a held plain value, {@link MIN_CUT_CHARS} characters of a held value that
- * is masked in part too, or a non-empty match of a held regex.
+ * The matcher of `values` and `regexes`, and the sources it names: each source by its own name, or
+ * by its index form when `exposed` holds it.
  */
-function exposesSecret(
-	label: string,
+function labelledMatcher(
+	sets: readonly HeldSet[],
+	naming: ReadonlySet<HeldSource>,
 	values: ReadonlyMap<string, HeldValue>,
 	regexes: ReadonlyMap<string, HeldRegex>,
-): boolean {
-	for (const [value, { cuts }] of values) {
-		if (label.includes(value)) return true;
-		if (!cuts || value.length < MIN_CUT_CHARS) continue;
-		for (let at = 0; at + MIN_CUT_CHARS <= label.length; at++) {
-			if (value.includes(label.slice(at, at + MIN_CUT_CHARS))) return true;
+	cuts: ReadonlySet<string>,
+	exposed: ReadonlySet<HeldSource>,
+): { matcher: SessionStoreMatcher; sources: SessionStoreMaskSource[]; listed: string[]; literals: number } {
+	const markers = new Map<HeldSource, string>();
+	const sources: SessionStoreMaskSource[] = [];
+	const listed = new Set<string>();
+	for (const set of sets) {
+		for (const source of set.sources) {
+			if (!naming.has(source)) continue;
+			const name = exposed.has(source) ? source.fallback : source.name;
+			markers.set(source, `${MARKER_PREFIX}${source.kind}:${name}]`);
+			const id = `${source.kind}:${name}`;
+			if (listed.has(id)) continue;
+			listed.add(id);
+			sources.push({ kind: source.kind, name });
 		}
 	}
-	for (const { regex } of regexes.values()) {
-		regex.lastIndex = 0;
-		for (const match of label.matchAll(regex)) {
-			if (match[0] !== "") return true;
-		}
+	const literals = new Map<string, string>();
+	for (const [value, { source }] of values) literals.set(value, markers.get(source)!);
+	// JSON text (a structured yield's `<id>.md`, a printed JSON document) holds a value with a
+	// quote, a backslash or a control character only escaped, so the escaped form is held too,
+	// with the same marker; a held value of that text keeps its own. A marker needs no escape:
+	// masked JSON stays valid.
+	for (const { source, escaped } of values.values()) {
+		if (!literals.has(escaped)) literals.set(escaped, markers.get(source)!);
 	}
-	return false;
+	const matcher = buildSessionStoreMatcher(
+		literals,
+		Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
+		cuts,
+	);
+	return { matcher, sources, listed: [...listed], literals: literals.size };
 }
 
 /**
@@ -615,41 +633,19 @@ export class SessionStoreMasker {
 		const naming = new Set<HeldSource>();
 		for (const { source } of values.values()) naming.add(source);
 		for (const { source } of regexes.values()) naming.add(source);
-		const markers = new Map<HeldSource, string>();
-		const sources: SessionStoreMaskSource[] = [];
-		const listed = new Set<string>();
-		for (const set of sets) {
-			for (const source of set.sources) {
-				if (!naming.has(source)) continue;
-				// Labels are computed over every secret the snapshot holds, so a value added later still never shows in a marker.
-				const name = exposesSecret(source.name, values, regexes) ? source.fallback : source.name;
-				markers.set(source, `${MARKER_PREFIX}${source.kind}:${name}]`);
-				const id = `${source.kind}:${name}`;
-				if (listed.has(id)) continue;
-				listed.add(id);
-				sources.push({ kind: source.kind, name });
-			}
-		}
-		const literals = new Map<string, string>();
-		for (const [value, { source }] of values) literals.set(value, markers.get(source)!);
-		// JSON text (a structured yield's `<id>.md`, a printed JSON document) holds a value with a
-		// quote, a backslash or a control character only escaped, so the escaped form is held too,
-		// with the same marker; a held value of that text keeps its own. A marker needs no escape:
-		// masked JSON stays valid.
 		const cuts = new Set<string>();
-		for (const { source, escaped } of values.values()) {
-			if (!literals.has(escaped)) literals.set(escaped, markers.get(source)!);
-		}
 		for (const [value, held] of values) {
 			if (held.cuts) cuts.add(value).add(held.escaped);
 		}
-		const matcher = buildSessionStoreMatcher(
-			literals,
-			Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
-			cuts,
-		);
-		logger.info("Session store masking sources", { sources: [...listed] });
-		return new SessionStoreMask(matcher, sources, literals.size === 0 && regexes.size === 0);
+		// Labels are computed over every secret the snapshot holds, so a value added later still never shows in a marker.
+		let labelled = labelledMatcher(sets, naming, values, regexes, cuts, new Set());
+		const exposed = new Set<HeldSource>();
+		for (const source of naming) {
+			if (labelled.matcher.mask(source.name) !== source.name) exposed.add(source);
+		}
+		if (exposed.size > 0) labelled = labelledMatcher(sets, naming, values, regexes, cuts, exposed);
+		logger.info("Session store masking sources", { sources: labelled.listed });
+		return new SessionStoreMask(labelled.matcher, labelled.sources, labelled.literals === 0 && regexes.size === 0);
 	}
 }
 
