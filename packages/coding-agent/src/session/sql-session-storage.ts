@@ -5140,7 +5140,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (this.#adapter === "postgres" && !isEnoent(err)) throw err;
 				return [""];
 			});
-			const read = send ? await beforeDeadline(reading, send.by, () => undefined) : await reading;
+			const read = await reading;
 			if (read === PAST_DEADLINE) throw new LeaseWaitOver();
 			const id = sessionHeaderIdInPrefix(read[0] ?? "");
 			if (id !== undefined && id !== (claim.headers.get(file) ?? claim.sessionId)) {
