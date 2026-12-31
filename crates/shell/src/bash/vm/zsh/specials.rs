@@ -2218,7 +2218,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			let was_set = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, scalar)?.is_some();
 			// A global `PATH` that `typeset -h` hid stays, unset and hidden,
 			// past a local hiding it too ([`super::params::keep_hidden_path`]).
-			if !super::params::keep_hidden_path(ex, scalar, true)? {
+			if !super::params::keep_hidden_path(ex, scalar, false)? {
 				state::unset_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar);
 			}
 			// zsh `arrfixenv`: `unset path` unsets `PATH` with it and
