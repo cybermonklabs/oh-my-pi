@@ -201,6 +201,7 @@ import {
 } from "./session-stats";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
+import type { EndPlace } from "./turn-recovery";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -846,7 +847,11 @@ export interface SessionMaintenanceHost {
 		options: HandoffGenerationOptions,
 	): Promise<string | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<void>;
+	/**
+	 * Drop the turn; `reminder`, the hidden message the retry sends after it, is stored after the drop, only while the
+	 * stored branch still ended at `place`, the end's own (`EndPlace`).
+	 */
+	dropPersistedAssistantTurn(message: AssistantMessage, place?: EndPlace, reminder?: Message): Promise<void>;
 	/** Drop the turn with a durable branch marker and copies of the rows kept after it. */
 	dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void>;
 	/**
@@ -4790,6 +4795,8 @@ export class SessionMaintenance {
 	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
 	 * @param autoContinue Whether maintenance may schedule the agent-authored continuation prompt.
 	 * @param signal The turn setup's signal, for a pre-prompt check ({@link #inTurnSetup}).
+	 * @param place The deciding end's own place (`EndPlace`), or for a pre-prompt check the branch's end as it began:
+	 *   the length-stop retry's reminder is stored there, past the dropped turn, or not at all.
 	 * @returns whether compaction/recovery scheduled a retry, auto-continue, or
 	 *   queued-message drain that already owns the next turn. Callers MUST skip
 	 *   `session_stop` and other agent continuations when `continuationScheduled`
@@ -4800,8 +4807,11 @@ export class SessionMaintenance {
 		skipAbortedCheck = true,
 		autoContinue = true,
 		signal?: AbortSignal,
+		place?: EndPlace,
 	): Promise<CompactionCheckResult> {
-		return this.#inTurnSetup(signal, () => this.#checkCompaction(assistantMessage, skipAbortedCheck, autoContinue));
+		return this.#inTurnSetup(signal, () =>
+			this.#checkCompaction(assistantMessage, skipAbortedCheck, autoContinue, place),
+		);
 	}
 
 	/**
@@ -4829,6 +4839,7 @@ export class SessionMaintenance {
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck: boolean,
 		autoContinue: boolean,
+		place: EndPlace | undefined,
 	): Promise<CompactionCheckResult> {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
@@ -5291,12 +5302,12 @@ export class SessionMaintenance {
 				if (!windowExhausted) {
 					// Nothing delivered and the window still has room: compaction would
 					// only rewrite history the next attempt does not need shrunk.
-					await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// The dropped turn spent the output cap on reasoning. Re-sending the
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
+					let reminder: Message | undefined;
 					if (assistantMessage.usage.output > 0) {
-						const reminder: Message = {
+						reminder = {
 							role: "developer",
 							content: [
 								{
@@ -5311,9 +5322,11 @@ export class SessionMaintenance {
 							attribution: "agent",
 							timestamp: Date.now(),
 						};
-						this.#host.agent.appendMessage(reminder);
-						this.#host.sessionManager.appendMessage(reminder);
 					}
+					// The drop stores the reminder past the dropped turn at the end's place, or not at all once a newer
+					// turn's input is stored past that place: the input would read the reminder as its own instruction.
+					await this.#host.dropPersistedAssistantTurn(assistantMessage, place, reminder);
+					if (reminder) this.#host.agent.appendMessage(reminder);
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
 						promptTokens: incompletePromptTokens,
