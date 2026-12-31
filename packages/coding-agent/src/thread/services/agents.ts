@@ -32,8 +32,9 @@ import {
 	WorkerRetirementPendingError,
 	type WorkerRetirement,
 } from "../../registry/agent-lifecycle";
-import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
+import { AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
+import type { SessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
@@ -122,6 +123,11 @@ export class MainSessionBridge {
 
 	constructor(peer: WorkerPeer) {
 		this.#peer = peer;
+	}
+
+	/** The store the transcripts of this worker's agents are in, as main reaches it ({@link WorkerPeer.transcriptStorage}). */
+	get transcriptStorage(): SessionStorage | undefined {
+		return this.#peer.transcriptStorage;
 	}
 
 	/** Worker the bridge serves. */
@@ -340,10 +346,20 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 	};
 }
 
+/**
+ * The registration a worker asked for, naming `storage` as its transcript's store when it names none. Main holds a
+ * worker agent's session as a mirror, which has no store to read one from; a worker that boots with a link to the
+ * session storage thread opens every session there, and main reaches that store through its own client.
+ */
+function workerRegistration(input: RegisterInput, storage: SessionStorage | undefined): RegisterInput {
+	return input.sessionStorage || !storage ? input : { ...input, sessionStorage: storage };
+}
+
 function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, AgentRegistryProtocol> {
 	return {
-		register: (registry, input) => registry.register(input),
-		registerIfAvailable: (registry, input, expected) => registry.registerIfAvailable(input, expected),
+		register: (registry, input) => registry.register(workerRegistration(input, bridge.transcriptStorage)),
+		registerIfAvailable: (registry, input, expected) =>
+			registry.registerIfAvailable(workerRegistration(input, bridge.transcriptStorage), expected),
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
