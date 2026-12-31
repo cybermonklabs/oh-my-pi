@@ -31,7 +31,7 @@ import {
 	updateSessionOwner,
 } from "./lease-client";
 import type { SessionTitleSlotEntry } from "./session-entries";
-import type { JournalRevision, JournalTag } from "./journal-revision";
+import type { JournalPin, JournalRevision, JournalTag } from "./journal-revision";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
@@ -1305,18 +1305,41 @@ export interface SessionStorage {
 	/**
 	 * Pin `path` to `revision` for `owner`: the next backend write of `path` through this storage that `owner` makes
 	 * (`pinOwner: owner`), whatever its kind, is compared against it, unless it gives a tagged base of its own. A
-	 * write of another caller sends only its own pin, or none. Released when such a write changes the row by its own
-	 * answer; kept when one is refused or changes nothing (a publish its commit guard cancels, a rename onto itself);
-	 * made to match nothing when one's outcome is unknown. One pin per path and owner. Only with {@link comparesTags}.
+	 * write of another caller sends only its own pin, or none. When such a write changes the row by its own answer,
+	 * the pin becomes the revision that write left (a write of `owner` that lands without a pin sets one the same
+	 * way; a delete drops it; a move takes it to its destination), so every write of `owner` after it is compared
+	 * against the row the one before it left. Kept when one is refused or changes nothing (a publish its commit guard
+	 * cancels, a rename onto itself); made to match nothing when one's outcome is unknown. One pin per path and
+	 * owner. A pin set with `stored` (the bytes the read that set it parsed) keeps the bytes each write of `owner`
+	 * leaves at its revision, which {@link pinSameBytes} compares. Only with {@link comparesTags}.
 	 */
-	pinRevision?(path: string, revision: { size: number; tag: JournalTag }, owner: object): void;
+	pinRevision?(path: string, revision: JournalPin, owner: object): void;
 	/** Drop `owner`'s pin of `path`; another owner's pin of it stays. */
 	unpinRevision?(path: string, owner: object): void;
-	/**
-	 * Whether `owner` holds a pin of `path` ({@link pinRevision}): one set and not yet released, so no write of
-	 * `owner` has changed the row since. Only with {@link comparesTags}.
-	 */
+	/** Whether `owner` holds a pin of `path` ({@link pinRevision}). Only with {@link comparesTags}. */
 	holdsPin?(path: string, owner: object): boolean;
+	/**
+	 * `owner`'s pin of `path` ({@link pinRevision}): the revision its next write of `path` is compared against, or
+	 * undefined when it holds none. Only with {@link comparesTags}.
+	 */
+	pinnedRevision?(path: string, owner: object): JournalPin | undefined;
+	/**
+	 * Whether `revision`, one a read of `path` returned, is the revision `owner`'s pin of `path` names ({@link
+	 * pinRevision}): the pin's own, or, after a write of `owner` whose outcome is unknown, the pin's revision before
+	 * it (the row that write left untouched). So `true` means the row is as `owner`'s own writes (or the read it
+	 * adopted) left it. Undefined when `owner` holds no pin of `path`, or one that names no revision (it matches
+	 * nothing). Only with {@link comparesTags}.
+	 */
+	pinMatches?(path: string, owner: object, revision: JournalRevision): boolean | undefined;
+	/**
+	 * Whether the row of `path` at `revision`, one a read returned with `storedSha256`, the SHA-256 (hex) of the
+	 * stored bytes it read, holds exactly the bytes `owner`'s pin of `path` names: those the owner's own writes (or the
+	 * read it adopted) left at the pin's revision, or, after a write of `owner` whose outcome is unknown, at the pin's
+	 * revision before it. `true` moves the pin to `revision`, with those bytes: another writer stored the same bytes
+	 * again, which changed nothing of the owner's. Undefined, and the pin stays, when `owner` holds no pin of `path` or
+	 * knows none of its bytes. Only with {@link comparesTags}.
+	 */
+	pinSameBytes?(path: string, owner: object, revision: JournalRevision, storedSha256: string): boolean | undefined;
 	/**
 	 * Forget `refusal`, a write this storage refused for its pin ({@link SessionWriteConflictError.pinned}), once the
 	 * pin's owner recovered from it: the owner left the path for a sibling that carries the refused entries, so no
