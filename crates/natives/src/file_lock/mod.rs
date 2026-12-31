@@ -185,7 +185,12 @@ impl FileLock {
 	pub fn is_held(path: JsString, options: Option<FileLockOptions>) -> napi::Result<bool> {
 		let path = js::utf8(path)?;
 		let removable = options.and_then(|options| options.remove_on_release) == Some(true);
-		Self::probe(&path, removable).map_err(|error| {
+		let held = if removable {
+			Self::probe(&path, true)
+		} else {
+			Self::is_held_path(&path)
+		};
+		held.map_err(|error| {
 			napi::Error::from_reason(format!(
 				"Failed to probe native file lock for {}: {error}",
 				&*path
