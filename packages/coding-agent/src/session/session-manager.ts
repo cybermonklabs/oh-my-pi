@@ -12837,6 +12837,49 @@ export class SessionManager {
 		entries: ReadonlyArray<{ customType: string; data: unknown }>,
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
+		return await this.#appendToSession(sessionId, sessionPath, options?.holding, manager => {
+			for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
+			return "appended";
+		});
+	}
+
+	/**
+	 * Journal a side request's usage (a request the session's own stream did not send) in the session
+	 * `owner.sessionId` it was admitted in, under the entry it ran from (the session's leaf when that entry is gone):
+	 * here, at once, when this manager holds that session; else in the file this manager left it at, as
+	 * {@link appendCustomEntriesToSession} writes. A reply that comes after `/new` or a switch is spend of the session
+	 * that asked, which a cost gate seeded from that session's usage must count.
+	 *
+	 * Resolves "refused" for a session this manager neither holds nor left at a file (an in-memory one), after an
+	 * exclusive stop, when another live process owns the session now, when the file holds another session, or when the
+	 * manager that holds it is sealed ({@link seal}) and dropped the entry: "appended" only for an entry it stored.
+	 */
+	async appendSideCallUsage(
+		usage: ModelUsageRecord,
+		owner: { sessionId: string; parentId: string | null },
+	): Promise<"appended" | "refused"> {
+		const write = (manager: SessionManager): "appended" | "refused" => {
+			const parentId =
+				owner.parentId !== null && manager.getEntry(owner.parentId) ? owner.parentId : manager.getLeafId();
+			const id = manager.appendModelUsage(usage, { sessionId: owner.sessionId, parentId });
+			// A sealed manager takes the append and drops the entry: only an entry it holds now was stored.
+			return id !== undefined && manager.getEntry(id) !== undefined ? "appended" : "refused";
+		};
+		if (this.#sessionId === owner.sessionId) return write(this);
+		const left = this.#leftSessions.get(owner.sessionId);
+		if (!left) return "refused";
+		return (await this.#appendToSession(owner.sessionId, left.file, undefined, write)) === "appended"
+			? "appended"
+			: "refused";
+	}
+
+	/** The write {@link appendCustomEntriesToSession} describes, with `write` choosing what to append. */
+	async #appendToSession<T extends string>(
+		sessionId: string,
+		sessionPath: string,
+		holding: readonly string[] | undefined,
+		write: (manager: SessionManager) => T,
+	): Promise<T | CustomEntriesAppend> {
 		using _writer = this.#moveWriter.enter();
 		if (this.#exclusiveStop) return "refused";
 		// A switch still holds the outgoing writer until it commits. Only this
@@ -12852,17 +12895,10 @@ export class SessionManager {
 				if (claim.sessionId !== sessionId || !claim.release || !isSameJournalFile(claim.file, sessionPath))
 					continue;
 				claim.refs++;
-				return await SessionManager.#appendCustomEntriesToFile(
-					sessionId,
-					sessionPath,
-					entries,
-					this.#storage,
-					options,
-					claim,
-				);
+				return await SessionManager.#appendToFile(sessionId, sessionPath, this.#storage, holding, write, claim);
 			}
 		}
-		return await SessionManager.appendCustomEntriesToFile(sessionId, sessionPath, entries, this.#storage, options);
+		return await SessionManager.#appendToFile(sessionId, sessionPath, this.#storage, holding, write);
 	}
 
 	/** Claim before loading so custom records follow the current leaf, and serialize appends to one path. */
@@ -12873,21 +12909,29 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
-		return SessionManager.#appendCustomEntriesToFile(sessionId, sessionPath, entries, storage, options);
+		return SessionManager.#appendToFile(sessionId, sessionPath, storage, options?.holding, manager => {
+			for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
+			return "appended";
+		});
 	}
 
-	static #appendCustomEntriesToFile(
+	/**
+	 * The write {@link appendCustomEntriesToFile} describes, with `write` choosing what to append to the loaded
+	 * session: resolves what `write` returns, "no-records" when the session holds none of `holding`, or "refused"
+	 * under the claim and id checks. A load of the same path in this process waits until it settles.
+	 */
+	static #appendToFile<T extends string>(
 		sessionId: string,
 		sessionPath: string,
-		entries: ReadonlyArray<{ customType: string; data: unknown }>,
 		storage: SessionStorage,
-		options: { holding?: readonly string[] } | undefined,
+		holding: readonly string[] | undefined,
+		write: (manager: SessionManager) => T,
 		switchClaim?: OwnedSessionClaim,
-	): Promise<CustomEntriesAppend> {
+	): Promise<T | CustomEntriesAppend> {
 		const resolvedPath = path.resolve(sessionPath);
 		const switchRelease = switchClaim?.release;
 		const switchFile = switchClaim?.file;
-		const append = async (): Promise<CustomEntriesAppend> => {
+		const append = async (): Promise<T | CustomEntriesAppend> => {
 			// The claim and the load both take the key the store keeps the session under (#sessionKey), never another
 			// session's absolute key.
 			const key = await SessionManager.#sessionKey(sessionPath, storage);
@@ -12928,15 +12972,14 @@ export class SessionManager {
 				if (switchClaim && (switchClaim.release !== switchRelease || switchClaim.file !== switchFile))
 					return "refused";
 				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
-				const holding = options?.holding;
 				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
 				if (switchClaim) {
 					switchClaim.refs++;
 					manager.#sessionClaim = switchClaim;
 				}
-				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
+				const outcome = write(manager);
 				await manager.flush();
-				return "appended";
+				return outcome;
 			} finally {
 				try {
 					if (manager) await manager.#close(switchClaim);

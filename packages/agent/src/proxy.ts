@@ -14,6 +14,8 @@ import {
 	type StopReason,
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import {
 	clearStreamingPartialJson,
 	kStreamingPartialJson,
@@ -133,6 +135,13 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
+			// The caller's dispatch hold (`/pause`, a slot) runs first, then the model-call guards of the call's scope are
+			// read in the step that sends, as the pi-ai transports read them: a guard that holds it now (a cooling route,
+			// a cost cap the app registers as a guard), the hold's wait included, holds the request here, and nothing goes
+			// to the proxy. The held call ends with the guard's own reason.
+			const held = options.beforeDispatch?.();
+			if (held) await held;
+			assertModelCallAllowed(model);
 			response = await (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, {
 				method: "POST",
 				headers: {
@@ -197,6 +206,9 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 			const reason = options.signal?.aborted ? "aborted" : "error";
 			partial.stopReason = reason;
 			partial.errorMessage = errorMessage;
+			// A call a guard held sent nothing: its reply is the hold's, not a provider's (`isHeldModelCall`), so no
+			// classifier reads a provider refusal into the guard's reason.
+			if (AIError.isHeldModelCall(error)) AIError.markHeldModelCall(partial);
 			// Disconnect/abort path: no terminal event ran, so trailing
 			// throttled deltas never reached content.arguments. Finalize
 			// them here so the persisted/retried transcript is complete.

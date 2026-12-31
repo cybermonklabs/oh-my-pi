@@ -125,6 +125,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import { ASYNC_RESULT_MESSAGE_TYPE, deliveredReports } from "./async-job-delivery";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
+import type { CostGateApi } from "./cost-gate";
 import { UsageResetWait } from "./usage-reset-wait";
 import {
 	canUseRemoteCompaction,
@@ -693,6 +694,8 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/** The session tree's cost gate, read per request: a priced Spotlight ranking for compaction is admitted and charged there. */
+	costGate?(): CostGateApi | undefined;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -1758,6 +1761,12 @@ export class SessionMaintenance {
 			sessionId: () => this.#host.sessionManager.getSessionId(),
 			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
 			timeoutMs: 30_000,
+			// A compaction ranking is priced like any other: the session's cap admits it, and its cost is charged to the
+			// session's gate and journal.
+			...(this.#host.costGate && {
+				costGate: () => this.#host.costGate?.(),
+				ledger: this.#host.sessionManager,
+			}),
 		});
 	}
 
