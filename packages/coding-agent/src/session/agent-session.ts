@@ -22203,8 +22203,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.hasAdmittedSubmission ||
 			this.#pendingAgentContinueCount > 0 ||
 			this.#clientPromptInFlightCount > 0 ||
-			this.#promptInFlightCount > 0 ||
-			this.#postPromptTasks.size > 0
+			this.#promptInFlightCount > 0
 		);
 	}
 
