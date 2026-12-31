@@ -160,7 +160,7 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			blobs: { backfill: { sessions: 1, marked: true }, errors: [], deleted: 0 },
 		});
 		expect(await sql.unsafe("SELECT path, sha256 FROM omp_session_files_refs ORDER BY path")).toEqual([
-			{ path: "#omp-refs-complete-2", sha256: "0".repeat(64) },
+			{ path: "#omp-refs-complete-3", sha256: "0".repeat(64) },
 			{ path: file, sha256: hashFor("named") },
 		]);
 		expect(await Bun.file(orphan).text()).toBe("orphan");

@@ -1195,7 +1195,8 @@ describe("runGcCommand blob sweep", () => {
 			],
 			[
 				path.join(sessionsDir(), "lost.jsonl.1234567890.bak"),
-				encoder.encode(`broken BLOB:SHA256:${backup.hash.toUpperCase()}\r\n${blobRef(orphan.hash)}x`),
+				// A reference right beside a word character names its blob; 63 hex digits name none.
+				encoder.encode(`broken BLOB:SHA256:${backup.hash.toUpperCase()}\r\n${blobRef(orphan.hash.slice(0, 63))}x`),
 			],
 		]);
 		for (const [file, bytes] of journals) await Bun.write(file, bytes);

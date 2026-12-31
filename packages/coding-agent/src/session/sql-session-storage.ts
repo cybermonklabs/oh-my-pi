@@ -4,7 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type FileLockHandle, getBlobsDir, isEnoent, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { digestStream } from "../utils/file-hash";
-import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
+import {
+	BLOB_PREFIX,
+	type BlobRefCarry,
+	BlobRefScanner,
+	blobRefHashes,
+	type SessionBlobSweep,
+	type SessionBlobTier,
+} from "./blob-store";
 import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
@@ -1484,7 +1491,13 @@ const HEAD_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
 const BLOB_DELETE_GRACE_MS = 5 * 60_000;
-const REFS_COMPLETE_PATH = "#omp-refs-complete-2";
+/**
+ * The mark a full backfill writes once every stored session's references are in the table. Each rule of which blobs
+ * a transcript names has its own path, and a mark of another path does not count: the backfill that wrote
+ * `#omp-refs-complete-2` missed a reference that touches a letter, digit or `_` (both of a chained pair) and one a
+ * JSON escape spells inside other text, so its table can lack them.
+ */
+const REFS_COMPLETE_PATH = "#omp-refs-complete-3";
 const REFS_COMPLETE_HASH = "0".repeat(64);
 /**
  * Tries of one blob write before the transcript write waiting for it fails; the blob stays queued for the next.
@@ -4040,34 +4053,38 @@ function listValues(prefix: string, items: readonly string[]): StatementValues {
 	return Object.fromEntries(items.map((item, index) => [`${prefix}${index}`, item]));
 }
 
-const BLOB_REF_IN_TEXT = new RegExp(`${BLOB_PREFIX}([0-9a-f]{64})`, "g");
-
-/** The blob hashes `text` (a transcript, or one line of it) names. */
-function namedBlobHashes(text: string): Set<string> {
-	const hashes = new Set<string>();
-	if (!text.includes(BLOB_PREFIX)) return hashes;
-	for (const match of text.matchAll(BLOB_REF_IN_TEXT)) hashes.add(match[1] ?? "");
-	return hashes;
+/**
+ * Where the reference scan of `content` stops ({@link BlobRefScanner.carry}) when it ends inside a line, for the
+ * append that completes that line; none when it ends a line or is empty. A reference spans no line, and a line
+ * starts outside any JSON string, so the scan of the last line alone stops where that of the whole does.
+ */
+function openLineCarries(content: string): BlobRefCarry[] {
+	if (content === "" || content.endsWith("\n")) return [];
+	const scan = new BlobRefScanner();
+	scan.add(content.slice(content.lastIndexOf("\n") + 1));
+	return [scan.carry()];
 }
 
-/** Characters a blob reference spans in text: {@link BLOB_PREFIX} and its 64 hex digits. */
-const BLOB_REF_CHARS = BLOB_PREFIX.length + 64;
-
 /**
- * The blob hashes a text that arrives in pieces names, as {@link namedBlobHashes} finds them in the whole text: a
- * reference that straddles two pieces too, found where the end of the text so far meets the next piece.
+ * The scans, into `named`, of text appended after content whose scan may have stopped at any of `carries`: one
+ * goes on from each, and one starts afresh. A carry the stored content no longer ends with (another store replaced
+ * it) can make its scan read the text wrong, an escape it cut taking the text's first backslash; the fresh scan
+ * still finds every reference the text holds whole. Each only adds hashes.
  */
-class StreamedBlobHashes {
-	readonly hashes = new Set<string>();
-	/** The last characters of the text so far, where a reference that ends in a later piece can start. */
-	#tail = "";
+function openLineScans(named: Set<string>, carries: readonly BlobRefCarry[] = []): BlobRefScanner[] {
+	return [new BlobRefScanner(named), ...carries.map(carry => new BlobRefScanner(named, carry))];
+}
 
-	add(piece: string): void {
-		for (const hash of namedBlobHashes(this.#tail + piece.slice(0, BLOB_REF_CHARS))) this.hashes.add(hash);
-		for (const hash of namedBlobHashes(piece)) this.hashes.add(hash);
-		this.#tail =
-			piece.length >= BLOB_REF_CHARS ? piece.slice(-BLOB_REF_CHARS) : (this.#tail + piece).slice(-BLOB_REF_CHARS);
-	}
+/** `carries` without repeats, in order. */
+function uniqueCarries(carries: Iterable<BlobRefCarry>): BlobRefCarry[] {
+	const unique = new Map<string, BlobRefCarry>();
+	for (const carry of carries) unique.set(JSON.stringify([carry.asWritten, carry.decoded, carry.cut]), carry);
+	return [...unique.values()];
+}
+
+/** Where `scans` stopped, without repeats. */
+function scanCarries(scans: readonly BlobRefScanner[]): BlobRefCarry[] {
+	return uniqueCarries(scans.map(scan => scan.carry()));
 }
 
 /** A write names blobs of this store's that a delete took after they landed; they are landed again, and the write runs once more. */
@@ -4196,6 +4213,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #sqliteWrites: SqliteWrites | undefined;
 	/** Whether the SQLite database is private ({@link isPrivateSqliteDatabase}): its connection's alone, where no other connection commits. */
 	readonly #sqlitePrivate: boolean;
+	/**
+	 * Per session path whose content, as this backend last wrote it, ends inside a line: where the reference scan
+	 * of that content stopped ({@link openLineCarries}), so the append that completes the line finds a reference that
+	 * began in the bytes before it. A path whose content ends a line has none, and so has one this backend did not
+	 * write since it started or that it removed: its next append scans its own bytes alone. A move takes the
+	 * source's to the destination. A write that throws may still have landed (its COMMIT's answer lost, the
+	 * caller then finding it stored), so it adds its content's to those the path had (#writeOpenLine), and the
+	 * next append scans from each and afresh ({@link openLineScans}). A carry that outlived its content only adds a
+	 * reference, which keeps a blob.
+	 */
+	readonly #openLines = new Map<string, readonly BlobRefCarry[]>();
 	/**
 	 * How this store claims sessions: `row`, a lease row (PostgreSQL, MySQL);
 	 * `lock`, an OS lock on the database file and session id (a SQLite file);
@@ -7135,7 +7163,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
-		const named = namedBlobHashes(content);
+		const named = blobRefHashes(content);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -7150,16 +7178,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							new Bun.SHA256().update(bytes.subarray(range.start, range.start + range.bytes)).digest("hex"),
 						),
 					);
-		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes, kept);
-				await this.#setIdRow(transaction, path, sid);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
+		await this.#writeOpenLine(path, openLineCarries(content), () =>
+			this.#withBlobRefs(named, allowGone =>
+				this.#fencedTransaction("writeFull", fences, async transaction => {
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes, kept);
+					await this.#setIdRow(transaction, path, sid);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+				}),
+			),
 		);
 	}
 
@@ -7206,6 +7236,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#fencedTransaction("writeFullStream", fences, work);
 		};
 		let landed = false;
+		// Where the content's scan stopped (see #openLines), once the whole content has streamed.
+		let carries: BlobRefCarry[] | undefined;
 		try {
 			// PostgreSQL: the kept parts, and the SHA-256 of the body as the pass over `again` that found them read it.
 			let body: string | undefined;
@@ -7224,7 +7256,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let staged = 0;
 			let batch: Array<{ offset: number; content: string }> = [];
 			// The blobs the content names, as writeFull finds them in its whole text.
-			const named = new StreamedBlobHashes();
+			const named = new BlobRefScanner();
+			// The last nonempty part, which says whether the content ends inside a line (see #openLines).
+			let last = "";
 			// The content's head, as much of it as the id row rule reads (see storedSessionId).
 			let head = "";
 			const insertBatch = async (): Promise<void> => {
@@ -7239,6 +7273,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			};
 			for await (const part of utf8Parts(streamedHash ? hashedChunks(chunks, streamedHash) : chunks, PART_BYTES)) {
 				named.add(part.text);
+				if (part.text !== "") last = part.text;
 				if (this.#ids && head.length < SESSION_HEADER_PREFIX_BYTES) {
 					head += part.text.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
 				}
@@ -7265,6 +7300,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// them whose write's repairs are spent ends that land's pass.
 			await this.blobs.land(named.hashes);
 			const sid = this.#ids ? storedSessionId(head) : undefined;
+			carries = last !== "" && !last.endsWith("\n") ? [named.carry()] : [];
 			await this.#withBlobRefs(named.hashes, allowGone =>
 				fenced(async transaction => {
 					this.#wrote(path);
@@ -7292,6 +7328,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
 				}),
 			);
+			this.#setOpenLine(path, carries);
 		} catch (err) {
 			const removeStaged = (transaction: SqlSessionStorageTransaction) => this.#deleteParts(transaction, staging);
 			try {
@@ -7301,6 +7338,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch {
 				// The write's own failure is the one to report; the path's next full write removes this set once it is stale.
 			}
+			// The swap may have landed though it threw (see #openLines).
+			if (carries) this.#addOpenLines(path, carries);
 			throw err;
 		}
 	}
@@ -7513,41 +7552,77 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
-		const named = namedBlobHashes(line);
+		// A reference the line completes, begun in the line this backend last left open, counts as one it names.
+		const named = new Set<string>();
+		const scans = openLineScans(named, this.#openLines.get(path));
+		for (const scan of scans) scan.add(line);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
-		await this.#withBlobRefs(named, allowGone =>
-			this.#appendTransaction("append", fences, async transaction => {
-				if (this.#adapter === "postgres") {
-					// A line appended alone is one part of its own length.
-					const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
-					await this.#pgAppendRows(transaction, {
-						path,
-						parts,
-						len: values.len,
-						mtimeMs,
-						expectedSize,
-						named,
-						allowGone,
-						head: () => line,
-					});
-					return;
-				}
-				this.#wrote(path);
-				await this.#checkAppendSize(transaction, path, expectedSize);
-				// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
-				const answers: SqlSessionStorageResult[] = [];
-				for (const query of this.#q.append)
-					answers.push(await run(transaction, query, { ...values, now: Date.now() }));
-				// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
-				if (this.#ids && values.len > 0) {
-					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
-					if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, line);
-				}
-				await this.#addRefs(transaction, path, named, allowGone);
-			}),
+		const carries = line === "" ? undefined : line.endsWith("\n") ? [] : scanCarries(scans);
+		await this.#writeOpenLine(path, carries, () =>
+			this.#withBlobRefs(named, allowGone =>
+				this.#appendTransaction("append", fences, async transaction => {
+					if (this.#adapter === "postgres") {
+						// A line appended alone is one part of its own length.
+						const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
+						await this.#pgAppendRows(transaction, {
+							path,
+							parts,
+							len: values.len,
+							mtimeMs,
+							expectedSize,
+							named,
+							allowGone,
+							head: () => line,
+						});
+						return;
+					}
+					this.#wrote(path);
+					await this.#checkAppendSize(transaction, path, expectedSize);
+					// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see
+					// partRowids).
+					const answers: SqlSessionStorageResult[] = [];
+					for (const query of this.#q.append)
+						answers.push(await run(transaction, query, { ...values, now: Date.now() }));
+					// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
+					if (this.#ids && values.len > 0) {
+						const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
+						if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, line);
+					}
+					await this.#addRefs(transaction, path, named, allowGone);
+				}),
+			),
 		);
+	}
+
+	/** Keep `carries` as where the scan of `path`'s content may have stopped ({@link #openLines}); none drops them. */
+	#setOpenLine(path: string, carries: readonly BlobRefCarry[]): void {
+		if (carries.length > 0) this.#openLines.set(path, carries);
+		else this.#openLines.delete(path);
+	}
+
+	/** Add `carries` to those `path` has ({@link #openLines}). */
+	#addOpenLines(path: string, carries: readonly BlobRefCarry[]): void {
+		this.#setOpenLine(path, uniqueCarries([...(this.#openLines.get(path) ?? []), ...carries]));
+	}
+
+	/**
+	 * Run `write`, after which `path`'s content stops its scan at `carries` (undefined: where it stopped before), and
+	 * keep those ({@link #openLines}). A write that throws may still have landed, so they join those the path had.
+	 */
+	async #writeOpenLine(
+		path: string,
+		carries: readonly BlobRefCarry[] | undefined,
+		write: () => Promise<void>,
+	): Promise<void> {
+		try {
+			await write();
+		} catch (err) {
+			if (carries) this.#addOpenLines(path, carries);
+			throw err;
+		}
+		if (carries) this.#setOpenLine(path, carries);
 	}
 
 	/**
@@ -8212,9 +8287,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
 	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
-		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
+		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own: the
+		// lines read as one text, after the line this backend last left open, since a batch's pieces need not be
+		// whole lines (two `appendSync` pieces of one header cut inside an escape).
 		const named = new Set<string>();
-		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
+		const scans = openLineScans(named, this.#openLines.get(path));
+		let last = "";
+		for (const line of lines) {
+			for (const scan of scans) scan.add(line);
+			if (line !== "") last = line;
+		}
+		const carries = last === "" ? undefined : last.endsWith("\n") ? [] : scanCarries(scans);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -8289,8 +8372,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			);
 		} catch (err) {
 			if (statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
+			// Any other failure may have landed (see #openLines).
+			if (carries) this.#addOpenLines(path, carries);
 			throw err;
 		}
+		if (carries) this.#setOpenLine(path, carries);
 	}
 
 	/**
@@ -8326,6 +8412,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf(paths);
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
+		// The carries (#openLines) of the paths the last attempt took, as they stood when it took them.
+		let taken = new Map<string, readonly BlobRefCarry[] | undefined>();
 		await this.#fencedTransaction("remove", fences, async transaction => {
 			// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
 			// all their locks are then held before the first parts look (see #deleteParts).
@@ -8347,6 +8435,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lockedUnder = under
 				? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
 				: [];
+			taken = new Map([...owned, ...lockedUnder].map(path => [path, this.#openLines.get(path)] as const));
 			for (const path of ordered) this.#wrote(path);
 			for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
 			// The staging sets the directory delete does not take: those of a path not under `dir`, and on
@@ -8379,6 +8468,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// references read are those of the paths whose rows this delete took, and no other path's.
 			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
 		});
+		// Only once the delete committed, and only the carries of the paths it took, as they stood when it took
+		// them: a path it did not take keeps its content, and a carry a write of this store's set since may be that
+		// of content the write put there after the delete. A carry kept past its content only adds a reference.
+		for (const [path, carries] of taken) if (this.#openLines.get(path) === carries) this.#openLines.delete(path);
 	}
 
 	/**
@@ -8528,17 +8621,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// UPDATE, on the primary key. It runs again, bounded as a deadlock's retry: the next attempt reads `dst`,
 		// locks it in path order, and replaces it; past the bound it throws SessionRenameRaceError. `noReplace`
 		// rejects with EEXIST instead.
-		for (let attempt = 1; ; attempt++) {
-			try {
-				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
-				break;
-			} catch (err) {
-				if (!isPrimaryKeyViolation(err)) throw err;
-				if (noReplace) throw eexist(dst);
-				if (attempt >= WRITE_ATTEMPTS) throw new SessionRenameRaceError(src, dst, attempt, err);
+		// A move that throws may still have landed, `dst` then holding `src`'s content (see #openLines).
+		const carries = this.#openLines.get(src) ?? [];
+		try {
+			for (let attempt = 1; ; attempt++) {
+				try {
+					await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
+					break;
+				} catch (err) {
+					if (!isPrimaryKeyViolation(err)) throw err;
+					if (noReplace) throw eexist(dst);
+					if (attempt >= WRITE_ATTEMPTS) throw new SessionRenameRaceError(src, dst, attempt, err);
+				}
 			}
+		} catch (err) {
+			this.#addOpenLines(dst, carries);
+			throw err;
 		}
 		this.#moveLease(src, dst);
+		// The content moved whole, and so does where its scan stopped.
+		this.#setOpenLine(dst, this.#openLines.get(src) ?? []);
+		this.#openLines.delete(src);
 	}
 
 	async #moveOnce(
