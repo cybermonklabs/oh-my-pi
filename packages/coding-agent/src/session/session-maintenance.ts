@@ -324,7 +324,7 @@ function throwIfNativeCompactionFailureBlocks(
  * method-order loop so every caller agrees with what would really be selected.
  *
  * `excludeMedia` skips `snapcompact` regardless of model support: it archives
- * history onto base64-encoded image frames (up to ~3 MB), which is the opposite
+ * history onto base64-encoded image frames (megabytes of them), which is the opposite
  * of what a byte/payload-limit 413 recovery needs — a request already rejected
  * for being too large in bytes should not be retried with an even larger,
  * media-heavy one (#11482).
