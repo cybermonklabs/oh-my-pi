@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- With a named profile (`OMP_PROFILE`), tree-sitter grammars that omp downloads go to the directory the native addon loads them from, so `ast_grep` and `ast_edit` work for Ruby, PHP, SQL and the other downloaded languages.
 - `setProcessName()` preserves the host process title when called from a worker thread and still names the calling thread on Linux ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
 ### Fixed
 

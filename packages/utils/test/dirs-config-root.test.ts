@@ -175,10 +175,12 @@ describe("config and download root overrides", () => {
 		const natives = path.join(tempRoot, "natives-override");
 		process.env.OMP_DOWNLOAD_ROOT = path.join(tempRoot, "downloads");
 		process.env.PI_NATIVES_DIR = natives;
+		dirs.__resetDirsFromEnvForTests();
 		expect(dirs.getNativesDir()).toBe(natives);
 
 		delete process.env.PI_NATIVES_DIR;
 		process.env.OMP_DOWNLOAD_ROOT = "relative/downloads";
+		dirs.__resetDirsFromEnvForTests();
 		expect(downloads()).toEqual(downloadsUnder(path.join(home, ".omp")));
 	});
 });
