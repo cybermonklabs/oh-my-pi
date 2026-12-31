@@ -8527,7 +8527,6 @@ export class SessionManager {
 			// on: wait for it. It can move this session off the journal (the journal's revision refused one of its
 			// writes): the journal then holds another writer's session, and this session's entries are in the sibling,
 			// so the drop deletes nothing.
-			await this.#queuedConflictRecovery;
 			if (this.#sessionFile !== sessionFile) {
 				throw new Error(
 					`Cannot delete session "${sessionPath}": it changed after this session read it, and this session ` +
