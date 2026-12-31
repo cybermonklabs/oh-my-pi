@@ -161,8 +161,13 @@ import { extensionTheme } from "../../ui/extensions/render-output";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
-/** `/plan` drives the session mode; ACP runs no loop or goal controller. */
-const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = { plan: true, loop: false, goal: false };
+/** `/plan` drives the session mode; ACP runs no loop, goal controller or live call. */
+const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = {
+	plan: true,
+	loop: false,
+	goal: false,
+	live: false,
+};
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";
 const REFINE_OPTION = "Refine plan";

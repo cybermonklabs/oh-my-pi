@@ -27,6 +27,12 @@ const sessionManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
 const runtime = new ExtensionRuntime();
 const extension = await loadExtensionFromFactory(
 	pi => {
+		// `/bridge <text>` relays a person's line as a chat bridge does and reports the answer as a `notify` request.
+		pi.registerCommand("bridge", {
+			handler: async (args, ctx) => {
+				ctx.ui.notify(JSON.stringify(await pi.sendUserInput(args)));
+			},
+		});
 		pi.registerCommand("dictation-new-session", {
 			handler: async (_args, ctx) => {
 				await ctx.newSession();
@@ -66,7 +72,13 @@ const extension = await loadExtensionFromFactory(
 );
 const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-const mock = createMockModel({ provider: model.provider, id: model.id, handler: () => ({ content: ["Done"] }) });
+/** Keeps each model turn running this long, so a test can type into it. */
+const turnMs = Number(process.env.OMP_LIVE_TURN_MS ?? "0");
+const mock = createMockModel({
+	provider: model.provider,
+	id: model.id,
+	handler: () => ({ content: ["Done"], delayMs: turnMs }),
+});
 const agent = new Agent({
 	getApiKey: () => "test-key",
 	initialState: { model, systemPrompt: ["Test"], tools: [] },
@@ -86,6 +98,7 @@ const session = new AgentSession({
 class FakeLiveSession implements RpcLiveSession {
 	muted = false;
 	#stopped: Promise<void> | undefined;
+	readonly #stopRequested = Promise.withResolvers<never>();
 	constructor(readonly options: LiveSessionControllerOptions) {}
 
 	get sdpAnswer(): string | undefined {
@@ -96,7 +109,10 @@ class FakeLiveSession implements RpcLiveSession {
 		const { callbacks } = this.options;
 		callbacks.onPhase("connecting");
 		callbacks.onTranscript(undefined);
+		callbacks.onVoiceModel?.("gpt-live-1.1-codex");
 		await Bun.sleep(1);
+		// A server that never answers: the call connects until a stop ends it.
+		if (process.env.OMP_LIVE_CONNECT_UNTIL_STOP === "1") await this.#stopRequested.promise;
 		callbacks.onTranscript({ role: "user", turn: 1, text: "hello", final: true });
 		callbacks.onPhase("listening");
 	}
@@ -106,6 +122,8 @@ class FakeLiveSession implements RpcLiveSession {
 	}
 
 	stop(): Promise<void> {
+		this.#stopRequested.reject(new Error("The operation was aborted."));
+		this.#stopRequested.promise.catch(() => {});
 		this.#stopped ??= (async () => {
 			await Bun.write(
 				path.join(cwd, "live-stopped.json"),

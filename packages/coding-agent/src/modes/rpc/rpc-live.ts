@@ -6,8 +6,10 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
+import { LIVE_VOICE_MODELS } from "../../live/models";
 import { resolveLiveVoice } from "../../live/settings";
 import type { AgentSession } from "../../session/agent-session";
+import type { LiveCallStatus, SlashCommandLiveHost } from "../../slash-commands/types";
 import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcLiveFrame } from "./rpc-types";
 
@@ -25,7 +27,10 @@ export interface RpcLiveStartOptions {
 	sdpOffer?: string;
 }
 
-/** A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer` session. */
+/**
+ * A started live session: the voice requested (absent: the service's own), plus the SDP answer for an `sdpOffer`
+ * session.
+ */
 export interface RpcLiveStartResult {
 	voice?: string;
 	sdpAnswer?: string;
@@ -40,26 +45,42 @@ export function extractVisibleAssistantText(message: AssistantMessage): string {
 	return text.trim();
 }
 
-/** Owns at most one live session for an RPC server. */
-export class RpcLiveBridge {
+/** What {@link RpcLiveBridge.status} says of a session beyond its controller's state. */
+interface RpcLiveCall {
+	provider: string | undefined;
+	voice: string | undefined;
+	since: Date;
+	open: boolean;
+}
+
+/** Owns at most one live session for an RPC server: the one its `live_*` commands and a typed `/live` drive. */
+export class RpcLiveBridge implements SlashCommandLiveHost {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcLiveFrame) => void;
 	readonly #createSession: RpcLiveSessionFactory;
 	readonly #levels: RpcLevelsThrottle<{ input: number; output: number }>;
+	readonly #startRefusal: () => string | undefined;
 
 	/** Set from construction until the controller has fully stopped (connecting, active, closing). */
 	#controller: RpcLiveSession | undefined;
 	#closing: Promise<void> | undefined;
+	/** Set and cleared with {@link #controller}. */
+	#call: RpcLiveCall | undefined;
+	/** The latest session a caller of {@link stop} ended: its start fails for no other reason. */
+	#stopRequested: RpcLiveSession | undefined;
 
+	/** @param startRefusal why the host cannot start a session now, read at every start; undefined when it can */
 	constructor(
 		session: AgentSession,
 		output: (frame: RpcLiveFrame) => void,
 		createSession: RpcLiveSessionFactory = options => new LiveSessionController(options),
 		levelsIntervalMs = RPC_LEVELS_INTERVAL_MS,
+		startRefusal: () => string | undefined = () => undefined,
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#createSession = createSession;
+		this.#startRefusal = startRefusal;
 		this.#levels = new RpcLevelsThrottle(levelsIntervalMs, ({ input, output }) =>
 			this.#output({ type: "live_levels", input, output }),
 		);
@@ -72,8 +93,11 @@ export class RpcLiveBridge {
 
 	/** Connects a live session and resolves once it is recording (or, with `sdpOffer`, once the call is signaled). */
 	async start(options: RpcLiveStartOptions = {}): Promise<RpcLiveStartResult> {
+		const refusal = this.#startRefusal();
+		if (refusal) throw new Error(refusal);
 		if (this.#controller) throw new Error("A live session is already active");
 		const voice = resolveLiveVoice(this.#session.settings, options.voice);
+		const call: RpcLiveCall = { provider: undefined, voice, since: new Date(), open: false };
 		let terminated = false;
 		const controller = this.#createSession({
 			session: this.#session,
@@ -103,15 +127,20 @@ export class RpcLiveBridge {
 					this.#output(error ? { type: "live_end", error: error.message } : { type: "live_end" });
 					this.#retire(controller);
 				},
+				onVoiceModel: model => {
+					call.provider = LIVE_VOICE_MODELS[model].provider;
+				},
 			},
 		});
 		this.#controller = controller;
+		this.#call = call;
 		try {
 			await controller.start();
 		} catch (cause) {
 			await this.#retire(controller);
 			throw toError(cause);
 		}
+		call.open = true;
 		if (options.sdpOffer === undefined) return { voice };
 		const sdpAnswer = controller.sdpAnswer;
 		if (sdpAnswer === undefined) {
@@ -121,10 +150,30 @@ export class RpcLiveBridge {
 		return { voice, sdpAnswer };
 	}
 
+	async open(): Promise<LiveCallStatus> {
+		const starting = this.start();
+		const controller = this.#controller;
+		try {
+			await starting;
+		} catch (cause) {
+			if (!controller || this.#stopRequested !== controller) throw cause;
+		}
+		return this.status();
+	}
+
+	status(): LiveCallStatus {
+		const controller = this.#controller;
+		const call = this.#call;
+		if (!controller || !call || this.#closing) return { state: "off" };
+		const { provider, voice, since } = call;
+		return { state: call.open ? "open" : "starting", provider, voice, since, muted: controller.muted };
+	}
+
 	/** Stops the active session; resolves once it has stopped. No-op without one. */
 	async stop(): Promise<void> {
 		const controller = this.#controller;
 		if (!controller) return;
+		this.#stopRequested = controller;
 		await this.#retire(controller);
 	}
 
@@ -142,6 +191,7 @@ export class RpcLiveBridge {
 		this.#closing ??= controller.stop().finally(() => {
 			if (this.#controller !== controller) return;
 			this.#controller = undefined;
+			this.#call = undefined;
 			this.#closing = undefined;
 			// Levels never follow `live_end`.
 			this.#levels.cancel();

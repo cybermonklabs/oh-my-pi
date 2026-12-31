@@ -1715,6 +1715,21 @@ these sessions, because the server cannot hear the peer's playback.
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is
 omitted, and fails when no session is active.
 
+The same session answers to a typed `/live`, sent as a `prompt` or relayed by an
+extension with `pi.sendUserInput`, so a chat bridge can start and end a call. It
+runs at once, also during a turn, never reaches the model, and answers in one
+`command_output` line:
+
+- `/live on` starts a call and says that it is open, or why it did not start. It
+  makes the checks of `live_start` and says so when a call is already open. As a
+  `prompt` it connects in the background: `/live off` and `abort` end the connect.
+- `/live off` ends the call, connecting or open.
+- `/live status`, or `/live` alone, reports the state, start time, service, voice
+  and microphone.
+
+ACP, print mode and subagents run no call: they do not list `/live` and answer it
+as not available.
+
 ```json
 { "id": "l1", "type": "live_start", "instructions": "You are Carly. Greet {{firstName}}." }
 { "id": "l1", "type": "response", "command": "live_start", "success": true, "data": { "voice": "sol" } }
