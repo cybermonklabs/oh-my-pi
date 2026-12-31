@@ -3928,7 +3928,6 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						// bash's hook runs for `unset 'PATH[0]'` of a scalar
 						// `PATH`, which unsets it: bash 5.2.37 then answers 127
 						// for a `hash -p` pin.
-						flush_for_bash_search_var(ctx, name)?;
 						continue;
 					}
 					Elem::Index(i)
