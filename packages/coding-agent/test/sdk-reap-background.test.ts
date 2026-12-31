@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { shellJobController } from "@oh-my-pi/pi-coding-agent/exec/shell-job-controller";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -172,6 +173,267 @@ describe.skipIf(process.platform === "win32")("createAgentSession bash.reapBackg
 			await Bun.sleep(1_000);
 			if (fate === "keeps") expect(count()).toBeGreaterThan(settled);
 			else expect(count()).toBe(settled);
+		},
+		30_000,
+	);
+
+	/**
+	 * Every Shell that runs a command, with the command, held for the whole case: no collection
+	 * can then end the work in a shell the host dropped, so only a close ends it.
+	 */
+	function holdShells(): { shell: natives.Shell; command: string }[] {
+		const held: { shell: natives.Shell; command: string }[] = [];
+		const run = natives.Shell.prototype.run;
+		vi.spyOn(natives.Shell.prototype, "run").mockImplementation(function (this: natives.Shell, options, onChunk) {
+			held.push({ shell: this, command: options.command });
+			return run.call(this, options, onChunk);
+		});
+		return held;
+	}
+
+	/** An in-engine loop (a builtin `sleep`, no program) that marks `name` every 50 ms while the case runs. */
+	function inEngineLoop(name: string): { body: string; command: string; count: () => number } {
+		const go = path.join(tempDir, "go");
+		fs.writeFileSync(go, "");
+		const marks = path.join(tempDir, name);
+		const body = `while [ -e '${go}' ]; do echo x >> '${marks}'; sleep 0.05; done`;
+		return {
+			body,
+			command: `${body} &`,
+			count: () => (fs.existsSync(marks) ? fs.statSync(marks).size : 0),
+		};
+	}
+
+	/** Whether a loop still marks once a close had time to land. Its marks are real time, so is the sample. */
+	async function stillMarks(count: () => number): Promise<boolean> {
+		await Bun.sleep(300);
+		const settled = count();
+		await Bun.sleep(500);
+		return count() > settled;
+	}
+
+	/** Runs `:` through the bash tool with the session's job manager, which installs its job transport. */
+	async function useBashTool(jobs: AsyncJobManagerApi): Promise<void> {
+		const tool = new BashTool({
+			cwd: tempDir,
+			settings: session!.settings,
+			hasUI: false,
+			backgroundLifecycle: "interactive",
+			asyncJobManager: jobs,
+			getAgentId: () => MAIN_AGENT_ID,
+			getSessionId: () => session!.sessionManager.getSessionId(),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		});
+		await tool.execute("colon", { command: ":" });
+	}
+
+	// A `!` loop runs in the engine alone: it holds no program, so a released shell holding it is
+	// not retained. The host dropped that shell, and the loop ran until a garbage collection
+	// nobody schedules. These cases hold every shell, so only a close can end the loop.
+	it.each([false, true])(
+		"with bash.reapBackground %p, a switch and session end end a `!` loop in the engine at once",
+		async reapBackground => {
+			const root = await createSession(reapBackground);
+			const held = holdShells();
+			for (const end of ["switch", "dispose"] as const) {
+				const loop = inEngineLoop(`marks-${end}`);
+				await root.executeBash(loop.command);
+				await waitFor(() => loop.count() > 0, `the loop's first mark before the ${end}`);
+				expect(held.some(run => run.command.includes(loop.command))).toBe(true);
+				if (end === "switch") await root.newSession();
+				else await root.dispose();
+				expect({ end, stillMarks: await stillMarks(loop.count) }).toEqual({ end, stillMarks: false });
+			}
+		},
+		30_000,
+	);
+
+	// The bash tool's `:` leaves its job transport on the shell and publishes no row. A transport
+	// alone pins nothing: only a published job row keeps a released shell open.
+	it.each([false, true])(
+		"with bash.reapBackground %p, a switch and session end end a `!` loop on a shell the bash tool used",
+		async reapBackground => {
+			const root = await createSession(reapBackground);
+			const held = holdShells();
+			for (const end of ["switch", "dispose"] as const) {
+				await useBashTool(root.asyncJobManager!);
+				const toolShell = held.at(-1)?.shell;
+				const loop = inEngineLoop(`marks-${end}`);
+				await root.executeBash(loop.command);
+				await waitFor(() => loop.count() > 0, `the loop's first mark before the ${end}`);
+				// Both commands ran in the session's one shell.
+				expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(toolShell);
+				if (end === "switch") await root.newSession();
+				else await root.dispose();
+				expect({ end, stillMarks: await stillMarks(loop.count) }).toEqual({ end, stillMarks: false });
+			}
+		},
+		30_000,
+	);
+
+	// A `!` nested shell (`sh -c`, no program) counts as a live job, so a released shell holding one is
+	// retained. A job transport the bash tool left, with no row on it, changes nothing.
+	it.each([false, true])(
+		"with bash.reapBackground %p, a switch keeps a `!` nested shell on a shell the bash tool used",
+		async reapBackground => {
+			const root = await createSession(reapBackground);
+			await useBashTool(root.asyncJobManager!);
+			const loop = inEngineLoop("marks");
+			await root.executeBash(`sh -c "${loop.body}" &`);
+			await waitFor(() => loop.count() > 0, "the nested shell's first mark");
+			await root.newSession();
+			Bun.gc(true);
+			await Bun.sleep(300);
+			Bun.gc(true);
+			expect(await stillMarks(loop.count)).toBe(true);
+		},
+		30_000,
+	);
+
+	// A bash tool job's row stays after its job ended, until session end retires the session's rows.
+	// The shell that ran the job is closed at session end like any other: by the time the host
+	// decides, the row no longer pins it.
+	it.each([false, true])(
+		"with bash.reapBackground %p, session end ends a `!` loop on a shell with an ended bash tool job's row",
+		async reapBackground => {
+			const root = await createSession(reapBackground);
+			const held = holdShells();
+			const jobs = root.asyncJobManager!;
+			const id = await startJob(jobs, MAIN_AGENT_ID, "/bin/sleep 0.1");
+			const jobShell = held.at(-1)?.shell;
+			await waitFor(() => jobs.getJob(id)?.status !== "running", "the job's end");
+			const loop = inEngineLoop("marks");
+			await root.executeBash(loop.command);
+			await waitFor(() => loop.count() > 0, "the loop's first mark");
+			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
+			expect(jobs.getJob(id)).toBeDefined();
+			await root.dispose();
+			expect(await stillMarks(loop.count)).toBe(false);
+		},
+		30_000,
+	);
+
+	/** Starts `/bin/sleep 600` with `!`; returns its pid. */
+	async function startProgram(root: AgentSession): Promise<number> {
+		const pidFile = path.join(tempDir, "program.pid");
+		await root.executeBash(`/bin/sleep 600 </dev/null >/dev/null 2>&1 & echo $! > '${pidFile}'`);
+		let pid = 0;
+		await waitFor(() => {
+			pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) || 0 : 0;
+			return pid > 0;
+		}, "the program's pid");
+		spawned.push(pid);
+		return pid;
+	}
+
+	/** A kept shell must outlive a collection, which ends the work of one the host dropped. */
+	async function expectAliveAfterCollection(pid: number): Promise<void> {
+		Bun.gc(true);
+		await Bun.sleep(300);
+		Bun.gc(true);
+		await expectAlive(pid);
+	}
+
+	it("with bash.reapBackground false, a switch and session end keep a `!` program", async () => {
+		const root = await createSession(false);
+		const pid = await startProgram(root);
+		await root.newSession();
+		await expectAliveAfterCollection(pid);
+		await root.dispose();
+		await expectAliveAfterCollection(pid);
+	}, 30_000);
+
+	// `o2ctl services add kept <pid>` adopts the program: the session-end reap leaves it, and
+	// so must the shell that started it.
+	it("with bash.reapBackground true, a `!` program adopted as a service outlives a switch and session end", async () => {
+		const root = await createSession(true);
+		const pid = await startProgram(root);
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([pid]);
+		await root.newSession();
+		await expectAliveAfterCollection(pid);
+		await root.dispose();
+		await expectAliveAfterCollection(pid);
+	}, 30_000);
+
+	// A subagent's job goes on when the root session switches; the switch ends only the root's own
+	// jobs. The job's loop runs in the engine alone, so the count does not keep its shell; its live
+	// row does.
+	it.each([false, true])(
+		"with bash.reapBackground %p, a subagent's bash tool job row goes on after a switch",
+		async reapBackground => {
+			const root = await createSession(reapBackground);
+			const jobs = root.asyncJobManager!;
+			const loop = inEngineLoop("marks");
+			const id = await startJob(jobs, "Sub", loop.body);
+			await waitFor(() => loop.count() > 0, "the job's first mark");
+			await root.newSession();
+			Bun.gc(true);
+			expect(await stillMarks(loop.count)).toBe(true);
+			expect(jobs.getJob(id)?.status).toBe("running");
+		},
+		30_000,
+	);
+
+	// The subagent's live row keeps the released shell open, a `!` loop on it too. Once the subagent
+	// is reaped and its row is gone, the shell is closed, and the `!` loop ends with it.
+	it.each([false, true])(
+		"with bash.reapBackground %p, a released shell closes once a subagent's row on it is gone",
+		async reapBackground => {
+			const root = await createSession(reapBackground);
+			const held = holdShells();
+			const jobs = root.asyncJobManager!;
+			const job = inEngineLoop("job-marks");
+			const id = await startJob(jobs, "Sub", job.body);
+			const jobShell = held.at(-1)?.shell;
+			const loop = inEngineLoop("marks");
+			await root.executeBash(loop.command);
+			await waitFor(() => job.count() > 0 && loop.count() > 0, "both loops' first marks");
+			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
+			await root.newSession();
+			expect(await stillMarks(loop.count)).toBe(true);
+			await jobs.cancelAndReapOwnerJobs("Sub", Date.now() + 2_000);
+			// With the setting on, the reaped row stays until it is evicted. Evict it, as the
+			// manager does once its result is read.
+			const row = jobs.getJob(id);
+			if (row) expect(jobs.retireShellJob(id, row.generation)).toBe(true);
+			expect(jobs.getJob(id)).toBeUndefined();
+			expect(await stillMarks(loop.count)).toBe(false);
+		},
+		30_000,
+	);
+
+	// After a switch the user adopts a subagent's job program as a service (`o2ctl services add`),
+	// which retires the job's row. With the setting on, the released shell then has nothing left
+	// and is closed, so its `!` loop ends; the program, which an observed run started, stays with
+	// its host and is not killed. With the setting off the shell is retained for the program.
+	it.each([
+		[true, "closed"],
+		[false, "retained"],
+	] as const)(
+		"with bash.reapBackground %p, a subagent's program adopted after a switch lives on when its shell is %s",
+		async (reapBackground, shellFate) => {
+			const root = await createSession(reapBackground);
+			const held = holdShells();
+			const jobs = root.asyncJobManager!;
+			const pid = await startChild(jobs, "Sub", "/bin/sleep 313");
+			const jobShell = held.at(-1)?.shell;
+			const loop = inEngineLoop("marks");
+			await root.executeBash(loop.command);
+			await waitFor(() => loop.count() > 0, "the loop's first mark");
+			expect(held.find(run => run.command.includes(loop.command))?.shell).toBe(jobShell);
+			await root.newSession();
+			expect(await stillMarks(loop.count)).toBe(true);
+			// `adoptService`'s own steps around the daemon's acknowledgement of the pid.
+			const retire = shellJobController(jobs).prepareAdoption(pid, { ownerId: "Sub" });
+			vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([pid]);
+			const id = retire?.();
+			expect(id).toBeDefined();
+			expect(jobs.getJob(id!)).toBeUndefined();
+			await expectAlive(pid);
+			expect(await stillMarks(loop.count)).toBe(shellFate === "retained");
+			await root.dispose();
+			await expectAliveAfterCollection(pid);
 		},
 		30_000,
 	);

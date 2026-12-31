@@ -1212,4 +1212,98 @@ describe("executeBash", () => {
 			killPid(pid);
 		}
 	});
+
+	/** Every Shell that runs a command, held for the whole test: no collection can end the work in one. */
+	function holdShells(): Shell[] {
+		const held: Shell[] = [];
+		const originalRun = piNatives.Shell.prototype.run;
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(function (this: Shell, options, onChunk) {
+			held.push(this);
+			return originalRun.call(this, options, onChunk);
+		});
+		return held;
+	}
+
+	/** An in-engine loop (a builtin `sleep`, no program) that marks a file every 50 ms while `go` exists. */
+	function inEngineLoop(): { command: string; count: () => number } {
+		const go = path.join(tempDir, "go");
+		const marks = path.join(tempDir, "marks");
+		fs.writeFileSync(go, "");
+		return {
+			command: `while [ -e ${shellQuote(go)} ]; do echo x >> ${shellQuote(marks)}; sleep 0.05; done &`,
+			count: () => (fs.existsSync(marks) ? fs.statSync(marks).size : 0),
+		};
+	}
+
+	/** Whether a loop still marks once a close had time to land. Its marks are real time, so is the sample. */
+	async function stillMarks(count: () => number): Promise<boolean> {
+		await Bun.sleep(300);
+		const settled = count();
+		await Bun.sleep(500);
+		return count() > settled;
+	}
+
+	// A per-job `:async:` shell whose command left only in-engine work is not retained. It is closed
+	// when the command ends, so the loop ends then.
+	itUnix("closes a per-job :async: shell that keeps no job when its command ends", async () => {
+		const held = holdShells();
+		const loop = inEngineLoop();
+		const res = await executeBash(loop.command, { sessionKey: `${crypto.randomUUID()}:async:job1`, cwd: tempDir });
+		expect(res.cancelled).toBe(false);
+		expect(held).toHaveLength(1);
+		await pollUntil(() => loop.count() > 0);
+		expect(loop.count()).toBeGreaterThan(0);
+		expect(await stillMarks(loop.count)).toBe(false);
+	});
+
+	// A command that throws after its native run was dispatched resets its session: the shell's state
+	// is unknown, so it is torn down once that run settles, its in-engine loop with it. The run may
+	// not hold the session yet when the command throws; a close that came first would leave the
+	// session the run then makes.
+	itUnix("closes a per-job :async: shell whose command threw after its run started", async () => {
+		const held = holdShells();
+		const loop = inEngineLoop();
+		const thrown = executeBash(`${loop.command} sleep 0.2`, {
+			sessionKey: `${crypto.randomUUID()}:async:job1`,
+			cwd: tempDir,
+			onStart: () => {
+				throw new Error("onStart failed");
+			},
+		});
+		await expect(thrown).rejects.toThrow("onStart failed");
+		expect(held).toHaveLength(1);
+		await pollUntil(() => loop.count() > 0);
+		expect(loop.count()).toBeGreaterThan(0);
+		// The close lands once the run's `sleep 0.2` ended; allow it a few samples under load.
+		let marking = true;
+		for (let i = 0; i < 5 && marking; i++) marking = await stillMarks(loop.count);
+		expect(marking).toBe(false);
+	});
+
+	// A command that overlaps another on the same session runs in a fork of the session's shell. The
+	// session is released while both run, and the fork settles after the release. `adopt` copies only
+	// the fork's variables, so its loop is its own, and it ends when the fork is closed.
+	itUnix("closes a fork that settles after its session was released", async () => {
+		const id = crypto.randomUUID();
+		const held = holdShells();
+		const loop = inEngineLoop();
+		try {
+			const owner = executeBash("sleep 2", { sessionKey: id, cwd: tempDir });
+			await pollUntil(() => held.length === 1);
+			let forkSettled = false;
+			const fork = executeBash(`${loop.command} sleep 1`, { sessionKey: id, cwd: tempDir }).finally(() => {
+				forkSettled = true;
+			});
+			await pollUntil(() => loop.count() > 0);
+			expect(held).toHaveLength(2);
+			expect(held[1]).not.toBe(held[0]);
+			releaseShellSessions(id);
+			expect(forkSettled).toBe(false);
+			expect((await fork).cancelled).toBe(false);
+			expect(await stillMarks(loop.count)).toBe(false);
+			expect((await owner).cancelled).toBe(false);
+		} finally {
+			releaseShellSessions(id);
+		}
+	});
 });

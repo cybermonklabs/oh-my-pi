@@ -38,6 +38,8 @@ Both stream merged stdout/stderr text through a threadsafe callback and return `
 
 Persistent `Shell` also exposes `liveBackgroundJobCount()`, which silently reaps completed jobs and returns the number of live jobs tracked by the session. Hosts can retain per-call shells while ordinary background jobs remain alive. Only jobs that still run an external process count; exited ones are reaped between commands and keep their status for a later `wait`. Builtin `nohup <command> &` is special: the operand is detached so it survives shell teardown; this is not the behavior of the system `nohup` binary.
 
+`close()` ends the session now, as collecting the `Shell` does later: its background jobs end, in-engine work only (`while :; do :; done &`) among them, and the next `run()` starts a fresh session. The processes of jobs a run observed (`observeJobs`) stay with the host that observes them, as at a collection. It waits for a command in flight to finish first. A host that stops keeping a per-call shell closes it, so work no count keeps does not run on until a garbage collection.
+
 `ShellOptions` supports `sessionEnv`, `snapshotPath`, output `minimizer`, and `filesystem`. `ShellExecuteOptions` additionally supports `command`, `cwd`, command-scoped `env`, `timeoutMs`, and `signal`. `ShellRunOptions` supports `command`, `cwd`, command-scoped `env`, `timeoutMs`, `signal`, and a run-only `filesystem` override.
 
 ### Session creation and environment model
@@ -316,6 +318,7 @@ Layout behavior:
 | `shell.run(options, onChunk?)`               | `Shell::run`                       | Reuses session on keepalive control flow         |
 | `shell.abort()`                              | `Shell::abort`                     | Aborts active run for that shell instance        |
 | `shell.liveBackgroundJobCount()`             | `Shell::live_background_job_count` | Reaps jobs, then counts live background children |
+| `shell.close()`                              | `Shell::close`                     | Ends the session and its background jobs now     |
 | `new PtySession()`                           | `PtySession` class                 | Stateful PTY session                             |
 | `pty.start(options, onChunk?, onStart?)`     | `PtySession::start`                | Shell-command PTY run                            |
 | `pty.startArgv(options, onChunk?, onStart?)` | `PtySession::start_argv`           | Direct executable/argv PTY run                   |

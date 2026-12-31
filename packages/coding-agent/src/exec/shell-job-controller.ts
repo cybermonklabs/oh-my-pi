@@ -132,13 +132,26 @@ interface Transport {
 	readonly listeners: Map<number, (event: ShellJobEvent) => void>;
 	/** A published unit can finish before the run's promise transports its descriptors to JS. */
 	readonly pending: Map<number, ShellJobEvent>;
+	/** Runs once the shell's last published row retires: a host let the shell go meanwhile. */
+	afterRows?: () => void;
 }
 const kTransport = Symbol("shell.jobTransport");
 const kKeepsJobs = Symbol("shell.keepsJobs");
 type ObservedShell = Shell & { [kTransport]?: Transport; [kKeepsJobs]?: true };
-/** A session shell may serve both observed tool calls and unobserved user commands. */
-export function hasShellJobTransport(shell: ObservedShell): boolean {
-	return shell[kTransport] !== undefined;
+/**
+ * Whether a published job row is still on this shell: its job and output live in the shell's
+ * session. A session shell may serve both observed tool calls and unobserved user commands, so a
+ * shell the bash tool used holds no row once its rows retire.
+ */
+export function hasLiveShellJobRows(shell: ObservedShell): boolean {
+	return (shell[kTransport]?.listeners.size ?? 0) > 0;
+}
+
+/** Runs `then` once no published job row is left on this shell: now when none is, else when the last one retires. */
+export function afterShellJobRows(shell: ObservedShell, then: () => void): void {
+	const state = shell[kTransport];
+	if (!state?.listeners.size) then();
+	else state.afterRows = then;
 }
 
 /**
@@ -308,6 +321,11 @@ export class ShellJobController {
 			if (!rows?.size) this.#published.delete(shell);
 			shell.releaseJob(token);
 			settled.resolve(undefined);
+			if (state.listeners.size === 0 && state.afterRows) {
+				const then = state.afterRows;
+				state.afterRows = undefined;
+				then();
+			}
 		};
 		const id = manager.register(
 			"bash",
