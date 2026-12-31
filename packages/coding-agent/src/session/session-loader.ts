@@ -25,7 +25,13 @@ import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
-import { type SessionStorageChunk, type SessionStorageReadTitle, titledBytes } from "./indexed-session-storage";
+import {
+	type SessionStorageChunk,
+	type SessionStorageChunksStart,
+	type SessionStorageReadTitle,
+	titledBytes,
+} from "./indexed-session-storage";
+import type { JournalRevision } from "./journal-revision";
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	blobExtensionForAudioMimeType,
@@ -179,6 +185,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	onChunk?: (chunk: Uint8Array) => void;
 	/** Called with the stored bytes consumed, before any display title overlay, for persisted-size accounting. */
 	onStoredChunk?: (chunk: Uint8Array) => void;
+	/** Called with the start record of a storage's stored read, before any of its bytes. */
+	onStart?: (start: SessionStorageChunksStart) => void;
 	/**
 	 * Storage holding the transcript. A storage with `readChunks` (file and
 	 * key-indexed ones such as `session.storage: sql`) streams it; any other is
@@ -224,6 +232,11 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	/**
+	 * The revision of the stored row the parsed bytes came from, as the read's statement returned it (SQL storage);
+	 * unset elsewhere.
+	 */
+	sourceRevision?: JournalRevision;
 	/** The file at the path right before the read ({@link SessionStorageStat.identity}). */
 	sourceIdentity?: string;
 	contentSnapshot?: SessionContentSnapshot;
@@ -819,6 +832,7 @@ export async function visitEntriesFromFileStream(
 				// The stored read's start record: the title the storage lays over the head is the session's, cut to its
 				// slot as a parse of the display bytes reads it.
 				if (item.title) parser.titleSlot = slottedTitle(item.title);
+				options.onStart?.(item);
 				const slot = shown?.(item);
 				if (slot) options.onChunk?.(slot);
 				continue;
@@ -896,6 +910,7 @@ export async function loadEntriesFromFileStream(
 	const fingerprint =
 		options?.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
 	let titleSlot: SessionTitleUpdate | undefined;
+	let sourceRevision: JournalRevision | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -908,6 +923,9 @@ export async function loadEntriesFromFileStream(
 				},
 				throwIfMissing: true,
 				chunks: options?.chunks,
+				onStart: start => {
+					sourceRevision = start.journalRevision;
+				},
 				// Exactly the bytes parsed, before title folding, migrations or blob resolution.
 				onStoredChunk: chunk => {
 					storedSeen = true;
@@ -938,6 +956,7 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
+		...(sourceRevision !== undefined ? { sourceRevision } : {}),
 		sourceFingerprint,
 		contentSnapshot: fingerprint?.finish().snapshot,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
@@ -1076,9 +1095,11 @@ async function loadSessionText(
 	text: string,
 	title: SessionStorageReadTitle,
 	options?: LoadSessionOptions,
+	sourceRevision?: JournalRevision,
 ): Promise<SessionLoadResult> {
 	const reader = sessionContentReader(text, title);
 	const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
+	if (sourceRevision !== undefined) loaded.sourceRevision = sourceRevision;
 	if (options?.digest) {
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
 		// A title can project a short stored transcript to a whole 256-byte slot, so the display bytes are not `text`.
@@ -1116,7 +1137,7 @@ async function loadWithKnownSize(
 		options?.refresh && storage.readTextRefreshing
 			? await storage.readTextRefreshing(filePath, "stored")
 			: await readStoredText(storage, filePath);
-	return loadSessionText(read.text, read.title, options);
+	return loadSessionText(read.text, read.title, options, read.journalRevision);
 }
 
 /**
@@ -1201,6 +1222,8 @@ export interface SessionFileVisit {
 	malformedRecords: number;
 	/** Bytes read, or `null` when the path did not exist. */
 	sourceSize: number | null;
+	/** See {@link SessionLoadResult.sourceRevision}. */
+	sourceRevision?: JournalRevision;
 	/** See {@link SessionLoadResult.sourceIdentity}. */
 	sourceIdentity?: string;
 	/** Raw post-header prefix fingerprint of the bytes visited, when requested. */
@@ -1243,6 +1266,7 @@ export async function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
+		...(loaded.sourceRevision !== undefined ? { sourceRevision: loaded.sourceRevision } : {}),
 		sourceIdentity: loaded.sourceIdentity,
 		contentSnapshot: loaded.contentSnapshot,
 		invalidHeader: loaded.invalidHeader,
@@ -1285,6 +1309,7 @@ export async function visitSessionFile(
 
 	let malformedRecords = 0;
 	let sourceSize = 0;
+	let sourceRevision: JournalRevision | undefined;
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
@@ -1314,6 +1339,9 @@ export async function visitSessionFile(
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},
+				onStart: start => {
+					sourceRevision = start.journalRevision;
+				},
 				onStoredChunk: chunk => {
 					sourceSize += chunk.byteLength;
 					fingerprint?.update(chunk);
@@ -1324,6 +1352,7 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
+			...(sourceRevision !== undefined ? { sourceRevision } : {}),
 			sourceIdentity,
 			contentSnapshot: fingerprint?.finish().snapshot,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),

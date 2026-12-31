@@ -1104,10 +1104,13 @@ MySQL / MariaDB:
 -- New database
 CREATE TABLE omp_session_files (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL,
   mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, title_updated_at VARCHAR(64) NULL,
-  byte_len BIGINT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+  byte_len BIGINT NULL, write_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 -- Existing session table
 ALTER TABLE omp_session_files ADD COLUMN byte_len BIGINT NULL;
 UPDATE omp_session_files SET byte_len = length(content) WHERE byte_len IS NULL;
+-- Existing session table without write_id (no backfill)
+ALTER TABLE omp_session_files ADD COLUMN write_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL;
 -- Both
 CREATE TABLE omp_session_files_parts (path VARCHAR(512) NOT NULL, start_offset BIGINT NOT NULL,
   content LONGTEXT NOT NULL, PRIMARY KEY (path, start_offset))
@@ -1130,10 +1133,12 @@ SQLite:
 ```sql
 -- New database
 CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL,
-  title TEXT, title_source TEXT, title_updated_at TEXT, byte_len INTEGER);
+  title TEXT, title_source TEXT, title_updated_at TEXT, byte_len INTEGER, write_id TEXT);
 -- Existing session table
 ALTER TABLE omp_session_files ADD COLUMN byte_len INTEGER;
 UPDATE omp_session_files SET byte_len = length(cast(content AS blob)) WHERE byte_len IS NULL;
+-- Existing session table without write_id (no backfill)
+ALTER TABLE omp_session_files ADD COLUMN write_id TEXT;
 -- Both
 CREATE TABLE omp_session_files_parts (path TEXT NOT NULL, start_offset INTEGER NOT NULL, content TEXT NOT NULL,
   PRIMARY KEY (path, start_offset));
