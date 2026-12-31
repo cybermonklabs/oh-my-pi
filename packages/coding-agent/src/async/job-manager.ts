@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorText, isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -119,6 +119,80 @@ export class AsyncJobError extends Error {
 	) {
 		super(message);
 		this.name = "AsyncJobError";
+	}
+}
+
+/**
+ * A job run's outcome, read once from what its body returned or threw. The row takes it by plain assignment, so no
+ * step after the read can change it.
+ */
+type JobRunOutcome =
+	| { ok: true; text: string; structured?: StructuredSubagentOutput; agentOutputPublished?: boolean }
+	| { ok: false; text: string; structured?: StructuredSubagentOutput };
+
+/**
+ * The text a failed job reports for `error`: an `Error`'s message, else `String(error)`. Never throws: a value neither
+ * can print (a throwing `message` getter, a null-prototype object) gives {@link errorText}'s fixed text.
+ */
+function failureText(error: unknown): string {
+	try {
+		return error instanceof Error ? error.message : String(error);
+	} catch {
+		return errorText(error);
+	}
+}
+
+/** Read what a job body returned. A throw here (a throwing getter) fails the job as a throw of the body does. */
+function completedOutcome(result: string | AsyncJobRunResult): JobRunOutcome {
+	if (typeof result === "string") return { ok: true, text: result };
+	const { text, structured, agentOutputPublished } = result;
+	return { ok: true, text, structured, agentOutputPublished };
+}
+
+/** Read what a job body threw. Never throws. */
+function failedOutcome(error: unknown): JobRunOutcome {
+	let structured: StructuredSubagentOutput | undefined;
+	try {
+		if (error instanceof AsyncJobError) structured = error.structured;
+	} catch {
+		// A value whose prototype cannot be read carries no structured output.
+	}
+	return { ok: false, text: failureText(error), structured };
+}
+
+/** Log a failed step; never throws, so the step's caller goes on to its next step. */
+function logStepFailure(message: string, error: unknown, context: Record<string, unknown>): void {
+	try {
+		logger.warn(message, { ...context, error: errorText(error) });
+	} catch {
+		// Nothing is left to tell.
+	}
+}
+
+/**
+ * Run one step that publishes or tidies up an outcome a row already holds. A throw is logged and gives false: it
+ * skips no other step, changes nothing the row holds, and never reaches the caller.
+ */
+function runJobStep(context: Record<string, unknown>, step: () => void): boolean {
+	try {
+		step();
+		return true;
+	} catch (error) {
+		logStepFailure("Async job step failed", error, context);
+		return false;
+	}
+}
+
+/**
+ * Call a listener. A throw, or a promise it returns that rejects, is logged under `message`: the next listener still
+ * runs and the caller never fails.
+ */
+function callListener(listener: () => unknown, message: string, context: Record<string, unknown>): void {
+	try {
+		const returned = listener();
+		if (returned instanceof Promise) returned.catch(error => logStepFailure(message, error, context));
+	} catch (error) {
+		logStepFailure(message, error, context);
 	}
 }
 
@@ -713,14 +787,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#notifyDeliverySettled(): void {
+		// Called where a delivery attempt ends: a listener that fails, at once or later, must not fail that attempt.
 		for (const listener of this.#deliverySettleListeners) {
-			try {
-				listener();
-			} catch (error) {
-				logger.warn("Async job delivery settle listener failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
+			callListener(listener, "Async job delivery settle listener failed", {});
 		}
 	}
 
@@ -911,8 +980,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#evicted.delete(id);
 		if (options?.onRetire) this.#retire.set(id, options.onRetire);
 		job.promise = (async () => {
+			// Only the body's invocation and the one read of what it returned or threw sit in this catch. The row takes
+			// that outcome before any step publishes it, and no step after can change the outcome or reject this promise.
+			let outcome: JobRunOutcome;
 			try {
-				const outcome = await run({
+				const result = await run({
 					jobId: id,
 					signal: abortController.signal,
 					reportProgress,
@@ -922,53 +994,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						this.#notifyJobsChanged(id);
 					},
 				});
-				if (this.#jobs.get(id) !== job) return;
-				job.endTime ??= Date.now();
-				const text = typeof outcome === "string" ? outcome : outcome.text;
-				const structured = typeof outcome === "string" ? undefined : outcome.structured;
-				if (structured) job.structured = structured;
-				if (typeof outcome !== "string" && outcome.agentOutputPublished !== undefined) {
-					job.agentOutputPublished = outcome.agentOutputPublished;
-				}
-				if (job.status === "cancelled") {
-					job.resultText = text;
-				} else {
-					job.status = "completed";
-					job.resultText = text;
-					this.#recordAgentReply(job);
-					if (job.quietEligible && job.endTime - startTime <= QUIET_SUCCESS_MS) job.quiet = true;
-					else if (!job.deliveryGroup) this.#enqueueDelivery(id, text);
-				}
+				outcome = completedOutcome(result);
 			} catch (error) {
-				if (this.#jobs.get(id) !== job) return;
-				job.endTime ??= Date.now();
-				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
-				const errorText = error instanceof Error ? error.message : String(error);
-				job.errorText = errorText;
-				if (job.status !== "cancelled") {
-					job.status = "failed";
-					this.#recordAgentReply(job);
-					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
-				}
+				outcome = failedOutcome(error);
 			}
-			// A cancelled job released its wave when it was cancelled.
-			if (job.deliveryGroup && job.status !== "cancelled") this.#holdWaveMember(job);
-			if (job.origin === "shellChild" && job.status === "cancelled") {
-				this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
-			}
-			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
-			else this.#scheduleEviction(id);
-			for (const listener of this.#settleListeners) {
-				try {
-					listener();
-				} catch (error) {
-					logger.warn("Async job settle listener failed", {
-						jobId: id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}
-			this.#notifyJobsChanged(id);
+			if (this.#jobs.get(id) !== job) return;
+			this.#commitOutcome(job, outcome);
+			this.#publishOutcome(job, outcome.text);
 		})();
 
 		this.#notifyJobsChanged(id);
@@ -1039,10 +1071,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
-		this.#recordAgentReply(job);
-		this.#enqueueDelivery(job.id, deliveryText);
-		this.#scheduleEviction(job.id);
-		this.#notifyJobsChanged(job.id);
+		// The row holds the settled outcome from here: each step that publishes it runs on its own and fails nothing.
+		const context = { jobId: job.id, generation: job.generation };
+		runJobStep({ ...context, step: "reply" }, () => this.#recordAgentReply(job));
+		runJobStep({ ...context, step: "delivery" }, () => this.#enqueueDelivery(job.id, deliveryText));
+		runJobStep({ ...context, step: "retention" }, () => this.#scheduleEviction(job.id));
+		runJobStep({ ...context, step: "change notice" }, () => this.#notifyJobsChanged(job.id));
 		return job.id;
 	}
 
@@ -1053,6 +1087,51 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#recordAgentReply(job: AsyncJob): void {
 		if (job.agentId !== undefined && job.ownerId !== undefined) IrcBus.recordReply(job.agentId, job.ownerId);
+	}
+
+	/**
+	 * Write a run's outcome to its row, once: status, text and structured output. Plain assignments only, so the row
+	 * holds the outcome before any step publishes it. A cancelled row keeps `cancelled` and still records the text.
+	 */
+	#commitOutcome(job: AsyncJob, outcome: JobRunOutcome): void {
+		job.endTime ??= Date.now();
+		if (outcome.structured) job.structured = outcome.structured;
+		if (outcome.ok) {
+			if (outcome.agentOutputPublished !== undefined) job.agentOutputPublished = outcome.agentOutputPublished;
+			job.resultText = outcome.text;
+		} else {
+			job.errorText = outcome.text;
+		}
+		if (job.status !== "cancelled") job.status = outcome.ok ? "completed" : "failed";
+	}
+
+	/**
+	 * Publish the outcome {@link #commitOutcome} wrote to `job`, whose text is `text`. Each step runs on its own: one
+	 * that fails is logged and skips no other (reply accounting, the delivery or wave hold, the row's retention, the
+	 * settle listeners, the change notice), and none changes the outcome.
+	 */
+	#publishOutcome(job: AsyncJob, text: string): void {
+		const id = job.id;
+		const context = { jobId: id, generation: job.generation };
+		// A cancelled job delivers nothing but a shell child's notice, and released its wave when it was cancelled.
+		if (job.status !== "cancelled") {
+			runJobStep({ ...context, step: "reply" }, () => this.#recordAgentReply(job));
+			const quick = (job.endTime ?? Date.now()) - job.startTime <= QUIET_SUCCESS_MS;
+			const deliver = () => this.#enqueueDelivery(id, text);
+			if (job.status === "completed" && job.quietEligible && quick) job.quiet = true;
+			else if (!job.deliveryGroup) runJobStep({ ...context, step: "delivery" }, deliver);
+			if (job.deliveryGroup) this.#holdWaveMemberOrDeliver(job, text);
+		}
+		if (job.origin === "shellChild" && job.status === "cancelled") {
+			const notice = job.errorText ?? job.resultText ?? "cancelled";
+			runJobStep({ ...context, step: "delivery" }, () => this.#enqueueDelivery(id, notice));
+		}
+		runJobStep({ ...context, step: "retention" }, () => {
+			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
+			else this.#scheduleEviction(id);
+		});
+		for (const listener of this.#settleListeners) callListener(listener, "Async job settle listener failed", context);
+		runJobStep({ ...context, step: "change notice" }, () => this.#notifyJobsChanged(id));
 	}
 
 	/**
@@ -1723,9 +1802,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#watchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
+		// The row goes whatever a step here reports: a failed cleanup, widget or retire step is logged.
+		const context = { jobId, generation: job?.generation };
 		if (job) {
 			this.tailCursors.forgetJob(jobId, job.generation);
-			this.#runRetainedArtifactsCleanup(job);
+			runJobStep({ ...context, step: "retained artifacts" }, () => this.#runRetainedArtifactsCleanup(job));
 		}
 		if (job && reason && !job.foreground) {
 			this.#evicted.delete(jobId);
@@ -1745,7 +1826,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (oldest !== undefined) this.#evicted.delete(oldest);
 			}
 		}
-		this.widgets?.forget(jobId);
+		runJobStep({ ...context, step: "widgets" }, () => this.widgets?.forget(jobId));
 		const removed = this.#jobs.delete(jobId);
 		if (removed) {
 			const retire = this.#retire.get(jobId);
@@ -1753,10 +1834,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#retire.delete(jobId);
 				try {
 					void Promise.resolve(retire()).catch(error =>
-						logger.warn("Async job release failed", { jobId, error: String(error) }),
+						logStepFailure("Async job release failed", error, context),
 					);
 				} catch (error) {
-					logger.warn("Async job release failed", { jobId, error: String(error) });
+					logStepFailure("Async job release failed", error, context);
 				}
 			}
 			this.#notifyJobsChanged(jobId);
@@ -1918,11 +1999,37 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
+	 * Hold a settled member's push with its wave ({@link #holdWaveMember}). Should the hold fail, the push goes out on
+	 * its own: a result its wave cannot hold must still reach its owner.
+	 */
+	#holdWaveMemberOrDeliver(settled: AsyncJob, text: string): void {
+		const context = { jobId: settled.id, generation: settled.generation };
+		if (runJobStep({ ...context, step: "wave hold" }, () => this.#holdWaveMember(settled))) return;
+		settled.waveHeldUntil = undefined;
+		if (this.isDeliveryPending(settled.id)) return;
+		runJobStep({ ...context, step: "delivery" }, () => this.#enqueueDelivery(settled.id, text));
+	}
+
+	/** How long `settled`'s wave holds pushes from now: the configured policy, or the default should it throw. */
+	#waveHoldWindow(settled: AsyncJob): number {
+		const runMs = Math.max(0, (settled.endTime ?? Date.now()) - settled.startTime);
+		try {
+			return this.#waveHoldMs(runMs);
+		} catch (error) {
+			logStepFailure("Async job wave hold policy failed", error, {
+				jobId: settled.id,
+				generation: settled.generation,
+			});
+			return defaultWaveHoldMs(runMs);
+		}
+	}
+
+	/**
 	 * Hold `settled`'s push with the rest its wave holds, restarting the window for all of them, or release them at
 	 * once when no member of the wave still runs.
 	 */
 	#holdWaveMember(settled: AsyncJob): void {
-		const until = Date.now() + this.#waveHoldMs(Math.max(0, (settled.endTime ?? Date.now()) - settled.startTime));
+		const until = Date.now() + this.#waveHoldWindow(settled);
 		settled.waveHeldUntil = until;
 		if (!this.#waveOpen(settled)) {
 			this.#releaseWave(settled);
@@ -1961,7 +2068,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		for (const member of this.#waveMembers(settled)) {
 			if (member.waveHeldUntil === undefined) continue;
 			member.waveHeldUntil = undefined;
-			this.#notifyJobsChanged(member.id);
+			// Each member's push goes out whatever a step for another member reports.
+			const context = { jobId: member.id, generation: member.generation, step: "wave release" };
+			runJobStep(context, () => this.#notifyJobsChanged(member.id));
 			const consumed = this.#consumedJobResults.has(member.id);
 			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
 			if (deliverable && !this.isDeliveryPending(member.id)) {
@@ -1974,11 +2083,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if ((settledRunning && member === settled) || member.endTime === undefined) continue;
 			// An unspilled shell-child tail keeps full retention once consumed.
 			const memberJob = this.#jobs.get(member.id);
-			this.#scheduleEviction(
-				member.id,
-				consumed && (memberJob === undefined || this.#consumedResultMayShorten(memberJob))
-					? this.#consumedResultEvictionMs
-					: undefined,
+			runJobStep(context, () =>
+				this.#scheduleEviction(
+					member.id,
+					consumed && (memberJob === undefined || this.#consumedResultMayShorten(memberJob))
+						? this.#consumedResultEvictionMs
+						: undefined,
+				),
 			);
 		}
 	}
@@ -2028,7 +2139,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 		this.#deliveryLoop = this.#runDeliveryLoop()
 			.catch(error => {
-				logger.error("Async job delivery loop crashed", { error: String(error) });
+				logger.error("Async job delivery loop crashed", { error: errorText(error) });
 			})
 			.finally(() => {
 				this.#deliveryLoop = undefined;
@@ -2078,6 +2189,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
 		if (!this.#currentDelivery(delivery)) return Promise.resolve();
+		// Only the sink's call and its receipt decide whether this attempt delivered: every other step here is logged
+		// when it fails, so it neither fails the attempt (a retry would push the result twice) nor rejects detached work.
+		const context = { jobId: delivery.jobId, generation: delivery.jobSnapshot?.generation };
 		const sink = this.#resolveDeliverySink(delivery.ownerId);
 		if (!sink) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
@@ -2089,7 +2203,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
-			this.#armWaveEviction(delivery.jobId);
+			runJobStep({ ...context, step: "wave retention" }, () => this.#armWaveEviction(delivery.jobId));
 			return delivery.promise;
 		}
 		const promise = (async () => {
@@ -2102,7 +2216,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
 				);
 				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
-				this.#armWaveEviction(delivery.jobId);
+				runJobStep({ ...context, step: "wave retention" }, () => this.#armWaveEviction(delivery.jobId));
 				await receipt;
 				delivered = true;
 				// A foreground snapshot may have consumed this result while the
@@ -2116,11 +2230,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					consumedJob &&
 					this.#consumedResultMayShorten(consumedJob)
 				) {
-					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
+					runJobStep({ ...context, step: "retention" }, () =>
+						this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs),
+					);
 				}
 			} catch (error) {
 				delivery.attempt += 1;
-				delivery.lastError = error instanceof Error ? error.message : String(error);
+				// The retry below must be queued whatever the sink threw, printable or not.
+				delivery.lastError = failureText(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
 				const suppressed = this.isDeliverySuppressed(delivery.jobId);
 				const retrying =
@@ -2156,9 +2273,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#jobs.get(delivery.jobId)?.generation === delivery.jobSnapshot?.generation &&
 				!this.#consumedJobResults.has(delivery.jobId)
 			) {
-				this.#consumeJobResult(delivery.jobId);
+				runJobStep({ ...context, step: "consume" }, () => this.#consumeJobResult(delivery.jobId));
 			}
-			this.#armWaveEviction(delivery.jobId);
+			runJobStep({ ...context, step: "wave retention" }, () => this.#armWaveEviction(delivery.jobId));
 			// The owner's last look saw this attempt in flight: tell it once the attempt is gone.
 			this.#notifyDeliverySettled();
 		})();

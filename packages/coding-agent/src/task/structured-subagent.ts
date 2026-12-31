@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { errorText, logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -1092,6 +1092,40 @@ function describeSalvagedWork(result: SingleResult): string {
 	return `\n${hint.trim()}`;
 }
 
+/** Log a failed cleanup step of a run; never throws. */
+function logCleanupFailure(step: string, error: unknown, context: Record<string, unknown>): void {
+	try {
+		logger.warn("Subagent cleanup step failed", { ...context, step, error: errorText(error) });
+	} catch {
+		// Nothing is left to tell.
+	}
+}
+
+/**
+ * Run one cleanup step of a run whose child has returned or failed. A throw is logged, never raised: the step must
+ * not replace the result or error the run settles with, nor skip the steps after it.
+ */
+function runCleanupStep(step: string, context: Record<string, unknown>, run: () => void): void {
+	try {
+		run();
+	} catch (error) {
+		logCleanupFailure(step, error, context);
+	}
+}
+
+/** {@link runCleanupStep} for a step that settles later: its rejection is logged too. */
+async function awaitCleanupStep(
+	step: string,
+	context: Record<string, unknown>,
+	run: () => Promise<void>,
+): Promise<void> {
+	try {
+		await run();
+	} catch (error) {
+		logCleanupFailure(step, error, context);
+	}
+}
+
 /**
  * Execute a validated subagent. Preflight errors occur before any artifact
  * lease or child dispatch; callers keep responsibility for their result text.
@@ -1142,7 +1176,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			try {
 				isolationContext = await prepareIsolationContext(request.session.cwd);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
+				const message = error instanceof Error ? error.message : errorText(error);
 				throw new StructuredSubagentError(
 					"isolation",
 					`Isolated subagent execution could not be prepared: ${message}`,
@@ -1180,7 +1214,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				});
 			}
 		} finally {
-			releaseHold?.();
+			// The child has returned or failed by now: a failed release (a worker's call to main) is logged, so it
+			// cannot replace that result.
+			runCleanupStep("inline hold release", { id }, () => releaseHold?.());
 		}
 		settled = result;
 		attachStructuredOutputMetadata(result, policy.schema);
@@ -1249,13 +1285,17 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		// The failure message points the parent at the artifact, so it must
 		// survive the cleanup below.
 		retainSalvagedArtifact = settled?.outputPath !== undefined;
+		const message = error instanceof Error ? error.message : errorText(error);
 		throw new StructuredSubagentError(
 			"execution",
-			`Subagent execution failed: ${error instanceof Error ? error.message : String(error)}${settled ? describeSalvagedWork(settled) : ""}`,
+			`Subagent execution failed: ${message}${settled ? describeSalvagedWork(settled) : ""}`,
 			{ cause: error, result: settled },
 		);
 	} finally {
-		promptCacheMember?.leave();
+		// No step below may replace the result or error this call settles with: each is logged when it fails, and the
+		// steps after it still run.
+		const context = { artifactsDir: lease.artifactsDir };
+		runCleanupStep("prompt cache leave", context, () => promptCacheMember?.leave());
 		if (temporaryHolds) {
 			// Only an agent the lifecycle adopted with this run's hook still holds the lease, and from then on the
 			// lifecycle alone lets go of that hold: when it releases the agent, when the registry removes it (once a
@@ -1263,7 +1303,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			// way when this run ends still writes the transcript, so this run must not let go of the hold for it. A
 			// launch the registry refused never reached the lifecycle, and the lifecycle says nothing for an adoption
 			// it refused: this run lets go of the agent's hold itself then.
-			if (!temporaryHolds.agentAdopted()) await temporaryHolds.releaseAgent();
+			if (!temporaryHolds.agentAdopted()) {
+				await awaitCleanupStep("agent hold release", context, temporaryHolds.releaseAgent);
+			}
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||
@@ -1278,7 +1320,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 						artifactsDir: lease.artifactsDir,
 					});
 				} else {
-					await temporaryHolds.releaseResult();
+					await awaitCleanupStep("result hold release", context, temporaryHolds.releaseResult);
 				}
 			} else if (request.onArtifactsRetained) {
 				// Retained rather than cleaned up now: the caller (e.g. an async
@@ -1288,7 +1330,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				// write the artifacts: the disposal waits for it, as above.
 				const releaseResult = temporaryHolds.releaseResult;
 				const pending = deferredCleanup;
-				request.onArtifactsRetained(pending ? () => pending.then(releaseResult, releaseResult) : releaseResult);
+				const cleanup = pending ? () => pending.then(releaseResult, releaseResult) : releaseResult;
+				runCleanupStep("retained artifacts handoff", context, () => request.onArtifactsRetained?.(cleanup));
 			}
 		}
 	}

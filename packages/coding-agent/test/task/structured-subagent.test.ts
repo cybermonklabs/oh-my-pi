@@ -22,6 +22,7 @@ import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import * as registryHelpers from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -43,7 +44,7 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { errorText, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -1488,4 +1489,127 @@ describe("session upstream routing inheritance", () => {
 			await parentSession.dispose();
 		}
 	});
+});
+
+describe("a structured run's cleanup steps never replace its outcome", () => {
+	type Step = "inline hold release" | "prompt cache leave" | "result hold release" | "retained artifacts handoff";
+
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	/** A thrown value `String()` cannot convert: a step that formats it with `String()` throws again. */
+	function unprintable(): unknown {
+		return Object.create(null);
+	}
+
+	/**
+	 * Runs one structured subagent whose child settles through `child`, and records each phase in order: the child's
+	 * start and end, then each cleanup step it reaches. The step named `fault` throws an unprintable value when
+	 * reached. With `handoff`, the run is detached and hands its artifacts to the caller; otherwise it is inline and
+	 * removes its temporary artifacts itself.
+	 */
+	async function runRecorded(options: { fault?: Step; handoff: boolean; child?: () => Promise<SingleResult> }) {
+		AgentRegistry.resetGlobalForTests();
+		mockDiscovery();
+		const phases: string[] = [];
+		const reach = (step: Step) => {
+			phases.push(step);
+			if (options.fault === step) throw unprintable();
+		};
+		const child = options.child ?? (async () => result());
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			phases.push("child started");
+			try {
+				return await child();
+			} finally {
+				phases.push("child settled");
+			}
+		});
+		const awaits = AgentRegistry.global().awaits;
+		const hold = awaits.hold.bind(awaits);
+		vi.spyOn(awaits, "hold").mockImplementation((waiter, awaited, holdOptions) => {
+			const release = hold(waiter, awaited, holdOptions);
+			return () => {
+				release();
+				reach("inline hold release");
+			};
+		});
+		const register = registryHelpers.registerArtifactsDir;
+		vi.spyOn(registryHelpers, "registerArtifactsDir").mockImplementation(dir => {
+			const unregister = register(dir);
+			return () => {
+				unregister();
+				reach("result hold release");
+			};
+		});
+		const retained: Array<() => Promise<void>> = [];
+		const onArtifactsRetained = (cleanup: () => Promise<void>) => {
+			retained.push(cleanup);
+			reach("retained artifacts handoff");
+		};
+		const fanout = { join: () => ({ leave: () => reach("prompt cache leave") }) };
+		const outcome = await runStructuredSubagent(
+			request({
+				session: { ...session(), promptCacheFanout: fanout } as unknown as ToolSession,
+				...(options.handoff ? { detached: true, onArtifactsRetained } : { detached: false }),
+			}),
+		).then(
+			settled => {
+				leased.push(settled.artifactsDir);
+				return { settled: "resolved", exitCode: settled.result.exitCode, output: settled.result.output };
+			},
+			(error: unknown) => {
+				const kind = error instanceof StructuredSubagentError ? error.kind : undefined;
+				return { settled: "rejected", kind, message: error instanceof Error ? error.message : errorText(error) };
+			},
+		);
+		const seen = [...phases];
+		for (const cleanup of retained) await cleanup();
+		return { outcome, phases: seen };
+	}
+
+	const INLINE_PHASES = [
+		"child started",
+		"child settled",
+		"inline hold release",
+		"prompt cache leave",
+		"result hold release",
+	];
+	const HANDOFF_PHASES = ["child started", "child settled", "prompt cache leave", "retained artifacts handoff"];
+
+	it.each<{ fault?: Step; handoff: boolean }>([
+		{ fault: "inline hold release", handoff: false },
+		{ fault: "prompt cache leave", handoff: false },
+		{ fault: "result hold release", handoff: false },
+		{ fault: undefined, handoff: false },
+		{ fault: "retained artifacts handoff", handoff: true },
+		{ fault: undefined, handoff: true },
+	])("a child's result stands when cleanup step $fault fails (handoff $handoff)", async ({ fault, handoff }) => {
+		const { outcome, phases } = await runRecorded({ fault, handoff });
+
+		expect({ outcome, phases }).toEqual({
+			outcome: { settled: "resolved", exitCode: 0, output: '{"ok":true}' },
+			// Every step ran, each after the child settled, the failing one included.
+			phases: handoff ? HANDOFF_PHASES : INLINE_PHASES,
+		});
+	});
+
+	it.each<{ fault?: Step }>([{ fault: "inline hold release" }, { fault: undefined }])(
+		"a child's own failure stays the run's error when cleanup step $fault fails",
+		async ({ fault }) => {
+			const { outcome, phases } = await runRecorded({
+				fault,
+				handoff: false,
+				child: async () => {
+					throw new Error("child crashed");
+				},
+			});
+
+			expect({ outcome, phases }).toEqual({
+				outcome: { settled: "rejected", kind: "execution", message: "Subagent execution failed: child crashed" },
+				phases: INLINE_PHASES,
+			});
+		},
+	);
 });

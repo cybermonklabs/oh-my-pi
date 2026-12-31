@@ -23,6 +23,7 @@ import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
+	errorText,
 	flattenLine,
 	isRecord,
 	logger,
@@ -92,7 +93,7 @@ import {
 	type AgentReviver,
 	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRefExpectation, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -4272,6 +4273,29 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, checkAbort
 	}
 }
 
+/**
+ * Run one bookkeeping or cleanup step of a subagent run after its result is decided. A throw (a worker's call to main
+ * that times out, say) is logged and goes no further: it neither replaces the child's result or error nor skips the
+ * steps after it.
+ */
+function runBookkeepingStep(id: string, step: string, run: () => void): void {
+	try {
+		run();
+	} catch (error) {
+		logger.warn("Subagent run bookkeeping failed", { id, step, error: errorText(error) });
+	}
+}
+
+/**
+ * Stamp the acceptance of a run's result on its registry ref (#11079). The result is the child's either way: the
+ * caller has read it before this call, and a failed stamp is logged, never the run's error.
+ */
+function acceptRunResult(id: string, expected: AgentRefExpectation, responseAt: number | undefined): void {
+	runBookkeepingStep(id, "accept result", () => {
+		AgentRegistry.global().markResultAccepted(id, expected, responseAt);
+	});
+}
+
 /** A published `started` frame: republishes it, or settles it when finalization never did. */
 interface StartedSubagentLifecycle {
 	republishStarted(): void;
@@ -4589,7 +4613,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
 				// even when the run-state mirror never delivers `idle`.
-				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
+				acceptRunResult(id, session, turnMonitor.yieldAcceptedAt());
 			}
 			// The answer is the final report turn, as a first run's message result
 			// is; the session's last assistant text stands in only when the monitor
@@ -4789,7 +4813,7 @@ export async function finalizeSubagentLifecycle(args: {
 			}
 			logger.warn("Subagent session cleanup failed", {
 				id: args.id,
-				error: error instanceof Error ? error.message : String(error),
+				error: error instanceof Error ? error.message : errorText(error),
 			});
 		}
 	};
@@ -4797,7 +4821,7 @@ export async function finalizeSubagentLifecycle(args: {
 		// Say the hook is spent before it runs, so the run's end does not run it again. Saying so can fail (a call
 		// into a thread that is gone) without keeping the hook from running.
 		const ackFailed = (error: unknown): void => {
-			logger.warn("Subagent release acknowledgement failed", { id: args.id, error: String(error) });
+			logger.warn("Subagent release acknowledgement failed", { id: args.id, error: errorText(error) });
 		};
 		try {
 			const acknowledged: unknown = args.onReleaseAdopted?.();
@@ -4808,7 +4832,7 @@ export async function finalizeSubagentLifecycle(args: {
 		try {
 			await args.onRelease?.();
 		} catch (error) {
-			logger.warn("Subagent lifecycle resource cleanup failed", { id: args.id, error: String(error) });
+			logger.warn("Subagent lifecycle resource cleanup failed", { id: args.id, error: errorText(error) });
 		}
 	};
 
@@ -4830,7 +4854,7 @@ export async function finalizeSubagentLifecycle(args: {
 				} catch (error) {
 					logger.warn("runSubagent: failed to release session during manager shutdown", {
 						id: args.id,
-						error: String(error),
+						error: errorText(error),
 					});
 					await disposeSession(shutdownDispose);
 					registry.unregister(args.id, ref);
@@ -4842,7 +4866,7 @@ export async function finalizeSubagentLifecycle(args: {
 				try {
 					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true });
 				} catch (error) {
-					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: errorText(error) });
 					registry.setStatus(args.id, "aborted", ref);
 					registry.detachSession(args.id, ref);
 					await disposeSession();
@@ -4858,7 +4882,8 @@ export async function finalizeSubagentLifecycle(args: {
 	if (!args.keepAlive) {
 		// One-shot helper: dispose and unregister. No IRC, no revival.
 		await disposeSession();
-		if (ref && ownsRef) registry.unregister(args.id, ref);
+		// The release hook still runs when the registry refuses the unregister: the failure is logged.
+		if (ref && ownsRef) runBookkeepingStep(args.id, "unregister", () => registry.unregister(args.id, ref));
 		await releaseOwnedResources();
 		return;
 	}
@@ -5138,7 +5163,7 @@ async function driveFollowUpTurn(
 			if (resultDelivered(outcome, monitor, structured)) {
 				// A follow-up turn's accepted result is the run's final result too:
 				// terminalize the ref here, not just on the initial run (#11079).
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
+				acceptRunResult(id, session, monitor.yieldAcceptedAt());
 			}
 		} finally {
 			try {
@@ -5178,10 +5203,13 @@ async function driveFollowUpTurn(
 		lifecycle.markSettled();
 		return result;
 	} finally {
+		// Neither step may replace the turn's result or its failure: each is logged when it fails.
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || outcome?.aborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
-		lifecycle.emitFallbackSettled(fallbackStatus, monitor.progress.description);
-		releaseIrcWakes?.();
+		runBookkeepingStep(id, "settle lifecycle frame", () => {
+			lifecycle.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		});
+		runBookkeepingStep(id, "release IRC wakes", () => releaseIrcWakes?.());
 	}
 }
 
@@ -6788,21 +6816,23 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,
 			});
-			// Acceptance boundary (#11079): the run's final result is settled, so
-			// stamp the lifecycle and terminalize a ref the run-state mirror left
-			// `running` before the (possibly slow) cleanup below.
-			if (resultDelivered(outcome, monitor, structured)) {
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
-			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 			handedOffJobs = outcome.handedOffJobs;
+			// Acceptance boundary (#11079): the run's final result is settled, so
+			// stamp the lifecycle and terminalize a ref the run-state mirror left
+			// `running` before the (possibly slow) cleanup below. The run copied
+			// the child's outcome first, and a failed stamp is only logged, so the
+			// stamp cannot turn that outcome into this run's error.
+			if (resultDelivered(outcome, monitor, structured)) {
+				acceptRunResult(id, session, monitor.yieldAcceptedAt());
+			}
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				error = err instanceof Error ? err.stack || err.message : String(err);
+				error = err instanceof Error ? err.stack || err.message : errorText(err);
 			}
 		} finally {
 			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;
@@ -6848,13 +6878,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				} else {
 					logger.warn("Subagent abort cleanup failed", {
 						id,
-						error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+						error: cleanupError instanceof Error ? cleanupError.message : errorText(cleanupError),
 					});
 				}
 			}
+			// Each cleanup step below is logged when it fails and skips none after it: the run's outcome above stands.
 			if (registryAbortUnsubscribe) {
-				registryAbortUnsubscribe();
+				const unsubscribeAbort = registryAbortUnsubscribe;
 				registryAbortUnsubscribe = null;
+				runBookkeepingStep(id, "registry unsubscribe", unsubscribeAbort);
 			}
 			if (unsubscribe) {
 				try {
@@ -6868,35 +6900,39 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// refused launch started none, so it reaps none.
 			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
-				// A failed turn can bypass the finish/yield barrier. Keep an isolated
-				// checkout under its finite writers until their native deadlines/exit;
-				// disconnect is not a request to kill them, and the reap below only kills
-				// them where the host reaps background work.
-				if (
-					worktree !== undefined &&
-					!reapsBackground(options.backgroundLifecycle, settings) &&
-					monitor.abortKind() !== "shutdown"
-				) {
-					const filter = { ownerId: id };
-					for (;;) {
-						const writers = jobManager
-							.getAllJobs(filter)
-							.filter(
-								job =>
-									job.origin === "shellChild" &&
-									(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
-							);
-						if (!writers.length) break;
-						await Promise.all(writers.map(job => job.promise));
+				try {
+					// A failed turn can bypass the finish/yield barrier. Keep an isolated
+					// checkout under its finite writers until their native deadlines/exit;
+					// disconnect is not a request to kill them, and the reap below only kills
+					// them where the host reaps background work.
+					if (
+						worktree !== undefined &&
+						!reapsBackground(options.backgroundLifecycle, settings) &&
+						monitor.abortKind() !== "shutdown"
+					) {
+						const filter = { ownerId: id };
+						for (;;) {
+							const writers = jobManager
+								.getAllJobs(filter)
+								.filter(
+									job =>
+										job.origin === "shellChild" &&
+										(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
+								);
+							if (!writers.length) break;
+							await Promise.all(writers.map(job => job.promise));
+						}
 					}
-				}
-				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
-				if (!reap.settled) {
-					deferCleanup(reap.completion);
-					logger.warn("Subagent async job cleanup exceeded its deadline", {
-						id,
-						pendingJobIds: reap.pendingJobIds,
-					});
+					const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
+					if (!reap.settled) {
+						deferCleanup(reap.completion);
+						logger.warn("Subagent async job cleanup exceeded its deadline", {
+							id,
+							pendingJobIds: reap.pendingJobIds,
+						});
+					}
+				} catch (cleanupError) {
+					logger.warn("Subagent async job cleanup failed", { id, error: errorText(cleanupError) });
 				}
 			}
 			const session = monitor.takeActiveSession();
@@ -6905,24 +6941,28 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
-				await finalizeSubagentLifecycle({
-					id,
-					session,
-					aborted,
-					abortKind: monitor.abortKind(),
-					keepAlive: options.keepAlive !== false,
-					isolated: worktree !== undefined,
-					agentIdleTtlMs,
-					maxIdleAgents,
-					reviveSession,
-					cleanupDeadlineAt,
-					onRelease: options.onRelease,
-					onReleaseAdopted: options.onReleaseAdopted,
-					onCleanupDeferred: completion => {
-						deferredSessionShutdown = completion;
-						deferCleanup(completion);
-					},
-				});
+				try {
+					await finalizeSubagentLifecycle({
+						id,
+						session,
+						aborted,
+						abortKind: monitor.abortKind(),
+						keepAlive: options.keepAlive !== false,
+						isolated: worktree !== undefined,
+						agentIdleTtlMs,
+						maxIdleAgents,
+						reviveSession,
+						cleanupDeadlineAt,
+						onRelease: options.onRelease,
+						onReleaseAdopted: options.onReleaseAdopted,
+						onCleanupDeferred: completion => {
+							deferredSessionShutdown = completion;
+							deferCleanup(completion);
+						},
+					});
+				} catch (cleanupError) {
+					logger.warn("Subagent lifecycle cleanup failed", { id, error: errorText(cleanupError) });
+				}
 			}
 			if (jobManager) {
 				if (deferredSessionShutdown) {
@@ -6932,13 +6972,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					});
 					lateCleanups.push(finalReap);
 				} else {
-					const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
-					if (!reap.settled) {
-						deferCleanup(reap.completion);
-						logger.warn("Subagent async job cleanup exceeded its deadline after session shutdown", {
-							id,
-							pendingJobIds: reap.pendingJobIds,
-						});
+					try {
+						const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
+						if (!reap.settled) {
+							deferCleanup(reap.completion);
+							logger.warn("Subagent async job cleanup exceeded its deadline after session shutdown", {
+								id,
+								pendingJobIds: reap.pendingJobIds,
+							});
+						}
+					} catch (cleanupError) {
+						logger.warn("Subagent async job cleanup failed", { id, error: errorText(cleanupError) });
 					}
 				}
 			}
@@ -7021,21 +7065,33 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		});
 		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.
-		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		if (!done.refused) {
+			runBookkeepingStep(id, "record output path", () => {
+				AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+			});
+		}
 		return result;
 	} finally {
 		driver.publishing = false;
+		// Each step below is logged when it fails and skips none after it, so none replaces what this call returns or
+		// throws: the child's result, or the run's own failure.
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || runAborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
-		lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		runBookkeepingStep(id, "settle lifecycle frame", () => {
+			lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		});
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
-		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
-		else releaseIrcWakes?.();
+		runBookkeepingStep(id, "release IRC wakes", () => {
+			if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
+			else releaseIrcWakes?.();
+		});
 		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
 		const held = heldReservation;
 		if (held) {
-			const release = () => held.registry.releaseLaunch(id, held.token);
+			const release = () => {
+				runBookkeepingStep(id, "release launch reservation", () => held.registry.releaseLaunch(id, held.token));
+			};
 			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
 			else release();
 		}
