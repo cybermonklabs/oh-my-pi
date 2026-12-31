@@ -68,6 +68,8 @@ pub(crate) use fs::BLOCKING_WRITE_CHUNK;
 pub(crate) use fs::test_probe;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use fs::{CHUNKS_FAILED, hold_writers, in_blocking_writer_process, set_nonblocking};
+#[cfg(all(test, unix))]
+pub(crate) use fs::lag_writers;
 #[cfg(unix)]
 pub(crate) use ready::WRITE_CHUNK;
 

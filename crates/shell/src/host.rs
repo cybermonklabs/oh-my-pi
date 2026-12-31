@@ -396,6 +396,26 @@ impl File for UnitFile {
 		self.inner.poll_flush(cx)
 	}
 
+	// A job's writes count as out only once its pipe's writer thread (every
+	// Darwin pipe) wrote them: the default marks nothing and settles at once,
+	// so a job could end, and its reap's flush find its pipe empty, while its
+	// last chunk was still in the thread.
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.inner.poll_write_marked(cx, buf)
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.inner.poll_settle(cx)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.inner.poll_settle_marked(cx, marks)
+	}
+
 	fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
 		self.inner.seek(pos)
 	}
@@ -465,6 +485,33 @@ struct UnitPumps {
 	flushes: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 
+/// What one pump passed on since it last settled.
+#[derive(Default)]
+struct Forwarded {
+	/// The chunks it handed to a writer thread that may not be written yet.
+	marks:    Vec<Mark>,
+	/// Whether a write gave no mark: the file wrote as it took
+	/// ([`File::poll_write_marked`]).
+	unmarked: bool,
+}
+
+impl Forwarded {
+	/// Settle what this pump passed on and forget it: `false` once a chunk
+	/// failed, so the pump forwards no more. It waits for its own chunks, as
+	/// the engine waits for a write it handed off (`bash/vm/exec.rs`): a
+	/// destination shared with other writers may hold a sibling's chunk that
+	/// waits on a full pipe. A pump that passed nothing on does not wait; one
+	/// whose writes gave no mark settles the file, as the engine does then.
+	async fn settle(&mut self, sink: &FdRef) -> bool {
+		if self.marks.is_empty() && !self.unmarked {
+			return true;
+		}
+		let settled = std::future::poll_fn(|cx| sink.poll_settle_marked(cx, &self.marks[..])).await;
+		*self = Self::default();
+		settled.is_ok()
+	}
+}
+
 async fn drain_unit(
 	mut reader: crate::sys::OsPipe,
 	drain: Arc<UnitDrain>,
@@ -476,10 +523,20 @@ async fn drain_unit(
 	let mut requests = Some(requests);
 	let mut boundary: Option<Boundary> = None;
 	let mut left = 0;
+	let mut passed = Forwarded::default();
 	loop {
 		if left == 0
 			&& let Some(Boundary { ack, stop }) = boundary.take()
 		{
+			// What this pump passed on is in its destination before it answers:
+			// a destination with a writer thread (every Darwin pipe) takes a
+			// write at hand-off and writes it later, and an enclosing job's
+			// flush counts only what its pipe holds.
+			if let Some(sink) = &forward
+				&& !passed.settle(sink).await
+			{
+				forward = None;
+			}
 			if stop {
 				// The job still owns its stream. A later reap must flush it
 				// before reporting the job as settled.
@@ -503,7 +560,9 @@ async fn drain_unit(
 					match request {
 						Some(request) => {
 							boundary = Some(request);
-							left = reader.available().unwrap_or(0);
+							// What the job wrote before the boundary: also a
+							// chunk a Windows read took but did not report yet.
+							left = poll_fn(|cx| reader.poll_available(cx)).await.unwrap_or(0);
 						},
 						None => requests = None,
 					}
@@ -524,19 +583,41 @@ async fn drain_unit(
 		if let Some(m) = drain.0.upgrade() {
 			m.write(&buf[..n]);
 		}
-		if let Some(sink) = &forward {
+		if let Some(sink) = forward.take() {
+			let mut ok = true;
 			let mut off = 0;
-			while off < n {
-				match poll_fn(|cx| sink.poll_write(cx, &buf[off..n])).await {
-					Ok(0) | Err(_) => {
-						forward = None;
-						break;
+			while ok && off < n {
+				match poll_fn(|cx| sink.poll_write_marked(cx, &buf[off..n])).await {
+					Ok((count, mark)) if count > 0 => {
+						off += count;
+						passed.unmarked |= mark.is_none();
+						passed.marks.extend(mark);
 					},
-					Ok(count) => off += count,
+					_ => ok = false,
 				}
+			}
+			// Forget the chunks already written, so the list stays short on a
+			// long stream. A chunk that failed ends the forwarding.
+			passed.marks.retain(|mark| {
+				let pending = !mark.is_done();
+				ok &= pending || mark.take_error().is_ok();
+				pending
+			});
+			if ok {
+				forward = Some(sink);
+			} else {
+				// A destination that fails takes no more of the stream, and a
+				// boundary does not wait on what it holds.
+				passed = Forwarded::default();
 			}
 		}
 		tokio::task::consume_budget().await;
+	}
+	// The stream ended. A reap reads a closed pump as settled
+	// ([`PiHost::poll_unit_output`]), so what it passed on must be in its
+	// destination first: a job may close its output before it exits.
+	if let Some(sink) = &forward {
+		let _ = passed.settle(sink).await;
 	}
 }
 
@@ -1688,5 +1769,123 @@ impl Timer for RuntimeTimer {
 impl Drop for RuntimeTimer {
 	fn drop(&mut self) {
 		self.task.abort();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::Write as _;
+
+	use super::*;
+
+	/// The settles a pump asked of its destination: whole-file ones, and the
+	/// number of marks in each marked one.
+	#[derive(Clone, Default)]
+	struct Settles(Arc<Mutex<(usize, Vec<usize>)>>);
+
+	/// A destination like a pipe with a writer thread: it takes each write at
+	/// once and writes it out when settled.
+	struct Recorder {
+		settles: Settles,
+		taken:   Vec<Mark>,
+	}
+
+	impl File for Recorder {
+		fn poll_read(&mut self, _cx: &mut Context<'_>, _buf: &mut [u8]) -> Poll<io::Result<usize>> {
+			Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+		}
+
+		fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+			self.poll_write_marked(cx, buf).map_ok(|(n, _)| n)
+		}
+
+		fn poll_write_marked(
+			&mut self,
+			_cx: &mut Context<'_>,
+			buf: &[u8],
+		) -> Poll<io::Result<(usize, Option<Mark>)>> {
+			let mark = Mark::new(buf.to_vec());
+			self.taken.push(mark.clone());
+			Poll::Ready(Ok((buf.len(), Some(mark))))
+		}
+
+		fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_settle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			self.settles.0.lock().0 += 1;
+			for mark in self.taken.drain(..) {
+				mark.finish(Ok(()));
+			}
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_settle_marked(
+			&mut self,
+			_cx: &mut Context<'_>,
+			marks: &[Mark],
+		) -> Poll<io::Result<()>> {
+			self.settles.0.lock().1.push(marks.len());
+			for mark in marks {
+				mark.finish(Ok(()));
+			}
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, _pos: std::io::SeekFrom) -> io::Result<u64> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+
+		fn kind(&self) -> FileKind {
+			FileKind::Pipe
+		}
+
+		fn os_handle(&self) -> Option<OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> io::Result<Box<dyn File>> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	struct NoMirror;
+
+	impl PipeMirror for NoMirror {
+		fn write(&self, _bytes: &[u8]) {}
+
+		fn close(&self) {}
+	}
+
+	/// A unit's pump waits at a flush only for what it passed on into the
+	/// destination it shares with other writers, and for that also when its
+	/// stream ends.
+	#[tokio::test]
+	async fn a_pump_settles_only_what_it_passed_on() {
+		let settles = Settles::default();
+		let sink =
+			FdRef::from_file(Box::new(Recorder { settles: settles.clone(), taken: Vec::new() }));
+		let (reader, mut writer) = crate::sys::pump_pipe(false).unwrap();
+		let drain = Arc::new(UnitDrain(std::sync::Weak::<NoMirror>::new()));
+		let (cut, requests) = tokio::sync::mpsc::unbounded_channel();
+		let pump = tokio::spawn(drain_unit(reader, drain, Some(sink), requests));
+		let flush = || {
+			let (ack, done) = tokio::sync::oneshot::channel();
+			cut.send(Boundary { ack, stop: false }).unwrap();
+			done
+		};
+		let seen = || settles.0.lock().clone();
+		flush().await.unwrap();
+		assert_eq!(seen(), (0, vec![]), "a pump that passed nothing on waited for its destination");
+		writer.write_all(b"line\n").unwrap();
+		flush().await.unwrap();
+		assert_eq!(seen(), (0, vec![1]), "the pump did not wait for its own chunk alone");
+		flush().await.unwrap();
+		assert_eq!(seen(), (0, vec![1]), "a pump waited again with nothing passed on since");
+		writer.write_all(b"last\n").unwrap();
+		drop(writer);
+		pump.await.unwrap();
+		assert_eq!(seen(), (0, vec![1, 1]), "the pump ended before its last chunk was out");
 	}
 }
