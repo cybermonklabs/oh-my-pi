@@ -107,7 +107,6 @@ import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
-import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -535,6 +534,7 @@ import {
 	resetWindowsEnabled,
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
+import { prewarmUnlessPaused } from "./connection-prewarm";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
@@ -1864,6 +1864,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
 	#disposers: Array<() => void> = [];
+	/** Aborts as this session begins to dispose: ends what its background work still holds for `/pause`. */
+	readonly disposalSignal: AbortSignal;
 	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
 	#retainedMemoryReleases: Array<() => void> = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
@@ -4205,6 +4207,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// parked request instead of sending it.
 		const disposed = new AbortController();
 		this.addDisposer(() => disposed.abort(new Error("Session disposed")));
+		this.disposalSignal = disposed.signal;
 		this.#sideStreamFn = (model, context, options) => {
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed.signal]) : disposed.signal;
 			return runInModelCallScope(this.#modelCallScope, () =>
@@ -12054,7 +12057,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The user is active: a live cache-keepalive record keeps renewing.
 		const sessionId = this.agent.sessionId;
 		if (sessionId) noteClaudeCacheActivity(sessionId);
-		void prewarmModelConnection(model);
+		prewarmUnlessPaused(model);
 	}
 
 	get isAborting(): boolean {

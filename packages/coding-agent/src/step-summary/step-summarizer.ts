@@ -10,6 +10,7 @@
  * as a `model_usage` entry attached to the step, and a rebuilt transcript reads
  * its captions from those entries.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -96,6 +97,8 @@ export async function requestStepSummary(
 ): Promise<string | undefined> {
 	const { settings } = owner;
 	const sessionId = owner.sessionId;
+	await agentPauseGate.waitOutUserPause(owner.disposalSignal);
+	if (owner.isDisposed) return undefined;
 	const response = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
 		completeSideRequest(
 			{

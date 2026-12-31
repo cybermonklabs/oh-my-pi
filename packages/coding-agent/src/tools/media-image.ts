@@ -1,6 +1,7 @@
 /** The image side of media generation: which image models can serve a request, and running it through them. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type FetchImpl,
 	type GeneratedImage,
@@ -25,6 +26,7 @@ import { resolveConfiguredModelTarget } from "../session/role-models";
 import { mediaDestination } from "./media-files";
 import { withJobFollowUp } from "./media-job";
 import { resolveReadPath, specialFileKind } from "./path-utils";
+import { pauseHeldFetch } from "./pause-held-fetch";
 import { ToolError } from "./tool-errors";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
@@ -365,6 +367,7 @@ export function generateImageMedia(
 ): Promise<ImageOutcome> {
 	return untilAborted(signal, async () => {
 		const sessionId = ctx.sessionManager.getSessionId();
+		await agentPauseGate.waitOutUserPause(signal);
 		const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 		const effectiveSettings = ctx.settings ?? settings;
 		const registry = ctx.modelRegistry;
@@ -449,7 +452,7 @@ export function generateImageMedia(
 				const started = performance.now();
 				const result = await generateImage(withRegistryHeaders(model, registry), request, {
 					apiKey: registry.resolver(carrier ?? model, sessionId),
-					fetch: ctx.fetch ?? fetch,
+					fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
 					signal: requestSignal,
 					carrier: carrier && withRegistryHeaders(carrier, registry),
 					sessionId,

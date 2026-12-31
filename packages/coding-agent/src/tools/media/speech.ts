@@ -5,6 +5,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
@@ -44,6 +45,7 @@ import { mediaDestination, type SavedMedia } from "../media-files";
 import { withJobFollowUp } from "../media-job";
 import { MAX_SPEECH_CHARS, resolveSpeechCandidates } from "../media-speech";
 import { formatPathRelativeToCwd, resolveReadPath, resolveToCwd } from "../path-utils";
+import { pauseHeldFetch } from "../pause-held-fetch";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	clampNumber,
@@ -2525,6 +2527,7 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 	dropUnsupportedCloudExtras(opts.extra, label, notes);
 
 	const sessionId = run.ctx.sessionManager.getSessionId();
+	await agentPauseGate.waitOutUserPause(run.signal);
 	const result = await synthesizeSpeech(
 		model,
 		{
@@ -2537,7 +2540,12 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 			...(bitRate !== undefined && { bitRate }),
 			...(instructions !== undefined && { instructions }),
 		},
-		{ apiKey: run.ctx.modelRegistry.resolver(model, sessionId), fetch: run.ctx.fetch, signal: run.signal, sessionId },
+		{
+			apiKey: run.ctx.modelRegistry.resolver(model, sessionId),
+			fetch: pauseHeldFetch(run.ctx.fetch ?? fetch, model),
+			signal: run.signal,
+			sessionId,
+		},
 	);
 	const file = await saveAudioFile(result.audio, `.${result.format}`, run.outputPath, run.cwd, run.callId);
 	const displayVoice = opts.voice ?? model.voice ?? (api === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
@@ -2813,6 +2821,7 @@ async function transcribeCloudModel(
 		timestampGranularities = options.timestamps.granularities;
 	}
 	for (const key in options.extra) notes.push(`dropped unsupported field '${key}' for ${label}`);
+	await agentPauseGate.waitOutUserPause(signal);
 	const result = await transcribeAudio(
 		model,
 		{
@@ -2825,7 +2834,11 @@ async function transcribeCloudModel(
 			responseFormat,
 			...(timestampGranularities !== undefined && { timestampGranularities }),
 		},
-		{ apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()), fetch: ctx.fetch, signal },
+		{
+			apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
+			fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
+			signal,
+		},
 	);
 	const { data, raw } = normalizeCloudTranscript(result, language);
 	return buildTranscriptOutcome({

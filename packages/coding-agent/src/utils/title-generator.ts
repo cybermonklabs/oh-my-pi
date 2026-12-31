@@ -322,6 +322,10 @@ export async function generateSessionTitle(
 	// fails (download missing, runtime crash, abort, or no output), leave the
 	// session untitled rather than advancing into a paid fallback candidate.
 	try {
+		if (agentPauseGate.userPauseHolds) {
+			await agentPauseGate.waitOutUserPause(signal);
+			signal?.throwIfAborted();
+		}
 		const started = performance.now();
 		let localTitle: string | null;
 		if (signal) {

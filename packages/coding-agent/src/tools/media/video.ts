@@ -33,6 +33,7 @@ import { MediaClient, type MediaJob } from "../../stencil/media-client";
 import { generatedMediaExtension, MEDIA_SNIFF_BYTES, mediaInputMime } from "../../utils/media-mime";
 import { mediaDestination } from "../media-files";
 import { formatPathRelativeToCwd, resolveReadPath } from "../path-utils";
+import { pauseHeldFetch } from "../pause-held-fetch";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import {
 	clampNumber,
@@ -1020,7 +1021,7 @@ async function runOpenRouterGen(
 	};
 	const options: VideoOptions = {
 		apiKey: ctx.modelRegistry.resolver(model, sessionId),
-		fetch: ctx.fetch ?? fetch,
+		fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
 		sessionId,
 		...(signal !== undefined && { signal }),
 	};

@@ -67,6 +67,7 @@ import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJso
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
 import { ToolInputLoopDetector } from "../utils/tool-input-loop";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -3655,6 +3656,7 @@ export async function prewarmOpenAICodexResponses(
 		| "providerSessionState"
 		| "responsesLite"
 		| "serviceTier"
+		| "beforeDispatch"
 	> & {
 		/** Retain upgrade headers for the first turn's response observer. */
 		captureResponseHeaders?: boolean;
@@ -3730,7 +3732,11 @@ export async function prewarmOpenAICodexResponses(
 			toWebSocketUrl(url),
 			headers,
 			model.provider,
-			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
+			{
+				signal: options?.signal,
+				captureResponseHeaders: options?.captureResponseHeaders,
+				beforeDispatch: options?.beforeDispatch,
+			},
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -4415,7 +4421,11 @@ async function getOrCreateCodexWebSocketConnection(
 	url: string,
 	headers: Headers,
 	provider: string,
-	options: { signal?: AbortSignal; captureResponseHeaders?: boolean },
+	options: {
+		signal?: AbortSignal;
+		captureResponseHeaders?: boolean;
+		beforeDispatch?: StreamOptions["beforeDispatch"];
+	},
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4429,8 +4439,9 @@ async function getOrCreateCodexWebSocketConnection(
 		const pending = state.connection;
 		if (!pending || pending.isOpen() || !pending.isConnecting()) break;
 		try {
-			await pending.connect();
+			await pending.connect(options.signal);
 		} catch {
+			options.signal?.throwIfAborted();
 			// The handshake owner surfaces its own failure; re-evaluate below
 			// (state.connection may have been replaced or cleared).
 		}
@@ -4460,18 +4471,25 @@ async function getOrCreateCodexWebSocketConnection(
 			resetCodexWebSocketAppendState(state);
 		}
 	}
-	state.connection?.close("reconnect");
-	resetCodexWebSocketAppendState(state);
-	logger.time("codexWs:newSocket");
-	state.connection = new CodexWebSocketConnection(url, headerRecord, {
-		onHandshakeHeaders: handshakeHeaders => {
-			updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
-		},
-		captureResponseHeaders: options.captureResponseHeaders,
-		proxy,
+	const found = state.connection;
+	const opened = await dispatchWhenOpen(options.beforeDispatch, options.signal, async () => {
+		// Another caller moved the session on while this one waited: look at what it left.
+		if (state.connection !== found) return undefined;
+		found?.close("reconnect");
+		resetCodexWebSocketAppendState(state);
+		logger.time("codexWs:newSocket");
+		const connection = new CodexWebSocketConnection(url, headerRecord, {
+			onHandshakeHeaders: handshakeHeaders => {
+				updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
+			},
+			captureResponseHeaders: options.captureResponseHeaders,
+			proxy,
+		});
+		state.connection = connection;
+		await connection.connect(options.signal);
+		return connection;
 	});
-	await state.connection.connect(options.signal);
-	return state.connection;
+	return opened ?? getOrCreateCodexWebSocketConnection(state, turnState, url, headers, provider, options);
 }
 
 async function openCodexSseEventStream(

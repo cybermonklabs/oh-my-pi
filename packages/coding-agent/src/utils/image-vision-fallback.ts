@@ -15,6 +15,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import {
 	type AgentMessage,
+	agentPauseGate,
 	type AgentTelemetry,
 	type AgentTelemetryConfig,
 	instrumentedCompleteSimple,
@@ -181,6 +182,11 @@ async function describeImage(
 	// that needed it.
 	const journal = journalCompletion(deps.usageLedger, { purpose: "image-describe", usageOnly: true });
 	try {
+		if (agentPauseGate.userPauseHolds) {
+			await agentPauseGate.waitOutUserPause(signal);
+			// The turn may have ended, or other work met the cost cap, during the wait.
+			if (signal?.aborted || deps.costGate?.check()) return null;
+		}
 		const response = await instrumentedCompleteSimple(
 			visionModel,
 			{
@@ -196,7 +202,11 @@ async function describeImage(
 					},
 				],
 			},
-			{ apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId), signal },
+			{
+				apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId),
+				signal,
+				beforeDispatch: agentPauseGate.userPauseHold(signal),
+			},
 			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
 		);
 		deps.costGate?.record(response.usage.cost.total);
@@ -460,6 +470,7 @@ export class ImageDescriptions {
 			waits.push(run);
 		}
 		if (waits.length === 0) return;
+		await agentPauseGate.waitOutUserPause(signal);
 		// Wait about one request's timeout (plus room to save what it returned): with many images queued behind
 		// the concurrency cap, the rest finish detached, and this request sends those not yet described as they are.
 		const deadline = Promise.withResolvers<void>();
@@ -522,6 +533,7 @@ export class ImageDescriptions {
 	): Promise<void> {
 		try {
 			const describer = await getDescriber();
+			await agentPauseGate.waitOutUserPause();
 			const result = await describer.describe(image, AbortSignal.timeout(timeoutMs));
 			entry.text = result.text;
 			entry.outcome = result.outcome;

@@ -36,12 +36,12 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 
 	async execute(_id: string, params: MemoryReflectParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
-			const text = await this.#reflect(params);
+			const text = await this.#reflect(params, signal);
 			return { content: [{ type: "text", text }], details: {} };
 		});
 	}
 
-	#reflect({ query, context }: MemoryReflectParams): Promise<string> {
+	#reflect({ query, context }: MemoryReflectParams, signal: AbortSignal | undefined): Promise<string> {
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
@@ -61,6 +61,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 				budget: state.config.recallBudget,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,
+				signal,
 			});
 			return response.text?.trim() || NOTHING_FOUND;
 		});

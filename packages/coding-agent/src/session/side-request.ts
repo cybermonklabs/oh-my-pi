@@ -4,7 +4,12 @@
  * role). One request is tried against each usable model of the role's chain,
  * under the session's credentials, cost gate, telemetry, and offline policy.
  */
-import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import {
+	agentPauseGate,
+	type AgentTelemetryConfig,
+	instrumentedCompleteSimple,
+	resolveTelemetry,
+} from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type AssistantMessage,
@@ -137,6 +142,7 @@ export async function completeSideRequest(
 			maxTokens: request.maxTokens,
 			toolChoice: request.toolChoice,
 			temperature: request.temperature,
+			beforeDispatch: agentPauseGate.userPauseHold(signal),
 		};
 		const response = await instrumentedCompleteSimple(
 			model,

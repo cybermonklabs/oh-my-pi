@@ -97,6 +97,7 @@ async function installMnemopiState(
 		sessionId: session.sessionId,
 		config,
 		session,
+		lifetime: session.disposalSignal,
 		hasRecalledForFirstTurn: inherited?.hasRecalledForFirstTurn,
 	});
 	// A bank that cannot open fails the start before it replaces the session's current state.
@@ -597,14 +598,21 @@ async function resolveMnemopiProviderOptions(
 			// journalCompletion snapshots the session id and leaf. /new, fork, and session
 			// switch keep this function, so bind inside each call. An in-flight call
 			// keeps the journal it already created and still journals to its start.
-			const { journal, request, signal } = {
+			const { journal, request } = {
 				journal: journalCompletion(usageLedger, { purpose: "memory", role: "memory" }),
 				request: resolveMemoryCompletionInput(prompt, opts),
-				signal:
-					typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
-						? AbortSignal.timeout(opts.timeout)
-						: undefined,
 			};
+			// The timeout bounds the model, not a human's /pause.
+			try {
+				await opts?.beforeDispatch?.();
+			} catch {
+				// The memory or its session went away while the call was held.
+				return null;
+			}
+			const signal =
+				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+					? AbortSignal.timeout(opts.timeout)
+					: undefined;
 
 			for (const { model, thinkingLevel } of resolveCandidates()) {
 				if (signal?.aborted) return null;
@@ -668,6 +676,7 @@ async function resolveMnemopiProviderOptions(
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 										signal,
+										beforeDispatch: opts?.beforeDispatch,
 										oneOff: true,
 									},
 								),

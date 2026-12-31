@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -12,6 +13,7 @@ import {
 	ImageDescriptions,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { observeGateWait } from "../helpers/pause-gate";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
 // 1x1 transparent PNG, and a second, distinct 1x1 red PNG.
@@ -85,6 +87,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
 	vi.restoreAllMocks();
+	agentPauseGate.resume();
 	await artifacts.remove();
 });
 
@@ -241,6 +244,96 @@ describe("describeAttachedImagesForTextModel", () => {
 		);
 		const paths = blocks.map(block => block.text.match(/path="(local:\/\/[^"]+)"/)![1]);
 		expect(paths[0]).toBe(paths[1]);
+	});
+});
+
+describe("image descriptions under /pause", () => {
+	const pausedDeps = (complete: typeof completeSimple) => {
+		const deps = makeDeps([textModel, visionModel], complete);
+		// The pause lands while the vision model's key resolves, after the turn began.
+		Object.assign(deps.modelRegistry, {
+			getApiKey: async () => {
+				agentPauseGate.pause();
+				return "test-key";
+			},
+		});
+		return deps;
+	};
+
+	it("holds a description until the resume", async () => {
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		const wait = observeGateWait();
+		try {
+			const described = describeAttachedImagesForTextModel([TINY], pausedDeps(stub.fn));
+			await Promise.race([wait.parked, described]);
+			expect(stub.calls).toHaveLength(0);
+
+			agentPauseGate.resume();
+			expect((await described)[0]?.text).toContain("red balloon");
+			expect(stub.calls).toHaveLength(1);
+		} finally {
+			wait.restore();
+		}
+	});
+
+	it("asks for none when the queued input is withdrawn while it is held", async () => {
+		const stub = makeCompleteStub("Never asked.");
+		const queued = new AbortController();
+		const wait = observeGateWait();
+		try {
+			const described = describeAttachedImagesForTextModel([TINY], pausedDeps(stub.fn), queued.signal);
+			await Promise.race([wait.parked, described]);
+			queued.abort();
+			await described.catch(() => undefined);
+			agentPauseGate.resume();
+			expect(stub.calls).toHaveLength(0);
+		} finally {
+			wait.restore();
+		}
+	});
+
+	// `completeSimple` sends again on its own, for a thinking loop or a rotated credential.
+	it("gives the request a hold for the attempts the provider layer makes itself", async () => {
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		const queued = new AbortController();
+		await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], stub.fn), queued.signal);
+		const hold = stub.calls[0]?.[2]?.beforeDispatch;
+		if (!hold) throw new Error("The vision request carries no dispatch hold");
+		expect(hold()).toBeUndefined();
+
+		agentPauseGate.pause();
+		const resumed = hold();
+		agentPauseGate.resume();
+		await resumed;
+
+		agentPauseGate.pause();
+		const withdrawn = hold();
+		const reason = new Error("queued input withdrawn");
+		queued.abort(reason);
+		await expect(withdrawn).rejects.toBe(reason);
+	});
+
+	it("starts a request's time limit, and the turn's wait for it, at the resume", async () => {
+		const stub = makeCompleteStub("A red pixel.");
+		const timeout = vi.spyOn(AbortSignal, "timeout");
+		const { transform } = new ImageDescriptions(() => makeDeps([textModel, visionModel], stub.fn));
+		const wait = observeGateWait();
+		try {
+			agentPauseGate.pause();
+			const sent = transform(
+				{ systemPrompt: [], messages: [{ role: "user", content: [TINY], timestamp: 1 }] },
+				textModel,
+			);
+			await Promise.race([wait.parked, sent]);
+			expect(timeout).not.toHaveBeenCalled();
+			expect(stub.calls).toHaveLength(0);
+
+			agentPauseGate.resume();
+			expect(JSON.stringify((await sent).messages)).toContain("A red pixel.");
+			expect(timeout).toHaveBeenCalledTimes(1);
+		} finally {
+			wait.restore();
+		}
 	});
 });
 
