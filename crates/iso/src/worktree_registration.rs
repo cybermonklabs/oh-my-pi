@@ -13,16 +13,18 @@
 //! `detach_git_dir`), so without this lock one of them fails now and then, and
 //! its subagent never starts. The rcopy backend's `git worktree add`, the
 //! removal of a registration whose checkout failed, and its stop, and omp-vcs
-//! `worktree_remove`, `worktree_prune` and `detach_git_dir`, hold the lock of
-//! the repository while they write or delete a registration. omp-vcs
-//! `worktree_add` writes its registration without it.
+//! `worktree_add` while it writes its registration, the removal of a failed
+//! add's registration and the reclaim of an abandoned one, `worktree_remove`,
+//! `worktree_prune` and `detach_git_dir`, hold the lock of the repository
+//! while they write or delete a registration.
 //!
 //! The lock holds across omp processes: its holder also holds the OS lock
 //! (`flock`, `LockFileEx`) of [`LOCK_FILE`] in the common dir. A lock that
 //! cannot be taken (the file cannot be made or opened, the file system has no
-//! locks) is an error, and the step that asked for it does not run. Git
-//! commands that are not omp's take neither, and can still meet a
-//! registration being written.
+//! locks) is an error, and the step that asked for it does not run; only
+//! omp-vcs `worktree_add` runs without the lock where the file system has no
+//! locks at all, as git's add does. Git commands that are not omp's take
+//! neither, and can still meet a registration being written.
 //!
 //! A git hook can run omp while a holder's `git worktree add` runs, and the
 //! add waits for the hook: an omp step in the hook that waited for the lock
