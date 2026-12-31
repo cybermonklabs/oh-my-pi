@@ -88,6 +88,13 @@ export function parseBoolean(value: unknown): boolean | undefined {
 	return undefined;
 }
 
+/** Parse a boolean field of an MCP server, which hand-written or environment-expanded JSON also spells as a string. */
+export function parseMcpBooleanField(value: unknown): boolean | undefined {
+	if (value === "1") return true;
+	if (value === "0") return false;
+	return parseBoolean(value);
+}
+
 /**
  * Parse an MCP `requestIdFormat` value. Unrecognized values are dropped so a typo
  * degrades to the default integer ids rather than reaching a transport.
