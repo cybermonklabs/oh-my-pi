@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `sessionHeader` (KDL `session-header`) accepts any header name
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed

@@ -599,6 +599,8 @@ function detectOpenAICompat(
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
 		promptCacheSessionHeader: hostMatchesUrl(baseUrl, "xai") ? "x-grok-conv-id" : undefined,
+		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		sessionHeader: undefined,
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
@@ -819,6 +821,8 @@ function resolveOpenAIResponsesPolicy(
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
 		promptCacheSessionHeader: hostMatchesUrl(baseUrl, "xai") ? "x-grok-conv-id" : undefined,
+		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		sessionHeader: undefined,
 		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS

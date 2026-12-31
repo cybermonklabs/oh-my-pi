@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- models.yml `compat.sessionHeader` names the request header that carries the session id, e.g. `x-litellm-session-id` so a LiteLLM gateway files each OpenAI-compatible call under its omp session
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
