@@ -1068,7 +1068,7 @@ export class SessionMaintenance {
 	 * context.
 	 */
 	get #compactionSettings(): CompactionSettings {
-		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
+		const settings = this.#withReadableFallback(resolveModelCompactionSettings(this.#host.settings, this.#model));
 		const order = resolveCompactionMethodOrder(settings.methodOrder);
 		const model = this.#model;
 		if (!model || !order.includes("remote")) return settings;
@@ -1081,6 +1081,21 @@ export class SessionMaintenance {
 		}
 		const methodOrder = order.filter(method => method !== "remote");
 		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
+	}
+
+	/**
+	 * `settings` with soft summarization added at the end of its method order when the active model cannot read the
+	 * branch's newest compaction (an OpenAI remote item on Claude, say) and the order has no soft. That model's context
+	 * is the history behind the compaction; remote, handoff and shake can all leave it over the window, and the
+	 * session would send it raw on every turn.
+	 */
+	#withReadableFallback(settings: CompactionSettings): CompactionSettings {
+		const model = this.#model;
+		const order = resolveCompactionMethodOrder(settings.methodOrder);
+		if (!model || order.includes("soft")) return settings;
+		const newest = this.#host.sessionManager.getLatestCompaction();
+		if (!newest || canReplayRemoteCompaction(newest.preserveData, model)) return settings;
+		return { ...settings, methodOrder: [...order, "soft"] };
 	}
 
 	get #tokenizer() {
