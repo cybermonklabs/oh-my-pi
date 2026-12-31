@@ -4735,7 +4735,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
-		this.agent.setSystemPromptReplacedAt(() => this.#systemPromptReplacement()?.at);
+		// A model that reads its input append-only has its prompt replaced by a fold: its head holds the time.
+		this.agent.setSystemPromptReplacedAt(() =>
+			isAppendOnlyModel(this.model) ? this.#tools.promptReplacedAt : this.#systemPromptReplacement()?.at,
+		);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
@@ -10144,7 +10147,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash
+			persisted.toolsHash === fold.toolsHash &&
+			persisted.replacedAt === fold.replacedAt
 		) {
 			return;
 		}
@@ -10398,7 +10402,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const head = this.#tools.committedHead;
 		if (!head || head.modelKey !== wireModelKey(model)) return undefined;
 		// A carried tool change moves the live head's tools and leaves its record as it was ({@link #onHeadFolded}).
-		if (this.#persistedHeadFor(model)?.promptHash === head.promptHash) return undefined;
+		const recorded = this.#persistedHeadFor(model);
+		if (recorded?.promptHash === head.promptHash && recorded.replacedAt === head.replacedAt) return undefined;
 		return { ...head, changed: false, cause: "unrecorded" };
 	}
 
@@ -10419,6 +10424,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
+			replacedAt: fold.replacedAt,
 		};
 		const model = this.model;
 		const current = model && fold.modelKey === wireModelKey(model) ? model : undefined;
@@ -15571,6 +15577,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			};
 			if (!overrideIsCurrent()) continue;
+			const replaces = result?.replaceSystemPromptPrefix === true;
+			if (replaces && result?.systemPrompt !== undefined) {
+				await this.#tools.foldReplacedPrompt(result.systemPrompt);
+				if (!isCurrent()) return cancelled;
+			}
 			const messages: AgentMessage[] = [];
 			if (basePreparation.memoryRecall) messages.push(basePreparation.memoryRecall);
 			if (basePreparation.memoryNotice) {
@@ -15617,13 +15628,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
 					const overrideChanged = this.#noteTurnSystemPromptOverride(result?.systemPrompt);
-					this.#noteSystemPromptReplacement(
-						result?.systemPrompt,
-						result?.replaceSystemPromptPrefix === true,
-						overrideChanged,
-					);
+					this.#noteSystemPromptReplacement(result?.systemPrompt, replaces, overrideChanged);
 					if (result?.systemPrompt !== undefined) {
-						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
+						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt, replaces);
 					} else {
 						this.#tools.clearTurnSystemPromptOverride({ applyBase: true });
 					}

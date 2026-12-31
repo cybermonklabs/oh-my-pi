@@ -2162,7 +2162,8 @@ export interface BeforeAgentStartEventResult {
 	systemPrompt?: string[];
 	/**
 	 * With `systemPrompt`: when it differs from the previous run's override, a prefix-bound Responses model replays no
-	 * reasoning from before it (`Context.systemPromptReplacedAt`). The last handler that sets `systemPrompt` decides.
+	 * reasoning from before it (`Context.systemPromptReplacedAt`), and one that keeps the prompt it was first sent
+	 * leads its requests with this one instead. The last handler that sets `systemPrompt` decides.
 	 */
 	replaceSystemPromptPrefix?: boolean;
 }

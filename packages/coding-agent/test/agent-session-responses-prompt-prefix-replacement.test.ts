@@ -58,7 +58,8 @@ function serveResponses(requests: WireRequest[]) {
 	});
 }
 
-function localResponsesModel(serverUrl: URL, prefixBinding: boolean) {
+/** Without `supportsDeveloperRole` the prompt goes as `instructions`, and no sent prompt is kept. */
+function localResponsesModel(serverUrl: URL, prefixBinding: boolean, supportsDeveloperRole = true) {
 	return buildModel({
 		api: "openai-responses",
 		provider: "openai",
@@ -71,7 +72,7 @@ function localResponsesModel(serverUrl: URL, prefixBinding: boolean) {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		reasoning: true,
 		thinking: { mode: "effort", efforts: [Effort.Low], prefixBinding },
-		compat: { supportsDeveloperRole: true, statefulResponses: true },
+		compat: { supportsDeveloperRole, statefulResponses: true },
 	});
 }
 
@@ -123,9 +124,9 @@ it.each([
 		policy: CLAIMED,
 		restart: true,
 	},
-	{ label: "keeps the reasoning from before a changed override without opt-in", replace: false, policy: CLAIMED },
+	{ label: "keeps the chain of a changed override without opt-in", replace: false, policy: CLAIMED },
 	{
-		label: "keeps the reasoning when a later handler replaces an opt-in override",
+		label: "keeps the chain when a later handler replaces an opt-in override",
 		replace: false,
 		policy: CLAIMED,
 		priorOptIn: true,
@@ -213,28 +214,31 @@ it.each([
 			const [before, claim, next] = requests as [WireRequest, WireRequest, WireRequest];
 			expect(before).not.toHaveProperty("previous_response_id");
 			expect(developerText(before)).toEqual([PRE_CLAIM]);
-			// The leading prompt changed, so the claim replays the whole conversation whether or not anyone opted in.
-			expect(claim).not.toHaveProperty("previous_response_id");
-			// The extension's override governs; an earlier handler's opted-in override is replaced by it.
-			expect(claim.input.slice(0, 2)).toEqual([
-				{ role: "developer", content: policy },
-				{ role: "developer", content: SHARED },
-			]);
-			expect(visibleTurns(claim)).toEqual([
-				["user", CURRENT],
-				["assistant", "Local answer 1"],
-				["user", AFTER_CLAIM],
-			]);
+			// A model that keeps its sent prompt is told an override that did not opt in, on the chain it has.
+			if (!replace) {
+				expect(claim.previous_response_id).toBe("resp_1");
+				expect(developerText(claim)).toHaveLength(1);
+				expect(developerText(claim)[0]).toContain(CLAIMED);
+				expect(developerText(claim)[0]).toContain(SHARED);
+				expect(developerText(claim)[0]).not.toContain("An earlier handler selected another policy.");
+			} else {
+				expect(claim).not.toHaveProperty("previous_response_id");
+				expect(developerText(claim)).toEqual([policy, SHARED]);
+				expect(visibleTurns(claim)).toEqual([
+					["user", CURRENT],
+					["assistant", "Local answer 1"],
+					["user", AFTER_CLAIM],
+				]);
+				if (policy !== PRE_CLAIM) expect(textOf(claim.input)).not.toContain(PRE_CLAIM);
+			}
 			if (replace && prefixBinding) {
 				expect(JSON.stringify(claim.input)).not.toContain("opaque-fixture-1");
 				expect(claim.input.map(item => item.type)).not.toContain("reasoning");
-				if (policy !== PRE_CLAIM) expect(textOf(claim.input)).not.toContain(PRE_CLAIM);
-			} else {
-				// Control: without an opt-in, or on a model that does not bind reasoning to the prefix, the reply before the
-				// change keeps its reasoning.
+			} else if (replace) {
+				// Control: a model that does not bind reasoning to the prefix keeps the reasoning from before the change.
 				expect(JSON.stringify(claim.input)).toContain("opaque-fixture-1");
 			}
-			// The replay without the old reasoning is the new chain's base: the next run continues it.
+			// The claim's request is the next run's base, whether it replayed the conversation or continued the chain.
 			expect(next.previous_response_id).toBe("resp_2");
 			expect(developerText(next)).toEqual([]);
 			expect(next.input.filter(item => item.role === "user").map(item => textOf(item).trim())).toEqual([NEXT]);
@@ -264,7 +268,16 @@ it.each([
 	},
 );
 
-it("replays no reasoning from before an opted-in override that returns after a restart over a run without one", async () => {
+it.each([
+	{
+		label: "keeps the reasoning of an opted-in override that returns to a model that was not sent another prompt",
+		keepsPrompt: true,
+	},
+	{
+		label: "replays no reasoning from before an opted-in override that returns to a model that was sent the base",
+		keepsPrompt: false,
+	},
+])("$label", async ({ keepsPrompt }) => {
 	using dir = TempDir.createSync("@pi-responses-prompt-prefix-");
 	const requests: WireRequest[] = [];
 	const server = serveResponses(requests);
@@ -276,7 +289,8 @@ it("replays no reasoning from before an opted-in override that returns after a r
 				optIn ? { systemPrompt: [CLAIMED, SHARED, ""], replaceSystemPromptPrefix: true } : undefined,
 			);
 		};
-		const startSession = sessionStarter(dir, localResponsesModel(server.url, true), authStorage, [extension]);
+		const model = localResponsesModel(server.url, true, keepsPrompt);
+		const startSession = sessionStarter(dir, model, authStorage, [extension]);
 		const session = await startSession(SessionManager.create(dir.path(), dir.join("sessions")));
 		let sessionFile: string | undefined;
 		try {
@@ -285,7 +299,7 @@ it("replays no reasoning from before an opted-in override that returns after a r
 			optIn = true;
 			await session.prompt(AFTER_CLAIM);
 			await session.waitForIdle();
-			// This run has no override: its reply is reasoned under the base prompt.
+			// This run has no override: a model that keeps its prompt is told so, and any other is sent the base prompt.
 			optIn = false;
 			await session.prompt(NEXT);
 			await session.waitForIdle();
@@ -304,12 +318,10 @@ it("replays no reasoning from before an opted-in override that returns after a r
 
 		expect(requests).toHaveLength(4);
 		const replay = requests[3]!;
-		expect(replay.input.slice(0, 2)).toEqual([
-			{ role: "developer", content: CLAIMED },
-			{ role: "developer", content: SHARED },
-		]);
-		// The opted-in override replaced the base prompt again, so the reply reasoned under it replays no reasoning.
-		expect(JSON.stringify(replay.input)).not.toContain("opaque-fixture-3");
+		expect(keepsPrompt ? developerText(replay).slice(0, 2).join("\n\n") : replay.instructions).toBe(
+			[CLAIMED, SHARED].join("\n\n"),
+		);
+		expect(JSON.stringify(replay.input).includes("opaque-fixture-3")).toBe(keepsPrompt);
 		expect(JSON.stringify(replay.input)).not.toContain("opaque-fixture-1");
 	} finally {
 		authStorage.close();

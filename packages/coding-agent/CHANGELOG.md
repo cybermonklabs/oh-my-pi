@@ -69,6 +69,7 @@
 
 ### Fixed
 
+- A `before_agent_start` handler's `replaceSystemPromptPrefix` replaces the leading prompt of a GPT-6.2 session too, also one that resumes. Before, the session kept the prompt it first sent and told the change in a notice behind it, so the text of an ended instruction trial stayed for good.
 - A `write` or `read` of `xd://<tool>`, the form of 18.x for plugin tools, names the bash command that replaced it. Before, the error proposed to write a file by that name.
 - A background result that a stopped or failed run left to the transcript no longer keeps the session busy: its delivery ends when the result is stored, so later runs end.
 - A memory recall that came late, after the backend failed at the first prompt, survives a compaction between two tool calls. Before, the prompt rendered after the compaction still took it as on its way, and the rest of the session had no memories.

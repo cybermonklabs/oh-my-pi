@@ -36,6 +36,7 @@ import {
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	isAppendOnlyModel,
 	modelSupportsVideoRead,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
@@ -723,6 +724,10 @@ export function buildOpenAiNativeHistory(
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
 	for (const message of transformedMessages) {
 		const beforePromptReplacement = reasoningCutoff !== undefined && message.timestamp <= reasoningCutoff;
+		// As a normal turn leaves them out: a model that reads its input append-only has the replacing prompt instead.
+		if (beforePromptReplacement && message.role === "developer" && message.promptChange && isAppendOnlyModel(model)) {
+			continue;
+		}
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);

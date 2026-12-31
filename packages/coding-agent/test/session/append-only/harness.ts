@@ -946,6 +946,7 @@ export async function withSwitchingSession(
 	settings: Record<string, unknown>,
 	reply: Reply | undefined,
 	steps: (fixture: SessionFixture, capture: CapturedRequests) => Promise<void>,
+	options: CreateAgentSessionOptions = {},
 ): Promise<void> {
 	using dir = TempDir.createSync("@pi-append-only-");
 	await writeModels(dir, target);
@@ -955,7 +956,7 @@ export async function withSwitchingSession(
 		await withSession(
 			dir,
 			target,
-			{ settings: Settings.isolated({ ...defaultSettings, ...settings }) },
+			{ ...options, settings: Settings.isolated({ ...defaultSettings, ...settings }) },
 			fixture => steps(fixture, capture),
 			() => undefined,
 		);

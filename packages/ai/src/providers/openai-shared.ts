@@ -2719,6 +2719,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			if (options.additionalToolsItem) messages.push(options.additionalToolsItem(msg.additionalTools));
 			continue;
 		}
+		// The fold that replaced the prompt holds what its notices told, or replaced that too.
+		if (beforePromptReplacement && msg.role === "developer" && msg.promptChange && isAppendOnlyModel(options.model)) {
+			continue;
+		}
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
