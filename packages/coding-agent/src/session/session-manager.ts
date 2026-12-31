@@ -2359,6 +2359,35 @@ export class SessionEntryEditConflictError extends Error {
 }
 
 /**
+ * Whether `entry` is a `title_change` record whose fields hold a title: a title that is not empty once its spaces and
+ * control characters go (as {@link SessionManager.setSessionName} refuses one that is), a source that is one of the
+ * two, and a time a date reads, as the title slot's reader takes them. Another writer's record can hold anything; one
+ * that does not counts as no record.
+ */
+function isTitleRecord(entry: SessionEntry): entry is TitleChangeEntry {
+	if (entry.type !== TITLE_CHANGE_ENTRY_TYPE) return false;
+	const record = entry as Partial<Record<keyof TitleChangeEntry, unknown>>;
+	return (
+		typeof record.title === "string" &&
+		/[^\s\u0000-\u001f\u007f-\u009f]/.test(record.title) &&
+		(record.source === "user" || record.source === "auto") &&
+		typeof record.timestamp === "string" &&
+		record.timestamp.length <= 64 &&
+		Number.isFinite(Date.parse(record.timestamp))
+	);
+}
+
+/**
+ * Whether `record` replaces a title from `source` set at `at` (epoch milliseconds): a user rename outranks a title
+ * that is no user's, and between titles of one rank the newer stands. A held time no date reads is older than any.
+ */
+function outranksTitle(record: TitleChangeEntry, source: SessionTitleSource | undefined, at: number): boolean {
+	const user = record.source === "user";
+	if (user !== (source === "user")) return user;
+	return !(Date.parse(record.timestamp) <= at);
+}
+
+/**
  * One full-file serialization: title slot, header, and entry lines in file
  * order. `lines` regenerates on every iteration so file storage can write
  * bodies without allocating a transcript-sized array; `bytes` and
@@ -4686,7 +4715,8 @@ export class SessionManager {
 	 * before the read, so one that replaced it since is met as another. An
 	 * entry both hold whose stored record changed is decided first
 	 * ({@link #takeChangedShared}), so a patch record among them sets its
-	 * fields on the value that stands.
+	 * fields on the value that stands. A title record among them can give
+	 * the session its title ({@link #takeStandingTitle}).
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number, identity: string | undefined): void {
 		// Foreign bytes have not passed the archive's content proof. Preserve
@@ -4752,6 +4782,7 @@ export class SessionManager {
 					? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
 					: undefined;
 		}
+		this.#takeStandingTitle(kept);
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
 				sessionFile: this.#sessionFile,
@@ -4887,6 +4918,42 @@ export class SessionManager {
 			if (unedited.has(target)) this.#storedBases.set(target, digestOf(target));
 			else this.#storedBases.delete(target);
 		}
+	}
+
+	/**
+	 * Take the title that another writer's title records among `kept` give, as {@link setSessionName} took each when
+	 * its writer set it: a user rename replaces an auto title and an older user rename, an auto title replaces only an
+	 * older title that is no user's. The record's time decides, not its place in the journal, which a recovery can
+	 * reorder; a title this manager holds without a readable time is older than any record. A record whose title,
+	 * source or time cannot be a title's counts as none ({@link isTitleRecord}).
+	 *
+	 * Only the live title and the header change, and the recent-sessions title index when the title does. The next
+	 * write of the slot (on SQL storage, the stored title) stores the title: a whole write (a /move, a batch,
+	 * `rewriteEntries`, a refused write's recovery), or a title this manager sets, which writes the slot after its
+	 * record. An append writes no slot: a writer that set the record set its slot too, and the title of one that wrote
+	 * only the record (a hand edit) waits for that next write.
+	 */
+	#takeStandingTitle(kept: readonly SessionEntry[]): void {
+		let taken: TitleChangeEntry | undefined;
+		for (const entry of kept) {
+			if (isTitleRecord(entry) && (!taken || outranksTitle(entry, taken.source, Date.parse(taken.timestamp))))
+				taken = entry;
+		}
+		if (!taken) return;
+		const heldAt = Date.parse(this.#titleUpdatedAt || this.#header.timestamp);
+		if (this.#sessionName !== undefined && !outranksTitle(taken, this.#titleSource, heldAt)) return;
+		this.#titleUpdatedAt = new Date(Date.parse(taken.timestamp)).toISOString();
+		if (taken.title === this.#sessionName && taken.source === this.#titleSource) return;
+		this.#sessionName = taken.title;
+		this.#titleSource = taken.source;
+		this.#header.title = taken.title;
+		this.#header.titleSource = taken.source;
+		if (taken.source === "user") this.#titleRevision++;
+		// The recent-sessions title index follows, as a rename's does (setSessionName).
+		if (this.#persist && this.#storage instanceof FileSessionStorage && !this.#header.origin) {
+			recordMaskedHistory(this, taken.title, "title", stored => recordSessionTitle(this.#sessionId, stored));
+		}
+		this.#notifySessionNameListeners();
 	}
 
 	/**
@@ -7802,11 +7869,13 @@ export class SessionManager {
 				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
 			);
 		}
-		// What the move changed goes back: the cwd, the directories, the file, the header with its title, and the
+		// What the move changed goes back: the cwd, the directories, the file, the header (its title aside), and the
 		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
 		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
 		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
-		// which a rewrite of the snapshot's entries against that size would erase.
+		// which a rewrite of the snapshot's entries against that size would erase. A move changes no title, so the
+		// title stays too: a rename such a record gave (#takeStandingTitle) is the session's, which the snapshot's
+		// older title would overwrite in the title slot.
 		const current = this.captureState();
 		// A move off during either move left the snapshot's session for a sibling with a new id, which the move back
 		// carried into the snapshot's directory. That leave stands, as a move off at any other write does: the journal
@@ -7827,10 +7896,7 @@ export class SessionManager {
 			sessionDir: snapshot.sessionDir,
 			sessionStorageDirs: snapshot.sessionStorageDirs,
 			sessionFile: leftForSibling ? current.sessionFile : snapshot.sessionFile,
-			header,
-			sessionName: snapshot.sessionName,
-			titleSource: snapshot.titleSource,
-			titleUpdatedAt: snapshot.titleUpdatedAt,
+			header: { ...header, title: current.header.title, titleSource: current.header.titleSource },
 			hasTitleSlot: snapshot.hasTitleSlot,
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
 			fallbackSessionDir: snapshot.fallbackSessionDir,
@@ -12107,8 +12173,11 @@ export class SessionManager {
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
+		// The title recorded is the one that stands: the write can take in another
+		// writer's user rename that outranks this one (#takeStandingTitle).
 		if (this.#persist && this.#storage instanceof FileSessionStorage && !this.#header.origin) {
-			recordMaskedHistory(this, title, "title", stored => recordSessionTitle(this.#sessionId, stored));
+			const stands = this.#sessionName ?? title;
+			recordMaskedHistory(this, stands, "title", stored => recordSessionTitle(this.#sessionId, stored));
 		}
 
 		this.#notifySessionNameListeners();
