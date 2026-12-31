@@ -1467,20 +1467,134 @@ impl GitRepo {
 		Ok(hook_is_executable(&hook).then_some(hook))
 	}
 
-	/// Remove a linked worktree, returning false when dirty and not forced.
+	/// Remove a linked worktree of this repository, returning false when
+	/// dirty and not forced.
+	///
+	/// `path` names the checkout's root, spelled any way that leads there.
+	/// Anything else (a checkout another repository registered, this
+	/// repository's own checkout, a directory inside a linked worktree, a
+	/// directory whose `.git` is a link to or a copy of a linked worktree's)
+	/// is refused, and nothing is deleted.
+	///
+	/// The check runs first, as `git worktree remove` checks, so a path that
+	/// is no worktree of this repository is refused without a wait for the
+	/// registration lock. Then, under the lock, the check runs again, and the
+	/// clean check: one from before the wait would miss an edit made while
+	/// the removal waited. The clean check runs the repository's clean
+	/// filters with [`HOLDER_ENV`](omp_iso::worktree_registration::HOLDER_ENV)
+	/// naming the lock (see [`gix_with_filters_under`]): an omp step of this
+	/// repository that a filter runs runs under the lock, rather than wait
+	/// for it for ever. Then the registration is moved out of `worktrees/`
+	/// while the checkout's `.git` still names it, and the checkout and the
+	/// moved registration are deleted. Stock git takes no lock: once the
+	/// checkout is gone, a `git worktree prune` takes a registration still in
+	/// `worktrees/` for dead, and a `git worktree add` may make one of the
+	/// same name for another tree, which a deletion by that name would take.
+	/// As with `git worktree remove`, the registration goes even when the
+	/// checkout cannot be deleted whole.
+	///
+	/// # Errors
+	/// Also when the registration lock cannot be taken; nothing is deleted
+	/// then.
 	pub fn worktree_remove(&self, path: &Path, force: bool) -> Result<bool> {
 		let Some(linked) = Self::discover(path)? else {
 			return Ok(false);
 		};
-		if !force && tracked_worktree_dirty(&linked)? {
+		// A symlink passed as the target leads to the checkout to delete:
+		// deleting the link would leave the checkout behind, its `.git` file
+		// naming a registration that is gone. As with `git worktree remove`,
+		// the link itself stays. Some Windows file systems (RAM disks among
+		// them) name no final path; there a path that is no link is the
+		// checkout as given.
+		let checkout = match fs::canonicalize(path) {
+			Ok(real) => real,
+			Err(_) if !fs::symlink_metadata(path)?.file_type().is_symlink() => path.to_path_buf(),
+			Err(err) => return Err(err.into()),
+		};
+		let admin = linked.info().git_dir.clone();
+		self.check_worktree_registration(path, &checkout, &admin)?;
+		let common = &self.info().common_dir;
+		let registration = omp_iso::worktree_registration::lock_worktree_registrations(common)?;
+		self.check_worktree_registration(path, &checkout, &admin)?;
+		if !force && tracked_worktree_dirty(&linked, &registration)? {
 			return Ok(false);
 		}
-		let admin = linked.info().git_dir.clone();
-		fs::remove_dir_all(path)?;
-		if admin.starts_with(self.info().common_dir.join("worktrees")) {
-			fs::remove_dir_all(admin)?;
-		}
+		let Some((taken, _)) = take_registration(&admin, &checkout, common, "git worktree remove")?
+		else {
+			return Err(Error::backend(
+				"git worktree remove",
+				format!("the registration {} of {} changed meanwhile", admin.display(), path.display()),
+			));
+		};
+		let removed = fs::remove_dir_all(&checkout);
+		#[cfg(test)]
+		tests::deletion_gap();
+		let dropped = fs::remove_dir_all(&taken);
+		// Gone once no other step holds a registration there.
+		let _ = taken.parent().map(fs::remove_dir);
+		removed?;
+		dropped?;
 		Ok(true)
+	}
+
+	/// Refuses the removal of `path` (resolved, `checkout`) unless `admin`,
+	/// the registration its `.git` file names, is one of this repository's,
+	/// names `checkout` back, and is the registration `checkout`'s own `.git`
+	/// names, all read as git reads them.
+	///
+	/// The registration must name the checkout directory itself: a `.git`
+	/// that is a link to (or a hard link of) a linked worktree's makes
+	/// another directory look like that worktree, as no file comparison of
+	/// the two `.git` files can tell. Paths are compared by file identity.
+	/// Git writes them resolved, while this repository and the target may
+	/// each be spelled through a symlink, a short (8.3) name, another case, a
+	/// `\\?\` prefix or a share of the local drive, and no comparison of
+	/// spellings matches a share with its drive.
+	fn check_worktree_registration(&self, path: &Path, checkout: &Path, admin: &Path) -> Result<()> {
+		use omp_iso::{identity::same_file, worktree_registration as registration};
+		let refuse = |why: String| {
+			Err(Error::backend(
+				"git worktree remove",
+				format!(
+					"{} is not the root of a linked worktree of this repository: {why}",
+					path.display()
+				),
+			))
+		};
+		let registrations = self.info().common_dir.join("worktrees");
+		let ours = admin
+			.parent()
+			.is_some_and(|parent| same_file(parent, &registrations).unwrap_or(false));
+		if !ours {
+			return refuse(format!(
+				"its registration {} is not in {}",
+				admin.display(),
+				registrations.display()
+			));
+		}
+		match registration::registered_checkout(admin) {
+			Ok(named) if same_file(&named, checkout).unwrap_or(false) => {},
+			Ok(named) => {
+				return refuse(format!(
+					"its registration {} names {}",
+					admin.display(),
+					named.display()
+				));
+			},
+			Err(err) => {
+				return refuse(format!(
+					"its registration {} names no checkout ({err})",
+					admin.display()
+				));
+			},
+		}
+		match registration::read_gitfile(&checkout.join(".git")) {
+			Ok(named) if same_file(&named, admin).unwrap_or(false) => Ok(()),
+			Ok(named) => {
+				refuse(format!("its .git names {}, not {}", named.display(), admin.display()))
+			},
+			Err(err) => refuse(format!("its .git names no registration ({err})")),
+		}
 	}
 
 	/// Prune linked-worktree administration entries whose back-reference
@@ -1491,6 +1605,15 @@ impl GitRepo {
 	/// directory keep it, and a final symlink is never followed.
 	pub fn worktree_prune(&self) -> Result<()> {
 		let root = self.info().common_dir.join("worktrees");
+		if !root.is_dir() {
+			return Ok(());
+		}
+		// Under the registration lock, no `git worktree add` of omp's rcopy
+		// backend, in this process or another, is still writing an entry that
+		// looks dead here or meets an entry half deleted.
+		// A lock that cannot be taken fails the prune, which deletes nothing.
+		let _registration =
+			omp_iso::worktree_registration::lock_worktree_registrations(&self.info().common_dir)?;
 		let Ok(entries) = fs::read_dir(&root) else {
 			return Ok(());
 		};
@@ -1809,9 +1932,12 @@ pub fn detach_git_dir(
 	let source_common =
 		fs::canonicalize(source_common_dir).unwrap_or_else(|_| normalize_path(source_common_dir));
 	let original = GitRepo::require(worktree_root)?;
-	let iso_common = fs::canonicalize(&original.info().common_dir)
-		.unwrap_or_else(|_| normalize_path(&original.info().common_dir));
-	if iso_common != source_common {
+	// By file identity: the copy's `.git` names the source as git wrote it,
+	// resolved and with the drive letter it was given, while the caller may
+	// spell the source through a symlink or a share of that drive, which no
+	// resolved spelling matches.
+	if !omp_iso::identity::same_file(&original.info().common_dir, source_common_dir).unwrap_or(false)
+	{
 		return Ok(DetachGitDirResult::Independent);
 	}
 	let repo = original.gix()?;
@@ -1837,19 +1963,51 @@ pub fn detach_git_dir(
 	let shared = copy_named_files(&original.info().git_dir, "sharedindex.")?;
 	let sparse = read_optional_file(&original.info().git_dir.join("info/sparse-checkout"))?;
 	let shallow = read_optional_file(&source_common.join("shallow"))?;
+	// Under the source repository's registration lock, the tree's own
+	// registration is found and moved out of `worktrees/` while the tree's
+	// `.git` still names it; then `.git` is unlinked and the moved
+	// registration deleted. A `git worktree add` of the source reads every
+	// registration and dies on one half deleted. And stock git takes no lock:
+	// once `.git` is gone, a `git worktree prune` takes the registration for
+	// dead and may delete it, and a `git worktree add` may make one of the
+	// same name for another tree, which a deletion by that name would take.
+	let registration = if meta.is_file() {
+		Some(omp_iso::worktree_registration::lock_worktree_registrations(&source_common)?)
+	} else {
+		None
+	};
 	let own_admin = if meta.is_file() {
 		registered_admin(&git_entry)?
 	} else {
 		None
 	};
-	if meta.is_dir() {
-		fs::remove_dir_all(&git_entry)?;
+	let taken = match own_admin {
+		Some(admin) => take_registration(&admin, worktree_root, &source_common, "detach_git_dir")?,
+		None => None,
+	};
+	let unlinked = if meta.is_dir() {
+		fs::remove_dir_all(&git_entry)
 	} else {
-		fs::remove_file(&git_entry)?;
+		fs::remove_file(&git_entry)
+	};
+	if let Err(err) = unlinked {
+		// The registration goes back, replacing nothing; one that cannot go
+		// back stays where it was moved, which the error names.
+		if let Some((taken, admin)) = &taken
+			&& let Err(back) = omp_iso::worktree_registration::return_registration(taken, admin)
+		{
+			return Err(io::Error::new(err.kind(), format!("{err}; {back}")).into());
+		}
+		return Err(err.into());
 	}
-	if let Some(admin) = own_admin {
-		fs::remove_dir_all(admin)?;
+	#[cfg(test)]
+	tests::deletion_gap();
+	if let Some((taken, _)) = taken {
+		fs::remove_dir_all(&taken)?;
+		// Gone once no other detach holds a registration there.
+		let _ = taken.parent().map(fs::remove_dir);
 	}
+	drop(registration);
 	gix::init(worktree_root).map_err(|e| Error::backend("git init", e))?;
 	let objects_info = git_entry.join("objects/info");
 	fs::create_dir_all(&objects_info)?;
@@ -4010,8 +4168,15 @@ impl GitRepo {
 	}
 }
 
-fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
-	let gix = repo.gix()?;
+/// Whether a tracked file of `repo`'s checkout differs from the index, each
+/// read through the repository's filters as git reads it. The caller holds
+/// `registration`, the registration lock of the repository, and the filter
+/// drivers run under it ([`gix_with_filters_under`]).
+fn tracked_worktree_dirty(
+	repo: &GitRepo,
+	registration: &omp_iso::worktree_registration::RegistrationGuard,
+) -> Result<bool> {
+	let gix = gix_with_filters_under(repo, registration)?;
 	let index = load_index_or_head(&gix, "git worktree remove")?;
 	let mut filter = WorktreeFilter::staging(&gix, "git worktree remove")?;
 	for entry in index.entries() {
@@ -4021,6 +4186,88 @@ fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
 		}
 	}
 	Ok(false)
+}
+
+/// [`GitRepo::gix`] of `repo` whose clean and process filter drivers run
+/// with [`HOLDER_ENV`](omp_iso::worktree_registration::HOLDER_ENV) naming
+/// `registration`, a registration lock the caller holds. An omp step of the
+/// repository that such a driver runs then runs under that lock, as one that
+/// a hook of the holder's git command runs does, rather than wait for it for
+/// ever. Gix gives a driver no environment of its own, so the shell that
+/// runs the driver's command sets the variable: a section of this handle's
+/// configuration, after every other, gives each driver its command with an
+/// `export` ahead of it.
+///
+/// An empty command stays as it is: git runs no such filter, and gix cannot
+/// run it, where with the `export` ahead of it, it would be a filter that
+/// succeeds and prints nothing, and every file under it would read as
+/// empty.
+///
+/// # Errors
+/// When the configuration cannot take the section. The removal is refused
+/// then, and nothing is deleted.
+fn gix_with_filters_under(
+	repo: &GitRepo,
+	registration: &omp_iso::worktree_registration::RegistrationGuard,
+) -> Result<gix::Repository> {
+	const OP: &str = "git worktree remove";
+	let mut gix = repo.gix()?;
+	let Some((name, value)) = registration.holder_env() else {
+		return Ok(gix);
+	};
+	let mut export = BString::from(format!("export {name}="));
+	export.extend_from_slice(&shell_quoted(value.as_encoded_bytes()));
+	export.extend_from_slice(b"; ");
+	let mut overrides = Vec::new();
+	for driver in gix::filter::Pipeline::options(&gix)
+		.map_err(|err| Error::backend(OP, err))?
+		.drivers
+	{
+		let commands: Vec<_> = [("clean", driver.clean), ("process", driver.process)]
+			.into_iter()
+			.filter_map(|(key, command)| Some((key, command.filter(|command| !command.is_empty())?)))
+			.collect();
+		if !commands.is_empty() {
+			overrides.push((driver.name, commands));
+		}
+	}
+	if overrides.is_empty() {
+		return Ok(gix);
+	}
+	let mut config = gix.config_snapshot_mut();
+	for (driver, commands) in overrides {
+		let meta = gix::config::file::Metadata::from(gix::config::Source::Api);
+		let mut section = config
+			.new_section_with_meta("filter", driver, meta)
+			.map_err(|err| Error::backend(OP, err))?;
+		for (key, command) in commands {
+			let mut value = export.clone();
+			value.extend_from_slice(&command);
+			section
+				.push(key, Some(value.as_bstr()))
+				.map_err(|err| Error::backend(OP, err))?;
+		}
+	}
+	config.commit().map_err(|err| Error::backend(OP, err))?;
+	Ok(gix)
+}
+
+/// `bytes` as one word of a POSIX shell, in single quotes. Gix puts the
+/// file's name in place of each `%f` of a driver's command: a `%f` of
+/// `bytes` is written `%''f`, which the shell reads as `%f`.
+fn shell_quoted(bytes: &[u8]) -> Vec<u8> {
+	let mut out = vec![b'\''];
+	let mut after_percent = false;
+	for &byte in bytes {
+		match byte {
+			b'\'' => out.extend_from_slice(b"'\\''"),
+			b'f' if after_percent => out.extend_from_slice(b"''f"),
+			_ => out.push(byte),
+		}
+		after_percent = byte == b'%';
+	}
+	out.push(b'\'');
+	out
 }
 
 fn snapshot_refs(repo: &gix::Repository) -> Result<Vec<(String, gix::hash::ObjectId)>> {
@@ -4056,22 +4303,46 @@ fn copy_named_files(dir: &Path, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> 
 	Ok(out)
 }
 
+/// The registration the worktree `.git` file `git_entry` names, when that
+/// registration names the directory holding `git_entry` back, both read as
+/// git reads them (`omp_iso::worktree_registration`). A `.git` file copied
+/// from another worktree, or linked to its `.git`, names that worktree's
+/// registration, which is not this one's to delete; a file git refuses names
+/// none.
+///
+/// The directories are compared by file identity. Git writes `gitdir`
+/// resolved, or with `worktree.useRelativePaths` relative to the
+/// registration, while `git_entry` may be spelled through a symlink, a short
+/// (8.3) name or a share of the drive. Comparing the `.git` files instead
+/// would match a hard link of one in another directory.
 fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
-	let text = fs::read_to_string(git_entry)?;
-	let Some(raw) = text.trim().strip_prefix("gitdir:") else {
-		return Ok(None);
+	use omp_iso::{identity::same_file, worktree_registration as registration};
+	// As read, not normalized: git resolves the `..` of a relative path from
+	// where the tree is, which a symlink in `git_entry` hides from a lexical
+	// normalization.
+	let admin = match registration::read_gitfile(git_entry) {
+		Ok(admin) => admin,
+		Err(err) if err.kind() == io::ErrorKind::InvalidData => return Ok(None),
+		Err(err) => return Err(err.into()),
 	};
-	let admin = normalize_path(
-		&git_entry
-			.parent()
-			.unwrap_or_else(|| Path::new("."))
-			.join(raw.trim()),
-	);
-	let back = fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
-	let real_back =
-		fs::canonicalize(back.trim()).unwrap_or_else(|_| normalize_path(Path::new(back.trim())));
-	let real_entry = fs::canonicalize(git_entry).unwrap_or_else(|_| normalize_path(git_entry));
-	Ok((real_back == real_entry).then_some(admin))
+	let names_entry = git_entry.parent().is_some_and(|tree| {
+		registration::registered_checkout(&admin)
+			.is_ok_and(|checkout| same_file(&checkout, tree).unwrap_or(false))
+	});
+	Ok(names_entry.then_some(admin))
+}
+
+/// [`omp_iso::worktree_registration::take_registration`] of the registration
+/// `admin` of the tree `tree` (read by [`registered_admin`]), for the step
+/// `step` to delete; its errors name `step`.
+fn take_registration(
+	admin: &Path,
+	tree: &Path,
+	common: &Path,
+	step: &'static str,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+	omp_iso::worktree_registration::take_registration(admin, tree, common)
+		.map_err(|err| Error::backend(step, err))
 }
 
 fn write_loose_ref(git_dir: &Path, name: &str, id: gix::hash::ObjectId) -> Result<()> {
@@ -4092,6 +4363,22 @@ mod tests {
 	use crate::types::CommitAuthor;
 	#[cfg(unix)]
 	use crate::types::CommitHookSession;
+
+	thread_local! {
+		/// What [`deletion_gap`] runs next on this thread.
+		static DELETION_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
+	}
+
+	/// Run by `detach_git_dir` once the tree's `.git` is gone, and by
+	/// `worktree_remove` once the checkout is gone, before the registration
+	/// is deleted: where stock git, which takes no registration lock, could
+	/// prune and add between the two.
+	pub(super) fn deletion_gap() {
+		if let Some(run) = DELETION_GAP.with(|gap| gap.borrow_mut().take()) {
+			run();
+		}
+	}
 
 	fn git(dir: &Path, args: &[&str]) -> String {
 		let output = Command::new("git")
@@ -7476,6 +7763,466 @@ mod tests {
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);
+	}
+
+	/// Runs `step` on another thread while this thread holds the registration
+	/// lock of `common` (`omp_iso::worktree_registration`), as the rcopy
+	/// isolation backend holds it around its `git worktree add`. Once `step` is
+	/// inside the wait for that lock (`threads_waiting_for`), `while_waiting`
+	/// runs: it checks what `step` must not have done yet, and may act as
+	/// another process would. Then the lock is let go and `step` finishes.
+	///
+	/// Panics when `step` finishes without ever waiting: it took no lock.
+	fn while_waiting_for_the_registration_lock(
+		common: &Path,
+		step: impl FnOnce() + Send + 'static,
+		while_waiting: impl FnOnce(),
+	) {
+		use omp_iso::worktree_registration::{lock_worktree_registrations, threads_waiting_for};
+		let held = lock_worktree_registrations(common).unwrap();
+		let worker = std::thread::spawn(step);
+		let deadline = std::time::Instant::now() + std::time::Duration::from_mins(1);
+		while threads_waiting_for(common) == 0 {
+			if worker.is_finished() {
+				drop(held);
+				worker.join().unwrap();
+				panic!("the step finished without waiting for the registration lock this thread held");
+			}
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the step neither waited for the registration lock nor finished"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+		while_waiting();
+		drop(held);
+		worker.join().unwrap();
+	}
+
+	/// The names of the registrations in `worktrees/` of `common`.
+	fn registrations(common: &Path) -> Vec<String> {
+		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+			return Vec::new();
+		};
+		let mut names: Vec<_> = entries
+			.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+			.collect();
+		names.sort();
+		names
+	}
+
+	/// A linked worktree of the fixture, made by git at `<trees>/<dir>/wt`.
+	fn add_tree(temp: &TempDir, trees: &Path, dir: &str) -> PathBuf {
+		let tree = trees.join(dir).join("wt");
+		fs::create_dir_all(tree.parent().unwrap()).unwrap();
+		git(temp.path(), &["worktree", "add", "-q", "--detach", tree.to_str().unwrap(), "HEAD"]);
+		tree
+	}
+
+	/// `worktree_remove` checks the registration and deletes the checkout and
+	/// the registration under the registration lock: nothing is gone while it
+	/// waits for the lock.
+	#[test]
+	fn worktree_remove_deletes_nothing_until_it_holds_the_registration_lock() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let (root, target) = (temp.path().to_path_buf(), tree.clone());
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || {
+				let removed = GitRepo::require(&root)
+					.unwrap()
+					.worktree_remove(&target, true);
+				assert!(matches!(removed, Ok(true)), "{removed:?}");
+			},
+			|| {
+				assert!(tree.join(".git").is_file(), "the checkout went before the lock was held");
+				assert_eq!(registrations(&common), ["wt"], "the registration went before the lock");
+			},
+		);
+		assert!(!tree.exists(), "the checkout is still there");
+		assert!(registrations(&common).is_empty(), "the registration is still there");
+	}
+
+	/// A removal that is not forced runs its clean check once it holds the
+	/// registration lock: a tracked file edited while it waits for the lock
+	/// keeps the tree, as an edit made before the removal keeps it (the
+	/// control). A clean check from before the wait would delete the edit.
+	#[test]
+	fn worktree_remove_keeps_a_tree_edited_while_it_waits_for_the_registration_lock() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let before = add_tree(&temp, trees.path(), "before");
+		fs::write(before.join("a"), "edited before the removal\n").unwrap();
+		let removed = repo.worktree_remove(&before, false);
+		assert!(matches!(removed, Ok(false)), "control: {removed:?}");
+		assert!(before.join("a").is_file(), "control: the edited tree went");
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let (root, target) = (temp.path().to_path_buf(), tree.clone());
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || {
+				let removed = GitRepo::require(&root)
+					.unwrap()
+					.worktree_remove(&target, false);
+				assert!(
+					matches!(removed, Ok(false)),
+					"the removal took a tree edited while it waited: {removed:?}"
+				);
+			},
+			|| {
+				fs::write(tree.join("a"), "edited while the removal waited\n").unwrap();
+				assert_eq!(git(&tree, &["status", "--porcelain"]), " M a", "control");
+			},
+		);
+		assert_eq!(fs::read_to_string(tree.join("a")).unwrap(), "edited while the removal waited\n");
+	}
+
+	/// The race a late lock lets in: while the removal waits for the lock, a
+	/// prune and an add of another tree run (`git worktree prune` and
+	/// `git worktree add` of a tree with the same name). The removal must
+	/// take its own registration only, and leave the other tree working.
+	#[test]
+	fn worktree_remove_never_deletes_a_registration_made_while_it_waits() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let (root, target) = (temp.path().to_path_buf(), tree.clone());
+		let mut replacement = None;
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || {
+				let removed = GitRepo::require(&root)
+					.unwrap()
+					.worktree_remove(&target, true);
+				assert!(matches!(removed, Ok(true)), "{removed:?}");
+			},
+			|| {
+				git(temp.path(), &["worktree", "prune", "--expire", "now"]);
+				replacement = Some(add_tree(&temp, trees.path(), "b"));
+			},
+		);
+		let replacement = replacement.unwrap();
+		assert!(!tree.exists(), "the removed checkout is still there");
+		let status = Command::new("git")
+			.arg("-C")
+			.arg(&replacement)
+			.args(["status", "--porcelain"])
+			.output()
+			.unwrap();
+		assert!(
+			status.status.success(),
+			"the other tree lost its registration: {}",
+			String::from_utf8_lossy(&status.stderr)
+		);
+		assert_eq!(registrations(&common).len(), 1, "{:?}", registrations(&common));
+	}
+
+	/// `worktree_prune` judges and deletes a dead registration under the
+	/// registration lock.
+	#[test]
+	fn worktree_prune_deletes_nothing_until_it_holds_the_registration_lock() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		fs::remove_dir_all(&tree).unwrap();
+		let common = repo.info().common_dir.clone();
+		let root = temp.path().to_path_buf();
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || GitRepo::require(&root).unwrap().worktree_prune().unwrap(),
+			|| assert_eq!(registrations(&common), ["wt"], "the prune did not wait for the lock"),
+		);
+		assert!(registrations(&common).is_empty(), "the dead registration is still there");
+	}
+
+	/// `detach_git_dir` reads the tree's registration, unlinks its `.git` and
+	/// deletes the registration under the source's registration lock.
+	#[test]
+	fn detach_git_dir_deletes_nothing_until_it_holds_the_registration_lock() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let (source, target) = (common.clone(), tree.clone());
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || {
+				assert_eq!(detach_git_dir(&target, &source).unwrap(), DetachGitDirResult::Detached);
+			},
+			|| {
+				assert!(tree.join(".git").is_file(), "the tree's .git went before the lock was held");
+				assert_eq!(registrations(&common), ["wt"], "the registration went before the lock");
+			},
+		);
+		assert!(tree.join(".git").is_dir(), "the tree has no git dir of its own");
+		assert!(registrations(&common).is_empty(), "the registration is still there");
+	}
+
+	/// The race a late lock lets in, for a detach: a prune and an add of a tree
+	/// with the same name run while it waits; the other tree keeps working.
+	#[test]
+	fn detach_git_dir_never_deletes_a_registration_made_while_it_waits() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let source = common.clone();
+		let mut replacement = None;
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || {
+				assert_eq!(detach_git_dir(&tree, &source).unwrap(), DetachGitDirResult::Detached);
+			},
+			|| {
+				git(temp.path(), &["worktree", "prune", "--expire", "now"]);
+				replacement = Some(add_tree(&temp, trees.path(), "b"));
+			},
+		);
+		let replacement = replacement.unwrap();
+		let status = Command::new("git")
+			.arg("-C")
+			.arg(&replacement)
+			.args(["status", "--porcelain"])
+			.output()
+			.unwrap();
+		assert!(
+			status.status.success(),
+			"the other tree lost its registration: {}",
+			String::from_utf8_lossy(&status.stderr)
+		);
+		assert_eq!(registrations(&common).len(), 1, "{:?}", registrations(&common));
+	}
+
+	/// Stock git takes no registration lock. A `git worktree prune` and a
+	/// `git worktree add` of another tree of the same name run where
+	/// `detach_git_dir` has unlinked the tree's `.git` and not yet deleted
+	/// its registration ([`deletion_gap`]): the other tree's registration must
+	/// stay.
+	#[test]
+	fn detach_git_dir_never_deletes_a_registration_stock_git_makes_in_its_gap() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let other = trees.path().join("b").join("wt");
+		fs::create_dir_all(other.parent().unwrap()).unwrap();
+		let (root, made) = (temp.path().to_path_buf(), other.clone());
+		DELETION_GAP.with(|gap| {
+			*gap.borrow_mut() = Some(Box::new(move || {
+				git(&root, &["worktree", "prune", "--expire", "now"]);
+				git(&root, &["worktree", "add", "-q", "--detach", made.to_str().unwrap(), "HEAD"]);
+			}));
+		});
+		assert_eq!(detach_git_dir(&tree, &common).unwrap(), DetachGitDirResult::Detached);
+		assert!(DELETION_GAP.with(|gap| gap.borrow().is_none()), "control: the gap never ran");
+		let status = Command::new("git")
+			.arg("-C")
+			.arg(&other)
+			.args(["status", "--porcelain"])
+			.output()
+			.unwrap();
+		assert!(
+			status.status.success(),
+			"the other tree lost its registration: {}",
+			String::from_utf8_lossy(&status.stderr)
+		);
+		assert_eq!(registrations(&common).len(), 1, "{:?}", registrations(&common));
+		assert!(tree.join(".git").is_dir(), "the tree has no git dir of its own");
+	}
+
+	/// Stock git takes no registration lock. A `git worktree prune` and a
+	/// `git worktree add` of another tree of the same name run where
+	/// `worktree_remove` has deleted the checkout and not yet its
+	/// registration ([`deletion_gap`]): the other tree's registration must
+	/// stay.
+	#[test]
+	fn worktree_remove_never_deletes_a_registration_stock_git_makes_in_its_gap() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let common = repo.info().common_dir.clone();
+		let other = trees.path().join("b").join("wt");
+		fs::create_dir_all(other.parent().unwrap()).unwrap();
+		let (root, made) = (temp.path().to_path_buf(), other.clone());
+		DELETION_GAP.with(|gap| {
+			*gap.borrow_mut() = Some(Box::new(move || {
+				git(&root, &["worktree", "prune", "--expire", "now"]);
+				git(&root, &["worktree", "add", "-q", "--detach", made.to_str().unwrap(), "HEAD"]);
+			}));
+		});
+		let removed = repo.worktree_remove(&tree, true);
+		assert!(matches!(removed, Ok(true)), "{removed:?}");
+		assert!(DELETION_GAP.with(|gap| gap.borrow().is_none()), "control: the gap never ran");
+		let status = Command::new("git")
+			.arg("-C")
+			.arg(&other)
+			.args(["status", "--porcelain"])
+			.output()
+			.unwrap();
+		assert!(
+			status.status.success(),
+			"the other tree lost its registration: {}",
+			String::from_utf8_lossy(&status.stderr)
+		);
+		assert_eq!(registrations(&common).len(), 1, "{:?}", registrations(&common));
+		assert!(!tree.exists(), "the removed checkout is still there");
+	}
+
+	/// Where the clean filter of
+	/// [`worktree_remove_runs_an_omp_step_of_its_clean_filter_under_its_lock`]
+	/// finds the repository whose prune [`prune_in_a_clean_filter`] runs.
+	const FILTER_REPO: &str = "OMP_VCS_TEST_FILTER_REPO";
+
+	/// The clean filter that compares a tracked file of the tree may run an
+	/// omp step of this repository that takes the registration lock (here
+	/// omp's prune, in a child process of this test binary). A removal that
+	/// is not forced runs that clean check under the lock, and the filter
+	/// gets the holder variable: its step runs under the removal's lock,
+	/// rather than wait for it for ever. The driver's name holds `=`, and
+	/// its command `"`, `'` and `;`: the override keeps each as it is. Unix
+	/// only: the filter is a shell command.
+	#[cfg(unix)]
+	#[test]
+	fn worktree_remove_runs_an_omp_step_of_its_clean_filter_under_its_lock() {
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join(".gitattributes"), "a filter=omp=prune\n").unwrap();
+		git(temp.path(), &["add", ".gitattributes"]);
+		git(temp.path(), &["commit", "-qm", "attributes"]);
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let log = trees.path().join("filter.log");
+		let command = format!(
+			"{FILTER_REPO}='{root}' '{exe}' --exact git::mutate::tests::prune_in_a_clean_filter \
+			 --ignored --nocapture --test-threads=1 >>\"{log}\" 2>&1; cat",
+			root = temp.path().display(),
+			exe = std::env::current_exe().unwrap().display(),
+			log = log.display(),
+		);
+		git(temp.path(), &["config", "filter.omp=prune.clean", &command]);
+		let removed = repo.worktree_remove(&tree, false);
+		let said = fs::read_to_string(&log).unwrap_or_default();
+		let under = "pruned under the remover's lock";
+		assert!(said.contains(under), "the clean filter ran no prune under the lock:\n{said}");
+		assert!(!said.contains("DEADLOCK"), "{said}");
+		assert!(matches!(removed, Ok(true)), "{removed:?}\n{said}");
+		assert!(!tree.exists(), "the checkout is still there");
+	}
+
+	/// Run by the clean filter of the row above: omp's prune of
+	/// [`FILTER_REPO`], which says whether it ran under the remover's lock
+	/// (its holder variable). Prints `DEADLOCK` and exits 3 when the prune
+	/// still waits for the registration lock after 30 s.
+	#[test]
+	#[ignore = "run by a clean filter"]
+	fn prune_in_a_clean_filter() {
+		let repo = PathBuf::from(std::env::var_os(FILTER_REPO).expect("run by a clean filter"));
+		let (done, finished) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let pruned = GitRepo::require(&repo)
+				.and_then(|repo| repo.worktree_prune())
+				.map_err(|err| err.to_string());
+			let _ = done.send(pruned);
+		});
+		match finished.recv_timeout(std::time::Duration::from_secs(30)) {
+			Ok(Ok(())) => {
+				let held = std::env::var_os(omp_iso::worktree_registration::HOLDER_ENV).is_some();
+				println!(
+					"pruned {}",
+					if held {
+						"under the remover's lock"
+					} else {
+						"with no holder"
+					}
+				);
+			},
+			Ok(Err(err)) => panic!("the prune failed: {err}"),
+			Err(_) => {
+				println!("DEADLOCK: the prune waited 30 s for the registration lock");
+				std::process::exit(3);
+			},
+		}
+	}
+
+	/// The holder variable reaches the shell that runs a filter driver as it
+	/// is, quotes and `%f` included: gix puts a file's name in place of
+	/// every `%f` of a driver's command.
+	#[cfg(unix)]
+	#[test]
+	fn the_holder_variable_survives_the_drivers_shell_and_its_substitution() {
+		use std::os::unix::ffi::OsStrExt as _;
+		let value = b"12:ab:0:/tmp/it's 100%f done\xff";
+		let quoted = shell_quoted(value);
+		assert!(!quoted.windows(2).any(|pair| pair == b"%f"), "{}", quoted.as_bstr());
+		let script = [b"printf %s ".as_slice(), &quoted].concat();
+		let output = Command::new("sh")
+			.arg("-c")
+			.arg(OsStr::from_bytes(&script))
+			.output()
+			.unwrap();
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		assert_eq!(output.stdout, value);
+	}
+
+	/// An empty driver command (`filter.<name>.clean=`) is no filter git
+	/// runs, and gix cannot run it. With the holder variable's `export` ahead
+	/// of it, it would be a filter that succeeds and prints nothing, and an
+	/// edit of a tracked file committed empty would read as no edit: a
+	/// removal that is not forced must keep it. Stock `git worktree remove`
+	/// refuses the same edit (the control).
+	#[test]
+	fn worktree_remove_keeps_an_edit_under_an_empty_clean_command() {
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("data"), "").unwrap();
+		fs::write(temp.path().join(".gitattributes"), "data filter=empty\n").unwrap();
+		git(temp.path(), &["add", "data", ".gitattributes"]);
+		git(temp.path(), &["commit", "-qm", "empty data"]);
+		git(temp.path(), &["config", "filter.empty.clean", ""]);
+		let trees = tempfile::tempdir().unwrap();
+		let stock = add_tree(&temp, trees.path(), "stock");
+		fs::write(stock.join("data"), "edited\n").unwrap();
+		let refused = Command::new("git")
+			.arg("-C")
+			.arg(temp.path())
+			.args(["worktree", "remove"])
+			.arg(&stock)
+			.output()
+			.unwrap();
+		assert!(!refused.status.success(), "control: stock git removed an edited tree");
+		assert!(stock.join("data").is_file(), "control");
+		let tree = add_tree(&temp, trees.path(), "a");
+		fs::write(tree.join("data"), "edited\n").unwrap();
+		let removed = repo.worktree_remove(&tree, false);
+		assert!(!matches!(removed, Ok(true)), "the removal took an edited tree: {removed:?}");
+		assert_eq!(fs::read_to_string(tree.join("data")).unwrap(), "edited\n");
+	}
+
+	/// A registration lock that cannot be taken (its file cannot be opened)
+	/// refuses `worktree_remove`, `worktree_prune` and `detach_git_dir`, and
+	/// none of them deletes anything: there is no lock of this process alone
+	/// to fall back to.
+	#[test]
+	fn a_registration_lock_that_cannot_be_taken_refuses_every_deletion() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = add_tree(&temp, trees.path(), "a");
+		let dead = add_tree(&temp, trees.path(), "dead");
+		fs::remove_dir_all(&dead).unwrap();
+		let common = repo.info().common_dir.clone();
+		let before = registrations(&common);
+		assert_eq!(before, ["wt", "wt1"], "control");
+		fs::create_dir(common.join(omp_iso::worktree_registration::LOCK_FILE)).unwrap();
+		let removed = repo.worktree_remove(&tree, true);
+		assert!(removed.is_err(), "worktree_remove without the lock: {removed:?}");
+		assert!(repo.worktree_prune().is_err(), "worktree_prune without the lock");
+		let detached = detach_git_dir(&tree, &common);
+		assert!(detached.is_err(), "detach_git_dir without the lock: {detached:?}");
+		assert!(tree.join(".git").is_file(), "the tree's .git went");
+		assert_eq!(registrations(&common), before, "a registration went");
 	}
 
 	#[test]
