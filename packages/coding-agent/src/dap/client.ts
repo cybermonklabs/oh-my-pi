@@ -1,5 +1,7 @@
 import { logListenerFailure } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { isEnoent, logger, ptree, raiseOomScore } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
@@ -257,7 +259,7 @@ export class DapClient {
 		env: Record<string, string | undefined>;
 		timeoutMs: number;
 	}): Promise<DapClient> {
-		const socketPath = `/tmp/dap-${adapter.name}-${Date.now()}-${Math.random().toString(36).slice(2)}.sock`;
+		const socketPath = adapterSocketPath(adapter.name);
 		const proc = ptree.spawn([adapter.resolvedCommand, ...adapter.args, `--listen=unix:${socketPath}`], {
 			cwd,
 			stdin: "pipe",
@@ -964,6 +966,32 @@ function socketToSink(socket: Bun.Socket<undefined>): DapWriteSink {
 			return undefined;
 		},
 	};
+}
+
+/**
+ * The longest path a Unix socket binds at on Linux, the one platform that starts a socket-mode adapter on a Unix
+ * socket (#spawnSocket): `sun_path` holds 108 bytes, its NUL among them.
+ */
+const UNIX_SOCKET_PATH_MAX = 107;
+
+/**
+ * The path a socket-mode adapter listens at: a new name in the temporary directory TMPDIR names, so a process given
+ * a temporary directory of its own keeps the socket there, and not in the /tmp every process shares. The adapter
+ * gets the path from here and binds it, and this process waits for and dials the same string. /tmp is used only
+ * when the path in TMPDIR's directory would not fit `sun_path`.
+ *
+ * A relative TMPDIR is made absolute here, once, against this process's working directory: the adapter runs in a
+ * working directory of its own, so a relative path would name one file for the adapter, which binds it, and another
+ * for this process, which waits for it and dials it, and the launch would time out. The directory is otherwise kept
+ * as TMPDIR gives it, not normalised: a `..` after a symbolic link names the parent of the link's target, which only
+ * the kernel resolves, and a lexical normalisation would name another directory.
+ */
+function adapterSocketPath(adapterName: string): string {
+	const name = `dap-${adapterName}-${Date.now()}-${Math.random().toString(36).slice(2)}.sock`;
+	const tmpdir = os.tmpdir();
+	const absolute = path.isAbsolute(tmpdir) ? tmpdir : `${process.cwd()}${path.sep}${tmpdir}`;
+	const preferred = `${absolute.endsWith(path.sep) ? absolute.slice(0, -1) : absolute}${path.sep}${name}`;
+	return Buffer.byteLength(preferred) <= UNIX_SOCKET_PATH_MAX ? preferred : path.join("/tmp", name);
 }
 
 /**
