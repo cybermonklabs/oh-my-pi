@@ -463,6 +463,263 @@ fn every_command_search_reads_past_a_hidden_zsh_local() {
 	}
 }
 
+/// zsh 5.9 reports a command-table entry as hashed only when `hash
+/// NAME=PATH` made it (zsh `HASHED`): after `p` ran, after `hash p`, and
+/// after `hash -r` emptied a pin and `p` ran, `type p` prints `p is
+/// $A/p`, `whence -w p` prints `p: command`, and `where p` lists `$A/p`
+/// once. The engine reported every entry as a pin (`p is hashed to
+/// $A/p`, `p: hashed`, `$A/p` twice). The control: after `hash p=$B/p`
+/// zsh prints `p is hashed to $B/p` (`whence -vm p` too) and `p: hashed`,
+/// and `where p` lists `$B/p` before the search's `$A/p`.
+#[test]
+fn a_zsh_search_entry_reads_as_a_command_and_a_hash_pin_as_hashed() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		let asked = "type p; whence -w p; where p";
+		let searched = "p is /aa/p\np: command\n/aa/p\n";
+		assert_eq!(
+			run(&format!("hash p=/bb/p; {asked}; whence -vm p")),
+			"p is hashed to /bb/p\np: hashed\n/bb/p\n/aa/p\np is hashed to /bb/p\n",
+			"control: a pin on {platform:?}"
+		);
+		assert_eq!(run(&format!("p; {asked}")), searched, "after a run on {platform:?}");
+		assert_eq!(run(&format!("hash p; {asked}")), searched, "after hash p on {platform:?}");
+		let src = format!("hash p=/bb/p; hash -r; p; {asked}");
+		assert_eq!(run(&src), searched, "after hash -r on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `findcmd` reads the command table's entry first while its
+/// file is still a command: `hash p=$B/p; whence -p p` prints `$B/p`. The
+/// engine searched `PATH` and printed `$A/p`. The control: an entry whose
+/// file is not there (`hash p=/nonexist/p`) gives way to the search,
+/// `$A/p`, in zsh and in the engine.
+#[test]
+fn zsh_whence_p_reads_the_command_table_entry_first() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		let missing = run("hash p=/nonexist/p; whence -p p");
+		assert_eq!(missing, "/aa/p\n", "control: a missing file on {platform:?}");
+		assert_eq!(run("hash p=/bb/p; whence -p p"), "/bb/p\n", "a pin on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `whence -m` puts every command of `PATH` in the command table
+/// first (`filltable`), so the patterns match them: `whence -m p` prints
+/// `$A/p` (status 0), `-vm` `p is $A/p`, `-wm` `p: command`, `-am` over
+/// `$A:$B` `$A/p` and `$B/p`, and `hash` afterwards lists every file of
+/// `$A`. The engine matched only what was hashed already and printed
+/// nothing (status 1). The controls: an entry already there stays
+/// (`hash p=$C/p; whence -m p` prints `$C/p`), and a pattern that matches
+/// nothing has status 1, in zsh and in the engine.
+#[test]
+fn zsh_whence_m_lists_the_commands_of_the_path() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let sep = if platform == Platform::Windows {
+			';'
+		} else {
+			':'
+		};
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		assert_eq!(run("hash p=/cc/p; whence -m p"), "/cc/p\n", "control: a pin on {platform:?}");
+		let none = run("whence -m 'zz*'; print st=$?");
+		assert_eq!(none, "st=1\n", "control: no match on {platform:?}");
+		assert_eq!(
+			run("whence -m p; whence -vm p; whence -wm p; print st=$?"),
+			"/aa/p\np is /aa/p\np: command\nst=0\n",
+			"whence -m on {platform:?}"
+		);
+		let all = run(&format!("PATH='/aa{sep}/bb'; whence -am p"));
+		assert_eq!(all, "/aa/p\n/bb/p\n", "whence -am on {platform:?}");
+		let filled = run("whence -m '[p]'; hash");
+		assert_eq!(filled, "/aa/p\np=/aa/p\nscr=/aa/scr\n", "the table after on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `whence -m` lists the aliases, the reserved words, the
+/// functions, the builtins and then the command table that match, each in
+/// turn, the disabled ones left out: `hash p; p() { :; }; alias p=x;
+/// whence -m p` prints `x`, `p` and `$A/p`, and `disable print; whence -m
+/// 'pri*'` prints `printf` and `private` with status 0. With `-a` only
+/// the path search reports the commands it matched: `hash p=$C/p; whence
+/// -am p` prints `$A/p`. The engine printed one answer per name (`x`), a
+/// status of 1 for the disabled `print`, and `$C/p` before `$A/p`. The
+/// controls: a name in one table alone (`alias zq=x`, or a function `zq`)
+/// prints that one answer with status 0, in zsh and in the engine.
+#[test]
+fn zsh_whence_m_lists_each_table_in_turn() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		let alias = run("alias zq=x; whence -m zq; print st=$?");
+		assert_eq!(alias, "x\nst=0\n", "control: an alias alone on {platform:?}");
+		let func = run("zq() { :; }; whence -m zq; print st=$?");
+		assert_eq!(func, "zq\nst=0\n", "control: a function alone on {platform:?}");
+		let tables = run("hash p; p() { :; }; alias p=x; whence -m p");
+		assert_eq!(tables, "x\np\n/aa/p\n", "every table on {platform:?}");
+		let disabled = run("disable print; whence -m 'pri*'; echo st=$?");
+		assert_eq!(disabled, "printf\nprivate\nst=0\n", "a disabled builtin on {platform:?}");
+		assert_eq!(run("hash p=/cc/p; whence -am p"), "/aa/p\n", "whence -am on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `whence -a` reports a name without a leading `/` that it
+/// finds nowhere, and sets status 1, only while no earlier name was found:
+/// `whence -a p nosuch` prints `$A/p` with status 0, and `whence -av p
+/// nosuch` prints `p is $A/p` with status 0 (no `nosuch not found`). The
+/// engine reported each name on its own and returned 1. An absolute name
+/// is not searched along `PATH` and is reported whenever it is no command
+/// (`whence -av p /nosuch` prints `/nosuch not found`, status 1). The
+/// controls: `whence -av nosuch p` prints `nosuch not found` and `p is
+/// $A/p` with status 1, and `whence -av p /nosuch` as above, in zsh and in
+/// the engine.
+#[test]
+fn zsh_whence_a_reports_a_miss_only_before_a_find() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		let before = run("whence -av nosuch p; print st=$?");
+		assert_eq!(before, "nosuch not found\np is /aa/p\nst=1\n", "control on {platform:?}");
+		let absolute = run("whence -av p /nosuch; print st=$?");
+		let want = "p is /aa/p\n/nosuch not found\nst=1\n";
+		assert_eq!(absolute, want, "control: an absolute name on {platform:?}");
+		let after = run("whence -a p nosuch; print st=$?");
+		assert_eq!(after, "/aa/p\nst=0\n", "a miss after a find on {platform:?}");
+		let verbose = run("whence -av p nosuch; print st=$?");
+		assert_eq!(verbose, "p is /aa/p\nst=0\n", "-v after a find on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `whence` takes a file as a command only when it is an
+/// executable regular file (`iscom`): its `findcmd` passes over a command
+/// table entry that is a directory (`hash p=$B; whence -p p` prints
+/// `$A/p`), a name with a slash that is a directory (`whence -p $B`) and a
+/// file it may not run (`whence -p scr`, mode 644) are no command (status
+/// 1), and `whence -ap` passes over a directory of the name in `PATH`.
+/// The engine printed `$B`, `$B`, `$A/scr` and the directory, each with
+/// status 0. The controls: an entry that is a command (`hash zz=$A/p`)
+/// prints `$A/p`, and `whence -p p` prints `$A/p`, in zsh and in the
+/// engine.
+#[test]
+fn zsh_whence_takes_only_an_executable_file_as_a_command() {
+	let fs = search_fs();
+	fs.add_file("/dd/bb/x", b"", 0o755);
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		assert_eq!(run("hash zz=/aa/p; whence -p zz"), "/aa/p\n", "control: a pin on {platform:?}");
+		assert_eq!(run("whence -p p; print st=$?"), "/aa/p\nst=0\n", "control on {platform:?}");
+		let dir = run("hash p=/bb; whence -p p; print st=$?");
+		assert_eq!(dir, "/aa/p\nst=0\n", "an entry that is a directory on {platform:?}");
+		let slash = run("whence -p /bb; print st=$?");
+		assert_eq!(slash, "st=1\n", "a directory named with a slash on {platform:?}");
+		let plain = run("whence -p scr; print st=$?");
+		assert_eq!(plain, "st=1\n", "a file it may not run on {platform:?}");
+		let all = run("PATH=/dd; whence -ap bb; print st=$?");
+		assert_eq!(all, "st=1\n", "whence -ap over a directory on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `whence` leaves out a disabled precommand modifier and a
+/// disabled alias: after `disable noglob`, `whence -wm noglob` prints
+/// nothing (status 1) and `whence -w noglob` prints `noglob: none`; after
+/// `alias zq=on; disable -a zq` (or `alias -g zq=on`), `whence -m zq` and
+/// `whence zq` print nothing (status 1). The engine printed `noglob:
+/// builtin` and `on`, with status 0. The controls: the enabled ones,
+/// `noglob: builtin` and `on` with status 0, in zsh and in the engine.
+#[test]
+fn zsh_whence_leaves_out_disabled_prefixes_and_aliases() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		let on = run("whence -wm noglob; print st=$?");
+		assert_eq!(on, "noglob: builtin\nst=0\n", "control: noglob on {platform:?}");
+		let on = run("alias zq=on; whence -m zq; whence zq; print st=$?");
+		assert_eq!(on, "on\non\nst=0\n", "control: an alias on {platform:?}");
+		let off = run("disable noglob; whence -wm noglob; print st=$?");
+		assert_eq!(off, "st=1\n", "whence -wm, noglob disabled on {platform:?}");
+		let off = run("disable noglob; whence -w noglob; print st=$?");
+		assert_eq!(off, "noglob: none\nst=1\n", "whence -w, noglob disabled on {platform:?}");
+		for alias in ["alias", "alias -g"] {
+			let off = run(&format!("{alias} zq=on; disable -a zq; whence -m zq; print st=$?"));
+			assert_eq!(off, "st=1\n", "whence -m, `{alias}` disabled on {platform:?}");
+			let off = run(&format!("{alias} zq=on; disable -a zq; whence zq; print st=$?"));
+			assert_eq!(off, "st=1\n", "whence, `{alias}` disabled on {platform:?}");
+		}
+	}
+}
+
+/// zsh 5.9's builtin table holds a builtin autoload stub
+/// (`zmodload -ab zsh/stat zq`) as a builtin, so `whence -wm zq` prints
+/// `zq: builtin` and `disable zq` disables it (`whence -w zq` then prints
+/// `zq: none`, and `disable` lists `zq`). The engine's `whence -wm` printed
+/// nothing (status 1) and `disable zq` failed with `no such hash table
+/// element: zq`. The control: `whence -w zq` prints `zq: builtin`, in zsh
+/// and in the engine.
+#[test]
+fn zsh_whence_m_and_disable_see_a_builtin_autoload_stub() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| {
+			let src = format!("PATH=/aa; zmodload -ab zsh/stat zq; {src} 2>&1");
+			zsh_search(&fs, platform, &src).0
+		};
+		assert_eq!(
+			run("whence -w zq; print st=$?"),
+			"zq: builtin\nst=0\n",
+			"control on {platform:?}"
+		);
+		let matched = run("whence -wm zq; print st=$?");
+		assert_eq!(matched, "zq: builtin\nst=0\n", "whence -wm on {platform:?}");
+		let off = run("disable zq; print st=$?; whence -w zq; print st=$?; disable");
+		assert_eq!(off, "st=0\nzq: none\nst=1\nzq\n", "disable on {platform:?}");
+		let off = run("disable -m 'z[q]'; print st=$?; whence -w zq; print st=$?");
+		assert_eq!(off, "st=0\nzq: none\nst=1\n", "disable -m on {platform:?}");
+	}
+}
+
+/// zsh 5.9's `hash` lists an entry a search made as its directory and the
+/// name, each quoted (`printcmdnamnode`): after `hash '['`, `hash -L`
+/// prints `hash '['=$A/'['`, and over a directory `/s p`, `hash` prints
+/// `q='/s p'/q`. The engine quoted the path whole (`'$A/['`, `'/s p/q'`).
+/// The control: a `hash NAME=PATH` pin is one path, quoted whole (`hash
+/// '['='$A/['`), in zsh and in the engine.
+#[test]
+fn zsh_hash_quotes_a_searched_entry_by_directory_and_name() {
+	let fs = search_fs();
+	fs.add_file("/aa/[", b"", 0o755);
+	fs.add_file("/s p/q", b"", 0o755);
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, &format!("PATH=/aa; {src}")).0;
+		let pin = run("hash '['=/aa/'['; hash -L");
+		assert_eq!(pin, "hash '['='/aa/['\n", "control: a pin on {platform:?}");
+		let searched = run("hash '['; hash -L; hash");
+		assert_eq!(searched, "hash '['=/aa/'['\n'['=/aa/'['\n", "hash '[' on {platform:?}");
+		let spaced = run("PATH='/s p'; hash q; hash");
+		assert_eq!(spaced, "q='/s p'/q\n", "a directory with a space on {platform:?}");
+	}
+}
+
+/// The builtins of zsh 5.9's `builtin.c` name a bad pattern `bad pattern :
+/// TEXT`: `whence -m '('`, `hash -m '('` and `unset -m '('` each print it
+/// and set status 1. The engine printed `bad pattern: TEXT`. The control:
+/// `print -m` (its own message in zsh) prints `bad pattern: (`.
+#[test]
+fn zsh_builtin_c_names_a_bad_pattern_as_zsh_does() {
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let run = |src: &str| zsh_search(&fs, platform, src).0;
+		let out = run("print -m '(' x 2>&1; print st=$?");
+		assert_eq!(out, "zsh:print:1: bad pattern: (\nst=1\n", "control on {platform:?}");
+		for name in ["whence", "hash", "unset"] {
+			let out = run(&format!("{name} -m '(' 2>&1; print st=$?"));
+			assert_eq!(out, format!("zsh:{name}:1: bad pattern : (\nst=1\n"), "{platform:?}");
+		}
+	}
+}
+
 /// zsh 5.9 empties the command hash table when `private` refuses a name
 /// that chooses the file a bare command runs (`can't change scope of
 /// existing param`): after `hash p=$B/p`, `f() { private PATH=$C; }; f; p`
