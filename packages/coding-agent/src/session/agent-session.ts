@@ -565,7 +565,13 @@ import { heldShellProcesses } from "../exec/bash-executor";
 import { type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
 import { reapsBackground } from "../exec/settings";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
-import { discardRecordReceipts, IrcBridge, type IrcBridgeHost, type IrcPendingSnapshot } from "./irc-bridge";
+import {
+	commitRecordReceipts,
+	discardRecordReceipts,
+	IrcBridge,
+	type IrcBridgeHost,
+	type IrcPendingSnapshot,
+} from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -3010,6 +3016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					make: () => {
 						this.#applyTaggedInputEffectsFor([message]);
 						this.agent.appendMessage(message);
+						commitRecordReceipts([message]);
 					},
 					save: () => {
 						if (message.role === "custom") this.#saveCustomMessage(message);
@@ -3025,6 +3032,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const record of records) {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 

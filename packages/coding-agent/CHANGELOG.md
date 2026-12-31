@@ -68,6 +68,7 @@
 
 ### Fixed
 
+- A background result that a stopped or failed run left to the transcript no longer keeps the session busy: its delivery ends when the result is stored, so later runs end.
 - A memory recall that came late, after the backend failed at the first prompt, survives a compaction between two tool calls. Before, the prompt rendered after the compaction still took it as on its way, and the rest of the session had no memories.
 - A `task` result says that the subagent crossed its request budget (`<budget-notice>`), so a wrap-up of unfinished work no longer reads as an ordinary completion.
 - A rate limit that cuts a reply after its first visible text keeps that text, waits or changes the model, and goes on from there, instead of ending the turn with an error

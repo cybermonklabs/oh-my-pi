@@ -1,6 +1,7 @@
 import {
 	type Agent,
 	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
 	ASIDE_MESSAGE_DISCARD,
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
@@ -34,6 +35,11 @@ export interface IrcPendingSnapshot {
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Settle, as delivered, the receipt each record carries: call it once the records are in the transcript. */
+export function commitRecordReceipts(records: readonly AgentMessage[]): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 }
 
 /** Discard each record's delivery receipt when the record will never reach the transcript. */
@@ -383,6 +389,7 @@ export class IrcBridge {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 }
