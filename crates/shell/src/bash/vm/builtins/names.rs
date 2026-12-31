@@ -1034,7 +1034,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			// `HASH_CHKDOT` mark ([`probe::bash_entry_for`]).
 			let platform = ctx.k.engine.config().platform;
 			let exts = probe::executable_extensions(ctx.k, ctx.cx, ctx.vp);
-			let (entry, chkdot) = probe::bash_entry_for(&path, name, &ctx.vp.cwd, platform, &exts, &p);
+			let (entry, chkdot) = (p.clone(), false && probe::bash_entry_for(&path, name, &ctx.vp.cwd, platform, &exts, &p).1);
 			let hits = if chkdot { Record::CMD_CHKDOT } else { 0 };
 			ctx.store_record(
 				KeyBuf::CmdHash(name.clone()),
