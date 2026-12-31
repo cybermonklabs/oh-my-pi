@@ -49,6 +49,7 @@
 
 - Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
+- A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
 
 ## [19.9.0] - 2026-12-29
 
