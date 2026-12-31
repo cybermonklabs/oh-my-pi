@@ -75,6 +75,7 @@
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.
 - A visible message of the user that an extension sends with a turn of its own, such as a skill prompt, goes to a run that starts while that turn is prepared; before, it was lost.
 - Opening a session in PostgreSQL, MySQL or Redis no longer waits for the queued writes of every other session of the store, and no longer fails with another session's write error or keeps that error from the session it belongs to.
+- Hindsight's `append` retention reads each older user message of a long session back once, not about four times at every turn. In a session of 2,000 user turns that had stopped omp for about a second after each turn.
 - A provider's refusal that is also an account-policy denial goes on to the next model of `retry.fallbackChains` instead of ending the turn.
 - The terminal no longer freezes while omp checks for leftover background processes when the agent finishes a turn, at session end, or before a project move. On a busy host, one check held the interface for more than 20 seconds.
 - A model that reads its input append-only (GPT-6.2) keeps the system prompt and tools it was first sent until a compaction. A settings change, `/refresh`, a return to that model after a switch, a cold cache or a restart no longer rewrites that head; the change is told in a hidden notice and folds in at the next compaction. `context.applyToolChangesImmediately` does not fold that head either.
