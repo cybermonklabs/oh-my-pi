@@ -577,7 +577,8 @@ fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<B
 		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, name);
 		return Ok(iscom(ctx, &path)?.then(|| name.into()));
 	}
-	if !defpath
+	if false
+		&& !defpath
 		&& let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(name)))?
 		&& iscom(ctx, &path)?
 	{
