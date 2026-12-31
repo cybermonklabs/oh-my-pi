@@ -466,29 +466,113 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * A content write to `path` was refused because its lease check on session
  * `sessionId` waited past its bound for another transaction's lock of the
  * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`), or
- * because the write's claim did so while the row still names this process. The
- * check did not complete, so ownership is unconfirmed rather than lost: the
- * write changed nothing and the claim stands. It is a temporary store refusal
- * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
- * its pending changes, and sends them again until {@link retryUntil}, each
- * time under a new lease check.
+ * because the write's claim did so while the row still names this process,
+ * or because the database did not answer the lease check or the claim within
+ * its bound (`reason` then says which wait ended, and what the store could not
+ * confirm of it). The check did not complete, so ownership is unconfirmed
+ * rather than lost: the write changed nothing and the claim stands. It is a
+ * temporary store refusal ({@link isSessionStoreOutage}): after a lock wait,
+ * `SessionManager` keeps the session's id and its pending changes, and sends
+ * them again until {@link retryUntil}, each time under a new lease check. A
+ * database that did not answer within the bound has no {@link retryUntil}: the
+ * write fails as an outage at once.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
 	readonly path: string;
 	readonly sessionId: string;
-	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
+	/**
+	 * When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write, or
+	 * where the database did not answer within the bound (`reason`).
+	 */
 	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, reason?: string) {
 		super(
-			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			reason === undefined
+				? `The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`
+				: `The write to ${path} of session ${sessionId} was refused: ${reason}. Nothing was written.`,
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
 		this.path = path;
 		this.sessionId = sessionId;
 		this.retryUntil = retryUntil;
+	}
+}
+
+/**
+ * A write to `path` that may have committed, and whose outcome nothing settled in time: the store lost the write's
+ * connection after its transaction began (its `COMMIT` may have been sent), and either its bounded wait for the
+ * database to end that transaction did not see it end (the transaction still held its lock at the bound, or the
+ * wait itself failed), or the read-back after that wait did not answer by the same deadline (see
+ * {@link withinReadBackDeadline}). While that transaction is open, a read of `path` sees the state from before it, and
+ * the write can still commit after that read. So nothing reads `path` back to decide the write's outcome:
+ * `SessionManager` reports its persistence as indeterminate, and never takes the write's entries in as another
+ * writer's when they appear. `cause` is the write's own failure, so the write is still the refusal it was (an
+ * outage, say; see {@link isSessionStoreOutage}). The message says the outcome is unknown before it names the path:
+ * a notice cuts the message to one line, and a session path can fill that line.
+ */
+export class SessionWriteOutcomeUnknownError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: unknown) {
+		super(
+			`The outcome of a write to the session store is unknown: the write to ${path} lost its connection, and neither the store's wait for its transaction to end nor a read of it back settled it in time.`,
+			{ cause },
+		);
+		this.name = "SessionWriteOutcomeUnknownError";
+		this.path = path;
+	}
+}
+
+/** The deadline (a `performance.now()` time) by which the read-back of a failed write must end, by its error. */
+const readBackDeadlines = new WeakMap<object, number>();
+
+/**
+ * Give the read-back of the write that failed with `error` the store's `deadline`, a `performance.now()` time: a store
+ * that waited for a lost write's transaction (see {@link SessionWriteOutcomeUnknownError}) bounds that wait and the
+ * read-back after it with one deadline.
+ */
+export function setReadBackDeadline(error: unknown, deadline: number): void {
+	if (typeof error === "object" && error !== null) readBackDeadlines.set(error, deadline);
+}
+
+/**
+ * Run `read`, a read-back of `path` after the write that failed with `error`, within the deadline the store gave it
+ * (see {@link setReadBackDeadline}). At that deadline the caller stops waiting, and the write's outcome is unknown:
+ * {@link SessionWriteOutcomeUnknownError}, with `error` as its cause, is thrown. The clock when the read's answer
+ * arrives decides, not which of the answer and the timer runs first: an answer that arrives at or past the deadline
+ * is as late, and a read that rejects at or past the deadline is as late as a value that arrives then. The timer is
+ * armed once `read` returned its promise, for the time left then: the synchronous work `read` does before its first
+ * wait (hashing the body it compares, say) does not move the deadline. Past the deadline the read-back says nothing
+ * about the write: a refusal of the read is not a refusal of the write, so it cannot make a committed batch a
+ * definite loss, and no repair runs on it. A write with no deadline reads as before.
+ */
+export async function withinReadBackDeadline<T>(path: string, error: unknown, read: () => Promise<T>): Promise<T> {
+	const deadline = typeof error === "object" && error !== null ? readBackDeadlines.get(error) : undefined;
+	if (deadline === undefined) return read();
+	if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+	const work = read().then(
+		value => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			return value;
+		},
+		(err: unknown) => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			throw err;
+		},
+	);
+	work.catch(() => undefined);
+	const left = deadline - performance.now();
+	if (left <= 0) throw new SessionWriteOutcomeUnknownError(path, error);
+	const late = Promise.withResolvers<never>();
+	const timer = setTimeout(() => late.reject(new SessionWriteOutcomeUnknownError(path, error)), left);
+	timer.unref?.();
+	try {
+		return await Promise.race([work, late.promise]);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -577,6 +661,12 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
+	/**
+	 * Ends this caller's wait for a store that is still opening (a SQL store opened on its first use waits for its
+	 * start-up statements, which nothing bounds): the claim rejects with `SqlSessionOpenWaitAbortedError`. The open
+	 * goes on, and a later use gets its result.
+	 */
+	signal?: AbortSignal;
 	/**
 	 * Called when the claim is refused and its final attempt gave up on a lock
 	 * another database transaction held on the lease, whatever the lease row

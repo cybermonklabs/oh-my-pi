@@ -403,7 +403,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			const holder = await db.open({
 				lease,
 				wrap: client => {
-					gate = gatedClient(client, fence);
+					// The stall holds the append's first connection, past the lease's expiry: the store gives up on that
+					// attempt at its bound and sends the append once more on a new connection, which does not stall.
+					gate = gatedClient(client, fence, "after", undefined, { once: true });
 					const watched = observeAppendAttempts(gate.client, fence);
 					observed = watched.observed;
 					return watched.client;
@@ -432,11 +434,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				const claim = await taken;
 				claim?.();
 				const [after] = await db.leases(ID);
-				expect({
-					idleEnds: observed.idleEnds,
-					endedClosed: observed.endedClosed,
-					endedReleased: observed.endedReleased,
-				}).toEqual({ idleEnds: 1, endedClosed: 1, endedReleased: 0 });
+				// The store gave up on the stalled attempt at its reply bound (LEASE_REPLY_BOUND_MS), before the
+				// server's idle cap ends it, and closed its connection: a connection whose transaction the server
+				// ended is never given back to the pool, whichever of the two ended it.
+				expect({ endedReleased: observed.endedReleased }).toEqual({ endedReleased: 0 });
 				expect({
 					claim,
 					outcome,
