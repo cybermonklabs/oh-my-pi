@@ -8,7 +8,7 @@
 mod conpty;
 mod env;
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 
 use std::{
 	collections::HashMap,
