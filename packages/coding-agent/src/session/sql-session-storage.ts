@@ -11210,6 +11210,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * inserted in its place, and each part is locked shared where the table
 	 * holds it (a part can be another blob's too), else inserted. Then the
 	 * parts' references. Answers whether this call added the row of `hash`.
+	 * Root first (design 14.0): a parted insert first looks for the row of
+	 * `hash`, and when it is there locks it shared and ends, staging no part
+	 * and adding no reference; the look takes no lock when the row is absent,
+	 * so the pass's lock order holds. Only the insert whose row of `hash` is
+	 * new writes the parts' references: one that finds that row added
+	 * meanwhile ends there, and the parts it staged before stay unreferenced
+	 * until the blob sweep. So a retry, or another store that cuts with
+	 * another `limit`, never adds a second set of parts to a stored blob.
+	 * A row of `hash` that the look saw but its lock did not find (a sweep
+	 * deleted it between them) ends the transaction before any part, and the
+	 * insert runs again: on MySQL and MariaDB at `REPEATABLE READ` that lock
+	 * holds the gap where the row was, and a part staged after it could wait
+	 * for another insert that waits for that gap to add the row (a deadlock).
+	 * Each run answers for itself: a run the database rolled back added no row.
 	 * On MySQL and MariaDB the transaction runs on a connection whose own
 	 * `max_allowed_packet` holds its largest row beside
 	 * {@link MYSQL_PACKET_HEADROOM} (see {@link #transaction}), so a blob that
@@ -11224,53 +11238,95 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const largest =
 			data.byteLength > limit ? Math.max(limit, Math.ceil(data.byteLength / limit) * 64) : data.byteLength;
 		const packet = this.#q.maxPacket ? largest + MYSQL_PACKET_HEADROOM : undefined;
-		await this.#fencedTransaction(
-			"blob.insert",
-			[],
-			async transaction => {
-				const parts = new Map<string, Uint8Array>();
-				const keys: string[] = [];
-				if (data.byteLength > limit) {
-					for (let start = 0; start < data.byteLength; start += limit) {
-						const part = data.subarray(start, Math.min(start + limit, data.byteLength));
-						const key = blobSha256(part);
-						keys.push(key);
-						parts.set(key, part);
-					}
-				}
-				const content = keys.length > 0 ? Buffer.from(keys.join(""), "latin1") : data;
-				const insert = async (sha256: string, bytes: Uint8Array, len: number, mime: string | null) => {
-					const result = await run(transaction, this.#q.insertBlob, { sha256, content: bytes, len, mime });
-					return this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-				};
-				// Which parts the table holds, read without a lock, so a part there is not sent again.
-				const there = new Set<string>();
-				for (const batch of batches([...parts.keys()], BLOB_READ_BATCH)) {
-					const rows = (await run(
-						transaction,
-						this.#q.selectBlobSizes(batch.length),
-						listValues("h", batch),
-					)) as HashRow[];
-					for (const row of rows) there.add(row.sha256);
-				}
-				for (const key of [hash, ...parts.keys()].sort()) {
-					if (key === hash) {
-						added = await insert(hash, content, data.byteLength, mimeType ?? null);
-						continue;
-					}
-					if (!parts.has(key)) continue;
-					// A part there is locked shared, so no delete takes it; one that went meanwhile is inserted.
-					if (there.has(key) && (await this.#lockBlobRows(transaction, [key])).has(key)) continue;
-					const part = parts.get(key) ?? new Uint8Array();
-					// Inserted by another blob meanwhile: the insert took no lock on PostgreSQL, so lock it shared.
-					if (!(await insert(key, part, part.byteLength, null))) await this.#lockBlobRows(transaction, [key]);
-				}
-				await this.#insertRefs(transaction, `${BLOB_PARTS_PATH}${hash}`, parts.keys());
-			},
-			undefined,
-			packet,
-		);
-		return added;
+		// Thrown when the row of `hash` went between the look and its lock, so the transaction ends and runs again.
+		const rootGone = new Error(`SqlSessionStorage: the blob row ${hash} went between its look and its lock`);
+		for (let attempt = 1; ; attempt++) {
+			try {
+				await this.#fencedTransaction(
+					"blob.insert",
+					[],
+					async transaction => {
+						added = false;
+						await this.#insertBlobRows(transaction, hash, data, mimeType, limit, rootGone, result => {
+							added = result;
+						});
+					},
+					undefined,
+					packet,
+				);
+				return added;
+			} catch (err) {
+				if (err !== rootGone || attempt >= WRITE_ATTEMPTS) throw err;
+			}
+		}
+	}
+
+	/** The statements of one run of {@link insertBlob}; `answer` gets whether this run's insert added the row of `hash`. */
+	async #insertBlobRows(
+		transaction: SqlSessionStorageTransaction,
+		hash: string,
+		data: Uint8Array,
+		mimeType: string | undefined,
+		limit: number,
+		rootGone: Error,
+		answer: (added: boolean) => void,
+	): Promise<void> {
+		const parts = new Map<string, Uint8Array>();
+		const keys: string[] = [];
+		if (data.byteLength > limit) {
+			for (let start = 0; start < data.byteLength; start += limit) {
+				const part = data.subarray(start, Math.min(start + limit, data.byteLength));
+				const key = blobSha256(part);
+				keys.push(key);
+				parts.set(key, part);
+			}
+		}
+		const content = keys.length > 0 ? Buffer.from(keys.join(""), "latin1") : data;
+		const insert = async (sha256: string, bytes: Uint8Array, len: number, mime: string | null) => {
+			const result = await run(transaction, this.#q.insertBlob, { sha256, content: bytes, len, mime });
+			return this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+		};
+		// The root first (design 14.0, the root-first rule): a root that is there is the blob, with the parts and
+		// references its own insert wrote, so this one stages nothing and adds no reference, whatever part limit it
+		// cuts with (a retry after a lost reply, or another store with another limit). A blob of one row needs no
+		// look: its insert below answers the same.
+		if (parts.size > 0) {
+			const seen = (await run(transaction, this.#q.selectBlobSizes(1), listValues("h", [hash]))).length > 0;
+			if (seen) {
+				if ((await this.#lockBlobRows(transaction, [hash], [], false)).has(hash)) return;
+				// Deleted between the look and the lock: end here, before any part, so the gap lock goes with the
+				// transaction (see {@link insertBlob}).
+				throw rootGone;
+			}
+		}
+		// Which parts the table holds, read without a lock, so a part there is not sent again.
+		const there = new Set<string>();
+		for (const batch of batches([...parts.keys()], BLOB_READ_BATCH)) {
+			const rows = (await run(
+				transaction,
+				this.#q.selectBlobSizes(batch.length),
+				listValues("h", batch),
+			)) as HashRow[];
+			for (const row of rows) there.add(row.sha256);
+		}
+		for (const key of [hash, ...parts.keys()].sort()) {
+			if (key === hash) {
+				const added = await insert(hash, content, data.byteLength, mimeType ?? null);
+				answer(added);
+				// Another insert created the root meanwhile: only the transaction whose root insert creates the root
+				// writes the part references, so this one writes no further part and no reference. Parts it staged
+				// before are referenced by nothing, and the blob sweep takes them past its grace.
+				if (!added) return;
+				continue;
+			}
+			if (!parts.has(key)) continue;
+			// A part there is locked shared, so no delete takes it; one that went meanwhile is inserted.
+			if (there.has(key) && (await this.#lockBlobRows(transaction, [key])).has(key)) continue;
+			const part = parts.get(key) ?? new Uint8Array();
+			// Inserted by another blob meanwhile: the insert took no lock on PostgreSQL, so lock it shared.
+			if (!(await insert(key, part, part.byteLength, null))) await this.#lockBlobRows(transaction, [key]);
+		}
+		await this.#insertRefs(transaction, `${BLOB_PARTS_PATH}${hash}`, parts.keys());
 	}
 
 	/**

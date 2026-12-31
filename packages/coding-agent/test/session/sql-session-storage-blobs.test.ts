@@ -26,6 +26,7 @@ import {
 	SessionRenameRaceError,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
+	type SqlSessionStorageReservedConnection,
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -316,6 +317,108 @@ async function partKeys(db: LeaseDb, hash: string): Promise<string[]> {
 	const content = Buffer.from(row?.content as Uint8Array);
 	if (Number(row?.byte_len) === content.byteLength) return [];
 	return content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
+}
+
+/** The part keys `blob:sha256:<hash>` references, in `sha256` order. */
+async function partRefs(db: LeaseDb, hash: string): Promise<string[]> {
+	const rows = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1 ORDER BY sha256`, [
+		`blob:sha256:${hash}`,
+	]);
+	return rows.map(row => String(row.sha256));
+}
+
+/**
+ * `client` holding the root insert of `hash` (the blob row's own insert, not a part's) until `release` resolves;
+ * `reached` resolves when it starts to wait.
+ */
+function holdRootInsert(hash: string) {
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let held = false;
+	const hold = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => {
+			if (!held && BLOB_INSERT.test(query) && values?.[0] === hash) {
+				held = true;
+				reached.resolve();
+				return release.promise.then(() => executor.unsafe(query, values));
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	const wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+		options: client.options,
+		unsafe: hold(client).unsafe,
+		transaction: callback => client.transaction(transaction => callback(hold(transaction))),
+		reserve: client.reserve
+			? async () => {
+					const reserved = await (client.reserve as () => Promise<SqlSessionStorageReservedConnection>)();
+					return { ...hold(reserved), release: () => reserved.release(), close: () => reserved.close() };
+				}
+			: undefined,
+		end: () => client.end?.() ?? Promise.resolve(),
+	});
+	return { wrap, reached: reached.promise, release: () => release.resolve() };
+}
+
+/**
+ * 640 bytes of image with a part at a limit of 320 that sorts before the blob's own key, so an insert that goes
+ * down its keys in order stages that part before it inserts the blob's row: the first such seed from 41.
+ */
+function partBeforeRoot(): Buffer {
+	let seed = 41;
+	let data = imageBytes(seed, 640);
+	while (![0, 320].some(start => sha256(data.subarray(start, start + 320)) < sha256(data))) {
+		data = imageBytes(++seed, 640);
+	}
+	return data;
+}
+
+/** An insert's look for the row of `hash` (the blob's own row, before any part), which takes no lock. */
+function isRootLook(query: string, values: readonly unknown[] | undefined, hash: string): boolean {
+	return (
+		/^SELECT sha256, byte_len FROM \S*_blobs WHERE sha256 IN \(/.test(query) &&
+		values?.length === 1 &&
+		values[0] === hash
+	);
+}
+
+/**
+ * `client` calling `step` before each statement it sends (alone, in a transaction, or on a reserved connection);
+ * the statement waits for the promise `step` returns, if any, and is not sent if it rejects. `failed` gets each
+ * error a statement meets.
+ */
+function scriptClient(
+	step: (query: string, values: readonly unknown[] | undefined) => Promise<void> | undefined,
+	failed: (error: unknown) => void = () => {},
+) {
+	const script = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => {
+			const wait = step(query, values);
+			const sent = wait ? wait.then(() => executor.unsafe(query, values)) : executor.unsafe(query, values);
+			return sent.catch(error => {
+				failed(error);
+				throw error;
+			});
+		},
+	});
+	return (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+		options: client.options,
+		unsafe: script(client).unsafe,
+		transaction: callback => client.transaction(transaction => callback(script(transaction))),
+		reserve: client.reserve
+			? async () => {
+					const reserved = await (client.reserve as () => Promise<SqlSessionStorageReservedConnection>)();
+					return { ...script(reserved), release: () => reserved.release(), close: () => reserved.close() };
+				}
+			: undefined,
+		end: () => client.end?.() ?? Promise.resolve(),
+	});
+}
+
+/** A deadlock as each server reports it: MySQL's and MariaDB's errno 1213, PostgreSQL's SQLSTATE 40P01. */
+function isDeadlock(error: unknown): boolean {
+	const errno = (error as { errno?: unknown } | undefined)?.errno;
+	return errno === 1213 || errno === "40P01";
 }
 
 /** The bytes `storage` reads back for each of `hashes` the table holds. */
@@ -872,6 +975,204 @@ describe("session blobs in the SQL session storage", () => {
 					{ bytes: 320, hash: innerHash },
 				]);
 			});
+
+			it("stores a parted blob once: an insert at another part limit finds its row and stages nothing", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// Five parts at a limit of 128. The second insert, at a limit of 320, is the retry of an insert whose
+				// reply was lost after the limit changed, or another store with another limit (design 14.0, root first).
+				// One of the blob's parts at 320 sorts before the blob's own key, so an insert that went down its keys
+				// in order without first looking for the blob's row (mutant: no root look) would add that part's row
+				// before its root insert found the row.
+				const data = partBeforeRoot();
+				const hash = await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), data);
+				const before = {
+					parts: await partKeys(db, hash),
+					refs: await partRefs(db, hash),
+					rows: await blobHashes(db),
+				};
+				expect(before.parts).toHaveLength(5);
+				expect(before.refs).toEqual([...before.parts].sort());
+				await storeBlob(await db.open({ claims: false, maxBlobBytes: 320 }), data);
+				// Mutant m38 (no root first) and base: two more part rows, referenced from the blob beside the first five.
+				expect({
+					parts: await partKeys(db, hash),
+					refs: await partRefs(db, hash),
+					rows: await blobHashes(db),
+				}).toEqual(before);
+				const read = await readBack(await db.open({ claims: false }), [hash]);
+				expect(sha256(read.get(hash) ?? Buffer.alloc(0))).toBe(hash);
+			});
+
+			// SQLite runs one write transaction at a time, so two inserts never both get past their look for the row.
+			// On MariaDB at REPEATABLE READ (its default, with snapshot isolation) the loser's row insert is refused
+			// (1020) and its next run finds the winner's row at the look; at READ COMMITTED that insert finds the row
+			// and adds none, the answer this row is about. MySQL answers so at both levels.
+			for (const isolation of adapter === "mysql" ? ([undefined, "READ COMMITTED"] as const) : [undefined]) {
+				it.skipIf(adapter === "sqlite")(
+					`a parted insert that loses the race for the blob's row adds no reference and leaves the winner's parts${isolation ? ` (${isolation})` : ""}`,
+					async () => {
+						await using db = await openLeaseDb(adapter, url ?? "", { isolation });
+						const data = partBeforeRoot();
+						const hash = sha256(data);
+						const loserParts = [0, 320].map(start => sha256(data.subarray(start, start + 320)));
+						const staged = loserParts.filter(key => key < hash);
+						expect(staged.length).toBeGreaterThan(0);
+						const held = holdRootInsert(hash);
+						// The loser cuts at 320 and is held at its row's insert, after its look found no row and after it
+						// staged its parts that sort before the row's key.
+						const loser = await db.open({ claims: false, maxBlobBytes: 320, wrap: held.wrap });
+						loser.blobTier.store(hash, data, "image/png");
+						const losing = loser.drain();
+						await held.reached;
+						// The winner cuts at 128 and commits first.
+						await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), data);
+						const winner = { parts: await partKeys(db, hash), refs: await partRefs(db, hash) };
+						held.release();
+						await losing;
+						expect({
+							parts: await partKeys(db, hash),
+							refs: await partRefs(db, hash),
+							// Mutant (no end at a row insert that added none): the loser's two parts referenced too.
+							loserRefs: (await db.sql(`SELECT path FROM ${db.table}_refs WHERE sha256 IN (@1, @2)`, loserParts))
+								.length,
+						}).toEqual({ ...winner, loserRefs: 0 });
+						expect(winner.parts).toHaveLength(5);
+						// Where the loser's row insert answered that it added none, the parts it staged before stay, and
+						// nothing references them; MariaDB's refusal at REPEATABLE READ rolled them back with the run.
+						const rows = await blobHashes(db);
+						const refused = db.server === "mariadb" && isolation === undefined;
+						expect(staged.filter(key => rows.includes(key))).toEqual(refused ? [] : staged);
+					},
+				);
+			}
+
+			// SQLite runs one write transaction at a time, so no sweep deletes the row between the look and its lock.
+			it.skipIf(adapter === "sqlite")(
+				"a parted insert whose blob row a sweep deletes between its look and its lock runs again before it stages a part",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const data = partBeforeRoot();
+					const hash = await storeBlob(await db.open({ claims: false, maxBlobBytes: 320 }), data);
+					const parts = await partKeys(db, hash);
+					expect(parts).toHaveLength(2);
+					const deadlocks: unknown[] = [];
+					const failed = (error: unknown) => {
+						if (isDeadlock(error)) deadlocks.push((error as { errno?: unknown }).errno);
+					};
+					// A: held at its lock of the row its first look saw, then at its first statement after that lock.
+					const atLock = Promise.withResolvers<void>();
+					const swept = Promise.withResolvers<void>();
+					const afterLock = Promise.withResolvers<void>();
+					const goOn = Promise.withResolvers<void>();
+					const again = Promise.withResolvers<void>();
+					let looks = 0;
+					let locked = false;
+					let heldAfter = false;
+					const a = scriptClient((query, values) => {
+						if (isRootLook(query, values, hash)) {
+							if (++looks === 2) again.resolve();
+							return undefined;
+						}
+						if (looks !== 1 || /^(?:COMMIT|ROLLBACK)\b/.test(query)) return undefined;
+						if (!locked && BLOB_SHARE_LOCK.test(query) && values?.includes(hash)) {
+							locked = true;
+							atLock.resolve();
+							return swept.promise;
+						}
+						if (!locked || heldAfter) return undefined;
+						heldAfter = true;
+						afterLock.resolve();
+						return goOn.promise;
+					}, failed);
+					const writerA = await db.open({ claims: false, maxBlobBytes: 320, wrap: a });
+					writerA.blobTier.store(hash, data, "image/png");
+					const aDone = writerA.drain();
+					// d74 makes no look for the row: A ends with no lock of it, and this row fails here.
+					await Promise.race([atLock.promise, aDone]);
+					expect(locked).toBe(true);
+					// The sweep takes the blob: its row, its parts and their references.
+					await db.sql(`DELETE FROM ${db.table}_refs WHERE path = @1`, [`blob:sha256:${hash}`]);
+					await db.sql(`DELETE FROM ${db.table}_blobs WHERE sha256 IN (@1, @2, @3)`, [hash, ...parts]);
+					swept.resolve();
+					// Base: A goes on after a lock that found no row. Fixed: A ends that run and looks again.
+					await Promise.race([afterLock.promise, again.promise]);
+					// B stages the part that sorts before the row's key, then inserts the row. On MySQL and MariaDB at
+					// REPEATABLE READ that insert waits for the gap A's lock holds, and A's insert of the same part waits
+					// for B's: a deadlock, which one of them meets.
+					const rowInsert = Promise.withResolvers<void>();
+					const b = scriptClient((query, values) => {
+						if (BLOB_INSERT.test(query) && values?.[0] === hash) rowInsert.resolve();
+						return undefined;
+					}, failed);
+					const writerB = await db.open({ claims: false, maxBlobBytes: 320, wrap: b });
+					writerB.blobTier.store(hash, data, "image/png");
+					const bDone = writerB.drain();
+					await Promise.race([rowInsert.promise, bDone]);
+					goOn.resolve();
+					await Promise.all([aDone, bDone]);
+					expect({ deadlocks, parts: await partKeys(db, hash), refs: await partRefs(db, hash) }).toEqual({
+						deadlocks: [],
+						parts,
+						refs: [...parts].sort(),
+					});
+					const read = await readBack(await db.open({ claims: false }), [hash]);
+					expect(sha256(read.get(hash) ?? Buffer.alloc(0))).toBe(hash);
+				},
+			);
+
+			// SQLite runs no transaction again: one writer at a time, so no deadlock victim.
+			it.skipIf(adapter === "sqlite")(
+				"a parted insert whose run the database rolled back after its row insert reports no row it did not add",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const data = partBeforeRoot();
+					const hash = sha256(data);
+					const reports = vi.spyOn(logger, "info");
+					const retried = Promise.withResolvers<void>();
+					const winnerDone = Promise.withResolvers<void>();
+					let again = false;
+					let inserted = false;
+					let forced = false;
+					// The first run inserts the row, then the database rolls it back as a deadlock victim at its next
+					// statement; the next run waits at its first statement until another store has stored the blob.
+					const loser = scriptClient((query, values) => {
+						if (/^(?:COMMIT|ROLLBACK)\b/.test(query)) return undefined;
+						if (forced && !again) {
+							again = true;
+							retried.resolve();
+							return winnerDone.promise;
+						}
+						if (BLOB_INSERT.test(query) && values?.[0] === hash) {
+							inserted = true;
+							return undefined;
+						}
+						if (!inserted || forced) return undefined;
+						forced = true;
+						const errno = adapter === "postgres" ? "40P01" : 1213;
+						return Promise.reject(Object.assign(new Error("deadlock forced by the test"), { errno }));
+					});
+					const storage = await db.open({ claims: false, maxBlobBytes: 320, wrap: loser });
+					storage.blobTier.store(hash, data, "image/png");
+					const losing = storage.drain();
+					await retried.promise;
+					await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), data);
+					winnerDone.resolve();
+					await losing;
+					const stored = reports.mock.calls.filter(
+						([message, fields]) =>
+							message === "Stored a session blob in the session database" &&
+							(fields as { hash?: string } | undefined)?.hash === hash,
+					);
+					// The winner's store reports its row of five parts. Mutant (the answer kept across runs): the loser
+					// reports the row its rolled-back run inserted, as two parts.
+					expect(stored.map(([, fields]) => (fields as { parts: number }).parts)).toEqual([5]);
+					const parts = await partKeys(db, hash);
+					expect({ parts: parts.length, refs: await partRefs(db, hash) }).toEqual({
+						parts: 5,
+						refs: [...parts].sort(),
+					});
+				},
+			);
 
 			it("ends the read of a part list that loops back to a blob it is part of, reading each row once", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
