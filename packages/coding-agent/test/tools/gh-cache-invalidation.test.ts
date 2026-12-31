@@ -158,7 +158,7 @@ describe("invalidateGithubCacheForBashCommand", () => {
 });
 
 describe("GitLab bash invalidation", () => {
-	it("drops mr/mr-diff rows after git push to a GitLab remote", async () => {
+	it("drops mr rows after git push to a GitLab remote, and keeps the mr-diff row its revision check guards", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gl-push-inv-"));
 		try {
 			Bun.spawnSync(["git", "init", dir], { stdout: "pipe", stderr: "pipe" });
@@ -169,7 +169,10 @@ describe("GitLab bash invalidation", () => {
 			});
 			for (const row of mr(14)) seed(row);
 			await invalidateGithubCacheForBashResult("git push origin HEAD", dir, { exitCode: 0 });
-			for (const row of mr(14)) expect(cached(row)).toBeNull();
+			for (const row of mr(14)) {
+				if (row[0] === "mr-diff") expect(cached(row)?.rendered).toBe(`mr-diff-${row[2] ?? REPO}-${row[1]}`);
+				else expect(cached(row)).toBeNull();
+			}
 		} finally {
 			await removeWithRetries(dir);
 		}

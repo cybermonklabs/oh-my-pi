@@ -22,7 +22,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
 import { fetchPrDiffFresh } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
-import { getCached, putCached, resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import {
+	getCached,
+	invalidatePullRequestsForRepo,
+	putCached,
+	resetForTests as resetGithubCache,
+} from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import * as forgeCli from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
@@ -339,6 +344,91 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 
 		await expect(fetchDiff(81)).rejects.toThrow("authentication required");
 		expect(jsonSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe("getOrFetchPrDiff after a push", () => {
+	let cacheDir: string;
+	let savedCacheDb: string | undefined;
+
+	beforeEach(async () => {
+		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-diff-push-"));
+		savedCacheDb = process.env.OMP_GITHUB_CACHE_DB;
+		process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
+		resetGithubCache();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		resetGithubCache();
+		if (savedCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
+		else process.env.OMP_GITHUB_CACHE_DB = savedCacheDb;
+		await removeWithRetries(cacheDir);
+	});
+
+	/** Pull request 90 of owner/repo, too large for `gh pr diff`; each read names the gh calls it made. */
+	function largePullRequest() {
+		const pr = { head: "1".repeat(40), marker: "first" };
+		const calls: string[] = [];
+		vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
+			if (args.slice(0, 3).join(" ") !== "pr diff 90") throw new Error(`unexpected gh call: ${args.join(" ")}`);
+			calls.push("pr diff");
+			throw new Error(
+				"could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)",
+			);
+		});
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+			if (args.slice(0, 3).join(" ") === "pr view 90") {
+				calls.push("revision");
+				return { baseRefOid: "a".repeat(40), headRefOid: pr.head } as never;
+			}
+			const endpoint = args.find(arg => arg.startsWith("/repos/"));
+			if (endpoint === "/repos/owner/repo/pulls/90") {
+				calls.push("pull");
+				return { changed_files: 1 } as never;
+			}
+			if (endpoint === "/repos/owner/repo/pulls/90/files") {
+				calls.push("files");
+				return [
+					{
+						filename: `src/${pr.marker}.ts`,
+						status: "added",
+						additions: 1,
+						deletions: 0,
+						patch: "@@ -0,0 +1 @@\n+x",
+					},
+				] as never;
+			}
+			throw new Error(`unexpected gh call: ${args.join(" ")}`);
+		});
+		const read = async () => {
+			calls.length = 0;
+			const { payload } = await getOrFetchPrDiff({
+				cwd: "/tmp/test",
+				repo: "owner/repo",
+				number: 90,
+				cacheAuthKey: "test-auth",
+			});
+			return { calls: [...calls], files: payload.files.map(file => file.path) };
+		};
+		return { pr, read };
+	}
+
+	const fullRead = ["revision", "pr diff", "pull", "files", "revision"];
+
+	it("rereads a large diff whose revision did not move without fetching it again", async () => {
+		const { pr, read } = largePullRequest();
+		expect(await read()).toEqual({ calls: fullRead, files: ["src/first.ts"] });
+
+		// A `git push` to the repository drops its live PR rows.
+		invalidatePullRequestsForRepo("owner/repo");
+		expect(await read()).toEqual({ calls: ["revision"], files: ["src/first.ts"] });
+
+		// Control: once the head moves, the diff is fetched again.
+		invalidatePullRequestsForRepo("owner/repo");
+		pr.head = "2".repeat(40);
+		pr.marker = "head-moved";
+		expect(await read()).toEqual({ calls: fullRead, files: ["src/head-moved.ts"] });
 	});
 });
 
