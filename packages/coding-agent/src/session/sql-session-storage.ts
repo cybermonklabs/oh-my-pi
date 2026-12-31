@@ -55,7 +55,7 @@ import {
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
-import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
+import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgBlockOpening, pgOpening } from "./sql-session-postgres-settings";
 
 /**
  * Supported `bun:sql` adapter dialects. `Bun.SQL` reports this string on
@@ -277,6 +277,11 @@ export const SQLITE_CLAIM_RELEASE_WINDOW_MS = 50;
 interface Statement {
 	readonly sql: string;
 	readonly params: readonly string[];
+	/**
+	 * The text with its `@name` markers, as {@link statement} was given it: a one-message PostgreSQL transaction
+	 * renders each marker as a literal of its declared type (`pgRenderStatement`), since a simple query binds none.
+	 */
+	readonly template: string;
 }
 
 type StatementValues = Readonly<
@@ -2642,7 +2647,7 @@ function statement(adapter: SqlSessionStorageAdapter, template: string): Stateme
 		if (index < 0) index = params.push(name) - 1;
 		return adapter === "postgres" ? `$${index + 1}` : `?${index + 1}`;
 	});
-	return { sql, params };
+	return { sql, params, template };
 }
 
 /** A tagged full write's base: the size and the tag the session row must hold (`size` undefined compares the tag alone). */
@@ -2739,11 +2744,24 @@ const PG_PRESENT_PARAMETERS = statement(
 	`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${inList("p", PG_CONDITIONAL_PARAMETERS.length)})`,
 );
 /**
- * The read and write openings on a server with conditional parameters `present`. When given, `capMs`
- * bounds the write's idle time without raising the backend's own positive default (see {@link pgOpening}).
+ * The openings on a server with conditional parameters `present`: `read` and `write` head a one-message group
+ * ({@link #pgGroup}); `blockRead` and `blockWrite` open an explicit block ({@link #postgres}), which only append and
+ * append batch still use. When given, `capMs` bounds every opening's idle time without raising the backend's own
+ * positive default (see {@link pgOpening}).
  */
-function pgOpenings(present: ReadonlySet<string>, capMs?: number): { readonly read: string; readonly write: string } {
-	return { read: pgOpening("read", present), write: pgOpening("write", present, capMs) };
+function pgOpenings(present: ReadonlySet<string>, capMs?: number): PgOpenings {
+	return {
+		read: pgOpening("read", present, capMs),
+		write: pgOpening("write", present, capMs),
+		blockRead: pgBlockOpening("read", present, capMs),
+		blockWrite: pgBlockOpening("write", present, capMs),
+	};
+}
+interface PgOpenings {
+	readonly read: string;
+	readonly write: string;
+	readonly blockRead: string;
+	readonly blockWrite: string;
 }
 /** The openings until the probe has read which conditional parameters the server has: with none of their statements. */
 const PG_PROBE_OPENINGS = pgOpenings(new Set());
@@ -3054,6 +3072,19 @@ interface TableObjectRow {
 /** `schema` as a PostgreSQL identifier, quoted. */
 function quoteIdentifier(schema: string): string {
 	return `"${schema.replaceAll('"', '""')}"`;
+}
+
+/**
+ * For tests only: the statements the store builds for `adapter` (see {@link buildQueries}). The PostgreSQL marker
+ * census prepares each one on a server and compares the parameter types the server infers with the store's map.
+ */
+export function sqlSessionStorageQueriesForTest(
+	adapter: SqlSessionStorageAdapter,
+	table: string,
+	leaseTable: string,
+	schema: string | undefined,
+): unknown {
+	return buildQueries(adapter, table, leaseTable, 60_000, 10_000, schema);
 }
 
 function buildQueries(
@@ -5638,6 +5669,30 @@ class BlobsGoneError extends Error {
 }
 
 /**
+ * A {@link SqlSessionStorage} group's admission check (`admit`, see `#pgGroup`) refused it right before the store
+ * would have handed its message to the connection: nothing of it was sent, so nothing of it can commit.
+ */
+class PgAdmissionRefused extends Error {
+	constructor(readonly operation: PgOperation) {
+		super(`SqlSessionStorage: the ${operation} transaction was refused at its admission; nothing was sent`);
+		this.name = "PgAdmissionRefused";
+	}
+}
+
+/**
+ * Hand `sql` to `connection` now: `Bun.SQL` builds a query lazily and starts it only when something calls `then()`
+ * or `execute()`, and an `await` calls `then()` one job later. Starting it here, in the caller's synchronous step,
+ * orders it before any JavaScript that runs after that step (an admission check, then this, with no `await` between:
+ * see `#pgGroup`). The bytes still leave at the next event-loop flush.
+ */
+function handOff(connection: SqlSessionStorageTransaction, sql: string): Promise<SqlSessionStorageResult> {
+	const query = connection.unsafe(sql);
+	const execute = (query as { execute?: unknown }).execute;
+	if (typeof execute === "function") execute.call(query);
+	return query;
+}
+
+/**
  * MySQL and MariaDB: a lock of blob rows taken with no read before found no row for `hashes`, which another
  * transaction deleted after the caller read them. Thrown before any other statement, so the transaction rolls back
  * and ends the lock of the gap where each row was, and the caller runs it again without those keys (see
@@ -5903,13 +5958,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** The `pgAppendStatementBytes` option, or {@link PG_APPEND_STATEMENT_BYTES}. */
 	readonly #pgStatementBytes: number;
 	/**
-	 * The read and the write opening of every PostgreSQL transaction (see
-	 * {@link #postgres}): without the conditional statements until the probe
-	 * has read at start-up which of them this server takes, then with those.
+	 * The openings of every PostgreSQL transaction (see {@link pgOpenings}): without the conditional statements until
+	 * the probe has read at start-up which of them this server takes, then with those.
 	 */
-	#openings = PG_PROBE_OPENINGS;
-	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
+	#openings: PgOpenings = PG_PROBE_OPENINGS;
+	/** The errors {@link #postgres} and {@link #pgGroup} threw after their last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
+	/** The errors {@link #pgGroup} threw with no answer from the server: their outcome is unknown. */
+	readonly #unknownOutcomes = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
 
@@ -8154,7 +8210,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		lane: PgLane = pgTransactionLane(operation, mode),
 		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void,
 	): Promise<T> {
-		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
+		// An explicit block: base's opening, `BEGIN` through its savepoint (see {@link pgBlockOpening}).
+		const opening = mode === "read" ? this.#openings.blockRead : this.#openings.blockWrite;
 		let endedOnce = false;
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
@@ -8302,6 +8359,95 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			return result;
 		}
+	}
+
+	/**
+	 * Run one PostgreSQL transaction of the store as ONE simple-query message, with no `BEGIN` and no `COMMIT` (see
+	 * `sql-session-postgres-group.ts`): the opening of `mode` ({@link #openings}), for a write and at start-up
+	 * {@link PG_READ_ONLY_CHECK}, at start-up the start-up lock, then the statements `build` gives. `build` runs once
+	 * per attempt, after the connection is reserved, so a statement whose bound is the time left to a deadline counts
+	 * the wait for that connection. PostgreSQL runs the statements of one simple query as one implicit transaction
+	 * and commits it before it answers the last one, so the answers arriving prove the commit; nothing of the
+	 * transaction ever waits for the client, and an error ends it at once with the backend idle. Returns the answers
+	 * of `build`'s statements, in order.
+	 *
+	 * `admit`, when given, is called synchronously right before the message is handed to the connection, in the same
+	 * JavaScript turn as that send: false releases the connection, sends nothing, and throws
+	 * {@link PgAdmissionRefused}. Every attempt is admitted again.
+	 *
+	 * A failure (member 1's interim outcome rule, design 14.4: base's rule):
+	 * - The read-only check's refusal: {@link READ_ONLY_REFUSAL}.
+	 * - A refusal the store repairs (25006, 42501, also as a `FATAL` that `exit_on_error` made of it): the connection
+	 *   is closed and the attempt runs again on a new one, at most {@link PG_REPAIR_RETRIES} more times; past that,
+	 *   the error, marked so that {@link repairsSpent} knows it.
+	 * - Any other server error: it answered a statement before the commit point, so the transaction committed
+	 *   nothing; the backend is idle, so the connection is released, and the error thrown.
+	 * - No answer (the connection ended, or a `FATAL`): the outcome is unknown. The connection is closed and the error
+	 *   thrown, marked so that {@link #outcomeUnknown} knows it; the caller applies its kind's rule.
+	 * - A refused `reserve()` is thrown as it is.
+	 */
+	async #pgGroup(
+		operation: PgOperation,
+		mode: "read" | "write" | "start-up",
+		build: () => readonly string[],
+		options: { lane?: PgLane; admit?: () => boolean } = {},
+	): Promise<SqlSessionStorageResult[]> {
+		const head = [mode === "read" ? this.#openings.read : this.#openings.write];
+		if (mode !== "read") head.push(PG_READ_ONLY_CHECK);
+		if (mode === "start-up") head.push(`SELECT pg_catalog.pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
+		const lane = options.lane ?? pgTransactionLane(operation, mode);
+		for (let attempt = 1; ; attempt++) {
+			const reserved = await this.#reserve(lane);
+			let statements: readonly string[];
+			try {
+				statements = build();
+			} catch (err) {
+				await reserved.release();
+				throw err;
+			}
+			// The admission check and the hand-off in one synchronous step: no `await` between them.
+			if (options.admit && !options.admit()) {
+				await reserved.release();
+				throw new PgAdmissionRefused(operation);
+			}
+			const sending = handOff(reserved, [...head, ...statements].join("; "));
+			let answers: SqlSessionStorageResult[];
+			try {
+				const reply = await sending;
+				// A simple query of several statements answers one result each.
+				answers = (reply as unknown as SqlSessionStorageResult[]).slice(-statements.length);
+			} catch (err) {
+				const sqlstate = pgSqlstate(err);
+				const fatal =
+					err instanceof Error && "severity" in err && (err.severity === "FATAL" || err.severity === "PANIC");
+				if (isPgReadOnlyRefusal(err)) {
+					if (fatal) await reserved.close();
+					else await reserved.release();
+					throw new Error(READ_ONLY_REFUSAL);
+				}
+				if (sqlstate === "25006" || sqlstate === "42501") {
+					await reserved.close();
+					logger.warn(PG_REPAIR_WARNING, { operation, sqlstate, message: clientErrorCodes(err), attempt });
+					if (attempt <= PG_REPAIR_RETRIES) continue;
+					if (typeof err === "object" && err !== null) this.#spentRepairs.add(err);
+					throw err;
+				}
+				if (sqlstate !== undefined && !fatal) {
+					await reserved.release();
+					throw err;
+				}
+				await reserved.close();
+				if (typeof err === "object" && err !== null) this.#unknownOutcomes.add(err);
+				throw err;
+			}
+			await reserved.release();
+			return answers;
+		}
+	}
+
+	/** Whether `err` is a {@link #pgGroup} failure whose outcome is unknown: the connection ended with no answer. */
+	#outcomeUnknown(err: unknown): boolean {
+		return typeof err === "object" && err !== null && this.#unknownOutcomes.has(err);
 	}
 
 	/**
@@ -8582,7 +8728,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		query: Statement | string,
 		values: StatementValues = {},
 	): Promise<SqlSessionStorageResult> {
-		const statement = typeof query === "string" ? { sql: query, params: [] } : query;
+		const statement = typeof query === "string" ? { sql: query, params: [], template: query } : query;
 		return this.#read(operation, executor => run(executor, statement, values));
 	}
 

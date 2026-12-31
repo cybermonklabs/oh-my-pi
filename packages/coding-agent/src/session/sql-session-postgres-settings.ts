@@ -15,8 +15,8 @@
  *   then runs with the store's value, or with `TO DEFAULT` with the value the
  *   login, the database and the server give it, and nothing of it stays on the
  *   connection after the transaction.
- * - `begin-clause`: the opening's `BEGIN ISOLATION LEVEL READ COMMITTED READ
- *   WRITE` (`READ ONLY` for a read) sets it.
+ * - `begin-clause`: the opening's `SET TRANSACTION ISOLATION LEVEL READ
+ *   COMMITTED, READ WRITE` (`READ ONLY` for a read) sets it.
  * - `no-longer-used`: the store depended on it before and does not now.
  * - `exempt`: it cannot change a result, an error or the durability of a store
  *   statement, or it acts only while no transaction of the store runs.
@@ -200,8 +200,9 @@ const POSTGRESQL_16_SETTINGS: readonly PgSessionSetting[] = [
 		"on",
 		{ none: "it only writes parse trees to the server log" },
 	),
-	// A custom plan holds each bound value: a 512 MiB blob's printed plan can pass 1 GB, and then its INSERT fails.
-	toDefault("debug_print_plan", "on"),
+	// A custom plan holds each bound value: a 512 MiB blob's printed plan can pass 1 GB, and then its INSERT fails;
+	// and the printed plan puts bound transcript content in the server log. The store's own value: off.
+	entry("debug_print_plan", { kind: "set-local", value: "= off" }, "on"),
 	exempt(
 		"debug_print_rewritten",
 		"It only writes each statement's rewritten parse tree to the server log, where a bound value shows as a parameter.",
@@ -315,8 +316,9 @@ const POSTGRESQL_16_SETTINGS: readonly PgSessionSetting[] = [
 	),
 	toDefault("lock_timeout", "'1ms'"),
 	exempt("logical_decoding_work_mem", LOGICAL_DECODING_ONLY, "'64kB'"),
-	// At -1 the server keeps a text copy of each bound value: a 512 MiB blob's copy passes 1 GB, and its INSERT fails.
-	toDefault("log_parameter_max_length_on_error", "-1"),
+	// At -1 the server keeps a text copy of each bound value: a 512 MiB blob's copy passes 1 GB, and its INSERT fails;
+	// and an error's log line prints the bound values up to this length. The store's own value: 0, none printed.
+	entry("log_parameter_max_length_on_error", { kind: "set-local", value: "= 0" }, "-1"),
 	exempt(
 		"maintenance_io_concurrency",
 		"It sets only how many reads maintenance work asks the kernel to prefetch; every value reads the same rows.",
@@ -566,13 +568,18 @@ export const PG_SESSION_SETTINGS: readonly PgSessionSetting[] = [
 	...STATE_SETTINGS,
 ];
 
-/** The `BEGIN` of every opening, before its `READ WRITE` or `READ ONLY`. */
-const READ_COMMITTED_BEGIN = "BEGIN ISOLATION LEVEL READ COMMITTED";
+/**
+ * The first statement of every group opening ({@link pgOpening}), before its `READ WRITE` or `READ ONLY`. A group
+ * sends no `BEGIN`: it is one simple-query message, which the server runs as one implicit transaction, and `SET
+ * TRANSACTION` as its first statement sets that transaction's level and mode. Nothing of such a transaction waits
+ * for the client, and an error in it ends it at once, so no backend is left idle in a transaction block. Only
+ * append and append batch still open a block ({@link pgBlockOpening}).
+ */
+const READ_COMMITTED_SET = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
 /**
- * The statements after `BEGIN` that come first, in this order: `exit_on_error`
- * right after the mark, so a refusal later in the opening does not also end
- * the backend.
+ * The statements after {@link READ_COMMITTED_SET} that come first, in this order: `exit_on_error` right after the
+ * mark, so a refusal later in the opening does not also end the backend.
  */
 const OPENING_HEAD = [
 	"application_name",
@@ -588,8 +595,8 @@ const CONDITIONAL_HEAD = ["transaction_timeout", "cloudsql_session_read_only"];
 /**
  * The statement the opening sends right before `SET LOCAL transaction_timeout
  * TO DEFAULT`, where the server has the parameter; the transaction still runs
- * with the default. On PostgreSQL 17 and 18, `BEGIN` arms the transaction
- * timer with the session's value (`StartTransaction`,
+ * default. On PostgreSQL 17 and 18, the start of a transaction (implicit or
+ * not) arms the transaction timer with the session's value (`StartTransaction`,
  * `src/backend/access/transam/xact.c`), which can be one another client left.
  * A `SET LOCAL` in the transaction changes that timer only through the
  * parameter's assign hook (`assign_transaction_timeout`,
@@ -606,22 +613,25 @@ const STOP_TRANSACTION_TIMER: PgOpeningStatement = {
 };
 
 /**
- * The last statement of every opening, after every `SET LOCAL`: the store's
- * own bounds, its statements, and an append's check of the read-only default
- * and its fence run in this savepoint. An error there aborts only the
- * savepoint, which undoes only the settings made in it
- * (`AbortSubTransaction`, `src/backend/access/transam/xact.c`), so every
- * `SET LOCAL` of the opening stays in force until the store's `ROLLBACK`
- * (or, after an append's first round trip, its `COMMIT`, which then answers
- * `ROLLBACK`). Without it the error aborts the transaction itself, and
- * `AbortTransaction` discards the transaction's `SET LOCAL` values at once:
- * while the aborted transaction waits for the store's `ROLLBACK`, the
- * session's own values hold again, and an `idle_in_transaction_session_timeout`
- * another client left (1 ms, say) ends the connection before the `ROLLBACK`
- * arrives. `COMMIT` commits the savepoint with the transaction and `ROLLBACK`
- * rolls back both, so the store sends no `RELEASE` and no `ROLLBACK TO`.
+ * The bound of the time a transaction of the store may wait for the client with a block open, applied after the
+ * opening's `SET LOCAL idle_in_transaction_session_timeout TO DEFAULT`: the least of `capMs`, the backend's own
+ * positive default and the setting's maximum. A group never waits for the client (see {@link READ_COMMITTED_SET}), so
+ * there the cap guards only a later change that opens a block; in {@link pgBlockOpening} it bounds the block's wait.
+ * `verb` is `SELECT` in a message and `PERFORM` in PL/pgSQL.
  */
-const WORK_SAVEPOINT: PgOpeningStatement = { sql: "SAVEPOINT omp_session_work" };
+function capStatement(capMs: number, verb: "SELECT" | "PERFORM"): string {
+	if (!Number.isSafeInteger(capMs) || capMs < 1) {
+		throw new Error(`pgOpening: capMs must be a positive safe integer in milliseconds (got ${capMs})`);
+	}
+	return (
+		`${verb} pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE ` +
+		"WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap " +
+		"END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, " +
+		`CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) ${capMs} ` +
+		`THEN CAST(s.max_val AS pg_catalog.int8) ELSE ${capMs} END AS cap ` +
+		"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d"
+	);
+}
 
 function buildOpening(): PgOpeningStatement[] {
 	const statements = new Map<string, PgOpeningStatement>();
@@ -640,22 +650,20 @@ function buildOpening(): PgOpeningStatement[] {
 	const conditionalHead = [STOP_TRANSACTION_TIMER, ...CONDITIONAL_HEAD.map(take)];
 	const rest = [...statements.values()];
 	return [
-		{ sql: `${READ_COMMITTED_BEGIN} READ WRITE` },
+		{ sql: `${READ_COMMITTED_SET}, READ WRITE` },
 		...head,
 		...rest.filter(statement => statement.needs === undefined),
 		...conditionalHead,
 		...rest.filter(statement => statement.needs !== undefined),
-		WORK_SAVEPOINT,
 	];
 }
 
 /**
- * The write opening's statements in the order the store sends them: `BEGIN`,
- * the `application_name` mark, `exit_on_error`, the three timeouts, every
- * other set-local entry in list order, then the statements that need a
- * parameter some supported server lacks, each with that parameter:
- * `transaction_timeout`'s two ({@link STOP_TRANSACTION_TIMER}, then `TO
- * DEFAULT`) first. Last, on every server, {@link WORK_SAVEPOINT}.
+ * The write opening's statements in the order the store sends them: `SET TRANSACTION ISOLATION LEVEL READ
+ * COMMITTED, READ WRITE`, the `application_name` mark, `exit_on_error`, the three timeouts, every other set-local
+ * entry in list order, then the statements that need a parameter some supported server lacks, each with that
+ * parameter: `transaction_timeout`'s two ({@link STOP_TRANSACTION_TIMER}, then `TO DEFAULT`) first. No `BEGIN` and
+ * no savepoint: PostgreSQL refuses a savepoint in an implicit transaction (25P01), and the store needs none.
  */
 export const PG_OPENING: readonly PgOpeningStatement[] = buildOpening();
 
@@ -664,34 +672,66 @@ export const PG_CONDITIONAL_PARAMETERS: readonly string[] = [
 	...new Set(PG_OPENING.flatMap(statement => (statement.needs === undefined ? [] : [statement.needs]))),
 ];
 
-const READ_BEGIN = `${READ_COMMITTED_BEGIN} READ ONLY`;
+const READ_SET = `${READ_COMMITTED_SET}, READ ONLY`;
+
+/** The statements of {@link PG_OPENING} a server with conditional parameters `present` takes. */
+function openingFor(present: ReadonlySet<string>): string[] {
+	return PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
+}
 
 /**
- * The opening the store sends as one simple query: the statements of
- * {@link PG_OPENING} joined with `"; "`, without each statement whose
- * parameter is not in `present`, and with `READ ONLY` for a read. With
- * `capMs`, a write applies the least of that bound, the backend's own
- * positive idle-in-transaction timeout default, and the setting's maximum.
- * A read ignores the cap.
+ * The opening the store sends at the head of each of its one-message transactions: the statements of
+ * {@link PG_OPENING} joined with `"; "`, without each statement whose parameter is not in `present`, and with `READ
+ * ONLY` for a read. With `capMs`, a read and a write each apply the least of that bound, the backend's own positive
+ * idle-in-transaction timeout default, and the setting's maximum.
  */
 export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>, capMs?: number): string {
-	const statements = PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
-	if (mode === "read") {
-		statements[0] = READ_BEGIN;
-	} else if (capMs !== undefined) {
-		if (!Number.isSafeInteger(capMs) || capMs < 1) {
-			throw new Error(`pgOpening: capMs must be a positive safe integer in milliseconds (got ${capMs})`);
-		}
-		statements.splice(
-			-1,
-			0,
-			"SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE " +
-				"WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap " +
-				"END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, " +
-				`CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) ${capMs} ` +
-				`THEN CAST(s.max_val AS pg_catalog.int8) ELSE ${capMs} END AS cap ` +
-				"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d",
-		);
-	}
+	const statements = openingFor(present);
+	if (mode === "read") statements[0] = READ_SET;
+	if (capMs !== undefined) statements.push(capStatement(capMs, "SELECT"));
 	return statements.join("; ");
+}
+
+/**
+ * The last statement of a block opening ({@link pgBlockOpening}), after every `SET LOCAL`: the store's own bounds,
+ * its statements, and an append's check of the read-only default and its fence run in this savepoint. An error there
+ * aborts only the savepoint, which undoes only the settings made in it (`AbortSubTransaction`,
+ * `src/backend/access/transam/xact.c`), so every `SET LOCAL` of the opening stays in force until the store's
+ * `ROLLBACK` (or, after an append's first round trip, its `COMMIT`, which then answers `ROLLBACK`). Without it the
+ * error aborts the transaction itself, and `AbortTransaction` discards the transaction's `SET LOCAL` values at once:
+ * while the aborted transaction waits for the store's `ROLLBACK`, the session's own values hold again, and an
+ * `idle_in_transaction_session_timeout` another client left (1 ms, say) ends the connection before the `ROLLBACK`
+ * arrives. `COMMIT` commits the savepoint with the transaction and `ROLLBACK` rolls back both, so the store sends no
+ * `RELEASE` and no `ROLLBACK TO`.
+ */
+const WORK_SAVEPOINT = "SAVEPOINT omp_session_work";
+
+/**
+ * The opening of the store's explicit-block transactions (`BEGIN` ... `COMMIT`), which it keeps only for append and
+ * append batch until those run as one message too: `BEGIN ISOLATION LEVEL READ COMMITTED` with `READ WRITE` or
+ * `READ ONLY`, the `SET LOCAL` statements of {@link pgOpening} in the same order, the cap with `capMs` (a read too),
+ * then {@link WORK_SAVEPOINT}. A block waits for the client between its round trips, so here the cap bounds that
+ * wait.
+ */
+export function pgBlockOpening(mode: "write" | "read", present: ReadonlySet<string>, capMs?: number): string {
+	const statements = openingFor(present);
+	statements[0] = `BEGIN ISOLATION LEVEL READ COMMITTED ${mode === "read" ? "READ ONLY" : "READ WRITE"}`;
+	if (capMs !== undefined) statements.push(capStatement(capMs, "SELECT"));
+	statements.push(WORK_SAVEPOINT);
+	return statements.join("; ");
+}
+
+/**
+ * The settings of a staging statement's gate (the store's `CHECK` function of its gate domain, which PostgreSQL runs
+ * when it converts the statement's first parameter, at Bind): as PL/pgSQL statements, each ending in `;`, every
+ * `SET LOCAL` of {@link pgOpening}'s write opening (no `SET TRANSACTION`: Bind has taken the snapshot by then), its
+ * cap with `capMs`, then `plan_cache_mode = force_generic_plan`, so no plan the server chooses after the parameters
+ * holds a bound value as a constant. A `SET LOCAL` in a function with no `SET` clause lasts to the end of the
+ * transaction.
+ */
+export function pgGateSettings(present: ReadonlySet<string>, capMs?: number): string[] {
+	const statements = openingFor(present).slice(1);
+	if (capMs !== undefined) statements.push(capStatement(capMs, "PERFORM"));
+	statements.push("SET LOCAL plan_cache_mode = force_generic_plan");
+	return statements.map(statement => `${statement};`);
 }
