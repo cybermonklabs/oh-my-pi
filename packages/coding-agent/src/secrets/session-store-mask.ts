@@ -18,6 +18,7 @@ import {
 	MIN_ENV_VALUE_LENGTH,
 } from "./env-secrets";
 import type { SecretEntry } from "./obfuscator";
+import { SECRET_ENV_PATTERNS } from "./patterns";
 import { MIN_OBFUSCATE_SECRET_LEN, sanitizeSecretFriendlyName } from "./placeholder";
 import { compileSecretRegex } from "./regex";
 import {
@@ -122,7 +123,8 @@ function isCutLeaf(part: string): boolean {
 /**
  * The parts of `value`, a held value that is not one token, that are held as tokens of their own:
  * each of its lines that {@link isCutLeaf} takes, and of a JSON document, each such line of each
- * string the document holds.
+ * string whose nearest key names a secret as the name of an environment variable does, or that no
+ * key holds.
  */
 function cutLeaves(value: string): string[] {
 	let document: unknown = value;
@@ -134,16 +136,22 @@ function cutLeaves(value: string): string[] {
 		}
 	}
 	const leaves: string[] = [];
-	const pending: unknown[] = [document];
+	const pending: Array<[item: unknown, secret: boolean]> = [[document, true]];
 	while (pending.length > 0) {
-		const item = pending.pop();
+		const [item, secret] = pending.pop()!;
 		if (typeof item === "string") {
+			if (!secret) continue;
 			for (const line of item.split("\n")) {
 				const part = line.trim();
 				if (isCutLeaf(part)) leaves.push(part);
 			}
+		} else if (Array.isArray(item)) {
+			for (const child of item) pending.push([child, secret]);
 		} else if (item !== null && typeof item === "object") {
-			for (const child of Object.values(item)) pending.push(child);
+			for (const [key, child] of Object.entries(item)) {
+				const words = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[^A-Za-z0-9]+/g, "_");
+				pending.push([child, SECRET_ENV_PATTERNS.test(words)]);
+			}
 		}
 	}
 	return leaves;

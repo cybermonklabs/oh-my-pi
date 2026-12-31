@@ -1291,7 +1291,10 @@ describe("a cut of a held value", () => {
 			private_key_id: ymlKeyId,
 			client_email: "ci-runner@acme-ci-2201.iam.gserviceaccount.com",
 		});
-		await Bun.write(projectYml, ["- type: plain", `  content: '${ymlAccount}'`, "  friendlyName: gcp key"].join("\n"));
+		await Bun.write(
+			projectYml,
+			["- type: plain", `  content: '${ymlAccount}'`, "  friendlyName: gcp key"].join("\n"),
+		);
 		const fromYml = maskerFor({}).snapshot(cwd);
 		const email = "member: serviceAccount:builder@other-team-9.iam.gserviceaccount.com";
 		const clientId = `other app: fixture-client-0002-zzzzyyyy.${appsDomain}`;
@@ -1302,6 +1305,22 @@ describe("a cut of a held value", () => {
 			env: [email, clientId, "a [REDACTED:env:GOOGLE_CLIENT_SECRET_JSON] b"],
 			yml: [email, "a [REDACTED:secrets.yml:GCPKEY] b"],
 		});
+	});
+
+	it("masks a cut of a string under a camelCase or kebab-case key that names a secret, and of a string in an array at the top of a held JSON document", () => {
+		const keyData = "Zm9yLXRlc3Qtb25seS1ub3QtYS1yZWFsLWtleS0xMjM0NTY3ODkwYWJjZGVm";
+		const apiKey = "ak_live_7Hq2Lw9Xc4Vb8Nm3Kp6Rt1Yz5Ud0Fs2G";
+		const listed = "tk_9Qx4Rw7Ev2Ty6Ui1Op3As8Df5Gh0Jk4Lz";
+		const mask = maskerFor({
+			CLUSTER_CREDENTIAL: JSON.stringify({ users: [{ user: { "client-key-data": keyData } }], apiKeyValue: apiKey }),
+			API_TOKEN_LIST: JSON.stringify([listed, "tk_another-listed-token-0001"]),
+		}).snapshot(cwd);
+		const parts = [keyData.slice(10, 40), apiKey.slice(0, 30), listed.slice(2, 30)];
+		expect(parts.map(part => mask.maskText(`a ${part} b`))).toEqual([
+			"a [REDACTED:env:CLUSTER_CREDENTIAL] b",
+			"a [REDACTED:env:CLUSTER_CREDENTIAL] b",
+			"a [REDACTED:env:API_TOKEN_LIST] b",
+		]);
 	});
 
 	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
