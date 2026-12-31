@@ -401,13 +401,22 @@ const FIFO_RELEASE_ATTEMPTS: usize = 10;
 /// worker. The open returns exactly when it would without a token: once the
 /// other end connects.
 ///
-/// A read-only open on Linux, off gVisor, is a quiet read ([`quiet`]): its
-/// helper opens the FIFO without waiting (`O_NONBLOCK`) and waits for a
-/// writer itself, in no `open(2)`. When the token fires, or the open is
-/// dropped before it finishes (the job that made it was aborted, its run
-/// task was dropped), the helper is woken, closes its end and answers, and
-/// the open fails with [`crate::cancelled`]. No other end is opened, so this
-/// holds whatever the FIFO's mode.
+/// A read-only open on Linux, off gVisor, of a FIFO this process may not
+/// write (`faccessat` refuses `W_OK` with `EACCES`) is a quiet read
+/// ([`quiet`]): its helper opens the FIFO without waiting (`O_NONBLOCK`) and
+/// waits for a writer itself, in no `open(2)`. When the token fires, or the
+/// open is dropped before it finishes (the job that made it was aborted, its
+/// run task was dropped), the helper is woken, closes its end and answers,
+/// and the open fails with [`crate::cancelled`]. No other end is opened, so
+/// this holds where the release below cannot open one. The quiet read's end
+/// is in the process's descriptor table while it waits: a process another
+/// thread forks meanwhile gets a copy, a reader, until its `exec` closes it,
+/// and a writer that opens after the open ended and before that `exec`
+/// connects to the copy, whose close can lose that writer's bytes. A helper
+/// the drop woke may close its end a moment after the drop returned (the
+/// drop waits one poll slice). Without the quiet read the helper stays in
+/// `open(2)` until the next writer opens, whenever that is, and takes that
+/// writer's connection. Every other FIFO goes through the release below.
 ///
 /// Every other open's helper runs the ordinary blocking open. Once the token
 /// fires, when this process may open the other end, a non-blocking open of
@@ -456,7 +465,7 @@ impl FifoOpening {
 			return Err(crate::cancelled());
 		}
 		#[cfg(target_os = "linux")]
-		if matches!(end, FifoEnd::Read) && quiet::reads_quietly() {
+		if matches!(end, FifoEnd::Read) && quiet::reads_quietly() && quiet::may_not_write(path) {
 			let wake = Arc::new(quiet::Wake::new()?);
 			let helper = Arc::clone(&wake);
 			let mut opening = Self::spawn(scope, path, options, end, move |scope, path, options| {
@@ -643,8 +652,9 @@ fn helper_exited() -> io::Error {
 }
 
 /// Quiet reads ([`FifoOpening`]): on Linux, off gVisor, a read-only open of
-/// a FIFO whose helper waits for a writer in no `open(2)`, so an open that
-/// ends unopened leaves no reader behind, whatever the FIFO's mode.
+/// a FIFO this process may not write, whose helper waits for a writer in no
+/// `open(2)`, so an open that ends unopened leaves no reader behind where no
+/// release can reach its helper.
 #[cfg(target_os = "linux")]
 mod quiet {
 	use std::{
@@ -675,6 +685,22 @@ mod quiet {
 	/// where `tee(2)` tells a FIFO's writers ([`tee_tells_writers`]).
 	pub(super) fn reads_quietly() -> bool {
 		!on_gvisor() && tee_tells_writers()
+	}
+
+	/// Whether this process may not write the FIFO at `path`, by its
+	/// effective IDs: `faccessat` refuses `W_OK` with `EACCES`, so the release
+	/// cannot open its other end. Any other answer (it may, or the check
+	/// itself failed or was refused otherwise) leaves the open to the release.
+	pub(super) fn may_not_write(path: &Path) -> bool {
+		use std::os::unix::ffi::OsStrExt as _;
+		let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+			return false;
+		};
+		// SAFETY: `c_path` is a NUL-terminated string alive for the call.
+		let refused =
+			unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+				!= 0;
+		refused && io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
 	}
 
 	/// Whether this process runs under gVisor, read once: the release
@@ -828,7 +854,8 @@ mod quiet {
 	/// and went (`POLLHUP`): when a blocking open would have returned, with
 	/// the end it would have returned, made blocking as that open leaves it.
 	/// A writer that opens and writes nothing is seen by `tee(2)` only,
-	/// between two polls, so at most [`QUIET_LAST`] after it opened. Where
+	/// between two polls, [`QUIET_LAST`] apart once the wait has gone on,
+	/// plus whatever time the helper waits to run. Where
 	/// the first `tee(2)` finds bytes, a reader that left may have left them,
 	/// with no writer, or a writer that is still there wrote them: a writer
 	/// that came and went ends the open ([`hung_up`]); else nothing tells
