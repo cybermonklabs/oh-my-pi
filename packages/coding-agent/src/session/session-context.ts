@@ -231,6 +231,12 @@ export interface SessionContext {
 	 * next live turn's prompt-cache miss is explained. Only set in transcript mode.
 	 */
 	nextCacheMissExplained?: boolean;
+	/**
+	 * A bounded full transcript opens at an agent's custom message inside a run (the last reply or
+	 * tool result before it is a result or a reply that called a tool), so the run's start lies
+	 * before its first message: a replay shows no totals for that run. Only set when true.
+	 */
+	clipped?: boolean;
 }
 
 /** Lists session model strings to try when restoring, in fallback order. */
@@ -790,6 +796,26 @@ function runningJobTurnStart(
 	return from;
 }
 
+/**
+ * Whether a bounded transcript that starts at `from` opens inside a run: at an agent's custom
+ * message whose last reply or tool result before it is a result, or a reply that called a tool.
+ * Reads only a message's role and `stopReason`, which a stowed entry keeps in memory.
+ */
+function opensInsideRun(path: readonly SessionEntry[], from: number): boolean {
+	const entry = path[from];
+	if (entry?.type !== "custom_message" || opensBoundedTranscript(entry)) return false;
+	for (let index = from - 1; index >= 0; index--) {
+		const before = path[index];
+		const role = replyOrResultRole(before);
+		if (role === undefined) continue;
+		if (role === "toolResult") return true;
+		return (
+			before.type === "message" && before.message.role === "assistant" && before.message.stopReason === "toolUse"
+		);
+	}
+	return false;
+}
+
 /** Build messages from an ordered branch: original entries for a transcript, projected entries for model context. */
 export function buildBranchContext(
 	path: readonly SessionEntry[],
@@ -1047,6 +1073,7 @@ export function buildBranchContext(
 		}
 	};
 
+	let clipped = false;
 	if (options?.transcript && !options.collapseCompactedHistory) {
 		// Display transcript: every entry in chronological order. Compactions do
 		// not erase prior history here — each renders inline (as a divider in the
@@ -1065,6 +1092,7 @@ export function buildBranchContext(
 			),
 			options.transcriptRunningJobs,
 		);
+		clipped = from > 0 && opensInsideRun(path, from);
 		for (let index = 0; index < from; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
@@ -1467,6 +1495,7 @@ export function buildBranchContext(
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
+		...(clipped && { clipped }),
 		thinkingLevel,
 		configuredThinkingLevel,
 		hasSavedThinkingEntry,
