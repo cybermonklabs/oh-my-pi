@@ -867,33 +867,59 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(complete, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 		});
 
-		test("a failed refresh after a listed roster keeps offering that roster, also after a restart", async () => {
-			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
-			let listUp = true;
-			const gateway = routes({
-				"https://catalog.stencil.so/models.json.zstd": {},
-				[`${GATEWAY}*`]: () =>
-					listUp ? { data: [{ id: "claude-sonnet-4-5" }] } : new Response("unavailable", { status: 503 }),
-			});
-			const registry = newRegistry(gateway);
-			await registry.refreshProvider("anthropic", "online");
-			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+		test.each([
+			{
+				providerId: "anthropic",
+				id: "claude-sonnet-4-5",
+				list: { data: [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000, max_tokens: 9_000 }] },
+			},
+			{
+				providerId: "google",
+				id: "gemini-2.5-pro",
+				list: {
+					models: [
+						{
+							name: "models/gemini-2.5-pro",
+							supportedGenerationMethods: ["generateContent"],
+							inputTokenLimit: 150_000,
+							outputTokenLimit: 9_000,
+						},
+					],
+				},
+			},
+		])(
+			"$providerId: a failed refresh after a listed roster keeps that roster and its limits, also after a restart",
+			async ({ providerId, id, list }) => {
+				writeRawModelsJson({ [providerId]: { baseUrl: GATEWAY, ...credentials } });
+				let listUp = true;
+				const gateway = routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: () => (listUp ? list : new Response("unavailable", { status: 503 })),
+				});
+				const expectListed = (registry: ModelRegistry) => {
+					expect(offered(registry, providerId)).toEqual([id]);
+					expect(registry.find(providerId, id)).toMatchObject({ contextWindow: 150_000, maxTokens: 9_000 });
+				};
+				const registry = newRegistry(gateway);
+				await registry.refreshProvider(providerId, "online");
+				expectListed(registry);
 
-			// The list goes down: the running session keeps the roster its endpoint last gave.
-			listUp = false;
-			await registry.refreshProvider("anthropic", "online");
-			expect(gateway.to(GATEWAY).length).toBe(2);
-			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+				// The list goes down: the running session keeps the roster its endpoint last gave.
+				listUp = false;
+				await registry.refreshProvider(providerId, "online");
+				expect(gateway.to(GATEWAY).length).toBe(2);
+				expectListed(registry);
 
-			// A restart while the list is still down offers the same roster from the cache,
-			// before and after its own failed refresh. The row still filters: only a list fetched
-			// under the configured key is written to it, never one fetched under a runtime key.
-			const restarted = newRegistry(gateway);
-			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
-			await restarted.refreshProvider("anthropic", "online");
-			expect(gateway.to(GATEWAY).length).toBe(3);
-			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
-		});
+				// A restart while the list is still down offers the same roster from the cache,
+				// before and after its own failed refresh. The row still filters: only a list fetched
+				// under the configured key is written to it, never one fetched under a runtime key.
+				const restarted = newRegistry(gateway);
+				expectListed(restarted);
+				await restarted.refreshProvider(providerId, "online");
+				expect(gateway.to(GATEWAY).length).toBe(3);
+				expectListed(restarted);
+			},
+		);
 
 		test("an extension moving to another address immediately drops the old address's models", async () => {
 			const extension = (baseUrl: string, id: string) => ({
