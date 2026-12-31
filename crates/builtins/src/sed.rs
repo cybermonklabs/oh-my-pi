@@ -86,8 +86,6 @@ pub struct ProcessingContext {
 	pub line_number:          usize,
 	/// True if the line read is the last line
 	pub last_line:            bool,
-	/// True if the file is the last file of the ones specified
-	pub last_file:            bool,
 	/// Stop processing further input.
 	pub stop_processing:      bool,
 	/// Previously compiled RE, saved for reuse when specifying an empty RE.
@@ -95,12 +93,6 @@ pub struct ProcessingContext {
 	pub saved_regex:          Option<Rc<Regex>>,
 	/// True while the saved RE is one an address supplied and no `s//` has reused.
 	pub saved_regex_from_address: bool,
-	/// True once a `$` address was checked on the current input's last line,
-	/// where GNU reads ahead through the following operands.
-	pub looked_past_input:    bool,
-	/// The "can't read" reports of the unreadable operands between this file
-	/// and the next input file, which GNU prints when that lookahead happens.
-	pub lookahead_reports:    Vec<String>,
 	/// Modification of input processing action
 	// This is required to avoid doubly borrowing the reader in the 'N'
 	// command.
@@ -5925,17 +5917,6 @@ impl<'a> LineReader<'a> {
 			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
 		}
 	}
-
-	/// Return true if the input is known to hold no line without reading
-	/// it: a regular file read whole that is empty. A stream is not read
-	/// ahead here, so it is never known empty.
-	pub fn known_empty(&self) -> bool {
-		match self {
-			#[cfg(unix)]
-			LineReader::SliceInput { cursor, .. } => cursor.data.is_empty(),
-			_ => false,
-		}
-	}
 }
 
 // output goes to plain `Write` handles
@@ -8479,7 +8460,7 @@ use std::{
 
 use memchr::memchr;
 
-use crate::host::{Host, ShellPaths, strip_errno};
+use crate::host::{Host, strip_errno};
 
 use crate::sed::{
 	command::{
@@ -8509,31 +8490,32 @@ fn match_address(
 	reader: &mut LineReader,
 	pattern: &IOChunk,
 	context: &mut ProcessingContext,
+	host: &mut Host,
+	inputs: &mut Inputs<'_>,
 ) -> SedResult<bool> {
 	match addr {
 		Address::Re(re) => re_or_saved_re(re.as_ref(), context, true)?.is_match(pattern),
 
 		Address::Line(lineno) => Ok(context.line_number == *lineno),
 
-		Address::Last => is_last_line(reader, context),
+		Address::Last => is_last_line(reader, context, host, inputs),
 
 		_ => panic!("invalid address type in match_address"),
 	}
 }
 
 /// Return true if the line read last is the last one: the line `$` matches,
-/// after which `n` has no line to read.
-fn is_last_line(reader: &mut LineReader, context: &mut ProcessingContext) -> SedResult<bool> {
-	// Recognize "$" as the last line of last file. This is consistent
-	// with the original 7th Research Edition implementation:
-	// https://github.com/dspinellis/unix-history-repo/blob/Research-V7/usr/src/cmd/sed/sed1.c#L665
-	// The FreeBSD version checked for subsequent empty files, but this
-	// can lead to destructive reads (e.g. from named pipes),
-	// and is probably an overkill.
+/// after which `n` and `N` have no line to read. Like GNU, on the last line of
+/// a file this opens the following operands until one holds data
+/// ([`Inputs::any_left`]); with -s or -i each file ends on its own.
+fn is_last_line(
+	reader: &mut LineReader,
+	context: &mut ProcessingContext,
+	host: &mut Host,
+	inputs: &mut Inputs<'_>,
+) -> SedResult<bool> {
 	let last_line = reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
-	// GNU looks past the following operands here, reading a directory as empty.
-	context.looked_past_input |= last_line;
-	Ok(last_line && (context.last_file || context.separate))
+	Ok(last_line && (context.separate || !inputs.any_left(host, context)))
 }
 
 /// Return true if the command applies to the given pattern.
@@ -8542,6 +8524,8 @@ fn applies(
 	reader: &mut LineReader,
 	pattern: &IOChunk,
 	context: &mut ProcessingContext,
+	host: &mut Host,
+	inputs: &mut Inputs<'_>,
 ) -> SedResult<bool> {
 	let result = if command.addr1.is_none() && command.addr2.is_none() {
 		// No address
@@ -8555,10 +8539,10 @@ fn applies(
 		let linenum = context.line_number;
 		linenum >= first && (linenum - first).is_multiple_of(step)
 	} else if command.addr2.is_some() {
-		range_applies(command, reader, pattern, context)?
+		range_applies(command, reader, pattern, context, host, inputs)?
 	} else if let Some(addr1) = &command.addr1 {
 		// Single address
-		match_address(addr1, reader, pattern, context)?
+		match_address(addr1, reader, pattern, context, host, inputs)?
 	} else {
 		// All allowed cases have been covered by the above logic.
 		panic!("impossible address combination");
@@ -8575,6 +8559,8 @@ fn range_applies(
 	reader: &mut LineReader,
 	pattern: &IOChunk,
 	context: &mut ProcessingContext,
+	host: &mut Host,
+	inputs: &mut Inputs<'_>,
 ) -> SedResult<bool> {
 	let linenum = context.line_number;
 	let Some(addr2) = &command.addr2 else {
@@ -8593,7 +8579,7 @@ fn range_applies(
 				linenum == *n
 			},
 			Some(addr1) => {
-				if !match_address(addr1, reader, pattern, context)? {
+				if !match_address(addr1, reader, pattern, context, host, inputs)? {
 					return Ok(false);
 				}
 				true
@@ -8613,7 +8599,7 @@ fn range_applies(
 			// end after the start line.
 			Address::Line(_) | Address::Re(_) | Address::RelLine(_) | Address::StepEnd(_) => false,
 			// `$` ends the range on its first line, if that is the last one.
-			_ => match_address(addr2, reader, pattern, context)?,
+			_ => match_address(addr2, reader, pattern, context, host, inputs)?,
 		};
 		if ends_here {
 			command.range_closed = true;
@@ -8632,7 +8618,7 @@ fn range_applies(
 		Address::RelLine(n) => (linenum >= start.wrapping_add(*n), true),
 		// The end is the first multiple of the step after the start.
 		Address::StepEnd(n) => (linenum >= start.wrapping_add(*n).wrapping_sub(start % *n), true),
-		_ => (match_address(addr2, reader, pattern, context)?, true),
+		_ => (match_address(addr2, reader, pattern, context, host, inputs)?, true),
 	};
 	if ends_here {
 		command.start_line = None;
@@ -8924,34 +8910,6 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResul
 	Ok(())
 }
 
-/// Handle address 0 read at the beginning of each file.
-fn process_address_0(
-	commands: Option<Rc<RefCell<Command>>>,
-	output: &mut OutputBuffer,
-	paths: &ShellPaths,
-) -> SedResult<()> {
-	// Prescan for zero-address which must produce output
-	// before any input line is read.
-	{
-		let mut current = commands;
-		while let Some(cmd_rc) = current {
-			let next = {
-				let cmd = cmd_rc.borrow();
-
-				if cmd.code == 'r' && matches!(cmd.addr1, Some(Address::Line(0))) && cmd.addr2.is_none()
-				{
-					let path = extract_variant!(cmd, Path);
-					output.copy_file(paths.fs(), &paths.resolve(path), path)?;
-				}
-
-				cmd.next.clone()
-			};
-			current = next;
-		}
-	}
-	Ok(())
-}
-
 #[allow(clippy::cognitive_complexity)]
 /// Process a single input file
 fn process_file(
@@ -8960,8 +8918,8 @@ fn process_file(
 	output: &mut OutputBuffer,
 	context: &mut ProcessingContext,
 	host: &mut Host,
+	inputs: &mut Inputs<'_>,
 ) -> SedResult<()> {
-	process_address_0(commands.clone(), output, &context.paths)?;
 	let separator = context.separator();
 
 	// Loop over the input lines as pattern space.
@@ -8993,9 +8951,23 @@ fn process_file(
 		while let Some(command_rc) = current.take() {
 			let mut command = command_rc.borrow_mut();
 
-			let matched = applies(&mut command, reader, &pattern, context)?;
-			report_lookahead(context, host);
-			if !matched {
+			// GNU runs `0r` where it stands in the script, on line 1 only (of
+			// the run, or of each file with -s or -i), and writes its file at
+			// once: a cycle that ends before it, or an input without a line,
+			// writes none.
+			if command.code == 'r'
+				&& matches!(command.addr1, Some(Address::Line(0)))
+				&& command.addr2.is_none()
+			{
+				if context.line_number == 1 {
+					let path = extract_variant!(command, Path);
+					output.copy_file(context.paths.fs(), &context.paths.resolve(path), path)?;
+				}
+				current.clone_from(&command.next);
+				continue;
+			}
+
+			if !applies(&mut command, reader, &pattern, context, host, inputs)? {
 				// Advance to next command
 				current.clone_from(&command.next);
 				continue;
@@ -9120,9 +9092,7 @@ fn process_file(
 					}
 					// With no next line, end the script without printing the
 					// pattern space again.
-					let last_line = is_last_line(reader, context)?;
-					report_lookahead(context, host);
-					if last_line {
+					if is_last_line(reader, context, host, inputs)? {
 						pattern.clear();
 						break;
 					}
@@ -9138,15 +9108,10 @@ fn process_file(
 					continue 'lines;
 				},
 				'N' => {
-					// Like `$`, this looks past the following operands, reading
-					// a directory as empty.
-					let last_line =
-						reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
-					context.looked_past_input |= last_line;
-					report_lookahead(context, host);
 					// With no next line GNU sed ends the script: the pattern
 					// space is printed as it is, then the text `a` or `r` queued.
-					if last_line && (context.last_file || context.separate) {
+					// Like `$`, this looks past the following operands.
+					if is_last_line(reader, context, host, inputs)? {
 						break;
 					}
 					flush_appends(output, context)?;
@@ -9312,74 +9277,83 @@ fn reset_latched_address_ranges(range_commands: &mut [Rc<RefCell<Command>>]) {
 	}
 }
 
-/// Open the next readable input file, returning the directory operands met
-/// before it. With `lookahead`, files known to be empty are passed over too:
-/// GNU sed's `$` test reads past them. Unreadable files are reported as GNU
-/// does and set exit status 2 without stopping the run.
-fn open_next_input<'p>(
-	paths: &mut std::slice::Iter<'p, PathBuf>,
-	host: &mut Host,
-	context: &ProcessingContext,
-	lookahead: bool,
-) -> (Vec<(&'p PathBuf, io::Error)>, Option<(&'p PathBuf, LineReader<'static>)>) {
-	let mut directories = Vec::new();
-	for path in paths.by_ref() {
-		match LineReader::open_with_host(path, host, context.separator(), context.unbuffered) {
-			Ok(reader) if lookahead && reader.known_empty() => {},
-			Ok(reader) => return (directories, Some((path, reader))),
-			Err(e) if e.kind() == io::ErrorKind::IsADirectory => directories.push((path, e)),
-			// GNU opens an operand only when the run reaches it, or when a `$` or
-			// `N` lookahead reads past the file before it: the caller reports it
-			// then ([`report_skipped`]).
-			Err(e) => directories.push((path, e)),
-		}
+/// The input operands after the current file. Like GNU, sed opens an operand
+/// only when the run reaches it, or when a `$`, `n` or `N` on the last line
+/// of the file before asks whether input follows ([`Self::any_left`]).
+pub struct Inputs<'p> {
+	paths: std::slice::Iter<'p, PathBuf>,
+	/// The input that lookahead opened: the first operand after the current
+	/// file that holds data.
+	next:  Option<(&'p PathBuf, LineReader<'static>)>,
+}
+
+impl<'p> Inputs<'p> {
+	fn new(files: &'p [PathBuf]) -> Self {
+		Self { paths: files.iter(), next: None }
 	}
-	(directories, None)
+
+	/// Open the input the run reaches next: the one lookahead opened, or else
+	/// the next operand that opens. As in GNU, an unreadable operand prints
+	/// "can't read", sets exit status 2 and the run goes on; a directory ends
+	/// the run, and -i refuses it.
+	fn open_next(
+		&mut self,
+		host: &mut Host,
+		context: &ProcessingContext,
+	) -> SedResult<Option<(&'p PathBuf, LineReader<'static>)>> {
+		if let Some(next) = self.next.take() {
+			return Ok(Some(next));
+		}
+		for path in self.paths.by_ref() {
+			match LineReader::open_with_host(path, host, context.separator(), context.unbuffered) {
+				Ok(reader) => return Ok(Some((path, reader))),
+				Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
+					return Err(if context.in_place {
+						SedError::new(4, format!("couldn't edit {}: not a regular file", path.display()))
+					} else {
+						read_error(path, &e)
+					});
+				},
+				Err(e) => host.error(cant_read(path, &e), 2),
+			}
+		}
+		Ok(None)
+	}
+
+	/// Return true if input follows the current file, as GNU's `$` test reads
+	/// it (`last_file_with_data_p`): open the following operands until one
+	/// holds data, which the run then reads next. An empty file and a
+	/// directory read as no data; an unreadable operand prints "can't read"
+	/// and sets exit status 2 here, where GNU opens it. Like GNU, `F` then
+	/// names the last operand tried.
+	fn any_left(&mut self, host: &mut Host, context: &mut ProcessingContext) -> bool {
+		if self.next.is_some() {
+			return true;
+		}
+		for path in self.paths.by_ref() {
+			// GNU names the input before it opens it, so `F` names the last
+			// one tried, also one without data or one that did not open.
+			context.input_name.clone_from(path);
+			match LineReader::open_with_host(path, host, context.separator(), context.unbuffered) {
+				// GNU reads one byte, and a read error reads as the end of
+				// the file.
+				Ok(mut reader) => {
+					if !reader.last_line().unwrap_or(true) {
+						self.next = Some((path, reader));
+						return true;
+					}
+				},
+				Err(e) if e.kind() == io::ErrorKind::IsADirectory => {},
+				Err(e) => host.error(cant_read(path, &e), 2),
+			}
+		}
+		false
+	}
 }
 
 /// GNU's report of an input operand that did not open.
 fn cant_read(path: &std::path::Path, error: &io::Error) -> String {
 	format!("can't read {}: {}", path.display(), strip_errno(error))
-}
-
-/// Report the operands the run reached before its next input file, in order,
-/// as GNU does: an unreadable file prints "can't read", sets exit status 2 and
-/// the run goes on; a directory ends the run (it is refused for -i), unless a
-/// `$` or `N` lookahead past the file before it already read it as empty.
-/// GNU opens nothing past a directory that ends the run, so what follows it
-/// is not reported. What the lookahead read past was reported then
-/// ([`report_lookahead`]).
-fn report_skipped(
-	skipped: Vec<(&PathBuf, io::Error)>,
-	lookahead: bool,
-	context: &mut ProcessingContext,
-	host: &mut Host,
-) -> SedResult<()> {
-	let looked_past = lookahead && context.looked_past_input;
-	context.lookahead_reports.clear();
-	for (path, error) in skipped {
-		if error.kind() != io::ErrorKind::IsADirectory {
-			if !looked_past {
-				host.error(cant_read(path, &error), 2);
-			}
-		} else if context.in_place {
-			return Err(SedError::new(4, format!("couldn't edit {}: not a regular file", path.display())));
-		} else if !looked_past {
-			return Err(read_error(path, &error));
-		}
-	}
-	Ok(())
-}
-
-/// Once a `$` or `N` looked past the file, print the reports of the
-/// unreadable operands up to the next input file, at that point of the run,
-/// as GNU's lookahead opens them there.
-fn report_lookahead(context: &mut ProcessingContext, host: &mut Host) {
-	if context.looked_past_input {
-		for message in std::mem::take(&mut context.lookahead_reports) {
-			host.error(message, 2);
-		}
-	}
 }
 
 /// Process all input files
@@ -9395,31 +9369,10 @@ pub fn process_all_files(
 
 	let mut in_place =
 		InPlace::new_with_stdout(context.clone(), host.stdout_clone(), host.stdout_is_regular_file());
-	// Like GNU, look past unreadable files, directories and empty files to
-	// tell whether a file holds the last line; per-file processing opens each
-	// file only when it is reached.
-	let lookahead = !context.separate && !context.in_place;
-	let mut paths = files.iter();
-	let (mut directories, mut next) = open_next_input(&mut paths, host, context, lookahead);
+	let mut inputs = Inputs::new(&files);
 	let mut first = true;
 
-	loop {
-		report_skipped(directories, lookahead, context, host)?;
-		let Some((path, mut reader)) = next.take() else {
-			break;
-		};
-		if lookahead {
-			(directories, next) = open_next_input(&mut paths, host, context, lookahead);
-			context.last_file = next.is_none();
-			context.lookahead_reports = directories
-				.iter()
-				.filter(|(_, e)| e.kind() != io::ErrorKind::IsADirectory)
-				.map(|(path, e)| cant_read(path, e))
-				.collect();
-		} else {
-			directories = Vec::new();
-			context.last_file = paths.len() == 0;
-		}
+	while let Some((path, mut reader)) = inputs.open_next(host, context)? {
 		let resolved_path = host.resolve(path);
 		let output = in_place.begin(&resolved_path, path)?;
 
@@ -9434,26 +9387,30 @@ pub fn process_all_files(
 		}
 
 		context.input_name.clone_from(path);
-		context.looked_past_input = false;
-		process_file(commands.clone(), &mut reader, output, context, host)?;
+		process_file(commands.clone(), &mut reader, output, context, host, &mut inputs)?;
 		// A cancelled run stopped inside this file: what it read so far must
 		// not replace the whole file.
 		if context.in_place && host.is_cancelled() {
 			break;
 		}
-		// A pending `N` at the end of a file read ahead into the next one.
-		context.looked_past_input |= context.input_action.is_some();
-		report_lookahead(context, host);
 
-		if context.stop_processing && path.as_os_str() == "-" {
-			let unread = reader.unread_bytes();
-			if unread != 0 {
-				// The shared stdin offset must point just past the last
-				// consumed record. Pipes cannot return buffered bytes.
-				let _ = host.stdin.file().seek(SeekFrom::Current(-(unread as i64)));
+		// Under -u GNU reads without a buffer, so the byte a `$` test peeked
+		// at is gone from the input, as it is from a pipe here; then the
+		// one unread byte stays read.
+		if context.stop_processing && !context.unbuffered {
+			// The shared stdin offset must point just past the last consumed
+			// record, also when lookahead opened stdin after this file. Pipes
+			// cannot return buffered bytes.
+			let next = inputs.next.as_ref().map(|(path, reader)| (*path, reader));
+			for (path, reader) in std::iter::once((path, &reader)).chain(next) {
+				let unread = reader.unread_bytes();
+				if path.as_os_str() == "-" && unread != 0 {
+					let _ = host.stdin.file().seek(SeekFrom::Current(-(unread as i64)));
+				}
 			}
 		}
-		if context.last_file || context.separate {
+		// A pending `n` or `N` at the end of a file goes on into the next input.
+		if context.input_action.is_some() && (context.separate || !inputs.any_left(host, context)) {
 			finish_pending_input(output, context)?;
 		}
 
@@ -9461,9 +9418,6 @@ pub fn process_all_files(
 
 		if context.stop_processing {
 			break;
-		}
-		if !lookahead {
-			(directories, next) = open_next_input(&mut paths, host, context, lookahead);
 		}
 	}
 
@@ -10297,12 +10251,9 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		input_name:           PathBuf::from("-"),
 		line_number:          0,
 		last_line:            false,
-		last_file:            false,
 		stop_processing:      false,
 		saved_regex:          None,
 		saved_regex_from_address: false,
-		looked_past_input:    false,
-		lookahead_reports:    Vec::new(),
 		input_action:         None,
 		hold:                 ByteSpace { content: Vec::new(), terminated: true },
 		parsed_block_nesting: 0,
@@ -11274,6 +11225,195 @@ mod tests {
 				"{args:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn builtin_opens_an_operand_only_once_the_run_needs_it_like_gnu() {
+		// GNU opens an operand when the run reaches it, or when a `$`, `n` or
+		// `N` on the last line of the file before asks whether input follows.
+		// An `e` command that makes or removes a later operand shows when.
+		let (touch, remove) = if cfg!(windows) { ("type nul > g", "del g") } else { ("touch g", "rm g") };
+		let cant_read = "sed: can't read g: No such file or directory\n";
+		for (script, g_before, out, err, status) in [
+			(format!("1e {touch}"), None, "a\n", "", 0),
+			(format!("1e {remove}"), Some("g\n"), "a\n", cant_read, 2),
+			(format!("$!e {touch}"), None, "a\n", cant_read, 2),
+			(format!("1e {touch}\n$p"), None, "a\na\n", "", 0),
+			(format!("$p;1e {touch}"), None, "a\na\n", cant_read, 2),
+			(format!("$!N;1e {touch}"), None, "a\n", cant_read, 2),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+			if let Some(text) = g_before {
+				std::fs::write(dir.path().join("g"), text).unwrap();
+			}
+			let (code, capture) = crate::host::run_util::<Sed>(&[script.as_str(), "f1", "g"], "", dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(status, out, err),
+				"{script:?}"
+			);
+		}
+	}
+
+	/// Opens `fifo` for writing without waiting while `done` is false, and
+	/// returns whether that succeeded: a read end was open or opening, which
+	/// the open and close then releases with no data.
+	#[cfg(unix)]
+	fn release_fifo_reader(fifo: std::path::PathBuf, done: std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+		use std::os::unix::fs::OpenOptionsExt;
+		while !done.load(std::sync::atomic::Ordering::SeqCst) {
+			let writer =
+				std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+			if writer.is_ok() {
+				return true;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		false
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn builtin_opens_no_fifo_operand_the_run_does_not_need_like_gnu() {
+		// An open of a FIFO's read end waits for a writer. GNU does not open
+		// one the run never reaches, so it does not wait there; a `$`
+		// lookahead opens it, and an empty FIFO then holds no next line.
+		use std::os::unix::ffi::OsStrExt;
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		let fifo = dir.path().join("ff");
+		let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `name` is NUL-terminated.
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+		for (args, out, err, status, opened) in [
+			(&["q", "f1", "ff"][..], "a\n", "", 0, false),
+			(&["p", "d", "ff"][..], "", "sed: read error on d: Is a directory\n", 4, false),
+			(&["-n", "$p", "f1", "ff"][..], "a\n", "", 0, true),
+		] {
+			let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+			let writer = std::thread::spawn({
+				let (fifo, done) = (fifo.clone(), done.clone());
+				move || release_fifo_reader(fifo, done)
+			});
+			let (code, capture) = crate::host::run_util::<Sed>(args, "", dir.path());
+			done.store(true, std::sync::atomic::Ordering::SeqCst);
+			let sed_opened = writer.join().unwrap();
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str(), sed_opened),
+				(status, out, err, opened),
+				"{args:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn builtin_dollar_passes_over_inputs_without_data_like_gnu() {
+		// GNU's `$` test reads a byte of each following input until one holds
+		// data: an empty file, empty standard input and a directory hold none,
+		// so the line before them is the last.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		std::fs::write(dir.path().join("f3"), "c\nd\n").unwrap();
+		std::fs::write(dir.path().join("empty"), "").unwrap();
+		for (args, stdin, out) in [
+			(&["-n", "$p", "f1", "empty"][..], "", "a\n"),
+			(&["$d", "f3", "empty"][..], "", "c\n"),
+			(&["-n", "$p", "f1", "-"][..], "", "a\n"),
+			(&["-n", "$p", "f1", "empty", "-"][..], "", "a\n"),
+			(&["N", "f1", "-"][..], "", "a\n"),
+			(&["-n", "$p", "f1", "-"][..], "x\n", "x\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(0, out, ""),
+				"{args:?} with stdin {stdin:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn builtin_f_names_the_input_a_lookahead_opened_like_gnu() {
+		// GNU's `$` test on the last line of a file opens the next input with
+		// data, and `F` names the input open: that one.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		std::fs::write(dir.path().join("f2"), "b\n").unwrap();
+		std::fs::write(dir.path().join("empty"), "").unwrap();
+		for (args, out) in [
+			(&["-n", "$!F", "f1", "f2"][..], "f2\n"),
+			(&["-n", "F;$!F", "f1", "empty", "f2"][..], "f1\nf2\nf2\n"),
+			(&["-n", "$p;F", "f1", "f2"][..], "f2\nb\nf2\n"),
+			(&["N;F", "f1", "f2"][..], "f2\na\nb\n"),
+			// GNU names an input before it opens it: one without data too
+			(&["-n", "F;$F", "f1", "empty"][..], "f1\nempty\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "", dir.path());
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, out, ""), "{args:?}");
+		}
+		// and one that does not open
+		let missing = "sed: can't read missing: No such file or directory\n";
+		for (args, out) in [
+			(&["-n", "F;$F", "f1", "missing"][..], "f1\nmissing\n"),
+			(&["-n", "$!F", "f1", "missing", "f2"][..], "f2\n"),
+			(&["-n", "F;$F", "f1", "missing", "empty"][..], "f1\nempty\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "", dir.path());
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (2, out, missing), "{args:?}");
+		}
+		// a directory reads as no data; on Windows the series opens no
+		// directory (the Windows directory member maps that refusal)
+		#[cfg(unix)]
+		{
+			std::fs::create_dir(dir.path().join("d")).unwrap();
+			let (code, capture) = crate::host::run_util::<Sed>(&["-n", "F;$F", "f1", "d"], "", dir.path());
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "f1\nd\n", ""));
+		}
+	}
+
+	#[test]
+	fn builtin_writes_0r_files_before_a_first_line_like_gnu() {
+		// GNU sed 4.9 writes a `0r` file when line 1, of the run or with -s
+		// or -i of each file, reaches the command in the script: an input
+		// without a line gets none, without -s the file comes once, and a
+		// cycle that ends before the command writes none. `r` holds `R\n`.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("r"), "R\n").unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		std::fs::write(dir.path().join("f2"), "b\n").unwrap();
+		std::fs::write(dir.path().join("empty"), "").unwrap();
+		for (args, stdin, out) in [
+			(&["-n", "0r r", "f1", "f2"][..], "", "R\n"),
+			(&["-n", "0r r", "f1", "empty"][..], "", "R\n"),
+			(&["-n", "0r r", "empty"][..], "", ""),
+			(&["-n", "0r r", "empty", "f1"][..], "", "R\n"),
+			(&["-s", "-n", "0r r", "f1", "f2"][..], "", "R\nR\n"),
+			(&["-s", "-n", "0r r", "f1", "empty"][..], "", "R\n"),
+			(&["0r r", "-"][..], "", ""),
+			(&["0r r", "empty", "-"][..], "x\n", "R\nx\n"),
+			// where the command stands in the script, with stdin `a\nb\n`
+			(&["p;0r r"][..], "a\nb\n", "a\nR\na\nb\nb\n"),
+			(&["-n", "p;0r r"][..], "a\nb\n", "a\nR\nb\n"),
+			(&["1d;0r r"][..], "a\nb\n", "b\n"),
+			(&["1!d;0r r"][..], "a\nb\n", "R\na\n"),
+			(&["N;0r r"][..], "a\nb\n", "a\nb\n"),
+			(&["q;0r r"][..], "a\nb\n", "a\n"),
+			(&["0r r\nq"][..], "a\nb\n", "R\na\n"),
+			(&["1{p;0r r\n}"][..], "a\nb\n", "a\nR\na\nb\n"),
+			(&["i I\n0r r"][..], "a\nb\n", "I\nR\na\nI\nb\n"),
+			(&["a X\n0r r"][..], "a\nb\n", "R\na\nX\nb\nX\n"),
+			(&["1r r\n0r r"][..], "a\nb\n", "R\na\nR\nb\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, dir.path());
+			assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, out, ""), "{args:?}");
+		}
+		// -i edits each file on its own: the empty file stays empty
+		let (code, capture) = crate::host::run_util::<Sed>(&["-i", "0r r", "f1", "empty"], "", dir.path());
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "", ""));
+		assert_eq!(std::fs::read_to_string(dir.path().join("f1")).unwrap(), "R\na\n");
+		assert_eq!(std::fs::read_to_string(dir.path().join("empty")).unwrap(), "");
 	}
 
 	#[test]
@@ -12314,7 +12454,41 @@ mod tests {
 		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:?}");
 	}
 
-	#[cfg(unix)]
+	#[test]
+	fn quit_leaves_stdin_where_gnu_does() {
+		// GNU sed 4.9 at `q`/`Q` leaves a seekable standard input just past
+		// the last line it used, also when a `$` test opened it after an
+		// operand; under -u it reads without a buffer, so the byte a `$`
+		// test peeked at stays read. stdin holds `x\ny\nz\n`, f1 `a\n`.
+		use std::io::{Read as _, Seek as _, Write as _};
+
+		use crate::openfile::OpenFile;
+
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		let cwd = dir.path().to_str().unwrap();
+		for (args, out, rest) in [
+			(&["-n", "$!F;Q", "f1", "-"][..], "-\n", "x\ny\nz\n"),
+			(&["-un", "$!F;Q", "f1", "-"][..], "-\n", "\ny\nz\n"),
+			(&["-n", "$!p;Q", "-"][..], "x\n", "y\nz\n"),
+			(&["-un", "$!p;Q", "-"][..], "x\n", "\nz\n"),
+			(&["-u", "1q", "-"][..], "x\n", "y\nz\n"),
+			(&["-un", "$!N;p;Q", "-"][..], "x\ny\n", "z\n"),
+		] {
+			let mut stdin = tempfile::tempfile().unwrap();
+			stdin.write_all(b"x\ny\nz\n").unwrap();
+			stdin.rewind().unwrap();
+			let (mut host, capture) = Host::for_test("sed", "", cwd);
+			host.set_test_stdin(OpenFile::from(stdin.try_clone().unwrap()));
+			let parsed = <Sed as clap::Parser>::try_parse_from(std::iter::once("sed").chain(args.iter().copied())).unwrap();
+			let code = crate::host::run_caught::<Sed>(parsed, &mut host);
+			drop(host);
+			let mut left = String::new();
+			stdin.read_to_string(&mut left).unwrap();
+			assert_eq!((code, capture.out().as_str(), left.as_str()), (0, out, rest), "{args:?}: {}", capture.err());
+		}
+	}
+
 	#[test]
 	fn unbuffered_leaves_unread_input_in_the_pipe() {
 		// As in GNU sed 4.9, -u reads input without read-ahead: after
