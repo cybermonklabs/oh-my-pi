@@ -66,6 +66,7 @@
 
 ### Fixed
 
+- Exa MCP calls send the Exa key in the `x-api-key` header. Before, it was in the URL (`?exaApiKey=`), where proxies and logs keep it. The Websets MCP takes its key only in the URL and is unchanged.
 - `async.maxJobs` at `0` or less means no limit on running background jobs, and a value above 100 counts as written. v19.9.0 reads `0` as one job at a time and everything above 100 as 100.
 - `lazy: true` on an MCP server works again. The server no longer starts with the session: the session offers the tools it had when it last connected, also those release 18.18.6 stored, and the first call to one of them starts it and waits for it. A failed start fails that call, and the next call tries again. `/mcp list`, `/extensions` and `o2ctl mcp` say that such a server starts on first use. `/mcp reconnect <name>`, `/mcp test <name>` or `o2ctl mcp reconnect <name>` loads the tools of one that never connected. `enabled` and `lazy` also accept the strings `"true"`, `"false"`, `"1"` and `"0"` in a project's `.mcp.json` and in extension packages.
 - A run's end takes the run's own last turn when an assistant reply from outside the run (one that `Agent.emitExternalEvent` ends) ends after it, so a failed turn that streamed nothing is stored by the same rules as with no such reply. Before, the run's end took that reply for the run's last turn, and neither that failed turn nor the provider's error was stored.

@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- A `bedrock-mantle` provider with a `baseUrl` of its own (a gateway) lists its models there. Before, each start sent its key to the AWS region's Bedrock Mantle endpoint instead.
 - A request over the `google-generative-ai` API names a discovered model as its endpoint listed it (`google/<model>` at some gateways). Before, it sent the shortened id, and the gateway did not know the model.
 - A stored login that only another omp can refresh, such as an Anthropic Console sign-in kept under `anthropic`, stays in the store unused. Before, the first start deleted it or the subscription login of the same organization as a duplicate.
 - A tool call whose arguments nest more than 1,000 arrays and objects inside each other is refused like invalid JSON, and the model is told. Such a call stayed in the history, and past about 10,000 levels every later request of its session failed with `Maximum call stack size exceeded`, after a restart too.
