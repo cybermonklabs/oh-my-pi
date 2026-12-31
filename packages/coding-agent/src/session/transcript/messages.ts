@@ -116,7 +116,8 @@ type CustomMessagePayloadField =
 	| "display"
 	| "details"
 	| "attribution"
-	| "excludeFromContext";
+	| "excludeFromContext"
+	| "tag";
 
 /** Public input accepted by `pi.sendMessage` and `AgentSession.sendCustomMessage`. */
 export type CustomMessagePayload<T = unknown> = string | Partial<Pick<CustomMessage<T>, CustomMessagePayloadField>>;
@@ -306,6 +307,7 @@ export function normalizeCustomMessagePayload<T = unknown>(
 		details: payload.details,
 		attribution: normalizeCustomMessageAttribution(payload.attribution),
 		...(payload.excludeFromContext === true ? { excludeFromContext: true } : {}),
+		...(typeof payload.tag === "string" ? { tag: payload.tag } : {}),
 	};
 }
 
@@ -359,7 +361,7 @@ export interface CustomMessage<T = unknown> {
 	startedTurn?: boolean;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
-	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
+	/** Caller correlation id for the input this message came from (`tag` of `sendUserInput` or `sendMessage`). */
 	tag?: string;
 	timestamp: number;
 }
