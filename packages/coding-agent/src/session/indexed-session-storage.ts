@@ -439,20 +439,21 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 const RESOLVED = Promise.resolve();
 
 /**
- * How long a process exit waits, at most, for the writes still queued on its session stores, from the first such
- * wait of the exit (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines that
- * name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
+ * How long a process exit waits, at most, for the writes still queued on its session stores, from the first exit
+ * callback of a store (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines
+ * that name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
  * still has time to delete its rows.
  */
 const EXIT_WAIT_BOUND_MS = 7_000;
-/** When this process's exit stops waiting for queued session writes; set by the first wait of the exit. */
+/** When this process's exit stops waiting for queued session writes; set by the first exit callback of a store. */
 let exitWaitUntil: number | undefined;
 /** The files a process exit has already named as not stored, so each is named once. */
 const reportedUnstored = new Set<string>();
 
 /**
  * When this process's exit stops waiting for the writes still queued on its session stores: the first call starts
- * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait shares it. Called only once the process exits.
+ * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait shares it. Called only from exit-only callbacks, so
+ * only once the process exits.
  */
 function exitWritesDeadline(): number {
 	exitWaitUntil ??= Date.now() + EXIT_WAIT_BOUND_MS;
@@ -2947,28 +2948,43 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0 || this.#drainPending.size > 0;
 	}
 
-	/** The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. */
+	/**
+	 * The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. The
+	 * first exit callback of any store starts the exit's bound, also when it finds nothing queued: a write that a later
+	 * callback of the exit queues is waited for within the same bound, not a bound of its own.
+	 */
 	#waitAtExit(): Promise<void> | undefined {
-		const rearm = (): void => {
-			this.#cancelExitWait?.();
-			this.#cancelExitWait = undefined;
-		};
+		const until = exitWritesDeadline();
 		if (!this.#hasQueuedWrites()) {
-			rearm();
+			this.#disarmExitWait();
 			return undefined;
 		}
-		return this.#waitForQueuedWrites(exitWritesDeadline()).finally(rearm);
+		return this.#waitForQueuedWrites(until);
+	}
+
+	/**
+	 * Cancel this store's exit wait, so the next write registers it again. Called in the same tick as the check that
+	 * found the store idle or the bound spent: a write queued between the two would find the wait still registered,
+	 * register nothing, and go without a wait.
+	 */
+	#disarmExitWait(): void {
+		this.#cancelExitWait?.();
+		this.#cancelExitWait = undefined;
 	}
 
 	/** Wait until no write is queued on the store, also one queued meanwhile, until `until`; then name what is left. */
 	async #waitForQueuedWrites(until: number): Promise<void> {
-		while (this.#hasQueuedWrites()) {
-			const left = until - Date.now();
-			const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
-			if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
-				reportUnstored(this._pathsWithQueuedWrites());
-				return;
+		try {
+			while (this.#hasQueuedWrites()) {
+				const left = until - Date.now();
+				const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
+				if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
+					reportUnstored(this._pathsWithQueuedWrites());
+					return;
+				}
 			}
+		} finally {
+			this.#disarmExitWait();
 		}
 	}
 }
