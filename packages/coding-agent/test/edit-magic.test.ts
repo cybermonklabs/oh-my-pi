@@ -21,6 +21,7 @@ import { fileViews } from "@oh-my-pi/pi-coding-agent/edit/magic-view";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as fileWriteFallback from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -591,6 +592,35 @@ describe("edit tool in magic mode", () => {
 		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(SOURCE);
 		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 2;\n");
 		expect(textOf(result.content)).toContain("[first.ts] not applied");
+	});
+
+	it("reports a file the abort stopped beside the file a batch already wrote", async () => {
+		const cwd = await dirWith({ "first.ts": "export const first = 1;\n", "second.ts": "export const limit = 1;\n" });
+		const { tool } = magicTool(cwd, messages =>
+			textOf(messages[0]!.content).includes("first.ts")
+				? once(replace("first = 1", "first = 2"))(messages)
+				: once(replace("limit = 1", "limit = 2"))(messages),
+		);
+		const controller = new AbortController();
+		const written: string[] = [];
+		const write = fileWriteFallback.writeFileWithFallback;
+		vi.spyOn(fileWriteFallback, "writeFileWithFallback").mockImplementation(async (dst, content, file) => {
+			await write(dst, content, file);
+			written.push(path.basename(dst));
+			controller.abort();
+		});
+		const result = await tool.execute(
+			"call",
+			{ input: "# first.ts\n- Set first to 2.\n# second.ts\n- Set limit to 2." },
+			controller.signal,
+		);
+		expect(written).toHaveLength(1);
+		const other = written[0] === "first.ts" ? "second.ts" : "first.ts";
+		expect(await Bun.file(path.join(cwd, other)).text()).toContain("= 1;");
+		expect(result.isError).toBeUndefined();
+		expect(textOf(result.content)).toContain(
+			`[${other}] not applied: the call was aborted before this file was written`,
+		);
 	});
 
 	it("keeps each file in its own provider session and releases both sessions when finished", async () => {
