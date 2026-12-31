@@ -343,9 +343,6 @@ exports[`restart-lapse / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -418,9 +415,6 @@ exports[`restart-lapse / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -938,9 +932,6 @@ exports[`restart-appended-text / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1023,9 +1014,6 @@ exports[`restart-appended-text / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1543,9 +1531,6 @@ exports[`restart-setting / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1628,9 +1613,6 @@ exports[`restart-setting / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2148,9 +2130,6 @@ exports[`restart-held-due / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2233,9 +2212,6 @@ exports[`restart-held-due / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2933,9 +2909,6 @@ exports[`restart-tool-added / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3018,9 +2991,6 @@ exports[`restart-tool-added / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3134,9 +3104,6 @@ exports[`restart-tool-added / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3882,9 +3849,6 @@ exports[`restart-tool-removed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3973,9 +3937,6 @@ exports[`restart-tool-removed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4095,9 +4056,6 @@ exports[`restart-tool-removed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4855,9 +4813,6 @@ exports[`restart-declaration-changed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4946,9 +4901,6 @@ exports[`restart-declaration-changed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5068,9 +5020,6 @@ exports[`restart-declaration-changed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5989,9 +5938,6 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6064,9 +6010,6 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -6166,9 +6109,6 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -6299,9 +6239,6 @@ exports[`restart-no-record / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -6883,9 +6820,6 @@ exports[`effort-restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6965,9 +6899,6 @@ exports[`effort-restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7061,9 +6992,6 @@ exports[`effort-restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7718,9 +7646,6 @@ exports[`thinking-off restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7799,9 +7724,6 @@ exports[`thinking-off restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -7894,9 +7816,6 @@ exports[`thinking-off restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -8726,9 +8645,6 @@ exports[`restart-masked-secret tool-result / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -8793,9 +8709,6 @@ exports[`restart-masked-secret tool-result / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -8881,9 +8794,6 @@ exports[`restart-masked-secret tool-result / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -8990,9 +8900,6 @@ exports[`restart-masked-secret tool-result / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -9786,9 +9693,6 @@ exports[`restart-masked-secret text / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -9861,9 +9765,6 @@ exports[`restart-masked-secret text / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -9959,9 +9860,6 @@ exports[`restart-masked-secret text / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -10078,9 +9976,6 @@ exports[`restart-masked-secret text / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -10910,9 +10805,6 @@ exports[`restart-masked-secret arguments / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -10977,9 +10869,6 @@ exports[`restart-masked-secret arguments / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -11065,9 +10954,6 @@ exports[`restart-masked-secret arguments / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -11174,9 +11060,6 @@ exports[`restart-masked-secret arguments / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -11983,9 +11866,6 @@ exports[`restart-masked-secret reasoning-summary / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12069,9 +11949,6 @@ exports[`restart-masked-secret reasoning-summary / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12167,9 +12044,6 @@ exports[`restart-masked-secret reasoning-summary / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12286,9 +12160,6 @@ exports[`restart-masked-secret reasoning-summary / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -12929,9 +12800,6 @@ exports[`restart-masked-secret prompt / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -13004,9 +12872,6 @@ exports[`restart-masked-secret prompt / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -13100,9 +12965,6 @@ exports[`restart-masked-secret prompt / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -14165,9 +14027,6 @@ exports[`strict-fallback restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -14250,115 +14109,6 @@ exports[`strict-fallback restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
-        "tools": [
-          {
-            "definition": "read",
-            "name": "read",
-            "type": "function",
-          },
-          {
-            "definition": "bash",
-            "name": "bash",
-            "type": "function",
-          },
-        ],
-      },
-      "tools": [
-        "read",
-        "bash",
-      ],
-    },
-    {
-      "input": [
-        "user",
-        "message/assistant",
-        "user",
-        "user",
-        "message/assistant",
-        "user",
-      ],
-      "request": {
-        "include": [
-          "reasoning.encrypted_content",
-        ],
-        "input": [
-          {
-            "content": [
-              {
-                "text": "sha256:f568f253084e57cf (139 chars)",
-                "type": "input_text",
-              },
-              {
-                "text": "First request with strict tools.",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "seen 1",
-                "type": "output_text",
-              },
-            ],
-            "role": "assistant",
-            "type": "message",
-          },
-          {
-            "content": [
-              {
-                "text": "sha256:e2c947b5195f2051 (206 chars)",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "Request with the new tool.",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "seen 2",
-                "type": "output_text",
-              },
-            ],
-            "role": "assistant",
-            "type": "message",
-          },
-          {
-            "content": [
-              {
-                "text": "Request rejected for its strict tools.",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-        ],
-        "instructions": "<authored prose 1>",
-        "max_output_tokens": 128000,
-        "model": "gpt-6.1-sol",
-        "prompt_cache_key": "<key>",
-        "reasoning": {
-          "effort": "high",
-          "summary": "auto",
-        },
-        "store": false,
-        "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -14462,9 +14212,109 @@ exports[`strict-fallback restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Request rejected for its strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
         },
+        "store": false,
+        "stream": true,
         "tools": [
           {
             "definition": "read (2)",
@@ -14589,9 +14439,6 @@ exports[`strict-fallback restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -14747,9 +14594,6 @@ exports[`strict-fallback restart / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
