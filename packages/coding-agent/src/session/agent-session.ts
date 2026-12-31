@@ -719,6 +719,7 @@ import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
+	type ModelChangeEntry,
 	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
@@ -19586,6 +19587,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendModelPreset(preset ?? null);
 	}
 
+	/**
+	 * Record the live model choice where the session now continues, after a move in the session tree or into a branched
+	 * session. The move keeps the session's model, but the new branch may not hold the change that chose it.
+	 * `choice` is the newest model change of the branch left behind. It is recorded again when it names the requested
+	 * model and the new branch's newest change is another. A resume then restores that model. A reply on the new
+	 * branch from an earlier model then does not read as a fallback's reply.
+	 */
+	#recordModelChoice(choice: ModelChangeEntry | undefined): void {
+		const requested = this.requestedModel;
+		if (!choice || choice.resolvedModelIsFallback || !requested) return;
+		if (choice.model !== formatModelStringWithRouting(requested)) return;
+		const recorded = this.sessionManager.getLastModelChange();
+		if (recorded?.model === choice.model && recorded.role === choice.role) return;
+		this.sessionManager.appendModelChange(choice.model, choice.role);
+	}
+
 	/** Whether a main session moving to another transcript starts it from the launch state (`modelRoleStorage: session`). */
 	#startsTranscriptsFresh(): boolean {
 		return this.#agentKind === "main" && cfgModelRoleStorage.get(this.settings) === "session";
@@ -23455,11 +23472,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
+				// The newest model change of the branch left behind, read just before the move.
+				let modelChoice: ModelChangeEntry | undefined;
 				if (!leafId) {
 					// The awaits above let more entries come. The other path flushes again too.
 					await this.sessionManager.flushBeforeLeaving();
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
+					modelChoice = this.sessionManager.getLastModelChange();
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
 						forkTrigger: options.trigger,
@@ -23498,6 +23518,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#promptGeneration++;
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					modelChoice = this.sessionManager.getLastModelChange();
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -23519,6 +23540,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				this.#recordActivation();
 				this.#recordModelPreset();
+				this.#recordModelChoice(modelChoice);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				// Input that no request carried was owed to the transcript left behind; the next prompt here carries
@@ -24025,6 +24047,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
+		// The newest model change of the branch left behind, read before anything below writes to the session.
+		const modelChoice = this.sessionManager.getLastModelChange();
 
 		if (draft) {
 			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
@@ -24098,8 +24122,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
-		// The live preset stays across the move: record it where the branch now continues, so a resume restores it.
+		// The live preset and model choice stay across the move: record them where the branch now continues, so a resume
+		// restores them.
 		this.#recordModelPreset();
+		this.#recordModelChoice(modelChoice);
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({
