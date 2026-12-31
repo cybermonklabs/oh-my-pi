@@ -3032,7 +3032,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// With `bash.reapBackground` off, a shell child outlives its owner and the manager.
 					backgroundLifecycle: () =>
 						reapsBackground(options.backgroundLifecycle, settings) ? "interactive" : "externalHost",
-					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
+					maxRunningJobs: () => cfgAsyncMaxJobs.get(settings),
 				})
 			: undefined;
 	if (asyncJobManager) {
