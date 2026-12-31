@@ -8523,9 +8523,11 @@ export class SessionManager {
 				// A failed append's error, raised again on close, concerns only the
 				// file being deleted.
 			}
-			// The drain can move this session off the journal (the journal's revision refused one of its writes): the
-			// journal then holds another writer's session, and this session's entries are in the sibling, so the drop
-			// deletes nothing.
+			// A refusal the drain met starts a recovery (#recoverQueuedConflict), which decides where this session goes
+			// on: wait for it. It can move this session off the journal (the journal's revision refused one of its
+			// writes): the journal then holds another writer's session, and this session's entries are in the sibling,
+			// so the drop deletes nothing.
+			await this.#queuedConflictRecovery;
 			if (this.#sessionFile !== sessionFile) {
 				throw new Error(
 					`Cannot delete session "${sessionPath}": it changed after this session read it, and this session ` +
