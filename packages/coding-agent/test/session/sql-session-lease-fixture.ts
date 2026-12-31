@@ -505,10 +505,11 @@ export async function until(
  * `unsafe` wrapped by `wrap`, as the wrapper wraps a transaction's, so a
  * wrapper keeps what it records or injects on PostgreSQL, where the store
  * sends every statement on a reserved connection, and on MySQL, where a
- * chunked read's snapshot transaction runs on one (see
+ * chunked read's snapshot transaction, a fenced write of a store that claims
+ * sessions and each claim attempt run on one (see
  * `SqlSessionStorageClient.reserve`). `wrap` runs once per reserved
  * connection. Empty when `client` has no `reserve`; on MySQL the store then
- * runs that transaction through the wrapper's `transaction()`.
+ * runs such a transaction through the wrapper's `transaction()`.
  */
 export function reserveWrapped(
 	client: SqlSessionStorageClient,
@@ -544,18 +545,23 @@ export interface GatedClient {
  * pause right after (or, with `when: "before"`, right before) the statement
  * `pause` matches, until the test opens the gate: so a write transaction
  * stays open with the test choosing how long. With `bound`, only a statement
- * with that value bound pauses.
+ * with that value bound pauses. With `once`, only the first such statement
+ * after the gate closed pauses, and the others run as they are: a write the
+ * store sends again on a new connection goes through.
  */
 export function gatedClient(
 	client: SqlSessionStorageClient,
 	pause: RegExp,
 	when: "before" | "after" = "after",
 	bound?: string,
+	{ once = false }: { once?: boolean } = {},
 ): GatedClient {
 	let gate: PromiseWithResolvers<void> | undefined;
 	let reached = Promise.withResolvers<void>();
+	let heldOne = false;
 	const hold = async (query: string, values: readonly unknown[] | undefined): Promise<void> => {
-		if (!gate || !pause.test(query) || (bound !== undefined && !values?.includes(bound))) return;
+		if (!gate || !pause.test(query) || (bound !== undefined && !values?.includes(bound)) || (once && heldOne)) return;
+		heldOne = true;
 		reached.resolve();
 		await gate.promise;
 	};
@@ -579,6 +585,7 @@ export function gatedClient(
 		close() {
 			gate = Promise.withResolvers<void>();
 			reached = Promise.withResolvers<void>();
+			heldOne = false;
 		},
 		paused: () => reached.promise,
 		open() {
