@@ -107,6 +107,30 @@ async function drain(session: ToolSession, id: string, timeoutMs?: number): Prom
 	return result.items;
 }
 
+/**
+ * Drains batch `id` until each of `keys` has arrived or `timeoutMs` has passed, and returns every item that
+ * arrived. One drain returns what settled before it (with a short wait for settles close behind the first), so
+ * items that settle further apart than that arrive in separate drains. A drain that returns nothing with time
+ * left ends the wait: the batch has nothing more.
+ */
+async function drainKeys(
+	session: ToolSession,
+	id: string,
+	keys: ReadonlyArray<string | number>,
+	timeoutMs: number,
+): Promise<JudgmentBatchItem[]> {
+	const deadline = Date.now() + timeoutMs;
+	const items: JudgmentBatchItem[] = [];
+	while (!keys.every(key => items.some(item => item.key === key))) {
+		const left = deadline - Date.now();
+		if (left <= 0) break;
+		const drained = await drain(session, id, left);
+		if (drained.length === 0) break;
+		items.push(...drained);
+	}
+	return items;
+}
+
 async function status(session: ToolSession, id: string): Promise<JudgmentBatchStatus> {
 	return (await runEvalJudgmentBatch({ op: "status", id }, { session })) as JudgmentBatchStatus;
 }
@@ -203,7 +227,7 @@ describe("judge_batch bridge", () => {
 			{ concurrency: 3, retries: 0 },
 		);
 
-		const items = await drain(session, created.id, 5_000);
+		const items = await drainKeys(session, created.id, [0, 1, "broken"], 5_000);
 		expect(items.find(item => item.key === 0)?.answers).toEqual(YES);
 		expect(items.find(item => item.key === 1)?.answers).toEqual(YES);
 		expect(items.find(item => item.key === "broken")?.error).toContain("invalid judgment image source");
