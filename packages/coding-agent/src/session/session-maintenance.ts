@@ -665,6 +665,12 @@ export interface SessionMaintenanceHost {
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	/**
+	 * Every model a run of the session may be served by: the route candidates of its requested model
+	 * (`TurnRecovery.routeCandidates`). Remote compaction runs only when each of them can replay its result.
+	 * Omitted: the active model alone.
+	 */
+	routeReaders?(): readonly Model[];
+	/**
 	 * The fallback a session held by `retry.fallbackReturn: compaction` stays on; undefined when nothing holds it. Its
 	 * compaction goes there first, not to the requested model, which the hold keeps from the whole context. `pending`
 	 * is the request's own input (a handoff's instructions), which the hold's early return counts.
@@ -1052,12 +1058,14 @@ export class SessionMaintenance {
 
 	/**
 	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
-	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
-	 * compaction, the remote method is left out (soft summarization when it was the only one): the
-	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
-	 * everything after it. It is left out too while the requested model serves a session that
-	 * `retry.fallbackReturn: compaction` holds on a fallback (a resumed session before its first run):
-	 * a native compaction runs on the model that serves, and would send it the whole context.
+	 * The remote method is left out (soft summarization when it was the only one) while any model a run of the
+	 * session may go to ({@link SessionMaintenanceHost.routeReaders}) cannot replay the active model's
+	 * provider-native compaction: a later move to that model would stand on an older compaction and send
+	 * everything after it. While a retry fallback stands in for a primary that cannot replay the fallback's
+	 * provider-native compaction, it is left out for the same reason. It is left out too while the requested
+	 * model serves a session that `retry.fallbackReturn: compaction` holds on a fallback (a resumed session
+	 * before its first run): a native compaction runs on the model that serves, and would send it the whole
+	 * context.
 	 */
 	get #compactionSettings(): CompactionSettings {
 		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
@@ -1065,7 +1073,12 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model || !order.includes("remote")) return settings;
 		const primary = this.#host.retryFallbackPrimary?.();
-		if (primary ? canReplayRemoteCompactionFrom(model, primary) : !this.#host.heldFallback?.()) return settings;
+		if (
+			(primary ? canReplayRemoteCompactionFrom(model, primary) : !this.#host.heldFallback?.()) &&
+			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
+		) {
+			return settings;
+		}
 		const methodOrder = order.filter(method => method !== "remote");
 		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
 	}
