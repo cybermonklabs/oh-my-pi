@@ -9,7 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import type { IrcMessage, IrcSessionDelivery } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { MINI, SONNET, turn, useRetryFallbackHarness } from "../helpers/retry-fallback-harness";
 
@@ -107,7 +107,7 @@ describe("a subagent's run that a model cooldown stops", () => {
 			ts: Date.now() - 1_000,
 		};
 		let untilMs = 0;
-		const box: { session?: { deliverIrcMessage(message: IrcMessage): Promise<"injected" | "woken"> } } = {};
+		const box: { session?: { deliverIrcMessage(message: IrcMessage): Promise<IrcSessionDelivery> } } = {};
 		const parameters = type({ step: "string" });
 		const tool: AgentTool<typeof parameters> = {
 			name: "step",

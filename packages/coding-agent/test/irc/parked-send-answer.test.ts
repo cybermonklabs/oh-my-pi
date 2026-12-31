@@ -164,6 +164,8 @@ describe("a message to a parked agent", () => {
 		expect(recipient.delivered).toEqual([]);
 		expect(main.delivered).toHaveLength(1);
 		expect(main.delivered[0]).toMatchObject({ from: "0-Parked", to: "Main", wakeRelay: true });
+		// Not flagged as a broadcast: a direct message's failure may still wake an idle sender.
+		expect(main.delivered[0]?.broadcast).toBeUndefined();
 		expect(main.delivered[0]?.body).toContain("did not arrive: revive exploded");
 		expect(main.delivered[0]?.body).toContain('began: "please rerun the suite"');
 		// The failed delivery owes no reply, and the report is no reply of the agent's.
@@ -232,4 +234,89 @@ describe("a message to a parked agent", () => {
 		expect((await lost).outcome).toBe("failed");
 		expect(bus.unansweredSends("Main", 0).map(row => row.to)).toEqual(["0-Parked"]);
 	});
+});
+
+describe("a broadcast whose legs outlast the answer", () => {
+	let registry: AgentRegistryApi;
+	let main: FakeSession;
+	/** Opens every gate a row left closed, so no delivery outlives its row. */
+	const gates: Array<() => void> = [];
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		registry = AgentRegistry.global();
+		main = fakeSession();
+		registry.register({ id: "Main", displayName: "main", kind: "main", session: main.session, status: "running" });
+	});
+	afterEach(() => {
+		for (const open of gates.splice(0)) open();
+	});
+
+	/** Registers `id` running a turn, whose session takes a message in only once the returned gate opens. */
+	function runningBehindGate(id: string) {
+		const delivered: IrcMessage[] = [];
+		const gate = Promise.withResolvers<void>();
+		gates.push(gate.resolve);
+		const session = {
+			isStreaming: true,
+			runStartedAt: Date.now(),
+			deliverIrcMessage: async (message: IrcMessage) => {
+				await gate.promise;
+				delivered.push(message);
+				return "injected";
+			},
+			emitIrcRelayObservation: () => {},
+		};
+		registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: session as unknown as AgentSession,
+			status: "running",
+		});
+		return { delivered, open: gate.resolve };
+	}
+
+	// A broadcast goes only to running peers, so its answer comes before its legs end only while a running peer's
+	// session is still taking its leg in. The answer still names the idle peers the broadcast left out. A leg that its
+	// recipient's stop refuses afterward is told to the sender in a notice flagged as a broadcast, which starts no turn
+	// (a direct message's late notice is not flagged: the revive-failure row above). Control: a leg that arrives tells
+	// the sender nothing.
+	it.each([false, true])(
+		"names the idle peers it left out, and tells of a leg refused later with no turn, stopped: %p",
+		async stopped => {
+			const slow = runningBehindGate("0-Slow");
+			const idle = fakeSession();
+			registry.register({ id: "0-Idle", displayName: "task", kind: "sub", session: idle.session, status: "idle" });
+
+			const answer = await answeredWithinBound(
+				executeSend({ registry, senderId: "Main" }, { to: "all", message: "news" }, ANSWER_WITHIN_MS),
+			);
+			expect(answer).not.toBe("held");
+			if (answer === "held") return;
+			expect(answer.isError).toBe(false);
+			expect(textOf(answer)).toBe(
+				"Broadcast on its way to 1 peer(s): some deliveries are still in progress. Each recipient whose delivery " +
+					"fails tells you so in a message.\nNot sent to 1 idle peer(s), because a broadcast starts no agent: " +
+					"0-Idle. To resume one, message it directly.",
+			);
+
+			if (stopped) registry.setStatus("0-Slow", "aborted");
+			slow.open();
+			if (stopped) {
+				await until(() => main.delivered.length > 0, "the report of the refused leg");
+				expect(main.delivered).toHaveLength(1);
+				expect(main.delivered[0]).toMatchObject({ from: "0-Slow", to: "Main", wakeRelay: true, broadcast: true });
+				expect(main.delivered[0]?.body).toContain("stopped running before the broadcast reached it");
+			} else {
+				await until(() => slow.delivered.length === 1, "the slow leg");
+				// The late report of a refused leg would follow the receipt within these turns.
+				for (let turn = 0; turn < 5; turn++) await tick();
+				expect(main.delivered).toEqual([]);
+			}
+			expect(idle.delivered).toEqual([]);
+		},
+	);
 });
