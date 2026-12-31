@@ -135,7 +135,6 @@ inventory(
 	"credential tools: effort changes on the exceptional request",
 	() => credentialRow({ ...MCP_SERVER, authorization: MCP_CREDENTIAL }, false, true),
 	APPEND_ONLY_TARGETS,
-	"release 2: the credential request gets its low effort from a configuration update item, not from `reasoning`",
 );
 inventory(
 	"credential tools: effort changes on the exceptional request, then a restart",
