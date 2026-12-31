@@ -5,7 +5,7 @@
  * every turn some model is sent counted.
  */
 import { describe, expect, it } from "bun:test";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -16,7 +16,11 @@ import {
 	isDateCwdReminderControl,
 	renderDateCwdReminder,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
-import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertMessagesForContextView,
+	convertToLlm,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	assistantMessage,
@@ -119,10 +123,10 @@ describe("a compaction fits what the session keeps to the history from its cut o
 
 	/**
 	 * A reminder the date change placed on an interrupted-thinking note, the last turn, is still after the note once a
-	 * compaction kept it; with `switchModel`, the compaction runs while the session's model is one that is not sent
-	 * the note, and the next request is made on the first model again.
+	 * compaction kept it. With `between`, a model that is not sent the note runs the compaction or makes the first
+	 * request after it, and the next request is made on the first model again.
 	 */
-	async function keepsNoteReminder(switchModel: boolean): Promise<void> {
+	async function keepsNoteReminder(between?: "compaction" | "request"): Promise<void> {
 		harness.authStorage.keys.setRuntime("mock", "test-key");
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		seedOldTurns(sessionManager);
@@ -152,21 +156,32 @@ describe("a compaction fits what the session keeps to the history from its cut o
 			config: { extensionRunner, dateCwdReminder: injector },
 			settings: SETTINGS,
 		});
-		/** The main loop's request on `date`: the session's history as its model is sent it, through the injector. */
-		const request = (date: string): Message[] =>
+		/**
+		 * The main loop's request on `date` and `model`, as sdk.ts makes it: the history as that model is sent it, through
+		 * the injector, given the turns some model is sent, each marked with whether this model is.
+		 */
+		const request = (date: string, model: Model = mock): Message[] =>
 			injector.transform(
-				{ systemPrompt: ["Test"], messages: convertToLlm(agent.state.messages, mock) },
+				{ systemPrompt: ["Test"], messages: convertToLlm(agent.state.messages, model) },
 				date,
 				"/work",
+				() =>
+					convertMessagesForContextView(agent.state.messages, model, { anyReader: true }).map(
+						({ message, readerOnly }) => ({ message, sent: readerOnly !== true }),
+					),
 			).messages;
 		const noteAt = (messages: Message[]) =>
 			messages.findIndex(message => JSON.stringify(message.content).includes("THINKING-NOTE"));
-		const reminderAfterNote = (messages: Message[]) =>
-			messages
-				.slice(noteAt(messages) + 1)
-				.some(
-					message => isDateCwdReminderControl(message) && message.content === renderDateCwdReminder(D15, "/work"),
-				);
+		/** The request sends the note, and right after it the reminder that the date changed. */
+		const reminderAfterNote = (messages: Message[]) => {
+			const next = messages[noteAt(messages) + 1];
+			return (
+				noteAt(messages) > -1 &&
+				next !== undefined &&
+				isDateCwdReminderControl(next) &&
+				next.content === renderDateCwdReminder(D15, "/work")
+			);
+		};
 
 		// Control: the session's model is sent the note (a model that does not read it is not), and a request whose
 		// date changed with no new user turn places the new reminder on the note, its last turn.
@@ -177,22 +192,27 @@ describe("a compaction fits what the session keeps to the history from its cut o
 		expect(noteAt(beforeCompaction)).toBeGreaterThan(-1);
 		expect(reminderAfterNote(beforeCompaction)).toBe(true);
 
-		if (switchModel) {
+		if (between === "compaction") {
 			// Control: the model the compaction runs on is not sent the note.
 			agent.setModel(sonnet());
 			expect(noteAt(convertToLlm(agent.state.messages, sonnet()))).toBe(-1);
 		}
 		await session.compact();
-		if (switchModel) agent.setModel(mock);
+		if (between === "compaction") agent.setModel(mock);
 		expect(JSON.stringify(agent.state.messages)).not.toContain("OLD-1");
 		expect(JSON.stringify(agent.state.messages)).toContain("THINKING-NOTE");
+		// Control: the first request after the compaction is on a model that is not sent the note.
+		if (between === "request") expect(noteAt(request(D15, sonnet()))).toBe(-1);
 
 		expect(reminderAfterNote(request(D15))).toBe(true);
 	}
 
 	it("keeps a date reminder placed on an interrupted-thinking note that a compaction keeps", () =>
-		keepsNoteReminder(false));
+		keepsNoteReminder());
 
 	it("keeps that reminder when the compaction ran on a model that is not sent the note", () =>
-		keepsNoteReminder(true));
+		keepsNoteReminder("compaction"));
+
+	it("keeps that reminder when the first request after the compaction is on a model that is not sent the note", () =>
+		keepsNoteReminder("request"));
 });
