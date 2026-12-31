@@ -144,11 +144,19 @@ export interface AgentSessionHandle {
 	/**
 	 * Whether the session still owes turns to IRC messages (held, queued, awaiting compaction, or taken by a wake turn
 	 * that has not ended). A handle of a session homed on another thread reads its home's last publish, which can
-	 * lag; {@link ircWakesPendingNow} asks the home.
+	 * lag; {@link holdForPark} asks the home.
 	 */
 	readonly ircWakesPending: boolean;
-	/** {@link ircWakesPending} as the session's home thread reads it now; false once a remote home is gone. */
-	ircWakesPendingNow(): Promise<boolean>;
+	/**
+	 * Ask the session's home thread, for a park, whether the session is quiet: it owes no IRC turn
+	 * ({@link ircWakesPending}) and has no turn in flight ({@link turnInFlight}), as the home reads them now. When it is
+	 * quiet, the home also holds every turn the session would start by itself (an idle delivery, a scheduled
+	 * continuation, an IRC wake) until {@link releaseParkHold} or the session's dispose, so the park does not dispose
+	 * it in the middle of a turn that started after the answer. A home that is gone holds nothing and owes nothing.
+	 */
+	holdForPark(): Promise<ParkHold>;
+	/** End the hold {@link holdForPark} took: the turns it held start now. Nothing when no hold is taken. */
+	releaseParkHold(): Promise<void>;
 	/**
 	 * Whether a turn is in flight, so that parking the session now would dispose it in the middle of one. A local
 	 * session counts a submission from its admission or run setup until its run settles, a scheduled continuation,
@@ -330,6 +338,16 @@ export interface AgentViewState {
 
 /** Live `tool_execution_update` event replayed when the TUI attaches mid-tool. */
 export type ToolExecutionUpdateEvent = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
+
+/** A home thread's answer to {@link AgentSessionHandle.holdForPark}. */
+export interface ParkHold {
+	/** The session owes turns to IRC messages ({@link AgentSessionHandle.ircWakesPending}), as its home reads it. */
+	wakesPending: boolean;
+	/** A turn is in flight ({@link AgentSessionHandle.turnInFlight}), as its home reads it. */
+	turnInFlight: boolean;
+	/** The home holds the session's self-started turns until {@link AgentSessionHandle.releaseParkHold} or its dispose. */
+	held: boolean;
+}
 
 /**
  * Whether `session` is homed on this thread. Thread bridges decode a handle

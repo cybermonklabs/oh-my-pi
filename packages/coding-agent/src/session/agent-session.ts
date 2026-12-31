@@ -428,6 +428,7 @@ import {
 	type AgentModelSelectionState,
 	type AgentViewSession,
 	type InheritedContext,
+	type ParkHold,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
@@ -2461,6 +2462,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	#postPromptTasksAbortController = new AbortController();
+	/**
+	 * Set while a park on another thread holds the turns this session would start by itself ({@link holdForPark}).
+	 * {@link releaseParkHold} and the dispose resolve it.
+	 */
+	#parkHold: PromiseWithResolvers<void> | undefined;
 	/**
 	 * Cancels the current turn's pre-dispatch setup (memory-backend auto-recall and
 	 * other awaited preparation in {@link #prepareAgentStart}) when {@link abort} runs.
@@ -8744,6 +8750,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options.onSkip?.("stale-generation");
 				return;
 			}
+			if (this.#parkHold) {
+				// A park asked whether the session is quiet and was told it is: the turn waits for the park to end. A
+				// park that disposes the session ends the hold in `beginDispose`, and the task ends without its turn.
+				await this.#awaitParkHold(signal);
+				if (signal.aborted || this.#isDisposed) {
+					options?.onSkip?.("aborted");
+					return;
+				}
+			}
 			await task(signal);
 		})();
 		this.#trackPostPromptTask(scheduled);
@@ -11275,6 +11290,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
+		// What a park held ends without its turn: it sees `#isDisposed`.
+		void this.releaseParkHold();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -17342,6 +17359,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?: QueuedInputAdmission;
 		},
 	): Promise<boolean> {
+		if (this.#parkHold) {
+			// A park was told the session is quiet: a turn the session starts by itself waits for the park to end. Once
+			// the park disposes the session, the message reaches the transcript without a turn.
+			await this.#awaitParkHold();
+			if (this.#isDisposed) {
+				await this.#keepUnstartedMessage(
+					message,
+					this.#sessionGeneration,
+					options?.turnRequested !== false,
+					options?.inputAdmission,
+				);
+				return false;
+			}
+		}
 		const sessionGeneration = this.#sessionGeneration;
 		if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 		// Until its own run has the message, an abort or another run can still leave it waiting: keep it withdrawable.
@@ -22086,9 +22117,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	/** {@link ircWakesPending}, answered for a handle on another thread that asks this session's home. */
-	ircWakesPendingNow(): Promise<boolean> {
-		return Promise.resolve(this.ircWakesPending);
+	/**
+	 * {@link AgentSessionHandle.holdForPark}: a session that owes no IRC turn and has no turn in flight holds every
+	 * turn it would start by itself until {@link releaseParkHold} or its dispose.
+	 */
+	holdForPark(): Promise<ParkHold> {
+		const wakesPending = this.ircWakesPending;
+		const turnInFlight = this.turnInFlight;
+		const held = !wakesPending && !turnInFlight && !this.#isDisposed;
+		if (held) this.#parkHold ??= Promise.withResolvers<void>();
+		return Promise.resolve({ wakesPending, turnInFlight, held });
+	}
+
+	/** {@link AgentSessionHandle.releaseParkHold}: the turns the hold kept start now. */
+	releaseParkHold(): Promise<void> {
+		const hold = this.#parkHold;
+		this.#parkHold = undefined;
+		hold?.resolve();
+		return Promise.resolve();
+	}
+
+	/** Wait until no park holds this session's self-started turns ({@link holdForPark}), or until `signal` aborts. */
+	async #awaitParkHold(signal?: AbortSignal): Promise<void> {
+		while (this.#parkHold && !signal?.aborted) {
+			const released = this.#parkHold.promise;
+			if (!signal) {
+				await released;
+				continue;
+			}
+			const aborted = Promise.withResolvers<void>();
+			const onAbort = () => aborted.resolve();
+			signal.addEventListener("abort", onAbort, { once: true });
+			try {
+				await Promise.race([released, aborted.promise]);
+			} finally {
+				signal.removeEventListener("abort", onAbort);
+			}
+		}
 	}
 
 	/**

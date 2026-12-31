@@ -68,6 +68,7 @@ import {
 	type AgentViewState,
 	type InheritedContext,
 	isLocalAgentSession,
+	type ParkHold,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
@@ -465,14 +466,23 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#turnCalls > 0 || this.#state.turnInFlight || this.#state.isStreaming;
 	}
 
-	async ircWakesPendingNow(): Promise<boolean> {
-		// Gone with its home worker: nothing there runs a wake any more.
-		if (this.#closed !== undefined) return false;
+	async holdForPark(): Promise<ParkHold> {
+		// Gone with its home worker: nothing there runs a turn any more.
+		if (this.#closed !== undefined) return { wakesPending: false, turnInFlight: false, held: false };
 		try {
-			return await this.#command("ircWakesPendingNow");
+			return await this.#command("holdForPark");
 		} catch (error) {
-			if (error instanceof RpcClosedError) return false;
+			if (error instanceof RpcClosedError) return { wakesPending: false, turnInFlight: false, held: false };
 			throw error;
+		}
+	}
+
+	async releaseParkHold(): Promise<void> {
+		if (this.#closed !== undefined) return;
+		try {
+			await this.#command("releaseParkHold");
+		} catch (error) {
+			if (!(error instanceof RpcClosedError)) throw error;
 		}
 	}
 
