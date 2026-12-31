@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorText, isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -477,6 +477,10 @@ export interface AsyncJobFilter {
 export interface AsyncJobRunContext {
 	jobId: string;
 	signal: AbortSignal;
+	/**
+	 * Publish the job's progress. Never rejects, on main or on a worker: a failed report is logged, so a body that
+	 * awaits its reports before its work's result cannot fail while that work runs on.
+	 */
 	reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	/** Clear the queued flag once the job actually starts executing. */
 	markRunning: () => void;
@@ -738,10 +742,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			try {
 				listener(jobId);
 			} catch (error) {
-				logger.warn("Async job change listener failed", {
-					jobId,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				// `register` notifies once the job exists: a listener's throw, printable or not, must not fail it.
+				logger.warn("Async job change listener failed", { jobId, error: errorText(error) });
 			}
 		}
 	}
@@ -898,10 +900,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			try {
 				await options.onProgress(text, details);
 			} catch (error) {
-				logger.warn("Async job progress callback failed", {
-					jobId: id,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				// A job awaits its reports before its result: a callback's throw, printable or not, must not fail the job
+				// while its work runs on.
+				logger.warn("Async job progress callback failed", { jobId: id, error: errorText(error) });
 			}
 		};
 		this.#jobs.set(id, job);

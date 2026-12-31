@@ -282,10 +282,16 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		await this.#queue;
 		const adopted = new Map<number, SpawnRun>();
 		if (this.#closed) return adopted;
+		// Compare before closing: a compare that throws leaves the session open, so the call's `finally` discards every
+		// run. A closed session discards nothing, and its runs would go on with no owner.
+		const kept = new Set<number>();
+		for (const index of this.#runs.keys()) {
+			const spawn = spawns[index];
+			if (spawn && canonicalJson(spawn) === this.#planned.get(index)) kept.add(index);
+		}
 		this.#close();
 		for (const [index, run] of this.#runs) {
-			const spawn = spawns[index];
-			if (spawn && canonicalJson(spawn) === this.#planned.get(index)) adopted.set(index, run);
+			if (kept.has(index)) adopted.set(index, run);
 			else run.discard("task call changed after speculative launch");
 		}
 		this.#runs.clear();

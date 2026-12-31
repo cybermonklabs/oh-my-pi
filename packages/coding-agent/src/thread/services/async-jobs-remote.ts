@@ -19,6 +19,7 @@
  * Its `process` / `widgetInputs` stay here too; main reads them through a
  * {@link WireJobFeed} whose pulls and final push this module answers.
  */
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type {
 	AsyncJob,
@@ -363,7 +364,15 @@ export class RemoteAsyncJobManager
 				return await run({
 					jobId: ctx.jobId,
 					signal: fromWireSignal(ctx.signal),
-					reportProgress: ctx.reportProgress,
+					// Best effort, as on main: a job awaits its reports, and a request that fails (a snapshot the link
+					// cannot encode, a closed link) must not fail the job while its work runs on.
+					reportProgress: async (text, details) => {
+						try {
+							await ctx.reportProgress(text, details);
+						} catch (error) {
+							logger.warn("Worker job progress report failed", { jobId: ctx.jobId, error: errorText(error) });
+						}
+					},
 					markRunning: () => ignoreSettle(ctx.markRunning()),
 				});
 			} finally {

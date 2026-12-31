@@ -667,6 +667,72 @@ export function composeSpawnAdvisory(args: {
 	);
 }
 
+/**
+ * What one task call holds from adopting its runs until it returns: the runs no owner holds yet, which the call stops
+ * when it ends, and the background jobs it started, which it names even when it fails.
+ */
+interface TaskCallLedger {
+	unowned: Set<SpawnRun>;
+	started: Array<{ agentId: string; jobId: string }>;
+}
+
+/** The job manager refused a spawn's job, or its registration could not be built: no job exists to own the run. */
+class TaskRegistrationRejected extends Error {}
+
+/**
+ * The text of a thrown value without the "Error: " prefix `errorText` keeps. Never throws: the catches that use it
+ * must still discard the runs and name the jobs.
+ */
+function thrownMessage(error: unknown): string {
+	try {
+		if (error instanceof Error) return `${error.message}`;
+	} catch {
+		// A throwing `message` getter, or a proxy whose prototype lookup throws: take the text that never throws.
+	}
+	return errorText(error);
+}
+
+/**
+ * Give `run` to its inline owner. Attaching replays the run's last report to the owner; when that report throws, the
+ * owner fails without the run, so stop the run rather than let it go on with no owner.
+ */
+function attachOrDiscard(run: SpawnRun, owner: Parameters<SpawnRun["attach"]>[0]): void {
+	try {
+		run.attach(owner);
+	} catch (error) {
+		run.discard("the run's owner failed on its last report");
+		throw error;
+	}
+}
+
+/**
+ * Run `settled` once job `jobId` settles. The job is registered and owns its run, so a lookup or a hook that fails
+ * here (a remote manager's lookup is a call that can time out) loses only this hook: it must not fail the spawn.
+ */
+function onJobSettled(manager: AsyncJobManagerApi, jobId: string, settled: () => void): void {
+	let done: Promise<unknown> | undefined;
+	try {
+		done = manager.getJob(jobId)?.promise;
+	} catch (error) {
+		logger.warn("task: lost the settle hook of a registered job", { jobId, error: errorText(error) });
+		return;
+	}
+	void done?.then(settled, settled).catch(error => {
+		logger.warn("task: the settle hook of a registered job failed", { jobId, error: errorText(error) });
+	});
+}
+
+/**
+ * Name the background jobs a failed call already started. They run on and report when done; a caller that saw only
+ * the failure would start the same work again.
+ */
+function withStartedJobs(error: unknown, started: TaskCallLedger["started"]): unknown {
+	if (started.length === 0) return error;
+	const jobs = started.map(job => `\`${job.agentId}\` (job \`${job.jobId}\`)`).join(", ");
+	const text = `${thrownMessage(error)}\nBackground jobs this call started run on and report when done: ${jobs}.`;
+	return new Error(text, { cause: error });
+}
+
 /** Sentinel for async jobs whose subagent finished with a failing result; progress is already updated. */
 class TaskJobError extends AsyncJobError {}
 
@@ -1176,9 +1242,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const launchSession = this.#launchSessions.get(toolCallId);
 		this.#launchSessions.delete(toolCallId);
+		const ledger: TaskCallLedger = { unowned: new Set(), started: [] };
 		try {
-			return await this.#dispatch(toolCallId, rawParams, launchSession, signal, onUpdate);
+			return await this.#dispatch(toolCallId, rawParams, launchSession, ledger, signal, onUpdate);
+		} catch (error) {
+			// The jobs it started run on and report when done: a caller told only of the failure would start them again.
+			throw withStartedJobs(error, ledger.started);
 		} finally {
+			// A run still here never got an owner (the call failed first, or no worker attached it); stop it.
+			for (const run of ledger.unowned) run.discard("task call ended before it gave the run an owner");
 			// No-op once dispatch adopted; otherwise nothing launched early may outlive the call.
 			launchSession?.discard("task call settled without adopting speculative launches");
 		}
@@ -1188,6 +1260,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		toolCallId: string,
 		rawParams: unknown,
 		launchSession: TaskLaunchSession | undefined,
+		ledger: TaskCallLedger,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
@@ -1268,6 +1341,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			run.discard("task execution mode changed after speculative launch");
 			adopted.delete(index);
 		}
+		// The call alone holds the adopted runs until it gives each to an owner.
+		for (const run of adopted.values()) ledger.unowned.add(run);
 		const depthCapacity = canSpawnAtDepth(
 			cfgTaskMaxRecursionDepth.get(this.session.settings),
 			this.session.taskDepth ?? 0,
@@ -1296,6 +1371,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				defaultAgent,
 				signal,
 				onUpdate,
+				ledger.unowned,
 			);
 			return appendAdvisory(result, advisory);
 		}
@@ -1421,6 +1497,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					buildDetails: buildAsyncDetails,
 					onUpdate,
 					deliveryGroup,
+					ledger,
 				});
 				if (deliveryGroup) waveCount += 1;
 				if (started.length === 0) primaryJobId = jobId;
@@ -1430,6 +1507,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
 				});
 			} catch (error) {
+				// A step after the registration guards itself, so only a refused registration means no job owns the run.
+				// Anything else must not discard a run a job may own: the call fails and names the jobs it started.
+				if (!(error instanceof TaskRegistrationRejected)) throw error;
 				const message = error instanceof Error ? error.message : String(error);
 				// An adopted run already executes; without its job nothing would own it.
 				spawn.run?.discard(`background job registration failed: ${message}`);
@@ -1528,6 +1608,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			params,
 			defaultAgent,
 			signal,
+			unowned: ledger.unowned,
 			spawns: syncSpawns.map(spawn => ({
 				item: spawn.item,
 				index: spawn.index,
@@ -1597,13 +1678,23 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		sink: (update: WakeJobUpdate) => void,
 	): void {
 		this.#wakeJobSinks.set(agentId, sink);
-		this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
-			if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
-		});
+		try {
+			this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
+				if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
+			});
+		} catch (error) {
+			// On a worker the registry subscribes through a call to the host, which can time out. The job owns its run,
+			// so this loses only the drop on a `removed` event; the job's settling still drops the sink, and the next
+			// sink subscribes again.
+			logger.warn("task: could not watch the agent registry for removed agents", {
+				agentId,
+				error: errorText(error),
+			});
+		}
 		const dropIfUnregistered = () => {
 			if (!AgentRegistry.global().get(agentId)) this.#dropWakeJobSink(agentId);
 		};
-		void manager.getJob(jobId)?.promise.then(dropIfUnregistered, dropIfUnregistered);
+		onJobSettled(manager, jobId, dropIfUnregistered);
 	}
 
 	#dropWakeJobSink(agentId: string): void {
@@ -1631,12 +1722,24 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 		/** See {@link AsyncJob.deliveryGroup}. */
 		deliveryGroup?: string;
+		/** The call's ledger: once the job registers, the job takes `run` out of `unowned` and joins `started`. */
+		ledger?: TaskCallLedger;
 	}): string {
 		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
 		const buildFollowUpHint = async (aborted: boolean): Promise<string> => {
+			// Optional text: a lookup that fails (on a worker, the agent registry is a call to main) gives no hint, and
+			// the job keeps its run's result.
+			try {
+				return await followUpHint(aborted);
+			} catch (error) {
+				logger.warn("task: no follow-up hint for a background task", { agentId, error: errorText(error) });
+				return "";
+			}
+		};
+		const followUpHint = async (aborted: boolean): Promise<string> => {
 			// Isolated runs are parked without a reviver once the run ends
 			// (`finalizeSubagentLifecycle`), so "message it" would point the
 			// caller at a follow-up path that no longer exists. The template says
@@ -1662,7 +1765,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				transcriptAvailable,
 			})}`;
 		};
-		const jobId = manager.register(
+		// Built inside the `try` below: a registration whose arguments cannot be built is refused like one the manager
+		// refuses.
+		const registration = (): Parameters<AsyncJobManagerApi["register"]> => [
 			"task",
 			agentId,
 			async ({ jobId, signal: runSignal, reportProgress, markRunning }) => {
@@ -1838,7 +1943,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					onUpdate?.({ content: [{ type: "text", text }], details: buildDetails() });
 				},
 			},
-		);
+		];
+		let jobId: string;
+		try {
+			jobId = manager.register(...registration());
+		} catch (error) {
+			throw new TaskRegistrationRejected(thrownMessage(error), { cause: error });
+		}
+		// The job owns its run from here, and the call reports it whatever fails later.
+		if (run) options.ledger?.unowned.delete(run);
+		options.ledger?.started.push({ agentId, jobId });
 		// A spawn that ends without ever registering its agent (cancelled while
 		// queued, or failed before its session opened) never takes the messages
 		// held for it; drop them so none reach a later agent of the same id.
@@ -1848,7 +1962,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let held = bus?.take(agentId);
 			while (held) held = bus?.take(agentId);
 		};
-		void manager.getJob(jobId)?.promise.then(dropHeld, dropHeld);
+		onJobSettled(manager, jobId, dropHeld);
 		return jobId;
 	}
 
@@ -1866,6 +1980,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		defaultAgent: string,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
+		/** Runs the call holds that no owner holds yet: each leaves once it is attached here. */
+		unowned?: Set<SpawnRun>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		if (spawns.length === 1) {
 			const spawn = spawns[0]!;
@@ -1878,7 +1994,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId: spawn.preAllocatedId,
 					detached: false,
 				});
-			run.attach({ signal, onUpdate });
+			attachOrDiscard(run, { signal, onUpdate });
+			unowned?.delete(run);
 			return await run.result;
 		}
 
@@ -1903,6 +2020,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			params,
 			defaultAgent,
 			signal,
+			unowned,
 			spawns,
 			onItemProgress: onUpdate
 				? (index, progress) => {
@@ -1941,6 +2059,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		spawns: SyncSpawnRef[];
 		signal?: AbortSignal;
 		onItemProgress?: (index: number, progress: AgentProgress) => void;
+		/** Runs the call holds that no owner holds yet: each leaves once its worker attaches it. */
+		unowned?: Set<SpawnRun>;
 	}): Promise<(AgentToolResult<TaskToolDetails> | undefined)[]> {
 		const { toolCallId, params, defaultAgent, spawns, signal, onItemProgress } = args;
 		const { results } = await mapWithConcurrencyLimitAllSettled(
@@ -1956,7 +2076,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						agentId: spawn.preAllocatedId,
 						detached: false,
 					});
-				run.attach({
+				attachOrDiscard(run, {
 					signal: workerSignal,
 					onUpdate: onItemProgress
 						? update => {
@@ -1965,6 +2085,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							}
 						: undefined,
 				});
+				args.unowned?.delete(run);
 				try {
 					await run.started;
 				} catch (error) {
