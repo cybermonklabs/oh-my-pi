@@ -55,6 +55,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,11 +80,29 @@ def norm(path):
 
 
 def read_lines(path):
+    if path is None:
+        return None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             return f.read().splitlines()
     except OSError:
         return None
+
+
+def in_artifact(d, name):
+    """D/NAME when NAME names a regular file inside D (links resolved), else None, which reads as
+    missing. The record names its logs: a path out of the artifact is not the run's, and a named
+    pipe or a device would block the report or never end."""
+    if not isinstance(name, str):
+        return None
+    path = os.path.join(d, name)
+    try:
+        root = os.path.realpath(d)
+        if os.path.commonpath([os.path.realpath(path), root]) != root or not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+    except (OSError, ValueError):
+        return None
+    return path
 
 
 # ---------------------------------------------------------------- reading a clippy log
@@ -308,7 +327,7 @@ def judge_crate(crate, c, d, known, metadata):
         return r("UNKNOWN", note="not linted: the clippy step did not reach it (its time bound, or the step stopped)")
     if c.get("dir", "-") == "-":
         return r("UNKNOWN", note=f"the tree has no package {crate}")
-    log = os.path.join(d, c["log"])
+    log = in_artifact(d, c.get("log"))
     got = diagnostics(log)
     if got is None:
         return r("UNKNOWN", note="no log")
@@ -352,7 +371,7 @@ def judge_crate(crate, c, d, known, metadata):
     if lost:
         return r("UNKNOWN", beyond, f"{len(lost)} compiler message(s) of {crate} give no finding the reader can place, "
                                     f"so a finding may be unread: {lost[0]}", stale, within)
-    ctl = diagnostics(os.path.join(d, c["control_log"])) if c.get("control_log") else None
+    ctl = diagnostics(in_artifact(d, c["control_log"])) if c.get("control_log") else None
     caught = ctl is not None and any(f == c["lib"] and lint == "unused_imports" and CONTROL in msg for f, lint, msg in ctl[0])
     said = ("the control (an unused import only this platform's test build has) read as a finding" if caught else
             "the control left no log" if ctl is None else f"the control's unused import in {c['lib']} was not read as a finding")
@@ -371,14 +390,15 @@ def list_lines(crate, c, d, known, metadata):
     """The list lines of one crate's findings in its log (the input to regenerate a list). A crate
     not linted whole keeps the list's lines unchanged, after a comment naming why; a compile error
     with no code and a log line that did not parse are named in comments, never taken in."""
-    seen = not_linted(os.path.join(d, c["log"]), crate, metadata) if c and c.get("dir", "-") != "-" else None
+    log = in_artifact(d, c.get("log")) if c else None
+    seen = not_linted(log, crate, metadata) if c and c.get("dir", "-") != "-" and log else None
     if c is None or seen is None or seen[0] or c.get("exit") not in (0, 101):
         why = ("it was not linted" if c is None or seen is None else
                f"exit {c.get('exit')}" if c.get("exit") not in (0, 101) else
                f"{len(seen[0])} unit(s) were not linted: " + ", ".join(u for u, _ in seen[0][:12]))
         out = [f"# {crate}: not linted whole ({why}), so its lines are the list's, unchanged"]
         return out + [f"{k}\t{f}\t{code}\t{n}\t{msg}" for (k, f, code, msg), n in sorted(known.items()) if k == crate]
-    diags, unread = diagnostics(os.path.join(d, c["log"])) or ({}, ["(no log)"])
+    diags, unread = diagnostics(log) or ({}, ["(no log)"])
     out = []
     for (f, code, msg), locs in sorted(diags.items()):
         if not f.startswith(c["dir"].rstrip("/") + "/"):
@@ -425,7 +445,10 @@ def judge(platform, d, crates, head, attempt=None):
                 "crates": [dict(judge_crate(c, None, d, {}, ""), note=note) for c in crates]}
 
     try:
-        with open(os.path.join(d, "record.json"), encoding="utf-8") as f:
+        path = in_artifact(d, "record.json")
+        if path is None:
+            raise OSError("no record.json, or not a regular file in the artifact")
+        with open(path, encoding="utf-8") as f:
             rec = json.load(f)
     except (OSError, ValueError):
         return whole("no clippy record" + (f" from attempt {attempt}" if attempt is not None else "")
@@ -438,14 +461,14 @@ def judge(platform, d, crates, head, attempt=None):
         return whole(f"the clippy record is of attempt {rec.get('attempt') or '(none named)'}, not attempt {attempt}, "
                      "the newest of the head build, so it is not the newest result")
     listed = KNOWN_IN_TREE.format(platform)
-    known, why = read_known(os.path.join(d, "known.txt")) if rec.get("known") == "present" else (None, "no list")
+    known, why = read_known(in_artifact(d, "known.txt")) if rec.get("known") == "present" else (None, "no list")
     if known is None:
         # Nothing is judged, but the crates were linted: each crate's row keeps its exit and seconds,
         # and the lines are the run's findings against an empty list, the input for a first list (or
         # a new one in place of a list that does not parse).
         g = whole(f"{listed} in the tree: {why}, so no finding can be judged against it")
         if rec.get("metadata_exit") == 0:
-            metadata = os.path.join(d, "metadata.json")
+            metadata = in_artifact(d, "metadata.json")
             entries = rec.get("crates") if isinstance(rec.get("crates"), dict) else {}
             for x in g["crates"]:
                 c = entries.get(x["crate"])
@@ -471,7 +494,7 @@ def judge(platform, d, crates, head, attempt=None):
         return g
     if rec.get("metadata_exit") != 0:
         return whole(f"cargo metadata failed (exit {rec.get('metadata_exit')}), so no crate was linted")
-    metadata = os.path.join(d, "metadata.json")
+    metadata = in_artifact(d, "metadata.json")
     results = [judge_crate(c, rec.get("crates", {}).get(c), d, known, metadata) for c in crates]
     for x in results:
         x["features_not_linted"] = unlinted_features(metadata, x["crate"]) or []
@@ -968,6 +991,73 @@ def selftest():
             got = ("raised", repr(e)[:200])
         check("no list and an exit and seconds that are no plain values: '-' and 0, both files written (the crate not linted whole)",
               got, ("-", 0, True))
+        # A log the record names out of the artifact or as a named pipe, and a metadata file linked
+        # to a named pipe: each reads as missing (the crate not linted), never read, so nothing
+        # blocks and both files are written. A bound of 5 s turns a blocked read into a miss; its
+        # signal raises no Exception (TimeoutError is an OSError, which the readers take as "missing").
+        class Blocked(BaseException):
+            pass
+
+        def bounded(fn):
+            if not hasattr(signal, "SIGALRM"):
+                return fn()
+
+            def stop(*_):
+                raise Blocked()
+            old = signal.signal(signal.SIGALRM, stop)
+            signal.alarm(5)
+            try:
+                return fn()
+            except Blocked:
+                return ("blocked for 5 s",)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old)
+
+        outside = os.path.join(d, "outside.log")
+        shutil.copyfile(os.path.join(pdir, "clippy-pi-shell.log"), outside)
+        cases = [("a log path out of the artifact (absolute)", outside, None),
+                 ("a log path out of the artifact (relative)", os.path.join("..", "..", "..", "outside.log"), None)]
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(pdir, "pipe.log"))
+            os.mkfifo(os.path.join(d, "pipe.json"))
+            cases += [("a log that is a named pipe", "pipe.log", None),
+                      ("a metadata file linked to a named pipe", "clippy-pi-shell.log", os.path.join(d, "pipe.json"))]
+        else:
+            print("SELFTEST NOTE: no os.mkfifo here, so the named-pipe cases are not run")
+        meta_path = os.path.join(pdir, "metadata.json")
+        for what, log_name, meta_link in cases:
+            if meta_link:
+                os.replace(meta_path, meta_path + ".real")
+                os.symlink(meta_link, meta_path)
+
+            def run():
+                shutil.rmtree(os.path.join(d, "out-path"), ignore_errors=True)
+                platform(dict(rec, known="absent", crates={"pi-shell": dict(rec["crates"]["pi-shell"], log=log_name)}))
+                report(os.path.join(d, "builds"), os.path.join(d, "out-path"),
+                       {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
+                with open(os.path.join(d, "out-path", "clippy.json"), encoding="utf-8") as f:
+                    verdict = json.load(f)["platforms"]["windows"]["verdict"]
+                with open(os.path.join(d, "out-path", "clippy-lines-windows.txt"), encoding="utf-8") as f:
+                    return verdict, f.read().splitlines()
+            try:
+                got = bounded(run)
+            except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
+                got = ("raised", repr(e)[:200])
+            finally:
+                if meta_link:
+                    os.remove(meta_path)
+                    os.replace(meta_path + ".real", meta_path)
+            check(f"no list and {what}: read as missing, nothing blocks, both files written", got,
+                  ("UNKNOWN", ["# pi-shell: not linted whole (it was not linted), so its lines are the list's, unchanged"]))
+        if hasattr(os, "mkfifo"):
+            try:
+                g = bounded(lambda: platform(dict(rec, crates={"pi-shell": dict(rec["crates"]["pi-shell"], log="pipe.log")})))
+                got = (g["verdict"], g["crates"][0]["note"])
+            except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
+                got = ("raised", repr(e)[:200])
+            check("with the list, a log that is a named pipe: UNKNOWN, no log, nothing blocks", got, ("UNKNOWN", "no log"))
+            os.remove(os.path.join(pdir, "pipe.log"))
         platform(dict(rec, known="absent"))
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-nolist"),
                         {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
