@@ -618,7 +618,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			} finally {
 				// A park that keeps the session gives its home back the turns it held; a dispose ends them instead.
-				if (held && !park.detached) this.#releaseParkHold(id, session);
+				void held;
 				// Only clear if we are still the in-flight entry (a later park would
 				// have replaced us only after we resolved).
 				if (this.#parks.get(id) === park) this.#parks.delete(id);
