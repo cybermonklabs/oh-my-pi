@@ -45,6 +45,9 @@
 
 - The stream watchdogs wait 300 s by default again, for the first event and between events, not 900 s: with `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and `PI_STREAM_IDLE_TIMEOUT_MS` unset, a stuck host ends an attempt after 5 minutes, not 15, unless the model's catalog entry or an OpenAI-specific variable sets another window. A slow one-shot completion that needs longer sets those variables; the `providers.streamFirstEventTimeoutSeconds` and `providers.streamIdleTimeoutSeconds` settings reach session turns only.
 - The image clients and the speech transport put the code of a failed reply on the error they raise, at an error status, in a reply that failed at HTTP 200 and in a failed hosted image stream, so `isCyberPolicyRefusal` recognizes OpenAI's `cyber_policy` refusal whatever message comes with it. `ProviderResponseError` has an optional `code`.
+### Fixed
+
+- Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
 
 ## [19.9.0] - 2026-12-29
 
