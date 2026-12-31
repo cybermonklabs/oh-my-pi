@@ -5,6 +5,7 @@
 ### Added
 
 - `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
+- An auth rule's `credential` block takes `workspace-id` (`CompiledCredentialMap.workspaceId`). The `anthropic-console` auth rule (Anthropic Console sign-in, billed as API usage) uses it.
 ### Fixed
 
 - A `google`, `zai` or Xiaomi provider with a `baseUrl` of its own asks that address for its models. Before, each start sent its key to the vendor instead, for `google` in the URL. The Gemini key now goes in the `x-goog-api-key` header everywhere.

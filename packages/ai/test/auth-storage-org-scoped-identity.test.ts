@@ -91,24 +91,38 @@ describe("anthropic org-scoped credential identity", () => {
 		},
 	);
 
-	it("keeps an Anthropic Console grant of another omp beside the same org's subscription grant, and uses only the latter", async () => {
-		const consoleGrant = (suffix: string) => ({
-			...orgCredential(suffix, TEAM_ORG),
-			workspaceId: "wrkspc_console",
-			loginProvider: "anthropic-console",
-		});
-		const keys = [`${EMAIL_KEY}|org:${TEAM_ORG}`, `${EMAIL_KEY}|org:${TEAM_ORG}|workspace:wrkspc_console`];
+	const workspaceGrant = (suffix: string, loginProvider: string) => ({
+		...orgCredential(suffix, TEAM_ORG),
+		workspaceId: "wrkspc_console",
+		loginProvider,
+	});
+	const workspaceKeys = [`${EMAIL_KEY}|org:${TEAM_ORG}`, `${EMAIL_KEY}|org:${TEAM_ORG}|workspace:wrkspc_console`];
+
+	it("keeps an Anthropic Console grant beside the same org's subscription grant, and uses both", async () => {
 		await save("team", TEAM_ORG);
-		await fixture.store.upsertAuthCredential("anthropic", consoleGrant("console"));
+		await fixture.store.upsertAuthCredential("anthropic", workspaceGrant("console", "anthropic-console"));
 		await save("team-renewed", TEAM_ORG);
-		await fixture.store.upsertAuthCredential("anthropic", consoleGrant("console-renewed"));
-		expectIdentities(...keys);
+		await fixture.store.upsertAuthCredential("anthropic", workspaceGrant("console-renewed", "anthropic-console"));
+		expectIdentities(...workspaceKeys);
 
 		await fixture.auth.reload();
 		expect(fixture.auth.credentials.list("anthropic").map(({ credential }) => credential)).toEqual([
 			expect.objectContaining({ access: "access-team-renewed" }),
+			expect.objectContaining({ access: "access-console-renewed", loginProvider: "anthropic-console" }),
 		]);
-		expectIdentities(...keys);
+		expectIdentities(...workspaceKeys);
+	});
+
+	it("keeps a grant of a login this omp does not know beside the same org's subscription grant, and uses only the latter", async () => {
+		await save("team", TEAM_ORG);
+		await fixture.store.upsertAuthCredential("anthropic", workspaceGrant("later", "anthropic-later-login"));
+		expectIdentities(...workspaceKeys);
+
+		await fixture.auth.reload();
+		expect(fixture.auth.credentials.list("anthropic").map(({ credential }) => credential)).toEqual([
+			expect.objectContaining({ access: "access-team" }),
+		]);
+		expectIdentities(...workspaceKeys);
 	});
 
 	it("claims an org-only row with recovered identity but never claims in reverse", async () => {

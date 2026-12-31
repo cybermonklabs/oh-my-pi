@@ -68,6 +68,7 @@
 
 ### Fixed
 
+- `omp auth import` keeps an Anthropic Console login beside the subscription login of the same account, and `omp auth-broker migrate` uploads it beside the broker's subscription login. Before, the import left the Console login out whenever it would have replaced the subscription login, and the migrate counted it as already held.
 - A `write` or `read` of `xd://<tool>`, the form of 18.x for plugin tools, names the bash command that replaced it. Before, the error proposed to write a file by that name.
 - A background result that a stopped or failed run left to the transcript no longer keeps the session busy: its delivery ends when the result is stored, so later runs end.
 - A memory recall that came late, after the backend failed at the first prompt, survives a compaction between two tool calls. Before, the prompt rendered after the compaction still took it as on its way, and the rest of the session had no memories.
