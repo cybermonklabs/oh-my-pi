@@ -181,6 +181,8 @@ export function createTestTerminal(template: () => SurfaceTemplate, options: Tes
 		theme: () => theme,
 		clock,
 		frameInterval: 0,
+		// One frame retires every settled block: a test reads history after it, however slow the machine.
+		retireBudgetMs: Number.POSITIVE_INFINITY,
 		...(options.separator ? { separator: options.separator } : {}),
 		...(options.onKey ? { onKey: options.onKey } : {}),
 		...(options.intercept ? { intercept: options.intercept } : {}),

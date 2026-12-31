@@ -930,3 +930,129 @@ describe("TermBackend main surface", () => {
 		expect(driver.frames.at(-1)!.history).toBeUndefined();
 	});
 });
+
+// Each paint of a block of this role spins `slowSpinMs` and is counted: work a frame did, not its duration.
+let slowPaints = 0;
+let slowSpinMs = 0;
+defineRolePainter("rows", "test.slow-block", node => {
+	const { lines: rows } = node.props() as { lines: readonly string[] };
+	slowPaints++;
+	const until = performance.now() + slowSpinMs;
+	while (performance.now() < until) {}
+	return { rows };
+});
+
+describe("TermBackend retirement budget", () => {
+	/** Settled blocks (`count` two-row ones, or the given rows) over a 6-row screen with a one-row dock, as a resumed transcript lands. */
+	function landTranscript(count: number | readonly (readonly string[])[], retireBudgetMs: number) {
+		const extra = signal<readonly (readonly string[])[]>([]);
+		const dock = signal(["dock"]);
+		const blocks =
+			typeof count === "number" ? Array.from({ length: count }, (_, i) => [`b${i}.0`, `b${i}.1`]) : count;
+		const mounted = mount(
+			() => ({
+				main: () =>
+					[...blocks, ...extra()].map((rows, i) => <rows key={`b${i}`} role="test.slow-block" lines={rows} />),
+				dock: <rows key="dock" lines={dock} />,
+			}),
+			{ rows: 6, retireBudgetMs },
+		);
+		for (const node of mounted.surface.main()) settle(node);
+		slowPaints = 0;
+		/** Frames until nothing waits to retire (at most `limit`); how many blocks each one painted. */
+		const settleFrames = (limit = 500): number[] => {
+			const painted: number[] = [];
+			for (let frame = 0; frame < limit; frame++) {
+				const before = slowPaints;
+				const presented = mounted.driver.frames.length;
+				mounted.backend.presentPending();
+				if (mounted.driver.frames.length === presented) break;
+				painted.push(slowPaints - before);
+			}
+			return painted;
+		};
+		return { ...mounted, extra, dock, blocks, settleFrames };
+	}
+
+	it("paints a landed transcript a few blocks per frame, each block once, into the same history", () => {
+		slowSpinMs = 0;
+		const whole = landTranscript(60, Number.POSITIVE_INFINITY);
+		whole.render();
+		// Control: without a budget one frame paints and retires every block above the screen that the
+		// first frame (nothing settled yet) did not paint.
+		const wholePaints = slowPaints;
+		expect(wholePaints).toBeGreaterThan(30);
+		expect(whole.driver.history.length).toBe(2 * 57 + 1);
+		// A written batch always asks for one more frame; here it has nothing left to paint.
+		expect(whole.settleFrames().filter(painted => painted > 0)).toEqual([]);
+
+		slowSpinMs = 4;
+		const sliced = landTranscript(60, 10);
+		sliced.render();
+		// 10 ms buys three 4 ms blocks; the tail on screen costs three more.
+		expect(slowPaints).toBeLessThanOrEqual(8);
+		expect(sliced.driver.history.length).toBeLessThan(whole.driver.history.length);
+		const frames = sliced.settleFrames();
+		expect(frames.length).toBeGreaterThan(5);
+		expect(Math.max(...frames)).toBeLessThanOrEqual(4);
+		expect(slowPaints).toBe(wholePaints);
+		expect(sliced.driver.history).toEqual(whole.driver.history);
+		expect(sliced.driver.viewport).toEqual(whole.driver.viewport);
+	});
+
+	it("still retires a block that alone takes longer than the budget, one per frame", () => {
+		slowSpinMs = 0;
+		const whole = landTranscript(8, Number.POSITIVE_INFINITY);
+		whole.render();
+		slowSpinMs = 15;
+		const sliced = landTranscript(8, 5);
+		sliced.render();
+		const frames = sliced.settleFrames(20);
+		expect(frames.length).toBeGreaterThan(0);
+		expect(frames.length).toBeLessThan(20);
+		expect(sliced.driver.history).toEqual(whole.driver.history);
+	});
+
+	it("does not stop at blocks without rows: a frame that wrote nothing commits nothing", () => {
+		// Hidden tool blocks paint no rows; a frame that only retired them has no batch to commit.
+		const blocks = [
+			...Array.from({ length: 8 }, () => []),
+			...Array.from({ length: 20 }, (_, i) => [`b${i}.0`, `b${i}.1`]),
+		];
+		slowSpinMs = 0;
+		const whole = landTranscript(blocks, Number.POSITIVE_INFINITY);
+		whole.render();
+		whole.settleFrames();
+		const sliced = landTranscript(blocks, 0);
+		sliced.render();
+		const frames = sliced.settleFrames(200);
+		expect(frames.length).toBeLessThan(200);
+		expect(sliced.driver.history.length).toBeGreaterThan(0);
+		expect(sliced.driver.history).toEqual(whole.driver.history);
+		expect(sliced.driver.viewport).toEqual(whole.driver.viewport);
+	});
+
+	it("shows input, a new block and a resize during the catch-up, and the exit flush writes every row once", () => {
+		const script = (retireBudgetMs: number) => {
+			const run = landTranscript(40, retireBudgetMs);
+			run.render();
+			// A key typed while blocks still retire is on the next frame.
+			run.dock.set(["typed"]);
+			expect(run.render().at(-1)).toBe("typed");
+			run.extra.set([["new.0", "new.1"]]);
+			run.render();
+			run.driver.resize(24, 6);
+			run.driver.replay("resize-rebuild");
+			run.render();
+			run.backend.flush();
+			return run.driver.transcript;
+		};
+		slowSpinMs = 0;
+		const whole = script(Number.POSITIVE_INFINITY);
+		slowSpinMs = 4;
+		const sliced = script(10);
+		expect(sliced).toEqual(whole);
+		expect(new Set(sliced).size).toBe(sliced.length);
+		expect(sliced.slice(-3)).toEqual(["new.0", "new.1", "typed"]);
+	});
+});

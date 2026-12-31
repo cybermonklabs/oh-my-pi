@@ -83,6 +83,13 @@ import "./painters";
 const SMOOTH_TICK_MS = 1000 / 20;
 
 /**
+ * Painting a frame spends at most about this long retiring settled blocks into history: the
+ * first frame after a whole transcript lands (a resume, a rebuild) would otherwise paint every
+ * block at once (15 s for a long session). The rest retires in the frames after it, in order.
+ */
+const RETIRE_BUDGET_MS = 32;
+
+/**
  * Where a session draws: `inline` on the normal screen (settled blocks retire into terminal
  * history), or `fullscreen` on the alternate screen (`main` scrolls in an app-owned window above
  * the pinned dock; history is written only by the shutdown flush).
@@ -192,6 +199,8 @@ export interface TermBackendOptions {
 	 * scrollback clear erased, so each replay would add another set. Default true.
 	 */
 	readonly replayHistoryMarks?: Accessor<boolean>;
+	/** Time a frame spends retiring settled blocks before it leaves the rest to the next frame, ms. Default 32. */
+	readonly retireBudgetMs?: number;
 }
 
 /** A history batch offered to the driver until it acknowledges the id. */
@@ -547,6 +556,8 @@ export class TermBackend {
 	#pin: Pin | undefined;
 	/** Blocks the retirement in the frame being composed moves into history (separators may ask). */
 	readonly #retiring = new Set<UiNode>();
+	/** The frame being composed ran out of its retirement budget: more settled blocks wait to retire. */
+	#retireDeferred = false;
 	#nextPin: Pin | undefined;
 	/** A {@link ReplayOptions.ifHeld} replay awaits the next inline frame's decision. */
 	#releaseHeld = false;
@@ -891,6 +902,9 @@ export class TermBackend {
 			// What became eligible while the batch waited retires in the next frame.
 			this.requestRender();
 		}
+		// Settled blocks still wait to retire: the next frame takes them, after input and timers had their turn.
+		// A batch the driver has not written yet asks for that frame itself once written.
+		if (this.#retireDeferred && !this.#pending) this.requestRender();
 	}
 
 	/**
@@ -1105,6 +1119,7 @@ export class TermBackend {
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing;
+		this.#retireDeferred = false;
 		const hits: { hit: Hit; top: number; left: number }[] = [];
 		let cursor: Cell | null = null;
 
@@ -1388,7 +1403,17 @@ export class TermBackend {
 				live++;
 			};
 			// Settled blocks whose every row must leave retire whole; the shutdown flush retires everything.
-			while (live < count && (flush || (live < boundary && final(live)))) retireWhole();
+			// Past the frame's budget the rest retires in the next frames, in order; each frame retires one at least.
+			// A frame defers only once it has rows to write: a batch without rows commits nothing, so blocks
+			// without rows (hidden tool blocks) would come back to every next frame and the catch-up never end.
+			const deadline = flush ? Infinity : performance.now() + (this.#options.retireBudgetMs ?? RETIRE_BUDGET_MS);
+			while (live < count && (flush || (live < boundary && final(live)))) {
+				retireWhole();
+				if (rows.length > 0 && live < boundary && performance.now() >= deadline) {
+					this.#retireDeferred = true;
+					break;
+				}
+			}
 			leads[live] = undefined;
 			// The block the room ends in gives up only the rows that would scroll away: all of a settled
 			// block's rows are final, a streaming one offers its stable head. The rest stays live (a
@@ -1396,7 +1421,8 @@ export class TermBackend {
 			// A driver that keeps history at its old width on a resize (`preserve`, in-place) gets whole
 			// blocks and whole stable heads when content overflows, which map exactly to the new width.
 			let head: PendingBatch["head"];
-			if (!flush && live < count && live <= boundary) {
+			// Not while blocks above it still wait to retire: counting the pressure would paint every one of them.
+			if (!flush && !this.#retireDeferred && live < count && live <= boundary) {
 				const node = main[first + live]!;
 				const block = blockAt(live);
 				const skip = skipAt(live);

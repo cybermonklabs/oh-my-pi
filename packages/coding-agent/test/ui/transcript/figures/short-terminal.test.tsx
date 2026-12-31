@@ -96,6 +96,7 @@ async function figureDrawn(rows: number, figureRows: number): Promise<boolean> {
 		theme: () => loadThemeSync("dark"),
 		separator: transcript.separator,
 		images: driverImages(images, capabilities),
+		retireBudgetMs: Number.POSITIVE_INFINITY,
 	});
 	try {
 		transcript.settle(block);

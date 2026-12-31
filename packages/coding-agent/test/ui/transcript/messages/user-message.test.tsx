@@ -47,6 +47,7 @@ async function zoneSession(init: MemoryTerminalInit) {
 		driver,
 		theme: () => PLAIN_THEME,
 		replayHistoryMarks: () => replaysPromptMarks(driver.identity),
+		retireBudgetMs: Number.POSITIVE_INFINITY,
 	});
 	await driver.start();
 	backend.start();
