@@ -234,6 +234,11 @@ let cancelExitCleanup: (() => void) | undefined;
 export interface AgentStorageApi {
 	/** Cached value by key; null when missing or expired. */
 	getCache(key: string): string | null;
+	/**
+	 * {@link getCache} without holding the caller's thread: on a subagent worker a blocking read waits for main's
+	 * event loop, so code that runs inside a turn reads this way.
+	 */
+	getCacheAsync(key: string): Promise<string | null>;
 	/** Set a cached value with expiry time (unix seconds). */
 	setCache(key: string, value: string, expiresAtSec: number): void;
 	/** Stored auth credentials, optionally filtered by provider. */
@@ -1103,6 +1108,11 @@ ON CONFLICT(model_key) DO UPDATE SET
 		} catch {
 			return null;
 		}
+	}
+
+	/** {@link getCache}, as the {@link AgentStorageApi} member a worker's remote storage answers asynchronously. */
+	async getCacheAsync(key: string): Promise<string | null> {
+		return this.getCache(key);
 	}
 
 	/**

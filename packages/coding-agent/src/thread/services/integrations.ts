@@ -403,6 +403,11 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
 		serverInstructions: manager => manager.getServerInstructions(),
+		onServerInstructionsChanged: (manager, listener) =>
+			trackWorkerSubscription(
+				state.subscriptions,
+				manager.addServerInstructionsListener(() => settleQuietly(listener())),
+			),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
 		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
 		unmountServer: (manager, name) => manager.unmountServer(name),

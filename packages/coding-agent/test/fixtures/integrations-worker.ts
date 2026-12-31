@@ -6,7 +6,7 @@ import type { CustomTool, CustomToolContext } from "../../src/extensibility/cust
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
-import { MCPManager } from "../../src/mcp/manager";
+import { MCPManager, type MCPManagerApi } from "../../src/mcp/manager";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
@@ -53,6 +53,12 @@ export interface IntegrationsProbe {
 	openAgentSession(agentId: string, registry: ModelRegistry): Promise<{ key: string; scope: string }>;
 	/** Subscribe to the remote manager's tool changes; the returned promise settles on the first one. */
 	watchTools(): Promise<{ changed: Promise<void> }>;
+	/**
+	 * Read from this worker's `MCPManager` as a session does inside a turn, timed: the server instructions (read at
+	 * every step) or the connected servers (a blocking call to main). The first call takes the manager; later ones
+	 * reuse it, so they make no other call to main.
+	 */
+	mcpTimedRead(what: "instructions" | "servers"): Promise<{ value: string[]; ms: number }>;
 	/** Execute a main-defined custom tool with a worker-side context; optionally abort on its first update. */
 	customCall(
 		tool: CustomTool,
@@ -129,6 +135,7 @@ const agentSessions: AgentSession[] = [];
 
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
+	let timedManager: MCPManagerApi | undefined;
 	return {
 		mcpGlobal: async () => {
 			const manager = MCPManager.instance();
@@ -217,6 +224,16 @@ function buildProbe(): IntegrationsProbe {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			unwatch = MCPManager.instance()?.addToolsChangedListener(() => resolve());
 			return { changed: promise };
+		},
+		mcpTimedRead: async what => {
+			timedManager ??= MCPManager.instance();
+			if (!timedManager) throw new Error("no MCP manager in worker");
+			const start = performance.now();
+			const value =
+				what === "instructions"
+					? [...timedManager.getServerInstructions()].map(([name, text]) => `${name}: ${text}`)
+					: timedManager.getConnectedServers();
+			return { value, ms: performance.now() - start };
 		},
 		customCall: async (tool, registry, args, abortOnUpdate) => {
 			let abortsSeen = 0;

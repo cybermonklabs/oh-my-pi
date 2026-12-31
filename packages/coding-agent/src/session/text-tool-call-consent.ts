@@ -150,7 +150,7 @@ export class TextToolCallConsent {
 	}
 
 	/** One line on whether `model`'s text calls run, and why. */
-	status(model: Model<Api>): string {
+	async status(model: Model<Api>): Promise<string> {
 		const { settings } = this.#host;
 		const key = modelKey(model);
 		if (hasKnownNativeToolCalls(model)) {
@@ -161,7 +161,7 @@ export class TextToolCallConsent {
 		const state = `Text tool calls for ${preview(key)}: ${textToolCallsAllowed(settings, model) ? "on (dangerous)" : "off"}`;
 		if (own) return `${state}, set for this model.`;
 		if (cfgToolsTextToolCalls.isConfigured(authority)) return `${state}, from ${cfgToolsTextToolCalls.id}.`;
-		return this.#madeNativeCall(key)
+		return (await this.#madeNativeCall(key))
 			? `${state}. It makes regular tool calls, so it does not need them.`
 			: `${state}.`;
 	}
@@ -172,19 +172,24 @@ export class TextToolCallConsent {
 		this.#host.notice(attempt + hint);
 	}
 
-	/** Remembers that `model` made a native tool call. */
+	/**
+	 * Remembers that `model` made a native tool call. Runs inside a turn, so it does not read what an earlier session
+	 * stored (on a subagent worker that read waits for main's event loop): the first call of a session writes the
+	 * entry again, which renews its expiry.
+	 */
 	noteNativeCall(model: Model<Api>): void {
 		const key = modelKey(model);
-		if (this.#madeNativeCall(key)) return;
+		if (this.#nativeCallers.has(key)) return;
 		this.#nativeCallers.add(key);
 		this.#host.settings
 			.getStorage()
 			?.setCache(NATIVE_CALLER_CACHE_PREFIX + key, "1", Math.floor(Date.now() / 1000) + NATIVE_CALLER_TTL_SEC);
 	}
 
-	#madeNativeCall(key: string): boolean {
+	/** Whether `model` made a native call in this session or, as agent.db holds, an earlier one. */
+	async #madeNativeCall(key: string): Promise<boolean> {
 		if (this.#nativeCallers.has(key)) return true;
-		if (!this.#host.settings.getStorage()?.getCache(NATIVE_CALLER_CACHE_PREFIX + key)) return false;
+		if (!(await this.#host.settings.getStorage()?.getCacheAsync(NATIVE_CALLER_CACHE_PREFIX + key))) return false;
 		this.#nativeCallers.add(key);
 		return true;
 	}
@@ -209,7 +214,7 @@ export class TextToolCallConsent {
 			signal?.aborted ||
 			cfgToolsTextToolCalls.isConfigured(authority) ||
 			cfgToolsTextToolCallModels.get(authority)[key] !== undefined ||
-			(trigger.kind !== "dialect" && this.#madeNativeCall(key))
+			(trigger.kind !== "dialect" && (await this.#madeNativeCall(key)))
 		) {
 			return false;
 		}

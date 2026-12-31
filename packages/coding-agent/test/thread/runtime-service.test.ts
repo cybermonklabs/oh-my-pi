@@ -388,4 +388,29 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		expect(storage.getModelUsageOrder()[0]).toBe("fixture/model");
 		expect(await probe("storage", Settings.isolated())).toEqual({ isNull: true });
 	});
+
+	// A worker's read of agent.db that a turn makes (a text tool call's consent) waits for main's answer without
+	// holding the worker: its event loop goes on while main is held. The control is the blocking read from the same
+	// place, which holds the worker for the whole hold.
+	it("reads agent.db from a worker without holding the worker while main is held", async () => {
+		const storage = await AgentStorage.open(path.join(tmp, "agent.db"));
+		const settings = Settings.isolated({}, { storage });
+		const probe = await startWorker();
+		expect(await probe("storage", settings)).toMatchObject({ cache: "fixture-value" });
+		expect(await probe("cache-warm", settings)).toBe(true);
+		const HOLD_MS = 2_000;
+		const readWhileMainHeld = async (mode: "async" | "sync") => {
+			const reading = probe("cache-gap", mode);
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HOLD_MS);
+			const result = await reading;
+			if (typeof result !== "object" || result === null) throw new Error("cache-gap returned nothing");
+			const maxGapMs = Reflect.get(result, "maxGapMs");
+			return {
+				value: Reflect.get(result, "value"),
+				heldWorker: typeof maxGapMs === "number" && maxGapMs >= HOLD_MS / 2,
+			};
+		};
+		expect(await readWhileMainHeld("async")).toEqual({ value: "fixture-value", heldWorker: false });
+		expect(await readWhileMainHeld("sync")).toEqual({ value: "fixture-value", heldWorker: true });
+	});
 });
