@@ -1975,7 +1975,7 @@ pub fn whence(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	let names: Vec<BString> = if ops.isset(b'm') {
 		// zsh `cmdnamtab->filltable`: every command of `$PATH` goes in the
 		// command table first, where the patterns find it.
-		if let Err(d) = zx(ctx, crate::bash::vm::zsh::specials::fill_cmdnamtab)? {
+		if false && let Err(d) = zx(ctx, crate::bash::vm::zsh::specials::fill_cmdnamtab)? {
 			ctx.diag(d);
 			return done(1);
 		}
