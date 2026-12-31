@@ -172,6 +172,7 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		holdUntil: "notify",
 		attachReceiver: "callSync",
 		hasReceiver: "callSync",
 		handToReceiver: "call",

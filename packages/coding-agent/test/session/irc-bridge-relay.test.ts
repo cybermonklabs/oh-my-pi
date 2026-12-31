@@ -125,3 +125,22 @@ describe("IrcBridge with a streaming recipient", () => {
 		}
 	});
 });
+
+// If this regresses, a parent's message the bus delivers again after a model cooldown reaches a running subagent
+// without the label that says no turn answered it, and a second cooldown stop hands it back under a new id.
+describe("IrcBridge with a parent's message delivered again after a cooldown", () => {
+	it("labels the steer as sent again and keeps the message it carries", async () => {
+		const { bridge, steered } = makeBridge(true);
+		const first = { id: "d1", from: "Main", to: "Child", body: "Check the build", ts: 1 };
+		const again = { id: "d2", from: "Main", to: "Child", body: "Check the tests", ts: 2, resent: true };
+		await bridge.deliver(first);
+		await bridge.deliver(again);
+		const [plain, resent] = steered;
+		if (plain?.role !== "user" || resent?.role !== "user") throw new Error("Missing parent IRC steers");
+		// The control: a first delivery carries no such label.
+		expect(plain.content).not.toContain("sent again");
+		expect(resent.content).toContain("sent again: it came while every model you can use was cooling");
+		expect(bridge.parentSteerSource(plain)).toEqual(first);
+		expect(bridge.parentSteerSource(resent)).toEqual(again);
+	});
+});
