@@ -2607,6 +2607,15 @@ async fn watchexec_runs_its_command_through_the_shell() {
 /// `watchexec -r` stops the running command's process before it starts the
 /// next, `-s` signals the command where it runs, and a cancelled `watchexec`
 /// leaves no process behind.
+///
+/// Each part waits for its event, a start, an end or the trap's line, with
+/// no bound of its own: a loaded host makes any bound wrong
+/// ([`crate::testkit::child`]), and on an agent pod the second start did not
+/// come within the 20 s this test once allowed. The commands run for
+/// [`crate::testkit::child::LIFETIME`], and the stop timeout is as long, so
+/// only the stop signal ends the first command before the second starts. A
+/// part whose event has not come [`crate::testkit::child::LIFETIME`] after
+/// it began fails: a hang guard, not a bound on the event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watchexec_restarts_signals_and_cancels_its_command() {
 	let (_dir, root) = watched_dir();
@@ -2625,16 +2634,19 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 	};
 	let mut s = session_in(&root, &[]);
 	let cancel = CancellationToken::new();
+	let lifetime = crate::testkit::child::LIFETIME;
 	let command = format!(
-		"watchexec -r -e trigger -n -- /bin/sh -c 'echo $$ >> {}; exec sleep 30'",
-		pids.display()
+		"watchexec -r --stop-timeout {secs}s -e trigger -n -- /bin/sh -c 'echo $$ >> {pids}; exec \
+		 sleep {secs}'",
+		secs = lifetime.as_secs(),
+		pids = pids.display()
 	);
+	let guard = Instant::now() + lifetime;
 	let trigger = cancel.clone();
 	let probe = async {
-		let deadline = Instant::now() + Duration::from_secs(20);
 		let mut touched = Instant::now();
 		while started().len() < 2 {
-			assert!(Instant::now() < deadline, "started {:?}", started());
+			assert!(Instant::now() < guard, "started {:?}", started());
 			if !started().is_empty() && touched.elapsed() >= Duration::from_millis(500) {
 				std::fs::write(root.join("a.trigger"), "again\n").unwrap();
 				touched = Instant::now();
@@ -2650,9 +2662,8 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 		tokio::join!(run_with(&mut s, RunOptions::new(command), cancel), probe);
 	assert!(ran.cancelled, "status {} stderr {:?}", ran.status, ran.stderr);
 	assert!(replaced, "the first command {} was still running beside the second", pids[0]);
-	let gone = Instant::now();
 	while pids.iter().any(|&pid| alive(pid)) {
-		assert!(gone.elapsed() < Duration::from_secs(5), "a command of {pids:?} survived the cancel");
+		assert!(Instant::now() < guard, "a command of {pids:?} survived the cancel");
 		tokio::time::sleep(Duration::from_millis(20)).await;
 	}
 
@@ -2667,11 +2678,11 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 		log = log.display()
 	);
 	let trigger = cancel.clone();
+	let guard = Instant::now() + lifetime;
 	let probe = async {
-		let deadline = Instant::now() + Duration::from_secs(20);
 		let mut touched = Instant::now();
 		while !seen().contains("reloaded") {
-			assert!(Instant::now() < deadline, "saw {:?}", seen());
+			assert!(Instant::now() < guard, "saw {:?}", seen());
 			if seen().contains("ready") && touched.elapsed() >= Duration::from_millis(500) {
 				std::fs::write(root.join("b.trigger"), "again\n").unwrap();
 				touched = Instant::now();
