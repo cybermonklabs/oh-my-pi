@@ -1512,10 +1512,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * How often a store wait that still waits says so again (see {@link waitSaying}). Tests shorten it.
+	 * How long a store wait waits before it says it still waits (see {@link waitSaying}); each later time waits twice
+	 * as long as the time before, up to {@link storeWaitLogMaxIntervalMs}. Tests shorten it.
 	 * @internal
 	 */
 	static storeWaitLogIntervalMs = 10_000;
+
+	/**
+	 * The longest a store wait that still waits goes without saying so again (see {@link waitSaying}).
+	 * @internal
+	 */
+	static storeWaitLogMaxIntervalMs = 5 * 60_000;
 
 	/**
 	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
@@ -1590,7 +1597,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Wait until `work()` names nothing left. A wait says so when it starts, with what it drains (`subject`: the
 	 * path, or the session files) and what it waits for (`waitsFor`), and the paths that still hold a write; again,
-	 * as a warning, at every {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits; and how long it
+	 * as a warning, after {@link IndexedSessionStorage.storeWaitLogIntervalMs} and then after twice the gap before
+	 * each time, up to {@link IndexedSessionStorage.storeWaitLogMaxIntervalMs}, while it waits; and how long it
 	 * took, once it said so again. A wait that finds nothing to wait for says nothing. The store's own drain waits,
 	 * and a backend's (the SQL store's lease releases and blob land), say so through it, so a wait that holds a
 	 * session is in the log with what holds it.
@@ -1609,19 +1617,24 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 		logger.debug("Session store drain waits", state());
 		let said = false;
-		const timer = setInterval(() => {
-			said = true;
-			logger.warn("Session store drain still waiting", { ...state(), waitedMs: Date.now() - started });
-		}, IndexedSessionStorage.storeWaitLogIntervalMs);
-		// The wait never holds the process open by itself.
-		timer.unref?.();
+		let timer: NodeJS.Timeout | undefined;
+		const sayAfter = (delayMs: number) => {
+			timer = setTimeout(() => {
+				said = true;
+				logger.warn("Session store drain still waiting", { ...state(), waitedMs: Date.now() - started });
+				sayAfter(Math.min(delayMs * 2, IndexedSessionStorage.storeWaitLogMaxIntervalMs));
+			}, delayMs);
+			// The wait never holds the process open by itself.
+			timer.unref?.();
+		};
+		sayAfter(IndexedSessionStorage.storeWaitLogIntervalMs);
 		try {
 			while (pending.length > 0) {
 				await Promise.allSettled(pending);
 				pending = work();
 			}
 		} finally {
-			clearInterval(timer);
+			clearTimeout(timer);
 			if (said) logger.debug("Session store drain waited", { ...subject, waitsFor, waitedMs: Date.now() - started });
 		}
 	}
