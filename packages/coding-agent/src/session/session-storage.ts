@@ -492,6 +492,81 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	}
 }
 
+/**
+ * A write to `path` that may have committed, and whose outcome nothing settled in time: the store lost the write's
+ * connection after its transaction began (its `COMMIT` may have been sent), and either its bounded wait for the
+ * database to end that transaction did not see it end (the transaction still held its lock at the bound, or the
+ * wait itself failed), or the read-back after that wait did not answer by the same deadline (see
+ * {@link withinReadBackDeadline}). While that transaction is open, a read of `path` sees the state from before it, and
+ * the write can still commit after that read. So nothing reads `path` back to decide the write's outcome:
+ * `SessionManager` reports its persistence as indeterminate, and never takes the write's entries in as another
+ * writer's when they appear. `cause` is the write's own failure, so the write is still the refusal it was (an
+ * outage, say; see {@link isSessionStoreOutage}). The message says the outcome is unknown before it names the path:
+ * a notice cuts the message to one line, and a session path can fill that line.
+ */
+export class SessionWriteOutcomeUnknownError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: unknown) {
+		super(
+			`The outcome of a write to the session store is unknown: the write to ${path} lost its connection, and neither the store's wait for its transaction to end nor a read of it back settled it in time.`,
+			{ cause },
+		);
+		this.name = "SessionWriteOutcomeUnknownError";
+		this.path = path;
+	}
+}
+
+/** The deadline (a `performance.now()` time) by which the read-back of a failed write must end, by its error. */
+const readBackDeadlines = new WeakMap<object, number>();
+
+/**
+ * Give the read-back of the write that failed with `error` the store's `deadline`, a `performance.now()` time: a store
+ * that waited for a lost write's transaction (see {@link SessionWriteOutcomeUnknownError}) bounds that wait and the
+ * read-back after it with one deadline.
+ */
+export function setReadBackDeadline(error: unknown, deadline: number): void {
+	if (typeof error === "object" && error !== null) readBackDeadlines.set(error, deadline);
+}
+
+/**
+ * Run `read`, a read-back of `path` after the write that failed with `error`, within the deadline the store gave it
+ * (see {@link setReadBackDeadline}). At that deadline the caller stops waiting, and the write's outcome is unknown:
+ * {@link SessionWriteOutcomeUnknownError}, with `error` as its cause, is thrown. The clock when the read's answer
+ * arrives decides, not which of the answer and the timer runs first: an answer that arrives at or past the deadline
+ * is as late, and a read that rejects at or past the deadline is as late as a value that arrives then. The timer is
+ * armed once `read` returned its promise, for the time left then: the synchronous work `read` does before its first
+ * wait (hashing the body it compares, say) does not move the deadline. Past the deadline the read-back says nothing
+ * about the write: a refusal of the read is not a refusal of the write, so it cannot make a committed batch a
+ * definite loss, and no repair runs on it. A write with no deadline reads as before.
+ */
+export async function withinReadBackDeadline<T>(path: string, error: unknown, read: () => Promise<T>): Promise<T> {
+	const deadline = typeof error === "object" && error !== null ? readBackDeadlines.get(error) : undefined;
+	if (deadline === undefined) return read();
+	if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+	const work = read().then(
+		value => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			return value;
+		},
+		(err: unknown) => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			throw err;
+		},
+	);
+	work.catch(() => undefined);
+	const left = deadline - performance.now();
+	if (left <= 0) throw new SessionWriteOutcomeUnknownError(path, error);
+	const late = Promise.withResolvers<never>();
+	const timer = setTimeout(() => late.reject(new SessionWriteOutcomeUnknownError(path, error)), left);
+	timer.unref?.();
+	try {
+		return await Promise.race([work, late.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /** The process that holds a session's claim, as a waiting claimant is told. */
 export interface SessionClaimHolder {
 	host: string;
