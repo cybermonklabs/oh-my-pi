@@ -4701,11 +4701,11 @@ export class TurnRecovery {
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
-		const retryBudgetExhausted =
-			transportRetriesExhausted ||
+		const sessionRetriesExhausted =
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES ||
 			this.#keyCommandFailureStreak > KEY_COMMAND_MAX_RETRIES;
+		const retryBudgetExhausted = transportRetriesExhausted || sessionRetriesExhausted;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
@@ -4742,6 +4742,14 @@ export class TurnRecovery {
 					})
 				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		// `x-should-retry: false` on a rate limit that states its wait rules out a replay before that wait, not after
+		// it: with no other route to serve, the turn waits it out on its model, within the session's own budget.
+		const waitsOutStatedLimit =
+			transportRetriesExhausted &&
+			!sessionRetriesExhausted &&
+			message.errorStatus === 429 &&
+			!AIError.is(id, AIError.Flag.UsageLimit) &&
+			parsedRetryAfterMs !== undefined;
 		// Spread held wire retries across the whole backoff window.
 		const connectionHold = this.#holdsChainForConnectionRetry(message, id, retryBudgetExhausted);
 		let delayMs = staleOpenAIResponsesReplayError
@@ -5118,7 +5126,7 @@ export class TurnRecovery {
 			// hard-error or Fast-degrade consult the classifier would not retry, a
 			// wait past the fail-fast cap.
 			const sameModelRetryAvailable =
-				!retryBudgetExhausted &&
+				(!retryBudgetExhausted || waitsOutStatedLimit) &&
 				!classifierRefusal &&
 				!accountPolicyDenial &&
 				!((options?.fireworksFastFallback || options?.hardErrorFallback) && !this.isRetryableError(message)) &&
@@ -5167,7 +5175,7 @@ export class TurnRecovery {
 					// Under `retry.rateLimitWalksChain` a rate limit counts as no attempt:
 					// the retry re-hits the same cap, while a chain entry may sit under a
 					// different one.
-					sameModelRetry: sameModelRetryAvailable && !sourceRateLimited,
+					sameModelRetry: sameModelRetryAvailable && !sourceRateLimited && !waitsOutStatedLimit,
 					retriesFailedRoute: sameModelRetryAvailable,
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
@@ -5211,7 +5219,7 @@ export class TurnRecovery {
 			this.#retryAttempt = 1;
 			delayMs = 0;
 		} else if (retryBudgetExhausted) {
-			if (!switchedModel && !switchedCredential) {
+			if (!switchedModel && !switchedCredential && !waitsOutStatedLimit) {
 				const attempt = this.#retryAttempt - 1;
 				await this.#closeRetrySaga(
 					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
