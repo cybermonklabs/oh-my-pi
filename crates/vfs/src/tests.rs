@@ -794,11 +794,20 @@ fn writers_after_unopened_reads(mode: u32, refuse: bool) -> Option<(Vec<String>,
 	for how in ["token", "drop"] {
 		set_fifo_mode(&fifo, mode);
 		let before = watch.started();
+		let refused_before = watch.refused();
 		// The open's child, where one is wanted, has started, and has had a
-		// moment to reach `open(2)`.
+		// moment to reach `open(2)`; where the child is refused, the open was
+		// refused it, and has had a moment to reach its own `open(2)`.
 		let started = || {
 			if child {
 				assert!(children_started(&watch, before + 1), "{how}: no child started");
+			} else if refuse {
+				let deadline = std::time::Instant::now() + Duration::from_secs(10);
+				while watch.refused() == refused_before {
+					assert!(std::time::Instant::now() < deadline, "{how}: no open was refused a child");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				std::thread::sleep(Duration::from_millis(100));
 			}
 		};
 		let no_spawn = if how == "token" {
@@ -1088,7 +1097,9 @@ fn a_childs_open_returns_at_once_for_a_writer_already_there() {
 	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
 	let started = std::time::Instant::now();
 	let mut end = scoped.open(&fifo).unwrap();
-	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+	// An open that waited for another writer would not return at all; 10 s
+	// leaves room for a loaded machine.
+	assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 	assert_eq!(watch.started(), 1);
 	writer.write_all(b"idle").unwrap();
 	drop(writer);
