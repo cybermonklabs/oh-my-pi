@@ -1,0 +1,62 @@
+# The platform checks' macOS clippy list: the findings the release already has in the code that
+# macOS builds. When platform-checks is dispatched with the clippy input, the macOS head build
+# job lints each crate that input names and keeps the logs (.github/platform-checks/clippy.py on the
+# platform-checks branch), and the report job judges each crate against this file (clippy.py
+# judge_crate). A crate reads UNKNOWN first when what clippy linted cannot be read whole (the clippy
+# step did not reach it, no log, no units of it in the cargo metadata, an exit other than 0 or 101,
+# exit 101 with no finding of its own, a log line that is not a whole cargo message, a compiler
+# message the reader cannot place), even beside findings beyond this file; otherwise FAIL when a
+# finding goes beyond this file (a key it lacks, or more places than its count); otherwise UNKNOWN
+# when a unit was not linted or the control was not caught; otherwise KNOWN when it has findings,
+# each within this file, and PASS when it has none. A line with fewer places in the log is reported
+# as stale, with the line that replaces it (or "delete its line"), never as a failure, and not at
+# all when a unit was not linted or a log line was not read. With no file here, every crate reads
+# UNKNOWN and nothing is judged.
+#
+# One line a finding kind, the shape of .github/sami-checks/clippy-baseline.txt (the Linux row's
+# list): crate<TAB>file<TAB>code<TAB>count<TAB>message. The code is the diagnostic's code.code from
+# `cargo clippy --message-format=json` (a clippy or rustc lint); the message is the diagnostic's
+# message as given, with no line or column; the count is the number of distinct places (file, line,
+# column of each diagnostic's first primary span) with that code and message. A compile error is
+# never a line here. A crate with no line has no known finding.
+#
+# To regenerate it from a release: dispatch platform-checks (--ref platform-checks) on the release
+# commit with platforms=macos, crates=omp-vcs (the test input; its default, pi-shell, is no package
+# of this tree) and clippy=omp-shell,omp-vcs,omp-vfs,omp-xfs,omp-builtins,omp-natives (the Linux
+# row's six crates), and download that run's pc-report artifact. Its clippy-lines-macos.txt holds a
+# line for each finding the reader read and placed in each crate linted whole (a log line not read
+# is named in a comment, and its findings are missing). For a crate not linted whole it holds a
+# comment that says why and, with a valid list in the tree, this file's lines for it, unchanged.
+# With no valid list in the tree, the lines are against an empty list (platform-checks f900a697 and
+# later; before it, the file was empty). The file is empty when the run left no usable clippy
+# record (none, or one of another commit, platform or attempt) or cargo metadata failed: then keep
+# this file as it is and run again. Drop the lines of findings being fixed, keep this header, and
+# commit.
+#
+# From platform-checks run 52969713066 on b40e2c62 (the series head when it was dispatched; its
+# crates/, Cargo files and .github/platform-checks equal those of this file's parent), rustc and
+# clippy nightly-2026-12-14 (a27f10be2). The lines are that run's clippy-lines-macos.txt (equal to
+# clippy.py judge macos, platform-checks c58054df, over its pc-build-macos-head-a1/clippy folder).
+# Each of the six crates was linted whole (exit 0, no unit left unlinted); omp-vcs and omp-xfs had
+# no finding.
+omp-shell	crates/shell/src/bash/engine.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-shell	crates/shell/src/bash/mod.rs	unused_imports	1	unused import: `crate::bash::vm::input_tally`
+omp-shell	crates/shell/src/sys/mod.rs	clippy::trivially_copy_pass_by_ref	1	this argument (4 byte) is passed by reference, but would be more efficient if passed by value (limit: 8 byte)
+omp-shell	crates/shell/src/sys/pump/os.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-shell	crates/shell/src/sys/ready.rs	clippy::redundant_closure	1	redundant closure
+omp-shell	crates/shell/src/sys/spawn/unix.rs	clippy::drop_non_drop	1	call to `std::mem::drop` with a value that does not implement `Drop`. Dropping such a type only extends its contained lifetimes
+omp-shell	crates/shell/src/sys/spawn/unix/tests.rs	unused_imports	1	unused import: `SpawnChanges`
+omp-shell	crates/shell/tests/pty_support/ownership.rs	clippy::struct_field_names	1	all fields have the same prefix: `p`
+omp-shell	crates/shell/tests/pty_support/still.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-vfs	crates/vfs/src/fifo.rs	dead_code	1	function `watchers` is never used
+omp-vfs	crates/vfs/src/fifo.rs	dead_code	1	variant `Private` is never constructed
+omp-builtins	crates/builtins/src/host.rs	unused_imports	1	unused import: `fault_at`
+omp-natives	crates/natives/src/desktop/control.rs	clippy::no_effect_underscore_binding	1	binding to `_` prefixed variable with no side-effect
+omp-natives	crates/natives/src/desktop/macos/applications.rs	clippy::single_option_map	1	`fn` that only maps over argument
+omp-natives	crates/natives/src/desktop/macos/date.rs	clippy::suboptimal_flops	1	multiply and add expressions may be calculated more efficiently and accurately
+omp-natives	crates/natives/src/desktop/macos/release_guard.rs	clippy::semicolon_if_nothing_returned	1	consider adding a `;` to the last statement for consistent formatting
+omp-natives	crates/natives/src/desktop/macos/skylight.rs	clippy::unchecked_time_subtraction	1	unchecked subtraction of a `Duration`
+omp-natives	crates/natives/src/file_lock/unix.rs	clippy::items_after_test_module	1	items after a test module
+omp-natives	crates/natives/src/fs_publication.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-natives	crates/natives/src/shell/change_privacy.rs	clippy::unused_self	1	unused `self` argument
+omp-natives	crates/natives/src/shell/change_privacy.rs	dead_code	1	function `is_credential_file_name` is never used
