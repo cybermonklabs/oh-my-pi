@@ -772,7 +772,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			}
 			ctx.store_record(
 				KeyBuf::CmdHash(name.into()),
-				Some(Record::CmdHash { path: path.into(), hits: Record::CMD_PINNED }),
+				Some(Record::CmdHash { path: path.into(), hits: 0 }),
 			);
 			if ops.isset(b'v') {
 				print_cmd(ctx, name, path, true, 0, &mut out)?;
