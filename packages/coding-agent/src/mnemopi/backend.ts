@@ -1,5 +1,6 @@
 import { rm } from "node:fs/promises";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
@@ -606,8 +607,12 @@ async function resolveMnemopiProviderOptions(
 						: undefined,
 			};
 
+			// After OpenAI refuses the memory text with `cyber_policy`, this call's walk skips its other OpenAI and
+			// unknown-family models (`refusal-walk.ts`).
+			const walk = new RefusalWalk();
 			for (const { model, thinkingLevel } of resolveCandidates()) {
 				if (signal?.aborted) return null;
+				if (walk.skips(model)) continue;
 				if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
 				try {
 					if (model.api === "local-inference") {
@@ -677,6 +682,7 @@ async function resolveMnemopiProviderOptions(
 					);
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {
+						walk.note(model, message);
 						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
 							provider: model.provider,
 							model: model.id,
@@ -694,6 +700,7 @@ async function resolveMnemopiProviderOptions(
 						.trim();
 				} catch (error) {
 					if (signal?.aborted) return null;
+					walk.note(model, error);
 					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
 						provider: model.provider,
 						model: model.id,

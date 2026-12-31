@@ -15,6 +15,7 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -391,6 +392,9 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// After OpenAI refuses the title request with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family models (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
 	for (const model of models) {
 		const modelName = `${model.provider}/${model.id}`;
@@ -408,6 +412,13 @@ async function generateTitleOnlineWithModels(
 				reason: "aborted",
 			});
 			return null;
+		}
+		if (walk.skips(model)) {
+			logger.debug("title-generator: skipped after a cyber_policy refusal", {
+				...modelContext,
+				reason: "refused-content",
+			});
+			continue;
 		}
 
 		try {
@@ -491,6 +502,7 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
@@ -534,6 +546,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",

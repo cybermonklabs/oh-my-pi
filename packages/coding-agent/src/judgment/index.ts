@@ -53,6 +53,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
@@ -693,10 +694,14 @@ export class ChainJudge implements Judge {
 		// to an implicit (priority-default or session) candidate.
 		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
+		// After OpenAI refuses the judgment with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family candidates (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
 		for (const [index, candidate] of candidates.entries()) {
 			if (signal?.aborted) {
 				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 			}
+			if (walk.skips(candidate.model)) continue;
 			if (timedOutBefore && !candidate.explicit) continue;
 			const configuredFallbackRemains = index < lastExplicitIndex;
 			const identity = formatModelStringWithRouting(candidate.model);
@@ -742,6 +747,7 @@ export class ChainJudge implements Judge {
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;
+				walk.note(candidate.model, error);
 				const rejected = rejectionOf(error, candidate.model);
 				if (rejected) {
 					const fresh = !rejections.has(identity);

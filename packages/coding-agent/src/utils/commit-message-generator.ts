@@ -5,6 +5,7 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 
@@ -107,8 +108,12 @@ export async function generateCommitMessage(
 		return null;
 	}
 	const userMessage = `<diff>\n${truncatedDiff}\n</diff>`;
+	// After OpenAI refuses the diff with `cyber_policy`, this request's walk skips its other OpenAI and unknown-family
+	// candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
 	for (const candidate of candidates) {
+		if (walk.skips(candidate.model)) continue;
 		const apiKey = await registry.getApiKey(candidate.model, sessionId);
 		if (!apiKey) continue;
 
@@ -139,6 +144,7 @@ export async function generateCommitMessage(
 			);
 
 			if (response.stopReason === "error") {
+				walk.note(candidate.model, response);
 				logger.debug("commit-msg-generator: error", { model: candidate.model.id, error: response.errorMessage });
 				continue;
 			}
@@ -156,6 +162,7 @@ export async function generateCommitMessage(
 			logger.debug("commit-msg-generator: generated", { model: candidate.model.id, msg });
 			return msg;
 		} catch (err) {
+			walk.note(candidate.model, err);
 			logger.debug("commit-msg-generator: error", {
 				model: candidate.model.id,
 				error: err instanceof Error ? err.message : String(err),

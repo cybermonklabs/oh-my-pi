@@ -1,0 +1,426 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { releaseCompletionHandles, runEvalCompletion } from "@oh-my-pi/pi-coding-agent/eval/completion-bridge";
+import { runEvalStatus, runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { generateCommitMessage } from "@oh-my-pi/pi-coding-agent/utils/commit-message-generator";
+import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
+import * as searchProvider from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
+import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+
+/**
+ * A text that OpenAI refused with `cyber_policy` goes to no second OpenAI model in the side requests that walk a
+ * model list of their own: judgments, `completion()` in eval, web search, titles, commit messages and memory
+ * completions. Each walks past the other OpenAI models (`refusal-walk.ts`) and still asks a model of another family;
+ * with none left, the refusal is the result. Control: an ordinary failure still walks to the next OpenAI model.
+ * Synthetic refusals, fake keys and stubbed model calls only.
+ */
+
+function bundled(provider: string, id: string): Model<Api> {
+	const model = getBundledModel(provider as never, id);
+	if (!model) throw new Error(`Expected bundled model ${provider}/${id}`);
+	return model;
+}
+
+/** Two OpenAI models on two providers, and Claude. */
+const OPENAI = bundled("openai", "gpt-6.1-sol");
+const CODEX = bundled("openai-codex", "gpt-6-luna");
+const CLAUDE = bundled("anthropic", "claude-sonnet-4-6");
+const ref = (model: Model<Api>) => `${model.provider}/${model.id}`;
+
+/** A failed reply as `finalize` leaves OpenAI's refusal: the code in a code position. */
+const REFUSAL = "400 This content was flagged for possible cybersecurity risk. (code=cyber_policy)";
+/** A failure that judges nothing about the content. */
+const ORDINARY = "400 Invalid request: unsupported parameter";
+
+type Outcome = "refuse" | "throw-refusal" | "fail" | "answer";
+
+function message(model: Model<Api>, text: string, errorMessage?: string): AssistantMessage {
+	return {
+		role: "assistant",
+		content: errorMessage ? [] : [{ type: "text", text }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 3,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 4,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: errorMessage ? "error" : "stop",
+		...(errorMessage ? { errorStatus: 400, errorMessage } : {}),
+		timestamp: Date.now(),
+	};
+}
+
+/**
+ * Stubs `completeSimple`: `outcomeOf(model)` picks each reply; an answer is `text`. Returns the `provider/id` of every
+ * model asked, in order.
+ */
+function stubModels(outcomeOf: (model: Model<Api>) => Outcome, text: string): string[] {
+	const asked: string[] = [];
+	vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+		asked.push(ref(model));
+		switch (outcomeOf(model)) {
+			case "refuse":
+				return message(model, "", REFUSAL);
+			case "throw-refusal":
+				throw new Error(REFUSAL);
+			case "fail":
+				return message(model, "", ORDINARY);
+			case "answer":
+				return message(model, text);
+		}
+	});
+	return asked;
+}
+
+/** Both OpenAI models fail with `first`; Claude answers. */
+const openAiThen = (first: Outcome) => (model: Model<Api>) => (model.provider === CLAUDE.provider ? "answer" : first);
+/** The control: the first OpenAI model fails for a reason that judges nothing; every other model answers. */
+const firstFailsOrdinarily = (model: Model<Api>): Outcome => (ref(model) === ref(OPENAI) ? "fail" : "answer");
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+describe("judgment chain", () => {
+	function judge(chain: Model<Api>[]) {
+		const authStorage = createInMemoryAuthStorage();
+		for (const model of chain) authStorage.keys.setRuntime(model.provider, "test-key");
+		const registry = new ModelRegistry(authStorage, "/nonexistent/refusal-walk-models.yml");
+		vi.spyOn(registry, "getAvailable").mockReturnValue([...chain]);
+		const settings = Settings.isolated({
+			modelRoles: { judge: ref(chain[0]!) },
+			"retry.fallbackChains": { judge: chain.slice(1).map(ref) },
+		});
+		const request = {
+			state: "rename a local",
+			questions: { level: { type: "choice" as const, instructions: "Pick.", criteria: { low: "a", high: "b" } } },
+		};
+		return () => new ChainJudge({ settings, registry, purpose: "test" }).judge(request);
+	}
+
+	it("walks past the second OpenAI judge to Claude after a cyber_policy refusal", async () => {
+		const asked = stubModels(openAiThen("refuse"), "level: low");
+		const result = await judge([OPENAI, CODEX, CLAUDE])();
+		expect(result.answers.level.choice).toBe("low");
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("ends the judgment with the refusal when only OpenAI judges are left", async () => {
+		const asked = stubModels(openAiThen("throw-refusal"), "level: low");
+		await expect(judge([OPENAI, CODEX])()).rejects.toThrow("cyber_policy");
+		expect(asked).toEqual([ref(OPENAI)]);
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI judge", async () => {
+		const asked = stubModels(firstFailsOrdinarily, "level: low");
+		expect((await judge([OPENAI, CODEX])()).answers.level.choice).toBe("low");
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
+
+describe("completion() in eval", () => {
+	afterEach(() => {
+		releaseCompletionHandles("Main");
+	});
+
+	function session(chain: Model<Api>[]): ToolSession {
+		const settings = Settings.isolated({
+			"task.isolation.enabled": false,
+			modelRoles: { smol: ref(chain[0]!) },
+			"retry.fallbackChains": { smol: chain.slice(1).map(ref) },
+		});
+		const apiKey = async () => "test-key";
+		const modelRegistry = {
+			getAvailable: () => chain,
+			getAvailableForProviders: (providers: ReadonlySet<string>) =>
+				chain.filter(model => providers.has(model.provider)),
+			find: (provider: string, id: string) => chain.find(model => model.provider === provider && model.id === id),
+			getApiKey: apiKey,
+			resolver: () => apiKey,
+		} as unknown as ModelRegistry;
+		return {
+			cwd: process.cwd(),
+			settings,
+			modelRegistry,
+			getActiveModelString: () => ref(chain[0]!),
+		} as unknown as ToolSession;
+	}
+
+	async function complete(chain: Model<Api>[]) {
+		const target = session(chain);
+		const { id } = await runEvalCompletion({ prompt: "q", model: "smol" }, { session: target });
+		const waited = await runEvalWait({ items: [{ kind: "completion", id }] }, { session: target });
+		const attempts = runEvalStatus({ item: { kind: "completion", id } }, { session: target }).attempts ?? [];
+		return { snapshot: waited.items[0], attempted: attempts.map(attempt => attempt.model) };
+	}
+
+	it("walks past the second OpenAI model to Claude after a cyber_policy refusal", async () => {
+		const asked = stubModels(openAiThen("refuse"), "answered on Claude");
+		const { snapshot, attempted } = await complete([OPENAI, CODEX, CLAUDE]);
+		expect(snapshot).toMatchObject({ status: "completed", text: "answered on Claude" });
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+		expect(attempted).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("fails with the refusal when only OpenAI models are left", async () => {
+		const asked = stubModels(openAiThen("throw-refusal"), "unused");
+		const { snapshot } = await complete([OPENAI, CODEX]);
+		expect(snapshot).toMatchObject({ status: "failed", error: expect.stringContaining("cyber_policy") });
+		expect(asked).toEqual([ref(OPENAI)]);
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI model", async () => {
+		const asked = stubModels(firstFailsOrdinarily, "answered on Codex");
+		const { snapshot } = await complete([OPENAI, CODEX]);
+		expect(snapshot).toMatchObject({ status: "completed", text: "answered on Codex" });
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
+
+describe("web search", () => {
+	let authStorage: AuthStorage;
+
+	beforeEach(async () => {
+		await Settings.init({ inMemory: true });
+		authStorage = createInMemoryAuthStorage();
+		for (const provider of ["openai", "openai-codex", "anthropic"]) authStorage.keys.setRuntime(provider, "test-key");
+	});
+
+	afterEach(() => {
+		resetSettingsForTest();
+		authStorage.close();
+	});
+
+	/** Grounded search on every model: OpenAI's models fail with `failure`, Claude answers. */
+	async function search(chain: Model<Api>[], failure: Error) {
+		const asked: string[] = [];
+		const grounded: searchProvider.SearchProvider = {
+			id: "anthropic",
+			label: "Grounded",
+			isAvailable: () => true,
+			isExplicitlyAvailable: () => true,
+			isKeyless: () => false,
+			search: async (params: SearchParams): Promise<SearchResponse> => {
+				asked.push(ref(params.model));
+				if (params.model.provider !== "anthropic") throw failure;
+				return { provider: "anthropic", sources: [{ title: "Found", url: "https://example.test/found" }] };
+			},
+		};
+		vi.spyOn(searchProvider, "getGroundedSearchProvider").mockResolvedValue(grounded);
+		vi.spyOn(searchProvider, "getSearchProvider").mockResolvedValue(grounded);
+		const settings = Settings.isolated({
+			modelRoles: { web: ref(chain[0]!) },
+			"retry.fallbackChains": { web: chain.slice(1).map(ref) },
+		});
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		const result = await runSearchQuery({ query: "anything" }, { authStorage, modelRegistry, settings });
+		return { asked, text: result.content.map(block => block.text).join("\n") };
+	}
+
+	// The wording OpenAI's grounded search gives a 400 (`providers/openai.ts`).
+	const refusal = () =>
+		new SearchProviderError(
+			"openai",
+			"OpenAI Responses API rejected the request (400): type=invalid_request_error, code=cyber_policy",
+			400,
+		);
+
+	it("walks past the second OpenAI-grounded search to Claude after a cyber_policy refusal", async () => {
+		const { asked, text } = await search([OPENAI, CODEX, CLAUDE], refusal());
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+		expect(text).toContain("https://example.test/found");
+	});
+
+	it("ends the search with the refusal when only OpenAI-grounded searches are left", async () => {
+		const { asked, text } = await search([OPENAI, CODEX], refusal());
+		expect(asked).toEqual([ref(OPENAI)]);
+		expect(text).toContain("cyber_policy");
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI-grounded search", async () => {
+		const { asked } = await search([OPENAI, CODEX], new SearchProviderError("openai", ORDINARY, 400));
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
+
+describe("session titles", () => {
+	function title(chain: Model<Api>[]) {
+		const registry = {
+			getAvailable: () => chain,
+			getApiKey: async () => "test-key",
+			getApiKeyForProvider: async () => "test-key",
+			authStorage: { rotateSessionCredential: async () => false },
+			resolver: () => async () => "test-key",
+		} as never;
+		const settings = Settings.isolated({
+			modelRoles: { tiny: ref(chain[0]!) },
+			"retry.modelFallback": true,
+			"retry.fallbackChains": { [ref(chain[0]!)]: chain.slice(1).map(ref) },
+		});
+		return generateSessionTitle("Investigate the resolver errors", registry, settings);
+	}
+
+	it("walks past the second OpenAI model to Claude after a cyber_policy refusal", async () => {
+		const asked = stubModels(openAiThen("refuse"), "<title>Resolver Errors</title>");
+		expect(await title([OPENAI, CODEX, CLAUDE])).toBe("Resolver Errors");
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("leaves the session untitled when only OpenAI models are left", async () => {
+		const asked = stubModels(openAiThen("throw-refusal"), "<title>Resolver Errors</title>");
+		expect(await title([OPENAI, CODEX])).toBeNull();
+		expect(asked).toEqual([ref(OPENAI)]);
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI model", async () => {
+		const asked = stubModels(firstFailsOrdinarily, "<title>Resolver Errors</title>");
+		expect(await title([OPENAI, CODEX])).toBe("Resolver Errors");
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
+
+describe("commit messages", () => {
+	function commitMessage(chain: Model<Api>[]) {
+		const registry = {
+			getAvailable: () => chain,
+			getApiKey: async () => "test-key",
+			resolver: () => async () => "test-key",
+		} as never;
+		const settings = Settings.isolated({ modelRoles: { smol: ref(chain[0]!) } });
+		return generateCommitMessage("diff --git a/x b/x\n+change\n", registry, settings);
+	}
+
+	it("walks past the second OpenAI model to Claude after a cyber_policy refusal", async () => {
+		const asked = stubModels(openAiThen("refuse"), "fix scope handling");
+		expect(await commitMessage([OPENAI, CODEX, CLAUDE])).toBe("fix scope handling");
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("gives no message when only OpenAI models are left", async () => {
+		const asked = stubModels(openAiThen("throw-refusal"), "fix scope handling");
+		expect(await commitMessage([OPENAI, CODEX])).toBeNull();
+		expect(asked).toEqual([ref(OPENAI)]);
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI model", async () => {
+		const asked = stubModels(firstFailsOrdinarily, "fix scope handling");
+		expect(await commitMessage([OPENAI, CODEX])).toBe("fix scope handling");
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
+
+describe("memory completions", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+	let session: AgentSession | undefined;
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("@refusal-walk-memory-");
+		authStorage = createInMemoryAuthStorage();
+	});
+
+	afterEach(async () => {
+		await session?.dispose();
+		session = undefined;
+		resetMemoryForTests();
+		authStorage.close();
+		AgentStorage.close();
+		tempDir.removeSync();
+	});
+
+	/** The managed memory completion over `chain`: the memory role and its fallbacks. */
+	async function memoryCompletion(chain: Model<Api>[]) {
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"memory.backend": "mnemopi",
+			"mnemopi.noEmbeddings": true,
+			"mnemopi.llmMode": "smol",
+			"mnemopi.autoRetain": false,
+			modelRoles: { memory: ref(chain[0]!) },
+			"retry.fallbackChains": { memory: chain.slice(1).map(ref) },
+		});
+		const model = buildModel({
+			id: "mock",
+			name: "mock",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://example.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 2048,
+		});
+		for (const candidate of [model, ...chain]) authStorage.keys.setRuntime(candidate.provider, "test-key");
+		session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["initial"], tools: [] },
+				streamFn: createMockModel({ responses: [{ content: ["ok"] }] }).stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			memoryAgentDir: tempDir.path(),
+			memoryTaskDepth: 0,
+			createMemoryTools: async () => [],
+			toolRegistry: new Map(),
+			builtInToolNames: [],
+			rebuildSystemPrompt: async () => ({ systemPrompt: ["memory"] }),
+		});
+		spyOn(session.modelRegistry, "getAvailable").mockReturnValue(chain);
+		spyOn(session.modelRegistry, "getApiKeyForProvider").mockResolvedValue(undefined);
+		await session.applyMemoryBackend();
+		const llm = getMnemopiSessionState(session)!.config.providerOptions.llm;
+		const complete = typeof llm === "function" ? llm : llm && "complete" in llm ? llm.complete : undefined;
+		if (!complete) throw new Error("Expected the managed memory completion");
+		return complete;
+	}
+
+	it("walks past the second OpenAI model to Claude after a cyber_policy refusal", async () => {
+		const asked = stubModels(openAiThen("refuse"), "Sam works at Globex.");
+		const complete = await memoryCompletion([OPENAI, CODEX, CLAUDE]);
+		expect(await complete("Remember Sam's employer.")).toBe("Sam works at Globex.");
+		expect(asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("gives no completion when only OpenAI models are left", async () => {
+		const asked = stubModels(openAiThen("throw-refusal"), "Sam works at Globex.");
+		const complete = await memoryCompletion([OPENAI, CODEX]);
+		expect(await complete("Remember Sam's employer.")).toBeNull();
+		expect(asked).toEqual([ref(OPENAI)]);
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI model", async () => {
+		const asked = stubModels(firstFailsOrdinarily, "Sam works at Globex.");
+		const complete = await memoryCompletion([OPENAI, CODEX]);
+		expect(await complete("Remember Sam's employer.")).toBe("Sam works at Globex.");
+		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
