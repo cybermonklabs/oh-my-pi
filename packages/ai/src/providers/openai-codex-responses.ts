@@ -164,9 +164,9 @@ import {
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
-	hasExecutableIncompleteResponsesToolCalls,
 	hasResponsesVideoItems,
 	mapOpenAIResponsesStopReason,
+	markIncompleteResponsesCall,
 	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
@@ -176,6 +176,7 @@ import {
 	promoteResponsesToolUseStopReason,
 	type ResponsesCacheWriteTtlDetails,
 	type ResponsesVideoCallIds,
+	settleCutResponsesToolCalls,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 	computerCallStreamingBlock,
@@ -836,8 +837,6 @@ class CodexStreamRuntime {
 	 * `length`.
 	 */
 	keysDisagree = false;
-	/** A call's item ended `incomplete`: the output limit cut the call. */
-	callCut = false;
 	/**
 	 * Most recently added open item for events that omit both `item_id` and
 	 * `output_index`. Always tracks the latest `output_item.added`, including
@@ -890,7 +889,6 @@ class CodexStreamRuntime {
 		this.pendingSummaryDeltas.clear();
 		this.closedToolCallKeys.clear();
 		this.keysDisagree = false;
-		this.callCut = false;
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -2796,7 +2794,7 @@ class CodexStreamProcessor {
 			runtime.closeOpenItem(entry);
 			for (const key of [itemId, callId]) if (key) runtime.closedToolCallKeys.add(key);
 			runtime.canSafelyReplayWebsocketOverSse = false;
-			if ("status" in item && item.status === "incomplete") runtime.callCut = true;
+			markIncompleteResponsesCall(item, toolCall, block?.type === "toolCall" ? block : undefined);
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
 		};
 
@@ -2986,10 +2984,9 @@ class CodexStreamProcessor {
 		}
 
 		const shouldPromoteIncompleteToolUse =
-			!runtime.callCut &&
 			status === "incomplete" &&
 			incompleteReason === "max_output_tokens" &&
-			hasExecutableIncompleteResponsesToolCalls(output);
+			settleCutResponsesToolCalls(output, response && "output" in response ? response.output : undefined);
 		finalizePendingResponsesToolCalls(output);
 
 		calculateCost(model, output.usage, output.timestamp);
