@@ -94,7 +94,7 @@ interface FakeServer {
 	plantedType?: { table: string; column: string; type: string };
 	/** Objects on the tables the integrity check reads, as `{ kind, name }` rows. */
 	plantedObjects?: Array<{ kind: string; name: string }>;
-	/** The session paths the session table holds, as its index load reads them. */
+	/** The session paths the session table holds, as its index load and a directory delete's row lock read them. */
 	indexed?: string[];
 	/** What holds the lease index's name, as the store's probe of that name reads it. */
 	holderName?: { oid: string; kind: string; name: string; on_table: string | null };
@@ -200,23 +200,44 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
 			return (server.indexed ?? []).map(path => ({ path, mtime_ms: 1, byte_len: 0 }));
 		}
+		// A row lock that reads a directory's range beside the paths it names: those paths, and every indexed path under
+		// the directory (its value that ends with the separator), as the server's range read finds them. A directory
+		// delete names no path under its directory, so only the range brings it the rows it deletes there.
 		if (sql.startsWith("SELECT path FROM") && sql.includes(" OR (")) {
-			return (values ?? [])
-				.filter(value => typeof value === "string" && value.endsWith(".jsonl"))
+			const strings = (values ?? []).filter((value): value is string => typeof value === "string");
+			const dir = sql.includes(' COLLATE "C" >= ') ? strings.find(value => value.endsWith("/")) : undefined;
+			const under = dir === undefined ? [] : (server.indexed ?? []).filter(path => path.startsWith(dir));
+			return [...new Set([...strings.filter(value => value.endsWith(".jsonl")), ...under])]
+				.sort()
 				.map(path => ({ path }));
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
 		if (sql.startsWith("SELECT byte_len FROM")) return [{ byte_len: server.sizes?.[String(values?.[0])] ?? 0 }];
-		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns.
+		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns:
+		// an empty session, whose row holds none of any window, as its size and its counts say.
 		const untitled = { title: null, title_source: null, title_updated_at: null };
+		// Each row also says the path it is stored under: the one text value the read binds.
+		const path = (values ?? []).find(value => typeof value === "string");
 		if (/^SELECT 0 AS kind, 0 AS start_offset, content\b/.test(sql)) {
-			return [{ kind: 0, start_offset: 0, content: "", ...untitled }];
+			return [{ kind: 0, start_offset: 0, content: "", byte_len: 0, ...untitled, path }];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE")) {
-			return [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...untitled }];
+			return [
+				{
+					kind: 0,
+					start_offset: 0,
+					head: new Uint8Array(),
+					tail: new Uint8Array(),
+					head_want: 0,
+					tail_want: 0,
+					byte_len: 0,
+					...untitled,
+					path,
+				},
+			];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len")) {
-			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), ...untitled }];
+			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), want: 0, ...untitled, path }];
 		}
 		// An append: values path, the expected size (null for no check), mtime, then the bytes' length. The row grows
 		// from the size the check expected, or else from the size the table holds.
@@ -361,6 +382,8 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT path FROM/,
 			/^SELECT byte_len FROM/,
 			/ON CONFLICT \(path\) DO NOTHING RETURNING path$/,
+			// The directory delete's delete of the rows its lock found under the directory, with their parts, so that the
+			// checks below see it: sent only when the fake answers that lock with a row under the directory.
 			/^WITH gone AS \(DELETE FROM/,
 			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
 		];

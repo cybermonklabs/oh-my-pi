@@ -177,9 +177,10 @@ const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE pat
 const STAGED_BYTES =
 	/^SELECT octet_length\(content\) AS len FROM "public"\.omp_session_files_parts WHERE path = \$1 FOR UPDATE$/;
 const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
-const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
+const CHUNKS_START = /^SELECT byte_len, octet_length\(convert_to\(content, 'UTF8'\)\) AS content_len, /;
+/** A page of parts: the parts from `next`, kept while the running count of the bytes the page returns is in its bound. */
 const CHUNKS_PAGE =
-	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+	/^SELECT start_offset, content, path FROM \(SELECT start_offset, content, path, sum\(.+ FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
@@ -332,6 +333,16 @@ function serverMessage(sqlstate: string, connection: number): string {
 	return `the fake server refused with ${sqlstate} on connection ${connection}`;
 }
 
+/**
+ * What a repair warning says of a client error: the error's codes alone. The client's own text, which here names the
+ * connection (as a server's names the table and the role), reaches no warning.
+ */
+function heldMessage(sqlstate: string): string {
+	return sqlstate === CONNECTION_CLOSED
+		? `SQL client error ${CONNECTION_CLOSED}`
+		: `SQL client error ERR_POSTGRES_SERVER_ERROR ${sqlstate}`;
+}
+
 /** A server's error, as Bun reports it. */
 function serverError(sqlstate: string, connection: number): Error {
 	return Object.assign(new Error(serverMessage(sqlstate, connection)), {
@@ -482,13 +493,35 @@ function answer(
 	// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns.
 	const untitled = { title: null, title_source: null, title_updated_at: null };
 	if (FULL_READ.test(sql)) {
-		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...untitled }]);
+		// The session's bytes are one part at offset 0, none in the row: the row's own size comes with it, the rows
+		// hold that many bytes between them, and each says the path it is stored under.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([
+			{ kind: 0, start_offset: 0, content: "", byte_len: size, ...untitled, path: session },
+			...(size > 0
+				? [{ kind: 1, start_offset: 0, content: "x".repeat(size), byte_len: null, ...untitled, path: session }]
+				: []),
+		]);
 	}
 	if (SLICES.test(sql)) {
 		return reply(
 			session === undefined
 				? []
-				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...untitled }],
+				: [
+						{
+							kind: 0,
+							start_offset: 0,
+							head: new Uint8Array(),
+							tail: new Uint8Array(),
+							// The row holds none of either window, as its empty projections say, of a file of its size.
+							head_want: 0,
+							tail_want: 0,
+							byte_len: server.sessions.get(session) ?? 0,
+							...untitled,
+							path: session,
+						},
+					],
 		);
 	}
 	if (WINDOW_READ.test(sql)) {
@@ -501,13 +534,27 @@ function answer(
 							start_offset: 0,
 							byte_len: server.sessions.get(session),
 							bytes: new Uint8Array(),
+							// The row holds none of the window, as its empty projection says.
+							want: 0,
 							...untitled,
+							path: session,
 						},
 					],
 		);
 	}
-	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`)) {
-		return reply(strings.filter(path => server.sessions.has(path)).map(path => ({ path })));
+	// A row lock: the rows of the paths it names and, with a directory's range, every row under that directory (its
+	// value that ends with the separator), as the scoped load above. A directory delete names no path under it.
+	if (
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`) ||
+		sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE (`)
+	) {
+		const dir = sql.includes(' COLLATE "C" >= ') ? strings.find(value => value.endsWith("/")) : undefined;
+		return reply(
+			[...server.sessions.keys()]
+				.filter(path => strings.includes(path) || (dir !== undefined && path.startsWith(dir)))
+				.sort()
+				.map(path => ({ path })),
+		);
 	}
 	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path = `)) {
 		return reply(session === undefined ? [] : [{ path: session }]);
@@ -517,7 +564,8 @@ function answer(
 		return reply(size === undefined ? [] : [{ byte_len: size }]);
 	}
 	if (CHUNKS_START.test(sql)) {
-		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row.
+		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row. Its row, and
+		// beside it its first part's, each with its kind and its path, as the statement projects them.
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
@@ -527,13 +575,18 @@ function answer(
 				head: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
+				kind: 0,
+				path: session,
 			},
+			...(size > 0 ? [{ kind: 1, path: session }] : []),
 		]);
 	}
 	if (CHUNKS_PAGE.test(sql)) {
 		// A page from `next` (the second value): the session's one part when the page starts at it.
 		const size = server.sessions.get(first) ?? 0;
-		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
+		return reply(
+			size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size), path: first }] : [],
+		);
 	}
 	if (INSERT_PART.test(sql)) {
 		// Values path, offset, content.
@@ -998,15 +1051,10 @@ async function openOnFake(server: Partial<FakeServer> = {}, options: Partial<Sql
 /**
  * A title update whose first connection fails as `script` says: that
  * connection received `sent` and was closed, with no ROLLBACK; one warning
- * names the failure as `sqlstate` and `message`; a second connection ran the
- * update.
+ * names the failure as `sqlstate`, by its codes alone ({@link heldMessage}); a
+ * second connection ran the update.
  */
-async function expectOneRepair(
-	script: ConnectionScript,
-	sent: string[],
-	sqlstate: string,
-	message: (connection: number) => string,
-): Promise<void> {
+async function expectOneRepair(script: ConnectionScript, sent: string[], sqlstate: string): Promise<void> {
 	const repairs = watchRepairs();
 	const { fake, storage, from } = await openOnFake();
 	fake.script(script);
@@ -1016,7 +1064,7 @@ async function expectOneRepair(
 	expect(sqls(repairless)).toEqual(sent);
 	expect(ends(repairless)).toEqual({ releases: 0, closes: 1 });
 	expect(repairs()).toEqual([
-		{ operation: "updateSessionTitle", sqlstate, message: message(repairless?.number ?? 0), attempt: 1 },
+		{ operation: "updateSessionTitle", sqlstate, message: heldMessage(sqlstate), attempt: 1 },
 	]);
 	expect(sqls(next)).toEqual(TITLE_TRANSACTION);
 	expect(ends(next)).toEqual({ releases: 1, closes: 0 });
@@ -1052,24 +1100,16 @@ describe("the transaction runner's state table", () => {
 	});
 
 	it("2. opening, the opening is refused with any SQLSTATE: no ROLLBACK, close(), one warning, a new reserve()", () =>
-		expectOneRepair({ opening: { sqlstate: "42704" } }, [WRITE_OPENING], "42704", connection =>
-			serverMessage("42704", connection),
-		));
+		expectOneRepair({ opening: { sqlstate: "42704" } }, [WRITE_OPENING], "42704"));
 
 	it("3. opening, the connection ends before the opening's answer: close(), one warning, a new reserve()", () =>
-		expectOneRepair(
-			{ opening: "ends before its answer" },
-			[WRITE_OPENING],
-			CONNECTION_CLOSED,
-			() => "Connection closed",
-		));
+		expectOneRepair({ opening: "ends before its answer" }, [WRITE_OPENING], CONNECTION_CLOSED));
 
 	it("4. working, a statement answers 25006: no ROLLBACK, close(), one warning, a new reserve()", () =>
 		expectOneRepair(
 			{ statement: { match: TITLE_UPDATE, sqlstate: "25006" } },
 			[WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE)],
 			"25006",
-			connection => serverMessage("25006", connection),
 		));
 
 	it("5. working, a statement answers 42501: no ROLLBACK, close(), one warning, a new reserve()", () =>
@@ -1077,7 +1117,6 @@ describe("the transaction runner's state table", () => {
 			{ statement: { match: TITLE_UPDATE, sqlstate: "42501" } },
 			[WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE)],
 			"42501",
-			connection => serverMessage("42501", connection),
 		));
 
 	it("6. working, a statement answers another SQLSTATE: ROLLBACK, release(), the error thrown to the loop outside", async () => {
@@ -1200,7 +1239,7 @@ describe("the transaction runner's state table", () => {
 			tried.map((connection, index) => ({
 				operation: "updateSessionTitle",
 				sqlstate: "42501",
-				message: serverMessage("42501", connection.number),
+				message: heldMessage("42501"),
 				attempt: index + 1,
 			})),
 		);
@@ -1226,7 +1265,7 @@ describe("the transaction runner's state table", () => {
 			tried.map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1264,7 +1303,7 @@ describe("the transaction runner's state table", () => {
 			tried().map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1332,7 +1371,7 @@ describe("the transaction runner's state table", () => {
 			lands.map((connection, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
+				message: heldMessage("25006"),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1372,8 +1411,8 @@ describe("the transaction runner's state table", () => {
 	it("14. probing: a probe whose opening is refused, or whose connection ends before the opening's answer, is repairless; one that ends after it is not", async () => {
 		const repairs = watchRepairs();
 		const repaired: Array<[ConnectionScript, string, string]> = [
-			[{ opening: { sqlstate: "42704" } }, "42704", serverMessage("42704", 1)],
-			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, "Connection closed"],
+			[{ opening: { sqlstate: "42704" } }, "42704", heldMessage("42704")],
+			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, heldMessage(CONNECTION_CLOSED)],
 		];
 		for (const [script, sqlstate, message] of repaired) {
 			const fake = fakePostgres();
@@ -2543,6 +2582,15 @@ const OPERATIONS = {
 		sites: [
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND i\.session_id < \$2 AND /, "read"],
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND substr\(/, "read"],
+		],
+	},
+	readStoredRevision: {
+		async drive(fake) {
+			// The row's size and tag (`xmin`) from one read-only statement.
+			await (await claiming(fake)).readStoredRevision?.(FILE);
+		},
+		sites: [
+			[/^SELECT byte_len, CAST\(xmin AS text\) AS tag FROM "public"\.omp_session_files WHERE path = \$1$/, "read"],
 		],
 	},
 	sweepExpiredLeases: {
