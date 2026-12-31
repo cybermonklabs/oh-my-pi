@@ -517,6 +517,37 @@ impl Drop for CancelOnDrop {
 	}
 }
 
+/// Raises a utility's cancel flag from the thread that fires its token. The
+/// adapter raises the flag as well ([`drive`]), but in a `select!` on the
+/// body's own task, which a body busy in a synchronous loop (`rg -o .`
+/// walking the matches of one long piped line) gives back only when the loop
+/// ends. Holds the token's wait, registered with [`FlagWaker`].
+struct RaiseOnCancel(std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>);
+
+impl RaiseOnCancel {
+	fn new(token: &CancellationToken, flag: &Arc<AtomicBool>) -> Self {
+		let mut wait = Box::pin(token.clone().cancelled_owned());
+		let waker = std::task::Waker::from(Arc::new(FlagWaker(Arc::clone(flag))));
+		if std::future::Future::poll(wait.as_mut(), &mut std::task::Context::from_waker(&waker)).is_ready() {
+			flag.store(true, Ordering::Relaxed);
+		}
+		Self(wait)
+	}
+}
+
+/// The waker of [`RaiseOnCancel`]'s wait: the token wakes it as it fires.
+struct FlagWaker(Arc<AtomicBool>);
+
+impl std::task::Wake for FlagWaker {
+	fn wake(self: Arc<Self>) {
+		self.0.store(true, Ordering::Relaxed);
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		self.0.store(true, Ordering::Relaxed);
+	}
+}
+
 /// Where [`ShellPaths::resolve`] points a descriptor path the shell cannot
 /// back: a closed descriptor, or `/dev/tty` with no terminal. No process has
 /// descriptor -1, so every filesystem call on it fails with `ENOENT`, which is
@@ -3998,7 +4029,7 @@ impl Early {
 pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 	let spec = Spec::of_sync::<U>();
 	let early_cancel = invocation.cancel.clone();
-	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop } =
+	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop, _raise_on_cancel } =
 		match prepare::<U>(invocation, spec) {
 			Ok(prepared) => prepared,
 			Err(early) => return early.finish(early_cancel).await,
@@ -4026,7 +4057,7 @@ pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -> i32 {
 	let spec = Spec::of_async::<U>();
 	let early_cancel = invocation.cancel.clone();
-	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop } =
+	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop, _raise_on_cancel } =
 		match prepare::<U>(invocation, spec) {
 			Ok(prepared) => prepared,
 			Err(early) => return early.finish(early_cancel).await,
@@ -4070,6 +4101,7 @@ struct Prepared<P> {
 	cancel:           Option<CancellationToken>,
 	cancel_flag:      Arc<AtomicBool>,
 	_cancel_on_drop:  CancelOnDrop,
+	_raise_on_cancel: Option<RaiseOnCancel>,
 }
 
 /// Rewrites and parses `argv` and builds the host. `Err` carries the exit
@@ -4105,12 +4137,21 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 	let mut host = build_host(invocation, spec)?;
 	let cancel_flag = host.cancel_flag();
 	let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel_flag));
+	let raise_on_cancel = cancel.as_ref().map(|token| RaiseOnCancel::new(token, &cancel_flag));
 	let commands = runner.map(|runner| {
 		let (open, queue) = flume::unbounded();
 		host.commands = Some(CommandLink::new(open.downgrade()));
 		(runner, Requests { queue, _open: open })
 	});
-	Ok(Prepared { parsed, host, commands, cancel, cancel_flag, _cancel_on_drop: cancel_on_drop })
+	Ok(Prepared {
+		parsed,
+		host,
+		commands,
+		cancel,
+		cancel_flag,
+		_cancel_on_drop: cancel_on_drop,
+		_raise_on_cancel: raise_on_cancel,
+	})
 }
 
 /// Awaits `body` (`None` when its task failed) while serving the utility's
@@ -7181,6 +7222,81 @@ mod testing {
 		}
 	}
 
+	mod cancel_flag {
+		use std::sync::atomic::AtomicU8;
+
+		use crate::host::{
+			Arc, AsyncUtility, AtomicBool, CancellationToken, Duration, Host, Instant, Invocation, Ordering, PathBuf,
+			RaiseOnCancel, run_async_utility,
+		};
+
+		/// Whether [`Spin`] runs, and what ended it: 1 the host's cancel flag,
+		/// 2 its deadline.
+		static STARTED: AtomicBool = AtomicBool::new(false);
+		static ENDED_BY: AtomicU8 = AtomicU8::new(0);
+
+		/// Spins without yielding, as a walk over the matches of one long line
+		/// does, until the host's cancel flag rises or 10 s pass.
+		#[derive(clap::Parser)]
+		struct Spin;
+
+		impl AsyncUtility for Spin {
+			const NAME: &'static str = "spin";
+
+			async fn run(self, host: &mut Host) -> i32 {
+				STARTED.store(true, Ordering::Relaxed);
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while Instant::now() < deadline {
+					if host.is_cancelled() {
+						ENDED_BY.store(1, Ordering::Relaxed);
+						return 0;
+					}
+					std::hint::spin_loop();
+				}
+				ENDED_BY.store(2, Ordering::Relaxed);
+				1
+			}
+		}
+
+		/// Failure mode: the adapter raised the host's cancel flag only in its
+		/// own `select!`, on the body's task, so a body that never yields
+		/// (`cat big | rg -o .` walking one line's matches) did not see it: the
+		/// loop ran on after the run had reported. The flag now rises from the
+		/// thread that fires the token.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		async fn a_body_that_never_yields_sees_the_cancel_flag() {
+			let token = CancellationToken::new();
+			let mut invocation = Invocation::new(vec!["spin".into()], PathBuf::from("/"), omp_vfs::Fs::native());
+			invocation.cancel = Some(token.clone());
+			let run = tokio::spawn(run_async_utility::<Spin>(invocation));
+			while !STARTED.load(Ordering::Relaxed) {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			token.cancel();
+			let _ = run.await.unwrap();
+			assert_eq!(
+				ENDED_BY.load(Ordering::Relaxed),
+				1,
+				"the body ran to its deadline: the cancel flag did not rise while it ran"
+			);
+		}
+
+		/// Contract: the wait on the token ends with the run. A token fired
+		/// once the run is over (the shell cancels its next command with it)
+		/// raises nothing, and the waker no longer holds the flag.
+		#[test]
+		fn a_token_fired_once_the_run_is_over_raises_nothing() {
+			let token = CancellationToken::new();
+			let flag = Arc::new(AtomicBool::new(false));
+			let raise = RaiseOnCancel::new(&token, &flag);
+			assert_eq!(Arc::strong_count(&flag), 2, "the token's waker holds the flag while the run lasts");
+			drop(raise);
+			assert_eq!(Arc::strong_count(&flag), 1, "the waker outlived the run");
+			token.cancel();
+			assert!(!flag.load(Ordering::Relaxed), "a token fired after the run raised its flag");
+		}
+	}
+
 	mod async_stdio {
 		use parking_lot::Mutex;
 
@@ -7784,6 +7900,7 @@ mod testing {
 					cancel,
 					cancel_flag,
 					_cancel_on_drop,
+					_raise_on_cancel,
 				}) = super::prepare::<Xargs>(invocation, spec)
 				else {
 					panic!("`xargs echo` did not parse");
