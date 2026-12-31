@@ -4,7 +4,7 @@ import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
+import { mediaReplyFailure, mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
@@ -26,6 +26,7 @@ export class SpeechApiError extends AIError.ProviderHttpError {
  * Error for a 2xx response that carries JSON instead of audio: some gateways
  * report failures that way. The status is the 4xx/5xx `status`/`code` the body
  * reports (in `error` or at the top level), else {@link UNREPORTED_ERROR_BODY_STATUS}.
+ * The body's code (`cyber_policy`, say) travels on the error, where the shared classifiers read it.
  */
 export function jsonBodyError(label: string, text: string, headers: Headers): SpeechApiError {
 	let body: Record<string, unknown> = {};
@@ -42,7 +43,7 @@ export function jsonBodyError(label: string, text: string, headers: Headers): Sp
 	return new SpeechApiError(
 		`${label} speech API returned an error body: ${detail.slice(0, 300)}`,
 		status ?? UNREPORTED_ERROR_BODY_STATUS,
-		{ headers },
+		{ headers, code: mediaReplyFailure(body)?.code },
 	);
 }
 
@@ -95,7 +96,8 @@ export async function postSpeechRequest(
 					new SpeechApiError(
 						`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
 						response.status,
-						{ headers: response.headers },
+						// The body's code (`cyber_policy`, say) travels on the error, also when the text above is cut.
+						{ headers: response.headers, code: mediaReplyFailure(detail)?.code },
 					),
 					detail,
 				);

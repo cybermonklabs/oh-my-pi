@@ -21,6 +21,7 @@
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
+- The image clients and the speech transport put the code of a failed reply on the error they raise, at an error status, in a reply that failed at HTTP 200 and in a failed hosted image stream, so `isCyberPolicyRefusal` recognizes OpenAI's `cyber_policy` refusal whatever message comes with it. `ProviderResponseError` has an optional `code`.
 
 ## [19.9.0] - 2026-12-29
 

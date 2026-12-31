@@ -12,6 +12,7 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -378,14 +379,18 @@ export function generateImageMedia(
 			candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
 		}
 
-		const failures: ProviderHttpError[] = [];
+		const failures: Error[] = [];
 		const skipped: string[] = [];
 		const offline = cfgOffline.get(effectiveSettings);
 		const activeProvider = ctx.model?.provider;
 		const authenticated = async (model: Model) =>
 			isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
 		let inputImages: ImageGenerationRequest["inputImages"];
+		// After OpenAI refuses the prompt with `cyber_policy`, this request's walk passes over its other OpenAI and
+		// unknown-family image routes (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
 		for (const model of candidates) {
+			if (walk.skips(model)) continue;
 			const label = `${model.provider}/${model.id}`;
 			if (offline && (!activeProvider || model.provider !== activeProvider)) {
 				skipped.push(`${label} (offline provider restriction)`);
@@ -474,8 +479,12 @@ export function generateImageMedia(
 			} catch (error) {
 				// An unsettled job is billed: another candidate would pay for the image twice.
 				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
-				if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
-				failures.push(error);
+				if (requestSignal?.aborted) throw error;
+				// An HTTP failure walks on; so does OpenAI's `cyber_policy` refusal, however it arrived (an error
+				// status, a reply that failed at HTTP 200, a failed stream).
+				const refused = walk.note(model, error);
+				if (!(error instanceof ProviderHttpError) && !refused) throw error;
+				failures.push(error instanceof Error ? error : new Error(String(error)));
 			}
 		}
 

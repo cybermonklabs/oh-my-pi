@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	DEFAULT_XAI_VOICE_ID,
 	isSpeechApi,
@@ -2908,18 +2909,22 @@ function hostsAnyKind(available: MediaAvailability, kinds: readonly MediaKind[])
 	return kinds.some(kind => available.kinds.includes(kind));
 }
 
-/** Record an auth/HTTP candidate failure; rethrow aborts, local failures and uncertain/paid jobs. */
+/**
+ * Record an auth/HTTP candidate failure, or OpenAI's `cyber_policy` refusal (`refused`, however it arrived); rethrow
+ * aborts, local failures and uncertain/paid jobs.
+ */
 function recordCandidateFailure(
 	error: unknown,
 	signal: AbortSignal | undefined,
 	local: boolean,
 	label: string,
 	failures: string[],
+	refused = false,
 ): void {
 	if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
-	if (signal?.aborted || local || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError))
-		throw error;
-	failures.push(`${label}: ${error.message}`);
+	if (signal?.aborted || local) throw error;
+	if (!refused && !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) throw error;
+	failures.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
 }
 
 function hostedAllowed(available: MediaAvailability, kinds: readonly MediaKind[], ctx: MediaContext): boolean {
@@ -3176,7 +3181,11 @@ async function runSpeak(
 	if (text.length > cap)
 		throw new ToolError(`text is ${text.length} characters; the limit is ${cap}. Split it into several calls.`);
 	const failures: string[] = [];
+	// After OpenAI refuses the text with `cyber_policy`, this request's walk passes over its other OpenAI and
+	// unknown-family speech models (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 	for (const target of targets) {
+		if (target.kind === "model" && walk.skips(target.model)) continue;
 		const label = target.kind === "model" ? `${target.model.provider}/${target.model.id}` : target.id;
 		const run: SpeakRun = {
 			text,
@@ -3199,6 +3208,7 @@ async function runSpeak(
 				target.kind === "model" && target.model.api === "local-inference",
 				label,
 				failures,
+				target.kind === "model" && walk.note(target.model, error),
 			);
 		}
 	}
