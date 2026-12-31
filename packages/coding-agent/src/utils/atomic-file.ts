@@ -139,10 +139,25 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
 	}
 }
 
+/** Flush the contents of the file at `filePath` to the disk through a handle of its own, on the thread pool. */
+export async function syncFileContents(filePath: string): Promise<void> {
+	const handle = await fs.promises.open(filePath, "r+");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * Move a live file across devices without exposing a partial destination.
- * The source remains authoritative while the copy is staged. Publication and
- * source removal are synchronous so in-process writers cannot land between them.
+ * The source remains authoritative while the copy is staged and flushed, which
+ * wait on the disk off the event loop. The last look at the source, the
+ * publication and the source's removal are synchronous, so in-process writers
+ * cannot land between them; a source that changed while the copy was staged or
+ * flushed is copied again. Once the copy is linked in, it can be the only one:
+ * it is removed again only where the source provably stays under its name
+ * ({@link removeMovedSource}).
  */
 export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
@@ -150,23 +165,13 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 		for (;;) {
 			const before = fs.statSync(source, { bigint: true });
 			await fs.promises.copyFile(source, staging);
-			const after = fs.statSync(source, { bigint: true });
-			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
 			// Flush the completed copy before making it discoverable. Neither the
 			// temporary copy nor an existing destination is ever a live write target.
-			const fd = fs.openSync(staging, "r+");
-			try {
-				fs.fsyncSync(fd);
-			} finally {
-				fs.closeSync(fd);
-			}
+			await syncFileContents(staging);
+			const after = fs.statSync(source, { bigint: true });
+			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
 			fs.linkSync(staging, destination);
-			try {
-				fs.unlinkSync(source);
-			} catch (error) {
-				fs.unlinkSync(destination);
-				throw error;
-			}
+			removeMovedSource(source, destination, after);
 			return;
 		}
 	} finally {
@@ -174,6 +179,53 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 			if (!isEnoent(error))
 				logger.warn("Failed to remove staged move copy", { staging, error: toError(error).message });
 		});
+	}
+}
+
+/**
+ * Remove a moved file's `source` once its copy is linked in at `destination`. An unlink that fails is resolved against
+ * the source's name: only the same file (device and inode of `moved`) still under that name is a source left in
+ * place, and only then is the copy removed and the unlink's error thrown. A name already gone, a name that now holds
+ * another file, and a name whose state cannot be read leave the move landed, and are logged: the destination can be
+ * the only copy, and the other file is not the one moved.
+ */
+function removeMovedSource(source: string, destination: string, moved: fs.BigIntStats): void {
+	try {
+		fs.unlinkSync(source);
+		return;
+	} catch (error) {
+		let now: fs.BigIntStats;
+		try {
+			now = fs.lstatSync(source, { bigint: true });
+		} catch (stateError) {
+			const gone = isEnoent(stateError);
+			logger.warn(
+				gone
+					? "A moved file's source was already gone at its removal; the move landed"
+					: "A moved file's source could not be read back after its removal failed; both copies are kept",
+				{ source, destination, error: toError(error).message, state: toError(stateError).message },
+			);
+			return;
+		}
+		if (now.dev !== moved.dev || now.ino !== moved.ino) {
+			logger.warn("A moved file's source name holds another file after its removal failed; the move landed", {
+				source,
+				destination,
+				error: toError(error).message,
+			});
+			return;
+		}
+		// The source is provably still there: nothing moved, so the copy goes and the source stays.
+		try {
+			fs.unlinkSync(destination);
+		} catch (removeError) {
+			logger.warn("Failed to remove a move's copy after its source stayed", {
+				source,
+				destination,
+				error: toError(removeError).message,
+			});
+		}
+		throw error;
 	}
 }
 
@@ -186,12 +238,7 @@ export async function replaceFileAcrossDevices(source: string, destination: stri
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		await fs.promises.copyFile(source, staging);
-		const fd = fs.openSync(staging, "r+");
-		try {
-			fs.fsyncSync(fd);
-		} finally {
-			fs.closeSync(fd);
-		}
+		await syncFileContents(staging);
 		await replaceFileAtomically(staging, destination);
 	} catch (error) {
 		await fs.promises.rm(staging, { force: true });
