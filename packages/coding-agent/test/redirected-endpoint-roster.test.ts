@@ -3003,6 +3003,76 @@ describe("ModelRegistry runtime discovery", () => {
 			}
 		});
 
+		test.each([
+			{ api: "anthropic-messages", id: "claude-sonnet-4-5" },
+			{ api: "google-generative-ai", id: "gemini-2.5-pro" },
+			{ api: "openai-responses", id: "gpt-5" },
+		])("$api: an empty list withdraws every model until the endpoint lists one again", async ({ api, id }) => {
+			writeRawModelsJson({ team: { api, baseUrl: `${ROOT}/team`, ...credentials } });
+			const unavailable = () => new Response("unavailable", { status: 503 });
+			let answer: () => unknown;
+			const fetch = routes({ [`${ROOT}/team*`]: () => answer() });
+			const list = (...ids: string[]) => ({
+				data: ids.map(id => ({ id })),
+				models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
+			});
+			const registry = newRegistry(fetch);
+			answer = () => list(id);
+			await registry.refreshProvider("team", "online");
+			expect(listed(registry, "team")).toEqual([id]);
+
+			answer = () => list();
+			await registry.refreshProvider("team", "online");
+			expect(listed(registry, "team")).toEqual([]);
+			answer = unavailable;
+			await registry.refreshProvider("team", "online");
+			expect(listed(registry, "team")).toEqual([]);
+
+			const restarted = newRegistry(fetch);
+			expect(listed(restarted, "team")).toEqual([]);
+			await restarted.refreshProvider("team", "online");
+			expect(listed(restarted, "team")).toEqual([]);
+			expect(fetch.to(ROOT).length).toBe(4);
+
+			answer = () => list(id);
+			await restarted.refreshProvider("team", "online");
+			expect(listed(restarted, "team")).toEqual([id]);
+		});
+
+		test.each([
+			{ provider: "google", entry: {}, id: "gemini-2.5-pro" },
+			{ provider: "team", entry: { api: "anthropic-messages" }, id: "claude-sonnet-4-5" },
+		])("$provider: an empty list is asked again after five minutes, not thirty", async ({ provider, entry, id }) => {
+			writeRawModelsJson({ [provider]: { ...entry, baseUrl: `${ROOT}/team`, ...credentials } });
+			let ids = [id];
+			const fetch = routes({
+				[`${ROOT}/team*`]: () => ({
+					data: ids.map(id => ({ id })),
+					models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
+				}),
+			});
+			const startedAt = Date.now();
+			try {
+				setSystemTime(new Date(startedAt));
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider(provider, "online");
+				ids = [];
+				await registry.refreshProvider(provider, "online");
+				expect(listed(registry, provider)).toEqual([]);
+				ids = [id];
+				setSystemTime(new Date(startedAt + 4 * 60 * 1000));
+				await newRegistry(fetch).refreshProvider(provider, "online-if-uncached");
+				expect(fetch.to(ROOT).length).toBe(2);
+				setSystemTime(new Date(startedAt + 6 * 60 * 1000));
+				const later = newRegistry(fetch);
+				await later.refreshProvider(provider, "online-if-uncached");
+				expect(fetch.to(ROOT).length).toBe(3);
+				expect(listed(later, provider)).toEqual([id]);
+			} finally {
+				setSystemTime();
+			}
+		});
+
 		test("a vendor-protocol entry offers only what its endpoint lists, of every kind", async () => {
 			writeRawModelsJson({
 				"team-openai": { api: "openai-responses", baseUrl: `${ROOT}/openai/v1`, ...credentials },

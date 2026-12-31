@@ -705,7 +705,9 @@ this list:
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the
   endpoint has answered with a nonempty list, a failed refresh, or a restart while its list is
   down, keeps offering the last list it gave. An empty list is used until the next refresh and
-  is not kept, so a transient empty answer recovers at once.
+  is not kept, so a transient empty answer recovers at once. Until the endpoint lists a model
+  again, a failed refresh or a restart offers the catalog, so a role that names its model still
+  starts; an entry under a name of its own has no catalog and offers nothing.
 - The stored list is named by the configured key reference and list headers. Without a configured
   key reference, logins with the same endpoint and header configuration share it, and so does a
   runtime key (`--api-key`). If a `!` header command fails, omp does not fetch an untagged list.

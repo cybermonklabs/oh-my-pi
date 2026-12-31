@@ -65,11 +65,15 @@ function gateway(ids: readonly string[] | undefined, requests: string[] = []): F
 const registryWith = (fetch: FetchImpl) =>
 	new ModelRegistry(auth, path.join(dir, "models.json"), { fetch, cacheDbPath: path.join(dir, "models.db") });
 
-/** Starts a session as the command line does, on `args` and `settings`, while the gateway's lists fail. */
-async function startWhileDown(args: string[], settings: Settings) {
+/**
+ * Starts a session as the command line does, on `args` and `settings`: while the gateway's lists
+ * fail, or once they answered with `landed`.
+ */
+async function startSession(args: string[], settings: Settings, landed?: readonly string[]) {
 	const requests: string[] = [];
-	const modelRegistry = registryWith(gateway(undefined, requests));
+	const modelRegistry = registryWith(gateway(landed, requests));
 	modelRegistry.refreshInBackground();
+	if (landed) await modelRegistry.awaitBackgroundRefresh();
 	const sessionManager = SessionManager.inMemory();
 	const cli = await buildSessionOptions(parseArgs(args), [], sessionManager, modelRegistry, settings);
 	const result = await createAgentSession({
@@ -108,6 +112,7 @@ const bare = (exact: string) => exact.slice(exact.indexOf("/") + 1);
 for (const { state, last } of [
 	{ state: "never answered", last: undefined },
 	{ state: "listed it before", last: [...LISTED, ...EXACT.map(bare)] },
+	{ state: "last answered with an empty list", last: [] },
 ]) {
 	for (const exact of EXACT) {
 		for (const named of ["--model", "the default role"]) {
@@ -115,7 +120,7 @@ for (const { state, last } of [
 				if (last) await warm(last);
 				const settings = Settings.isolated();
 				if (named !== "--model") settings.setModelRole("default", exact);
-				const started = await startWhileDown(named === "--model" ? ["--model", exact] : [], settings);
+				const started = await startSession(named === "--model" ? ["--model", exact] : [], settings);
 				expect(started).toEqual({ model: exact, atGateway: true, fallback: undefined, asked: last === undefined });
 			});
 		}
@@ -123,9 +128,20 @@ for (const { state, last } of [
 }
 
 for (const exact of EXACT) {
+	for (const named of ["--model", "the default role"]) {
+		test(`${exact} named by ${named} starts after the gateway answered this start with an empty list`, async () => {
+			const settings = Settings.isolated();
+			if (named !== "--model") settings.setModelRole("default", exact);
+			const started = await startSession(named === "--model" ? ["--model", exact] : [], settings, []);
+			expect(started).toEqual({ model: exact, atGateway: true, fallback: undefined, asked: true });
+		});
+	}
+}
+
+for (const exact of EXACT) {
 	test(`${exact} named by --model starts at a gateway whose last list left it out`, async () => {
 		await warm(LISTED);
-		const started = await startWhileDown(["--model", exact], Settings.isolated());
+		const started = await startSession(["--model", exact], Settings.isolated());
 		expect(started).toMatchObject({ model: exact, atGateway: true, fallback: undefined });
 	});
 
@@ -133,7 +149,7 @@ for (const exact of EXACT) {
 		await warm(LISTED);
 		const settings = Settings.isolated();
 		settings.setModelRole("default", exact);
-		const started = await startWhileDown([], settings);
+		const started = await startSession([], settings);
 		expect(LISTED).toContain(bare(started.model ?? ""));
 		expect(started.fallback).toStartWith(`Default model ${exact} is unavailable`);
 	});
@@ -145,7 +161,7 @@ for (const listed of ["anthropic/claude-listed-4172", "openai/gpt-listed-4172"])
 			await warm(LISTED);
 			const settings = Settings.isolated();
 			if (named !== "--model") settings.setModelRole("default", listed);
-			const started = await startWhileDown(named === "--model" ? ["--model", listed] : [], settings);
+			const started = await startSession(named === "--model" ? ["--model", listed] : [], settings);
 			expect(started).toMatchObject({ model: listed, atGateway: true, fallback: undefined });
 		});
 	}
