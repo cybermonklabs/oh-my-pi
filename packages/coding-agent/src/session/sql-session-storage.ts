@@ -1903,7 +1903,8 @@ function isPrivateSqliteDatabase(filename: unknown): boolean {
  * `options.filename`, queue per client object.
  */
 function sqliteQueue(client: SqlSessionStorageClient): SqliteQueue {
-	const filename = client.options.filename;
+	// MUTANT: every client gets a queue of its own, so two clients of one file collide.
+	const filename: unknown = client.options.filename === null ? undefined : undefined;
 	if (typeof filename !== "string" || isPrivateSqliteDatabase(filename)) {
 		let queue = sqliteClientQueues.get(client);
 		if (!queue) {
