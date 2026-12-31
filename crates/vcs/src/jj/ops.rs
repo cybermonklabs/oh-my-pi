@@ -5,7 +5,7 @@ use std::{
 	collections::{BTreeMap, BTreeSet, BinaryHeap},
 	ffi::OsString,
 	future::Future,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	pin::Pin,
 	sync::Arc,
 };
@@ -22,22 +22,27 @@ use jj_lib::{
 		LineCompareMode,
 		unified::{DiffLineType, GitDiffPart, git_diff_part, unified_diff_hunks},
 	},
+	fileset::{self, FilesetAliasesMap, FilesetDiagnostics, FilesetParseContext},
 	gitignore::GitIgnoreFile,
-	matchers::{EverythingMatcher, NothingMatcher},
+	matchers::{Matcher, NothingMatcher},
 	merge::Diff,
 	merged_tree::MergedTree,
 	object_id::{HexPrefix, ObjectId as _, PrefixResolution},
 	repo::{ReadonlyRepo, Repo},
 	repo_path::{RepoPath, RepoPathBuf},
-	settings::UserSettings,
-	working_copy::{SnapshotOptions, WorkingCopyFreshness},
+	settings::{HumanByteSize, UserSettings},
+	ui_path::RepoPathUiConverter,
+	working_copy::{SnapshotOptions, SnapshotStats, UntrackedReason, WorkingCopyFreshness},
 	workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoaderFactory as _},
 };
 
 use super::JjWorkspace;
 use crate::{
 	error::{Error, Result},
-	types::{CommitAuthor, CommitDetails, NumstatEntry, StatusOptions, StatusSummary},
+	types::{
+		CommitAuthor, CommitDetails, NumstatEntry, SkipReason, SkippedPath, Snapshotted,
+		StatusOptions, StatusSummary, UntrackedMode,
+	},
 };
 
 const DIFF_CONTEXT: usize = 3;
@@ -127,8 +132,9 @@ impl JjWorkspace {
 	}
 
 	/// Count the recorded changes in `@` relative to its merged parent tree.
+	/// A path a snapshot leaves out of `@` counts as untracked.
 	pub fn status_summary(&self) -> Result<StatusSummary> {
-		self.with_current_repo("jj status", |workspace, repo| {
+		let mut counts = self.with_current_repo("jj status", |workspace, repo| {
 			Box::pin(async move {
 				let Some((before, after, copies)) =
 					working_copy_trees(workspace, repo.as_ref(), "jj status").await?
@@ -146,66 +152,98 @@ impl JjWorkspace {
 				}
 				Ok(summary)
 			})
-		})
+		})?;
+		let skipped = self.left_out_paths("jj status")?;
+		counts.untracked = counts
+			.untracked
+			.saturating_add(u32::try_from(skipped.len()).unwrap_or(u32::MAX));
+		Ok(counts)
 	}
 
-	/// Render `@` versus its merged parents in git porcelain-v1 form.
+	/// Render the recorded `@` versus its merged parents in git porcelain-v1
+	/// form. Each path a snapshot leaves out of `@` follows as `?? path`, as
+	/// git shows an untracked file, unless untracked files are not asked for.
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
 		let pathspecs = options.pathspecs.clone();
 		let nul_terminated = options.nul_terminated;
-		self.with_current_repo("jj status", move |workspace, repo| {
-			Box::pin(async move {
-				let Some((before, after, copies)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj status").await?
-				else {
-					return Ok(String::new());
-				};
-				let changes =
-					collect_changes(&before, &after, &copies, &pathspecs, "jj status").await?;
-				Ok(render_status_porcelain(&changes, nul_terminated))
-			})
-		})
+		let mut output = self.with_current_repo("jj status", {
+			let pathspecs = pathspecs.clone();
+			move |workspace, repo| {
+				Box::pin(async move {
+					let Some((before, after, copies)) =
+						working_copy_trees(workspace, repo.as_ref(), "jj status").await?
+					else {
+						return Ok(String::new());
+					};
+					let changes =
+						collect_changes(&before, &after, &copies, &pathspecs, "jj status").await?;
+					Ok(render_status_porcelain(&changes, nul_terminated))
+				})
+			}
+		})?;
+		if options.untracked != UntrackedMode::No {
+			for skipped in skipped_for(self.left_out_paths("jj status")?, &pathspecs) {
+				output.push_str("?? ");
+				output.push_str(&skipped.path);
+				output.push(if nul_terminated { '\0' } else { '\n' });
+			}
+		}
+		Ok(output)
 	}
 
-	/// Render `@` versus its merged parents as a git-format patch.
-	pub fn diff_text(&self, files: &[String], snapshot: bool) -> Result<String> {
+	/// Render `@` versus its merged parents as a git-format patch, with the
+	/// paths a snapshot left out of `@`.
+	pub fn diff_text(&self, files: &[String], snapshot: bool) -> Result<Snapshotted<String>> {
+		let selected = files.to_vec();
 		let files = files.to_vec();
-		self.with_repo(snapshot, "jj diff", move |workspace, repo| {
-			Box::pin(async move {
-				let Some((before, after, copies)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
-				else {
-					return Ok(String::new());
-				};
-				let changes = collect_changes(&before, &after, &copies, &files, "jj diff").await?;
-				render_git_diff(repo.as_ref(), &before, &after, changes).await
-			})
-		})
+		let diff =
+			self.with_repo(Snapshot::record_if(snapshot), "jj diff", move |workspace, repo| {
+				Box::pin(async move {
+					let Some((before, after, copies)) =
+						working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
+					else {
+						return Ok(String::new());
+					};
+					let changes = collect_changes(&before, &after, &copies, &files, "jj diff").await?;
+					render_git_diff(repo.as_ref(), &before, &after, changes).await
+				})
+			})?;
+		Ok(Snapshotted { value: diff.value, skipped: skipped_for(diff.skipped, &selected) })
 	}
 
-	/// List target paths changed in `@` relative to its merged parents.
-	pub fn changed_files(&self, files: &[String], snapshot: bool) -> Result<Vec<String>> {
+	/// List target paths changed in `@` relative to its merged parents, with
+	/// the paths a snapshot left out of `@`.
+	pub fn changed_files(
+		&self,
+		files: &[String],
+		snapshot: bool,
+	) -> Result<Snapshotted<Vec<String>>> {
+		let selected = files.to_vec();
 		let files = files.to_vec();
-		self.with_repo(snapshot, "jj diff", move |workspace, repo| {
-			Box::pin(async move {
-				let Some((before, after, copies)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
-				else {
-					return Ok(Vec::new());
-				};
-				Ok(collect_changes(&before, &after, &copies, &files, "jj diff")
-					.await?
-					.into_iter()
-					.map(|change| change.after_path.as_internal_file_string().to_owned())
-					.collect())
-			})
-		})
+		let changed =
+			self.with_repo(Snapshot::record_if(snapshot), "jj diff", move |workspace, repo| {
+				Box::pin(async move {
+					let Some((before, after, copies)) =
+						working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
+					else {
+						return Ok(Vec::new());
+					};
+					Ok(collect_changes(&before, &after, &copies, &files, "jj diff")
+						.await?
+						.into_iter()
+						.map(|change| change.after_path.as_internal_file_string().to_owned())
+						.collect())
+				})
+			})?;
+		Ok(Snapshotted { value: changed.value, skipped: skipped_for(changed.skipped, &selected) })
 	}
 
-	/// Return per-file line counts for `@` relative to its merged parents.
-	pub fn numstat(&self, files: &[String]) -> Result<Vec<NumstatEntry>> {
+	/// Return per-file line counts for `@` relative to its merged parents,
+	/// after a snapshot, with the paths it left out of `@`.
+	pub fn numstat(&self, files: &[String]) -> Result<Snapshotted<Vec<NumstatEntry>>> {
+		let selected = files.to_vec();
 		let files = files.to_vec();
-		self.with_repo(true, "jj diff", move |workspace, repo| {
+		let counts = self.with_repo(Snapshot::Record, "jj diff", move |workspace, repo| {
 			Box::pin(async move {
 				let Some((before, after, copies)) =
 					working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
@@ -215,7 +253,8 @@ impl JjWorkspace {
 				let changes = collect_changes(&before, &after, &copies, &files, "jj diff").await?;
 				render_numstat(repo.as_ref(), &before, &after, changes).await
 			})
-		})
+		})?;
+		Ok(Snapshotted { value: counts.value, skipped: skipped_for(counts.skipped, &selected) })
 	}
 
 	/// Return recent commit subjects, newest first.
@@ -294,11 +333,17 @@ impl JjWorkspace {
 
 	/// List paths tracked in `@`.
 	///
-	/// When `others` is true, the result is empty because jj snapshots every
-	/// non-ignored path into `@`, so it has no distinct untracked set.
+	/// When `others` is true, list the paths a snapshot leaves out of `@` (a
+	/// name that is not UTF-8, a new file over the size limit): jj snapshots
+	/// every other non-ignored path into `@`, so these are its only untracked
+	/// paths. They are read without recording a snapshot.
 	pub fn ls_files(&self, others: bool) -> Result<Vec<String>> {
 		if others {
-			return Ok(Vec::new());
+			return Ok(self
+				.left_out_paths("jj files")?
+				.into_iter()
+				.map(|skipped| skipped.path)
+				.collect());
 		}
 		self.with_current_repo("jj files", |workspace, repo| {
 			Box::pin(async move {
@@ -326,10 +371,28 @@ impl JjWorkspace {
 			Arc<ReadonlyRepo>,
 		) -> Pin<Box<dyn Future<Output = Result<T>> + 'a>>,
 	{
-		self.with_repo(false, context, operation)
+		Ok(self.with_repo(Snapshot::Skip, context, operation)?.value)
 	}
 
-	fn with_repo<T, F>(&self, snapshot: bool, context: &'static str, operation: F) -> Result<T>
+	/// The paths a snapshot of the working copy leaves out of `@`, read
+	/// without writing to the repository: the snapshot is taken only to learn
+	/// them and is then dropped, so `@` is not rewritten, no file is tracked
+	/// and no operation is recorded.
+	fn left_out_paths(&self, context: &'static str) -> Result<Vec<SkippedPath>> {
+		Ok(self
+			.with_repo(Snapshot::Peek, context, |_, _| Box::pin(async { Ok::<(), Error>(()) }))?
+			.skipped)
+	}
+
+	/// Run `operation` on the repository at its head, after what `snapshot`
+	/// asks of the working copy, with the paths a snapshot left out of `@`
+	/// (none without one).
+	fn with_repo<T, F>(
+		&self,
+		snapshot: Snapshot,
+		context: &'static str,
+		operation: F,
+	) -> Result<Snapshotted<T>>
 	where
 		F: for<'a> FnOnce(
 			&'a Workspace,
@@ -348,15 +411,18 @@ impl JjWorkspace {
 			.build()
 			.map_err(|err| Error::backend(context, err))?;
 		runtime.block_on(async move {
-			let mut repo = workspace
+			let repo = workspace
 				.repo_loader()
 				.load_at_head(None)
 				.await
 				.map_err(|err| Error::backend(context, err))?;
-			if snapshot {
-				repo = snapshot_working_copy(&mut workspace, repo).await?;
-			}
-			operation(&workspace, repo).await
+			let (repo, skipped) = match snapshot {
+				Snapshot::Skip => (repo, Vec::new()),
+				Snapshot::Peek => peek_working_copy(&mut workspace, repo).await?,
+				Snapshot::Record => snapshot_working_copy(&mut workspace, repo).await?,
+			};
+			let value = operation(&workspace, repo).await?;
+			Ok(Snapshotted { value, skipped })
 		})
 	}
 }
@@ -513,6 +579,108 @@ fn user_config_paths(
 	paths
 }
 
+/// What a read does with the working copy before it reads the repository.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Snapshot {
+	/// Read `@` as it was last recorded.
+	Skip,
+	/// Take a snapshot only to learn the paths it leaves out of `@`, and drop
+	/// it: `@` is not rewritten and no operation is recorded.
+	Peek,
+	/// Take a snapshot and record it in `@`, as `jj diff` does.
+	Record,
+}
+
+impl Snapshot {
+	const fn record_if(record: bool) -> Self {
+		if record { Self::Record } else { Self::Skip }
+	}
+}
+
+/// What a snapshot of the working copy reads from the user's jj settings, as
+/// jj's own snapshot does, so a path jj leaves out of `@` is one this crate
+/// leaves out and names too: `snapshot.max-new-file-size`, the size over
+/// which a new file stays out, and `snapshot.auto-track`, the fileset of new
+/// files that are tracked.
+struct SnapshotSettings {
+	max_new_file_size: u64,
+	auto_track:        Box<dyn Matcher>,
+}
+
+impl SnapshotSettings {
+	/// jj's defaults where a setting is not set: 1 MiB and `all()`.
+	const DEFAULT_AUTO_TRACK: &str = "all()";
+	const DEFAULT_MAX_NEW_FILE_SIZE: u64 = 1024 * 1024;
+
+	/// Read both settings for the workspace at `root`, as the jj CLI reads
+	/// them. A value jj cannot read is refused with an error that names the
+	/// setting, as the jj CLI refuses it: a default in its place would leave
+	/// out of the status a path jj's own snapshot leaves out. A size of 0
+	/// means no limit, as it does for the jj CLI. An auto-track path is read
+	/// from the workspace root, with the user's `fileset-aliases`.
+	fn read(settings: &UserSettings, root: &Path) -> Result<Self> {
+		let refused = |name: &str, err: &dyn std::fmt::Display| {
+			Error::backend("jj snapshot", format!("{name} cannot be read: {err}"))
+		};
+		let max_new_file_size = match settings
+			.get_value_with("snapshot.max-new-file-size", HumanByteSize::try_from)
+		{
+			Ok(HumanByteSize(0)) => u64::MAX,
+			Ok(HumanByteSize(size)) => size,
+			Err(jj_lib::config::ConfigGetError::NotFound { .. }) => Self::DEFAULT_MAX_NEW_FILE_SIZE,
+			Err(err) => {
+				let source = std::error::Error::source(&err).map(ToString::to_string);
+				let shown = source.map_or_else(|| err.to_string(), |source| format!("{err}: {source}"));
+				return Err(refused("snapshot.max-new-file-size", &shown));
+			},
+		};
+		let auto_track = match settings.get_string("snapshot.auto-track") {
+			Ok(text) => text,
+			Err(jj_lib::config::ConfigGetError::NotFound { .. }) => {
+				Self::DEFAULT_AUTO_TRACK.to_owned()
+			},
+			Err(err) => return Err(refused("snapshot.auto-track", &err)),
+		};
+		let path_converter = RepoPathUiConverter::Fs { cwd: root.to_owned(), base: root.to_owned() };
+		let aliases = fileset_aliases(settings).map_err(|err| refused("fileset-aliases", &err))?;
+		let context =
+			FilesetParseContext { aliases_map: &aliases, path_converter: &path_converter };
+		let auto_track = fileset::parse(&mut FilesetDiagnostics::new(), &auto_track, &context)
+			.map_err(|err| refused("snapshot.auto-track", &err))?
+			.to_matcher();
+		Ok(Self { max_new_file_size, auto_track })
+	}
+}
+
+/// The user's `fileset-aliases`, read from each config layer in order, so a
+/// later layer overrides an earlier one, as the jj CLI reads them. An entry
+/// the jj CLI skips with a warning (a declaration that does not parse, or a
+/// value that is not a string or a table with a `definition` string) is
+/// skipped here too; an auto-track that uses it is then refused when it is
+/// parsed. A `fileset-aliases` that is not a table is refused.
+fn fileset_aliases(settings: &UserSettings) -> std::result::Result<FilesetAliasesMap, String> {
+	let mut aliases = FilesetAliasesMap::new();
+	for layer in settings.config().layers() {
+		let table = match layer.look_up_table("fileset-aliases") {
+			Ok(Some(table)) => table,
+			Ok(None) => continue,
+			Err(item) => return Err(format!("expected a table, but is {}", item.type_name())),
+		};
+		for (decl, item) in table.iter() {
+			let definition = match item.as_table_like() {
+				Some(entry) => entry.get("definition").and_then(|item| item.as_str()),
+				None => item.as_str(),
+			};
+			if let Some(definition) = definition {
+				let _ = aliases.insert(decl, definition, None);
+			}
+		}
+	}
+	Ok(aliases)
+}
+
+/// Snapshot the working copy and record it in `@`, as `jj diff` does, with
+/// the paths the snapshot left out of `@`.
 #[allow(
 	clippy::future_not_send,
 	reason = "driven on a per-call current-thread runtime; jj-lib's LockedWorkingCopy is !Sync"
@@ -520,10 +688,39 @@ fn user_config_paths(
 async fn snapshot_working_copy(
 	workspace: &mut Workspace,
 	repo: Arc<ReadonlyRepo>,
-) -> Result<Arc<ReadonlyRepo>> {
+) -> Result<(Arc<ReadonlyRepo>, Vec<SkippedPath>)> {
+	take_snapshot(workspace, repo, true).await
+}
+
+/// Snapshot the working copy only to learn the paths it leaves out of `@`,
+/// and drop it: `@` is not rewritten and no operation is recorded.
+#[allow(
+	clippy::future_not_send,
+	reason = "driven on a per-call current-thread runtime; jj-lib's LockedWorkingCopy is !Sync"
+)]
+async fn peek_working_copy(
+	workspace: &mut Workspace,
+	repo: Arc<ReadonlyRepo>,
+) -> Result<(Arc<ReadonlyRepo>, Vec<SkippedPath>)> {
+	take_snapshot(workspace, repo, false).await
+}
+
+/// A snapshot under the user's snapshot settings, recorded in `@` when
+/// `record` is set.
+#[allow(
+	clippy::future_not_send,
+	reason = "driven on a per-call current-thread runtime; jj-lib's LockedWorkingCopy is !Sync"
+)]
+async fn take_snapshot(
+	workspace: &mut Workspace,
+	repo: Arc<ReadonlyRepo>,
+	record: bool,
+) -> Result<(Arc<ReadonlyRepo>, Vec<SkippedPath>)> {
+	let settings = SnapshotSettings::read(workspace.settings(), workspace.workspace_root())?;
 	let workspace_name = workspace.workspace_name().to_owned();
+	let root = workspace.workspace_root().to_owned();
 	let Some(initial_wc_id) = repo.view().get_wc_commit_id(&workspace_name).cloned() else {
-		return Ok(repo);
+		return Ok((repo, Vec::new()));
 	};
 	let initial_wc_commit = repo
 		.store()
@@ -550,7 +747,7 @@ async fn snapshot_working_copy(
 				.await
 				.map_err(|err| Error::backend("jj snapshot", err))?;
 			let Some(wc_id) = repo.view().get_wc_commit_id(&workspace_name) else {
-				return Ok(repo);
+				return Ok((repo, Vec::new()));
 			};
 			let wc_commit = repo
 				.store()
@@ -558,6 +755,14 @@ async fn snapshot_working_copy(
 				.await
 				.map_err(|err| Error::backend("jj snapshot", err))?;
 			(repo, wc_commit)
+		},
+		// A stale working copy cannot be snapshotted, so a peek learns no
+		// left-out path from it, and the read goes on from the recorded `@`
+		// as it did before there was a peek.
+		WorkingCopyFreshness::WorkingCopyStale | WorkingCopyFreshness::SiblingOperation
+			if !record =>
+		{
+			return Ok((repo, Vec::new()));
 		},
 		WorkingCopyFreshness::WorkingCopyStale => {
 			return Err(Error::backend(
@@ -572,20 +777,27 @@ async fn snapshot_working_copy(
 			));
 		},
 	};
-	let everything = EverythingMatcher;
 	let nothing = NothingMatcher;
 	let options = SnapshotOptions {
 		base_ignores:           GitIgnoreFile::empty(),
 		progress:               None,
-		start_tracking_matcher: &everything,
+		start_tracking_matcher: settings.auto_track.as_ref(),
 		force_tracking_matcher: &nothing,
-		max_new_file_size:      1024 * 1024,
+		max_new_file_size:      settings.max_new_file_size,
 	};
-	let (new_tree, _) = locked_workspace
+	// jj-lib leaves these paths out of `@` and only counts them; jj's CLI
+	// prints them. Each is returned to the caller.
+	let (new_tree, stats) = locked_workspace
 		.locked_wc()
 		.snapshot(&options)
 		.await
 		.map_err(|err| Error::backend("jj snapshot", err))?;
+	let skipped = skipped_paths(&root, stats);
+	if !record {
+		// Taken only to learn the left-out paths: the working copy's lock is
+		// released without saving its state, and `@` is not rewritten.
+		return Ok((repo, skipped));
+	}
 	let repo = if new_tree.tree_ids_and_labels() == wc_commit.tree().tree_ids_and_labels() {
 		repo
 	} else {
@@ -617,7 +829,56 @@ async fn snapshot_working_copy(
 		.finish(repo.op_id().clone())
 		.await
 		.map_err(|err| Error::backend("jj snapshot", err))?;
-	Ok(repo)
+	Ok((repo, skipped))
+}
+
+/// The paths a snapshot left out of `@`, sorted, each with the reason jj-lib
+/// gave. A name that is not UTF-8 cannot be a jj path at all: it is rendered
+/// with U+FFFD, and a directory, whose whole contents stay out, ends in `/`.
+fn skipped_paths(root: &Path, stats: SnapshotStats) -> Vec<SkippedPath> {
+	let mut skipped = Vec::new();
+	for (dir, name) in stats.invalid_utf8_paths {
+		let mut path = dir.as_internal_file_string().to_owned();
+		if !path.is_empty() {
+			path.push('/');
+		}
+		path.push_str(&name.to_string_lossy());
+		let on_disk = root.join(dir.as_internal_file_string()).join(&name);
+		if std::fs::symlink_metadata(on_disk).is_ok_and(|meta| meta.is_dir()) {
+			path.push('/');
+		}
+		skipped.push(SkippedPath { path, reason: SkipReason::NotUtf8 });
+	}
+	for (path, reason) in stats.untracked_paths {
+		let reason = match reason {
+			UntrackedReason::FileTooLarge { size, max_size } => {
+				SkipReason::TooLarge { size, limit: max_size }
+			},
+			UntrackedReason::FileNotAutoTracked => SkipReason::NotAutoTracked,
+		};
+		skipped.push(SkippedPath { path: path.as_internal_file_string().to_owned(), reason });
+	}
+	skipped.sort_by(|left, right| left.path.cmp(&right.path));
+	skipped
+}
+
+/// The skipped paths `files` selects (every one when it is empty), as the
+/// status and diff readers select changes. A directory left out whole is
+/// also selected by a path inside it, as git selects an untracked
+/// directory.
+fn skipped_for(skipped: Vec<SkippedPath>, files: &[String]) -> Vec<SkippedPath> {
+	skipped
+		.into_iter()
+		.filter(|skipped| {
+			let path = skipped.path.trim_end_matches('/');
+			let is_dir = skipped.path.ends_with('/');
+			files.is_empty()
+				|| files.iter().any(|file| {
+					let file = file.trim_matches('/');
+					matches_path(path, file) || (is_dir && matches_path(file, path))
+				})
+		})
+		.collect()
 }
 
 #[allow(
@@ -1296,7 +1557,7 @@ mod tests {
 		}
 		let repo = crate::detect(temp.path()).unwrap().unwrap();
 		assert_eq!(repo.kind(), crate::VcsKind::Jj);
-		let patch = repo.uncommitted_diff(&[]).unwrap();
+		let patch = repo.uncommitted_diff(&[]).unwrap().value;
 		assert!(
 			patch.contains("diff --git a/alpha.txt b/alpha.txt"),
 			"the snapshot took no change: {patch}"
@@ -1721,6 +1982,71 @@ mod tests {
 		assert_ne!(heads(), before, "control: a diff's snapshot wrote no operation");
 	}
 
+	/// The left-out path, as the diff readers return it beside their value.
+	fn skipped_path(skip: Skip) -> SkippedPath {
+		let reason = match skip {
+			#[cfg(target_os = "linux")]
+			Skip::NotUtf8 => SkipReason::NotUtf8,
+			Skip::TooLarge => SkipReason::TooLarge { size: 1024 * 1024 + 1, limit: 1024 * 1024 },
+		};
+		SkippedPath { path: skip.shown().to_owned(), reason }
+	}
+
+	/// The patch and the uncommitted diff return the left-out path beside
+	/// the change the snapshot took. The control: the same workspace without
+	/// that path returns none.
+	fn diffs_return_the_skipped_path(skip: Skip) {
+		let (_c, control) = skipping_workspace(None);
+		assert_eq!(
+			control
+				.diff_text(&crate::DiffOptions::default())
+				.unwrap()
+				.skipped,
+			vec![]
+		);
+		assert_eq!(control.uncommitted_diff(&[]).unwrap().skipped, vec![], "control");
+		let (_t, repo) = skipping_workspace(Some(skip));
+		for diff in [
+			repo.diff_text(&crate::DiffOptions::default()).unwrap(),
+			repo.uncommitted_diff(&[]).unwrap(),
+		] {
+			assert!(diff.value.contains("diff --git a/alpha.txt b/alpha.txt"), "{}", diff.value);
+			assert_eq!(diff.skipped, vec![skipped_path(skip)]);
+		}
+	}
+
+	/// The changed list returns the left-out path; a call scoped to another
+	/// file returns none, as the call selects only what it names.
+	fn changed_files_return_the_skipped_path(skip: Skip) {
+		let (_t, repo) = skipping_workspace(Some(skip));
+		let changed = repo.changed_files(&crate::DiffOptions::default()).unwrap();
+		assert_eq!(changed.value, vec!["alpha.txt"]);
+		assert_eq!(changed.skipped, vec![skipped_path(skip)]);
+		let scoped = crate::DiffOptions { files: vec!["alpha.txt".to_owned()], ..Default::default() };
+		let changed = repo.changed_files(&scoped).unwrap();
+		assert_eq!(changed.value, vec!["alpha.txt"]);
+		assert_eq!(changed.skipped, vec![], "control: a call scoped to alpha.txt");
+	}
+
+	/// The line counts return the left-out path; a call scoped to another
+	/// file returns none, as the call selects only what it names.
+	fn numstat_returns_the_skipped_path(skip: Skip) {
+		let (_t, repo) = skipping_workspace(Some(skip));
+		let alpha = vec![NumstatEntry {
+			path:    "alpha.txt".to_owned(),
+			added:   Some(1),
+			removed: Some(0),
+			skipped: false,
+		}];
+		let counts = repo.numstat(&crate::DiffOptions::default()).unwrap();
+		assert_eq!(counts.value, alpha);
+		assert_eq!(counts.skipped, vec![skipped_path(skip)]);
+		let scoped = crate::DiffOptions { files: vec!["alpha.txt".to_owned()], ..Default::default() };
+		let counts = repo.numstat(&scoped).unwrap();
+		assert_eq!(counts.value, alpha);
+		assert_eq!(counts.skipped, vec![], "control: a call scoped to alpha.txt");
+	}
+
 	/// One row per call for a name that is not UTF-8.
 	#[cfg(target_os = "linux")]
 	mod not_utf8 {
@@ -1770,6 +2096,21 @@ mod tests {
 				"?? x\u{FFFD}/\n"
 			);
 		}
+
+		#[test]
+		fn diffs() {
+			super::diffs_return_the_skipped_path(Skip::NotUtf8);
+		}
+
+		#[test]
+		fn changed_files() {
+			super::changed_files_return_the_skipped_path(Skip::NotUtf8);
+		}
+
+		#[test]
+		fn numstat() {
+			super::numstat_returns_the_skipped_path(Skip::NotUtf8);
+		}
 	}
 
 	/// One row per call for a new file over the size limit.
@@ -1790,6 +2131,21 @@ mod tests {
 		fn ls_files_others() {
 			super::untracked_list_is_the_skipped_path(Skip::TooLarge);
 		}
+
+		#[test]
+		fn diffs() {
+			super::diffs_return_the_skipped_path(Skip::TooLarge);
+		}
+
+		#[test]
+		fn changed_files() {
+			super::changed_files_return_the_skipped_path(Skip::TooLarge);
+		}
+
+		#[test]
+		fn numstat() {
+			super::numstat_returns_the_skipped_path(Skip::TooLarge);
+		}
 	}
 
 	#[test]
@@ -1802,15 +2158,24 @@ mod tests {
 		assert_eq!(repo.primary_root(), temp.path());
 		assert_eq!(repo.watch_target(), temp.path().join(".jj/repo/op_heads/heads"));
 
-		let patch = repo.diff_text(&crate::DiffOptions::default()).unwrap();
+		let patch = repo
+			.diff_text(&crate::DiffOptions::default())
+			.unwrap()
+			.value;
 		assert!(patch.contains("diff --git a/alpha.txt b/alpha.txt"));
 		assert_eq!(repo.status_porcelain(&StatusOptions::default()).unwrap(), "A  alpha.txt\n");
 		let nul = repo
 			.status_porcelain(&StatusOptions { nul_terminated: true, ..StatusOptions::default() })
 			.unwrap();
 		assert_eq!(parse_status_nul(&nul), vec![("A  ".to_owned(), vec!["alpha.txt".to_owned()])]);
-		assert_eq!(repo.changed_files(&crate::DiffOptions::default()).unwrap(), vec!["alpha.txt"]);
-		assert_eq!(repo.numstat(&crate::DiffOptions::default()).unwrap(), vec![NumstatEntry {
+		assert_eq!(
+			repo
+				.changed_files(&crate::DiffOptions::default())
+				.unwrap()
+				.value,
+			vec!["alpha.txt"]
+		);
+		assert_eq!(repo.numstat(&crate::DiffOptions::default()).unwrap().value, vec![NumstatEntry {
 			path:    "alpha.txt".to_owned(),
 			added:   Some(2),
 			removed: Some(0),
@@ -1845,8 +2210,8 @@ mod tests {
 		let repo = crate::detect(temp.path()).unwrap().unwrap();
 
 		let capped = crate::DiffOptions { max_bytes: Some(1), ..crate::DiffOptions::default() };
-		assert_eq!(repo.changed_files(&capped).unwrap(), vec!["alpha.txt"]);
-		assert_eq!(repo.numstat(&capped).unwrap(), vec![NumstatEntry {
+		assert_eq!(repo.changed_files(&capped).unwrap().value, vec!["alpha.txt"]);
+		assert_eq!(repo.numstat(&capped).unwrap().value, vec![NumstatEntry {
 			path:    "alpha.txt".to_owned(),
 			added:   Some(2),
 			removed: Some(0),
@@ -1888,7 +2253,7 @@ mod tests {
 		assert_eq!(workspace.status_summary().unwrap(), parse_summary(&summary_raw));
 
 		let expected_patch = run_jj(temp.path(), &["diff", "--git", "--ignore-working-copy"]);
-		let actual_patch = workspace.diff_text(&[], false).unwrap();
+		let actual_patch = workspace.diff_text(&[], false).unwrap().value;
 		assert_eq!(patch_files(&actual_patch), patch_files(&expected_patch));
 		assert_eq!(
 			actual_patch
@@ -1918,7 +2283,7 @@ mod tests {
 		fs::write(temp.path().join("modify.txt"), "after\n").unwrap();
 		fs::write(temp.path().join("added.txt"), "added\n").unwrap();
 		let workspace = JjWorkspace::require(temp.path()).unwrap();
-		let patch = workspace.diff_text(&[], true).unwrap();
+		let patch = workspace.diff_text(&[], true).unwrap().value;
 
 		let lines = workspace
 			.status_porcelain(&StatusOptions::default())
@@ -1939,6 +2304,7 @@ mod tests {
 		let actual_numstat = workspace
 			.numstat(&[])
 			.unwrap()
+			.value
 			.into_iter()
 			.map(|entry| (entry.path, (entry.added.unwrap(), entry.removed.unwrap())))
 			.collect::<BTreeMap<_, _>>();

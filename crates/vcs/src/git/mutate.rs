@@ -7506,7 +7506,7 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 			let render = repo.head();
 			assert!(matches!(render, Err(Error::CliTimeout { .. })), "{render:?}");
 			let vcs = crate::Repo::Git(std::sync::Arc::new(GitRepo::require(root).unwrap()));
-			let diff = vcs.uncommitted_diff(&[]).expect("uncommitted diff");
+			let diff = vcs.uncommitted_diff(&[]).expect("uncommitted diff").value;
 			assert!(diff.contains("\n+two\n"), "{diff}");
 			assert_eq!(repo.merge_base("HEAD", "main").expect("merge-base"), Some(head.clone()));
 			let commit = repo

@@ -15,7 +15,7 @@ import * as glab from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
 import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
-import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
+import type { VcsGitRepo, VcsRepo, VcsSkippedPath } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
@@ -67,8 +67,8 @@ function userEntry(id: string, content: string): SessionEntry {
 
 const command = (cwd: string) => new ReviewCommand({ cwd } as unknown as CustomCommandAPI);
 const mockPrDiff = (diff = SAMPLE_PR_DIFF) => spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(lookup(diff));
-const mockJj = () => {
-	const uncommittedDiff = vi.fn(async () => SAMPLE_JJ_DIFF);
+const mockJj = (skipped: VcsSkippedPath[] = []) => {
+	const uncommittedDiff = vi.fn(async () => ({ text: SAMPLE_JJ_DIFF, skipped }));
 	spyOn(vcs, "require").mockReturnValue({ kind: () => "jj", uncommittedDiff } as unknown as VcsRepo);
 	return { uncommittedDiff, requireGit: spyOn(vcs, "requireGit") };
 };
@@ -197,10 +197,66 @@ describe("ReviewCommand", () => {
 		expect(uncommitted).toContain("+1/-1");
 		expect(uncommitted).toContain("MAY read full file context as needed via `read`");
 		expect(uncommittedDiff).toHaveBeenCalledWith([]);
+		// Control for the note row below: a snapshot that left nothing out adds no note.
+		expect(uncommitted).not.toContain("### Not In The Diff");
 		const custom = (await review([], { editorValue: "Check workspace state transitions" })).result!;
 		expect(custom).toContain("Check workspace state transitions");
 		expect(custom).toContain("src/workspace.ts");
 		expect(requireGit).not.toHaveBeenCalled();
+	});
+
+	it("names each path the jj snapshot left out of the uncommitted review diff, with its reason", async () => {
+		mockJj([
+			{ path: "big.bin", reason: "tooLarge", size: 2097152, limit: 1048576 },
+			{ path: "x\uFFFD/", reason: "notUtf8" },
+			{ path: "manual.txt", reason: "notAutoTracked" },
+		]);
+		const uncommitted = (await review([], { selectResults: [UNCOMMITTED] })).result!;
+		expect(uncommitted).toContain("src/workspace.ts");
+		expect(uncommitted).toContain(
+			"### Not In The Diff\n\njj left these paths out of the working-copy commit, so the diff does not show them: " +
+				"`big.bin` (a new file of 2097152 bytes, over the 1048576-byte limit for new files), " +
+				"`x\uFFFD/` (its name is not UTF-8), " +
+				"`manual.txt` (jj's snapshot.auto-track does not match it).",
+		);
+		expect(uncommitted.split("### Not In The Diff").length).toBe(2);
+	});
+
+	it("names the paths the jj snapshot left out when the uncommitted review diff is empty", async () => {
+		let skipped: VcsSkippedPath[] = [];
+		const uncommittedDiff = vi.fn(async () => ({ text: "", skipped }));
+		spyOn(vcs, "require").mockReturnValue({ kind: () => "jj", uncommittedDiff } as unknown as VcsRepo);
+		// Control: with nothing left out, an empty diff warns as it did and the custom prompt has no note.
+		const clean = await review([], { selectResults: [UNCOMMITTED] });
+		expect(clean.result).toBeUndefined();
+		expect(clean.notices).toEqual([{ message: "No uncommitted changes found", type: "warning" }]);
+		expect((await review([], { editorValue: "Check the workspace" })).result).not.toContain("Not In The Diff");
+
+		skipped = [{ path: "big.bin", reason: "tooLarge", size: 2097152, limit: 1048576 }];
+		const note =
+			"jj left this path out of the working-copy commit, so the diff does not show it: " +
+			"`big.bin` (a new file of 2097152 bytes, over the 1048576-byte limit for new files).";
+		const { result, notices } = await review([], { selectResults: [UNCOMMITTED] });
+		expect(result).toBeUndefined();
+		expect(notices).toEqual([{ message: `No uncommitted changes found. ${note}`, type: "warning" }]);
+		const custom = (await review([], { editorValue: "Check the workspace" })).result!;
+		expect(custom).toContain("Check the workspace");
+		expect(custom).toContain(`## Not In The Diff\n\n${note}`);
+	});
+
+	it("names the paths the jj snapshot left out in a headless review request", async () => {
+		const skipped: VcsSkippedPath[] = [];
+		mockJj(skipped);
+		// Control: with nothing left out, the headless request has no note.
+		const clean = await command(tmpDir).execute([], HEADLESS);
+		expect(clean).toContain("Mode: headless review request.");
+		expect(clean).not.toContain("Not in the diff");
+
+		skipped.push({ path: "big.bin", reason: "tooLarge", size: 2097152, limit: 1048576 });
+		expect(await command(tmpDir).execute([], HEADLESS)).toContain(
+			"Not in the diff: jj left this path out of the working-copy commit, so the diff does not show it: " +
+				"`big.bin` (a new file of 2097152 bytes, over the 1048576-byte limit for new files).",
+		);
 	});
 
 	it("uses the live session cwd instead of the load-time cwd (issue #12501)", async () => {
@@ -208,7 +264,7 @@ describe("ReviewCommand", () => {
 		const liveDir = path.join(tmpDir, "live-worktree");
 		const requireSpy = spyOn(vcs, "require").mockReturnValue({
 			kind: () => "git",
-			uncommittedDiff: async () => "diff --git a/f.txt b/f.txt",
+			uncommittedDiff: async () => ({ text: "diff --git a/f.txt b/f.txt", skipped: [] }),
 		} as unknown as VcsRepo);
 		const { result } = await review([], { apiCwd: staleDir, cwd: liveDir, selectResults: [UNCOMMITTED] });
 		expect(result).toBeDefined();

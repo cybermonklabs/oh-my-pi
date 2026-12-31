@@ -142,10 +142,11 @@ impl Repo {
 		}
 	}
 
-	/// Render the selected changes as a git-format patch.
-	pub fn diff_text(&self, options: &DiffOptions) -> Result<String> {
+	/// Render the selected changes as a git-format patch, with the paths a
+	/// Jujutsu snapshot left out of the working-copy commit.
+	pub fn diff_text(&self, options: &DiffOptions) -> Result<Snapshotted<String>> {
 		match self {
-			Self::Git(repo) => repo.diff_text(options),
+			Self::Git(repo) => repo.diff_text(options).map(Snapshotted::complete),
 			Self::Jj(workspace) => {
 				require_jj_diff_options(options)?;
 				// Jujutsu rendering has no cap to enforce (`JjWorkspace::diff_text`
@@ -167,10 +168,11 @@ impl Repo {
 		}
 	}
 
-	/// Return changed paths, using destination paths for renames.
-	pub fn changed_files(&self, options: &DiffOptions) -> Result<Vec<String>> {
+	/// Return changed paths, using destination paths for renames, with the
+	/// paths a Jujutsu snapshot left out of the working-copy commit.
+	pub fn changed_files(&self, options: &DiffOptions) -> Result<Snapshotted<Vec<String>>> {
 		match self {
-			Self::Git(repo) => repo.changed_files(options),
+			Self::Git(repo) => repo.changed_files(options).map(Snapshotted::complete),
 			Self::Jj(workspace) => {
 				require_jj_diff_options(options)?;
 				workspace.changed_files(&options.files, true)
@@ -178,10 +180,11 @@ impl Repo {
 		}
 	}
 
-	/// Return per-file added and removed line counts.
-	pub fn numstat(&self, options: &DiffOptions) -> Result<Vec<NumstatEntry>> {
+	/// Return per-file added and removed line counts, with the paths a
+	/// Jujutsu snapshot left out of the working-copy commit.
+	pub fn numstat(&self, options: &DiffOptions) -> Result<Snapshotted<Vec<NumstatEntry>>> {
 		match self {
-			Self::Git(repo) => repo.numstat(options),
+			Self::Git(repo) => repo.numstat(options).map(Snapshotted::complete),
 			Self::Jj(workspace) => {
 				require_jj_diff_options(options)?;
 				workspace.numstat(&options.files)
@@ -189,8 +192,9 @@ impl Repo {
 		}
 	}
 
-	/// Render every working-copy change since the last commit.
-	pub fn uncommitted_diff(&self, files: &[String]) -> Result<String> {
+	/// Render every working-copy change since the last commit, with the
+	/// paths a Jujutsu snapshot left out of the working-copy commit.
+	pub fn uncommitted_diff(&self, files: &[String]) -> Result<Snapshotted<String>> {
 		match self {
 			Self::Git(repo) => {
 				// A diff, not a render: the diff itself runs under
@@ -203,13 +207,15 @@ impl Repo {
 						files: files.to_vec(),
 						..DiffOptions::default()
 					})?;
-					Ok(git::join_patches(&[unstaged, staged]))
+					Ok(Snapshotted::complete(git::join_patches(&[unstaged, staged])))
 				} else {
-					repo.diff_text(&DiffOptions {
-						base: Some("HEAD".to_owned()),
-						files: files.to_vec(),
-						..DiffOptions::default()
-					})
+					repo
+						.diff_text(&DiffOptions {
+							base: Some("HEAD".to_owned()),
+							files: files.to_vec(),
+							..DiffOptions::default()
+						})
+						.map(Snapshotted::complete)
 				}
 			},
 			Self::Jj(workspace) => workspace.diff_text(files, true),
@@ -521,7 +527,7 @@ mod tests {
 			.uncommitted_diff(&[])
 			.unwrap();
 
-		assert_eq!(actual, expected);
+		assert_eq!(actual, Snapshotted::complete(expected));
 	}
 
 	#[test]
@@ -584,6 +590,6 @@ mod tests {
 			.unwrap()
 			.uncommitted_diff(&[])
 			.unwrap();
-		assert_eq!(actual, expected);
+		assert_eq!(actual, Snapshotted::complete(expected));
 	}
 }
