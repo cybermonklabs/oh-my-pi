@@ -242,7 +242,7 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	async sendNotice({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		return this.#deliver({ ...msg, id: Snowflake.next(), ts: Date.now() }, { localOnly });
+		return this.send({ localOnly, ...msg });
 	}
 
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
