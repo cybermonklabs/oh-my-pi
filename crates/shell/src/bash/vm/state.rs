@@ -3210,7 +3210,7 @@ fn binds_search_var(
 	}
 	Ok(match scope_var(store, vp, i, b"path")? {
 		None => false,
-		Some(var) => var.is_none_or(|v| !v.attrs.contains(Attrs::ZSH_HIDE)),
+		Some(var) => var.is_none_or(|_| true),
 	})
 }
 
