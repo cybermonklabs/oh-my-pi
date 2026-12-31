@@ -711,17 +711,39 @@ unsafe fn launch(child: &Child<'_>, stack: &Stack) -> Launched {
 pub(super) static RAN_WAITS_FOR_A_CHILD: std::sync::atomic::AtomicBool =
 	std::sync::atomic::AtomicBool::new(false);
 
-/// Tests: wait, up to ten seconds, until process `pid` has a child
-/// (`/proc/<pid>/task/<pid>/children`), so a test can end a job whose
-/// program forked.
+/// Tests: wait, up to ten seconds, until process `pid` has a child, so a
+/// test can end a job whose program forked. The child is read from
+/// `/proc/<pid>/task/<pid>/children`, or, on a kernel built without
+/// `CONFIG_PROC_CHILDREN` (some microVM guests), which has no such file, from
+/// the parent field of every process's `/proc/<p>/stat`. Ends early once
+/// `pid` is gone.
 #[cfg(test)]
 pub(super) fn tests_wait_for_a_child(pid: c_int) {
-	let children = format!("/proc/{pid}/task/{pid}/children");
 	let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-	while std::fs::read_to_string(&children).is_ok_and(|kids| kids.trim().is_empty())
-		&& std::time::Instant::now() < until
-	{
+	while tests_has_no_child(pid) && std::time::Instant::now() < until {
 		thread::sleep(std::time::Duration::from_millis(5));
+	}
+}
+
+/// Whether `pid` runs with no child of its own ([`tests_wait_for_a_child`]).
+#[cfg(test)]
+fn tests_has_no_child(pid: c_int) -> bool {
+	match std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+		Ok(kids) => kids.trim().is_empty(),
+		Err(_) if std::fs::metadata(format!("/proc/{pid}")).is_err() => false,
+		Err(_) => !std::fs::read_dir("/proc")
+			.into_iter()
+			.flatten()
+			.flatten()
+			.any(|entry| {
+				std::fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| {
+					// The parent is the second field after the name in parentheses.
+					stat
+						.rsplit_once(") ")
+						.and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse::<c_int>().ok())
+						== Some(pid)
+				})
+			}),
 	}
 }
 
