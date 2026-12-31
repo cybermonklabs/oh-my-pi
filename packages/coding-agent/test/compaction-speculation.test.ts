@@ -1562,8 +1562,12 @@ describe("async speculative compaction", () => {
 });
 
 describe("resolveSpeculationMethod", () => {
-	it("prepares a handoff in the background by default when a vision model has no server compaction", () => {
-		const settings = cfgCompaction.get(Settings.isolated({}));
+	it("prepares a handoff in the background under the upstream order when a vision model has no server compaction", () => {
+		const settings = cfgCompaction.get(
+			Settings.isolated({
+				"compaction.methodOrder": ["remote", "handoff", "snapcompact", "spotlight", "shake", "smolscan", "soft"],
+			}),
+		);
 		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-6"), settings)).toBe("remote");
 		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-5"), settings)).toBe("handoff");
 	});

@@ -101,9 +101,9 @@ describe("print mode bash auto-background", () => {
 		expect(toolResult).not.toContain("backgrounded");
 	}, 60_000);
 
-	// Print mode waits for the job result, so it backgrounds by default; --wait-async overrides printWake: false.
+	// Print mode waits for the job result, so it backgrounds with async.printWake on; --wait-async overrides printWake: false.
 	test.each([
-		{ name: "by default", settings: {}, extraArgs: [] },
+		{ name: "with async.printWake on", settings: { async: { printWake: true } }, extraArgs: [] },
 		{
 			name: "with --wait-async over async.printWake: false",
 			settings: { async: { printWake: false } },

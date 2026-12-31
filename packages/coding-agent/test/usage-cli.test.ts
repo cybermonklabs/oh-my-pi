@@ -159,7 +159,10 @@ interface BreakdownOpts {
 /** Plain-text usage breakdown. */
 function breakdown(reports: UsageReport[], accounts: UsageAccountIdentity[] = [], opts: BreakdownOpts = {}): string {
 	const { now = Date.now(), redaction, disabled, policy, resetSettings } = opts;
-	const resetOptions = resetSettings && { settings: Settings.isolated(resetSettings), accounts: () => [] };
+	const resetOptions = resetSettings && {
+		settings: Settings.isolated({ "codexResets.expirySalvage": true, ...resetSettings }),
+		accounts: () => [],
+	};
 	return stripVTControlCharacters(
 		formatUsageBreakdown(reports, accounts, now, redaction, disabled, policy, resetOptions),
 	);
@@ -1952,7 +1955,7 @@ describe("omp usage saved-reset expiry banner", () => {
 			codexResetReport("ws-pro", 0.5, [3 * HOUR], now),
 		];
 		vi.spyOn(authStorage.usage, "reports").mockResolvedValue(reports);
-		useUsageEnv(authStorage);
+		useUsageEnv(authStorage, Settings.isolated({ "codexResets.expirySalvage": true }));
 		const out = captureOutput();
 		await runUsageCommand({ noExtensions: true, redact });
 		return { lines: stripVTControlCharacters(out.stdout).split("\n"), ids };
