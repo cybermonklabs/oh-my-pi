@@ -488,7 +488,7 @@ export class ExtensionUiController {
 				const result = await session.navigateTree(targetId, {
 					summarize: options?.summarize,
 				});
-				if (result.cancelled) return { cancelled: true };
+				if (result.cancelled) return { cancelled: true, lostBashResult: result.lostBashResult };
 				await this.#reloadTranscript();
 				if (result.editorText && !this.ctx.composer.text().trim()) {
 					this.ctx.composer.setDraft(result.editorText, result.editorImages);
