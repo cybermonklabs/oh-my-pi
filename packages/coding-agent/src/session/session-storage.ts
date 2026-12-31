@@ -466,12 +466,14 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * A content write to `path` was refused because its lease check on session
  * `sessionId` waited past its bound for another transaction's lock of the
  * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`), or
- * because the write's claim did so while the row still names this process. The
- * check did not complete, so ownership is unconfirmed rather than lost: the
- * write changed nothing and the claim stands. It is a temporary store refusal
- * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
- * its pending changes, and sends them again until {@link retryUntil}, each
- * time under a new lease check.
+ * because the write's claim did so while the row still names this process,
+ * or because the database did not answer the lease check or the claim within
+ * its bound (`reason` then says which wait ended, and what the store could not
+ * confirm of it). The check did not complete, so ownership is unconfirmed
+ * rather than lost: the write changed nothing and the claim stands. It is a
+ * temporary store refusal ({@link isSessionStoreOutage}): `SessionManager`
+ * keeps the session's id and its pending changes, and sends them again until
+ * {@link retryUntil}, each time under a new lease check.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
@@ -480,9 +482,11 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
 	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, reason?: string) {
 		super(
-			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			reason === undefined
+				? `The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`
+				: `The write to ${path} of session ${sessionId} was refused: ${reason}. Nothing was written.`,
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
@@ -652,6 +656,12 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
 	onWait?: (holder: SessionClaimHolder) => void;
+	/**
+	 * Ends this caller's wait for a store that is still opening (a SQL store opened on its first use waits for its
+	 * start-up statements, which nothing bounds): the claim rejects with `SqlSessionOpenWaitAbortedError`. The open
+	 * goes on, and a later use gets its result.
+	 */
+	signal?: AbortSignal;
 	/**
 	 * Called when the claim is refused and its final attempt gave up on a lock
 	 * another database transaction held on the lease, whatever the lease row
