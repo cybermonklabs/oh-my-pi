@@ -2,6 +2,8 @@
 
 use std::{
 	collections::{HashMap, HashSet},
+	fmt,
+	ops::ControlFlow,
 	time::Duration,
 };
 
@@ -15,11 +17,70 @@ pub use omp_builtins::ProcessStatus;
 
 use crate::cancel::CancelToken;
 
+/// Something a walk of a process's children could not read
+/// ([`Process::visit_children`]).
+///
+/// Out of descriptors, say, so a child may be missing from what the walk
+/// passed on. Named by the child's pid where the walk knew it, else as a
+/// list of children it could not read. Only Linux walks open a descriptor
+/// per child; elsewhere a walk reports none.
+#[derive(Debug)]
+pub struct Unread {
+	/// The process the walk could not pin or check; `None` when it could
+	/// not read a list of children, which may name any number of them.
+	pub pid:   Option<i32>,
+	/// The read that failed: `pidfd_open`, `/proc/<pid>/stat`, `/proc`, …
+	pub read:  String,
+	/// Why it failed.
+	pub error: std::io::Error,
+}
+
+impl Unread {
+	#[cfg(target_os = "linux")]
+	fn of(pid: i32, read: impl Into<String>, error: std::io::Error) -> Self {
+		Self { pid: Some(pid), read: read.into(), error }
+	}
+
+	#[cfg(target_os = "linux")]
+	fn list(read: impl Into<String>, error: std::io::Error) -> Self {
+		Self { pid: None, read: read.into(), error }
+	}
+}
+
+impl fmt::Display for Unread {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self.pid {
+			Some(pid) => write!(f, "process {pid} ({}: {})", self.read, self.error),
+			None => write!(f, "a list of children ({}: {})", self.read, self.error),
+		}
+	}
+}
+
+/// Hides the `children` files of the thread ids `tids` from this thread
+/// until the guard is dropped.
+///
+/// Each read of `/proc/<pid>/task/<tid>/children` fails with `ENOENT`, as
+/// on a kernel built without `CONFIG_PROC_CHILDREN`: the walk then finds
+/// those threads' children by their parent.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn hide_children_files(tids: Vec<i32>) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			platform::FAIL_CHILDREN_READS.with_borrow_mut(Vec::clear);
+		}
+	}
+	platform::FAIL_CHILDREN_READS.set(tids.into_iter().map(|tid| (tid, libc::ENOENT)).collect());
+	Restore
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
 	use std::{
 		collections::HashSet,
 		fs, io,
+		ops::ControlFlow,
 		os::fd::{AsFd, AsRawFd, OwnedFd},
 		path::PathBuf,
 		sync::Arc,
@@ -27,7 +88,7 @@ mod platform {
 
 	use omp_builtins::proc_sys as sys;
 
-	use super::ProcessStatus;
+	use super::{ProcessStatus, Unread};
 
 	/// Stable Linux process reference: a pidfd, or where the system provides
 	/// none, the process's start time, rechecked before each use.
@@ -81,6 +142,38 @@ mod platform {
 			// A zombie is pinned, as `pidfd_open` pins one: it reads as exited
 			// ([`Process::status`]) and takes no signal.
 			Some(Self { pid, pidfd, start_time })
+		}
+
+		/// Pin process `pid` as [`Self::from_pid`] does: `Ok(None)` when no
+		/// process has it.
+		///
+		/// # Errors
+		///
+		/// A read that says nothing about the process (out of descriptors
+		/// for its pidfd or for its stat, say), named.
+		pub fn try_from_pid(pid: i32) -> Result<Option<Self>, Unread> {
+			Ok(Self::pin(pid)?.map(|(process, ..)| process))
+		}
+
+		/// [`Self::try_from_pid`], with the parent pid and the state read from
+		/// the same stat as the start time.
+		fn pin(pid: i32) -> Result<Option<(Self, i32, crate::sys::proc::ProcState)>, Unread> {
+			if pid <= 0 {
+				return Ok(None);
+			}
+			let pidfd = match pidfd_open(pid).map_err(|error| Unread::of(pid, "pidfd_open", error))? {
+				sys::Pidfd::Open(fd) => Some(Arc::new(fd)),
+				sys::Pidfd::Gone => return Ok(None),
+				sys::Pidfd::Unavailable => None,
+			};
+			let Some(now) = crate::sys::proc::read(pid)
+				.map_err(|error| Unread::of(pid, format!("/proc/{pid}/stat"), error))?
+			else {
+				return Ok(None);
+			};
+			// A zombie is pinned, as `pidfd_open` pins one: it reads as exited
+			// ([`Process::status`]) and takes no signal.
+			Ok(Some((Self { pid, pidfd, start_time: now.start }, now.ppid, now.state)))
 		}
 
 		/// Whether the process `pid` names is still this one, by its start
@@ -214,6 +307,154 @@ mod platform {
 			if child.status() == ProcessStatus::Running && sys::parent_pid(child.pid) == Some(self.pid)
 			{
 				out.push(child);
+			}
+		}
+
+		/// Pin each direct child of this process in turn and pass it to
+		/// `visit`, until `visit` breaks: a child that runs, whose parent pid
+		/// read with its start time is this process's, checked again after
+		/// that read to be this process still (once reaped, its pid may name
+		/// another process, whose child that would be). The walk keeps no
+		/// child it has passed on, so a `visit` that keeps none holds one
+		/// child's pidfd at a time. Returns what the walk could not read (out
+		/// of descriptors, say), each named: a child it could not pin or
+		/// check, or a list of children it could not read. Where that is not
+		/// empty, a child may not have been passed; the walk never leaves one
+		/// out without naming it. Unlike [`Self::children`], which cleanup
+		/// uses, it scans `/proc` by parent whenever a children file or the
+		/// thread list cannot be read.
+		pub fn visit_children(&self, visit: &mut dyn FnMut(Self) -> ControlFlow<()>) -> Vec<Unread> {
+			let mut unread = Vec::new();
+			match self.identity() {
+				Ok(true) => {},
+				Ok(false) => return unread,
+				Err(error) => {
+					unread.push(error);
+					return unread;
+				},
+			}
+			for pid in self.child_pids(&mut unread) {
+				let child = match Self::pin(pid) {
+					Ok(Some((child, parent, state)))
+						if parent == self.pid && state != crate::sys::proc::ProcState::Zombie =>
+					{
+						child
+					},
+					Ok(_) => continue,
+					Err(error) => {
+						unread.push(error);
+						continue;
+					},
+				};
+				match self.identity() {
+					Ok(true) => {},
+					// Gone: its other children are another process's now.
+					Ok(false) => break,
+					Err(error) => {
+						unread.push(Unread { pid: Some(child.pid), ..error });
+						continue;
+					},
+				}
+				if visit(child).is_break() {
+					break;
+				}
+			}
+			unread
+		}
+
+		/// The pids the kernel lists as this process's children. Each list is
+		/// read whole before the next read, so the walk holds one descriptor
+		/// at a time; what it could not read goes to `unread`.
+		///
+		/// `/proc/{pid}/task/{tid}/children` is per-task: a child fork()ed from
+		/// a worker thread appears under that thread's `tid`, not the tgid, so
+		/// every task's list is read. Where the thread list or one of those
+		/// files cannot be read, the children are found by their parent pid
+		/// instead, from a scan of `/proc` (the primitive the macOS path
+		/// uses):
+		/// - some Kata / microVM guest kernels are built without
+		///   `CONFIG_PROC_CHILDREN`, so no `.../children` file exists, and
+		///   reading none would silently turn descendant signaling (cancellation
+		///   cleanup) into a no-op inside such containers;
+		/// - gVisor answers `ENOENT` for the thread list from the moment the
+		///   leader thread (the one whose id is the pid) exits, while the process
+		///   runs on until its last thread exits (`fsimpl/proc/subtasks.go`);
+		/// - a thread that exits between the list and the read of its `children`
+		///   file leaves its children to another thread of this process, maybe
+		///   one already read;
+		/// - out of descriptors.
+		///
+		/// Kernels that give every file keep the cheap per-task fast path.
+		fn child_pids(&self, unread: &mut Vec<Unread>) -> Vec<i32> {
+			let mut pids = Vec::new();
+			let mut seen = HashSet::from([self.pid]);
+			let mut file_read = false;
+			let mut by_parent = false;
+			match thread_ids(self.pid) {
+				Ok(tids) => {
+					for tid in tids {
+						match read_children(self.pid, &tid) {
+							Ok(content) => {
+								file_read = true;
+								for pid in content
+									.split_whitespace()
+									.filter_map(|part| part.parse().ok())
+								{
+									if seen.insert(pid) {
+										pids.push(pid);
+									}
+								}
+							},
+							Err(_) => by_parent = true,
+						}
+					}
+				},
+				Err(_) => by_parent = true,
+			}
+			if file_read && !by_parent {
+				return pids;
+			}
+			// Linux fails these reads for a process that has been reaped: it
+			// has no children left to find.
+			if matches!(self.identity(), Ok(false)) {
+				return pids;
+			}
+			let all = match proc_pids() {
+				Ok(all) => all,
+				Err(error) => {
+					unread.push(Unread::list("/proc", error));
+					return pids;
+				},
+			};
+			for pid in all {
+				if seen.contains(&pid) {
+					continue;
+				}
+				match crate::sys::proc::read(pid) {
+					Ok(Some(now)) if now.ppid == self.pid => {
+						seen.insert(pid);
+						pids.push(pid);
+					},
+					Ok(_) => {},
+					Err(error) => unread.push(Unread::of(pid, format!("/proc/{pid}/stat"), error)),
+				}
+			}
+			pids
+		}
+
+		/// Whether the process `pid` names is still this one and runs, by
+		/// its start time; `Err`, naming the read, when its stat cannot be
+		/// read for a reason that proves nothing (out of descriptors), which
+		/// leaves its children unknown.
+		pub(super) fn identity(&self) -> Result<bool, Unread> {
+			if self.status() != ProcessStatus::Running {
+				return Ok(false);
+			}
+			match crate::sys::proc::read(self.pid) {
+				Ok(now) => Ok(now.is_some_and(|now| {
+					now.start == self.start_time && now.state != crate::sys::proc::ProcState::Zombie
+				})),
+				Err(error) => Err(Unread::list(format!("/proc/{}/stat", self.pid), error)),
 			}
 		}
 
@@ -528,16 +769,20 @@ mod platform {
 		/// which Linux does only once the process is reaped.
 		pub static FAIL_THREAD_LISTS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+	}
 
+	#[cfg(any(test, feature = "test-support"))]
+	thread_local! {
 		/// Reading the children of the paired thread id on this thread fails
 		/// with the paired `errno`, as when that thread exits between the
-		/// thread list and the read.
+		/// thread list and the read, or on a kernel built without
+		/// `CONFIG_PROC_CHILDREN` ([`super::hide_children_files`]).
 		pub static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
 	}
 
 	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	fn failed(
 		fails: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(i32, i32)>>>,
 		id: i32,
@@ -555,9 +800,37 @@ mod platform {
 		fs::read_dir(format!("/proc/{pid}/task"))
 	}
 
+	/// The thread ids of process `pid` ([`list_threads`]), read whole before
+	/// any is used.
+	fn thread_ids(pid: i32) -> io::Result<Vec<String>> {
+		let mut tids = Vec::new();
+		for entry in list_threads(pid)? {
+			let name = entry?.file_name();
+			if let Some(tid) = name.to_str().filter(|tid| tid.parse::<i32>().is_ok()) {
+				tids.push(tid.to_owned());
+			}
+		}
+		Ok(tids)
+	}
+
+	/// Every pid `/proc` lists, read whole before any is used.
+	fn proc_pids() -> io::Result<Vec<i32>> {
+		let mut pids = Vec::new();
+		for entry in fs::read_dir("/proc")? {
+			if let Some(pid) = entry?
+				.file_name()
+				.to_str()
+				.and_then(|name| name.parse().ok())
+			{
+				pids.push(pid);
+			}
+		}
+		Ok(pids)
+	}
+
 	/// `/proc/<pid>/task/<tid>/children`.
 	fn read_children(pid: i32, tid: &str) -> io::Result<String> {
-		#[cfg(test)]
+		#[cfg(any(test, feature = "test-support"))]
 		failed(&FAIL_CHILDREN_READS, tid.parse().unwrap_or(0))?;
 		fs::read_to_string(format!("/proc/{pid}/task/{tid}/children"))
 	}
@@ -1258,6 +1531,27 @@ impl Process {
 		platform::Process::from_pid(pid).map(Self::from_inner)
 	}
 
+	/// Open a stable process reference from a PID: `Ok(None)` when no process
+	/// has it.
+	///
+	/// # Errors
+	///
+	/// A read that says nothing about the process (out of descriptors on
+	/// Linux, say), named, where [`Self::from_pid`] reads `None` as for a
+	/// process that has gone. Outside Linux it is [`Self::from_pid`] and
+	/// never errs: a process it cannot open (access denied, say) reads as
+	/// gone.
+	pub fn try_from_pid(pid: i32) -> std::result::Result<Option<Self>, Unread> {
+		#[cfg(target_os = "linux")]
+		{
+			Ok(platform::Process::try_from_pid(pid)?.map(Self::from_inner))
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			Ok(Self::from_pid(pid))
+		}
+	}
+
 	/// Open stable process references whose executable path matches exactly.
 	pub fn from_path(path: String) -> Vec<Self> {
 		platform::find_by_path(&path)
@@ -1343,7 +1637,12 @@ impl Process {
 		self.inner.group_id()
 	}
 
-	/// Direct children of this process as stable process references.
+	/// Direct children of this process as stable process references, each
+	/// holding its pidfd on Linux.
+	///
+	/// Best effort: a child the walk could not read (out of descriptors,
+	/// say) is left out and not reported. [`Self::visit_children`] names it,
+	/// and holds one child at a time.
 	pub fn children(&self) -> Vec<Self> {
 		self
 			.inner
@@ -1351,6 +1650,55 @@ impl Process {
 			.into_iter()
 			.map(Self::from_inner)
 			.collect()
+	}
+
+	/// Pass each direct child of this process to `visit` as the walk reads
+	/// it, until `visit` breaks. On Linux the walk keeps no child it has
+	/// passed on, so a `visit` that keeps none holds one child's descriptors
+	/// at a time. Returns what the walk could not read (out of descriptors,
+	/// say), each named: where that is not empty, a child may not have been
+	/// passed. Outside Linux the walk reads the children as
+	/// [`Self::children`] does, holding all of them (Windows opens a handle
+	/// per child) before the first is passed, and reports nothing unread.
+	pub fn visit_children(&self, mut visit: impl FnMut(Self) -> ControlFlow<()>) -> Vec<Unread> {
+		#[cfg(target_os = "linux")]
+		{
+			self
+				.inner
+				.visit_children(&mut |child| visit(Self::from_inner(child)))
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			for child in self.inner.children() {
+				if visit(Self::from_inner(child)).is_break() {
+					break;
+				}
+			}
+			Vec::new()
+		}
+	}
+
+	/// Whether this reference still names the process it pinned, and that
+	/// process runs: on Linux by its pidfd and its start time, read now.
+	/// Outside Linux, [`Self::status`].
+	///
+	/// # Errors
+	///
+	/// On Linux, a read that says nothing about the process (out of
+	/// descriptors for its stat, say), naming this process and the read,
+	/// where [`Self::status`] reads it as running.
+	pub fn still_running(&self) -> std::result::Result<bool, Unread> {
+		#[cfg(target_os = "linux")]
+		{
+			self
+				.inner
+				.identity()
+				.map_err(|error| Unread { pid: Some(self.pid()), ..error })
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			Ok(self.status() == ProcessStatus::Running)
+		}
 	}
 
 	/// Current status of this process reference.
@@ -6131,5 +6479,369 @@ mod tests {
 			platform::Pace::Stopped,
 			"a stopped process whose name is not UTF-8 did not pace as stopped"
 		);
+	}
+
+	/// The processes whose recorded parent is `parent`, from a scan of
+	/// `/proc`: what the walk reads where no `children` file can be read.
+	/// Panics on a read that leaves a process unknown, so no wait on it
+	/// passes for a child it could not see.
+	#[cfg(target_os = "linux")]
+	fn children_by_parent(parent: i32) -> Vec<i32> {
+		std::fs::read_dir("/proc")
+			.expect("list /proc")
+			.filter_map(|entry| {
+				entry
+					.expect("list /proc")
+					.file_name()
+					.to_str()?
+					.parse()
+					.ok()
+			})
+			.filter(|&pid| {
+				crate::sys::proc::read(pid)
+					.unwrap_or_else(|error| panic!("read /proc/{pid}/stat: {error}"))
+					.is_some_and(|now| now.ppid == parent)
+			})
+			.collect()
+	}
+
+	/// The thread ids `/proc/<pid>/task` lists.
+	#[cfg(target_os = "linux")]
+	fn thread_ids(pid: i32) -> Vec<i32> {
+		std::fs::read_dir(format!("/proc/{pid}/task"))
+			.unwrap_or_else(|error| panic!("list the threads of {pid}: {error}"))
+			.map(|entry| entry.unwrap_or_else(|error| panic!("list the threads of {pid}: {error}")))
+			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+			.collect()
+	}
+
+	/// Set in the process [`in_own_process`] starts.
+	#[cfg(target_os = "linux")]
+	const FD_PROBE: &str = "OMP_SHELL_FD_PROBE";
+
+	/// Runs the test `name` again in a process of its own ([`FD_PROBE`] set),
+	/// with only stdin, stdout and stderr open, so it can lower its descriptor
+	/// limit without starving the other tests, and fails with its output when
+	/// that process fails or runs no test by that name. Of its output a
+	/// passing run passes on only what follows an `UNKNOWN:` mark. True in
+	/// that process.
+	#[cfg(target_os = "linux")]
+	fn in_own_process(name: &str) -> bool {
+		use std::os::unix::process::CommandExt as _;
+
+		if std::env::var_os(FD_PROBE).is_some() {
+			return true;
+		}
+		let mut command =
+			std::process::Command::new(std::env::current_exe().expect("the test binary"));
+		command
+			.args(["--exact", name, "--nocapture", "--test-threads=1"])
+			.env(FD_PROBE, "1");
+		// SAFETY: close_range takes scalars, and runs in the child between fork
+		// and exec; the descriptors it closes there are the parent's, which the
+		// exec would otherwise keep where they lack close-on-exec.
+		unsafe {
+			command.pre_exec(|| {
+				libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0);
+				Ok(())
+			});
+		}
+		let output = command
+			.output()
+			.expect("run the test in a process of its own");
+		let text = format!(
+			"{}{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert!(output.status.success(), "{name} failed in a process of its own:\n{text}");
+		assert!(
+			text.contains("test result: ok. 1 passed"),
+			"{name} ran no test in a process of its own:\n{text}"
+		);
+		// What it checked passes quietly; a line that says it checked nothing
+		// is passed on, so the run reads the skip. libtest prints a test's
+		// first line after its name, so the mark is looked for in the line.
+		for line in text
+			.lines()
+			.filter_map(|line| line.find("UNKNOWN:").map(|at| &line[at..]))
+		{
+			println!("{line}");
+		}
+		false
+	}
+
+	/// The review's probe: 16 children and a 17th, read with this process's
+	/// descriptor limit at [`LIMIT_FDS`].
+	#[cfg(target_os = "linux")]
+	const LIMIT_CHILDREN: usize = 17;
+	#[cfg(target_os = "linux")]
+	const LIMIT_FDS: libc::rlim_t = 12;
+
+	/// Children of this process that sleep, each killed and reaped on drop.
+	#[cfg(target_os = "linux")]
+	struct Sleepers(Vec<std::process::Child>);
+
+	#[cfg(target_os = "linux")]
+	impl Sleepers {
+		fn spawn(count: usize) -> Self {
+			Self(
+				(0..count)
+					.map(|_| {
+						std::process::Command::new("sleep")
+							.arg("60")
+							.stdin(std::process::Stdio::null())
+							.spawn()
+							.expect("spawn sleep")
+					})
+					.collect(),
+			)
+		}
+
+		fn pids(&self) -> Vec<i32> {
+			self
+				.0
+				.iter()
+				.map(|child| i32::try_from(child.id()).expect("pid fits in i32"))
+				.collect()
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for Sleepers {
+		fn drop(&mut self) {
+			for child in &mut self.0 {
+				let _ = child.kill();
+				let _ = child.wait();
+			}
+		}
+	}
+
+	/// Sets this process's soft descriptor limit (`RLIMIT_NOFILE`) to `fds`
+	/// and returns the one it replaced.
+	#[cfg(target_os = "linux")]
+	fn set_descriptor_limit(fds: libc::rlim_t) -> libc::rlim_t {
+		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: getrlimit and setrlimit take a resource id and a pointer to
+		// one live rlimit.
+		unsafe {
+			assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0, "read RLIMIT_NOFILE");
+			let before = limit.rlim_cur;
+			limit.rlim_cur = fds;
+			assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0, "set RLIMIT_NOFILE");
+			before
+		}
+	}
+
+	/// Reads this process's children ([`LIMIT_CHILDREN`] sleepers) once at
+	/// its own descriptor limit, then at [`LIMIT_FDS`], with `read`, in both
+	/// arms: the kernel's `children` files as they are, and each of them
+	/// hidden (`ENOENT`), where the walk finds the children by their parent.
+	/// `read` returns the children it found and what it named as unread.
+	#[cfg(target_os = "linux")]
+	fn read_under_the_limit(mut read: impl FnMut(&Process) -> (HashSet<i32>, Vec<Unread>)) {
+		// SAFETY: getpid has no preconditions.
+		let me = unsafe { libc::getpid() };
+		let files = std::fs::read_to_string(format!("/proc/{me}/task/{me}/children")).is_ok();
+		for hide in [false, true] {
+			let arm = if hide {
+				"children files hidden"
+			} else {
+				"children files as the kernel gives them"
+			};
+			if !hide && !files {
+				println!(
+					"UNKNOWN: this kernel gives no children file, so the arm '{arm}' reads by parent \
+					 too"
+				);
+			}
+			let sleepers = Sleepers::spawn(LIMIT_CHILDREN);
+			let process = Process::from_pid(me).expect("pin this process");
+			let hidden = hide.then(|| hide_children_files(thread_ids(me)));
+			let (found, unread) = read(&process);
+			assert!(
+				unread.is_empty(),
+				"{arm}: the walk could not read every child at the normal limit: {unread:?}"
+			);
+			for pid in sleepers.pids() {
+				assert!(
+					found.contains(&pid),
+					"{arm}: child {pid} was not read at the normal limit: {found:?}"
+				);
+			}
+			let before = set_descriptor_limit(LIMIT_FDS);
+			let (found, unread) = read(&process);
+			set_descriptor_limit(before);
+			drop(hidden);
+			let named: HashSet<i32> = unread.iter().filter_map(|unread| unread.pid).collect();
+			for pid in sleepers.pids() {
+				assert!(
+					found.contains(&pid) || named.contains(&pid),
+					"{arm}: child {pid} was neither read nor named at a limit of {LIMIT_FDS} \
+					 descriptors: read {found:?}, unread {unread:?}"
+				);
+			}
+			println!(
+				"{arm}: {} of {LIMIT_CHILDREN} children read, {} named unread at a limit of \
+				 {LIMIT_FDS}",
+				found.len(),
+				named.len()
+			);
+		}
+	}
+
+	/// A walk whose caller keeps each child's pidfd, read with too few
+	/// descriptors for all of them, names each child it could not hold: none
+	/// is left out unnamed, whether the kernel's `children` files list them
+	/// or the walk finds them by their parent.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn children_under_a_descriptor_limit_name_each_child_they_cannot_hold() {
+		if !in_own_process(
+			"proctree::tests::children_under_a_descriptor_limit_name_each_child_they_cannot_hold",
+		) {
+			return;
+		}
+		read_under_the_limit(|process| {
+			let mut kept = Vec::new();
+			let unread = process.visit_children(|child| {
+				kept.push(child);
+				ControlFlow::Continue(())
+			});
+			(kept.iter().map(Process::pid).collect(), unread)
+		});
+	}
+
+	/// A walk whose caller keeps no child holds one child's pidfd at a time,
+	/// so it reads every child with few descriptors left, in both arms.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_walk_that_keeps_no_child_reads_every_child_under_a_descriptor_limit() {
+		if !in_own_process(
+			"proctree::tests::a_walk_that_keeps_no_child_reads_every_child_under_a_descriptor_limit",
+		) {
+			return;
+		}
+		read_under_the_limit(|process| {
+			let mut found = HashSet::new();
+			let unread = process.visit_children(|child| {
+				found.insert(child.pid());
+				ControlFlow::Continue(())
+			});
+			assert!(
+				unread.is_empty(),
+				"a walk that keeps no child could not read them all: {unread:?}"
+			);
+			(found, unread)
+		});
+	}
+
+	/// The root [`spawn_sleeping_root`] starts: on drop its group is killed
+	/// and the root reaped.
+	#[cfg(target_os = "linux")]
+	struct SleepingRoot(std::process::Child);
+
+	#[cfg(target_os = "linux")]
+	impl Drop for SleepingRoot {
+		fn drop(&mut self) {
+			drop(GroupGuard(i32::try_from(self.0.id()).expect("pid fits in i32")));
+			let _ = self.0.wait();
+		}
+	}
+
+	/// A root in a process group of its own whose [`LIMIT_CHILDREN`]
+	/// children sleep, and the pids of those children.
+	#[cfg(target_os = "linux")]
+	fn spawn_sleeping_root() -> (i32, SleepingRoot, HashSet<i32>) {
+		use std::os::unix::process::CommandExt as _;
+
+		let root = SleepingRoot(
+			std::process::Command::new("sh")
+				.args(["-c", "i=0; while [ $i -lt $0 ]; do sleep 60 & i=$((i + 1)); done; wait"])
+				.arg(LIMIT_CHILDREN.to_string())
+				.stdin(std::process::Stdio::null())
+				.process_group(0)
+				.spawn()
+				.expect("spawn the root"),
+		);
+		let pid = i32::try_from(root.0.id()).expect("pid fits in i32");
+		let mut children = HashSet::new();
+		wait_until("the root forked its sleeps", || {
+			children = children_by_parent(pid).into_iter().collect();
+			children.len() == LIMIT_CHILDREN
+		});
+		(pid, root, children)
+	}
+
+	/// The best-effort walks behind the addon's `children()` and `killTree()`
+	/// read a root of [`LIMIT_CHILDREN`] children as they did before the walk
+	/// named what it could not read: at this process's own descriptor limit
+	/// every child, and the root and every child take signal 0; at a limit of
+	/// [`LIMIT_FDS`] no error and no stranger, only some of the children. In
+	/// both arms: the kernel's `children` files as they are, and hidden.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn best_effort_walks_read_a_descriptor_limit_fixture_as_before() {
+		if !in_own_process(
+			"proctree::tests::best_effort_walks_read_a_descriptor_limit_fixture_as_before",
+		) {
+			return;
+		}
+		// SAFETY: getpid has no preconditions.
+		let me = unsafe { libc::getpid() };
+		let files = std::fs::read_to_string(format!("/proc/{me}/task/{me}/children")).is_ok();
+		for hide in [false, true] {
+			let arm = if hide {
+				"children files hidden"
+			} else {
+				"children files as the kernel gives them"
+			};
+			if !hide && !files {
+				println!(
+					"UNKNOWN: this kernel gives no children file, so the arm '{arm}' reads by parent \
+					 too"
+				);
+			}
+			let (root, _guard, fixture) = spawn_sleeping_root();
+			let process = Process::from_pid(root).expect("pin the root");
+			let hidden = hide.then(|| {
+				hide_children_files(
+					std::iter::once(root)
+						.chain(fixture.iter().copied())
+						.flat_map(thread_ids)
+						.collect(),
+				)
+			});
+			let read = |process: &Process| -> (HashSet<i32>, u32) {
+				let children = process.children().iter().map(Process::pid).collect();
+				(children, process.kill_tree(Some(0)))
+			};
+			let (children, signalled) = read(&process);
+			let before = set_descriptor_limit(LIMIT_FDS);
+			let (limited, limited_signalled) = read(&process);
+			set_descriptor_limit(before);
+			drop(hidden);
+			println!(
+				"{arm}: at a limit of {LIMIT_FDS} descriptors children() read {} of {LIMIT_CHILDREN} \
+				 and kill_tree(0) signalled {limited_signalled} of {}",
+				limited.len(),
+				LIMIT_CHILDREN + 1
+			);
+			assert_eq!(children, fixture, "{arm}: children() at the normal limit");
+			assert_eq!(
+				signalled,
+				u32::try_from(LIMIT_CHILDREN + 1).expect("a small count"),
+				"{arm}: kill_tree(0) at the normal limit signals the root and each child"
+			);
+			assert!(
+				limited.is_subset(&fixture),
+				"{arm}: children() at the limit read a stranger: {limited:?}"
+			);
+			assert!(
+				limited_signalled <= signalled,
+				"{arm}: kill_tree(0) at the limit signalled {limited_signalled}, more than the tree \
+				 holds"
+			);
+		}
 	}
 }

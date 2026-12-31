@@ -240,13 +240,13 @@ impl X11Input {
 					));
 				}
 				if self.requires_core_events(window) {
-					if self.drops_synthetic_input(window) {
-						return Err(background_unavailable(
-							id,
-							event_kind(&event),
-							"its toolkit needs core input, which cannot preserve MPX focus isolation",
-						));
-					}
+					self.refuse_dropped_synthetic(
+						window,
+						id,
+						event_kind(&event),
+						"its toolkit needs core input, which cannot preserve MPX focus isolation",
+						None,
+					)?;
 					return self.pointer_send_event(window, &event);
 				}
 				// Qt reads modifiers off the XI2 pointer events; other held keys
@@ -276,16 +276,16 @@ impl X11Input {
 						reason
 					},
 				};
-				if self.drops_synthetic_input(window) {
-					return Err(background_unavailable(
-						id,
-						event_kind(&event),
-						&format!(
-							"its toolkit filters XSendEvent and the XI2-MPX real-input route is \
-							 unavailable ({reason})"
-						),
-					));
-				}
+				self.refuse_dropped_synthetic(
+					window,
+					id,
+					event_kind(&event),
+					&format!(
+						"its toolkit filters XSendEvent and the XI2-MPX real-input route is unavailable \
+						 ({reason})"
+					),
+					Some(reason.as_str()),
+				)?;
 				self.pointer_send_event(window, &event)
 			},
 		}
@@ -449,13 +449,13 @@ impl X11Input {
 
 	fn background_keys(&mut self, id: &str, window: Window, keys: Keys<'_>) -> CoreResult<()> {
 		if self.requires_core_events(window) {
-			if self.drops_synthetic_input(window) {
-				return Err(background_unavailable(
-					id,
-					keys.kind(),
-					"its toolkit needs core input, which cannot preserve MPX focus isolation",
-				));
-			}
+			self.refuse_dropped_synthetic(
+				window,
+				id,
+				keys.kind(),
+				"its toolkit needs core input, which cannot preserve MPX focus isolation",
+				None,
+			)?;
 			return self.send_keys(window, keys);
 		}
 		let pid = self.wm().owning_pid(window);
@@ -498,16 +498,16 @@ impl X11Input {
 				reason
 			},
 		};
-		if self.drops_synthetic_input(window) {
-			return Err(background_unavailable(
-				id,
-				keys.kind(),
-				&format!(
-					"its toolkit filters XSendEvent keyboard input and the XI2-MPX virtual keyboard is \
-					 unavailable ({reason})"
-				),
-			));
-		}
+		self.refuse_dropped_synthetic(
+			window,
+			id,
+			keys.kind(),
+			&format!(
+				"its toolkit filters XSendEvent keyboard input and the XI2-MPX virtual keyboard is \
+				 unavailable ({reason})"
+			),
+			Some(reason.as_str()),
+		)?;
 		self.send_keys(window, keys)
 	}
 
@@ -1408,18 +1408,65 @@ impl X11Input {
 
 	/// Whether the client behind `window` is known to drop `XSendEvent`
 	/// input, judged from its `WM_CLASS` and its process's toolkit.
-	fn drops_synthetic_input(&self, window: Window) -> bool {
+	fn drops_synthetic_input(&self, window: Window) -> toolkit::Drops {
 		let class = self
 			.conn
 			.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
 			.map_or_default(|reply| String::from_utf8_lossy_owned(reply.value));
-		toolkit::class_drops_synthetic(&class)
-			|| self
-				.wm()
-				.owning_pid(window)
-				.is_some_and(toolkit::process_drops_synthetic)
+		if toolkit::class_drops_synthetic(&class) {
+			return toolkit::Drops::Yes;
+		}
+		self
+			.wm()
+			.owning_pid(window)
+			.map_or(toolkit::Drops::No, toolkit::process_drops_synthetic)
+	}
+
+	/// Refuses input by `XSendEvent` to `window` as [`refuse_synthetic`]
+	/// judges from what its client does with it.
+	fn refuse_dropped_synthetic(
+		&self,
+		window: Window,
+		id: &str,
+		kind: &str,
+		dropped: &str,
+		unavailable: Option<&str>,
+	) -> CoreResult<()> {
+		refuse_synthetic(self.drops_synthetic_input(window), id, kind, dropped, unavailable)
+	}
+}
+
+/// Refuses input by `XSendEvent` to window `id` whose client drops it as
+/// `drops` says: when it does (`dropped` says why in the refusal), and when
+/// that cannot be told: its process could not be read whole (out of
+/// descriptors, say), and a route that cannot be proven is not taken; the
+/// refusal names what could not be read. `unavailable` says why the XI2-MPX
+/// route was not taken instead, where it was tried.
+fn refuse_synthetic(
+	drops: toolkit::Drops,
+	id: &str,
+	kind: &str,
+	dropped: &str,
+	unavailable: Option<&str>,
+) -> CoreResult<()> {
+	match drops {
+		toolkit::Drops::No => Ok(()),
+		toolkit::Drops::Yes => Err(background_unavailable(id, kind, dropped)),
+		toolkit::Drops::Unknown(unread) => {
+			let reason = match unavailable {
+				Some(unavailable) => format!(
+					"whether its toolkit filters XSendEvent is unknown, since its process could not be \
+					 read whole ({unread}), and the XI2-MPX route is unavailable ({unavailable})"
+				),
+				None => format!(
+					"whether its toolkit filters XSendEvent is unknown, since its process could not be \
+					 read whole ({unread})"
+				),
+			};
+			Err(background_unavailable(id, kind, &reason))
+		},
 	}
 }
 
@@ -1746,6 +1793,73 @@ mod tests {
 		let failed = isolated(Err(DesktopError::input_failed("lost")), disturbed()).unwrap_err();
 		assert_eq!(failed.message, "lost");
 		assert_eq!(isolated(Ok(()), disturbed()).unwrap_err().message, "focus moved");
+	}
+
+	/// Input by `XSendEvent` goes only to a client known not to take it
+	/// silently away: one whose toolkit drops it is refused with why, and one
+	/// whose process could not be read whole is refused naming what could
+	/// not be read and why the XI2-MPX route was not taken, never sent.
+	#[test]
+	fn a_client_whose_process_could_not_be_read_whole_gets_no_synthetic_input() {
+		let unread = "process 4242 (pidfd_open: Too many open files (os error 24))";
+		let sent = refuse_synthetic(toolkit::Drops::No, "0x1", "key", "drops", None);
+		assert!(sent.is_ok(), "a client that takes XSendEvent was refused: {sent:?}");
+		let dropped =
+			refuse_synthetic(toolkit::Drops::Yes, "0x1", "key", "its toolkit drops it", None);
+		assert!(
+			dropped
+				.as_ref()
+				.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+					&& error.message.contains("its toolkit drops it")),
+			"a client whose toolkit drops XSendEvent: {dropped:?}"
+		);
+		for unavailable in [None, Some("no XInput2")] {
+			let unknown = refuse_synthetic(
+				toolkit::Drops::Unknown(unread.to_owned()),
+				"0x1",
+				"key",
+				"its toolkit drops it",
+				unavailable,
+			);
+			assert!(
+				unknown
+					.as_ref()
+					.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+						&& error.message.contains(unread)
+						&& unavailable.is_none_or(|why| error.message.contains(why))),
+				"a client whose process could not be read whole, MPX {unavailable:?}: {unknown:?}"
+			);
+		}
+	}
+
+	/// A gesture route goes only to a client known not to take its
+	/// window-addressed `XSendEvent` input away: one whose toolkit drops it is
+	/// refused, and one whose process could not be read whole is refused
+	/// naming what could not be read, never routed.
+	#[test]
+	fn a_gesture_to_a_client_whose_process_could_not_be_read_whole_is_refused() {
+		let unread = "process 4242 (pidfd_open: Too many open files (os error 24))";
+		let routed = gesture_route::refuse_dropped_gesture(toolkit::Drops::No);
+		assert!(routed.is_ok(), "a client that takes XSendEvent was refused a gesture: {routed:?}");
+		let dropped = gesture_route::refuse_dropped_gesture(toolkit::Drops::Yes);
+		assert!(
+			dropped
+				.as_ref()
+				.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+					&& error
+						.message
+						.contains("filters window-addressed XSendEvent")),
+			"a client whose toolkit drops XSendEvent: {dropped:?}"
+		);
+		let unknown =
+			gesture_route::refuse_dropped_gesture(toolkit::Drops::Unknown(unread.to_owned()));
+		assert!(
+			unknown
+				.as_ref()
+				.is_err_and(|error| error.code == ErrorCode::BackgroundUnavailable
+					&& error.message.contains(unread)),
+			"a gesture to a client whose process could not be read whole: {unknown:?}"
+		);
 	}
 
 	/// Starts its own `Xvfb`: `cargo test -p omp-natives -- --ignored
