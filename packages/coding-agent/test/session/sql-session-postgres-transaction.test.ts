@@ -54,6 +54,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { mysqlStoreShapeAnswer } from "../helpers/sql-session-storage";
 import { reachesPostgresDirectly } from "./postgres-left-settings-harness";
 import { type LeaseDb, openLeaseDb, rejection, until } from "./sql-session-lease-fixture";
 
@@ -2036,12 +2037,9 @@ describe("the client", () => {
 			options: { adapter: "mysql" },
 			async unsafe(sql, values = []) {
 				sent.push(sql);
-				// The blob, reference and id tables' keys, as docs/session.md gives them.
-				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-					const table = String(values[0]);
-					if (table.endsWith("_ids")) return [{ name: "path" }];
-					return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
-				}
+				// The start-up table check, on the store's tables as docs/session.md gives them, through the client.
+				const shape = mysqlStoreShapeAnswer(sql, values);
+				if (shape) return shape;
 				// The id table's columns and its index on session_id, which the store made.
 				if (sql.includes("information_schema.columns") && String(values[0]).endsWith("_ids")) {
 					return [{ column_name: "path" }, { column_name: "session_id" }];
@@ -2065,11 +2063,12 @@ type MethodKeys<T> = {
 }[keyof T];
 
 /**
- * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state.
- * `loadIndexAndFindPathsById` is an optional Redis-only backend capability, not a SQL operation.
+ * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state, and `refuseWrite`
+ * only checks its paths, sending nothing. `loadIndexAndFindPathsById` is an optional Redis-only backend capability,
+ * not a SQL operation.
  */
 type Operation =
-	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById">
+	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "refuseWrite" | "loadIndexAndFindPathsById">
 	| MethodKeys<SessionBlobTier>
 	| "claim"
 	| "acquire"
