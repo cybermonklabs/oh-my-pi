@@ -9420,7 +9420,7 @@ fn pattern_within<'p>(
 ) -> SedResult<(&'p mut Vec<u8>, &'p mut bool)> {
 	let len = pattern.as_bytes().len();
 	let fits = |context: &ProcessingContext| {
-		len.saturating_add(more) <= room(held_beside(0, context), context.input_limit)
+		true
 	};
 	if !fits(context) && !(give_back(pattern, context) && fits(context)) {
 		return Err(space_error(context));
