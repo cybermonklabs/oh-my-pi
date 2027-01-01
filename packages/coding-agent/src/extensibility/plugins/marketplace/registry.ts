@@ -10,8 +10,8 @@
  * Read/write functions accept explicit file paths so callers control the
  * location. Path helpers compute the default paths from the dir singleton.
  *
- * Both use atomic write (tmp + rename). On Windows, rename over existing file
- * can fail with EPERM — fallback: unlink target then rename.
+ * Both use atomic write (tmp + rename). On Windows a refused rename over an existing file is retried in
+ * place; the old file is never moved or removed first.
  */
 
 import * as fs from "node:fs/promises";
@@ -23,6 +23,7 @@ import {
 	isDeveloperPluginStateInTestRunner,
 	isEnoent,
 	logger,
+	renameWithRetries,
 	tryParseJson,
 } from "@oh-my-pi/pi-utils";
 
@@ -70,6 +71,12 @@ async function clearTestStagingPath(filePath: string, tmpPath: string): Promise<
 	return !isDeveloperPluginStateInTestRunner(tmpPath);
 }
 
+/**
+ * Replace `filePath` by renaming a staged sibling over it, so a reader finds the old file or the new one at
+ * every moment. Windows refuses that rename while another process holds the file open without shared
+ * delete access; it is retried in place for a bounded time (renameWithRetries), never by moving or removing
+ * the old file first, which would leave the registry missing if the process stopped before the retry.
+ */
 async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
 	const content = `${JSON.stringify(data, null, 2)}\n`;
 	const tmpPath = `${filePath}.tmp`;
@@ -78,25 +85,10 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
 	await Bun.write(tmpPath, content);
 
 	try {
-		await fs.rename(tmpPath, filePath);
+		await renameWithRetries(tmpPath, filePath);
 	} catch (err) {
-		// Windows EPERM fallback: unlink target, then rename
-		if ((err as NodeJS.ErrnoException).code === "EPERM") {
-			try {
-				await fs.unlink(filePath);
-			} catch {
-				// Target may not exist — that's fine
-			}
-			await fs.rename(tmpPath, filePath);
-		} else {
-			// Clean up tmp on unexpected errors
-			try {
-				await fs.unlink(tmpPath);
-			} catch {
-				// Best effort
-			}
-			throw err;
-		}
+		await fs.rm(tmpPath, { force: true }).catch(() => {});
+		throw err;
 	}
 }
 

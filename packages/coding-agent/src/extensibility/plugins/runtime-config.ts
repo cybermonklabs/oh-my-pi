@@ -1,7 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isDeveloperPluginStateInTestRunner } from "@oh-my-pi/pi-utils";
-import { replaceFileAtomically } from "../../utils/atomic-file";
+import { isDeveloperPluginStateInTestRunner, renameWithRetries } from "@oh-my-pi/pi-utils";
 import type { PluginRuntimeConfig } from "./types";
 
 /** Normalizes persisted plugin runtime config across legacy lockfile shapes. */
@@ -20,9 +19,13 @@ export function normalizePluginRuntimeConfig(config: Partial<PluginRuntimeConfig
  * 0600 sibling and renamed over the lockfile, so the credential never lands in
  * an older, wider-mode inode another account may already hold open. The
  * sibling's name is new and `wx` refuses any entry already there, a link too,
- * so the write never goes through one. A `bun test` process does not write a
- * lockfile that resolves into the developer's plugin state, such as one whose
- * directory links there (see isDeveloperPluginStateInTestRunner).
+ * so the write never goes through one. Windows refuses the rename while another
+ * process holds the lockfile open without shared delete access: it is retried in
+ * place for a bounded time, and the old lockfile is never moved or removed first,
+ * which would leave every plugin of the scope unloadable if the process stopped
+ * there. A `bun test` process does not write a lockfile that resolves into the
+ * developer's plugin state, such as one whose directory links there (see
+ * isDeveloperPluginStateInTestRunner).
  */
 export async function writePluginRuntimeConfig(lockPath: string, config: PluginRuntimeConfig): Promise<void> {
 	if (isDeveloperPluginStateInTestRunner(lockPath)) return;
@@ -30,7 +33,7 @@ export async function writePluginRuntimeConfig(lockPath: string, config: PluginR
 	const tmpPath = `${lockPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	try {
 		await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), { mode: 0o600, flag: "wx" });
-		await replaceFileAtomically(tmpPath, lockPath);
+		await renameWithRetries(tmpPath, lockPath);
 	} finally {
 		await fs.rm(tmpPath, { force: true }).catch(() => {});
 	}
