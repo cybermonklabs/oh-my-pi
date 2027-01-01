@@ -842,9 +842,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		// If this regresses, an entry recorded while a rename's fallback full rewrite publishes is not appended once that
-		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it.
+		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it. The row
+		// reads what the database holds through the fixture's own connection, which sees a commit whether or not the
+		// commit waited for fsync. So SQLite keeps the fixture's synchronous OFF: with FULL, each commit's fsync holds
+		// the JavaScript thread, and on a busy disk the row and the rows after it wait for that disk (see
+		// openTestSqlClient).
 		it("appends an entry recorded during a rename's fallback full rewrite once that rewrite lands", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
+			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate!: GatedClient;
 			const storage = await db.open({
 				lease: STILL,
@@ -872,10 +876,22 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				renamed => ({ renamed }),
 				(err: unknown) => ({ rejected: String(err) }),
 			);
-			await closed.promise;
-			await gate.paused();
-			manager.appendMessage(userTurn("recorded during the rename"));
-			gate.open();
+			// The rename settles only after its fallback rewrite has published, so a rename that settles first was
+			// held by no gate: the row then fails at once instead of waiting for a pause that cannot come.
+			const settled = rename.then(() => "settled" as const);
+			try {
+				const first = await Promise.race([
+					closed.promise.then(() => gate.paused()).then(() => "paused" as const),
+					settled,
+				]);
+				if (first === "settled") {
+					throw new Error("the rename settled before the gate held its fallback rewrite's size check");
+				}
+				manager.appendMessage(userTurn("recorded during the rename"));
+			} finally {
+				// A row that fails here leaves no transaction waiting at the gate.
+				gate.open();
+			}
 			const outcome = await rename;
 			// What the store holds once its own queued writes land, before any later write of the session.
 			await storage.confirmWrites(file);
