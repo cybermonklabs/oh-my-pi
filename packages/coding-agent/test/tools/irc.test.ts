@@ -6,7 +6,7 @@ import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
-import { peerMessage } from "@oh-my-pi/pi-coding-agent/irc/mesh-link";
+import { type MeshMessageFields, peerMessage } from "@oh-my-pi/pi-coding-agent/irc/mesh-link";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -121,10 +121,18 @@ describe("IRC", () => {
 	const readerOf = (id: string) => registry.get(id)?.address;
 	/** Another instance's agents, reached over a mesh whose `send` records each call. */
 	const mockMesh = () => {
-		const meshSend = vi.fn(async (peer: { pid: number; id?: string }, _from: string, _body: string) => ({
-			to: `${peer.pid}/${peer.id}`,
-			outcome: "injected" as const,
-		}));
+		const meshSend = vi.fn(
+			async (
+				peer: { pid: number; id?: string },
+				_from: string,
+				_body: string,
+				_progress?: boolean,
+				_fields?: MeshMessageFields,
+			) => ({
+				to: `${peer.pid}/${peer.id}`,
+				outcome: "injected" as const,
+			}),
+		);
 		vi.spyOn(mesh, "agentMesh").mockReturnValue({ send: meshSend } as never);
 		return meshSend;
 	};
@@ -767,7 +775,7 @@ describe("IRC", () => {
 				incoming("g-1", "0-G"),
 				incoming("u-1", "0-C"),
 				incoming("s-1", shaped),
-				incoming("r-1", remote, { viaMesh: true }),
+				incoming("r-1", remote, { viaMesh: true, peerMessageId: "p-1" }),
 			]);
 			await reached.promise;
 			// While the answer to 0-G is delivered, agents of this process take ids that no agent held as the turn ended.
@@ -789,7 +797,8 @@ describe("IRC", () => {
 			}).toEqual({
 				gated: ["g-1"],
 				newcomers: [],
-				sent: [{ to: remote, replyTo: "r-1", toAddress: undefined, remoteOnly: true }],
+				// The answer names the id the other instance knows its message by.
+				sent: [{ to: remote, replyTo: "p-1", toAddress: undefined, remoteOnly: true }],
 				mesh: [remote],
 			});
 		});
@@ -816,6 +825,68 @@ describe("IRC", () => {
 				sent: [{ to: `${sender.pid}/${sender.id}`, toAddress: undefined, remoteOnly: true }],
 				mesh: [[sender, "Not for me."]],
 			});
+		});
+
+		it("answers each agent of another instance that held one id at its address there, naming its id of its message", async () => {
+			const sender = { pid: process.pid + 1, id: "Peer" };
+			const meshSend = mockMesh();
+			const peer = registerIdleSubagent("0-A", { hold: true });
+			for (const [fromAddress, messageId] of [
+				[7, "m-7"],
+				[9, "m-9"],
+			] as const) {
+				await bus.send(peerMessage(sender, undefined, { to: "0-A", body: "status?", fromAddress, messageId }));
+			}
+			peer.runHeld();
+			await peer.settled();
+			expect(
+				meshSend.mock.calls.map(([to, , body, , fields]) => [to, body, fields?.toAddress, fields?.replyTo]),
+			).toEqual([
+				[sender, "Not for me.", 7, "m-7"],
+				[sender, "Not for me.", 9, "m-9"],
+			]);
+		});
+
+		it("answers two agents of another instance that held one id and woke one turn, each at its address there", async () => {
+			const meshSend = mockMesh();
+			const remote = `${process.pid + 1}/Peer`;
+			const peer = registerIdleSubagent("0-A");
+			peer.wake([
+				incoming("l-7", remote, { viaMesh: true, peerFromAddress: 7, peerMessageId: "m-7" }),
+				incoming("l-9", remote, { viaMesh: true, peerFromAddress: 9, peerMessageId: "m-9" }),
+			]);
+			await peer.settled();
+			expect(
+				meshSend.mock.calls.map(([to, , , , fields]) => [`${to.pid}/${to.id}`, fields?.toAddress, fields?.replyTo]),
+			).toEqual([
+				[remote, 7, "m-7"],
+				[remote, 9, "m-9"],
+			]);
+		});
+		it("does not answer an agent of another instance the turn already messaged at its address there, or at no address", async () => {
+			const remote = `${process.pid + 1}/Peer`;
+			const other = `${process.pid + 1}/Other`;
+			const meshSend = mockMesh();
+			// The turn starts in the millisecond of these sends, so they count as sent in the turn.
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockReturnValue(now);
+			await bus.send({ from: "0-A", to: remote, body: "done", remoteOnly: true, toAddress: 7 });
+			// Bound to no address there, it reached whichever agent of the id that instance holds.
+			await bus.send({ from: "0-A", to: other, body: "on it" });
+			const peer = registerIdleSubagent("0-A");
+			peer.wake([
+				incoming("l-7", remote, { viaMesh: true, peerFromAddress: 7, peerMessageId: "m-7" }),
+				incoming("l-9", remote, { viaMesh: true, peerFromAddress: 9, peerMessageId: "m-9" }),
+				incoming("o-5", other, { viaMesh: true, peerFromAddress: 5, peerMessageId: "m-5" }),
+			]);
+			await peer.settled();
+			expect(
+				meshSend.mock.calls.map(([to, , body, , fields]) => [`${to.pid}/${to.id}`, body, fields?.toAddress]),
+			).toEqual([
+				[remote, "done", 7],
+				[other, "on it", undefined],
+				[remote, "Not for me.", 9],
+			]);
 		});
 
 		it("answers another instance's agent though the turn messaged an agent of this process with its id, and no agent the turn messaged itself", async () => {

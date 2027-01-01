@@ -81,8 +81,12 @@ const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
 
 /** Last {@link AgentRef.generation} minted, by any registry of this process. */
 let lastGeneration = 0;
-/** Last {@link AgentRef.address} minted, by any registry of this process. */
-let lastAddress = 0;
+/**
+ * Last {@link AgentRef.address} minted, by any registry of this process. The count starts at a random value: on the
+ * mesh an agent is its pid, its id and its address, and a process that reuses a pid (a restart, a pid reused in a
+ * container) must not reuse the addresses of the one before.
+ */
+let lastAddress = Math.floor(Math.random() * 2 ** 40);
 
 // Keep backend instances off the wire: thread bridges serialize refs.
 const kTranscriptStorage = Symbol("agent-registry.transcript-storage");

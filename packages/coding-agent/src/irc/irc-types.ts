@@ -47,6 +47,13 @@ export interface IrcMessage {
 	 * of this process sent it, and an automatic answer goes back over the mesh alone.
 	 */
 	viaMesh?: boolean;
+	/**
+	 * Of a message over the mesh: the sender's address in its own instance, when it sent. An automatic answer goes to
+	 * that agent alone (the far instance binds it, as `toAddress` there).
+	 */
+	peerFromAddress?: number;
+	/** Of a message over the mesh: its id in the sender's instance, which an automatic answer names in `replyTo`. */
+	peerMessageId?: string;
 }
 
 /**

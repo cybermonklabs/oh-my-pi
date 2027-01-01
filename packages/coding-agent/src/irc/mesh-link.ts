@@ -22,13 +22,22 @@ import {
 	formatPeerAddress,
 	lineReader,
 	type MeshDown,
+	type MeshMessage,
 	type MeshPeer,
 	type MeshSubagent,
 	type MeshUp,
+	meshMessage,
 	type PeerAddress,
 } from "./mesh-protocol";
 
-/** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
+/** What {@link AgentMesh.send} carries besides the sender, the recipient, the text and the progress mark. */
+export type MeshMessageFields = Omit<MeshMessage, "from" | "to" | "body" | "progress">;
+
+/**
+ * Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. A progress note
+ * and an automatic answer (`wakeRelay`) ask nothing and draw no answer, so they spend none of it: an agent here that
+ * asked gets its answer however many messages the peer sent.
+ */
 const WAKE_BUDGET = 20;
 const WAKE_WINDOW_MS = 10 * 60_000;
 
@@ -134,8 +143,17 @@ export class AgentMesh {
 		return address.id ? `${title}/${address.id}` : title;
 	}
 
-	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
-	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
+	/**
+	 * Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. `fields` carry
+	 * the addresses and answer marks the recipient's instance needs (see {@link MeshMessage}).
+	 */
+	send(
+		to: PeerAddress,
+		from: string,
+		body: string,
+		progress?: boolean,
+		fields: MeshMessageFields = {},
+	): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
 		if (!tunnel)
@@ -163,10 +181,7 @@ export class AgentMesh {
 			t: "send",
 			id,
 			toPid: to.pid,
-			to: to.id ?? MAIN_AGENT_ID,
-			from,
-			body,
-			...(progress ? { progress } : {}),
+			...meshMessage({ ...fields, from, to: to.id ?? MAIN_AGENT_ID, body, progress }),
 		});
 		return promise;
 	}
@@ -333,7 +348,7 @@ export class AgentMesh {
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
 		let receipt: IrcDeliveryReceipt;
-		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
+		if (!message.progress && !message.wakeRelay && !this.#wakes.spend(message.fromPid)) {
 			receipt = {
 				to: message.to,
 				outcome: "failed",
@@ -356,12 +371,14 @@ export class AgentMesh {
 
 /**
  * The bus message for what another instance's agent `sender` sent over the mesh: for an agent of this process, and
- * marked as from that instance (`viaMesh`), so an automatic answer goes back over the mesh alone.
+ * marked as from that instance (`viaMesh`), so an automatic answer goes back over the mesh alone, to the agent at the
+ * sender's address in its instance (`peerFromAddress`), naming the sender's id of the message (`peerMessageId`). An
+ * answer to an agent of this process is bound to its address (`toAddress`) and keeps its answer marks.
  */
 export function peerMessage(
 	sender: PeerAddress,
 	fromLabel: string | undefined,
-	message: { to: string; body: string; progress?: boolean },
+	message: Omit<MeshMessage, "from">,
 ): IrcSend {
 	return {
 		from: formatPeerAddress(sender),
@@ -371,5 +388,10 @@ export function peerMessage(
 		localOnly: true,
 		viaMesh: true,
 		...(message.progress ? { progress: true } : {}),
+		...(message.fromAddress !== undefined ? { peerFromAddress: message.fromAddress } : {}),
+		...(message.messageId !== undefined ? { peerMessageId: message.messageId } : {}),
+		...(message.toAddress !== undefined ? { toAddress: message.toAddress } : {}),
+		...(message.replyTo !== undefined ? { replyTo: message.replyTo } : {}),
+		...(message.wakeRelay ? { wakeRelay: true } : {}),
 	};
 }

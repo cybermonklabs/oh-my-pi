@@ -15,6 +15,7 @@ import {
 	type MeshDown,
 	type MeshPeer,
 	type MeshUp,
+	meshMessage,
 } from "../../irc/mesh-protocol";
 import type { DaemonModule, ModuleTunnel, ModuleUnit } from "../module";
 import type { UnitPolicy } from "../protocol";
@@ -125,15 +126,7 @@ class RoomUnit implements ModuleUnit {
 					to,
 					timer,
 				});
-				emit(target.tunnel, {
-					t: "deliver",
-					id,
-					fromPid: member.pid,
-					from: message.from,
-					to,
-					body: message.body,
-					...(message.progress ? { progress: true } : {}),
-				});
+				emit(target.tunnel, { t: "deliver", id, fromPid: member.pid, ...meshMessage(message) });
 				return;
 			}
 			case "receipt": {
