@@ -14,7 +14,7 @@ use crate::bash::{
 	fs::{FsPending, Stat},
 	host::{ExtProc, Resolved, Task},
 	ids::{CallId, CmdTag, IntrinsicId, JobId, ModeId, NativeRef, RunId, ToolRef, Vpid},
-	ir::Unit,
+	ir::{Op, Opcode, Unit},
 	mem::Capture,
 	signal::{SigSet, Signal},
 	syntax::Pos,
@@ -137,9 +137,11 @@ pub struct Vproc {
 	/// past 65,535 loops) that shares `trap_frames`'s former 4 bytes, so
 	/// `Vproc` keeps its size.
 	pub outer_loops:     u16,
-	/// The command being run (`BASH_COMMAND`): its unit and syntax node.
-	/// Externalized by unit id (a trap action continuing after a restore
-	/// still names the trapped command).
+	/// The command being run (`BASH_COMMAND`): its unit and syntax node, or
+	/// with [`COMMAND_OP`] set, the op index of a loop or `case` header bash
+	/// prints as the command ([`Vproc::command_text`]). Externalized by unit
+	/// id (a trap action continuing after a restore still names the trapped
+	/// command).
 	pub command:         Option<(Arc<Unit>, u32)>,
 	/// bash's `this_command_name` as a message made while a command's words
 	/// expand names it (a declaration's compound word that fails in
@@ -221,24 +223,24 @@ pub type Rlimits = Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>;
 #[derive(Clone, Debug, Default)]
 pub struct VprocRare {
 	/// `getopts` progress between calls.
-	pub getopts:       GetoptsState,
+	pub getopts:         GetoptsState,
 	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
 	/// the frame count when the op that opened it ran.
-	pub procsubs:      Vec<(u32, i32)>,
+	pub procsubs:        Vec<(u32, i32)>,
 	/// Coprocesses not reaped yet.
-	pub coprocs:       Vec<Coproc>,
+	pub coprocs:         Vec<Coproc>,
 	/// `set -o` states saved by `local -` in functions that returned, to
 	/// restore before the next op.
-	pub restore_opts:  Vec<BString>,
+	pub restore_opts:    Vec<BString>,
 	/// Limits `ulimit` set in this vproc or inherited from its parent;
 	/// passed to externals, never applied to the host process.
-	pub rlimits:       Rlimits,
+	pub rlimits:         Rlimits,
 	/// bash: `CHLD` trap runs owed for children that ended while a `CHLD`
 	/// trap the check between commands started ran (`run_pending_traps`
 	/// with `SIG_INPROGRESS`): bash keeps them pending but runs them only at
 	/// the next check a caught signal starts once the trap is over (the next
 	/// child reaped), with that signal's own ([`super::release_held_chld`]).
-	pub chld_held:     u32,
+	pub chld_held:       u32,
 	/// bash: the children that ended while the `CHLD` trap a `wait` started
 	/// ran (`frozen`), which bash leaves unreaped (`SIGCHLD` blocked), each
 	/// with a run of the trap deferred: a `wait` in the trap for one of them
@@ -248,11 +250,31 @@ pub struct VprocRare {
 	/// nothing. A wait of the trap's own that reaps every child that ended
 	/// (its program's, a `wait` for a running job) empties it, and so does
 	/// the trap's end.
-	pub chld_unreaped: Vec<Vpid>,
+	pub chld_unreaped:   Vec<Vpid>,
+	/// bash: the text `BASH_COMMAND` names for the arithmetic `for`
+	/// expression the [`COMMAND_OP`] value of [`Vproc::command`] points at,
+	/// when the expression had something to expand: bash prints it after
+	/// `expand_arith_string` (`eval_arith_for_expr`), as `((TEXT))`. `None`
+	/// for any other command, whose text is its source.
+	pub arith_command:   Option<BString>,
+	/// bash: the pipeline stages a `break` or `continue` from a stage's DEBUG
+	/// trap left running ([`LeftStage`]). bash forks each stage up to the one
+	/// whose trap broke, starts no later one, and waits for none of them then
+	/// (`already_making_children` stays set): the next simple command the
+	/// shell runs outside a DEBUG trap waits for them after it runs, and
+	/// their job's status is that command's; a `( … )` or pipeline the shell
+	/// waits for has them in its job ([`super::exec::takes_left_stages`]).
+	pub left_stages:     Vec<LeftStage>,
+	/// bash: `PIPESTATUS` as each running trap action found it, with the
+	/// index of that trap's frame. bash saves the array before a trap's
+	/// action and puts it back after (`run_debug_trap`,
+	/// `_run_trap_internal`, `run_pending_traps`), also when the action
+	/// ended with `break`, `continue` or `return`; not for the EXIT trap.
+	pub trap_pipestatus: Vec<(u32, Vec<i32>)>,
 	/// The drive loop's park count (`crate::sys::work::parks`) when a retry
 	/// left the vproc parked on the same key, having made no progress.
 	#[cfg(any(test, feature = "test-support"))]
-	pub retried:       Option<u64>,
+	pub retried:         Option<u64>,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
@@ -264,6 +286,9 @@ static NO_RARE: VprocRare = VprocRare {
 	rlimits: Vec::new(),
 	chld_held: 0,
 	chld_unreaped: Vec::new(),
+	arith_command: None,
+	left_stages: Vec::new(),
+	trap_pipestatus: Vec::new(),
 	#[cfg(any(test, feature = "test-support"))]
 	retried: None,
 };
@@ -327,6 +352,51 @@ impl Vproc {
 	pub fn set_chld_held(&mut self, held: u32) {
 		if self.rare.is_some() || held != 0 {
 			self.rare_mut().chld_held = held;
+		}
+	}
+
+	/// Sets the expanded text of the arithmetic `for` expression
+	/// `BASH_COMMAND` names ([`VprocRare::arith_command`]) as `((TEXT))`,
+	/// or drops it (`None`, a vproc without rare state keeps none); the
+	/// buffer is reused from one expression to the next.
+	pub fn set_arith_command(&mut self, text: Option<&[u8]>) {
+		match text {
+			Some(text) => {
+				let printed = self
+					.rare_mut()
+					.arith_command
+					.get_or_insert_with(BString::default);
+				printed.clear();
+				printed.extend_from_slice(b"((");
+				printed.extend_from_slice(text);
+				printed.extend_from_slice(b"))");
+			},
+			None => {
+				if let Some(rare) = self.rare.as_deref_mut()
+					&& rare.arith_command.is_some()
+				{
+					rare.arith_command = None;
+				}
+			},
+		}
+	}
+
+	/// The pipeline stages a trap's `break` left running
+	/// ([`VprocRare::left_stages`]).
+	pub fn left_stages(&self) -> &[LeftStage] {
+		&self.rare().left_stages
+	}
+
+	/// Drops the statuses of the stages a trap's `break` left running, as
+	/// bash's `cleanup_the_pipeline` does when a command substitution
+	/// starts, a background job's `stop_pipeline` when it takes them, and a
+	/// run's end: no command's status comes from them any more. They are
+	/// reaped all the same ([`LeftStage::counts`]).
+	pub fn drop_left_stages(&mut self) {
+		if let Some(rare) = self.rare.as_deref_mut() {
+			for stage in &mut rare.left_stages {
+				stage.counts = false;
+			}
 		}
 	}
 }
@@ -1841,16 +1911,138 @@ pub struct Coproc {
 	pub write: i32,
 }
 
+/// A pipeline stage a `break` or `continue` from a DEBUG trap left running
+/// ([`VprocRare::left_stages`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftStage {
+	pub vpid:   Vpid,
+	/// How it ended, once reaped.
+	pub status: Option<i32>,
+	/// Its status is still the shell's to take ([`Vproc::drop_left_stages`]).
+	pub counts: bool,
+	/// The vproc's frame count when it was left: in the last stage of a
+	/// `lastpipe` pipeline, a command takes only the stages left inside it
+	/// (`super::exec::takes_left_stages`).
+	pub depth:  u32,
+}
+
+/// The bit of a [`Vproc::command`] value that makes it an op index: the
+/// header op of a `for`, `select` or `case` command or an arithmetic `for`
+/// expression, whose text bash makes for `BASH_COMMAND` ([`header_text`]).
+/// A syntax node id never has it (a unit's nodes are far fewer).
+pub const COMMAND_OP: u32 = 1 << 31;
+
+/// The text bash's `print_for_command_head`, `print_select_command_head`,
+/// `print_case_command_head` and `print_arith_command` leave in
+/// `the_printed_command` for the header op at `pc`: `for NAME in WORDS`
+/// (`select`), each word's source text after one space (`"$@"` for a list
+/// left out); `case WORD in `; an arithmetic `for` expression as `((EXPR))`
+/// with its leading blanks gone (bash's parser splits the header so; an empty
+/// one is `1`). bash prints an arithmetic `for` expression after expanding
+/// it: this source text is that text only when there was nothing to expand
+/// (else [`VprocRare::arith_command`]).
+pub fn header_text(unit: &Unit, pc: u32) -> Vec<u8> {
+	let Some(&op) = unit.ops.get(pc as usize) else {
+		return Vec::new();
+	};
+	let src = |w: u32| -> &[u8] {
+		unit
+			.words
+			.get(w as usize)
+			.and_then(|w| unit.nodes.get(w.node as usize))
+			.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
+			.unwrap_or_default()
+	};
+	let mut text = Vec::new();
+	match op.code {
+		Opcode::Arith => {
+			let expr = unit
+				.ariths
+				.get(op.a as usize)
+				.map_or(&[][..], |t| t.trim_ascii_start());
+			text.extend_from_slice(b"((");
+			text.extend_from_slice(if expr.is_empty() { &b"1"[..] } else { expr });
+			text.extend_from_slice(b"))");
+		},
+		Opcode::CaseWord => {
+			text.extend_from_slice(b"case ");
+			text.extend_from_slice(src(op.a));
+			text.extend_from_slice(b" in ");
+		},
+		Opcode::ForIn | Opcode::ForNext => {
+			let head = if op.code == Opcode::ForIn {
+				Some(op)
+			} else {
+				unit.ops[..pc as usize]
+					.iter()
+					.rev()
+					.find(|o| o.code == Opcode::ForIn && o.node == op.node)
+					.copied()
+			};
+			let Some(head) = head else {
+				return text;
+			};
+			let keyword: &[u8] = if head.flags & Op::SELECT != 0 {
+				b"select "
+			} else {
+				b"for "
+			};
+			text.extend_from_slice(keyword);
+			let name = unit
+				.names
+				.get(head.b as usize)
+				.map_or(&[][..], |n| n.as_slice());
+			text.extend_from_slice(name.split(|&c| c == b'\n').next().unwrap_or_default());
+			text.extend_from_slice(b" in ");
+			if head.a == Op::POSITIONAL {
+				text.extend_from_slice(b"\"$@\"");
+			} else if let Some(list) = unit.lists.get(head.a as usize) {
+				for (i, &w) in list.iter().enumerate() {
+					if i > 0 {
+						text.push(b' ');
+					}
+					text.extend_from_slice(src(w));
+				}
+			}
+		},
+		_ => {},
+	}
+	text
+}
+
 impl Vproc {
-	/// `BASH_COMMAND`: the source text of the current command.
-	pub fn command_text(&self) -> &[u8] {
-		self.command.as_ref().map_or(&[][..], |(unit, node)| {
+	/// `BASH_COMMAND`: the source text of the current command, or the
+	/// header bash prints for a `for`, `select` or `case` command or an
+	/// arithmetic `for` expression ([`header_text`], the expanded text of
+	/// an expression that had something to expand:
+	/// [`VprocRare::arith_command`]).
+	pub fn command_text(&self) -> std::borrow::Cow<'_, [u8]> {
+		let Some((unit, at)) = self.command.as_ref() else {
+			return std::borrow::Cow::Borrowed(&[]);
+		};
+		if at & COMMAND_OP != 0 {
+			if let Some(text) = &self.rare().arith_command {
+				return std::borrow::Cow::Borrowed(text.as_slice());
+			}
+			return std::borrow::Cow::Owned(header_text(unit, at & !COMMAND_OP));
+		}
+		std::borrow::Cow::Borrowed(
 			unit
 				.nodes
-				.get(*node as usize)
+				.get(*at as usize)
 				.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
-				.unwrap_or_default()
-		})
+				.unwrap_or_default(),
+		)
+	}
+
+	/// The unit and syntax node of the current command ([`Self::command`]),
+	/// a header's own node for a [`COMMAND_OP`] value.
+	pub fn command_node(&self) -> Option<(&Arc<Unit>, u32)> {
+		let (unit, at) = self.command.as_ref()?;
+		if at & COMMAND_OP == 0 {
+			return Some((unit, *at));
+		}
+		Some((unit, unit.ops.get((at & !COMMAND_OP) as usize)?.node))
 	}
 
 	/// Code left to run: a run or a frame.
@@ -1870,17 +2062,24 @@ impl Vproc {
 	/// in the shell itself (in a simple command's words, a compound
 	/// command's own redirection): bash runs a pending trap as each command
 	/// there ends (`run_pending_traps`), before a later `break` can leave the
-	/// trap nothing to run. bash expands a program's redirections, and a
-	/// `( … )`'s, in its forked child, so a trap set off there waits for
-	/// that child; this shell expands a simple command's redirections before
-	/// its name resolves, so it holds a trap from them back whatever the
-	/// name runs.
+	/// trap nothing to run. Nor between the commands of a `lastpipe`
+	/// pipeline's last stage, which runs in the shell ([`FrameKind::Stage`]):
+	/// the stages forked before it, which the frames below wait for, hold no
+	/// trap back. bash expands a program's redirections, and a `( … )`'s, in
+	/// its forked child, so a trap set off there waits for that child; this
+	/// shell expands a simple command's redirections before its name
+	/// resolves, so it holds a trap from them back whatever the name runs.
 	pub fn waiting_foreground(&self) -> bool {
+		let from = self
+			.frames
+			.iter()
+			.rposition(|f| f.kind == FrameKind::Stage)
+			.unwrap_or(0);
 		self
 			.frames
 			.last()
 			.is_some_and(super::exec::redirected_subshell_starts)
-			|| self.frames.iter().enumerate().any(|(i, frame)| {
+			|| self.frames.iter().enumerate().skip(from).any(|(i, frame)| {
 				frame.scratch.as_ref().is_some_and(|scratch| {
 					!scratch.children.is_empty()
 						|| match scratch.sub {

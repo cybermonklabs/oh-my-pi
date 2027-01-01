@@ -188,7 +188,10 @@ fn bash_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 /// too: zsh runs it without a fork), of every branch of an `if` (not a
 /// condition), of each `case` arm that ends with `;;` (`;&` and `;|` run on)
 /// and of a `for` over words (`execfor`: on its last word only, which the
-/// run decides, [`crate::bash::vm`]'s `no_fork`; not `for ((…))`). Node ids
+/// run decides, [`crate::bash::vm`]'s `no_fork`; not `for ((…))`). The
+/// nodes of such a `for` and `try` go in too: their body and always-list
+/// end as zsh's last list, where its EXIT trap runs (`execlist` with
+/// `exiting`, [`crate::bash::vm`]'s `zsh_exiting_list_ends`). Node ids
 /// into `out`.
 fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 	let Some(item) = list.items().into_iter().next_back() else {
@@ -227,8 +230,14 @@ fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
 				}
 			}
 		},
-		st::CommandKind::Try(t) => zsh_tails(t.always(), out),
-		st::CommandKind::For(f) => zsh_tails(f.body(), out),
+		st::CommandKind::Try(t) => {
+			out.push(cmd.id().0);
+			zsh_tails(t.always(), out);
+		},
+		st::CommandKind::For(f) => {
+			out.push(cmd.id().0);
+			zsh_tails(f.body(), out);
+		},
 		_ => {},
 	}
 }
@@ -1072,14 +1081,18 @@ impl Lower {
 			st::CommandKind::Subshell(body) => {
 				self.node(cid, NodeKind::Subshell, cspan);
 				// bash may run the simple command that ends the list with
-				// `exec` in the subshell's process ([`Unit::tails`]).
+				// `exec` in the subshell's process ([`Unit::tails`]); zsh
+				// runs the list as its last (`execlist` with `exiting`), also
+				// in a forked subshell.
+				let mut tail = Vec::new();
 				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Bash {
-					let mut tail = Vec::new();
 					bash_tails(body, &mut tail);
-					for node in tail {
-						if let Err(at) = self.unit.tails.binary_search(&node) {
-							self.unit.tails.insert(at, node);
-						}
+				} else {
+					zsh_tails(body, &mut tail);
+				}
+				for node in tail {
+					if let Err(at) = self.unit.tails.binary_search(&node) {
+						self.unit.tails.insert(at, node);
 					}
 				}
 				self.emit(Opcode::Enter, 0, 0, id);
@@ -1201,28 +1214,39 @@ impl Lower {
 				self.node(cid, NodeKind::ArithFor, cspan);
 				self.emit(Opcode::Enter, 0, 0, id);
 				// The header's expressions are not commands: a zero value
-				// neither runs the ERR trap nor exits under `set -e`.
+				// neither runs the ERR trap nor exits under `set -e`, and
+				// none sets `$?` (vm `arith_for_value`). bash's parser makes
+				// an empty one `1` (`make_arith_for_command`), which it
+				// traces and runs the DEBUG trap for as any other.
+				let bash = self.unit.mode.dialect() == crate::bash::ids::Dialect::Bash;
 				self.cond += 1;
 				let (init, test, step) = (f.init().src(), f.cond().src(), f.step().src());
-				if !init.trim_ascii().is_empty() {
-					let (a, b) = self.arith(init);
+				let expr = |text: &[u8]| -> Option<Vec<u8>> {
+					if text.trim_ascii().is_empty() {
+						bash.then(|| b"1".to_vec())
+					} else {
+						Some(text.to_vec())
+					}
+				};
+				if let Some(init) = expr(init) {
+					let (a, b) = self.arith(&init);
 					self.emit(Opcode::Arith, a, b, id);
 				}
 				let enter = self.emit(Opcode::LoopEnter, 0, 0, id);
 				let cond = self.here();
-				if test.trim_ascii().is_empty() {
-					self.emit(Opcode::SetStatus, 0, 0, id);
-				} else {
-					let (a, b) = self.arith(test);
+				if let Some(test) = expr(test) {
+					let (a, b) = self.arith(&test);
 					self.emit(Opcode::Arith, a, b, id);
+				} else {
+					self.emit(Opcode::SetStatus, 0, 0, id);
 				}
 				let br = self.emit(Opcode::BrFail, 0, construct::WHILE, id);
 				self.cond -= 1;
 				self.list(f.body())?;
 				let step_pc = self.emit(Opcode::LoopNote, 0, 0, id);
 				self.patch_b(enter, step_pc);
-				if !step.trim_ascii().is_empty() {
-					let (a, b) = self.arith(step);
+				if let Some(step) = expr(step) {
+					let (a, b) = self.arith(&step);
 					self.cond += 1;
 					self.emit(Opcode::Arith, a, b, id);
 					self.cond -= 1;
