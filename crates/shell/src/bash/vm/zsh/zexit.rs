@@ -29,7 +29,7 @@ use crate::bash::{
 		exec::{pop_frame, push_script},
 		expand::Expander,
 		probe,
-		proc::{PendingWrite, ScriptKind, Slot, Vproc},
+		proc::{FrameKind, PendingWrite, ScriptKind, Slot, Vproc, VprocZsh},
 		state,
 		zsh::params,
 	},
@@ -75,9 +75,12 @@ pub enum Step {
 /// The modules with an exit hook (zsh `addhookfunc("exit", …)`).
 const EXIT_HOOK_MODULES: [&[u8]; 2] = [b"zsh/zftp", b"zsh/zpty"];
 
-/// Start zsh `zexit`'s hooks for `vp`, which leaves with `vp.status`:
-/// `true` when the base frame was pushed (the shell ends once the hooks
-/// are done), `false` when there is nothing to run or they already ran.
+/// Start zsh `zexit`'s hooks for `vp`, which leaves with `vp.status` (or
+/// the status an `exit` set while the `EXIT` trap ran,
+/// [`crate::bash::vm::proc::VprocZsh::exit_val`]; the hooks start with
+/// `vp.status` either way): `true` when the base frame was pushed (the
+/// shell ends once the hooks are done), `false` when there is nothing to
+/// run or they already ran.
 pub fn start(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
 	if vp.zsh.as_deref().is_some_and(|z| z.zexit.is_some()) {
 		return false;
@@ -94,9 +97,121 @@ pub fn start(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
 	let status = vp.status;
 	let z = vp.zsh.get_or_insert_with(Box::default);
 	let once = z.exit_pending.is_some() || z.exit_from_function;
-	z.zexit = Some(ZExit { status, exit: status, depth, step: Step::Zshexit, once, resumed: 0 });
+	let exit = z.exit_val.take().unwrap_or(status);
+	z.zexit = Some(ZExit { status, exit, depth, step: Step::Zshexit, once, resumed: 0 });
 	push_script(vp, b"", 1, ScriptKind::Hook);
 	true
+}
+
+/// Whether the shell is exiting (zsh `shell_exiting == -1`): its `EXIT`
+/// trap or its hooks run ([`mark`]).
+pub fn exiting(vp: &Vproc) -> bool {
+	vp.zsh.as_deref().is_some_and(|z| {
+		z.exit_val.is_some() || z.zexit.as_ref().is_some_and(|x| x.step != Step::Done)
+	})
+}
+
+/// zsh `zexit` is committed to leaving, with `vp.status` (or, while an
+/// `exit` is pending, with its status: `realexit` uses `exit_val` then)
+/// unless an `exit` changes that: [`exiting`] holds from now. The hooks
+/// keep their own status once under way.
+pub fn mark(vp: &mut Vproc) {
+	if hooks_running(vp) {
+		return;
+	}
+	let status = vp.status;
+	let z = vp.zsh.get_or_insert_with(Box::default);
+	let status = z.exit_pending.map_or(status, |(exit, _)| exit);
+	z.exit_val.get_or_insert(status);
+}
+
+/// `exit N` while the shell exits (zsh `zexit`'s `exit_val = val`): the
+/// shell leaves with N.
+pub fn set_exit(vp: &mut Vproc, status: i32) {
+	let z = vp.zsh.get_or_insert_with(Box::default);
+	match z.zexit.as_mut().filter(|x| x.step != Step::Done) {
+		Some(x) => x.exit = status,
+		None => z.exit_val = Some(status),
+	}
+}
+
+/// zsh `realexit` with an `exit` pending: the shell leaves with its N
+/// unless it is exiting already, with its own `exit_val`.
+pub fn keep_exit(vp: &mut Vproc, status: i32) {
+	if !hooks_running(vp) {
+		vp.zsh
+			.get_or_insert_with(Box::default)
+			.exit_val
+			.get_or_insert(status);
+	}
+}
+
+/// The shell ends: the status it leaves with is `exit_val` when set.
+pub fn take_exit(vp: &mut Vproc) {
+	if let Some(status) = vp.zsh.as_deref_mut().and_then(|z| z.exit_val.take()) {
+		vp.status = status;
+	}
+}
+
+/// A subshell or nested shell runs out of commands (zsh `_realexit`): it
+/// leaves with `exit_val` while it exits or an `exit` is pending, else
+/// with `$?`. A fork's pending one has status 0 ([`fork`]).
+pub fn take_realexit(vp: &mut Vproc) {
+	if let Some(z) = vp.zsh.as_deref_mut()
+		&& z.exit_val.is_none()
+		&& let Some((status, _)) = z.exit_pending.take()
+	{
+		vp.status = status;
+	}
+	take_exit(vp);
+}
+
+/// zsh `entersubsh` for `child`, a fork of `parent`: the child keeps
+/// `exit_pending` and `exit_level` (counted here from the fork, as the
+/// parent's function frames are not the child's) and `shell_exiting`, and
+/// its `exit_val` is 0 ("parent exit status is irrelevant"). So a fork
+/// made while an `exit` is pending, or while the shell exits, leaves with
+/// 0 unless it runs `exit` itself, and a call it makes that returns as
+/// deep as the pending `exit` ran makes it leave at once.
+pub fn fork(parent: &Vproc, child: &mut VprocZsh) {
+	let Some(z) = parent.zsh.as_deref() else {
+		return;
+	};
+	if let Some((_, level)) = z.exit_pending {
+		let depth = parent
+			.frames
+			.iter()
+			.filter(|f| matches!(f.kind, FrameKind::Function { .. }))
+			.count();
+		let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+		child.exit_pending = Some((0, level.saturating_sub(depth)));
+	}
+	if exiting(parent) {
+		child.exit_val = Some(0);
+	}
+}
+
+/// The hooks are under way (not yet done).
+fn hooks_running(vp: &Vproc) -> bool {
+	vp.zsh
+		.as_deref()
+		.and_then(|z| z.zexit.as_ref())
+		.is_some_and(|x| x.step != Step::Done)
+}
+
+/// zsh `realexit` (`errexit`) while the hooks are under way: the shell
+/// leaves at once with the status they leave with (`exit_val`), and no
+/// more hooks run, nor the modules' exit hooks. `None` when no hooks are
+/// under way.
+pub fn end_hooks(vp: &mut Vproc) -> Option<i32> {
+	let x = vp
+		.zsh
+		.as_deref_mut()?
+		.zexit
+		.as_mut()
+		.filter(|x| x.step != Step::Done)?;
+	x.step = Step::Done;
+	Some(x.exit)
 }
 
 /// `exit` while a hook runs (zsh's `shell_exiting == -1`): the status is
@@ -114,6 +229,18 @@ pub fn exit_in_hooks(vp: &mut Vproc, status: i32) -> Option<usize> {
 	Some(z.depth as usize + 1)
 }
 
+/// zsh `realexit` (`errexit`): the shell ends without `zexit`, so its hooks
+/// do not run, then or later ([`start`] finds them done). Hooks already
+/// under way: [`end_hooks`].
+pub fn spend(vp: &mut Vproc) {
+	let status = vp.status;
+	let z = vp.zsh.get_or_insert_with(Box::default);
+	if z.zexit.is_none() {
+		z.zexit =
+			Some(ZExit { status, exit: status, depth: 0, step: Step::Done, once: false, resumed: 0 });
+	}
+}
+
 /// The base frame is on top: the next step runs.
 #[inline]
 pub fn at_base(vp: &Vproc) -> bool {
@@ -128,6 +255,7 @@ pub fn reset(vp: &mut Vproc) {
 	if let Some(z) = vp.zsh.as_deref_mut() {
 		z.zexit = None;
 		z.exit_from_function = false;
+		z.exit_val = None;
 	}
 }
 

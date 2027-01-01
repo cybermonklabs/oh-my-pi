@@ -589,8 +589,8 @@ pub fn zsh_return(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 }
 
 /// Whether zsh `return` returns rather than leaving the shell (`bin_break`:
-/// in a function, `.` file or `${ ;}`, or the interactive shell's own
-/// input).
+/// in a function, `.` file or `${ ;}`, a subshell of a function, which
+/// keeps `locallevel`, or the interactive shell's own input).
 fn zsh_return_returns(ctx: &mut Ctx<'_, '_>) -> bool {
 	use crate::bash::vm::proc::FrameKind;
 	let frames = &ctx.vp.frames;
@@ -602,6 +602,9 @@ fn zsh_return_returns(ctx: &mut Ctx<'_, '_>) -> bool {
 				| FrameKind::Script { what: ScriptKind::Source, .. }
 		)
 	}) {
+		return true;
+	}
+	if crate::bash::vm::state::in_function(&ctx.k.root, ctx.cx.store, ctx.vp).unwrap_or(false) {
 		return true;
 	}
 	frames
