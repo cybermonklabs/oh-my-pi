@@ -60,6 +60,9 @@ async function withTern(
 	await fs.mkdir(home);
 	await Bun.write(dir.join("sample-note.txt"), "Local completion target\n");
 	await Bun.write(dir.join("sample-source.ts"), ANNOTATION_SOURCE);
+	// The mesh is not under test: joining it would start the per-user daemon, which outlives a quit by
+	// 3 to 18 s, past the file's end.
+	await Bun.write(path.join(agent, "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 	await Bun.write(
 		path.join(agent, "models.yml"),
 		JSON.stringify({
