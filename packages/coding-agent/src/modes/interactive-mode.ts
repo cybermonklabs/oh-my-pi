@@ -2578,8 +2578,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 		});
 		// Forward the postmortem reason so `session_exit` records the real trigger (this runs before the
-		// session's own recorder: postmortem callbacks run in reverse registration order).
-		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
+		// session's own recorder: postmortem callbacks run in reverse registration order). The teardown marks the
+		// session disposing before its first await, so the session is told right after that the process is ending
+		// ({@link AgentSession.markProcessEnding}): it keeps its completed background results at once, before the draft
+		// write or anything else spends postmortem's cleanup window, also when the signal joins a keypress teardown
+		// already running; the teardown itself keeps the first call's reason.
+		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => {
+			const teardown = this.#signalTeardown!(reason);
+			this.session.markProcessEnding(reason);
+			return teardown;
+		});
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(

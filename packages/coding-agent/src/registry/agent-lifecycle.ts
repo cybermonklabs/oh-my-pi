@@ -23,6 +23,7 @@
  */
 
 import * as fs from "node:fs/promises";
+import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
 import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
@@ -145,6 +146,19 @@ interface AdoptedAgent {
 	timer?: NodeJS.Timeout;
 	/** Observes the live session while owed IRC turns hold back its park (see `#watchWakes`). */
 	wakeWatch?: { session: AgentSessionHandle; stop: () => void };
+}
+
+/**
+ * The log context of the park an idle timer starts for `ref`: the session id of its live session, read once, as a
+ * plain value; none when it has no session or its session manager cannot say.
+ */
+function sessionLogContext(ref: AgentRef): Readonly<Record<string, unknown>> {
+	try {
+		const sessionId = ref.session?.sessionManager.getSessionId();
+		return sessionId === undefined ? {} : { sessionId };
+	} catch {
+		return {};
+	}
 }
 
 /** Fire (at most once) the adoption's reviver-dropped hook. */
@@ -1118,17 +1132,25 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	#armTimer(id: string, adopted: AdoptedAgent): void {
 		if (adopted.idleTtlMs <= 0) return;
 		clearTimeout(adopted.timer);
-		const timer = setTimeout(() => {
-			adopted.timer = undefined;
-			// A session still owing turns to IRC messages (held by a run publishing
-			// its result, or queued) would drop them when parked. Try again once the
-			// TTL passes anew.
-			if (adopted.ref.session?.ircWakesPending) {
-				this.#armTimer(id, adopted);
-				return;
-			}
-			void this.park(id);
-		}, adopted.idleTtlMs);
+		// Parks `id` once it has been idle for its TTL. The timer is armed in an empty async context
+		// (inEmptyContext): a timer keeps every async-context store of the context it is armed in until it runs, and
+		// the idle status that arms it is set in whatever context the caller ran in, for example an agent's log
+		// context, whose `sessionId` getter reaches that agent's session manager and session. Armed there, the timer
+		// would keep them, and all they reach, until the TTL passes. The park it starts logs under the parked agent's
+		// own session id, read when the timer fires (sessionLogContext).
+		const timer = inEmptyContext(() =>
+			setTimeout(() => {
+				adopted.timer = undefined;
+				// A session still owing turns to IRC messages (held by a run publishing
+				// its result, or queued) would drop them when parked. Try again once the
+				// TTL passes anew.
+				if (adopted.ref.session?.ircWakesPending) {
+					this.#armTimer(id, adopted);
+					return;
+				}
+				void logger.withContext(sessionLogContext(adopted.ref), () => this.park(id));
+			}, adopted.idleTtlMs),
+		);
 		timer.unref?.();
 		adopted.timer = timer;
 	}
