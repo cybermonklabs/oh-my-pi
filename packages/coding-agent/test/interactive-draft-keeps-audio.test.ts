@@ -1,0 +1,400 @@
+/**
+ * A message that goes back into the editor keeps the audio recorded with it: the draft holds the audio in a
+ * slot, the audio chip names that slot, and Enter sends the audio once more. Images and their links come back
+ * as before.
+ */
+import { describe, expect, it, vi } from "bun:test";
+import type { AudioContent, ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { pressKey } from "./helpers/mode-terminal";
+import { nativeShell } from "./helpers/native-shell";
+import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
+import { interactiveFixture } from "./helpers/ucodingagen25";
+
+/** A 16 kHz mono WAV holding one silent sample. */
+const AUDIO: AudioContent = {
+	type: "audio",
+	mimeType: "audio/wav",
+	data: "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==",
+};
+const OTHER_AUDIO: AudioContent = { ...AUDIO, data: `${AUDIO.data.slice(0, -4)}AQA=` };
+const IMAGE: ImageContent = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
+const OTHER_IMAGE: ImageContent = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAA=" };
+const PROMPT = "describe the recording";
+
+async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!check()) {
+		if (Date.now() > deadline) throw new Error("timed out waiting for the editor");
+		await Bun.sleep(5);
+	}
+}
+
+interface Turn {
+	h: ModeHarness;
+	model: MockModel;
+}
+
+/** A started mode whose model answers with `responses` in order. */
+async function openMode(responses: MockHandler[], sessionSettings?: Record<string, unknown>): Promise<Turn> {
+	const model = createMockModel({ responses });
+	const h = await createModeHarness({
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
+		...(sessionSettings && { session: () => ({ settings: Settings.isolated(sessionSettings) }) }),
+		startTerminal: true,
+		terminal: { settings: Settings.isolated({ "startup.quiet": true }) },
+	});
+	await h.mode.init({ suppressWelcomeIntro: true });
+	await h.mode.renderInitialMessages({ preserveExistingChat: true });
+	return { h, model };
+}
+
+/** The first request never gets an answer before the abort; later ones do. */
+const UNANSWERED: MockHandler[] = [{ delayMs: 60_000, content: ["late"] }, { content: ["answered"] }];
+
+/** Type `text`, attach `audio`, press Enter. */
+function send(h: ModeHarness, text: string, audio?: AudioContent): void {
+	h.mode.composer.setText(text);
+	if (audio) h.mode.composer.attachAudio(audio);
+	h.mode.composer.submit();
+}
+
+/** The audio the editor holds, and the slot each audio chip of the draft names. */
+function draftAudio(h: ModeHarness): { audios: string[]; chips: number[] } {
+	const { composer } = h.mode;
+	return {
+		audios: composer.pendingAudios.map(audio => audio.data),
+		chips: composer.richText().flatMap(part => (typeof part !== "string" && part.type === "audio" ? [part.n] : [])),
+	};
+}
+
+/** Press Esc and wait until the take-back or stop it started has settled. */
+async function escape(h: ModeHarness): Promise<void> {
+	const restore = vi.spyOn(SelectorController.prototype, "restoreUnstartedTurn");
+	pressKey(h.mode.shell, "escape");
+	await restore.mock.results[0]?.value;
+	restore.mockRestore();
+	await until(() => !h.session.isStreaming);
+	await h.session.waitForIdle();
+	await h.term.settle();
+}
+
+/** Press Enter on the draft as it is; the audio of the user message that this records, and of the request. */
+async function enter({ h, model }: Turn): Promise<{ recorded: string[]; requested: string[] }> {
+	const before = model.calls.length;
+	h.mode.composer.submit();
+	await until(() => model.calls.length === before + 1);
+	await h.session.waitForIdle();
+	const last = h.session.sessionManager
+		.getBranch()
+		.findLast(entry => entry.type === "message" && entry.message.role === "user");
+	const message = last?.type === "message" && last.message.role === "user" ? last.message : undefined;
+	const audioOf = (content: UserMessage["content"] | undefined) =>
+		typeof content === "string" || !content
+			? []
+			: content.flatMap(part => (part.type === "audio" ? [part.data] : []));
+	const request = model.calls.at(-1)!.context.messages.filter(entry => entry.role === "user");
+	return {
+		recorded: audioOf(message?.content),
+		requested: request.flatMap(entry => audioOf(entry.content as UserMessage["content"])),
+	};
+}
+
+/** The instance behind the mode's turn actions (Edit, Retry). */
+async function selectorOf(h: ModeHarness): Promise<SelectorController> {
+	let selector: SelectorController | undefined;
+	const spy = vi.spyOn(SelectorController.prototype, "showUserMessageSelector").mockImplementation(async function (
+		this: SelectorController,
+	) {
+		selector = this;
+	});
+	await h.mode.showUserMessageSelector();
+	spy.mockRestore();
+	return selector!;
+}
+
+describe("a prompt taken back by Esc keeps its audio", () => {
+	it("returns the audio of a prompt the model has not answered, and Enter sends it once", async () => {
+		const turn = await openMode(UNANSWERED);
+		const { h, model } = turn;
+		try {
+			send(h, PROMPT, AUDIO);
+			await until(() => model.calls.length === 1);
+			await escape(h);
+
+			expect(h.mode.composer.text().startsWith(PROMPT)).toBe(true);
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+			expect(await enter(turn)).toEqual({ recorded: [AUDIO.data], requested: [AUDIO.data] });
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns its audio and the audio of the person's message queued behind it, in that order", async () => {
+		const turn = await openMode(UNANSWERED);
+		const { h, model } = turn;
+		try {
+			send(h, PROMPT, AUDIO);
+			await until(() => model.calls.length === 1);
+			send(h, "queued prompt", OTHER_AUDIO);
+			await until(() => h.session.queuedMessageCount === 1);
+			await escape(h);
+
+			expect(h.mode.composer.text()).toContain("queued prompt");
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data, OTHER_AUDIO.data], chips: [1, 2] });
+			const both = [AUDIO.data, OTHER_AUDIO.data];
+			expect(await enter(turn)).toEqual({ recorded: both, requested: both });
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns a queued message's audio when Esc stops the turn the ordinary way", async () => {
+		const turn = await openMode(UNANSWERED);
+		const { h, model } = turn;
+		try {
+			send(h, PROMPT);
+			await until(() => model.calls.length === 1);
+			send(h, "queued prompt", AUDIO);
+			await until(() => h.session.queuedMessageCount === 1);
+			// As when the turn already answered or other work goes on: no take-back.
+			vi.spyOn(h.mode, "restoreUnstartedTurn").mockReturnValue(false);
+			await escape(h);
+
+			expect(h.mode.composer.text()).toStartWith("queued prompt");
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+			expect(await enter(turn)).toEqual({ recorded: [AUDIO.data], requested: [AUDIO.data] });
+		} finally {
+			await h.dispose();
+		}
+	});
+});
+
+describe("a queued message taken back keeps its audio", () => {
+	it("returns the audio with Alt+Up, and Enter sends it once after the turn ends", async () => {
+		const gate = Promise.withResolvers<void>();
+		const first: MockHandler = async () => {
+			await gate.promise;
+			return { content: ["first answer"] };
+		};
+		const turn = await openMode([first, { content: ["answered"] }]);
+		const { h, model } = turn;
+		try {
+			send(h, PROMPT);
+			await until(() => model.calls.length === 1);
+			send(h, "queued prompt", AUDIO);
+			await until(() => h.session.queuedMessageCount === 1);
+			pressKey(h.mode.shell, "alt+up");
+
+			expect(h.session.queuedMessageCount).toBe(0);
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+			gate.resolve();
+			await h.session.waitForIdle();
+			expect(await enter(turn)).toEqual({ recorded: [AUDIO.data], requested: [AUDIO.data] });
+		} finally {
+			gate.resolve();
+			await h.dispose();
+		}
+	});
+});
+
+describe("a recorded prompt taken back keeps its audio", () => {
+	it("returns the audio with Edit on an answered turn, and Enter sends it once", async () => {
+		const turn = await openMode([{ content: ["answered"] }, { content: ["again"] }]);
+		const { h, model } = turn;
+		try {
+			send(h, PROMPT, AUDIO);
+			await until(() => model.calls.length === 1);
+			await h.session.waitForIdle();
+			const prompt = h.session.sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "user");
+			const at = prompt?.type === "message" ? prompt.message.timestamp : 0;
+			await (await selectorOf(h)).runTurnAction("edit", { role: "user", at });
+
+			expect(h.mode.composer.text().startsWith(PROMPT)).toBe(true);
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+			expect(await enter(turn)).toEqual({ recorded: [AUDIO.data], requested: [AUDIO.data] });
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns the audio with Edit before the prompt reached the session", async () => {
+		const { h } = await openMode([{ content: ["answered"] }]);
+		try {
+			const submission = h.mode.startPendingSubmission({
+				text: PROMPT,
+				richText: [PROMPT, " ", { type: "audio", n: 1 }],
+				audios: [AUDIO],
+			});
+			await (await selectorOf(h)).runTurnAction("edit", { role: "user", at: submission.submittedAt! }, submission);
+
+			expect(h.mode.composer.text().startsWith(PROMPT)).toBe(true);
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+		} finally {
+			await h.dispose();
+		}
+	});
+});
+
+describe("a prompt that never reached the session keeps its audio", () => {
+	it("returns a cancelled submission's audio ahead of audio attached since Enter", async () => {
+		const turn = await openMode([{ content: ["answered"] }]);
+		const { h } = turn;
+		try {
+			h.mode.startPendingSubmission({
+				text: PROMPT,
+				richText: [PROMPT, " ", { type: "audio", n: 1 }],
+				audios: [AUDIO],
+			});
+			h.mode.composer.setText("added ");
+			h.mode.composer.attachAudio(OTHER_AUDIO);
+			expect(h.mode.cancelPendingSubmission()).toBe(true);
+
+			expect(h.mode.composer.text()).toContain("added");
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data, OTHER_AUDIO.data], chips: [1, 2] });
+			expect(await enter(turn)).toEqual({
+				recorded: [AUDIO.data, OTHER_AUDIO.data],
+				requested: [AUDIO.data, OTHER_AUDIO.data],
+			});
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns the audio of a prompt the session refuses over its cost cap", async () => {
+		const { h, model } = await openMode([{ content: ["answered"] }], { "session.maxCost": 1 });
+		try {
+			h.session.costGate.record(1.2);
+			send(h, PROMPT, AUDIO);
+			await until(() => h.mode.composer.text().startsWith(PROMPT));
+
+			expect(model.calls).toHaveLength(0);
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data], chips: [1] });
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns the audio of a dropped prompt's unsent follow-ups after its own", async () => {
+		const { h } = await openMode([{ content: ["answered"] }]);
+		try {
+			h.mode.restoreDroppedPrompt({
+				text: PROMPT,
+				richText: [PROMPT, " ", { type: "audio", n: 1 }],
+				audios: [AUDIO],
+				followUps: [
+					{ text: "then this", richText: ["then this ", { type: "audio", n: 1 }], audios: [OTHER_AUDIO] },
+				],
+			});
+
+			expect(h.mode.composer.text()).toContain("then this");
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data, OTHER_AUDIO.data], chips: [1, 2] });
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("returns a dropped prompt's audio ahead of the audio of a draft typed meanwhile", async () => {
+		const turn = await openMode([{ content: ["answered"] }]);
+		const { h } = turn;
+		try {
+			h.mode.composer.setText("typed meanwhile ");
+			h.mode.composer.attachAudio(OTHER_AUDIO);
+			h.mode.restoreDroppedPrompt({
+				text: PROMPT,
+				richText: [PROMPT, " ", { type: "audio", n: 1 }],
+				audios: [AUDIO],
+			});
+
+			expect(h.mode.composer.text().startsWith(PROMPT)).toBe(true);
+			expect(h.mode.composer.text()).toContain("typed meanwhile");
+			expect(draftAudio(h)).toEqual({ audios: [AUDIO.data, OTHER_AUDIO.data], chips: [1, 2] });
+			const both = [AUDIO.data, OTHER_AUDIO.data];
+			expect(await enter(turn)).toEqual({ recorded: both, requested: both });
+		} finally {
+			await h.dispose();
+		}
+	});
+});
+
+describe("images and their links come back as before", () => {
+	it("keeps the draft's image and its link first, the queued message's image after it", async () => {
+		const gate = Promise.withResolvers<void>();
+		const first: MockHandler = async () => {
+			await gate.promise;
+			return { content: ["first answer"] };
+		};
+		const { h, model } = await openMode([first]);
+		try {
+			send(h, PROMPT);
+			await until(() => model.calls.length === 1);
+			h.mode.composer.setText("queued prompt ");
+			h.mode.composer.attachImage(OTHER_IMAGE);
+			h.mode.composer.submit();
+			await until(() => h.session.queuedMessageCount === 1);
+			h.mode.composer.setText("typed since ");
+			h.mode.composer.attachImage(IMAGE, { link: "/tmp/typed.png" });
+			pressKey(h.mode.shell, "alt+up");
+
+			const { composer } = h.mode;
+			expect(composer.pendingImages.map(image => image.data)).toEqual([IMAGE.data, OTHER_IMAGE.data]);
+			expect(composer.pendingImageLinks).toEqual(["/tmp/typed.png", undefined]);
+			const chips = composer
+				.richText()
+				.flatMap(part => (typeof part !== "string" && part.type === "image" ? [part.n] : []));
+			expect(chips).toEqual([2, 1]);
+			expect(composer.pendingAudios).toEqual([]);
+		} finally {
+			gate.resolve();
+			await h.dispose();
+		}
+	});
+});
+
+describe("the rewind page keeps a picked prompt's audio", () => {
+	const fixture = interactiveFixture("pi-draft-audio-rewind-");
+
+	it("returns the audio of the prompt it drops", async () => {
+		const manager = fixture.session.sessionManager;
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "go " }, AUDIO],
+			richText: ["go ", { type: "audio", n: 1 }],
+			timestamp: 1,
+		});
+		manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "done" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 10,
+				output: 5,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 15,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		await using ui = await nativeShell(fixture.mode.shell);
+		await fixture.mode.showUserMessageSelector();
+		ui.type("\x1b[A");
+		ui.type("\r");
+		await until(() => fixture.mode.composer.text().startsWith("go"));
+
+		const { composer } = fixture.mode;
+		expect(composer.pendingAudios.map(audio => audio.data)).toEqual([AUDIO.data]);
+		expect(
+			composer.richText().flatMap(part => (typeof part !== "string" && part.type === "audio" ? [part.n] : [])),
+		).toEqual([1]);
+	});
+});

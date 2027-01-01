@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
-import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
+import { expandUnwrappedPastes, legacyTextToRichText, readMessageAudios, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
@@ -268,5 +268,6 @@ export function queueChipText(message: AgentMessage): string {
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
-	return { text, richText, images: queuedImageContent(message) };
+	const audios = message.role === "user" || message.role === "custom" ? readMessageAudios(message.content) : [];
+	return { text, richText, images: queuedImageContent(message), audios: audios.length > 0 ? audios : undefined };
 }

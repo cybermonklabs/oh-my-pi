@@ -1838,7 +1838,8 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
+					if (target.richText)
+						composer.setRichText(target.richText, target.images ?? [], target.imageLinks, target.audios);
 					else composer.setDraft(target.text, target.images);
 					if (turn === "retry") this.ctx.composer.submit();
 				}
@@ -1951,9 +1952,11 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
+				const restoredAudios = result.editorAudios ?? [];
 				// What was typed or attached since Enter, the abort and the move included, goes behind the prompt.
-				if (restoredRich && options.mergeDraft) restoreAheadOfDraft(composer, restoredRich, restoredImages);
-				else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
+				if (restoredRich && options.mergeDraft)
+					restoreAheadOfDraft(composer, restoredRich, restoredImages, undefined, restoredAudios);
+				else if (restoredRich) composer.setRichText(restoredRich, restoredImages, undefined, restoredAudios);
 				else if (!options.mergeDraft) composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}

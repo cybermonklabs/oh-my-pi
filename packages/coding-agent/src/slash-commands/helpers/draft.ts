@@ -1,6 +1,6 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText } from "@oh-my-pi/pi-wire";
-import { shiftImageAtoms } from "../../atoms";
+import { shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
@@ -32,19 +32,22 @@ export function restoreDetachedDraft(
 
 /**
  * Put a prompt that comes back (taken back, cancelled or dropped before it was sent) in front of
- * what the editor holds: the prompt, a line break, the held text, then the images of both.
+ * what the editor holds: the prompt, a line break, the held text, then the images and audio of both.
  */
 export function restoreAheadOfDraft(
 	composer: Composer,
 	rich: RichText,
 	images: readonly ImageContent[] = [],
 	imageLinks?: readonly (string | undefined)[],
+	audios: readonly AudioContent[] = [],
 ): void {
 	const later = composer.richText();
 	composer.setRichText(
-		later.length > 0 ? [rich, "\n", shiftImageAtoms(later, images.length)] : rich,
+		later.length > 0 ? [rich, "\n", shiftAudioAtoms(shiftImageAtoms(later, images.length), audios.length)] : rich,
 		[...images, ...composer.pendingImages],
 		[...images.map((_, i) => imageLinks?.[i]), ...composer.pendingImageLinks],
+		[...audios, ...composer.pendingAudios],
+		[...audios.map(() => undefined), ...composer.pendingAudioLinks],
 	);
 }
 

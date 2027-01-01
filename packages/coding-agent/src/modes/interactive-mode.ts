@@ -27,7 +27,13 @@ import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
+import {
+	legacyTextToRichText,
+	obfuscateRichText,
+	richTextToPlainCopy,
+	shiftAudioAtoms,
+	shiftImageAtoms,
+} from "../atoms";
 import {
 	$env,
 	errorMessage,
@@ -786,10 +792,11 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
 
 function recoveredPrompt(
-	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
-): { richText: RichText; images: readonly ImageContent[]; links?: readonly (string | undefined)[] } {
+	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks" | "audios">,
+) {
 	const richText = input.richText ?? legacyTextToRichText(input.text);
-	if (!input.followUps?.length) return { richText, images: input.images ?? [], links: input.imageLinks };
+	const audios = [...(input.audios ?? [])];
+	if (!input.followUps?.length) return { richText, images: input.images ?? [], links: input.imageLinks, audios };
 	const images = [...(input.images ?? [])];
 	const links = images.map((_, i) => input.imageLinks?.[i]);
 	const messages: RichText[] = [richText];
@@ -798,13 +805,15 @@ function recoveredPrompt(
 			messages.push(legacyTextToRichText(entry));
 			continue;
 		}
-		messages.push(shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0));
+		const withImages = shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0);
+		messages.push(shiftAudioAtoms(withImages, audios.length, entry.audios?.length ?? 0));
+		audios.push(...(entry.audios ?? []));
 		for (const image of entry.images ?? []) {
 			images.push(image);
 			links.push(undefined);
 		}
 	}
-	return { richText: formatQueuedRichText(messages), images, links };
+	return { richText: formatQueuedRichText(messages), images, links, audios };
 }
 type PlanPreModelState = {
 	model?: Model;
@@ -3771,7 +3780,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.rebuildChatFromMessages();
 			// Keep anything typed or attached since Enter cleared the draft, after the recovered input.
 			const restored = recoveredPrompt(submission);
-			restoreAheadOfDraft(this.composer, restored.richText, restored.images, restored.links);
+			restoreAheadOfDraft(this.composer, restored.richText, restored.images, restored.links, restored.audios);
 		}
 		this.updateEditorBorderColor();
 		return true;
@@ -3838,7 +3847,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (prompt.reason) this.showError(prompt.reason);
 		// The drop arrives asynchronously: a draft typed meanwhile goes behind the prompt.
 		const restored = recoveredPrompt(prompt);
-		restoreAheadOfDraft(this.composer, restored.richText, restored.images, restored.links);
+		restoreAheadOfDraft(this.composer, restored.richText, restored.images, restored.links, restored.audios);
 	}
 
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean {

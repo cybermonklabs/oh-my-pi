@@ -1126,6 +1126,8 @@ export interface NavigateTreeResult {
 	editorRichText?: RichText;
 	/** Image attachments indexed by image and video atoms in the draft. */
 	editorImages?: ImageContent[];
+	/** Audio attachments indexed by audio atoms in the draft. */
+	editorAudios?: AudioContent[];
 	cancelled: boolean;
 	aborted?: boolean;
 	summaryEntry?: BranchSummaryEntry;
@@ -17202,7 +17204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic" | "inputAdmission"> | undefined,
+		options: Pick<PromptOptions, "images" | "audios" | "richText" | "synthetic" | "inputAdmission"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -17213,6 +17215,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
 			...(options?.images?.length && { images: options.images }),
+			...(options?.audios?.length && { audios: options.audios }),
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
@@ -24562,6 +24565,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let editorText: string | undefined;
 		let editorRichText: RichText | undefined;
 		let editorImages: ImageContent[] | undefined;
+		let editorAudios: AudioContent[] | undefined;
 		// Set when the second-pass `ask` re-answer branch below actually commits a
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
@@ -24576,6 +24580,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			editorText = draft.text;
 			editorRichText = draft.richText;
 			if (draft.images.length > 0) editorImages = draft.images;
+			if (draft.audios.length > 0) editorAudios = draft.audios;
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
@@ -24700,6 +24705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				editorText,
 				editorRichText,
 				editorImages,
+				editorAudios,
 				cancelled: false,
 				summaryEntry,
 				sessionContext: rawContext,
@@ -24710,6 +24716,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			editorText,
 			editorRichText,
 			editorImages,
+			editorAudios,
 			cancelled: false,
 			summaryEntry,
 			sessionContext: stateContext,

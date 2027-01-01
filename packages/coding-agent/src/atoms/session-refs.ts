@@ -37,7 +37,7 @@ function readMessageImages(content: string | readonly UserContentBlock[]): Image
 	);
 }
 
-function readMessageAudios(content: string | readonly UserContentBlock[]): AudioContent[] {
+export function readMessageAudios(content: string | readonly UserContentBlock[]): AudioContent[] {
 	if (typeof content === "string") return [];
 	return content.filter(
 		(block): block is AudioContent =>

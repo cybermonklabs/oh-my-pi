@@ -3266,7 +3266,7 @@ export class InputController {
 
 	/**
 	 * Merge queued entries (oldest→newest) ahead of the current draft, folding
-	 * their images back into the pending-image buffer and refreshing the pending
+	 * their images and audio back into the pending buffers and refreshing the pending
 	 * bar. Shared by the Alt+Up dequeue (one entry) and the Esc restore-all path.
 	 * `queued` restores the entries as one `=>` queue message: ahead of an empty
 	 * draft, or as the first item of a draft already in that form; any other draft
@@ -3283,10 +3283,13 @@ export class InputController {
 		const composer = this.ctx.composer;
 		const images = [...composer.pendingImages];
 		const links = [...composer.pendingImageLinks];
+		const audios = [...composer.pendingAudios];
 		const restored: RichText[] = [];
 		for (const entry of entries) {
 			const rich = entry.richText ?? legacyTextToRichText(entry.text);
-			restored.push(shiftImageAtoms(rich, images.length, entry.images?.length ?? 0));
+			const withImages = shiftImageAtoms(rich, images.length, entry.images?.length ?? 0);
+			restored.push(shiftAudioAtoms(withImages, audios.length, entry.audios?.length ?? 0));
+			audios.push(...(entry.audios ?? []));
 			if (entry.images) {
 				images.push(...entry.images);
 				links.push(...entry.images.map(() => undefined));
@@ -3309,7 +3312,7 @@ export class InputController {
 							: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
 						...(flattenRichText(draft).length ? ["\n\n", draft] : []),
 					];
-		composer.setRichText(combined, images, links);
+		composer.setRichText(combined, images, links, audios, composer.pendingAudioLinks.slice());
 		this.ctx.updatePendingMessagesDisplay();
 		return entries.length;
 	}
