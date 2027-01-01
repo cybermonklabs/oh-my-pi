@@ -3126,14 +3126,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	 * invariant, so preserving them never keeps a disposed session reachable — an
 	 * aborted ref that still holds a live session is a bug and is unregistered
 	 * rather than handed to ensureLive. Only process teardown / a plain release
-	 * unregisters.
+	 * unregisters, and only while the ref holds this session or none: a session
+	 * another run attached to the same ref meanwhile (a revive during this
+	 * session's disposal) keeps the entry.
 	 */
 	const unregisterUnlessParked = (): void => {
 		const ref = registeredAgentRef;
 		if (!ref || agentRegistry.get(resolvedAgentId) !== ref) return;
 		if (ref.status === "parked" || (ref.status === "aborted" && !ref.session)) return;
 		if (AgentLifecycleManager.global().isParking(resolvedAgentId, ref)) return;
-		agentRegistry.unregister(resolvedAgentId, ref);
+		const held = ref.session;
+		if (held && (!hasSession || held !== session)) return;
+		// One call, matched on main in the step that removes the entry: to this session while the ref holds it, else
+		// to the ref while it still holds no session. An attach between the read above and that step keeps the entry.
+		agentRegistry.unregister(resolvedAgentId, held ? session : { detachedRef: ref });
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 

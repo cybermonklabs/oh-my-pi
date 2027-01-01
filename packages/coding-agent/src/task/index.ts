@@ -2099,6 +2099,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				execution.policy.discovery.projectAgentsDir,
 				Date.now() - startTime,
 				execution.mergeSummary,
+				execution.policy.isIsolated && execution.changesApplied === false,
 			);
 		} catch (error) {
 			const message = error instanceof StructuredSubagentError ? error.message : String(error);
@@ -2128,16 +2129,22 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		}
 	}
 
-	/** Build the tool result (summary text + details) for a settled run. */
+	/**
+	 * Build the tool result (summary text + details) for a settled run. A run whose isolated changes were not applied
+	 * (a failed root merge or nested apply) is an error: its work needs recovery from the kept patch or branch, which a
+	 * completed result would hide.
+	 */
 	#buildResultPayload(
 		result: SingleResult,
 		projectAgentsDir: string | null,
 		totalDurationMs: number,
 		mergeSummary: string,
+		changesNotApplied: boolean,
 	): AgentToolResult<TaskToolDetails> {
 		const summary = formatTaskResultSummary(result, { totalDurationMs, mergeSummary });
 		return {
 			content: [{ type: "text", text: summary }],
+			...(changesNotApplied ? { isError: true } : {}),
 			details: {
 				projectAgentsDir,
 				results: [result],

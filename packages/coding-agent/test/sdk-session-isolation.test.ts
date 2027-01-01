@@ -13,8 +13,10 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as secrets from "@oh-my-pi/pi-coding-agent/secrets";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { finalizeSubagentLifecycle } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
@@ -237,6 +239,97 @@ describe("createAgentSession session storage isolation", () => {
 		}
 		expect(registry.get("revived-worker")).toBeUndefined();
 	});
+
+	it.each<{ route: "session dispose" | "one-shot finalization"; replaced: boolean }>([
+		{ route: "session dispose", replaced: true },
+		{ route: "session dispose", replaced: false },
+		{ route: "one-shot finalization", replaced: true },
+		{ route: "one-shot finalization", replaced: false },
+	])(
+		"keeps the entry of a session attached to a disposed subagent's ref meanwhile ($route, replaced $replaced)",
+		async ({ route, replaced }) => {
+			const { options } = setup();
+			AgentRegistry.resetGlobalForTests();
+			const registry = AgentRegistry.global();
+			const routeId = route === "session dispose" ? "session" : "oneShot";
+			const id = `disposed-${routeId}-${replaced ? "replaced" : "owned"}`;
+			try {
+				const { session } = await createAgentSession(options({ ...subagent(registry, id, "disposed worker") }));
+				const ref = registry.get(id);
+				if (!ref || ref.session !== session) throw new Error("Expected the subagent's entry to hold its session");
+				const replacement = { replacementOf: id } as unknown as AgentSessionHandle;
+				const beginDispose = session.beginDispose.bind(session);
+				vi.spyOn(session, "beginDispose").mockImplementation(() => {
+					beginDispose();
+					// Another run attaches its session to the same ref while this one is disposed.
+					if (replaced) registry.attachSession(id, replacement, undefined, ref);
+				});
+
+				if (route === "session dispose") await session.dispose();
+				else {
+					await finalizeSubagentLifecycle({
+						id,
+						session,
+						aborted: false,
+						keepAlive: false,
+						isolated: false,
+						agentIdleTtlMs: 0,
+						maxIdleAgents: 0,
+						reviveSession: null,
+					});
+				}
+
+				const entry = registry.get(id);
+				// The entry the replacement holds stays; the one that still names the disposed session goes.
+				expect({
+					disposed: session.isDisposed,
+					entry: entry === undefined ? "removed" : entry.session === replacement,
+				}).toEqual({ disposed: true, entry: replaced ? true : "removed" });
+			} finally {
+				AgentRegistry.resetGlobalForTests();
+			}
+		},
+	);
+
+	it.each([{ attached: true }, { attached: false }])(
+		"keeps a detached subagent ref's entry when a session attaches after the teardown read it (attached $attached)",
+		async ({ attached }) => {
+			// If this regresses, the teardown sends the ref it read without a session, main matches the ref whatever
+			// session it holds by then, and the session another run attached in between loses its entry.
+			const { options } = setup();
+			AgentRegistry.resetGlobalForTests();
+			const registry = AgentRegistry.global();
+			const id = `detached-${attached ? "attached" : "kept"}`;
+			try {
+				const { session } = await createAgentSession(options({ ...subagent(registry, id, "detached worker") }));
+				const ref = registry.get(id);
+				if (!ref || ref.session !== session) throw new Error("Expected the subagent's entry to hold its session");
+				const replacement = { replacementOf: id } as unknown as AgentSessionHandle;
+				const beginDispose = session.beginDispose.bind(session);
+				vi.spyOn(session, "beginDispose").mockImplementation(() => {
+					beginDispose();
+					// A release detached the session: the teardown reads a ref that holds none.
+					registry.detachSession(id, ref);
+				});
+				const unregister = registry.unregister.bind(registry);
+				vi.spyOn(registry, "unregister").mockImplementation((agentId, expected) => {
+					// Another run attaches its session after the teardown read the ref and before main removes it.
+					if (attached && agentId === id) registry.attachSession(id, replacement, undefined, ref);
+					return unregister(agentId, expected);
+				});
+
+				await session.dispose();
+
+				const entry = registry.get(id);
+				expect({
+					disposed: session.isDisposed,
+					entry: entry === undefined ? "removed" : entry.session === replacement,
+				}).toEqual({ disposed: true, entry: attached ? true : "removed" });
+			} finally {
+				AgentRegistry.resetGlobalForTests();
+			}
+		},
+	);
 
 	it("suspends the exact Vibe owner scope before global lifecycle teardown", async () => {
 		VibeSessionRegistry.resetGlobalForTests();

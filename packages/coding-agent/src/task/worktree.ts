@@ -519,6 +519,30 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 }
 
 /**
+ * The message `generate` writes for `diff`, or `null` when there is no generator or it fails: the message is optional
+ * and the commit it names is not, so a failed generator is logged and the caller's fallback message is used.
+ */
+async function optionalCommitMessage(
+	generate: ((diff: string) => Promise<string | null>) | undefined,
+	diff: string,
+): Promise<string | null> {
+	if (!generate) return null;
+	try {
+		return await generate(diff);
+	} catch (error) {
+		// A formatter that cannot throw: the generator may reject with any value, and the fallback message must follow.
+		let reason: string;
+		try {
+			reason = String(error);
+		} catch {
+			reason = "[unprintable thrown value]";
+		}
+		logger.warn("Isolation commit message generation failed; the fallback message is used", { error: reason });
+		return null;
+	}
+}
+
+/**
  * Apply nested repo patches directly to their working directories after parent merge.
  *
  * Pre-existing dirty state in a nested repo is stashed before the patch is
@@ -555,8 +579,13 @@ export async function applyNestedPatches(
 		const nestedDir = path.join(repoRoot, relativePath);
 		try {
 			await fs.access(path.join(nestedDir, ".git"));
-		} catch {
-			continue;
+		} catch (error) {
+			// Skipping the patch would report it applied while nothing holds it but its file: the caller's apply-failure
+			// path names that file and keeps it. fs.access rejects with a system Error, so errorMessage cannot throw.
+			throw new Error(
+				`Nested repo \`${relativePath}\` is not a git repository at ${nestedDir}: ` +
+					`its patch was not applied (${errorMessage(error)}).`,
+			);
 		}
 		const combinedDiff = repoPatches.map(p => p.patch).join("\n");
 		const touchedFiles = [...new Set(repoPatches.flatMap(p => patchTouchedFiles(p.patch)))];
@@ -566,10 +595,10 @@ export async function applyNestedPatches(
 		await withRepoLock(nestedDir, async () => {
 			const repository = vcs.requireGit(nestedDir);
 			// Preserve any pre-existing dirty state (tracked + untracked) so we
-			// commit only the agent delta, not the user's in-flight work.
-			const stashed = (await repository.isDirty())
-				? await repository.stashPush(`omp-isolation-${Snowflake.next()}`)
-				: false;
+			// commit only the agent delta, not the user's in-flight work. The
+			// label names the stash entry in the warning when it is not restored.
+			const stashLabel = `omp-isolation-${Snowflake.next()}`;
+			const stashed = (await repository.isDirty()) ? await repository.stashPush(stashLabel) : false;
 			try {
 				for (const { patch } of repoPatches) {
 					await repository.applyPatch(patch, {});
@@ -578,7 +607,8 @@ export async function applyNestedPatches(
 					if (touchedFiles.length === 0) {
 						throw new Error(`Nested repo patch for ${relativePath} did not include stageable file paths.`);
 					}
-					const msg = (await commitMessage?.(combinedDiff)) ?? "changes from isolated task(s)";
+					const msg =
+						(await optionalCommitMessage(commitMessage, combinedDiff)) ?? "changes from isolated task(s)";
 					await repository.stageFiles(touchedFiles);
 					await repository.commitCreate(msg, {});
 				}
@@ -588,9 +618,12 @@ export async function applyNestedPatches(
 					if (!restored) {
 						logger.warn("Pre-existing nested-repo dirty state could not be auto-restored", {
 							nestedDir,
+							stash: stashLabel,
 						});
 						warnings.push(
-							`Pre-existing dirty state in nested repo \`${relativePath}\` could not be auto-restored after the agent commit; stash entry preserved.`,
+							`Pre-existing dirty state in nested repo \`${relativePath}\` could not be auto-restored ` +
+								`after the agent commit; stash entry \`${stashLabel}\` preserved ` +
+								`(git stash list in \`${nestedDir}\`).`,
 						);
 					}
 				}
@@ -1095,7 +1128,7 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 		// single WIP-seeded commit, matching the no-agent-commit path. This
 		// also covers an agent that committed only baseline WIP.
 		if (!finalStatePatch.trim()) return tip;
-		const msg = (opts.commitMessage && (await opts.commitMessage(finalStatePatch))) || opts.fallbackMessage;
+		const msg = (await optionalCommitMessage(opts.commitMessage, finalStatePatch)) || opts.fallbackMessage;
 		return commitPatch(opts.repoRoot, tip, opts.taskId, finalStatePatch, msg, undefined, opts.baseline.root);
 	}
 	// Reconstruct the final HEAD-derived tree with the same dirty-side blobs
@@ -1112,7 +1145,7 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 	);
 	const leftoverPatch = await diffTreeOrEmpty(repo, previousFilteredTree, finalFilteredTree);
 	if (!leftoverPatch.trim()) return tip;
-	const msg = (opts.commitMessage && (await opts.commitMessage(leftoverPatch))) || opts.fallbackMessage;
+	const msg = (await optionalCommitMessage(opts.commitMessage, leftoverPatch)) || opts.fallbackMessage;
 	return commitPatch(opts.repoRoot, tip, opts.taskId, leftoverPatch, msg);
 }
 
@@ -1194,11 +1227,11 @@ export async function commitToBranch(
 			untrackedPatch: "",
 		});
 		if (leftoverPatch.trim()) {
-			const msg = (commitMessage && (await commitMessage(leftoverPatch))) || fallbackMessage;
+			const msg = (await optionalCommitMessage(commitMessage, leftoverPatch)) || fallbackMessage;
 			tip = await commitPatch(repoRoot, tip, taskId, leftoverPatch, msg);
 		}
 	} else {
-		const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
+		const msg = (await optionalCommitMessage(commitMessage, rootPatch)) || fallbackMessage;
 		const wip = baselineHasRootWip(baseline.root) ? baseline.root : undefined;
 		tip = await commitPatch(repoRoot, baselineSha, taskId, rootPatch, msg, undefined, wip);
 	}

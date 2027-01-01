@@ -5,7 +5,7 @@
  * when a woken subagent re-yields, so a parent reads the same shape (status,
  * preview, `agent://` pointer) regardless of which path delivered it.
  */
-import { prompt } from "@oh-my-pi/pi-utils";
+import { errorText, logger, prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
@@ -48,6 +48,23 @@ function previewHead(output: string): string {
 	return lastNewline >= PREVIEW_CHARS / 2 ? slice.slice(0, lastNewline) : slice;
 }
 
+/**
+ * Whether the agent `id` can still be messaged. The answer only adds a hint to the summary, and on a worker the
+ * lookup is a call to main that can fail: a failed lookup is logged and reads as not resumable, so the summary of the
+ * settled run is still rendered.
+ */
+function resumableAgent(id: string): boolean {
+	try {
+		return isResumable(AgentRegistry.global().get(id));
+	} catch (error) {
+		logger.warn("Task result's resumable lookup failed; the summary omits the hint", {
+			agentId: id,
+			error: errorText(error),
+		});
+		return false;
+	}
+}
+
 /** Render the `<task-result>` envelope for a settled run. */
 export function formatTaskResultSummary(
 	result: SingleResult,
@@ -71,7 +88,7 @@ export function formatTaskResultSummary(
 	// completed: tell the parent, so it resumes the agent instead of redoing the work.
 	// Isolated runs are parked without a reviver, so messaging one would point the parent
 	// at a dead agent.
-	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
+	const resumable = !result.isolated && resumableAgent(result.id);
 	const render = (truncated: boolean): string =>
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,

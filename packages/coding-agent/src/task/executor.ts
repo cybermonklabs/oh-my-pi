@@ -23,6 +23,7 @@ import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
+	errorText,
 	flattenLine,
 	isRecord,
 	logger,
@@ -92,7 +93,7 @@ import {
 	type AgentReviver,
 	freeAgentIdForSpawn,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRefExpectation, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -1033,7 +1034,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 					try {
 						rawOutput = JSON.stringify(completeData, null, 2) ?? "null";
 					} catch (err) {
-						const errorMessage = err instanceof Error ? err.message : String(err);
+						const errorMessage = caughtText(err);
 						rawOutput = `{"error":"Failed to serialize yield data: ${errorMessage}"}`;
 					}
 					if (!hadFailureBeforeYield) {
@@ -1086,7 +1087,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				try {
 					rawOutput = JSON.stringify(completeData, null, 2) ?? "null";
 				} catch (err) {
-					const errorMessage = err instanceof Error ? err.message : String(err);
+					const errorMessage = caughtText(err);
 					rawOutput = `{"error":"Failed to serialize fallback completion: ${errorMessage}"}`;
 				}
 				exitCode = 0;
@@ -1293,7 +1294,7 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				try {
 					return await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
 				} catch (error) {
-					if (error instanceof ToolAbortError) {
+					if (isInstanceOf(error, ToolAbortError)) {
 						throw error;
 					}
 					if (signal?.aborted) {
@@ -1303,7 +1304,7 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 						content: [
 							{
 								type: "text" as const,
-								text: `MCP error: ${error instanceof Error ? error.message : String(error)}`,
+								text: `MCP error: ${caughtText(error)}`,
 							},
 						],
 						details: { serverName, mcpToolName, isError: true },
@@ -1418,7 +1419,7 @@ export function followMCPTools(
 		if (!session || !pending) return;
 		refresh(session).catch(error => {
 			logger.warn("Subagent MCP tool refresh failed", {
-				error: error instanceof Error ? error.message : String(error),
+				error: caughtText(error),
 			});
 		});
 	};
@@ -1793,7 +1794,7 @@ async function judgeSubagentAutoPrewalk(
 		if (deps.signal?.aborted) throw error;
 		logger.debug("Subagent auto-prewalk judgment failed; skipping prewalk", {
 			agent: agentName,
-			error: error instanceof Error ? error.message : String(error),
+			error: caughtText(error),
 		});
 		return false;
 	}
@@ -1804,6 +1805,29 @@ async function judgeSubagentAutoPrewalk(
 		prewalkProbability: decision?.probabilities.prewalk,
 	});
 	return false;
+}
+
+/**
+ * The text of a caught value: an `Error`'s message, or with `withStack` its stack when it has one, else
+ * {@link errorText}. Never throws and always gives a string: an `Error` whose `stack` or `message` getter throws, or
+ * gives a value with no string form, gives {@link errorText}'s text.
+ */
+export function caughtText(error: unknown, withStack = false): string {
+	try {
+		if (error instanceof Error) return `${(withStack && error.stack) || error.message}`;
+	} catch {
+		// A getter threw, or gave a value with no string form: the conversion below never throws.
+	}
+	return errorText(error);
+}
+
+/** `value instanceof type`, and false where the check itself throws (a revoked proxy as the caught value). */
+export function isInstanceOf<T>(value: unknown, type: abstract new (...args: never[]) => T): value is T {
+	try {
+		return value instanceof type;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -1955,7 +1979,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const options = abortReason === "shutdown" ? { reason: INTERRUPTED_TURN_ERROR } : undefined;
 		activeSessionAbortPromise ??= session.abort(options).catch(error => {
 			logger.debug("Subagent session abort cleanup failed", {
-				error: error instanceof Error ? error.message : String(error),
+				error: caughtText(error),
 			});
 		});
 		return activeSessionAbortPromise;
@@ -2018,7 +2042,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		budgetStopAbortPromise = session
 			? session.abort().catch(error => {
 					logger.debug("Subagent budget-stop abort failed", {
-						error: error instanceof Error ? error.message : String(error),
+						error: caughtText(error),
 					});
 				})
 			: Promise.resolve();
@@ -2045,7 +2069,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		yieldTurnStopPromise = session
 			? session.abort().catch(error => {
 					logger.debug("Subagent yield turn-stop abort failed", {
-						error: error instanceof Error ? error.message : String(error),
+						error: caughtText(error),
 					});
 				})
 			: Promise.resolve();
@@ -2088,16 +2112,18 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	}
 
 	const resolveSignalAbortReason = (): string => {
-		if (signal?.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) return "Async job manager shutdown";
 		const reason = signal?.reason;
-		if (reason instanceof Error) {
-			const message = reason.message.trim();
-			if (message.length > 0) return message;
-		} else if (typeof reason === "string") {
-			const message = reason.trim();
-			if (message.length > 0) return message;
+		if (reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) return "Async job manager shutdown";
+		// The caller can abort with any value. One whose check or message read throws, or whose message has no string
+		// form, names no cause: the run's cancelled result still stands.
+		let message = "";
+		try {
+			if (reason instanceof Error) message = `${reason.message}`.trim();
+			else if (typeof reason === "string") message = reason.trim();
+		} catch {
+			// No cause can be read: the fixed text below names the cancellation.
 		}
-		return "Cancelled by caller";
+		return message.length > 0 ? message : "Cancelled by caller";
 	};
 	const resolveAbortReasonText = (): string => {
 		if (runtimeLimitExceeded) {
@@ -2241,17 +2267,21 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// promise that rejects when the link cannot send the snapshot (a class instance or a detached buffer
 		// in extracted tool data) or when the caller's callback throws. Unhandled, that rejection ends the
 		// worker and every run on it. Drop the snapshot and warn once per run; later snapshots still go out,
-		// and the result still goes back on the run's own reply.
-		const delivered: unknown = onProgress?.({ ...progress });
-		if (delivered instanceof Promise) {
-			delivered.catch((error: unknown) => {
-				if (progressRefused) return;
-				progressRefused = true;
-				logger.warn("Subagent progress callback failed; snapshot dropped", {
-					id,
-					error: rejectionText(error),
-				});
+		// and the result still goes back on the run's own reply. A callback on this thread that throws is
+		// treated the same way: a snapshot the observer refused must not fail the run, or its result.
+		const refuseSnapshot = (error: unknown): void => {
+			if (progressRefused) return;
+			progressRefused = true;
+			logger.warn("Subagent progress callback failed; snapshot dropped", {
+				id,
+				error: rejectionText(error),
 			});
+		};
+		try {
+			const delivered: unknown = onProgress?.({ ...progress });
+			if (delivered instanceof Promise) delivered.catch(refuseSnapshot);
+		} catch (error) {
+			refuseSnapshot(error);
 		}
 		const progressPayload = {
 			index,
@@ -2323,7 +2353,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			.catch(err => {
 				logger.debug("Subagent label generation failed", {
 					id,
-					error: err instanceof Error ? err.message : String(err),
+					error: caughtText(err),
 				});
 			});
 	}
@@ -2465,7 +2495,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			.then(() => steerSession.sendUserMessage(notice, { deliverAs: "steer", attribution: "agent" }))
 			.catch(err => {
 				logger.warn("Subagent budget steer failed", {
-					error: err instanceof Error ? err.message : String(err),
+					error: caughtText(err),
 				});
 			});
 	};
@@ -3006,7 +3036,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					processEvent(event);
 				} catch (err) {
 					logger.error("Subagent event processing failed", {
-						error: err instanceof Error ? err.message : String(err),
+						error: caughtText(err),
 					});
 					requestAbort("terminate");
 				} finally {
@@ -3405,7 +3435,7 @@ async function driveSessionToResult(
 							logger.debug("Subagent prompt aborted");
 						} else {
 							logger.error("Subagent prompt failed", {
-								error: err instanceof Error ? err.message : String(err),
+								error: caughtText(err),
 							});
 						}
 					}
@@ -3461,7 +3491,7 @@ async function driveSessionToResult(
 				if (abortSignal.aborted || err instanceof ToolAbortError || endsRun(err)) throw err;
 				logger.warn("Subagent notice turn failed", {
 					label,
-					error: err instanceof Error ? err.message : String(err),
+					error: caughtText(err),
 				});
 			}
 		};
@@ -3714,12 +3744,7 @@ async function driveSessionToResult(
 			exitCode = 1;
 			if (!abortSignal.aborted) {
 				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
-				error =
-					err instanceof CostCapError
-						? err.message
-						: err instanceof Error
-							? err.stack || err.message
-							: String(err);
+				error = isInstanceOf(err, CostCapError) ? caughtText(err) : caughtText(err, true);
 			}
 		}
 	} finally {
@@ -3905,7 +3930,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			logger.warn("Failed to persist subagent output artifact", {
 				agentId: id,
 				path: candidatePath,
-				error: error instanceof Error ? error.message : String(error),
+				error: caughtText(error),
 			});
 		}
 		const structured = finalized.structuredOutput;
@@ -3924,7 +3949,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 				logger.warn("Failed to persist subagent structured output sidecar", {
 					agentId: id,
 					path: sidecarPath,
-					error: error instanceof Error ? error.message : String(error),
+					error: caughtText(error),
 				});
 				// A stale sidecar from an earlier turn must not outlive this
 				// turn's <id>.md just because the replacement write failed —
@@ -3935,7 +3960,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 					logger.warn("Failed to drop stale subagent structured output sidecar", {
 						agentId: id,
 						path: sidecarPath,
-						error: rmError instanceof Error ? rmError.message : String(rmError),
+						error: caughtText(rmError),
 					});
 				}
 			}
@@ -3949,7 +3974,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 				logger.warn("Failed to drop stale subagent structured output sidecar", {
 					agentId: id,
 					path: sidecarPath,
-					error: error instanceof Error ? error.message : String(error),
+					error: caughtText(error),
 				});
 			}
 		}
@@ -3980,8 +4005,10 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
 	// A launch that never held its id sends no frame under it: the observers' row for the id is
 	// the owner's. The refused call's caller gets the refusal through the result.
+	// The outcome above is decided: a snapshot or frame an observer cannot take (a callback that throws, a bus whose
+	// link to main closed) is logged, and neither replaces the result nor keeps the other from going out.
 	if (!done.refused) {
-		monitor.scheduleProgress(true);
+		runBookkeepingStep(id, "final progress", () => monitor.scheduleProgress(true));
 
 		// Emit lifecycle end event after finalization so yield status is reflected
 		const settledPayload = {
@@ -3995,7 +4022,9 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			sessionFile: args.sessionFile,
 			index,
 		};
-		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+		runBookkeepingStep(id, "settled frame", () =>
+			emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload),
+		);
 	}
 
 	return {
@@ -4149,7 +4178,7 @@ async function relayWakeTurnOutput(args: {
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
+		const alreadyMessaged = messagedSince(args.id, source.from, args.turnStartTime);
 		// A completed turn's answer would duplicate what the agent already sent
 		// this waker, so dedup stays. A failed/cancelled turn is a distinct
 		// lifecycle fact: `sentSince` cannot tell "already answered you" from
@@ -4159,16 +4188,34 @@ async function relayWakeTurnOutput(args: {
 		if (alreadyMessaged && !failed) continue;
 		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
 		if (!body) continue;
-		const receipt = await bus.send({
-			from: args.id,
-			to: source.from,
-			body,
-			replyTo: source.messageId,
-			wakeRelay: true,
-		});
-		if (receipt.outcome === "failed") {
-			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+		try {
+			const receipt = await bus.send({
+				from: args.id,
+				to: source.from,
+				body,
+				replyTo: source.messageId,
+				wakeRelay: true,
+			});
+			if (receipt.outcome === "failed") {
+				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+			}
+		} catch (error) {
+			// One waker's failed send (a worker's call to main) must not keep the others from hearing of the turn.
+			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: caughtText(error) });
 		}
+	}
+}
+
+/**
+ * Whether `from` messaged `to` since `since`. A lookup that fails (a worker's call to main that times out) counts as no
+ * message: the relay then repeats an answer the waker may have, rather than lose one it has not.
+ */
+function messagedSince(from: string, to: string, since: number): boolean {
+	try {
+		return IrcBus.global().sentSince(from, to, since);
+	} catch (error) {
+		logger.warn("IRC sent-message lookup failed", { from, to, error: caughtText(error) });
+		return false;
 	}
 }
 
@@ -4231,7 +4278,7 @@ export function buildWakeRelayBody(args: {
 	const answer = summary ?? args.turnText.trim();
 	if (answer) return answer;
 	if (args.finalizeError) {
-		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
+		const message = caughtText(args.finalizeError);
 		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
@@ -4270,6 +4317,95 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, checkAbort
 	} finally {
 		signal.removeEventListener("abort", onAbort);
 	}
+}
+
+/**
+ * Run one bookkeeping or cleanup step of a subagent run after its result is decided. A throw (a worker's call to main
+ * that times out, say), or a rejection of the promise the step returns (a callback imported over the thread link),
+ * is logged and goes no further: it neither replaces the child's result or error nor skips the steps after it. A
+ * returned promise is not waited for.
+ */
+function runBookkeepingStep(id: string, step: string, run: () => unknown): void {
+	const failed = (error: unknown): void => {
+		logger.warn("Subagent run bookkeeping failed", { id, step, error: errorText(error) });
+	};
+	try {
+		const returned = run();
+		if (returned instanceof Promise) returned.catch(failed);
+	} catch (error) {
+		failed(error);
+	}
+}
+
+/**
+ * Hand `rest`, a cleanup still running past the cleanup deadline, to `hook`. A cleanup no hook took (none was given,
+ * or the hook threw or rejected) is tracked here as late cleanup, so a later failure of it is still logged.
+ */
+function handOverLateCleanup(
+	id: string,
+	step: string,
+	rest: Promise<void>,
+	hook: ((completion: Promise<void>) => unknown) | undefined,
+): void {
+	const notTaken = (): void => trackLateCleanup(rest, { id, resource: "subagent" });
+	if (!hook) {
+		notTaken();
+		return;
+	}
+	const failed = (error: unknown): void => {
+		logger.warn("Subagent run bookkeeping failed", { id, step, error: errorText(error) });
+		notTaken();
+	};
+	try {
+		const taken: unknown = hook(rest);
+		if (taken instanceof Promise) taken.catch(failed);
+	} catch (error) {
+		failed(error);
+	}
+}
+
+/** The grace a run's cleanup has before it hands what is left on as late cleanup. */
+export function taskCleanupGraceMs(options: Pick<ExecutorOptions, "cleanupGraceMs">): number {
+	return options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
+}
+
+/** Whether `job` is a shell child that may still write the checkout: running, or cancelled and still unwinding. */
+function isLiveShellWriter(job: { origin?: string; status: string; endTime?: number }): boolean {
+	return (
+		job.origin === "shellChild" &&
+		(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined))
+	);
+}
+
+/**
+ * Wait for an optional cleanup `step` until `deadlineAt`. A step that settles by then settles this the same way and
+ * gives `true`. Past the deadline, `handOver` gets the rest of the step as late cleanup and this gives `false`: a step
+ * that hangs must not hold the result it comes after.
+ */
+export async function awaitCleanupUntil(
+	step: Promise<unknown>,
+	deadlineAt: number,
+	handOver: (rest: Promise<void>) => void,
+): Promise<boolean> {
+	const rest = step.then(() => {});
+	try {
+		await untilAborted(AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())), () => rest);
+		return true;
+	} catch (error) {
+		if (Date.now() < deadlineAt) throw error;
+		handOver(rest);
+		return false;
+	}
+}
+
+/**
+ * Stamp the acceptance of a run's result on its registry ref (#11079). The result is the child's either way: the
+ * caller has read it before this call, and a failed stamp is logged, never the run's error.
+ */
+function acceptRunResult(id: string, expected: AgentRefExpectation, responseAt: number | undefined): void {
+	runBookkeepingStep(id, "accept result", () => {
+		AgentRegistry.global().markResultAccepted(id, expected, responseAt);
+	});
 }
 
 /** A published `started` frame: republishes it, or settles it when finalization never did. */
@@ -4468,7 +4604,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							} catch (error) {
 								logger.warn("IRC wake-turn job report failed", {
 									id,
-									error: error instanceof Error ? error.message : String(error),
+									error: caughtText(error),
 								});
 							}
 						};
@@ -4482,8 +4618,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						const settled = untilAborted(signal, outcome.promise);
 						settled.then(
 							result => report("completed", result.text, turnMonitor.progress),
-							(error: unknown) =>
-								report("failed", error instanceof Error ? error.message : String(error), turnMonitor.progress),
+							(error: unknown) => report("failed", caughtText(error), turnMonitor.progress),
 						);
 						return settled;
 					},
@@ -4503,7 +4638,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			} catch (error) {
 				logger.warn("IRC wake-turn job registration failed", {
 					id,
-					error: error instanceof Error ? error.message : String(error),
+					error: caughtText(error),
 				});
 			}
 		};
@@ -4550,7 +4685,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const userPrompted = records.some(record =>
 			record.role === "user" ? record.attribution === "user" : record.role === "developer" && record.userInitiated,
 		);
-		return async turnError => {
+		const settleTurn = async (turnError: unknown): Promise<void> => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
 			const activeSession = turnMonitor.takeActiveSession();
@@ -4574,22 +4709,14 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const unanswered =
 				!aborted && reportedError === undefined && thrown === undefined && turnMonitor.hasUnansweredToolResult();
 			const settledError = unanswered ? UNANSWERED_TOOL_RESULT : reportedError;
-			const error =
-				settledError ??
-				(thrown instanceof Error
-					? thrown.stack || thrown.message
-					: thrown === undefined
-						? undefined
-						: String(thrown));
-			const errorForPeer =
-				settledError ??
-				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
+			const error = settledError ?? (thrown === undefined ? undefined : caughtText(thrown, true));
+			const errorForPeer = settledError ?? (thrown === undefined ? undefined : caughtText(thrown));
 			turnMonitor.finish();
 			if (yielded) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
 				// even when the run-state mirror never delivers `idle`.
-				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
+				acceptRunResult(id, session, turnMonitor.yieldAcceptedAt());
 			}
 			// The answer is the final report turn, as a first run's message result
 			// is; the session's last assistant text stands in only when the monitor
@@ -4640,7 +4767,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				finalizeError = caught;
 				logger.warn("IRC subagent turn finalization failed", {
 					id,
-					error: caught instanceof Error ? caught.message : String(caught),
+					error: caughtText(caught),
 				});
 				lifecycle.emitFallbackSettled(aborted ? "aborted" : "failed", turnMonitor.progress.description);
 			} finally {
@@ -4655,7 +4782,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
-							error: error instanceof Error ? error.message : String(error),
+							error: caughtText(error),
 						});
 					}
 				}
@@ -4681,7 +4808,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						});
 					}
 				} else if (wakeJob && yielded) {
-					const message = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
+					const message = caughtText(finalizeError);
 					wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
 				} else if (wakeJob || unanswered) {
 					const outcome = { error: errorForPeer, aborted, finalizeError };
@@ -4692,7 +4819,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
+						alreadyMessaged: ownerId !== undefined && messagedSince(id, ownerId, turnStartTime),
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
@@ -4703,7 +4830,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							session.asyncJobManager.publishFailed("task", id, text, { id, agentId: id, ownerId });
 							notifiedOwnerId = ownerId;
 						} catch (error) {
-							logger.warn("Subagent failure delivery failed", { id, error: String(error) });
+							logger.warn("Subagent failure delivery failed", { id, error: errorText(error) });
 						}
 					}
 				}
@@ -4728,11 +4855,25 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				} catch (relayError) {
 					logger.warn("IRC wake-turn relay threw", {
 						id,
-						error: relayError instanceof Error ? relayError.message : String(relayError),
+						error: caughtText(relayError),
 					});
 				} finally {
 					relay.resolve();
 				}
+			}
+		};
+		// Whatever step of the settlement throws, the turn's job settles and its relay hold ends: the parent's `wait`
+		// and a waker's reply must not hang on a turn that has stopped. A job the settlement already settled keeps its
+		// outcome.
+		return async turnError => {
+			try {
+				await settleTurn(turnError);
+			} catch (error) {
+				const message = caughtText(error);
+				logger.warn("IRC wake-turn settlement failed", { id, error: message });
+				wakeJob?.outcome.reject(new Error(`Wake turn of ${id} failed to settle: ${message}`));
+			} finally {
+				relay.resolve();
 			}
 		};
 	});
@@ -4746,7 +4887,46 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
  * (IRC wake / revival) from its transcript. Terminal teardown is reserved for
  * explicit kills and agents nothing can revive.
  */
-export async function finalizeSubagentLifecycle(args: {
+export async function finalizeSubagentLifecycle(args: FinalizeSubagentLifecycleArgs): Promise<void> {
+	// Set once the session is disposed or handed to the lifecycle; a step that throws before then would leak it.
+	let sessionHandled = false;
+	try {
+		await settleSubagentLifecycle(args, () => {
+			sessionHandled = true;
+		});
+	} catch (error) {
+		if (!sessionHandled) await disposeUnsettledSession(args, error);
+		throw error;
+	}
+}
+
+/**
+ * Dispose a session whose lifecycle finalization threw before it disposed the session or handed it to the
+ * lifecycle, so the failed step cannot leak it, and drop the registry entry that still names it. Each failure here
+ * is logged; the caller still gets the finalization's own error.
+ */
+async function disposeUnsettledSession(args: FinalizeSubagentLifecycleArgs, error: unknown): Promise<void> {
+	logger.warn("Subagent lifecycle finalization failed; disposing its session", {
+		id: args.id,
+		error: errorText(error),
+	});
+	const deadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
+	try {
+		await awaitCleanupUntil(
+			Promise.try(() => args.session.dispose()),
+			deadlineAt,
+			rest => handOverLateCleanup(args.id, "hand over session disposal", rest, args.onCleanupDeferred),
+		);
+	} catch (disposeError) {
+		logger.warn("Subagent session cleanup failed", { id: args.id, error: errorText(disposeError) });
+	}
+	// One call, matched on main to this session when it removes the entry: a session attached to the id since, the
+	// same ref given a replacement, keeps its entry.
+	runBookkeepingStep(args.id, "unregister", () => AgentRegistry.global().unregister(args.id, args.session));
+}
+
+/** Arguments of {@link finalizeSubagentLifecycle}. */
+export interface FinalizeSubagentLifecycleArgs {
 	id: string;
 	session: AgentSession;
 	aborted: boolean;
@@ -4763,11 +4943,23 @@ export async function finalizeSubagentLifecycle(args: {
 	onRelease?: () => Promise<void>;
 	/** Says that {@link args.onRelease} is the lifecycle's to call from here on, or has already run. */
 	onReleaseAdopted?: () => void;
-}): Promise<void> {
+}
+
+/**
+ * The steps of {@link finalizeSubagentLifecycle}. `markSessionHandled` runs once the session is disposed or handed to
+ * the lifecycle.
+ */
+async function settleSubagentLifecycle(
+	args: FinalizeSubagentLifecycleArgs,
+	markSessionHandled: () => void,
+): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const cleanupDeadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
+	/** Past the cleanup deadline, a step goes on as the run's late cleanup; a hook that fails to take it is logged. */
+	const handOver = (rest: Promise<void>): void =>
+		handOverLateCleanup(args.id, "hand over late cleanup", rest, args.onCleanupDeferred);
 	const disposeSession = async (options?: AgentSessionDisposeOptions): Promise<void> => {
 		// On a graceful finish (e.g. a `yield`) the advisor's review of the final
 		// turn was enqueued at turn end but may still be draining. Give it a
@@ -4778,18 +4970,19 @@ export async function finalizeSubagentLifecycle(args: {
 			args.session.prepareForHeadlessAdvisorDrain();
 			await args.session.waitForAdvisorCatchup(Math.max(0, cleanupDeadlineAt - Date.now()));
 		}
+		markSessionHandled();
 		const disposal = args.session.dispose(options);
 		const remainingMs = Math.max(0, cleanupDeadlineAt - Date.now());
 		try {
 			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
 		} catch (error) {
 			if (Date.now() >= cleanupDeadlineAt) {
-				args.onCleanupDeferred?.(disposal);
+				handOver(disposal);
 				return;
 			}
 			logger.warn("Subagent session cleanup failed", {
 				id: args.id,
-				error: error instanceof Error ? error.message : String(error),
+				error: caughtText(error),
 			});
 		}
 	};
@@ -4797,7 +4990,7 @@ export async function finalizeSubagentLifecycle(args: {
 		// Say the hook is spent before it runs, so the run's end does not run it again. Saying so can fail (a call
 		// into a thread that is gone) without keeping the hook from running.
 		const ackFailed = (error: unknown): void => {
-			logger.warn("Subagent release acknowledgement failed", { id: args.id, error: String(error) });
+			logger.warn("Subagent release acknowledgement failed", { id: args.id, error: errorText(error) });
 		};
 		try {
 			const acknowledged: unknown = args.onReleaseAdopted?.();
@@ -4805,10 +4998,12 @@ export async function finalizeSubagentLifecycle(args: {
 		} catch (error) {
 			ackFailed(error);
 		}
+		// Bounded by the cleanup deadline like the disposal: a release still running then goes on as late cleanup.
+		const release = args.onRelease;
 		try {
-			await args.onRelease?.();
+			if (release) await awaitCleanupUntil(Promise.try(release), cleanupDeadlineAt, handOver);
 		} catch (error) {
-			logger.warn("Subagent lifecycle resource cleanup failed", { id: args.id, error: String(error) });
+			logger.warn("Subagent lifecycle resource cleanup failed", { id: args.id, error: errorText(error) });
 		}
 	};
 
@@ -4825,24 +5020,39 @@ export async function finalizeSubagentLifecycle(args: {
 		const shutdownDispose = args.abortKind === "shutdown" ? { reason: postmortem.Reason.EXIT } : undefined;
 		if (ref && ownsRef) {
 			if (shutdownDispose) {
+				// A release still running at the cleanup deadline goes on as late cleanup and keeps the session.
 				try {
-					await AgentLifecycleManager.global().release(args.id, ref, { dispose: shutdownDispose });
+					const lifecycle = AgentLifecycleManager.global();
+					await awaitCleanupUntil(
+						Promise.try(() => lifecycle.release(args.id, ref, { dispose: shutdownDispose })),
+						cleanupDeadlineAt,
+						handOver,
+					);
+					markSessionHandled();
 				} catch (error) {
 					logger.warn("runSubagent: failed to release session during manager shutdown", {
 						id: args.id,
-						error: String(error),
+						error: errorText(error),
 					});
 					await disposeSession(shutdownDispose);
-					registry.unregister(args.id, ref);
+					// One call, matched on main to this session: a session attached to the same ref meanwhile keeps
+					// its entry.
+					runBookkeepingStep(args.id, "unregister", () => registry.unregister(args.id, args.session));
 				}
 			} else {
 				// Route hard kills through the lifecycle owner so the terminal
 				// decision is durable and a restart cannot rediscover the transcript
 				// as a revivable parked agent.
 				try {
-					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true });
+					const lifecycle = AgentLifecycleManager.global();
+					await awaitCleanupUntil(
+						Promise.try(() => lifecycle.release(args.id, ref, { tombstone: true })),
+						cleanupDeadlineAt,
+						handOver,
+					);
+					markSessionHandled();
 				} catch (error) {
-					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: errorText(error) });
 					registry.setStatus(args.id, "aborted", ref);
 					registry.detachSession(args.id, ref);
 					await disposeSession();
@@ -4858,7 +5068,9 @@ export async function finalizeSubagentLifecycle(args: {
 	if (!args.keepAlive) {
 		// One-shot helper: dispose and unregister. No IRC, no revival.
 		await disposeSession();
-		if (ref && ownsRef) registry.unregister(args.id, ref);
+		// The release hook still runs when the registry refuses the unregister: the failure is logged. One call, matched
+		// on main to this session: a session attached to the same ref during the disposal keeps its entry.
+		if (ref && ownsRef) runBookkeepingStep(args.id, "unregister", () => registry.unregister(args.id, args.session));
 		await releaseOwnedResources();
 		return;
 	}
@@ -4873,17 +5085,26 @@ export async function finalizeSubagentLifecycle(args: {
 	// The lifecycle says it holds the hook in the step that installs it, never on a refusal (an unknown or
 	// replaced id): the run's end then leaves the hook to it. From a worker, that step runs on main, so losing the
 	// worker after the adoption cannot leave the hook held with the run still owning it.
-	AgentLifecycleManager.global().adopt(
-		args.id,
-		{
-			idleTtlMs: args.agentIdleTtlMs,
-			maxIdleAgents: args.maxIdleAgents,
-			revive: args.reviveSession ?? undefined,
-			onRelease: args.onRelease,
-			onAdopted: args.onReleaseAdopted,
-		},
-		ref,
-	);
+	const lifecycle = AgentLifecycleManager.global();
+	try {
+		lifecycle.adopt(
+			args.id,
+			{
+				idleTtlMs: args.agentIdleTtlMs,
+				maxIdleAgents: args.maxIdleAgents,
+				revive: args.reviveSession ?? undefined,
+				onRelease: args.onRelease,
+				onAdopted: args.onReleaseAdopted,
+			},
+			ref,
+		);
+	} catch (error) {
+		// The adoption can throw after it took the agent (a step after it installed itself): the lifecycle then owns
+		// the session, and disposing it here would take a live agent from its owner. Only a failed adoption rethrows.
+		if (!lifecycle.has(args.id, args.session)) throw error;
+		logger.warn("Subagent adoption failed after it took the agent", { id: args.id, error: errorText(error) });
+	}
+	markSessionHandled();
 }
 
 /** Options for {@link runSubagentFollowUpTurn}. */
@@ -5138,7 +5359,7 @@ async function driveFollowUpTurn(
 			if (resultDelivered(outcome, monitor, structured)) {
 				// A follow-up turn's accepted result is the run's final result too:
 				// terminalize the ref here, not just on the initial run (#11079).
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
+				acceptRunResult(id, session, monitor.yieldAcceptedAt());
 			}
 		} finally {
 			try {
@@ -5178,10 +5399,13 @@ async function driveFollowUpTurn(
 		lifecycle.markSettled();
 		return result;
 	} finally {
+		// Neither step may replace the turn's result or its failure: each is logged when it fails.
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || outcome?.aborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
-		lifecycle.emitFallbackSettled(fallbackStatus, monitor.progress.description);
-		releaseIrcWakes?.();
+		runBookkeepingStep(id, "settle lifecycle frame", () => {
+			lifecycle.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		});
+		runBookkeepingStep(id, "release IRC wakes", () => releaseIrcWakes?.());
 	}
 }
 
@@ -5767,7 +5991,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		signal,
 		onProgress,
 	} = options;
-	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
+	const cleanupGraceMs = taskCleanupGraceMs(options);
 	const structured = usesYield(outputSchema);
 	const startTime = Date.now();
 	// Set by the session's onFirstChatDispatch hook the first time the agent
@@ -6550,7 +6774,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			} catch (err) {
 				// Another agent holds the id: session creation refused it before writing anything keyed by it.
-				if (err instanceof AgentIdOwnedError) refused = true;
+				if (isInstanceOf(err, AgentIdOwnedError)) refused = true;
 				mcpFollower?.dispose();
 				// Abort raced session startup. The session may still resolve later
 				// holding live LSP/MCP child processes — dispose it when it does so
@@ -6788,21 +7012,23 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,
 			});
-			// Acceptance boundary (#11079): the run's final result is settled, so
-			// stamp the lifecycle and terminalize a ref the run-state mirror left
-			// `running` before the (possibly slow) cleanup below.
-			if (resultDelivered(outcome, monitor, structured)) {
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
-			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 			handedOffJobs = outcome.handedOffJobs;
+			// Acceptance boundary (#11079): the run's final result is settled, so
+			// stamp the lifecycle and terminalize a ref the run-state mirror left
+			// `running` before the (possibly slow) cleanup below. The run copied
+			// the child's outcome first, and a failed stamp is only logged, so the
+			// stamp cannot turn that outcome into this run's error.
+			if (resultDelivered(outcome, monitor, structured)) {
+				acceptRunResult(id, session, monitor.yieldAcceptedAt());
+			}
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				error = err instanceof Error ? err.stack || err.message : String(err);
+				error = caughtText(err, true);
 			}
 		} finally {
 			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;
@@ -6848,13 +7074,21 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				} else {
 					logger.warn("Subagent abort cleanup failed", {
 						id,
-						error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+						error: caughtText(cleanupError),
 					});
 				}
 			}
+			// Each cleanup step below is logged when it fails and skips none after it: the run's outcome above stands.
+			// The cleanup deadline bounds only the waits for promises. On a worker, the agent registry and lifecycle, the
+			// job manager and main's other services are proxies: each call a proxy marks callSync or get
+			// (thread/services/*-remote.ts) is a synchronous call to main, as is each unsubscribe or release main hands
+			// back marked sync (thread/services/support.ts trackWorkerSubscription). It blocks this thread until main
+			// answers or the link's sync timeout passes (thread/rpc.ts DEFAULT_SYNC_TIMEOUT_MS, 120 s), and no deadline
+			// can cut it short. Such calls run here, in the lifecycle finalization and in the session's disposal.
 			if (registryAbortUnsubscribe) {
-				registryAbortUnsubscribe();
+				const unsubscribeAbort = registryAbortUnsubscribe;
 				registryAbortUnsubscribe = null;
+				runBookkeepingStep(id, "registry unsubscribe", unsubscribeAbort);
 			}
 			if (unsubscribe) {
 				try {
@@ -6867,36 +7101,47 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// The jobs owned by the id are its holder's when the launch was refused: a
 			// refused launch started none, so it reaps none.
 			const jobManager = refused ? undefined : options.asyncJobManager;
+			/** Set when an isolated checkout's writers outlast the cleanup deadline: each reap of the id's jobs waits. */
+			let lateWriters: Promise<void> | undefined;
 			if (jobManager) {
-				// A failed turn can bypass the finish/yield barrier. Keep an isolated
-				// checkout under its finite writers until their native deadlines/exit;
-				// disconnect is not a request to kill them, and the reap below only kills
-				// them where the host reaps background work.
-				if (
-					worktree !== undefined &&
-					!reapsBackground(options.backgroundLifecycle, settings) &&
-					monitor.abortKind() !== "shutdown"
-				) {
-					const filter = { ownerId: id };
-					for (;;) {
-						const writers = jobManager
-							.getAllJobs(filter)
-							.filter(
-								job =>
-									job.origin === "shellChild" &&
-									(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
-							);
-						if (!writers.length) break;
-						await Promise.all(writers.map(job => job.promise));
+				try {
+					// A failed turn can bypass the finish/yield barrier. Keep an isolated
+					// checkout under its finite writers until their native deadlines/exit;
+					// disconnect is not a request to kill them, and the reap below only kills
+					// them where the host reaps background work. The result waits for them only
+					// until the cleanup deadline: writers still running then go on, and the reaps
+					// wait for them as late cleanup.
+					if (
+						worktree !== undefined &&
+						!reapsBackground(options.backgroundLifecycle, settings) &&
+						monitor.abortKind() !== "shutdown"
+					) {
+						const filter = { ownerId: id };
+						// On a worker, each lookup below is one of those synchronous calls to main.
+						const writersDone = (async () => {
+							for (;;) {
+								const writers = jobManager.getAllJobs(filter).filter(isLiveShellWriter);
+								if (!writers.length) return;
+								await Promise.all(writers.map(job => job.promise));
+							}
+						})();
+						const settled = await awaitCleanupUntil(writersDone, cleanupDeadlineAt, rest => {
+							lateWriters = rest;
+						});
+						if (!settled) logger.warn("Subagent's isolated writers outlasted the cleanup deadline", { id });
 					}
-				}
-				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
-				if (!reap.settled) {
-					deferCleanup(reap.completion);
-					logger.warn("Subagent async job cleanup exceeded its deadline", {
-						id,
-						pendingJobIds: reap.pendingJobIds,
-					});
+					if (!lateWriters) {
+						const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
+						if (!reap.settled) {
+							deferCleanup(reap.completion);
+							logger.warn("Subagent async job cleanup exceeded its deadline", {
+								id,
+								pendingJobIds: reap.pendingJobIds,
+							});
+						}
+					}
+				} catch (cleanupError) {
+					logger.warn("Subagent async job cleanup failed", { id, error: errorText(cleanupError) });
 				}
 			}
 			const session = monitor.takeActiveSession();
@@ -6905,48 +7150,59 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
-				await finalizeSubagentLifecycle({
-					id,
-					session,
-					aborted,
-					abortKind: monitor.abortKind(),
-					keepAlive: options.keepAlive !== false,
-					isolated: worktree !== undefined,
-					agentIdleTtlMs,
-					maxIdleAgents,
-					reviveSession,
-					cleanupDeadlineAt,
-					onRelease: options.onRelease,
-					onReleaseAdopted: options.onReleaseAdopted,
-					onCleanupDeferred: completion => {
-						deferredSessionShutdown = completion;
-						deferCleanup(completion);
-					},
-				});
+				try {
+					await finalizeSubagentLifecycle({
+						id,
+						session,
+						aborted,
+						abortKind: monitor.abortKind(),
+						keepAlive: options.keepAlive !== false,
+						isolated: worktree !== undefined,
+						agentIdleTtlMs,
+						maxIdleAgents,
+						reviveSession,
+						cleanupDeadlineAt,
+						onRelease: options.onRelease,
+						onReleaseAdopted: options.onReleaseAdopted,
+						onCleanupDeferred: completion => {
+							deferredSessionShutdown = completion;
+							deferCleanup(completion);
+						},
+					});
+				} catch (cleanupError) {
+					logger.warn("Subagent lifecycle cleanup failed", { id, error: errorText(cleanupError) });
+				}
 			}
 			if (jobManager) {
-				if (deferredSessionShutdown) {
-					const finalReap = Promise.allSettled([deferredSessionShutdown]).then(async () => {
+				if (deferredSessionShutdown || lateWriters) {
+					const finalReap = Promise.allSettled([deferredSessionShutdown, lateWriters]).then(async () => {
 						const reap = await jobManager.cancelAndReapOwnerJobs(id, Date.now());
 						await reap.completion;
 					});
 					lateCleanups.push(finalReap);
 				} else {
-					const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
-					if (!reap.settled) {
-						deferCleanup(reap.completion);
-						logger.warn("Subagent async job cleanup exceeded its deadline after session shutdown", {
-							id,
-							pendingJobIds: reap.pendingJobIds,
-						});
+					try {
+						const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
+						if (!reap.settled) {
+							deferCleanup(reap.completion);
+							logger.warn("Subagent async job cleanup exceeded its deadline after session shutdown", {
+								id,
+								pendingJobIds: reap.pendingJobIds,
+							});
+						}
+					} catch (cleanupError) {
+						logger.warn("Subagent async job cleanup failed", { id, error: errorText(cleanupError) });
 					}
 				}
 			}
 			if (lateCleanups.length > 0) {
+				// Each late cleanup is tracked on its own, so the rejection of any one is logged; the caller and the
+				// launch reservation wait for all of them.
+				for (const cleanup of lateCleanups) trackLateCleanup(cleanup, { id, resource: "subagent" });
 				const completion = Promise.allSettled(lateCleanups).then(() => {});
 				lateCleanupsSettled = completion;
-				trackLateCleanup(completion, { id, resource: "subagent" });
-				options.onCleanupDeferred?.(completion);
+				// The caller's hook only learns of the late cleanup: a throw from it is logged, not the run's outcome.
+				runBookkeepingStep(id, "hand over late cleanup", () => options.onCleanupDeferred?.(completion));
 			}
 		}
 
@@ -7021,21 +7277,33 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		});
 		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.
-		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		if (!done.refused) {
+			runBookkeepingStep(id, "record output path", () => {
+				AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+			});
+		}
 		return result;
 	} finally {
 		driver.publishing = false;
+		// Each step below is logged when it fails and skips none after it, so none replaces what this call returns or
+		// throws: the child's result, or the run's own failure.
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || runAborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
-		lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		runBookkeepingStep(id, "settle lifecycle frame", () => {
+			lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		});
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
-		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
-		else releaseIrcWakes?.();
+		runBookkeepingStep(id, "release IRC wakes", () => {
+			if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
+			else releaseIrcWakes?.();
+		});
 		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
 		const held = heldReservation;
 		if (held) {
-			const release = () => held.registry.releaseLaunch(id, held.token);
+			const release = () => {
+				runBookkeepingStep(id, "release launch reservation", () => held.registry.releaseLaunch(id, held.token));
+			};
 			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
 			else release();
 		}

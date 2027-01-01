@@ -93,6 +93,12 @@ export interface RpcEndpoint {
 	send(frame: RpcFrame): void;
 	/** Attach the frame handler; returns a detach function. */
 	listen(handler: (frame: RpcFrame) => void): () => void;
+	/**
+	 * The link closed because this endpoint could not send a reply in any form, so the caller on the other side would
+	 * wait for it forever. The owner ends the transport here, so that the other side sees the link close and fails
+	 * that call and every other call it waits for.
+	 */
+	abandon?(reason: string): void;
 }
 
 /** Shared memory and reply port that let a worker block on main-thread replies. */
@@ -628,6 +634,25 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		this.#imports.clear();
 	}
 
+	/**
+	 * Close the link and ask the endpoint to end its transport ({@link RpcEndpoint.abandon}). Never throws: it runs
+	 * where a reply could not be sent, and each step that fails is logged and skips neither the other nor the caller.
+	 */
+	#abandon(reason: string): void {
+		const step = (name: string, run: () => void): void => {
+			try {
+				run();
+			} catch (error) {
+				try {
+					logger.error("RPC link abandon step failed", { link: this.name, step: name, error: errorText(error) });
+				} catch {}
+			}
+		};
+		step("log", () => logger.error("RPC reply could not be sent; abandoning the link", { link: this.name, reason }));
+		step("close", () => this.close(reason));
+		step("end transport", () => this.#endpoint.abandon?.(reason));
+	}
+
 	#request(method: string, args: unknown[], settler: Settler, lossy = false): void {
 		if (this.#requestStopReason !== undefined) {
 			settler.reject(RpcClosedError.forLink(this.name, this.#requestStopReason));
@@ -750,7 +775,8 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 
 	#serveAsync(id: number, method: string, wireArgs: unknown[], raw: boolean): void {
 		// An async caller has no deadline: it waits for this one reply. Like the sync reply, a reply that cannot be
-		// sent is replaced by the send failure, then by that failure's text alone.
+		// sent is replaced by the send failure, then by that failure's text alone. When no form can be sent, the link
+		// is abandoned: its caller then sees the link close instead of waiting for a reply that never comes.
 		const reply = (frame: RpcFrame): void => {
 			try {
 				this.#endpoint.send(frame);
@@ -761,9 +787,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 					try {
 						this.#endpoint.send({ t: "err", id, e: textErrorTag(error) });
 					} catch (e) {
-						try {
-							logger.error("RPC reply could not be sent", { link: this.name, method, error: errorText(e) });
-						} catch {}
+						this.#abandon(`the reply to ${method} could not be sent: ${errorText(e)}`);
 					}
 				}
 			}
