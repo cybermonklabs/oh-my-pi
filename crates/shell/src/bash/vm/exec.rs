@@ -9569,7 +9569,8 @@ pub fn try_block_error(vp: &Vproc) -> i64 {
 		.rev()
 		.flat_map(|f| f.loops.iter().rev())
 		.find_map(|r| match r.kind {
-			LoopKind::Try { always: true, error, .. } => Some(error),
+			// MUTANT: TRY_BLOCK_ERROR reads 0 in every always-list.
+			LoopKind::Try { always: true, .. } => Some(0),
 			_ => None,
 		})
 		.unwrap_or_else(|| vp.zsh.as_ref().and_then(|z| z.try_errflag).unwrap_or(-1))
