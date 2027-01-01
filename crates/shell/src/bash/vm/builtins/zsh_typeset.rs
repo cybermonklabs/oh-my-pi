@@ -1055,7 +1055,6 @@ fn typeset_single(
 	if locallevel.is_some()
 		&& on & PM_LOCAL != 0
 		&& !newspecial
-		&& !special_path
 		&& (specials::lookup(pname).is_some() || pathext_ordinary)
 	{
 		flags |= PmFlags::ORDINARY.bits();
