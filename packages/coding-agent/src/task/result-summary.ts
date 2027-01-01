@@ -71,7 +71,8 @@ export function formatTaskResultSummary(
 	// completed: tell the parent, so it resumes the agent instead of redoing the work.
 	// Isolated runs are parked without a reviver, so messaging one would point the parent
 	// at a dead agent.
-	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
+	const ref = AgentRegistry.global().get(result.id);
+	const resumable = !result.isolated && isResumable(ref);
 	const render = (truncated: boolean): string =>
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,
@@ -83,6 +84,8 @@ export function formatTaskResultSummary(
 			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
 			error: error === undefined ? undefined : escapeHarnessTags(error),
 			resumable,
+			// A killed agent keeps its transcript, which a message reopens: it is not still live.
+			killed: ref?.status === "aborted",
 			crossedBudget: result.aborted ? undefined : result.crossedBudget,
 			requests: result.requests,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),

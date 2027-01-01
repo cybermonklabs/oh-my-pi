@@ -1375,7 +1375,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const scope = { agentRegistry: AgentRegistry.global(), agentLifecycle: () => AgentLifecycleManager.global() };
-		stopAgentRun(scope, this.session.asyncJobManager, id, USER_INTERRUPT_LABEL).then(
+		stopAgentRun(scope, this.session.asyncJobManager, id, USER_INTERRUPT_LABEL, "the user").then(
 			outcome => {
 				if (outcome.status !== "cancelled") this.showWarning(outcome.message);
 			},

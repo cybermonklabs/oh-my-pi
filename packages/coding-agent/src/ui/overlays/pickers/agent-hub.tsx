@@ -605,8 +605,13 @@ export function AgentHub<T extends AgentRecordLike>(
 		}
 		// The kill's first step detaches the agent and marks it aborted, so its row shows that now; the close goes on
 		// behind. A close that fails, or a tool call of the agent or of its helpers that still runs, is told in the notice.
+		// The job running the agent ends cancelled, and its parent is told the user cancelled it, so a parent that waits
+		// for it goes on.
 		const killing = () =>
-			killAgent(props.lifecycle(), ref, USER_INTERRUPT_LABEL, { agents: () => props.registry.list() });
+			killAgent(props.lifecycle(), ref, USER_INTERRUPT_LABEL, {
+				agents: () => props.registry.list(),
+				jobs: { by: "the user", tellOwner: true },
+			});
 		void Promise.try(killing).then(
 			close => {
 				if (close.state === "failed" || close.runningTools.length > 0) notice = describeAgentKill(ref.id, close);

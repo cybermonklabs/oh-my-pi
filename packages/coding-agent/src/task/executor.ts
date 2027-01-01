@@ -4768,7 +4768,7 @@ export async function finalizeSubagentLifecycle(args: {
 	const ref = registry.get(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const cleanupDeadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
-	const disposeSession = async (options?: AgentSessionDisposeOptions): Promise<void> => {
+	const disposeSession = async (options?: AgentSessionDisposeOptions, after?: Promise<void>): Promise<void> => {
 		// On a graceful finish (e.g. a `yield`) the advisor's review of the final
 		// turn was enqueued at turn end but may still be draining. Give it a
 		// chance to land in the transcript before the runtime is torn down —
@@ -4778,7 +4778,7 @@ export async function finalizeSubagentLifecycle(args: {
 			args.session.prepareForHeadlessAdvisorDrain();
 			await args.session.waitForAdvisorCatchup(Math.max(0, cleanupDeadlineAt - Date.now()));
 		}
-		const disposal = args.session.dispose(options);
+		const disposal = after ? after.then(() => args.session.dispose(options)) : args.session.dispose(options);
 		const remainingMs = Math.max(0, cleanupDeadlineAt - Date.now());
 		try {
 			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
@@ -4848,6 +4848,12 @@ export async function finalizeSubagentLifecycle(args: {
 					await disposeSession();
 				}
 			}
+		} else if (ref?.status === "aborted" && !shutdownDispose) {
+			// An explicit kill detached the session and its release disposes it, with the drain a killed turn gets (a
+			// tool that ignores the abort still ends into the transcript): a dispose from here would start first with
+			// the default drain. It waits for that release, then only joins the ended dispose, or disposes a session a
+			// kill left undisposed.
+			await disposeSession(undefined, AgentLifecycleManager.global().whenReleased(args.id));
 		} else {
 			await disposeSession(shutdownDispose);
 		}

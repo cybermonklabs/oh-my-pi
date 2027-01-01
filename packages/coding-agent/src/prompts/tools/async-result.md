@@ -1,9 +1,10 @@
 <system-notice>
 {% if multiple %}{{ jobs | length }} background jobs have completed. Resume your work using the results below.
 
+{% elif jobs[0].cancelledBy %}Background job {{ jobs[0].jobId }}{% if jobs[0].namedByCommand %} ({{ jobs[0].headerLabel }}){% endif %} was cancelled by {{ jobs[0].cancelledBy }}. What it had done is below.
 {% else %}Background job {{ jobs[0].jobId }}{% if jobs[0].namedByCommand %} ({{ jobs[0].headerLabel }}){% endif %} has completed.
 Resume your work using the result below.
-{% endif %}{% for job in jobs %}{% if multiple %}── Job {{ job.jobId }}{% if job.headerLabel %} ({{ job.headerLabel }}){% endif %} ──
+{% endif %}{% for job in jobs %}{% if multiple %}── Job {{ job.jobId }}{% if job.headerLabel %} ({{ job.headerLabel }}){% endif %}{% if job.cancelledBy %}, cancelled by {{ job.cancelledBy }}{% endif %} ──
 {% endif %}{{ job.result }}{% if job.showAgentUrl %}
 
 Agent: agent://{{ job.agentUrlId }}, history://{{ job.agentUrlId }}{% endif %}{% if job.showHistoryUrl %}

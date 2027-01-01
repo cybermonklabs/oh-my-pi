@@ -288,6 +288,25 @@ export interface AsyncJob {
 	 * directory does not outlive the job row it was kept alive for.
 	 */
 	retainedArtifacts?: RetainedArtifacts;
+	/** Who cancelled the job, as its owner reads it ("the user"); see {@link AsyncJobCancelOptions.by}. */
+	cancelledBy?: string;
+	/** The owner is told how the cancelled job ended, once its run settles ({@link AsyncJobCancelOptions.tellOwner}). */
+	tellsOwnerOfCancel?: boolean;
+}
+
+/** How {@link AsyncJobManagerApi.cancel} ends a job. */
+export interface AsyncJobCancelOptions {
+	/**
+	 * Who cancelled it, as the owner reads it ("the user", "you"). The run's abort reason reads `Cancelled by <by>`,
+	 * and a notice to the owner names it.
+	 */
+	by?: string;
+	/**
+	 * Tell the owner how the job ended once its run settles. A cancel from the owner itself reports the end in its own
+	 * answer, so by default a cancelled job delivers nothing; a cancel by someone else (the user in the Agent Hub, an
+	 * RPC host) tells the owner, so an owner that waits for the job does not wait for ever.
+	 */
+	tellOwner?: boolean;
 }
 
 /**
@@ -407,6 +426,7 @@ interface AsyncJobDelivery {
 		| "agentOutputPublished"
 		| "latestDetails"
 		| "request"
+		| "cancelledBy"
 	>;
 }
 
@@ -572,7 +592,12 @@ export interface AsyncJobManagerApi {
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string;
 	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
-	cancel(id: string, filter?: AsyncJobFilter): boolean;
+	cancel(id: string, filter?: AsyncJobFilter, options?: AsyncJobCancelOptions): boolean;
+	/**
+	 * Tell the owner how cancelled job `id` ended, as a cancel with `tellOwner` does: for a canceller whose own
+	 * report of it never reached the owner (its call was interrupted). False when `id` is no cancelled job.
+	 */
+	tellOwnerOfCancel(id: string): boolean;
 	getJob(id: string): AsyncJob | undefined;
 	/** Running background jobs; foreground-backed jobs stay hidden until promoted. */
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
@@ -985,7 +1010,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 			// A cancelled job released its wave when it was cancelled.
 			if (job.deliveryGroup && job.status !== "cancelled") this.#holdWaveMember(job);
-			if (job.origin === "shellChild" && job.status === "cancelled") {
+			if (job.status === "cancelled" && (job.origin === "shellChild" || job.tellsOwnerOfCancel)) {
 				this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
 			}
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
@@ -1103,15 +1128,29 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * match the job's owner, the call is treated as not-found (returns false)
 	 * so cross-agent cancellation is rejected at the manager level.
 	 */
-	cancel(id: string, filter?: AsyncJobFilter): boolean {
+	cancel(id: string, filter?: AsyncJobFilter, options?: AsyncJobCancelOptions): boolean {
 		const job = this.#jobs.get(id);
 		if (!job) return false;
 		if (filter && job.ownerId !== filter.ownerId) return false;
 		if (job.status !== "running") return false;
 		job.status = "cancelled";
-		job.abortController.abort();
+		if (options?.by) job.cancelledBy = options.by;
+		if (options?.tellOwner) job.tellsOwnerOfCancel = true;
+		job.abortController.abort(options?.by ? `Cancelled by ${options.by}` : undefined);
 		this.#notifyJobsChanged(id);
 		if (job.deliveryGroup && !this.#waveOpen(job)) this.#releaseWave(job);
+		return true;
+	}
+
+	tellOwnerOfCancel(id: string): boolean {
+		const job = this.#jobs.get(id);
+		if (job?.status !== "cancelled") return false;
+		if (job.tellsOwnerOfCancel) return true;
+		job.tellsOwnerOfCancel = true;
+		// A run still going tells at its settle; one already settled tells now, unless a watch holds it (its unwatch does).
+		if (job.endTime !== undefined && !this.#watchedJobs.has(id)) {
+			this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
+		}
 		return true;
 	}
 
@@ -1224,7 +1263,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				!job ||
 				job.quiet ||
 				job.endTime === undefined ||
-				(job.status === "cancelled" && job.origin !== "shellChild")
+				(job.status === "cancelled" && job.origin !== "shellChild" && !job.tellsOwnerOfCancel)
 			)
 				continue;
 			if (this.isDeliverySuppressed(jobId) || this.#consumedJobResults.has(jobId)) continue;
@@ -2068,6 +2107,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						agentOutputPublished: job.agentOutputPublished,
 						latestDetails: job.latestDetails,
 						request: job.request,
+						cancelledBy: job.cancelledBy,
 					}
 				: undefined,
 		});

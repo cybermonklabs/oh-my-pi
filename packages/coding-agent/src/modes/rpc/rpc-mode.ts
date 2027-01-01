@@ -48,6 +48,7 @@ import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "
 import { type BuiltSkillPromptMessage, loadSkillPrompt } from "../../extensibility/skills";
 import { sendOperatorMessage } from "../../registry/agent-chat";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentRegistry } from "../../registry/agent-registry";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -893,8 +894,12 @@ export async function handleRpcCancelSubagent(
 	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
 	if (!ref) return false;
 	// The kill publishes the `aborted` tombstone in its first step, so the executor cannot accept the run's result
-	// (flipping the ref to idle) while the abort is still settling.
-	const close = await killAgent(AgentLifecycleManager.global(), ref, USER_INTERRUPT_LABEL);
+	// (flipping the ref to idle) while the abort is still settling. The job running the subagent ends cancelled, and its
+	// parent is told the host cancelled it, so a parent that waits for it goes on.
+	const close = await killAgent(AgentLifecycleManager.global(), ref, USER_INTERRUPT_LABEL, {
+		agents: () => AgentRegistry.global().list(),
+		jobs: { by: "the host", tellOwner: true },
+	});
 	if (close.state === "failed") throw close.error;
 	return close.state === "closed" ? close.released : true;
 }

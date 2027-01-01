@@ -11,6 +11,7 @@ import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
 import {
 	type AsyncJob,
+	type AsyncJobCancelOptions,
 	type AsyncJobDetails,
 	type AsyncJobManagerApi,
 	type AsyncJobType,
@@ -25,7 +26,7 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import type { ToolSession } from "../tools";
 
-import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
 
 import { isWaitingPollDetails } from "../tools/details/wait";
@@ -707,6 +708,8 @@ export async function executeCancel(
 		.filter(stillRunning)
 		.map(job => job.id);
 	manager.watchJobs(watchedIds);
+	// Jobs this call cancelled: if its caller stops waiting before the report, their owner is told of them instead.
+	const cancelledHere: string[] = [];
 	try {
 		// One deadline for the whole call: every kill starts now and the report waits for them together, so a kill of
 		// several jobs answers as soon as a kill of one.
@@ -743,14 +746,18 @@ export async function executeCancel(
 			// live and idle, and the next message queued for it starts it again. Kill
 			// the agent too, as an explicit kill, before its run observes the abort.
 			const runAgent = agentRunOf(existing);
+			const killing = runAgent
+				? cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL, killOptions)
+				: undefined;
+			// The kill's first step has run (the abort that labels the stopped turn, the tombstone): end the job now, before
+			// the stopped run settles it as failed. This call's report tells the owner of it, so the job delivers nothing.
+			// A job with no agent ends here as before.
+			const cancelled = manager.cancel(id, { ownerId }, runAgent ? { by: "you" } : undefined);
+			if (cancelled && runAgent) cancelledHere.push(id);
 			outcomes.push(
 				(async (): Promise<CancelOutcome> => {
-					const agentKill = runAgent
-						? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL, killOptions)
-						: undefined;
-					// Killing the agent can settle its job before this cancel reaches it; the kill still ended it.
-					const cancelled = manager.cancel(id, { ownerId }) || agentKill?.status === "cancelled";
-					if (!cancelled) {
+					const agentKill = await killing;
+					if (manager.getJob(id)?.status !== "cancelled" && agentKill?.status !== "cancelled") {
 						return { id, status: "already_completed", message: `Background job ${id} is already completed.` };
 					}
 					killedJobs.add(id);
@@ -781,6 +788,11 @@ export async function executeCancel(
 			settledAtEntry,
 			killedJobs,
 		});
+	} catch (error) {
+		// No report reaches the owner: each job this call cancelled tells the owner how it ended, as a job does that
+		// ends while nobody waits for it.
+		if (options.signal?.aborted) for (const id of cancelledHere) manager.tellOwnerOfCancel(id);
+		throw error;
 	} finally {
 		manager.unwatchJobs(watchedIds);
 	}
@@ -822,7 +834,8 @@ export type AgentKillScope = Pick<ToolSession, "agentRegistry" | "agentLifecycle
 /**
  * Stop agent `id` for good on its parent's behalf, as cancelling its task job
  * does (see {@link executeCancel}): kill its registration so no queued message
- * restarts it, then cancel the job that runs it, if one still runs.
+ * restarts it, and in the same step cancel the job that runs it, if one still
+ * runs, as cancelled by `by`, telling its owner nothing.
  * `reason` goes to {@link cancelAgentRegistration}.
  */
 export async function stopAgentRun(
@@ -830,12 +843,16 @@ export async function stopAgentRun(
 	manager: AsyncJobManagerApi | undefined,
 	id: string,
 	reason: InterruptReason,
+	by: string,
 ): Promise<CancelOutcome> {
-	const outcome = await cancelAgentRegistration(scope, scope.agentRegistry?.get(id)?.parentId, id, reason);
+	const jobs: AsyncJobCancelOptions = { by };
+	const killing = cancelAgentRegistration(scope, scope.agentRegistry?.get(id)?.parentId, id, reason, { jobs });
+	// The kill's first step has run and ended the jobs its parent owns; a job in `manager` it missed ends here.
 	let cancelledJob = false;
 	for (const job of manager?.getRunningJobs() ?? []) {
-		if (agentRunOf(job) === id && manager?.cancel(job.id, { ownerId: job.ownerId })) cancelledJob = true;
+		if (agentRunOf(job) === id && manager?.cancel(job.id, { ownerId: job.ownerId }, jobs)) cancelledJob = true;
 	}
+	const outcome = await killing;
 	if (outcome.status === "cancelled" || !cancelledJob) return outcome;
 	return { id, status: "cancelled", message: `Cancelled the job running agent ${id}.` };
 }
@@ -846,6 +863,15 @@ export async function stopAgentRun(
  * transcript write: the close goes on behind the answer, and a failure of it is logged.
  */
 export const AGENT_KILL_ANSWER_MS = 2_000;
+
+/**
+ * Longest the close of a killed agent waits for its turn to end before the session is sealed. The answer does not wait
+ * for it, so it is long: a tool that ignores the abort still gets its result, and the turn its abort record, into the
+ * transcript that `history://` shows and that a later message reopens. A process end cuts it short; the transcript
+ * then records each call still running as of unknown outcome, and the turn's stop (see the dispose option
+ * `stoppedTurnReason`).
+ */
+export const KILLED_AGENT_DRAIN_MS = 10 * 60_000;
 
 /** How the close of a killed agent stood when the kill answered. */
 export type AgentKillClose = (
@@ -863,12 +889,14 @@ export type AgentKillClose = (
 /** Longest argument preview of a still-running tool call in a kill's answer. */
 const RUNNING_TOOL_PREVIEW_CHARS = 160;
 
-/** What a kill reads of the session of the agent it stops. */
+/** What a kill reads of the session of the agent it stops, or of the agent that owns the stopped agent's jobs. */
 export interface KillableSession {
 	abort(options: { reason: InterruptReason }): Promise<void>;
 	readonly agent?: {
 		readonly state: { readonly messages: readonly AgentMessage[]; readonly pendingToolCalls?: ReadonlySet<string> };
 	};
+	/** The jobs this agent owns, its helpers' runs among them. */
+	readonly asyncJobManager?: Pick<AsyncJobManagerApi, "getRunningJobs" | "cancel">;
 }
 
 /** What a kill reads of the agent it stops: a registry ref, or the agent hub's view of one. */
@@ -879,11 +907,21 @@ export interface KillableAgent {
 	readonly session: KillableSession | null;
 }
 
-/** When a kill answers, and the agents it looks through for helpers of the killed agent whose tools still run. */
+/** How a kill answers, what it reads the roster for, and how it ends the killed agent's jobs. */
 export interface AgentKillOptions {
 	deadlineAt?: number;
 	signal?: AbortSignal;
+	/**
+	 * The agents the kill looks through: for the helpers of the killed agent whose tools still run, and, with `jobs`,
+	 * for the agent that owns the killed agent's jobs (its parent).
+	 */
 	agents?: () => Iterable<KillableAgent>;
+	/**
+	 * End the running jobs of the killed agent (its spawn, a later turn) in its parent's job manager, in the kill's
+	 * first step, so each ends `cancelled` before the stopped run settles; how the parent hears of it is up to these
+	 * options. Without them a job settles as its stopped run does.
+	 */
+	jobs?: AsyncJobCancelOptions;
 }
 
 /**
@@ -899,7 +937,13 @@ export interface AgentKillOptions {
  * agent's and those of its helpers among `agents`.
  */
 export function killAgent<T extends KillableAgent>(
-	lifecycle: { release(id: string, expected: NoInfer<T>, options: { tombstone: true }): Promise<boolean> },
+	lifecycle: {
+		release(
+			id: string,
+			expected: NoInfer<T>,
+			options: { tombstone: true; dispose: { drainTimeoutMs: number; stoppedTurnReason: string } },
+		): Promise<boolean>;
+	},
 	ref: T,
 	reason: InterruptReason,
 	options: AgentKillOptions = {},
@@ -907,13 +951,46 @@ export function killAgent<T extends KillableAgent>(
 	// Read first: the release detaches the session from the ref.
 	const session = ref.session;
 	const aborting = session && ref.status === "running" ? Promise.try(() => session.abort({ reason })) : undefined;
-	const releasing = lifecycle.release(ref.id, ref, { tombstone: true });
+	const releasing = lifecycle.release(ref.id, ref, {
+		tombstone: true,
+		dispose: { drainTimeoutMs: KILLED_AGENT_DRAIN_MS, stoppedTurnReason: reason },
+	});
+	// After the abort, which labels the stopped turn: a job's own cancel aborts the run without that label.
+	if (options.jobs) {
+		try {
+			cancelAgentJobs(options.agents?.(), ref, options.jobs);
+		} catch (error) {
+			// A manager on a thread that has gone away: the kill still happened, and the stopped run settles its job.
+			logger.warn("Could not cancel the jobs of a killed agent", { id: ref.id, error: String(error) });
+		}
+	}
 	const closing = Promise.allSettled([releasing, aborting]).then(([released, aborted]) => {
 		if (released.status === "rejected") throw released.reason;
 		if (aborted.status === "rejected") throw aborted.reason;
 		return released.value;
 	});
 	return answerAgentKill(closing, ref.id, session, options);
+}
+
+/**
+ * Cancel the running jobs that run agent `ref` (its spawn, a later turn), in the job manager of its parent among
+ * `agents`, which owns them. Returns how many it cancelled.
+ */
+export function cancelAgentJobs(
+	agents: Iterable<KillableAgent> | undefined,
+	ref: { readonly id: string; readonly parentId?: string },
+	options: AsyncJobCancelOptions,
+): number {
+	if (!agents || !ref.parentId) return 0;
+	let manager: KillableSession["asyncJobManager"];
+	for (const agent of agents) {
+		if (agent.id === ref.parentId) manager = agent.session?.asyncJobManager;
+	}
+	let cancelled = 0;
+	for (const job of manager?.getRunningJobs() ?? []) {
+		if (agentRunOf(job) === ref.id && manager?.cancel(job.id, { ownerId: job.ownerId }, options)) cancelled++;
+	}
+	return cancelled;
 }
 
 async function answerAgentKill(
@@ -939,6 +1016,16 @@ async function answerAgentKill(
 
 /** The tool calls `session` has dispatched and not finished, as `name {arguments}`. */
 function runningToolCalls(session: KillableSession): string[] {
+	try {
+		return pendingToolCallNames(session);
+	} catch (error) {
+		// A session on another thread that has gone away: the kill still happened; its tools go unnamed.
+		logger.warn("Could not read the running tool calls of a killed agent", { error: String(error) });
+		return [];
+	}
+}
+
+function pendingToolCallNames(session: KillableSession): string[] {
 	const state = session.agent?.state;
 	const pendingToolCalls = state?.pendingToolCalls;
 	if (!state || !pendingToolCalls?.size) return [];
@@ -989,7 +1076,9 @@ export function describeAgentKill(id: string, close: AgentKillClose): string {
 	const transcript = `Its transcript stays at history://${id}.`;
 	if (close.state === "failed") {
 		const error = close.error;
-		return `Agent ${id} could not be fully cancelled: ${error instanceof Error ? error.message : String(error)}.`;
+		const running =
+			close.runningTools.length > 0 ? ` Tool calls of it still run: ${close.runningTools.join("; ")}.` : "";
+		return `Agent ${id} could not be fully cancelled: ${error instanceof Error ? error.message : String(error)}.${running}`;
 	}
 	if (close.runningTools.length > 0) {
 		return `Killed agent ${id}. It starts nothing more, but tool calls of it still run: ${close.runningTools.join("; ")}. The kill told them to stop; until they end, they can still change files. ${transcript}`;
@@ -1037,7 +1126,10 @@ export async function cancelAgentRegistration(
 		? await killAgent(lifecycle, ref, reason, killOptions)
 		: await answerAgentKill(
 				(async () => {
-					if (ref.status === "running" && ref.session) await ref.session.abort({ reason });
+					const aborting = ref.status === "running" && ref.session ? ref.session.abort({ reason }) : undefined;
+					// After the abort, which labels the stopped turn, as in killAgent.
+					if (killOptions.jobs) cancelAgentJobs(killOptions.agents?.(), ref, killOptions.jobs);
+					await aborting;
 					await ref.session?.dispose();
 					return registry?.unregister(id) ?? false;
 				})(),

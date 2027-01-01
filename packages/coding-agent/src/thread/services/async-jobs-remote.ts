@@ -357,6 +357,7 @@ export class RemoteAsyncJobManager
 		publishCompleted: "callSync",
 		publishFailed: "callSync",
 		cancel: "callSync",
+		tellOwnerOfCancel: "callSync",
 		backgroundJob: "callSync",
 		/** A notification: nothing to wait for, and every later call reaches main after it. */
 		releaseForegroundJob: "notify",

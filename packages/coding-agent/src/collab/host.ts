@@ -1690,8 +1690,13 @@ export class CollabHost {
 			}
 			case "kill": {
 				if (!ref || !this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-				// The kill detaches the agent and marks it aborted in its first step; the close goes on behind it.
-				void killAgent(AgentLifecycleManager.global(), ref, USER_INTERRUPT_LABEL).then(close => {
+				// The kill detaches the agent and marks it aborted in its first step; the close goes on behind it. The job
+				// running the agent ends cancelled, and its parent is told who cancelled it, so a parent that waits for it
+				// goes on.
+				void killAgent(AgentLifecycleManager.global(), ref, USER_INTERRUPT_LABEL, {
+					agents: () => AgentRegistry.global().list(),
+					jobs: { by: "a collab guest", tellOwner: true },
+				}).then(close => {
 					if (close.state === "failed") fail(close.error);
 				});
 				break;

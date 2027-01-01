@@ -2,19 +2,23 @@
  * `write proc://<id>/kill` of a running subagent answers within seconds, whatever the subagent is doing, and the
  * subagent runs nothing after the answer. The closing goes on behind the answer.
  */
+import * as fs from "node:fs";
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { describeAgentKill, killAgent, stopAgentRun } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { handleRpcCancelSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AGENT_KILL_LABEL, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { mockDiscovery, quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
@@ -41,6 +45,8 @@ interface Host extends AsyncDisposable {
 	readonly root: AgentSession;
 	/** Model requests of subagents so far; the main session's own turns are not counted. */
 	subagentRequests(): number;
+	/** Model requests of the main session so far. */
+	mainRequests(): number;
 	readonly stuck: StuckTool;
 	spawn(name: string, task: string): Promise<void>;
 	/** Holds the start of every subagent session from now on (a restore among them) until `release()`. */
@@ -143,6 +149,8 @@ async function openHost(): Promise<Host> {
 		stuck,
 		subagentRequests: () =>
 			model.calls.filter(call => JSON.stringify(call.context.systemPrompt).includes(SUBAGENT_PROMPT)).length,
+		mainRequests: () =>
+			model.calls.filter(call => !JSON.stringify(call.context.systemPrompt).includes(SUBAGENT_PROMPT)).length,
 		async spawn(name, task) {
 			await root.getToolByName("task")!.execute("spawn", { context: "c", tasks: [{ agent: "task", name, task }] });
 		},
@@ -202,6 +210,57 @@ async function stopsRunning(id: string): Promise<void> {
 	while (AgentRegistry.global().get(id)?.status === "running" && Date.now() < until) await Bun.sleep(10);
 }
 
+/** Waits, within {@link ANSWER_MS}, until `ready` holds. */
+async function until(ready: () => boolean): Promise<void> {
+	const deadline = Date.now() + ANSWER_MS;
+	while (!ready() && Date.now() < deadline) await Bun.sleep(10);
+}
+
+/**
+ * Waits past the window in which an idle session collects background deliveries before it starts the turn that
+ * delivers them (one second), so a notice sent to the parent is among its messages by then.
+ */
+async function pastDeliveryWindow(): Promise<void> {
+	await Bun.sleep(2_500);
+}
+
+/** Each job notice (a background job's result) that `session` received after its first `from` messages, as JSON. */
+function jobNotices(session: AgentSession, from: number): string[] {
+	return session.messages
+		.slice(from)
+		.map(message => JSON.stringify(message))
+		.filter(text => /background job/i.test(text));
+}
+
+interface TranscriptMessage {
+	role: string;
+	content?: unknown;
+	toolCallId?: string;
+	isError?: boolean;
+	stopReason?: string;
+	errorMessage?: string;
+}
+
+/** The messages of the transcript at `file`, in order. */
+function transcriptMessages(file: string): TranscriptMessage[] {
+	return fs
+		.readFileSync(file, "utf8")
+		.split("\n")
+		.filter(line => line.trim().length > 0)
+		.map(line => JSON.parse(line) as { type?: string; message?: TranscriptMessage })
+		.flatMap(entry => (entry.type === "message" && entry.message ? [entry.message] : []));
+}
+
+/** The result that `messages` hold for the call of the `stuck` tool. */
+function stuckResult(messages: readonly TranscriptMessage[]): TranscriptMessage | undefined {
+	const call = messages
+		.filter(message => message.role === "assistant" && Array.isArray(message.content))
+		.flatMap(message => message.content as Array<{ type?: string; name?: string; id?: string }>)
+		.find(block => block.type === "toolCall" && block.name === "stuck");
+	if (!call) throw new Error("The transcript holds no call of the stuck tool");
+	return messages.find(message => message.role === "toolResult" && message.toolCallId === call.id);
+}
+
 describe("write proc://<id>/kill of a running subagent", () => {
 	// The control of the checks below: with no kill, the tool's late result does start a new model request.
 	it.each([
@@ -233,6 +292,7 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		const before = host.subagentRequests();
 		// The count sees the subagent: it asked the model at least once already.
 		expect(before).toBeGreaterThan(0);
+		const parent = { messages: host.root.messages.length, requests: host.mainRequests() };
 
 		const answer = await host.kill("Worker");
 
@@ -242,15 +302,20 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		// The answer names the tool that still runs: until it ends it can still change files.
 		expect(answer.text).toContain("tool calls of it still run: stuck {}");
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
-		expect(host.root.asyncJobManager?.getJob("Worker")?.status).not.toBe("running");
+		expect(host.root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
 		// The run's slot is free while the tool still runs.
 		expect(await slotFreed(host, "Worker")).toBe(true);
 
 		host.stuck.finish();
 		await closed(host, "Worker");
+		await pastDeliveryWindow();
 		// The stuck tool's late result starts no new model request, and the killed agent stays killed.
 		expect(host.subagentRequests()).toBe(before);
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
+		// The kill's answer told the parent of the end: the job reads cancelled and tells it nothing more.
+		expect(host.root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		expect(jobNotices(host.root, parent.messages)).toEqual([]);
+		expect(host.mainRequests()).toBe(parent.requests);
 	}, 30_000);
 
 	it("answers while the subagent waits for a helper of its own, and neither runs after", async () => {
@@ -376,4 +441,128 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		expect(host.subagentRequests()).toBe(before);
 		expect(AgentRegistry.global().get("Worker")).toMatchObject({ status: "aborted", session: null });
 	}, 30_000);
+});
+
+describe("the transcript of a killed subagent", () => {
+	it("keeps the result of a tool that ends past the default 5 s drain, and the turn's stop after it", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		const file = AgentRegistry.global().get("Worker")?.sessionFile;
+		if (!file) throw new Error("Worker has no transcript");
+
+		expect(await host.kill("Worker")).not.toBe("no answer");
+		// Past the 5 s that a dispose waits by default for its turn to end.
+		await Bun.sleep(6_000);
+		host.stuck.finish();
+		await closed(host, "Worker");
+
+		const messages = transcriptMessages(file);
+		expect(JSON.stringify(stuckResult(messages)?.content)).toContain("the stuck tool ended");
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	}, 30_000);
+
+	it("records the call still running and the turn's stop when the process ends before the tool does", async () => {
+		const register = postmortem.register;
+		const processEnd = Promise.withResolvers<(reason: postmortem.Reason) => void | Promise<void>>();
+		vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+			if (!id.startsWith("agent-session-drain:")) return register(id, callback, options);
+			processEnd.resolve(callback);
+			return () => {};
+		});
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		const file = AgentRegistry.global().get("Worker")?.sessionFile;
+		if (!file) throw new Error("Worker has no transcript");
+
+		expect(await host.kill("Worker")).not.toBe("no answer");
+		// The process ends (a SIGTERM) while the killed agent's tool still runs, and its cleanup reaches the closing
+		// session. A close with no such hook ends at the default 5 s drain, so this waits past that.
+		const ending = await Promise.race([processEnd.promise, Bun.sleep(6_000).then(() => undefined)]);
+		await ending?.(postmortem.Reason.SIGTERM);
+		await closed(host, "Worker");
+
+		const messages = transcriptMessages(file);
+		const result = stuckResult(messages);
+		expect(result).toMatchObject({ isError: true });
+		expect(JSON.stringify(result?.content)).toContain("The process ended while this tool call was still running");
+		expect(messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: AGENT_KILL_LABEL,
+		});
+	}, 30_000);
+});
+
+describe("the parent of a killed subagent", () => {
+	it("hears nothing of a kill from the tray, and the job reads cancelled", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		const root = host.root;
+		const parent = { messages: root.messages.length, requests: host.mainRequests() };
+		const scope = { agentRegistry: AgentRegistry.global(), agentLifecycle: () => AgentLifecycleManager.global() };
+
+		const outcome = await stopAgentRun(scope, root.asyncJobManager, "Worker", USER_INTERRUPT_LABEL, "the user");
+
+		expect(outcome.status).toBe("cancelled");
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		host.stuck.finish();
+		await closed(host, "Worker");
+		await pastDeliveryWindow();
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		expect(jobNotices(root, parent.messages)).toEqual([]);
+		expect(host.mainRequests()).toBe(parent.requests);
+	}, 30_000);
+
+	it("is told once that the host cancelled the subagent, by RPC cancel_subagent, and the job reads cancelled", async () => {
+		await using host = await openHost();
+		await host.spawn("Worker", STUCK_TASK);
+		await host.stuck.started;
+		const root = host.root;
+		const parent = root.messages.length;
+		const sessionFile = AgentRegistry.global().get("Worker")?.sessionFile;
+		const roster = { getSubagents: () => [{ id: "Worker", status: "running", sessionFile }] as never };
+
+		expect(await handleRpcCancelSubagent(roster, "Worker")).toBe(true);
+
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+		host.stuck.finish();
+		await closed(host, "Worker");
+		await until(() => jobNotices(root, parent).length > 0);
+		await pastDeliveryWindow();
+		const notices = jobNotices(root, parent);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Background job Worker was cancelled by the host.");
+		expect(notices[0]).not.toContain("has completed");
+		expect(root.asyncJobManager?.getJob("Worker")?.status).toBe("cancelled");
+	}, 30_000);
+});
+
+describe("the answer of a kill", () => {
+	it("still comes when the session of the killed agent can no longer be read", async () => {
+		const ref = {
+			id: "Gone",
+			status: "running",
+			session: {
+				abort: async () => {},
+				get agent(): never {
+					throw new Error("the thread of the session is gone");
+				},
+			},
+		};
+
+		const close = await killAgent({ release: async () => true }, ref, AGENT_KILL_LABEL);
+
+		expect(close).toEqual({ state: "closed", released: true, runningTools: [] });
+	});
+
+	it("names the tool calls still running when the close failed", () => {
+		const close = { state: "failed" as const, error: new Error("the store refused"), runningTools: ["stuck {}"] };
+
+		expect(describeAgentKill("Worker", close)).toBe(
+			"Agent Worker could not be fully cancelled: the store refused. Tool calls of it still run: stuck {}.",
+		);
+	});
 });

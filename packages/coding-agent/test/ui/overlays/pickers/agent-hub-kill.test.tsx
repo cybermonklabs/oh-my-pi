@@ -3,7 +3,8 @@ import { expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import type { KillableSession } from "../../../../src/async/job-control";
+import { type KillableSession, KILLED_AGENT_DRAIN_MS } from "../../../../src/async/job-control";
+import type { AsyncJob, AsyncJobCancelOptions, AsyncJobFilter } from "../../../../src/async/job-manager";
 import type { AgentHubSession, AgentRecordLike } from "../../../../src/registry/agent-hub-types";
 import { AgentHub } from "../../../../src/ui/overlays/pickers/agent-hub";
 import { nativeShell } from "../../../helpers/native-shell";
@@ -61,8 +62,22 @@ test("a kill shows the agent aborted at once and names the tool calls of it and 
 		parentId: "Worker",
 		session: helperSession,
 	};
+	// The parent owns the job that runs the killed agent.
+	const cancels: Array<{ id: string; filter?: AsyncJobFilter; options?: AsyncJobCancelOptions }> = [];
+	const workerJob = { id: "Worker", type: "task", agentId: "Worker", ownerId: "Main" } as AsyncJob;
+	const mainSession = {
+		...session,
+		agent: { state: { messages: [] as AgentMessage[], pendingToolCalls: new Set<string>() } },
+		asyncJobManager: {
+			getRunningJobs: () => [workerJob],
+			cancel: (id: string, filter?: AsyncJobFilter, options?: AsyncJobCancelOptions) => {
+				cancels.push({ id, filter, options });
+				return true;
+			},
+		},
+	} satisfies AgentHubSession & KillableSession;
 	const agents: AgentRecordLike[] = [
-		{ ...worker, id: "Main", displayName: "Main", kind: "main", parentId: undefined, session: null },
+		{ ...worker, id: "Main", displayName: "Main", kind: "main", parentId: undefined, session: mainSession },
 		worker,
 		helper,
 	];
@@ -99,7 +114,13 @@ test("a kill shows the agent aborted at once and names the tool calls of it and 
 
 	// The row changes in the step of the kill, before its close ends.
 	expect(aborts).toEqual(["Interrupted by user"]);
-	expect(releases).toEqual([{ tombstone: true }]);
+	expect(releases).toEqual([
+		{ tombstone: true, dispose: { drainTimeoutMs: KILLED_AGENT_DRAIN_MS, stoppedTurnReason: "Interrupted by user" } },
+	]);
+	// In the same step the job running the agent ends, cancelled by the user, and its parent is to be told.
+	expect(cancels).toEqual([
+		{ id: "Worker", filter: { ownerId: "Main" }, options: { by: "the user", tellOwner: true } },
+	]);
 	expect(item().dot).toBe("error");
 	// Once the close ends, the preview's notice names the tool calls that the abort did not stop.
 	const notice = (): string | undefined => {

@@ -219,6 +219,11 @@ export function buildAsyncResultBatchMessage(
 			result: escapeHarnessTags(tail ? `${entry.result}\n${tail}` : entry.result),
 			type: entry.job?.type,
 			status: entry.job?.status,
+			// Who cancelled a job someone other than its owner stopped: the notice says so instead of "has completed".
+			cancelledBy:
+				entry.job?.status === "cancelled" && entry.job.cancelledBy
+					? escapeHarnessTags(entry.job.cancelledBy)
+					: undefined,
 			agentId: entry.job?.agentId,
 			label: entry.job?.label,
 			intent: entry.job?.intent,
