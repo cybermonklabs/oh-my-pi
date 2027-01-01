@@ -3,12 +3,15 @@ import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, AsyncJobManager } from "../src/async";
 import { buildJobResult } from "../src/async/job-control";
+import type { JobOutputLines, JobOutputSet, JobOutputStreamInfo } from "../src/async/job-output";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
 import { BashTool, type BashToolInput } from "../src/tools/bash";
 import { releaseShellSessions } from "../src/exec/bash-executor";
+import * as shellJobController from "../src/exec/shell-job-controller";
 import { convertToLlm } from "../src/session/messages";
 import { runEvalShell } from "../src/eval/shell-bridge";
+import { unseenTerminalOutput } from "../src/async/wait-output";
 import { WriteTool } from "../src/tools/write";
 import { messageTexts, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
@@ -31,13 +34,13 @@ function session(file: string | null = null): ToolSession {
  * Runs `command` as a shell child and returns its settled row. The child waits until the launcher
  * has returned: one that finishes sooner is reported inline and never becomes a job.
  */
-async function settleShellChild(tool: BashTool, command: string): Promise<AsyncJob> {
+async function settleShellChild(tool: BashTool, command: string, gate = "release"): Promise<AsyncJob> {
 	const result = await tool.execute("shell-child", {
-		command: `(until test -e release; do sleep 0.02; done; ${command}) &`,
+		command: `(until test -e ${gate}; do sleep 0.02; done; ${command}) &`,
 	});
 	const id = result.details?.backgroundJobs?.[0]?.id;
 	if (!id) throw new Error("expected a published shell child");
-	await Bun.write(dir.join("release"), "");
+	await Bun.write(dir.join(gate), "");
 	await manager.waitForAll();
 	const job = manager.getJob(id);
 	if (!job) throw new Error("expected the settled child row");
@@ -183,6 +186,29 @@ it("in an external host, a finite-timeout `&` child holds the run only when the 
 	expect(job.status).toBe("completed");
 	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
 });
+
+it("in an external host that waits or takes agent turns, a finite-timeout `&` child holds the run, and the note says whether it does", async () => {
+	// A held run pauses for the child, whose result starts the agent's next turn. Told that such a child
+	// will not hold its answer, the model plans for a result that is never coming.
+	const run = async (call: string, options: Partial<ToolSession>, timeout?: number) => {
+		// A generous timeout: the first call also starts the shell.
+		const result = await new BashTool({ ...session(), timedPromotion: false, ...options }).execute(call, {
+			command: "sleep 30 & sleep 0.3",
+			...(timeout === undefined ? {} : { timeout }),
+		});
+		const child = result.details?.backgroundJobs?.[0];
+		if (!child) throw new Error(`${call}: expected a published child`);
+		const text = result.content[0];
+		return { holdsRun: manager.getJob(child.id)?.holdsRun, note: text?.type === "text" ? text.text : "" };
+	};
+	const held = expect.stringContaining("Holds the run open until it ends; its result arrives as a follow-up.");
+	const notHeld = expect.stringContaining("Won't hold your final answer open.");
+
+	expect(await run("plain", {}, 10)).toEqual({ holdsRun: false, note: notHeld });
+	expect(await run("waiting-host", { waitShellJobs: true }, 10)).toEqual({ holdsRun: true, note: held });
+	expect(await run("turn-taking-host", { hostTakesAgentTurns: true }, 10)).toEqual({ holdsRun: true, note: held });
+	expect(await run("no-timeout", { hostTakesAgentTurns: true })).toEqual({ holdsRun: false, note: notHeld });
+}, 30_000);
 
 it("in an external host, a strict-scope `&` child holds the run only when the host waits", async () => {
 	const command = "sleep 5 & echo started";
@@ -444,6 +470,8 @@ it("reports a killed `&` job as cancelled once it has exited, even while its out
 	expect(manager.getJob(id)?.resultTail?.lines).toEqual(["last words"]);
 });
 
+// The bound is the harness's, not an assertion wait: on a loaded pod (load average 82-115) this row
+// took 4.7-5.6 s, both before and after the settled-result wait, at bun's 5 s default.
 it("spills a settled shell child with more than 20 lines to a local artifact", async () => {
 	const artifactPath = dir.join("artifacts", "7.log");
 	const tool = new BashTool({
@@ -458,7 +486,7 @@ it("spills a settled shell child with more than 20 lines to a local artifact", a
 	expect(spilled).toContain("1\n2\n");
 	expect(spilled.trimEnd().endsWith("300")).toBe(true);
 	await manager.dispose();
-});
+}, 30_000);
 
 it("spills a settled shell child with 20 lines or fewer to a local artifact", async () => {
 	const artifactPath = dir.join("artifacts", "8.log");
@@ -521,6 +549,141 @@ it("keeps proc:// without spilled when saving a shell child artifact fails", asy
 	await manager.dispose();
 });
 
+/**
+ * A program of its own that forks: a writer the shell does not know (`sh` is the shell's own).
+ * The writer's `after` seconds count from its parent's exit (end of file on a pipe the parent
+ * holds), not from the fork, so start-up and fork times do not move it. A sleep can still end
+ * late: on macOS runners `time.sleep(0.1)` took 100-175 ms (run 53050784662).
+ */
+function forkedWriter(after: number, line: string): string {
+	return `python3 -I -c 'import os, sys, time; r, w = os.pipe(); os.fork() and sys.exit(); os.close(w); os.read(r, 1); time.sleep(${after}); print("${line}")'`;
+}
+
+/** Windows has no fork(): no program there can leave the writer these rows need behind. */
+const forkless = process.platform === "win32";
+
+/** Reads `job`'s stream again until it holds `line`, as an agent is told to. */
+async function readUntil(job: AsyncJob, line: string): Promise<readonly string[] | undefined> {
+	// A real process writes it later, and no event follows a settled job's output: poll.
+	let lines: readonly string[] | undefined;
+	for (const deadline = Date.now() + 10_000; Date.now() < deadline; await Bun.sleep(50)) {
+		lines = (await job.outputs?.readLines(0, { from: 1, max: 10 }))?.lines;
+		if (lines?.includes(line)) break;
+	}
+	return lines;
+}
+
+it("says nothing more of settled shell children whose output ended with them", async () => {
+	const tool = new BashTool({
+		...session(),
+		allocateOutputArtifact: async () => ({ id: "q", path: dir.join("artifacts", "q.log") }),
+	});
+	for (let round = 0; round < 20; round++) {
+		const job = await settleShellChild(tool, "seq 1 300", `release-${round}`);
+		expect(job.resultTail?.live, `round ${round}`).toBeUndefined();
+		expect(job.resultTail?.lines.at(-1), `round ${round}`).toBe("300");
+		const text = unseenTerminalOutput(job, "");
+		expect(text, `round ${round}`).toContain("Output: local://q.log");
+		expect(text, `round ${round}`).not.toContain("may still come");
+	}
+}, 60_000);
+
+it.skipIf(forkless)(
+	"waits for a writer a settled shell child left behind that ends soon, and says nothing more",
+	async () => {
+		const artifactPath = dir.join("artifacts", "11.log");
+		const tool = new BashTool({
+			...session(),
+			allocateOutputArtifact: async () => ({ id: "11", path: artifactPath }),
+		});
+		// Ends 50 ms after the job's own program (at most about 125 ms on macOS), inside the 250 ms wait.
+		const job = await settleShellChild(tool, `echo early; ${forkedWriter(0.05, "tail")}`);
+		expect(job.resultTail?.lines).toEqual(["early", "tail"]);
+		expect(job.resultTail?.live).toBeUndefined();
+		expect(await Bun.file(artifactPath).text()).toBe("early\ntail\n");
+		expect(unseenTerminalOutput(job, "")).not.toContain("may still come");
+	},
+	30_000,
+);
+
+it.skipIf(forkless)(
+	"says more output may still come of a settled shell child that left a writer behind, which a later read has",
+	async () => {
+		const artifactPath = dir.join("artifacts", "10.log");
+		const tool = new BashTool({
+			...session(),
+			allocateOutputArtifact: async () => ({ id: "10", path: artifactPath }),
+		});
+		const job = await settleShellChild(tool, `echo early; ${forkedWriter(1, "late")}`);
+		const live = `proc://${job.id}/streams/0`;
+		expect(job.resultTail).toMatchObject({ uri: "local://10.log", spilled: true, live, lines: ["early"] });
+		// The output so far is saved: it is all the agent has if the row goes.
+		expect(await Bun.file(artifactPath).text()).toBe("early\n");
+		const text = unseenTerminalOutput(job, "");
+		expect(text).toContain("early\nOutput so far: local://10.log\n");
+		expect(text).toContain(`More output may still come; read the job again: ${live}`);
+		expect(await readUntil(job, "late")).toEqual(["early", "late"]);
+	},
+	30_000,
+);
+
+it.skipIf(forkless)(
+	"says more output may still come when the result shows a file while the job's own output is open",
+	async () => {
+		const tool = new BashTool({
+			...session(),
+			allocateOutputArtifact: async () => ({ id: "12", path: dir.join("artifacts", "12.log") }),
+		});
+		// No line of its own yet, so the result shows the file the job wrote.
+		const job = await settleShellChild(tool, `echo file > out.txt; ${forkedWriter(1, "late")}`);
+		const live = `proc://${job.id}/streams/0`;
+		expect(job.resultTail).toMatchObject({ uri: "local://12.log", lines: ["file"], live });
+		expect(unseenTerminalOutput(job, "")).toContain(
+			`file\nOutput so far: local://12.log\nMore output may still come; read the job again: ${live}`,
+		);
+		expect(await readUntil(job, "late")).toEqual(["late"]);
+	},
+	30_000,
+);
+
+it("shows all 600 lines of a waited job's own waited job before what follows `wait`", async () => {
+	const twice = Array.from({ length: 300 }, (_, i) => [i + 1, i + 1]).flat();
+	const numbers = (lines: string[]) =>
+		lines
+			.filter(line => /^\d+$/.test(line))
+			.map(Number)
+			.sort((a, b) => a - b);
+	for (let round = 0; round < 5; round++) {
+		const result = await new BashTool(session()).execute(`waited-${round}`, {
+			command: "( (seq 1 300) & seq 1 300; wait ) & wait; echo END",
+		});
+		const lines = (result.content.find(part => part.type === "text")?.text ?? "").split("\n");
+		const end = lines.indexOf("END");
+		expect([round, end, numbers(lines.slice(0, end))]).toEqual([round, 600, twice]);
+	}
+	// The same job left running: its result and saved output hold all 600 lines before END.
+	const artifactPath = dir.join("artifacts", "13.log");
+	const tool = new BashTool({
+		...session(),
+		allocateOutputArtifact: async () => ({ id: "13", path: artifactPath }),
+	});
+	const job = await settleShellChild(tool, "(seq 1 300) & seq 1 300; wait; echo END");
+	expect(job.resultTail?.lines.at(-1)).toBe("END");
+	const saved = (await Bun.file(artifactPath).text()).trimEnd().split("\n");
+	expect([saved.length, saved.at(-1), numbers(saved.slice(0, -1))]).toEqual([601, "END", twice]);
+}, 60_000);
+
+it("reports what a settled shell child's own `sh` started in the background as a job of its own", async () => {
+	// The shell runs `sh` itself: `( … ) &` there is its job, published apart, so the
+	// parent's output ended with it.
+	const job = await settleShellChild(new BashTool(session()), "echo early; sh -c '(sleep 1; echo late) &'");
+	expect(job.resultTail?.lines).toEqual(["early"]);
+	expect(job.resultTail?.live).toBeUndefined();
+	const child = manager.getAllJobs().find(other => other.id !== job.id);
+	if (!child) throw new Error("expected the published child job");
+	expect(await readUntil(child, "late")).toEqual(["late"]);
+}, 30_000);
+
 it.skipIf(process.platform === "win32")("gives a background job the session identity", async () => {
 	const sessionFile = dir.join("sessions", "bg.jsonl");
 	const result = await new BashTool(session(sessionFile)).execute("bg-env", {
@@ -530,4 +693,164 @@ it.skipIf(process.platform === "win32")("gives a background job the session iden
 	if (!result.details?.async?.jobId) throw new Error("expected background job");
 	await manager.waitForAll();
 	expect(await Bun.file(dir.join("env.txt")).text()).toBe(`${dir.path()}|${sessionFile}|bg-env`);
+});
+
+describe("a settled job's result reads its output within bounds", () => {
+	const never = <T>() => new Promise<T>(() => {});
+	const stream = (open: boolean): JobOutputStreamInfo => ({
+		id: 0,
+		kind: "output",
+		label: "output",
+		lines: 1,
+		partial: false,
+		firstKeptLine: 1,
+		bytes: 6,
+		open,
+		binary: false,
+	});
+	const early: JobOutputLines = {
+		from: 1,
+		lines: ["early"],
+		clipped: [],
+		firstKeptLine: 1,
+		total: 1,
+		partial: false,
+		open: true,
+		binary: false,
+	};
+	/** The first list has the job's output open; each later one answers as `later` does. */
+	const job = (
+		later: () => Promise<readonly JobOutputStreamInfo[]>,
+		read: JobOutputSet["readLines"] = async () => early,
+	) => {
+		let lists = 0;
+		const outputs: JobOutputSet = {
+			list: () => (lists++ === 0 ? Promise.resolve([stream(true)]) : later()),
+			readLines: read,
+		};
+		return { id: "j", generation: 1, outputs };
+	};
+
+	it("stops waiting for a stream that stays open when the wait ends", async () => {
+		const started = Date.now();
+		const shown = await shellJobController.settledTail(
+			job(async () => [stream(true)]),
+			new AbortController().signal,
+		);
+		expect(shown?.tail.lines).toEqual(["early"]);
+		expect(shown?.live?.uri).toBe("proc://j/streams/0");
+		// The whole wait, and not much more.
+		expect(Date.now() - started).toBeGreaterThanOrEqual(240);
+		expect(Date.now() - started).toBeLessThan(1_500);
+	});
+
+	it("keeps what it last listed when a list fails while it waits, or at the wait's end", async () => {
+		// List 1: open. List 2 fails; list 3 is still pending when the wait ends; list 4, the one
+		// at the wait's end, fails too.
+		let lists = 0;
+		const outputs: JobOutputSet = {
+			list: () => {
+				lists++;
+				if (lists === 1) return Promise.resolve([stream(true)]);
+				return lists === 3 ? never() : Promise.reject(new Error(`list ${lists} failed`));
+			},
+			readLines: async () => early,
+		};
+		const shown = await shellJobController.settledTail(
+			{ id: "j", generation: 1, outputs },
+			new AbortController().signal,
+		);
+		expect([lists, shown?.live?.uri, shown?.tail.lines]).toEqual([4, "proc://j/streams/0", ["early"]]);
+	});
+
+	it("lists once more when the wait ends, so a stream that closed since its last list is not live", async () => {
+		// A timer that fires late (macOS) leaves the last list of the wait older than the wait: here
+		// the second list is still pending when the wait ends, and the stream has closed by then.
+		let lists = 0;
+		const outputs: JobOutputSet = {
+			list: () => {
+				lists++;
+				return lists === 1
+					? Promise.resolve([stream(true)])
+					: lists === 2
+						? never()
+						: Promise.resolve([stream(false)]);
+			},
+			readLines: async () => (lists > 2 ? { ...early, lines: ["early", "tail"], total: 2, open: false } : early),
+		};
+		const started = Date.now();
+		const shown = await shellJobController.settledTail(
+			{ id: "j", generation: 1, outputs },
+			new AbortController().signal,
+		);
+		expect([lists, shown?.live, shown?.tail.lines]).toEqual([3, undefined, ["early", "tail"]]);
+		// The pending list ends with the wait, not with a read's longer bound.
+		expect(Date.now() - started).toBeLessThan(1_500);
+	});
+
+	it("waits for a stream that closes within the wait, and reads it once it has closed", async () => {
+		let lists = 0;
+		let closed = false;
+		const outputs: JobOutputSet = {
+			// Open for the first three lists: only a result that lists again sees it close.
+			list: async () => {
+				closed = ++lists > 3;
+				return [stream(!closed)];
+			},
+			readLines: async () => (closed ? { ...early, lines: ["early", "tail"], total: 2, open: false } : early),
+		};
+		const shown = await shellJobController.settledTail(
+			{ id: "j", generation: 1, outputs },
+			new AbortController().signal,
+		);
+		expect([lists, shown?.live, shown?.tail.lines]).toEqual([4, undefined, ["early", "tail"]]);
+	});
+
+	it("stops waiting at an abort during a list, and still reads what is there", async () => {
+		const abort = new AbortController();
+		const started = Date.now();
+		const shown = await shellJobController.settledTail(
+			job(() => {
+				abort.abort();
+				return never();
+			}),
+			abort.signal,
+		);
+		expect(shown?.tail.lines).toEqual(["early"]);
+		// Long before the wait would end.
+		expect(Date.now() - started).toBeLessThan(200);
+	});
+
+	it("lists no more after an abort, and still reads what is there", async () => {
+		const abort = new AbortController();
+		abort.abort();
+		let later = 0;
+		const shown = await shellJobController.settledTail(
+			job(() => {
+				later++;
+				return Promise.reject(new Error("listed after the abort"));
+			}),
+			abort.signal,
+		);
+		// Past the longest pause before a list (32 ms): a list started at the abort has run by then,
+		// and its failure is this row's.
+		await Bun.sleep(100);
+		expect([later, shown?.tail.lines]).toEqual([0, ["early"]]);
+	});
+
+	it("goes on without the output when its first list does not answer", async () => {
+		const outputs: JobOutputSet = { list: never, readLines: async () => early };
+		expect(
+			await shellJobController.settledTail({ id: "j", generation: 1, outputs }, new AbortController().signal),
+		).toBeUndefined();
+	}, 10_000);
+
+	it("goes on without the tail when its read does not answer", async () => {
+		expect(
+			await shellJobController.settledTail(
+				job(async () => [stream(false)], never),
+				new AbortController().signal,
+			),
+		).toBeUndefined();
+	}, 10_000);
 });

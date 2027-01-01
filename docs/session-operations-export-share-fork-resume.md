@@ -173,7 +173,9 @@ For headless execution, or in the TUI only when no custom share handler is found
 2. If `share.redactSecrets` is enabled (default) and the obfuscator has configured or regex-discovered secrets, a typed per-field redaction pass rewrites text-bearing header, prompt, tool, entry, sub-session, and message fields, and a last pass rewrites every other text, whichever field holds it. Inline image bytes remain for the later size pass, and so do the ids, types and roles that the viewer links entries by. Opaque provider replay fields, untyped extension payloads (`details`, `data`, `outputSchema`, compaction preserve data), what a side request was sent and answered, and a subagent's revival state are dropped rather than traversed.
    With `secrets.maskSessionStore` on, the snapshot is then masked in every field with the values that the stored session is masked with, also when `share.redactSecrets` is off (see [Secrets in stored sessions](./secrets.md#secrets-in-stored-sessions)).
 3. The JSON is gzipped and sealed with a fresh AES-256-GCM key
-   (`[12B IV][ciphertext+tag]`).
+   (`[12B IV][ciphertext+tag]`). Entries go through the steps above and into
+   the compressor one at a time, so sharing a long session does not hold a
+   masked or packed copy of all of it.
 4. Upload target is chosen by `share.store`:
    - **Share server** (default, `store: "blob"`) — `POST <share.serverUrl>`
      (default `https://my.omp.sh/s`) with the raw blob, capped at 1 MB.

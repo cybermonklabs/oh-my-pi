@@ -23,6 +23,8 @@ use std::{
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
+#[cfg(target_os = "linux")]
+use crate::fifo_child;
 use crate::file::POLL_SLICE;
 
 /// One end of a FIFO being opened on a helper thread.
@@ -109,9 +111,29 @@ use crate::file::POLL_SLICE;
 /// `O_TRUNC` keeps it, so the kernel still asks that permission, and so does
 /// the reopen of the pin, which opens the FIFO.
 ///
+/// A read-only open started with [`FifoOpen::start_reading`] (or
+/// [`FifoOpen::start_pinned_reading`]) on Linux, off gVisor, of a pinned FIFO
+/// this process may not write (`faccessat` refuses `W_OK` with `EACCES`),
+/// without `O_CREAT`, `O_NONBLOCK` or `O_PATH`, runs its blocking `open(2)` in
+/// a child process ([`fifo_child`]): the drop cannot open its peer there, so
+/// it kills the child instead, which leaves no end of the FIFO. The child
+/// opens what the helper would (the pin's `/proc/self/fd/N`, else the name)
+/// with the caller's other flags (`flags`), so its `open(2)` waits, returns
+/// and fails as the caller's own would, and sends the end back; `adopt`
+/// makes that end the open's result, as the look's. The drop kills the child
+/// and waits for the helper, which reaps it (one that has not exited soon
+/// after the kill is left to a thread that reaps it) and ends. An end the
+/// child opened before the kill is closed unread, as a result the drop finds
+/// is: a writer that connected to it sees `EPIPE` once it has no reader, and
+/// its later writes reach the FIFO's next reader. Where no child can be made
+/// (see [`fifo_child`]), the helper runs the caller's `open` as any other,
+/// before any open of its own, and the drop releases it as below. Each such
+/// open costs a copy of this process (`clone` without `CLONE_VM`).
+///
 /// What is left: a FIFO this process may not open for both reading and
-/// writing keeps its helper until its other end opens; the helper then takes
-/// that connection and closes it. So does a helper the drop can reach only by
+/// writing keeps its helper until its other end opens, but for an open in a
+/// child (above); the helper then takes that connection and closes it. So
+/// does a helper the drop can reach only by
 /// name (no `/proc/self/fd`) when the pinned FIFO had another name by the
 /// drop: the helper waits on that FIFO under its new name, and takes its next
 /// connection. An open started with no pin ([`FifoOpen::start_pinned`] given
@@ -149,6 +171,11 @@ use crate::file::POLL_SLICE;
 /// kernel or seccomp filter that refuses it), the drop holds its end on the
 /// dropping thread, as before, without an error, and a process forked
 /// meanwhile can copy that end too.
+///
+/// An open in a child holds no end of the FIFO in this process while it
+/// waits, so a process another thread forks meanwhile copies none. The
+/// child holds a copy of each of this process's descriptors from its start
+/// until it has closed them, a few steps before its `open(2)`.
 ///
 /// A read-only open started with [`FifoOpen::start_reading`] (or
 /// [`FifoOpen::start_pinned_reading`]) under gVisor ([`on_gvisor`]) does
@@ -694,6 +721,10 @@ struct Node {
 	/// The open truncates (`O_TRUNC`), which the helper applies itself to
 	/// what its open of the name returns (see [`FifoOpen`]).
 	truncates: bool,
+	/// The stop of an open in a child ([`fifo_child`]), which the drop uses
+	/// to end it.
+	#[cfg(target_os = "linux")]
+	child:     Option<Arc<fifo_child::Stop>>,
 }
 
 impl Node {
@@ -727,7 +758,15 @@ impl Node {
 		} else {
 			seam::Helper::ByName
 		});
-		Self { pin, reopen, name, reopens, truncates: false }
+		Self {
+			pin,
+			reopen,
+			name,
+			reopens,
+			truncates: false,
+			#[cfg(target_os = "linux")]
+			child: None,
+		}
 	}
 
 	/// What the helper opens, and whether it is the pin's `/proc/self/fd/N`.
@@ -739,6 +778,50 @@ impl Node {
 		} else {
 			(self.name.path(), false)
 		}
+	}
+
+	/// What a read-only open in a child ([`fifo_child`]) with the open's
+	/// other `flags` opens: what the helper opens ([`Node::helper_path`]).
+	/// That is the pin's `/proc/self/fd/N`, without `O_NOFOLLOW` (it is a
+	/// symbolic link) and with the pin kept in the child, or the name, in
+	/// its directory, with `O_NOFOLLOW` where its final symlink is not
+	/// followed.
+	#[cfg(target_os = "linux")]
+	fn child_request(&self, flags: libc::c_int) -> Option<fifo_child::Request> {
+		let others = flags & !libc::O_ACCMODE;
+		if self.reopens
+			&& let Some(reopen) = &self.reopen
+		{
+			let keep = self
+				.pin
+				.as_ref()
+				.and_then(|pin| pin.fd.as_ref())
+				.map(AsRawFd::as_raw_fd);
+			return Some(fifo_child::Request {
+				dir: None,
+				path: CString::new(reopen.as_os_str().as_bytes()).ok()?,
+				flags: libc::O_RDONLY | (others & !libc::O_NOFOLLOW),
+				keep,
+			});
+		}
+		let (dir, name, follow) = self.name.dir_and_name().ok()?;
+		Some(fifo_child::Request {
+			dir:   (dir != libc::AT_FDCWD).then_some(dir),
+			path:  name,
+			flags: libc::O_RDONLY | others | if follow { 0 } else { libc::O_NOFOLLOW },
+			keep:  None,
+		})
+	}
+
+	/// Whether this process may not write the FIFO the helper opens, by its
+	/// effective IDs ([`fifo_child::may_not_write`]). Any other answer (it
+	/// may, the check failed, the FIFO cannot be named) is false.
+	#[cfg(target_os = "linux")]
+	fn may_not_write(&self) -> bool {
+		self.child_request(0).is_some_and(|request| {
+			let dir = request.dir.unwrap_or(libc::AT_FDCWD);
+			fifo_child::may_not_write(dir, &request.path, request.flags & libc::O_NOFOLLOW != 0)
+		})
 	}
 
 	/// The drop's peer, opened without waiting.
@@ -836,12 +919,17 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 	/// [`FifoOpen::start`] for a read-only open, which truncates nothing,
 	/// that under gVisor ([`on_gvisor`]) does not depend on its `open(2)`
 	/// being woken (see [`FifoOpen`]): a read end the look finds is made the
-	/// open's result by `adopt`. Elsewhere it is [`FifoOpen::start`].
+	/// open's result by `adopt`. On Linux elsewhere, on a FIFO this process
+	/// may not write, its `open(2)` runs in a child ([`fifo_child`]), whose end
+	/// `adopt` makes the open's result too; the child's open of the FIFO has
+	/// `flags`, the open's flags but its access mode. Elsewhere it is
+	/// [`FifoOpen::start`].
 	pub fn start_reading<F, A>(
 		path: &Path,
 		meta: &fs::Metadata,
 		nofollow: bool,
 		creates: bool,
+		flags: libc::c_int,
 		open: F,
 		adopt: A,
 	) -> Self
@@ -849,15 +937,17 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
 	{
-		Self::start_reading_on(path, meta, nofollow, creates, open, adopt, on_gvisor())
+		Self::start_reading_on(path, meta, nofollow, creates, flags, open, adopt, on_gvisor())
 	}
 
 	/// [`FifoOpen::start_reading`] as on gVisor (`gvisor`) or elsewhere.
+	#[allow(clippy::too_many_arguments, reason = "start_reading's, and the platform")]
 	fn start_reading_on<F, A>(
 		path: &Path,
 		meta: &fs::Metadata,
 		nofollow: bool,
 		creates: bool,
+		flags: libc::c_int,
 		open: F,
 		adopt: A,
 		gvisor: bool,
@@ -866,7 +956,8 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
 	{
-		Self::start_node(Node::new(path, meta, nofollow, creates), open, looked_at(adopt, gvisor))
+		let node = Node::new(path, meta, nofollow, creates);
+		Self::start_read_node(node, creates, flags, open, adopt, gvisor)
 	}
 
 	/// Starts opening the FIFO pinned as `pin` (`None`: nothing was pinned,
@@ -892,12 +983,13 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 
 	/// [`FifoOpen::start_pinned`] for a read-only open, which truncates
 	/// nothing, that under gVisor does not depend on its `open(2)` being
-	/// woken, as [`FifoOpen::start_reading`]. With no pin nothing identifies
-	/// the FIFO, so it is not looked at.
+	/// woken, as [`FifoOpen::start_reading`], whose `flags` it takes too.
+	/// With no pin nothing identifies the FIFO, so it is not looked at.
 	pub(crate) fn start_pinned_reading<F, A>(
 		pin: Option<FifoPin>,
 		name: FifoName,
 		creates: bool,
+		flags: libc::c_int,
 		open: F,
 		adopt: A,
 	) -> Self
@@ -905,14 +997,59 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
 	{
-		Self::start_node(Node::pinned(pin, name, creates), open, looked_at(adopt, on_gvisor()))
+		let node = Node::pinned(pin, name, creates);
+		Self::start_read_node(node, creates, flags, open, adopt, on_gvisor())
+	}
+
+	/// Starts a read-only open of `node`, which `creates` (has `O_CREAT`) or
+	/// not, with the open's other `flags`: in a child ([`fifo_child`]) where
+	/// one is wanted (see [`FifoOpen`]), else as [`FifoOpen::start`], looked
+	/// at under gVisor (`gvisor`).
+	fn start_read_node<F, A>(
+		node: Node,
+		creates: bool,
+		flags: libc::c_int,
+		open: F,
+		adopt: A,
+		gvisor: bool,
+	) -> Self
+	where
+		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
+		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
+	{
+		#[cfg(target_os = "linux")]
+		if !gvisor
+			&& !creates
+			&& flags & (libc::O_NONBLOCK | libc::O_PATH) == 0
+			&& node.pin.is_some()
+			&& node.may_not_write()
+			&& let Ok(stop) = fifo_child::Stop::new()
+		{
+			let stop = Arc::new(stop);
+			let node = Arc::new(Node { child: Some(Arc::clone(&stop)), ..node });
+			// Weak, as the helper holds `node` until its check of the cancel.
+			let weak = Arc::downgrade(&node);
+			let read = move |path: &Path, pinned: bool| {
+				child_read(&weak, &stop, flags, path, pinned, open, adopt)
+			};
+			return Self::start_shared_node(node, read, None);
+		}
+		#[cfg(not(target_os = "linux"))]
+		let _ = (creates, flags);
+		Self::start_node(node, open, looked_at(adopt, gvisor))
 	}
 
 	fn start_node<F>(node: Node, open: F, adopt: Option<Adopt<T>>) -> Self
 	where
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 	{
-		let node = Arc::new(node);
+		Self::start_shared_node(Arc::new(node), open, adopt)
+	}
+
+	fn start_shared_node<F>(node: Arc<Node>, open: F, adopt: Option<Adopt<T>>) -> Self
+	where
+		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
+	{
 		let look = adopt
 			.filter(|_| {
 				node.pin.is_some() && may_look(LEFT.load(std::sync::atomic::Ordering::Relaxed))
@@ -941,6 +1078,43 @@ where
 	A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
 {
 	gvisor.then(|| Box::new(adopt) as Adopt<T>)
+}
+
+/// The open of a helper whose `open(2)` runs in a child ([`fifo_child`]):
+/// the child's open of what the helper opens, with `flags` beside its access
+/// mode ([`Node::child_request`]), whose end `adopt` makes the result. Where
+/// no child was made, nothing was opened, and the helper runs the caller's
+/// own `open` of `path`, unless the open was dropped first.
+#[cfg(target_os = "linux")]
+fn child_read<T, F, A>(
+	node: &Weak<Node>,
+	stop: &fifo_child::Stop,
+	flags: libc::c_int,
+	path: &Path,
+	pinned: bool,
+	open: F,
+	adopt: A,
+) -> io::Result<T>
+where
+	F: FnOnce(&Path, bool) -> io::Result<T>,
+	A: FnOnce(fs::File) -> io::Result<T>,
+{
+	let dropped = || io::Error::other("the FIFO open was dropped");
+	let request = node.upgrade().and_then(|node| node.child_request(flags));
+	let opened =
+		request.map_or(Err(fifo_child::NotStarted), |request| fifo_child::open(stop, &request));
+	match opened {
+		Ok(fifo_child::Opened::File(end)) => adopt(end),
+		Ok(fifo_child::Opened::Failed(err)) => Err(err),
+		Ok(fifo_child::Opened::Stopped) => Err(dropped()),
+		Err(fifo_child::NotStarted) => {
+			if stop.go_plain() {
+				open(path, pinned)
+			} else {
+				Err(dropped())
+			}
+		},
+	}
 }
 
 impl<T: Send + 'static> Looked for Shared<T> {
@@ -1520,6 +1694,11 @@ impl<T> Drop for FifoOpen<T> {
 	/// else it is left, and counts in [`LEFT`] until it ends. On Linux a
 	/// writer's open wakes the helper, so a look does not take the open.
 	///
+	/// The child of an open in a child ([`fifo_child`]) is killed instead,
+	/// and the helper waited for until it ends, as a helper the peer
+	/// released is; one that went on to the caller's `open` (no child was
+	/// made) is released as above.
+	///
 	/// A helper it leaves opens nothing if it has not passed its last check.
 	/// One in `open(2)` of the pinned FIFO is completed by the peer, where
 	/// there is one, and closes what it got, maybe a moment after the drop
@@ -1558,6 +1737,12 @@ impl<T> FifoOpen<T> {
 			}
 			s.rescued
 		};
+		#[cfg(target_os = "linux")]
+		if let Some(stop) = self.node.child.clone()
+			&& self.end_child(&stop)
+		{
+			return;
+		}
 		// A helper the look took the open from that is out of `open(2)` ends
 		// at once, closing what it got.
 		if rescued && self.shared.slot.lock().returned {
@@ -1889,6 +2074,37 @@ impl Drop for Peer {
 }
 
 impl<T> FifoOpen<T> {
+	/// Ends an open in a child ([`fifo_child`]): kills the child, and joins
+	/// the helper, which reaps it or leaves it to a reaper ([`fifo_child`]),
+	/// closes an end it sent unread, and ends: until it has, an end the child
+	/// sent is a reader that would take the next writer's bytes. False when
+	/// the helper went on to the caller's `open` ([`fifo_child::Stop::plain`]),
+	/// which opened nothing first: the drop then releases it as any other.
+	#[cfg(target_os = "linux")]
+	fn end_child(&mut self, stop: &fifo_child::Stop) -> bool {
+		stop.stop();
+		let mut s = self.shared.slot.lock();
+		// A test's hold on the helper ends once the drop joins it.
+		#[cfg(test)]
+		{
+			s.joining = true;
+		}
+		loop {
+			if s.exited {
+				drop(s);
+				if let Some(helper) = self.helper.take() {
+					let _ = helper.join();
+				}
+				return true;
+			}
+			if stop.plain() {
+				return false;
+			}
+			// The helper's way to `open` is not notified: looked at each slice.
+			self.shared.done.wait_for(&mut s, POLL_SLICE);
+		}
+	}
+
 	/// Gives the helper up: one that has not passed its last check opens
 	/// nothing.
 	fn leave(&self) {
@@ -2027,6 +2243,41 @@ pub(crate) mod seam {
 	pub(crate) fn own_table_drops_in_flight() -> usize {
 		OWN_TABLE_DROPS.lock().1
 	}
+
+	/// Waits until no descriptor table is being copied for a drop: the
+	/// releaser's start, which holds `RELEASER_START` from before its copy
+	/// until that copy is closed ([`super::releaser`]), and a drop that makes
+	/// a table of its own ([`OwnTableDrop`], counted until that table is made
+	/// and closed). A copy holds a reference to each open file of the process
+	/// until its `close_range` returns ([`super::own_empty_table`]), so an
+	/// end this process closed meanwhile is still open; a copy made after the
+	/// close holds no reference to it. A test calls this after it closes an
+	/// end and before it looks for one. Panics with UNKNOWN when a copy is
+	/// still being made after a minute: nothing was looked at.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn wait_for_table_copies() {
+		const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+		let asked = std::time::Instant::now();
+		loop {
+			let starting = super::RELEASER_START.is_locked();
+			let drops = own_table_drops_in_flight();
+			if !starting && drops == 0 {
+				return;
+			}
+			let waited = asked.elapsed();
+			assert!(
+				waited < BOUND,
+				"UNKNOWN: a descriptor table was still being copied for a drop after {waited:?} (the \
+				 releaser starting: {starting}, drops making a table of their own: {drops}); nothing \
+				 was looked at"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	}
+
+	/// [`wait_for_table_copies`] off Linux, where no drop copies the table.
+	#[cfg(not(target_os = "linux"))]
+	pub(crate) fn wait_for_table_copies() {}
 
 	/// Counts a watch thread ([`super::Watch`]) that starts.
 	pub(super) fn note_watcher() {
@@ -2298,8 +2549,10 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a reader: a write-only open that does
 	/// not wait fails with ENXIO when it has none. No other test's process
-	/// spawn or fork is under way meanwhile ([`crate::tests::SPAWNS`]), so an
-	/// end this process closed is not seen in a copy.
+	/// spawn or fork is under way meanwhile ([`crate::tests::SPAWNS`]), and
+	/// no drop's copy of the descriptor table is being made
+	/// ([`seam::wait_for_table_copies`]), so an end this process closed is
+	/// not seen in a copy.
 	fn has_reader(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
 		reader_there(path)
@@ -2307,6 +2560,7 @@ mod tests {
 
 	/// [`has_reader`] for a test that holds [`crate::tests::SPAWNS`] itself.
 	fn reader_there(path: &Path) -> bool {
+		seam::wait_for_table_copies();
 		writer_if_read(path).is_some()
 	}
 
@@ -2327,8 +2581,8 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a writer: a reader that does not wait
 	/// reads end of file when it has none, and would block when it has one.
-	/// No other test's process spawn or fork is under way meanwhile, as for
-	/// [`has_reader`].
+	/// No other test's process spawn or fork, and no drop's copy of the
+	/// descriptor table, is under way meanwhile, as for [`has_reader`].
 	fn has_writer(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
 		writer_there(path)
@@ -2336,6 +2590,7 @@ mod tests {
 
 	/// [`has_writer`] for a test that holds [`crate::tests::SPAWNS`] itself.
 	fn writer_there(path: &Path) -> bool {
+		seam::wait_for_table_copies();
 		let mut reader = fs::OpenOptions::new()
 			.read(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -2483,7 +2738,8 @@ mod tests {
 		for gvisor in [false, true] {
 			let (_dir, path) = new_fifo();
 			let meta = fs::metadata(&path).unwrap();
-			let opened = FifoOpen::start_reading_on(&path, &meta, false, false, read_end, Ok, gvisor);
+			let opened =
+				FifoOpen::start_reading_on(&path, &meta, false, false, 0, read_end, Ok, gvisor);
 			assert_eq!(
 				opened.shared.slot.lock().look.is_some(),
 				gvisor,
@@ -2494,8 +2750,10 @@ mod tests {
 
 	/// A reader of `path` that holds bytes a writer wrote and left: `ab` waits
 	/// in the FIFO, which has no writer. No other test's process spawn or fork
-	/// is under way while the writer is open ([`crate::tests::SPAWNS`]), so no
-	/// child holds a copy of it that would end a read open's wait.
+	/// is under way while the writer is open ([`crate::tests::SPAWNS`]), and a
+	/// drop's copy of the descriptor table made meanwhile is closed before
+	/// this returns ([`seam::wait_for_table_copies`]), so no child or copy
+	/// holds the writer that would end a read open's wait.
 	fn leftover(path: &Path) -> fs::File {
 		let other = fs::OpenOptions::new()
 			.read(true)
@@ -2510,6 +2768,7 @@ mod tests {
 			.unwrap();
 		writer.write_all(b"ab").unwrap();
 		drop(writer);
+		seam::wait_for_table_copies();
 		other
 	}
 
@@ -2545,7 +2804,8 @@ mod tests {
 		let (_dir, path) = new_fifo();
 		let other = leftover(&path);
 		let meta = fs::metadata(&path).unwrap();
-		let mut opened = FifoOpen::start_reading_on(&path, &meta, false, false, read_end, Ok, false);
+		let mut opened =
+			FifoOpen::start_reading_on(&path, &meta, false, false, 0, read_end, Ok, false);
 		let took = opened.wait_for(Duration::from_secs(1)).is_some();
 		// A writer ends the open.
 		let writer = fs::OpenOptions::new()
@@ -2569,7 +2829,8 @@ mod tests {
 		let (_dir, path) = new_fifo();
 		let other = leftover(&path);
 		let meta = fs::metadata(&path).unwrap();
-		let mut opened = FifoOpen::start_reading_on(&path, &meta, false, false, read_end, Ok, true);
+		let mut opened =
+			FifoOpen::start_reading_on(&path, &meta, false, false, 0, read_end, Ok, true);
 		let end = opened
 			.wait_for(Duration::from_secs(10))
 			.expect("no look took the open in 10 s")
@@ -2709,10 +2970,13 @@ mod tests {
 			.unwrap();
 		assert!(!opened.shared.slot.lock().rescued, "a look took the open");
 		// No other test's process spawn or fork is under way from the close
-		// to the write ([`crate::tests::SPAWNS`]), so no child's copy of an
-		// end this process closed is still a reader.
+		// to the write ([`crate::tests::SPAWNS`]), and a drop's copy of the
+		// descriptor table made before the close is closed before the write
+		// ([`seam::wait_for_table_copies`]), so no child's or copy's end this
+		// process closed is still a reader.
 		let no_spawn = crate::tests::SPAWNS.read();
 		drop(reader);
+		seam::wait_for_table_copies();
 		let wrote = writer.write_all(b"x");
 		drop(no_spawn);
 		drop((opened, writer));
@@ -2766,9 +3030,12 @@ mod tests {
 			.unwrap_or_else(|| panic!("no result {LIMIT:?} after the look went on"))
 			.unwrap();
 		// No other test's process spawn or fork is under way from the close
-		// to the write ([`crate::tests::SPAWNS`]).
+		// to the write ([`crate::tests::SPAWNS`]), and a drop's copy of the
+		// descriptor table made before the close is closed before the write
+		// ([`seam::wait_for_table_copies`]).
 		let no_spawn = crate::tests::SPAWNS.read();
 		drop(reader);
+		seam::wait_for_table_copies();
 		let wrote = writer.write_all(b"x");
 		drop(no_spawn);
 		drop((opened, writer));
@@ -2870,7 +3137,9 @@ mod tests {
 	/// and the count starts once the releaser has started and no drop that
 	/// came while it started (and made a table for itself alone) is still
 	/// making one, so the tables made for the process are made before it.
-	/// No process spawn or fork is under way from each close to its write
+	/// No process spawn or fork, and no scan of this process's descriptors
+	/// (`crate::tests::descriptors_on`, whose `fstat` of the closed reader
+	/// would keep it a moment), is under way from each close to its write
 	/// ([`crate::tests::SPAWNS`]).
 	#[cfg(target_os = "linux")]
 	#[test]

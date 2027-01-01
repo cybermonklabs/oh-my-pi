@@ -4,6 +4,7 @@
 
 ### Added
 
+- `StreamOptions.connectTimeoutMs` gives up an HTTP attempt whose connection does not come up in that time; without it, packets that vanish hold an attempt for about two minutes. `OneshotRetryOptions.providerRetried(failure)` keeps `retryTransientCompletion` from repeating what the provider repeated already.
 - `ResolvedApiKey` names the kind of credential behind its bearer (`credentialType`: `oauth` or `api_key`) and, for an OAuth grant that another login minted, that login (`loginProvider`). `KeyCascade.getWithCredential` fills both.
 - `dispatchWhenOpen(hold, signal, send)` (`@oh-my-pi/pi-ai/utils/dispatch-hold`) sends in the step a `beforeDispatch` hook lets a request go, for a client that takes no such hook. `prewarmOpenAICodexResponses` takes a `beforeDispatch`, asked right before it opens a socket, and `prewarmModelConnection` a `skipIf`, asked right before it sends.
 - `UserMessage` has an optional `tag`, a caller's correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
@@ -21,6 +22,7 @@
 
 ### Changed
 
+- `StreamOptions.maxHttpAttempts` now also bounds Azure OpenAI, Codex over SSE, Google, Ollama, Bedrock, Kiro and Cursor requests; before, those providers repeated a failed request whatever the caller asked for.
 - The stream watchdogs wait 300 s by default again, for the first event and between events, not 900 s: with `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and `PI_STREAM_IDLE_TIMEOUT_MS` unset, a stuck host ends an attempt after 5 minutes, not 15, unless the model's catalog entry or an OpenAI-specific variable sets another window. A slow one-shot completion that needs longer sets those variables; the `providers.streamFirstEventTimeoutSeconds` and `providers.streamIdleTimeoutSeconds` settings reach session turns only.
 - The image clients and the speech transport put the code of a failed reply on the error they raise, at an error status, in a reply that failed at HTTP 200 and in a failed hosted image stream, so `isCyberPolicyRefusal` recognizes OpenAI's `cyber_policy` refusal whatever message comes with it. `ProviderResponseError` has an optional `code`.
 
@@ -64,6 +66,7 @@
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
 - A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
 - A request to a model that reads its Responses input append-only (`isAppendOnlyModel`) whose tools carry MCP credentials sends the effort change it plans in `reasoning`, not as a `configuration_update` item, and records no change for it: the next request places the item before its own turn. Its response's effort record (`responsesEffortControls`) holds no change either, so this holds after a restart too.
+- Tool call arguments padded past OpenAI's length limit with JSON whitespace no longer fail requests ([#22945](https://github.com/can1357/oh-my-pi/pull/22945))
 
 ## [19.9.0] - 2026-12-29
 

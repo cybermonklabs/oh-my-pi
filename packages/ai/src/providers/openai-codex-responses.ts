@@ -26,7 +26,11 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
-import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
+import {
+	compactOversizedFunctionCallArguments,
+	parseToolCallArguments,
+	replayableToolCallArguments,
+} from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	Api,
@@ -1681,6 +1685,7 @@ async function buildCodexRequestBody(
 
 	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
 	applyCodexStableEffort(model, body, options);
+	if (body.input) body.input = compactOversizedFunctionCallArguments(body.input);
 	return body;
 }
 
@@ -2234,7 +2239,7 @@ async function openCodexSseTransport(
 				requestContext.requestMetadata,
 				requestSetup.requestSignal,
 				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts,
+				options?.codexSseMaxAttempts ?? options?.maxHttpAttempts,
 				codexRawEventObserver(options, model),
 				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 				options?.onResponse

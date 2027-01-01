@@ -155,14 +155,18 @@ impl RecordFormat {
 
 /// Calls `visit` with each non-empty match in `line`, left to right as `-o`
 /// prints them, plus its absolute byte offset given the line's `line_offset`.
+/// `check` runs before each search, empty matches too (`-o 'z*'` over a line
+/// of `x`s finds one at every byte), so a halt stops the walk at once.
 pub(crate) fn for_each_nonempty_match<M: Matcher>(
 	matcher: &M,
 	line: &[u8],
 	line_offset: u64,
+	mut check: impl FnMut() -> io::Result<()>,
 	mut visit: impl FnMut(grep_matcher::Match, u64) -> io::Result<()>,
 ) -> io::Result<()> {
 	let mut at = 0usize;
 	while at <= line.len() {
+		check()?;
 		let Some(found) = matcher
 			.find_at(line, at)
 			.map_err(|error| io::Error::other(error.to_string()))?
@@ -180,6 +184,71 @@ pub(crate) fn for_each_nonempty_match<M: Matcher>(
 		at = found.end();
 	}
 	Ok(())
+}
+
+/// A matcher that counts the searches it runs (`find_at`, `captures_at`)
+/// and raises `halt` at its `raise_at`th, as a cancel arriving while one
+/// long line is walked would: the tests of `grep` and `rg` read from the
+/// count how far a search went after its halt.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct CountingMatcher {
+	pub inner:    RegexMatcher,
+	/// Shared by clones, as the searches of one walk use clones.
+	pub searches: Arc<std::sync::atomic::AtomicUsize>,
+	pub halt:     Arc<AtomicBool>,
+	pub raise_at: usize,
+}
+
+#[cfg(test)]
+impl CountingMatcher {
+	/// Matches `pattern` line by line, raising `halt` at search `raise_at`.
+	pub fn new(pattern: &str, halt: &Arc<AtomicBool>, raise_at: usize) -> Self {
+		let inner = RegexMatcherBuilder::new().line_terminator(Some(b'\n')).build(pattern).unwrap();
+		Self { inner, searches: Default::default(), halt: Arc::clone(halt), raise_at }
+	}
+
+	pub fn searches(&self) -> usize {
+		self.searches.load(Ordering::Relaxed)
+	}
+
+	fn count(&self) {
+		if self.searches.fetch_add(1, Ordering::Relaxed) + 1 == self.raise_at {
+			self.halt.store(true, Ordering::Relaxed);
+		}
+	}
+}
+
+#[cfg(test)]
+impl Matcher for CountingMatcher {
+	type Captures = <RegexMatcher as Matcher>::Captures;
+	type Error = <RegexMatcher as Matcher>::Error;
+
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, Self::Error> {
+		self.count();
+		self.inner.find_at(haystack, at)
+	}
+
+	fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
+		self.inner.new_captures()
+	}
+
+	fn capture_count(&self) -> usize {
+		self.inner.capture_count()
+	}
+
+	fn capture_index(&self, name: &str) -> Option<usize> {
+		self.inner.capture_index(name)
+	}
+
+	fn captures_at(&self, haystack: &[u8], at: usize, caps: &mut Self::Captures) -> Result<bool, Self::Error> {
+		self.count();
+		self.inner.captures_at(haystack, at, caps)
+	}
+
+	fn line_terminator(&self) -> Option<LineTerminator> {
+		self.inner.line_terminator()
+	}
 }
 
 /// The part of a selected `line` searched for the matches in it: the line
@@ -1136,6 +1205,9 @@ struct GrepSink<'a, M: Matcher, W: Write> {
 	/// input selected a line or started a group, so that the group follows the
 	/// group separator; `None` once it started, and with no context option.
 	first_group: Option<bool>,
+	/// The search's halt, also checked at each match `-o` prints: one long
+	/// line can hold millions of matches.
+	halt:        Option<&'a Halt>,
 }
 
 impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
@@ -1185,7 +1257,9 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		line_number: Option<u64>,
 		line_offset: u64,
 	) -> io::Result<()> {
-		for_each_nonempty_match(self.matcher, line, line_offset, |found, match_offset| {
+		let halt = self.halt;
+		let check = || if halt.is_some_and(Halt::raised) { Err(omp_vfs::cancelled()) } else { Ok(()) };
+		for_each_nonempty_match(self.matcher, line, line_offset, check, |found, match_offset| {
 			self.write_prefix(line_number, match_offset, b':')?;
 			self.write_record(&line[found.start()..found.end()])
 		})
@@ -1331,8 +1405,11 @@ impl<M: Matcher, W: Write> Sink for GrepSink<'_, M, W> {
 	}
 }
 
-/// Cancellation seen by the search workers: raised when either the whole
-/// utility body or the directory search they serve is dropped.
+/// Cancellation seen by the search workers. `outer` is the host's cancel
+/// flag: a cancel raises it at once, also while a search walks one line on
+/// the body's own task, which nothing can drop then (the first files of a
+/// walk, `--line-buffered`, stdin), and the run's end raises it. `scope` is
+/// raised when the directory search they serve is dropped.
 #[derive(Clone)]
 struct Halt {
 	scope: Arc<AtomicBool>,
@@ -1515,6 +1592,18 @@ async fn scan<M: Matcher, W: Write>(
 ) -> (SearchResult, io::Result<()>) {
 	let binary = AtomicBool::new(false);
 	let first_group = opts.separate_inputs.then_some(grouped);
+	// Stdin is searched in this body, which a cancel cannot drop within a
+	// line: the host's own stop halts it, as a dropped file search's flag
+	// halts a file.
+	let stdin_halt: Halt;
+	let halt = match &*input {
+		ScanInput::File { halt, .. } => Some(*halt),
+		ScanInput::Stdin(host) => {
+			let cancel = host.cancel_flag();
+			stdin_halt = Halt { scope: Arc::clone(&cancel), outer: cancel };
+			Some(&stdin_halt)
+		},
+	};
 	if opts.line_buffered {
 		let pending = parking_lot::Mutex::new(Records::default());
 		let mut writer = RecordWriter(&pending);
@@ -1527,6 +1616,7 @@ async fn scan<M: Matcher, W: Write>(
 			result: SearchResult::default(),
 			after_left: opts.after,
 			first_group,
+			halt,
 		};
 		let delivery = Some(RecordDelivery { pending: &pending, out });
 		let scanned = scan_into(input, searcher, &mut sink, buf, delivery).await;
@@ -1541,6 +1631,7 @@ async fn scan<M: Matcher, W: Write>(
 			result: SearchResult::default(),
 			after_left: opts.after,
 			first_group,
+			halt,
 		};
 		let scanned = scan_into::<_, _, W>(input, searcher, &mut sink, buf, None).await;
 		(sink.result, scanned)
@@ -2216,7 +2307,7 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 ) -> i32 {
 	let builder = build_searcher(cli, opts);
 	let fs = host.vfs();
-	let (_guard, outer) = HaltGuard::new();
+	let outer = host.cancel_flag();
 	let mut out = host.stdout_writer();
 	let mut any_match = false;
 	// Whether an input selected a line or started a group of lines: the next
@@ -4450,6 +4541,168 @@ mod tests {
 			let (code, out, err) = run(&args, input).await;
 			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
 		}
+	}
+
+	/// Failure mode: a cancel of `grep -o . big` over one line of 200 MB
+	/// left the search walking the line's matches to its end, a worker at a
+	/// full core for 9 s after the run, and after its shell, had gone: the
+	/// search looked at its halt only between reads, and the whole line was
+	/// read before its first match. The halt here rises at the 1,000th
+	/// search of a line of 200,000 matches; before, the search ran all
+	/// 200,000.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_halt_stops_only_matching_within_a_long_line() {
+		const LINE: usize = 200_000;
+		const RAISE_AT: usize = 1_000;
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("line");
+		std::fs::write(&path, [vec![b'x'; LINE], b"\n".to_vec()].concat()).unwrap();
+		let flag = Arc::new(AtomicBool::new(false));
+		let matcher = CountingMatcher::new(".", &flag, RAISE_AT);
+		let halt = Halt { scope: Arc::clone(&flag), outer: Arc::new(AtomicBool::new(false)) };
+		let opts = only_matching_options();
+		let mut searcher = SearcherBuilder::new().heap_limit(Some(SEARCH_HEAP_LIMIT)).build();
+		let mut input = Input::Source(stdio::Source::open(&omp_vfs::Fs::native(), &path).await.unwrap());
+		let mut scanned = ScanInput::File { input: &mut input, halt: &halt, host: None };
+		let mut buf = vec![0; READ_CHUNK];
+		let mut out = Vec::new();
+		let (_, result) =
+			scan(&mut scanned, &mut searcher, &matcher, &opts, b"line", &mut buf, &mut out, false).await;
+		assert!(result.is_err(), "the halted search reported success");
+		let searches = matcher.searches();
+		assert!(
+			searches <= RAISE_AT + 1,
+			"the search ran {searches} searches over a line of {LINE} matches, its halt raised at {RAISE_AT}"
+		);
+		let printed = out.iter().filter(|&&byte| byte == b'\n').count();
+		assert!(printed < RAISE_AT, "printed {printed} matches after the halt rose at search {RAISE_AT}");
+	}
+
+	/// `grep -o` with nothing else set.
+	const HALT_LINE: usize = 200_000;
+	const HALT_RAISE_AT: usize = 1_000;
+
+	/// Runs `grep -o <pattern> <operand>` through its own search, in a tree
+	/// holding one file of one line of `HALT_LINE` `x`s, with a matcher that
+	/// raises the host's cancel flag at its `HALT_RAISE_AT`th search, as a
+	/// cancel arriving while the line is walked would. Returns the searches run.
+	async fn searches_after_the_hosts_stop(line_buffered: bool, pattern: &str, operand: &str) -> usize {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("tree")).unwrap();
+		std::fs::write(dir.path().join("tree/line"), [vec![b'x'; HALT_LINE], b"\n".to_vec()].concat()).unwrap();
+		let flags: &[&str] = if line_buffered { &["grep", "-o", "--line-buffered"] } else { &["grep", "-o"] };
+		let cli = <GrepArgs as clap::Parser>::try_parse_from(flags.iter().copied().chain([pattern, operand])).unwrap();
+		let opts = Options { line_buffered, ..only_matching_options() };
+		let (mut host, _capture) = crate::host::Host::for_test_async("grep", "", dir.path());
+		let matcher = CountingMatcher::new(pattern, &host.cancel_flag(), HALT_RAISE_AT);
+		let files = [std::ffi::OsString::from(operand)];
+		let rules = PathRules::default();
+		let _ = execute_search(&mut host, &cli, &matcher, &files, DirectoryAction::Recurse, false, &rules, &opts).await;
+		matcher.searches()
+	}
+
+	/// Failure mode: a recursive search runs its first files on the body's
+	/// own task, and its halt rose only when the search was dropped, which
+	/// cannot happen while it walks one line: `grep -r -o . tree` ran on
+	/// after a cancel.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_a_recursive_search_inside_a_long_line() {
+		let searches = searches_after_the_hosts_stop(false, ".", "tree").await;
+		assert!(
+			searches < HALT_LINE / 10,
+			"{searches} searches over a line of {HALT_LINE} matches, the host's stop raised at {HALT_RAISE_AT}"
+		);
+	}
+
+	/// Failure mode: `-o` stepped over each empty match before it looked at
+	/// the halt, so `grep -o 'z*'` over a line of `x`s never looked at it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_a_walk_over_empty_matches() {
+		let searches = searches_after_the_hosts_stop(false, "z*", "tree/line").await;
+		assert!(
+			searches < HALT_LINE / 10,
+			"{searches} searches over a line of {HALT_LINE} empty matches, the host's stop raised at {HALT_RAISE_AT}"
+		);
+	}
+
+	/// Failure mode: a `--line-buffered` file search runs on the body's own
+	/// task, and its halt rose only when the body was dropped, which cannot
+	/// happen while it walks one line.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_a_line_buffered_file_search_inside_a_long_line() {
+		let searches = searches_after_the_hosts_stop(true, ".", "tree/line").await;
+		assert!(
+			searches < HALT_LINE / 10,
+			"{searches} searches over a line of {HALT_LINE} matches, the host's stop raised at {HALT_RAISE_AT}"
+		);
+	}
+
+	fn only_matching_options() -> Options {
+		Options {
+			line_number:         false,
+			byte_offset:         false,
+			count:               false,
+			files_with_matches:  false,
+			files_without_match: false,
+			only_matching:       true,
+			max_count:           None,
+			before:              0,
+			after:               0,
+			no_messages:         false,
+			quiet:               false,
+			prefix_filename:     false,
+			initial_tab:         false,
+			record:              RecordFormat {
+				path_separator: None,
+				null_paths:     false,
+				terminator:     b'\n',
+				summary_term:   b'\n',
+			},
+			group_separator:     None,
+			zero_context_groups: false,
+			separate_inputs:     false,
+			line_buffered:       false,
+			binary_files:        BinaryFiles::Text,
+			refuse_output_file:  false,
+		}
+	}
+
+	/// Failure mode: piped input (`cat big | grep -o .`) had no halt at all,
+	/// so a cancel left the walk over one long line's matches running on, a
+	/// worker busy for 12 to 16 s after a 1 s timeout. Stdin is searched in
+	/// grep's own body, which a cancel cannot drop within a line: the host's
+	/// own stop is its halt. It rises here at the 1,000th search of a line of
+	/// 200,000 matches; before, the search ran all 200,000.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_only_matching_within_a_long_piped_line() {
+		const LINE: usize = 200_000;
+		const RAISE_AT: usize = 1_000;
+		let dir = tempfile::tempdir().unwrap();
+		let (mut host, _capture) =
+			crate::host::Host::for_test_async("grep", [vec![b'x'; LINE], b"\n".to_vec()].concat(), dir.path());
+		let matcher = CountingMatcher::new(".", &host.cancel_flag(), RAISE_AT);
+		let mut searcher = SearcherBuilder::new().heap_limit(Some(SEARCH_HEAP_LIMIT)).build();
+		let mut buf = vec![0; READ_CHUNK];
+		let mut out = Vec::new();
+		let (_, result) = scan(
+			&mut ScanInput::Stdin(&mut host),
+			&mut searcher,
+			&matcher,
+			&only_matching_options(),
+			b"(standard input)",
+			&mut buf,
+			&mut out,
+			false,
+		)
+		.await;
+		assert!(result.is_err(), "the halted search reported success");
+		let searches = matcher.searches();
+		assert!(
+			searches <= RAISE_AT + 1,
+			"the search ran {searches} searches over a piped line of {LINE} matches, the host's stop raised at {RAISE_AT}"
+		);
+		let printed = out.iter().filter(|&&byte| byte == b'\n').count();
+		assert!(printed < RAISE_AT, "printed {printed} matches after the host's stop rose at search {RAISE_AT}");
 	}
 }
 

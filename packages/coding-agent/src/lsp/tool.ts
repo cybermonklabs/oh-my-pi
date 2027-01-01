@@ -559,7 +559,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					};
 				}
 				// `*` => run workspace diagnostics across all configured servers
-				const result = await runWorkspaceDiagnostics(this.session.cwd, signal).catch(err => {
+				const result = await runWorkspaceDiagnostics(this.session.cwd, signal, timeoutSec * 1000).catch(err => {
 					rethrowAbort(err);
 					throw err;
 				});

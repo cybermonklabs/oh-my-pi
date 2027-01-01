@@ -70,6 +70,7 @@ import {
 	type ModeChangeEntry,
 	resolveSessionLeafId,
 	type SessionEntry,
+	type SessionEntryLookup,
 	type SessionMessageEntry,
 } from "./session-entries";
 
@@ -581,15 +582,16 @@ export function getReadableCompactionEntry(
 export function buildSessionContext(
 	entries: readonly SessionEntry[],
 	leafId?: string | null,
-	byId?: Map<string, SessionEntry>,
+	byId?: Pick<SessionEntryLookup, "get">,
 	options?: BuildSessionContextOptions,
 ): SessionContext {
 	// Build uuid index if not available
 	if (!byId) {
-		byId = new Map<string, SessionEntry>();
+		const map = new Map<string, SessionEntry>();
 		for (const entry of entries) {
-			byId.set(entry.id, entry);
+			map.set(entry.id, entry);
 		}
+		byId = map;
 	}
 
 	// An explicit null or a replayed clear marker selects no active branch.

@@ -1208,19 +1208,28 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			)))
 		},
 		Special::Commands => {
-			// zsh `scanpmcommands`/`getpmcommand`: under `HASH_LIST_ALL`
-			// the table is filled first.
-			if state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Hashlistall)? {
-				fill_cmdnamtab(ex)?;
-			}
-			let recs = state::scan(&ex.k.root, ex.cx.store, ex.vp, Table::CmdHash)?;
-			Ok(Some(PValue::Hash(
-				recs
+			// zsh `scanpmcommands`: under `HASH_LIST_ALL` the table is
+			// filled first. Read once across replays ([`read_once`]).
+			let pairs = read_once(ex, |ex| {
+				if state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Hashlistall)? {
+					fill_cmdnamtab(ex)?;
+				}
+				let recs = state::scan(&ex.k.root, ex.cx.store, ex.vp, Table::CmdHash)?;
+				Ok(recs
 					.into_iter()
 					.filter_map(|(k, r)| match (k, r) {
-						(KeyBuf::CmdHash(n), Record::CmdHash { path, .. }) => Some((n, path)),
+						(KeyBuf::CmdHash(n), Record::CmdHash { path, .. }) => Some([n, path]),
 						_ => None,
 					})
+					.flatten()
+					.collect())
+			})?;
+			Ok(Some(PValue::Hash(
+				pairs
+					.as_chunks::<2>()
+					.0
+					.iter()
+					.map(|p| (p[0].clone(), p[1].clone()))
 					.collect(),
 			)))
 		},
@@ -1312,7 +1321,7 @@ pub fn get_elem(ex: &mut Expander<'_, '_>, sp: Special, key: &[u8]) -> X<Option<
 		},
 		Special::Parameters => parameter_type(ex, key),
 		// zsh `getpmcommand`: an unhashed name fills the table first under
-		// `HASH_LIST_ALL`.
+		// `HASH_LIST_ALL`. Read once across replays ([`read_once`]).
 		Special::Commands => {
 			let hashed = |ex: &mut Expander<'_, '_>| -> X<Option<BString>> {
 				Ok(match state::record(ex.cx.store, ex.vp, Key::CmdHash(key.as_bstr()))? {
@@ -1320,14 +1329,17 @@ pub fn get_elem(ex: &mut Expander<'_, '_>, sp: Special, key: &[u8]) -> X<Option<
 					_ => None,
 				})
 			};
-			if let Some(path) = hashed(ex)? {
-				return Ok(Some(path));
-			}
-			if !state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Hashlistall)? {
-				return Ok(None);
-			}
-			fill_cmdnamtab(ex)?;
-			hashed(ex)
+			let path = read_once(ex, |ex| {
+				if let Some(path) = hashed(ex)? {
+					return Ok(vec![path]);
+				}
+				if !state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, ZshOpt::Hashlistall)? {
+					return Ok(Vec::new());
+				}
+				fill_cmdnamtab(ex)?;
+				Ok(hashed(ex)?.into_iter().collect())
+			})?;
+			Ok(path.into_iter().next())
 		},
 		// zsh/parameter's `getpmhistory`: any event, the latest too.
 		Special::History => Ok(crate::bash::vm::builtins::history::zsh::history_elem(
@@ -1417,6 +1429,69 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 	out
 }
 
+/// A read of the command table, or of another table that may log
+/// file-system answers before it answers, made once across the replays of
+/// the expansion: `read`'s words. A read of `$commands` that fills the table
+/// first logs a listing of each `$PATH` directory ([`fill_cmdnamtab`]), and
+/// `=cmd` logs its `$PATH` search when `cmd` is not hashed. A later pass can
+/// find the table changed by the first (filled, `cmd` hashed) and would then
+/// read none of those answers, so the next step read one in place of its
+/// own.
+///
+/// The first pass marks the read's start in the log
+/// ([`Atom::Read`](crate::bash::vm::proc::Atom::Read)); a
+/// pass that parks inside the read leaves the mark and the answers, and
+/// the replay reads them again. Once the read is done, the mark holds its
+/// words and the number of answers after it, which stay in the log: every
+/// position keeps its atom, so a probe asked later at another position is
+/// asked again (a directory listed after a file was made in it). A later
+/// pass takes the words and moves past the answers. Before that, it runs
+/// the read again over those answers alone, for what it leaves in the
+/// table: something since may have emptied it (the next pass puts `$PATH`
+/// back, which empties the table), and zsh keeps what the read filled. A
+/// read that would then ask for more than it asked the first time is left
+/// there, changing nothing. An expansion that keeps no log reads at once.
+///
+/// # Errors
+/// Whatever `read` returns.
+pub(super) fn read_once(
+	ex: &mut Expander<'_, '_>,
+	read: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<BString>>,
+) -> X<Vec<BString>> {
+	use crate::bash::vm::proc::Atom;
+	if !ex.record {
+		return read(ex);
+	}
+	let at = ex.cursor;
+	match ex.log.get(at) {
+		Some(Atom::Read { words: Some(words), len }) => {
+			let words = words.clone();
+			let len = usize::try_from(*len).unwrap_or(usize::MAX);
+			let end = (at + 1).saturating_add(len).min(ex.log.len());
+			let rest = ex.log.split_off(end);
+			ex.cursor = at + 1;
+			let again = read(ex);
+			ex.log.truncate(end);
+			ex.log.extend(rest);
+			ex.cursor = end;
+			return match again {
+				Ok(_) | Err(Stop::Probe(_)) => Ok(words),
+				Err(e) => Err(e),
+			};
+		},
+		Some(Atom::Read { words: None, .. }) => ex.cursor += 1,
+		Some(_) => return read(ex),
+		None => {
+			ex.log.push(Atom::Read { words: None, len: 0 });
+			ex.cursor += 1;
+		},
+	}
+	let words = read(ex)?;
+	let len = u32::try_from(ex.cursor - (at + 1)).unwrap_or(u32::MAX);
+	ex.log[at] = Atom::Read { words: Some(words.clone()), len };
+	Ok(words)
+}
+
 /// zsh `fillcmdnamtable` (`hashdir` of each directory of `$path` not
 /// checked yet): every entry of every absolute directory of `$PATH`
 /// (only executable plain files under `HASH_EXECUTABLES_ONLY`) not in the
@@ -1424,7 +1499,9 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 /// Done once per `PATH` until the table is emptied
 /// ([`MiscKey::ZshPathChecked`]); directories are listed through the
 /// replay log. New entries are committed only after all probes finish,
-/// so a replay consumes the same answers in the same order.
+/// so a replay consumes the same answers in the same order. An expansion
+/// reads the table through [`read_once`]: a replay that found the table
+/// filled would skip the listings.
 ///
 /// # Errors
 /// A parked probe, a store failure.

@@ -290,7 +290,7 @@ describe("IndexedSessionStorage.drain of one path", () => {
 
 	it("a session's flush returns while another session of the store has an append on the wire", async () => {
 		// If this regresses, a session's flush waits until no session of the store has a write in flight. A
-		// compaction awaits one (its entry patch flushes): on 2026-12-28 the LEGION daemon's compaction waited 48
+		// compaction awaits one (its entry patch flushes): on 2026-12-28 a compaction on a busy host waited 48
 		// minutes for that moment among about 70 sessions writing to one SQL store.
 		const { backend, storage } = await indexedStore();
 		const child = await SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {

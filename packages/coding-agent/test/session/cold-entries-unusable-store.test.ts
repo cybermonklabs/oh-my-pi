@@ -276,7 +276,7 @@ describe("a resume and a running session work when the older-entry store cannot 
 	// On a shared host another account can make the store directory first; entries must not go where
 	// it can read them, and a long session must not hold every older body whole instead.
 	it.skipIf(!HAS_POSIX_OWNERS)(
-		"keeps the older bodies compressed in memory and the session working when the store directory lets other accounts in",
+		"keeps cooling older entries into a second private directory when the usual one lets other accounts in",
 		async () => {
 			using dir = TempDir.createSync("@omp-cold-unusable-");
 			using tmp = TempDir.createSync("@omp-cold-unusable-tmp-");
@@ -287,7 +287,11 @@ describe("a resume and a running session work when the older-entry store cannot 
 			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
 
 			const manager = await open(file);
-			expect(manager.coldStoreStats()).toMatchObject({ coldEntries: 2, storeInMemory: true });
+			expect(manager.coldStoreStats()).toMatchObject({
+				coldEntries: 2,
+				storeInMemory: false,
+				storeBacking: "fallback",
+			});
 			expect(readEntries(manager)).toEqual(await entriesInFile(file));
 			const u3 = manager.appendMessage(user(`u3 ${BODY}`));
 			manager.appendCompaction(`c2 ${BODY}`, undefined, u3, 2000);
@@ -296,7 +300,11 @@ describe("a resume and a running session work when the older-entry store cannot 
 				"user",
 			]);
 			// `u1` to `a2`, before the new cut at `u3`.
-			expect(manager.coldStoreStats()).toMatchObject({ coldEntries: 5, storeInMemory: true });
+			expect(manager.coldStoreStats()).toMatchObject({
+				coldEntries: 5,
+				storeInMemory: false,
+				storeBacking: "fallback",
+			});
 			expect(fs.readdirSync(coldDir)).toEqual([]);
 			await manager.close();
 		},

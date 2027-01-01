@@ -11,9 +11,16 @@
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
 //! bytes happen to be read. The slow-consumer and no-deadline tests off
 //! Linux, the drain-stall test and the close tests at the end are the
-//! exceptions (see there).
+//! exceptions (see there). The abort tests start their times where the
+//! script has written its output (`written`).
 
 use super::*;
+use crate::{
+	cancel::Deadline,
+	commands::{
+		SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
+	},
+};
 
 /// Ten lines of seven bytes each.
 const TEN_LINES: &str = "for i in 0 1 2 3 4 5 6 7 8 9; do echo chunk$i; done";
@@ -24,6 +31,90 @@ const DEADLINE: Duration = Duration::from_millis(1500);
 
 fn deadline() -> CancelToken {
 	CancelToken::with_timeout(Some(DEADLINE))
+}
+
+/// The configured deadlines of the abort tests: none, one that does not
+/// pass, and one that passes before the abort.
+const ABORT_TIMEOUTS: [Option<Duration>; 3] = [None, Some(Duration::from_secs(60)), Some(DEADLINE)];
+
+/// The command `written`, which a test provides and its script ends with: at
+/// its call all the script wrote is in the run's pipe.
+///
+/// The paused clock does not wait for the thread that writes a run's output
+/// on macOS and Windows (`sys::fs::BlockingWriter`), so while the script
+/// writes, the clock can move to any timer that is set. The times of a test
+/// whose script writes therefore start at this call.
+struct Written {
+	deadline:  Option<Arc<Deadline>>,
+	called:    CancellationToken,
+	/// The machine's time of the call.
+	called_at: Arc<std::sync::OnceLock<std::time::Instant>>,
+}
+
+impl SessionCommandHandler for Written {
+	fn call(&self, _request: SessionCommandRequest) -> SessionCommandFuture {
+		let _ = self.called_at.set(std::time::Instant::now());
+		if let Some(deadline) = &self.deadline {
+			deadline.resume();
+		}
+		self.called.cancel();
+		Box::pin(async {
+			Ok::<_, String>(SessionCommandResult {
+				stdout:    String::new(),
+				stderr:    String::new(),
+				exit_code: 0,
+			})
+		})
+	}
+}
+
+/// What [`from_written`] gives one run.
+struct FromWritten {
+	/// The command `written`.
+	commands:  SessionCommands,
+	/// The run's token, whose `timeout` starts at the call of `written`.
+	cancel:    CancelToken,
+	/// Cancelled at that call.
+	called:    CancellationToken,
+	/// The machine's time of that call, once made.
+	called_at: Arc<std::sync::OnceLock<std::time::Instant>>,
+}
+
+/// `written` for one run whose deadline, if any, is `timeout`.
+fn from_written(timeout: Option<Duration>) -> FromWritten {
+	let deadline = timeout.map(|timeout| Arc::new(Deadline::new(timeout)));
+	if let Some(deadline) = &deadline {
+		deadline.pause();
+	}
+	let called = CancellationToken::new();
+	let called_at = Arc::new(std::sync::OnceLock::new());
+	let handler = Written {
+		deadline:  deadline.clone(),
+		called:    called.clone(),
+		called_at: Arc::clone(&called_at),
+	};
+	FromWritten {
+		commands: SessionCommands::new(["written".to_owned()], Arc::new(handler)),
+		cancel: CancelToken::with_deadline(deadline),
+		called,
+		called_at,
+	}
+}
+
+/// What `run` gives, within `limit` of the call that cancels `written`.
+async fn within<T>(
+	limit: Duration,
+	written: &CancellationToken,
+	run: impl Future<Output = T>,
+) -> T {
+	let late = async {
+		written.cancelled().await;
+		time::sleep(limit).await;
+	};
+	tokio::select! {
+		given = run => given,
+		() = late => panic!("the run did not end within {limit:?} of its output"),
+	}
 }
 
 /// Reads of this thread's output pipes take one line each while it lives.
@@ -269,81 +360,194 @@ async fn a_no_deadline_drain_waits_at_its_consumers_pace_without_a_stall_bound()
 }
 
 /// An abort's reader grace is a total bound, not an inactivity timeout,
-/// with no configured deadline or before or after one has passed.
+/// with no configured deadline or before or after one has passed. Its
+/// times start where the script has written its ten lines (`written`).
 #[tokio::test(start_paused = true)]
 async fn an_explicit_abort_bounds_a_progressing_drain() {
-	for timeout in [None, Some(Duration::from_secs(60)), Some(DEADLINE)] {
-		let _lines = OneReadPerLine::new();
-		let (tx, rx) = flume::bounded::<String>(0);
-		let consumer = slow_consumer(rx);
-		let mut cancel = CancelToken::with_timeout(timeout);
-		let abort = cancel.emplace_abort_token();
-		let shell = Shell::new(None);
-		let started = time::Instant::now();
-		let run = shell.run(
-			ShellRunOptions { command: TEN_LINES.into(), ..Default::default() },
-			Some(tx),
-			cancel,
-		);
-		let aborting = async {
+	for timeout in ABORT_TIMEOUTS {
+		abort_bounds_a_progressing_drain(timeout).await;
+	}
+}
+
+/// One case of [`an_explicit_abort_bounds_a_progressing_drain`], with the
+/// deadline `timeout`. Returns the machine's time of the call of `written`.
+async fn abort_bounds_a_progressing_drain(timeout: Option<Duration>) -> std::time::Instant {
+	let _lines = OneReadPerLine::new();
+	let (tx, rx) = flume::bounded::<String>(0);
+	let FromWritten { commands, mut cancel, called, called_at } = from_written(timeout);
+	let abort = cancel.emplace_abort_token();
+	let shell = Shell::new(None);
+	let run = shell.run(
+		ShellRunOptions {
+			command: format!("{TEN_LINES}; written"),
+			commands: Some(commands),
+			..Default::default()
+		},
+		Some(tx),
+		cancel,
+	);
+	let aborting = tokio::spawn({
+		let called = called.clone();
+		async move {
+			called.cancelled().await;
+			let started = time::Instant::now();
+			let consumer = slow_consumer(rx);
 			time::sleep(Duration::from_secs(2)).await;
 			abort.abort(AbortReason::Signal);
-		};
-		let (result, ()) = tokio::join!(time::timeout(Duration::from_secs(60), run), aborting);
-		let result = result
-			.expect("explicit abort bounds progress")
-			.expect("run");
-		let ran = started.elapsed();
-		assert_eq!((result.exit_code, result.cancelled, result.timed_out), (None, true, false));
-		assert!(result.incomplete);
-		assert!(!result.output_dropped, "explicit cancellation is not a deadline stall");
-		assert!(
-			ran <= Duration::from_secs(2) + CANCEL_RUN_GRACE + Duration::from_millis(250),
-			"progress extended abort shutdown to {ran:?}"
-		);
-		let taken = consumer.await.expect("consumer");
-		assert!(taken.len() >= 2 && taken.len() < 10, "expected progress followed by a cut");
-		assert_eq!(taken, ten_chunks()[..taken.len()]);
-	}
+			(started, consumer)
+		}
+	});
+	let result = within(Duration::from_secs(60), &called, run)
+		.await
+		.expect("run");
+	let ended = time::Instant::now();
+	assert_eq!(
+		(result.exit_code, result.cancelled, result.timed_out),
+		(None, true, false),
+		"deadline {timeout:?}"
+	);
+	assert!(result.incomplete, "deadline {timeout:?}: the cut output reads as complete");
+	assert!(
+		!result.output_dropped,
+		"deadline {timeout:?}: explicit cancellation is not a deadline stall"
+	);
+	let (started, consumer) = aborting.await.expect("abort");
+	let ran = ended - started;
+	assert!(
+		ran <= Duration::from_secs(2) + CANCEL_RUN_GRACE + Duration::from_millis(250),
+		"deadline {timeout:?}: progress extended abort shutdown to {ran:?}"
+	);
+	let taken = consumer.await.expect("consumer");
+	assert!(
+		taken.len() >= 2 && taken.len() < 10,
+		"deadline {timeout:?}: expected progress followed by a cut, {} chunks taken",
+		taken.len()
+	);
+	assert_eq!(taken, ten_chunks()[..taken.len()]);
+	*called_at.get().expect("the script called written")
 }
 
 /// An explicit abort bounds a stalled drain with no deadline and before or
 /// after a configured deadline. Its lost output is incomplete, not a
 /// past-deadline stall drop, and clean cancellation keeps the session usable.
+/// Its times start where the script has written its line (`written`).
 #[tokio::test(start_paused = true)]
 async fn an_explicit_abort_bounds_the_drain_and_keeps_its_session() {
-	for timeout in [None, Some(Duration::from_secs(60)), Some(DEADLINE)] {
-		let shell = Shell::new(None);
-		let mut cancel = CancelToken::with_timeout(timeout);
-		let abort = cancel.emplace_abort_token();
-		let (tx, _unread) = flume::bounded::<String>(0);
-		let run = shell.run(
-			ShellRunOptions { command: "saved=kept; echo parked".into(), ..Default::default() },
-			Some(tx),
-			cancel,
-		);
-		let aborting = async {
+	for timeout in ABORT_TIMEOUTS {
+		abort_bounds_the_drain_and_keeps_its_session(timeout).await;
+	}
+}
+
+/// One case of [`an_explicit_abort_bounds_the_drain_and_keeps_its_session`],
+/// with the deadline `timeout`. Returns the machine's time of the call of
+/// `written`.
+async fn abort_bounds_the_drain_and_keeps_its_session(
+	timeout: Option<Duration>,
+) -> std::time::Instant {
+	let shell = Shell::new(None);
+	let FromWritten { commands, mut cancel, called, called_at } = from_written(timeout);
+	let abort = cancel.emplace_abort_token();
+	let (tx, _unread) = flume::bounded::<String>(0);
+	let run = shell.run(
+		ShellRunOptions {
+			command: "saved=kept; echo parked; written".into(),
+			commands: Some(commands),
+			..Default::default()
+		},
+		Some(tx),
+		cancel,
+	);
+	tokio::spawn({
+		let called = called.clone();
+		async move {
+			called.cancelled().await;
 			time::sleep(Duration::from_secs(2)).await;
 			abort.abort(AbortReason::Signal);
-		};
-		let (result, ()) = tokio::join!(time::timeout(Duration::from_secs(10), run), aborting);
-		let result = result
-			.expect("explicit abort bounds the drain")
-			.expect("run");
-		assert!(result.cancelled);
-		assert!(!result.timed_out);
-		assert!(result.incomplete);
-		assert!(!result.output_dropped);
-		let next = shell
-			.run(
-				ShellRunOptions { command: "test \"$saved\" = kept".into(), ..Default::default() },
-				None,
-				CancelToken::default(),
-			)
-			.await
-			.expect("next run");
-		assert_eq!(next.exit_code, Some(0), "clean cancellation discarded the session");
+		}
+	});
+	let result = within(Duration::from_secs(10), &called, run)
+		.await
+		.expect("run");
+	assert_eq!((result.cancelled, result.timed_out), (true, false), "deadline {timeout:?}");
+	assert!(result.incomplete, "deadline {timeout:?}: the cut output reads as complete");
+	assert!(!result.output_dropped, "deadline {timeout:?}");
+	let next = shell
+		.run(
+			ShellRunOptions { command: "test \"$saved\" = kept".into(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.expect("next run");
+	assert_eq!(
+		next.exit_code,
+		Some(0),
+		"deadline {timeout:?}: clean cancellation discarded the session"
+	);
+	*called_at.get().expect("the script called written")
+}
+
+/// How long the held-write tests hold the writer threads, of the machine's
+/// time.
+#[cfg(target_os = "linux")]
+const HELD: Duration = Duration::from_millis(200);
+
+/// Runs `case` for each of [`ABORT_TIMEOUTS`] on a paused runtime with the
+/// writer threads held for [`HELD`] from the run's start: the macOS and
+/// Windows case, where the paused clock moves on to any timer that is set
+/// while the script's output waits for its writer thread. The script's call
+/// of `written` must come after the hold ended; otherwise its output never
+/// waited for the hold, and the case tested nothing.
+#[cfg(target_os = "linux")]
+fn after_a_held_write<F: Future<Output = std::time::Instant>>(
+	case: impl Fn(Option<Duration>) -> F,
+) {
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.start_paused(true)
+		.build()
+		.expect("a paused runtime");
+	for timeout in ABORT_TIMEOUTS {
+		let held = crate::sys::hold_writers();
+		let release = std::thread::spawn(move || {
+			std::thread::sleep(HELD);
+			let released = std::time::Instant::now();
+			drop(held);
+			released
+		});
+		let called = runtime.block_on(case(timeout));
+		let released = release.join().expect("the writers' release");
+		assert!(
+			called >= released,
+			"deadline {timeout:?}: the script's output did not wait for the held writer thread"
+		);
 	}
+}
+
+/// [`an_explicit_abort_bounds_a_progressing_drain`] on the writer-thread
+/// route, Darwin's only one, forced on Linux in a child process, with the
+/// writer thread held while the script writes.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_abort_bounds_a_progressing_drain_after_a_held_write() {
+	crate::sys::in_blocking_writer_process(
+		concat!(module_path!(), "::an_explicit_abort_bounds_a_progressing_drain_after_a_held_write"),
+		|| after_a_held_write(abort_bounds_a_progressing_drain),
+	);
+}
+
+/// [`an_explicit_abort_bounds_the_drain_and_keeps_its_session`] on the
+/// writer-thread route, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_abort_bounds_the_drain_and_keeps_its_session_after_a_held_write() {
+	crate::sys::in_blocking_writer_process(
+		concat!(
+			module_path!(),
+			"::an_explicit_abort_bounds_the_drain_and_keeps_its_session_after_a_held_write"
+		),
+		|| after_a_held_write(abort_bounds_the_drain_and_keeps_its_session),
+	);
 }
 
 /// A command still running at the deadline times out. Unix only: on

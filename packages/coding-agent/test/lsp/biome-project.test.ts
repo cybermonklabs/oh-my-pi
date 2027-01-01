@@ -35,7 +35,7 @@ describe("Biome report validation", () => {
 		{ output: "{}", code: 0, reason: /diagnostics array/ },
 		{ output: '{"diagnostics":[]}', code: 1, reason: /without target lint findings/ },
 		{ output: '{"diagnostics":[]}', code: 7, reason: /code 7/ },
-		{ output: '{"diagnostics":[]}', code: null, reason: /code null/ },
+		{ output: '{"diagnostics":[]}', code: -1, reason: /code -1/ },
 		{
 			output: '{"diagnostics":[{"message":"schema drift","severity":"error"}]}',
 			code: 0,
@@ -54,7 +54,6 @@ describe("Biome report validation", () => {
 			stdout: output,
 			stderr: "native diagnostic attempt",
 			exitCode: code,
-			ok: code === 0,
 		});
 		const client = new BiomeClient(config(), root);
 		owned.push(client);
@@ -65,7 +64,7 @@ describe("Biome report validation", () => {
 		const target = path.join(root, "target.ts");
 		await Bun.write(target, "export const value = 1;\n");
 		const run = vi.spyOn(biomeProcess, "runBiome");
-		run.mockResolvedValueOnce({ stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0, ok: true });
+		run.mockResolvedValueOnce({ stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0 });
 		const client = new BiomeClient(config(), root);
 		owned.push(client);
 		expect(await client.lint(target)).toEqual([]);
@@ -82,7 +81,6 @@ describe("Biome report validation", () => {
 			}),
 			stderr: "",
 			exitCode: 1,
-			ok: false,
 		});
 		expect(await client.lint(target)).toEqual([
 			{
@@ -120,7 +118,7 @@ describe("Biome applicable project and source policy", () => {
 		const seen: string[] = [];
 		vi.spyOn(biomeProcess, "runBiome").mockImplementation(async (_args, cwd) => {
 			seen.push(cwd);
-			return { stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0, ok: true };
+			return { stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0 };
 		});
 		try {
 			await cwdOf(target);
@@ -159,7 +157,6 @@ describe("Biome applicable project and source policy", () => {
 				stdout: '{"diagnostics":[]}',
 				stderr: "",
 				exitCode: 0,
-				ok: true,
 			});
 			try {
 				await allowed.client.lint(inSession);

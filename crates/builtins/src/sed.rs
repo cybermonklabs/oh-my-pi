@@ -11911,7 +11911,6 @@ mod tests {
 		let (code, capture) = crate::host::run_util::<Sed>(&["-i", "1,3q", "file"], "", dir.path());
 		let kept = std::fs::read_to_string(dir.path().join("file")).unwrap();
 		let err = capture.err();
-		println!("row a: exit {code} file {kept:?} stderr {err:?}");
 		assert_eq!((code, kept.as_str()), (1, "1\n2\n3\n"), "{err}");
 		assert!(err.contains("command only uses one address"), "{err}");
 	}
@@ -11931,12 +11930,11 @@ mod tests {
 			.iter()
 			.map(|name| std::fs::read_to_string(dir.path().join(name)).unwrap())
 			.collect();
-		println!(
-			"row b: exit {code} files {after:?} stdout {:?} stderr {:?}",
-			capture.out(),
-			capture.err()
+		assert_eq!(
+			(code, capture.out().as_str(), capture.err().as_str()),
+			(0, "", ""),
+			"files {after:?}"
 		);
-		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "", ""));
 		assert_eq!(after, ["", "", ""]);
 	}
 
@@ -12167,16 +12165,14 @@ mod tests {
 				err.contains(stderr)
 			};
 			let ok = got_code == code && capture.out() == stdout && got == want && err_ok;
-			println!(
-				"{} {name}: {args:?} exit {got_code} stdout {:?} files {got:?} stderr {err:?}",
-				if ok { "PASS" } else { "FAIL" },
-				capture.out(),
-			);
 			if !ok {
-				failed.push(name);
+				failed.push(format!(
+					"{name}: {args:?} exit {got_code} stdout {:?} files {got:?} stderr {err:?}",
+					capture.out(),
+				));
 			}
 		}
-		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:?}");
+		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:#?}");
 	}
 
 	#[cfg(unix)]
@@ -12200,12 +12196,12 @@ mod tests {
 		let mut left = String::new();
 		rest.read_to_string(&mut left).unwrap();
 		let out = capture.out();
-		let ok = (code, out.as_str(), left.as_str()) == (0, "a\nb\n", "c\n");
-		println!(
-			"{} -u leaves unread pipe input: exit {code} stdout {out:?} left in the pipe {left:?}",
-			if ok { "PASS" } else { "FAIL" },
+		assert_eq!(
+			(code, out.as_str(), left.as_str()),
+			(0, "a\nb\n", "c\n"),
+			"-u leaves unread pipe input (exit, stdout, what is left in the pipe); stderr {}",
+			capture.err()
 		);
-		assert!(ok, "{}", capture.err());
 	}
 
 	#[test]
@@ -12324,18 +12320,14 @@ mod tests {
 			let want: Vec<&[u8]> = after.iter().map(|(_, content)| *content).collect();
 			let (out, err) = (capture.stdout(), capture.err());
 			let ok = code == 0 && out == stdout && got == want && err.is_empty();
-			println!(
-				"{} {name}: {args:?} exit {code} stdout \"{}\" files {:?} stderr {err:?}",
-				if ok { "PASS" } else { "FAIL" },
-				out.escape_ascii(),
-				got.iter()
-					.map(|g| g.escape_ascii().to_string())
-					.collect::<Vec<_>>(),
-			);
 			if !ok {
-				failed.push(name);
+				failed.push(format!(
+					"{name}: {args:?} exit {code} stdout \"{}\" files {:?} stderr {err:?}",
+					out.escape_ascii(),
+					got.iter().map(|g| g.escape_ascii().to_string()).collect::<Vec<_>>(),
+				));
 			}
 		}
-		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:?}");
+		assert!(failed.is_empty(), "rows that differ from GNU sed 4.9: {failed:#?}");
 	}
 }

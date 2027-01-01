@@ -2752,7 +2752,9 @@ mod unix {
 			{
 				// No other test's process spawn is under way while the writer is
 				// open (`crate::tests::SPAWNS`): a child that holds a copy of it
-				// until its `exec` would end the open on Linux too.
+				// until its `exec` would end the open on Linux too, as would a
+				// drop's copy of the descriptor table made meanwhile, which is
+				// closed before the open (`fifo_seam::wait_for_table_copies`).
 				let _no_spawn = crate::tests::SPAWNS.read();
 				let mut writer = std::fs::OpenOptions::new()
 					.write(true)
@@ -2760,6 +2762,8 @@ mod unix {
 					.open(&fifo)
 					.unwrap();
 				writer.write_all(b"ab").unwrap();
+				drop(writer);
+				crate::fs::fifo_seam::wait_for_table_copies();
 			}
 			let token = tokio_util::sync::CancellationToken::new();
 			let fs = Fs::native().with_cancellation(token.clone());

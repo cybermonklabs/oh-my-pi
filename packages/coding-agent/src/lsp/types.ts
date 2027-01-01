@@ -276,8 +276,8 @@ export interface Hover {
  */
 export interface LinterClient {
 	/**
-	 * Format file content. Returns formatted content. An abort of `signal` ends the run and rejects without writing
-	 * the file: the caller that aborted owns the file's content from then on, and puts it back once this settles.
+	 * Format `content` as the file at `filePath`. Returns the formatted content and writes nothing: the caller commits
+	 * it. An abort of `signal` ends the run and rejects.
 	 */
 	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
@@ -341,8 +341,9 @@ export interface ServerConfig {
 	isLinter?: boolean;
 	/**
 	 * Advertise `workspace/didChangeWatchedFiles` dynamic registration, so the
-	 * server hands file watching to omp instead of running its own watcher.
-	 * On unless `false`.
+	 * server can hand file watching to omp instead of running its own watcher.
+	 * On unless `false`, which also leaves omp's watcher off. A reused shared
+	 * server keeps the setting it was started with.
 	 */
 	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
@@ -466,7 +467,10 @@ export interface LspClient {
 	idleClosedFiles?: Map<string, number>;
 	pendingRequests: Map<number | string, PendingRequest>;
 	isReading: boolean;
-	/** rust-analyzer only: the crate manifests present at initialize ({@link listCargoManifests}). */
+	/**
+	 * rust-analyzer only: the crate manifests present when this client initialized
+	 * ({@link listCargoManifests}), not when a shared server it reuses started.
+	 */
 	cargoManifests?: Promise<string | undefined>;
 	/** Lifecycle state: "connecting" until initialize completes, then "ready"; "error" on init failure or reader death. */
 	status: "connecting" | "ready" | "error";

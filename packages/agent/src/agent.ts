@@ -1209,11 +1209,11 @@ export class Agent {
 	}
 
 	/**
-	 * Tokenizer for the active model. The instance is replaced whenever the
-	 * active model's encoding, image or thinking-replay pricing, or
-	 * replayed-reasoning reader changes (see {@link setModel}), or its Responses
-	 * session turns cold or warm, so callers must not cache it across model
-	 * switches or requests.
+	 * Tokenizer for the active model. The instance is replaced whenever what it
+	 * counts changes ({@link Tokenizer.countingKey}: the active model's identity,
+	 * encoding, image or thinking-replay pricing or replayed-reasoning reader,
+	 * see {@link setModel}), or its Responses session turns cold or warm, so
+	 * callers must not cache it across model switches or requests.
 	 */
 	get tokenizer(): Tokenizer {
 		// The provider warms or closes a session inside a request, so the replay
@@ -1228,10 +1228,9 @@ export class Agent {
 	}
 
 	/**
-	 * Swap the tokenizer only when the encoding, image or thinking-replay
-	 * pricing, replayed-reasoning reader or native-history replay state
-	 * actually changes, so the warm
-	 * per-message memo survives same-pricing model switches.
+	 * Swap the tokenizer only when what it counts actually changes
+	 * ({@link Tokenizer.countsAlike}), so the warm per-message memo survives a
+	 * switch to a copy of the same model that counts alike.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
 		const options = { nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) };

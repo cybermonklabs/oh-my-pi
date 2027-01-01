@@ -113,9 +113,14 @@ export class IrcBridge {
 		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
 	}
 
+	/** Whether a wake is parked for a turn of its own after the run or contract that parked it. */
+	hasDeferredWakes(): boolean {
+		return this.#deferredWakes.length > 0;
+	}
+
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
-		return this.hasWakeable() || this.#deferredWakes.length > 0;
+		return this.hasWakeable() || this.hasDeferredWakes();
 	}
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
@@ -384,9 +389,14 @@ export class IrcBridge {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 	}
 
-	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
-	flushPending(): void {
+	/**
+	 * Persists queued IRC records that missed their step-boundary injection, idle wakes included. `keep` takes, in
+	 * order, each record it answers true for: a disposing session's completed background results, which it writes
+	 * itself so their receipts settle.
+	 */
+	flushPending(keep?: (record: AgentMessage) => boolean): void {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
+			if (keep?.(record)) continue;
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
 			commitRecordReceipts([record]);

@@ -3,8 +3,7 @@
  * Runs `swiftlint lint --reporter json` and converts violations to LSP diagnostics.
  */
 import type { Diagnostic, LinterClient, ServerConfig } from "../../lsp/types";
-import { linterBoundError, runLinterCli } from "./biome-client";
-import type { LinterCliLimits } from "./biome-process";
+import { type LinterCliLimits, linterBoundError, linterUnverifiedError, runLinterCli } from "./biome-process";
 
 /** Shape of a single violation from `swiftlint lint --reporter json`. */
 interface SwiftLintViolation {
@@ -42,6 +41,7 @@ export class SwiftLintClient implements LinterClient {
 			budgetMs,
 		});
 		if (result.exceeded) throw linterBoundError("SwiftLint", result.exceeded);
+		if (result.unverified) throw linterUnverifiedError("SwiftLint", result.unverified);
 		// swiftlint exits non-zero when violations are found; only empty stdout is a failure.
 		const { stdout } = result;
 		if (!stdout) return [];

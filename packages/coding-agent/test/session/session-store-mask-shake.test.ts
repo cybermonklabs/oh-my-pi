@@ -375,6 +375,8 @@ describe("a border of a shaken passage inside a secret", () => {
 	it("counts in a later session only what the passages it reads shortened saved", async () => {
 		await using store = await STORES[0]!.open();
 		const PROMPT = 10_000;
+		// The reply's answer, which the meter counts on top of its prompt: "ok", at the one output token it reports.
+		const ANSWER = 1;
 		/** The context meter of a session over `manager`, less the message `unsent` after the last reply. */
 		const meter = (manager: SessionManager, unsent: string) => {
 			const { session } = createTestSession({ sessionManager: manager });
@@ -428,9 +430,9 @@ describe("a border of a shaken passage inside a secret", () => {
 			await shake([blockShaken(manager, second, 1)], 98, 392);
 			return { key, unsent, live: meter(manager, unsent) };
 		});
-		expect(made.live).toBe(PROMPT - 392);
+		expect(made.live).toBe(PROMPT + ANSWER - 392);
 		expect(textOf(seen(reopened, made.key))).toBe(NOTE);
-		expect(meter(reopened, made.unsent)).toBe(PROMPT - 196);
+		expect(meter(reopened, made.unsent)).toBe(PROMPT + ANSWER - 196);
 		const markers = reopened.buildSessionContext({ transcript: true }).messages.flatMap(message => {
 			const details = message.role === "custom" ? message.details : undefined;
 			return isIdleCompactionMarkerInfo(details) ? [[details.tokensFreed, details.tokensAfter]] : [];
@@ -547,4 +549,110 @@ describe("a shake of a masked text the store cuts or writes again", () => {
 		});
 		await reopened.close();
 	});
+});
+
+describe("a border of a shaken passage inside a held value of 64 characters", () => {
+	/** Made up for this test: 64 characters, no real token. */
+	const LONG = "Hb4tQw8ZpL2mXc6VnR0sKd7GyF3jUa9eTo5iWq1rBz8uYv2kNx4gMs6hPc0lJf7D";
+	const BLOCK = "log(1);\n".repeat(600);
+	const WORDS = ["KEEP A\n", "\nDO NOT DELETE THE DATABASE\n", "\nNOR THE BACKUP\n", "\nKEEP B"];
+
+	beforeEach(() => {
+		mask = maskOf({ SERVICE_API_KEY: LONG });
+	});
+
+	/** How many of the windows of 24 characters of `LONG` `text` holds: a count, so a failure prints no part of it. */
+	function heldWindows(text: string): number {
+		let count = 0;
+		for (let at = 0; at + 24 <= LONG.length; at++) {
+			if (text.includes(LONG.slice(at, at + 24))) count++;
+		}
+		return count;
+	}
+
+	async function bordered(text: string, spans: Array<[start: number, end: number]>, writeAgain = false) {
+		await using store = await STORES[0]!.open();
+		const { made, reopened, content } = await resumed(store, async manager => {
+			const id = AUTHORS.reply(manager, text);
+			await manager.appendShakeDelta(
+				shakePlanDelta(spans.map(([start, end], index) => shaken(passage(manager, id, start, end), `<${index}>`))),
+			);
+			if (writeAgain) await manager.rewriteEntries();
+			return { id, live: textOf(seen(manager, id)) };
+		});
+		const stored = textOf(seen(reopened, made.id));
+		await reopened.close();
+		return { live: made.live, stored, windows: heldWindows(content) + heldWindows(stored) };
+	}
+
+	it.each([
+		{ inside: 9, stored: `lead <0>${MARKER} tail` },
+		{ inside: 32, stored: `lead ${MARKER}<0>${MARKER} tail` },
+		{ inside: 50, stored: `lead ${MARKER}<0> tail` },
+	])(
+		"stores a passage whose borders lie $inside characters into the value with no 24 characters of it",
+		async ({ inside, stored }) => {
+			expect(LONG).toHaveLength(64);
+			const text = `lead ${LONG} body ${"x".repeat(200)} ${LONG} tail`;
+			const last = text.lastIndexOf(LONG);
+			expect(await bordered(text, [[5 + inside, last + inside]])).toEqual({
+				live: `lead ${LONG.slice(0, inside)}<0>${LONG.slice(inside)} tail`,
+				stored,
+				windows: 0,
+			});
+		},
+	);
+
+	it("gives the marker to the first of two passages that meet 32 characters into the value", async () => {
+		const text = `lead ${"a".repeat(50)}${LONG}${"b".repeat(50)} tail`;
+		const at = text.indexOf(LONG) + 32;
+		expect(
+			await bordered(text, [
+				[5, at],
+				[at, text.length - 5],
+			]),
+		).toEqual({ live: "lead <0><1> tail", stored: "lead <0><1> tail", windows: 0 });
+	});
+
+	it("stores no 24 characters of the value when the store writes the shaken text again", async () => {
+		const text = `lead ${LONG} body ${"x".repeat(200)} tail`;
+		expect(await bordered(text, [[5 + 32, text.indexOf(" tail")]], true)).toEqual({
+			live: `lead ${LONG.slice(0, 32)}<0> tail`,
+			stored: `lead ${MARKER}<0> tail`,
+			windows: 0,
+		});
+	});
+
+	it.each([
+		{ inside: 9, placed: false },
+		{ inside: 32, placed: true },
+	])(
+		"shakes three passages in the order 0, 2, 1 from $inside characters into the value",
+		async ({ inside, placed }) => {
+			await using store = await STORES[0]!.open();
+			const text = WORDS.join(LONG + BLOCK);
+			const { made, reopened, content } = await resumed(store, async manager => {
+				const id = AUTHORS.user(manager, text);
+				for (const block of [0, 2, 1]) {
+					const now = textOf(seen(manager, id));
+					const start = now.indexOf(WORDS[block]!) + WORDS[block]!.length + inside;
+					const end = now.indexOf(WORDS[block + 1]!);
+					await manager.appendShakeDelta(shakePlanDelta([shaken(passage(manager, id, start, end), `<${block}>`)]));
+				}
+				return { id, live: textOf(seen(manager, id)) };
+			});
+			const stored = textOf(seen(reopened, made.id));
+			await reopened.close();
+			const [a, b, c, d] = WORDS;
+			const head = LONG.slice(0, inside);
+			const expected = placed
+				? `${a}${MARKER}<0>${b}${MARKER}<1>${c}${MARKER}<2>${d}`
+				: `${a}<0>${b}${MARKER}${BLOCK}${c}<2>${d}`;
+			expect({ live: made.live, stored, windows: heldWindows(content) + heldWindows(stored) }).toEqual({
+				live: `${a}${head}<0>${b}${head}<1>${c}${head}<2>${d}`,
+				stored: expected,
+				windows: 0,
+			});
+		},
+	);
 });

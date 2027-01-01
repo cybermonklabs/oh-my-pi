@@ -461,9 +461,13 @@ impl Exit {
 	/// signal, as zsh's and bash's do, so that its parent sees
 	/// `WIFSIGNALED`; else the status the process should exit with. Called
 	/// once [`main`] has returned: an embedded shell's runtime has its
-	/// dispositions back, and the signal's default action ends it.
+	/// dispositions back, and the signal's default action ends it. Either
+	/// way it first gives the repeats of the end of file of the shell's macOS
+	/// feeds up to a quarter of a second, as the process may end next
+	/// ([`crate::sys::settle_feed_ends`]).
 	#[must_use]
 	pub fn end(self) -> i32 {
+		crate::sys::settle_feed_ends();
 		#[cfg(unix)]
 		if let Some(death) = self.death {
 			die_of(death);

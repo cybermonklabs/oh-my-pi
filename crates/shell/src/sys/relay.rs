@@ -146,6 +146,8 @@ struct Relay {
 	/// The grace ended and the decoder released what it held: the drain no
 	/// longer waits on held bytes.
 	released: bool,
+	/// [`Self::drained`] is sizing the pipe: no read starts until it has.
+	counting: bool,
 }
 
 impl Relay {
@@ -164,6 +166,7 @@ impl Relay {
 			target: None,
 			grace: None,
 			released: false,
+			counting: false,
 		}
 	}
 
@@ -203,6 +206,11 @@ impl Relay {
 			self.sent = 0;
 			match self.phase {
 				Phase::Reading => {
+					if self.counting {
+						// The count at the exit ended the read in flight
+						// ([`Self::drained`]) and takes its completion.
+						return Poll::Pending;
+					}
 					let read = match &mut self.pipe {
 						Some(pipe) => std::task::ready!(pipe.poll_read(cx, &mut self.buf)),
 						None => Ok(0),
@@ -283,8 +291,22 @@ impl Relay {
 		if self.target.is_none() {
 			// Nothing but this relay reads the pipe, and this task polls it:
 			// what it read and what the pipe holds now are one snapshot. A
-			// pipe that cannot say is forwarded to its end.
-			let waiting = self.pipe.as_mut().map_or(Ok(0), OsPipe::available);
+			// pipe that cannot say is forwarded to its end. A Windows count
+			// first ends the read in flight, whose completion wakes this task;
+			// until the count is in the relay starts no read, which the count
+			// would have to end again.
+			let waiting = match self.pipe.as_mut().map(|pipe| pipe.poll_available(cx)) {
+				None => Ok(0),
+				Some(Poll::Ready(waiting)) => waiting,
+				Some(Poll::Pending) => {
+					self.counting = true;
+					return false;
+				},
+			};
+			if std::mem::take(&mut self.counting) {
+				// Reading goes on in the next poll.
+				cx.waker().wake_by_ref();
+			}
 			self.target = waiting.ok().map(|n| self.consumed + n as u64);
 		}
 		let Some(target) = self.target else {
@@ -510,7 +532,12 @@ impl Drop for Relayed {
 		let open: Vec<Relay> = self
 			.relays
 			.drain(..)
-			.filter_map(|mut r| r.poll(&mut now).is_pending().then_some(r))
+			.filter_map(|mut r| {
+				// No count waits any more: the read the count ended is taken
+				// by the relay's next read, which starts the one after it.
+				r.counting = false;
+				r.poll(&mut now).is_pending().then_some(r)
+			})
 			.collect();
 		if !open.is_empty() {
 			orphan::adopt(Forward(open));
@@ -1347,5 +1374,117 @@ mod refusal_tests {
 				drop(filler);
 			},
 		);
+	}
+}
+
+/// What a relay has forwarded when its program's exit is reported.
+#[cfg(test)]
+mod exit_tests {
+	use std::{
+		io::Write as _,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+		task::Wake,
+		time::{Duration, Instant},
+	};
+
+	use parking_lot::Mutex;
+
+	use super::*;
+
+	/// Records a wake and unparks the test thread.
+	struct Woken(AtomicBool, std::thread::Thread);
+
+	impl Wake for Woken {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::SeqCst);
+			self.1.unpark();
+		}
+	}
+
+	/// A sink that has each write out at once and keeps its bytes.
+	struct Recorded(Arc<Mutex<Vec<u8>>>);
+
+	impl crate::bash::File for Recorded {
+		fn poll_read(&mut self, _cx: &mut Context<'_>, _buf: &mut [u8]) -> Poll<io::Result<usize>> {
+			Poll::Ready(Ok(0))
+		}
+
+		fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+			self.0.lock().extend_from_slice(buf);
+			Poll::Ready(Ok(buf.len()))
+		}
+
+		fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_settle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, _pos: io::SeekFrom) -> io::Result<u64> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+
+		fn kind(&self) -> crate::bash::FileKind {
+			crate::bash::FileKind::Pipe
+		}
+
+		fn os_handle(&self) -> Option<OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> io::Result<Box<dyn crate::bash::File>> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	// Failure mode (Windows): the relay keeps a read in flight on the
+	// program's pipe, and the pipe hands the program's last chunk to that
+	// read as it is written; the read's status shows it only once the thread
+	// pool takes its completion. The relay sized what the pipe had carried at
+	// the exit by what a peek saw, which no longer had the chunk, so it
+	// reported the exit, and the next command ran, before the chunk was
+	// forwarded. Here the exit is asked about right after the write, before
+	// the relay is polled again, and the relay is polled only once its waker
+	// was woken, in the order its task polls it (the relay, then the exit).
+	// Whether the read's completion has come by the first ask is the thread
+	// pool's race, hence the rounds. A process the program left running
+	// holds the pipe open: the relay is drained only once the chunk is in its
+	// sink.
+	#[test]
+	fn a_relay_is_not_drained_before_the_chunk_its_read_in_flight_took() {
+		for round in 0..20 {
+			let (pipe, mut program) = os::pipe(false).unwrap();
+			let got = Arc::new(Mutex::new(Vec::new()));
+			let mut relay = Relay::new(pipe, None, End::File(Box::new(Recorded(Arc::clone(&got)))));
+			let woken = Arc::new(Woken(AtomicBool::new(false), std::thread::current()));
+			let waker = Waker::from(Arc::clone(&woken));
+			let mut cx = Context::from_waker(&waker);
+			// Nothing written yet: the relay waits in a read.
+			assert!(relay.poll(&mut cx).is_pending());
+			program.write_all(b"abc").unwrap();
+			while !relay.drained(&cx) {
+				let start = Instant::now();
+				while !woken.0.swap(false, Ordering::SeqCst) {
+					assert!(
+						start.elapsed() < Duration::from_secs(5),
+						"round {round}: the relay was not woken while it was not drained: {} bytes read",
+						relay.consumed
+					);
+					std::thread::park_timeout(Duration::from_millis(50));
+				}
+				let _ = relay.poll(&mut cx);
+			}
+			assert_eq!(
+				*got.lock(),
+				b"abc",
+				"round {round}: drained before the chunk its read in flight took was forwarded"
+			);
+			drop(program);
+		}
 	}
 }

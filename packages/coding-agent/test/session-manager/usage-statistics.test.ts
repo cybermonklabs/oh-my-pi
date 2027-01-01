@@ -1,9 +1,15 @@
 import { describe, expect, it } from "bun:test";
+import { heapStats } from "bun:jsc";
 import type { Usage } from "@oh-my-pi/pi-catalog/types";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { CURRENT_SESSION_VERSION, resolveSessionLeafId } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	CURRENT_SESSION_VERSION,
+	resolveSessionLeafId,
+	type SessionEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { MapEntryIndex } from "../helpers/map-entry-index";
 import { assistantMsg, userMsg } from "../utilities";
 
 const usage = (fields: Partial<Usage> & { total?: number }): Usage => {
@@ -357,5 +363,110 @@ describe("SessionManager usage statistics", () => {
 		expect(session.getAssistantCacheStatistics()).toEqual({ input: 0, cacheRead: 0, cacheWrite: 0 });
 		appendAssistant(session, usage({ input: 50, output: 5, cacheRead: 450, cacheWrite: 0, totalTokens: 505 }));
 		expect(session.getAssistantCacheStatistics()).toEqual({ input: 50, cacheRead: 450, cacheWrite: 0 });
+	});
+});
+
+/** The heap bytes per entry an index of `entries` keeps once full collections ran: the middle of three counts. */
+function indexBytesPerEntry(entries: readonly SessionEntry[]): number {
+	const once = (): number => {
+		Bun.gc(true);
+		const before = heapStats().heapSize;
+		const index = new SessionEntryIndex();
+		for (const entry of entries) index.insert(entry);
+		Bun.gc(true);
+		const bytes = heapStats().heapSize - before;
+		expect(index.leafId()).toBe(entries.at(-1)!.id);
+		return bytes / entries.length;
+	};
+	once();
+	return [once(), once(), once()].sort((a, b) => a - b)[1]!;
+}
+
+describe("the origins an entry index counts usage under", () => {
+	/** A session of `turns` assistant replies, each with its own usage. */
+	const replies = (turns: number): SessionManager => {
+		const session = SessionManager.inMemory();
+		for (let turn = 1; turn <= turns; turn++)
+			appendAssistant(session, usage({ input: turn, output: 1, total: turn / 100 }));
+		return session;
+	};
+	/** The totals the Map index counted for `entries`, inserted in order. */
+	const mapTotals = (entries: readonly SessionEntry[]) => {
+		const reference = new MapEntryIndex();
+		for (const entry of entries) reference.insert(entry);
+		return reference.usageSnapshot();
+	};
+
+	it("count 2,000 replies, a copy of them and an id inserted again as the Map index counted them", () => {
+		const session = replies(2_000);
+		const entries = session.getEntries();
+		expect(session.getUsageStatistics()).toEqual(mapTotals(entries));
+		expect(session.getUsageStatistics().input).toBe((2_000 * 2_001) / 2);
+
+		// A copy of the newest ten replies counts nothing: its origins were counted.
+		const before = session.getUsageStatistics();
+		session.branch(entries.at(-11)!.id);
+		session.appendEntryCopies(entries.slice(-10));
+		expect(session.getUsageStatistics()).toEqual(before);
+		expect(session.getUsageStatistics()).toEqual(mapTotals(session.getEntries()));
+
+		// An index given one of the replies again, and a copy of one, counts each origin once.
+		const index = new SessionEntryIndex();
+		const again = [...entries, entries[5]!, { ...entries[7]!, id: "copy-of-7", copyOf: entries[7]!.id }];
+		for (const entry of again) index.insert(entry);
+		expect(index.usageSnapshot()).toEqual(before);
+		expect(index.usageSnapshot()).toEqual(mapTotals(again));
+		index.recountUsage(again);
+		expect(index.usageSnapshot()).toEqual(before);
+	});
+
+	it("count a copy whose origin had no usage, and a string id after a number id that prints alike, as the Map index", () => {
+		const session = replies(3);
+		const [first, second] = session.getEntries();
+		if (first?.type !== "message") throw new Error("Expected a reply first");
+		// A reply read from a file can have no usage field.
+		const none = assistantMsg("none");
+		Reflect.deleteProperty(none, "usage");
+		const noUsage: SessionEntry = { ...first, id: "no-usage", message: none };
+		// The copy counts: its origin counted nothing.
+		const copied = [...session.getEntries(), noUsage, { ...second!, id: "copy-of-none", copyOf: "no-usage" }];
+		// A number id and then a string id that prints alike: two ids to the index, one origin to the count.
+		const alike = [...session.getEntries(), { ...second!, id: 7 as unknown as string }, { ...second!, id: "7" }];
+		for (const entries of [copied, alike]) {
+			const index = new SessionEntryIndex();
+			for (const entry of entries) index.insert(entry);
+			expect(index.usageSnapshot()).toEqual(mapTotals(entries));
+			index.recountUsage(entries);
+			expect(index.usageSnapshot()).toEqual(mapTotals(entries));
+		}
+	});
+
+	it("keep no record of origins for a session without copies or repeated ids, at 20,000 replies", () => {
+		// The same replies without usage: what an index of the first keeps beyond one of the second is kept for usage.
+		// A record of each counted origin keeps about 51 bytes per entry.
+		const entries = replies(20_000).getEntries();
+		const withoutUsage = entries.map(entry => {
+			if (entry.type !== "message") return entry;
+			const message = { ...entry.message };
+			Reflect.deleteProperty(message, "usage");
+			return { ...entry, message };
+		});
+		expect(indexBytesPerEntry(entries) - indexBytesPerEntry(withoutUsage)).toBeLessThan(10);
+	}, 60_000);
+});
+
+describe("usage counted again after an edit in place", () => {
+	it("counts the first of two replies an edit gave one origin, also where no two shared one before", () => {
+		const session = SessionManager.inMemory();
+		const first = session.appendMessage({ ...assistantMsg("first"), usage: usage({ output: 2, totalTokens: 2 }) });
+		const second = session.appendMessage({
+			...assistantMsg("second"),
+			usage: usage({ output: 11, totalTokens: 11 }),
+		});
+		expect(session.getUsageStatistics().output).toBe(13);
+		session.updateEntryBody(second, entry => {
+			entry.copyOf = first;
+		});
+		expect(session.getUsageStatistics().output).toBe(2);
 	});
 });

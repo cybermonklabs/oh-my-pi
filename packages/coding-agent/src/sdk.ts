@@ -1299,6 +1299,11 @@ export interface CreateAgentSessionOptions {
 	backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 	/** External host only: shell jobs with a finite `timeout` hold the run until they finish. Default: false. */
 	waitShellJobs?: boolean;
+	/**
+	 * External host only: the host runs the turns the agent starts after a run ends (an ACP client with
+	 * `agentTurns`). Background jobs then deliver as in an interactive host. Default: false.
+	 */
+	hostTakesAgentTurns?: boolean;
 	strictJobScope?: boolean;
 	/**
 	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
@@ -1629,7 +1634,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		modelRegistry: ctx.modelRegistry,
 		model: ctx.model,
 		isIdle: ctx.isIdle,
-		hasQueuedMessages: ctx.hasPendingMessages,
+		hasQueuedMessages: ctx.hasQueuedMessages,
 		abort: ctx.abort,
 		localProtocolOptions: ctx.localProtocolOptions,
 		// The call's own UI, not the extension's: plain RPC mode gives tools none.
@@ -3182,6 +3187,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
 			backgroundLifecycle: options.backgroundLifecycle ?? "externalHost",
 			waitShellJobs: options.waitShellJobs,
+			hostTakesAgentTurns: options.hostTakesAgentTurns,
 			strictJobScope:
 				options.strictJobScope ??
 				(isSubagentSession && (!options.parentAgentId || cfgTaskPendingJobs.get(settings) === "block")),
@@ -7588,7 +7594,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Broker-shared language servers (see lsp/mux/protocol.ts). The mode is
+		// Daemon-shared language servers (see lsp/mux/protocol.ts). The mode is
 		// process state read on every client cold start, so only a session that binds
 		// process state holds it, until disposed. A subagent or helper session (usually
 		// enableLsp=false) must not switch the parent's later cold starts to private

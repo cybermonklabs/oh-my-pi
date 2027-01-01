@@ -248,6 +248,7 @@ export interface AnthropicNativeCompactionOptions
 			| "providerSessionState"
 			| "maxInFlightRequests"
 			| "retryRateLimits"
+			| "maxHttpAttempts"
 			| "forceReasoningOff"
 			| "omitDemotedReasoning"
 		>,
@@ -299,6 +300,7 @@ export async function requestAnthropicNativeCompaction(
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
 			retryRateLimits: options.retryRateLimits,
+			maxHttpAttempts: options.maxHttpAttempts,
 			cursorRole: "fork",
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,

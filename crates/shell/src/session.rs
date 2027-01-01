@@ -1972,34 +1972,98 @@ mod tests {
 	}
 
 	/// A job that outlives the run that started it has all its output readable
-	/// once it settles, including that of a nested job it waited for.
+	/// once it settles, including that of a nested job it waited for, also one
+	/// that sent its output elsewhere before it exited: its pump ends then,
+	/// and a reap reads an ended pump as settled.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn settled_job_output_is_complete_after_its_run_ended() {
+		settled_job_output_is_complete(100).await;
+	}
+
+	/// The same with each pipe's writer thread late ([`on_late_writers`]):
+	/// what the nested job's pump passed on into the job's pipe is there
+	/// before the job's own flush counts that pipe.
+	#[test]
+	fn settled_job_output_is_complete_when_writes_lag() {
+		on_late_writers(
+			concat!(module_path!(), "::settled_job_output_is_complete_when_writes_lag"),
+			|| on_runtime(settled_job_output_is_complete(20)),
+		);
+	}
+
+	async fn settled_job_output_is_complete(rounds: u32) {
 		let dir = tempfile::tempdir().unwrap();
 		let mut s = session();
 		let u = s.units();
 		let rx = listener(&u);
 		let start = Instant::now();
-		for round in 0..100 {
-			let gate = dir.path().join(round.to_string());
-			let wait = format!("until [[ -e '{}' ]]; do sleep 0.001; done", gate.display());
-			let result =
-				capture(&mut s, observed(format!("({wait}; (seq 1 300) & seq 1 300; wait) &"))).await;
-			assert_eq!(result.outcome.units.len(), 1, "round {round}");
-			std::fs::write(&gate, []).unwrap();
-			let job = result.outcome.units[0].token;
-			let (token, ..) = settled(&rx).await;
-			assert_eq!(token, job, "round {round}");
-			let lines = u
-				.streams(job)
-				.unwrap()
-				.read_lines(0, 1, 1, true, 256)
-				.unwrap();
-			assert_eq!((lines.total, lines.lines), (600, vec!["300".to_owned()]), "round {round}");
-			u.release(job);
+		for round in 0..rounds {
+			for (shape, nested) in
+				[("waits", "(seq 1 300)"), ("closes", "(seq 1 300; exec >/dev/null 2>&1)")]
+			{
+				let gate = dir.path().join(format!("{round}-{shape}"));
+				let wait = format!("until [[ -e '{}' ]]; do sleep 0.001; done", gate.display());
+				let result =
+					capture(&mut s, observed(format!("({wait}; {nested} & seq 1 300; wait) &"))).await;
+				assert_eq!(result.outcome.units.len(), 1, "round {round} {shape}");
+				std::fs::write(&gate, []).unwrap();
+				let job = result.outcome.units[0].token;
+				let (token, ..) = settled(&rx).await;
+				assert_eq!(token, job, "round {round} {shape}");
+				let lines = u
+					.streams(job)
+					.unwrap()
+					.read_lines(0, 1, 1, true, 256)
+					.unwrap();
+				assert_eq!(
+					(lines.total, lines.lines),
+					(600, vec!["300".to_owned()]),
+					"round {round} {shape}"
+				);
+				u.release(job);
+			}
 		}
-		// A flush whose wake is lost waits out `MAX_PARK`, a second each round.
-		assert!(start.elapsed() < MAX_PARK * 50, "settling stalled");
+		// A flush whose wake is lost waits out `MAX_PARK`, a second each job.
+		assert!(start.elapsed() < MAX_PARK * rounds, "settling stalled");
+	}
+
+	/// How late each writer thread is with each chunk under
+	/// [`on_late_writers`]: far longer than the engine takes to reap a job
+	/// and run on.
+	const WRITE_LAG: Duration = Duration::from_millis(20);
+
+	/// Runs `body` on the writer-thread route that every Darwin pipe takes (on
+	/// Linux in a child process of its own,
+	/// [`crate::sys::in_blocking_writer_process`]), with each writer thread
+	/// [`WRITE_LAG`] late before every chunk. Under `cargo test` on macOS the
+	/// tests beside it in the process are slowed too. It fails when no chunk
+	/// was late: then nothing took the route this checks.
+	fn on_late_writers(test: &str, body: impl FnOnce()) {
+		let late = || {
+			let lag = crate::sys::lag_writers(WRITE_LAG);
+			let start = Instant::now();
+			body();
+			assert!(
+				lag.writes() > 0,
+				"no chunk was written late: no write took the writer-thread route (body took {} ms)",
+				start.elapsed().as_millis()
+			);
+		};
+		#[cfg(target_os = "linux")]
+		crate::sys::in_blocking_writer_process(test, late);
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = test;
+			late();
+		}
+	}
+
+	fn on_runtime<F: Future>(work: F) -> F::Output {
+		tokio::runtime::Builder::new_multi_thread()
+			.enable_all()
+			.build()
+			.unwrap()
+			.block_on(work)
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2962,6 +3026,24 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn observed_job_output_precedes_what_follows_its_wait() {
+		observed_job_output_precedes_its_wait().await;
+	}
+
+	/// The same with each pipe's writer thread late ([`on_late_writers`]): a
+	/// job's last write is in its pipe before its reap's flush counts the
+	/// pipe, and so before `wait` returns.
+	#[test]
+	fn observed_job_output_precedes_what_follows_its_wait_when_writes_lag() {
+		on_late_writers(
+			concat!(
+				module_path!(),
+				"::observed_job_output_precedes_what_follows_its_wait_when_writes_lag"
+			),
+			|| on_runtime(observed_job_output_precedes_its_wait()),
+		);
+	}
+
+	async fn observed_job_output_precedes_its_wait() {
 		let mut s = session();
 		for (command, expected) in [
 			("( echo n1 ) & wait; echo done", "n1\ndone\n"),
@@ -2972,6 +3054,22 @@ mod tests {
 		] {
 			let c = capture(&mut s, observed(command)).await;
 			assert_eq!((c.outcome.status, c.stdout.as_str()), (0, expected), "{command}");
+		}
+		// A waited job's own waited job: what it passed on through the job is
+		// there, all 600 lines, before what follows `wait`.
+		let command = "( (seq 1 300) & seq 1 300; wait ) & wait; echo END";
+		let twice: Vec<u32> = (1..=300).flat_map(|n| [n, n]).collect();
+		for round in 0..10 {
+			let c = capture(&mut s, observed(command)).await;
+			let mut lines: Vec<&str> = c.stdout.lines().collect();
+			let last = lines.pop();
+			let mut numbers: Vec<u32> = lines.iter().filter_map(|l| l.parse().ok()).collect();
+			numbers.sort_unstable();
+			assert_eq!(
+				(c.outcome.status, last, lines.len(), numbers == twice),
+				(0, Some("END"), 600, true),
+				"round {round}"
+			);
 		}
 	}
 

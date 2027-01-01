@@ -735,6 +735,11 @@ export interface SummaryOptions {
 	 * it. Requests sent through `completeImpl` are held by that transport instead.
 	 */
 	beforeDispatch?: () => void | Promise<void>;
+	/**
+	 * Called as the answer of such a remote compaction request comes in: for its response headers, then for each part
+	 * of it, which is the whole answer where the endpoint does not stream.
+	 */
+	onRemoteAnswer?: (part: "headers" | "content") => void;
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
@@ -861,6 +866,11 @@ export interface SummaryOptions {
 	 * refusal reaches its candidate walk after one request.
 	 */
 	retryRateLimits?: boolean;
+	/**
+	 * HTTP attempts the provider makes for one request; see `StreamOptions.maxHttpAttempts`. A caller whose
+	 * {@link oneshotRetry} owns the repeats gives one, so the two loops do not multiply.
+	 */
+	maxHttpAttempts?: number;
 }
 
 /**
@@ -1108,6 +1118,7 @@ async function requestRemoteSummary(
 					apiKey: key,
 					onPayload: options.onPayload,
 					beforeDispatch: options.beforeDispatch,
+					onAnswer: options.onRemoteAnswer,
 				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
@@ -1147,6 +1158,7 @@ function completeSummaryPrompt(
 			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
 			codexCompaction: localCodexCompaction(options),
 			retryRateLimits: options?.retryRateLimits,
+			maxHttpAttempts: options?.maxHttpAttempts,
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1281,6 +1293,8 @@ export interface HandoffFromContextOptions {
 	 * cold, and the auto-`tool_choice` retry could call tools inside the live conversation.
 	 */
 	liveSession?: boolean;
+	/** How a request that failed for a temporary reason is sent again; unused on the {@link liveSession}. */
+	retry?: OneshotRetryOptions;
 }
 
 /**
@@ -1327,11 +1341,12 @@ export async function generateHandoffFromContext(
 		toolChoice: "none",
 		toolFreeTurn,
 	};
+	const retry = options.retry ?? {};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
-		retry: options.liveSession ? undefined : {},
+		retry: options.liveSession ? undefined : retry,
 	});
 	// An endpoint that accepts only `auto` refuses `none` with a 400: ask again with `auto` and take that reply's
 	// text, dropping any tool call it makes, since a further `none` request would be refused the same way.
@@ -1342,7 +1357,7 @@ export async function generateHandoffFromContext(
 			model,
 			context,
 			{ ...requestOptions, toolChoice: "auto" },
-			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry },
 		);
 	}
 	// On an Anthropic Messages fork, when no auto-only retry ran: a reply that ends on a tool call holds no finished
@@ -1361,7 +1376,7 @@ export async function generateHandoffFromContext(
 			model,
 			context,
 			{ ...requestOptions, toolFreeTurn: false },
-			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry },
 		);
 		response =
 			hardNoneReply.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(hardNoneReply)
@@ -1484,6 +1499,7 @@ async function generateShortSummary(
 					cursorRole: "fork",
 					...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
 					codexCompaction: localCodexCompaction(options),
+					maxHttpAttempts: options?.maxHttpAttempts,
 					// This optional request never reaches the caller's candidate walk.
 				},
 				{
@@ -1518,12 +1534,11 @@ async function generateShortSummary(
 			}
 		}
 	} catch (err) {
-		outcome = signal?.aborted
-			? { kind: "aborted" }
-			: { kind: "failed", error: err instanceof Error ? err.message : String(err) };
+		outcome = { kind: "failed", error: err instanceof Error ? err.message : String(err) };
 	}
 
-	if (signal?.aborted) outcome = { kind: "aborted" };
+	// A limit on the provider's time ends this optional request, and leaves the finished summary its compaction.
+	if (signal?.aborted && !(signal.reason instanceof AIError.StreamTimeoutError)) outcome = { kind: "aborted" };
 	switch (outcome.kind) {
 		case "aborted":
 			throw new AIError.AbortError("Short summary aborted", { cause: signal?.reason });
@@ -2471,6 +2486,7 @@ export async function compact(
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onAnswer: summaryOptions.onRemoteAnswer,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2547,6 +2563,7 @@ export async function compact(
 					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
 						fetch: summaryOptions.fetch,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onAnswer: summaryOptions.onRemoteAnswer,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
@@ -2730,6 +2747,7 @@ export async function compact(
 					forceReasoningOff: summaryOptions.forceReasoningOff,
 					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
 					retryRateLimits: summaryOptions.retryRateLimits,
+					maxHttpAttempts: summaryOptions.maxHttpAttempts,
 					completeImpl: summaryOptions.completeImpl,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),

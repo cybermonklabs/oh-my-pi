@@ -24,7 +24,8 @@ use super::{
 		self, Assigned, Cache, Env, FuncArgs, FuncKind, MathError, MathFunc, MathState, Nice, Number,
 		Options, Param, Warning,
 	},
-	params,
+	params::{self, PValue, PmFlags},
+	specials,
 };
 use crate::bash::{
 	diag::Diag,
@@ -103,26 +104,96 @@ struct ShellEnv<'x, 'e, 'c> {
 	/// The evaluation assigned a variable: a math function call after it
 	/// cannot park (the replay would assign again).
 	assigned: bool,
+	/// What the evaluation's assignments replaced, oldest first: each
+	/// plain name that is not special, with its value before (`None`:
+	/// unset). [`Self::finish`] puts them back when the evaluation parks
+	/// for an answer.
+	undo:     Vec<(BString, Option<PValue>)>,
 }
 
 impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 	fn new(ex: &'x mut Expander<'e, 'c>) -> X<Self> {
 		let opts = math_options(ex)?;
-		Ok(Self { ex, opts, state: MathState::default(), held: None, assigned: false })
+		Ok(Self {
+			ex,
+			opts,
+			state: MathState::default(),
+			held: None,
+			assigned: false,
+			undo: Vec::new(),
+		})
 	}
 
 	/// `r`, unless a method held back an error meanwhile (that error
 	/// came first: a failed module autoload precedes the `unknown
 	/// function` it causes, which zsh then does not print). The value of
 	/// the last evaluation becomes the shell's `lastmathval`.
+	///
+	/// An expansion that parks runs again from its start, and this
+	/// evaluation with it. When it parks for a file-system answer (a
+	/// `$commands` read that fills the table) or a background job's pid,
+	/// what its assignments replaced is put back first, so the next pass
+	/// starts from the state this one started from and `n++` counts once.
+	/// Nothing runs between the passes that could see those values. A
+	/// park that runs shell code (a user math function) puts nothing back:
+	/// that code must see the assignments, and [`Self::call_user`] refuses
+	/// such a call after an assignment.
 	fn finish<T>(&mut self, r: X<T>) -> X<T> {
 		if r.is_ok() {
 			self.keep_last();
 		}
-		match self.held.take() {
+		let r = match self.held.take() {
 			Some(e) => Err(e),
 			None => r,
+		};
+		if matches!(r, Err(Stop::Probe(_) | Stop::Wait(_))) {
+			self.put_back()?;
 		}
+		r
+	}
+
+	/// Keep `old`, what assigning `name` (raw) replaced, for
+	/// [`Self::finish`]; the first assignment of a name replaced what the
+	/// evaluation found.
+	fn keep(&mut self, name: &[u8], old: Option<PValue>) {
+		if !self.undo.iter().any(|(n, _)| n.as_slice() == name) {
+			self.undo.push((BString::from(name), old));
+		}
+	}
+
+	/// [`Self::keep`] what assigning `lval` (metafied, maybe tokenized)
+	/// will replace, read before the assignment. An element (`a[i]`), an
+	/// association and a special parameter are not kept: a replay assigns
+	/// them again.
+	fn keep_old(&mut self, lval: &[u8]) -> X<()> {
+		let mut name = lval.to_vec();
+		tok::untokenize(&mut name);
+		let name = tok::unmetafy(&name);
+		if name.contains(&b'[') || specials::lookup(&name).is_some() {
+			return Ok(());
+		}
+		let old = match params::getparam(self.ex, &name)? {
+			Some(p) if !p.flags.contains(PmFlags::UNSET) => match p.value {
+				PValue::Hash(_) => return Ok(()),
+				v => Some(v),
+			},
+			_ => None,
+		};
+		self.keep(&name, old);
+		Ok(())
+	}
+
+	/// Put back what [`Self::keep`] kept, newest first.
+	fn put_back(&mut self) -> X<()> {
+		while let Some((name, old)) = self.undo.pop() {
+			match old {
+				None => params::unsetparam(self.ex, &name)?,
+				Some(PValue::Scalar(v)) => params::assignsparam(self.ex, &name, &v, 0)?,
+				Some(PValue::Array(a)) => params::assignaparam(self.ex, &name, a, 0)?,
+				Some(PValue::Hash(_)) => {},
+			}
+		}
+		Ok(())
 	}
 
 	/// Keep the value of the last evaluation as the shell's `lastmathval`
@@ -233,9 +304,13 @@ impl Env for ShellEnv<'_, '_, '_> {
 
 	fn assign(&mut self, lval: &[u8], value: Number) -> Result<Option<Assigned>, Stop> {
 		self.assigned = true;
-		if let Some(assigned) = params::setnparam_number(self.ex, lval, value)? {
+		let (state, opts) = (&self.state, self.opts);
+		let text = || BString::from(math::format_number(value, state, opts));
+		if let Some((assigned, old)) = params::setnparam_direct(self.ex, lval, value, text)? {
+			self.keep(lval, Some(PValue::Scalar(old)));
 			return Ok(Some(assigned));
 		}
+		self.keep_old(lval)?;
 		let text = math::format_number(value, &self.state, self.opts);
 		let radix = self.state.output_radix;
 		params::setnparam(self.ex, lval, value, text.as_bytes(), radix).map(Some)

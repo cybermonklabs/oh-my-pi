@@ -80,6 +80,11 @@ class BodySpool implements KeptBody {
 		this.#file = file;
 	}
 
+	/** Why the spool file is in a fresh private directory and not the usual one, when it is. */
+	get fallbackReason(): string | undefined {
+		return this.#file.fallbackReason;
+	}
+
 	async *chunks(): AsyncGenerator<Uint8Array> {
 		// The descriptor is taken before the first read, so a released body refuses even when it is
 		// empty, and again after each chunk, since the body can be released while a consumer holds one.
@@ -250,11 +255,10 @@ class SpoolSource {
 }
 
 /**
- * Spool `lines` to a new file of account `uid` under `os.tmpdir()/omp-spool-<uid>/`
- * ({@link openPrivateTempFile}), iterating them once, counting their bytes and
- * reading the title slot from their {@link LinesHead}. Throws when the file
- * cannot be made, opened or written, or its directory is refused; a file it
- * opened is closed.
+ * Spool `lines` to a new owner-private file ({@link openPrivateTempFile}),
+ * iterating them once, counting their bytes and reading the title slot from
+ * their {@link LinesHead}. Throws if neither directory yields a file or the
+ * write fails. A file it opened is closed on failure.
  */
 function spoolLinesSync(lines: Iterable<string>, uid: number): BodySpool {
 	const file = openPrivateTempFile(SPOOL_DIR_KIND, uid, "Session spool directory");
@@ -400,7 +404,7 @@ async function publishStream(
 export class FullBodies {
 	readonly #backend: SessionStorageBackend;
 	readonly #storedChunks: (path: string, maxBytes: number) => AsyncIterable<Uint8Array>;
-	/** Set once this store warned that a full rewrite could not use the spool. */
+	/** Set once this store warned that a full rewrite could not use the spool, or its usual directory. */
 	#spoolFailureLogged = false;
 
 	constructor(
@@ -446,7 +450,11 @@ export class FullBodies {
 		if (uid === undefined) return this.#keptBody(path, await snapshotLines(handed), writeFullStream);
 		const source = new SpoolSource(handed);
 		try {
-			return this.#keptBody(path, await spoolLines(source.read(), uid), writeFullStream);
+			return this.#keptBody(
+				path,
+				this.#noteSpoolFallback(await spoolLines(source.read(), uid), uid),
+				writeFullStream,
+			);
 		} catch (err) {
 			const spoolError = this.#spoolFailed(source, uid, err);
 			const read = new LinesRead();
@@ -463,13 +471,32 @@ export class FullBodies {
 		if (uid === undefined) return this.#keptBody(path, snapshotLinesSync(lines), writeFullStream);
 		const source = new SpoolSource(lines);
 		try {
-			return this.#keptBody(path, spoolLinesSync(source.read(), uid), writeFullStream);
+			return this.#keptBody(path, this.#noteSpoolFallback(spoolLinesSync(source.read(), uid), uid), writeFullStream);
 		} catch (err) {
 			const spoolError = this.#spoolFailed(source, uid, err);
 			const read = new LinesRead();
 			const measured = measureLines(read.note(source.lines));
 			return this.#streamedBody(path, source, read, measured, spoolError, writeFullStream);
 		}
+	}
+
+	/**
+	 * A spool opened in a fresh private directory because its usual directory was refused: warn once, as for a spool
+	 * that cannot be used at all, since that directory stays unusable for every later rewrite.
+	 */
+	#noteSpoolFallback(spool: BodySpool, uid: number): BodySpool {
+		const reason = spool.fallbackReason;
+		if (reason !== undefined && !this.#spoolFailureLogged) {
+			this.#spoolFailureLogged = true;
+			logger.warn(
+				"Session rewrites spool to a fresh private directory: their usual spool directory cannot be used",
+				{
+					dir: privateTempDir(SPOOL_DIR_KIND, uid),
+					error: reason,
+				},
+			);
+		}
+		return spool;
 	}
 
 	/** The body `kept` holds, streamed and compared as exact stored bytes after a failed acknowledgement. */

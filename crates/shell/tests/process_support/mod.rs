@@ -493,7 +493,7 @@ impl Leftovers {
 
 /// Whether child `pid` has ended, waiting for it with `block`, without
 /// reaping it (`waitid` with `WNOWAIT`): a zombie keeps its pid.
-fn ended_unreaped(pid: libc::pid_t, block: bool) -> bool {
+pub fn ended_unreaped(pid: libc::pid_t, block: bool) -> bool {
 	let id = libc::id_t::try_from(pid).expect("a pid");
 	let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
 	loop {

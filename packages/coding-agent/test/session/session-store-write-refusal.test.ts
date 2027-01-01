@@ -224,7 +224,7 @@ const cases: Array<[string, unknown, Kind]> = [
 	[
 		"a failed repair that also met a lost lease: the write this process may no longer make is no refusal",
 		new SessionPersistenceIndeterminateError(pgServerError("25P03", "terminating connection"), [
-			new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"),
+			new SessionLeaseLostError("/s.jsonl", "01a2a000-9126-7000-8000-000000000001"),
 		]),
 		"none",
 	],
@@ -288,12 +288,12 @@ const sqlStoreCases: Array<[string, unknown, boolean]> = [
 		new AggregateError([pgServerError("XX000", "internal"), new SessionWriteConflictError("/s.jsonl", 10, 12)]),
 		false,
 	],
-	["a lost lease", new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"), false],
+	["a lost lease", new SessionLeaseLostError("/s.jsonl", "01a2a000-9126-7000-8000-000000000001"), false],
 	[
 		"an AggregateError holding a lost lease beside a 25P03",
 		new AggregateError([
 			pgServerError("25P03", "terminating connection"),
-			new SessionLeaseLostError("/s.jsonl", "01a2a555-9126-7000-8000-000000000001"),
+			new SessionLeaseLostError("/s.jsonl", "01a2a000-9126-7000-8000-000000000001"),
 		]),
 		false,
 	],

@@ -1520,7 +1520,10 @@ pub fn findcmd(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) -> X<Option<
 
 /// zsh `equalsubstr`: `=cmd` (`s` is `cmd`, possibly followed by text
 /// from a `(` or `:`): the command's path, from the command hash table or
-/// the host's resolution.
+/// the host's resolution, looked up once across replays
+/// ([`specials::read_once`](super::specials::read_once)): a `$commands`
+/// after it can hash `cmd`, and a replay would then skip the search the
+/// first pass logged.
 ///
 /// # Errors
 /// `CMD not found` when `nomatch`.
@@ -1538,11 +1541,12 @@ pub fn equalsubstr(
 	untokenize(&mut cmd);
 	crate::bash::pattern::zsh::remnulargs(&mut cmd);
 	let name = unmetafy(&cmd);
-	let found = if let Some(crate::bash::store::Record::CmdHash { path, .. }) =
-		state::record(ex.cx.store, ex.vp, crate::bash::store::Key::CmdHash(BStr::new(&name)))?
-	{
-		Some(path.to_vec())
-	} else {
+	let found = super::specials::read_once(ex, |ex| {
+		if let Some(crate::bash::store::Record::CmdHash { path, .. }) =
+			state::record(ex.cx.store, ex.vp, crate::bash::store::Key::CmdHash(BStr::new(&name)))?
+		{
+			return Ok(vec![path.clone()]);
+		}
 		let path_var = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 			.and_then(|v| v.as_scalar().map(BString::from))
 			.unwrap_or_default();
@@ -1550,11 +1554,17 @@ pub fn equalsubstr(
 			has_slash: name.contains(&b'/'),
 			via:       crate::bash::host::Via::Type,
 		};
-		match ex.cx.host.resolve(BStr::new(&name), ex.vp.mode, why) {
-			crate::bash::host::Resolved::External(p) => Some(p.to_vec()),
-			_ => findcmd(ex, &name, &path_var)?,
-		}
-	};
+		Ok(match ex.cx.host.resolve(BStr::new(&name), ex.vp.mode, why) {
+			crate::bash::host::Resolved::External(p) => vec![BString::from(p.to_vec())],
+			_ => findcmd(ex, &name, &path_var)?
+				.map(BString::from)
+				.into_iter()
+				.collect(),
+		})
+	})?
+	.into_iter()
+	.next()
+	.map(|p| p.to_vec());
 	match found {
 		Some(p) => {
 			let mut r = metafy(&p);

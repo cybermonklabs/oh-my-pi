@@ -153,6 +153,7 @@ import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
+import type { ColdStoreNotice } from "../session/cold-entry-store";
 import { type SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
@@ -863,6 +864,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	isInitialized = false;
 	initialChatRendered = false;
+	#coldStoreWarningHolds = 0;
+	readonly #coldStoreWarningBlocks = new WeakMap<ColdStoreNotice, WeakRef<TranscriptBlock>>();
 	isBashMode = false;
 	get toolOutputExpanded(): boolean {
 		return this.#display.toolOutputExpanded();
@@ -2024,8 +2027,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyAutoGraphSetting();
 
 		const composer = this.composer;
-		// Enter waits for init: a submission before the pipeline exists would clear the draft into nowhere.
-		if (!this.isInitialized) composer.setDisableSubmit(true);
+		// Enter waits for init: a submission before the pipeline exists would clear the draft into nowhere. The
+		// Enter is held and sent when the mode first asks for input, after the start's own questions and turns.
+		if (!this.isInitialized) composer.setDisableSubmit(true, { holdEnter: true });
 		this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		composer.setWordCompletion(this.#wordCompletion);
 		this.#syncEditorMaxHeight();
@@ -2278,7 +2282,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #startShell(clearHistory: boolean): Promise<void> {
-		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+		// Its own terminal only: a picker or question before it reads the keys typed meanwhile as they are.
+		await this.#frame.start({
+			clearHistory,
+			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
+			driver: { lineEnterOnFirstRead: () => this.composer.holdsEnter() },
+		});
 	}
 
 	/** The terminal renderer's presented frames, for `/record` and the live stream (none natively). */
@@ -2575,8 +2584,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 		});
 		// Forward the postmortem reason so `session_exit` records the real trigger (this runs before the
-		// session's own recorder: postmortem callbacks run in reverse registration order).
-		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
+		// session's own recorder: postmortem callbacks run in reverse registration order). The teardown marks the
+		// session disposing before its first await, so the session is told right after that the process is ending
+		// ({@link AgentSession.markProcessEnding}): it keeps its completed background results at once, before the draft
+		// write or anything else spends postmortem's cleanup window, also when the signal joins a keypress teardown
+		// already running; the teardown itself keeps the first call's reason.
+		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => {
+			const teardown = this.#signalTeardown!(reason);
+			this.session.markProcessEnding(reason);
+			return teardown;
+		});
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
@@ -2676,9 +2693,16 @@ export class InteractiveMode implements InteractiveModeContext {
 					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
 				);
 			}),
-			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice)), {
-				includeArchive: true,
-			}),
+			this.sessionManager.onPersistenceNotice(
+				notice => {
+					if (notice.reason !== "cold-store") {
+						this.showWarning(formatPersistenceNotice(notice));
+					} else {
+						this.#showColdStoreWarnings();
+					}
+				},
+				{ includeArchive: true, includeColdStore: true },
+			),
 			this.sessionManager.onSessionNameChanged(() => {
 				setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 				this.#handleSessionAccentInputsChanged();
@@ -3092,6 +3116,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.onInputCallback = undefined;
 			resolve(input);
 		};
+		// A held Enter goes only to the main composer that has the keys; else it is dropped, the draft kept.
+		const owner = this.focusedAgentId === undefined && this.shell.focused() === this.composer.field;
+		// A held prompt just sent is this wait's input: no loop or goal continuation competes with it.
+		if (this.composer.sendHeldEnter(!owner)) return await promise;
 		this.#scheduleLoopAutoSubmit();
 		this.#scheduleGoalContinuation();
 
@@ -3788,13 +3816,16 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Esc on a turn whose model has not answered yet — no text, reasoning, or tool call:
-	 * withdraw it like a cancelled submission so its prompt returns to the editor. False once
-	 * any output exists, or when no user prompt started the turn (plan approval, a continue
-	 * shortcut), leaving the press to stop the turn the ordinary way.
+	 * withdraw it like a cancelled submission so its prompt returns to the editor, when nothing
+	 * else goes on in the session (see `SelectorController.restoreUnstartedTurn`). False once any
+	 * output exists, when no user prompt started the turn (plan approval, a continue shortcut), or
+	 * when the session holds other work (`AgentSession.hasWorkBesideTurn`), leaving the press to stop
+	 * the turn the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean {
 		if (this.focusedAgentId || this.collabGuest) return false;
 		if (!this.session.isStreaming || !this.#awaitingFirstOutput()) return false;
+		if (this.session.hasWorkBesideTurn()) return false;
 		beforeAbort?.();
 		void this.#selectorController.restoreUnstartedTurn();
 		return true;
@@ -4404,11 +4435,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
+		using _coldStoreWarnings = this.deferColdStoreWarnings();
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
 		const live = new Set<TranscriptBlock>();
+		if (this.viewSession === this.session) {
+			// Compaction can open the store before replaying the chat. Keep its warnings in the transcript.
+			for (const notice of this.sessionManager.coldStoreNotices()) {
+				const block = this.#coldStoreWarningBlocks.get(notice)?.deref();
+				if (block) live.add(block);
+			}
+		}
 		const livePendingTools = new Map<string, PendingTool>();
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
@@ -7769,8 +7808,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#reconcileWithTranscript();
 	}
 
+	deferColdStoreWarnings(): Disposable {
+		this.#coldStoreWarningHolds++;
+		return {
+			[Symbol.dispose]: () => {
+				this.#coldStoreWarningHolds--;
+				this.#showColdStoreWarnings();
+			},
+		};
+	}
+
+	#showColdStoreWarnings(): void {
+		if (this.#coldStoreWarningHolds > 0 || !this.initialChatRendered || this.viewSession !== this.session) return;
+		for (const notice of this.sessionManager.coldStoreNotices()) {
+			const shown = this.#coldStoreWarningBlocks.get(notice)?.deref();
+			if (shown && this.shell.transcript.shownBlocks().includes(shown)) continue;
+			const block = this.#uiHelpers.showWarning(formatPersistenceNotice(notice));
+			this.#coldStoreWarningBlocks.set(notice, new WeakRef(block));
+		}
+	}
+
 	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
 	#reconcileWithTranscript(): void {
+		this.#showColdStoreWarnings();
 		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
 		// A switch or tree move that changes the transcript strands a `/compact` queued for the old position.

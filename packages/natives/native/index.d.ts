@@ -1173,6 +1173,15 @@ export declare class Shell {
    */
   abort(): Promise<void>
   /**
+   * End this shell's session now, as collecting the last reference to the
+   * shell does: its background jobs end (processes are killed, in-engine
+   * work such as `while :; do :; done &` stops), and a later `run` starts
+   * a fresh session. The processes of jobs a run observed (`observeJobs`)
+   * stay with the host that observes them, as at a collection. Waits for a
+   * command in flight to finish first.
+   */
+  close(): Promise<void>
+  /**
    * Count live background jobs (`&`/`nohup` children still running) on this
    * session. Completed jobs are reaped first. The host uses this to retain a
    * per-call shell whose background processes are still running instead of
@@ -1613,6 +1622,27 @@ export declare class VcsRepo {
 }
 
 /**
+ * Take the records queued now and close the log: the process's last flush.
+ *
+ * The drain the threadsafe function asks for runs on an event loop turn that
+ * an exiting process never reaches, so every record logged from now on is
+ * written to stderr at once, as a line that says it was logged after the log
+ * closed.
+ */
+export declare function __ompCloseNativeLog(): Array<NativeLogRecord>
+
+/**
+ * Give stderr the exit's bounded time to take the lines the addon holds.
+ *
+ * The process exits: wait at most [`EXIT_WAIT`] in all (one deadline shared
+ * by every exit path) for stderr to take them. Returns what stderr did not
+ * take whole since the process started, as this call or an earlier exit path
+ * counted it: the figure never falls, so a line lost after an earlier counted
+ * line drained still adds to it. For omp's logger, after its last flush.
+ */
+export declare function __ompFinishNativeLogStderr(): NativeLogStderrLoss
+
+/**
  * Install the bounded Rayon global pool used by native parallel iterators,
  * and on Windows the bounded Tokio runtime napi-rs adopts for async exports.
  *
@@ -1637,11 +1667,57 @@ export declare class VcsRepo {
 export declare function __ompInstallTokioRuntime(): void
 
 /**
+ * Write the records still queued to stderr when no logger is registered to
+ * take them: the process, or the worker thread that loaded the addon, exits.
+ *
+ * The addon's JS loader calls this on the `exit` event. With a logger
+ * registered it does nothing: the logger's own exit flush takes the queue and
+ * calls [`finish_native_log_stderr`]. When `main_thread` is set the process
+ * exits, so no drain runs again: records logged from then on go to stderr at
+ * once, stderr gets a bounded time to take the lines it holds, and the result
+ * says what stderr never took whole (all zero otherwise).
+ */
+export declare function __ompNativeLogAtExit(mainThread: boolean): NativeLogStderrLoss
+
+/**
+ * Write `line` and a newline to stderr without waiting for stderr.
+ *
+ * The line joins the addon's bounded stderr queue, whose writer thread waits
+ * for stderr instead. For omp's logger, whose stderr lines must not hold the
+ * JavaScript thread on a full stderr pipe.
+ */
+export declare function __ompNativeLogWriteStderr(line: string): void
+
+/**
  * Points the addon at the directory holding downloaded wasm grammars
  * (`<dir>/<file>`). The loader (`native/loader-state.js`) calls this once
  * with `<natives dir>/grammars`; grammars then load lazily from it.
  */
 export declare function __ompSetGrammarDir(dir: string): void
+
+/**
+ * Deliver the `log` and `tracing` records of every crate in the addon to
+ * `callback`.
+ *
+ * The records arrive on the JavaScript thread, in batches. `level` is the
+ * most verbose level forwarded: `error`, `warn` or `info`. Records logged
+ * before this call (up to the queue's capacity) are delivered first. A later
+ * call replaces the callback.
+ *
+ * # Errors
+ * Returns an error for an unknown `level`, or when the threadsafe function
+ * cannot be created.
+ */
+export declare function __ompSetNativeLogSink(callback: (records: NativeLogRecord[]) => void, level: "error" | "warn" | "info"): void
+
+/**
+ * Take the records queued now, without waiting for a drain.
+ *
+ * For omp's logger when it flushes: a reader of the log file then finds the
+ * records logged before the flush. Drops come as count records in their
+ * place, as in a drain.
+ */
+export declare function __ompTakeNativeLogRecords(): Array<NativeLogRecord>
 
 /**
  * Release version stamped into this `.node` after linking.
@@ -4128,16 +4204,19 @@ export declare function listAudioDevices(): AudioDevices
  * Live processes (never the caller) whose environment sets `name` to a
  * value starting with `prefix`, each with that value.
  *
- * Reads the environment each process was exec'd with: only
- * the caller's user's processes are readable, others are skipped. macOS
- * also withholds the environment of Apple platform binaries (`/bin/sh`,
- * `/bin/sleep`, …) even from the same user, so those never match there.
- * Empty on platforms without a readable process environment (Windows).
+ * Reads the environment each process was exec'd with: only the caller's
+ * user's processes are readable (every process for root), others are
+ * skipped. macOS also withholds the environment of Apple platform binaries
+ * (`/bin/sh`, `/bin/sleep`, …) even from the same user, so those never match
+ * there. Empty on platforms without a readable process environment
+ * (Windows).
  *
- * The scan reads files of every process on the host, and on Linux a read can
- * wait on the kernel for a long time (on a host with thousands of workqueue
- * threads, for one). Prefer [`list_processes_with_env_prefix_async`] unless
- * the caller cannot wait: this one blocks the JS thread.
+ * On Linux the scan opens no file of a process whose environment it cannot
+ * read (another user's, or for root a kernel thread), and reads the rest of
+ * a record only for a match; it still walks every entry of `/proc`, tens of
+ * milliseconds on a host with thousands of kernel threads. macOS reads the
+ * whole process table. Prefer [`list_processes_with_env_prefix_async`]
+ * unless the caller cannot wait: this one blocks the JS thread.
  */
 export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
 
@@ -4678,6 +4757,41 @@ export declare function mmrRerankIndices(contents: Array<string>, scores: Float6
  */
 export declare function msysTmpAlias(path: string): string | null
 
+/** One record a Rust crate logged through `log` or `tracing`. */
+export interface NativeLogRecord {
+  /** `error`, `warn` or `info`. */
+  level: string
+  /** The logging crate's target, e.g. `fontdb`. */
+  target: string
+  /**
+   * The formatted message; a `tracing` event's other fields follow it as
+   * `name=value`.
+   */
+  message: string
+  /** When the record was logged, in milliseconds since the Unix epoch. */
+  timestampMs: number
+  /**
+   * Zero on every record but a count: how many records were logged at this
+   * point and dropped because the queue was full. A count record says so in
+   * its message.
+   */
+  dropped: number
+}
+
+/**
+ * What stderr never took whole of the lines the addon's stderr path was
+ * handed since the process started.
+ */
+export interface NativeLogStderrLoss {
+  /**
+   * Lines stderr did not take whole: still held when the exit stopped
+   * waiting, dropped from the full queue, or refused by a closed stderr.
+   */
+  lines: number
+  /** Those lines' bytes, newlines included. */
+  bytes: number
+}
+
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {
   /** Custom URL scheme to register. */
@@ -5013,17 +5127,20 @@ export interface PredictedWord {
 }
 
 /**
- * The record of each of `pids` that is alive (zombies and unknown pids
- * skipped), from one process-table scan. Empty on Windows.
+ * The record of each of `pids` that is alive, whichever user it runs as.
  *
- * Prefer [`process_info_async`] unless the caller cannot wait: the scan blocks
- * the JS thread.
+ * Zombies, unknown pids and threads that lead no thread group are skipped.
+ * Linux reads only those pids; macOS reads the whole process table. Empty
+ * on Windows.
+ *
+ * Prefer [`process_info_async`] unless the caller cannot wait: the reads
+ * block the JS thread.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
 
 /**
- * Same result as [`process_info`], but the scan runs on the native blocking
- * pool, so it never stalls the JavaScript event loop.
+ * Same result as [`process_info`], but the reads run on the native blocking
+ * pool, so they never stall the JavaScript event loop.
  */
 export declare function processInfoAsync(pids: Array<number>): Promise<Array<TaggedProcess>>
 

@@ -1139,6 +1139,18 @@ impl Shell {
 		Ok(())
 	}
 
+	/// End this shell's session now, as collecting the last reference to the
+	/// shell does: its background jobs end (processes are killed, in-engine
+	/// work such as `while :; do :; done &` stops), and a later `run` starts
+	/// a fresh session. The processes of jobs a run observed (`observeJobs`)
+	/// stay with the host that observes them, as at a collection. Waits for a
+	/// command in flight to finish first.
+	#[napi]
+	pub async fn close(&self) -> Result<()> {
+		self.inner.close().await;
+		Ok(())
+	}
+
 	/// Count live background jobs (`&`/`nohup` children still running) on this
 	/// session. Completed jobs are reaped first. The host uses this to retain a
 	/// per-call shell whose background processes are still running instead of

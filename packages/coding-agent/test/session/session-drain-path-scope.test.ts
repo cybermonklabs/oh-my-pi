@@ -259,7 +259,13 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		backend.held.add(OWN);
 		storage.writeTextSync(OWN, "own\n");
 		const draining = storage.drain(OWN);
-		await Bun.sleep(90);
+		const deadline = Date.now() + 5_000;
+		while (
+			lines.filter(line => line.message === "Session store drain still waiting").length < 2 &&
+			Date.now() < deadline
+		) {
+			await Bun.sleep(5);
+		}
 		backend.release();
 		await draining;
 		const said = lines.filter(line => line.message.startsWith("Session store drain"));

@@ -1768,11 +1768,16 @@ export function registerRpcPersistenceSurface(
 				type: "notice",
 				level: "warning",
 				message,
-				source: notice.reason === "archive-recovery" ? "session-archive" : "session-persistence",
+				source:
+					notice.reason === "cold-store"
+						? "session-cold-store"
+						: notice.reason === "archive-recovery"
+							? "session-archive"
+							: "session-persistence",
 			});
 			process.stderr.write(`${message}\n`);
 		},
-		{ includeArchive: true },
+		{ includeArchive: true, includeColdStore: true },
 	);
 	return () => {
 		unsubscribeFailures();
@@ -1992,6 +1997,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// mode emits `session_start`, so a signal there disposes the session too. Earlier in startup, while extensions
 	// load, the store that holds the lease gives it back itself (postmortem's `afterOthers`).
 	postmortem.register("rpc-mode-session", async reason => {
+		// The awaits below come before the session's own dispose, so the session is marked disposing first, as its
+		// contract asks of such a wrapper ({@link AgentSession.beginDispose}): told then that the process is ending, it
+		// keeps its completed background results at once ({@link AgentSession.markProcessEnding}), before the bridge
+		// shutdown spends postmortem's cleanup window; a session not disposing would ignore that. The same holds when
+		// the signal joins the stdin-end disposal. A project move in progress refuses the mark: the dispose waits for
+		// the move and marks then.
+		try {
+			session.beginDispose();
+		} catch (error) {
+			logger.warn("Could not mark the RPC session disposing at a signal", { reason, error: String(error) });
+		}
+		session.markProcessEnding(reason);
 		subagentRegistry?.dispose();
 		loopController.dispose();
 		sessionDictationBridge.dispose();

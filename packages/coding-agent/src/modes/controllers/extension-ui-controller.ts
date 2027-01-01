@@ -431,7 +431,8 @@ export class ExtensionUiController {
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
-			hasPendingMessages: () => session.queuedMessageCount > 0,
+			hasPendingMessages: () => session.hasPendingMessages,
+			hasQueuedMessages: () => session.queuedMessageCount > 0,
 			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
@@ -452,6 +453,7 @@ export class ExtensionUiController {
 			getContextUsage: () => session.getContextUsage(),
 			waitForIdle: () => session.agent.waitForIdle(),
 			reload: async () => {
+				using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 				await session.reload();
 				await this.#reloadTranscript();
 			},
@@ -470,6 +472,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			branch: async entryId => {
+				using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 				await this.ctx.prepareSessionSwitch();
 				const result = await session.branch(entryId);
 				if (result.cancelled) return { cancelled: true };
@@ -481,6 +484,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
+				using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 				const result = await session.navigateTree(targetId, {
 					summarize: options?.summarize,
 				});
@@ -495,6 +499,7 @@ export class ExtensionUiController {
 				await this.ctx.executeCompaction(instructionsOrOptions, false);
 			},
 			switchSession: async sessionPath => {
+				using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 				await this.ctx.prepareSessionSwitch();
 				let modelFallbackWarning: string | undefined;
 				const result = await session.switchSession(sessionPath, {

@@ -1,17 +1,23 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Process } from "@oh-my-pi/pi-natives";
-import { postmortem, ptree, TempDir } from "@oh-my-pi/pi-utils";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import { type BoundedRunOptions, type BoundedRunResult, type BoundedRunStop, TempDir } from "@oh-my-pi/pi-utils";
+import { createSupervisorScript } from "@oh-my-pi/pi-utils/bounded-run";
+import { createLspWritethrough } from "../../src/lsp";
 import { clearLinterClientCache, runLinterRequest } from "../../src/lsp/clients";
 import { BiomeClient } from "../../src/lsp/clients/biome-client";
 import * as biomeProcess from "../../src/lsp/clients/biome-process";
 import * as biomeProject from "../../src/lsp/clients/biome-project";
 import * as biomeScheduler from "../../src/lsp/clients/biome-scheduler";
+import * as lspConfig from "../../src/lsp/config";
 import { LspSession } from "../../src/lsp/session";
 import type { LinterClient, ServerConfig } from "../../src/lsp/types";
 import { type BiomeServiceGlobals, biomeThreadService } from "../../src/thread/services/biome";
+import type { FileDiagnosticsResult } from "../../src/tools/details/lsp";
 import { writeFakeExecutable } from "../helpers/fake-executable";
+
+const MiB = 1024 * 1024;
 
 let temp: TempDir;
 let dir: string;
@@ -32,6 +38,67 @@ async function waitForFile(file: string): Promise<void> {
 		if (Date.now() > deadline) throw new Error(`no ${file} after 10 s`);
 		await Bun.sleep(10);
 	}
+}
+
+type Outcome<T> = { status: "fulfilled"; value: T } | { status: "rejected"; reason: unknown } | { status: "pending" };
+
+/** How `promise` stands `ms` after this call: settled, or still pending. Real processes run on the OS clock. */
+function settleWithin<T>(promise: Promise<T>, ms: number): Promise<Outcome<T>> {
+	return Promise.race([
+		promise.then(
+			(value): Outcome<T> => ({ status: "fulfilled", value }),
+			(reason): Outcome<T> => ({ status: "rejected", reason }),
+		),
+		Bun.sleep(ms).then((): Outcome<T> => ({ status: "pending" })),
+	]);
+}
+
+/** Wait until `condition` holds, for at most `ms`: the stand-in Biome and its supervisor run on the OS clock. */
+async function until(condition: () => boolean, ms: number): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error(`condition unmet after ${ms} ms`);
+		await Bun.sleep(10);
+	}
+}
+
+/** A process's state, parent and start time, from its stat (Linux). */
+interface ProcStat {
+	state: string;
+	parent: number;
+	start: string;
+}
+
+/** The stat of process `pid`, or undefined once it is gone. */
+function procStat(pid: number): ProcStat | undefined {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+	} catch {
+		return undefined;
+	}
+	const fields = raw.slice(raw.lastIndexOf(") ") + 2).split(" ");
+	return { state: fields[0] ?? "", parent: Number(fields[1]), start: fields[19] ?? "" };
+}
+
+/**
+ * Stop with SIGSTOP the supervisor whose pid the stand-in Biome wrote to `file`. `resume` continues it while the pid
+ * still names that process.
+ */
+async function stopSupervisor(file: string): Promise<{ pid: number; resume: () => void }> {
+	await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").trim() !== "", 10_000);
+	const pid = Number(fs.readFileSync(file, "utf8"));
+	const start = procStat(pid)?.start;
+	// Control: the pid names a supervisor that this process started.
+	expect(procStat(pid)?.parent).toBe(process.pid);
+	process.kill(pid, "SIGSTOP");
+	await until(() => procStat(pid)?.state === "T", 1_000);
+	return {
+		pid,
+		resume: () => {
+			if (start !== undefined && procStat(pid)?.start === start) process.kill(pid, "SIGCONT");
+		},
+	};
 }
 
 async function tick(): Promise<void> {
@@ -105,11 +172,17 @@ if (target.endsWith("blocker.ts")) {
 	}
 }, 40_000);
 
-test("a format that a bound ended returns the supplied content even when its run exited 0", async () => {
+// Planted fault: format returns the output of a run that exited 0 although a bound ended it or its end was not seen.
+test.each([
+	["a bound ended it", { exceeded: "timeout" }],
+	["its end was not seen", { unverified: "stopped (signalled)" }],
+] as const)("a format returns the supplied content when its run exited 0 but %s", async (_name, outcome) => {
 	const target = path.join(dir, "format.ts");
-	vi.spyOn(biomeProcess, "runBiome").mockImplementation(async () => {
-		await Bun.write(target, "partially formatted\n");
-		return { stdout: "", stderr: "", exitCode: 0, ok: true, exceeded: "timeout" };
+	vi.spyOn(biomeProcess, "runBiome").mockResolvedValue({
+		stdout: "partially formatted\n",
+		stderr: "",
+		exitCode: 0,
+		...outcome,
 	});
 	const client = new BiomeClient({ command: process.execPath, fileTypes: [".ts"], rootMarkers: [] }, dir);
 	try {
@@ -119,50 +192,40 @@ test("a format that a bound ended returns the supplied content even when its run
 	}
 });
 
-/** Record each run's exit-kill registration: every one made (`runs`), and those still registered (`exitKills`). */
-function trackExitKills() {
-	const register = postmortem.register;
-	const exitKills = new Map<string, () => void>();
-	const runs: string[] = [];
-	const registered = Promise.withResolvers<void>();
-	vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
-		const cancel = register(id, callback, options);
-		if (!id.startsWith("linter-cli:")) return cancel;
-		runs.push(id);
-		exitKills.set(id, cancel);
-		registered.resolve();
-		return () => {
-			exitKills.delete(id);
-			cancel();
-		};
-	});
+/** A `runBounded` result: by default that of a run its caller's abort stopped, whose supervisor reported. */
+function boundedResult(fields: Partial<BoundedRunResult> = {}): BoundedRunResult {
 	return {
-		exitKills,
-		runs,
-		registered: registered.promise,
-		/** Cancel the exit kills still registered, which a run whose exit is never confirmed keeps. */
-		forget: () => {
-			for (const cancel of exitKills.values()) cancel();
-			exitKills.clear();
-		},
+		stdout: "",
+		stderr: "",
+		stdoutTruncated: false,
+		stderrTruncated: false,
+		exit: null,
+		stopped: "cancel",
+		supervisor: "ok",
+		...fields,
 	};
 }
 
-/** Hold the exit report of every native tree started from here on, and track the runs' exit kills. */
-function holdBiomeExit() {
-	const exit = Promise.withResolvers<ptree.ExecResult>();
-	vi.spyOn(ptree.ChildProcess.prototype, "wait").mockReturnValue(exit.promise);
-	return { ...trackExitKills(), release: () => exit.resolve({ stdout: "", stderr: "", exitCode: null, ok: false }) };
-}
-
 /**
- * Let each native tree's root report its own completion, but hold the exit of every process a stop pins until
- * `release`, and track the runs' exit kills.
+ * Hold every bounded run started from here on, as a supervisor still ending its run's processes does: none settles
+ * until `release` settles them all with `result`. No process starts. `runs` counts the runs started; `stop` tells the
+ * first run's caller that its supervisor began a stop, as a supervisor that reports the run's end late does.
  */
-function holdPinnedExits() {
-	const exit = Promise.withResolvers<boolean>();
-	vi.spyOn(Process.prototype, "waitForExit").mockReturnValue(exit.promise);
-	return { ...trackExitKills(), release: () => exit.resolve(true) };
+function holdBoundedRuns() {
+	const settled = Promise.withResolvers<BoundedRunResult>();
+	const started = Promise.withResolvers<void>();
+	const options: BoundedRunOptions[] = [];
+	const runs = vi.spyOn(piUtils, "runBounded").mockImplementation((_argv, runOptions) => {
+		options.push(runOptions);
+		started.resolve();
+		return settled.promise;
+	});
+	return {
+		runs,
+		started: started.promise,
+		stop: (cause: BoundedRunStop) => options[0]?.onStop?.(cause),
+		release: (result = boundedResult()) => settled.resolve(result),
+	};
 }
 
 /** Whether `pending` settles within the 4.5 s bound, with 1.5 s of slack for the event loop. */
@@ -202,18 +265,22 @@ async function retireCachedAdapters(): Promise<void> {
 	await tick();
 }
 
-test("a format whose native tree outlives its cleanup deadline keeps its exit kill, and dispose waits for the tree", async () => {
+/** The listing of one owned run in state `state`. */
+const ownedRun = (state: biomeProcess.BiomeRunState) => [{ argv: expect.any(Array), state }];
+
+test("a format whose run outlives its cleanup deadline stays owned, and dispose waits for the run's end", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
-	const tree = holdBiomeExit();
+	const runs = holdBoundedRuns();
 	const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
 	const controller = new AbortController();
 	const formatting = client.format(path.join(dir, "format.ts"), "export const value=1\n", controller.signal).then(
 		() => "completed",
 		error => error,
 	);
-	await tree.registered;
+	await runs.started;
 	controller.abort(new Error("write budget elapsed"));
 	// runBiome's cleanup deadline is a fixed 4.5 s on the real clock, with no seam to drive it.
+	expect(await settlesWithinBound(formatting)).toBe(true);
 	expect(await formatting).toBeInstanceOf(biomeProcess.BiomeCleanupError);
 	let disposed = false;
 	const disposal = client.dispose().then(() => {
@@ -222,21 +289,21 @@ test("a format whose native tree outlives its cleanup deadline keeps its exit ki
 	await tick();
 	await tick();
 
-	expect(tree.exitKills.size).toBe(1);
+	expect(client.nativeRuns()).toEqual(ownedRun("pending"));
 	expect(disposed).toBe(false);
 
-	tree.release();
+	runs.release();
 	await disposal;
 
-	expect(tree.exitKills.size).toBe(0);
+	expect(client.nativeRuns()).toEqual([]);
 }, 30_000);
 
-test("dispose begun while a format runs returns within its bound, and the run keeps its lease, exit kill and listing until its tree exits", async () => {
+test("dispose begun while a format runs returns within its bound, and the run keeps its lease and listing until it ends", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 	const target = path.join(dir, "format.ts");
 	vi.spyOn(biomeProject, "resolveBiomeProject").mockImplementation(async config => ({ config, cwd: dir }));
 	const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
-	const tree = holdBiomeExit();
+	const runs = holdBoundedRuns();
 	let client: BiomeClient | undefined;
 	const formatting = runLinterRequest("biome", biomeServer(command), dir, target, leased => {
 		client = leased as BiomeClient;
@@ -247,41 +314,39 @@ test("dispose begun while a format runs returns within its bound, and the run ke
 	);
 	let disposal: Promise<void> | undefined;
 	try {
-		await tree.registered;
+		await runs.started;
 		let disposed = false;
 		disposal = client!.dispose().then(() => {
 			disposed = true;
 		});
-		// One bound from the start of dispose covers both the format's end and its tree's exit.
+		// One bound from the start of dispose covers both the format's end and its run's end.
 		await Promise.race([disposal, Bun.sleep(biomeProcess.BIOME_CLEANUP_DEADLINE_MS + 1_500)]);
 		expect(disposed).toBe(true);
 		expect(await formatting).toBeInstanceOf(biomeProcess.BiomeCleanupError);
 
 		await retireCachedAdapters();
-		expect(tree.exitKills.size).toBe(1);
-		expect(client!.nativeRuns()).toEqual([{ pid: expect.any(Number), state: "pending" }]);
+		expect(client!.nativeRuns()).toEqual(ownedRun("pending"));
 		expect(disposals).toHaveBeenCalledTimes(1);
 
-		tree.release();
-		// A second disposal returns once the tree's exit is confirmed.
+		runs.release();
+		// A second disposal returns once the run's end is confirmed.
 		await client!.dispose();
 
-		expect(tree.exitKills.size).toBe(0);
 		expect(client!.nativeRuns()).toEqual([]);
 		// The released lease let the cache dispose the retired adapter.
 		expect(disposals).toHaveBeenCalledTimes(3);
 	} finally {
-		tree.release();
+		runs.release();
 		await disposal;
 		await clearLinterClientCache(dir);
 	}
 }, 30_000);
 
-test("dispose begun while a lint runs returns within its bound, and the run keeps its exit kill and listing until its tree exits", async () => {
+test("dispose begun while a lint runs returns within its bound, and the run keeps its listing until it ends", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 	const target = path.join(dir, "lint.ts");
 	await Bun.write(target, "export const value = 1;\n");
-	const tree = holdBiomeExit();
+	const runs = holdBoundedRuns();
 	const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
 	let disposal: Promise<void> | undefined;
 	try {
@@ -289,36 +354,34 @@ test("dispose begun while a lint runs returns within its bound, and the run keep
 			() => "completed",
 			error => error,
 		);
-		await tree.registered;
+		await runs.started;
 		let disposed = false;
 		disposal = client.dispose().then(() => {
 			disposed = true;
 		});
-		// One bound from the start of dispose covers both the lint's end and its tree's exit.
+		// One bound from the start of dispose covers both the lint's end and its run's end.
 		await Promise.race([disposal, Bun.sleep(biomeProcess.BIOME_CLEANUP_DEADLINE_MS + 1_500)]);
 		expect(disposed).toBe(true);
 		expect(await linting).toBeInstanceOf(biomeProcess.BiomeCleanupError);
 
-		expect(tree.exitKills.size).toBe(1);
-		expect(client.nativeRuns()).toEqual([{ pid: expect.any(Number), state: "pending" }]);
+		expect(client.nativeRuns()).toEqual(ownedRun("pending"));
 
-		tree.release();
-		// A second disposal returns once the tree's exit is confirmed.
+		runs.release();
+		// A second disposal returns once the run's end is confirmed.
 		await client.dispose();
 
-		expect(tree.exitKills.size).toBe(0);
 		expect(client.nativeRuns()).toEqual([]);
 	} finally {
-		tree.release();
+		runs.release();
 		await disposal;
 	}
 }, 30_000);
 
-test("dispose begun after a lint's cleanup deadline waits for the tree that outlived it", async () => {
+test("dispose begun after a lint's cleanup deadline waits for the run that outlived it", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 	const target = path.join(dir, "lint.ts");
 	await Bun.write(target, "export const value = 1;\n");
-	const tree = holdBiomeExit();
+	const runs = holdBoundedRuns();
 	const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
 	try {
 		const controller = new AbortController();
@@ -326,9 +389,10 @@ test("dispose begun after a lint's cleanup deadline waits for the tree that outl
 			() => "completed",
 			error => error,
 		);
-		await tree.registered;
+		await runs.started;
 		controller.abort(new Error("lint budget elapsed"));
 		// runBiome's cleanup deadline is a fixed 4.5 s on the real clock, with no seam to drive it.
+		expect(await settlesWithinBound(linting)).toBe(true);
 		expect(await linting).toBeInstanceOf(biomeProcess.BiomeCleanupError);
 		let disposed = false;
 		const disposal = client.dispose().then(() => {
@@ -338,26 +402,23 @@ test("dispose begun after a lint's cleanup deadline waits for the tree that outl
 		await tick();
 
 		expect(disposed).toBe(false);
-		expect(tree.exitKills.size).toBe(1);
+		expect(client.nativeRuns()).toEqual(ownedRun("pending"));
 
-		tree.release();
+		runs.release();
 		await disposal;
 
-		expect(tree.exitKills.size).toBe(0);
+		expect(client.nativeRuns()).toEqual([]);
 	} finally {
-		tree.release();
+		runs.release();
 	}
 }, 30_000);
 
-test("a tree whose exit cannot be observed keeps its exit kill and lease, and dispose returns at its bound listing the run", async () => {
+test("a run whose supervisor failed keeps its lease, and dispose returns at its bound listing the run", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 	const target = path.join(dir, "format.ts");
-	vi.spyOn(Process, "fromPid").mockImplementation(() => {
-		throw new Error("process table unreadable");
-	});
 	vi.spyOn(biomeProject, "resolveBiomeProject").mockImplementation(async config => ({ config, cwd: dir }));
 	const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
-	const tree = holdBiomeExit();
+	const runs = holdBoundedRuns();
 	const controller = new AbortController();
 	let client: BiomeClient | undefined;
 	try {
@@ -375,13 +436,12 @@ test("a tree whose exit cannot be observed keeps its exit kill and lease, and di
 			() => "completed",
 			error => error,
 		);
-		await tree.registered;
+		await runs.started;
 		controller.abort(new Error("write budget elapsed"));
-		// The exit report arrives, but nothing confirms that the tree's processes have exited.
-		tree.release();
+		// The run settles, but its supervisor was killed: nothing confirms that the run's processes have ended.
+		runs.release(boundedResult({ supervisor: { failed: "the supervisor was killed by SIGKILL" } }));
 		const failure = await formatting;
 
-		expect(tree.exitKills.size).toBe(1);
 		expect(failure).toBeInstanceOf(biomeProcess.BiomeCleanupError);
 		expect((failure as Error).message).toBe(biomeProcess.BIOME_EXIT_UNOBSERVABLE);
 
@@ -400,34 +460,31 @@ test("a tree whose exit cannot be observed keeps its exit kill and lease, and di
 		await disposal;
 
 		expect(Date.now() - started).toBeLessThan(biomeProcess.BIOME_CLEANUP_DEADLINE_MS + 2_000);
-		expect(tree.exitKills.size).toBe(1);
-		expect(client!.nativeRuns()).toEqual([{ pid: expect.any(Number), state: "unobservable" }]);
+		expect(client!.nativeRuns()).toEqual(ownedRun("unobservable"));
 		await tick();
 		expect(disposals).toHaveBeenCalledTimes(1);
 	} finally {
-		tree.forget();
 		disposals.mockResolvedValue(undefined);
 		await clearLinterClientCache(dir);
 	}
 }, 30_000);
 
-/**
- * Lint once through the adapter cache with a client that has `limits`, which make the run's own bound stop it, while
- * the processes that stop pins are held from exiting; then release them.
- */
-async function expectBoundStopKeepsOwnership(limits: biomeProcess.LinterCliLimits): Promise<void> {
+test("a lint its timeout stops keeps its lease and listing, and starts no next scan, until its supervisor reports the run's end", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 	const target = path.join(dir, "lint.ts");
 	const next = path.join(dir, "next.ts");
 	await Bun.write(target, "export const value = 1;\n");
 	await Bun.write(next, "export const next = 1;\n");
 	vi.spyOn(biomeProject, "resolveBiomeProject").mockImplementation(async config => ({ config, cwd: dir }));
-	vi.spyOn(BiomeClient, "create").mockImplementation((config, cwd) => new BiomeClient(config, cwd, limits));
+	vi.spyOn(BiomeClient, "create").mockImplementation(
+		(config, cwd) => new BiomeClient(config, cwd, { timeoutMs: 500 }),
+	);
 	const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
-	const tree = holdPinnedExits();
+	const runs = holdBoundedRuns();
 	let client: BiomeClient | undefined;
 	try {
-		const failure = await runLinterRequest("biome", biomeServer(command), dir, target, leased => {
+		// The supervisor stops the run at its 500 ms bound; the held run stands for one still ending its processes.
+		const failing = runLinterRequest("biome", biomeServer(command), dir, target, leased => {
 			client = leased as BiomeClient;
 			return leased.lint(target);
 		}).then(
@@ -435,80 +492,29 @@ async function expectBoundStopKeepsOwnership(limits: biomeProcess.LinterCliLimit
 			error => error,
 		);
 
-		// The tree's root has reported its completion, but nothing has seen the pinned processes exit.
-		expect(tree.exitKills.size).toBe(1);
-		expect(failure).toBeInstanceOf(biomeProcess.BiomeCleanupError);
-		expect(client!.nativeRuns()).toEqual([{ pid: expect.any(Number), state: "pending" }]);
+		// The 500 ms bound starts the 4.5 s cleanup deadline, which the bound below covers with its slack.
+		expect(await settlesWithinBound(failing)).toBe(true);
+		expect(await failing).toBeInstanceOf(biomeProcess.BiomeCleanupError);
+		expect(client!.nativeRuns()).toEqual(ownedRun("pending"));
 		await expect(client!.lint(next)).rejects.toThrow("cleanup is still pending");
-		expect(tree.runs).toHaveLength(1);
+		expect(runs.runs).toHaveBeenCalledTimes(1);
 		await retireCachedAdapters();
 		expect(disposals).not.toHaveBeenCalled();
 
-		tree.release();
-		// A disposal returns once the pinned processes are seen gone.
+		runs.release(boundedResult({ stopped: "deadline" }));
+		// A disposal returns once the supervisor has reported the run's end.
 		await client!.dispose();
 
-		expect(tree.exitKills.size).toBe(0);
 		expect(client!.nativeRuns()).toEqual([]);
 		// The released lease let the cache dispose the retired adapter.
 		expect(disposals).toHaveBeenCalledTimes(2);
 	} finally {
-		tree.release();
+		runs.release();
 		await clearLinterClientCache(dir);
 	}
-}
-
-test("a lint its timeout stops keeps its exit kill, lease and listing, and starts no next scan, until its pinned processes are seen gone", async () => {
-	await expectBoundStopKeepsOwnership({ timeoutMs: 500 });
 }, 30_000);
 
-test.skipIf(process.platform !== "linux")(
-	"a lint its memory cap stops keeps its exit kill, lease and listing, and starts no next scan, until its pinned processes are seen gone",
-	async () => {
-		await expectBoundStopKeepsOwnership({ maxRssBytes: 1 });
-	},
-	30_000,
-);
-
-/**
- * Give every native tree started from here on a stdout that never reaches EOF, as when a process outside the tree
- * keeps the pipe's write end open; cancelling its reader still ends a pending read.
- */
-function holdStdoutOpen() {
-	const wait = ptree.ChildProcess.prototype.wait;
-	const writers: ReadableStreamDefaultController<Uint8Array>[] = [];
-	const spy = vi.spyOn(ptree.ChildProcess.prototype, "wait").mockImplementation(function (
-		this: ptree.ChildProcess,
-		options?: ptree.WaitOptions,
-	) {
-		const held = new ReadableStream<Uint8Array>({ start: writer => void writers.push(writer) });
-		const proc = this.proc;
-		const stdoutHeld = new Proxy(proc, {
-			get(target, key) {
-				if (key === "stdout") return held;
-				const value = Reflect.get(target, key);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		Object.defineProperty(this, "proc", { value: stdoutHeld });
-		return wait.call(this, options);
-	});
-	return {
-		/** Give later trees their real stdout and let every held one reach EOF. */
-		release: () => {
-			spy.mockRestore();
-			for (const writer of writers.splice(0)) {
-				try {
-					writer.close();
-				} catch {
-					// A stdout whose reader the stop already cancelled is closed.
-				}
-			}
-		},
-	};
-}
-
-test("a lint its timeout stops is confirmed from its processes' exit while its stdout never reaches EOF", async () => {
+test("a lint its timeout stops releases its run, lease and the next scan once its processes are gone", async () => {
 	const command = writeFakeExecutable(
 		dir,
 		"biome-hang-once",
@@ -526,8 +532,7 @@ else setInterval(() => {}, 60_000);
 		(config, cwd) => new BiomeClient(config, cwd, { timeoutMs: 500 }),
 	);
 	const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
-	const kills = trackExitKills();
-	const stdout = holdStdoutOpen();
+	const runs = vi.spyOn(piUtils, "runBounded");
 	let client: BiomeClient | undefined;
 	try {
 		const linting = runLinterRequest("biome", biomeServer(command), dir, target, leased => {
@@ -539,23 +544,281 @@ else setInterval(() => {}, 60_000);
 		);
 
 		expect(await settlesWithinBound(linting)).toBe(true);
-		// The pinned processes are gone, so the run is released though its stdout is still open.
-		expect(kills.exitKills.size).toBe(0);
 		expect(client!.nativeRuns()).toEqual([]);
 		expect(String(await linting)).toContain("time limit");
 
-		stdout.release();
 		expect(await client!.lint(next)).toEqual([]);
-		expect(kills.runs).toHaveLength(2);
+		expect(runs).toHaveBeenCalledTimes(2);
 		// The lease was released too: cache pressure lets the cache dispose the retired adapter.
 		await retireCachedAdapters();
 		expect(disposals).toHaveBeenCalledTimes(1);
 	} finally {
-		stdout.release();
 		await clearLinterClientCache(dir);
-		kills.forget();
 	}
 }, 30_000);
+
+// The supervisor's notice of a memory or output stop starts the cleanup deadline, as the caller's abort and the run's
+// time limit do; the run's 25 s time limit cannot end this wait.
+// Planted faults: (a) runBiome starts no cleanup deadline on the stop notice; (b) runBiome does not name the bound;
+// (c) the scheduler gives another file's scan this file's bound.
+test.each([
+	["memory", "memory cap"],
+	["output", "output cap"],
+] as const)(
+	"a lint its %s stops fails within the cleanup deadline of the stop, naming the bound, while its supervisor has not reported",
+	async (cause, bound) => {
+		const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+		const target = path.join(dir, "lint.ts");
+		const next = path.join(dir, "next.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		await Bun.write(next, "export const next = 1;\n");
+		const runs = holdBoundedRuns();
+		const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
+		try {
+			const linting = client.lint(target).then(
+				() => "completed",
+				error => error,
+			);
+			await runs.started;
+			runs.stop(cause);
+			// runBiome's cleanup deadline is a fixed 4.5 s on the real clock, with no seam to drive it.
+			expect(await settlesWithinBound(linting)).toBe(true);
+			const failure = await linting;
+			expect(failure).toBeInstanceOf(biomeProcess.BiomeCleanupError);
+			expect((failure as Error).message).toBe(
+				`Biome lint ended at its ${bound}; the file is unverified, and native process tree cleanup is still pending`,
+			);
+			expect(client.nativeRuns()).toEqual(ownedRun("pending"));
+			// Another file's scan waits for that cleanup, and does not report this file's bound.
+			expect(String(await client.lint(next).catch(error => error))).toBe(
+				"Error: Biome diagnostics incomplete: native process tree cleanup is still pending",
+			);
+
+			runs.release(boundedResult({ stopped: cause }));
+			await client.dispose();
+			expect(client.nativeRuns()).toEqual([]);
+		} finally {
+			runs.release();
+			await client.dispose();
+		}
+	},
+	30_000,
+);
+
+// A write's deferred report of a real memory stop whose supervisor reports late (it holds its report until the test
+// makes a file): the write returns at its wait, and its deferred report names the memory cap within the cleanup
+// deadline of the stop, not when the 22 s diagnostics pipeline gives up. The budgets and clocks are production ones;
+// only the executable and its 128 MiB cap are the test's. Real timers: the run is a real process on the OS clock.
+// Planted fault: runBiome starts no cleanup deadline on the stop notice.
+// Linux only, as the other memory cap tests: the stop needs the supervisor's memory cap, which a run without a
+// supervisor (Windows) does not have. Planted fault: the guard removed, so on such a run no stop notice comes.
+test.skipIf(process.platform !== "linux")(
+	"a write's deferred Biome report names the memory cap within the cleanup deadline of a stop that its supervisor reports late",
+	async () => {
+		const target = path.join(dir, "write.ts");
+		const gate = path.join(dir, "report");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-allocate",
+			`const held = [];
+setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
+`,
+		);
+		const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir, { maxRssBytes: 128 * MiB });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			["biome", { command, fileTypes: [".ts"], rootMarkers: [], createClient: () => client }],
+		]);
+		const bounded = piUtils.runBounded;
+		const supervisorScript = createSupervisorScript({ testHooks: { holdReport: gate } });
+		const stopped = Promise.withResolvers<number>();
+		vi.spyOn(piUtils, "runBounded").mockImplementation((argv, options) =>
+			bounded(argv, {
+				...options,
+				onStop: cause => {
+					stopped.resolve(performance.now());
+					options.onStop?.(cause);
+				},
+				testHooks: { supervisorScript },
+			}),
+		);
+		const deferred = Promise.withResolvers<FileDiagnosticsResult>();
+		try {
+			const result = await createLspWritethrough(dir, { enableDiagnostics: true })(
+				target,
+				"export const value = 1;\n",
+				undefined,
+				undefined,
+				undefined,
+				() => ({
+					onDeferredDiagnostics: deferred.resolve,
+					signal: new AbortController().signal,
+					finalize: () => {},
+				}),
+			);
+			expect(result.diagnosticsDeferred).toBe(true);
+			const stop = await settleWithin(stopped.promise, 10_000);
+			expect(stop.status).toBe("fulfilled");
+			const stopAt = stop.status === "fulfilled" ? stop.value : performance.now();
+			const wait = stopAt + biomeProcess.BIOME_CLEANUP_DEADLINE_MS + 1_500 - performance.now();
+			const report = await settleWithin(deferred.promise, Math.max(0, wait));
+			expect(report).toMatchObject({
+				status: "fulfilled",
+				value: { summary: expect.stringContaining("biome: Biome lint ended at its memory cap") },
+			});
+		} finally {
+			fs.writeFileSync(gate, "");
+			// The write leased `client` from the adapter cache, where a later test's cache pressure would dispose it
+			// again.
+			await clearLinterClientCache(dir);
+			await client.dispose();
+		}
+	},
+	30_000,
+);
+
+// The reviewer's case: the supervisor of a real lint is stopped with SIGSTOP past the host's backstop (the 1.2 s time
+// limit, the 1 s grace and 10 s), and then runs again. Until it does, scans stay blocked and the lease stays held; its
+// late report of the run's end then releases the run, the lease and the next scan. Real timers: the backstop and the
+// supervisor are on the OS clock.
+// Planted faults: (a) the host disconnects at its backstop, so the supervisor that runs again does not report; (b) the
+// scheduler keeps the failure after the late report.
+test.skipIf(process.platform !== "linux")(
+	"a lint whose supervisor is stopped past the backstop releases its run, lease and the next scan once the supervisor runs again",
+	async () => {
+		const command = writeFakeExecutable(
+			dir,
+			"biome-stoppable",
+			`const target = process.argv.at(-1);
+require("node:fs").writeFileSync(target + ".supervisor", String(process.ppid));
+if (target.endsWith("next.ts")) console.log('{"diagnostics":[]}');
+else setInterval(() => {}, 60_000);
+`,
+		);
+		const target = path.join(dir, "lint.ts");
+		const next = path.join(dir, "next.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		await Bun.write(next, "export const next = 1;\n");
+		vi.spyOn(biomeProject, "resolveBiomeProject").mockImplementation(async config => ({ config, cwd: dir }));
+		vi.spyOn(BiomeClient, "create").mockImplementation(
+			(config, cwd) => new BiomeClient(config, cwd, { timeoutMs: 1_200 }),
+		);
+		const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
+		const other = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
+		let client: BiomeClient | undefined;
+		let supervisor: { resume: () => void } | undefined;
+		try {
+			const failing = runLinterRequest("biome", biomeServer(command), dir, target, leased => {
+				client = leased as BiomeClient;
+				return leased.lint(target);
+			}).then(
+				() => "completed",
+				error => error,
+			);
+			supervisor = await stopSupervisor(`${target}.supervisor`);
+			// The 1.2 s time limit starts the 4.5 s cleanup deadline.
+			expect(await settlesWithinBound(failing)).toBe(true);
+			expect(await failing).toBeInstanceOf(biomeProcess.BiomeCleanupError);
+			// The host's backstop passes 12.2 s after the launch.
+			await until(() => client!.nativeRuns()[0]?.state === "unobservable", 10_000);
+			expect(String(await other.lint(next).catch(error => error))).toBe(
+				`Error: ${biomeProcess.BIOME_EXIT_UNOBSERVABLE}`,
+			);
+			expect(fs.existsSync(`${next}.supervisor`)).toBe(false);
+			await retireCachedAdapters();
+			expect(disposals).not.toHaveBeenCalled();
+
+			supervisor.resume();
+			await until(() => client!.nativeRuns().length === 0, 5_000);
+			expect(await other.lint(next)).toEqual([]);
+			expect(fs.existsSync(`${next}.supervisor`)).toBe(true);
+			// The released lease let the cache dispose the retired adapter.
+			expect(disposals).toHaveBeenCalledTimes(1);
+		} finally {
+			supervisor?.resume();
+			await other.dispose();
+			await clearLinterClientCache(dir);
+		}
+	},
+	40_000,
+);
+
+/** The result of a run whose supervisor the host stopped waiting for at its backstop, and its late report. */
+function backstopResult() {
+	const late = Promise.withResolvers<BoundedRunResult["supervisor"]>();
+	const result = boundedResult({
+		stopped: "deadline",
+		supervisor: { failed: "the supervisor did not finish its stop" },
+		lateSupervisor: late.promise,
+	});
+	return { result, late };
+}
+
+// While no late report comes, the run's end is unobservable: scans stay blocked and the lease stays held.
+// Planted faults: (a) runBiome ignores the late report; (b) the scheduler keeps the failure after it.
+test("a lint whose supervisor the host stopped waiting for blocks scans and keeps its lease until the supervisor's late report confirms the run's end", async () => {
+	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const target = path.join(dir, "lint.ts");
+	const next = path.join(dir, "next.ts");
+	await Bun.write(target, "export const value = 1;\n");
+	await Bun.write(next, "export const next = 1;\n");
+	vi.spyOn(biomeProject, "resolveBiomeProject").mockImplementation(async config => ({ config, cwd: dir }));
+	const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
+	const runs = holdBoundedRuns();
+	const backstop = backstopResult();
+	const other = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
+	let client: BiomeClient | undefined;
+	try {
+		const failing = runLinterRequest("biome", biomeServer(command), dir, target, leased => {
+			client = leased as BiomeClient;
+			return leased.lint(target);
+		}).then(
+			() => "completed",
+			error => error,
+		);
+		await runs.started;
+		runs.release(backstop.result);
+		expect(String(await failing)).toBe(`Error: ${biomeProcess.BIOME_EXIT_UNOBSERVABLE}`);
+		expect(client!.nativeRuns()).toEqual(ownedRun("unobservable"));
+		expect(String(await other.lint(next).catch(error => error))).toBe(
+			`Error: ${biomeProcess.BIOME_EXIT_UNOBSERVABLE}`,
+		);
+		await retireCachedAdapters();
+		expect(disposals).not.toHaveBeenCalled();
+		expect(runs.runs).toHaveBeenCalledTimes(1);
+
+		runs.runs.mockResolvedValue(
+			boundedResult({ stdout: '{"diagnostics":[]}', exit: { code: 0 }, stopped: undefined }),
+		);
+		backstop.late.resolve("ok");
+		await tick();
+		expect(client!.nativeRuns()).toEqual([]);
+		// The released lease let the cache dispose the retired adapter.
+		expect(disposals).toHaveBeenCalledTimes(1);
+		expect(await other.lint(next)).toEqual([]);
+		expect(runs.runs).toHaveBeenCalledTimes(2);
+	} finally {
+		backstop.late.resolve("ok");
+		runs.release();
+		await other.dispose();
+		await clearLinterClientCache(dir);
+	}
+});
+
+// A supervisor that runs again after the backstop but fails confirms nothing. Through `runBiome` with an owner of its
+// own, not a lint: through a lint, the scheduler would start no Biome scan for the rest of this test process.
+// Planted fault: the late report counted as a confirmation whatever it says.
+test("a run whose supervisor's late report is a failure stays owned as unobservable", async () => {
+	const backstop = backstopResult();
+	vi.spyOn(piUtils, "runBounded").mockResolvedValue(backstop.result);
+	const owner = new biomeProcess.BiomeRunOwner();
+
+	const running = biomeProcess.runBiome(["lint"], dir, process.execPath, undefined, { timeoutMs: 1_000 }, owner);
+	expect(String(await running.catch(error => error))).toBe(`Error: ${biomeProcess.BIOME_EXIT_UNOBSERVABLE}`);
+	backstop.late.resolve({ failed: "the supervisor was killed by SIGKILL" });
+	await tick();
+
+	expect(owner.runs.map(run => run.state)).toEqual(["unobservable"]);
+});
 
 test("session cancellation and disposal return within the bound while a project resolution stalls, and keep an unconfirmed run owned", async () => {
 	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
@@ -568,7 +831,7 @@ test("session cancellation and disposal return within the bound while a project 
 		if (target === stalled) await resolution.promise;
 		return { config, cwd: dir };
 	});
-	const tree = holdBiomeExit();
+	const runs = holdBoundedRuns();
 	const session = new LspSession();
 	let client: BiomeClient | undefined;
 	const lint = (target: string) =>
@@ -590,28 +853,26 @@ test("session cancellation and disposal return within the bound while a project 
 	const linting = lint(running);
 	const stalling = lint(stalled);
 	try {
-		await tree.registered;
+		await runs.started;
 
 		expect(await settlesWithinBound(session.cancelRequests())).toBe(true);
 		expect(await linting).toBeInstanceOf(biomeProcess.BiomeCleanupError);
-		expect(tree.exitKills.size).toBe(1);
-		expect(client!.nativeRuns()).toEqual([{ pid: expect.any(Number), state: "pending" }]);
+		expect(client!.nativeRuns()).toEqual(ownedRun("pending"));
 
 		expect(await settlesWithinBound(session.dispose())).toBe(true);
-		expect(tree.exitKills.size).toBe(1);
+		expect(client!.nativeRuns()).toEqual(ownedRun("pending"));
 
 		// The stalled request resumes after its cancellation and starts no native run.
 		resolution.resolve();
 		expect(String(await stalling)).toContain("LSP requests cancelled");
-		expect(tree.runs).toHaveLength(1);
+		expect(runs.runs).toHaveBeenCalledTimes(1);
 
-		tree.release();
+		runs.release();
 		await client!.dispose();
-		expect(tree.exitKills.size).toBe(0);
 		expect(client!.nativeRuns()).toEqual([]);
 	} finally {
 		resolution.resolve();
-		tree.release();
+		runs.release();
 		session.abort();
 		await Promise.allSettled([linting, stalling]);
 		await clearLinterClientCache(dir);
@@ -619,25 +880,20 @@ test("session cancellation and disposal return within the bound while a project 
 }, 40_000);
 
 test("a run that a bound ended is unsuccessful even when its leader exited 0", async () => {
-	const command = writeFakeExecutable(dir, "biome-exit-0", "");
-	vi.spyOn(ptree.ChildProcess.prototype, "wait").mockResolvedValue({
-		stdout: "partial report",
-		stderr: "",
-		exitCode: 0,
-		ok: true,
-		exitError: new ptree.TimeoutError(1_000, ""),
-	});
+	vi.spyOn(piUtils, "runBounded").mockResolvedValue(
+		boundedResult({ stdout: "partial report", exit: { code: 0 }, stopped: "deadline" }),
+	);
 
 	const result = await biomeProcess.runBiome(
 		["lint"],
 		dir,
-		command,
+		process.execPath,
 		undefined,
 		{ timeoutMs: 1_000 },
 		new biomeProcess.BiomeRunOwner(),
 	);
 
-	expect(result).toMatchObject({ stdout: "", ok: false, exitCode: -1, exceeded: "timeout" });
+	expect(result).toMatchObject({ stdout: "", exitCode: -1, exceeded: "timeout" });
 });
 
 test("the main thread runs a worker's lint with the worker caller's budget", async () => {

@@ -66,6 +66,7 @@ import {
 	hydrateColdEntry,
 	hydrateKeptEntries,
 	isColdEntry,
+	setOwnField,
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
@@ -89,7 +90,7 @@ import {
 	streamedKeptStart,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
-import { ColdEntryStore } from "./cold-entry-store";
+import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction";
 import type { Journal } from "./compaction-summary-entry";
 import { EntryChanges } from "./entry-changes";
@@ -159,6 +160,7 @@ import {
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
 	type SessionEntry,
+	type SessionEntryLookup,
 	type SessionHeader,
 	type PersistedSessionInit,
 	type SessionInitEntry,
@@ -188,6 +190,7 @@ import {
 	inspectSessionRestoreState,
 	isArchivedSessionPath,
 	type RestoredSession,
+	readRestoreSessionId,
 	restoreArchivedSession,
 	recordSessionRestoreMove,
 	recordSessionRestoreRewrite,
@@ -847,77 +850,60 @@ export function newestCopiedEntryId(path: readonly SessionEntry[]): string | und
 	return path.findLast(entry => !isLeftOutOfBranchCopy(entry))?.id;
 }
 
-const MIN_POSITION_SLOTS = 16;
+/** Log slots and id slots an empty {@link SessionEntryIndex} starts with. */
+const MIN_INDEX_SLOTS = 16;
 
 /**
- * {@link BranchFacts.positions} of a memo's branch: an open-addressed table of 32-bit id hashes and positions that
- * doubles past three quarters full. A collection does not scan typed storage for pointers. A slot whose hash matches
- * answers only when the entry at its position in `branch` has the asked id, which holds because the ids of a branch's
- * entries never change and an append at the leaf pushes its entry onto `branch` before it sets that entry's position.
- * A journal's load checks no id field and the hash refuses `undefined` and `null`, so ids that are not strings go to a
- * Map, which answers them exactly.
+ * `old`, an open-addressed table of (32-bit hash, value) slot pairs with 0 for an empty value, at twice its capacity:
+ * each pair moved to the first free slot from its hash.
  */
-class BranchPositionTable implements BranchPositions {
-	readonly #branch: readonly SessionEntry[];
-	/** Slot `i` holds a hash at `2 * i` and a position plus one at `2 * i + 1`, 0 for an empty slot. */
-	#slots: Uint32Array;
-	#count = 0;
-	/** Made for the first id that is not a string, so a session of string ids allocates none. */
-	#others: Map<unknown, number> | undefined;
+function grownHashSlots(old: Uint32Array): Uint32Array<ArrayBuffer> {
+	const slots = new Uint32Array(old.length * 2);
+	const mask = slots.length / 2 - 1;
+	for (let from = 0; from < old.length; from += 2) {
+		if (old[from + 1] === 0) continue;
+		let at = old[from]! & mask;
+		while (slots[2 * at + 1] !== 0) at = (at + 1) & mask;
+		slots[2 * at] = old[from]!;
+		slots[2 * at + 1] = old[from + 1]!;
+	}
+	return slots;
+}
 
-	constructor(branch: readonly SessionEntry[]) {
-		this.#branch = branch;
-		let capacity = MIN_POSITION_SLOTS;
-		while (branch.length * 4 > capacity * 3) capacity *= 2;
-		this.#slots = new Uint32Array(capacity * 2);
+/**
+ * {@link BranchFacts.positions} of a memo's branch: for each id, at the log index the entry index first gave it, the
+ * position on the branch plus one, 0 for an id off the branch. A lookup finds that log index in the entry index's id
+ * table ({@link SessionEntryIndex}), which answers every id exactly, strings and ids that are not strings alike, so
+ * the positions keep 4 bytes for each entry the index holds and no id of their own. They grow with the log as appends
+ * at the leaf extend the branch. Every entry of a branch is in the index before its position is set: the walk from the
+ * leaf reaches entries through the index, and an append inserts its entry first. The log indices hold while the
+ * memo does: only {@link SessionEntryIndex.clear} renumbers them, and it drops the memo.
+ */
+class BranchPositionArray implements BranchPositions {
+	readonly #firstIndexOf: (id: unknown) => number;
+	#positions: Uint32Array;
+
+	constructor(firstIndexOf: (id: unknown) => number, logLength: number) {
+		this.#firstIndexOf = firstIndexOf;
+		this.#positions = new Uint32Array(Math.max(logLength, MIN_INDEX_SLOTS));
 	}
 
 	get(id: string): number | undefined {
-		if (typeof id !== "string") return this.#others?.get(id);
-		const slots = this.#slots;
-		const mask = slots.length / 2 - 1;
-		const hash = Bun.hash.xxHash32(id);
-		for (let at = hash & mask; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
-			if (slots[2 * at] !== hash) continue;
-			const position = slots[2 * at + 1]! - 1;
-			if (this.#branch[position]!.id === id) return position;
-		}
-		return undefined;
+		const at = this.#firstIndexOf(id);
+		// A log index past the array, of an entry inserted off the branch since it was built, reads undefined.
+		const position = at === -1 ? undefined : this.#positions[at];
+		return position ? position - 1 : undefined;
 	}
 
 	set(id: string, position: number): void {
-		if (typeof id !== "string") {
-			(this.#others ??= new Map<unknown, number>()).set(id, position);
-			return;
+		const at = this.#firstIndexOf(id);
+		if (at === -1) return;
+		if (at >= this.#positions.length) {
+			const grown = new Uint32Array(Math.max(at + 1, this.#positions.length * 2));
+			grown.set(this.#positions);
+			this.#positions = grown;
 		}
-		const slots = this.#slots;
-		const mask = slots.length / 2 - 1;
-		const hash = Bun.hash.xxHash32(id);
-		let at = hash & mask;
-		for (; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
-			if (slots[2 * at] === hash && this.#branch[slots[2 * at + 1]! - 1]!.id === id) {
-				slots[2 * at + 1] = position + 1;
-				return;
-			}
-		}
-		slots[2 * at] = hash;
-		slots[2 * at + 1] = position + 1;
-		this.#count++;
-		if (this.#count * 8 > slots.length * 3) this.#grow();
-	}
-
-	#grow(): void {
-		const old = this.#slots;
-		const slots = new Uint32Array(old.length * 2);
-		const mask = slots.length / 2 - 1;
-		for (let from = 0; from < old.length; from += 2) {
-			if (old[from + 1] === 0) continue;
-			let at = old[from]! & mask;
-			while (slots[2 * at + 1] !== 0) at = (at + 1) & mask;
-			slots[2 * at] = old[from]!;
-			slots[2 * at + 1] = old[from + 1]!;
-		}
-		this.#slots = slots;
+		this.#positions[at] = position + 1;
 	}
 }
 
@@ -932,7 +918,7 @@ interface BranchMemo extends BranchFacts {
 	linkEpoch: number;
 	readonly branch: SessionEntry[];
 	readonly compactions: number[];
-	readonly positions: BranchPositionTable;
+	readonly positions: BranchPositionArray;
 	readonly newestKept: Record<KeptWholeKind, number>;
 	newestReset: number;
 	notes: readonly number[];
@@ -958,11 +944,11 @@ interface BranchMemo extends BranchFacts {
 	};
 }
 
-/** The facts of {@link BranchMemo} found by a walk over `branch`. */
+/** The facts of {@link BranchMemo} found by a walk over `branch`, its positions set in `positions`, which hold none. */
 function branchFactsOf(
 	branch: readonly SessionEntry[],
+	positions: BranchPositionArray,
 ): Pick<BranchMemo, "compactions" | "positions" | "newestKept" | "newestReset" | "notes" | "requests"> {
-	const positions = new BranchPositionTable(branch);
 	const compactions: number[] = [];
 	const requests: number[] = [];
 	let newestReset = -1;
@@ -1021,17 +1007,49 @@ function targetsNoting(targets: EntryPatchTargets, looked: Set<SessionEntry>): E
  * running usage totals. Kept in lockstep with the manager's `#entries` so reads
  * stay O(1)/O(children) instead of rescanning the whole journal. Also backs
  * the main thread's read-only view of a worker-homed session's entries.
+ *
+ * Ids and children live in typed storage over an insertion log, not in Maps: a long resumed session holds one log
+ * slot, one id slot and two link slots per entry. An id's first log index keys its children; a later insert under the
+ * same id replaces the entry the id gives, as a Map's `set` did.
  */
-export class SessionEntryIndex {
-	#entriesById = new Map<string, SessionEntry>();
+export class SessionEntryIndex implements SessionEntryLookup {
+	/** Each inserted entry in insertion order, one inserted again under an id it already had too. */
+	#log: SessionEntry[] = [];
+	/**
+	 * The first log index of each string id: an open-addressed table whose slot `i` holds the id's 32-bit hash at
+	 * `2 * i` and the log index plus one at `2 * i + 1`, 0 for an empty slot, doubled past three quarters full. A slot
+	 * whose hash matches answers only when the entry at its log index has the asked id: an entry's id never changes.
+	 */
+	#idSlots = new Uint32Array(MIN_INDEX_SLOTS * 2);
+	#stringIds = 0;
+	/** The first log index of each id that is not a string, which a journal's unchecked fields can hold. */
+	#otherIds: Map<unknown, number> | undefined;
+	/** The newest entry of each id inserted more than once. */
+	#latest: Map<unknown, SessionEntry> | undefined;
+	/** At the first log index of an id: the log index plus one of the newest child of that id, 0 for none. */
+	#newestChild = new Uint32Array(MIN_INDEX_SLOTS);
+	/** At a child's log index: the log index plus one of the next older child of the same parent id, 0 for none. */
+	#olderSibling = new Uint32Array(MIN_INDEX_SLOTS);
+	/** The log index plus one of the newest entry whose parent is null, 0 for none. */
+	#newestRoot = 0;
+	/**
+	 * By parent id: the log index plus one of the newest child whose parent no entry had when it was inserted (an
+	 * out-of-order journal). The parent's first insert takes the children over.
+	 */
+	#waiting: Map<unknown, number> | undefined;
 	/** Each origin's copies ({@link SessionManager.appendEntryCopies}), by its id. */
 	#copies = new Map<string, SessionEntry[]>();
-	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
-	/** The origins whose usage {@link #usage} counted ({@link addEntryUsage}). */
-	#usageOrigins: Record<string, true> = {};
+	/**
+	 * The origins (`copyOf ?? id`) whose usage {@link #usage} counted ({@link addEntryUsage}), kept from the first entry
+	 * that is not alone in its origin on: one with `copyOf`, an id inserted before, or an id that is not a string, which
+	 * can print as another. Undefined until then: each entry is then the only one of its origin and counts.
+	 */
+	#usageOrigins: Record<string, true> | undefined;
+	/** The log index the record of origins starts at; each entry before it is alone in its origin, its own id. */
+	#usageRecordFrom = 0;
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -1056,14 +1074,22 @@ export class SessionEntryIndex {
 		| undefined;
 
 	clear(): void {
-		this.#entriesById.clear();
+		this.#log = [];
+		this.#idSlots = new Uint32Array(MIN_INDEX_SLOTS * 2);
+		this.#stringIds = 0;
+		this.#otherIds = undefined;
+		this.#latest = undefined;
+		this.#newestChild = new Uint32Array(MIN_INDEX_SLOTS);
+		this.#olderSibling = new Uint32Array(MIN_INDEX_SLOTS);
+		this.#newestRoot = 0;
+		this.#waiting = undefined;
 		this.#copies.clear();
-		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
-		this.#usageOrigins = {};
+		this.#usageOrigins = undefined;
+		this.#usageRecordFrom = 0;
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#assistantCacheMemo = undefined;
@@ -1072,6 +1098,11 @@ export class SessionEntryIndex {
 	/** Index `entries` afresh; `each` is called with each entry and its position as the pass inserts it. */
 	rebuild(entries: readonly SessionEntry[], each?: (entry: SessionEntry, position: number) => void): void {
 		this.clear();
+		// Sized for every entry up front: the pass below grows no typed storage.
+		let capacity = MIN_INDEX_SLOTS;
+		while (entries.length * 4 > capacity * 3) capacity *= 2;
+		this.#idSlots = new Uint32Array(capacity * 2);
+		this.#reserveLinks(entries.length);
 		for (let position = 0; position < entries.length; position++) {
 			const entry = entries[position]!;
 			this.insert(entry);
@@ -1085,7 +1116,7 @@ export class SessionEntryIndex {
 	 * leaf can dangle after its target was rolled back or rewritten away.
 	 */
 	settleLeaf(entries: readonly SessionEntry[]): void {
-		if (this.#leaf !== null && !this.#entriesById.has(this.#leaf)) this.setLeaf(lastSelfSelectedLeafId(entries));
+		if (this.#leaf !== null && !this.has(this.#leaf)) this.setLeaf(lastSelfSelectedLeafId(entries));
 	}
 
 	insert(entry: SessionEntry): void {
@@ -1097,7 +1128,7 @@ export class SessionEntryIndex {
 			cache !== undefined &&
 			cache.generation === this.#generation &&
 			cache.leaf === previousLeaf &&
-			!this.#entriesById.has(entry.id);
+			!this.has(entry.id);
 		// The links are read before the entry is indexed: it can be the parent the branch's first entry lacks.
 		const extended =
 			current &&
@@ -1105,7 +1136,16 @@ export class SessionEntryIndex {
 			!!entry.parentId &&
 			entry.parentId === previousLeaf &&
 			this.#branchLinksHold(cache);
-		this.#entriesById.set(entry.id, entry);
+		const at = this.#log.push(entry) - 1;
+		if (at >= this.#olderSibling.length) this.#reserveLinks(this.#olderSibling.length * 2);
+		const isNew = this.#claimId(entry.id, at) === -1;
+		if (isNew) {
+			const waiting = this.#waiting?.get(entry.id);
+			if (waiting !== undefined) {
+				this.#newestChild[at] = waiting;
+				this.#waiting!.delete(entry.id);
+			}
+		} else (this.#latest ??= new Map<unknown, SessionEntry>()).set(entry.id, entry);
 		const { copyOf } = entry;
 		if (copyOf !== undefined) {
 			const copies = this.#copies.get(copyOf);
@@ -1139,12 +1179,12 @@ export class SessionEntryIndex {
 			this.#branchCache = undefined;
 		}
 
-		const bucket = this.#children.get(entry.parentId);
-		if (bucket) {
-			bucket.push(entry);
-			// The only child until now gains a sibling: from here on a fork may count it.
-			if (bucket.length === 2 && this.#holdsUserTurn(bucket[0]!)) this.#withUserTurn.add(bucket[0]!.id);
-		} else this.#children.set(entry.parentId, [entry]);
+		const older = this.#linkChild(entry.parentId, at);
+		// The only child until now gains a sibling: from here on a fork may count it.
+		if (older !== 0 && this.#olderSibling[older - 1] === 0) {
+			const only = this.#log[older - 1]!;
+			if (this.#holdsUserTurn(only)) this.#withUserTurn.add(only.id);
+		}
 		// A child indexed before its parent (an out-of-order journal) can already hold a user turn.
 		const marksUserTurn = this.#holdsUserTurn(entry);
 		const memo = this.#branchCache;
@@ -1161,23 +1201,120 @@ export class SessionEntryIndex {
 			else this.#labels.delete(entry.targetId);
 		}
 
-		addEntryUsage(this.#usage, entry, this.#usageOrigins);
+		this.#countUsage(entry, at, isNew);
 	}
 
 	has(id: string): boolean {
-		return this.#entriesById.has(id);
+		return this.#firstIndexOf(id) !== -1;
 	}
 
 	get(id: string): SessionEntry | undefined {
-		return this.#entriesById.get(id);
+		const latest = this.#latest?.get(id);
+		if (latest !== undefined) return latest;
+		const first = this.#firstIndexOf(id);
+		return first === -1 ? undefined : this.#log[first];
+	}
+
+	/** How many distinct ids the index holds. */
+	get size(): number {
+		return this.#stringIds + (this.#otherIds?.size ?? 0);
 	}
 
 	/**
-	 * The live id→entry map. Read-only for callers (lookups + `generateId`
-	 * collision checks); never mutate it directly — go through `insert`/`rebuild`.
+	 * The live id lookup: this index, read-only for callers (lookups + `generateId` collision checks); entries come in
+	 * through `insert`/`rebuild` only.
 	 */
-	entriesById(): Map<string, SessionEntry> {
-		return this.#entriesById;
+	entriesById(): SessionEntryLookup {
+		return this;
+	}
+
+	/** The first log index of `id`, -1 for an id no entry has. */
+	#firstIndexOf(id: unknown): number {
+		if (typeof id !== "string") return this.#otherIds?.get(id) ?? -1;
+		const slots = this.#idSlots;
+		const mask = slots.length / 2 - 1;
+		const hash = Bun.hash.xxHash32(id);
+		for (let at = hash & mask; slots[2 * at + 1] !== 0; at = (at + 1) & mask) {
+			if (slots[2 * at] !== hash) continue;
+			const first = slots[2 * at + 1]! - 1;
+			if (this.#log[first]!.id === id) return first;
+		}
+		return -1;
+	}
+
+	/** The first log index of `id`; for an id no entry had, -1, and `at` becomes its first log index. */
+	#claimId(id: unknown, at: number): number {
+		if (typeof id !== "string") {
+			const others = (this.#otherIds ??= new Map<unknown, number>());
+			const first = others.get(id);
+			if (first !== undefined) return first;
+			others.set(id, at);
+			return -1;
+		}
+		const slots = this.#idSlots;
+		const mask = slots.length / 2 - 1;
+		const hash = Bun.hash.xxHash32(id);
+		let slot = hash & mask;
+		for (; slots[2 * slot + 1] !== 0; slot = (slot + 1) & mask) {
+			if (slots[2 * slot] !== hash) continue;
+			const first = slots[2 * slot + 1]! - 1;
+			if (this.#log[first]!.id === id) return first;
+		}
+		slots[2 * slot] = hash;
+		slots[2 * slot + 1] = at + 1;
+		if (++this.#stringIds * 8 > slots.length * 3) this.#idSlots = grownHashSlots(slots);
+		return -1;
+	}
+
+	/** Grow the link storage to hold `count` log slots. */
+	#reserveLinks(count: number): void {
+		if (count <= this.#olderSibling.length) return;
+		const newestChild = new Uint32Array(count);
+		newestChild.set(this.#newestChild);
+		this.#newestChild = newestChild;
+		const olderSibling = new Uint32Array(count);
+		olderSibling.set(this.#olderSibling);
+		this.#olderSibling = olderSibling;
+	}
+
+	/**
+	 * Link the entry at log index `at` as the newest child of `parentId`. Returns the log index plus one of the child
+	 * that was the newest before, 0 for none.
+	 */
+	#linkChild(parentId: unknown, at: number): number {
+		let older: number;
+		if (parentId === null) {
+			older = this.#newestRoot;
+			this.#newestRoot = at + 1;
+		} else {
+			const parent = this.#firstIndexOf(parentId);
+			if (parent !== -1) {
+				older = this.#newestChild[parent]!;
+				this.#newestChild[parent] = at + 1;
+			} else {
+				const waiting = (this.#waiting ??= new Map<unknown, number>());
+				older = waiting.get(parentId) ?? 0;
+				waiting.set(parentId, at + 1);
+			}
+		}
+		this.#olderSibling[at] = older;
+		return older;
+	}
+
+	/** The log index plus one of the newest child of `parentId`, 0 for none. */
+	#newestChildOf(parentId: unknown): number {
+		if (parentId === null) return this.#newestRoot;
+		const parent = this.#firstIndexOf(parentId);
+		return parent !== -1 ? this.#newestChild[parent]! : (this.#waiting?.get(parentId) ?? 0);
+	}
+
+	/** The children of `parentId` in insertion order. */
+	#childrenOf(parentId: unknown): SessionEntry[] {
+		const children: SessionEntry[] = [];
+		for (let child = this.#newestChildOf(parentId); child !== 0; child = this.#olderSibling[child - 1]!) {
+			children.push(this.#log[child - 1]!);
+		}
+		return children.reverse();
 	}
 
 	leafId(): string | null {
@@ -1185,7 +1322,7 @@ export class SessionEntryIndex {
 	}
 
 	leafEntry(): SessionEntry | undefined {
-		return this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
+		return this.#leaf ? this.get(this.#leaf) : undefined;
 	}
 
 	setLeaf(id: string | null): void {
@@ -1217,13 +1354,12 @@ export class SessionEntryIndex {
 		let joins: number | undefined;
 		let cursor: SessionEntry | undefined = entry;
 		// The bound ends a walk round a parent cycle of a corrupt journal.
-		for (let steps = this.#entriesById.size; cursor && steps > 0; steps--) {
+		for (let steps = this.size; cursor && steps > 0; steps--) {
 			if (this.#hasSibling(cursor)) {
 				if (this.#withUserTurn.has(cursor.id)) break;
 				this.#withUserTurn.add(cursor.id);
 			} else if (cursor !== entry && isUserRequestEntry(cursor)) break;
-			const parent: SessionEntry | undefined =
-				cursor.parentId === null ? undefined : this.#entriesById.get(cursor.parentId);
+			const parent: SessionEntry | undefined = cursor.parentId === null ? undefined : this.get(cursor.parentId);
 			if (memo && joins === undefined && !onBranch(memo, cursor)) {
 				if (parent) {
 					const at = memo.positions.get(parent.id);
@@ -1239,8 +1375,8 @@ export class SessionEntryIndex {
 
 	/** Whether `entry` shares its parent with another entry. */
 	#hasSibling(entry: SessionEntry): boolean {
-		const siblings = this.#children.get(entry.parentId);
-		return siblings !== undefined && siblings.length > 1;
+		const newest = this.#newestChildOf(entry.parentId);
+		return newest !== 0 && this.#olderSibling[newest - 1] !== 0;
 	}
 
 	/**
@@ -1249,12 +1385,17 @@ export class SessionEntryIndex {
 	 */
 	#holdsUserTurn(entry: SessionEntry): boolean {
 		let cursor = entry;
-		for (let steps = this.#entriesById.size; steps > 0; steps--) {
+		for (let steps = this.size; steps > 0; steps--) {
 			if (isUserRequestEntry(cursor)) return true;
-			const children = this.#children.get(cursor.id);
-			if (children === undefined || children.length === 0) return false;
-			if (children.length > 1) return children.some(child => this.#withUserTurn.has(child.id));
-			cursor = children[0]!;
+			const newest = this.#newestChildOf(cursor.id);
+			if (newest === 0) return false;
+			if (this.#olderSibling[newest - 1] !== 0) {
+				for (let child = newest; child !== 0; child = this.#olderSibling[child - 1]!) {
+					if (this.#withUserTurn.has(this.#log[child - 1]!.id)) return true;
+				}
+				return false;
+			}
+			cursor = this.#log[newest - 1]!;
 		}
 		return false;
 	}
@@ -1293,10 +1434,13 @@ export class SessionEntryIndex {
 	 * or off-branch history so `cache_hit` reflects current agent cache health.
 	 */
 	assistantCacheUsage(): AssistantCacheStatistics {
-		const branch = this.branchView();
+		const { branch, compactions, newestReset } = this.#memo();
 		let memo = this.#assistantCacheMemo;
 		if (memo?.branch !== branch) {
-			memo = this.#assistantCacheMemo = { branch, scanned: 0, input: 0, cacheRead: 0, cacheWrite: 0 };
+			// The counters restart at each compaction and reset boundary, so the walk starts at the newest one: the replies
+			// before it are mostly cold, and their usage lies in the store.
+			const scanned = Math.max(compactions.at(-1) ?? 0, newestReset, 0);
+			memo = this.#assistantCacheMemo = { branch, scanned, input: 0, cacheRead: 0, cacheWrite: 0 };
 		}
 		for (; memo.scanned < branch.length; memo.scanned++) {
 			const entry = branch[memo.scanned]!;
@@ -1334,7 +1478,7 @@ export class SessionEntryIndex {
 		};
 		for (const entry of changed) {
 			const origin = entry.copyOf ?? entry.id;
-			take(this.#entriesById.get(origin));
+			take(this.get(origin));
 			const copies = this.#copies.get(origin);
 			if (copies) for (const copy of copies) take(copy);
 		}
@@ -1346,9 +1490,11 @@ export class SessionEntryIndex {
 	 * turn; undefined for fewer than two.
 	 */
 	#forkBranches(entry: SessionEntry): SessionEntry[] | undefined {
-		const siblings = this.#children.get(entry.parentId);
-		if (!Array.isArray(siblings) || siblings.length < 2) return undefined;
-		const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
+		const newest = this.#newestChildOf(entry.parentId);
+		if (newest === 0 || this.#olderSibling[newest - 1] === 0) return undefined;
+		const branches = this.#childrenOf(entry.parentId).filter(
+			sibling => sibling === entry || this.#withUserTurn.has(sibling.id),
+		);
 		return branches.length < 2 ? undefined : branches;
 	}
 
@@ -1374,14 +1520,16 @@ export class SessionEntryIndex {
 		while (true) {
 			// An only child is taken unasked: it holds a user turn when any entry below it does, and a line that holds
 			// none adds no turn to the count.
-			const children = this.#children.get(cursor);
+			const newest = this.#newestChildOf(cursor);
 			const next =
-				children?.length === 1
-					? children[0]
-					: children
-							?.filter(child => this.#withUserTurn.has(child.id))
-							.sort(entriesByTimestamp)
-							.at(-1);
+				newest === 0
+					? undefined
+					: this.#olderSibling[newest - 1] === 0
+						? this.#log[newest - 1]
+						: this.#childrenOf(cursor)
+								.filter(child => this.#withUserTurn.has(child.id))
+								.sort(entriesByTimestamp)
+								.at(-1);
 			if (!next || seen.has(next.id)) break;
 			seen.add(next.id);
 			if (isUserRequestEntry(next)) ahead++;
@@ -1393,7 +1541,7 @@ export class SessionEntryIndex {
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
-		return [...(this.#children.get(parentId) ?? [])];
+		return this.#childrenOf(parentId);
 	}
 
 	labelFor(id: string): string | undefined {
@@ -1415,9 +1563,38 @@ export class SessionEntryIndex {
 	 */
 	recountUsage(entries: readonly SessionEntry[]): void {
 		this.#usage = emptyUsageStatistics();
-		this.#usageOrigins = {};
-		for (const entry of entries) addEntryUsage(this.#usage, entry, this.#usageOrigins);
 		this.#assistantCacheMemo = undefined;
+		// With no record kept, no two entries inserted shared an origin; an edit in place can give two one (`copyOf`).
+		if (this.#usageOrigins === undefined && !entries.some(entry => entry.copyOf !== undefined)) {
+			for (const entry of entries) addEntryUsage(this.#usage, entry);
+			return;
+		}
+		const origins: Record<string, true> = {};
+		this.#usageOrigins = origins;
+		this.#usageRecordFrom = 0;
+		for (const entry of entries) addEntryUsage(this.#usage, entry, origins);
+	}
+
+	/** Add the usage of `entry`, inserted at log index `at`, to the totals: of entries of one origin the first counts. */
+	#countUsage(entry: SessionEntry, at: number, isNew: boolean): void {
+		let origins = this.#usageOrigins;
+		if (origins === undefined) {
+			if (isNew && entry.copyOf === undefined && typeof entry.id === "string") {
+				addEntryUsage(this.#usage, entry);
+				return;
+			}
+			origins = this.#usageOrigins = {};
+			this.#usageRecordFrom = at;
+		}
+		if (this.#usageRecordFrom > 0 && entryUsage(entry)) {
+			// An origin counted before the record: the entry of that id, alone in its origin, had usage.
+			const origin = String(entry.copyOf ?? entry.id);
+			const first = Object.hasOwn(origins, origin) ? -1 : this.#firstIndexOf(origin);
+			if (first !== -1 && first < this.#usageRecordFrom && entryUsage(this.#log[first]!)) {
+				setOwnField(origins, origin, true);
+			}
+		}
+		addEntryUsage(this.#usage, entry, origins);
 	}
 
 	pathTo(id: string | null | undefined = this.#leaf): SessionEntry[] {
@@ -1430,7 +1607,7 @@ export class SessionEntryIndex {
 
 	/** Assistant reply ending the turn at `leafId`, skipping any later side-channel entries. */
 	predictionTurnId(leafId: string): string | undefined {
-		const leaf = this.#entriesById.get(leafId);
+		const leaf = this.get(leafId);
 		if (leaf?.type === "message" && leaf.message.role === "assistant") return leaf.id;
 		const branch = leafId === this.#leaf ? this.branchView() : this.#walk(leafId);
 		return branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.id;
@@ -1470,11 +1647,11 @@ export class SessionEntryIndex {
 		const { branch } = memo;
 		for (let index = branch.length - 1; index > 0; index--) {
 			const parentId = branch[index]!.parentId;
-			if (!parentId || this.#entriesById.get(parentId) !== branch[index - 1]) return false;
+			if (!parentId || this.get(parentId) !== branch[index - 1]) return false;
 		}
 		const parentId = branch[0]?.parentId;
 		// The walk stops at a missing parent or a cycle, but must follow a newly reachable parent.
-		if (parentId && this.#entriesById.has(parentId) && memo.positions.get(parentId) === undefined) return false;
+		if (parentId && this.has(parentId) && memo.positions.get(parentId) === undefined) return false;
 		memo.linkEpoch = entryLinkEpoch;
 		return true;
 	}
@@ -1483,8 +1660,8 @@ export class SessionEntryIndex {
 	#memo(): BranchMemo {
 		let memo = this.#branchCache;
 		if (memo === undefined || memo.generation !== this.#generation || !this.#branchLinksHold(memo)) {
-			const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
-			const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
+			const leaf = this.#leaf ? this.get(this.#leaf) : undefined;
+			const branch = leaf ? branchPath(leaf, this) : [];
 			let fork = -1;
 			for (let index = branch.length - 1; index >= 0 && fork === -1; index--) {
 				if (this.#forkBranches(branch[index]!)) fork = index;
@@ -1494,7 +1671,7 @@ export class SessionEntryIndex {
 				generation: this.#generation,
 				linkEpoch: entryLinkEpoch,
 				branch,
-				...branchFactsOf(branch),
+				...branchFactsOf(branch, new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length)),
 				fork,
 			};
 		}
@@ -1508,7 +1685,8 @@ export class SessionEntryIndex {
 	refreshBranchFacts(): void {
 		const memo = this.#branchCache;
 		if (memo !== undefined && memo.generation === this.#generation) {
-			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch) };
+			const positions = new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length);
+			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch, positions) };
 		}
 	}
 
@@ -1557,8 +1735,8 @@ export class SessionEntryIndex {
 		// the FIRST repeated id (a bare depth cap of `size` still duplicates
 		// entries when unrelated entries inflate the index — e.g. a self-cycle
 		// plus one unrelated entry yields [entry, entry]).
-		const cursor = leaf ? this.#entriesById.get(leaf) : undefined;
-		return cursor ? branchPath(cursor, this.#entriesById) : [];
+		const cursor = leaf ? this.get(leaf) : undefined;
+		return cursor ? branchPath(cursor, this) : [];
 	}
 
 	tree(entries: readonly SessionEntry[]): SessionTreeNode[] {
@@ -1723,11 +1901,10 @@ export interface ColdStoreStats {
 	materializations: number;
 	/** Cold entries made whole again. */
 	hydrations: number;
-	/**
-	 * Whether the store keeps new records compressed in memory: no store file
-	 * could be made under `os.tmpdir()`, or a write to it failed.
-	 */
+	/** Whether new records go into compressed memory. */
 	storeInMemory: boolean;
+	/** Where new records go, or `null` before any entries need a store. */
+	storeBacking: ColdStoreBacking | null;
 	/** Bytes of the compressed blocks of records the store keeps in memory. */
 	compressedBytes: number;
 }
@@ -2206,6 +2383,8 @@ export interface SessionArchiveRestoreNotice {
 }
 
 export type SessionStorageNotice = SessionPersistenceNotice | SessionArchiveRestoreNotice;
+type SessionStorageWarning = SessionStorageNotice | ColdStoreNotice;
+type SessionStorageWarningOptions = { includeArchive?: boolean; includeColdStore?: boolean };
 
 /**
  * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
@@ -2443,6 +2622,9 @@ export class SessionManager {
 	#coldStore: ColdEntryStore | undefined;
 	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
 	#coldStoreBytesChecked = 0;
+	#unsubscribeColdStoreNotice: (() => void) | undefined;
+	readonly #deliveredColdStoreNotices = new WeakSet<ColdStoreNotice>();
+	readonly #coldStoreNoticeListener = (notice: ColdStoreNotice) => this.#notifyColdStoreNotice(notice);
 	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
 	#coldCutModel: Model | undefined;
 	/**
@@ -2725,7 +2907,7 @@ export class SessionManager {
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
-	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
+	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageWarning) => void, SessionStorageWarningOptions>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
 	#persistenceNotices: SessionStorageNotice[] = [];
 	/**
@@ -3227,8 +3409,16 @@ export class SessionManager {
 			`Archived artifacts remain unrestored: ${notice.unrestoredArtifacts.join(", ")}. Retry with \`${notice.restoreCommand}\`.`,
 			{ path: notice.archiveFile, notRestored: notice.notRestored },
 		);
-		for (const [observer, includeArchive] of this.#persistenceNoticeCallbacks) {
-			if (includeArchive) this.#invokePersistenceObserver(observer, notice);
+		for (const [observer, options] of this.#persistenceNoticeCallbacks) {
+			if (options.includeArchive) this.#invokePersistenceObserver(observer, notice);
+		}
+	}
+
+	#notifyColdStoreNotice(notice: ColdStoreNotice): void {
+		if (this.#deliveredColdStoreNotices.has(notice)) return;
+		this.#deliveredColdStoreNotices.add(notice);
+		for (const [observer, options] of this.#persistenceNoticeCallbacks) {
+			if (options.includeColdStore) this.#invokePersistenceObserver(observer, notice);
 		}
 	}
 
@@ -6350,6 +6540,7 @@ export class SessionManager {
 	/** Make `store` the one new cold entries go to, holding it in place of the previous one. */
 	#adoptColdStore(store: ColdEntryStore | undefined): void {
 		if (store === this.#coldStore) return;
+		this.#unsubscribeColdStoreNotice?.();
 		if (this.#coldStore) {
 			// The entries the left store and the re-cool name belong to the list this manager is leaving; another
 			// manager's that share the store stay for it.
@@ -6364,6 +6555,10 @@ export class SessionManager {
 		this.#coldStoreBytesChecked = 0;
 		// Entries cold in the previous store note their hydrations there, out of reach of the next re-cool.
 		this.#recooled = undefined;
+		this.#unsubscribeColdStoreNotice = store?.onNotice(this.#coldStoreNoticeListener);
+		if (store) {
+			for (const notice of store.notices) this.#notifyColdStoreNotice(notice);
+		}
 	}
 
 	/**
@@ -6387,6 +6582,10 @@ export class SessionManager {
 		compacted.retain();
 		this.#coldStore = compacted;
 		this.#coldStoreBytesChecked = compacted.bytes;
+		// New records go to the new store, whose warnings this manager reports from now on.
+		this.#unsubscribeColdStoreNotice?.();
+		this.#unsubscribeColdStoreNotice = compacted.onNotice(this.#coldStoreNoticeListener);
+		for (const notice of compacted.notices) this.#notifyColdStoreNotice(notice);
 		store.release(false);
 		// An entry whose slots could not move stays cold in the old store and notes its hydration there, out of
 		// reach of the next re-cool, which therefore decides every entry.
@@ -7286,9 +7485,10 @@ export class SessionManager {
 		const paired = archivedSessionPathForLive(requestedFile);
 		const inspectionFailure = (error: unknown) =>
 			SessionManager.#recoveryError("Cannot inspect local archive recovery state", requestedFile, paired, error);
+		const restoreId = readRestoreSessionId(requestedFile);
 		let archiveFile: string | undefined;
 		try {
-			archiveFile = await archiveForSessionRestore(requestedFile);
+			archiveFile = await archiveForSessionRestore(requestedFile, restoreId);
 		} catch (error) {
 			const inspection = await inspectSessionRestoreState(requestedFile).catch(() => {
 				throw inspectionFailure(error);
@@ -7305,7 +7505,7 @@ export class SessionManager {
 		if (!paired && archiveFile === undefined) return { kind: "none" };
 		let incomplete = archiveFile !== undefined;
 		if (!incomplete) {
-			const inspection = await inspectSessionRestoreState(requestedFile).catch(error => {
+			const inspection = await inspectSessionRestoreState(requestedFile, undefined, restoreId).catch(error => {
 				throw inspectionFailure(error);
 			});
 			if (inspection.state === "unknown") {
@@ -7620,6 +7820,18 @@ export class SessionManager {
 					this.#lacksEntries()
 				) {
 					throw this.#diskFailure ?? new SessionStillWrittenError();
+				}
+				// A fail-closed open reads its transcript once, after its probe yields. A file the store no longer holds
+				// is not adopted: the stat throws ENOENT, and nothing is stored at the path. On the file store that is a
+				// transcript deleted since the read; a key-indexed store answers from its own index. The stat is
+				// synchronous, so nothing runs between it and the adoption below. A refreshing store read its current
+				// row above. An archive recovery reports a file gone here as it reports one its load found missing.
+				if (options?.throwIfMissing && !refreshWithRead && !staysLive && !movedOff && !readAgain) {
+					try {
+						this.#storage.statSync(resolvedSessionFile);
+					} catch (error) {
+						throw SessionManager.#recoveryLoadError(requestedFile, recovery, error);
+					}
 				}
 			} catch (error) {
 				loaded.coldStore?.close();
@@ -10515,6 +10727,8 @@ export class SessionManager {
 
 	/** Drop this manager's hold, closing the cold store once its last manager releases it. */
 	#releaseColdStore(): void {
+		this.#unsubscribeColdStoreNotice?.();
+		this.#unsubscribeColdStoreNotice = undefined;
 		this.#coldStore?.release(true);
 		this.#coldStore = undefined;
 		this.#closeLeftColdStore = false;
@@ -11233,22 +11447,35 @@ export class SessionManager {
 	 * archive-recovery notice. It is replayed once to late subscribers, not
 	 * delivered again for an identical retry, and cleared by successful
 	 * recovery or a successful session switch.
+	 * Pass `{ includeColdStore: true }` to receive a warning when older
+	 * entries need a replacement file or compressed memory. Late subscribers
+	 * receive the current store's warnings in order.
 	 */
 	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void;
-	onPersistenceNotice(cb: (notice: SessionStorageNotice) => void, options: { includeArchive: true }): () => void;
+	onPersistenceNotice(
+		cb: (notice: SessionStorageWarning) => void,
+		options: SessionStorageWarningOptions & { includeColdStore: true },
+	): () => void;
+	onPersistenceNotice(
+		cb: (notice: SessionStorageNotice) => void,
+		options: { includeArchive: true; includeColdStore?: false },
+	): () => void;
 	onPersistenceNotice(
 		cb: (notice: SessionPersistenceNotice) => void,
-		options?: { includeArchive?: boolean },
+		{ includeArchive, includeColdStore }: SessionStorageWarningOptions = {},
 	): () => void {
 		// The opt-in overload requires the wider callback; default subscribers
 		// receive only move notices, preserving their existing typed contract.
-		const observer = cb as (notice: SessionStorageNotice) => void;
+		const observer = cb as (notice: SessionStorageWarning) => void;
 		for (const notice of this.#persistenceNotices) {
-			if (notice.reason !== "archive-recovery" || options?.includeArchive) {
+			if (notice.reason !== "archive-recovery" || includeArchive) {
 				this.#invokePersistenceObserver(observer, notice);
 			}
 		}
-		this.#persistenceNoticeCallbacks.set(observer, options?.includeArchive === true);
+		if (includeColdStore && this.#coldStore) {
+			for (const notice of this.#coldStore.notices) this.#invokePersistenceObserver(observer, notice);
+		}
+		this.#persistenceNoticeCallbacks.set(observer, { includeArchive, includeColdStore });
 		return () => {
 			this.#persistenceNoticeCallbacks.delete(observer);
 		};
@@ -12544,6 +12771,11 @@ export class SessionManager {
 		return [...this.#entries];
 	}
 
+	/** Recoveries of the active cold store, in the order they occurred. */
+	coldStoreNotices(): readonly ColdStoreNotice[] {
+		return this.#coldStore?.notices ?? [];
+	}
+
 	/** How much of the session lives in its cold entry store; for diagnostics and tests. */
 	coldStoreStats(): ColdStoreStats {
 		let coldEntries = 0;
@@ -12555,6 +12787,7 @@ export class SessionManager {
 			materializations: store?.materializations ?? 0,
 			hydrations: store?.hydrations ?? 0,
 			storeInMemory: store?.inMemory ?? false,
+			storeBacking: store?.backing ?? null,
 			compressedBytes: store?.compressedBytes ?? 0,
 		};
 	}
@@ -13426,11 +13659,11 @@ export class SessionManager {
 		// the file again, fresh, with the content snapshot that proves its archive lineage. Redis reads the header,
 		// transcript and point metadata together at #setSessionFile's fresh-read stage: the constructor below only
 		// records the provisional workspace and makes its flat directory, and `opened` then selects the final
-		// workspace from the header actually loaded. Other stores retain the earlier probe and snapshot check: a
-		// streamed transcript yields only its header here (its first 4 KiB); its entries are read below.
+		// workspace from the header actually loaded. Other stores probe here: a fail-closed open and a streamed transcript
+		// yield only the header (its first 4 KiB), and their entries are read below; any other open keeps the probe's load.
 		let probed: { header: SessionHeader | undefined; loaded: SessionLoadResult | undefined };
 		if (recovery.kind !== "none") {
-			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true }).catch(error => {
+			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true, headOnly: true }).catch(error => {
 				throw SessionManager.#recoveryLoadError(key, recovery, error);
 			});
 			if (probed.loaded) {
@@ -13445,6 +13678,7 @@ export class SessionManager {
 			probed = await probeSessionFile(key, storage, {
 				throwIfMissing: options?.throwIfMissing,
 				digest: options?.throwIfMissing,
+				headOnly: options?.throwIfMissing,
 			});
 		}
 		const probedCwd = probed.header?.cwd;
@@ -13468,13 +13702,15 @@ export class SessionManager {
 			manager.#launchSessionDir = options?.launchSessionDir ? path.resolve(options.launchSessionDir) : "";
 		}
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		// Fail-closed callers yield while probing the recorded cwd. Before
+		// A fail-closed probe parses the transcript only when its head alone holds
+		// no valid header, and yields while probing the recorded cwd. Before
 		// adoption, fingerprint the current stored bytes and title, and parse
 		// again only if they differ from the snapshot parsed above. A deleted,
 		// truncated, or replaced transcript, or one whose stored header changed
 		// under a title slot that shows the same display bytes, then still fails
-		// closed, and a stable session is read once more but parsed only once. A
-		// streamed transcript was not parsed above: it streams in after the probe.
+		// closed. A transcript whose head the probe read alone was not parsed
+		// above: it is read once, after the probe, and #setSessionFile refuses
+		// it if it is gone by adoption.
 		// Recovery never reuses the probe, with or without `throwIfMissing`.
 		const preloaded =
 			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, loadPath, probed.loaded))
@@ -13758,13 +13994,14 @@ export class SessionManager {
 		/** The copy of `picked` to resume, or undefined while another omp process writes it. */
 		const resumableCopy = async (picked: string): Promise<string | undefined> => {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(picked) === path.resolve(breadcrumb.sessionFile);
+			const selected = !fromBreadcrumb && picked === recentSelection?.path ? recentSelection : undefined;
 			const continuation = fromBreadcrumb
 				? await findNewestSessionContinuation(picked, storage)
-				: picked === recentSelection?.path
-					? recentSelection.continuation
+				: selected
+					? selected.continuation
 					: await findRecentSessionContinuation(picked, storage);
 			const resumable = continuation?.session.path ?? picked;
-			if (storage.isSessionOwnedElsewhere?.(resumable)) {
+			if (storage.isSessionOwnedElsewhere?.(resumable, continuation?.session.id ?? selected?.id)) {
 				logger.debug("Not continuing a session another omp process writes", { sessionFile: resumable });
 				return undefined;
 			}

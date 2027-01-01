@@ -381,6 +381,7 @@ export class RemoteAsyncJobManager
 			queued: options?.queued,
 			foreground: options?.foreground,
 			deliveryGroup: options?.deliveryGroup,
+			noDeadline: options?.noDeadline,
 			intent: options?.intent,
 			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),

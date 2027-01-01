@@ -1583,6 +1583,9 @@ export class UiHelpers {
 			// A superseded replay leaves the gate closed for the newer one still queued.
 			if (committed) this.#chatRenderedBeforeReplay = true;
 			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
+			// A reply that began while this replay or a discarded one built was drawn into blocks since dropped.
+			if (committed && !options.focus && ctx.viewSession === session && session.isStreaming)
+				void ctx.eventController?.restoreDroppedReply(session);
 		}
 	}
 
@@ -1625,9 +1628,9 @@ export class UiHelpers {
 		);
 	}
 
-	showWarning(warningMessage: string, options?: { hideWithToolActivity?: boolean }): void {
+	showWarning(warningMessage: string, options?: { hideWithToolActivity?: boolean }): TranscriptBlock {
 		const line = () => jsx(NoticeLine, { tone: "warning", message: warningMessage });
-		this.#presentNotice(
+		return this.#presentNotice(
 			options?.hideWithToolActivity
 				? () => jsx(ToolActivity, { visible: () => this.ctx.toolActivity !== "hidden", children: line() })
 				: line,
@@ -1822,7 +1825,8 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
-			this.ctx.compactionQueuedMessages = batch;
+			// Input queued since this batch was taken (a later compaction's) stays, behind it.
+			this.ctx.compactionQueuedMessages = [...batch, ...this.ctx.compactionQueuedMessages];
 			reportFailure(batch.length, error);
 		};
 

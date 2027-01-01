@@ -984,6 +984,41 @@ for (const store of STORES) {
 		}
 	}
 
+	// If this regresses, a move leaves the session's row under the key it was stored at, so the store holds the session
+	// twice, or its id names the old key.
+	for (const key of ["./../project/n.jsonl", "nested/../n.jsonl", "deep//n.jsonl", "deep/./n.jsonl"]) {
+		it.skipIf(!store.url || store.kind === "redis")(
+			`a move on ${store.name} of a session stored at ${key} leaves one row, at the destination`,
+			async () => {
+				await using scope = new AsyncDisposableStack();
+				const w = await world(scope, store);
+				const project = path.join(w.here, "project");
+				await fs.mkdir(project);
+				process.chdir(project);
+				const db = w.db;
+				if (!db) throw new Error("no database");
+				const source = await sessionAt(w, key);
+				scope.defer(() => source.close());
+				const rows = async () =>
+					(await db.paths()).filter(stored => !stored.startsWith(path.join(w.here, "sources")));
+				const named = async () =>
+					(await db.sql(`SELECT path FROM ${db.table}_ids WHERE session_id = @1`, [source.getSessionId()])).map(
+						row => row.path,
+					);
+				expect({ rows: await rows(), named: await named() }).toEqual({ rows: [key], named: [key] });
+
+				await source.moveTo(project, path.join(w.here, "destination"));
+				source.appendMessage(userTurn("after the move"));
+				await source.flush();
+
+				const moved = source.getSessionFile();
+				expect(path.dirname(moved ?? "")).toBe(path.join(w.here, "destination"));
+				expect({ rows: await rows(), named: await named() }).toEqual({ rows: [moved ?? ""], named: [moved] });
+			},
+			60_000,
+		);
+	}
+
 	// The cwd stem: the session `..jsonl` has the cwd itself (`.`) as its artifacts directory. A copy and a move
 	// read its own range (`./`) and its absolute one (`<cwd>/`), and its path from the cwd is empty, which is never
 	// read, so a bare `child.jsonl` beside it (another session's key) stays where it is. The tree goes through the

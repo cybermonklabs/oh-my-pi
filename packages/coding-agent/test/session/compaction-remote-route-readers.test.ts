@@ -80,6 +80,10 @@ describe("remote compaction and the models a session may move to", () => {
 	interface Rig {
 		live: AgentSession;
 		settings: Settings;
+		/** The session's registry; its `hasConfiguredAuth` answers true until {@link restoreAuth}. */
+		registry: ModelRegistry;
+		/** Puts back the registry's own `hasConfiguredAuth`, read from its auth storage. */
+		restoreAuth(): void;
 		/** One entry per summary request: whether it asked for the provider-native method, and on which provider. */
 		summaries: Array<{ remote: boolean; provider: string }>;
 		/** The messages of each turn request the live agent sent, as the provider gets them. */
@@ -134,7 +138,7 @@ describe("remote compaction and the models a session may move to", () => {
 		const modelRegistry = new ModelRegistry(createInMemoryAuthStorage(), path.join(tempDir.path(), "models.yml"));
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(options.available);
-		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
+		const auth = vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
 		const live = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
 		session = live;
 		const summaries: Rig["summaries"] = [];
@@ -147,6 +151,8 @@ describe("remote compaction and the models a session may move to", () => {
 		return {
 			live,
 			settings,
+			registry: modelRegistry,
+			restoreAuth: () => auth.mockRestore(),
 			summaries,
 			turns,
 			compactions: () =>
@@ -365,6 +371,76 @@ describe("remote compaction and the models a session may move to", () => {
 			h.live.agent.setModel(openaiOther);
 			await h.live.compact();
 			expect(h.summaries).toEqual([{ remote: true, provider: "openai" }]);
+		});
+
+		/** Claude's environment keys: the rows below read the registry's own answer for Claude. */
+		const CLAUDE_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY"];
+		const savedEnv = new Map<string, string | undefined>();
+
+		beforeEach(() => {
+			for (const name of CLAUDE_ENV) {
+				savedEnv.set(name, process.env[name]);
+				delete process.env[name];
+			}
+		});
+
+		afterEach(() => {
+			for (const [name, value] of savedEnv) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			savedEnv.clear();
+		});
+
+		/** OpenAI with a chain to Claude only, whose auth the registry itself answers (no key yet). */
+		function claudeChainRig(): Rig {
+			const h = rig({
+				start: openai,
+				order: ["remote", "soft"],
+				chains: { "openai/gpt-5.4": ["anthropic/claude-opus-5-5"] },
+				autoCompact: true,
+				seed: twoExchanges(openai),
+				available: [openai, claude],
+			});
+			h.restoreAuth();
+			return h;
+		}
+
+		// A runtime API key (`--api-key`, bound to the shared auth storage at an ACP `session/new`) writes no stored
+		// login: the list's key keeps every stored-login input, so the answer itself must reach the next read.
+		it("(3) a runtime API key added for the Claude route in the session changes the next read", async () => {
+			const h = claudeChainRig();
+			expect(h.registry.hasConfiguredAuth(claude)).toBe(false);
+			// A read keeps the list: Claude has no auth, so every route reads the remote compaction.
+			expect(h.live.compactionBoundaries).not.toBeNull();
+			h.registry.authStorage.keys.setRuntime("anthropic", "anthropic-runtime-key");
+			expect(h.registry.hasConfiguredAuth(claude)).toBe(true);
+			await h.live.compact();
+			expect(h.summaries).toEqual([{ remote: false, provider: "openai" }]);
+		});
+
+		it("(3) a runtime API key removed from the Claude route in the session changes the next read", async () => {
+			const h = claudeChainRig();
+			h.registry.authStorage.keys.setRuntime("anthropic", "anthropic-runtime-key");
+			// A read keeps the list with Claude in it: remote is left out.
+			expect(h.live.compactionBoundaries).not.toBeNull();
+			h.registry.authStorage.keys.removeRuntime("anthropic");
+			expect(h.registry.hasConfiguredAuth(claude)).toBe(false);
+			await h.live.compact();
+			expect(h.summaries).toEqual([{ remote: true, provider: "openai" }]);
+		});
+
+		it("(3) a configured-auth answer that changes with no stored login changes the next read", async () => {
+			// As an alias environment key or a pause of a provider with no stored credential does.
+			const h = claudeChainRig();
+			let claudeAuth = false;
+			vi.spyOn(h.registry, "hasConfiguredAuth").mockImplementation(
+				model => model.provider !== "anthropic" || claudeAuth,
+			);
+			expect(h.live.compactionBoundaries).not.toBeNull();
+			claudeAuth = true;
+			await h.live.compact();
+			expect(h.summaries).toEqual([{ remote: false, provider: "openai" }]);
 		});
 	});
 });

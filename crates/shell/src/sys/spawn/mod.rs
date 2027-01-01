@@ -258,36 +258,66 @@ impl Shared {
 	/// (see [`Feed`]); the child's `ExtProc` keeps and polls the feed through
 	/// `held`. A host file without an OS handle has no identity: it gets its
 	/// own pipe.
+	///
+	/// A feed chosen here can end before its end is duplicated: a feed of
+	/// another spawner made for the same object ends it
+	/// (`FdRef::read_ahead`). The choice is then made again, with a new feed.
+	/// After [`CHOICES`] such ends the spawn fails with an error that says so:
+	/// no child gets the end of a feed that ended.
 	fn input(
 		&self,
 		end: End,
 		pumps: &mut Vec<Pump>,
 		held: &mut Vec<Arc<Feed>>,
 	) -> io::Result<fs::File> {
+		self.input_chosen(end, pumps, held, |_| {})
+	}
+
+	/// [`Self::input`], with `chosen` called on each feed chosen, before its
+	/// end is duplicated (tests end it there).
+	fn input_chosen(
+		&self,
+		end: End,
+		pumps: &mut Vec<Pump>,
+		held: &mut Vec<Arc<Feed>>,
+		chosen: impl Fn(&Feed),
+	) -> io::Result<fs::File> {
 		let End::Fd(fd) = end else {
 			return pipe_end(end, true, pumps);
 		};
-		let mut feeds = self.feeds.lock();
-		feeds.retain(|f| f.strong_count() > 0);
-		let found = feeds
-			.iter()
-			.filter_map(Weak::upgrade)
-			.find(|f| f.feeds(&fd));
-		let feed = if let Some(feed) = found {
-			feed
-		} else {
-			let feed = Arc::new(Feed::new(fd)?);
-			feeds.push(Arc::downgrade(&feed));
-			feed
-		};
-		drop(feeds);
-		let child = feed.child_end()?;
-		if !held.iter().any(|h| Arc::ptr_eq(h, &feed)) {
-			held.push(feed);
+		for _ in 0..CHOICES {
+			let mut feeds = self.feeds.lock();
+			feeds.retain(|f| f.strong_count() > 0);
+			let found = feeds
+				.iter()
+				.filter_map(Weak::upgrade)
+				.find(|f| f.feeds(&fd));
+			let feed = if let Some(feed) = found {
+				feed
+			} else {
+				let feed = Arc::new(Feed::new(fd.clone())?);
+				feeds.push(Arc::downgrade(&feed));
+				feed
+			};
+			drop(feeds);
+			chosen(&feed);
+			let Some(child) = feed.child_end()? else {
+				continue;
+			};
+			if !held.iter().any(|h| Arc::ptr_eq(h, &feed)) {
+				held.push(feed);
+			}
+			return Ok(child);
 		}
-		Ok(child)
+		Err(io::Error::other(format!(
+			"the input's feed ended as it was chosen, {CHOICES} times: another spawner's feed of the \
+			 same object ends it"
+		)))
 	}
 }
+
+/// How many times [`Shared::input`] chooses a feed that ends as it is chosen.
+const CHOICES: usize = 8;
 
 impl NativeSpawner {
 	/// A spawner with `config`.
@@ -607,4 +637,68 @@ fn pipe_end(mut end: End, child_reads: bool, pumps: &mut Vec<Pump>) -> io::Resul
 	// and let the child exit 0 before its relay failed, so `yes | xargs
 	// /bin/echo | head` never ended.
 	Ok(theirs)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::cell::{Cell, RefCell};
+
+	use super::*;
+	use crate::bash::{FdRef, mem::MemBuf};
+
+	/// An engine object of a few bytes that a feed reads ahead of the shell,
+	/// so that a new feed of it ends the one before (`FdRef::read_ahead`).
+	fn object() -> FdRef {
+		FdRef::mem(MemBuf::new((0..64u8).collect::<Vec<u8>>()))
+	}
+
+	// Failure mode: a feed chosen for a child ends before its end is
+	// duplicated, as another spawner's feed of the same object ends it; the
+	// child gets the end of a feed that ended (on macOS the spawn fails), not
+	// its input.
+	#[test]
+	fn a_feed_that_ends_as_it_is_chosen_is_chosen_again() {
+		let fd = object();
+		let spawner = NativeSpawner::new(SpawnConfig::default());
+		let (mut pumps, mut held) = (Vec::new(), Vec::new());
+		let chosen = Cell::new(0);
+		let others = RefCell::new(Vec::new());
+		let child = spawner
+			.shared
+			.input_chosen(End::Fd(fd.clone()), &mut pumps, &mut held, |_| {
+				chosen.set(chosen.get() + 1);
+				// The first two choices end as they are made.
+				if chosen.get() <= 2 {
+					others
+						.borrow_mut()
+						.push(Feed::new(fd.clone()).expect("another spawner's feed"));
+				}
+			});
+		assert!(child.is_ok(), "{child:?}");
+		assert_eq!(chosen.get(), 3, "choices made");
+		assert!(matches!(&held[..], [feed] if feed.feeds(&fd)), "a live feed held");
+	}
+
+	// Failure mode: a spawn whose every choice of a feed ends as it is made
+	// chooses for ever, or hands the child the end of a feed that ended.
+	#[test]
+	fn a_spawn_whose_feeds_keep_ending_fails() {
+		let fd = object();
+		let spawner = NativeSpawner::new(SpawnConfig::default());
+		let (mut pumps, mut held) = (Vec::new(), Vec::new());
+		let chosen = Cell::new(0);
+		let others = RefCell::new(Vec::new());
+		let child = spawner
+			.shared
+			.input_chosen(End::Fd(fd.clone()), &mut pumps, &mut held, |_| {
+				chosen.set(chosen.get() + 1);
+				others
+					.borrow_mut()
+					.push(Feed::new(fd.clone()).expect("another spawner's feed"));
+			});
+		let error = child.expect_err("no feed to give the child");
+		assert!(error.to_string().contains("ended as it was chosen"), "{error}");
+		assert_eq!(chosen.get(), CHOICES, "choices made");
+		assert!(held.is_empty(), "no feed held");
+	}
 }

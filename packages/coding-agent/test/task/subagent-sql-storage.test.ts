@@ -356,8 +356,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const setup = agentSetup("relative child reply");
 			const store = await db.open({ load: false });
 			// A leading `./` is what `path.join` drops, which files the child in another key's tree.
-			const stem = `./${path.relative(process.cwd(), workspace.join("relative"))}/2026-12-30T00-00-00-000Z_01a2a555-9126-7000-8000-000000000002`;
-			const header = { type: "session", version: 3, id: "01a2a555-9126-7000-8000-000000000002", cwd };
+			const stem = `./${path.relative(process.cwd(), workspace.join("relative"))}/2026-12-30T00-00-00-000Z_01a2a000-9126-7000-8000-000000000002`;
+			const header = { type: "session", version: 3, id: "01a2a000-9126-7000-8000-000000000002", cwd };
 			await store.writeText(
 				`${stem}.jsonl`,
 				`${JSON.stringify({ ...header, timestamp: new Date().toISOString() })}\n`,

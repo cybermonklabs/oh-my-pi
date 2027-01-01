@@ -1014,7 +1014,7 @@ def classifier_selftest():
 
         eleven = [("omp-shell", f"a::t{i}") for i in range(11)]
         r, ig = lst(eleven, [("omp-shell", "a::slow")], [("omp-shell", "b::other")])
-        rows.append(("11 passed + 1 ignored (TxtBusy2's case)", "PASS (11 passed in 1 of 1 repeats) run=11 ignored=1",
+        rows.append(("11 passed + 1 ignored (the text-file-busy case)", "PASS (11 passed in 1 of 1 repeats) run=11 ignored=1",
                      classify(r, ig, reports([(b, n, "pass") for b, n in eleven] + [("omp-shell", "a::slow", "skip")]), 1)))
         r, ig = lst([], [("omp-shell", "a::x"), ("omp-shell", "a::y")])
         rows.append(("only ignored tests", "UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored=2",

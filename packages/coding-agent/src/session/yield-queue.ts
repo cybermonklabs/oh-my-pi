@@ -140,6 +140,14 @@ export class YieldQueue {
 		});
 	}
 
+	/** Non-consuming check for an entry that {@link takeIdle} would deliver, so that waits for a turn of its own. */
+	hasIdleDeliverable(): boolean {
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (!dispatcher.skipIdleFlush && this.hasDeliverable(kind)) return true;
+		}
+		return false;
+	}
+
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
 		for (const [kind, dispatcher] of this.#dispatchers) {
@@ -229,6 +237,23 @@ export class YieldQueue {
 			});
 		}
 		return thunks;
+	}
+
+	/**
+	 * Drain one kind now and hand back the batched message its entries build, or null when the kind has nothing
+	 * deliverable: the dispatcher's staleness filter runs as it does in a flush, and the surviving entries' receipts
+	 * ride the message, so the caller must commit or discard it or they never settle. For a host that is about to drop
+	 * the queue and still has somewhere to put what is in it.
+	 */
+	take(kind: string): AgentMessage | null {
+		const dispatcher = this.#dispatchers.get(kind);
+		if (!dispatcher) return null;
+		const entries = this.#drain(kind);
+		if (entries.length === 0) return null;
+		const built = this.#build(kind, dispatcher, entries);
+		if (!built) return null;
+		this.#attachEntrySettlement(built);
+		return built.message;
 	}
 
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving

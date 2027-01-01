@@ -8,6 +8,7 @@
 - Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Results distinguish moved, occupied and unsupported Linux rename flags, with filesystem details for the unsupported case; permission and cross-device failures still reject.
 - Compiled binaries can embed an x86-64-v3 addon (`pi_natives.<tag>-modern.node`, `embeddedAddonFiles({ modern: true })`) beside the x86-64-v2 one; the loader picks it on Linux when `/proc/cpuinfo` lists `avx2`, falls back to the x86-64-v2 addon when it fails to load, and takes `PI_NATIVE_VARIANT=modern|baseline` as an override. A worker thread started after its starting thread chose a variant takes that variant, also when given an environment of its own. Workspace loads and npm leaves keep their one addon.
 - The shell installs no seccomp file-change filter, and so sets no `no_new_privs`, on a launch whose environment turns `PI_DISABLE_SECCOMP_TRACKING` on (set and not `""`, `0` or `false`) and carries the touch hook (`PI_TOUCH_HOOK`); without the hook the filter stays, so the launch's writes stay recorded.
+- Added `Shell.close()`, which ends a persistent shell's session now, as collecting the shell does later: its background jobs end, in-engine work such as `while :; do :; done &` among them, and a later `run` starts a fresh session. The processes of jobs a run observed (`observeJobs`) stay with the host that observes them. It waits for a command in flight to finish first.
 
 ### Changed
 
@@ -19,8 +20,13 @@
 - A pathname expansion over many names, such as `ls -d dir/*/*/*/x-*.log` over millions of entries, now takes a time in proportion to the names it reaches. A bash expansion also gives the turn back between its directory reads, so a timeout, a cancel or a kill of the `bash` command ends it; a zsh expansion does not give the turn back. Before, its time grew with the square of the names, and no timeout, cancel or kill reached it: one over 3 million names kept a thread at a full core for hours after its command was cancelled.
 - In zsh code, a `$RANDOM` in a word beside a command substitution, or beside a pathname expansion that waits for the file system, is drawn once, also in arithmetic before a math function's call, and a `${RANDOM::=N}` in such a word seeds once. Before, it was drawn again each time the expansion ran again, so `RANDOM=42; a=( $RANDOM $(true) )` gave the second value of the sequence and moved the next `$RANDOM` on by one.
 - In zsh code, arithmetic that calls a math function or reads `mapfile` is evaluated once and keeps its value: in an arithmetic command, an arithmetic `for` header and `$((…))`. Before, an arithmetic command ran the function twice, `(( w = $x + mapfile[f] ))` left `w` unset, `$(( RANDOM + mapfile[f] ))` beside a command substitution gave the file's text, and `$((…))` beside one evaluated again.
+- A timeout or a cancel of the builtin `rg` or `grep` now stops it also while it walks the matches of one long line (`-o`, `--vimgrep`, `-r`, `--count-matches`), from a file or piped input. Before, `rg -o . big` over one line of 200 MB went on after the run ended, and after its shell was gone, for 17 s with a worker at a full core, and `grep -o` for 9 s; `cat big | rg -o .` went on for 22 s, and `cat big | grep -o .` for 13 s. `rg` without `--count-matches` also no longer walks every match of a line to count them: `rg . big` takes 0.5 s, as `grep . big` does, where it took 8 s.
+- On Linux, `listProcessesWithEnvPrefix(Async)` opens no file of a process whose environment it cannot read (another user's, or for root a kernel thread) and reads the rest of a record only for a match, and `processInfo(Async)` reads only the asked pids instead of the whole process table. On a host with 12,000-14,000 processes, most of them kernel threads, at load 590-690, a scan took 477-1,301 ms (median 651) and now takes 124-960 ms (median 297), and a lookup of 3 pids took 316-1,064 ms and now takes 1-4 ms. A match is reported only if its environment still carries the value after its record was read.
 - A timeout or a cancel of a `bash` command ends the background jobs that command started also when the output minimizer runs it as several scripts. Before, a job that an earlier part of the command started kept running.
 - Fixed `Shell` on macOS leaving external programs that share a process substitution or piped input waiting forever at its end.
+- Fixed `Shell` on macOS leaving the programs of a pipeline waiting forever for the end of their input when a signal the shell caught ended it (bash's EXIT trap): the shell's last read of their input took its end from them, and the end did not reach every program that read it at once. The input stays a pipe for the programs (`[ -p /dev/stdin ]` holds, `/dev/stdin` opens, also when empty). After its end the shell brings it again until no program holds that input, for at most 2 s; a shell process waits up to a quarter of a second for that before it ends.
+- In zsh code, a read of `$commands` in a command that also runs a command substitution, reads a file with `$(< file)` or waits for the file system now gives zsh's value and runs the substitution once, also in a quoted word, an assignment and arithmetic (`echo $commands[ls] "$(date)"`, `x=${commands[ls]}:$(cmd)`, `(( $+commands[ls] + $(cmd) ))`), and so does a `=ls` before it. Before, when the read filled the command table first (`HASH_LIST_ALL`, on by default), such a command never ended: it ran its substitution again and again at a full core, 10,000 times in 4 s, and `echo $commands[ls] $(< file)` gave the file's text as empty and printed an error whose text was a command name.
+- In zsh code, an assignment in arithmetic before a read that waits for the file system in the same expression now happens once, as in zsh (`n=0; (( n++, y = commands[x] ))` leaves n at 1). Before, when the read filled the empty command table, the assignment ran again for each `$PATH` directory the fill listed, and n ended at 3 or more. An array element, an association and a special parameter assigned there still run again.
 - A PTY program that cannot be started (a `#!` interpreter that is missing, a loader that fails) now fails its `PtySession` start with the error of its exec, such as `Failed to spawn PTY command: /path/zsh: No such file or directory (os error 2)`. PTY-backed `!` commands and interactive bash runs now report the start error at once. Before, the spawn closed every descriptor above stdio before exec, also the one that reports a failed exec, so the forked copy of the host aborted: it printed the host's crash report, reported exit 1, and where core dumps are on it wrote a core of the host's memory and waited for that dump to end, past the session's timeout on a slow core handler. Descriptors above stdio are now marked close-on-exec instead, so the program still inherits none of them.
 - Fixed an aborted or timed-out `xargs`, `find -exec`, `env` or `ifne` in the bash tool leaving a task and a thread behind for the life of the process when the abort caught a command it had just asked to run: that command now never starts, and the utility ends
 - Fixed the process aborting when a `globalThis.queueMicrotask` getter, read during an IPC send, flushed the pending IPC writes and sent again.
@@ -71,6 +77,7 @@
 - On macOS, a process that another user owns, such as `sudo`, no longer hides the processes above and below it: `processInfo()` answers for it, and `killProcessFamily()` and the end of a bash command now reach what was started through `sudo`, as on Linux.
 - On macOS, the bash tool's `kill <pid>` failed with `cannot read process N` for every process but the shell's own jobs, when omp ran below `sudo` or in a terminal window that starts its shell through `login`; it now works there and still refuses the shell's ancestors
 - Fixed Linux focus lookups failing with `an application did not answer within 5 s`, or missing the focused window on Wayland, when an application was still answering for a long table or list: the limit now applies to each item's answer, not to the whole list. A lookup in a very slow application, or on Wayland an operation on a window, can now take its full 3 minutes and then fail
+- Fixed every Rust `log` and `tracing` record of the addon being discarded, its own (a panic on the filesystem runtime) and those of its linked crates (fontdb when it cannot read a font file, jj-lib, zbus): no logger for either facade was installed in the process. The addon now installs one forwarder for both when it loads; it queues each record at the level asked for (warn by default) in a bounded queue of 1024, which `__ompSetNativeLogSink()` drains on the JavaScript thread, so a Rust thread never waits for JavaScript. A record that finds the queue full is dropped and counted, and a count record of its own (`NativeLogRecord.dropped`) takes the dropped records' place in the stream. `__ompTakeNativeLogRecords()` takes the queued records at once, and `__ompCloseNativeLog()` takes them for the process's last flush, after which the addon writes each record to stderr itself. A process that registers no sink (one that imports `@oh-my-pi/pi-natives` alone, or loads it only in a worker thread) gets the records still queued at exit on stderr: the loader calls the new `__ompNativeLogAtExit()` on `exit`, and on Unix the process's own exit, `quick_exit` included, runs the same take. The addon's stderr writes never block the thread that logs: each line waits in a bounded queue of 256 for one writer thread, the only thread that writes them, and lines dropped from that queue are counted on stderr where they were logged. `__ompNativeLogWriteStderr()` writes a line of omp's logger through the same path, and `__ompFinishNativeLogStderr()` ends the logger's last flush. Every exit path shares one 500 ms bound for stderr to take the lines the addon holds, and both exit calls return the lines and bytes stderr never took whole (`NativeLogStderrLoss`). A main thread with no sink that exits with such lines exits 1 when it would have exited 0. Limits: records still queued when the process is killed by SIGKILL or aborts are lost (at most 1024, with their attached and trailing drop counts), and so are the lines the stderr path holds (the one being written and at most 256 queued, with their attached and trailing drop counts); the JS exit reads the stderr loss once (the logger's first exit flush, or the loader's `exit` listener), and only a loss in that reading can turn an exit status of 0 into 1, so a line first lost after it (a record that a later `exit` listener logs, or one the process's own exit hook writes) cannot change the status; off Unix no exit hook runs, so a record logged after the last `exit` listener can die with the process, and so can every line the stderr path holds when only worker threads loaded the addon (at most 257 lines, with their attached and trailing drop counts).
 - Added `listProcessesWithEnvPrefixAsync()`, `processInfoAsync()`, and `killProcessFamilyAsync()`. They read the process table on a worker thread and return a promise, so a slow `/proc` read does not block the JavaScript thread.
 - The Linux GNU native addon no longer requires `libm.so.6` for the `exp2f` and `log2f` calls in its audio and image dependencies, so the release build no longer rejects it.
 - Fixed `spawnRaw()` and `spawnBreakaway()` children (the omp daemon, its supervised units and its workers) keeping open every descriptor their starter held without close-on-exec, such as the lock `flock(1)` hands its command, for as long as they ran.
@@ -1563,65 +1570,4 @@
 - Fixed macOS computer use reporting `AxFailed` instead of `StaleRef` for a ref whose element the app had removed ([#15156](https://github.com/can1357/oh-my-pi/pull/15156) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS `el.press()` and `el.perform()` reporting `AxFailed` when the app did not answer in time, such as a press that opens a modal dialog; they now report `AxUnconfirmed` ([#15156](https://github.com/can1357/oh-my-pi/pull/15156) by [@will-bogusz](https://github.com/will-bogusz))
 
-## [18.8.7] - 2026-10-09
-
-### Added
-
-- Added `wasmGrammarFor` for tree-sitter grammars loaded as WebAssembly on demand from `<natives dir>/grammars`, and `missingGrammars` on `astGrep`/`astEdit` results naming languages skipped because their grammar is not installed.
-
-### Changed
-
-- Reduced syntax-highlighting startup work by bundling the complete precompiled grammar set ([#14104](https://github.com/can1357/oh-my-pi/pull/14104) by [@iliaal](https://github.com/iliaal)).
-- Changed standalone binaries to embed each native addon as its own deterministic zstd frame instead of a timestamped gzip tarball, making binaries smaller.
-- Updated the shell's built-in `jq` to jaq 3.1.1, which `jq --version` now reports ([#14659](https://github.com/can1357/oh-my-pi/pull/14659) by [@will-bogusz](https://github.com/will-bogusz))
-
-### Fixed
-
-- Fixed the built-in `jq` erroring where jq returns `null` (`.a.b` over `{}`, `.[0]` over `null`) and lacking `IN`, `input_filename`, `input_line_number` and `--unbuffered` ([#14659](https://github.com/can1357/oh-my-pi/pull/14659) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the built-in `jq` reading each file operand separately: `-s` now slurps them into one array and `input` reads on into the next file, as in jq ([#14659](https://github.com/can1357/oh-my-pi/pull/14659) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the built-in `jq` stopping at the first input that fails and rejecting `"021"` and `"+1"` in `tonumber`, where jq does neither; a run that reported a failing input is never shortened by the output minimizer, even when it exits 0 ([#14659](https://github.com/can1357/oh-my-pi/pull/14659) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the built-in `jq`'s `halt_error` printing its message to stdout; like jq, it now goes to stderr ([#14659](https://github.com/can1357/oh-my-pi/pull/14659) by [@will-bogusz](https://github.com/will-bogusz))
-- Shrank the native addon by about 77 MB: only 17 common tree-sitter grammars are linked in, and the other 39 languages load WebAssembly grammars from the grammar directory, treated as unsupported until installed.
-
-## [18.8.4] - 2026-10-08
-
-### Fixed
-
-- Fixed long output from a failing `jq` command hiding its error message: the output minimizer now shortens `jq` output only when the command succeeded ([#14657](https://github.com/can1357/oh-my-pi/pull/14657) by [@will-bogusz](https://github.com/will-bogusz))
-
-## [18.8.1] - 2026-10-07
-
-### Added
-
-- Added the `PI_NATIVES_DIR` configuration option to control where compiled native addons are extracted. The version-specific subdirectory remains appended, allowing separate `HOME` environments to share the same native addon copy without sharing other data.
-
-### Fixed
-
-- Fixed background shell builtins and other in-process commands so they terminate when their subshell exits and can be stopped with `kill %N`, matching the behavior of external commands.
-
-## [18.7.0] - 2026-10-06
-
-### Breaking Changes
-
-- Renamed the `linux-all` Bazel target (`//:natives-linux-all`) to `all` (`//:natives-all`); the renamed target now includes Darwin addons.
-- Removed the `gen:native` and `gen:native:reset` scripts. Standalone binary builds now embed the native addon archive and manifest instead of writing them to `native/`.
-
-### Added
-
-- Enhanced `rasterizeSvg` with optional scaling and terminal-cell padding, allowing SVGs to render larger while preserving 1:1 display in terminals.
-- Added `OMP_NATIVE_FEATURES` for passing extra Cargo features to local native addon builds; Bazel builds ignore this setting.
-- Added support for cross-compiling macOS native addons from Linux hosts.
-
-### Changed
-
-- macOS addon release stamping now works on any host by refreshing the addon's ad-hoc signature automatically.
-
-### Fixed
-
-- Fixed `tail` failing to print files, or omitting their first 64 KiB, when file sizes were exact multiples of 64 KiB.
-- Fixed `tail` printing nothing, or dropping lines from the file's first 64 KiB, when the file size is an exact multiple of 64 KiB ([#14264](https://github.com/can1357/oh-my-pi/pull/14264) by [@jchanghong023](https://github.com/jchanghong023))
-- Fixed native `sed` and `jq` killing the host process with SIGBUS when an input file is truncated while they read it ([#14613](https://github.com/can1357/oh-my-pi/issues/14613))
-- Fixed `tail -f` piped into a command that exits early (such as `head -n 1` or `grep -m1`) never stopping on macOS ([#14614](https://github.com/can1357/oh-my-pi/issues/14614))
-- Native `sort -u` keeps punctuation-distinct paths under UTF-8 locales instead of silently dropping records ([#14606](https://github.com/can1357/oh-my-pi/issues/14606)).
-
-Older entries are archived in [packages/natives/CHANGELOG.md@9353ef7a9275](https://github.com/cybermonklabs/oh-my-pi/blob/9353ef7a9275d6998fb6d55c9ab4b0f6273efa2c/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@54c29c974b1d](https://github.com/cybermonklabs/oh-my-pi/blob/54c29c974b1dcfd8264569fd818874499c7b835c/packages/natives/CHANGELOG.md).

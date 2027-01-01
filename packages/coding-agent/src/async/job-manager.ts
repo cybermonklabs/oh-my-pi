@@ -249,6 +249,8 @@ export interface AsyncJob {
 	process?: AsyncJobProcess;
 	/** What the job's live widget reads; set by bash and task jobs. */
 	widgetInputs?: JobWidgetInputs;
+	/** A shell command whose caller disabled its deadline, so it may run for as long as the session. */
+	noDeadline?: boolean;
 	/**
 	 * Job is registered but parked behind a caller-managed gate (e.g. a task
 	 * batch semaphore). Queued jobs do not count toward the running-job limit
@@ -464,6 +466,8 @@ export interface AsyncJobRegisterOptions {
 	widgetInputs?: JobWidgetInputs;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
+	/** See {@link AsyncJob.noDeadline}. */
+	noDeadline?: boolean;
 }
 
 /**
@@ -888,6 +892,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentId: options?.agentId,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
+			...(options?.noDeadline ? { noDeadline: true } : {}),
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
 			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
@@ -1520,10 +1525,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return jobsSettled && drained;
 	}
 
-	/** Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of `proc://`. */
+	/**
+	 * Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of
+	 * `proc://` whose stream had closed. A result that says more output may still come points at
+	 * the live stream, which lives only as long as the row.
+	 */
 	#consumedResultMayShorten(job: AsyncJob): boolean {
 		if (job.origin !== "shellChild" || !job.resultTail) return true;
-		return job.resultTail.spilled === true;
+		return job.resultTail.spilled === true && job.resultTail.live === undefined;
 	}
 
 	#consumeJobResult(jobId: string): boolean {

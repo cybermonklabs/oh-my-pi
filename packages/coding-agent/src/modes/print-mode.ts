@@ -19,6 +19,7 @@ import {
 	type AgentSession,
 	type AgentSessionEvent,
 	PromptDroppedError,
+	RESULT_LEFT_OUT_NOTICE_SOURCE,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
@@ -435,7 +436,7 @@ async function runPrintModeCore(
 	});
 	session.sessionManager.onPersistenceNotice(
 		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
-		{ includeArchive: true },
+		{ includeArchive: true, includeColdStore: true },
 	);
 
 	// An --output-schema run's result is the yield that ended its last prompt.
@@ -519,13 +520,15 @@ async function runPrintModeCore(
 				event.source === COST_GATE_NOTICE_SOURCE ||
 				event.source === HINDSIGHT_NOTICE_SOURCE ||
 				event.source === MNEMOPI_NOTICE_SOURCE ||
-				event.source === SPOTLIGHT_NOTICE_SOURCE)
+				event.source === SPOTLIGHT_NOTICE_SOURCE ||
+				event.source === RESULT_LEFT_OUT_NOTICE_SOURCE)
 		) {
 			// Text mode renders no session notices, but an automatic sign-out must not stay
 			// hidden behind a sibling account that quietly answers the prompt, a run must
 			// say when it crossed its cost thresholds, a memory failure must not pass
-			// as an answer that used memories, and Spotlight must say when it lost its
-			// credential or Cloud access and fell back to unranked cuts.
+			// as an answer that used memories, Spotlight must say when it lost its
+			// credential or Cloud access and fell back to unranked cuts, and a background
+			// result the exit could not write to the transcript must not vanish into the log.
 			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying

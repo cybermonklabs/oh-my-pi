@@ -51,6 +51,11 @@ export interface JobResultTail {
 	readonly fragment?: string;
 	/** True when `uri` points at a saved artifact that outlives the job row. */
 	readonly spilled?: boolean;
+	/**
+	 * The live stream's address when the stream was still open as the result was built: more
+	 * output may still come there, and `lines` (and a spilled `uri`) hold only the output so far.
+	 */
+	readonly live?: string;
 }
 export const RESULT_TAIL_LINES = 20;
 const RETAINED_BYTES = 1024 * 1024;

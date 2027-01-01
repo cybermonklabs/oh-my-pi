@@ -549,6 +549,25 @@ impl Shell {
 		self.abort_state.abort().await;
 	}
 
+	/// End the persistent session now, as dropping the last reference to the
+	/// shell does once it is collected: its background jobs end (externals
+	/// are killed, in-engine work such as `while :; do :; done &` stops at
+	/// its next step), and a later run starts a fresh session. The programs of
+	/// jobs a run observed (`observe_jobs`) stay with the host that observes
+	/// them, as at a drop. Waits for a run in flight to release the session
+	/// first.
+	pub async fn close(&self) {
+		// Clear the handles while the session lock is held, as a run sets them
+		// (`run_shell_session`): a run that starts once the lock is free makes
+		// its own session and handles, and must keep them.
+		let ended = {
+			let mut guard = self.session.lock().await;
+			*self.active.lock() = None;
+			guard.take()
+		};
+		drop(ended);
+	}
+
 	/// Pids of the processes spawned by the in-flight [`Shell::run`] that are
 	/// still alive, in spawn order. Covers every external child the session
 	/// started — foreground commands, pipeline stages, and `&` background
@@ -1121,7 +1140,10 @@ async fn run_shell_session(
 	// not the session: the next run keeps the variables, functions, and options
 	// built so far. Only a failed run leaves the shell in an unknown state.
 	if res.is_err() {
-		*session.lock().await = None;
+		// Hold the lock while the handles are cleared: a run that starts once
+		// it is free sets its own, which must stay.
+		let mut guard = session.lock().await;
+		*guard = None;
 		*active.lock() = None;
 	}
 	run_result(res, &deadline)
