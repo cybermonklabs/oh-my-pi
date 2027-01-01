@@ -3919,7 +3919,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const base: JournalWriteBase = {
 			...callerBase,
 			...(pinned
-				? { expectedSize: pin.size, expectedTag: unproved ? NO_JOURNAL_TAG : pin.tag, pinned: true }
+				? { expectedSize: pin.size, expectedTag: pin.tag, pinned: true }
 				: unproved && callerBase?.expectedTag !== undefined
 					? { expectedTag: NO_JOURNAL_TAG }
 					: {}),
@@ -3998,7 +3998,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const replaces = replacesRow(effect);
 		const fromPin = (at: string, held: Pin | undefined): void => {
 			if (held)
-				entry.expect.set(at, { size: held.size, tag: replaces && unprovedPin(held) ? NO_JOURNAL_TAG : held.tag });
+				entry.expect.set(at, { size: held.size, tag: held.tag });
 		};
 		switch (effect.kind) {
 			case "append":
