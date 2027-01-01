@@ -1663,7 +1663,7 @@ mod read {
 				Some(seen) => seen.contains(&key),
 				None => false,
 			});
-			size = size.saturating_add(SLOT_BYTES).saturating_add(match value {
+			size = size.saturating_add(match value {
 				// each string value has its own handle
 				Val::BStr(_) | Val::TStr(_) if counted => STRING_BYTES,
 				Val::BStr(b) | Val::TStr(b) => {
