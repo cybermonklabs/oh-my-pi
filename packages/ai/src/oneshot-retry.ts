@@ -88,11 +88,11 @@ export interface OneshotRetryOptions {
 	 */
 	retryRateLimits?: boolean;
 	/**
-	 * Whether the provider itself already sent the attempt that just failed again. Such a failure is returned (or
-	 * rethrown): another round of the provider's attempts would multiply the two loops. One that states a wait, and a
-	 * usage limit, which no provider repeats, are sent again all the same.
+	 * Whether the provider itself already sent again the attempt that failed with `failure`, the message or the error.
+	 * Such a failure is returned (or rethrown): another round of the provider's attempts would multiply the two loops.
+	 * One that states a wait, and a usage limit, which no provider repeats, are sent again all the same.
 	 */
-	providerRetried?: () => boolean;
+	providerRetried?: (failure: AssistantMessage | object) => boolean;
 	/** Observability hook. Fires immediately before sleeping. */
 	onRetry?: (info: OneshotRetryInfo) => void;
 }
@@ -243,8 +243,13 @@ export async function retryTransientCompletion(
 				: Math.max(headerHintMs ?? 0, textHintMs ?? 0);
 		// An over-cap hint means "come back much later"; parking a oneshot that
 		// long is worse than surfacing the failure to the caller.
+		const failure = thrown ?? message;
 		const repeatedBelow =
-			hintMs === undefined && !AIError.is(errorId, AIError.Flag.UsageLimit) && options?.providerRetried?.() === true;
+			hintMs === undefined &&
+			!AIError.is(errorId, AIError.Flag.UsageLimit) &&
+			typeof failure === "object" &&
+			failure !== null &&
+			options?.providerRetried?.(failure) === true;
 		if (repeatedBelow || (hintMs !== undefined && hintMs > maxDelayMs)) {
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;

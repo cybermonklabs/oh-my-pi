@@ -154,7 +154,7 @@ import {
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
-import { completeSideRequest, ProviderSilence } from "./compaction/provider-silence";
+import { completeSideRequest, ProviderSilence, type RemoteRequest } from "./compaction/provider-silence";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
@@ -262,6 +262,8 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
 const PROVIDER_COMPACT_RECOVERY_MAX_RETRIES = 2;
+/** How often a provider's own loop sends a request again: with the default settings, a pass's own loop goes on longer. */
+const PROVIDER_LOOP_RETRIES = 10;
 
 /** Both callers pass a fresh concatenation. Project each report as standalone output
  * so it gets its own head/tail allowance without changing live developer notices. */
@@ -5536,7 +5538,7 @@ export class SessionMaintenance {
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
-			const summarize = async (signal: AbortSignal, sent?: () => void): Promise<CompactionResult> => {
+			const summarize = async (signal: AbortSignal, remote?: RemoteRequest): Promise<CompactionResult> => {
 				const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal);
 				return compact(
 					this.#host.obfuscatePreparationForProvider(preparation),
@@ -5546,7 +5548,7 @@ export class SessionMaintenance {
 					signal,
 					{
 						...options,
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, sent),
+						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, remote),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
@@ -5598,12 +5600,13 @@ export class SessionMaintenance {
 		convertToLlm: SummaryOptions["convertToLlm"],
 		telemetry: SummaryOptions["telemetry"],
 		signal: AbortSignal,
-		/** Called before each request that bypasses the side transport. */
-		sent?: () => void,
+		/** Follows each request that bypasses the side transport. */
+		remote?: RemoteRequest,
 	): SummaryOptions {
 		return {
 			// /pause holds remote compaction requests, which bypass the side transport, like every model request.
-			beforeDispatch: agentPauseGate.dispatchHold(signal, sent),
+			beforeDispatch: agentPauseGate.dispatchHold(signal, remote?.sent),
+			onRemoteAnswer: remote?.answered,
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
@@ -8412,8 +8415,10 @@ export class SessionMaintenance {
 						// Only the last candidate of the last method owns summary retries. Other
 						// candidates keep the outer loop's existing fallback behavior. The policy
 						// uses the existing retry knobs exactly, replacing rather than multiplying
-						// the outer provider-retry budget once an inner retry actually runs, and the
-						// provider then makes one attempt per request.
+						// the outer provider-retry budget once an inner retry actually runs. The
+						// provider then makes one attempt per request, unless the knobs allow fewer
+						// retries than it makes itself: a rate limit its own loop outlasts would
+						// then fail the pass.
 						const summaryRetry: SummaryOptions["oneshotRetry"] =
 							method === "soft" && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
 								? {
@@ -8429,7 +8434,7 @@ export class SessionMaintenance {
 									}
 								: false;
 						try {
-							compactResult = await silence.bound(autoCompactionSignal, async (signal, sent) => {
+							compactResult = await silence.bound(autoCompactionSignal, async (signal, remote) => {
 								const convertToLlm = await this.#summaryConvertToLlm(summarized, candidate, signal);
 								return compact(
 									this.#host.obfuscatePreparationForProvider(summarized),
@@ -8442,14 +8447,15 @@ export class SessionMaintenance {
 										extraContext: compactionPrep.hookContext,
 										loadExtraContext: compactionPrep.loadMemoryContext,
 										remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-										...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, sent),
+										...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, remote),
 										initiatorOverride: "agent",
 										codexCompaction,
 										// On the final soft fallback, split summaries recover independently: a failed
 										// prefix does not repeat a successful history request. Other fallbacks and
 										// errors deferred by the inner policy remain owned by this outer loop.
 										oneshotRetry: summaryRetry,
-										maxHttpAttempts: summaryRetry ? 1 : undefined,
+										maxHttpAttempts:
+											summaryRetry && retrySettings.maxRetries >= PROVIDER_LOOP_RETRIES ? 1 : undefined,
 										retryRateLimits: nextCandidateUsable ? false : undefined,
 										// The session's side transport, as manual compaction uses: the live turns'
 										// per-request settings (thinking budgets, Kimi format, offline mode, credential
