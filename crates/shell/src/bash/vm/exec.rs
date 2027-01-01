@@ -706,7 +706,8 @@ fn zsh_return_flow(
 			set_trap_line(vp, line_of(vp, op.node));
 			mark_trap_exit(vp);
 		} else {
-			exit_shell(k, vp, cx, status, Jump::Errexit);
+			// MUTANT: errexit after return is no errexit exit.
+			exit_shell(k, vp, cx, status, Jump::Other);
 		}
 	} else if run_always(
 		k,
