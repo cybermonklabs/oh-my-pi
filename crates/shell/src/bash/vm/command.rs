@@ -2889,7 +2889,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					},
 				};
 			let extra = extra_fds(vp);
-			if let Some(key) = waits_for_drain(k, vp, &extra) {
+			if let Some(key) = waits_for_drain(k, vp, &extra).filter(|_| false) {
 				return Some(Flow::Block(key));
 			}
 			let argv = st(vp).argv.clone();
