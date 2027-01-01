@@ -219,7 +219,7 @@ fn paste(
 				break;
 			}
 			delimiter_state.remove_trailing_delimiter(&mut output);
-			append(&mut output, &[line_ending], limit, &names[last.unwrap_or_default()])?;
+			output.push(line_ending);
 			stdout.write_all(&output).map_err(|err| strip_errno(&err))?;
 			delimiter_state.reset_to_first_delimiter();
 		}
