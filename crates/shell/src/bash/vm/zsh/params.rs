@@ -4005,10 +4005,10 @@ pub fn set_flags_given(
 				};
 				state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, i, name, Some(var));
 			} else if let Some(mut var) =
-				state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, scalar)?.cloned()
+				state::lookup(&ex.k.root, ex.cx.store, ex.vp, scalar)?.cloned()
 			{
 				var.attrs = mark(var.attrs);
-				state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var));
+				state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var), state::Level::Dynamic);
 			}
 			// The setter runs only when the command gives `-U`, on an array
 			// that is set (zsh 5.9 keeps `path` unset, and `PATH`, after
