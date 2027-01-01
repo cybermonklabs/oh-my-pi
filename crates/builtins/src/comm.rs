@@ -200,7 +200,7 @@ fn read_context(
 		&& others.iter().any(|other| other.capacity() > other.len())
 	{
 		for other in &mut others {
-			other.shrink_to_fit();
+			let _ = other;
 		}
 		result = read(&others);
 	}
