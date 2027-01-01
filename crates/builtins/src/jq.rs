@@ -3117,7 +3117,7 @@ fn binds(cli: &Cli, fs: &BlockingFs, host: &Host, env: &Val) -> Result<Vec<(Stri
 				let loaded = if raw {
 					read::raw_file(fs, &resolved, host.input_limit())
 				} else {
-					read::json_array(fs, &resolved, host.input_limit())
+					read::json_array(fs, &resolved, usize::MAX)
 				};
 				loaded.map_err(|e| {
 					let which = if raw { "rawfile" } else { "slurpfile" };
