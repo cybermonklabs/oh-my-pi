@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("the held send of a transcript whose close a SQL store refused", () => {
-	for (const refusal of ["read-only", "connection"] as const) {
+	for (const refusal of ["disk-full", "connection"] as const) {
 		it(`reads the stored transcript in parts, never as one value (${refusal})`, async () => {
 			const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
 			const storage = await SqlSessionStorage.create({ client });
