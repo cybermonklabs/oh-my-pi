@@ -181,7 +181,15 @@ export async function dropSessionStoreTables(
 	table: string,
 	...extra: string[]
 ): Promise<void> {
-	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, table, ...extra]) {
+	for (const name of [
+		`${table}_parts`,
+		`${table}_blobs`,
+		`${table}_refs`,
+		`${table}_ids`,
+		`${table}_reqs`,
+		table,
+		...extra,
+	]) {
 		await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
 	}
 }
@@ -202,8 +210,8 @@ export async function readOnlyDefault(client: SqlClient): Promise<{ setting: str
 /**
  * `client` handing the next title update the store sends (`UPDATE <table> SET title = …`, in a transaction or not)
  * to `race`, once, with its statement and bound values: `race` runs the update itself through `update` when it is
- * due, so another client's write lands right before or right after it, before the store's next statement. No
- * `reserve()`: the store's reads through it run in `transaction()`.
+ * due, so another client's write lands right before or right after it, before the store's next statement. Its
+ * `reserve()` (CHAIN9 section 4: a MySQL journal write runs on a reserved connection) hands it over the same way.
  */
 export function racingTitleUpdate(
 	client: SqlSessionStorageClient,
@@ -225,6 +233,16 @@ export function racingTitleUpdate(
 		transaction: callback =>
 			client.transaction(transaction => callback({ unsafe: (query, values) => exec(transaction, query, values) })),
 		end: () => client.end?.() ?? Promise.resolve(),
+		...(client.reserve && {
+			reserve: async () => {
+				const connection = await client.reserve!();
+				return {
+					unsafe: (query: string, values?: unknown[]) => exec(connection, query, values),
+					release: () => connection.release(),
+					close: () => connection.close(),
+				};
+			},
+		}),
 	};
 }
 
@@ -238,7 +256,8 @@ export function racingTitleUpdate(
 export class HeldSqlClient implements SqlSessionStorageClient {
 	readonly options: SqlSessionStorageClient["options"];
 	holdNextReplace = false;
-	holdQueryPrefix = "UPDATE omp_session_files SET content";
+	/** The statement to hold: its start, or a pattern it matches. */
+	holdQueryPrefix: string | RegExp = "UPDATE omp_session_files SET content";
 	readonly replaceStarted = Promise.withResolvers<void>();
 	readonly allowReplace = Promise.withResolvers<void>();
 	readonly #client: SqlClient;
@@ -249,7 +268,11 @@ export class HeldSqlClient implements SqlSessionStorageClient {
 	}
 
 	unsafe(query: string, values?: unknown[]) {
-		if (this.holdNextReplace && query.startsWith(this.holdQueryPrefix)) {
+		const held =
+			typeof this.holdQueryPrefix === "string"
+				? query.startsWith(this.holdQueryPrefix)
+				: this.holdQueryPrefix.test(query);
+		if (this.holdNextReplace && held) {
 			this.holdNextReplace = false;
 			this.replaceStarted.resolve();
 			return this.allowReplace.promise.then(() => this.#client.unsafe(query, values));

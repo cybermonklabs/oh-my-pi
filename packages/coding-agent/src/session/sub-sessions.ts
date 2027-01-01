@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { getAgentTombstonePath, localMarkerOfStoredAgent } from "../registry/agent-tombstone";
+import { SessionIndexUnconfirmedError } from "./session-storage-errors";
 import { awaitSessionArtifactsCopied } from "./artifact-copies";
 import { CHANGE_JOURNAL_FILE } from "./artifacts-dir-entries";
 import { applyEntryPatches } from "./entry-patches";
@@ -192,12 +193,21 @@ function listStoredSubSessions(
 		if (!name || !isSubSessionTranscriptName(name, scope)) continue;
 		const agentId = name.slice(0, -6);
 		const key = parentKey ? `${parentKey}/${agentId}` : agentId;
+		let tombstoned: boolean;
+		try {
+			tombstoned = storage.existsSync(getAgentTombstonePath(file));
+		} catch (err) {
+			// A kill marker the store holds as unconfirmed (CHAIN9 section 5): whether the agent was killed is not known,
+			// so it and its own subagents stay out of this listing (Main's U1 Q2).
+			if (err instanceof SessionIndexUnconfirmedError) continue;
+			throw err;
+		}
 		out.push({
 			key,
 			agentId,
 			parent: parentKey,
 			file,
-			aborted: storage.existsSync(getAgentTombstonePath(file)) || localMarkerOfStoredAgent(file) !== undefined,
+			aborted: tombstoned || localMarkerOfStoredAgent(file) !== undefined,
 		});
 		if (agentId && agentId !== "." && agentId !== "..") {
 			listStoredSubSessions(file.slice(0, -6), key, out, scope, storage);

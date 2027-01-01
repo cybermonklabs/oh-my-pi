@@ -37,6 +37,7 @@ import {
 	type RegistryEvent,
 } from "./agent-registry";
 import { getAgentTombstonePath, localMarkerOfStoredAgent } from "./agent-tombstone";
+import { existsReconciled } from "../session/session-storage";
 
 /** `wait` aborts at the lifecycle's teardown deadline: a revive still running then stops holding a subagent worker. */
 export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
@@ -74,7 +75,7 @@ async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise
 	const marker = getAgentTombstonePath(sessionFile);
 	const storage = agentTranscriptStorage(ref);
 	try {
-		if (storage && (await storage.exists(marker))) await storage.unlink(marker);
+		if (storage && (await existsReconciled(storage, marker))) await storage.unlink(marker);
 		const local = storage ? localMarkerOfStoredAgent(sessionFile) : marker;
 		if (local) await fs.rm(local, { force: true });
 	} catch (error) {

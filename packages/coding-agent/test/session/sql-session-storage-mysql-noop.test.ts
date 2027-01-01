@@ -11,9 +11,13 @@
  * covers the same replace against a live MySQL when `OMP_TEST_SQL_MYSQL_URL`
  * is set. The same fake also drives a streamed full write's staging, whose
  * staging path must fit MySQL's `VARCHAR(512)` path columns.
+ *
+ * The store runs every MySQL journal write on a reserved connection, in `START TRANSACTION ... COMMIT`, with its
+ * receipt in the receipt table (r6 sections 2 and 4), so the fake gives `reserve()`, keeps receipts, and puts back
+ * what a transaction wrote when it rolls back.
  */
 
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
@@ -43,12 +47,27 @@ function mysqlFake(): {
 	client: SqlSessionStorageClient;
 	stored(path: string): string | undefined;
 	partPaths: string[];
+	/** Every statement the store sent, in order. */
+	statements: string[];
 	put(path: string, row: FakeRow): void;
 	row(path: string): FakeRow | undefined;
 } {
 	const rows = new Map<string, FakeRow>();
 	const parts = new Map<string, Map<number, string>>();
+	/** The receipt table (r6 section 2): each request id's state and result. */
+	const receipts = new Map<string, { state: string; result: unknown }>();
+	/** What the open transaction found at `START TRANSACTION`, put back at `ROLLBACK`. */
+	let before:
+		| { rows: Map<string, FakeRow>; parts: Map<string, Map<number, string>>; receipts: typeof receipts }
+		| undefined;
+	const copyParts = (from: Map<string, Map<number, string>>) =>
+		new Map([...from].map(([path, byOffset]) => [path, new Map(byOffset)]));
+	const restore = <K, V>(into: Map<K, V>, from: Map<K, V>): void => {
+		into.clear();
+		for (const [key, value] of from) into.set(key, value);
+	};
 	const partPaths: string[] = [];
+	const statements: string[] = [];
 	const partsOf = (path: string): Map<number, string> => {
 		let byOffset = parts.get(path);
 		if (!byOffset) {
@@ -67,6 +86,50 @@ function mysqlFake(): {
 	const client: SqlSessionStorageClient = {
 		options: { adapter: "mysql" },
 		async unsafe(sql: string, values: unknown[] = []): Promise<SqlSessionStorageResult> {
+			statements.push(sql);
+			// A journal write's transaction on its reserved connection (r6 section 4), and the session bounds it sets.
+			if (/^START TRANSACTION\b/.test(sql)) {
+				before = { rows: new Map(rows), parts: copyParts(parts), receipts: new Map(receipts) };
+				return mysqlResult(0);
+			}
+			if (/^COMMIT\b/.test(sql)) {
+				before = undefined;
+				return mysqlResult(0);
+			}
+			if (/^ROLLBACK\b/.test(sql)) {
+				if (before) {
+					restore(rows, before.rows);
+					restore(parts, before.parts);
+					restore(receipts, before.receipts);
+				}
+				before = undefined;
+				return mysqlResult(0);
+			}
+			if (/^SET (?:SESSION |@@SESSION\.|TRANSACTION )/.test(sql)) return mysqlResult(0);
+			// The receipt table: a write's claim of its id and its result, a settle's claim, its read, and a release.
+			if (sql.startsWith("INSERT IGNORE INTO omp_session_files_reqs ")) {
+				const id = values[0] as string;
+				if (receipts.has(id)) return mysqlResult(0);
+				receipts.set(id, { state: sql.includes("'void'") ? "void" : "done", result: null });
+				return mysqlResult(1);
+			}
+			if (sql.startsWith("UPDATE omp_session_files_reqs SET result = ")) {
+				const [result, id] = values as [unknown, string];
+				const receipt = receipts.get(id);
+				if (!receipt) return mysqlResult(0);
+				receipts.set(id, { ...receipt, result });
+				return mysqlResult(1);
+			}
+			if (sql.startsWith("SELECT state, result FROM omp_session_files_reqs ")) {
+				const receipt = receipts.get(values[0] as string);
+				return mysqlResult(0, receipt ? [receipt] : []);
+			}
+			if (sql.startsWith("DELETE FROM omp_session_files_reqs ")) {
+				const ids = values.length > 0 ? values : [...sql.matchAll(/'([0-9a-f]+)'/g)].map(match => match[1]);
+				let gone = 0;
+				for (const id of ids) if (receipts.delete(id as string)) gone++;
+				return mysqlResult(gone);
+			}
 			// The id table, which this fake does not model: its login may not make it (ER_TABLEACCESS_DENIED_ERROR), so
 			// the store runs without it, and the column probe below finds none.
 			if (sql.startsWith("CREATE TABLE IF NOT EXISTS omp_session_files_ids ")) {
@@ -99,12 +162,6 @@ function mysqlFake(): {
 			if (sql === "SELECT path FROM omp_session_files WHERE path = ?") {
 				const path = values[0] as string;
 				return mysqlResult(0, rows.has(path) ? [{ path }] : []);
-			}
-			if (sql === "SELECT title, title_source, title_updated_at, mtime_ms FROM omp_session_files WHERE path = ?") {
-				const row = rows.get(values[0] as string);
-				if (!row) return mysqlResult(0);
-				const [title, title_source, title_updated_at] = row.title;
-				return mysqlResult(0, [{ title, title_source, title_updated_at, mtime_ms: row.mtimeMs }]);
 			}
 			// The index load: each session's path, time and size.
 			if (sql.startsWith("SELECT path")) {
@@ -223,18 +280,27 @@ function mysqlFake(): {
 			throw new Error(`mysqlFake: unhandled statement: ${sql.slice(0, 60)}`);
 		},
 		transaction: async callback => callback(client),
+		// One connection, the fake's own: the store hands each journal write's `COMMIT` over on it (r6 section 4).
+		reserve: async () => ({
+			unsafe: (sql, values) => client.unsafe(sql, values),
+			release: () => {},
+			close: async () => {},
+		}),
 	};
 	return {
 		client,
 		partPaths,
+		statements,
 		stored: path =>
 			rows.has(path)
 				? orderedParts(path)
 						.map(([, content]) => content)
 						.join("")
 				: undefined,
+		// Another client's committed row: an open transaction of this store that rolls back keeps it.
 		put: (path, row) => {
 			rows.set(path, row);
+			before?.rows.set(path, row);
 		},
 		row: path => rows.get(path),
 	};
@@ -304,37 +370,31 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 
 const TITLE: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "2026-01-01T00:00:00.000Z" };
 
-// MySQL counts 0 changed rows both for a title update that matched no row and for one that set what the row
-// already held, so on 0 the store must look for the row before it reports the session gone.
+// A title update that MySQL counts as 0 changed rows matched no row: every update sets a new write_id, so a row it
+// matched always counts as changed. That count is the request's own answer: the session is gone, the attempt rolls back
+// with no receipt, and no read of the row's title columns answers success in its place (r6 section 4, decision 7).
 describe("SqlSessionStorage (MySQL title update)", () => {
-	it("resolves a title update that MySQL counts as 0 changed rows when the row exists", async () => {
-		const { client, stored } = mysqlFake();
-		const clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-		try {
-			// Each title update sets a fresh write_id, so MySQL counts 0 for a row that exists only when the row
-			// already holds this very update: the same statement ran once before (its answer lost).
-			const storage = await SqlSessionStorage.create({
-				client: racingTitleUpdate(client, async update => {
-					await update();
-					return update();
-				}),
-			});
-			const peer = await SqlSessionStorage.create({ client });
-			await storage.writeText("/s/titled.jsonl", BODY);
-			await peer.refresh();
+	it("refuses as gone a title update that MySQL counts as 0 changed rows, rolled back, with no read of the row's title (r6 section 4)", async () => {
+		const { client, row, statements } = mysqlFake();
+		// The update runs twice in its transaction: the second run sets what the first set, write_id included, so
+		// MySQL counts 0 for it.
+		const storage = await SqlSessionStorage.create({
+			client: racingTitleUpdate(client, async update => {
+				await update();
+				return update();
+			}),
+		});
+		await storage.writeText("/s/titled.jsonl", BODY);
+		const stored = row("/s/titled.jsonl");
+		const from = statements.length;
 
-			// A millisecond later each store, having seen only the write, stamps the clock's time, so the peer's
-			// title update leaves the row holding every value this store's then sets but its write_id.
-			clock.mockReturnValue(1_700_000_000_001);
-			await peer.updateSessionTitle("/s/titled.jsonl", TITLE);
-
-			await expect(storage.updateSessionTitle("/s/titled.jsonl", TITLE)).resolves.toBeUndefined();
-			// Both updates stamped one time: the second changed nothing, which is what MySQL counted as 0.
-			expect(storage.statSync("/s/titled.jsonl").mtimeMs).toBe(peer.statSync("/s/titled.jsonl").mtimeMs);
-			expect(stored("/s/titled.jsonl")).toBe(BODY);
-		} finally {
-			clock.mockRestore();
-		}
+		await expect(storage.updateSessionTitle("/s/titled.jsonl", TITLE)).rejects.toMatchObject({ code: "ENOENT" });
+		const sent = statements.slice(from);
+		expect({
+			row: row("/s/titled.jsonl"),
+			titleReads: sent.filter(sql => /^SELECT title, title_source\b/.test(sql)).length,
+			receipts: sent.filter(sql => /^UPDATE omp_session_files_reqs SET result\b/.test(sql)).length,
+		}).toEqual({ row: stored, titleReads: 0, receipts: 0 });
 	}, 10_000);
 
 	it("rejects a title update with ENOENT when MySQL counts 0 changed rows and the row is gone", async () => {

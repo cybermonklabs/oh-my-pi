@@ -11,6 +11,7 @@ import {
 import { isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
+import type { JournalRevision } from "./journal-revision";
 
 export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
 
@@ -210,9 +211,13 @@ export interface SessionBlobTier {
 	/**
 	 * Record that the session at `sessionPath` names `hashes`, once the queued
 	 * ones among them land, so a delete of another session keeps their rows.
-	 * A session written before the tier has no such rows of its own.
+	 * A session written before the tier has no such rows of its own. `at` is the
+	 * revision of the transcript the hashes were read from: a tier that compares
+	 * it answers false (`stale`) and inserts nothing when the session's row is
+	 * gone or at another revision; the caller re-reads the transcript and tries
+	 * again at its new revision.
 	 */
-	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	reference(sessionPath: string, hashes: readonly string[], at: JournalRevision | undefined): Promise<boolean | void>;
 	/** Whether a successful full reference backfill marked this tier complete. */
 	referencesComplete?(): Promise<boolean>;
 	/** Mark references complete only after every stored transcript's references have been backfilled. */
@@ -221,7 +226,7 @@ export interface SessionBlobTier {
 	 * Add references without claiming the session: a backfill must cover sessions another process holds too.
 	 * Every hash is referenced, including one the tier lacks. Existing blob rows take the ordinary reference-write locks.
 	 */
-	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	backfillReferences?(sessionPath: string, hashes: readonly string[], at: JournalRevision): Promise<boolean>;
 	/** Of `hashes`, those named by any reference. */
 	referenced?(hashes: readonly string[]): Promise<Set<string>>;
 	/**

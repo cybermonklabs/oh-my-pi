@@ -87,6 +87,18 @@ type LockWait = "default" | "short";
  */
 type HoldTarget = "rewrite" | "create";
 
+/** The size check's row lock, or the revision check's (a write whose owner pins the revision the row holds). */
+const ROW_LOCK = /^SELECT byte_len(?:, .+? AS tag)? FROM /;
+
+/**
+ * Whether `query` writes rows: a row lock after it in the same transaction is no check (see `marksTarget`). A write of
+ * the receipt table is not one: the delete of released receipts goes first in a journal write's transaction, before
+ * its checks (r6 section 4b).
+ */
+function writesRows(query: string): boolean {
+	return /^\s*(?:INSERT|UPDATE|DELETE)\b/i.test(query) && !/_reqs\b/.test(query);
+}
+
 /**
  * A control of the check of the reads (see {@link CommitHold}):
  * - `read-before-end`: a read of the session's row sent like the store's after the lost answer and before the hold
@@ -121,17 +133,22 @@ function described(result: Outcome<unknown>): string {
 	return result.error instanceof Error ? result.error.name : String(result.error);
 }
 
+/** How many of a batch's ids a place holds, or `no batch` where the batch made none (it never ran: nothing to judge). */
+type IdsHeld = "all" | "none" | "some" | "no batch";
+
 /** Whether `content` holds every id of `ids` (`all`), none of them (`none`), or some. */
-function idsIn(content: string, ids: readonly string[]): "all" | "none" | "some" {
+function idsIn(content: string, ids: readonly string[]): IdsHeld {
+	if (ids.length === 0) return "no batch";
 	const found = ids.filter(id => content.includes(`"id":${JSON.stringify(id)}`)).length;
 	return found === ids.length ? "all" : found === 0 ? "none" : "some";
 }
 
-async function storedIds(db: LeaseDb, file: string, ids: readonly string[]): Promise<"all" | "none" | "some"> {
+async function storedIds(db: LeaseDb, file: string, ids: readonly string[]): Promise<IdsHeld> {
 	return idsIn((await db.row(file))?.content ?? "", ids);
 }
 
-function memoryIds(manager: SessionManager, ids: readonly string[]): "all" | "none" | "some" {
+function memoryIds(manager: SessionManager, ids: readonly string[]): IdsHeld {
+	if (ids.length === 0) return "no batch";
 	const held = new Set(manager.getEntries().map(entry => entry.id));
 	const found = ids.filter(id => held.has(id)).length;
 	return found === ids.length ? "all" : found === 0 ? "none" : "some";
@@ -176,7 +193,10 @@ abstract class CommitHold {
 	fillPool = false;
 	/** How many connections {@link occupyPool} took. */
 	poolTaken = 0;
-	/** How many statements naming the session the store's client sent after the lost answer, while held. */
+	/**
+	 * How many statements naming the session, or the store's receipts (a settle's, r6 section 4), the store's client sent
+	 * after the lost answer, while held.
+	 */
 	storeSentWhileHeld = 0;
 	/** Those statements, each with when it was sent, in ms after the lost answer. */
 	readonly sentWhileHeldQueries: string[] = [];
@@ -186,9 +206,13 @@ abstract class CommitHold {
 	poolHoldMs = STORE_WAIT_MS + SETTLE_SLACK_MS + 1_000;
 	/** When {@link occupyPool} gave the pool's connections back, in ms after the lost answer. */
 	poolFreedAtMs: number | undefined;
-	/** How long the answer of the first read that shows the held write waits before the store's client gets it. */
+	/**
+	 * How long the answer of the first read that shows the held write waits before the store's client gets it. On a
+	 * receipt store that read is the settle's read of the request's receipt: the settle decides the lost write within its
+	 * deadline (r6 sections 3 and 4), and no read of the session's bytes decides it (r6 section 6).
+	 */
 	readbackDelayMs = 0;
-	/** How many reads showed the held write. */
+	/** How many reads showed the held write: reads of the session's rows, and settle reads that found its receipt. */
 	readbacks = 0;
 	/** The session's file, once armed: the reads of its rows are the ones recorded. */
 	protected file = "";
@@ -314,8 +338,25 @@ abstract class CommitHold {
 				(query.startsWith("INSERT IGNORE ") || query.endsWith(" ON CONFLICT (path) DO NOTHING RETURNING path"))
 			);
 		}
-		return query.startsWith("SELECT byte_len FROM ") && table.test(query) && query.endsWith(" FOR UPDATE");
+		// The size check's row lock, or the revision check's (a write whose owner pins the revision the row holds).
+		return ROW_LOCK.test(query) && table.test(query) && query.endsWith(" FOR UPDATE");
 	}
+
+	/**
+	 * Whether `query` marks the transaction to hold, where `wrote` says whether that transaction wrote a row before
+	 * it: the statement of {@link target}, and a row lock only before the transaction's first write, where a write's
+	 * own check takes it. A write whose owner pins the row's revision reads that lock again after its statements (the
+	 * revision it leaves; a create-only write reads only that one), which is no check.
+	 */
+	protected marksTarget(query: string, wrote: boolean): boolean {
+		return this.takesRowLock(query) && (this.target === "create" || !wrote);
+	}
+
+	/**
+	 * Whether each executor's transaction wrote a row yet (see {@link marksTarget}); a `BEGIN` or `START TRANSACTION`
+	 * starts it again.
+	 */
+	readonly #wroteIn = new WeakMap<SqlSessionStorageTransaction, boolean>();
 
 	/** The store heard its COMMIT answer was lost while the server holds the transaction, whose COMMIT is `commit`. */
 	protected lose(commit: Promise<unknown>): void {
@@ -362,20 +403,28 @@ abstract class CommitHold {
 		const afterLoss = this.#heldSince !== undefined;
 		const sentWhileHeld = afterLoss && !this.#letGo;
 		const committedWhenSent = this.#serverCommitted;
-		if (sentWhileHeld && this.#namesSession(query, values)) {
+		if (sentWhileHeld && (this.#namesSession(query, values) || this.#namesReceipts(query))) {
 			this.storeSentWhileHeld++;
 			this.sentWhileHeldQueries.push(`${Math.round(this.sinceLost())} ms: ${query.slice(0, 90)}`);
 		}
-		const rowLock = this.target === "rewrite" && this.takesRowLock(query);
+		if (/^\s*(?:BEGIN|START TRANSACTION)\b/i.test(query)) this.#wroteIn.set(executor, false);
+		const rowLock = this.target === "rewrite" && this.marksTarget(query, this.#wroteIn.get(executor) ?? false);
+		if (writesRows(query)) this.#wroteIn.set(executor, true);
 		const result = await executor.unsafe(query, values);
 		if (afterLoss && this.held()) this.observedSql.push(query.split(";", 1)[0] ?? query);
 		if (rowLock) this.#sizeBefore = Number((result[0] as { byte_len?: unknown } | undefined)?.byte_len);
+		if (afterLoss && this.#readsReceipt(query, result)) {
+			// A settle found the held write's receipt: the server committed it.
+			this.#serverCommitted = true;
+			await this.#showedWrite();
+			return result;
+		}
 		if (!afterLoss || !this.#readsSession(query, values)) return result;
 		const shows = this.#shows(query, result);
 		// A later read runs after the server committed: commits do not go back.
 		if (shows === "write") {
 			this.#serverCommitted = true;
-			if (this.readbacks++ === 0 && this.readbackDelayMs) await Bun.sleep(this.readbackDelayMs);
+			await this.#showedWrite();
 		}
 		this.rowReads.push({ sentWhileHeld, shows, beforeAnswer: this.held() });
 		if (shows === "before" || (shows === "unknown" && sentWhileHeld)) {
@@ -408,6 +457,26 @@ abstract class CommitHold {
 	#namesSession(query: string, values: unknown[] | undefined): boolean {
 		const table = new RegExp(`\\b${this.db.table}(?:_parts)?\\b`);
 		return table.test(query) && ((values ?? []).includes(this.file) || query.includes(this.file));
+	}
+
+	/** A read showed the held write: the first such read's answer waits {@link readbackDelayMs}. */
+	async #showedWrite(): Promise<void> {
+		if (this.readbacks++ === 0 && this.readbackDelayMs) await Bun.sleep(this.readbackDelayMs);
+	}
+
+	/** Whether `query`, answered with `result`, is a read of the store's receipts that found a `done` receipt. */
+	#readsReceipt(query: string, result: SqlSessionStorageResult): boolean {
+		if (!/^\s*SELECT\b/i.test(query) || !this.#namesReceipts(query)) return false;
+		const rows = result as unknown as Array<{ state?: unknown }>;
+		return rows.some(row => row.state === "done");
+	}
+
+	/**
+	 * Whether `query` names the store's receipt table. A settle of the lost write names its request's receipt and that
+	 * request's id, not the session's path: its per-id lock, its insert and its read (r6 section 4).
+	 */
+	#namesReceipts(query: string): boolean {
+		return new RegExp(`\\b${this.db.table}_reqs\\b`).test(query);
 	}
 
 	#readsSession(query: string, values: unknown[] | undefined): boolean {
@@ -484,13 +553,18 @@ class PostgresHold extends CommitHold {
 			reserve: async () => {
 				const connection = await reserve();
 				let target = false;
+				let wrote = false;
 				// The held COMMIT's connection closes once that COMMIT has ended: the store's close() of it does not
 				// wait, as a close of a connection that is gone does not.
 				let closeAfter: Promise<unknown> | undefined;
 				return {
 					unsafe: async (query, values) => {
-						if (/^\s*BEGIN\b/i.test(query)) target = false;
-						if (this.takesRowLock(query)) target = true;
+						if (/^\s*BEGIN\b/i.test(query)) {
+							target = false;
+							wrote = false;
+						}
+						if (this.marksTarget(query, wrote)) target = true;
+						if (writesRows(query)) wrote = true;
 						if (target && query === "COMMIT") {
 							target = false;
 							// Arms the trigger for this transaction's COMMIT alone (see install()).
@@ -519,7 +593,8 @@ class PostgresHold extends CommitHold {
 
 /**
  * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
- * COMMIT answer was lost; it commits when the hold ends. The store runs every write through `transaction()`.
+ * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write on a reserved connection,
+ * its `START TRANSACTION` and `COMMIT` sent by the store (r6 section 4).
  */
 class MysqlHold extends CommitHold {
 	#gate = Promise.withResolvers<void>();
@@ -530,48 +605,51 @@ class MysqlHold extends CommitHold {
 
 	override wrap(client: SqlSessionStorageClient): SqlSessionStorageClient {
 		const reserve = client.reserve?.bind(client);
+		if (!reserve) throw new Error("the MySQL client has no reserve()");
 		return {
 			options: client.options,
 			unsafe: (query, values) => this.recorded(client, query, values),
-			transaction: async callback => {
-				let target = false;
-				const reached = Promise.withResolvers<"held">();
-				const run = client.transaction(async transaction => {
-					await callback({
-						unsafe: (query, values) => {
-							if (this.takesRowLock(query)) target = true;
-							return this.recorded(transaction, query, values);
-						},
-					});
-					if (!target) return;
-					reached.resolve("held");
-					// The transaction stays open on the server, its locks held, until the hold ends; then it commits.
-					await this.#gate.promise;
-				});
-				const first = await Promise.race([run.then(() => "done" as const), reached.promise]);
-				if (first === "done") return;
-				if (this.fillPool) {
-					if (!reserve) {
-						throw new Error("UNKNOWN: the MySQL client has no reserve(), so the pool cannot be filled");
-					}
-					await this.occupyPool(reserve);
-				}
-				this.lose(run);
-				throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
-					code: "ERR_MYSQL_CONNECTION_CLOSED",
-				});
-			},
+			transaction: callback =>
+				client.transaction(transaction =>
+					callback({ unsafe: (query, values) => this.recorded(transaction, query, values) }),
+				),
 			end: () => client.end?.() ?? Promise.resolve(),
-			reserve: reserve
-				? async () => {
-						const connection = await reserve();
-						return {
-							unsafe: (query, values) => this.recorded(connection, query, values),
-							release: () => connection.release(),
-							close: () => connection.close(),
-						};
-					}
-				: undefined,
+			reserve: async () => {
+				const connection = await reserve();
+				let target = false;
+				let wrote = false;
+				// The held transaction's connection goes back, or closes, once its COMMIT has ended: until then the
+				// server keeps the transaction open with its locks, as under a COMMIT that outlasts the store's wait.
+				let after: Promise<unknown> | undefined;
+				const later = (end: () => Promise<void> | void): Promise<void> => {
+					if (!after) return Promise.resolve(end());
+					void after.then(() => end());
+					return Promise.resolve();
+				};
+				return {
+					unsafe: async (query, values) => {
+						if (/^\s*(?:BEGIN|START TRANSACTION)\b/i.test(query)) {
+							target = false;
+							wrote = false;
+						}
+						if (this.marksTarget(query, wrote)) target = true;
+						if (writesRows(query)) wrote = true;
+						if (target && query === "COMMIT") {
+							target = false;
+							const commit = this.#gate.promise.then(() => connection.unsafe(query, values));
+							after = commit.catch(() => undefined);
+							await this.occupyPool(reserve);
+							this.lose(commit);
+							throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
+								code: "ERR_MYSQL_CONNECTION_CLOSED",
+							});
+						}
+						return this.recorded(connection, query, values);
+					},
+					release: () => later(() => connection.release()),
+					close: () => later(() => connection.close()),
+				};
+			},
 		};
 	}
 }
@@ -889,7 +967,7 @@ const IN_TIME_POOL_MS = 1_000;
 async function lateConnectionStatements(
 	adapter: "postgres" | "mysql",
 	url: string,
-	{ full, claims, reserve = true }: { full: boolean; claims: boolean; reserve?: boolean },
+	{ full, claims }: { full: boolean; claims: boolean },
 ): Promise<string[]> {
 	await using cleanup = new AsyncDisposableStack();
 	const temp = TempDir.createSync("@omp-batch-late-connection-");
@@ -903,8 +981,7 @@ async function lateConnectionStatements(
 	const storage = await db.open({
 		claims,
 		lease: STILL,
-		// A client without reserve() opens each transaction of the wait itself (see #settleLostWrite).
-		wrap: client => (reserve ? hold.wrap(client) : { ...hold.wrap(client), reserve: undefined }),
+		wrap: client => hold.wrap(client),
 		poolMax: SESSION_SQL_POOL_MAX + 1,
 	});
 	await hold.install();
@@ -1393,46 +1470,9 @@ describe.skipIf(!legacyUrl)("a lost COMMIT on MySQL 5.7, with a store that does 
 	);
 });
 
-// A client without reserve(): the wait's transactions are the driver's, whose START TRANSACTION and ROLLBACK a late
-// connection still sends (the stated limit, see #settleLostWrite); the server's version was read at start-up.
-for (const [server, serverUrl] of [
-	["MySQL-family", LEASE_BACKENDS.find(backend => backend.adapter === "mysql")?.url],
-	["MySQL 5.7", legacyUrl],
-] as const) {
-	describe.skipIf(!serverUrl)(
-		`a lost COMMIT with a client without reserve() (${server}, a store that does not claim sessions)`,
-		() => {
-			it(
-				"control: sees the store's wait open a transaction on a connection it gets in time",
-				async () => {
-					const sql = await lateConnectionStatements("mysql", serverUrl ?? "", {
-						full: false,
-						claims: false,
-						reserve: false,
-					});
-					expect(sql.some(statement => /^(BEGIN|START TRANSACTION)/i.test(statement))).toBe(true);
-				},
-				TIMEOUT,
-			);
-			it(
-				"sends no version query, nor anything past the driver's transaction opening and ROLLBACK, on a connection the full pool gives back past the deadline",
-				async () => {
-					// If this regresses, the store's wait reads the server's version on a connection it got after it stopped
-					// waiting.
-					const sql = await lateConnectionStatements("mysql", serverUrl ?? "", {
-						full: true,
-						claims: false,
-						reserve: false,
-					});
-					expect(sql.filter(statement => !/^(BEGIN|START TRANSACTION|ROLLBACK)$/i.test(statement.trim()))).toEqual(
-						[],
-					);
-				},
-				TIMEOUT,
-			);
-		},
-	);
-}
+// A client without reserve() is refused at start-up on MySQL and MariaDB: every journal write runs on a reserved
+// connection, its COMMIT handed over by the store (r6 section 4). The refusal's row is in
+// sql-session-postgres-transaction.test.ts ("a MySQL or MariaDB client must provide reserve()").
 
 describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 	for (const landed of [true, false]) {
@@ -1449,6 +1489,9 @@ describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 				let file: string | undefined;
 				let open = false;
 				let target = false;
+				// Whether the open transaction wrote a row yet: a row lock after that is the read of the revision the
+				// write leaves, no check (see `marksTarget`).
+				let wrote = false;
 				let lost = false;
 				let next: string | undefined;
 				let connection: SqlSessionStorageClient | undefined;
@@ -1465,12 +1508,10 @@ describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 								if (query === "BEGIN IMMEDIATE") {
 									open = true;
 									target = false;
-								} else if (
-									open &&
-									file &&
-									query.startsWith("SELECT byte_len FROM ") &&
-									query.includes(db.table)
-								) {
+									wrote = false;
+								} else if (open && writesRows(query)) {
+									wrote = true;
+								} else if (open && !wrote && file && ROW_LOCK.test(query) && query.includes(db.table)) {
 									target = (values ?? []).includes(file);
 								} else if (open && (query === "COMMIT" || query === "ROLLBACK")) {
 									open = false;

@@ -80,7 +80,7 @@ import {
 import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-import { defaultSessionStorage } from "../../session/session-storage";
+import { defaultSessionStorage, existsReconciled } from "../../session/session-storage";
 import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -2548,7 +2548,7 @@ export class SelectorController {
 		}
 
 		// Check if session file exists (may not exist for brand new sessions)
-		const fileExists = await defaultSessionStorage().exists(sessionFile);
+		const fileExists = await existsReconciled(defaultSessionStorage(), sessionFile);
 		if (!fileExists) {
 			this.ctx.showError("Session has not been saved yet");
 			return;

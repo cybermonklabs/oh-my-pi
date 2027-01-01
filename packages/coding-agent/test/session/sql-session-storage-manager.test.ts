@@ -8,11 +8,7 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { type SessionIdCreation, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	defaultSessionStorage,
-	SessionWriteConflictError,
-	setDefaultSessionStorage,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type SqlSessionStorageAdapter,
 	SqlSessionStorage,
@@ -115,20 +111,28 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		await client.end();
 	});
 
-	it("rejects a stale rewrite after another SQL storage appends", async () => {
+	it("moves a stale rewrite to a sibling after another SQL storage appends", async () => {
+		// The rewrite is checked against the revision this session's own first write left, and the peer's append moved
+		// it. A store that claims nothing (the SDK default) states no size with its appends, so writing on over the
+		// peer's turn could name parents the file lacks: the session goes on in a sibling, and the file keeps the turn.
 		const client = new SQL("sqlite::memory:");
 		const sessionDir = virtualDir("/sessions/shared");
 		const first = SessionManager.create("/cwd", sessionDir, await createLoaded({ client }));
 		await first.ensureOnDisk();
 		const sessionFile = first.getSessionFile() as string;
+		const notices: string[] = [];
+		first.onPersistenceNotice(notice => notices.push(String(notice.reason)));
 
 		const secondStorage = await createLoaded({ client });
 		const second = await SessionManager.open(sessionFile, sessionDir, secondStorage);
 		second.appendMessage({ role: "user", content: "durable SQL peer turn", timestamp: Date.now() });
 		await second.close();
 
-		await expect(first.rewriteEntries()).rejects.toBeInstanceOf(SessionWriteConflictError);
+		await first.rewriteEntries();
+		expect(first.getSessionFile()).not.toBe(sessionFile);
+		expect(notices).toEqual(["replaced"]);
 		expect(await secondStorage.readText(sessionFile)).toContain("durable SQL peer turn");
+		await first.close();
 		await client.end();
 	});
 	it("recovers a fenced rewrite size conflict with the real SQLite backend", async () => {
@@ -148,8 +152,9 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected user turn");
 		(turn.message as UserMessage).content = "pruned before rewrite";
 
-		// The size-checked replace opens with the session row's size lock, then rewrites the parts.
-		heldClient.holdQueryPrefix = "SELECT byte_len FROM omp_session_files WHERE path";
+		// The size-checked replace opens with the session row's size lock, then rewrites the parts. A write after this
+		// session's own first one is checked against its pin, so the lock also reads the row's revision tag.
+		heldClient.holdQueryPrefix = /^SELECT byte_len(?:, [^,]*? AS tag)? FROM omp_session_files WHERE path/;
 		heldClient.holdNextReplace = true;
 		const rewritePublished = manager.rewriteEntries();
 		await heldClient.replaceStarted.promise;
@@ -200,9 +205,17 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		const storage = await createLoaded({ client: heldClient });
 		const sessionFile = path.join(virtualDir("/sessions/superseded"), "s.jsonl");
 		let atomicStillCurrent = true;
-
-		const atomic = storage.writeTextAtomic(sessionFile, "atomic\n", { commitGuard: () => atomicStillCurrent });
-		await Promise.resolve();
+		// The guard's second call comes right before the atomic write's optimistic index entry: after the write's
+		// settle-first and reconcile of its path (CHAIN9 r6 sections 5 and 8), which take more than one microtask.
+		let guardCalls = 0;
+		const indexed = Promise.withResolvers<void>();
+		const atomic = storage.writeTextAtomic(sessionFile, "atomic\n", {
+			commitGuard: () => {
+				if (++guardCalls === 2) indexed.resolve();
+				return atomicStillCurrent;
+			},
+		});
+		await indexed.promise;
 		// The atomic write's optimistic index entry is in place, its publish not yet started.
 		expect(storage.existsSync(sessionFile)).toBe(true);
 		atomicStillCurrent = false;
@@ -379,10 +392,10 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
 			fullWrite: new RegExp(`^INSERT INTO ${tableSql} \\(path, content, mtime_ms, title,`),
 			// SQLite grows the session row with a plain upsert, which sets the row's write_id too; PostgreSQL grows it
-			// inside its one append statement.
+			// inside its one append statement, which locks the size, and the row's tag where the write states a revision.
 			append: new RegExp(
 				`^(?:(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len(?:, write_id)?\\) VALUES|` +
-					`WITH size AS MATERIALIZED \\(SELECT byte_len FROM ${tableSql} WHERE path = .+? FOR UPDATE\\), ` +
+					`WITH size AS MATERIALIZED \\(SELECT byte_len(?:, CAST\\(xmin AS text\\) AS tag)? FROM ${tableSql} WHERE path = .+? FOR UPDATE\\), ` +
 					`grown AS \\(INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) SELECT )`,
 			),
 			/**
@@ -594,12 +607,24 @@ for (const { adapter, url } of BACKENDS) {
 							throw new Error(failure);
 						};
 					}
+					// On a store that takes receipts the manager sends each chunk as its own request through `append`
+					// (CHAIN9 r6 section 2), so the failure before the store is injected there too.
+					const append = writer.append.bind(writer);
+					writer.append = (line, appendOptions) => {
+						if (!failNextAppend) return append(line, appendOptions);
+						failNextAppend = false;
+						return Promise.reject(new Error(failure));
+					};
 					return writer;
 				};
 				const { rewrite } = await s.holdRewriteWithWaitingEntry();
 				failNextAppend = true;
 				s.client.allowReplace.resolve();
 				await rewrite;
+				// On a store that takes receipts the waiting entries go in their own request through `append` (CHAIN9 r6
+				// section 2, U4), whose failure comes after the rewrite resolved; the flush waits for the full write that
+				// follows it.
+				await s.manager.flush();
 
 				const { copies, holdsTheJournal } = await s.check([WAITING_ENTRY]);
 				expect({ failures: s.failures, copies, holdsTheJournal }).toEqual({
