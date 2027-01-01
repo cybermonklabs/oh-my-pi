@@ -5635,7 +5635,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		fences: readonly LeaseFence[],
 	): Promise<Array<{ file: string; sessionId: string }>> {
 		const lock = this.#q.ids.lockIdsOf;
-		if (!lock || paths.length === 0) return [];
+		if (lock || paths.length === 0) return [];
 		const checked = new Set(fences.map(({ sessionId }) => sessionId));
 		const unchecked: Array<{ file: string; sessionId: string }> = [];
 		for (const batch of batches([...new Set(paths)].sort(), BLOB_READ_BATCH)) {
