@@ -1097,7 +1097,7 @@ fn typeset_single(
 		match (tie_local, scope) {
 			(Some(sp @ Special::TiedArray(t)), Where::Scope(Some(i))) => {
 				let cur = params::getparam(ex, t.scalar().as_bytes())?;
-				let same_level = cur.is_some_and(|c| c.scope == Some(i) && !c.is_temp());
+				let same_level = cur.is_some_and(|c| c.scope == Some(i) && !c.is_temp() && c.special.is_some());
 				second = same_level;
 				specials::make_local_array(ex, sp, pname, i, same_level, flags & PM_UNIQUE != 0)?;
 			},
