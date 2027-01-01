@@ -13,6 +13,7 @@ import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AttachmentLoad } from "@oh-my-pi/pi-coding-agent/ui/composer/attachments";
@@ -357,11 +358,19 @@ describe("a prompt the session drops before sending it", () => {
 		expect(h.mode.composer.text()).toBe("scheduled check");
 	});
 
-	it("keeps a prompt with a secret out of the input history", async () => {
+	const secrets: [string, DroppedPrompt][] = [
+		["the prompt", { text: "/login code-123" }],
+		["a follow-up", { text: "check CI", followUps: ["/login code-123"] }],
+		[
+			"a follow-up with its document",
+			{ text: "check CI", followUps: [{ text: "/login x", richText: ["/login x"] }] },
+		],
+	];
+	it.each(secrets)("keeps a prompt with a secret in %s out of the input history", async (_where, dropped) => {
 		const { h } = await openMode();
 		h.mode.composer.addToHistory("earlier");
 		h.mode.composer.setText("new text");
-		h.mode.restoreDroppedPrompt({ text: "/login code-123" });
+		h.mode.restoreDroppedPrompt(dropped);
 		await h.term.settle();
 
 		const transcript = transcriptText(h.mode.shell);

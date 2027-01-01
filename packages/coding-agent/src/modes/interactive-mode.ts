@@ -3856,10 +3856,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		// Only a prompt typed in the editor comes with its document, and it is in the input history already.
-		// One nobody typed (scheduled, an extension's) goes there for this session only, follow-ups included.
+		// One nobody typed (scheduled, an extension's) goes there for this session only, follow-ups included,
+		// unless one of its texts is a command with a secret.
+		const texts = [prompt, ...(prompt.followUps ?? [])].map(item => (typeof item === "string" ? item : item.text));
 		const recall =
 			prompt.richText !== undefined ||
-			(!shouldSkipHistory(prompt.text) &&
+			(!texts.some(text => shouldSkipHistory(text)) &&
 				this.composer.keepInHistory(restored.richText, restored.images, restored.links));
 		if (this.focusedAgentId) {
 			this.showStatus(`Main prompt not sent.${recall ? " In the main view, empty the editor and press Up." : ""}`);

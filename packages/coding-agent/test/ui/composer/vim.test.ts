@@ -779,6 +779,22 @@ describe("composer Vim mode", () => {
 			check(editor, ["j", "a prompt nobody typed", "j", "current draft"]);
 		});
 
+		// A full history drops its oldest entry for one that arrives: the one on screen may be it.
+		it("k on the oldest entry of a full history stays there when a prompt arrives, as Up does", () => {
+			const history = Array.from({ length: 100 }, (_, i) => `prompt ${i}`);
+			const editor = withHistory("current draft", ...history);
+			check(editor, ["100k", "prompt 0"]);
+			editor.composer.keepInHistory(["a prompt nobody typed"]);
+			check(editor, ["k", "prompt 0", "j", "prompt 1"]);
+
+			const plain = new VimComposer();
+			for (const entry of history) plain.addToHistory(entry);
+			for (let i = 0; i < 100; i++) plain.handleInput(UP);
+			expect(plain.getText()).toBe("prompt 0");
+			plain.composer.keepInHistory(["a prompt nobody typed"]);
+			check(plain, [UP, "prompt 0", DOWN, "prompt 1"]);
+		});
+
 		it("/ and ? open the host's history search and leave the draft and Normal mode alone", () => {
 			const editor = vimEditor("draft");
 			let opened = 0;

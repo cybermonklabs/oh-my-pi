@@ -1512,7 +1512,8 @@ export class Composer {
 		} else if (this.#historyIndex === -1 && !older) return;
 		const from = this.#historyIndex;
 		const to = older ? Math.min(from + count, this.#entries.length - 1) : Math.max(from - count, -1);
-		if (to === from) return;
+		// At a full history's limit, the entry shown may have left the list: k has nothing older to go to.
+		if (older ? to <= from : to === from) return;
 		this.#recall(to, older ? "up" : "down");
 		if (to === -1) this.#vimBrowse = null;
 		else {
@@ -1884,7 +1885,8 @@ export class Composer {
 		if (this.#vimBrowse) this.#vimBrowse.at++;
 		const edits = [...this.#vimEdits];
 		this.#vimEdits.clear();
-		for (const [at, state] of edits) this.#vimEdits.set(at + 1, state);
+		// An edit of the entry the limit pushes out goes with it.
+		for (const [at, state] of edits) if (at + 1 < HISTORY_LIMIT) this.#vimEdits.set(at + 1, state);
 		if (this.#entries.length > HISTORY_LIMIT) this.#entries.pop();
 	}
 
