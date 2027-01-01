@@ -186,9 +186,6 @@ fn paste(
 					}
 				}
 			}
-			if eof.iter().all(|&ended| ended) {
-				break;
-			}
 			output.clear();
 			let mut eof_count = 0;
 			// The input whose line the output line took last: a refusal of
