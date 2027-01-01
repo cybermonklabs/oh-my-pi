@@ -1067,7 +1067,7 @@ fn leave_functions(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, jump: Jump) 
 							| super::callstack::CallKind::Source { .. }
 					)
 			});
-			while state::drop_scope(&mut k.root, cx.store, vp) {}
+			while state::end_scope(&mut k.root, cx.store, vp) {}
 		},
 		Jump::Exit | Jump::Direct | Jump::Errexit => {},
 	}
@@ -1235,6 +1235,9 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		k.note_prior_jobs(vp);
 	}
 	let run = vp.runs.front_mut().expect("present");
+	// Names the host set, whose place in the environment's order follows
+	// once the run is no longer borrowed.
+	let mut synced: Vec<BString> = Vec::new();
 	if vp.image.is_none() {
 		if let Some(args) = run.args.take() {
 			k.root.set_positional(cx.store, args);
@@ -1245,11 +1248,33 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 				k.root.set_misc(cx.store, MiscKey::Cwd, cwd.clone());
 			}
 			set_root_global(k, cx.store, b"PWD", Var::scalar(cwd.clone(), Attrs::EXPORT));
+			synced.push(BString::from("PWD"));
 			vp.cwd = cwd;
 		}
-		for (name, value) in std::mem::take(&mut run.env) {
+		let env = std::mem::take(&mut run.env);
+		// A variable the host sets no longer passes on an entry as it came
+		// (zsh's imported `COLUMNS=0x10`).
+		let names: Vec<&[u8]> = env
+			.iter()
+			.map(|(name, _)| name.as_slice())
+			.filter(|name| is_ident(name))
+			.collect();
+		let kept = match cx.store.get(Key::Misc(MiscKey::ForeignEnv)) {
+			Ok(Some(Record::Words(foreign))) if !names.is_empty() => {
+				let kept = super::without_entries(foreign, &names);
+				(kept.len() != foreign.len()).then_some(kept)
+			},
+			_ => None,
+		};
+		if let Some(kept) = kept {
+			let rec = (!kept.is_empty()).then_some(Record::Words(kept));
+			k.root
+				.set_record(cx.store, KeyBuf::Misc(MiscKey::ForeignEnv), rec);
+		}
+		for (name, value) in env {
 			if is_ident(&name) {
 				set_root_global(k, cx.store, &name, Var::scalar(value, Attrs::EXPORT));
+				synced.push(name);
 			}
 		}
 		// `$-` shows `c` for a `-c` string, `s` for a script on stdin.
@@ -1274,6 +1299,9 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 	// A callout's subshell stands for an external program: no DEBUG trap.
 	frame.flags.set_no_debug_trap(run.callout);
 	vp.frames.push(frame);
+	for name in &synced {
+		state::sync_env_name(&mut k.root, cx.store, vp, name, false, None);
+	}
 	// zsh `parseargs`: commands read from standard input set `shinstdin`.
 	if from_stdin
 		&& vp.image.is_none()
@@ -2560,7 +2588,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 			| FrameKind::NoFork
 			| FrameKind::Script { what: ScriptKind::Trap { .. }, .. }
 	) {
-		state::drop_scope(root, store, vp);
+		state::end_scope(root, store, vp);
 	}
 	if let Some(saved) = zsh_optind
 		&& let Err(err) = super::builtins::zsh_vars::optind_leave(root, store, vp, saved)
@@ -2653,8 +2681,8 @@ pub fn drop_scratch(
 	vp: &mut Vproc,
 	mut sc: Box<Scratch>,
 ) {
-	if sc.exec.as_ref().is_some_and(|e| e.scoped) {
-		state::drop_scope(root, store, vp);
+	if let Some(e) = sc.exec.as_ref().filter(|e| e.scoped) {
+		end_temp_scope(root, store, vp, e.target.as_ref());
 	}
 	if let Some(io) = sc.io.as_mut() {
 		for s in io.saved.drain(..).rev() {
@@ -2667,6 +2695,36 @@ pub fn drop_scratch(
 	if vp.spare.len() < SPARE_SCRATCH {
 		sc.recycle();
 		vp.spare.push(sc);
+	}
+}
+
+/// zsh assigns a command's prefix variables in the shell for a builtin or
+/// a function it runs (`addvars` before `execbuiltin` or `doshfunc`): each
+/// name takes its place last in the environment, and again when the
+/// command ends. Any other command (an external, a name not found, a bare
+/// `exec`, whose assignments stay) gets them in a child of its own, whose
+/// `addenv` leaves each entry in place. `command`, `builtin`, `exec` and
+/// the other precommand modifiers before a name are gone from `target`,
+/// the command that runs.
+pub fn zsh_prefix_in_shell(target: Option<&Target>) -> bool {
+	matches!(target, Some(Target::Function(_) | Target::Intrinsic(_)))
+		&& !matches!(target, Some(Target::Intrinsic(IntrinsicId::Exec)))
+}
+
+/// End the temporary scope of a command whose target is `target`
+/// ([`super::proc::ExecState::scoped`]): in zsh, [`state::end_scope`] when
+/// the shell made its prefix variables ([`zsh_prefix_in_shell`]), else
+/// [`state::end_scope_in_place`].
+pub fn end_temp_scope(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	target: Option<&Target>,
+) {
+	if vp.mode.dialect() == Dialect::Zsh && !zsh_prefix_in_shell(target) {
+		state::end_scope_in_place(root, store, vp);
+	} else {
+		state::end_scope(root, store, vp);
 	}
 }
 
@@ -9088,12 +9146,14 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 
 /// zsh `scanendscope` for a zsh function's scope, before it goes: the
 /// computed specials it made local get their values back
-/// ([`super::zsh::specials::restore_locals`]).
+/// ([`super::zsh::specials::restore_locals`]), and its exported locals
+/// leave the environment ([`super::zsh::params::drop_scope_env`]).
 fn restore_local_specials(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 	let mut log = Vec::new();
 	let res = {
 		let mut ex = super::expand::Expander::new(k, cx, vp, &mut log, false, 0);
-		super::zsh::specials::restore_locals(&mut ex)
+		super::zsh::params::drop_scope_env(&mut ex)
+			.and_then(|()| super::zsh::specials::restore_locals(&mut ex))
 	};
 	if let Err(super::expand::Stop::Store(err)) = res {
 		k.fail(err);

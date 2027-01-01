@@ -224,6 +224,34 @@ fn resize_redraws_a_prompt_wrapped_to_three_lines() {
 	});
 }
 
+/// A resize while the line editor waits for a key: zsh's `SIGWINCH`
+/// handler sets `COLUMNS` before the `WINCH` trap runs (a read-only one
+/// too, as it writes its C variable), and the editor does not set it again
+/// after the trap (a width the trap assigned stays). Expected from zsh 5.9
+/// under `zpty` on a 30 × 100 terminal resized to 120 columns from another
+/// process, the same in 3 runs; the width before the resize never shows.
+#[test]
+fn a_resize_at_the_prompt_sets_columns_before_the_trap() {
+	for (rc, after) in [
+		("readonly COLUMNS\ntrap 'print -r -- TRAP_$COLUMNS' WINCH", "AFTER_120"),
+		("trap 'print -r -- TRAP_$COLUMNS; COLUMNS=75' WINCH", "AFTER_75"),
+	] {
+		let (ours, real) = match screens(rc, |pty| {
+			pty.resize(24, 120)?;
+			pty.zle_sync(TIMEOUT)?;
+			keys(pty, "print -r -- AFTER_$COLUMNS\r")
+		}) {
+			Ok(s) => s,
+			Err(e) => panic!("pty session failed: {e}"),
+		};
+		assert!(ours.contains("TRAP_120") && ours.contains(after), "{rc}:\n{ours}");
+		assert!(!ours.contains("TRAP_80") && !ours.contains("AFTER_80"), "{rc}:\n{ours}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+		}
+	}
+}
+
 /// A resize while shell code runs for the line editor (here a `zle -F`
 /// handler) is redrawn once that code has returned, before the editor
 /// reads anything else, as zsh does (it holds the signal while the handler

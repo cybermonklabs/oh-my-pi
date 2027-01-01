@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 48;
+pub const FRAMES_VERSION: u32 = 65;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -914,6 +914,11 @@ impl Shell {
 		shell.k.sync_root(cx.store, &mut shell.procs[0]);
 		if let Some(err) = shell.k.root.take_fault() {
 			return Err(RestoreError::Store(err));
+		}
+		// zsh catches `WINCH` in every shell with a terminal
+		// ([`super::jobctl::catch_winch`]).
+		if shell.procs[0].mode.dialect() == crate::bash::ids::Dialect::Zsh {
+			super::jobctl::winch_rule(&mut shell.k, cx);
 		}
 		// A restore in a new process starts with default dispositions
 		// (handlers do not survive `exec`): the root asks the host again for

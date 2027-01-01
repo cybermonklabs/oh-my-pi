@@ -88,7 +88,7 @@ impl Sandbox {
 		);
 		let argv = std::iter::once("direnv").chain(args.iter().copied()).map(OsString::from).collect();
 		let mut invocation = Invocation::new(argv, cwd, omp_vfs::Fs::native());
-		invocation.env = env;
+		invocation.env = crate::host::sorted_env(env);
 		invocation.stdio = [
 			Fd::File(tempfile::tempfile().expect("stdin file")),
 			Fd::File(output.try_clone().expect("stdout")),

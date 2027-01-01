@@ -33,7 +33,6 @@
 
 use std::{
 	cell::Cell,
-	collections::HashMap,
 	ffi::{OsStr, OsString},
 	future::poll_fn,
 	io::{self, BufWriter, LineWriter, Read, Write},
@@ -62,6 +61,18 @@ use crate::{
 	speech::SpeechHost,
 	stdio::{AsyncOut, Source},
 };
+
+/// The exported environment a builtin gets, in the order the shell gives
+/// it (`env` prints it so).
+pub type EnvMap = indexmap::IndexMap<String, String>;
+
+/// An [`EnvMap`] of `vars` in name order: an environment from a map with no
+/// order of its own (`std::env::vars()` collected, a test's table).
+pub(crate) fn sorted_env(vars: impl IntoIterator<Item = (String, String)>) -> EnvMap {
+	let mut vars: Vec<(String, String)> = vars.into_iter().collect();
+	vars.sort();
+	vars.into_iter().collect()
+}
 
 /// A command-line utility implemented as a shell builtin.
 ///
@@ -189,7 +200,7 @@ pub(crate) struct Host {
 
 	name:                  String,
 	paths:                 ShellPaths,
-	env:                   HashMap<String, String>,
+	env:                   EnvMap,
 	cancel:                Arc<AtomicBool>,
 	exit_code:             i32,
 	stdin_is_search_input: bool,
@@ -3831,7 +3842,7 @@ pub struct Invocation {
 	/// The arguments, `argv[0]` included.
 	pub argv:           Vec<OsString>,
 	/// The exported environment.
-	pub env:            HashMap<String, String>,
+	pub env:            EnvMap,
 	/// The shell's working directory, which relative paths resolve against.
 	pub cwd:            PathBuf,
 	/// Descriptors 0, 1, and 2; [`Fd::Closed`] reads as end of input and
@@ -3876,7 +3887,7 @@ impl Invocation {
 		Self {
 			name,
 			argv,
-			env: HashMap::new(),
+			env: EnvMap::new(),
 			cwd,
 			stdio: [Fd::Closed, Fd::Closed, Fd::Closed],
 			fds: Vec::new(),
@@ -3934,7 +3945,7 @@ impl Invocation {
 pub(crate) struct Opened {
 	pub name:           String,
 	pub argv:           Vec<OsString>,
-	pub env:            HashMap<String, String>,
+	pub env:            EnvMap,
 	pub cwd:            PathBuf,
 	pub stdio:          [Option<OpenFile>; 3],
 	pub fds:            Vec<(i32, OpenFile)>,
@@ -4803,14 +4814,16 @@ pub(crate) use matches_parser;
 mod testing {
 	//! In-memory [`Host`] construction for unit tests.
 
+	use std::collections::HashMap;
+
 	use parking_lot::Mutex;
 
 	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
 	use super::{Fd, Invocation};
 	use super::{
-		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
-		OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility, Write,
-		async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
+		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, EnvMap, GuardedStream, Host,
+		OpenFile, OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility,
+		Write, async_out_for, io, openfile, output_handle, run_caught, run_caught_async, sorted_env,
 	};
 	#[cfg(all(target_os = "linux", any(feature = "util.rg", feature = "util.find")))]
 	use super::run_async_utility;
@@ -5612,7 +5625,7 @@ mod testing {
 				umask:                 Default::default(),
 				name:                  name.to_string(),
 				paths:                 ShellPaths::with_cwd(cwd),
-				env:                   HashMap::new(),
+				env:                   EnvMap::new(),
 				cancel,
 				exit_code:             0,
 				stdin_is_search_input: false,
@@ -6263,7 +6276,7 @@ mod testing {
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
-		invocation.env = vars;
+		invocation.env = sorted_env(vars);
 		invocation.stdio = [
 			crate::extras::Fd::File(input),
 			crate::extras::Fd::File(output.try_clone().expect("stdout")),
@@ -6654,7 +6667,7 @@ mod testing {
 	/// [`TestRunner::ending_with`]'s token fires: the shell's cancel of a
 	/// utility ends its commands too.
 	pub(crate) struct TestRunner {
-		env:    HashMap<String, String>,
+		env:    EnvMap,
 		cwd:    PathBuf,
 		stdout: std::fs::File,
 		stderr: std::fs::File,
@@ -6671,7 +6684,7 @@ mod testing {
 			stdout: std::fs::File,
 			stderr: std::fs::File,
 		) -> Self {
-			Self { env, cwd, stdout, stderr, cancel: None }
+			Self { env: super::sorted_env(env), cwd, stdout, stderr, cancel: None }
 		}
 
 		/// Kills the commands that take signals once `cancel` fires: pass the
@@ -6705,7 +6718,7 @@ mod testing {
 					match change {
 						EnvChange::Clear => runner.env.clear(),
 						EnvChange::Remove(name) => {
-							runner.env.remove(name.to_string_lossy().as_ref());
+							runner.env.shift_remove(name.to_string_lossy().as_ref());
 						},
 						EnvChange::Set(name, value) => {
 							runner.env.insert(

@@ -298,6 +298,13 @@ pub fn printparamnode(
 	// The value printed: for `typeset -p` of a tied scalar, its array's.
 	let mut shown = p;
 	let mut tied_peer: Option<&Param> = None;
+	// An integer special keeps the base zsh's table gives it (`typeset -p
+	// COLUMNS` is `typeset -i10 COLUMNS=0`) until a base is chosen (`local
+	// -i RANDOM` is `typeset -i RANDOM`).
+	let base = match p.special {
+		Some(sp) if p.base == 0 && !p.base_chosen && pm_type(f) == PM_INTEGER => sp.default_base(),
+		_ => p.base,
+	};
 	if printflags & (PRINT_TYPE | PRINT_TYPESET) != 0 {
 		let mut doneminus = false;
 		for (&(bin, letter, extra), word) in PMTYPES.iter().zip(PMTYPE_WORDS.split(|&c| c == b'|')) {
@@ -322,8 +329,8 @@ pub fn printparamnode(
 				out.extend_from_slice(word);
 				out.push(b' ');
 			}
-			if extra == b'b' && p.base != 0 {
-				out.extend_from_slice(format!("{} ", p.base).as_bytes());
+			if extra == b'b' && base != 0 {
+				out.extend_from_slice(format!("{base} ").as_bytes());
 				doneminus = false;
 			}
 			if extra == b'w' && p.width != 0 {
@@ -780,6 +787,10 @@ fn typeset_single(
 		let r = px(ctx, |ex| {
 			crate::bash::vm::zsh::specials::make_local(ex, sp, pname, i)?;
 			params::set_flags(ex, pname, flags, width, base)?;
+			// `local -i SECONDS`: a new copy, base 0 (`typeset -i`).
+			if sp == Special::Seconds && on & PM_INTEGER != 0 && base == 0 {
+				crate::bash::vm::zsh::specials::set_seconds_zero(ex);
+			}
 			assign(ex, pname, &asg.value, array_param)
 		})?;
 		return Ok(if r.is_some() {
@@ -971,9 +982,42 @@ fn typeset_single(
 	let Ok(width) = setwidth(ctx, ts.ops, on, 0, newspecial) else {
 		return Ok(Single::Fail);
 	};
-	let Ok(base) = setbase(ctx, ts.ops, on, 0, newspecial) else {
+	// zsh `newspecial` keeps the special's base unless the type is given
+	// again (`local -i COLUMNS`: `typeset_setbase` with `always`,
+	// builtin.c:2404-2407).
+	let kept_base = pm.as_ref().filter(|_| newspecial).map_or(0, |p| p.base);
+	let numeric = on & (PM_INTEGER | PM_EFLOAT | PM_FFLOAT) != 0;
+	let Ok(base) = setbase(ctx, ts.ops, on, kept_base, newspecial && numeric) else {
 		return Ok(Single::Fail);
 	};
+	// A new local of a stored special (zsh `newspecial`, builtin.c:2376-2389
+	// and 2561-2590): over a read-only one it keeps the value and stays
+	// read-only, so a value given fails; otherwise its set function starts
+	// it empty, which for an integer (`local COLUMNS`) is 0. A new
+	// parameter over an exported one takes that one's entry out of the
+	// environment (`delenv` in `createparam` and `newspecial`; a change of
+	// type in `unsetparam_pm`).
+	let left_env = pmf & PM_EXPORTED != 0 && pm.is_some();
+	let given = value_given(&value);
+	if newspecial
+		&& let Some(p) = pm
+			.as_ref()
+			.filter(|p| matches!(p.special, Some(Special::Plain(_))))
+	{
+		if pmf & PM_READONLY != 0 {
+			if value_given(&value) {
+				ctx.diag(Diag::Readonly { name: pname.into() });
+				return Ok(Single::Abort);
+			}
+			on |= PM_READONLY;
+			value = AsgVal::Scalar(p.strval(params::mb_ctx(ctx)));
+		} else if !value_given(&value) && pm_type(pmf) == PM_INTEGER {
+			value = AsgVal::Scalar(BString::from("0"));
+		}
+	}
+	if left_env && px(ctx, |ex| params::drop_foreign_env(ex, pname))?.is_none() {
+		return Ok(Single::Abort);
+	}
 	let mut flags = on & !(PM_READONLY | PM_LOCAL);
 	if ts.unset && !value_given(&value) {
 		flags |= PM_DEFAULTED;
@@ -987,6 +1031,9 @@ fn typeset_single(
 		Special::TiedArray(t) if newspecial => Some(t.scalar()),
 		_ => None,
 	});
+	// `typeset -x name` making it without a value: no environment entry
+	// yet (`createparam` does not `addenv`).
+	let no_env = on & PM_EXPORTED != 0 && !given && tied_local.is_none();
 	let r = px(ctx, |ex| {
 		if let Some(partner) = tied_local {
 			let partner = partner.as_bytes();
@@ -1011,10 +1058,16 @@ fn typeset_single(
 			create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
 		}
 		assign(ex, pname, &value, array_param)?;
+		if no_env {
+			params::mark_no_env(ex, pname)?;
+		}
 		if readonly_on != 0 {
 			let p = params::getparam(ex, pname)?;
 			let (f, w, b) = p.map_or((flags, width, base), |p| (p.flags.bits(), p.width, p.base));
 			params::set_flags(ex, pname, PmFlags::from_bits(f | readonly_on), w, b)?;
+			if no_env {
+				params::mark_no_env(ex, pname)?;
+			}
 		}
 		Ok(())
 	})?;

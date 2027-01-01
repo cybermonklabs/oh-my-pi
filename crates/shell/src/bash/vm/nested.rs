@@ -540,12 +540,13 @@ fn new_pwd(
 	Ok(Some(lexical))
 }
 
-/// `env` (sorted by name, as an [`EnvView`] is) with `PWD` bound to `pwd`.
+/// `env`, in its order, with `PWD` bound to `pwd`: in its place, or last
+/// when `env` has none (bash's `set_pwd` makes it after the import).
 fn with_pwd(env: &[(BString, BString)], pwd: BString) -> Vec<(BString, BString)> {
 	let mut env = env.to_vec();
-	match env.binary_search_by(|(name, _)| name.as_slice().cmp(b"PWD")) {
-		Ok(at) => env[at].1 = pwd,
-		Err(at) => env.insert(at, (BString::from("PWD"), pwd)),
+	match env.iter_mut().find(|(name, _)| name.as_slice() == b"PWD") {
+		Some(entry) => entry.1 = pwd,
+		None => env.push((BString::from("PWD"), pwd)),
 	}
 	env
 }
@@ -626,6 +627,7 @@ fn fresh_shell(
 			MiscKey::DisabledBuiltins,
 			MiscKey::LoadedBuiltins,
 			MiscKey::ForeignEnv,
+			MiscKey::EnvPassed,
 			MiscKey::HardIgnored,
 		]
 		.map(KeyBuf::Misc),
@@ -647,9 +649,13 @@ fn fresh_shell(
 	}
 	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone()));
 	// The environment, as `Shell::create` imports it.
+	let zsh = args.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let started_sh =
+		matches!(args.mode, crate::bash::ids::ModeId::ZshSh | crate::bash::ids::ModeId::Ksh);
 	let mut foreign = Vec::new();
 	for (name, value) in env {
-		if let Some(func) = exported_function_name(name) {
+		// zsh defines no function from the environment, as `Shell::create`.
+		if let Some(func) = exported_function_name(name).filter(|_| !zsh) {
 			if shadowed_legacy_export(env, name, func) {
 				continue;
 			}
@@ -661,24 +667,34 @@ fn fresh_shell(
 				}
 				image.put(Key::Func(BStr::new(func)), rec);
 			}
-		} else if is_ident(name) {
-			image.set_var(name, Some(Var::scalar(value.clone(), Attrs::EXPORT)));
+		} else if is_ident(name)
+			&& !(zsh && crate::bash::vm::zsh::specials::dont_import(name, started_sh))
+		{
+			let var = if zsh {
+				let (var, raw) = super::zsh_import(name, value);
+				foreign.extend(raw);
+				var
+			} else {
+				Var::scalar(value.clone(), Attrs::EXPORT)
+			};
+			image.set_var(name, Some(var));
 		} else {
-			let mut entry = name.clone();
-			entry.push(b'=');
-			entry.extend_from_slice(value);
-			foreign.push(entry);
+			foreign.push(super::env_entry(name, value));
 		}
 	}
-	if !foreign.is_empty() {
-		image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
-	}
-	let zsh = args.mode.dialect() == crate::bash::ids::Dialect::Zsh;
-	let shlvl = env
-		.iter()
-		.find(|(n, _)| n.as_slice() == b"SHLVL")
-		.map_or(0, |(_, v)| super::imported_shlvl(v, zsh));
-	image.set_var(b"SHLVL", Some(Var::scalar((shlvl + 1).to_string(), Attrs::EXPORT)));
+	let (shlvl, shlvl_entry) = super::started_shlvl(
+		env.iter()
+			.find(|(n, _)| n.as_slice() == b"SHLVL")
+			.map(|(_, v)| v.as_slice()),
+		zsh,
+	);
+	foreign.extend(shlvl_entry);
+	let shlvl_attrs = if zsh {
+		Attrs::EXPORT.with_base(10)
+	} else {
+		Attrs::EXPORT
+	};
+	image.set_var(b"SHLVL", Some(Var::scalar(shlvl, shlvl_attrs)));
 	// `$PPID` is the parent shell's `$$`.
 	let ppid = match state::record(cx.store, vp, Key::Misc(MiscKey::ShellPid))? {
 		Some(Record::Misc(v)) => std::str::from_utf8(v)
@@ -688,8 +704,12 @@ fn fresh_shell(
 		_ => k.shell_pid,
 	};
 	let need_shell = image.var(b"SHELL").is_none();
-	let values = if args.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		super::zsh_startup_values(cx, k.engine.config().platform)
+	let values = if zsh {
+		let s = super::zsh_startup_values(cx, k.engine.config().platform, env, args.interactive);
+		// An imported entry zsh assigned again no longer passes on as it
+		// came.
+		foreign = super::without_entries(&foreign, &s.reexported);
+		s.values
 	} else {
 		startup_values(cx, &args.shell_name, ppid, k.engine.config().platform, super::StartupVars {
 			lookup_shell: need_shell,
@@ -697,6 +717,9 @@ fn fresh_shell(
 			login_home:   args.login_home(env),
 		})
 	};
+	if !foreign.is_empty() {
+		image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
+	}
 	for (name, var, forced) in values {
 		// bash leaves `HOME` unset when the environment has none (`env -i
 		// bash -c …`, `env -u HOME sh -c …`); zsh sets it.
@@ -706,6 +729,33 @@ fn fresh_shell(
 		if forced || image.var(name).is_none() {
 			image.set_var(name, Some(var));
 		}
+	}
+	// zsh's `setupvals`: `OLDPWD` starts as `PWD`, exported.
+	if zsh
+		&& let Some(pwd) = image
+			.var(b"PWD")
+			.and_then(|v| v.as_scalar())
+			.map(BString::from)
+	{
+		image.set_var(b"OLDPWD", Some(Var::scalar(pwd, Attrs::EXPORT)));
+	}
+	// The environment's order as the shell starts with it.
+	let mut entries = hashbrown::HashSet::new();
+	image.each_var(&mut |name, rec| {
+		if let Record::Var(var) = rec
+			&& state::env_entry(var)
+		{
+			entries.insert(BString::from(name));
+		}
+	});
+	if let Some(Record::Words(foreign)) = image.get(Key::Misc(MiscKey::ForeignEnv)) {
+		entries.extend(foreign.iter().map(|entry| super::entry_name(entry)));
+	}
+	let order = state::starting_env_order(env, zsh, &entries);
+	if order.is_empty() {
+		image.del(Key::Misc(MiscKey::EnvOrder));
+	} else {
+		image.put(Key::Misc(MiscKey::EnvOrder), Record::Words(order));
 	}
 	// A new process: a generator of its own, `$SECONDS` counting from zero,
 	// or in bash from `SECONDS` in its environment (`init_seconds_var`).
