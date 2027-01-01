@@ -378,6 +378,38 @@ pub struct Pty {
 	pub name:   BString,
 }
 
+/// The leader of the session a pty's programs run in
+/// ([`Terminal::lead_pty`]).
+///
+/// A host process that leads a session with the pty as its controlling
+/// terminal, as zsh's zpty child does. Every external
+/// spawned with the pty as [`SpawnSpec::ctty`](crate::bash::SpawnSpec::ctty)
+/// starts in that session, in the leader's process group, the terminal's
+/// foreground. Dropped, the leader exits: the kernel then sends `SIGHUP` to
+/// the terminal's foreground process group, and the pty is no process's
+/// controlling terminal any more.
+pub struct PtyLeader(Box<dyn PtyLead>);
+
+impl PtyLeader {
+	/// A leader the host started.
+	pub fn new(lead: Box<dyn PtyLead>) -> Self {
+		Self(lead)
+	}
+
+	/// Send `SIGHUP` to the leader's process group, the session's programs
+	/// in it (zsh's `kill(-pid, SIGHUP)` at `zpty -d`). Whether it was
+	/// sent: not once the leader ended.
+	pub fn hangup(&self) -> bool {
+		self.0.hangup()
+	}
+}
+
+/// A host's side of a [`PtyLeader`]: dropped, the leader exits.
+pub trait PtyLead: Send + Sync {
+	/// [`PtyLeader::hangup`].
+	fn hangup(&self) -> bool;
+}
+
 /// Terminal control of a host whose shells run on real terminals.
 ///
 /// Every operation on a handle fails with `ENOTTY` when it is not a
@@ -418,6 +450,14 @@ pub trait Terminal {
 	/// Open a new pseudo-terminal pair, with window size `size` if given
 	/// (`openpty`). Both sides are close-on-exec host descriptors.
 	fn open_pty(&mut self, size: Option<TtyInfo>) -> io::Result<Pty>;
+	/// Start the leader of a session on the pty whose terminal side is
+	/// `slave` (zsh's zpty child: `setsid`, then `ioctl(TIOCSCTTY, 0)`), for
+	/// the externals later spawned on it ([`PtyLeader`]). The default fails
+	/// with `Unsupported`: those externals then lead sessions of their own,
+	/// without a controlling terminal.
+	fn lead_pty(&mut self, _slave: OsHandle) -> io::Result<PtyLeader> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
 }
 
 #[cfg(test)]

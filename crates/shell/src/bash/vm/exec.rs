@@ -831,6 +831,11 @@ pub(super) fn exit_shell(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status
 		unwind(&mut k.root, cx.store, vp, keep);
 		return;
 	}
+	// zsh `ERR_EXIT` ends the shell through `realexit`, not `zexit`
+	// (exec.c `execlist`): its EXIT trap runs, the hooks do not.
+	if jump == Jump::Errexit && vp.mode.dialect() == Dialect::Zsh {
+		super::zsh::zexit::skip(vp, status);
+	}
 	let in_exit_trap = vp.frames.iter().any(|f| {
 		matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { key: TrapKey::Exit, .. }, .. })
 	});
@@ -1309,9 +1314,9 @@ fn end_run(k: &mut Kernel, vp: &Vproc, cx: &mut Cx<'_>, run: &super::proc::Run) 
 	k.trace_unit_origins.remove(&vp.vpid);
 	// A subshell's vproc runs only its run: its usage is the run's.
 	if vp.transient
-		&& let Some(usage) = vp.usage.as_deref()
+		&& let Some(usage) = vp.usage.as_deref().and_then(|u| u.counted)
 	{
-		k.run_usage.insert(run.id, *usage);
+		k.run_usage.insert(run.id, usage);
 	}
 	k.done.push_back((run.id, status));
 	k.release_run(cx.host, run.id);
@@ -1778,8 +1783,9 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		let func_trap = status.is_some() && empty_src;
 		let trap_status = vp.status;
 		let top = vp.frames.len() - 1;
-		// The text of a zsh command substitution (`child_text`) ends its
-		// child: the child's own EXIT trap runs.
+		// The text of a zsh command substitution or zpty command
+		// (`child_text`) ends its child: the child's own EXIT trap runs
+		// ([`zsh_fork_end`]).
 		let sub_end = eval && top == 0 && vp.parent.is_some() && mode.dialect() == Dialect::Zsh;
 		let returns = vp.status;
 		if source && return_trap(k, vp, cx, top, returns) {
@@ -1806,7 +1812,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			vp.status = 0;
 		}
 		if sub_end {
-			start_exit_trap_once(k, vp, cx);
+			zsh_fork_end(k, vp, cx);
 			return None;
 		}
 		if let Some(cancel) = cancel {
@@ -2944,13 +2950,23 @@ fn bash_job_keeps(unit: &Unit, entry: u32) -> bool {
 /// shell's ([`Vproc::outer_loops`]): as bash's `breaking` and zsh's
 /// `breaks` skip the rest of a forked child's code, the vproc ends as at
 /// the end of its code, with the builtin's status. zsh runs its EXIT trap
-/// then (`zsh`); bash starts it too, but `breaking`, still set, skips each
-/// of its commands, so it does nothing.
+/// then (`zsh`, [`zsh_fork_end`]); bash starts it too, but `breaking`,
+/// still set, skips each of its commands, so it does nothing.
 fn leave_outer_loop(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, zsh: bool) {
 	unwind(&mut k.root, cx.store, vp, 0);
 	if zsh {
-		start_exit_trap_once(k, vp, cx);
+		zsh_fork_end(k, vp, cx);
 	}
+}
+
+/// A zsh fork runs out of code: its EXIT trap starts (once). A zpty
+/// command's subshell ends through `zexit(lastval)` (zpty.c:436): the
+/// `zshexit` hooks run after that trap, whose frame goes above theirs.
+fn zsh_fork_end(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
+	if builtins::zsh_mod_zpty::is_command(vp) {
+		super::zsh::zexit::start(k, cx, vp);
+	}
+	start_exit_trap_once(k, vp, cx);
 }
 
 /// bash `break N` / `continue N`: leave N - 1 loops, at most as many as
@@ -5158,6 +5174,8 @@ fn time_mark(host: &dyn crate::bash::host::Host) -> super::proc::TimeMark {
 		user:        cpu.user_ns.saturating_add(cpu.child_user_ns),
 		sys:         cpu.sys_ns.saturating_add(cpu.child_sys_ns),
 		reset_traps: false,
+		usage:       crate::bash::ProcUsage::default(),
+		own:         Some([cpu.user_ns, cpu.sys_ns]),
 	}
 }
 
@@ -5900,9 +5918,12 @@ pub(super) fn top_level_jump(cx: &mut Cx<'_>, vp: &Vproc, cleanup: bool) -> Jump
 
 /// zsh's `time` report (`dumptime`, `shelltime`): the times of the
 /// pipeline written `src` in `$TIMEFMT` (zsh's default when unset) on
-/// stderr, `%J` being its text after `time`; `time` alone (`None`)
-/// reports the shell's own times since it started (`shell`) and its
-/// children's (`children`).
+/// stderr, `%J` being its text after `time`, with the resource usage of
+/// the programs it waited for ([`super::proc::TimeMark::usage`]; measured,
+/// so each one's own); `time` alone (`None`) reports the host process's
+/// own times and usage since it started (`shell`) and its children's
+/// (`children`), each line from one `getrusage` call
+/// ([`crate::bash::Host::shell_usage`]).
 fn zsh_time_end(
 	k: &mut Kernel,
 	vp: &mut Vproc,
@@ -5921,18 +5942,35 @@ fn zsh_time_end(
 	};
 	let text = if let Some(src) = src {
 		let desc = src.strip_prefix(b"time").unwrap_or(src).trim_ascii_start();
-		let times = [
-			end.real.saturating_sub(start.real),
-			end.user.saturating_sub(start.user),
-			end.sys.saturating_sub(start.sys),
-		];
-		zsh_time_report(&format, desc, times)
+		// zsh sums the rusage of the job's processes: here the shell's own
+		// CPU time (its forks' work runs in it) and the timed programs'
+		// usage, not the children's totals, which count every child the
+		// host reaped meanwhile, a background job's too.
+		let [user, sys] = match (start.own, end.own) {
+			(Some([u0, s0]), Some([u1, s1])) => [
+				u1.saturating_sub(u0).saturating_add(start.usage.user_ns),
+				s1.saturating_sub(s0).saturating_add(start.usage.sys_ns),
+			],
+			_ => [end.user.saturating_sub(start.user), end.sys.saturating_sub(start.sys)],
+		};
+		let times = [end.real.saturating_sub(start.real), user, sys];
+		zsh_time_report(&format, desc, times, &start.usage)
 	} else {
-		let cpu = cx.host.cpu_times().unwrap_or_default();
 		let real = end.real.saturating_sub(k.start_of(vp));
-		let mut text = zsh_time_report(&format, b"shell", [real, cpu.user_ns, cpu.sys_ns]);
-		let children = [real, cpu.child_user_ns, cpu.child_sys_ns];
-		text.extend_from_slice(&zsh_time_report(&format, b"children", children));
+		let (shell, children) = if let Ok(u) = cx.host.shell_usage() {
+			(u.shell, u.children)
+		} else {
+			// A host without `getrusage`: its CPU times alone.
+			let cpu = cx.host.cpu_times().unwrap_or_default();
+			let times =
+				|user_ns, sys_ns| crate::bash::ProcUsage { user_ns, sys_ns, ..Default::default() };
+			(times(cpu.user_ns, cpu.sys_ns), times(cpu.child_user_ns, cpu.child_sys_ns))
+		};
+		let line = |desc: &[u8], u: &crate::bash::ProcUsage| {
+			zsh_time_report(&format, desc, [real, u.user_ns, u.sys_ns], u)
+		};
+		let mut text = line(b"shell", &shell);
+		text.extend_from_slice(&line(b"children", &children));
 		text
 	};
 	vp.out.push_back(PendingWrite::new(2, text.into()));
@@ -5941,15 +5979,28 @@ fn zsh_time_end(
 /// zsh's default `TIMEFMT` (`DEFAULT_TIMEFMT`).
 const ZSH_TIMEFMT: &[u8] = b"%J  %U user %S system %P cpu %*E total";
 
-/// zsh `printtime`: `format` for job text `desc` and `times` (real, user,
-/// system; ns), plus a newline. `%E %U %S` as `0.00s`, `%mE`… in ms,
-/// `%uE`… in µs, `%*E`… as `[h:]m:ss.ss` or `s.sss`, `%P` the CPU
-/// percentage, `%J` the text, `%%`; resource-usage counts (`%M %F %R %I
-/// %O %W %X %D %K %r %s %k %w %c`) are 0 (the host reports none); any
-/// other `%c` prints as written.
-fn zsh_time_report(format: &[u8], desc: &[u8], times: [u64; 3]) -> Vec<u8> {
+/// zsh `printtime`: `format` for job text `desc`, `times` (real, user,
+/// system; ns) and resource usage `usage`, plus a newline. `%E %U %S` as
+/// `0.00s`, `%mE`… in ms, `%uE`… in µs, `%*E`… as `[h:]m:ss.ss` or
+/// `s.sss`, `%P` the CPU percentage, `%J` the text, `%%`; `%M` the peak
+/// resident set as zsh prints `ru_maxrss / 1024` (MiB where the kernel
+/// counts it in KiB, KiB on macOS, which counts bytes), `%F %R %I %O %W %r
+/// %s %k %w %c` the counts of `usage`, `%X %D %K` 0 (the integral sizes,
+/// which Linux and macOS report as 0); any other `%c` prints as written.
+fn zsh_time_report(
+	format: &[u8],
+	desc: &[u8],
+	times: [u64; 3],
+	usage: &crate::bash::ProcUsage,
+) -> Vec<u8> {
 	use std::io::Write as _;
 
+	// zsh prints `ru_maxrss / 1024`; [`ProcUsage::max_rss`] is in bytes.
+	let rss_unit: u64 = if cfg!(target_os = "macos") {
+		1024
+	} else {
+		1024 * 1024
+	};
 	let secs = |ns: u64| ns as f64 / 1e9;
 	let (elapsed, user, system) = (secs(times[0]), secs(times[1]), secs(times[2]));
 	// zsh's `int percent` (0 for no elapsed time, where C divides by zero).
@@ -5991,8 +6042,18 @@ fn zsh_time_report(format: &[u8], desc: &[u8], times: [u64; 3]) -> Vec<u8> {
 				None => write!(w, "%{}", char::from(d)),
 			},
 			b'P' => write!(w, "{percent}%"),
-			b'W' | b'X' | b'D' | b'K' | b'M' | b'F' | b'R' | b'I' | b'O' | b'r' | b's' | b'k'
-			| b'w' | b'c' => write!(w, "0"),
+			b'M' => write!(w, "{}", usage.max_rss / rss_unit),
+			b'F' => write!(w, "{}", usage.major_faults),
+			b'R' => write!(w, "{}", usage.minor_faults),
+			b'I' => write!(w, "{}", usage.block_in),
+			b'O' => write!(w, "{}", usage.block_out),
+			b'W' => write!(w, "{}", usage.swaps),
+			b'r' => write!(w, "{}", usage.msgs_received),
+			b's' => write!(w, "{}", usage.msgs_sent),
+			b'k' => write!(w, "{}", usage.signals),
+			b'w' => write!(w, "{}", usage.voluntary_switches),
+			b'c' => write!(w, "{}", usage.involuntary_switches),
+			b'X' | b'D' | b'K' => write!(w, "0"),
 			b'J' => w.write_all(desc),
 			b'%' => w.write_all(b"%"),
 			_ => {
@@ -6572,6 +6633,34 @@ pub fn raise_element_level(vp: &mut Vproc) {
 	if unit.spawns[si].kind == SpawnKind::Pipeline && !async_pipeline(unit, si) {
 		let depth = super::subshell_depth(vp) + 1;
 		super::set_subshell_depth(vp, depth);
+	}
+}
+
+/// Whether `vp`'s simple command at its top frame's `pc`, about to run a
+/// builtin, is one zsh's `execcmd_exec` forks for itself (`forked`: a
+/// pipeline's element that is not run in the shell, every element of an
+/// async pipeline, an async command or a coprocess), where zsh closes its
+/// internal descriptors before the builtin (`closem(FDT_INTERNAL)`,
+/// exec.c:4025). Not for a `( … )`'s command, nor for a function there.
+pub fn zsh_forked_builtin(vp: &Vproc) -> bool {
+	if vp.mode.dialect() != Dialect::Zsh || vp.parent.is_none() {
+		return false;
+	}
+	let Some(f) = vp.frames.last() else {
+		return false;
+	};
+	let Some(unit) = f.unit.as_deref() else {
+		return false;
+	};
+	let Some(si) = simple_stage(unit, f.pc) else {
+		return false;
+	};
+	// The stage's own vproc has it as its only frame; a stage the shell
+	// runs itself is a frame above the shell's ([`last_stage_here`]).
+	match unit.spawns[si].kind {
+		SpawnKind::Background | SpawnKind::Coproc { .. } => vp.frames.len() == 1,
+		SpawnKind::Pipeline => vp.frames.len() == 1 || async_pipeline(unit, si),
+		_ => false,
 	}
 }
 

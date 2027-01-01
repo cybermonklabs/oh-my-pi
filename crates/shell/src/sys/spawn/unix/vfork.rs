@@ -58,6 +58,11 @@
 //! that owns its signals). Each starts with the host's signals blocked
 //! ([`spawn_blocked`]), so they reach the host's threads.
 //!
+//! A `zpty` command's programs start in the session of its pty instead
+//! ([`Holder`]): a process of the host's that leads that session, with the
+//! pty as its controlling terminal, clones each with the same steps, as a
+//! child of the host's.
+//!
 //! This file builds on its own, with `std`, `libc` and `omp_builtins` (the
 //! OOM adjustment and the host's descriptors, shared with the fork path and
 //! the builtins' tool processes) only: an integration test
@@ -211,6 +216,11 @@ pub(super) enum Stage {
 	/// could not confirm that the program ended (its kill or its wait was
 	/// refused), and reaps it once it exits.
 	Ran { unended: Option<c_int> },
+	/// The leader of the pty session the spawn was posted to ([`Holder`])
+	/// ended before it reported (it was killed): the child it had cloned,
+	/// which may have run the program, was ended, or (`unended`) could not
+	/// be confirmed ended, and is reaped once it exits.
+	Leader { unended: Option<c_int> },
 }
 
 /// A spawn that failed: where, the OS error, and the group of its own the
@@ -272,6 +282,7 @@ impl From<Failure> for io::Error {
 				let kind = Self::from_raw_os_error(failure.errno).kind();
 				Self::new(kind, Ran { errno: failure.errno, unended })
 			},
+			Stage::Leader { unended } => Self::other(LeaderEnded { unended }),
 			Stage::Launcher | Stage::Child(_) => Self::from_raw_os_error(failure.errno),
 		}
 	}
@@ -300,6 +311,30 @@ impl fmt::Display for Ran {
 }
 
 impl std::error::Error for Ran {}
+
+/// The error of a spawn whose pty session leader ended before it reported
+/// ([`Stage::Leader`]): the program may have run, and must not be started
+/// again.
+#[derive(Debug)]
+pub(super) struct LeaderEnded {
+	unended: Option<c_int>,
+}
+
+impl fmt::Display for LeaderEnded {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("the leader of its terminal's session ended during the spawn")?;
+		match self.unended {
+			None => f.write_str("; its program, which may have started, was ended"),
+			Some(pid) => write!(
+				f,
+				"; its program (pid {pid}), which may have started, was not confirmed ended and is \
+				 reaped once it exits"
+			),
+		}
+	}
+}
+
+impl std::error::Error for LeaderEnded {}
 
 /// Whether `err` failed a spawn after its program exec'd ([`Ran`]): the
 /// program may have run, and must not be started again. Only tests ask:
@@ -331,12 +366,17 @@ unsafe impl Send for Stack {}
 
 impl Stack {
 	fn new() -> io::Result<Self> {
+		Self::sized(STACK)
+	}
+
+	/// A stack of `bytes` above its guard page.
+	fn sized(bytes: usize) -> io::Result<Self> {
 		// SAFETY: sysconf takes no pointers.
 		let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
 			.ok()
 			.filter(|&page| page > 0)
 			.unwrap_or(4096);
-		let len = STACK + page;
+		let len = bytes + page;
 		// SAFETY: a new private anonymous mapping; the result is checked.
 		let base = unsafe {
 			libc::mmap(
@@ -725,6 +765,536 @@ pub(super) fn tests_wait_for_a_child(pid: c_int) {
 	}
 }
 
+// A pty session leader's state beside the launcher's: it exited (or was
+// killed); it takes no post.
+const GONE: u32 = 6;
+
+/// Bytes of a pty session leader's stack above its guard page: the fork
+/// path's child ([`Holder::fork`]) runs on its copy of it.
+const LEAD_STACK: usize = 256 << 10;
+
+/// How long a poster waits for a pty session leader before it sends it
+/// `SIGCONT`: a `SIGSTOP` to the leader's group stops the leader too.
+const LEAD_PAUSE: Duration = Duration::from_millis(100);
+
+/// A `zpty` command's session ([`Holder::start`]): a process of the host's,
+/// its leader, that leads a new session with the pty as its controlling
+/// terminal (zsh's zpty child: `setsid`, then `ioctl(TIOCSCTTY, 0)`) and
+/// starts each program posted to it, so the program runs in that session:
+/// in the leader's process group, which is the terminal's foreground, and
+/// with the pty as its `/dev/tty`.
+///
+/// The leader shares the host's memory, descriptor table and working
+/// directory (`CLONE_VM | CLONE_FILES | CLONE_FS`) and the thread-local
+/// storage of the thread that clones it, which meanwhile only waits for the
+/// leader's exit, in a raw system call that writes no `errno`
+/// ([`quiet_waitid`]): it still takes the libc's own signals (glibc's
+/// `setuid` waits for every thread to take one). The leader blocks every
+/// signal: its handlers are copies of the host's, whose code must not run
+/// in it, and a signal to its group (the terminal's `SIGINT`, `SIGTSTP` or
+/// `SIGWINCH`, zsh's `SIGHUP` at `zpty -d`) is for its programs. It dies
+/// with its thread (`PR_SET_PDEATHSIG`), so with the host. It serves a post
+/// as a launcher serves a spawn, with `CLONE_PARENT` too: the child is the
+/// host's, so the host waits for it and sees its stops as for any other
+/// spawn. The fork path's child ([`Holder::fork`]) is cloned the same way,
+/// with memory of its own. The leader makes only system calls, on data
+/// prepared before each post.
+///
+/// Dropped, the holder tells the leader to exit: the kernel then sends
+/// `SIGHUP` to the terminal's foreground process group, as at the exit of
+/// zsh's zpty child, and the terminal is no process's controlling terminal
+/// any more. A leader that ended (it was killed) takes no post:
+/// [`Holder::spawn`] and [`Holder::fork`] return `None`.
+pub(super) struct Holder {
+	held:  Arc<Held>,
+	/// Posts one at a time.
+	post:  Mutex<()>,
+	/// The leader's pid.
+	pid:   c_int,
+	/// The process that started it: a `fork`'s copy has no leader.
+	owner: u32,
+}
+
+/// What a holder, its thread and its leader share.
+struct Held {
+	/// `STARTING`, then `IDLE`, `POSTED` and `DONE` as a launcher's slot,
+	/// `EXIT` once the holder is dropped; `FAILED` where the leader could
+	/// not lead (the outcome holds the errno), `GONE` once it exited.
+	state:   AtomicU32,
+	task:    UnsafeCell<Option<Task>>,
+	outcome: UnsafeCell<Outcome>,
+	/// The pid of the child the leader cloned for the task in hand, written
+	/// by the kernel as it creates the child (`CLONE_PARENT_SETTID`), 0
+	/// before: a child whose leader was killed before it reported, which
+	/// the poster ends and reaps.
+	child:   AtomicI32,
+	/// The leader's pid, once it leads.
+	leader:  AtomicI32,
+	/// Held while a signal goes to the leader's pid or group
+	/// ([`Holder::unreaped`]); its thread takes it after it marks the
+	/// leader `GONE` and before it reaps it, so no signal reaches a number
+	/// the kernel gave to another process meanwhile.
+	signals: Mutex<()>,
+}
+
+// SAFETY: one side at a time touches `task` and `outcome`: the poster while
+// the state is `IDLE` or `DONE`, the leader while it is `POSTED`, and the
+// leader or its thread before `FAILED`; the release store of each state and
+// the acquire load that sees it hand them over. The pointers a task holds
+// are read only while its poster waits.
+unsafe impl Sync for Held {}
+#[allow(
+	clippy::non_send_fields_in_send_ty,
+	reason = "the task's raw pointers are read only under the handover protocol above"
+)]
+// SAFETY: as above; the task's pointers are only read, under that protocol.
+unsafe impl Send for Held {}
+
+/// A post to a pty session's leader.
+#[derive(Clone, Copy)]
+enum Task {
+	/// Start this child, as a launcher does ([`Holder::spawn`]).
+	Spawn(*const Child<'static>),
+	/// Fork a child that runs this ([`Holder::fork`]).
+	Fork(*const &'static dyn Fn()),
+}
+
+impl Holder {
+	/// Start the leader of a session on the pty whose slave is `slave` (a
+	/// descriptor the caller keeps open until this returns). Fails with the
+	/// error of its thread's start, of its clone, or of a step of its own:
+	/// `EPERM` from `TIOCSCTTY` where the pty is another session's
+	/// controlling terminal.
+	pub(super) fn start(slave: c_int) -> io::Result<Self> {
+		start_reaper()?;
+		let leader_stack = Stack::sized(LEAD_STACK)?;
+		let child_stack = Stack::new()?;
+		let held = Arc::new(Held {
+			state:   AtomicU32::new(STARTING),
+			task:    UnsafeCell::new(None),
+			outcome: UnsafeCell::new(Outcome::Started(0)),
+			child:   AtomicI32::new(0),
+			leader:  AtomicI32::new(0),
+			signals: Mutex::new(()),
+		});
+		let theirs = Arc::clone(&held);
+		spawn_blocked("omp-pty", move || hold(&theirs, slave, &leader_stack, &child_stack))?;
+		match wait_for(&held.state, |state| state != STARTING) {
+			IDLE => {},
+			FAILED => {
+				// SAFETY: `FAILED`: nothing touches the outcome any more.
+				let errno = match unsafe { *held.outcome.get() } {
+					Outcome::Failed { errno, .. } => errno,
+					Outcome::Started(_) => libc::EAGAIN,
+				};
+				return Err(io::Error::from_raw_os_error(errno));
+			},
+			_ => return Err(io::Error::from_raw_os_error(libc::ESRCH)),
+		}
+		let pid = held.leader.load(Ordering::Relaxed);
+		Ok(Self { held, post: Mutex::new(()), pid, owner: std::process::id() })
+	}
+
+	/// Start `child` in the session, as [`spawn`] does: its pid once it
+	/// exec'd, or the failure of a step (the child reaped). `None` where the
+	/// leader ended before it took the post: nothing of the child exists.
+	///
+	/// # Safety
+	///
+	/// As [`spawn`].
+	pub(super) unsafe fn spawn(&self, child: &Child<'_>) -> Option<Result<c_int, Failure>> {
+		Some(match self.post(Task::Spawn(ptr::from_ref(child).cast()))? {
+			(Outcome::Started(pid), _) => Ok(pid),
+			(Outcome::Failed { stage, errno, handed }, pid) => {
+				if pid > 0 {
+					own(pid);
+				}
+				Err(Failure { stage, errno, handed })
+			},
+		})
+	}
+
+	/// Fork a child in the session that runs `body` with memory of its own
+	/// (a copy of the host's as it is now) and every signal blocked, as a
+	/// `fork` of the host's thread would: its pid. `body` has a fork
+	/// child's limits (async-signal-safe calls, no allocation) and ends in
+	/// `execve` or `_exit`. `None` where the leader ended before it took
+	/// the post.
+	pub(super) fn fork(&self, body: &dyn Fn()) -> Option<io::Result<c_int>> {
+		Some(match self.post(Task::Fork(ptr::from_ref(&body).cast()))? {
+			(Outcome::Started(pid), _) => Ok(pid),
+			(Outcome::Failed { stage, errno, handed }, _) => {
+				Err(io::Error::from(Failure { stage, errno, handed }))
+			},
+		})
+	}
+
+	/// Send `SIGHUP` to the leader's process group (zsh's
+	/// `kill(-pid, SIGHUP)` at `zpty -d`): its programs there; the leader
+	/// blocks it. Whether it was sent: not once the leader ended.
+	pub(super) fn hangup(&self) -> bool {
+		// SAFETY: plain syscall, on the unreaped leader's group number.
+		self.unreaped(|pid| unsafe { libc::killpg(pid, libc::SIGHUP) })
+	}
+
+	/// Run `signal` with the leader's pid while the leader is unreaped (not
+	/// `GONE`), so the pid and the group's number are still its own: its
+	/// thread reaps it only once `signal` returned. Whether it ran and
+	/// returned 0.
+	fn unreaped(&self, signal: impl FnOnce(c_int) -> c_int) -> bool {
+		let _held = self
+			.held
+			.signals
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		self.held.state.load(Ordering::Acquire) != GONE && signal(self.pid) == 0
+	}
+
+	/// Hand `task` to the leader and wait for its outcome, with the pid of
+	/// the child it cloned; `None` where the leader ended before it took the
+	/// task or without having cloned a child for it.
+	fn post(&self, task: Task) -> Option<(Outcome, c_int)> {
+		let _one = self.post.lock().unwrap_or_else(PoisonError::into_inner);
+		let held = &*self.held;
+		if held.state.load(Ordering::Acquire) != IDLE {
+			return None;
+		}
+		// SAFETY: `IDLE`: the leader reads the task only once it is posted.
+		unsafe { *held.task.get() = Some(task) };
+		held.child.store(0, Ordering::Relaxed);
+		// The leader's thread marks it `GONE` meanwhile where it exited.
+		held
+			.state
+			.compare_exchange(IDLE, POSTED, Ordering::Release, Ordering::Acquire)
+			.ok()?;
+		futex_wake_all(&held.state);
+		loop {
+			match held.state.load(Ordering::Acquire) {
+				DONE => break,
+				GONE => return self.lost(),
+				now => {
+					if !futex_wait_timed(&held.state, now, LEAD_PAUSE) {
+						// A stopped leader serves nothing: go on with it.
+						// SAFETY: plain syscall, on the unreaped leader.
+						let _ = self.unreaped(|pid| unsafe { libc::kill(pid, libc::SIGCONT) });
+					}
+				},
+			}
+		}
+		// SAFETY: `DONE`: the leader no longer touches the outcome.
+		let outcome = unsafe { *held.outcome.get() };
+		let child = held.child.load(Ordering::Acquire);
+		let _ = held
+			.state
+			.compare_exchange(DONE, IDLE, Ordering::Relaxed, Ordering::Relaxed);
+		Some((outcome, child))
+	}
+
+	/// The leader was killed with a task in hand: end the child it had
+	/// cloned (it may have run the program) and reap it, or hand it to the
+	/// reaper where the kill or the wait is refused; `None` where it had
+	/// cloned none.
+	fn lost(&self) -> Option<(Outcome, c_int)> {
+		let pid = self.held.child.load(Ordering::Acquire);
+		if pid <= 0 {
+			return None;
+		}
+		// SAFETY: a signal to our unreaped child.
+		let killed = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+		let unended = if killed && reap(pid).is_ok() {
+			None
+		} else {
+			hand_off(pid);
+			Some(pid)
+		};
+		let outcome =
+			Outcome::Failed { stage: Stage::Leader { unended }, errno: libc::ESRCH, handed: 0 };
+		Some((outcome, 0))
+	}
+}
+
+impl Drop for Holder {
+	fn drop(&mut self) {
+		if self.owner == std::process::id()
+			&& self
+				.held
+				.state
+				.compare_exchange(IDLE, EXIT, Ordering::Release, Ordering::Relaxed)
+				.is_ok()
+		{
+			futex_wake_all(&self.held.state);
+		}
+	}
+}
+
+/// What a pty session's leader reads: what it shares with its holder, the
+/// pty's slave, the host's pid, and the stack its spawned children run on.
+struct LeadArg<'a> {
+	held:  &'a Held,
+	slave: c_int,
+	host:  c_int,
+	stack: &'a Stack,
+}
+
+/// A holder's thread: clone the leader on `leader_stack`, wait for its exit
+/// without touching `errno`, mark it `GONE`, then reap it. Where the wait
+/// is refused (a syscall filter), the leader is marked `GONE` at once and
+/// dies as this thread ends (`PR_SET_PDEATHSIG`).
+fn hold(held: &Held, slave: c_int, leader_stack: &Stack, child_stack: &Stack) {
+	let arg = LeadArg { held, slave, host: std::process::id() as c_int, stack: child_stack };
+	// SAFETY: the leader runs on `leader_stack`, which nothing else uses,
+	// and reads `arg`; both outlive it, as this thread waits for its exit.
+	let pid = unsafe {
+		libc::clone(
+			lead,
+			leader_stack.top(),
+			libc::CLONE_VM | libc::CLONE_FS | libc::CLONE_FILES | libc::SIGCHLD,
+			(&raw const arg).cast_mut().cast(),
+		)
+	};
+	if pid < 0 {
+		let errno = errno_now();
+		// SAFETY: `STARTING`, and no leader: the starting thread reads the
+		// outcome once it sees `FAILED`.
+		unsafe { *held.outcome.get() = Outcome::Failed { stage: Stage::Launcher, errno, handed: 0 } };
+		held.state.store(FAILED, Ordering::Release);
+		futex_wake_all(&held.state);
+		return;
+	}
+	let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+	// SAFETY: a valid buffer for each call.
+	while unsafe { quiet_waitid(pid, info.as_mut_ptr()) } == -(libc::EINTR as isize) {}
+	// `FAILED` stays: the starting thread reads it.
+	let mut state = held.state.load(Ordering::Acquire);
+	while state != FAILED {
+		match held
+			.state
+			.compare_exchange_weak(state, GONE, Ordering::AcqRel, Ordering::Acquire)
+		{
+			Ok(_) => break,
+			Err(now) => state = now,
+		}
+	}
+	futex_wake_all(&held.state);
+	// A signal under way to the leader's pid ends before the reap frees it.
+	drop(held.signals.lock().unwrap_or_else(PoisonError::into_inner));
+	own(pid);
+}
+
+/// A pty session's leader (see [`Holder`]): lead, then serve each post until
+/// told to exit.
+extern "C" fn lead(arg: *mut c_void) -> c_int {
+	// SAFETY: the `LeadArg` of `hold`, alive while this process runs.
+	let arg = unsafe { &*arg.cast::<LeadArg<'_>>() };
+	let held = arg.held;
+	// SAFETY: this is the leader `hold` cloned.
+	if let Err(errno) = unsafe { take_terminal(arg.slave, arg.host) } {
+		// SAFETY: `STARTING`: the starting thread reads the outcome once it
+		// sees `FAILED`.
+		unsafe { *held.outcome.get() = Outcome::Failed { stage: Stage::Launcher, errno, handed: 0 } };
+		held.state.store(FAILED, Ordering::Release);
+		futex_wake_all(&held.state);
+		// SAFETY: ends the leader without running any code of the host's.
+		unsafe { libc::_exit(127) }
+	}
+	// SAFETY: getpid takes nothing.
+	held
+		.leader
+		.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+	held.state.store(IDLE, Ordering::Release);
+	futex_wake_all(&held.state);
+	while wait_for(&held.state, |state| state == POSTED || state == EXIT) == POSTED {
+		// SAFETY: `POSTED`: the poster waits for `DONE`, the task's pointers
+		// valid until then, and touches the task and the outcome only then.
+		unsafe {
+			let outcome = serve_post(*held.task.get(), arg.stack, &held.child);
+			*held.outcome.get() = outcome;
+		}
+		held.state.store(DONE, Ordering::Release);
+		futex_wake_all(&held.state);
+	}
+	// SAFETY: as above.
+	unsafe { libc::_exit(0) }
+}
+
+/// The leader's own steps: block every signal; die with its thread, and do
+/// not start where its parent is no longer the host (the host ended); lead
+/// a new session; take the pty as its controlling terminal. The errno of
+/// the step that failed.
+///
+/// # Safety
+///
+/// Only in the leader.
+unsafe fn take_terminal(slave: c_int, host: c_int) -> Result<(), c_int> {
+	// SAFETY: system calls on plain data.
+	unsafe {
+		if sigprocmask(libc::SIG_SETMASK, &raw const ALL_SIGNALS, ptr::null_mut()) != 0 {
+			return Err(errno_now());
+		}
+		if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as std::ffi::c_ulong) != 0 {
+			return Err(errno_now());
+		}
+		if libc::getppid() != host {
+			return Err(libc::ESRCH);
+		}
+		if libc::setsid() < 0 {
+			return Err(errno_now());
+		}
+		// Argument 0: a terminal that is another session's is refused, not
+		// taken from it.
+		if libc::ioctl(slave, libc::TIOCSCTTY, 0) < 0 {
+			return Err(errno_now());
+		}
+	}
+	Ok(())
+}
+
+/// One post in the leader: a child cloned as the host's (`CLONE_PARENT`),
+/// its pid written to `child` as the kernel creates it.
+///
+/// # Safety
+///
+/// Only in the leader, with a task as [`Holder::post`] hands it.
+unsafe fn serve_post(task: Option<Task>, stack: &Stack, child: &AtomicI32) -> Outcome {
+	let tid = child.as_ptr();
+	match task {
+		Some(Task::Spawn(spawned)) => {
+			// SAFETY: the poster vouches for the child while it waits.
+			let target = unsafe { &*spawned };
+			let arg = ChildArg {
+				child:  target,
+				step:   AtomicU32::new(0),
+				errno:  AtomicI32::new(0),
+				handed: AtomicI32::new(0),
+			};
+			// SAFETY: as `launch`'s clone: the child runs on `stack`, which
+			// nothing else uses, and reads `arg`; the clone returns only once
+			// it exec'd or exited.
+			let pid = unsafe {
+				libc::clone(
+					entry,
+					stack.top(),
+					libc::CLONE_VM
+						| libc::CLONE_VFORK
+						| libc::CLONE_PARENT
+						| libc::CLONE_PARENT_SETTID
+						| libc::SIGCHLD,
+					(&raw const arg).cast_mut().cast(),
+					tid,
+				)
+			};
+			if pid < 0 {
+				return Outcome::Failed { stage: Stage::Launcher, errno: errno_now(), handed: 0 };
+			}
+			match arg.errno.load(Ordering::Relaxed) {
+				0 => Outcome::Started(pid),
+				errno => Outcome::Failed {
+					stage: Stage::Child(Step::from_number(arg.step.load(Ordering::Relaxed))),
+					errno,
+					handed: arg.handed.load(Ordering::Relaxed),
+				},
+			}
+		},
+		Some(Task::Fork(body)) => {
+			// A fork: the child goes on from here, on its copy of this stack.
+			// SAFETY: the flags make a process with memory of its own; the
+			// pointer argument is valid, the others null.
+			let pid = unsafe {
+				libc::syscall(
+					libc::SYS_clone,
+					(libc::CLONE_PARENT | libc::CLONE_PARENT_SETTID | libc::SIGCHLD) as c_long,
+					0 as c_long,
+					tid,
+					0 as c_long,
+					0 as c_long,
+				)
+			};
+			if pid == 0 {
+				// SAFETY: the child's copy of the poster's body, which ends in
+				// `execve` or `_exit`.
+				unsafe {
+					(*body)();
+					libc::_exit(127)
+				}
+			}
+			if pid < 0 {
+				Outcome::Failed { stage: Stage::Launcher, errno: errno_now(), handed: 0 }
+			} else {
+				Outcome::Started(pid as c_int)
+			}
+		},
+		None => Outcome::Failed { stage: Stage::Launcher, errno: libc::EINVAL, handed: 0 },
+	}
+}
+
+/// `waitid(P_PID, pid, info, WEXITED | WNOWAIT)` as a raw system call,
+/// which writes no `errno`: for a pty session leader's thread, whose
+/// thread-local storage the leader and its children use. 0 once `pid`
+/// exited (left unreaped), else the negated errno.
+///
+/// # Safety
+///
+/// `info` is valid for the kernel's write.
+#[cfg(target_arch = "x86_64")]
+unsafe fn quiet_waitid(pid: c_int, info: *mut libc::siginfo_t) -> isize {
+	let ret: isize;
+	// SAFETY: the system call writes only `info`; rcx and r11 are clobbered.
+	unsafe {
+		std::arch::asm!(
+			"syscall",
+			inlateout("rax") libc::SYS_waitid as isize => ret,
+			in("rdi") libc::P_PID as usize,
+			in("rsi") pid as usize,
+			in("rdx") info,
+			in("r10") (libc::WEXITED | libc::WNOWAIT) as usize,
+			in("r8") 0usize,
+			lateout("rcx") _,
+			lateout("r11") _,
+			options(nostack),
+		);
+	}
+	ret
+}
+
+/// As the `x86_64` one.
+///
+/// # Safety
+///
+/// `info` is valid for the kernel's write.
+#[cfg(target_arch = "aarch64")]
+unsafe fn quiet_waitid(pid: c_int, info: *mut libc::siginfo_t) -> isize {
+	let ret: isize;
+	// SAFETY: the system call writes only `info`.
+	unsafe {
+		std::arch::asm!(
+			"svc 0",
+			in("x8") libc::SYS_waitid as usize,
+			inlateout("x0") libc::P_PID as usize => ret,
+			in("x1") pid as usize,
+			in("x2") info,
+			in("x3") (libc::WEXITED | libc::WNOWAIT) as usize,
+			in("x4") 0usize,
+			options(nostack),
+		);
+	}
+	ret
+}
+
+/// Elsewhere through the libc: an interrupted wait writes `errno`, which a
+/// child the leader clones meanwhile may read as its own.
+///
+/// # Safety
+///
+/// `info` is valid for the kernel's write.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn quiet_waitid(pid: c_int, info: *mut libc::siginfo_t) -> isize {
+	let options = libc::WEXITED | libc::WNOWAIT;
+	// SAFETY: a valid buffer; no rusage wanted.
+	let rc =
+		unsafe { libc::syscall(libc::SYS_waitid, libc::P_PID, pid, info, options, 0 as c_long) };
+	if rc < 0 { -(errno_now() as isize) } else { 0 }
+}
+
 /// Keep `pid`, a child a spawn left unreaped, until it is reaped: wait for
 /// it, and where this thread's wait is refused (a syscall filter), hand it
 /// to the reaper, which waits from a thread of its own.
@@ -1076,6 +1646,39 @@ fn futex_wake(word: &AtomicU32) {
 	// SAFETY: a private futex on a valid word.
 	unsafe {
 		libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1)
+	};
+}
+
+/// Sleep while `word` holds `value`, until woken or `pause` passed: false
+/// once it passed.
+fn futex_wait_timed(word: &AtomicU32, value: u32, pause: Duration) -> bool {
+	let timeout = libc::timespec {
+		tv_sec:  pause.as_secs() as libc::time_t,
+		tv_nsec: pause.subsec_nanos() as _,
+	};
+	// SAFETY: a private futex on a valid word, with a valid relative timeout.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_futex,
+			word.as_ptr(),
+			libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+			value,
+			&raw const timeout,
+		)
+	};
+	!(rc < 0 && errno_now() == libc::ETIMEDOUT)
+}
+
+/// Wake every thread and process (of the same memory) that waits on `word`.
+fn futex_wake_all(word: &AtomicU32) {
+	// SAFETY: a private futex on a valid word.
+	unsafe {
+		libc::syscall(
+			libc::SYS_futex,
+			word.as_ptr(),
+			libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+			c_int::MAX,
+		)
 	};
 }
 

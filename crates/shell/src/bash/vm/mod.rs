@@ -958,6 +958,15 @@ pub struct Kernel {
 	pub jobctl:             jobctl::JobCtl,
 	/// The jobs forks may list ([`Shell::live_jobs`]); not imaged.
 	job_ends:               HashMap<Vpid, JobEnd>,
+	/// The leaders of `zpty` commands' sessions, by the vproc that runs the
+	/// command (zsh's zpty child); dropped, so ended, when that vproc ends
+	/// ([`Self::proc_exited`]). Not imaged: a pty is a host object.
+	pub pty_leaders:        Vec<(Vpid, crate::bash::PtyLeader)>,
+	/// The `zpty` commands whose session's leader sent `SIGHUP` to its
+	/// process group at `zpty -d`, until the [`SigTarget::Tree`] signal
+	/// queued with it is delivered: the programs there have it from the
+	/// kernel, so it reaches only the virtual processes. Not imaged.
+	pub hung_up:            Vec<Vpid>,
 }
 
 /// A job that runs in the shell a fork came from, for the fork to follow.
@@ -1185,6 +1194,8 @@ impl Kernel {
 			stage_vpids: Vec::new(),
 			jobctl: jobctl::JobCtl::default(),
 			job_ends: HashMap::new(),
+			pty_leaders: Vec::new(),
+			hung_up: Vec::new(),
 		}
 	}
 
@@ -1694,6 +1705,8 @@ impl Kernel {
 		status: i32,
 	) {
 		self.pid_owners.retain(|&(.., job)| job != vpid);
+		// zsh's zpty child exits: its session's leader does.
+		self.pty_leaders.retain(|(leader, _)| *leader != vpid);
 		if let Some(end) = self.job_ends.remove(&vpid) {
 			let died = self.deaths.iter().find(|(v, _)| *v == vpid);
 			end.0.get_or_init(|| (status, died.map(|&(_, sig)| sig)));
@@ -3909,7 +3922,11 @@ impl Shell {
 		p.status = status;
 		let runs: Vec<Run> = p.runs.drain(..).collect();
 		let vpid = (p.vpid, p.mode);
-		let usage = p.usage.as_deref().copied().filter(|_| p.transient);
+		let usage = p
+			.usage
+			.as_deref()
+			.and_then(|u| u.counted)
+			.filter(|_| p.transient);
 		for run in &runs {
 			self.k.exec_signals.remove(&run.id);
 			if let Some(usage) = usage {
@@ -3955,8 +3972,11 @@ impl Shell {
 		let (Some(usage), Some(parent)) = (child.usage.as_deref(), child.parent) else {
 			return;
 		};
+		let Some(counted) = usage.counted.as_ref() else {
+			return;
+		};
 		if let Some(p) = self.procs.iter_mut().find(|p| p.vpid == parent) {
-			p.count_usage(usage);
+			p.count_usage(counted, usage.timed);
 		}
 	}
 
@@ -4281,7 +4301,7 @@ impl Shell {
 					return;
 				},
 			};
-			if let Err(err) = self.take(cx, i, i, Signal::Int, n, trap, false) {
+			if let Err(err) = self.take(cx, i, i, Signal::Int, n, trap, Reach::Own) {
 				self.k.fail(err);
 				return;
 			}
@@ -4292,8 +4312,8 @@ impl Shell {
 	/// `Some(true)` an ignoring one), the trap of vproc `own` (`i`, or the
 	/// zsh `( … )` the root runs in place of itself, [`Self::in_place_end`])
 	/// is due ([`trapped`]); without one, what the shell does itself
-	/// ([`untrapped::decide`]). `pass_on`: the signal was sent to more than
-	/// the shell's own process, so what `i` runs gets it too. One step for
+	/// ([`untrapped::decide`]). `reach`: what `i` runs that gets it too, as
+	/// the signal was sent to more than the shell's own process. One step for
 	/// [`Self::deliver`] and [`Self::int_to_foreground`]: the job change of
 	/// a stop or continue, if any.
 	///
@@ -4309,7 +4329,7 @@ impl Shell {
 		sig: Signal,
 		n: u64,
 		trap: Option<bool>,
-		pass_on: bool,
+		reach: Reach,
 	) -> Result<Option<(Vpid, Option<Signal>)>, StoreError> {
 		let platform = self.k.engine.config().platform;
 		if let Some(ignored) = trap {
@@ -4328,18 +4348,14 @@ impl Shell {
 		match decision {
 			untrapped::Untrapped::Handled | untrapped::Untrapped::Ignored => {},
 			untrapped::Untrapped::ZshHupExit => {
-				if pass_on {
-					signal_lives(&mut self.procs[i], sig, false);
-				}
+				reach_lives(&mut self.procs[i], sig, false, reach);
 				if root {
 					self.release_foreground();
 				}
 				exec::zsh_hup_exit(&mut self.k, &mut self.procs[i], cx);
 			},
 			untrapped::Untrapped::Held(held) => {
-				if pass_on {
-					signal_lives(&mut self.procs[i], sig, false);
-				}
+				reach_lives(&mut self.procs[i], sig, false, reach);
 				// The wait's end decides ([`end_held_sigint`]).
 				self.k.set_int_note(vpid, Some(IntNote::Held(held)));
 			},
@@ -4352,13 +4368,11 @@ impl Shell {
 					self.release_foreground();
 					self.end(cx, i, sig, status, false);
 				} else {
-					self.kill(cx, i, sig, status);
+					self.end(cx, i, sig, status, reach != Reach::Tasks);
 				}
 			},
 			untrapped::Untrapped::BashExitTrapThenDie => {
-				if pass_on {
-					signal_lives(&mut self.procs[i], sig, true);
-				}
+				reach_lives(&mut self.procs[i], sig, true, reach);
 				if root {
 					self.k.killed_by = Some(i32::from(sig.number(platform)));
 					self.release_foreground();
@@ -4380,7 +4394,7 @@ impl Shell {
 					self.release_foreground();
 					self.end(cx, i, sig, status, false);
 				},
-				DefaultAction::Terminate => self.kill(cx, i, sig, status),
+				DefaultAction::Terminate => self.end(cx, i, sig, status, reach != Reach::Tasks),
 				DefaultAction::Stop | DefaultAction::Continue => {
 					let stop = sig.default_action() == DefaultAction::Stop;
 					let p = &mut self.procs[i];
@@ -4420,6 +4434,16 @@ impl Shell {
 			SigTarget::Group(v) => (SigTarget::Vpid(v), Sender::Kernel),
 			SigTarget::Outside(v) => (SigTarget::Vpid(v), Sender::Process),
 			target => (target, Sender::Shell),
+		};
+		// A `zpty` command's tree whose session's leader sent the group the
+		// `HUP` ([`Kernel::hung_up`]): the programs there have it already.
+		let reach = match target {
+			SigTarget::Tree(v) if sig == Signal::Hup && self.k.hung_up.contains(&v) => {
+				self.k.hung_up.retain(|&h| h != v);
+				Reach::Tasks
+			},
+			SigTarget::Vpid(v) if v == root.0 => Reach::Own,
+			_ => Reach::All,
 		};
 		// A foreground job's processes are the shell's own children, with no
 		// vproc of the job's: bash's `kill_pid` signals each one still alive
@@ -4578,8 +4602,8 @@ impl Shell {
 			let terminating = trap.is_none() && sig.default_action() == DefaultAction::Terminate;
 			// A signal to the shell PID does not also target its foreground child.
 			// A terminating child is signaled once by `kill`, not here and there.
-			if target != SigTarget::Vpid(root.0) && !terminating {
-				signal_lives(&mut self.procs[i], sig, false);
+			if !terminating {
+				reach_lives(&mut self.procs[i], sig, false, reach);
 			}
 			// A vproc that is just its program (bash would have `exec`'d it:
 			// `cmd &`, a pipeline stage, `( cmd )`, `exec cmd`) or just waits
@@ -4609,7 +4633,7 @@ impl Shell {
 				if let Some(lone) = transparent(&self.procs[i], reaches_children) {
 					let p = &mut self.procs[i];
 					let stopped = p.stopped;
-					if lone {
+					if lone && reach == Reach::All {
 						for frame in &mut p.frames {
 							if let Some(Live::Ext(ext)) = frame.scratch.as_mut().map(|sc| &mut sc.live) {
 								let _ = ext.signal(sig);
@@ -4632,7 +4656,7 @@ impl Shell {
 			}
 			// A signal sent to more than the shell reaches what it runs too;
 			// the shell does not wait for that to end.
-			match self.take(cx, i, own, sig, n, trap, target != SigTarget::Vpid(root.0)) {
+			match self.take(cx, i, own, sig, n, trap, reach) {
 				Ok(Some(change)) => changed.push(change),
 				Ok(None) => {},
 				Err(err) => {
@@ -5278,6 +5302,19 @@ fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::id
 	}
 }
 
+/// What a signal a vproc takes reaches besides the vproc itself
+/// ([`Shell::take`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+	/// Nothing: it was sent to the shell's own process.
+	Own,
+	/// What the vproc runs: its builtins' tasks and its programs.
+	All,
+	/// Its builtins' tasks: its programs have it from the kernel already
+	/// ([`Kernel::hung_up`]).
+	Tasks,
+}
+
 /// Who sent a signal `Shell::deliver` gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sender {
@@ -5428,11 +5465,19 @@ fn runs_in_place(p: &Vproc) -> bool {
 /// continue the externals after it when `cont` (bash's `kill_pid` continues
 /// a stopped job it ends).
 fn signal_lives(p: &mut Vproc, sig: Signal, cont: bool) {
+	reach_lives(p, sig, cont, Reach::All);
+}
+
+/// [`signal_lives`] for what `reach` names.
+fn reach_lives(p: &mut Vproc, sig: Signal, cont: bool, reach: Reach) {
+	if reach == Reach::Own {
+		return;
+	}
 	for frame in &mut p.frames {
 		if let Some(sc) = frame.scratch.as_mut() {
 			match &mut sc.live {
 				Live::Task(task) => task.signal(sig),
-				Live::Ext(ext) => {
+				Live::Ext(ext) if reach == Reach::All => {
 					let _ = ext.signal(sig);
 					if cont {
 						let _ = ext.cont();
@@ -5942,6 +5987,11 @@ impl Vproc {
 		vp.command.clone_from(&self.command);
 		vp.command_name = self.command_name;
 		vp.trap_saved = self.trap_saved;
+		// A fork inside a zsh `time` is one of the timed pipeline's
+		// processes: its externals run measured.
+		if self.timed() {
+			vp.usage = Some(Box::new(proc::Usage { counted: None, timed: true }));
+		}
 		vp.set_rlimits(self.rlimits().to_vec());
 		vp.lineage.clone_from(&self.lineage);
 		vp.source_snapshot.clone_from(&self.source_snapshot);

@@ -89,9 +89,9 @@ pub use crate::bash::{
 	host::{
 		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, Host, Invocation,
 		Lineage, Login, Logins, OnBusy, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent,
-		ProcUsage, ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
-		SystemTimeLike, TapSite, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo,
-		Verdict, Via,
+		ProcUsage, ResolveCtx, Resolved, Rlimit, ShellUsage, SpawnFuture, SpawnSpec, StdFd,
+		StdioSpec, SystemTimeLike, TapSite, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart,
+		UserInfo, Verdict, Via,
 	},
 	ids::{
 		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, JobToken, ModeId, NativeRef,
@@ -103,7 +103,7 @@ pub use crate::bash::{
 	snapshot::{ExternalizeReport, Lost, RestoreOpts, RestoreReport},
 	socket::{Accepted, IpFamily, ListenError, ListenStage, SockAddr, Sockets},
 	store::{Attrs, StateStore, StoreError, VarValue},
-	term::{CtlChar, Pty, SetWhen, Shtty, TermFlag, Terminal, Termios},
+	term::{CtlChar, Pty, PtyLead, PtyLeader, SetWhen, Shtty, TermFlag, Terminal, Termios},
 	vm::{
 		Budget, CallOutcome, ControlHandle, Cx, ExecRefusal, IoPoll, Profile, RunStdio, Script,
 		Shell, ShellApi, ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,

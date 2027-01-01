@@ -81,12 +81,12 @@ use windows_sys::Win32::{
 		Threading::{
 			CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
 			CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-			GetExitCodeProcess, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
-			OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-			PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-			PROCESS_SUSPEND_RESUME, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
-			STARTUPINFOEXW, STARTUPINFOW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
-			WaitForMultipleObjects,
+			GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
+			InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+			PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+			PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, QueryFullProcessImageNameW,
+			ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, SetEvent,
+			TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects,
 		},
 	},
 };
@@ -1234,49 +1234,62 @@ impl ExtProc for WinProc {
 	}
 
 	/// The process's CPU times and peak working set, read through the
-	/// process handle this keeps open (Windows counts no other `rusage`
-	/// fields; its page faults are all one kind).
+	/// process handle this keeps open ([`process_usage`]).
 	fn usage(&mut self) -> Option<ProcUsage> {
 		if !self.tracker.lock().collected() {
 			return None;
 		}
-		let process = raw(&self.inner.process);
-		let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-		// SAFETY: our process handle; the four FILETIMEs are writable.
-		let timed = unsafe {
-			GetProcessTimes(process, &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user)
-		} != 0;
-		// 100 ns ticks.
-		let ns =
-			|t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) * 100;
-		let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-		let mut memory = PROCESS_MEMORY_COUNTERS { cb: size, ..PROCESS_MEMORY_COUNTERS::default() };
-		// SAFETY: our process handle; `memory` is a writable struct of `size`.
-		let counted = unsafe { K32GetProcessMemoryInfo(process, &raw mut memory, size) } != 0;
-		if !timed && !counted {
-			return None;
-		}
-		Some(ProcUsage {
-			user_ns: if timed { ns(user) } else { 0 },
-			sys_ns: if timed { ns(kernel) } else { 0 },
-			max_rss: if counted {
-				memory.PeakWorkingSetSize as u64
-			} else {
-				0
-			},
-			minor_faults: if counted {
-				u64::from(memory.PageFaultCount)
-			} else {
-				0
-			},
-			..ProcUsage::default()
-		})
+		process_usage(raw(&self.inner.process))
 	}
 
 	/// Drop then leaves the job alone, as a detached one's ([`Self::detached`]).
 	fn release(&mut self) {
 		self.detached = true;
 	}
+}
+
+/// The CPU times, peak working set and page faults of `process` (Windows
+/// counts no other `rusage` fields; its page faults are all one kind).
+fn process_usage(process: HANDLE) -> Option<ProcUsage> {
+	let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+	// SAFETY: a process handle of ours; the four FILETIMEs are writable.
+	let timed = unsafe {
+		GetProcessTimes(process, &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user)
+	} != 0;
+	// 100 ns ticks.
+	let ns = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) * 100;
+	let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+	let mut memory = PROCESS_MEMORY_COUNTERS { cb: size, ..PROCESS_MEMORY_COUNTERS::default() };
+	// SAFETY: a process handle of ours; `memory` is a writable struct of `size`.
+	let counted = unsafe { K32GetProcessMemoryInfo(process, &raw mut memory, size) } != 0;
+	if !timed && !counted {
+		return None;
+	}
+	Some(ProcUsage {
+		user_ns: if timed { ns(user) } else { 0 },
+		sys_ns: if timed { ns(kernel) } else { 0 },
+		max_rss: if counted {
+			memory.PeakWorkingSetSize as u64
+		} else {
+			0
+		},
+		minor_faults: if counted {
+			u64::from(memory.PageFaultCount)
+		} else {
+			0
+		},
+		..ProcUsage::default()
+	})
+}
+
+/// [`Host::shell_usage`](crate::bash::Host::shell_usage): this process's
+/// usage ([`process_usage`]); Windows keeps no totals of a process's
+/// children, so theirs stay 0.
+pub(crate) fn shell_usage() -> io::Result<crate::bash::ShellUsage> {
+	// SAFETY: a pseudo handle for this process, valid without closing.
+	let process = unsafe { GetCurrentProcess() };
+	let shell = process_usage(process).ok_or_else(io::Error::last_os_error)?;
+	Ok(crate::bash::ShellUsage { shell, children: ProcUsage::default() })
 }
 
 impl Drop for WinProc {

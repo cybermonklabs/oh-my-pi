@@ -83,7 +83,7 @@ pub(crate) use crate::sys::{
 		os::{OsPipe, pipe as pump_pipe},
 	},
 	relay::Relays,
-	spawn::Started,
+	spawn::{Started, shell_usage},
 };
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},

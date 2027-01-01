@@ -105,6 +105,40 @@ fn exit_in_a_zshexit_hook_ends_only_that_hook() {
 	assert_eq!((out.as_str(), err.as_str(), st), ("bye 1\n", "", 1));
 }
 
+/// `ERR_EXIT` ends the shell through `realexit`, not `zexit` (exec.c
+/// `execlist`): its `EXIT` trap runs, the `zshexit` hooks do not, in the
+/// shell, in a function, in a `( … )` and in a command substitution.
+/// Control: an `exit` in a `( … )` and in the shell, which run them.
+#[test]
+fn errexit_ends_the_shell_without_the_zshexit_hooks() {
+	for (src, want, status) in [
+		(
+			r#"zshexit(){echo bye $?}; trap "echo trap \$?" EXIT; setopt errexit; echo body; false; echo no"#,
+			"body\ntrap 1\n",
+			1,
+		),
+		("zshexit(){echo bye $?}; setopt errexit; f(){ false; echo no }; f; echo no2", "", 1),
+		(
+			r#"zshexit(){echo bye $?}; (trap "echo trap \$?" EXIT; setopt errexit; echo body; false; echo no); echo after $?"#,
+			"body\ntrap 1\nafter 1\nbye 0\n",
+			0,
+		),
+		(
+			r#"zshexit(){echo bye $?}; setopt errexit; echo "[$(false; echo no)]" $?; echo after"#,
+			"[] 1\nafter\nbye 0\n",
+			0,
+		),
+		(
+			r#"zshexit(){echo bye $?}; (trap "echo trap \$?" EXIT; exit 3); echo after $?; setopt errexit; exit 4"#,
+			"trap 3\nbye 3\nafter 3\nbye 4\n",
+			4,
+		),
+	] {
+		let (out, err, st) = zsh(src);
+		assert_eq!((out.as_str(), err.as_str(), st), (want, "", status), "{src}");
+	}
+}
+
 #[test]
 fn zsh_directory_name_runs_in_the_current_shell() {
 	let (out, err, st) = zsh(

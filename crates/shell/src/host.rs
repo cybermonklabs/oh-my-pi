@@ -1467,6 +1467,10 @@ impl crate::bash::Host for PiHost {
 		Ok(crate::bash::CpuTimes { user_ns, sys_ns, child_user_ns, child_sys_ns })
 	}
 
+	fn shell_usage(&self) -> io::Result<crate::bash::ShellUsage> {
+		crate::sys::shell_usage()
+	}
+
 	fn event(&mut self, ev: &Event<'_>) -> Verdict {
 		if let Some(sink) = &self.events {
 			sink.event(ev);

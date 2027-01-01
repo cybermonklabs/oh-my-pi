@@ -1007,7 +1007,12 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			let line = ex.k.zsh_site(ex.cx, ex.vp, ex.line).1;
 			scalar(num(line))
 		},
-		Special::Ppid => scalar(num(ex.cx.host.ppid())),
+		// zsh's `ppid`: the host's parent, or in a zpty command the shell
+		// that ran `zpty` (zpty.c:348).
+		Special::Ppid => match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshPpid))? {
+			Some(Record::Misc(v)) => scalar(v.clone()),
+			_ => scalar(num(ex.cx.host.ppid())),
+		},
 		Special::Random => scalar(num(ex.k.next_random(ex.cx, ex.vp) & 0x7fff)),
 		Special::Seconds => {
 			// Wrapping: an assignment may put the start before the host

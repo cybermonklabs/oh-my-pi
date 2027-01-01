@@ -785,6 +785,13 @@ fn file(fd: std::os::fd::OwnedFd) -> Box<dyn crate::bash::File> {
 }
 
 #[cfg(unix)]
+impl crate::bash::PtyLead for crate::sys::spawn::PtySession {
+	fn hangup(&self) -> bool {
+		Self::hangup(self)
+	}
+}
+
+#[cfg(unix)]
 impl Terminal for NativeTerminal {
 	fn is_terminal(&self, h: OsHandle) -> bool {
 		raw(h).is_ok_and(is_terminal)
@@ -869,6 +876,11 @@ impl Terminal for NativeTerminal {
 			self.ptys.push(dev);
 		}
 		Ok(Pty { master: file(master), slave: file(slave), name })
+	}
+
+	fn lead_pty(&mut self, slave: OsHandle) -> io::Result<crate::bash::PtyLeader> {
+		let session = crate::sys::spawn::lead_pty(raw(slave)?)?;
+		Ok(crate::bash::PtyLeader::new(Box::new(session)))
 	}
 }
 
