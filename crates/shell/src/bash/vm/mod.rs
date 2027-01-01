@@ -507,6 +507,12 @@ pub struct Shell {
 	/// imaged: a restored vproc asks again, and the answer only lets its
 	/// trap start.
 	chld_in:   Vec<TakeIn>,
+	/// The last [`Self::externalize`] handed its drains to the image
+	/// ([`crate::bash::fd::DrainHold::imaged`]): a shell dropped before it
+	/// steps again leaves them to the shell restored from it. Or this shell
+	/// was restored with drains, which it resolves when it first steps
+	/// ([`Self::take_back_drains`]). Not imaged.
+	handed:    bool,
 }
 
 /// One builtin's ask to take in the exits already available
@@ -2706,6 +2712,7 @@ impl Shell {
 			fresh: Vec::new(),
 			ops: 0,
 			chld_in: Vec::new(),
+			handed: false,
 		})
 	}
 
@@ -2972,6 +2979,11 @@ impl Shell {
 	/// store holds every change the step made (`Kernel::sync_root` writes
 	/// the root vproc's in-place fields).
 	pub fn step(&mut self, cx: &mut Cx<'_>, budget: Budget) -> Step {
+		// This shell runs on after an image, or is restored from one: its
+		// drains are its own again, or resolved.
+		if std::mem::take(&mut self.handed) {
+			self.take_back_drains();
+		}
 		self.see_epoch(cx);
 		// Subshells a host submitted since the last step.
 		self.adopt(cx);
@@ -2979,6 +2991,34 @@ impl Shell {
 		let step = self.step_inner(cx, budget);
 		self.k.sync_root(cx.store, &mut self.procs[0]);
 		step
+	}
+
+	/// The drains of this shell, once it was imaged or restored
+	/// ([`Self::handed`]), before any vproc runs. A drain this shell
+	/// imaged is its own again, and a drop cuts it, unless a shell restored
+	/// from the image in this process took it over: then it ends without a
+	/// read or a cut. A drain restored from an image resolves against the
+	/// stream it reads now ([`proc::DrainState::resolve`]).
+	fn take_back_drains(&mut self) {
+		for p in &mut self.procs {
+			for f in &mut p.frames {
+				let Some(io) = f.scratch.as_mut().and_then(|sc| sc.io.as_mut()) else {
+					continue;
+				};
+				let fd = io.probing.as_ref().and_then(probe::drain_fd);
+				let Some(state) = io.drain.as_mut() else {
+					continue;
+				};
+				if let Some(hold) = &state.hold {
+					if !hold.taken_back() {
+						state.hold = None;
+						state.left = true;
+					}
+				} else if let Some(fd) = fd {
+					state.resolve(&p.fds.handle(fd));
+				}
+			}
+		}
 	}
 
 	fn step_inner(&mut self, cx: &mut Cx<'_>, budget: Budget) -> Step {

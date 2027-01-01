@@ -34,7 +34,9 @@ use crate::bash::{
 		exec::{Flow, Sub, fork_message, no_vpid_for, settle_sub, start_sub, start_zsh_sub},
 		expand::{Expander, Stop},
 		jobctl, probe,
-		proc::{FrameKind, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot, Vproc},
+		proc::{
+			FrameKind, OnLimit, PendingWrite, Probe, ProbeResult, Scratch, ScriptKind, Slot, Vproc,
+		},
 		state,
 		zsh::params,
 	},
@@ -1088,6 +1090,7 @@ impl Reader {
 			squeeze_nul: false,
 			escapes:     None,
 			span_parts:  false,
+			on_limit:    OnLimit::Leave,
 		};
 		let answer = probe::perform(k, cx, vp, &mut self.sc, &input)?;
 		self.sc.recycle();
