@@ -7081,7 +7081,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
 		const held = heldReservation;
 		if (held) {
-			const release = () => held.registry.releaseLaunchAsync(id, held.token);
+			const release = () => held.registry.releaseLaunch(id, held.token);
 			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
 			else await release();
 		}
