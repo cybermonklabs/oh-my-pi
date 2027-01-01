@@ -9,9 +9,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -74,6 +77,8 @@ function longSession(): SessionManager {
 /** A live chat over `manager` through the real provider boundary; records every replay pass's context. */
 function liveChat(manager: SessionManager) {
 	let streaming = false;
+	/** The calls the running turn made: a replay while it streams keeps those still without a result. */
+	const runCalls = new Set<string>();
 	const ctx = createInteractiveModeContext({
 		sessionManager: manager,
 		settings: Settings.isolated({ "composer.recallClearedDrafts": false }),
@@ -98,7 +103,7 @@ function liveChat(manager: SessionManager) {
 		onResponse: undefined,
 		onSseEvent: undefined,
 		obfuscator: () => undefined,
-		runToolCallIds: () => new Set(),
+		runToolCallIds: () => runCalls,
 	});
 	const helpers = new UiHelpers(ctx);
 	const passes: { sync: boolean; messages: readonly AgentMessage[]; clipped?: boolean }[] = [];
@@ -127,6 +132,7 @@ function liveChat(manager: SessionManager) {
 		ctx,
 		helpers,
 		passes,
+		runCalls,
 		/** Runs `action` once, at the first yield of the next incremental pass. */
 		atFirstChunk: (action: () => void) => {
 			onFirstChunk = action;
@@ -183,6 +189,34 @@ describe("UiHelpers.renderInitialMessages with compacted history inline", () => 
 		expect(text.indexOf("BURST_PROMPT_END")).toBeLessThan(text.indexOf("PROVIDER_ERROR_TEXT_END"));
 	});
 
+	it("draws a reply that began while the resume replay built, once, after the pass that drew it restarts", async () => {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const events = new EventController(chat.ctx);
+		Object.assign(chat.ctx, { eventController: events });
+		const state = chat.ctx.session.agent.state as { streamMessage?: AgentMessage };
+		const partial = reply("LIVE_REPLY_START");
+		// A prompt sent while the resume replay yields, and its reply starting to stream.
+		chat.atFirstChunk(() => {
+			manager.appendMessage({ role: "user", content: "LIVE_PROMPT_END", timestamp: Date.now() });
+			chat.startStreaming();
+			state.streamMessage = partial;
+			void events.dispatchSessionEvent({ type: "message_start", message: partial });
+		});
+
+		await chat.helpers.renderInitialMessages({ preserveExistingChat: true });
+		const final = reply("LIVE_REPLY_START LIVE_REPLY_END");
+		state.streamMessage = undefined;
+		manager.appendMessage(final);
+		await events.dispatchSessionEvent({ type: "message_end", message: final });
+
+		expect(chat.passes.map(pass => pass.sync)).toEqual([false, true]);
+		const text = chat.text();
+		expect(count(text, "LIVE_PROMPT_END")).toBe(1);
+		expect(count(text, "LIVE_REPLY_END")).toBe(1);
+		expect(text.indexOf("LIVE_PROMPT_END")).toBeLessThan(text.indexOf("LIVE_REPLY_END"));
+	});
+
 	it("draws the whole history when display.historyReplayMessages is 0", async () => {
 		await initSettings({ "display.historyReplayMessages": 0 });
 		const chat = liveChat(longSession());
@@ -192,6 +226,435 @@ describe("UiHelpers.renderInitialMessages with compacted history inline", () => 
 		expect(chat.passes.map(pass => pass.messages.length)).toEqual([2 * OLD_TURNS + BOUNDED_MESSAGES - 1000]);
 	});
 });
+
+describe("the tool calls of a reply that began while the resume replay built", () => {
+	const BASH: ToolCall = {
+		type: "toolCall",
+		id: "call_live_bash",
+		name: "bash",
+		arguments: { command: "echo LIVE_BASH_COMMAND" },
+	};
+	const READ: ToolCall = {
+		type: "toolCall",
+		id: "call_live_read",
+		name: "read",
+		arguments: { path: "LIVE_READ_PATH.md" },
+	};
+	const ASK: ToolCall = {
+		type: "toolCall",
+		id: "call_live_ask",
+		name: "ask",
+		arguments: {
+			html: '<fieldset><legend>LIVE_ASK_QUESTION</legend><label><input type="radio" name="pick" value="yes"> LIVE_ASK_OPTION</label></fieldset>',
+		},
+	};
+
+	const toolReply = (content: AssistantMessage["content"]) => reply("", { content, stopReason: "toolUse" });
+	const text = (value: string) => ({ type: "text" as const, text: value });
+
+	/**
+	 * A resumed long session whose history replay yields: at its first yield a prompt is saved and its reply
+	 * starts with `partial`, whose cards are drawn into that pass; `during` sends what else happened before the
+	 * saved prompt restarted the pass. Every card drawn is recorded with the pass that drew it.
+	 */
+	async function replayWithReply(partial: AssistantMessage, during?: (live: LiveReply) => void): Promise<LiveReply> {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const events = new EventController(chat.ctx);
+		Object.assign(chat.ctx, { eventController: events });
+		const state = chat.ctx.session.agent.state as { streamMessage?: AgentMessage; isStreaming?: boolean };
+		const cards: DrawnCard[] = [];
+		const drawn = (id: string, tool: PendingTool) => {
+			cards.push({ id, pass: chat.passes.length, staged: chat.ctx.shell.transcript.staged, tool });
+			return tool;
+		};
+		const { presentToolCall, presentReadGroup } = chat.ctx;
+		chat.ctx.presentToolCall = spec => drawn(spec.id, presentToolCall(spec));
+		chat.ctx.presentReadGroup = options => drawn("read group", presentReadGroup(options));
+		const send = (event: AgentSessionEvent) => events.dispatchSessionEvent(event);
+		const live: LiveReply = {
+			chat,
+			cards,
+			send,
+			startReply: message => {
+				state.streamMessage = message;
+				void send({ type: "message_start", message });
+				// The reply's first deltas.
+				void events.runSerialized(() => events.syncAssistantMessage(message));
+			},
+			endReply: async final => {
+				state.streamMessage = undefined;
+				manager.appendMessage(final);
+				await send({ type: "message_end", message: final });
+			},
+			saveResult: async (call, output, details) => {
+				const message: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [text(output)],
+					details,
+					isError: false,
+					timestamp: Date.now(),
+				};
+				manager.appendMessage(message);
+				await send({ type: "message_end", message });
+			},
+			start: call =>
+				send({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments }),
+			end: (call, output, details) =>
+				send({
+					type: "tool_execution_end",
+					toolCallId: call.id,
+					toolName: call.name,
+					result: { content: [text(output)], details },
+					isError: false,
+				}),
+		};
+		chat.atFirstChunk(() => {
+			manager.appendMessage({ role: "user", content: "LIVE_PROMPT_END", timestamp: Date.now() });
+			chat.startStreaming();
+			state.isStreaming = true;
+			live.startReply(partial);
+			during?.(live);
+		});
+		await chat.helpers.renderInitialMessages({ preserveExistingChat: true });
+		return live;
+	}
+
+	/** The passes that drew a card for `id`: the pass number, and whether it was still off-screen. */
+	const drawnFor = (live: LiveReply, id: string) =>
+		live.cards.filter(card => card.id === id).map(card => [card.pass, card.staged ? "staged" : "shown"]);
+
+	function expectOnceInOrder(shown: string, markers: readonly string[]): void {
+		for (const marker of markers) expect({ marker, count: count(shown, marker) }).toEqual({ marker, count: 1 });
+		const positions = markers.map(marker => shown.indexOf(marker));
+		expect(positions).toEqual([...positions].sort((a, b) => a - b));
+	}
+
+	it("draws a call's card once, with its result, when the reply goes on after the replay", async () => {
+		const partial = toolReply([text("LIVE_REPLY_START"), BASH]);
+		const live = await replayWithReply(partial);
+		await live.endReply(partial);
+		await live.start(BASH);
+		await live.end(BASH, "LIVE_BASH_OUTPUT");
+
+		expect(drawnFor(live, BASH.id)[0]).toEqual([1, "staged"]);
+		expectOnceInOrder(live.chat.text(), [
+			"LIVE_PROMPT_END",
+			"LIVE_REPLY_START",
+			"LIVE_BASH_COMMAND",
+			"LIVE_BASH_OUTPUT",
+		]);
+	});
+
+	it("draws a read in a read group once, with its result, when the reply goes on after the replay", async () => {
+		const partial = toolReply([READ]);
+		const live = await replayWithReply(partial);
+		await live.endReply(partial);
+		await live.start(READ);
+		await live.end(READ, "LIVE_READ_OUTPUT");
+
+		expect(drawnFor(live, "read group")[0]).toEqual([1, "staged"]);
+		expectOnceInOrder(live.chat.text(), ["LIVE_PROMPT_END", "LIVE_READ_PATH"]);
+		expect(live.chat.ctx.pendingTools.size).toBe(0);
+	});
+
+	it("draws the reply's text after a call once, below the call's card", async () => {
+		const partial = toolReply([text("LIVE_REPLY_START"), BASH, text("LIVE_AFTER_CALL_START")]);
+		const live = await replayWithReply(partial);
+		const final = toolReply([text("LIVE_REPLY_START"), BASH, text("LIVE_AFTER_CALL_START LIVE_AFTER_CALL_END")]);
+		await live.endReply(final);
+		await live.start(BASH);
+		await live.end(BASH, "LIVE_BASH_OUTPUT");
+
+		expectOnceInOrder(live.chat.text(), [
+			"LIVE_PROMPT_END",
+			"LIVE_REPLY_START",
+			"LIVE_BASH_COMMAND",
+			"LIVE_BASH_OUTPUT",
+			"LIVE_AFTER_CALL_END",
+		]);
+	});
+
+	it("draws the reply's text between two calls once, between their cards", async () => {
+		const next: ToolCall = { ...BASH, id: "call_live_bash_next", arguments: { command: "echo LIVE_NEXT_COMMAND" } };
+		const partial = toolReply([text("LIVE_REPLY_START"), BASH, text("LIVE_BETWEEN_CALLS"), next]);
+		const live = await replayWithReply(partial);
+		await live.endReply(partial);
+		for (const call of [BASH, next]) {
+			await live.start(call);
+			await live.end(call, `${call.id}_OUTPUT`);
+		}
+
+		expectOnceInOrder(live.chat.text(), [
+			"LIVE_PROMPT_END",
+			"LIVE_REPLY_START",
+			"LIVE_BASH_COMMAND",
+			`${BASH.id}_OUTPUT`,
+			"LIVE_BETWEEN_CALLS",
+			"LIVE_NEXT_COMMAND",
+			`${next.id}_OUTPUT`,
+		]);
+	});
+
+	it("routes a running call's progress and result to the card the replay drew when the reply had ended", async () => {
+		const partial = toolReply([text("LIVE_REPLY_START"), BASH]);
+		const live = await replayWithReply(partial, ({ chat, endReply, start }) => {
+			chat.runCalls.add(BASH.id);
+			void endReply(partial);
+			void start(BASH);
+		});
+		const rebuilt = live.cards.at(-1);
+		// The replay drew the call again from the saved reply, and routes its events to that card.
+		expect(drawnFor(live, BASH.id)).toEqual([
+			[1, "staged"],
+			[2, "staged"],
+		]);
+		expect(live.chat.ctx.pendingTools.get(BASH.id)).toBe(rebuilt!.tool);
+
+		await live.send({
+			type: "tool_execution_update",
+			toolCallId: BASH.id,
+			toolName: BASH.name,
+			args: BASH.arguments,
+			partialResult: { content: [text("LIVE_BASH_PROGRESS")] },
+		});
+		expect(count(live.chat.text(), "LIVE_BASH_PROGRESS")).toBe(1);
+		await live.end(BASH, "LIVE_BASH_OUTPUT");
+
+		expect(drawnFor(live, BASH.id)).toHaveLength(2);
+		expectOnceInOrder(live.chat.text(), [
+			"LIVE_PROMPT_END",
+			"LIVE_REPLY_START",
+			"LIVE_BASH_COMMAND",
+			"LIVE_BASH_OUTPUT",
+		]);
+	});
+
+	it("draws a read whose reply had ended and which still ran when the replay committed, with its result", async () => {
+		const partial = toolReply([READ]);
+		const live = await replayWithReply(partial, ({ chat, endReply, start }) => {
+			chat.runCalls.add(READ.id);
+			void endReply(partial);
+			void start(READ);
+		});
+		await live.end(READ, "LIVE_READ_OUTPUT");
+
+		expectOnceInOrder(live.chat.text(), ["LIVE_PROMPT_END", "LIVE_READ_PATH"]);
+	});
+
+	it("draws an `ask` call's form while the reply streams, and its answer once it is answered", async () => {
+		const partial = toolReply([text("LIVE_REPLY_START"), ASK]);
+		const live = await replayWithReply(partial);
+		expectOnceInOrder(live.chat.text(), ["LIVE_PROMPT_END", "LIVE_REPLY_START", "LIVE_ASK_QUESTION"]);
+
+		await live.endReply(partial);
+		await live.start(ASK);
+		await live.end(ASK, "LIVE_ASK_RESULT", {
+			answers: [{ name: "pick", question: "LIVE_ASK_QUESTION", answer: "LIVE_ASK_ANSWER" }],
+		});
+
+		expect(drawnFor(live, ASK.id)[0]).toEqual([1, "staged"]);
+		expectOnceInOrder(live.chat.text(), ["LIVE_PROMPT_END", "LIVE_REPLY_START", "LIVE_ASK_ANSWER"]);
+	});
+
+	it("draws the reply that follows an `ask` answered while the replay built", async () => {
+		const partial = toolReply([text("LIVE_REPLY_START"), ASK]);
+		const details = { answers: [{ name: "pick", question: "LIVE_ASK_QUESTION", answer: "LIVE_ASK_ANSWER" }] };
+		const after = reply("LIVE_AFTER_ASK_START");
+		const live = await replayWithReply(partial, ({ endReply, start, end, saveResult, startReply }) => {
+			void endReply(partial);
+			void start(ASK);
+			void end(ASK, "LIVE_ASK_RESULT", details);
+			void saveResult(ASK, "LIVE_ASK_RESULT", details);
+			startReply(after);
+		});
+		await live.endReply(reply("LIVE_AFTER_ASK_START LIVE_AFTER_ASK_END"));
+
+		expectOnceInOrder(live.chat.text(), [
+			"LIVE_PROMPT_END",
+			"LIVE_REPLY_START",
+			"LIVE_ASK_ANSWER",
+			"LIVE_AFTER_ASK_END",
+		]);
+	});
+
+	it("draws a call that finished while the reply streamed and the replay built, with its result", async () => {
+		const partial = toolReply([text("LIVE_REPLY_START"), BASH]);
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: BASH.id,
+			toolName: BASH.name,
+			content: [text("LIVE_BASH_OUTPUT")],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		// A provider that runs the call itself returns its result while the reply still streams.
+		const live = await replayWithReply(partial, ({ chat, start, end }) => {
+			Object.assign(chat.ctx.session.agent, { getPendingToolResults: () => [result] });
+			void start(BASH);
+			void end(BASH, "LIVE_BASH_OUTPUT");
+		});
+		await live.endReply(partial);
+
+		expectOnceInOrder(live.chat.text(), [
+			"LIVE_PROMPT_END",
+			"LIVE_REPLY_START",
+			"LIVE_BASH_COMMAND",
+			"LIVE_BASH_OUTPUT",
+		]);
+		expect(live.chat.ctx.pendingTools.size).toBe(0);
+	});
+});
+
+describe("a reply whose events waited in the event queue while the resume replay committed", () => {
+	const CALL: ToolCall = {
+		type: "toolCall",
+		id: "call_queued_bash",
+		name: "bash",
+		arguments: { command: "echo QUEUED_COMMAND" },
+	};
+	const text = (value: string) => ({ type: "text" as const, text: value });
+	const RESULT: ToolResultMessage = {
+		role: "toolResult",
+		toolCallId: CALL.id,
+		toolName: CALL.name,
+		content: [text("QUEUED_OUTPUT")],
+		details: undefined,
+		isError: false,
+		timestamp: Date.now(),
+	};
+
+	/** A resumed session whose event queue `hold` keeps busy until `release`. */
+	function queuedReply() {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const events = new EventController(chat.ctx);
+		Object.assign(chat.ctx, { eventController: events });
+		const state = chat.ctx.session.agent.state as { streamMessage?: AgentMessage; isStreaming?: boolean };
+		const queue = Promise.withResolvers<void>();
+		const send = (event: AgentSessionEvent) => events.dispatchSessionEvent(event);
+		return {
+			manager,
+			chat,
+			events,
+			prompt: () => {
+				manager.appendMessage({ role: "user", content: "QUEUED_PROMPT", timestamp: Date.now() });
+				chat.startStreaming();
+				state.isStreaming = true;
+			},
+			hold: () => void events.runSerialized(() => queue.promise),
+			release: () => queue.resolve(),
+			start: (message: AssistantMessage) => {
+				state.streamMessage = message;
+				return send({ type: "message_start", message });
+			},
+			update: (message: AssistantMessage) => {
+				state.streamMessage = message;
+				return send({
+					type: "message_update",
+					message,
+					assistantMessageEvent: {
+						type: "toolcall_end",
+						contentIndex: message.content.indexOf(CALL),
+						toolCall: CALL,
+						partial: message,
+					},
+				});
+			},
+			end: (message: AssistantMessage) => {
+				state.streamMessage = undefined;
+				manager.appendMessage(message);
+				return send({ type: "message_end", message });
+			},
+			toolStart: () =>
+				send({ type: "tool_execution_start", toolCallId: CALL.id, toolName: CALL.name, args: CALL.arguments }),
+			toolEnd: () =>
+				send({
+					type: "tool_execution_end",
+					toolCallId: CALL.id,
+					toolName: CALL.name,
+					result: RESULT,
+					isError: false,
+				}),
+		};
+	}
+
+	it("draws a call's card once, with its result, when the reply started after the commit behind a busy queue", async () => {
+		const live = queuedReply();
+		live.chat.atFirstChunk(() => {
+			live.prompt();
+			live.hold();
+		});
+		await live.chat.helpers.renderInitialMessages({ preserveExistingChat: true });
+		expect(live.chat.passes.map(pass => pass.sync)).toEqual([false, true]);
+		expect(live.chat.ctx.streaming).toBeUndefined();
+		live.events.watchRequests(live.chat.ctx.session);
+		live.chat.ctx.session.requests.begin({ provider: "anthropic", id: "fixture-model" } as Model);
+		const first = reply("", { content: [], stopReason: "toolUse" });
+		const partial = reply("", {
+			content: [text("QUEUED_REPLY"), CALL],
+			stopReason: "toolUse",
+			timestamp: first.timestamp,
+		});
+		// The reply starts and streams its call while the restore still waits in the queue.
+		const started = live.start(first);
+		void live.update(partial);
+		live.release();
+		await started;
+		await live.update(partial);
+		await live.events.runSerialized(async () => {});
+		live.chat.ctx.session.requests.finish(partial);
+		await live.end(partial);
+		await live.toolStart();
+		await live.toolEnd();
+		const shown = live.chat.text();
+		expect(count(shown, "QUEUED_REPLY")).toBe(1);
+		expect(count(shown, "QUEUED_COMMAND")).toBe(1);
+		expect(count(shown, "QUEUED_OUTPUT")).toBe(1);
+	});
+
+	it("draws the final reply saved after the commit, before the queued restore ran", async () => {
+		const live = queuedReply();
+		const partial = reply("QUEUED_PARTIAL");
+		live.chat.atFirstChunk(() => {
+			live.prompt();
+			void live.start(partial);
+			live.hold();
+		});
+		await live.chat.helpers.renderInitialMessages({ preserveExistingChat: true });
+		expect(live.chat.passes.map(pass => pass.sync)).toEqual([false, true]);
+		expect(live.chat.ctx.streaming?.block.node.disposed).toBe(true);
+		const final = reply("QUEUED_FINAL", { timestamp: partial.timestamp });
+		const ended = live.end(final);
+		live.release();
+		await ended;
+		expect(live.manager.getEntries().some(entry => entry.type === "message" && entry.message === final)).toBe(true);
+		expect(count(live.chat.text(), "QUEUED_FINAL")).toBe(1);
+	});
+});
+
+interface DrawnCard {
+	readonly id: string;
+	readonly pass: number;
+	readonly staged: boolean;
+	readonly tool: PendingTool;
+}
+
+interface LiveReply {
+	readonly chat: ReturnType<typeof liveChat>;
+	readonly cards: readonly DrawnCard[];
+	readonly send: (event: AgentSessionEvent) => Promise<void>;
+	/** A reply starts streaming: its `message_start` and its first deltas. */
+	readonly startReply: (partial: AssistantMessage) => void;
+	/** The reply is saved and its `message_end` sent. */
+	readonly endReply: (final: AssistantMessage) => Promise<void>;
+	/** A call's result is saved and its `message_end` sent. */
+	readonly saveResult: (call: ToolCall, output: string, details?: unknown) => Promise<void>;
+	readonly start: (call: ToolCall) => Promise<void>;
+	readonly end: (call: ToolCall, output: string, details?: unknown) => Promise<void>;
+}
 
 describe("UiHelpers with a bounded transcript window", () => {
 	/** Four turns, a compaction keeping the last of them, two turns after it. */
