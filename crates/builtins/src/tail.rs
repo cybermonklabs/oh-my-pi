@@ -1269,7 +1269,7 @@ mod chunks {
 				} else {
 					*chunk = LinesChunk::new(self.delimiter);
 				}
-				check_held(held, limit)?;
+				check_held(held.max(BUFFER_SIZE as u64), limit)?;
 			}
 	
 			if self.chunks.is_empty() {
