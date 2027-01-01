@@ -1277,7 +1277,7 @@ mod read {
 			rest = next;
 			taken = taken.saturating_add(scan.cost(chunk));
 			held::check_limit(taken.saturating_add(bytes.len()), limit)?;
-			parser.set_buf(chunk, !rest.is_empty());
+			parser.set_buf(chunk, chunk.len() == 4096 || !rest.is_empty());
 			while let Some(v) = parser.next(chunk) {
 				vals.push(v.map_err(invalid_data)?);
 			}
