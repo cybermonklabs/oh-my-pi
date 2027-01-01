@@ -630,6 +630,15 @@ const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent"
 export function isTestOnRealAgentDir(): boolean {
 	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
 }
+
+/**
+ * True in a process Bun's test runner runs test files in ({@link isBunTestRunner}) that is still on
+ * the developer's real agent dir. Unlike {@link isTestOnRealAgentDir}, no environment variable alone
+ * makes it true: a program a person runs with `PI_TEST_RUNTIME=1` is still theirs.
+ */
+export function isTestRunnerOnRealAgentDir(): boolean {
+	return isBunTestRunner() && dirs.agentDir === DEFAULT_AGENT_DIR;
+}
 /**
  * Snapshot of `PI_CODING_AGENT_DIR` from before the first named-profile
  * activation. Reset paths restore this value (or its absence) instead of
