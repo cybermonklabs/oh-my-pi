@@ -18,6 +18,7 @@ import {
 import {
 	CompactionCancelledError,
 	generateHandoffFromContext,
+	HandoffLengthError,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
@@ -30,7 +31,7 @@ import type { Settings } from "../../config/settings";
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
-import { journalCompletion } from "../model-usage-journal";
+import { type CompletionJournal, journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
 import { completeSideRequest, type ProviderSilence } from "./provider-silence";
 
@@ -97,6 +98,32 @@ export interface SessionHandoffHost {
 	): { context: Context; options: SimpleStreamOptions };
 	/** See `AgentSession.releaseSideSession`. */
 	releaseSideSession(sessionId: string): void;
+	/** See `AgentSession.emitNotice`. */
+	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+}
+
+/** What both tries of one handoff share. */
+interface HandoffRequest {
+	model: Model;
+	/** {@link cancelSignal} and the handoff deadline. */
+	signal: AbortSignal;
+	cancelSignal: AbortSignal;
+	messages?: readonly AgentMessage[];
+	onAttempt?: (message: AssistantMessage) => void;
+	silence?: ProviderSilence;
+	journal: CompletionJournal | undefined;
+}
+
+/**
+ * Focus of the one retry after a handoff document reached its output limit: the caller's focus, and a
+ * document under half that limit.
+ */
+function shorterHandoffFocus(customInstructions: string | undefined, maxTokens: number): string {
+	const shorter =
+		`Your previous handoff document reached its ${maxTokens}-token output limit and was lost. ` +
+		`Write a much shorter one, under ${Math.floor(maxTokens / 2)} tokens: keep the goal, constraints, open work, ` +
+		"decisions, file paths and commands; give finished work one line each, and quote no long output or code.";
+	return customInstructions ? `${customInstructions}\n\n${shorter}` : shorter;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -137,75 +164,34 @@ export class SessionHandoff {
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		try {
 			throwIfHandoffAborted(cancelSignal);
-
-			const cacheSessionId = this.#host.sessionId();
-			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const handoffPrompt: AgentMessage = {
-				role: "user",
-				content: [{ type: "text", text: handoffPromptText }],
-				attribution: "agent",
-				timestamp: Date.now(),
-			};
-			markSideRequestStart(handoffPrompt);
-			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
 			});
-			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
-			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
-			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
-			// more turn over the same prefix.
-			const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
-			// The id main turns send, which a host may set apart from the session's own.
-			const liveSessionId =
-				betweenTurns && onActiveModel && assignedHandoffSession(model) === "live"
-					? this.#host.agent.sessionId
-					: undefined;
-			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
-			const handoffRequest = this.#host.prepareConversationRequest(
-				model,
-				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
-				this.#host.sideRequestOptions(model, requestSessionId, {
-					// Never a main turn, even on the live session: it must not advance the conversation's controls.
-					cursorRole: "fork",
-					preferWebsockets: false,
-					initiatorOverride: "agent",
-					signal,
-				}),
-			);
-			throwIfHandoffAborted(cancelSignal);
+			const request: HandoffRequest = { model, signal, cancelSignal, messages, onAttempt, silence, journal };
 			let handoffText: string;
 			try {
-				handoffText = await generateHandoffFromContext(
-					obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context),
-					model,
-					{
-						streamOptions: handoffRequest.options,
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSideRequest(
-								this.#host.sideStreamFn,
-								requestModel,
-								requestContext,
-								requestOptions,
-								silence,
-							);
-							journal?.(message);
-							onAttempt?.(message);
-							return message;
-						},
-						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-						thinkingLevel: this.#host.thinkingLevel(),
-						// One more turn over the live conversation: keep its reasoning.
-						conversationShaped: onActiveModel,
-						liveSession: liveSessionId !== undefined,
-						retry: silence?.retryOptions(),
-					},
+				handoffText = await this.#requestDocument(customInstructions, request, betweenTurns === true);
+			} catch (error) {
+				if (!(error instanceof HandoffLengthError)) throw error;
+				throwIfHandoffAborted(cancelSignal);
+				throwIfHandoffTimedOut(deadline, timeoutSeconds);
+				// Once, as `/compact handoff <focus>` would: the same document, asked for well inside the limit it
+				// reached. Never on the live session, which may already hold the first try.
+				logger.warn("Handoff document reached its output limit; asking once more for a shorter one", {
+					maxTokens: error.maxTokens,
+					autoTriggered: autoTriggered ?? false,
+				});
+				this.#host.emitNotice(
+					"warning",
+					`The handoff document reached its ${error.maxTokens}-token output limit; asking once more for a shorter one.`,
+					"compaction",
 				);
-			} finally {
-				// The live session belongs to the conversation: releasing it could delete the host's copy.
-				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
+				handoffText = await this.#requestDocument(
+					shorterHandoffFocus(customInstructions, error.maxTokens),
+					request,
+					false,
+				);
 			}
 
 			throwIfHandoffAborted(cancelSignal);
@@ -217,7 +203,7 @@ export class SessionHandoff {
 					: undefined;
 			if (failure) {
 				logger.warn(`Handoff generation produced ${failure}`, {
-					providerSessionId: cacheSessionId,
+					providerSessionId: this.#host.sessionId(),
 					autoTriggered: autoTriggered ?? false,
 				});
 				if (autoTriggered) {
@@ -249,6 +235,81 @@ export class SessionHandoff {
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			throw error;
+		}
+	}
+
+	/**
+	 * One handoff request over the conversation, built as a live turn is. `mayUseLive`: a model whose
+	 * `handoff-session` is "live" may take it on the conversation's own provider session.
+	 */
+	async #requestDocument(
+		customInstructions: string | undefined,
+		{ model, signal, cancelSignal, messages, onAttempt, silence, journal }: HandoffRequest,
+		mayUseLive: boolean,
+	): Promise<string> {
+		const cacheSessionId = this.#host.sessionId();
+		const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+		const handoffPrompt: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: handoffPromptText }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		markSideRequestStart(handoffPrompt);
+		const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
+		const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
+		if (!apiKey) throw new Error(`No API key for ${model.provider}`);
+		const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
+		// The live system prompt and request shaping, as the main turn sends them: the handoff is one
+		// more turn over the same prefix.
+		const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
+		// The id main turns send, which a host may set apart from the session's own.
+		const liveSessionId =
+			mayUseLive && onActiveModel && assignedHandoffSession(model) === "live"
+				? this.#host.agent.sessionId
+				: undefined;
+		const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
+		const handoffRequest = this.#host.prepareConversationRequest(
+			model,
+			await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
+			this.#host.sideRequestOptions(model, requestSessionId, {
+				// Never a main turn, even on the live session: it must not advance the conversation's controls.
+				cursorRole: "fork",
+				preferWebsockets: false,
+				initiatorOverride: "agent",
+				signal,
+			}),
+		);
+		throwIfHandoffAborted(cancelSignal);
+		try {
+			return await generateHandoffFromContext(
+				obfuscateProviderContext(this.#host.obfuscator(), handoffRequest.context),
+				model,
+				{
+					streamOptions: handoffRequest.options,
+					completeImpl: async (requestModel, requestContext, requestOptions) => {
+						const message = await completeSideRequest(
+							this.#host.sideStreamFn,
+							requestModel,
+							requestContext,
+							requestOptions,
+							silence,
+						);
+						journal?.(message);
+						onAttempt?.(message);
+						return message;
+					},
+					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
+					thinkingLevel: this.#host.thinkingLevel(),
+					// One more turn over the live conversation: keep its reasoning.
+					conversationShaped: onActiveModel,
+					liveSession: liveSessionId !== undefined,
+					retry: silence?.retryOptions(),
+				},
+			);
+		} finally {
+			// The live session belongs to the conversation: releasing it could delete the host's copy.
+			if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
 		}
 	}
 }

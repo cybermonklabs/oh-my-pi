@@ -10,6 +10,8 @@
  * sentinel makes classification source-agnostic and refactor-stable.
  */
 
+import { incompleteOutputError } from "./utils";
+
 export class CompactionCancelledError extends Error {
 	override readonly name = "CompactionCancelledError" as const;
 
@@ -51,6 +53,18 @@ export class NativeCompactionError extends Error {
  */
 export class ManualCompactionNoOpError extends Error {
 	override readonly name = "ManualCompactionNoOpError" as const;
+}
+
+/**
+ * A handoff document ran into its output limit (`stopReason: "length"`); its partial text is never used.
+ * `maxTokens` is the limit it reached, so a caller can ask once more for a document well inside it.
+ */
+export class HandoffLengthError extends Error {
+	override readonly name = "HandoffLengthError" as const;
+
+	constructor(readonly maxTokens: number) {
+		super(incompleteOutputError("Handoff generation failed"));
+	}
 }
 
 /**

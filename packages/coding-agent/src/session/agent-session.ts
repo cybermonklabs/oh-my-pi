@@ -5475,6 +5475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prepareConversationRequest: (model, context, options) =>
 				this.prepareConversationRequest(model, context, options),
 			releaseSideSession: sessionId => this.releaseSideSession(sessionId),
+			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 

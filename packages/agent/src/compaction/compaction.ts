@@ -76,7 +76,7 @@ import {
 	withCompactionV2TrimmedInput,
 } from "./compaction-v2-streaming";
 import type { CompactionEntry, SessionEntry } from "./entries";
-import { NativeCompactionError } from "./errors";
+import { HandoffLengthError, NativeCompactionError } from "./errors";
 import {
 	type ConvertToLlm,
 	createCompactionSummaryMessage,
@@ -1353,13 +1353,14 @@ export async function generateHandoffFromContext(
 	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
 	// `none` keeps the model from calling them.
 	const toolFreeTurn = isAnthropicMessagesModel(model);
+	const maxTokens = handoffMaxTokens(model, context, tokenizer);
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document, but far above any real one: without an explicit cap a
 		// local server falls back to its own (possibly unlimited) output limit, so a
 		// runaway stream never ends and maintenance never reaches its next method.
-		// Hitting the cap ends with `stopReason: "length"`, rejected below.
-		maxTokens: handoffMaxTokens(model, context, tokenizer),
+		// Hitting the cap ends with `stopReason: "length"`, rejected below with the cap it reached.
+		maxTokens,
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
 		toolChoice: "none",
 		toolFreeTurn,
@@ -1411,7 +1412,7 @@ export async function generateHandoffFromContext(
 		throw createSummarizationError("Handoff generation failed", response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Handoff generation failed"));
+		throw new HandoffLengthError(maxTokens);
 	}
 
 	return joinTextContent(response.content);

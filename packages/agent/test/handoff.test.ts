@@ -6,6 +6,7 @@ import {
 	defaultConvertToLlm,
 	generateHandoff,
 	generateHandoffFromContext,
+	HandoffLengthError,
 	MAX_HANDOFF_TOKENS,
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -359,8 +360,10 @@ describe("handoff helpers", () => {
 		expect(options.maxTokens).toBe(Math.min(model.maxTokens!, MAX_HANDOFF_TOKENS));
 	});
 
-	test("generateHandoffFromContext rejects output cut off at the length limit without retrying", async () => {
-		const completeImpl = vi.fn(async () => reply("## Next Steps\nContinue by", "length"));
+	test("generateHandoffFromContext rejects output cut off at the length limit without retrying, naming the limit", async () => {
+		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, _options: { maxTokens?: number }) =>
+			reply("## Next Steps\nContinue by", "length"),
+		);
 		const promise = generateHandoffFromContext(handoffContext(), model, {
 			streamOptions: { apiKey: "test-key" },
 			completeImpl,
@@ -368,6 +371,9 @@ describe("handoff helpers", () => {
 		await expect(promise).rejects.toThrow(
 			"Handoff generation failed: model output ended incomplete (stopReason: length)",
 		);
+		const error = await promise.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(HandoffLengthError);
+		expect((error as HandoffLengthError).maxTokens).toBe(completeImpl.mock.calls[0]![2].maxTokens!);
 		expect(completeImpl).toHaveBeenCalledTimes(1);
 	});
 });
