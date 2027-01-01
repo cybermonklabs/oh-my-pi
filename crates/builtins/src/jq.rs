@@ -1987,7 +1987,7 @@ mod read {
 					self.cost.set(self.cost.get().saturating_sub(part.cost));
 				}
 			}
-			self.add(array, sum.size);
+			let _ = array;
 		}
 
 		/// What the record of the array whose allocation is at `at` takes, if
