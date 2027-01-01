@@ -2480,7 +2480,7 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			None => (a.as_slice(), None),
 		};
 		if !modname_ok(name, wide) {
-			ctx.usage(format!("invalid module name `{}'", nice(name, cs)));
+			ctx.usage(format!("invalid module name `{}'", name.as_bstr()));
 			ret = 1;
 			break;
 		}
