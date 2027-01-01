@@ -24,6 +24,7 @@ import type {
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
+import { killAgent } from "../async/job-control";
 import { modelPresetsState } from "../config/model-presets";
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
@@ -1688,15 +1689,11 @@ export class CollabHost {
 				break;
 			}
 			case "kill": {
-				const kill = async () => {
-					if (!ref || !this.#guestTrafficAllowed()) return;
-					if (ref.status === "running" && ref.session) {
-						await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
-					}
-					if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-					await AgentLifecycleManager.global().release(agentId, ref, { tombstone: true });
-				};
-				kill().catch(fail);
+				if (!ref || !this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
+				// The kill detaches the agent and marks it aborted in its first step; the close goes on behind it.
+				void killAgent(AgentLifecycleManager.global(), ref, USER_INTERRUPT_LABEL).then(close => {
+					if (close.state === "failed") fail(close.error);
+				});
 				break;
 			}
 			case "revive":

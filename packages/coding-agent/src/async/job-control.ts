@@ -4,7 +4,7 @@
  * running-agents roster for activity with no job entry.
  */
 
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { raceJobSettlement } from "./auto-background";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
@@ -18,9 +18,6 @@ import {
 	type EvictedJob,
 } from "./job-manager";
 
-import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
-import type { AgentRef } from "../registry/agent-registry";
-import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
 import type { StructuredSubagentOutput } from "../task/task-details";
@@ -863,20 +860,35 @@ export type AgentKillClose = (
 /** Longest argument preview of a still-running tool call in a kill's answer. */
 const RUNNING_TOOL_PREVIEW_CHARS = 160;
 
+/** What a kill reads of the session of the agent it stops. */
+export interface KillableSession {
+	abort(options: { reason: InterruptReason }): Promise<void>;
+	readonly agent?: {
+		readonly state: { readonly messages: readonly AgentMessage[]; readonly pendingToolCalls?: ReadonlySet<string> };
+	};
+}
+
+/** What a kill reads of the agent it stops: a registry ref, or the agent hub's view of one. */
+export interface KillableAgent {
+	readonly id: string;
+	readonly status: string;
+	readonly session: KillableSession | null;
+}
+
 /**
- * Kill agent `ref` for good: abort its turn with `reason` and release it as an `aborted` tombstone (see
- * {@link AgentLifecycleApi.release}). Both start in this call's first step, with no await between them: the abort
- * labels the turn it stops, and the release detaches the session and publishes `aborted` before the caller's next
- * step, so no queued message, wake or end of the agent's run starts it again. Neither waits for the other.
+ * Kill agent `ref` for good: abort its turn with `reason` and release it as an `aborted` tombstone (the agent
+ * lifecycle's `release` with `tombstone: true`). Both start in this call's first step, with no await between them: the
+ * abort labels the turn it stops, and the release detaches the session and publishes `aborted` before the caller's
+ * next step, so no queued message, wake or end of the agent's run starts it again. Neither waits for the other.
  *
  * Answers once the agent has closed, or at `deadlineAt` (default: {@link AGENT_KILL_ANSWER_MS} from now) or when
  * `signal` aborts, with the close still going on: a tool that ignores the abort, or the last transcript write, then
  * ends behind the answer, and a failure of the close is logged. `failed` means the abort or the tombstone's write
  * failed; the session is detached and disposed either way.
  */
-export function killAgent(
-	lifecycle: Pick<AgentLifecycleApi, "release">,
-	ref: AgentRef,
+export function killAgent<T extends KillableAgent>(
+	lifecycle: { release(id: string, expected: NoInfer<T>, options: { tombstone: true }): Promise<boolean> },
+	ref: T,
 	reason: InterruptReason,
 	options: { deadlineAt?: number; signal?: AbortSignal } = {},
 ): Promise<AgentKillClose> {
@@ -895,7 +907,7 @@ export function killAgent(
 async function answerAgentKill(
 	closing: Promise<boolean>,
 	id: string,
-	session: AgentSessionHandle | null,
+	session: KillableSession | null,
 	options: { deadlineAt?: number; signal?: AbortSignal },
 ): Promise<AgentKillClose> {
 	const deadlineAt = options.deadlineAt ?? Date.now() + AGENT_KILL_ANSWER_MS;
@@ -914,9 +926,11 @@ async function answerAgentKill(
 }
 
 /** The tool calls `session` has dispatched and not finished, as `name {arguments}`. */
-function runningToolCalls(session: AgentSessionHandle): string[] {
-	const { pendingToolCalls, messages } = session.agent.state;
-	if (pendingToolCalls.size === 0) return [];
+function runningToolCalls(session: KillableSession): string[] {
+	const state = session.agent?.state;
+	const pendingToolCalls = state?.pendingToolCalls;
+	if (!state || !pendingToolCalls?.size) return [];
+	const messages = state.messages;
 	const named = new Map<string, string>();
 	// Tools run after their assistant message ends: the pending calls are in the newest assistant turns.
 	for (let i = messages.length - 1; i >= 0 && named.size < pendingToolCalls.size; i--) {

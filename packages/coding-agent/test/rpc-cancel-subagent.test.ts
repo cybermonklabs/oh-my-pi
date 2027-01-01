@@ -111,6 +111,9 @@ describe("handleRpcCancelSubagent", () => {
 		let acceptedDuringAbort: boolean | undefined;
 		registerLiveAgent("SubagentA", ownSessionFile, {
 			abort: async () => {
+				// The kill starts the abort first, so that it labels the stopped turn, and releases in the same step: a
+				// result comes back to be accepted while the abort settles, after that step.
+				await Promise.resolve();
 				acceptedDuringAbort = AgentRegistry.global().markResultAccepted("SubagentA");
 			},
 		});
@@ -119,6 +122,19 @@ describe("handleRpcCancelSubagent", () => {
 
 		expect(acceptedDuringAbort).toBe(false);
 		expect(AgentRegistry.global().get("SubagentA")?.status).toBe("aborted");
+	});
+
+	test("answers while the subagent's abort does not end, with the subagent already detached and aborted", async () => {
+		emitLifecycle("SubagentA", "started");
+		// A tool that ignores the abort holds it until the tool ends by itself.
+		const held = Promise.withResolvers<void>();
+		registerLiveAgent("SubagentA", ownSessionFile, { abort: () => held.promise });
+		try {
+			await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(true);
+			expect(AgentRegistry.global().get("SubagentA")).toMatchObject({ status: "aborted", session: null });
+		} finally {
+			held.resolve();
+		}
 	});
 
 	test("reports a failed tombstone write as an error while the abort is still settling", async () => {
