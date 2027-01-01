@@ -301,10 +301,11 @@ describe("the sweep of expired lease rows", () => {
 						releases.push(await store.acquireSessionClaim?.(own.id, own.file));
 						stores.push({ sent, lost: () => store.sessionClaimLost?.(own.id) });
 					}
-					/** Six heartbeats more of each store: an attempt to sweep that one of them starts is then over. */
+					/** Six heartbeats more of each store: an attempt to sweep that one of them starts is then over. A heartbeat is
+					 *  a statement of its own, or part of one query that holds its whole transaction. */
 					const sixBeats = async () => {
 						const beats = ({ sent }: { sent: SentStatement[] }) =>
-							sent.filter(({ sql }) => /^UPDATE \S+ SET heartbeat_at = /.test(sql)).length;
+							sent.filter(({ sql }) => /(?:^|; )UPDATE \S+ SET heartbeat_at = /.test(sql)).length;
 						const before = stores.map(beats);
 						await until(() => stores.every((each, n) => beats(each) >= before[n] + 6), 20_000, {
 							what: "six heartbeats of each store",
