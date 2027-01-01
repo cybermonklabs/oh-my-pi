@@ -1750,13 +1750,6 @@ interface ReceiptQueries {
  */
 export function pgReceiptDeleteText(receipts: string, ids: readonly string[]): string {
 	if (ids.length === 0) throw new Error("SqlSessionStorage: a receipt delete names no id");
-	for (const id of ids) {
-		if (!REQUEST_ID_RE.test(id)) {
-			throw new Error(
-				`SqlSessionStorage: a released receipt id must be 32 lower-case hex digits (got ${JSON.stringify(id)})`,
-			);
-		}
-	}
 	return `DELETE FROM ${receipts} WHERE request_id IN (${ids.map(id => `'${id}'`).join(", ")})`;
 }
 /** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
