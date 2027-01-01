@@ -156,7 +156,7 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		expect(t.extensionRunner.emitSessionStop).not.toHaveBeenCalled();
 
 		await drain();
-		await t.stop();
+		await t.session.waitForIdle();
 		expect(t.extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
 	});
 });

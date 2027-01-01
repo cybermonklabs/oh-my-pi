@@ -134,7 +134,10 @@ export interface SessionShutdownEvent {
 	reason?: "shutdown" | "reload";
 }
 
-/** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */
+/**
+ * Fired once at each end of a main-agent run that no abort, session change or shutdown caused; handlers may request one
+ * continuation turn, which an end that cannot continue (a successful `yield`, for example) does not start.
+ */
 export interface SessionStopEvent {
 	type: "session_stop";
 	messages: AgentMessage[];
