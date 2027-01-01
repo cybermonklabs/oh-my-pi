@@ -3010,17 +3010,34 @@ pub struct DrainState {
 	/// The drain is not this op's to go on with: it ends without a read
 	/// or a cut ([`crate::bash::fd::Resume::Leave`]).
 	pub left:  bool,
+	/// A terminal's deadline for this phase of its drain
+	/// ([`super::probe::TERMINAL_DRAIN_NS`], then
+	/// [`super::probe::TERMINAL_AFTER_FLUSH_NS`]). Imaged as the time left
+	/// ([`Drain::left_ns`]): a restored drain keeps it.
+	pub at:    Option<crate::bash::host::Deadline>,
+	/// The timer of `at`. Not imaged: made again from `at`.
+	pub bound: Option<Box<dyn crate::bash::host::Timer>>,
+	/// The refusal made this drain and it has not run yet: a terminal read
+	/// with no line end flushes the terminal as it starts. Not imaged: a
+	/// restored drain started before its image.
+	pub fresh: bool,
 }
 
 impl DrainState {
-	/// A drain that starts in this op.
-	pub const fn new(drain: Drain) -> Self {
-		Self { drain, hold: None, from: None, left: false }
+	/// The drain of a line just refused.
+	pub fn new(drain: Drain) -> Self {
+		Self { drain, hold: None, from: None, left: false, at: None, bound: None, fresh: true }
 	}
 
-	/// A drain restored from an image, which kept `from` of its hold.
-	pub const fn restored(drain: Drain, from: crate::bash::fd::HoldImage) -> Self {
-		Self { drain, hold: None, from: Some(from), left: false }
+	/// A drain restored from an image at host time `now`, which kept `from`
+	/// of its hold: its terminal deadline is what the image left of it,
+	/// from `now`.
+	pub fn restored(mut drain: Drain, from: crate::bash::fd::HoldImage, now: u64) -> Self {
+		let at = drain
+			.left_ns
+			.take()
+			.map(|left| crate::bash::host::Deadline(now.saturating_add(left)));
+		Self { drain, hold: None, from: Some(from), left: false, at, bound: None, fresh: false }
 	}
 
 	/// Resolve a restored drain, with `fd` the stream it reads now: it goes
@@ -3052,16 +3069,25 @@ impl DrainState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
 	/// What ends the line.
-	pub end:       LineEnd,
+	pub end:          LineEnd,
 	/// A backslash that escapes `end` continues the line
 	/// ([`OnLimit::DrainContinued`]).
-	pub continued: bool,
+	pub continued:    bool,
 	/// The last byte dropped is a backslash that escapes the next byte.
-	pub escaped:   bool,
+	pub escaped:      bool,
 	/// How many bytes of a multibyte `end` the last bytes dropped are, the
 	/// first of them not escaped: `end` read across two reads, or begun
 	/// before the limit, ends the line where its last byte comes.
-	pub matched:   u8,
+	pub matched:      u8,
+	/// A terminal's drain flushed the terminal: what it held unread is
+	/// discarded, and the refusal says so ([`super::probe::drain`]).
+	pub flushed:      bool,
+	/// A flush of the terminal failed: what it held is still there, and the
+	/// refusal says so.
+	pub flush_failed: bool,
+	/// In an image: what was left of the terminal's deadline for this phase
+	/// ([`DrainState::at`]) when the image was made. `None` otherwise.
+	pub left_ns:      Option<u64>,
 }
 
 impl Drain {

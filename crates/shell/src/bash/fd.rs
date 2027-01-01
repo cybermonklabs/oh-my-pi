@@ -145,8 +145,9 @@ static DRAINING: Mutex<Vec<Draining>> = Mutex::new(Vec::new());
 
 /// One drain of [`DRAINING`].
 struct Draining {
-	/// The stream it reads.
-	key:    StreamKey,
+	/// The stream it reads; `None` for a terminal, which no process waits
+	/// for ([`FdRef::drain_running`]).
+	key:    Option<StreamKey>,
 	/// The hold that owns it ([`DrainHold::id`]).
 	hold:   u64,
 	/// The drain is in an image, and its shell has not stepped since
@@ -261,8 +262,16 @@ static ANY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// How long a [`REFUSED`] entry holds.
 #[derive(Clone)]
 enum Liveness {
-	/// For the life of the process: a host pipe, socket or FIFO.
-	Process,
+	/// A host pipe, socket or FIFO: while a descriptor of it is open
+	/// somewhere. The pin ([`crate::sys::pin_inode`], on Linux an `O_PATH`
+	/// open, which neither reads nor writes) keeps its inode allocated, so no
+	/// new file (a FIFO made again at the same path, a new pipe) takes its
+	/// number and reads as refused; at each cut the entries whose stream no
+	/// process holds open any more go, with their pins
+	/// ([`crate::sys::streams_in_use`]). Without a pin (no `O_PATH` open:
+	/// macOS, Windows, a Linux without `/proc`, or no descriptor left) the
+	/// entry holds for the life of the process and holds no descriptor.
+	Process(Option<Arc<std::fs::File>>),
 	/// While the engine object lives (its shared state, or the fd object
 	/// itself): its address is reused once it is freed.
 	Object(std::sync::Weak<dyn std::any::Any + Send + Sync>),
@@ -271,10 +280,36 @@ enum Liveness {
 impl Liveness {
 	fn alive(&self) -> bool {
 		match self {
-			Self::Process => true,
+			Self::Process(_) => true,
 			Self::Object(w) => w.strong_count() > 0,
 		}
 	}
+}
+
+/// Drop the entries of `refused` whose pinned stream no process holds
+/// open any more: nothing can read it again, and its pin only takes a
+/// descriptor. Only pinned entries are asked; when the processes cannot be
+/// listed, every entry stays.
+fn reclaim(refused: &mut Vec<(StreamKey, Liveness)>) {
+	let pins: Vec<&std::fs::File> = refused
+		.iter()
+		.filter_map(|(_, l)| match l {
+			Liveness::Process(Some(pin)) => Some(&**pin),
+			_ => None,
+		})
+		.collect();
+	if pins.is_empty() {
+		return;
+	}
+	let Some(open) = crate::sys::streams_in_use(&pins) else {
+		return;
+	};
+	refused.retain(|(key, l)| match (key, l) {
+		(StreamKey::Host { dev, ino, .. }, Liveness::Process(Some(_))) => {
+			open.contains(&(*dev, *ino))
+		},
+		_ => true,
+	});
 }
 
 /// A drain in progress on one stream: the rest of a line the shell refused
@@ -294,39 +329,75 @@ impl Liveness {
 /// each read of it in the shell gives end of input, and a process the shell
 /// starts gets end of input for it.
 ///
+/// A terminal has no key ([`StreamKey`]): its cut discards the input it
+/// holds unread instead ([`crate::sys::flush_terminal_input`]), as its next
+/// reader may be the shell that started this one, which would run the rest
+/// of the line as commands. That flush also discards a line typed after the
+/// refused one, and the bytes its writer sends after the flush reach the
+/// next reader: the flush narrows the hole, it does not close it
+/// (`vm::probe::drain` drains a terminal's line before it flushes).
+///
 /// A hold whose drain went into an image ([`DrainHold::imaged`]) and is
 /// dropped before its shell steps again is handed over, not cut: the op
-/// restored from the image goes on with the drain, so the stream is not
-/// refused. An image that is never restored leaves the stream uncut, as a
-/// shell killed mid-drain does. A shell restored in the same process while
-/// the imaged shell lives takes the drain over ([`DrainHold::resume`]): the
-/// imaged shell's hold then holds nothing, and its drop cuts nothing.
+/// restored from the image goes on with the drain, so the stream is neither
+/// refused nor flushed. An image that is never restored leaves the stream
+/// uncut, as a shell killed mid-drain does. A shell restored in the same
+/// process while the imaged shell lives takes the drain over
+/// ([`DrainHold::resume`]): the imaged shell's hold then holds nothing, and
+/// its drop cuts nothing.
 pub(crate) struct DrainHold {
 	/// Its entry of [`DRAINING`].
 	id:       u64,
-	/// The stream's key.
-	key:      StreamKey,
+	/// The stream's key; `None` for a terminal.
+	key:      Option<StreamKey>,
 	liveness: Liveness,
 	/// A regular file's duplicate, which shares its position: moved to the
 	/// end at a cut.
 	regular:  Option<std::fs::File>,
+	/// The stream is a terminal.
+	tty:      bool,
+	/// A terminal's duplicate: flushed at a cut. `None` when the terminal
+	/// could not be duplicated: nothing can be flushed then.
+	terminal: Option<std::fs::File>,
 	finished: bool,
+	/// Cut already ([`DrainHold::cut`]): the drop has nothing left to do
+	/// but let the stream go.
+	released: bool,
 }
 
 impl DrainHold {
-	/// Hold the stream `fd` reads; `None` for a stream with no key (a
-	/// terminal, a device, a closed fd).
+	/// Hold the stream `fd` reads; `None` for a stream with no key that is
+	/// no terminal (a device, a closed fd).
 	pub(crate) fn of_fd(fd: &FdRef) -> Option<Self> {
-		let hold = Self::unlisted(fd, fd.stream_key()?, NEXT_HOLD.fetch_add(1, Ordering::Relaxed));
+		let key = fd.stream_key();
+		if key.is_none() && fd.kind() != Some(FileKind::Tty) {
+			return None;
+		}
+		let hold = Self::unlisted(fd, key, NEXT_HOLD.fetch_add(1, Ordering::Relaxed));
 		DRAINING
 			.lock()
 			.push(Draining { key: hold.key, hold: hold.id, imaged: false });
 		Some(hold)
 	}
 
-	/// The hold `id` of stream `key`, which `fd` reads, with no entry of
-	/// [`DRAINING`] added.
-	fn unlisted(fd: &FdRef, key: StreamKey, id: u64) -> Self {
+	/// The hold `id` of stream `key` (`None`: the terminal), which `fd`
+	/// reads, with no entry of [`DRAINING`] added.
+	fn unlisted(fd: &FdRef, key: Option<StreamKey>, id: u64) -> Self {
+		let Some(key) = key else {
+			let terminal = fd
+				.os_handle()
+				.and_then(|h| crate::sys::duplicate_handle(h).ok());
+			return Self {
+				id,
+				key: None,
+				liveness: Liveness::Process(None),
+				regular: None,
+				tty: true,
+				terminal,
+				finished: false,
+				released: false,
+			};
+		};
 		let regular = matches!(key, StreamKey::Host { regular: true, .. })
 			.then(|| {
 				fd.os_handle()
@@ -334,10 +405,33 @@ impl DrainHold {
 			})
 			.flatten();
 		let liveness = match key {
-			StreamKey::Host { .. } => Liveness::Process,
+			StreamKey::Host { regular: true, .. } => Liveness::Process(None),
+			StreamKey::Host { .. } => {
+				Liveness::Process(fd.os_handle().and_then(crate::sys::pin_inode).map(Arc::new))
+			},
 			StreamKey::Engine(..) => Liveness::Object(fd.liveness()),
 		};
-		Self { id, key, liveness, regular, finished: false }
+		Self {
+			id,
+			key: Some(key),
+			liveness,
+			regular,
+			tty: false,
+			terminal: None,
+			finished: false,
+			released: false,
+		}
+	}
+
+	/// Discard what the terminal holds unread
+	/// ([`crate::sys::flush_terminal_input`]); `false` when the stream is no
+	/// terminal, or the terminal could not be duplicated or refused the
+	/// flush.
+	pub(crate) fn flush_terminal(&self) -> bool {
+		self
+			.terminal
+			.as_ref()
+			.is_some_and(crate::sys::flush_terminal_input)
 	}
 
 	/// How a drain restored from an image goes on, with `fd` the stream it
@@ -346,12 +440,12 @@ impl DrainHold {
 	///
 	/// It ends without a read ([`Resume::Leave`]) when `fd` reads another
 	/// stream than the image's drain: what it would drop is not the rest of
-	/// the refused line. On the same host stream in the same process, it
-	/// goes on only with the drain the imaged shell handed over: it takes
-	/// over the entry of that shell while it lives and has not stepped
-	/// since (that shell's hold then owns nothing), or the handover of its
-	/// drop. Else the drain is not its to go on with (the imaged shell took
-	/// it back, or another restore took it) and ends without a read. In
+	/// the refused line. On the same host stream or terminal in the same
+	/// process, it goes on only with the drain the imaged shell handed over:
+	/// it takes over the entry of that shell while it lives and has not
+	/// stepped since (that shell's hold then owns nothing), or the handover
+	/// of its drop. Else the drain is not its to go on with (the imaged shell
+	/// took it back, or another restore took it) and ends without a read. In
 	/// another process, or on an engine object (a new one after a restore),
 	/// it takes a new hold.
 	pub(crate) fn resume(fd: &FdRef, from: &HoldImage) -> Resume {
@@ -359,7 +453,9 @@ impl DrainHold {
 		if StreamId::of(key) != from.stream {
 			return Resume::Leave;
 		}
-		let (Some(key @ StreamKey::Host { .. }), Some(id)) = (key, from.hold) else {
+		let held = matches!(key, Some(StreamKey::Host { .. }))
+			|| (key.is_none() && fd.kind() == Some(FileKind::Tty));
+		let Some(id) = from.hold.filter(|_| held) else {
 			return Resume::Hold(Self::of_fd(fd));
 		};
 		if from.process != Process::this() {
@@ -390,7 +486,7 @@ impl DrainHold {
 		HoldImage {
 			process: Process::this(),
 			hold:    Some(self.id),
-			stream:  StreamId::of(Some(self.key)),
+			stream:  StreamId::of(self.key),
 		}
 	}
 
@@ -434,9 +530,38 @@ impl DrainHold {
 
 	/// The refusal leaves the rest of the line where it is: the stream is cut
 	/// inside it, an imaged drain's too (the op that cuts it is this one).
-	pub(crate) fn cut(self) {
-		self.mark(false);
-		drop(self);
+	/// `false` for a terminal whose flush failed (what it held unread is
+	/// still there). A hold that owns nothing (a restored shell took its
+	/// drain over) cuts nothing.
+	pub(crate) fn cut(mut self) -> bool {
+		if !self.mark(false) {
+			return true;
+		}
+		self.release()
+	}
+
+	/// Cut the stream, once: see [`DrainHold`]. `false` for a terminal whose
+	/// flush failed.
+	fn release(&mut self) -> bool {
+		if std::mem::replace(&mut self.released, true) || self.finished {
+			return true;
+		}
+		let flushed = !self.tty || self.flush_terminal();
+		match (&mut self.regular, self.key) {
+			(Some(f), _) => {
+				use std::io::Seek as _;
+				let _ = f.seek(std::io::SeekFrom::End(0));
+			},
+			(None, Some(key)) if !matches!(key, StreamKey::Host { regular: true, .. }) => {
+				let mut refused = REFUSED.lock();
+				refused.retain(|(_, l)| l.alive());
+				reclaim(&mut refused);
+				refused.push((key, self.liveness.clone()));
+				ANY_REFUSED.store(true, Ordering::Release);
+			},
+			_ => {},
+		}
+		flushed
 	}
 }
 
@@ -451,27 +576,15 @@ impl Drop for DrainHold {
 		if draining[i].imaged {
 			// An engine object is a new one after a restore: no restore
 			// asks for its handover.
-			if matches!(self.key, StreamKey::Host { .. }) {
+			if !matches!(self.key, Some(StreamKey::Engine(..))) {
 				HANDED.lock().push(self.id);
 			}
-		} else if !self.finished {
-			match &mut self.regular {
-				Some(f) => {
-					use std::io::Seek as _;
-					let _ = f.seek(std::io::SeekFrom::End(0));
-				},
-				None if !matches!(self.key, StreamKey::Host { regular: true, .. }) => {
-					let mut refused = REFUSED.lock();
-					refused.retain(|(_, l)| l.alive());
-					refused.push((self.key, self.liveness.clone()));
-					ANY_REFUSED.store(true, Ordering::Release);
-				},
-				None => {},
-			}
+		} else {
+			self.release();
 		}
 		// The cut comes first: a process woken here starts on a stream
-		// already cut (refused, or a regular file at its end), or at the next
-		// line.
+		// already cut (refused, flushed, or a regular file at its end), or
+		// at the next line.
 		draining.swap_remove(i);
 		drop(draining);
 		let waiters = std::mem::take(&mut *DRAIN_WAITERS.lock());
@@ -738,7 +851,7 @@ impl FdRef {
 		}
 		self
 			.stream_key()
-			.is_some_and(|key| DRAINING.lock().iter().any(|e| e.key == key))
+			.is_some_and(|key| DRAINING.lock().iter().any(|e| e.key == Some(key)))
 	}
 
 	/// Whether a refusal cut the stream this object reads inside a line
