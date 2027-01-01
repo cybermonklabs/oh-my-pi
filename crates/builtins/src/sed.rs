@@ -9726,7 +9726,7 @@ fn process_file(
 					// more after sed gives back the spare capacity it keeps.
 					let (more, limit) = (1 + pattern.as_bytes().len(), context.input_limit);
 					let fits = |lines: &mut Vec<u8>, pattern: &IOChunk, ctx: &ProcessingContext| {
-						grow_within(lines, more, room(held_beside(pattern.held_len(), ctx), limit))
+						grow_within(lines, more, usize::MAX)
 					};
 					if !fits(&mut combined_lines, &pattern, context)
 						&& !(give_back(&mut pattern, context)
