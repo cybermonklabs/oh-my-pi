@@ -276,6 +276,12 @@ loopback base URL alone does not lift the first-event deadline.
 A pre-response timer is cleared once the HTTP attempt settles; it is not an
 absolute deadline on an actively streaming body. Retries arm a fresh timer.
 
+`connectTimeoutMs` bounds the connection alone: an HTTP attempt whose connection
+does not come up in that time fails as a transport error and is retried like one,
+and a Responses WebSocket that does not open falls back to SSE. Each request of a
+session has ten seconds (`CONNECT_TIMEOUT_MS`,
+`packages/coding-agent/src/session/settings-stream-fn.ts`).
+
 ## Backpressure boundaries
 
 There is no hard backpressure mechanism between provider transports and downstream consumers:

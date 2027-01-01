@@ -141,6 +141,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 	const state = { messages: options.messages ?? [] };
 	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
+		maskSecrets: text => text,
 		agent: {
 			state,
 			appendMessage: (appended: AgentMessage) => state.messages.push(appended),

@@ -354,6 +354,8 @@ export interface FetchRetry {
 	reason?: string;
 	/** Backoff before the next attempt. */
 	delayMs: number;
+	/** The response asked for the wait (`Retry-After` or another retry hint); unset for the schedule's own backoff. */
+	requested?: boolean;
 }
 
 export interface FetchWithRetryOptions extends RequestInit {
@@ -484,6 +486,7 @@ export async function fetchWithRetry(
 			status: response.status,
 			reason: response.statusText || undefined,
 			delayMs,
+			...(hint !== undefined && { requested: true }),
 		});
 		await waitForRetry(delayMs, signal);
 	}

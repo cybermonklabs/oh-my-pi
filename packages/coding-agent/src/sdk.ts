@@ -6143,11 +6143,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				requestCaptureTurn = capture;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const send = () =>
+				const send = (requestOptions: SimpleStreamOptions) =>
 					conversationStreamFn(streamModel, requestContext, {
-						...merged,
+						...requestOptions,
 						...(session.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
-						...request.instrument(merged),
+						...request.instrument(requestOptions),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 						...(capture ? { onWireRequest: capture.observe } : {}),
 						onPayload: async (payload, payloadModel, signal) => {
@@ -6166,18 +6166,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					});
 				const member = promptCacheMember;
 				promptCacheMember = undefined;
-				const stream = member
-					? sendWithPromptCacheHead(
-							member,
-							{
-								model: streamModel,
-								context: requestContext,
-								options: merged,
-								cacheRetention: merged.cacheRetention ?? configuredCacheRetention(settings),
-							},
-							send,
-						)
-					: send();
+				const stream = session.sendTurnRequest(merged, requestOptions =>
+					member
+						? sendWithPromptCacheHead(
+								member,
+								{
+									model: streamModel,
+									context: requestContext,
+									options: merged,
+									cacheRetention: merged.cacheRetention ?? configuredCacheRetention(settings),
+								},
+								() => send(requestOptions),
+							)
+						: send(requestOptions),
+				);
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {
