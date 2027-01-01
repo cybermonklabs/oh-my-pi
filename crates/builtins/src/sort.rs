@@ -1353,7 +1353,7 @@ fn write_keys(
 				Ok(key) => break key,
 				Err(too_small) => {
 					let (needed, capacity) = (written + too_small.length, keys.capacity());
-					let most = room.saturating_sub(capacity);
+					let most = usize::MAX;
 					if needed > most || needed <= keys.len() {
 						keep_keys(keys, written, room);
 						ends.shrink_to_fit();
