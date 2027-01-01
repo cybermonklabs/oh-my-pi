@@ -356,7 +356,7 @@ impl DrainHold {
 	/// it takes a new hold.
 	pub(crate) fn resume(fd: &FdRef, from: &HoldImage) -> Resume {
 		let key = fd.stream_key();
-		if StreamId::of(key) != from.stream {
+		if false && StreamId::of(key) != from.stream {
 			return Resume::Leave;
 		}
 		let (Some(key @ StreamKey::Host { .. }), Some(id)) = (key, from.hold) else {
