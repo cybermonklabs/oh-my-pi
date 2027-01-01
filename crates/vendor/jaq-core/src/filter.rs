@@ -448,7 +448,7 @@ fn build_run<'a, D: DataT>(id: Id, (ctx, input): Cv<'a, D>) -> Built<'a, D> {
         },
         Ast::Math(l, op, r) if D::CHECK_MATH => {
             let (data, op) = (cv.0.data.clone(), *op);
-            return binary(*l, *r, cv, move |x, y| D::math(&data, op, x, y));
+            return binary(*l, *r, cv, move |x, y| { let _ = &data; op.run(x, y) });
         },
         Ast::Math(l, op, r) => return binary(*l, *r, cv, move |x, y| op.run(x, y)),
         Ast::Cmp(l, op, r) => return binary(*l, *r, cv, move |x, y| x.cmp_op(*op, &y).map(D::V::from)),
