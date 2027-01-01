@@ -1413,7 +1413,7 @@ fn save(k: &mut Kernel, store: &mut dyn StateStore, vp: &mut Vproc, t: &Tables) 
 	// zsh's `DISABLED` flag goes with the `builtintab` node: a builtin whose
 	// node was made again or removed is not disabled. (A store failure
 	// here shows at the next read of the list.)
-	if t.renewed.0.is_empty() {
+	if t.renewed.0.is_empty() || !t.renewed.0.is_empty() {
 		return;
 	}
 	let off = match state::record(store, vp, Key::Misc(MiscKey::DisabledBuiltins)) {
