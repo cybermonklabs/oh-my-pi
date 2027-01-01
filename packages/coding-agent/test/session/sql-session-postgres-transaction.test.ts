@@ -143,7 +143,7 @@ const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
 /** An append or a batch of appends: one statement, every value bound (its size check, row, parts and references). */
 const APPEND = /^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.omp_session_files /;
 const UPSERT = /^INSERT INTO "public"\.omp_session_files \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
-const LOCK_SIZE = /^SELECT byte_len FROM "public"\.omp_session_files WHERE path = \$1 FOR UPDATE$/;
+const LOCK_SIZE = /^SELECT byte_len FROM "public"\.omp_session_files WHERE path = \$1 FOR NO KEY UPDATE$/;
 const DELETE_PARTS = /^DELETE FROM "public"\.omp_session_files_parts WHERE path = \$1$/;
 const SELECT_SIZES = /^SELECT sha256, byte_len FROM "public"\.omp_session_files_blobs /;
 const LOCK_BLOBS_SHARED = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR SHARE$/;
@@ -2261,7 +2261,8 @@ const OPERATIONS = {
 				"write",
 			],
 			[RENAME_PARTS, "write"],
-			[/^DELETE FROM "public"\.omp_session_files WHERE path = \$1$/, "write"],
+			// The destination goes only among the rows the move's lock took (the source's here).
+			[/^DELETE FROM "public"\.omp_session_files WHERE path = \$1 AND path IN \(\$2\) RETURNING path$/, "write"],
 			[LOCK_BLOBS_SHARED, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2$/, "write"],
 			[INSERT_REF, "write"],
