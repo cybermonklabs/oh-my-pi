@@ -266,6 +266,7 @@ import {
 } from "./session-entry-indexes";
 import { dropOldResumeRecord, holdsOldResumeRecord } from "./old-resume-records";
 import { isOversizedEntry, keepStoredSize } from "./oversized-lines";
+import { applyTargetReplay, replayOperationsByTarget, replayRecordReader } from "./replay-by-target";
 import { addEntryUsage, countedUsage, emptyUsageStatistics, entryUsage, taskUsageFrom } from "./session-usage";
 import {
 	computeDefaultSessionDir,
@@ -1915,6 +1916,7 @@ interface SessionManagerStateSnapshot {
 	oversizedLines: ReadonlySet<string>;
 	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
 	coldStore: ColdEntryStore | undefined;
+	loadPlan: LoadPlanStats | undefined;
 	/** The model the cut was last computed for, which the agent's context was built for. */
 	coldCutModel: Model | undefined;
 	/** The in-place changes of `entries`, which this snapshot shares with the manager that captured it. */
@@ -7959,6 +7961,7 @@ export class SessionManager {
 			entryChanges: this.#entryChanges,
 			leafId: this.#index.leafId(),
 			coldStore: this.#coldStore,
+			loadPlan: this.#loadPlan,
 			coldCutModel: this.#coldCutModel,
 		};
 	}
@@ -8086,6 +8089,7 @@ export class SessionManager {
 			? durableFrontier(this.#entriesGeneration, snapshot.durable.count, snapshot.durable.size)
 			: undefined;
 		this.#adoptColdStore(snapshot.coldStore);
+		this.#loadPlan = snapshot.loadPlan;
 		// A rollback leaves the agent's context the one built for this model (a
 		// switch restores it, a move keeps it), so the cut `#applyEntries` marked
 		// stale, recomputed at the next build or recool, keeps whole what that
@@ -9185,7 +9189,11 @@ export class SessionManager {
 					planned = true;
 					continue;
 				}
-				if (loaded) return loaded;
+				if (loaded) {
+					// Reclaim temporary parse and plan data before the rest of session startup.
+					if (loaded.plan) Bun.gc(true);
+					return loaded;
+				}
 				unindexed = await this.#transcriptIsUnindexed(filePath, options);
 			}
 		});
@@ -9319,14 +9327,14 @@ export class SessionManager {
 		const indexes = freshEntryIndexes(entries);
 		const intake: {
 			store: ColdEntryStore | undefined;
-			/** Entries before this index were offered to the store by a compaction's kept start. */
+			/** Entries before this position were offered to the store, or visited with a plan that stopped here. */
 			cooled: number;
 			/** Entries carrying replay metadata a resume strips, sanitized once the load-time passes ran. */
-			unsanitized: SessionEntry[];
+			unsanitized: Set<SessionEntry>;
 		} = {
 			store: undefined,
 			cooled: 0,
-			unsanitized: [],
+			unsanitized: new Set(),
 		};
 		const stopPlan = (position: number): void => {
 			active = undefined;
@@ -9394,7 +9402,7 @@ export class SessionManager {
 					entry.message.role === "assistant" &&
 					sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message) !== entry.message
 				) {
-					intake.unsanitized.push(entry);
+					intake.unsanitized.add(entry);
 				}
 				entries.push(entry);
 				uncooled?.notePushed();
@@ -9442,9 +9450,9 @@ export class SessionManager {
 			if (header && !migration) migration = startMigration(header);
 			if (active && entries.length < active.keys.length) stopPlan(entries.length);
 			index.settleLeaf(entries);
-			const boundary = this.#coldStoreEnabled
-				? coldBoundary(entries, index.branchView(), undefined, index.branchFacts())
-				: undefined;
+			const path = this.#coldStoreEnabled ? index.branchView() : [];
+			const facts = this.#coldStoreEnabled ? index.branchFacts() : undefined;
+			const boundary = facts ? coldBoundary(entries, path, undefined, facts) : undefined;
 			let planStats: LoadPlanStats | undefined;
 			if (plan && boundary) {
 				let disagreements = 0;
@@ -9459,22 +9467,36 @@ export class SessionManager {
 				};
 			}
 			if (boundary) hydrateKeptEntries(entries, boundary, { resolveBlobs: false });
-			// Prune records, then patch records, apply after migration, to targets
-			// made whole without their images (wholeTargetsOf); convertColdEntries
-			// below returns those to the store.
+			const operations = replayOperationsByTarget(entries);
+			const rules = facts && operations.size > 0 ? coldRules(path, undefined, facts) : undefined;
 			const replayed = new Set<SessionEntry>();
-			const targets = targetsNoting(wholeTargetsOf(index), replayed);
-			applyToolResultPrunes(entries, targets);
-			applyEntryPatches(entries, targets);
-			// Sanitize after the load-time passes, as a load of the whole transcript
-			// does, since a pass can change what an entry replays: every whole entry,
-			// and each entry the stream found replay metadata on, made whole for it.
-			for (const entry of intake.unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
-			for (const entry of entries) {
-				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) {
-					sanitized = true;
-					replayed.add(entry);
+			const readReplayRecord = replayRecordReader(entries);
+			// Run every operation for one target before returning it to the store, so no intermediate body is kept.
+			for (const [id, replay] of operations) {
+				const target = index.get(id);
+				if (target) {
+					hydrateColdEntry(target, { resolveBlobs: false });
+					replayed.add(target);
 				}
+				applyTargetReplay(readReplayRecord, target, replay);
+				if (!target) continue;
+				if (intake.unsanitized.delete(target) && SessionManager.#sanitizeLoadedEntry(target)) sanitized = true;
+				const position = facts?.positions.get(id);
+				const onPath = position !== undefined && path[position] === target ? position : undefined;
+				if (rules && belongsColdUnder(rules, target, onPath)) {
+					replayed.delete(target);
+					noteChanged(indexes, [target]);
+					convertToColdEntry(target, openStore, { imagesExternalized: true, paced: true });
+				}
+			}
+			// Patches can change a turn's content. Strip stale replay metadata once its content is final.
+			for (const entry of intake.unsanitized) {
+				const wasCold = hydrateColdEntry(entry, { resolveBlobs: false });
+				if (SessionManager.#sanitizeLoadedEntry(entry)) {
+					sanitized = true;
+					noteChanged(indexes, [entry]);
+				}
+				if (wasCold) convertToColdEntry(entry, openStore, { imagesExternalized: true, paced: true });
 			}
 			noteChanged(indexes, replayed);
 			// A replayed patch or prune and a repair changed them from their lines: no base until this manager writes them.

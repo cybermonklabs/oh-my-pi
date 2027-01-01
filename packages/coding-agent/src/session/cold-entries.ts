@@ -1327,12 +1327,9 @@ export function convertColdEntries(
 }
 
 /**
- * `byId` as the targets of the prune and patch records a load or an adoption
- * of another writer's entries applies: each cold target is made whole first,
- * its images left as blob references ({@link hydrateColdEntry}), since a write
- * through one of its accessors would make it whole with every image read back
- * just before the record replaces them. Each target it makes whole is pushed
- * to `hydrated`.
+ * `byId` as the targets of a live patch or of prune and patch records from another writer. Make each cold target
+ * whole with its images still named by blob references ({@link hydrateColdEntry}), since writing through an
+ * accessor would read back the images the record is about to replace. Each hydrated target is pushed to `hydrated`.
  */
 export function wholeTargetsOf(byId: EntryPatchTargets, hydrated?: SessionEntry[]): EntryPatchTargets {
 	return {

@@ -46,11 +46,13 @@ import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantRetryRecovery, ContextSnapshot, Message } from "@oh-my-pi/pi-ai";
 import { cloneJsonTree, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
+	applyEntryPatchTo as applyPatchTo,
 	applyEntryPatches as applyPatchRecords,
 	type EntryFieldsPatch as StoredEntryFieldsPatch,
 	type EntryPatch as StoredEntryPatch,
 	type EntryPatchContent,
 	type EntryPatchHooks,
+	type EntryPatchRecord,
 	type EntryPatchSkip,
 	type EntryPatchTargets as StoredEntryPatchTargets,
 	isEntryPatchData,
@@ -183,6 +185,15 @@ export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
 
 export function setPatchedFields(entry: SessionEntry, patch: EntryPatch): void {
 	setStoredPatchFields<FileEntry>(entry, patch, SESSION_ENTRY_PATCH_HOOKS);
+}
+
+/** Apply one validated session patch with the same warnings and cache updates as full replay. */
+export function applyEntryPatchTo(
+	record: EntryPatchRecord,
+	patch: StoredEntryPatch,
+	target: SessionEntry | undefined,
+): boolean {
+	return applyPatchTo(record, patch, target, SESSION_ENTRY_PATCH_HOOKS);
 }
 
 /**

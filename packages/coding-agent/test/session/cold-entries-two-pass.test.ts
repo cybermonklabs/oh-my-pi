@@ -715,7 +715,9 @@ function expectLegacyBodies(manager: SessionManager, reference: SessionManager):
 	const expected = reference.getEntries();
 	expect(actual).toHaveLength(expected.length);
 	for (let index = 0; index < actual.length; index++) {
-		const { id: _id, parentId: _parentId, ...entry } = persisted(actual[index]!);
+		const stored = persisted(actual[index]!);
+		if (stored.type === "session") throw new Error("Expected a migrated session entry");
+		const { id: _id, parentId: _parentId, ...entry } = stored;
 		const { id: _refId, parentId: _refParentId, ...ref } = expected[index]!;
 		if (entry.type === "compaction" && ref.type === "compaction") {
 			const { firstKeptEntryId: _keep, ...body } = entry;
@@ -1015,3 +1017,21 @@ for (const { name, expectedWhole, build } of boundaryJournals) {
 		}
 	});
 }
+
+it("keeps the load diagnosis with a cloned transcript", async () => {
+	using dir = TempDir.createSync("@omp-cold-two-pass-");
+	const file = await writeSession(dir.path(), lateCompaction());
+	const manager = await open(file);
+	try {
+		const plan = manager.coldStoreStats().loadPlan;
+		expect(plan).not.toBeNull();
+		const clone = manager.cloneCurrentSession({ persist: false });
+		try {
+			expect(clone.coldStoreStats().loadPlan).toEqual(plan);
+		} finally {
+			await clone.close();
+		}
+	} finally {
+		await manager.close();
+	}
+});
