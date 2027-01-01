@@ -2293,7 +2293,7 @@ pub fn keep_hidden_path(ex: &mut Expander<'_, '_>, name: &[u8], special: bool) -
 /// with a new value (zsh 5.9's `${(t)PATH}` is then `scalar-local`).
 pub(crate) fn kept_unset(pm: &Param) -> bool {
 	matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
-		|| (specials::is_stored_tie_scalar(&pm.name)
+		|| (pm.name.as_slice() == b"PATH"
 			&& pm.scope.is_none()
 			&& pm.flags.contains(PmFlags::HIDE))
 }
