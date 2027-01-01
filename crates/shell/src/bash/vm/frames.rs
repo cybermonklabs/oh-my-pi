@@ -1379,6 +1379,14 @@ impl Shell {
 			}) {
 				self.handed = true;
 			}
+			for frame in &mut vp.frames {
+				if let Some(io) = frame.scratch.as_mut().and_then(|s| s.io.as_mut()) {
+					let fd = io.probing.as_ref().and_then(super::probe::drain_fd);
+					if let (Some(state), Some(fd)) = (io.drain.as_mut(), fd) {
+						state.resolve(&vp.fds.handle(fd));
+					}
+				}
+			}
 			procs.push(Box::new(vp));
 		}
 		if procs.is_empty() {
