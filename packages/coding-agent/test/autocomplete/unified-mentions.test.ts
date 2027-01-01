@@ -37,6 +37,7 @@ import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
 import * as githubCache from "../../src/tools/github-cache";
 import { Composer } from "../../src/ui/composer/composer";
+import { github } from "../../src/utils/github";
 import { key, sendKey } from "../ui/composer/harness";
 
 type Category = MentionItem["category"];
@@ -406,6 +407,8 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
+		// The part asks only when a `gh` is installed; the test must not depend on the PATH it runs with.
+		vi.spyOn(github, "available").mockReturnValue(true);
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
 		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
