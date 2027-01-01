@@ -1,0 +1,282 @@
+{
+	"producedBy": "cedc0a8a47f82370916ec1bf556d148cd5c90adb",
+	"plugin": "hello-plugin",
+	"marketplace": "test-marketplace",
+	"version": "1.0.0",
+	"scenarios": [
+		{
+			"name": "user-reinstalled",
+			"entries": [
+				{
+					"path": "home",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/.claude-plugin",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/.claude-plugin/plugin.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\"}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/extension.ts",
+					"type": "file",
+					"content": "export default pi => pi.registerCommand(\"marketplace-regression-hello\", { handler: async () => {} });\n"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/package.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\",\"omp\":{\"extensions\":[\"./extension.ts\"]}}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X/.claude-plugin",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X/.claude-plugin/plugin.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\"}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X/extension.ts",
+					"type": "file",
+					"content": "export default pi => pi.registerCommand(\"marketplace-regression-hello\", { handler: async () => {} });\n"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X/package.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\",\"omp\":{\"extensions\":[\"./extension.ts\"]}}"
+				},
+				{
+					"path": "home/.omp/plugins/installed_plugins.json",
+					"type": "file",
+					"content": "{\n  \"version\": 2,\n  \"plugins\": {\n    \"hello-plugin@test-marketplace\": [\n      {\n        \"scope\": \"user\",\n        \"installPath\": \"<root>/home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X\",\n        \"version\": \"1.0.0\",\n        \"installedAt\": \"2027-01-01T01:17:58.203Z\",\n        \"lastUpdated\": \"2027-01-01T01:17:58.203Z\"\n      }\n    ]\n  }\n}\n"
+				},
+				{
+					"path": "home/.omp/plugins/node_modules",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/node_modules/hello-plugin",
+					"type": "link",
+					"target": "<root>/home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@Cqgs8X"
+				},
+				{
+					"path": "home/.omp/plugins/omp-plugins.lock.json",
+					"type": "file",
+					"content": "{\n  \"plugins\": {\n    \"hello-plugin\": {\n      \"version\": \"1.0.0\",\n      \"enabledFeatures\": null,\n      \"enabled\": true\n    }\n  },\n  \"settings\": {}\n}"
+				},
+				{
+					"path": "project",
+					"type": "dir"
+				},
+				{
+					"path": "project/.omp",
+					"type": "dir"
+				},
+				{
+					"path": "project/.omp/plugins",
+					"type": "dir"
+				}
+			]
+		},
+		{
+			"name": "user-and-project-reinstalled",
+			"entries": [
+				{
+					"path": "home",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/.claude-plugin",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/.claude-plugin/plugin.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\"}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/extension.ts",
+					"type": "file",
+					"content": "export default pi => pi.registerCommand(\"marketplace-regression-hello\", { handler: async () => {} });\n"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0/package.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\",\"omp\":{\"extensions\":[\"./extension.ts\"]}}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@4YjB8C",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@4YjB8C/.claude-plugin",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@4YjB8C/.claude-plugin/plugin.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\"}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@4YjB8C/extension.ts",
+					"type": "file",
+					"content": "export default pi => pi.registerCommand(\"marketplace-regression-hello\", { handler: async () => {} });\n"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@4YjB8C/package.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\",\"omp\":{\"extensions\":[\"./extension.ts\"]}}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st/.claude-plugin",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st/.claude-plugin/plugin.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\"}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st/extension.ts",
+					"type": "file",
+					"content": "export default pi => pi.registerCommand(\"marketplace-regression-hello\", { handler: async () => {} });\n"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st/package.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\",\"omp\":{\"extensions\":[\"./extension.ts\"]}}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@HeRrAu",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@HeRrAu/.claude-plugin",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@HeRrAu/.claude-plugin/plugin.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\"}"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@HeRrAu/extension.ts",
+					"type": "file",
+					"content": "export default pi => pi.registerCommand(\"marketplace-regression-hello\", { handler: async () => {} });\n"
+				},
+				{
+					"path": "home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@HeRrAu/package.json",
+					"type": "file",
+					"content": "{\"name\":\"hello-plugin\",\"version\":\"1.0.0\",\"omp\":{\"extensions\":[\"./extension.ts\"]}}"
+				},
+				{
+					"path": "home/.omp/plugins/installed_plugins.json",
+					"type": "file",
+					"content": "{\n  \"version\": 2,\n  \"plugins\": {\n    \"hello-plugin@test-marketplace\": [\n      {\n        \"scope\": \"user\",\n        \"installPath\": \"<root>/home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st\",\n        \"version\": \"1.0.0\",\n        \"installedAt\": \"2027-01-01T01:17:58.297Z\",\n        \"lastUpdated\": \"2027-01-01T01:17:58.297Z\"\n      }\n    ]\n  }\n}\n"
+				},
+				{
+					"path": "home/.omp/plugins/node_modules",
+					"type": "dir"
+				},
+				{
+					"path": "home/.omp/plugins/node_modules/hello-plugin",
+					"type": "link",
+					"target": "<root>/home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st"
+				},
+				{
+					"path": "home/.omp/plugins/omp-plugins.lock.json",
+					"type": "file",
+					"content": "{\n  \"plugins\": {\n    \"hello-plugin\": {\n      \"version\": \"1.0.0\",\n      \"enabledFeatures\": null,\n      \"enabled\": true\n    }\n  },\n  \"settings\": {}\n}"
+				},
+				{
+					"path": "home/.omp/plugins/project_registries.json",
+					"type": "file",
+					"content": "{\n  \"version\": 1,\n  \"registries\": [\n    \"<root>/project/.omp/plugins/installed_plugins.json\"\n  ]\n}\n"
+				},
+				{
+					"path": "project",
+					"type": "dir"
+				},
+				{
+					"path": "project/.omp",
+					"type": "dir"
+				},
+				{
+					"path": "project/.omp/plugins",
+					"type": "dir"
+				},
+				{
+					"path": "project/.omp/plugins/installed_plugins.json",
+					"type": "file",
+					"content": "{\n  \"version\": 2,\n  \"plugins\": {\n    \"hello-plugin@test-marketplace\": [\n      {\n        \"scope\": \"project\",\n        \"installPath\": \"<root>/home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st\",\n        \"version\": \"1.0.0\",\n        \"installedAt\": \"2027-01-01T01:17:58.315Z\",\n        \"lastUpdated\": \"2027-01-01T01:17:58.315Z\"\n      }\n    ]\n  }\n}\n"
+				},
+				{
+					"path": "project/.omp/plugins/node_modules",
+					"type": "dir"
+				},
+				{
+					"path": "project/.omp/plugins/node_modules/hello-plugin",
+					"type": "link",
+					"target": "<root>/home/.omp/plugins/cache/plugins/test-marketplace___hello-plugin___1.0.0@5VF3st"
+				},
+				{
+					"path": "project/.omp/plugins/omp-plugins.lock.json",
+					"type": "file",
+					"content": "{\n  \"plugins\": {\n    \"hello-plugin\": {\n      \"version\": \"1.0.0\",\n      \"enabledFeatures\": null,\n      \"enabled\": true\n    }\n  },\n  \"settings\": {}\n}"
+				}
+			]
+		}
+	]
+}

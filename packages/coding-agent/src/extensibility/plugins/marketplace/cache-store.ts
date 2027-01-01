@@ -23,6 +23,12 @@ import { CACHE_BASENAME_RE, GENERATION_SUFFIX_RE } from "./cache-format";
 import { isValidNameSegment } from "./types";
 
 const STAGING_GENERATION_RE = /^[0-9a-f]{6}$/;
+/**
+ * The suffix of a generation this omp published: `@` and {@link generationId}'s six hex digits. An older
+ * omp of this line published same-version reinstall copies as `<path>@XXXXXX` with six letters or digits,
+ * and named them directly in registries and runtime links.
+ */
+const OWN_GENERATION_SUFFIX_RE = /^@[0-9a-f]{6}$/;
 const RETIREMENT_PREFIX = ".retire-";
 const PENDING_PREVIOUS_PREFIX = ".prev-next-";
 /** How long a copy stays after it stops being current, for running sessions that still import from it. */
@@ -114,6 +120,11 @@ export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlyS
  * Repair from durable link records, then queue superseded directories for deletion outside the lock. A
  * copy that stopped being current less than {@link REPLACED_COPY_GRACE_MS} ago stays while the version is
  * registered; its directory's modification time records when it was replaced.
+ *
+ * A copy an older omp published (see {@link OWN_GENERATION_SUFFIX_RE}) stays while the version is
+ * registered, whatever its age: nothing records when it stopped being current, and a project missing from
+ * the index or a running session may still name it. It goes when the version is reclaimed. A copy of that
+ * omp whose suffix happens to be six lowercase hex digits gets the grace period instead.
  */
 export async function repairCachedPlugin(
 	key: string,
@@ -170,6 +181,7 @@ export async function repairCachedPlugin(
 					(mode === "repair" &&
 						existing !== live &&
 						existing !== previous &&
+						OWN_GENERATION_SUFFIX_RE.test(entry.generation ?? "") &&
 						(await fs.lstat(existing)).mtimeMs <= graceCutoff)))
 		) {
 			const target = path.join(dir, `.trash-${basename}${entry.generation ?? `@${generationId()}`}`);
