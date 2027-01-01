@@ -131,14 +131,20 @@ const RESOURCE_NAME = /^arn:[a-z][a-z0-9-]*:[a-z0-9-]+:[a-z0-9-]*:[a-z0-9-]*:/;
 /** A pass phrase that {@link SECRET_ENV_PATTERNS} does not name, as a whole word of a key. */
 const PASS_PHRASE_WORD = /(?:^|_)(?:PASSPHRASE|PASSWD|PWD)(?:_|$)/i;
 
+/** The local part of an e-mail address: 1 to 64 letters, digits and `.`, `_`, `%`, `+` or `-`. */
+const EMAIL_LOCAL_PART = /^[A-Za-z0-9._%+-]{1,64}$/;
+
 /**
- * Whether `part`, a cut leaf of a held JSON document, names an account: an e-mail address or a host
- * name. Such names of one kind share long runs (the domain of each service account e-mail, the
- * `.apps.googleusercontent.com` of each OAuth client id), so a cut of one masks the others.
+ * Whether `part`, a cut leaf of a held JSON document, names an account: an e-mail address (a local
+ * part of {@link EMAIL_LOCAL_PART}, `@` and a host name) or a host name. Such names of one kind share
+ * long runs (the domain of each service account e-mail, the `.apps.googleusercontent.com` of each
+ * OAuth client id), so a cut of one masks the others. A connection string such as
+ * `app:<password>@db.example.com` or `scott/<password>@db.example.com`, or a string with a second `@`,
+ * has a character before its last `@` that a local part does not hold, so it is none.
  */
 function isAccountName(part: string): boolean {
 	const at = part.lastIndexOf("@");
-	return part.indexOf("@") === at && HOST_NAME.test(part.slice(at + 1));
+	return (at < 0 || EMAIL_LOCAL_PART.test(part.slice(0, at))) && HOST_NAME.test(part.slice(at + 1));
 }
 
 /**
