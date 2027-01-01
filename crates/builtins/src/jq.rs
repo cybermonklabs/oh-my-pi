@@ -3206,7 +3206,7 @@ fn run_tests(host: &mut Host, library_path: &[PathBuf], args: &[OsString]) -> i3
 				*count = atoi(n.as_encoded_bytes());
 				continue;
 			}
-			let file = match read::load_file(&fs, &host.resolve(Path::new(arg)), host.input_limit()) {
+			let file = match read::load_file(&fs, &host.resolve(Path::new(arg)), usize::MAX) {
 				Ok(file) => file,
 				Err(e) => {
 					session.report(format!("fopen: {}\n", strerror(&e)).as_bytes());
