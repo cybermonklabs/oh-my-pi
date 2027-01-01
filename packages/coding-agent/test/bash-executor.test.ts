@@ -311,6 +311,41 @@ describe("executeBash", () => {
 		expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
 	});
 
+	it("lets the event loop run between the live frames of two runs that poll together", async () => {
+		const events: string[] = [];
+		const names = new Map<object, string>();
+		const since = piNatives.RunTrace.prototype.snapshotSince;
+		let heavy = true;
+		vi.spyOn(piNatives.RunTrace.prototype, "snapshotSince").mockImplementation(function (
+			this: piNatives.RunTrace,
+			seq: number,
+		) {
+			if (!names.has(this)) names.set(this, `run ${names.size + 1}`);
+			events.push(names.get(this)!);
+			if (heavy) {
+				heavy = false;
+				// A frame that holds the thread, as a first full journal does, and a timer that comes due meanwhile.
+				setTimeout(() => events.push("loop"), 0);
+				const end = performance.now() + 300;
+				while (performance.now() < end) {
+					// hold the thread
+				}
+			}
+			return since.call(this, seq);
+		});
+		const command = "printf start; sleep 0.6; printf end";
+		const results = await Promise.all([
+			run(command, { minimize: false, onTrace: () => {} }),
+			run(command, { minimize: false, onTrace: () => {} }),
+		]);
+		for (const result of results) expect(result.exitCode).toBe(0);
+		// The second run's first frame came due during the first run's frame, and waited for the loop's turn.
+		const first = events[0];
+		const second = events.findIndex(event => event !== first && event !== "loop");
+		expect(second).toBeGreaterThan(0);
+		expect(events.slice(0, second)).toContain("loop");
+	});
+
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });
 		expect(result.output.trim()).toBe("done");

@@ -325,6 +325,21 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 }
 
 /**
+ * Whether a live trace frame is the last work the event loop ran. Each run paces its own polls, but runs that
+ * start together poll together, and timers that come due together run back to back: the first full frames of
+ * several runs then held the main thread as one block. A frame arms a timer that clears this flag; a poll that
+ * finds it set waits for that timer, so input, rendering and the timers already due run between two frames.
+ */
+let frameJustRan = false;
+
+function noteFrameEnd(): void {
+	frameJustRan = true;
+	setTimeout(() => {
+		frameJustRan = false;
+	}, 0).unref?.();
+}
+
+/**
  * Polls `trace` while the run is in flight and forwards each changed snapshot,
  * bound to the run so a card presents the run itself; `stop()` takes the final one.
  *
@@ -366,6 +381,10 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let delay = TRACE_POLL_MS;
 	let timer: NodeJS.Timeout;
 	const poll = (): void => {
+		if (frameJustRan) {
+			timer = setTimeout(poll, 0);
+			return;
+		}
 		let started: number | undefined;
 		try {
 			const version = trace.version();
@@ -374,6 +393,7 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 				forward(version);
 			}
 		} finally {
+			if (started !== undefined) noteFrameEnd();
 			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * LIVE_IDLE_RATIO;
 			delay = Math.min(LIVE_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
 			timer = setTimeout(poll, delay);
