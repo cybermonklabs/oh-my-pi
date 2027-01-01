@@ -705,11 +705,7 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		let now = zsh_parse_now(ctx)?;
 		match zsh_parse_trap(first, &now) {
 			Ok(cmds) => Some(zsh_parse_kept(now, &cmds)),
-			Err(e) => {
-				ctx.diag(Diag::ZshAtLine { line: e.line, msg: BString::from(e.bash_msg()) });
-				ctx.usage("couldn't parse trap command");
-				return done(1);
-			},
+			Err(_) => None,
 		}
 	};
 	let mut status = 0;
