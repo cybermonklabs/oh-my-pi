@@ -2001,6 +2001,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
+	/**
+	 * The run ({@link #runEpoch}) each `agent_end` reply ended, captured with the reply before any recovery await: a
+	 * retry skipped after a newer run started leaves that run's answer ({@link TurnRecoveryHost.endedLatestRun}).
+	 */
+	readonly #runEndedOn = new WeakMap<AssistantMessage, number>();
+	/**
+	 * The reply of the `agent_end` that arrived last, read as it arrives ({@link TurnRecoveryHost.endedLatestRun}). A run
+	 * that ends before it starts (its input commit throws) publishes no `agent_start`, so only its end tells it apart.
+	 */
+	#latestEndReply: AssistantMessage | undefined;
 	/** A {@link reloadAll} waiting for the agent to yield. */
 	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
@@ -4364,6 +4374,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			retainTerminalFailure: message => {
 				this.#prunedTerminalFailure = message;
 			},
+			endedLatestRun: message =>
+				this.#runEndedOn.get(message) === this.#runEpoch && this.#latestEndReply === message,
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			forceHeadFold: () => this.forceHeadFold(),
@@ -8676,6 +8688,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
+		// This run's last reply as its end arrives, before any await: the run it ended is bound to it below
+		// ({@link TurnRecoveryHost.endedLatestRun}).
+		const runLastAssistant = event.type === "agent_end" ? this.#lastAssistantMessage : undefined;
+		if (event.type === "agent_end") {
+			this.#latestEndReply =
+				runLastAssistant ??
+				event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		}
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
 			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
@@ -8910,6 +8930,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const endLoop = (options?: LoopEndOptions) => this.#endLoop(event, activeMessages, loopEpoch, msg, options);
 			const endRun = (refused: boolean, continuationScheduled = false) =>
 				this.#endLoopAfterStopHooks(event, activeMessages, loopEpoch, msg, refused, continuationScheduled);
+			// `loopEpoch` is this run's, read before the awaits above: a run started since has its own.
+			const ended = runLastAssistant ?? msg;
+			if (ended) this.#runEndedOn.set(ended, loopEpoch);
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				logger.debug("agent_end maintenance routing", {
