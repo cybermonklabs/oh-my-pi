@@ -36,26 +36,35 @@ import { readText } from "../helpers/ucodingagen8";
 const ROOT = "/sessions/root.jsonl";
 const SIBLING = "/sessions/root/Sibling.jsonl";
 const CHILD = "/sessions/root/Child.jsonl";
-/** How long a read waits for the store before it fails. */
+/** How long a read waits for the store in all before it fails. */
 const STORE_WAIT_MS = 10_000;
 
 /** A memory backend that lists what it holds and whose writes to `held` paths wait until {@link letGo}. */
 class HoldingBackend extends MemoryBackend {
 	readonly held = new Set<string>();
 	readonly refused = new Set<string>();
-	#gate = Promise.withResolvers<void>();
+	readonly #gates = new Map<string, PromiseWithResolvers<void>>();
 
-	letGo(): void {
-		this.held.clear();
-		this.#gate.resolve();
-		this.#gate = Promise.withResolvers<void>();
+	/** Lets the held writes of `target` go, or of every held path without one. */
+	letGo(target?: string): void {
+		for (const held of target === undefined ? [...this.held] : [target]) {
+			this.held.delete(held);
+			this.#gates.get(held)?.resolve();
+			this.#gates.delete(held);
+		}
 	}
 
 	async #enter(target: string): Promise<void> {
 		if (this.refused.has(target)) {
 			throw new SessionLeaseFenceTimeoutError(target, "root-session", new Error("the claim lapsed"));
 		}
-		if (this.held.has(target)) await this.#gate.promise;
+		if (!this.held.has(target)) return;
+		let gate = this.#gates.get(target);
+		if (!gate) {
+			gate = Promise.withResolvers<void>();
+			this.#gates.set(target, gate);
+		}
+		await gate.promise;
 	}
 
 	override loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
@@ -224,6 +233,17 @@ async function drain(): Promise<void> {
 	for (let step = 0; step < 500; step++) await Promise.resolve();
 }
 
+/**
+ * Event-loop turns through real file I/O, which fake timers do not hold, so the I/O the agent list's scan starts
+ * completes; fake time does not move.
+ */
+async function ioTurns(t: Tree): Promise<void> {
+	for (let turn = 0; turn < 50; turn++) {
+		await fs.stat(t.dir.path());
+		await drain();
+	}
+}
+
 function watch<T>(promise: Promise<T>): { settled: () => boolean; error: () => unknown } {
 	let done = false;
 	let failure: unknown;
@@ -280,7 +300,7 @@ describe("history:// reads while the session store has writes queued", () => {
 		await drain();
 		expect(read.settled()).toBe(true);
 		expect(String(read.error())).toContain(
-			"history://Child: the session store has not finished writing Child's transcript; waited 10 s. Nothing was read; a later try may work.",
+			"history://Child: the session store has not finished writing Child's transcript, 10 s after the read started. Nothing was read; a later try may work.",
 		);
 		expect(held.settled()).toBe(false);
 	});
@@ -296,9 +316,89 @@ describe("history:// reads while the session store has writes queued", () => {
 		vi.advanceTimersByTime(STORE_WAIT_MS);
 		await drain();
 		expect(String(read.error())).toContain(
-			"history://Child: the session store has not finished writing this session's agent transcripts, which the read lists first; waited 10 s.",
+			"history://Child: the session store has not finished writing this session's agent transcripts, which the read lists first, 10 s after the read started.",
 		);
 		expect(String(index.error())).toContain("history://: the session store has not finished writing");
+		expect(held.settled()).toBe(false);
+	});
+
+	it("fails a closed agent's first read 10 s after it started, when it waited for the agent list and then for the transcript", async () => {
+		const t = await tree();
+		registerParked(t);
+		// The first read lists the caller's agents, which waits for the unregistered sibling's write, then reads the
+		// child's transcript, which waits for the child's write.
+		watch(holdWrite(t, SIBLING));
+		const child = watch(holdWrite(t, CHILD));
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		await ioTurns(t);
+		vi.advanceTimersByTime(9_500);
+		await drain();
+		expect(read.settled()).toBe(false);
+		t.backend.letGo(SIBLING);
+		await ioTurns(t);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 9_500 - 1);
+		await drain();
+		expect(read.settled()).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(read.settled()).toBe(true);
+		expect(String(read.error())).toContain(
+			"history://Child: the session store has not finished writing Child's transcript, 10 s after the read started.",
+		);
+		expect(child.settled()).toBe(false);
+	});
+
+	it("fails a read of an unregistered id 10 s after it started, when it waited for the agent list and then for the transcript", async () => {
+		const t = await tree();
+		registerParked(t);
+		// The agent list waits for this write of the sibling, which no agent of the registry names.
+		watch(holdWrite(t, SIBLING));
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Sibling", t.context));
+		await ioTurns(t);
+		// A next write of the sibling, queued behind the first one while the list waits.
+		const next = watch(holdWrite(t, SIBLING));
+		vi.advanceTimersByTime(9_500);
+		await drain();
+		expect(read.settled()).toBe(false);
+		// The first write lands and the list ends; the sibling's stored transcript then waits for the next write.
+		t.backend.letGo(SIBLING);
+		t.backend.held.add(SIBLING);
+		await ioTurns(t);
+		vi.advanceTimersByTime(STORE_WAIT_MS - 9_500 - 1);
+		await drain();
+		expect(read.settled()).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(read.settled()).toBe(true);
+		expect(String(read.error())).toContain(
+			"history://Sibling: the session store has not finished writing Sibling's transcript, 10 s after the read started.",
+		);
+		expect(next.settled()).toBe(false);
+	});
+
+	it("names the agent in the error of a live agent's read that falls back to its stored transcript and waits too long", async () => {
+		const t = await tree();
+		// A handle that gives no live text, as a closed mirror does: the read takes the stored transcript.
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "task",
+			kind: "sub",
+			session: { messages: [], renderTranscript: async () => null } as never,
+			sessionFile: CHILD,
+			sessionStorage: t.storage,
+			status: "running",
+		});
+		const held = watch(holdWrite(t, CHILD));
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		await drain();
+		vi.advanceTimersByTime(STORE_WAIT_MS);
+		await drain();
+		expect(String(read.error())).toContain(
+			"history://Child: the session store has not finished writing Child's transcript, 10 s after the read started.",
+		);
 		expect(held.settled()).toBe(false);
 	});
 
@@ -308,11 +408,13 @@ describe("history:// reads while the session store has writes queued", () => {
 		registerParked(t);
 
 		await expect(InternalUrlRouter.instance().resolve("history://Child", t.context)).rejects.toThrow(
-			"history://Child: the session store holds no messages of Child's transcript, at most its header.",
+			"history://Child: the session store holds no messages of Child's transcript, at most its header: Child wrote " +
+				"none, as when it fails before its first turn, or the store has not stored them yet, as when it refused " +
+				"Child's writes at its close, and then a later try may show them.",
 		);
 		const copy = await bash(t, "cp history://Child out.txt; echo exit=$?");
 		expect(copy).toContain("cp: cannot stat 'history://Child': history://Child: the session store holds no messages");
-		expect(copy).toContain("a later try may show them.");
+		expect(copy).toContain("as when it fails before its first turn");
 		expect(copy).toContain("exit=1");
 		await expect(fs.stat(path.join(t.dir.path(), "out.txt"))).rejects.toThrow("ENOENT");
 	}, 30_000);
