@@ -9352,7 +9352,7 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	match exit {
 		Some(builtins::trap::ScopeExit::Text { action, mode, parse }) => {
 			if push_trap(k, vp, cx, TrapKey::Exit, &action, mode) {
-				set_trap_parse(vp, parse.as_ref());
+				let _ = parse;
 			}
 		},
 		Some(builtins::trap::ScopeExit::Func(rec)) => {
