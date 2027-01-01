@@ -2073,15 +2073,63 @@ function scriptSource(platform: NodeJS.Platform, name: string): string {
 	return match[0];
 }
 
-/** The function `name` of the supervisor script for `platform`, taking the script's names it reads as `params`. */
-function scriptFunction(platform: NodeJS.Platform, name: string, params: string[]): ScriptFunction {
-	return new Function(...params, `${scriptSource(platform, name)}\nreturn ${name}();`) as ScriptFunction;
+/**
+ * The function `name` of the supervisor script for `platform`, taking the script's names it reads as `params`, with
+ * the script's functions `helpers` that it calls.
+ */
+function scriptFunction(
+	platform: NodeJS.Platform,
+	name: string,
+	params: string[],
+	helpers: string[] = [],
+): ScriptFunction {
+	const sources = [...helpers, name].map(fn => scriptSource(platform, fn)).join("\n");
+	return new Function(...params, `${sources}\nreturn ${name}();`) as ScriptFunction;
 }
+
+describe("the supervisor's polite stop", () => {
+	// In group mode on macOS the polite stop lists the command's group for what else still runs there, so a member
+	// that ignores SIGTERM gets the grace after the command has exited. Planted faults: (a) the grace ends once the
+	// command exited, whatever else of its group runs; (b) the command's own pid counts as another member.
+	test("macOS: it waits for a member of the group other than the command, and for a group it cannot list", () => {
+		const othersLeft = scriptFunction(
+			"darwin",
+			"othersLeft",
+			["libc", "G", "mode", "darwin", "otherChildren"],
+			["darwinGroupMembers"],
+		);
+		const reading = (listed: number[] | null, commandReads = false) =>
+			othersLeft(
+				{
+					proc_listpgrppids(_group: number, buffer: Int32Array): number {
+						if (listed === null) return -1;
+						buffer.set(listed);
+						return listed.length;
+					},
+					// The command, 100, has exited and is not reaped: its task information reads only where asked.
+					proc_pidinfo(pid: number, _flavor: number, _arg: number, _info: BigUint64Array, size: number): number {
+						return pid === 100 && !commandReads ? 0 : size;
+					},
+				},
+				100,
+				"group",
+				true,
+				() => [],
+			);
+		expect({
+			orphan: reading([100, 101]),
+			commandOnly: reading([100]),
+			commandOnlyReadable: reading([100], true),
+			empty: reading([]),
+			unlisted: reading(null),
+		}).toEqual({ orphan: true, commandOnly: false, commandOnlyReadable: false, empty: false, unlisted: true });
+	});
+});
 
 describe("the supervisor's memory samplers", () => {
 	// Planted fault: proc_listpgrppids' result read as a byte count (count / 4), so 2 of 5 members are counted.
 	test("macOS: every member of the group that proc_listpgrppids counts is sampled", () => {
-		const darwinTreeRss = scriptFunction("darwin", "darwinTreeRss", ["libc", "G"]);
+		const darwinTreeRss = scriptFunction("darwin", "darwinTreeRss", ["libc", "G"], ["darwinGroupMembers"]);
 		const members = [101, 102, 103, 104, 105];
 		const libc = {
 			// Apple's libproc: the number of pids written, at most what the buffer holds.

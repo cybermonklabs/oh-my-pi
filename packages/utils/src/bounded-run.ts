@@ -626,20 +626,30 @@ function linuxTreeRss() {
 	return total;
 }
 
-/** macOS: the sum of the resident memory of the members of G (libproc). */
-function darwinTreeRss() {
+/**
+ * macOS: the members of G whose task information reads, each with its resident memory (libproc), or null where the
+ * group cannot be listed.
+ */
+function darwinGroupMembers() {
 	const pids = new Int32Array(4096);
 	// libproc's proc_listpgrppids returns the number of pids it wrote (proc_listpids' byte count / sizeof(int)).
 	const count = libc.proc_listpgrppids(G, pids, pids.byteLength);
-	if (count <= 0) return 0;
+	if (count < 0) return null;
 	const info = new BigUint64Array(12); // struct proc_taskinfo, 96 bytes
-	let total = 0;
+	const members = [];
 	for (let i = 0; i < Math.min(count, pids.length); i++) {
 		if (pids[i] <= 0) continue;
 		if (libc.proc_pidinfo(pids[i], 4 /* PROC_PIDTASKINFO */, 0, info, info.byteLength) === info.byteLength) {
-			total += Number(info[1]); // pti_resident_size
+			members.push({ pid: pids[i], rss: Number(info[1]) }); // pti_resident_size
 		}
 	}
+	return members;
+}
+
+/** macOS: the sum of the resident memory of the members of G (libproc). */
+function darwinTreeRss() {
+	let total = 0;
+	for (const member of darwinGroupMembers() ?? []) total += member.rss;
 	return total;
 }
 
@@ -861,8 +871,17 @@ function tick() {
 		else startHard();
 		return;
 	}
-	// polite: the grace ends at its time, or once the command exited and (Linux) no other child is left
-	if (performance.now() >= graceUntil || (exited && (mode !== "subreaper" || otherChildren().length === 0))) startHard();
+	// polite: the grace ends at its time, or once the command exited and no other process is left to stop: (subreaper)
+	// no other child, (macOS) no other member of G whose task reads; a group that cannot be listed waits out the grace
+	if (performance.now() >= graceUntil || (exited && !othersLeft())) startHard();
+}
+
+/** Whether a process other than the command may still be running for the polite stop to wait for. */
+function othersLeft() {
+	if (mode === "subreaper") return otherChildren().length > 0;
+	if (!darwin) return false;
+	const members = darwinGroupMembers();
+	return members === null || members.some(member => member.pid !== G);
 }
 
 function startPolite(graceMs) {
