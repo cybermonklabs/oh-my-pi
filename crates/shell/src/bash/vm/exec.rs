@@ -9463,7 +9463,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		if let Some(before) = debug
 			&& !vp.frames.is_empty()
 		{
-			vp.status = before;
+			let _ = before;
 			zsh_debug_done(k, vp, cx);
 		}
 	} else if let Some(i) = run
