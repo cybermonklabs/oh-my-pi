@@ -759,6 +759,22 @@ describe("cold entry store", () => {
 		expect(textOf(entry(clone, "a1"))).toBe(`a1 ${BODY}`);
 	});
 
+	it("lets a manager be collected while a retained cold entry still reads", async () => {
+		using dir = TempDir.createSync("@omp-cold-entries-");
+		const file = await writeSession(dir.path());
+		const holdEntry = async () => {
+			const manager = await open(file);
+			manager.onPersistenceNotice(() => {}, { includeColdStore: true });
+			const older = entry(manager, "u1");
+			expect(isColdEntry(older)).toBe(true);
+			return { older, manager: new WeakRef(manager) };
+		};
+		const held = await holdEntry();
+		await collectGarbage(() => false, 10);
+		expect(held.manager.deref()).toBeUndefined();
+		expect(textOf(held.older)).toBe(`u1 ${BODY}`);
+	});
+
 	it.skipIf(!HAS_PROC_FD)(
 		"leaves no store file in the directory and closes its descriptor once the last cold entry is gone",
 		async () => {
@@ -976,6 +992,48 @@ describe("cold entry store", () => {
 			before: { type: "custom", id: "c1", data: BODY },
 		});
 		expect(() => store.parse(record, false)).toThrow("read after its session closed");
+	});
+
+	it.skipIf(!HAS_PROC_FD)("releases a file with no committed records and never retries a later failure", () => {
+		using tmp = TempDir.createSync("@omp-cold-empty-file-");
+		vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+		const store = ColdEntryStore.open(new BlobStore(tmp.join("blobs")));
+		const dir = coldDirIn(tmp.path());
+		const original = [...coldStoreDescriptors(dir).values()][0];
+		expect(original).toBeDefined();
+		const writeSync = fs.writeSync;
+		let partial = false;
+		let laterRefusals = 0;
+		let refuseLater = false;
+		vi.spyOn(fs, "writeSync").mockImplementation(((fd: number, data: unknown, ...args: unknown[]) => {
+			const file = coldStoreDescriptors(dir).get(String(fd));
+			if (file === original && !partial) {
+				partial = true;
+				return Reflect.apply(writeSync, fs, [fd, data, args[0], 1, args[2]]) as number;
+			}
+			if (file && (file === original || refuseLater)) {
+				if (refuseLater) laterRefusals++;
+				throw new Error("ENOSPC: no space left on device, write");
+			}
+			return Reflect.apply(writeSync, fs, [fd, data, ...args]) as number;
+		}) as typeof fs.writeSync);
+		try {
+			const first = store.append(Buffer.from('{"id":"first"}'));
+			expect(store.parse(first, false)).toEqual({ id: "first" });
+			const replacement = [...coldStoreDescriptors(dir).values()];
+			expect(replacement).toHaveLength(1);
+			expect(replacement).not.toContain(original);
+			refuseLater = true;
+			const second = store.append(Buffer.from('{"id":"second"}'));
+			expect(store.parse(second, false)).toEqual({ id: "second" });
+			expect(store.parse(first, false)).toEqual({ id: "first" });
+			expect(store.inMemory).toBe(true);
+			expect(laterRefusals).toBe(1);
+			expect([...coldStoreDescriptors(dir).values()]).toEqual(replacement);
+		} finally {
+			store.close();
+		}
+		expect(coldStoreDescriptors(dir).size).toBe(0);
 	});
 
 	// If this regresses, a store kept in memory puts a large tool result in one block with the records

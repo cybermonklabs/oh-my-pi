@@ -1796,6 +1796,7 @@ export class SelectorController {
 			keepTurn?: () => boolean;
 		},
 	): Promise<void> {
+		using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 		const { reopen, turn } = options;
 		let open = true;
 		const done = (): void => {
@@ -2038,6 +2039,7 @@ export class SelectorController {
 
 	/** Fork from here: the session moves onto a new file holding the conversation up to `entryId`. */
 	async #forkAt(entryId: string): Promise<void> {
+		using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
 		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
@@ -2469,6 +2471,7 @@ export class SelectorController {
 			options?.continuation ??
 			(options?.followContinuation ? await findNewestSessionContinuation(sessionPath) : undefined);
 		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
+		using _coldStoreWarnings = this.ctx.deferColdStoreWarnings?.();
 		await this.ctx.prepareSessionSwitch();
 		// AgentSession owns the transaction. It restores the complete source state
 		// if applying the target project's cwd fails, including in-memory sessions.

@@ -435,7 +435,7 @@ async function runPrintModeCore(
 	});
 	session.sessionManager.onPersistenceNotice(
 		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
-		{ includeArchive: true },
+		{ includeArchive: true, includeColdStore: true },
 	);
 
 	// An --output-schema run's result is the yield that ended its last prompt.

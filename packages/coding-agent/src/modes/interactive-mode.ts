@@ -153,6 +153,7 @@ import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
+import type { ColdStoreNotice } from "../session/cold-entry-store";
 import { type SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
@@ -863,6 +864,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	isInitialized = false;
 	initialChatRendered = false;
+	#coldStoreWarningHolds = 0;
+	readonly #coldStoreWarningBlocks = new WeakMap<ColdStoreNotice, WeakRef<TranscriptBlock>>();
 	isBashMode = false;
 	get toolOutputExpanded(): boolean {
 		return this.#display.toolOutputExpanded();
@@ -2676,9 +2679,16 @@ export class InteractiveMode implements InteractiveModeContext {
 					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
 				);
 			}),
-			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice)), {
-				includeArchive: true,
-			}),
+			this.sessionManager.onPersistenceNotice(
+				notice => {
+					if (notice.reason !== "cold-store") {
+						this.showWarning(formatPersistenceNotice(notice));
+					} else {
+						this.#showColdStoreWarnings();
+					}
+				},
+				{ includeArchive: true, includeColdStore: true },
+			),
 			this.sessionManager.onSessionNameChanged(() => {
 				setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 				this.#handleSessionAccentInputsChanged();
@@ -4407,11 +4417,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
+		using _coldStoreWarnings = this.deferColdStoreWarnings();
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
 		const live = new Set<TranscriptBlock>();
+		if (this.viewSession === this.session) {
+			// Compaction can open the store before replaying the chat. Keep its warnings in the transcript.
+			for (const notice of this.sessionManager.coldStoreNotices()) {
+				const block = this.#coldStoreWarningBlocks.get(notice)?.deref();
+				if (block) live.add(block);
+			}
+		}
 		const livePendingTools = new Map<string, PendingTool>();
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
@@ -7772,8 +7790,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#reconcileWithTranscript();
 	}
 
+	deferColdStoreWarnings(): Disposable {
+		this.#coldStoreWarningHolds++;
+		return {
+			[Symbol.dispose]: () => {
+				this.#coldStoreWarningHolds--;
+				this.#showColdStoreWarnings();
+			},
+		};
+	}
+
+	#showColdStoreWarnings(): void {
+		if (this.#coldStoreWarningHolds > 0 || !this.initialChatRendered || this.viewSession !== this.session) return;
+		for (const notice of this.sessionManager.coldStoreNotices()) {
+			const shown = this.#coldStoreWarningBlocks.get(notice)?.deref();
+			if (shown && this.shell.transcript.shownBlocks().includes(shown)) continue;
+			const block = this.#uiHelpers.showWarning(formatPersistenceNotice(notice));
+			this.#coldStoreWarningBlocks.set(notice, new WeakRef(block));
+		}
+	}
+
 	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
 	#reconcileWithTranscript(): void {
+		this.#showColdStoreWarnings();
 		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
 		// A switch or tree move that changes the transcript strands a `/compact` queued for the old position.

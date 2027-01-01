@@ -2654,7 +2654,7 @@ export class AcpAgent implements Agent {
 		const unsubscribeEvents = record.lifetimeUnsubscribe;
 		const unsubscribeNotices = record.session.sessionManager.onPersistenceNotice(
 			notice => {
-				if (notice.reason !== "archive-recovery") return;
+				if (notice.reason !== "archive-recovery" && notice.reason !== "cold-store") return;
 				const text = `Warning: ${formatPersistenceNotice(notice)}`;
 				this.#trackLifetimeDelivery(
 					record,
@@ -2669,7 +2669,7 @@ export class AcpAgent implements Agent {
 					}),
 				);
 			},
-			{ includeArchive: true },
+			{ includeArchive: true, includeColdStore: true },
 		);
 		record.lifetimeUnsubscribe = () => {
 			unsubscribeEvents?.();

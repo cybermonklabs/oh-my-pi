@@ -1136,6 +1136,8 @@ export interface InteractiveModeContext {
 	showSessionSelector(source?: ForeignSessionSource): void;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
+	/** Delay cold-store warnings until the session transition and its transcript replays finish. */
+	deferColdStoreWarnings?(): Disposable;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
 	handleSessionDeleteCommand(): Promise<void>;
 	showOAuthSelector(mode: "login" | "logout", providerId?: string): Promise<void>;
