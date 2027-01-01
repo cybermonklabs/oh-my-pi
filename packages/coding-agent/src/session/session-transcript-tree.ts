@@ -25,6 +25,7 @@ import {
 	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
+	existsReconciled,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
 	type SessionStorage,
@@ -111,7 +112,7 @@ export async function copyTranscriptTree(
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		if (await storage.exists(to)) continue;
+		if (await existsReconciled(storage, to)) continue;
 		// Removed since the listing: nothing left to copy.
 		if (!(await copyTranscript(storage, from, to))) continue;
 		copied.push({ from, to });
@@ -214,7 +215,7 @@ export async function moveTranscriptTree(
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	try {
 		for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-			if (!storage.renameNoReplace && (await storage.exists(to))) continue;
+			if (!storage.renameNoReplace && (await existsReconciled(storage, to))) continue;
 			storage.ensureDirSync(path.dirname(to));
 			try {
 				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));

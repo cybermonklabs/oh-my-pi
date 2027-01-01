@@ -313,7 +313,8 @@ async function dropTables(tables: CaseTables): Promise<void> {
 	await admin
 		?.unsafe(
 			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				`public.${table}_ids, public.${leaseTable}`,
+				// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
+				`public.${table}_ids, public.${table}_reqs, public.${leaseTable}`,
 		)
 		.catch(() => undefined);
 }
@@ -536,7 +537,7 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 					await held.unsafe("BEGIN");
 					const [me] = (await held.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid")) as Rows;
 					await held.unsafe(`SELECT path FROM public.${table} WHERE path = $1 FOR UPDATE`, [files.claimed]);
-					pending = writer.append(lines[2]);
+					pending = writer.append(lines[2]).then(() => {});
 					pending.then(
 						() => {
 							settled = true;
@@ -786,7 +787,12 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 		[
 			"blob_reference",
 			async () => {
-				await store().blobTier.reference(files.big, [BLOB_A_HASH]);
+				// The reference carries the revision of the transcript (CHAIN9 section 9a).
+				const at = await store().readStoredRevision!(files.big);
+				check(
+					(await store().blobTier.reference(files.big, [BLOB_A_HASH], at)) === true,
+					"the reference inserted at the current revision",
+				);
 				model.refs.add(`${files.big}\n${BLOB_A_HASH}`);
 			},
 		],
@@ -849,7 +855,15 @@ async function tablePresent(db: SQL, name: string): Promise<boolean> {
 async function presentTables(db: SQL, tables: CaseTables): Promise<string[]> {
 	const { table, leaseTable } = tables;
 	const present: string[] = [];
-	for (const name of [table, `${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, leaseTable]) {
+	for (const name of [
+		table,
+		`${table}_parts`,
+		`${table}_blobs`,
+		`${table}_refs`,
+		`${table}_ids`,
+		`${table}_reqs`,
+		leaseTable,
+	]) {
 		if (await tablePresent(db, name)) present.push(name);
 	}
 	return present;

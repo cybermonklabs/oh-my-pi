@@ -19,10 +19,17 @@ import {
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
 import {
+	deletePathsDigest,
+	type JournalOutcome,
 	type JournalRevision,
 	type JournalTag,
 	type JournalWriteBase,
 	newWriteId,
+	REQUEST_ID_RE,
+	type RequestResult,
+	type RequestRevision,
+	type RequestSettle,
+	type SessionWriteRequest,
 	sameRevision,
 	writeIdTag,
 	xminTag,
@@ -44,7 +51,7 @@ import {
 	type SessionStorage,
 	SessionWriteConflictError,
 	SessionWriteOutcomeUnknownError,
-	setReadBackDeadline,
+	SessionWriteVoidError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -408,9 +415,11 @@ interface DialectQueries {
 	 * which says the same decision once more, computed on its own: true where
 	 * the statement applied the id row rule or the bytes needed none, false
 	 * where it left the rule to the store. A client that drops or flips one of
-	 * the three answers leaves them disagreeing, and the store refuses.
+	 * the three answers leaves them disagreeing, and the store refuses. With
+	 * `reports`, it also returns `left_tag`, the grown row's `xmin` as text:
+	 * the revision the append left, beside `byte_len`.
 	 */
-	pgAppend: ((rung: number, idRows: boolean, tagged?: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, tagged?: boolean, reports?: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/**
@@ -421,11 +430,22 @@ interface DialectQueries {
 	/** The session row's `byte_len` and tag, read without a lock. */
 	storedRevision: Statement;
 	/**
+	 * The path, `byte_len` and tag of the session rows of `count` paths, bound as `@p0` to `@p<count - 1>`, read
+	 * without a lock: a delete's frozen target set (CHAIN9 section 3), of rows its transaction locked already.
+	 */
+	revisionsOf(count: number): Statement;
+	/**
 	 * MySQL: the session row's `byte_len` and `write_id`, locked in share mode (`LOCK IN SHARE MODE`): the first
 	 * statement of a read that returns a revision on a client without `reserve()` (see
 	 * `SqlSessionStorageBackend.#inRevisionSnapshot`). Undefined on PostgreSQL and SQLite.
 	 */
 	shareRevision: Statement | undefined;
+	/**
+	 * The session row's revision, locked shared for the rest of the transaction (CHAIN9 section 9a): PostgreSQL
+	 * `FOR SHARE`, MySQL and MariaDB `LOCK IN SHARE MODE`, SQLite as read under the transaction's `BEGIN IMMEDIATE`.
+	 * A reference insert compares it with the revision its hashes were read from.
+	 */
+	gateRevision: Statement;
 	/**
 	 * Where `path`'s stored bytes end (`stored_end`), in UTF-8 bytes on every database encoding: where its last part
 	 * ends, else where the session row's own content ends (a part starts where the bytes before it end), read from
@@ -434,18 +454,6 @@ interface DialectQueries {
 	 * holds; SQLite's {@link growRow} returns it beside the size, in the same statement.
 	 */
 	storedEnd: Statement;
-	/**
-	 * A statement on the session row that returns only once a transaction that wrote the row ended (see
-	 * `#settleLostWrite`), in each form the dialect has. PostgreSQL's is an insert of the row that does nothing when
-	 * the row is there, which `#settleLostWrite` runs in a savepoint it rolls back: its unique check waits, as the
-	 * transaction's `lock_timeout` says, for a transaction that inserted the row or changed it and has not ended. A
-	 * share-locking read could not wait for the first: no read sees a row another transaction has not committed.
-	 * MySQL and MariaDB lock a row another transaction inserted as they lock one it changed, so there it is a
-	 * share-locking read: MySQL 8's (`FOR SHARE NOWAIT`) and MariaDB's (`LOCK IN SHARE MODE NOWAIT`) refuse at once,
-	 * for the store to retry within its bound; `waiting`, for a MySQL-family server with neither, waits as the
-	 * server's `innodb_lock_wait_timeout` says. SQLite has none.
-	 */
-	settleRow: Partial<Record<"postgres" | MysqlLockForm | "waiting", Statement>>;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
 	/** Insert the session row of a full write only when `path` has none. */
@@ -805,6 +813,8 @@ interface DialectQueries {
 	 * from when it opened.
 	 */
 	maxPacket: Statement | undefined;
+	/** CHAIN9 receipts, `<table>_reqs` (see {@link ReceiptQueries}). */
+	receipts: ReceiptQueries;
 	/**
 	 * The reference table, `<table>_refs`: one row per session path and blob
 	 * hash its transcript names, and per parted blob (`blob:sha256:<hash>`)
@@ -1251,10 +1261,6 @@ interface TitleColumns {
 	title_updated_at?: string | null;
 }
 
-interface TitleRow extends TitleColumns {
-	mtime_ms: number | bigint | string;
-}
-
 interface ColumnRow {
 	column_name: string;
 }
@@ -1281,6 +1287,8 @@ interface PgAppend {
 	readonly expectedSize: number | undefined;
 	/** The tag the row must hold beside `expectedSize`, compared under the size CTE's lock. */
 	readonly expectedTag?: JournalTag;
+	/** The statement returns the revision it left (`left_tag` beside `byte_len`): a base asks for it. */
+	readonly reports?: boolean;
 	/** The blobs the bytes name. */
 	readonly named: ReadonlySet<string>;
 	readonly allowGone: boolean;
@@ -1295,6 +1303,8 @@ interface PgAppendRow {
 	locked: string[] | null;
 	/** Tagged statements: the locked row's `xmin` before the append. */
 	tag?: string | null;
+	/** Statements that report: the grown row's `xmin` as text, after the append. */
+	left_tag?: string | null;
 	/**
 	 * With `idRows`, for bytes that land past 0 within the header window: true when the statement's snapshot did
 	 * not hold the session row it locked, so it applied no id row rule to them; null for bytes outside the window.
@@ -1730,22 +1740,46 @@ function leaseWaitBudgetMs(heartbeatMs: number): number {
 const LEASE_LITERAL_ID_RE = /^[\w.:@+=-]{1,512}$/;
 /** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
+/**
+ * MySQL and MariaDB journal writes run on a reserved connection, their `COMMIT` handed over by the store (CHAIN9
+ * section 4), so a client without `reserve()` is refused at start-up.
+ */
+const MYSQL_NO_RESERVE =
+	"SqlSessionStorage: a MySQL or MariaDB client must provide reserve(): every journal write runs on a reserved connection, its COMMIT handed over by the store (Bun.SQL provides it)";
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
-/** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
-const HOLDER_RE = /^[0-9a-f]{32}$/;
+/**
+ * The first key of the receipt lock (`'omr'`, CHAIN9 section 4; S2SqlRoundTrips 14.2): its own class beside
+ * {@link PG_SESSION_LOCK_CLASS}, the second key `hashtext('<receipts table, as resolved>:' || id)`.
+ */
+const PG_RECEIPT_LOCK_CLASS = 0x6f6d72;
 
 /**
- * Bun's client lost the connection a statement ran on (`ERR_POSTGRES_CONNECTION_CLOSED`,
- * `ERR_MYSQL_CONNECTION_CLOSED`): a write that failed so may have sent its `COMMIT`, which the server can still be
- * running (see `#settleLostWrite`). Limit: PgBouncer's `08P01` "server conn crashed?" (see `PGBOUNCER_REFUSALS`),
- * a server connection the pooler lost mid-statement, is not one: a write that fails so is read back at once, with no
- * wait and no deadline, as before.
+ * The statements of the receipt table, `<table>_reqs` (CHAIN9 sections 4 and 4b; S2SqlRoundTrips 14.2 and 14.9).
+ * Every id is a {@link REQUEST_ID_RE} string, checked before any statement, so the PostgreSQL texts write it in.
  */
-function isConnectionLoss(error: unknown): boolean {
-	const code = pgErrorCode(error);
-	return code === "ERR_POSTGRES_CONNECTION_CLOSED" || code === "ERR_MYSQL_CONNECTION_CLOSED";
+interface ReceiptQueries {
+	/** The table's unquoted name (`<table>_reqs`, Main's U5: it fits 63 bytes beside a 57-character table name). */
+	readonly name: string;
+	/** `CREATE TABLE IF NOT EXISTS` of the table. */
+	readonly create: string;
+	/** PostgreSQL: the receipt lock of `id`, a literal (`pg_advisory_xact_lock(class, hashtext(...))`). */
+	readonly lockText: ((id: string) => string) | undefined;
+	/** PostgreSQL: `SELECT state, result` of `id`, a literal, for the append's first round trip. */
+	readonly readText: ((id: string) => string) | undefined;
+	/** `SELECT state, result` of `@id`. */
+	readonly read: Statement;
+	/** MySQL and MariaDB: an attempt's first statement, `INSERT IGNORE ... (@id, 'done')`. */
+	readonly reserve: Statement | undefined;
+	/** The result, last: PostgreSQL and SQLite `INSERT ... (@id, 'done', @result)`; MySQL `UPDATE ... SET result`. */
+	readonly done: Statement;
+	/** A settle's insert of `void` unless a receipt is there. */
+	readonly settleVoid: Statement;
+	/** Delete `count` receipts, bound as `@r0` to `@r<count - 1>`. */
+	remove(count: number): Statement;
 }
+/** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
+const HOLDER_RE = /^[0-9a-f]{32}$/;
 
 /**
  * Another transaction held the lock a statement waited for past its bound:
@@ -1827,6 +1861,130 @@ class OwnLeaseLocked extends Error {
 }
 /** The cause of a refusal by the session's advisory lock, whose try gives no error of its own. */
 const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
+
+/**
+ * A journal write's gate found its request's receipt (CHAIN9 section 4, step 2): the attempt rolls back having done
+ * no work, and answers the receipt (`done`: `replayed` with its result; `void`). Never leaves the store.
+ */
+class ReceiptFound extends Error {
+	constructor(readonly receipt: StoredReceipt) {
+		super(`SqlSessionStorage: the request is decided already (${receipt.state})`);
+	}
+}
+
+/**
+ * The `COMMIT` of a journal write's attempt was handed over and gave no commit proof (CHAIN9 section 4): no answer,
+ * an error, or PostgreSQL's `ROLLBACK`. The attempt is never run again (no retry of the store's sees through this
+ * error), and the request is settled at once. Never leaves the store.
+ */
+class CommitAnswerLost extends Error {
+	constructor(cause: unknown) {
+		super("SqlSessionStorage: a journal write handed its COMMIT over and got no commit proof", { cause });
+	}
+}
+
+/**
+ * A journal write's `admit()` (CHAIN9 section 7) answered false at the `COMMIT` hand-off: the attempt rolled back
+ * before its `COMMIT` was handed over (`not sent`). The storage that gave `admit` turns it into its pinned refusal.
+ */
+export class JournalAdmissionRefused extends Error {
+	constructor() {
+		super("SqlSessionStorage: the write's pin tokens changed before its COMMIT, so it rolled back");
+		this.name = "JournalAdmissionRefused";
+	}
+}
+
+/**
+ * A receipt's row or a store fault met by a receipt read (CHAIN9 sections 3 and 4): a MySQL `INSERT IGNORE` that
+ * inserted nothing whose read then found no row, or a replayed delete whose count or digest does not match its frozen
+ * set. Settles answer it as `unknown`.
+ */
+class ReceiptStoreFault extends Error {
+	constructor(detail: string) {
+		super(`SqlSessionStorage: receipt store fault: ${detail}`);
+	}
+}
+
+/** A receipt row as the store reads it: its state and the result it records (`done` only). */
+interface StoredReceipt {
+	readonly state: "done" | "void";
+	readonly result: RequestResult | undefined;
+}
+
+/** A receipt row as the driver gives it. */
+interface ReceiptRow {
+	state: unknown;
+	result: unknown;
+}
+
+/** The receipt `rows` hold, if any. A row whose state is neither `done` nor `void` is a store fault. */
+function storedReceipt(rows: readonly ReceiptRow[]): StoredReceipt | undefined {
+	const row = rows[0];
+	if (!row) return undefined;
+	const state = String(row.state);
+	if (state === "void") return { state, result: undefined };
+	if (state !== "done") throw new ReceiptStoreFault(`a receipt with state ${JSON.stringify(state)}`);
+	const text = row.result;
+	// MySQL's attempt reserves the key as `done` with no result, and writes the result last, in its own transaction.
+	if (text === null || text === undefined) throw new ReceiptStoreFault("a done receipt without its result");
+	return { state, result: JSON.parse(String(text)) as RequestResult };
+}
+
+/**
+ * The result a receipt stores (CHAIN9 section 3): every key but a delete's `paths`, which the receipt records as
+ * `count` and `paths_sha256` only, so its size is fixed.
+ */
+function receiptText(result: RequestResult): string {
+	const { paths: _paths, ...stored } = result;
+	return JSON.stringify(stored);
+}
+
+/**
+ * The hooks one journal write gives the transaction runner of each of its attempts (CHAIN9 sections 4, 4b and 7).
+ * `handOver` runs in one synchronous step with the `COMMIT` call: it calls the request's `admit()` and throws
+ * {@link JournalAdmissionRefused} when it answers false; else it marks the attempt handed over. `ended` tells each
+ * attempt's end: `terminal` only for the commit proof, or a `ROLLBACK` answered after an error before the hand-off
+ * (SQLite: the call returned).
+ */
+interface AttemptHooks {
+	readonly handOver: () => void;
+	readonly started: () => void;
+	readonly ended: (terminal: boolean) => void;
+}
+
+/**
+ * What the store keeps of one request it sent (CHAIN9 section 4b): attempts and settles still running, whether any
+ * ended with no terminal answer, and whether its owner released it.
+ */
+interface RequestTrack {
+	running: number;
+	unfinished: boolean;
+	released: boolean;
+}
+
+/**
+ * One journal write's receipt steps around each attempt's work (CHAIN9 section 4): `gate` first in the transaction
+ * (before the fence), `finish` (the receipt's result) last, and the runner's {@link AttemptHooks}.
+ */
+interface JournalSteps {
+	readonly id: string;
+	readonly hooks: AttemptHooks;
+	readonly gate: (transaction: SqlSessionStorageTransaction) => Promise<void>;
+	readonly finish: (transaction: SqlSessionStorageTransaction) => Promise<void>;
+}
+
+/**
+ * An append's result (CHAIN9 section 3; S2SqlRoundTrips 14.2): the revision the row holds after it, read in its own
+ * transaction (PostgreSQL's `xmin` from the append statement, else the row's `write_id`), where its first byte landed
+ * (`at`) and its byte count. A PostgreSQL client that drops the tag gives none: the result then has no tag.
+ */
+function appendResult(path: string, left: JournalRevision | undefined, at: number, bytes: number): RequestResult {
+	if (left === "absent") throw new Error(`SqlSessionStorage: an append left no row of ${path}`);
+	return { size: left?.size ?? at + bytes, ...(left ? { tag: left.tag } : {}), at, bytes };
+}
+
+/** The most receipts one delete statement names (CHAIN9 section 4b). */
+const RECEIPT_DELETE_BATCH = 256;
 
 /**
  * `work`'s outcome, or `"timeout"` once `ms` passed without one: the caller
@@ -2109,13 +2267,6 @@ const MYSQL_PACKET_HEADROOM = 1024 * 1024;
  */
 const MYSQL_STATEMENT_HEADROOM = 8 * 1024;
 /**
- * How many characters of lines the store keeps receipts of (see `SqlSessionStorageBackend.#receipts`), past the
- * lines of each path's last failed append, which it always keeps: about 16 MiB of text.
- */
-const MAX_RECEIPT_CHARS = 8 * 1024 * 1024;
-/** How many bytes of a session file one read of a whole-file search takes (see `SqlSessionStorageBackend.#findLines`). */
-const READ_BACK_WINDOW_BYTES = 1024 * 1024;
-/**
  * Connections a MySQL write that needs more than a connection opened before a raise of `max_allowed_packet` may hold
  * reserves at most, closing each that holds less, before it gives up (see
  * `SqlSessionStorageBackend.#onFittingConnection`). The pool hands out an idle connection before it dials one, and
@@ -2359,6 +2510,7 @@ export type PgOperation =
 	| "appendBatch"
 	| "updateSessionTitle"
 	| "settle"
+	| "receipts"
 	| "remove"
 	| "move"
 	| "findPathsById"
@@ -2402,6 +2554,16 @@ function pgErrorCode(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
 	const code = "code" in error ? error.code : undefined;
 	return typeof code === "string" ? code : undefined;
+}
+/**
+ * A write the server refuses as read-only, which a settle answers by reading the receipt alone (CHAIN9 section 4):
+ * PostgreSQL 25006 (`read_only_sql_transaction`, a standby or a read-only default the store could not lift), the
+ * store's own {@link READ_ONLY_REFUSAL}, and MySQL's and MariaDB's `ER_OPTION_PREVENTS_STATEMENT` (1290, `read_only`).
+ */
+function isReadOnlyRefusal(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === "25006" || errno === 1290 || error.message === READ_ONLY_REFUSAL || isPgReadOnlyRefusal(error);
 }
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
@@ -2863,7 +3025,7 @@ const PG_TABLES_PRESENT = statement(
 	"SELECT pg_catalog.to_regclass(@session) IS NOT NULL AS session, " +
 		"pg_catalog.to_regclass(@parts) IS NOT NULL AS parts, pg_catalog.to_regclass(@lease) IS NOT NULL AS lease, " +
 		"pg_catalog.to_regclass(@blobs) IS NOT NULL AS blobs, pg_catalog.to_regclass(@refs) IS NOT NULL AS refs, " +
-		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, " +
+		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, pg_catalog.to_regclass(@receipts) IS NOT NULL AS receipts, " +
 		"s.setting AS read_only_setting, s.reset_val AS read_only_reset_val, " +
 		"pg_catalog.pg_is_in_recovery() AS in_recovery " +
 		"FROM pg_catalog.pg_settings s WHERE s.name = 'default_transaction_read_only'",
@@ -2877,6 +3039,7 @@ interface TablesPresentRow {
 	blobs: boolean;
 	refs: boolean;
 	ids: boolean;
+	receipts: boolean;
 	read_only_setting: string;
 	read_only_reset_val: string;
 	in_recovery: boolean;
@@ -2995,6 +3158,25 @@ const BLOB_TABLE_NEEDS = {
  * row rule `INSERT`, `UPDATE` and `DELETE`, a move `UPDATE`).
  */
 const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
+/**
+ * What the receipt gate, the settle and the deletion of released receipts need of the receipt table (CHAIN9 r6
+ * section 4): the key the settle's `ON CONFLICT` names, and the privileges they use (the gate's and the settle's read
+ * `SELECT`, the result and the settle `INSERT`, the deletion `DELETE`).
+ */
+const RECEIPT_TABLE_NEEDS = { key: ["request_id"], privileges: ["SELECT", "INSERT", "DELETE"] } as const;
+/**
+ * The receipt table's own check constraint as `pg_get_constraintdef` gives it, with the double quotes taken out
+ * (Main, r6 section 13, 2027-01-01): `quote_all_identifiers` quotes every identifier of the definition, and taking
+ * the quotes out leaves each name as it is, since a name from outside `pg_catalog` comes with its schema. The table
+ * check accepts exactly one check constraint, matched by this definition and never by its name.
+ */
+const PG_RECEIPT_STATE_CHECK = "CHECK ((state = ANY (ARRAY['done'::text, 'void'::text])))";
+/** The check constraints of a table, with their definitions as the server prints them. */
+const PG_CHECK_CONSTRAINTS = statement(
+	"postgres",
+	"SELECT k.conname::text AS name, pg_catalog.pg_get_constraintdef(k.oid) AS definition " +
+		"FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass(@table) AND k.contype = 'c'",
+);
 
 /** What is wrong with a table's primary key `found`, compared as a set with `wanted`; undefined when nothing. */
 function primaryKeyProblem(found: readonly string[], wanted: readonly string[]): string | undefined {
@@ -3021,6 +3203,7 @@ const PG_DECLARED_COLUMNS = {
 	blobs: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
 	refs: { path: "text", sha256: "text" },
 	ids: { path: "text", session_id: "text" },
+	receipts: { request_id: "text", state: "text", result: "text" },
 	lease: {
 		session_id: "text",
 		holder: "text",
@@ -3049,6 +3232,12 @@ interface TableColumnRow {
 interface TableObjectRow {
 	kind: string;
 	name: string;
+}
+
+/** {@link PG_CHECK_CONSTRAINTS} row. */
+interface CheckConstraintRow {
+	name: string;
+	definition: string;
 }
 
 /** `schema` as a PostgreSQL identifier, quoted. */
@@ -3256,11 +3445,12 @@ function buildQueries(
 			mysql: `CHAR_LENGTH(${column}) - CHAR_LENGTH(REPLACE(${column}, CHAR(10 USING utf8mb4), ''))`,
 			sqlite: `length(${column}) - length(replace(${column}, char(10), ''))`,
 		})[adapter];
-	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule, and tagged or not
-	// (see DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule, tagged or not,
+	// and reporting the revision it left or not (see DialectQueries.pgAppend). Each text is built once: the client
+	// prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean, tagged = false): Statement => {
-		const key = `${rung}:${idRows}${tagged ? ":tagged" : ""}`;
+	const pgAppend = (rung: number, idRows: boolean, tagged = false, reports = false): Statement => {
+		const key = `${rung}:${idRows}${tagged ? ":tagged" : ""}${reports ? ":reports" : ""}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -3325,7 +3515,8 @@ function buildQueries(
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
 				gate +
-				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
+				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}` +
+				`${reports ? ", CAST(xmin AS text) AS left_tag" : ""}), ` +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
@@ -3340,6 +3531,7 @@ function buildQueries(
 				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
 				"(SELECT array_agg(sha256) FROM locked) AS locked" +
 				(tagged ? ", (SELECT tag FROM size) AS tag" : "") +
+				(reports ? ", (SELECT left_tag FROM grown) AS left_tag" : "") +
 				(idRows
 					? `, ${pgStale} AS stale, ${pgUndecided} AS undecided, ` +
 						`NOT (coalesce(${pgStale}, false) OR coalesce(${pgUndecided}, false)) AS decided`
@@ -3510,30 +3702,21 @@ function buildQueries(
 			`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`,
 		),
 		storedRevision: sql(`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path`),
+		revisionsOf: count =>
+			sql(`SELECT path, byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path IN (${inList("p", count)})`),
 		shareRevision: mysql
 			? sql(`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path LOCK IN SHARE MODE`)
 			: undefined,
+		gateRevision: sql(
+			`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path` +
+				(mysql ? " LOCK IN SHARE MODE" : adapter === "postgres" ? " FOR SHARE" : ""),
+		),
 		// PostgreSQL's `octet_length` of text counts the database encoding's bytes, which on LATIN1 are not UTF-8's.
 		storedEnd: sql(
 			`SELECT coalesce((SELECT start_offset + ${utf8Length} FROM ${parts} WHERE path = @path ` +
 				`ORDER BY start_offset DESC LIMIT 1), (SELECT ${utf8Length} FROM ${table} WHERE path = @path), 0) ` +
 				"AS stored_end",
 		),
-		settleRow:
-			adapter === "sqlite"
-				? {}
-				: mysql
-					? {
-							mysql: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path FOR SHARE NOWAIT`),
-							mariadb: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path LOCK IN SHARE MODE NOWAIT`),
-							waiting: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path LOCK IN SHARE MODE`),
-						}
-					: {
-							postgres: sql(
-								`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', 0, 0) ` +
-									"ON CONFLICT (path) DO NOTHING",
-							),
-						},
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
@@ -3873,6 +4056,44 @@ function buildQueries(
 					params: [],
 				}
 			: undefined,
+		receipts: (() => {
+			const receipts = relation(`${name}_reqs`);
+			// The lock is per receipt table: its name as PostgreSQL resolves it, as a literal, goes before the id.
+			const key = `'${relation(foldIdentifier(`${name}_reqs`)).replace(/'/g, "''")}:'`;
+			return {
+				name: `${name}_reqs`,
+				create: mysql
+					? `CREATE TABLE IF NOT EXISTS ${receipts} (request_id VARCHAR(32) CHARACTER SET ascii NOT NULL PRIMARY KEY, ` +
+						`state VARCHAR(4) NOT NULL, result TEXT NULL${mysqlTable}`
+					: `CREATE TABLE IF NOT EXISTS ${receipts} (request_id TEXT PRIMARY KEY, ` +
+						"state TEXT NOT NULL CHECK (state IN ('done', 'void')), result TEXT)",
+				lockText:
+					adapter === "postgres"
+						? (id: string) =>
+								`SELECT pg_catalog.pg_advisory_xact_lock(${PG_RECEIPT_LOCK_CLASS}, ` +
+								`pg_catalog.hashtext(pg_catalog.textcat(${key}, '${id}')))`
+						: undefined,
+				readText:
+					adapter === "postgres"
+						? (id: string) => `SELECT state, result FROM ${receipts} WHERE request_id = '${id}'`
+						: undefined,
+				read: sql(`SELECT state, result FROM ${receipts} WHERE request_id = @id`),
+				reserve: mysql ? sql(`INSERT IGNORE INTO ${receipts} (request_id, state) VALUES (@id, 'done')`) : undefined,
+				done: sql(
+					mysql
+						? `UPDATE ${receipts} SET result = @result WHERE request_id = @id`
+						: `INSERT INTO ${receipts} (request_id, state, result) VALUES (@id, 'done', @result)`,
+				),
+				settleVoid: sql(
+					mysql
+						? `INSERT IGNORE INTO ${receipts} (request_id, state) VALUES (@id, 'void')`
+						: adapter === "sqlite"
+							? `INSERT OR IGNORE INTO ${receipts} (request_id, state) VALUES (@id, 'void')`
+							: `INSERT INTO ${receipts} (request_id, state) VALUES (@id, 'void') ON CONFLICT (request_id) DO NOTHING`,
+				),
+				remove: (count: number) => sql(`DELETE FROM ${receipts} WHERE request_id IN (${inList("r", count)})`),
+			};
+		})(),
 		createRefsTable: mysql
 			? `CREATE TABLE IF NOT EXISTS ${refs} (` +
 				`path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, PRIMARY KEY (path, sha256), ` +
@@ -4378,11 +4599,6 @@ function rowWhole(value: unknown, column: string, least = 0): number {
 	return rowInteger(value, column, CLIENT_COLUMN_NOT_A_NUMBER, least);
 }
 
-/** A time in epoch milliseconds a statement projects ({@link rowWhole}), of either sign. */
-function rowTime(value: unknown, column: string): number {
-	return rowWhole(value, column, Number.MIN_SAFE_INTEGER);
-}
-
 /**
  * The kind of a row of a statement that unions a session row (kind 0) with its parts (kind 1, and kind 2 for the tail
  * window `readSlices` reads), where `last` is the highest kind the statement projects. A row whose kind the client
@@ -4784,77 +5000,6 @@ export class SessionWriteTooLargeError extends Error {
 }
 
 /**
- * An append to a path whose last append may have landed (its statements ran, and its transaction then failed before
- * the server's answer to its commit came), refused because the read of what the store holds where it lands failed:
- * whether the store holds its entries already is unknown, so none is sent. `cause` is the read's error, which
- * classifies it: a lost connection stays an outage, as {@link isSessionStoreOutage} reads an error without a code by
- * its cause. The message holds none of the driver's words; they stay in the cause.
- */
-export class SessionAppendUnverifiedError extends Error {
-	readonly path: string;
-
-	constructor(path: string, cause: unknown) {
-		super(
-			`Session append to ${path} was not sent: an earlier append there may have landed, and the read of what the store holds failed (the read's error is the cause).`,
-			{ cause },
-		);
-		this.name = "SessionAppendUnverifiedError";
-		this.path = path;
-	}
-}
-
-/**
- * Where a line an append sent lies if that append landed: the path it went to and its first byte there, as the
- * append's own transaction found it. Kept when the append's statements ran and its transaction then failed before the
- * answer to its commit came (see `SqlSessionStorageBackend.#receipts`).
- */
-interface LandingReceipt {
-	readonly path: string;
-	readonly at: number;
-}
-
-/**
- * An append whose statements ran: the byte its sent text lands at, as its own transaction found it, that text, and the
- * held lines it left out because the file held them (see `SqlSessionStorageBackend.#unsentPart`).
- */
-interface FailedAttempt {
-	readonly at: number;
-	readonly text: string;
-	readonly held: readonly string[];
-}
-
-/** The `id` field of a JSONL line, when it parses as an object with a string `id`. */
-function lineId(line: string): string | undefined {
-	let record: unknown;
-	try {
-		record = JSON.parse(line);
-	} catch {
-		return undefined;
-	}
-	return typeof record === "object" && record !== null && "id" in record && typeof record.id === "string"
-		? record.id
-		: undefined;
-}
-
-/**
- * The whole lines of `text`, each with its newline, that are entries (they have an `id` field), each with its first
- * byte in `text`. A line with no id, and a last line with no newline, are left out.
- */
-function entryLines(text: string): Array<{ line: string; at: number }> {
-	const lines: Array<{ line: string; at: number }> = [];
-	let bytes = 0;
-	for (let start = 0; ;) {
-		const end = text.indexOf("\n", start);
-		if (end === -1) break;
-		const line = text.slice(start, end + 1);
-		if (lineId(line) !== undefined) lines.push({ line, at: bytes });
-		bytes += Buffer.byteLength(line, "utf8");
-		start = end + 1;
-	}
-	return lines;
-}
-
-/**
  * Whether a MySQL write's `error`, as Bun's client gives it, leaves the server's `max_allowed_packet` as the store
  * last read it in doubt: a packet the connection refused as too large (1153, `ER_NET_PACKET_TOO_LARGE`), or a closed
  * connection, after which the pool dials a new one that takes the server's present value.
@@ -5251,7 +5396,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	}
 
 	/** {@link SessionStorage.blobTier}: the blob table, `<table>_blobs`. */
-	get blobTier(): SessionBlobTier {
+	get blobTier(): SqlBlobTier {
 		return this.#backend.blobs;
 	}
 
@@ -5350,7 +5495,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
  * Bytes that do not hash to their reference are never stored. A blob larger
  * than one row takes is stored as parts (see {@link BLOB_PARTS_PATH}).
  */
-class SqlBlobTier implements SessionBlobTier {
+export class SqlBlobTier implements SessionBlobTier {
 	readonly #backend: SqlSessionStorageBackend;
 	/** Hashes the table holds, each with its MIME type when known: written by this store, or found there. */
 	readonly #landed = new Map<string, string | undefined>();
@@ -5533,9 +5678,15 @@ class SqlBlobTier implements SessionBlobTier {
 		return repaired;
 	}
 
-	async reference(sessionPath: string, hashes: readonly string[]): Promise<void> {
+	/** `at` is required here: the table inserts a reference only under the revision gate (CHAIN9 section 9a). */
+	async reference(sessionPath: string, hashes: readonly string[], at: JournalRevision | undefined): Promise<boolean> {
+		if (at === undefined) {
+			throw new Error(
+				`SqlBlobTier: no revision of ${sessionPath} to reference its blobs at; read the transcript with its revision`,
+			);
+		}
 		await this.land(hashes);
-		await this.#backend.addReferences(sessionPath, hashes);
+		return this.#backend.addReferences(sessionPath, hashes, at);
 	}
 
 	referencesComplete(): Promise<boolean> {
@@ -5546,8 +5697,8 @@ class SqlBlobTier implements SessionBlobTier {
 		return this.#backend.markReferencesComplete();
 	}
 
-	backfillReferences(sessionPath: string, hashes: readonly string[]): Promise<void> {
-		return this.#backend.backfillReferences(sessionPath, hashes);
+	backfillReferences(sessionPath: string, hashes: readonly string[], at: JournalRevision): Promise<boolean> {
+		return this.#backend.backfillReferences(sessionPath, hashes, at);
 	}
 
 	referenced(hashes: readonly string[]): Promise<Set<string>> {
@@ -5775,6 +5926,12 @@ interface LeaseFence {
 class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Reads return a revision and writes compare a tag beside the size (`xmin`, or `write_id`). */
 	readonly comparesTags = true;
+	/** Every journal write commits one receipt of its request (CHAIN9). */
+	readonly takesReceipts = true;
+	/** The requests this store sent attempts or settles of, by id, until released and finished (CHAIN9 section 4b). */
+	readonly #requestTracks = new Map<string, RequestTrack>();
+	/** Released ids whose every attempt and settle got a terminal answer: deleted before the store's next write. */
+	#receiptsToDelete: string[] = [];
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
@@ -5883,21 +6040,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * whose own value holds it (see {@link #onFittingConnection}).
 	 */
 	#packetBeforeRaise: number | undefined;
-	/**
-	 * Receipts of the entry lines of appends whose statements ran and whose transaction then failed before the answer to
-	 * their commit came (as when the connection is lost after the commit is sent), by line (with its newline): each such
-	 * line may have landed where a receipt of it says ({@link LandingReceipt}). The next append that starts with such
-	 * lines sends only those its own file lacks (see {@link #unsentPart}). An answer retires none: the store knows no
-	 * identity of a file that survives a rename and tells a copy apart, so a receipt a read proved in one file may still
-	 * be the one another file needs, and keeping a receipt never leaves out a line the file lacks. The lines of each
-	 * path's last failed append are always kept; past them, at most {@link MAX_RECEIPT_CHARS} characters of lines, the
-	 * oldest let go first.
-	 */
-	readonly #receipts = new Map<string, LandingReceipt[]>();
-	/** The characters of the lines {@link #receipts} keeps. */
-	#receiptChars = 0;
-	/** The entry lines of each path's last append whose statements ran and whose transaction then failed. */
-	readonly #lastFailedLines = new Map<string, ReadonlySet<string>>();
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
 	readonly #maxRowBlobBytes: number;
 	/** The `pgAppendStatementBytes` option, or {@link PG_APPEND_STATEMENT_BYTES}. */
@@ -6007,6 +6149,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					);
 				}
 			}
+			if (this.#adapter === "mysql" && !this.#client.reserve) throw new Error(MYSQL_NO_RESERVE);
 			if (this.#adapter === "mysql") {
 				// Read once, while the pool is free, by a store that claims sessions or not: a lost write's wait
 				// (#settleLostWrite) takes it from here, so a connection the pool gives that wait past its deadline
@@ -7600,21 +7743,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		lane?: PgLane,
 		packet?: number,
+		journal?: JournalSteps,
 	): Promise<void> {
 		const lease = this.#q.lease;
+		// A journal write's receipt gate runs first, before the fence; its receipt last (CHAIN9 section 4).
+		const steps = (inner: (transaction: SqlSessionStorageTransaction) => Promise<void>) =>
+			journal
+				? async (transaction: SqlSessionStorageTransaction) => {
+						await journal.gate(transaction);
+						await inner(transaction);
+						await journal.finish(transaction);
+					}
+				: inner;
 		if (!lease || this.#gate !== "row" || fences.length === 0)
-			return this.#transaction(operation, work, lane, packet);
+			return this.#transaction(operation, steps(work), lane, packet, journal?.hooks);
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
 		for (;;) {
 			try {
 				await this.#transaction(
 					operation,
-					async transaction => {
+					steps(async transaction => {
 						await this.#runFences(transaction, lease, fences, deadline);
 						await work(transaction);
-					},
+					}),
 					lane,
 					packet,
+					journal?.hooks,
 				);
 				return;
 			} catch (err) {
@@ -7706,15 +7860,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		fences: readonly LeaseFence[],
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		packet?: number,
+		journal?: JournalSteps,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work, undefined, packet);
+		if (this.#adapter !== "postgres") {
+			return this.#fencedTransaction(operation, fences, work, undefined, packet, journal);
+		}
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
-		let after: string[] = [];
+		// The receipt gate first in the first round trip (CHAIN9 section 4): the lock, then the read, the id written in
+		// (a REQUEST_ID_RE string, checked before any statement).
+		const receipts = this.#q.receipts;
+		const gate =
+			journal && receipts.lockText && receipts.readText
+				? [receipts.lockText(journal.id), receipts.readText(journal.id)]
+				: [];
+		let after: string[] = [...gate];
 		if (lease && fence) {
 			const text = lease.fenceText?.(fence.claim !== undefined, fence.sessionId, this.#holder);
-			if (!text) return this.#fencedTransaction(operation, fences, work, undefined, packet);
+			if (!text) return this.#fencedTransaction(operation, fences, work, undefined, packet, journal);
 			after = [
+				...gate,
 				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
 				...text,
 				"SET LOCAL lock_timeout TO DEFAULT",
@@ -7728,6 +7893,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					"write",
 					async (transaction, answers) => {
 						fenced = true;
+						if (journal) {
+							const found = storedReceipt((answers[1] ?? []) as unknown as ReceiptRow[]);
+							if (found) throw new ReceiptFound(found);
+						}
 						if (fence) {
 							// The fence's last statement, before the bound goes back: a held row, or another holder's.
 							const found = (answers.at(-2) ?? []).length > 0;
@@ -7735,11 +7904,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							this.#refuseLapsed([fence]);
 						}
 						await work(transaction);
+						if (journal) await journal.finish(transaction);
 					},
 					after,
 					() => {
 						fenced = false;
 					},
+					undefined,
+					undefined,
+					journal?.hooks,
 				);
 			} catch (err) {
 				// In the first round trip only the fence waits for a lock.
@@ -7818,6 +7991,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#setup(this.#q.createRefsTable);
 			if (this.#q.createRefsIndex) await this.#setup(this.#q.createRefsIndex);
 			if (lease) await this.#setup(lease.createTable);
+			await this.#setup(this.#q.receipts.create);
 			try {
 				await this.#setup(ids.createTable);
 				if (ids.createIndex) await this.#setup(ids.createIndex);
@@ -7837,7 +8011,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 		const idStatements = await this.#pgIdStatements(look);
 		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
-		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
+		if (
+			look?.session &&
+			look.parts &&
+			look.lease &&
+			look.blobs &&
+			look.refs &&
+			look.receipts &&
+			!idStatements?.length
+		) {
 			return { indexMade: false, ids: idStatements !== undefined };
 		}
 		let indexMade = false;
@@ -7863,6 +8045,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				missing.push(this.#q.createRefsTable);
 				if (this.#q.createRefsIndex) missing.push(this.#q.createRefsIndex);
 			}
+			if (!now?.receipts) missing.push(this.#q.receipts.create);
 			if (lease && !now?.lease) {
 				missing.push(lease.createTable);
 				if (lease.createIndex) {
@@ -7930,7 +8113,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return (await this.#columns(name)).size > 0;
 	}
 
-	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference and id tables (the session table without a lease table). */
+	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference, id and receipt tables (the session table without a lease table). */
 	#pgTableNames(): StatementValues {
 		return {
 			session: this.#relation(this.#table),
@@ -7939,6 +8122,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			blobs: this.#relation(`${this.#table}_blobs`),
 			refs: this.#relation(`${this.#table}_refs`),
 			ids: this.#relation(`${this.#table}_ids`),
+			receipts: this.#relation(`${this.#table}_reqs`),
 		};
 	}
 
@@ -8153,6 +8337,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		onAttempt?: () => void,
 		lane: PgLane = pgTransactionLane(operation, mode),
 		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void,
+		hooks?: AttemptHooks,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		let endedOnce = false;
@@ -8172,6 +8357,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let state: PgTransactionState = "unopened";
 			let result: T;
 			let committed: SqlSessionStorageResult;
+			// A journal write's COMMIT, handed over with its admission in one synchronous step (see AttemptHooks).
+			let handedOver: Promise<SqlSessionStorageResult> | undefined;
+			hooks?.started();
 			try {
 				// A retry may fail before work runs; its caller must not retain the prior attempt's phase.
 				onAttempt?.();
@@ -8218,13 +8406,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 					if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 					result = await work(reserved, answers);
-					committed = await reserved.unsafe("COMMIT");
+					if (hooks) {
+						hooks.handOver();
+						handedOver = reserved.unsafe("COMMIT");
+						// Awaited below, outside this catch: a COMMIT handed over is never run again.
+						handedOver.catch(() => undefined);
+						committed = undefined as unknown as SqlSessionStorageResult;
+					} else committed = await reserved.unsafe("COMMIT");
 				}
 			} catch (err) {
+				// Each exit below ends the attempt: only a ROLLBACK the server answered ends it with a terminal answer.
+				const ended = (terminal: boolean): void => hooks?.ended(terminal);
 				const sqlstate = pgSqlstate(err);
 				// 25P03 proves nothing committed, even at COMMIT; a second must not use another retry's budget.
 				if (sqlstate === "25P03") {
 					await reserved.close();
+					ended(false);
 					if (idleOnce) throw err;
 					idleOnce = true;
 					logger.warn("SqlSessionStorage runs a transaction again: the server ended it for idleness", {
@@ -8241,6 +8438,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const repairable = sqlstate === "25006" || sqlstate === "42501";
 				if (left === "ended" && !(work === undefined && repairable)) {
 					await reserved.close();
+					ended(false);
 					// A one-shot carried its own COMMIT in that query, so a connection that ended there may have
 					// committed: the outcome is unknown and nothing runs again. An ordinary first round trip
 					// commits nothing, so it does, once.
@@ -8260,10 +8458,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// refusal the store repairs is `open`: both of those still run again below.
 				if (left === "unopened" && work === undefined) {
 					await reserved.close();
+					ended(false);
 					throw err;
 				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
+					ended(false);
 					logger.warn(PG_REPAIR_WARNING, {
 						operation,
 						sqlstate: sqlstate ?? pgErrorCode(err),
@@ -8279,20 +8479,48 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (left === "over") {
 					await reserved.release();
+					ended(false);
 					throw err;
 				}
 				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
 					await reserved.close();
+					ended(false);
 					throw err;
 				}
 				try {
 					await reserved.unsafe("ROLLBACK");
 				} catch {
 					await reserved.close();
+					ended(false);
 					throw err;
 				}
 				await reserved.release();
+				ended(true);
 				throw err;
+			}
+			if (handedOver && hooks) {
+				// The commit proof (CHAIN9 section 4): the COMMIT query resolves with no error and its answer is not
+				// PostgreSQL's ROLLBACK. Anything else is an attempt whose outcome its settle decides, never run again.
+				let answer: SqlSessionStorageResult;
+				try {
+					answer = await handedOver;
+				} catch (err) {
+					await reserved.close().catch(() => undefined);
+					hooks.ended(false);
+					throw new CommitAnswerLost(err);
+				}
+				if (answer.command === "ROLLBACK") {
+					await reserved.release();
+					hooks.ended(false);
+					throw new CommitAnswerLost(
+						new Error(
+							`SqlSessionStorage: PostgreSQL answered the ${operation} transaction's COMMIT with ROLLBACK`,
+						),
+					);
+				}
+				await reserved.release();
+				hooks.ended(true);
+				return result;
 			}
 			await reserved.release();
 			if (committed.command === "ROLLBACK") {
@@ -8373,36 +8601,60 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		lane?: PgLane,
 		packet?: number,
+		hooks?: AttemptHooks,
 	): Promise<void> {
 		if (this.#adapter === "postgres") {
-			return this.#retryConflicts(() => this.#postgres(operation, "write", work, undefined, undefined, lane));
+			return this.#retryConflicts(() =>
+				this.#postgres(operation, "write", work, undefined, undefined, lane, undefined, hooks),
+			);
 		}
-		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet);
+		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet, hooks);
 		return this.#exclusive(async () => {
-			await this.#client.unsafe("BEGIN IMMEDIATE");
+			// SQLite runs in the store's process: every attempt ends with the call (CHAIN9 section 4b).
+			hooks?.started();
 			try {
-				await work(this.#client);
-				await this.#client.unsafe("COMMIT");
-			} catch (err) {
-				// A failed COMMIT (a reader in another process held the file past
-				// the busy timeout) leaves the transaction open, so roll back here.
-				// SQLite refuses the ROLLBACK when the error already rolled the
-				// transaction back (SQLITE_FULL, SQLITE_IOERR, ...); `err` is then
-				// the whole story. Any other ROLLBACK failure leaves the connection
-				// inside a transaction, so it is reported beside `err`.
-				try {
-					await this.#client.unsafe("ROLLBACK");
-				} catch (rollbackErr) {
-					if (!isNoActiveTransactionError(rollbackErr)) {
-						throw new AggregateError(
-							[err, rollbackErr],
-							"SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too",
-						);
-					}
-				}
-				throw err;
+				await this.#sqliteTransaction(work, hooks);
+			} finally {
+				hooks?.ended(true);
 			}
 		});
+	}
+
+	/** {@link #transaction} on SQLite, inside the store's queue: `BEGIN IMMEDIATE`, `work`, then `COMMIT`. */
+	async #sqliteTransaction(
+		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		hooks: AttemptHooks | undefined,
+	): Promise<void> {
+		await this.#client.unsafe("BEGIN IMMEDIATE");
+		let handedOver = false;
+		try {
+			await work(this.#client);
+			if (hooks) {
+				hooks.handOver();
+				handedOver = true;
+			}
+			await this.#client.unsafe("COMMIT");
+		} catch (err) {
+			// A failed COMMIT (a reader in another process held the file past
+			// the busy timeout) leaves the transaction open, so roll back here.
+			// SQLite refuses the ROLLBACK when the error already rolled the
+			// transaction back (SQLITE_FULL, SQLITE_IOERR, ...); `err` is then
+			// the whole story. Any other ROLLBACK failure leaves the connection
+			// inside a transaction, so it is reported beside `err`.
+			try {
+				await this.#client.unsafe("ROLLBACK");
+			} catch (rollbackErr) {
+				if (!isNoActiveTransactionError(rollbackErr)) {
+					throw new AggregateError(
+						[err, rollbackErr],
+						"SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too",
+					);
+				}
+			}
+			// A COMMIT handed over with no answer is a request its settle decides (CHAIN9 section 4).
+			if (handedOver) throw new CommitAnswerLost(err);
+			throw err;
+		}
 	}
 
 	/**
@@ -8431,13 +8683,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #mysqlTransaction(
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		packet: number | undefined,
+		hooks?: AttemptHooks,
 	): Promise<void> {
 		try {
 			await this.#retryConflicts(() => {
 				const fits = this.#packetBeforeRaise;
-				return packet !== undefined && fits !== undefined && packet > fits && this.#client.reserve
-					? this.#onFittingConnection(packet, work)
-					: this.#client.transaction(work);
+				const fitting = packet !== undefined && fits !== undefined && packet > fits && this.#client.reserve;
+				// A journal write runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 section 4).
+				if (hooks) return this.#mysqlJournalAttempt(fitting ? packet : undefined, work, hooks);
+				return fitting ? this.#onFittingConnection(packet, work) : this.#client.transaction(work);
 			});
 		} catch (err) {
 			if (packetLimitInDoubt(err)) {
@@ -8481,6 +8735,73 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			throw err;
 		}
 		await connection.release();
+	}
+
+	/**
+	 * One attempt of a MySQL or MariaDB journal write (CHAIN9 section 4): on a reserved connection (one whose own
+	 * `max_allowed_packet` holds `packet`, when given), `START TRANSACTION`, `work` (the receipt gate first), then
+	 * `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error before the hand-off rolls back
+	 * (`not sent`); a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}.
+	 */
+	async #mysqlJournalAttempt(
+		packet: number | undefined,
+		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		hooks: AttemptHooks,
+	): Promise<void> {
+		const reserve = this.#client.reserve?.bind(this.#client);
+		if (!reserve) throw new Error(MYSQL_NO_RESERVE);
+		const connection = packet !== undefined ? await this.#fittingConnection(packet) : await reserve();
+		const state = { broken: false };
+		try {
+			await this.#mysqlJournalOn(connection, work, hooks, state);
+		} catch (err) {
+			if (state.broken) await connection.close().catch(() => undefined);
+			else await connection.release();
+			throw err;
+		}
+		await connection.release();
+	}
+
+	/**
+	 * One MySQL or MariaDB transaction on `connection` that the store opens and ends itself: `START TRANSACTION`,
+	 * `work`, then `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error before the hand-off
+	 * rolls back; a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}. `state.broken` is set when
+	 * the caller must close the connection (a `ROLLBACK` or `COMMIT` that did not answer).
+	 */
+	async #mysqlJournalOn(
+		connection: SqlSessionStorageReservedConnection,
+		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		hooks: AttemptHooks,
+		state: { broken: boolean },
+	): Promise<void> {
+		hooks.started();
+		let commit: Promise<SqlSessionStorageResult>;
+		try {
+			await connection.unsafe("START TRANSACTION");
+			await work(connection);
+			hooks.handOver();
+			commit = connection.unsafe("COMMIT");
+			// Awaited below, outside this catch: a COMMIT handed over is never rolled back or run again.
+			commit.catch(() => undefined);
+		} catch (err) {
+			try {
+				await connection.unsafe("ROLLBACK");
+			} catch {
+				state.broken = true;
+				hooks.ended(false);
+				throw err;
+			}
+			hooks.ended(true);
+			throw err;
+		}
+		try {
+			await commit;
+		} catch (err) {
+			state.broken = true;
+			hooks.ended(false);
+			throw new CommitAnswerLost(err);
+		}
+		hooks.ended(true);
 	}
 
 	/**
@@ -8543,6 +8864,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if ((await this.#columns(partsTable)).size === 0) missing.push(`table ${partsTable}`);
 		if ((await this.#columns(blobsTable)).size === 0) missing.push(`table ${blobsTable}`);
 		if ((await this.#columns(refsTable)).size === 0) missing.push(`table ${refsTable}`);
+		// CHAIN9: every journal write commits a receipt there (S2SqlRoundTrips 14.2/14.9); the DDL to run is named.
+		const receipts = this.#q.receipts;
+		if ((await this.#columns(receipts.name)).size === 0)
+			missing.push(`table ${receipts.name} (run: ${receipts.create})`);
 		// Only a store that claims reads the lease table; one that does not, as before, needs none.
 		if (this.#gate === "row" && (await this.#columns(this.#leaseTable)).size === 0) {
 			missing.push(`table ${this.#leaseTable}`);
@@ -8647,6 +8972,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		];
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
+		// Every journal write and every settle writes the receipt table (CHAIN9 r6 section 4), so it gets every check.
+		tables.push([this.#q.receipts.name, PG_DECLARED_COLUMNS.receipts]);
 		const problems: string[] = [];
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
@@ -8674,7 +9001,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
 					if (row.identity !== "") found.push(`identity column ${row.name}`);
 				}
+				// The receipt table's own check constraint, the one the store makes, is accepted once, by its definition.
+				let ownCheck: string | undefined;
+				if (declared === PG_DECLARED_COLUMNS.receipts) {
+					const checks = (await run(executor, PG_CHECK_CONSTRAINTS, { table: relation })) as CheckConstraintRow[];
+					ownCheck = checks.find(check => check.definition.replaceAll('"', "") === PG_RECEIPT_STATE_CHECK)?.name;
+				}
 				for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
+					if (object.kind === "constraint" && ownCheck !== undefined && object.name === ownCheck) {
+						ownCheck = undefined;
+						continue;
+					}
 					// A parent is not on the table: say what the table is, as its own problem.
 					if (object.kind === "partition of" || object.kind === "inherits from") {
 						const is = object.kind === "partition of" ? "is a partition of" : "inherits from";
@@ -8702,7 +9039,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							? BLOB_TABLE_NEEDS.refs
 							: declared === PG_DECLARED_COLUMNS.ids
 								? ID_TABLE_NEEDS
-								: undefined;
+								: declared === PG_DECLARED_COLUMNS.receipts
+									? RECEIPT_TABLE_NEEDS
+									: undefined;
 				if (needs) {
 					const key = ((await run(executor, PG_PRIMARY_KEY, { table: relation })) as TableObjectRow[]).map(
 						row => row.name,
@@ -8756,7 +9095,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (problems.length === 0) return;
 		throw new Error(
 			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on tables as ${SCHEMA_DOCS} gives them, ` +
-				"with nothing else on them that could run code on its writes, and blob, reference and id tables " +
+				"with nothing else on them that could run code on its writes, and blob, reference, id and receipt tables " +
 				"this login can write.",
 		);
 	}
@@ -9063,6 +9402,50 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #lockRevision(transaction: SqlSessionStorageTransaction, path: string): Promise<JournalRevision> {
 		const [row] = (await run(transaction, this.#q.lockRevision, { path })) as RevisionRow[];
 		return this.#revisionOf(path, row);
+	}
+
+	/**
+	 * Compare `path`'s row, locked, with the frozen expectation the write's request holds of it (CHAIN9 section 3): its
+	 * revision, or no row (`absent`); `any` compares nothing. A request with no expectation of it yet captures it
+	 * here, through `onBase`, the row this attempt locked (before its `COMMIT` hand-off). A mismatch refuses the write
+	 * (a known refusal, `not sent`). `createOnly`: the write inserts only a missing row, which itself refuses a row a
+	 * peer made, so an `absent` expectation needs no read. `known`: the row's revision as the caller's lock found it
+	 * (a MySQL row the lock did not take, absent), read no more.
+	 */
+	async #expectRow(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		base: JournalWriteBase | undefined,
+		createOnly = false,
+		known?: JournalRevision,
+	): Promise<void> {
+		const request = base?.request;
+		if (!request) return;
+		const expected = request.expect.get(path);
+		if (expected === "any" || (expected === "absent" && createOnly)) return;
+		if (expected === undefined && !base?.onBase) return;
+		const found = known ?? (await this.#lockRevision(transaction, path));
+		if (expected === undefined) {
+			base?.onBase?.(path, found);
+			return;
+		}
+		if (expected === "absent" ? found === "absent" : sameRevision(expected, found)) return;
+		throw new SessionWriteConflictError(
+			path,
+			expected === "absent" ? null : expected.size,
+			found === "absent" ? null : found.size,
+			{ foundRevision: found, tagged: true },
+		);
+	}
+
+	/**
+	 * The `{size, tag}` result of a write that leaves `path`'s row (CHAIN9 section 3), read with {@link #lockRevision}
+	 * in the write's own transaction, after its statements: the row it commits (its own `write_id`, or on PostgreSQL
+	 * its own transaction's `xmin`). A row it removed is `{size: -1}`.
+	 */
+	async #leftResult(transaction: SqlSessionStorageTransaction, path: string): Promise<RequestRevision> {
+		const left = await this.#lockRevision(transaction, path);
+		return left === "absent" ? { size: -1 } : { size: left.size, tag: left.tag };
 	}
 
 	/**
@@ -10170,7 +10553,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		sizeCheck?: number | null,
 		base?: JournalWriteBase,
-	): Promise<void> {
+	): Promise<JournalOutcome | void> {
 		// A tagged base compares its size and tag under the row lock (#replaceRow), in place of the size check alone.
 		const expectedSize = rowBase(sizeCheck, base);
 		const bytes = Buffer.from(content, "utf8");
@@ -10194,29 +10577,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						),
 					);
 		// A write that creates the session is part of opening it (see pgTransactionLane).
-		try {
-			await this.#withBlobRefs(named, allowGone =>
+		return this.#journal(path, base, (journal, outcome) =>
+			this.#withBlobRefs(named, allowGone =>
 				this.#fencedTransaction(
 					"writeFull",
 					fences,
 					async transaction => {
 						this.#wrote(path);
+						await this.#expectRow(transaction, path, base, expectedSize === null);
 						await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
 						// A created session also drops parts orphaned under its path.
 						await this.#replaceParts(transaction, path, bytes, kept);
 						await this.#setIdRow(transaction, path, sid);
 						// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 						await this.#addRefs(transaction, path, named, allowGone, true);
+						if (journal) outcome.result = await this.#leftResult(transaction, path);
 					},
 					expectedSize === null ? "interactive" : undefined,
 					packet,
+					journal,
 				),
-			);
-		} catch (err) {
-			// Before the caller reads the path back: the lost transaction's COMMIT may still be running.
-			if (isConnectionLoss(err)) await this.#settleLostWrite(path, err);
-			throw err;
-		}
+			),
+		);
 	}
 
 	/**
@@ -10252,7 +10634,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		sizeCheck?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
 		base?: JournalWriteBase,
-	): Promise<void> {
+	): Promise<JournalOutcome | void> {
 		// As in writeFull: a tagged base is compared under the row lock (#replaceRow).
 		const expectedSize = rowBase(sizeCheck, base);
 		// Each staged part goes in a statement of its own, and no part is longer than PART_BYTES (see utf8Parts).
@@ -10265,9 +10647,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// A write that creates the session is part of opening it (see pgTransactionLane): its staging, its swap
 		// and its cleanup alike.
 		const lane = expectedSize === null ? "interactive" : undefined;
-		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
+		const fenced = async (
+			work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+			journal?: JournalSteps,
+		): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work, lane, packet);
+			await this.#fencedTransaction("writeFullStream", fences, work, lane, packet, journal);
 		};
 		let landed = false;
 		try {
@@ -10329,64 +10714,63 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// them whose write's repairs are spent ends that land's pass.
 			await this.blobs.land(named.hashes);
 			const sid = this.#ids ? storedSessionId(head) : undefined;
-			await this.#withBlobRefs(named.hashes, allowGone =>
-				fenced(async transaction => {
-					this.#wrote(path);
-					// The session's size as this write finds it under the row lock: the size check's, or, for a write
-					// without one, read here; for a tagged base, the row its compare locked (#replaceRow), which a
-					// refusal below carries.
-					const sized = isTaggedRowBase(expectedSize)
-						? null
-						: expectedSize === undefined
-							? await this.#lockSize(transaction, path)
-							: expectedSize;
-					const locked = await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
-					const sessionSize = locked === undefined ? sized : locked === "absent" ? null : locked.size;
-					// A write that carried a tag refuses as every tagged write does, so the indexed layer reports the
-					// refusal and reads no body back as proof that the write landed.
-					const refused = () =>
-						new SessionWriteConflictError(
-							path,
-							sessionSize,
-							sessionSize,
-							locked !== undefined ? { foundRevision: locked, tagged: true } : {},
-						);
-					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
-					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
-					const found = stagedParts.reduce((total, part) => total + rowCount(part.len, "stagedBytes.len"), 0);
-					// A delete or rename of the session deleted this write's staging parts after they were written.
-					if (found !== staged) throw refused();
-					// PostgreSQL: the kept parts stay, unless another writer changed them since the layout read. This
-					// write staged only the bytes before them, so it then fails as a conflict and replaces nothing.
-					if (!kept) await this.#deleteParts(transaction, path);
-					else if (!(await this.#keepParts(transaction, path, kept))) throw refused();
-					// As a rename moves `src`'s parts (see #moveOnce), only when there are some: on MySQL an update
-					// that finds no row still locks a gap.
-					if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
-					await this.#setIdRow(transaction, path, sid);
-					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
-					// the blob rows' locks.
-					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
-				}),
+			// The swap is the request's one transaction (CHAIN9 section 1): the staging before it carries no receipt.
+			const answer = await this.#journal(path, base, (journal, outcome) =>
+				this.#withBlobRefs(named.hashes, allowGone =>
+					fenced(async transaction => {
+						this.#wrote(path);
+						await this.#expectRow(transaction, path, base, expectedSize === null);
+						// The session's size as this write finds it under the row lock: the size check's, or, for a write
+						// without one, read here; for a tagged base, the row its compare locked (#replaceRow), which a
+						// refusal below carries.
+						const sized = isTaggedRowBase(expectedSize)
+							? null
+							: expectedSize === undefined
+								? await this.#lockSize(transaction, path)
+								: expectedSize;
+						const locked = await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+						const sessionSize = locked === undefined ? sized : locked === "absent" ? null : locked.size;
+						// A write that carried a tag refuses as every tagged write does, so the indexed layer reports the
+						// refusal and reads no body back as proof that the write landed.
+						const refused = () =>
+							new SessionWriteConflictError(
+								path,
+								sessionSize,
+								sessionSize,
+								locked !== undefined ? { foundRevision: locked, tagged: true } : {},
+							);
+						await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
+						const stagedParts = (await run(transaction, this.#q.stagedBytes, {
+							path: staging,
+						})) as StagedPartRow[];
+						const found = stagedParts.reduce((total, part) => total + rowCount(part.len, "stagedBytes.len"), 0);
+						// A delete or rename of the session deleted this write's staging parts after they were written.
+						if (found !== staged) throw refused();
+						// PostgreSQL: the kept parts stay, unless another writer changed them since the layout read. This
+						// write staged only the bytes before them, so it then fails as a conflict and replaces nothing.
+						if (!kept) await this.#deleteParts(transaction, path);
+						else if (!(await this.#keepParts(transaction, path, kept))) throw refused();
+						// As a rename moves `src`'s parts (see #moveOnce), only when there are some: on MySQL an update
+						// that finds no row still locks a gap.
+						if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
+						await this.#setIdRow(transaction, path, sid);
+						// As in writeFull, the content is replaced whole, and so are its references: dropped only after
+						// the blob rows' locks.
+						await this.#addRefs(transaction, path, named.hashes, allowGone, true);
+						if (journal) outcome.result = await this.#leftResult(transaction, path);
+					}, journal),
+				),
 			);
+			// A replayed swap ran no work: this attempt's staging set is no part of the row (CHAIN9 section 1).
+			if (answer?.outcome === "replayed") {
+				await fenced(transaction => this.#deleteParts(transaction, staging)).catch(() => undefined);
+			}
+			return answer;
 		} catch (err) {
 			const removeStaged = (transaction: SqlSessionStorageTransaction) => this.#deleteParts(transaction, staging);
-			// Before the caller reads the path back, and before this write's staging set goes: the swap's COMMIT may
-			// still be running. A write whose outcome stays unknown leaves the set to the path's next full write.
-			if (isConnectionLoss(err)) {
-				const deadline = await this.#settleLostWrite(path, err);
-				// The caller's read-back now runs within the deadline the wait gave it (see withinReadBackDeadline) and
-				// decides the write's outcome. The set's removal takes a connection of the same small pool, so it waits
-				// until that deadline, when the read-back is over, and runs on its own then. One that fails, or that
-				// never runs (the process ends first), leaves the set to the path's next full write, which removes it
-				// once it is stale.
-				const cleanup = setTimeout(
-					() => void fenced(removeStaged).catch(() => undefined),
-					Math.max(0, deadline - performance.now()),
-				);
-				cleanup.unref?.();
-				throw err;
-			}
+			// A swap whose outcome is unknown may have taken the set in: it stays for the path's next full write, which
+			// removes it once it is stale.
+			if (err instanceof SessionWriteOutcomeUnknownError) throw err;
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
 				// Another check would wait for the same lock. No other write names this staging path.
@@ -10450,116 +10834,285 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * After `err`, the failure of a write of `path` whose connection ended ({@link isConnectionLoss}), maybe with
-	 * its `COMMIT` sent: wait until the database ended that write's transaction, so that no read of `path` from
-	 * then on sees the state from before a `COMMIT` the server is still running, and the caller's read-back (an
-	 * indexed store's failed publish, `SessionManager`'s) sees what the write left. Every full write of a path
-	 * inserts or changes the path's session row before it commits (`#replaceRow`), and holds that row until its
-	 * transaction ends; so a statement that waits for such a transaction ({@link DialectQueries.settleRow}), in a
-	 * transaction of its own, returns only once the lost transaction committed or rolled back. One deadline, taken
-	 * when the wait starts, {@link LEASE_CLAIM_LOCK_BOUND_MS} away as a claim's wait for a write in flight is, bounds
-	 * all of it: the wait for a connection of the store's pool (the pool can be full), the server statement (on
-	 * PostgreSQL the insert's `lock_timeout`, set to the time left; on an older MySQL-family server, which has no
-	 * `NOWAIT`, the read's own wait), and the retries of MySQL 8's and MariaDB's `NOWAIT` read. At the deadline the
-	 * store stops waiting, whatever it waits for then. The work itself is not cancelled: a statement the server still
-	 * runs goes on (an older MySQL-family server's locking read keeps its connection until it ends and its `ROLLBACK`
-	 * ran), and a read-back its caller started may still get a connection and read after that caller stopped waiting.
-	 * Only this wait checks the clock when the pool gives it a connection: one given after the deadline sends nothing
-	 * (a MySQL client without `reserve()` still sends its driver's `START TRANSACTION` and `ROLLBACK`). Returns the
-	 * deadline once the row was free, for the caller to throw `err`, and gives the caller's read-back the same deadline
-	 * ({@link setReadBackDeadline}). A row still held at the deadline, a wait still in progress then (a connection
-	 * not yet given included), or a wait that failed, leaves the write's outcome unknown:
-	 * {@link SessionWriteOutcomeUnknownError}, with `err` as its cause, is thrown. The session's first write inserts
-	 * its row, which no read sees before that write commits: PostgreSQL's wait is an insert for that reason. SQLite
-	 * needs no wait: a failed `COMMIT` is followed by the store's `ROLLBACK` on the one connection, before any read
-	 * (see `#transaction`), and the deadline returned is now.
+	 * Run one journal write of `path` (CHAIN9 sections 1 and 4). With `base.request`, every attempt runs the receipt
+	 * gate first, compares the request's frozen expectations (the kind's work), writes the result `work` sets last,
+	 * then `admit()` and the `COMMIT` hand-off in one synchronous step: the commit proof answers `written`; a receipt
+	 * the gate found answers it (`done`: `replayed`; `void`: {@link SessionWriteVoidError}); a `COMMIT` with no proof
+	 * is settled at once. Any other error is an attempt that never handed its `COMMIT` over (`not sent`), thrown as
+	 * it is. Without a request the write runs as before, with no receipt, and resolves nothing.
 	 */
-	async #settleLostWrite(path: string, err: unknown): Promise<number> {
-		const { postgres, waiting, ...nowait } = this.#q.settleRow;
-		if (!postgres && !waiting) return performance.now();
-		const deadline = performance.now() + LEASE_CLAIM_LOCK_BOUND_MS;
-		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
-		// A connection the pool gave once the deadline passed: the wait stopped then, so it sends nothing more.
-		const lateConnection = (): void => {
-			if (performance.now() >= deadline) {
-				throw new Error("SqlSessionStorage: a lost write's wait got its connection past its deadline");
-			}
-		};
-		const settle = async (): Promise<void> => {
-			if (postgres) {
-				await this.#postgres(
-					"settle",
-					"write",
-					async transaction => {
-						await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
-						// The insert writes nothing that stays: it is rolled back once its unique check has waited.
-						await transaction.unsafe("SAVEPOINT omp_settle");
-						await run(transaction, postgres, { path });
-						await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_settle");
-					},
-					undefined,
-					undefined,
-					// The operation's own lane (see pgTransactionLane).
-					undefined,
-					// Checked once the pool gave the connection, before the transaction's opening is sent.
-					lateConnection,
-				);
-				return;
-			}
-			if (!waiting) return;
-			// The server's version was read at start-up (see init), so the wait sends no version query.
-			const form = mysqlLockForm(this.#mysqlVersion);
-			const refusing = form ? nowait[form] : undefined;
-			const reserve = this.#client.reserve?.bind(this.#client);
-			if (reserve) {
-				// One connection of the pool for the whole wait, checked before each statement on it: a connection the
-				// pool gives past the deadline sends nothing, not even a transaction's opening. The explicit
-				// transaction stays: a locking read with autocommit on may not lock.
-				const connection = await reserve();
-				let broken = false;
-				try {
-					lateConnection();
-					const read = async (statement: Statement): Promise<void> => {
-						lateConnection();
-						await connection.unsafe("START TRANSACTION");
-						try {
-							await run(connection, statement, { path });
-						} finally {
-							await connection.unsafe("ROLLBACK").catch(() => {
-								broken = true;
-							});
-						}
-					};
-					if (refusing) await retryLockRefusals(left(), () => read(refusing));
-					else await read(waiting);
-				} finally {
-					if (broken) await connection.close().catch(() => undefined);
-					else await connection.release();
-				}
-				return;
-			}
-			// A client without reserve() opens each transaction itself: the check runs first thing inside it.
-			const read = (statement: Statement): Promise<void> =>
-				this.#client.transaction(async transaction => {
-					lateConnection();
-					await run(transaction, statement, { path });
-				});
-			if (refusing) await retryLockRefusals(left(), () => read(refusing));
-			else await read(waiting);
-		};
-		let settled = false;
-		try {
-			settled = (await withinBound(settle(), left())) === "done";
-		} catch (settleError) {
-			logger.warn("SqlSessionStorage could not see a lost write's transaction end", {
-				path,
-				error: toError(settleError).message,
-			});
+	async #journal(
+		path: string,
+		base: JournalWriteBase | undefined,
+		write: (steps: JournalSteps | undefined, outcome: { result?: RequestResult }) => Promise<void>,
+	): Promise<JournalOutcome | void> {
+		const request = base?.request;
+		const outcome: { result?: RequestResult } = {};
+		if (!request) {
+			await write(undefined, outcome);
+			return;
 		}
-		if (!settled) throw new SessionWriteOutcomeUnknownError(path, err);
-		// The caller's read-back of the write ends by the same deadline (see withinReadBackDeadline).
-		setReadBackDeadline(err, deadline);
-		return deadline;
+		if (!REQUEST_ID_RE.test(request.id)) {
+			throw new Error(
+				`SqlSessionStorage: a request id must be 32 lower-case hex digits (got ${JSON.stringify(request.id)})`,
+			);
+		}
+		await this.#deleteReleasedReceipts();
+		const id = request.id;
+		const hooks = this.#hooksOf(id, base?.admit);
+		const steps: JournalSteps = {
+			id,
+			hooks,
+			gate: transaction => this.#receiptGate(transaction, id),
+			finish: async transaction => {
+				const result = outcome.result;
+				if (!result) throw new Error("SqlSessionStorage: a journal write ended its work with no result");
+				await run(transaction, this.#q.receipts.done, { id, result: receiptText(result) });
+			},
+		};
+		try {
+			await write(steps, outcome);
+		} catch (err) {
+			if (err instanceof ReceiptFound) return this.#answerReceipt(path, request, err.receipt, err);
+			if (err instanceof CommitAnswerLost) {
+				const answer = await this.settleRequest(request);
+				if (answer.state === "done") {
+					return this.#answerReceipt(path, request, { state: "done", result: answer.result }, err.cause);
+				}
+				if (answer.state === "void") throw new SessionWriteVoidError(path, undefined, err.cause);
+				throw new SessionWriteOutcomeUnknownError(path, err.cause);
+			}
+			throw err;
+		}
+		const result = outcome.result;
+		if (!result) throw new Error("SqlSessionStorage: a journal write committed with no result");
+		return { outcome: "written", result };
+	}
+
+	/** The runner hooks of an attempt of request `id` (see {@link AttemptHooks}); `admit` is the request's own. */
+	#hooksOf(id: string, admit?: () => boolean): AttemptHooks {
+		const track = this.#trackOf(id);
+		return {
+			started: () => {
+				track.running++;
+			},
+			ended: terminal => {
+				track.running--;
+				if (!terminal) track.unfinished = true;
+				this.#releaseIfFinished(id, track);
+			},
+			handOver: () => {
+				if (admit && !admit()) throw new JournalAdmissionRefused();
+			},
+		};
+	}
+
+	#trackOf(id: string): RequestTrack {
+		let track = this.#requestTracks.get(id);
+		if (!track) {
+			track = { running: 0, unfinished: false, released: false };
+			this.#requestTracks.set(id, track);
+		}
+		return track;
+	}
+
+	/**
+	 * Once `id` is released and nothing of it runs: its receipt goes in the next write when every attempt and settle
+	 * got a terminal answer; else it stays for the life of the table (CHAIN9 section 4b), and the store forgets it.
+	 */
+	#releaseIfFinished(id: string, track: RequestTrack): void {
+		if (!track.released || track.running > 0) return;
+		this.#requestTracks.delete(id);
+		if (!track.unfinished) this.#receiptsToDelete.push(id);
+	}
+
+	/**
+	 * The receipt gate (CHAIN9 section 4, step 1), the transaction's first statements: PostgreSQL's receipt lock, then
+	 * the read; MySQL's and MariaDB's `INSERT IGNORE ... 'done'` (0 rows: the read); SQLite's read under `BEGIN
+	 * IMMEDIATE`. A receipt there throws {@link ReceiptFound}, and the attempt rolls back.
+	 */
+	async #receiptGate(transaction: SqlSessionStorageTransaction, id: string): Promise<void> {
+		const receipts = this.#q.receipts;
+		if (receipts.lockText) await transaction.unsafe(receipts.lockText(id));
+		if (receipts.reserve) {
+			const reserved = await run(transaction, receipts.reserve, { id });
+			if (reserved.affectedRows === 1) return;
+			const found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
+			if (!found) throw new ReceiptStoreFault(`INSERT IGNORE of ${id} inserted nothing, and no receipt is there`);
+			throw new ReceiptFound(found);
+		}
+		const found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
+		if (found) throw new ReceiptFound(found);
+	}
+
+	/**
+	 * A receipt's answer to a request (CHAIN9 sections 1 and 3): `void` throws {@link SessionWriteVoidError}; `done`
+	 * is `replayed` with its result. A delete's result gives `paths` from the request's frozen set only when its count
+	 * and digest match the receipt; a mismatch is a store fault, answered unknown, with no paths.
+	 */
+	#answerReceipt(path: string, request: SessionWriteRequest, receipt: StoredReceipt, cause: unknown): JournalOutcome {
+		if (receipt.state === "void" || !receipt.result) throw new SessionWriteVoidError(path, undefined, cause);
+		const result = receipt.result;
+		if (result.paths_sha256 === undefined) return { outcome: "replayed", result };
+		const frozen = [...request.expect].flatMap(([key, expected]) =>
+			expected === "absent" || expected === "any" ? [] : [key],
+		);
+		if (result.count !== frozen.length || result.paths_sha256 !== deletePathsDigest(frozen)) {
+			throw new SessionWriteOutcomeUnknownError(
+				path,
+				new ReceiptStoreFault(
+					`the delete's receipt names ${result.count} paths with digest ${result.paths_sha256}, which is not the request's frozen set`,
+				),
+			);
+		}
+		return { outcome: "replayed", result: { ...result, paths: frozen } };
+	}
+
+	/**
+	 * Settle `request` by its id (CHAIN9 section 4): one transaction on a fresh connection inserts `void` unless a
+	 * receipt is there, then reads it, within {@link LEASE_CLAIM_LOCK_BOUND_MS} of its start. It waits for an attempt
+	 * that holds the id's lock or key, so it never voids an attempt still running. `unknown` when it could not run in
+	 * time, lost its own reply (no commit proof of its own `COMMIT`), or met a store fault (an insert that inserted
+	 * nothing and a read that found nothing). A write the server refuses as read-only reads the receipt alone.
+	 */
+	async settleRequest(request: SessionWriteRequest): Promise<RequestSettle> {
+		const id = request.id;
+		if (!REQUEST_ID_RE.test(id)) {
+			throw new Error(
+				`SqlSessionStorage: a request id must be 32 lower-case hex digits (got ${JSON.stringify(id)})`,
+			);
+		}
+		const deadline = performance.now() + LEASE_CLAIM_LOCK_BOUND_MS;
+		const hooks = this.#hooksOf(id);
+		try {
+			const settling = this.#settleOnce(id, deadline, hooks);
+			settling.catch(() => undefined);
+			const found = await beforeDeadline(settling, deadline, () => undefined);
+			if (found === PAST_DEADLINE) {
+				return {
+					state: "unknown",
+					cause: new Error("SqlSessionStorage: the settle did not answer by its deadline"),
+				};
+			}
+			return this.#settled(request, found);
+		} catch (err) {
+			if (isReadOnlyRefusal(err)) {
+				try {
+					const rows = (await this.#exclusive(() =>
+						this.#readOne("settle", this.#q.receipts.read, { id }),
+					)) as ReceiptRow[];
+					const found = storedReceipt(rows);
+					if (found) return this.#settled(request, found);
+				} catch (readErr) {
+					return { state: "unknown", cause: readErr };
+				}
+			}
+			logger.warn("SqlSessionStorage could not settle a request", { id, error: toError(err).message });
+			return { state: "unknown", cause: err };
+		}
+	}
+
+	/**
+	 * A settle's answer from the receipt it read: `void`, or `done` with the result, a delete's with the paths of its
+	 * frozen set once the count and the digest match it ({@link #answerReceipt}); a mismatch is a store fault, `unknown`.
+	 */
+	#settled(request: SessionWriteRequest, found: StoredReceipt): RequestSettle {
+		if (found.state === "void") return { state: "void" };
+		try {
+			return { state: "done", result: this.#answerReceipt(request.id, request, found, undefined).result };
+		} catch (err) {
+			return { state: "unknown", cause: err instanceof SessionWriteOutcomeUnknownError ? err.cause : err };
+		}
+	}
+
+	/** One settle transaction of {@link settleRequest}, per dialect. */
+	async #settleOnce(id: string, deadline: number, hooks: AttemptHooks): Promise<StoredReceipt> {
+		const receipts = this.#q.receipts;
+		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
+		const late = (): void => {
+			if (performance.now() >= deadline)
+				throw new Error("SqlSessionStorage: a settle got its connection past its deadline");
+		};
+		let found: StoredReceipt | undefined;
+		const settle = async (transaction: SqlSessionStorageTransaction): Promise<void> => {
+			if (this.#adapter === "postgres") {
+				await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
+				if (receipts.lockText) await transaction.unsafe(receipts.lockText(id));
+			}
+			const inserted = await run(transaction, receipts.settleVoid, { id });
+			if (this.#adapter === "mysql" && inserted.affectedRows === 1) {
+				found = { state: "void", result: undefined };
+				return;
+			}
+			found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
+			if (!found) throw new ReceiptStoreFault(`the settle of ${id} found no receipt after its insert`);
+		};
+		if (this.#adapter === "postgres") {
+			await this.#postgres("settle", "write", settle, undefined, undefined, undefined, late, hooks);
+		} else if (this.#adapter === "mysql") {
+			const reserve = this.#client.reserve?.bind(this.#client);
+			if (!reserve) throw new Error(MYSQL_NO_RESERVE);
+			const connection = await reserve();
+			let broken = false;
+			try {
+				late();
+				const [before] = (await connection.unsafe("SELECT @@SESSION.innodb_lock_wait_timeout AS wait")) as Array<{
+					wait?: unknown;
+				}>;
+				await connection.unsafe(`SET SESSION innodb_lock_wait_timeout = ${Math.max(1, Math.floor(left() / 1000))}`);
+				const state = { broken: false };
+				try {
+					await this.#mysqlJournalOn(connection, settle, hooks, state);
+				} finally {
+					broken ||= state.broken;
+					await connection
+						.unsafe(`SET SESSION innodb_lock_wait_timeout = ${Number(before?.wait ?? 50)}`)
+						.catch(() => {
+							broken = true;
+						});
+				}
+			} finally {
+				if (broken) await connection.close().catch(() => undefined);
+				else await connection.release();
+			}
+		} else {
+			await this.#transaction("settle", settle, undefined, undefined, hooks);
+		}
+		if (!found) throw new ReceiptStoreFault(`the settle of ${id} read nothing`);
+		return found;
+	}
+
+	/**
+	 * Ids whose terminal result the owner consumed (CHAIN9 section 4b). A receipt is deleted, in the store's next
+	 * journal write, only once every attempt and settle this store sent for its id got a terminal answer on its own
+	 * connection; else it stays for the life of the table. An id this store never sent is not its own: nothing.
+	 */
+	releaseRequests(ids: readonly string[]): void {
+		for (const id of ids) {
+			const track = this.#requestTracks.get(id);
+			if (!track) continue;
+			track.released = true;
+			this.#releaseIfFinished(id, track);
+		}
+	}
+
+	/** Delete the released receipts ({@link releaseRequests}) in statements of their own, at most 256 ids each. */
+	async #deleteReleasedReceipts(): Promise<void> {
+		while (this.#receiptsToDelete.length > 0) {
+			const batch = this.#receiptsToDelete.slice(0, RECEIPT_DELETE_BATCH);
+			const query = this.#q.receipts.remove(batch.length);
+			const values = Object.fromEntries(batch.map((id, index) => [`r${index}`, id]));
+			try {
+				if (this.#adapter === "postgres") {
+					await this.#postgres("receipts", "write", transaction => run(transaction, query, values));
+				} else await this.#exclusive(() => run(this.#client, query, values));
+			} catch (err) {
+				// Kept for the next write: the delete changes no outcome.
+				logger.debug("SqlSessionStorage could not delete released receipts", { error: toError(err).message });
+				return;
+			}
+			this.#receiptsToDelete = this.#receiptsToDelete.slice(batch.length);
+		}
 	}
 
 	/**
@@ -10695,7 +11248,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate,
 		mtimeMs: number,
 		base?: JournalWriteBase,
-	): Promise<void> {
+	): Promise<JournalOutcome | void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const values = {
@@ -10706,31 +11259,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			mtime: mtimeMs,
 			write_id: newWriteId(),
 		};
-		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
-			this.#wrote(path);
-			// A tagged base compares the row, locked, before the update.
-			if (base?.expectedTag !== undefined) {
-				await this.#checkRevision(transaction, path, base.expectedSize, base.expectedTag);
-			}
-			const result = await run(transaction, this.#q.updateTitle, values);
-			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
-			// Zero means either unchanged or absent. At READ COMMITTED a peer may insert a replacement
-			// after an absent-row update: only all four exact values establish success, not existence.
-			// Locking fences do not fix the snapshot, so this first consistent read follows the update.
-			if (this.#adapter === "mysql") {
-				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
-				if (
-					row &&
-					row.title === values.title &&
-					row.title_source === values.title_source &&
-					row.title_updated_at === values.title_updated_at &&
-					rowTime(row.mtime_ms, "titleRow.mtime_ms") === mtimeMs
-				) {
-					return;
-				}
-			}
-			throw enoent(path);
-		});
+		return this.#journal(path, base, (journal, outcome) =>
+			this.#fencedTransaction(
+				"updateSessionTitle",
+				fences,
+				async transaction => {
+					this.#wrote(path);
+					await this.#expectRow(transaction, path, base);
+					// A tagged base compares the row, locked, before the update.
+					if (base?.expectedTag !== undefined) {
+						await this.#checkRevision(transaction, path, base.expectedSize, base.expectedTag);
+					}
+					const result = await run(transaction, this.#q.updateTitle, values);
+					// An update that matched no row is the request's own answer: the row is gone, and the attempt rolls
+					// back as a known refusal (CHAIN9 section 4, decision 7). Every update sets a new `write_id`, so on
+					// MySQL and MariaDB a row it matched always counts as changed.
+					if (!(this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1)) throw enoent(path);
+					if (journal) outcome.result = await this.#leftResult(transaction, path);
+				},
+				undefined,
+				undefined,
+				journal,
+			),
+		);
 	}
 
 	async append(
@@ -10739,85 +11290,74 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		expectedSize?: number,
 		base?: JournalWriteBase,
-	): Promise<number> {
+	): Promise<JournalOutcome | void> {
 		const writeId = newWriteId();
 		// A tagged base's size and tag, compared whether or not this store claims sessions.
 		const expectedTag = base?.expectedTag;
 		if (expectedTag !== undefined) expectedSize = base?.expectedSize ?? undefined;
-		// A line appended alone is one part of its own length, which one statement carries. While a landed append may
-		// have stored part of what this one sends, what it does send is checked, once the read-back has left out what
-		// the store holds (see #unsentPart and #refuseSentStatement).
-		const checkSent = this.#startsWithReceipt(line);
-		const packet = await this.#refuseOversizedStatement("append", path, Buffer.byteLength(line, "utf8"), !checkSent);
+		// A line appended alone is one part of its own length, which one statement carries.
+		const packet = await this.#refuseOversizedStatement("append", path, Buffer.byteLength(line, "utf8"));
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(line);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
-		// The attempt that ran its statements, where its text lands: its transaction failing after them may be a commit
-		// that landed.
-		let attempt: FailedAttempt | undefined;
-		// The bytes of the line the store held before `expectedSize` already, which the caller counted (see #unsentPart).
-		let counted = 0;
-		try {
-			await this.#withBlobRefs(named, allowGone =>
+		return this.#journal(path, base, (journal, outcome) =>
+			this.#withBlobRefs(named, allowGone =>
 				this.#appendTransaction(
 					"append",
 					fences,
 					async transaction => {
-						this.#noteReceipts(path, attempt);
-						attempt = undefined;
-						const unsent = await this.#unsentPart(transaction, path, expectedSize, line);
-						counted = unsent.counted;
-						if (unsent.text === undefined) return;
-						const { text, expectedSize: at } = unsent;
-						if (checkSent) await this.#refuseSentStatement(transaction, path, Buffer.byteLength(text, "utf8"));
 						const values = {
 							path,
-							content: text,
+							content: line,
 							mtime: mtimeMs,
-							len: Buffer.byteLength(text, "utf8"),
+							len: Buffer.byteLength(line, "utf8"),
 							write_id: writeId,
 						};
 						if (this.#adapter === "postgres") {
-							const parts = values.len > 0 ? [{ offset: 0, content: text }] : [];
-							const landed = await this.#pgAppendRows(transaction, {
+							const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
+							const { landed, left } = await this.#pgAppendRows(transaction, {
 								path,
 								parts,
 								len: values.len,
 								mtimeMs,
-								expectedSize: at,
+								expectedSize,
 								expectedTag,
+								reports: journal !== undefined,
 								named,
 								allowGone,
-								head: () => text,
+								head: () => line,
 							});
-							if (values.len > 0) attempt = { at: landed, text, held: unsent.held };
+							if (journal) outcome.result = appendResult(path, left, landed, values.len);
 							return;
 						}
 						this.#wrote(path);
-						await this.#checkAppendSize(transaction, path, at, expectedTag);
+						await this.#checkAppendSize(transaction, path, expectedSize, expectedTag);
 						// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
 						const answers: SqlSessionStorageResult[] = [];
 						for (const query of this.#q.append)
 							answers.push(await run(transaction, query, { ...values, now: Date.now() }));
-						// Where the line landed: the id row rule's, and the read-back's should the commit's answer not come.
-						const landed =
-							values.len > 0 ? await this.#appendedAt(transaction, path, values.len, at, answers[0]) : undefined;
+						// Where the line landed, for the id row rule and the request's result.
+						const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
 						// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
-						if (this.#ids && landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, text);
+						if (this.#ids && values.len > 0) await this.#idRowOfAppend(transaction, path, landed, line);
 						await this.#addRefs(transaction, path, named, allowGone);
-						if (landed !== undefined) attempt = { at: landed, text, held: unsent.held };
+						if (journal) {
+							outcome.result = appendResult(
+								path,
+								await this.#lockRevision(transaction, path),
+								landed,
+								values.len,
+							);
+						}
 					},
 					packet,
+					journal,
 				),
-			);
-		} catch (err) {
-			this.#noteReceipts(path, attempt);
-			throw err;
-		}
-		return counted;
+			),
+		);
 	}
 
 	/**
@@ -10844,9 +11384,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link BlobsGoneError} for a blob of this store's that a delete took,
 	 * unless `allowGone`, as {@link #addRefs} does. Returns the byte the parts
 	 * start at, the session's old length, which the statement answers with no
-	 * statement more.
+	 * statement more, and, with `reports`, the revision it leaves (`left`).
 	 */
-	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<number> {
+	async #pgAppendRows(
+		transaction: SqlSessionStorageTransaction,
+		append: PgAppend,
+	): Promise<{ landed: number; left: JournalRevision | undefined }> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
 		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
@@ -10883,7 +11426,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids, tagged), values)) as PgAppendRow[];
+		const reports = append.reports === true;
+		const [row] = (await run(transaction, build(rung, this.#ids, tagged, reports), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			const size = row.size === null ? null : rowCount(row.size, "pgAppend.size");
@@ -10911,7 +11455,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (ruleLeft) await this.#idRowOfAppend(transaction, path, landed, append.head());
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
-		return landed;
+		// The row the statement grew, as it returned it: its new size and its `xmin`, this transaction's. A client that
+		// drops the tag gives no revision, and the caller's next write is then refused.
+		const left =
+			reports && typeof row.left_tag === "string"
+				? { size: rowCount(row.byte_len, "pgAppend.byte_len"), tag: this.#tagOf(row.left_tag) }
+				: undefined;
+		return { landed, left };
 	}
 
 	/**
@@ -11090,29 +11640,55 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Reference `hashes` from `path` in a transaction of their own under the
 	 * session's fence, as a transcript write does (see {@link #addRefs}): for a
 	 * session written before the reference table, whose blobs the open wrote
-	 * back, so a delete of another session keeps them.
+	 * back, so a delete of another session keeps them. `at` is the revision of
+	 * the transcript the hashes were read from: a row that is gone or at
+	 * another revision inserts nothing and answers false (`stale`, CHAIN9
+	 * section 9a), so a retry of a reply-lost insert never puts back a
+	 * reference a later rewrite removed.
 	 */
-	async addReferences(path: string, hashes: readonly string[]): Promise<void> {
+	async addReferences(path: string, hashes: readonly string[], at: JournalRevision): Promise<boolean> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		let current = false;
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("blob.reference", fences, transaction =>
-				this.#addRefs(transaction, path, named, allowGone),
-			),
+			this.#fencedTransaction("blob.reference", fences, async transaction => {
+				current = await this.#atRevision(transaction, path, at);
+				if (current) await this.#addRefs(transaction, path, named, allowGone);
+			}),
 		);
+		return current;
 	}
 
-	/** Backfill held sessions too: adding references needs blob-row locks, not the session's write claim. */
-	async backfillReferences(path: string, hashes: readonly string[]): Promise<void> {
+	/**
+	 * Backfill held sessions too: adding references needs blob-row locks, not the session's write claim. Under the
+	 * same revision gate as {@link addReferences}.
+	 */
+	async backfillReferences(path: string, hashes: readonly string[], at: JournalRevision): Promise<boolean> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
+		let current = false;
 		await this.#withBlobRefs(named, allowGone =>
-			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
+			this.#transaction("blob.reference", async transaction => {
+				current = await this.#atRevision(transaction, path, at);
+				if (current) await this.#addRefs(transaction, path, named, allowGone);
+			}),
 		);
+		return current;
+	}
+
+	/**
+	 * Whether `path`'s session row, locked shared before any reference insert ({@link DialectQueries.gateRevision}),
+	 * is at `at`. A transcript write that replaces references holds the row exclusively, so a reference insert
+	 * after a rewrite sees the new revision here and inserts nothing.
+	 */
+	async #atRevision(transaction: SqlSessionStorageTransaction, path: string, at: JournalRevision): Promise<boolean> {
+		const [row] = (await run(transaction, this.#q.gateRevision, { path })) as RevisionRow[];
+		const found = this.#revisionOf(path, row);
+		return at !== "absent" && found !== "absent" && sameRevision(found, at);
 	}
 
 	/**
@@ -11354,8 +11930,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * beside it ({@link SessionWriteTooLargeError}). Every write is checked, whatever its size. A value read before
 	 * that refuses it is read again first, so a raise since that read lets the write through, and only a write the
 	 * value read now refuses too is refused. Returns what the statement needs of the packet, for
-	 * {@link #transaction}, on MySQL and MariaDB. With `refuse` false (an append that may send less than `bytes`,
-	 * see {@link #refuseSentStatement}) it refuses nothing, and returns the server's value where `bytes` needs more.
+	 * {@link #transaction}, on MySQL and MariaDB. With `refuse` false it refuses nothing, and returns the server's
+	 * value where `bytes` needs more.
 	 */
 	async #refuseOversizedStatement(
 		operation: PgOperation,
@@ -11372,26 +11948,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (need <= packet) return need;
 		if (!refuse) return packet;
 		throw new SessionWriteTooLargeError(path, bytes, packet);
-	}
-
-	/**
-	 * In `transaction`, an append's to `path` that a landed append may have stored part of, refuse what it sends once
-	 * the read-back has left out the lines the store holds ({@link #unsentPart}): one statement of `bytes` of content
-	 * that the transaction's own connection's `max_allowed_packet` (its `@@SESSION` value, read here on it) cannot hold
-	 * with {@link MYSQL_STATEMENT_HEADROOM} beside it. That connection took no more than the server's value as this
-	 * append's own check read it ({@link #refuseOversizedStatement}, which refused nothing then), and a raise another
-	 * write reads meanwhile does not change what it holds. Nothing of the append is sent before this.
-	 */
-	async #refuseSentStatement(transaction: SqlSessionStorageTransaction, path: string, bytes: number): Promise<void> {
-		const query = this.#q.maxPacket;
-		if (!query) return;
-		const [row] = (await run(transaction, query, {})) as Array<{ max_packet?: unknown; session_packet?: unknown }>;
-		const own = Number(row?.session_packet);
-		const packet = Number.isFinite(own) && own > 0 ? own : Number(row?.max_packet);
-		if (!Number.isFinite(packet) || packet <= 0) {
-			throw new Error("SqlSessionStorage: the server answered no max_allowed_packet");
-		}
-		if (bytes + MYSQL_STATEMENT_HEADROOM > packet) throw new SessionWriteTooLargeError(path, bytes, packet);
 	}
 
 	/** Of `hashes`, the ones the table holds, each with its size; reads no blob's bytes. */
@@ -11681,17 +12237,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		expectedSize?: number,
 		base?: JournalWriteBase,
-	): Promise<number> {
+	): Promise<JournalOutcome | void> {
 		// As in append: the batch is one write, whose base is its first line's.
 		const expectedTag = base?.expectedTag;
 		if (expectedTag !== undefined) expectedSize = base?.expectedSize ?? undefined;
 		const writeId = newWriteId();
 		let len = 0;
 		for (const line of lines) len += Buffer.byteLength(line, "utf8");
-		// Each part goes in a statement of its own, and no part is longer than PART_BYTES (see appendedParts). While a
-		// landed append may have stored part of this batch, what it does send is checked (see append).
-		const checkSent = this.#receipts.size > 0 && this.#startsWithReceipt(lines.join(""));
-		const packet = await this.#refuseOversizedStatement("appendBatch", path, Math.min(len, PART_BYTES), !checkSent);
+		// Each part goes in a statement of its own, and no part is longer than PART_BYTES (see appendedParts).
+		const packet = await this.#refuseOversizedStatement("appendBatch", path, Math.min(len, PART_BYTES));
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -11699,391 +12253,111 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		// PostgreSQL binds every part in one statement, each at its offset from where the batch lands.
-		const pgPartsOf = (sent: readonly string[]): Array<{ offset: number; content: string }> | undefined => {
-			if (this.#adapter !== "postgres") return undefined;
-			const parts: Array<{ offset: number; content: string }> = [];
+		let pgParts: Array<{ offset: number; content: string }> | undefined;
+		if (this.#adapter === "postgres") {
+			pgParts = [];
 			let offset = 0;
-			for (const part of appendedParts(sent)) {
-				parts.push({ offset, content: part.content });
+			for (const part of appendedParts(lines)) {
+				pgParts.push({ offset, content: part.content });
 				offset += part.bytes;
 			}
-			return parts;
-		};
-		const pgParts = pgPartsOf(lines);
+		}
 		// What a statement of the transaction's last attempt threw, which rolled it back before COMMIT.
 		let statementFailure: { error: unknown } | undefined;
-		// The attempt that ran its statements, where its text lands: its transaction failing after them may be a commit
-		// that landed.
-		let attempt: FailedAttempt | undefined;
-		// The bytes of the lines the store held before `expectedSize` already, which the caller counted (see #unsentPart).
-		let counted = 0;
 		try {
-			await this.#withBlobRefs(named, allowGone =>
-				this.#appendTransaction(
-					"appendBatch",
-					fences,
-					async transaction => {
-						statementFailure = undefined;
-						this.#noteReceipts(path, attempt);
-						attempt = undefined;
-						// The lines a landed append already stored are not sent again (see #unsentPart); a read that fails
-						// refuses the batch as it is, which is no statement of the batch rolled back.
-						let sent = lines;
-						let sentLen = len;
-						let sentPgParts = pgParts;
-						let at = expectedSize;
-						let held: readonly string[] = [];
-						if (this.#receipts.size > 0) {
-							const joined = lines.join("");
-							const unsent = await this.#unsentPart(transaction, path, expectedSize, joined);
-							counted = unsent.counted;
-							held = unsent.held;
-							if (unsent.text === undefined) return;
-							if (unsent.text !== joined) {
-								sent = [unsent.text];
-								sentLen = Buffer.byteLength(unsent.text, "utf8");
-								sentPgParts = pgPartsOf(sent);
-								at = unsent.expectedSize;
-							}
-						}
-						// Refused as it is, before any statement of the batch: none is rolled back.
-						if (checkSent) await this.#refuseSentStatement(transaction, path, Math.min(sentLen, PART_BYTES));
-						try {
-							if (sentPgParts) {
-								const landed = await this.#pgAppendRows(transaction, {
-									path,
-									parts: sentPgParts,
-									len: sentLen,
-									mtimeMs,
-									expectedSize: at,
-									expectedTag,
-									named,
-									allowGone,
-									head: () => appendedHead(sent),
-								});
-								if (sentLen > 0) attempt = { at: landed, text: sent.join(""), held };
-								return;
-							}
-							this.#wrote(path);
-							await this.#checkAppendSize(transaction, path, at, expectedTag);
-							const [grown] = (await run(transaction, this.#q.growRow, {
-								path,
-								mtime: mtimeMs,
-								len: sentLen,
-								write_id: writeId,
-							})) as SizeRow[];
-							const size =
-								this.#adapter === "mysql"
-									? await this.#lockSize(transaction, path)
-									: grown
-										? this.#measured(path, grown.byte_len, "append.byte_len")
-										: null;
-							if (size === null) throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
-							let offset = size - sentLen;
-							// Where the parts land, before any is written: a size a client answered short or long would put
-							// them over bytes the file holds, or past a gap ({@link #checkLanded}).
-							const end =
-								(this.#gate || expectedTag !== undefined) && at !== undefined
-									? at
-									: this.#adapter === "mysql"
-										? undefined
-										: rowCount(grown?.stored_end, "append.stored_end");
-							await this.#checkLanded(
-								transaction,
-								path,
-								offset,
-								0,
-								end,
-								this.#adapter === "mysql" ? "lockSize.byte_len" : "append.byte_len",
-							);
-							const inWindow = this.#ids && sentLen > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
-							let head = "";
-							for (const part of appendedParts(sent)) {
-								if (inWindow && head.length < SESSION_HEADER_PREFIX_BYTES) {
-									head += part.content.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+			return await this.#journal(path, base, (journal, outcome) =>
+				this.#withBlobRefs(named, allowGone =>
+					this.#appendTransaction(
+						"appendBatch",
+						fences,
+						async transaction => {
+							statementFailure = undefined;
+							try {
+								if (pgParts) {
+									const { landed, left } = await this.#pgAppendRows(transaction, {
+										path,
+										parts: pgParts,
+										len,
+										mtimeMs,
+										expectedSize,
+										expectedTag,
+										reports: journal !== undefined,
+										named,
+										allowGone,
+										head: () => appendedHead(lines),
+									});
+									if (journal) outcome.result = appendResult(path, left, landed, len);
+									return;
 								}
-								// On SQLite each part's rowid comes from the clock read here (see partRowids).
-								await run(transaction, this.#q.insertPart, {
+								this.#wrote(path);
+								await this.#checkAppendSize(transaction, path, expectedSize, expectedTag);
+								const [grown] = (await run(transaction, this.#q.growRow, {
+									path,
+									mtime: mtimeMs,
+									len,
+									write_id: writeId,
+								})) as SizeRow[];
+								const size =
+									this.#adapter === "mysql"
+										? await this.#lockSize(transaction, path)
+										: grown
+											? this.#measured(path, grown.byte_len, "append.byte_len")
+											: null;
+								if (size === null)
+									throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
+								let offset = size - len;
+								// Where the parts land, before any is written: a size a client answered short or long would put
+								// them over bytes the file holds, or past a gap ({@link #checkLanded}).
+								const end =
+									(this.#gate || expectedTag !== undefined) && expectedSize !== undefined
+										? expectedSize
+										: this.#adapter === "mysql"
+											? undefined
+											: rowCount(grown?.stored_end, "append.stored_end");
+								await this.#checkLanded(
+									transaction,
 									path,
 									offset,
-									content: part.content,
-									now: Date.now(),
-								});
-								offset += part.bytes;
+									0,
+									end,
+									this.#adapter === "mysql" ? "lockSize.byte_len" : "append.byte_len",
+								);
+								const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
+								let head = "";
+								for (const part of appendedParts(lines)) {
+									if (inWindow && head.length < SESSION_HEADER_PREFIX_BYTES) {
+										head += part.content.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+									}
+									// On SQLite each part's rowid comes from the clock read here (see partRowids).
+									await run(transaction, this.#q.insertPart, {
+										path,
+										offset,
+										content: part.content,
+										now: Date.now(),
+									});
+									offset += part.bytes;
+								}
+								// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
+								if (inWindow) await this.#idRowOfAppend(transaction, path, size - len, head);
+								await this.#addRefs(transaction, path, named, allowGone);
+								// The row as the batch leaves it: the size read under its lock after it grew, and this batch's id.
+								if (journal) {
+									outcome.result = appendResult(path, { size, tag: writeIdTag(writeId) }, size - len, len);
+								}
+							} catch (err) {
+								statementFailure = { error: err };
+								throw err;
 							}
-							// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
-							if (inWindow) {
-								await this.#idRowOfAppend(transaction, path, size - sentLen, head);
-							}
-							await this.#addRefs(transaction, path, named, allowGone);
-							if (sentLen > 0) attempt = { at: size - sentLen, text: sent.join(""), held };
-						} catch (err) {
-							statementFailure = { error: err };
-							throw err;
-						}
-					},
-					packet,
+						},
+						packet,
+						journal,
+					),
 				),
 			);
 		} catch (err) {
-			this.#noteReceipts(path, attempt);
-			if (statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
+			// Without a request (no receipts), a statement's failure is a batch the caller may send line by line.
+			if (!base?.request && statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
 			throw err;
-		}
-		return counted;
-	}
-
-	/**
-	 * What of `text`, the whole JSONL lines an append sends to `path` at `expectedSize`, `path` does not hold yet, when an
-	 * earlier append may have landed some of them ({@link #receipts}). The table has no key on an entry's id, so this read
-	 * stands in for one. The held lines are the lines `text` starts with, each an entry line a receipt of any path names,
-	 * byte for byte. Each is looked for in `path`, under the session row's lock ({@link #lockSize}), which waits for a
-	 * commit the server still runs ({@link #heldInFile}): where a receipt of `path` says it lies, else anywhere in the
-	 * file, since another writer may have rewritten or moved the file since. A held line the file holds is not sent
-	 * again; every other line is sent, in order. Returns what is left to send (`text` undefined when the file holds
-	 * every line), the size it lands at (`expectedSize`, past the held lines the file holds, less the bytes of those
-	 * that end at or before `expectedSize`), those bytes (`counted`), which the caller's size counted already and takes
-	 * back, and the held lines (`held`). A read that fails refuses the append ({@link SessionAppendUnverifiedError}):
-	 * what the store holds is unknown, so nothing is sent.
-	 */
-	async #unsentPart(
-		transaction: SqlSessionStorageTransaction,
-		path: string,
-		expectedSize: number | undefined,
-		text: string,
-	): Promise<{ text?: string; expectedSize: number | undefined; counted: number; held: readonly string[] }> {
-		if (this.#receipts.size === 0 || text.length === 0) return { text, expectedSize, counted: 0, held: [] };
-		const holding = new Set<string>();
-		let heldChars = 0;
-		for (;;) {
-			const end = text.indexOf("\n", heldChars);
-			if (end === -1) break;
-			const line = text.slice(heldChars, end + 1);
-			// A line `text` holds twice is held once: the second is sent.
-			if (!this.#receipts.has(line) || holding.has(line)) break;
-			holding.add(line);
-			heldChars = end + 1;
-		}
-		const held = [...holding];
-		if (held.length === 0) return { text, expectedSize, counted: 0, held };
-		let found: Map<string, number>;
-		try {
-			found = await this.#heldInFile(transaction, path, held);
-		} catch (err) {
-			throw new SessionAppendUnverifiedError(path, err);
-		}
-		let rest = "";
-		let present = 0;
-		let counted = 0;
-		for (const line of held) {
-			const at = found.get(line);
-			if (at === undefined) {
-				rest += line;
-				continue;
-			}
-			const bytes = Buffer.byteLength(line, "utf8");
-			present += bytes;
-			if (expectedSize !== undefined && at + bytes <= expectedSize) counted += bytes;
-		}
-		rest += text.slice(heldChars);
-		const at = expectedSize === undefined ? undefined : expectedSize + present - counted;
-		return { text: rest.length > 0 ? rest : undefined, expectedSize: at, counted, held };
-	}
-
-	/**
-	 * Where `path` holds each line of `held` (each with its newline), as a whole line, read in `transaction` under the
-	 * session row's lock ({@link #lockSize}): first where a receipt of `path` says it lies, a run of lines whose receipts
-	 * follow each other read in one window of at most {@link READ_BACK_WINDOW_BYTES} past the byte before it; then, for
-	 * the lines no such read finds, anywhere in the file ({@link #findLines}). A line the file does not hold is not in
-	 * the result.
-	 */
-	async #heldInFile(
-		transaction: SqlSessionStorageTransaction,
-		path: string,
-		held: readonly string[],
-	): Promise<Map<string, number>> {
-		const found = new Map<string, number>();
-		const size = await this.#lockSize(transaction, path);
-		if (size === null) return found;
-		const missing = new Set<string>();
-		// Each line where the receipt of `path` that follows the line before it says it lies, else where its first does.
-		const runs: Array<{ at: number; bytes: number; lines: Array<{ line: string; bytes: number }> }> = [];
-		let end: number | undefined;
-		for (const line of held) {
-			const receipts = (this.#receipts.get(line) ?? []).filter(receipt => receipt.path === path);
-			const receipt = receipts.find(each => each.at === end) ?? receipts[0];
-			const bytes = Buffer.byteLength(line, "utf8");
-			if (!receipt) {
-				missing.add(line);
-				end = undefined;
-				continue;
-			}
-			const run = runs[runs.length - 1];
-			if (run && receipt.at === end && run.bytes + bytes <= READ_BACK_WINDOW_BYTES) {
-				run.lines.push({ line, bytes });
-				run.bytes += bytes;
-			} else {
-				runs.push({ at: receipt.at, bytes, lines: [{ line, bytes }] });
-			}
-			end = receipt.at + bytes;
-		}
-		for (const run of runs) {
-			// The byte before the run too: a line lies there whole only after a newline or at the file's start.
-			const from = Math.max(0, run.at - 1);
-			const take = Math.max(0, Math.min(run.at - from + run.bytes, size - from));
-			const stored = take > 0 ? await this.#storedRange(transaction, path, from, take) : new Uint8Array(0);
-			let offset = run.at - from;
-			let whole = offset === 0 || stored[0] === 0x0a;
-			for (const { line, bytes } of run.lines) {
-				const piece = offset + bytes <= stored.byteLength ? stored.subarray(offset, offset + bytes) : undefined;
-				if (whole && piece && utf8DecoderKeepingBom.decode(piece) === line) {
-					found.set(line, from + offset);
-				} else {
-					missing.add(line);
-					whole = piece?.[bytes - 1] === 0x0a;
-				}
-				offset += bytes;
-			}
-		}
-		if (missing.size > 0) {
-			for (const [line, at] of await this.#findLines(transaction, path, missing, size)) found.set(line, at);
-		}
-		return found;
-	}
-
-	/**
-	 * Where `path`, `size` bytes long, holds each line of `wanted` (each with its newline), as a whole line: the file read
-	 * in `transaction` window by window ({@link READ_BACK_WINDOW_BYTES}) and split at each newline, every whole line
-	 * compared byte for byte. A last line with no newline is no line. Stops once every line is found.
-	 */
-	async #findLines(
-		transaction: SqlSessionStorageTransaction,
-		path: string,
-		wanted: ReadonlySet<string>,
-		size: number,
-	): Promise<Map<string, number>> {
-		const found = new Map<string, number>();
-		const lengths = new Set<number>();
-		for (const line of wanted) lengths.add(Buffer.byteLength(line, "utf8"));
-		// The bytes of the line the last window cut, and the byte of the file it starts at.
-		let carry: Uint8Array = new Uint8Array(0);
-		let carryAt = 0;
-		for (let offset = 0; offset < size && found.size < wanted.size; offset += READ_BACK_WINDOW_BYTES) {
-			const window = await this.#storedRange(
-				transaction,
-				path,
-				offset,
-				Math.min(READ_BACK_WINDOW_BYTES, size - offset),
-			);
-			if (window.byteLength === 0) break;
-			const bytes = carry.byteLength > 0 ? Buffer.concat([carry, window]) : Buffer.from(window);
-			let start = 0;
-			for (let newline = bytes.indexOf(0x0a, start); newline !== -1; newline = bytes.indexOf(0x0a, start)) {
-				if (lengths.has(newline + 1 - start)) {
-					const line = utf8DecoderKeepingBom.decode(bytes.subarray(start, newline + 1));
-					if (wanted.has(line) && !found.has(line)) found.set(line, carryAt + start);
-				}
-				start = newline + 1;
-			}
-			carry = bytes.subarray(start);
-			carryAt += start;
-		}
-		return found;
-	}
-
-	/**
-	 * The `bytes` bytes `path` holds from byte `at` on, read in `transaction` by the window read
-	 * ({@link DialectQueries.readFrom}), its untitled and titled windows the same, so the row's title picks neither.
-	 */
-	async #storedRange(
-		transaction: SqlSessionStorageTransaction,
-		path: string,
-		at: number,
-		bytes: number,
-	): Promise<Uint8Array> {
-		const bounds = readFromBounds(at, bytes);
-		const rows = (await run(transaction, this.#q.readFrom, {
-			path,
-			...bounds,
-			titled_offset: bounds.offset,
-			titled_end: bounds.end,
-			titled_take: bounds.take,
-			titled_row_from: bounds.row_from,
-		})) as ReadFromRow[];
-		// The rows as readFrom reads them: one session row, and parts that tile the window with its bytes.
-		let session: ReadFromRow | undefined;
-		const partRows: ReadFromRow[] = [];
-		for (const row of rows) {
-			rowOfPath(row.path, path, "readFrom.path");
-			if (rowKind(row.kind, "readFrom.kind", 1) === 1) {
-				partRows.push(row);
-				continue;
-			}
-			if (session !== undefined) columnRefused(CLIENT_ROWS_OVERLAP, "readFrom.kind");
-			session = row;
-		}
-		if (session === undefined) {
-			refuseOrphanParts(partRows.length, path, "readFrom.kind");
-			return EMPTY_BYTES;
-		}
-		const size = this.#measured(path, session.byte_len, "readFrom.byte_len");
-		const pieces = partRows.map(row => ({
-			at: Math.max(bounds.offset, rowCount(row.start_offset, "readFrom.start_offset")),
-			bytes: windowRowBytes(row.bytes, rowCount(row.want, "readFrom.bytes"), "readFrom.bytes") ?? EMPTY_BYTES,
-		}));
-		const sessionBytes =
-			windowRowBytes(session.bytes, rowCount(session.want, "readFrom.bytes"), "readFrom.bytes") ?? EMPTY_BYTES;
-		return tiledWindow(
-			[{ at: bounds.offset, bytes: sessionBytes }, ...pieces],
-			bounds.offset,
-			Math.max(bounds.offset, Math.min(bounds.end, size)),
-			"readFrom.bytes",
-			true,
-		);
-	}
-
-	/** Whether `text` starts with a line a receipt names (see {@link #receipts}). */
-	#startsWithReceipt(text: string): boolean {
-		if (this.#receipts.size === 0) return false;
-		const end = text.indexOf("\n");
-		return end !== -1 && this.#receipts.has(text.slice(0, end + 1));
-	}
-
-	/**
-	 * Keep a receipt of each entry line `attempt` sent, an append to `path` whose statements ran and whose transaction then
-	 * failed, where it lands if it landed (see {@link #receipts}), and keep every line of that append (the held lines it
-	 * left out as well) as `path`'s last failed append's; then let the oldest of the other lines go while they hold more
-	 * than {@link MAX_RECEIPT_CHARS}: the lines of each path's last failed append are kept outside that budget. An append
-	 * that fails before its statements run changes nothing.
-	 */
-	#noteReceipts(path: string, attempt: FailedAttempt | undefined): void {
-		if (!attempt) return;
-		const lines = new Set<string>(attempt.held);
-		for (const { line, at } of entryLines(attempt.text)) {
-			lines.add(line);
-			const receipt = { path, at: attempt.at + at };
-			const receipts = this.#receipts.get(line);
-			if (!receipts) {
-				this.#receipts.set(line, [receipt]);
-				this.#receiptChars += line.length;
-				continue;
-			}
-			// The line is newest again: the oldest lines go first.
-			this.#receipts.delete(line);
-			this.#receipts.set(line, receipts);
-			if (!receipts.some(each => each.path === path && each.at === receipt.at)) receipts.push(receipt);
-		}
-		this.#lastFailedLines.set(path, lines);
-		if (this.#receiptChars <= MAX_RECEIPT_CHARS) return;
-		const kept = new Set<string>();
-		for (const last of this.#lastFailedLines.values()) for (const line of last) kept.add(line);
-		let keptChars = 0;
-		for (const line of kept) if (this.#receipts.has(line)) keptChars += line.length;
-		for (const line of this.#receipts.keys()) {
-			if (this.#receiptChars - keptChars <= MAX_RECEIPT_CHARS) break;
-			if (kept.has(line)) continue;
-			this.#receipts.delete(line);
-			this.#receiptChars -= line.length;
 		}
 	}
 
@@ -12110,11 +12384,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 	}
 
-	async truncate(path: string, mtimeMs: number, base?: JournalWriteBase): Promise<void> {
-		await this.writeFull(path, "", mtimeMs, undefined, undefined, base);
+	async truncate(path: string, mtimeMs: number, base?: JournalWriteBase): Promise<JournalOutcome | void> {
+		return this.writeFull(path, "", mtimeMs, undefined, undefined, base);
 	}
 
-	async remove(paths: string[], dir?: string, base?: JournalWriteBase): Promise<void> {
+	async remove(paths: string[], dir?: string, base?: JournalWriteBase): Promise<JournalOutcome | void> {
 		// The range under `dir` runs from `dir` without its final "/" up to `dir` with that "/" made "0": in code-point
 		// order (PostgreSQL's `COLLATE "C"`) and under MySQL's PAD SPACE every path under `dir` sorts within it,
 		// whatever follows the "/" (see DialectQueries.deleteStagedUnder). The lock of the rows under `dir` reads that
@@ -12129,71 +12403,155 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The blob rows this delete took references of, and their parts: set by the attempt that commits.
 		let taken: string[] = [];
 		let parts: string[] = [];
-		await this.#fencedTransaction("remove", fences, async transaction => {
-			// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
-			// all their locks are then held before the first parts look (see #deleteParts).
-			const lock = await this.#lockSessionRowsForWrite(transaction, paths, there, under);
-			const { present } = lock;
-			// With a base, the first path's row is compared under that lock before any delete; a row the lock did not
-			// find, or that is gone, reads ENOENT, as the caller reads a missing session.
-			const based = paths[0];
-			if (base && based !== undefined && (base.expectedSize !== undefined || base.expectedTag !== undefined)) {
-				if (present && !present.has(based)) throw enoent(based);
-				const found = await this.#lockRevision(transaction, based);
-				if (found === "absent") throw enoent(based);
-				await this.#checkRevision(transaction, based, base.expectedSize ?? undefined, base.expectedTag);
-			}
-			const rowsUnder = this.#q.sessionRowsUnder;
-			const locked = under && rowsUnder ? ((await run(transaction, rowsUnder, under)) as PathRow[]) : lock.locked;
-			const ordered = [...new Set(paths)].sort();
-			// Only the paths whose session rows this attempt locked lose their row, parts, id row and references: a
-			// file another store commits at a path whose row the lock did not find (absent from `there`, read before
-			// the first attempt, missing at the lock, or under `dir` and committed after the lock) keeps them all, as
-			// no lock orders this delete after that store's write; a parts delete there would empty it. SQLite runs
-			// one writer at a time: every named path.
-			const mine = this.#q.lockSessionRowsForWrite
-				? (present ?? new Set(locked.map(({ path }) => path)))
-				: undefined;
-			const owned = ordered.filter(path => (!mine || mine.has(path)) && (!under || !path.startsWith(under.dir)));
-			// Every row under `dir` this attempt locked (or, on SQLite, read), including the paths the caller named.
-			const lockedUnder = under
-				? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
-				: [];
-			for (const path of ordered) this.#wrote(path);
-			for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
-			// The staging sets the directory delete does not take: those of a path not under `dir`, and on
-			// MySQL those of a path too long for `<path>#staging-` names, named by its hash instead
-			// (#stagingPrefix): the explicit paths', and those of every row under `dir`, locked above.
-			const staged = new Set(
-				paths.filter(path => !under || !path.startsWith(under.dir) || this.#hashesStaging(path)),
-			);
-			if (under) {
-				if (this.#sqliteWrites) this.#sqliteWrites.every++;
-				for (const path of lockedUnder) if (this.#hashesStaging(path)) staged.add(path);
-				// The rows under `dir` the lock took and their parts, by their keys; then the parts under `dir` that
-				// have no row (a killed first write's staging).
-				for (const batch of batches(lockedUnder.sort(), BLOB_READ_BATCH)) {
-					for (const query of this.#q.deleteRowsOf(batch.length)) {
-						await run(transaction, query, listValues("p", batch));
+		const answer = await this.#journal(paths[0] ?? dir ?? "", base, (journal, outcome) =>
+			this.#fencedTransaction(
+				"remove",
+				fences,
+				async transaction => {
+					// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
+					// all their locks are then held before the first parts look (see #deleteParts).
+					const lock = await this.#lockSessionRowsForWrite(transaction, paths, there, under);
+					const { present } = lock;
+					// With a base, the first path's row is compared under that lock before any delete; a row the lock did not
+					// find, or that is gone, reads ENOENT, as the caller reads a missing session.
+					const based = paths[0];
+					if (base && based !== undefined && (base.expectedSize !== undefined || base.expectedTag !== undefined)) {
+						if (present && !present.has(based)) throw enoent(based);
+						const found = await this.#lockRevision(transaction, based);
+						if (found === "absent") throw enoent(based);
+						await this.#checkRevision(transaction, based, base.expectedSize ?? undefined, base.expectedTag);
 					}
-				}
-				await run(transaction, this.#q.deleteStagedUnder, under);
-			}
-			for (const path of owned) await this.#deleteParts(transaction, path);
-			// In ascending order of the key ranges they lock, each from a path's staging prefix (#stagingPrefix),
-			// as every other delete of this transaction takes its locks.
-			for (const prefix of [...staged].map(path => this.#stagingPrefix(path)).sort()) {
-				await this.#deleteStagingFrom(transaction, prefix);
-			}
-			// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
-			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
-			// Then the references of the deleted sessions, their blobs' rows locked before they go. The references
-			// read are those of the paths whose rows this delete took, and no other path's. The blobs that no
-			// reference names now go after COMMIT (#deleteOrphansAfter), with the parts listed here, at every level.
-			taken = await this.#takeRefs(transaction, [...owned, ...lockedUnder]);
-			parts = await this.#allPartsOf(transaction, taken);
-		});
+					const rowsUnder = this.#q.sessionRowsUnder;
+					const locked =
+						under && rowsUnder ? ((await run(transaction, rowsUnder, under)) as PathRow[]) : lock.locked;
+					const ordered = [...new Set(paths)].sort();
+					// Only the paths whose session rows this attempt locked lose their row, parts, id row and references: a
+					// file another store commits at a path whose row the lock did not find (absent from `there`, read before
+					// the first attempt, missing at the lock, or under `dir` and committed after the lock) keeps them all, as
+					// no lock orders this delete after that store's write; a parts delete there would empty it. SQLite runs
+					// one writer at a time: every named path.
+					const mine = this.#q.lockSessionRowsForWrite
+						? (present ?? new Set(locked.map(({ path }) => path)))
+						: undefined;
+					const owned = ordered.filter(
+						path => (!mine || mine.has(path)) && (!under || !path.startsWith(under.dir)),
+					);
+					// Every row under `dir` this attempt locked (or, on SQLite, read), including the paths the caller named.
+					const lockedUnder = under
+						? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
+						: [];
+					// The delete's target set (CHAIN9 section 3): every path it removes, each with its revision under the lock,
+					// and every named path it finds no row of, as absent. The first attempt freezes it into the request; every
+					// later one compares it and is refused, removing nothing, when a member changed or went, or another path
+					// now matches the prefix.
+					const removed = journal
+						? await this.#targetSet(transaction, base, ordered, owned, lockedUnder, mine)
+						: [];
+					for (const path of ordered) this.#wrote(path);
+					for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
+					// The staging sets the directory delete does not take: those of a path not under `dir`, and on
+					// MySQL those of a path too long for `<path>#staging-` names, named by its hash instead
+					// (#stagingPrefix): the explicit paths', and those of every row under `dir`, locked above.
+					const staged = new Set(
+						paths.filter(path => !under || !path.startsWith(under.dir) || this.#hashesStaging(path)),
+					);
+					if (under) {
+						if (this.#sqliteWrites) this.#sqliteWrites.every++;
+						for (const path of lockedUnder) if (this.#hashesStaging(path)) staged.add(path);
+						// The rows under `dir` the lock took and their parts, by their keys; then the parts under `dir` that
+						// have no row (a killed first write's staging).
+						for (const batch of batches(lockedUnder.sort(), BLOB_READ_BATCH)) {
+							for (const query of this.#q.deleteRowsOf(batch.length)) {
+								await run(transaction, query, listValues("p", batch));
+							}
+						}
+						await run(transaction, this.#q.deleteStagedUnder, under);
+					}
+					for (const path of owned) await this.#deleteParts(transaction, path);
+					// In ascending order of the key ranges they lock, each from a path's staging prefix (#stagingPrefix),
+					// as every other delete of this transaction takes its locks.
+					for (const prefix of [...staged].map(path => this.#stagingPrefix(path)).sort()) {
+						await this.#deleteStagingFrom(transaction, prefix);
+					}
+					// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
+					if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
+					// Then the references of the deleted sessions, their blobs' rows locked before they go. The references
+					// read are those of the paths whose rows this delete took, and no other path's. The blobs that no
+					// reference names now go after COMMIT (#deleteOrphansAfter), with the parts listed here, at every level.
+					taken = await this.#takeRefs(transaction, [...owned, ...lockedUnder]);
+					parts = await this.#allPartsOf(transaction, taken);
+					// The receipt stores the count and the digest of the removed paths; the caller gets the paths themselves.
+					if (journal) {
+						outcome.result = {
+							size: -1,
+							count: removed.length,
+							paths_sha256: deletePathsDigest(removed),
+							paths: removed,
+						};
+					}
+				},
+				undefined,
+				undefined,
+				journal,
+			),
+		);
 		await this.#deleteOrphansAfter("remove", taken, parts);
+		return answer;
+	}
+
+	/**
+	 * A delete's target set in its transaction (CHAIN9 section 3), after its locks: the revision of every candidate
+	 * row (each named path, and each row under the directory), read under those locks (`mine`, where the lock
+	 * answered which rows it took; else every candidate is read). The request's first attempt freezes it
+	 * (`onBase` for each candidate, `absent` for a named path with no row, then `onTargets`); with
+	 * `frozenTargets` every candidate and every frozen path must hold its frozen revision. Returns the paths the
+	 * delete removes.
+	 */
+	async #targetSet(
+		transaction: SqlSessionStorageTransaction,
+		base: JournalWriteBase | undefined,
+		named: readonly string[],
+		owned: readonly string[],
+		lockedUnder: readonly string[],
+		mine: ReadonlySet<string> | undefined,
+	): Promise<string[]> {
+		const candidates = [...new Set([...named, ...lockedUnder])].sort();
+		const read = mine ? candidates.filter(path => mine.has(path) || lockedUnder.includes(path)) : candidates;
+		const revisions = new Map<string, JournalRevision>();
+		if (this.#adapter === "mysql") {
+			// One key per statement, as the delete's own locks (see #lockSessionRowsForWrite): rows it locked already.
+			for (const path of read) revisions.set(path, await this.#lockRevision(transaction, path));
+		} else {
+			for (const batch of batches(read, BLOB_READ_BATCH)) {
+				const rows = (await run(transaction, this.#q.revisionsOf(batch.length), listValues("p", batch))) as Array<
+					RevisionRow & { path: string }
+				>;
+				for (const row of rows) revisions.set(row.path, this.#revisionOf(row.path, row));
+			}
+		}
+		const removable = new Set([...owned, ...lockedUnder]);
+		const removed = candidates.filter(path => removable.has(path) && (revisions.get(path) ?? "absent") !== "absent");
+		const expect = base?.request?.expect;
+		if (expect && base?.frozenTargets) {
+			for (const path of new Set([...candidates, ...expect.keys()])) {
+				const expected = expect.get(path);
+				const found = revisions.get(path) ?? "absent";
+				const same =
+					expected === "any" ||
+					(expected === "absent" ? found === "absent" : expected !== undefined && sameRevision(expected, found));
+				if (same) continue;
+				throw new SessionWriteConflictError(
+					path,
+					expected === undefined || expected === "absent" ? null : expected.size,
+					found === "absent" ? null : found.size,
+					{ foundRevision: found, tagged: true },
+				);
+			}
+			return removed;
+		}
+		for (const path of candidates) base?.onBase?.(path, revisions.get(path) ?? "absent");
+		base?.onTargets?.();
+		return removed;
 	}
 
 	/**
@@ -12330,7 +12688,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	async move(src: string, dst: string, mtimeMs: number, noReplace = false, base?: JournalWriteBase): Promise<void> {
+	async move(
+		src: string,
+		dst: string,
+		mtimeMs: number,
+		noReplace = false,
+		base?: JournalWriteBase,
+	): Promise<JournalOutcome | void> {
 		if (src === dst) {
 			const rows = await this.#exclusive(() => this.#readOne("move", this.#q.exists, { path: src }));
 			if (rows.length === 0) throw enoent(src);
@@ -12343,9 +12707,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// UPDATE, on the primary key. It runs again, bounded as a deadlock's retry: the next attempt reads `dst`,
 		// locks it in path order, and replaces it; past the bound it throws SessionRenameRaceError. `noReplace`
 		// rejects with EEXIST instead.
+		// Each attempt of the collision's retry is one the key refused before its COMMIT (`not sent`): the same request.
+		let answer: JournalOutcome | void;
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences, base);
+				answer = await this.#moveOnce(src, dst, mtimeMs, noReplace, fences, base);
 				break;
 			} catch (err) {
 				if (!isPrimaryKeyViolation(err)) throw err;
@@ -12354,16 +12720,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		this.#moveLease(src, dst);
-		// A line an append sent to `src` that may have landed moved with its bytes.
-		for (const receipts of this.#receipts.values()) {
-			for (let i = 0; i < receipts.length; i++) {
-				const receipt = receipts[i];
-				if (receipt?.path === src) receipts[i] = { path: dst, at: receipt.at };
-			}
-		}
-		const last = this.#lastFailedLines.get(src);
-		this.#lastFailedLines.delete(src);
-		if (last) this.#lastFailedLines.set(dst, last);
+		return answer;
 	}
 
 	async #moveOnce(
@@ -12373,67 +12730,108 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		noReplace: boolean,
 		fences: readonly LeaseFence[],
 		base?: JournalWriteBase,
-	): Promise<void> {
+	): Promise<JournalOutcome | void> {
 		const there = await this.#sessionRowsThere("move", [src, dst]);
 		const writeId = newWriteId();
 		// The blob rows of the replaced destination's references, and their parts: set by the attempt that commits.
 		let replaced: string[] = [];
 		let parts: string[] = [];
-		await this.#fencedTransaction("move", fences, async transaction => {
-			this.#wrote(src);
-			this.#wrote(dst);
-			// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
-			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
-			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
-			if (present && !present.has(src)) throw enoent(src);
-			// The source's size and tag, compared under that lock; the destination keeps its own checks.
-			if (base?.expectedTag !== undefined) {
-				await this.#checkRevision(transaction, src, base.expectedSize, base.expectedTag);
-			}
-			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
-			// One statement renames the row, so the primary key refuses a `dst`
-			// row that exists, or that another client inserts concurrently (the
-			// UPDATE waits on its uncommitted key); the thrown error rolls the
-			// transaction back with both paths untouched.
-			const result = await run(transaction, this.#q.renameRow, { src, dst, mtime: mtimeMs, write_id: writeId });
-			const moved = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-			if (!moved) throw enoent(src);
-			// Both rows are locked now, before the parts look (see #deleteParts):
-			// parts orphaned under `dst` go, then `src`'s follow its row.
-			await this.#deleteParts(transaction, dst);
-			// On MySQL only when `src` has parts, as #deleteParts: an update that finds no row still locks a gap.
-			if (this.#adapter !== "mysql" || (await run(transaction, this.#q.hasParts, { path: src })).length > 0) {
-				await run(transaction, this.#q.renameParts, { src, dst });
-			}
-			// Staging sets stay under the name their writer staged them for: the
-			// source's are left with no session, and so are a replaced destination's.
-			// They are parts under those paths, so they go before any blob row is locked.
-			await this.#deleteStagingFrom(transaction, this.#stagingPrefix(src));
-			if (!noReplace) await this.#deleteStagingFrom(transaction, this.#stagingPrefix(dst));
-			// The id rows, after both session rows and their parts: `dst`'s goes (a replaced file's, or one an
-			// older build left), then `src`'s moves to `dst`. On MySQL only rows there are change: an update or a
-			// delete that finds no row still locks a gap.
-			if (this.#ids) {
-				const idRows = new Set(await this.#idRowsThere(transaction, [src, dst]));
-				if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
-				if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
-			}
-			// The references change last, the rows of every blob they name locked first: the replaced session's
-			// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
-			// its key: an UPDATE of `src`'s range would lock, on MySQL, next-key ranges over it and the gap after,
-			// then insert into `dst`'s gap, where another rename's range can lie. `src`'s row is locked before this
-			// transaction's first read, and every write that adds a path's references takes its row first (the
-			// open-time write-back aside, which adds what the transcript names already), so the read misses none.
-			const moving = (await this.#refsOf(transaction, [src])).map(row => row.sha256);
-			replaced = await this.#takeRefs(transaction, [dst], moving);
-			parts = await this.#allPartsOf(transaction, replaced);
-			for (const sha256 of moving) {
-				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
-				await this.#insertRefs(transaction, dst, [sha256]);
-			}
-		});
+		const answer = await this.#journal(src, base, (journal, outcome) =>
+			this.#fencedTransaction(
+				"move",
+				fences,
+				async transaction => {
+					this.#wrote(src);
+					this.#wrote(dst);
+					// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
+					// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
+					const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+					// The request's frozen expectations of both rows, under those locks (CHAIN9 section 3): the source's
+					// revision and the destination's revision or absence. On MySQL and MariaDB a `dst` the lock did not take
+					// is absent, read with no gap lock.
+					await this.#expectRow(transaction, src, base);
+					try {
+						await this.#expectRow(
+							transaction,
+							dst,
+							base,
+							false,
+							present && !present.has(dst) ? "absent" : undefined,
+						);
+					} catch (err) {
+						// A no-replace move that finds a row where its destination's frozen expectation says `absent`
+						// rejects with EEXIST naming it, as the primary key's refusal does: a known refusal, nothing sent
+						// (Main, r6 section 13, 2027-01-01). Every other mismatch stays a conflict.
+						const takenDst =
+							noReplace &&
+							err instanceof SessionWriteConflictError &&
+							base?.request?.expect.get(dst) === "absent";
+						if (takenDst) throw eexist(dst);
+						throw err;
+					}
+					if (present && !present.has(src)) throw enoent(src);
+					// The source's size and tag, compared under that lock; the destination keeps its own checks.
+					if (base?.expectedTag !== undefined) {
+						await this.#checkRevision(transaction, src, base.expectedSize, base.expectedTag);
+					}
+					if (!noReplace && (!present || present.has(dst)))
+						await run(transaction, this.#q.deleteRow, { path: dst });
+					// One statement renames the row, so the primary key refuses a `dst`
+					// row that exists, or that another client inserts concurrently (the
+					// UPDATE waits on its uncommitted key); the thrown error rolls the
+					// transaction back with both paths untouched.
+					const result = await run(transaction, this.#q.renameRow, {
+						src,
+						dst,
+						mtime: mtimeMs,
+						write_id: writeId,
+					});
+					const moved = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+					if (!moved) throw enoent(src);
+					// Both rows are locked now, before the parts look (see #deleteParts):
+					// parts orphaned under `dst` go, then `src`'s follow its row.
+					await this.#deleteParts(transaction, dst);
+					// On MySQL only when `src` has parts, as #deleteParts: an update that finds no row still locks a gap.
+					if (this.#adapter !== "mysql" || (await run(transaction, this.#q.hasParts, { path: src })).length > 0) {
+						await run(transaction, this.#q.renameParts, { src, dst });
+					}
+					// Staging sets stay under the name their writer staged them for: the
+					// source's are left with no session, and so are a replaced destination's.
+					// They are parts under those paths, so they go before any blob row is locked.
+					await this.#deleteStagingFrom(transaction, this.#stagingPrefix(src));
+					if (!noReplace) await this.#deleteStagingFrom(transaction, this.#stagingPrefix(dst));
+					// The id rows, after both session rows and their parts: `dst`'s goes (a replaced file's, or one an
+					// older build left), then `src`'s moves to `dst`. On MySQL only rows there are change: an update or a
+					// delete that finds no row still locks a gap.
+					if (this.#ids) {
+						const idRows = new Set(await this.#idRowsThere(transaction, [src, dst]));
+						if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
+						if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
+					}
+					// The references change last, the rows of every blob they name locked first: the replaced session's
+					// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
+					// its key: an UPDATE of `src`'s range would lock, on MySQL, next-key ranges over it and the gap after,
+					// then insert into `dst`'s gap, where another rename's range can lie. `src`'s row is locked before this
+					// transaction's first read, and every write that adds a path's references takes its row first (the
+					// open-time write-back aside, which adds what the transcript names already), so the read misses none.
+					const moving = (await this.#refsOf(transaction, [src])).map(row => row.sha256);
+					replaced = await this.#takeRefs(transaction, [dst], moving);
+					parts = await this.#allPartsOf(transaction, replaced);
+					for (const sha256 of moving) {
+						await run(transaction, this.#q.deleteRef, { path: src, sha256 });
+						await this.#insertRefs(transaction, dst, [sha256]);
+					}
+					// The result: `src` has no row, and `dst` the one this move leaves, read in its own transaction.
+					if (journal) outcome.result = { size: -1, dst: await this.#leftResult(transaction, dst) };
+				},
+				undefined,
+				undefined,
+				journal,
+			),
+		);
 		// The replaced session's blobs that no reference names now go after COMMIT, as a delete's do.
 		await this.#deleteOrphansAfter("move", replaced, parts);
+		return answer;
 	}
 
 	/**

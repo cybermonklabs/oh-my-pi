@@ -1535,7 +1535,7 @@ describe("session blobs in the SQL session storage", () => {
 					// The write holds the blob's row shared, its reference not committed (a build without
 					// references never gets here, and flushes first).
 					await Promise.race([gate?.paused(), flushing]);
-					deleting = storage.unlink(deleted);
+					deleting = storage.unlink(deleted).then(() => {});
 					// A real wait: the delete must not finish while the write's transaction is open on the server.
 					first = await Promise.race([
 						deleting.then(() => "deleted"),
@@ -1601,7 +1601,7 @@ describe("session blobs in the SQL session storage", () => {
 						try {
 							// The write holds the blob's row shared, its reference not inserted (or not committed).
 							await Promise.race([gate?.paused(), flushing]);
-							removing = other ? storage.rename(other, named) : storage.unlink(named);
+							removing = (other ? storage.rename(other, named) : storage.unlink(named)).then(() => {});
 							// A real wait: the remover must not finish while the write's transaction is open on the server.
 							first = await Promise.race([
 								removing.then(() => "removed"),
@@ -1665,7 +1665,7 @@ describe("session blobs in the SQL session storage", () => {
 					let early: string | undefined;
 					try {
 						await Promise.race([gate?.paused(), deletingP]);
-						deletingQ = storage.unlink(q);
+						deletingQ = storage.unlink(q).then(() => {});
 						// A real wait: what is measured is whether the second delete meets a lock of the first's on the server.
 						early = await Promise.race([
 							deletingQ.then(() => "deleted"),
@@ -1728,7 +1728,7 @@ describe("session blobs in the SQL session storage", () => {
 				let removing: Promise<void> | undefined;
 				try {
 					await Promise.race([gate?.paused(), writing]);
-					removing = storage.unlink(deleted);
+					removing = storage.unlink(deleted).then(() => {});
 					// A real wait: what is measured is whether the delete meets a lock of the write's on the server.
 					await Promise.race([removing, Bun.sleep(1000)]);
 				} finally {
@@ -1800,7 +1800,7 @@ describe("session blobs in the SQL session storage", () => {
 					let removing: Promise<void> | undefined;
 					try {
 						await Promise.race([gate?.paused(), writing]);
-						removing = storage.unlink(q);
+						removing = storage.unlink(q).then(() => {});
 						// A real wait: the delete must not finish while the write's transaction is open on the server.
 						first = await Promise.race([
 							removing.then(() => "removed"),
@@ -2339,7 +2339,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						// The delete's lock reaches D, which the rename holds, before the UPDATE runs: the server reports it.
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 					} finally {
@@ -2402,7 +2402,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						// The range never reaches D: the delete ends without waiting.
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 					} finally {
@@ -2477,7 +2477,7 @@ describe("session blobs in the SQL session storage", () => {
 						await Promise.race([gate?.paused(), deleting]);
 						renaming = renamer.rename(d, b).finally(() => {
 							settled = true;
-						});
+						}).then(() => {});
 						// The wait: the statement the rename has had in flight for 200 ms, and the server's own record that
 						// the rename's transaction, on its connection, waits for a lock.
 						const until = Date.now() + 3000;
@@ -2570,7 +2570,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						// The delete's lock must reach b-src, which the rename holds, before the UPDATE runs: the server
 						// reports the delete's transaction waiting on its own connection.
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
@@ -2641,7 +2641,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 					} finally {
 						gate?.open();
@@ -2716,7 +2716,7 @@ describe("session blobs in the SQL session storage", () => {
 						let deleteWaits = "none";
 						try {
 							await Promise.race([gate?.paused(), renaming]);
-							deleting = deleter.deleteSessionWithArtifacts(a);
+							deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 							deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 						} finally {
 							gate?.open();
@@ -2797,8 +2797,8 @@ describe("session blobs in the SQL session storage", () => {
 								await writer.append(line);
 								await writer.close();
 							}),
-							outcome(() => other.writeText(after, rewritten)),
-							outcome(() => other.writeText(fresh, created)),
+							outcome(() => other.writeText(after, rewritten).then(() => {})),
+							outcome(() => other.writeText(fresh, created).then(() => {})),
 						]);
 						seen = {
 							before: (await db.row(before))?.content,

@@ -87,6 +87,14 @@ type LockWait = "default" | "short";
  */
 type HoldTarget = "rewrite" | "create";
 
+/** The size check's row lock, or the revision check's (a write whose owner pins the revision the row holds). */
+const ROW_LOCK = /^SELECT byte_len(?:, .+? AS tag)? FROM /;
+
+/** Whether `query` writes rows: a row lock after it in the same transaction is no check (see `marksTarget`). */
+function writesRows(query: string): boolean {
+	return /^\s*(?:INSERT|UPDATE|DELETE)\b/i.test(query);
+}
+
 /**
  * A control of the check of the reads (see {@link CommitHold}):
  * - `read-before-end`: a read of the session's row sent like the store's after the lost answer and before the hold
@@ -121,17 +129,22 @@ function described(result: Outcome<unknown>): string {
 	return result.error instanceof Error ? result.error.name : String(result.error);
 }
 
+/** How many of a batch's ids a place holds, or `no batch` where the batch made none (it never ran: nothing to judge). */
+type IdsHeld = "all" | "none" | "some" | "no batch";
+
 /** Whether `content` holds every id of `ids` (`all`), none of them (`none`), or some. */
-function idsIn(content: string, ids: readonly string[]): "all" | "none" | "some" {
+function idsIn(content: string, ids: readonly string[]): IdsHeld {
+	if (ids.length === 0) return "no batch";
 	const found = ids.filter(id => content.includes(`"id":${JSON.stringify(id)}`)).length;
 	return found === ids.length ? "all" : found === 0 ? "none" : "some";
 }
 
-async function storedIds(db: LeaseDb, file: string, ids: readonly string[]): Promise<"all" | "none" | "some"> {
+async function storedIds(db: LeaseDb, file: string, ids: readonly string[]): Promise<IdsHeld> {
 	return idsIn((await db.row(file))?.content ?? "", ids);
 }
 
-function memoryIds(manager: SessionManager, ids: readonly string[]): "all" | "none" | "some" {
+function memoryIds(manager: SessionManager, ids: readonly string[]): IdsHeld {
+	if (ids.length === 0) return "no batch";
 	const held = new Set(manager.getEntries().map(entry => entry.id));
 	const found = ids.filter(id => held.has(id)).length;
 	return found === ids.length ? "all" : found === 0 ? "none" : "some";
@@ -314,8 +327,22 @@ abstract class CommitHold {
 				(query.startsWith("INSERT IGNORE ") || query.endsWith(" ON CONFLICT (path) DO NOTHING RETURNING path"))
 			);
 		}
-		return query.startsWith("SELECT byte_len FROM ") && table.test(query) && query.endsWith(" FOR UPDATE");
+		// The size check's row lock, or the revision check's (a write whose owner pins the revision the row holds).
+		return ROW_LOCK.test(query) && table.test(query) && query.endsWith(" FOR UPDATE");
 	}
+
+	/**
+	 * Whether `query` marks the transaction to hold, where `wrote` says whether that transaction wrote a row before
+	 * it: the statement of {@link target}, and a row lock only before the transaction's first write, where a write's
+	 * own check takes it. A write whose owner pins the row's revision reads that lock again after its statements (the
+	 * revision it leaves; a create-only write reads only that one), which is no check.
+	 */
+	protected marksTarget(query: string, wrote: boolean): boolean {
+		return this.takesRowLock(query) && (this.target === "create" || !wrote);
+	}
+
+	/** Whether each executor's transaction wrote a row yet (see {@link marksTarget}); a `BEGIN` starts it again. */
+	readonly #wroteIn = new WeakMap<SqlSessionStorageTransaction, boolean>();
 
 	/** The store heard its COMMIT answer was lost while the server holds the transaction, whose COMMIT is `commit`. */
 	protected lose(commit: Promise<unknown>): void {
@@ -366,7 +393,9 @@ abstract class CommitHold {
 			this.storeSentWhileHeld++;
 			this.sentWhileHeldQueries.push(`${Math.round(this.sinceLost())} ms: ${query.slice(0, 90)}`);
 		}
-		const rowLock = this.target === "rewrite" && this.takesRowLock(query);
+		if (/^\s*BEGIN\b/i.test(query)) this.#wroteIn.set(executor, false);
+		const rowLock = this.target === "rewrite" && this.marksTarget(query, this.#wroteIn.get(executor) ?? false);
+		if (writesRows(query)) this.#wroteIn.set(executor, true);
 		const result = await executor.unsafe(query, values);
 		if (afterLoss && this.held()) this.observedSql.push(query.split(";", 1)[0] ?? query);
 		if (rowLock) this.#sizeBefore = Number((result[0] as { byte_len?: unknown } | undefined)?.byte_len);
@@ -484,13 +513,18 @@ class PostgresHold extends CommitHold {
 			reserve: async () => {
 				const connection = await reserve();
 				let target = false;
+				let wrote = false;
 				// The held COMMIT's connection closes once that COMMIT has ended: the store's close() of it does not
 				// wait, as a close of a connection that is gone does not.
 				let closeAfter: Promise<unknown> | undefined;
 				return {
 					unsafe: async (query, values) => {
-						if (/^\s*BEGIN\b/i.test(query)) target = false;
-						if (this.takesRowLock(query)) target = true;
+						if (/^\s*BEGIN\b/i.test(query)) {
+							target = false;
+							wrote = false;
+						}
+						if (this.marksTarget(query, wrote)) target = true;
+						if (writesRows(query)) wrote = true;
 						if (target && query === "COMMIT") {
 							target = false;
 							// Arms the trigger for this transaction's COMMIT alone (see install()).
@@ -535,11 +569,13 @@ class MysqlHold extends CommitHold {
 			unsafe: (query, values) => this.recorded(client, query, values),
 			transaction: async callback => {
 				let target = false;
+				let wrote = false;
 				const reached = Promise.withResolvers<"held">();
 				const run = client.transaction(async transaction => {
 					await callback({
 						unsafe: (query, values) => {
-							if (this.takesRowLock(query)) target = true;
+							if (this.marksTarget(query, wrote)) target = true;
+							if (writesRows(query)) wrote = true;
 							return this.recorded(transaction, query, values);
 						},
 					});
@@ -1449,6 +1485,9 @@ describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 				let file: string | undefined;
 				let open = false;
 				let target = false;
+				// Whether the open transaction wrote a row yet: a row lock after that is the read of the revision the
+				// write leaves, no check (see `marksTarget`).
+				let wrote = false;
 				let lost = false;
 				let next: string | undefined;
 				let connection: SqlSessionStorageClient | undefined;
@@ -1465,12 +1504,10 @@ describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 								if (query === "BEGIN IMMEDIATE") {
 									open = true;
 									target = false;
-								} else if (
-									open &&
-									file &&
-									query.startsWith("SELECT byte_len FROM ") &&
-									query.includes(db.table)
-								) {
+									wrote = false;
+								} else if (open && writesRows(query)) {
+									wrote = true;
+								} else if (open && !wrote && file && ROW_LOCK.test(query) && query.includes(db.table)) {
 									target = (values ?? []).includes(file);
 								} else if (open && (query === "COMMIT" || query === "ROLLBACK")) {
 									open = false;

@@ -107,6 +107,21 @@ function refsSchema(adapter: SqlSessionStorageAdapter, table: string): string[] 
 	];
 }
 
+/**
+ * The receipt table DDL that docs/session.md gives `createTable: false` consumers (CHAIN9 r6 section 4 and U5), as a
+ * consumer types it by hand: the check's list written without the space the store's own DDL has, which PostgreSQL
+ * prints the same (Main, r6 section 13, 2027-01-01, row 2).
+ */
+function receiptsSchema(adapter: SqlSessionStorageAdapter, table: string): string {
+	if (adapter === "mysql") {
+		return (
+			`CREATE TABLE ${table}_reqs (request_id VARCHAR(32) CHARACTER SET ascii NOT NULL PRIMARY KEY, ` +
+			"state VARCHAR(4) NOT NULL, result TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+		);
+	}
+	return `CREATE TABLE ${table}_reqs (request_id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('done','void')), result TEXT)`;
+}
+
 let tableSeq = 0;
 
 /** One test's database: a fresh table name, its clients, and the cleanup that drops both tables. */
@@ -703,6 +718,20 @@ for (const { adapter, url } of BACKENDS) {
 			expect((refsMissing as Error).message).not.toContain(`table ${db.table}_blobs`);
 
 			for (const statement of refsSchema(adapter, db.table)) await db.sql(statement);
+			const receiptsMissing: unknown = await db.open({ createTable: false }).catch((error: unknown) => error);
+			expect((receiptsMissing as Error).message).toContain(`table ${db.table}_reqs (run: CREATE TABLE`);
+			expect((receiptsMissing as Error).message).not.toContain(`table ${db.table}_refs`);
+
+			// The receipt table by hand from docs/session.md: on PostgreSQL its check reads as the store's own, which
+			// the table check accepts (Main, CHAIN9 r6 section 13, 2027-01-01, row 2).
+			await db.sql(receiptsSchema(adapter, db.table));
+			if (adapter === "postgres") {
+				const [check] = (await db.client.unsafe(
+					"SELECT pg_catalog.pg_get_constraintdef(oid) AS definition FROM pg_catalog.pg_constraint " +
+						`WHERE conrelid = '${db.table}_reqs'::regclass AND contype = 'c'`,
+				)) as Array<{ definition: string }>;
+				expect(check?.definition).toBe("CHECK ((state = ANY (ARRAY['done'::text, 'void'::text])))");
+			}
 			await expect(db.open({ createTable: false })).rejects.toThrow(legacy);
 
 			const backfill = {
@@ -713,6 +742,10 @@ for (const { adapter, url } of BACKENDS) {
 			await db.sql(`UPDATE ${db.table} SET byte_len = ${backfill[adapter]} WHERE byte_len IS NULL`);
 			const storage = await db.open({ createTable: false });
 			expect(await storage.readText(legacy)).toBe("legacy\n");
+			// A journal write commits its receipt in the hand-made table.
+			await storage.writeText(legacy, "rewritten\n");
+			await storage.drain();
+			expect(await (await db.open({ createTable: false })).readText(legacy)).toBe("rewritten\n");
 		});
 	});
 }
@@ -1170,7 +1203,7 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		const outcomes: Array<{ after: number; raced: boolean; pair: string }> = [];
 		for (let at = 0; at < statements; at++) {
 			await writer.writeText(file, versionBody(FIRST));
-			race.arm(at, () => writer.writeText(file, versionBody(SECOND)));
+			race.arm(at, () => writer.writeText(file, versionBody(SECOND)).then(() => {}));
 			const pair = await read();
 			outcomes.push({ after: at, raced: race.ran, pair });
 		}
