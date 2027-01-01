@@ -593,8 +593,9 @@ class PostgresHold extends CommitHold {
 
 /**
  * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
- * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write on a reserved connection,
- * its `START TRANSACTION` and `COMMIT` sent by the store (r6 section 4).
+ * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write, and a fenced write on a
+ * client that reserves connections, on a reserved connection of its own, its `START TRANSACTION` and `COMMIT` sent by
+ * the store (r6 section 4): the store's release or close of that connection waits for the held COMMIT to end.
  */
 class MysqlHold extends CommitHold {
 	#gate = Promise.withResolvers<void>();

@@ -172,6 +172,33 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 
 		it(
+			"records the store's fenced append as one committed transaction, whatever statement opens it",
+			async () => {
+				// Every row here counts the transactions the recorder saw. A recorder that misses the opening the store
+				// sends records no transaction for that write: a fenced write on MySQL opens its reserved connection
+				// with START TRANSACTION, not BEGIN, and a row that counts commits would then see none.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const client = new TestClient();
+				const { storage, file, release } = await openSession(db, client);
+				try {
+					const mark = client.transactions.length;
+					const writer = storage.openWriter(file);
+					await writer.append(message("recorded", "one line"));
+					await writer.close();
+					expect(
+						client.transactions
+							.slice(mark)
+							.filter(record => writesParts(db, record))
+							.map(record => ({ committed: record.committed, carried: carried(record, ["recorded"]) })),
+					).toEqual([{ committed: true, carried: ["recorded"] }]);
+				} finally {
+					release();
+				}
+			},
+			TIMEOUT,
+		);
+
+		it(
 			"runs a failed batch's lines again one transaction each, so the lines before a failing size check commit and the lines after it fail as they did",
 			async () => {
 				// If this regresses, one failed statement loses every line of a batch that would have landed
