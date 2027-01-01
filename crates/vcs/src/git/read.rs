@@ -67,11 +67,13 @@ impl GitRepo {
 		})
 	}
 
-	/// Return the default branch advertised by origin or upstream.
-	pub fn default_branch(&self) -> Result<Option<String>> {
+	/// Return the default branch advertised by origin or upstream. A triggered
+	/// `cancel` stops the git a reftable repository reads its refs with, and
+	/// starts no other.
+	pub fn default_branch(&self, cancel: &CancellationToken) -> Result<Option<String>> {
 		for remote in ["origin", "upstream"] {
 			let name = format!("refs/remotes/{remote}/HEAD");
-			let Some(value) = self.read_ref(&name)? else {
+			let Some(value) = self.read_ref_cancellable(&name, Some(cancel))? else {
 				continue;
 			};
 			let Some(target) = value.strip_prefix("ref:").map(str::trim) else {
@@ -220,7 +222,7 @@ impl GitRepo {
 	/// `true`.
 	pub fn is_dirty(&self) -> Result<bool> {
 		self
-			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT)
+			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT, None)
 			.map(|status| !status.is_empty())
 	}
 
@@ -309,7 +311,7 @@ impl GitRepo {
 	/// [`passive`](super::passive). The refresh runs under the status's
 	/// overrides.
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
-		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
+		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES, None)
 	}
 
 	/// [`Self::status_porcelain`] with an explicit retention cap for the
@@ -320,7 +322,16 @@ impl GitRepo {
 	/// whole-worktree call with stale stat data then runs the separate refresh
 	/// selected by [`Self::stat_cache_repair_due`]. A status with pathspecs
 	/// refreshes only the entries they match, so it is never that call.
-	fn status_porcelain_capped(&self, options: &StatusOptions, limit: usize) -> Result<String> {
+	///
+	/// A triggered `cancel` stops each git the call runs (the config listing,
+	/// the status, the refresh) and fails the call with [`Error::Canceled`];
+	/// no git starts after it, and the claimed repair is abandoned.
+	fn status_porcelain_capped(
+		&self,
+		options: &StatusOptions,
+		limit: usize,
+		cancel: Option<&CancellationToken>,
+	) -> Result<String> {
 		let mut args = vec!["status".to_owned(), "--porcelain".to_owned()];
 		args.push(match options.untracked {
 			UntrackedMode::No => "--untracked-files=no".to_owned(),
@@ -338,7 +349,7 @@ impl GitRepo {
 		let mut refreshed = false;
 		let mut deferred = false;
 		let deadline = Instant::now() + super::cli::COMMAND_TIMEOUT;
-		let output = self.status_guard(deadline).and_then(|guard| {
+		let output = self.status_guard(deadline, cancel).and_then(|guard| {
 			if guard.ignore_submodules {
 				args.push("--ignore-submodules=dirty".to_owned());
 			}
@@ -347,19 +358,24 @@ impl GitRepo {
 				args.extend(options.pathspecs.iter().cloned());
 			}
 			let timeout = deadline.saturating_duration_since(Instant::now());
-			let stdout = super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
-				.into_checked(&args)?
-				.stdout;
+			let stdout =
+				super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit, cancel)?
+					.into_checked(&args)?
+					.stdout;
 			if repair.is_some() {
 				if self.refresh_drops_fsmonitor_cache(&guard.overrides) {
 					deferred = true;
 				} else {
-					refreshed = refresh_index_stat_cache(
+					match refresh_index_stat_cache(
 						self.root(),
 						&guard.overrides,
 						super::cli::COMMAND_TIMEOUT,
-					)
-					.is_ok();
+						cancel,
+					) {
+						Ok(()) => refreshed = true,
+						Err(Error::Canceled) => return Err(Error::Canceled),
+						Err(_) => {},
+					}
 				}
 			}
 			Ok(stdout)
@@ -622,12 +638,15 @@ impl GitRepo {
 		Ok(out)
 	}
 
-	/// Count staged, unstaged, and untracked status entries.
-	pub fn status_summary(&self) -> Result<StatusSummary> {
-		let text = self.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::Normal,
-			..Default::default()
-		})?;
+	/// Count staged, unstaged, and untracked status entries. A triggered
+	/// `cancel` terminates the git status subprocess and fails the call with
+	/// [`Error::Canceled`].
+	pub fn status_summary(&self, cancel: &CancellationToken) -> Result<StatusSummary> {
+		let text = self.status_porcelain_capped(
+			&StatusOptions { untracked: UntrackedMode::Normal, ..Default::default() },
+			super::cli::OUTPUT_LIMIT_BYTES,
+			Some(cancel),
+		)?;
 		let mut summary = StatusSummary::default();
 		for line in text.lines().filter(|line| line.len() >= 2) {
 			let bytes = line.as_bytes();
@@ -1679,14 +1698,23 @@ impl GitRepo {
 	}
 
 	fn read_ref(&self, name: &str) -> Result<Option<String>> {
+		self.read_ref_cancellable(name, None)
+	}
+
+	/// [`Self::read_ref`] whose reftable probes a triggered `cancel` stops.
+	fn read_ref_cancellable(
+		&self,
+		name: &str,
+		cancel: Option<&CancellationToken>,
+	) -> Result<Option<String>> {
 		if !valid_ref_path(name) {
 			return Ok(None);
 		}
 		if self.is_reftable() {
-			if let Some(target) = cli_try(self.root(), &["symbolic-ref", name])? {
+			if let Some(target) = cli_try_cancellable(self.root(), &["symbolic-ref", name], cancel)? {
 				return Ok(Some(format!("ref: {target}")));
 			}
-			return cli_try(self.root(), &["rev-parse", "--verify", name]);
+			return cli_try_cancellable(self.root(), &["rev-parse", "--verify", name], cancel);
 		}
 		for dir in [&self.info().git_dir, &self.info().common_dir] {
 			if let Ok(value) = std::fs::read_to_string(dir.join(name))
@@ -1836,8 +1864,17 @@ fn set_worktree(
 }
 
 fn cli_try(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
+	cli_try_cancellable(cwd, args, None)
+}
+
+/// [`cli_try`] that a triggered `cancel` stops.
+fn cli_try_cancellable(
+	cwd: &Path,
+	args: &[&str],
+	cancel: Option<&CancellationToken>,
+) -> Result<Option<String>> {
 	let owned: Vec<_> = args.iter().map(|v| (*v).to_owned()).collect();
-	let out = super::cli::run_sync(cwd, &owned, super::cli::SYNC_TIMEOUT)?;
+	let out = super::cli::run_sync_cancellable(cwd, &owned, super::cli::SYNC_TIMEOUT, cancel)?;
 	if out.exit_code != 0 {
 		return Ok(None);
 	}
@@ -1874,11 +1911,12 @@ fn cli_text_owned_capped(
 /// their repair floor instead of retrying every poll. `overrides` are the
 /// status's [`StatusGuard`](super::passive::StatusGuard) values: the refresh
 /// reads the same files, so it must not run the repository's fsmonitor hook or
-/// filter drivers either.
+/// filter drivers either. `cancel` stops it as it stops the status.
 fn refresh_index_stat_cache(
 	cwd: &Path,
 	overrides: &[String],
 	timeout: std::time::Duration,
+	cancel: Option<&CancellationToken>,
 ) -> Result<()> {
 	let mut args = Vec::with_capacity(overrides.len() * 2 + 6);
 	for value in overrides {
@@ -1888,8 +1926,14 @@ fn refresh_index_stat_cache(
 		["update-index", "-q", "--ignore-missing", "--ignore-submodules", "--unmerged", "--refresh"]
 			.map(str::to_owned),
 	);
-	super::cli::run_sync_writable_capped(cwd, &args, timeout, super::cli::OUTPUT_LIMIT_BYTES)?
-		.into_checked(&args)?;
+	super::cli::run_sync_writable_capped(
+		cwd,
+		&args,
+		timeout,
+		super::cli::OUTPUT_LIMIT_BYTES,
+		cancel,
+	)?
+	.into_checked(&args)?;
 	Ok(())
 }
 
@@ -2408,15 +2452,14 @@ fn stat_cache_checks() -> std::sync::MutexGuard<'static, HashMap<PathBuf, StatCa
 
 #[cfg(test)]
 mod tests {
-	// `env` serves only the Linux-only lock-skip test and its re-executed child.
+	// `env` serves only the Linux-only tests that re-execute this binary.
 	#[cfg(target_os = "linux")]
 	use std::env;
 	use std::{fs, process::Command};
 
 	use tempfile::TempDir;
 
-	use super::*;
-	use super::super::open::status_with_fresh_index;
+	use super::{super::open::status_with_fresh_index, *};
 
 	type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -2845,7 +2888,7 @@ mod tests {
 		// render the same bytes as the CLI-first public path.
 		let fallback = repo.status_porcelain_gix(&StatusOptions::default())?;
 		assert_eq!(fallback.as_bytes(), expected.as_bytes());
-		assert_eq!(repo.status_summary()?, StatusSummary {
+		assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary {
 			staged:    2,
 			unstaged:  2,
 			untracked: 2,
@@ -2962,7 +3005,7 @@ mod tests {
 		commit(dir.path(), "tracked", "tracked\n", "initial")?;
 		git(dir.path(), &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
 		git(dir.path(), &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])?;
-		assert_eq!(repo.default_branch()?, Some("main".to_owned()));
+		assert_eq!(repo.default_branch(&CancellationToken::new())?, Some("main".to_owned()));
 
 		let linked = dir.path().join("linked");
 		let linked_text = linked.to_string_lossy().into_owned();
@@ -3463,9 +3506,563 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	fn poll(repo: &GitRepo, times: usize) -> TestResult {
 		for _ in 0..times {
-			repo.status_summary()?;
+			repo.status_summary(&CancellationToken::new())?;
 			repo.is_dirty()?;
 		}
+		Ok(())
+	}
+
+	/// A process by pid and start time: a reused pid has another start time.
+	#[cfg(target_os = "linux")]
+	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	struct ProcessId {
+		pid:   u32,
+		start: u64,
+	}
+
+	#[cfg(target_os = "linux")]
+	impl ProcessId {
+		/// State, parent and start time of `pid`, from `/proc/<pid>/stat`.
+		fn stat(pid: u32) -> Option<(char, u32, u64)> {
+			let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+			// The command name (field 2) is in parentheses and may hold spaces.
+			let mut fields = stat.get(stat.rfind(')')? + 2..)?.split(' ');
+			let state = fields.next()?.chars().next()?;
+			let parent = fields.next()?.parse().ok()?;
+			// Field 22.
+			let start = fields.nth(17)?.parse().ok()?;
+			Some((state, parent, start))
+		}
+
+		/// Whether the process still runs, or is a child of this test not yet
+		/// reaped. A zombie another process adopted has exited, and reaping it is
+		/// not ours.
+		fn running(self) -> bool {
+			Self::stat(self.pid).is_some_and(|(state, parent, start)| {
+				start == self.start && (state != 'Z' || parent == std::process::id())
+			})
+		}
+	}
+
+	/// The `git <subcommand>` processes whose working directory is `dir`.
+	#[cfg(target_os = "linux")]
+	fn git_in(dir: &Path, subcommand: &str) -> Vec<ProcessId> {
+		let Ok(entries) = fs::read_dir("/proc") else {
+			return Vec::new();
+		};
+		entries
+			.flatten()
+			.filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+			.filter(|pid| {
+				fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir)
+					&& fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+						let mut argv = cmdline.split(|&byte| byte == 0);
+						// A wrapper on PATH may exec git by its full path.
+						argv
+							.next()
+							.and_then(|arg0| arg0.rsplit(|&byte| byte == b'/').next())
+							== Some(b"git".as_slice())
+							&& argv.any(|arg| arg == subcommand.as_bytes())
+					})
+			})
+			.filter_map(|pid| Some(ProcessId { pid, start: ProcessId::stat(pid)?.2 }))
+			.collect()
+	}
+
+	/// Whether `done()` holds within `limit`, polling.
+	#[cfg(target_os = "linux")]
+	fn within(limit: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+		let deadline = Instant::now() + limit;
+		while !done() {
+			if Instant::now() >= deadline {
+				return false;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		true
+	}
+
+	/// Replace `path` with a FIFO nothing writes: git blocks reading it.
+	#[cfg(target_os = "linux")]
+	fn fifo(path: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+		fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+		let _ = fs::remove_file(path);
+		assert!(Command::new("mkfifo").arg(path).status()?.success(), "mkfifo failed");
+		Ok(path.to_owned())
+	}
+
+	/// The call [`cancel_fixture_child`] runs: `status` or `default-branch`.
+	#[cfg(target_os = "linux")]
+	const ENV_CANCEL_CALL: &str = "OMP_VCS_TEST_CANCEL_CALL";
+	/// The repository [`cancel_fixture_child`] opens.
+	#[cfg(target_os = "linux")]
+	const ENV_CANCEL_ROOT: &str = "OMP_VCS_TEST_CANCEL_ROOT";
+	#[cfg(target_os = "linux")]
+	const CANCEL_READY: &str = "cancel fixture: ready";
+	#[cfg(target_os = "linux")]
+	const CANCEL_OUTCOME: &str = "cancel fixture: outcome ";
+
+	/// The process [`cancel_while_blocked`] runs its call in, a re-executed
+	/// test binary, so that teardown can stop the caller. It opens the
+	/// repository (for `status`, it also reads the status once: the
+	/// in-process state reads the config, which the parent may then hold on a
+	/// FIFO), says it is ready, runs the call on the first stdin line, cancels
+	/// it on the next line or when stdin closes, and prints the outcome. Run
+	/// alone, it does nothing.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn cancel_fixture_child() -> TestResult {
+		use std::io::BufRead;
+
+		let (Some(call), Some(root)) = (env::var(ENV_CANCEL_CALL).ok(), env::var_os(ENV_CANCEL_ROOT))
+		else {
+			return Ok(());
+		};
+		let repo = GitRepo::require(Path::new(&root))?;
+		if call == "status" {
+			repo.status_summary(&CancellationToken::new())?;
+		}
+		println!("{CANCEL_READY}");
+		let mut go = String::new();
+		std::io::stdin().lock().read_line(&mut go)?;
+		if go.trim() != "go" {
+			// The parent gave up before it held git.
+			return Ok(());
+		}
+		let cancel = CancellationToken::new();
+		std::thread::spawn({
+			let cancel = cancel.clone();
+			move || {
+				let mut line = String::new();
+				let _ = std::io::stdin().lock().read_line(&mut line);
+				cancel.cancel();
+			}
+		});
+		let outcome = if call == "default-branch" {
+			format!("{:?}", repo.default_branch(&cancel).map(drop))
+		} else {
+			format!("{:?}", repo.status_summary(&cancel).map(drop))
+		};
+		println!("{CANCEL_OUTCOME}{outcome}");
+		Ok(())
+	}
+
+	/// A running [`cancel_fixture_child`] and what it printed so far.
+	#[cfg(target_os = "linux")]
+	struct CancelFixture {
+		process: std::process::Child,
+		input:   std::process::ChildStdin,
+		lines:   std::sync::mpsc::Receiver<String>,
+		ready:   bool,
+		outcome: Option<String>,
+	}
+
+	#[cfg(target_os = "linux")]
+	impl CancelFixture {
+		fn spawn(call: &str, root: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+			use std::io::BufRead;
+
+			let name = format!(
+				"{}::cancel_fixture_child",
+				module_path!()
+					.split_once("::")
+					.expect("crate-qualified module path")
+					.1
+			);
+			let mut process = Command::new(env::current_exe()?)
+				.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+				.env(ENV_CANCEL_CALL, call)
+				.env(ENV_CANCEL_ROOT, root)
+				.stdin(std::process::Stdio::piped())
+				.stdout(std::process::Stdio::piped())
+				.spawn()?;
+			let input = process.stdin.take().ok_or("fixture stdin")?;
+			let stdout = process.stdout.take().ok_or("fixture stdout")?;
+			let (send, lines) = std::sync::mpsc::channel();
+			std::thread::spawn(move || {
+				for line in std::io::BufReader::new(stdout)
+					.lines()
+					.map_while(std::result::Result::ok)
+				{
+					if send.send(line).is_err() {
+						break;
+					}
+				}
+			});
+			Ok(Self { process, input, lines, ready: false, outcome: None })
+		}
+
+		/// Take in the lines the fixture printed since the last call.
+		fn poll(&mut self) {
+			// The test harness may print the test's name on the line the fixture
+			// prints on.
+			while let Ok(line) = self.lines.try_recv() {
+				if line.ends_with(CANCEL_READY) {
+					self.ready = true;
+				} else if let Some((_, outcome)) = line.split_once(CANCEL_OUTCOME) {
+					self.outcome = Some(outcome.to_owned());
+				}
+			}
+		}
+
+		fn say(&mut self, line: &str) -> std::io::Result<()> {
+			use std::io::Write;
+			writeln!(self.input, "{line}")
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for CancelFixture {
+		/// A test that fails early leaves no fixture process behind.
+		fn drop(&mut self) {
+			if matches!(self.process.try_wait(), Ok(None)) {
+				let _ = self.process.kill();
+				let _ = self.process.wait();
+			}
+		}
+	}
+
+	/// What a call cancelled while git blocked on a FIFO left.
+	#[cfg(target_os = "linux")]
+	struct Cancelled {
+		/// The git processes running at the cancel.
+		held:           Vec<ProcessId>,
+		/// Whether the call ended within 10 s of the cancel.
+		ended_in_time:  bool,
+		/// The call's result as the fixture printed it; `None` if it printed
+		/// none.
+		outcome:        Option<String>,
+		/// The held processes still running 5 s after the call ended.
+		left:           Vec<ProcessId>,
+		/// Whether teardown had to kill the fixture process at its deadline.
+		caller_killed:  bool,
+		/// The fixture's git processes still running when teardown ended.
+		after_teardown: Vec<ProcessId>,
+	}
+
+	/// What [`teardown`] did.
+	#[cfg(target_os = "linux")]
+	struct Teardown {
+		/// Whether it had to kill the caller.
+		caller_killed: bool,
+		/// The git processes still running at its cutoff, which it killed.
+		left:          Vec<ProcessId>,
+	}
+
+	/// Stop a fixture `caller` process and the git processes it started:
+	/// `seen`, and those `scan` finds. Teardown ends at the first pass that
+	/// finds the caller gone and none of those running. Each pass before it
+	/// opens `fifo`, so a reader blocked on it reads end of file, and from 5 s
+	/// on (`elapsed`) kills every such git still running.
+	///
+	/// From 30 s on a pass first kills and reaps the caller, which then starts
+	/// no git; so does the pass at the cutoff, 40 s, though no pass came
+	/// between. The cutoff pass then scans, kills the git it finds running,
+	/// and reports them.
+	#[cfg(target_os = "linux")]
+	fn teardown(
+		caller: &mut std::process::Child,
+		mut seen: Vec<ProcessId>,
+		fifo: &Path,
+		scan: impl Fn() -> Vec<ProcessId>,
+		mut elapsed: impl FnMut() -> std::time::Duration,
+	) -> std::io::Result<Teardown> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		let mut caller_killed = false;
+		loop {
+			let elapsed = elapsed();
+			let cutoff = elapsed >= std::time::Duration::from_secs(40);
+			if elapsed >= std::time::Duration::from_secs(30) && caller.try_wait()?.is_none() {
+				// The caller goes first: after it, no git starts.
+				let _ = caller.kill();
+				caller.wait()?;
+				caller_killed = true;
+			}
+			// Read before the scan: a caller that is gone starts no git after it.
+			let gone = caller.try_wait()?.is_some();
+			for process in scan() {
+				if !seen.contains(&process) {
+					seen.push(process);
+				}
+			}
+			let live: Vec<_> = seen
+				.iter()
+				.copied()
+				.filter(|process| process.running())
+				.collect();
+			if gone && live.is_empty() {
+				return Ok(Teardown { caller_killed, left: live });
+			}
+			// ENXIO until a reader has the FIFO open.
+			let _ = fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(fifo);
+			if elapsed >= std::time::Duration::from_secs(5) {
+				for process in &live {
+					// SAFETY: kill(2) on a process this test started, identified
+					// by its start time in this pass.
+					unsafe {
+						libc::kill(process.pid as libc::pid_t, libc::SIGKILL);
+					}
+				}
+			}
+			if cutoff {
+				return Ok(Teardown { caller_killed, left: live });
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+	}
+
+	/// Run `call` on `root` in a fixture process, hold its git with `arm` once
+	/// the fixture has opened the repository, cancel the call once `blocked`
+	/// lists the git processes it waits on, and report what the cancel left.
+	/// [`teardown`] then stops the fixture process and its git (`scan`),
+	/// opening `fifo`.
+	#[cfg(target_os = "linux")]
+	fn cancel_while_blocked(
+		call: &str,
+		root: &Path,
+		arm: impl FnOnce() -> TestResult,
+		fifo: &Path,
+		blocked: impl Fn() -> Vec<ProcessId>,
+		scan: impl Fn() -> Vec<ProcessId>,
+	) -> std::result::Result<Cancelled, Box<dyn std::error::Error>> {
+		let mut fixture = CancelFixture::spawn(call, root)?;
+		// A loaded machine can take seconds to start a process; the bounds
+		// only limit a failure.
+		within(std::time::Duration::from_secs(60), || {
+			fixture.poll();
+			fixture.ready
+		});
+		let armed = if fixture.ready {
+			arm().and_then(|()| fixture.say("go").map_err(Into::into))
+		} else {
+			Err("the fixture process never opened the repository".into())
+		};
+		let mut held = Vec::new();
+		let (ended_in_time, left) = if armed.is_ok() {
+			within(std::time::Duration::from_secs(60), || {
+				held = blocked();
+				!held.is_empty()
+			});
+			let _ = fixture.say("cancel");
+			let ended_in_time = within(std::time::Duration::from_secs(10), || {
+				fixture.poll();
+				fixture.outcome.is_some()
+			});
+			within(std::time::Duration::from_secs(5), || {
+				!held.iter().any(|process| process.running())
+			});
+			let left: Vec<_> = held
+				.iter()
+				.copied()
+				.filter(|process| process.running())
+				.collect();
+			(ended_in_time, left)
+		} else {
+			// A line other than "go" ends the fixture before its call.
+			let _ = fixture.say("stop");
+			(false, Vec::new())
+		};
+
+		let started = Instant::now();
+		let stopped = teardown(&mut fixture.process, held.clone(), fifo, scan, || started.elapsed())?;
+		fixture.poll();
+		armed?;
+		Ok(Cancelled {
+			held,
+			ended_in_time,
+			outcome: fixture.outcome.take(),
+			left,
+			caller_killed: stopped.caller_killed,
+			after_teardown: stopped.left,
+		})
+	}
+
+	/// Teardown stops the caller first also when its first pass after 30 s
+	/// comes at the cutoff, then finds and kills the git the caller left.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn teardown_stops_the_caller_first_at_a_late_cutoff() -> TestResult {
+		let dir = tempfile::tempdir()?;
+		let fifo = fifo(&dir.path().join("fifo"))?;
+		// A caller that runs on, and a process it started that the scan finds.
+		let mut caller = Command::new("sh")
+			.args(["-c", "sleep 60 & echo $! > child.pid; wait"])
+			.current_dir(dir.path())
+			.spawn()?;
+		let child_pid = dir.path().join("child.pid");
+		within(std::time::Duration::from_secs(60), || {
+			fs::read_to_string(&child_pid).is_ok_and(|pid| pid.ends_with('\n'))
+		});
+		let pid: u32 = fs::read_to_string(&child_pid)?.trim().parse()?;
+		let child = ProcessId { pid, start: ProcessId::stat(pid).ok_or("child stat")?.2 };
+		// The first pass comes at 40.01 s: none came in the window from 30 s.
+		let run = teardown(
+			&mut caller,
+			Vec::new(),
+			&fifo,
+			|| {
+				if child.running() {
+					vec![child]
+				} else {
+					Vec::new()
+				}
+			},
+			|| std::time::Duration::from_millis(40_010),
+		);
+		let caller_ran = caller.try_wait()?.is_none();
+		if caller_ran {
+			let _ = caller.kill();
+			let _ = caller.wait();
+		}
+		let child_ended = within(std::time::Duration::from_secs(5), || !child.running());
+		if !child_ended {
+			// SAFETY: kill(2) on the sleep this test started.
+			unsafe {
+				libc::kill(pid as libc::pid_t, libc::SIGKILL);
+			}
+		}
+		let run = run?;
+		assert!(!caller_ran, "teardown returned at its cutoff with the caller running");
+		assert!(run.caller_killed, "teardown did not report that it killed the caller");
+		assert_eq!(run.left, vec![child], "the cutoff did not report the caller's process");
+		assert!(child_ended, "the caller's process outlived teardown's cutoff");
+		Ok(())
+	}
+
+	/// The cancel ended the call with [`Error::Canceled`] and stopped every git
+	/// it held, and teardown ended with the fixture process done on its own and
+	/// no git running.
+	#[cfg(target_os = "linux")]
+	fn assert_stopped(run: &Cancelled) {
+		assert!(!run.held.is_empty(), "git never started");
+		assert!(run.ended_in_time, "the call outlived the cancel: {:?}", run.outcome);
+		assert_eq!(run.outcome.as_deref(), Some("Err(Canceled)"), "the call's outcome");
+		assert!(run.left.is_empty(), "git still running after the cancel: {:?}", run.left);
+		assert!(
+			run.after_teardown.is_empty(),
+			"git still running after teardown: {:?}",
+			run.after_teardown
+		);
+		assert!(!run.caller_killed, "teardown killed the call's process at its deadline");
+	}
+
+	/// A cancel stops the git status a summary still runs, not only the wait
+	/// for it: the status line cancels its read when it is disposed, and a git
+	/// left running would outlive the line.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn cancelled_status_summary_terminates_its_git() -> TestResult {
+		let (dir, _repo) = repo()?;
+		let root = dir.path().canonicalize()?;
+		// git status reads `.git/info/exclude`.
+		let exclude = root.join(".git").join("info").join("exclude");
+		let status = || git_in(&root, "status");
+		let arm = || fifo(&exclude).map(drop);
+		assert_stopped(&cancel_while_blocked("status", &root, arm, &exclude, status, status)?);
+		Ok(())
+	}
+
+	/// A cancel also stops the status git runs in a submodule: git leaves its
+	/// children running when it is stopped.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn cancelled_status_summary_stops_a_submodule_status() -> TestResult {
+		let dir = tempfile::tempdir()?;
+		let base = dir.path().canonicalize()?;
+		let (inner, root) = (base.join("inner"), base.join("outer"));
+		for checkout in [&inner, &root] {
+			fs::create_dir(checkout)?;
+			git(checkout, &["init", "-q", "-b", "main"])?;
+			git(checkout, &["config", "user.name", "Test User"])?;
+			git(checkout, &["config", "user.email", "test@example.com"])?;
+			commit(checkout, "f.txt", "f\n", "init")?;
+		}
+		let inner_url = inner.to_str().ok_or("utf-8")?;
+		git(&root, &[
+			"-c",
+			"protocol.file.allow=always",
+			"submodule",
+			"add",
+			"-q",
+			inner_url,
+			"sub",
+		])?;
+		git(&root, &["commit", "-q", "-m", "sub"])?;
+		let sub = root.join("sub");
+		// The submodule's status reads the submodule's own `info/exclude`.
+		let exclude = root.join(".git/modules/sub/info/exclude");
+		let both = || [git_in(&root, "status"), git_in(&sub, "status")].concat();
+		let run = cancel_while_blocked(
+			"status",
+			&root,
+			|| fifo(&exclude).map(drop),
+			&exclude,
+			// Both statuses from one pair of scans: held once each is running.
+			|| {
+				let (outer, inner) = (git_in(&root, "status"), git_in(&sub, "status"));
+				if outer.is_empty() || inner.is_empty() {
+					Vec::new()
+				} else {
+					[outer, inner].concat()
+				}
+			},
+			both,
+		)?;
+		assert!(run.held.len() >= 2, "held {:?}, not the status and the submodule's", run.held);
+		assert_stopped(&run);
+		Ok(())
+	}
+
+	/// A cancel stops the `git config` listing a guarded status starts from,
+	/// before any status runs.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn cancelled_status_summary_stops_its_config_listing() -> TestResult {
+		let (dir, _repo) = repo()?;
+		let root = dir.path().canonicalize()?;
+		// git follows `include.path` when it lists the config. A path that
+		// does not exist yet is skipped, so `git config` can still write this.
+		let included = root.join(".git").join("held.config");
+		let arm = || {
+			git(&root, &["config", "include.path", included.to_str().ok_or("utf-8")?])?;
+			fifo(&included).map(drop)
+		};
+		// After the listing, status reads the included file too.
+		let scan = || [git_in(&root, "config"), git_in(&root, "status")].concat();
+		let run =
+			cancel_while_blocked("status", &root, arm, &included, || git_in(&root, "config"), scan)?;
+		assert_stopped(&run);
+		Ok(())
+	}
+
+	/// A cancel stops the git a default-branch read runs on a reftable
+	/// repository, which git alone can read refs from: the status line aborts
+	/// this read when it is disposed.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn cancelled_default_branch_stops_its_reftable_git() -> TestResult {
+		let dir = tempfile::tempdir()?;
+		let root = dir.path().canonicalize()?;
+		if !init_reftable(&root)? {
+			return Ok(());
+		}
+		assert!(GitRepo::require(&root)?.is_reftable(), "fixture must use reftable ref storage");
+		// git reads its config, and the file it includes, before it reads a
+		// ref. A path that does not exist yet is skipped, so `git config` can
+		// still write this.
+		let included = root.join(".git").join("held.config");
+		let arm = || {
+			git(&root, &["config", "include.path", included.to_str().ok_or("utf-8")?])?;
+			fifo(&included).map(drop)
+		};
+		let scan = || [git_in(&root, "symbolic-ref"), git_in(&root, "rev-parse")].concat();
+		let blocked = || git_in(&root, "symbolic-ref");
+		let run = cancel_while_blocked("default-branch", &root, arm, &included, blocked, scan)?;
+		assert_stopped(&run);
 		Ok(())
 	}
 
@@ -3507,7 +4104,7 @@ mod tests {
 
 		clear_index_stat(root)?;
 		locks.take()?;
-		assert_eq!(repo.status_summary()?, StatusSummary {
+		assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary {
 			staged:    0,
 			unstaged:  0,
 			untracked: 1,
@@ -3538,7 +4135,7 @@ mod tests {
 		fs::remove_file(root.join("deleted"))?;
 		let locks = IndexLockWatch::new(&root.join(".git"))?;
 
-		assert_eq!(repo.status_summary()?, StatusSummary {
+		assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary {
 			staged:    0,
 			unstaged:  2,
 			untracked: 0,
@@ -3657,7 +4254,7 @@ PATH="${PATH#*:}" exec git "$@"
 			let version = IndexVersion::read(&index).ok_or("fixture index must exist")?;
 			let locks = IndexLockWatch::new(&git_dir)?;
 
-			assert_eq!(repo.status_summary()?, StatusSummary::default());
+			assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary::default());
 			assert_eq!(
 				entries_missing_stat(&root)?,
 				3,
@@ -3669,7 +4266,7 @@ PATH="${PATH#*:}" exec git "$@"
 			);
 			locks.take()?;
 
-			assert_eq!(repo.status_summary()?, StatusSummary::default());
+			assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary::default());
 			assert_eq!(
 				locks.take()?,
 				1,

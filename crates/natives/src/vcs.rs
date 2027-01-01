@@ -70,6 +70,11 @@ type Promise<T> = task::MappedPromise<T, omp_vcs::Error>;
 fn path_string(path: impl AsRef<Path>) -> String {
 	path.as_ref().to_string_lossy().into_owned()
 }
+/// A token `signal`'s abort triggers. The abort also stops, at once and on
+/// the JS thread, the git of every synchronous run whose token is triggered:
+/// the run's own loop sees its token later, on its own thread, and a process
+/// that exits first (a test file ending right after it disposed its status
+/// line) would leave that git running.
 fn cancellation_token(signal: Option<Unknown>) -> Option<CancellationToken> {
 	signal.and_then(|value| {
 		let token = CancellationToken::new();
@@ -79,7 +84,10 @@ fn cancellation_token(signal: Option<Unknown>) -> Option<CancellationToken> {
 		}
 		let signal = AbortSignal::from_unknown(value).ok()?;
 		let abort = token.clone();
-		signal.on_abort(move || abort.cancel());
+		signal.on_abort(move || {
+			abort.cancel();
+			omp_vcs::git::stop_cancelled_runs();
+		});
 		Some(token)
 	})
 }
@@ -784,8 +792,16 @@ impl VcsRepo {
 	/// Status counts.
 	#[napi]
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
-		repo_blocking("vcs.statusSummary", self.inner.clone(), signal, |repo| {
-			repo.status_summary().map(Into::into)
+		const TAG: &str = "vcs.statusSummary";
+		let repo = self.inner.clone();
+		// An abort stops a running git status, not only the wait for it.
+		let stop = cancellation_token(signal).unwrap_or_default();
+		let ct = task::CancelToken::new(None, signal);
+		task::blocking_mapped(TAG, ct, rich_error, canceled_error, move |ct| {
+			if ct.heartbeat().is_err() {
+				return Err(omp_vcs::Error::Canceled);
+			}
+			catch_panic(TAG, || repo.status_summary(&stop).map(Into::into))
 		})
 	}
 
@@ -986,7 +1002,18 @@ impl VcsGitRepo {
 	/// Default remote branch.
 	#[napi]
 	pub fn default_branch(&self, signal: Option<Unknown>) -> Promise<Option<String>> {
-		blocking("vcs.defaultBranch", self.inner.clone(), signal, |r| r.default_branch())
+		const TAG: &str = "vcs.defaultBranch";
+		let repo = self.inner.clone();
+		// An abort stops the git a reftable ref probe runs, not only the wait
+		// for it.
+		let stop = cancellation_token(signal).unwrap_or_default();
+		let ct = task::CancelToken::new(None, signal);
+		task::blocking_mapped(TAG, ct, rich_error, canceled_error, move |ct| {
+			if ct.heartbeat().is_err() {
+				return Err(omp_vcs::Error::Canceled);
+			}
+			catch_panic(TAG, || repo.default_branch(&stop))
+		})
 	}
 
 	/// Resolve a revision.
@@ -1049,8 +1076,16 @@ impl VcsGitRepo {
 	/// Status counts.
 	#[napi]
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
-		blocking("vcs.statusSummary", self.inner.clone(), signal, |r| {
-			r.status_summary().map(Into::into)
+		const TAG: &str = "vcs.statusSummary";
+		let repo = self.inner.clone();
+		// An abort stops a running git status, not only the wait for it.
+		let stop = cancellation_token(signal).unwrap_or_default();
+		let ct = task::CancelToken::new(None, signal);
+		task::blocking_mapped(TAG, ct, rich_error, canceled_error, move |ct| {
+			if ct.heartbeat().is_err() {
+				return Err(omp_vcs::Error::Canceled);
+			}
+			catch_panic(TAG, || repo.status_summary(&stop).map(Into::into))
 		})
 	}
 
