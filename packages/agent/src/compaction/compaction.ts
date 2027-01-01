@@ -45,7 +45,7 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { countContextOverrun } from "../output-budget";
+import { countContextOverrun, fitOutputTokensToContextWindow } from "../output-budget";
 import { isExcludedFromContext } from "../message-context";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
@@ -246,6 +246,28 @@ export const COMPACTION_RECOVERY_BAND = 0.8;
  * mirrors {@link DEFAULT_RESERVE_TOKENS} so this adds no new tuning constant.
  */
 export const MAX_SUMMARY_TOKENS = DEFAULT_RESERVE_TOKENS;
+
+/**
+ * Ceiling on the output of one handoff request.
+ *
+ * A handoff document carries the whole session forward, and on a long session it
+ * outgrows a summary's budget: documents of 60k-110k characters are normal there, so
+ * {@link MAX_SUMMARY_TOKENS} cut every one of them off at the length limit. The bound
+ * exists only so a runaway stream ends (a local server with no cap of its own never
+ * stops); no real document reaches it. It also matches the OpenAI adapters' own clamp.
+ */
+export const MAX_HANDOFF_TOKENS = 64_000;
+
+/**
+ * Output cap of one handoff request: the model's own output limit, at most
+ * {@link MAX_HANDOFF_TOKENS}, and never more than the window leaves after the prompt,
+ * so a small local model is not refused for asking too much.
+ */
+function handoffMaxTokens(model: Model, context: Context, tokenizer: Tokenizer): number {
+	const declared = model.maxTokens && model.maxTokens > 0 ? model.maxTokens : MAX_HANDOFF_TOKENS;
+	const requested = Math.min(declared, MAX_HANDOFF_TOKENS);
+	return fitOutputTokensToContextWindow(model, context, requested, tokenizer).maxTokens ?? requested;
+}
 
 /**
  * Output budget for one regular history summary. The default is the reserve
@@ -1317,7 +1339,8 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	const overrun = countContextOverrun(context, model, new Tokenizer(model));
+	const tokenizer = new Tokenizer(model);
+	const overrun = countContextOverrun(context, model, tokenizer);
 	if (overrun !== undefined) {
 		throw new Error(
 			`Handoff input does not fit ${model.provider}/${model.id}: at least ${overrun} prompt tokens ` +
@@ -1332,11 +1355,11 @@ export async function generateHandoffFromContext(
 	const toolFreeTurn = isAnthropicMessagesModel(model);
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
-		// Bound the document like a summary: without an explicit cap a local
-		// server falls back to its own (possibly unlimited) output limit, so a
+		// Bound the document, but far above any real one: without an explicit cap a
+		// local server falls back to its own (possibly unlimited) output limit, so a
 		// runaway stream never ends and maintenance never reaches its next method.
 		// Hitting the cap ends with `stopReason: "length"`, rejected below.
-		maxTokens: MAX_SUMMARY_TOKENS,
+		maxTokens: handoffMaxTokens(model, context, tokenizer),
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
 		toolChoice: "none",
 		toolFreeTurn,

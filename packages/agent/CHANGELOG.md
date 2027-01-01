@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- A handoff document may run to the model's own output limit, at most `MAX_HANDOFF_TOKENS` (64,000 tokens) and never more than the window leaves after the prompt. Before, every handoff was cut at 16,384 tokens, so on a long session, whose document is longer, each handoff ended at the length limit and compaction never succeeded again.
 - A per-call message that repeats the bytes the previous main request sent at the same position goes out as history. Before, a fixed note that a `context` hook adds to every request took one of the two rolling cache breakpoints from the Anthropic request, right after a compaction.
 - Remote compaction of a built-in `openai` model goes to the address in `OPENAI_BASE_URL` when it is set; before, it sent the key and the history to OpenAI.
 - `Agent.replaceMessages` drops the tokenizer's estimates of the messages the new history leaves out (`Tokenizer.forget`), so a compaction's summarized messages no longer keep their counts for the session's life.

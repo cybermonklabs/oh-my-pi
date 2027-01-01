@@ -6,6 +6,7 @@ import {
 	defaultConvertToLlm,
 	generateHandoff,
 	generateHandoffFromContext,
+	MAX_HANDOFF_TOKENS,
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
@@ -290,15 +291,56 @@ describe("handoff helpers", () => {
 		expect(spy).toHaveBeenCalledTimes(1);
 	});
 
-	test("generateHandoffFromContext caps the document at the summary output budget", async () => {
-		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, _options: { maxTokens?: number }) =>
-			reply("## Goal\nContinue"),
+	// A stand-in whose document needs `documentTokens` of output: a smaller cap ends it at the length limit.
+	const documentNeeding = (documentTokens: number) =>
+		vi.fn(async (_model: unknown, _context: unknown, options: { maxTokens?: number; reasoning?: Effort }) =>
+			options.maxTokens !== undefined && options.maxTokens < documentTokens
+				? reply("## Goal\nContinue the long session by", "length")
+				: reply("## Goal\nContinue the long session"),
 		);
-		await generateHandoffFromContext(handoffContext(), model, {
-			streamOptions: { apiKey: "test-key", maxTokens: 1_000_000 },
+
+	test("generateHandoffFromContext gives a 20,000-token document room to finish", async () => {
+		const completeImpl = documentNeeding(20_000);
+		const text = await generateHandoffFromContext(handoffContext(), openai, {
+			streamOptions: { apiKey: "test-key" },
 			completeImpl,
 		});
-		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: MAX_SUMMARY_TOKENS });
+		expect(text).toBe("## Goal\nContinue the long session");
+		expect(completeImpl).toHaveBeenCalledTimes(1);
+	});
+
+	test("generateHandoffFromContext bounds the document by the model's output limit and MAX_HANDOFF_TOKENS", async () => {
+		const completeImpl = documentNeeding(1);
+		const send = (target: typeof model) =>
+			generateHandoffFromContext(handoffContext(), target, {
+				// A caller's own cap does not replace the handoff bound.
+				streamOptions: { apiKey: "test-key", maxTokens: 1_000_000 },
+				completeImpl,
+			});
+		await send({ ...openai, maxTokens: 128_000, contextWindow: 1_000_000 });
+		await send({ ...openai, maxTokens: 24_000, contextWindow: 1_000_000 });
+		await send({ ...openai, maxTokens: null as never, contextWindow: 1_000_000 });
+		expect(completeImpl.mock.calls.map(call => call[2].maxTokens)).toEqual([
+			MAX_HANDOFF_TOKENS,
+			24_000,
+			MAX_HANDOFF_TOKENS,
+		]);
+		expect(MAX_HANDOFF_TOKENS).toBe(64_000);
+		expect(MAX_HANDOFF_TOKENS).toBeGreaterThan(MAX_SUMMARY_TOKENS);
+	});
+
+	test("generateHandoffFromContext never asks for more output than the window has left", async () => {
+		const completeImpl = documentNeeding(1);
+		// A small local model: a 32k window, 8k of it prompt, that declares a 32k output limit.
+		const small = { ...openai, maxTokens: 32_768, contextWindow: 32_768 };
+		const context = {
+			...handoffContext(),
+			messages: [{ role: "user" as const, content: "word ".repeat(8_000), timestamp: 1 }],
+		};
+		await generateHandoffFromContext(context, small, { streamOptions: { apiKey: "test-key" }, completeImpl });
+		const sent = completeImpl.mock.calls[0]![2].maxTokens!;
+		expect(sent).toBeLessThan(32_768 - 8_000);
+		expect(sent).toBeGreaterThan(MAX_SUMMARY_TOKENS);
 	});
 
 	test("generateHandoffFromContext keeps a conversation-shaped request's reasoning", async () => {
@@ -314,7 +356,7 @@ describe("handoff helpers", () => {
 		});
 		const options = completeImpl.mock.calls[0]![2];
 		expect(options.reasoning).toBe(Effort.Low);
-		expect(options.maxTokens).toBe(MAX_SUMMARY_TOKENS);
+		expect(options.maxTokens).toBe(Math.min(model.maxTokens!, MAX_HANDOFF_TOKENS));
 	});
 
 	test("generateHandoffFromContext rejects output cut off at the length limit without retrying", async () => {
