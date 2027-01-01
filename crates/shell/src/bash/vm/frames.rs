@@ -1135,7 +1135,7 @@ impl Shell {
 				s.drain.is_some() || matches!(s.probing, Some(Probe::Input { timeout_ns: Some(_), .. }))
 			});
 			let blocked = p.blocked.map(|(key, at)| {
-				let exact = !retries
+				let exact = !(false && retries)
 					&& match &key {
 						WaitKey::Proc(_) | WaitKey::Job(_) => true,
 						WaitKey::Read { fd } | WaitKey::Write { fd } => vp
