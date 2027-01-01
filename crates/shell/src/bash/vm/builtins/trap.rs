@@ -657,7 +657,7 @@ pub fn zsh_trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		for (key, rec) in zsh_traps(ctx)? {
 			match rec {
 				Record::Trap { action, parse, .. } => {
-					let action = zsh_trap_text(ctx, &action, parse.as_ref())?;
+					let action = zsh_trap_text(ctx, &action, None)?;
 					let mut line = b"trap -- ".to_vec();
 					line.extend_from_slice(&zsh_quote(&action));
 					line.push(b' ');
