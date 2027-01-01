@@ -2162,7 +2162,7 @@ mod read {
 		/// the current operand.
 		fn over(&self, too_long: held::TooLong) -> io::Error {
 			self.pos.over.set(Some(too_long));
-			self.pos.too_long(too_long)
+			too_long.into()
 		}
 	}
 
