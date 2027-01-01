@@ -767,6 +767,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					Array.isArray(rows) ? rows.map(row => (row as { session_id?: unknown }).session_id) : [];
 				const renewsBoth = (round: Round) => round.renewed.has(ID) && round.renewed.has(OTHER_ID);
 				const rounds: Round[] = [];
+				/** PLANT: the watched writes whose first statement was held. */
+				const stalledProbes = new Set<Probe>();
 				/** When each beat began, its attempts that failed included. */
 				const beatStarts: number[] = [];
 				let onBeat: ((at: number) => void) | undefined;
@@ -876,6 +878,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							const renewed = new Set(ids(answers.at(-3)));
 							if (round) round.skipped = ids(answers.at(-2)).filter(id => !renewed.has(id)).length;
 							if (answers.at(-1)?.command === "ROLLBACK") carried.failed = true;
+						}
+						// PLANT: a watched write's first statement answers 1200 ms late, as a database stall would.
+						if (probe && !stalledProbes.has(probe)) {
+							stalledProbes.add(probe);
+							await Bun.sleep(1200);
 						}
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
