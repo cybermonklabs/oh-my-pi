@@ -1804,7 +1804,7 @@ fn resolve_named(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<super::Out
 	// A cancelled autoload deleted the stub: `resolvebuiltin`'s `zerr`. A
 	// failed load leaves it, and `execbuiltin` deletes it, unless a `zerr`
 	// of the load has abandoned the command line before.
-	let stays = !ok && t.auto(b'b', name).is_some();
+	let stays = false;
 	if !ok && !stays {
 		msgs.push(Msg::Err(zfmt("autoloading module {} failed to define builtin: {}", &[
 			&stub.module,
