@@ -618,8 +618,8 @@ export interface TurnRecoveryHost {
 			delayMs?: number;
 			generation?: number;
 			shouldContinue?: () => boolean;
-			/** Called when the scheduled continuation is dropped without running. */
-			onSkip?: () => void;
+			/** Called with why the scheduled continuation was dropped without running (`AgentSession`'s skip reasons). */
+			onSkip?: (reason?: string) => void;
 			onError?: (error: unknown) => void;
 			/** Called when the continued run ended, with or without a reply. */
 			onEnd?: () => void;
@@ -633,6 +633,13 @@ export interface TurnRecoveryHost {
 	messagesStored(): Promise<void>;
 	/** Keeps a failure whose turn left the context as the run's outcome for its readers, until the next run starts. */
 	retainTerminalFailure(message: AssistantMessage): void;
+	/**
+	 * Whether `message` is the reply the session's latest run ended on: no run has started since that run's `agent_end`,
+	 * and no other `agent_end` has arrived since. A newer run of the same prompt (an extension's `triggerTurn`, an IRC
+	 * wake, a queued drain) can start while a retry backs off, and its answer is then the run's reply. A run that ends
+	 * before it starts (its input commit throws) publishes no `agent_start`, but its `agent_end` still arrives.
+	 */
+	endedLatestRun(message: AssistantMessage): boolean;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
 	/** A forced head-fold event (account failover): held head changes fold at the next request. */
@@ -1854,6 +1861,7 @@ export class TurnRecovery {
 	async #closeRetrySaga(
 		end: RetrySagaEnd,
 		record: { terminalTurn?: AssistantMessage; failureText?: string; retryErrors?: RetryErrorCompletion },
+		options?: { detachExtensions?: boolean },
 	): Promise<void> {
 		const saga = this.#takeRetrySaga();
 		const settled = Promise.withResolvers<void>();
@@ -1872,11 +1880,14 @@ export class TurnRecovery {
 			}
 		} finally {
 			try {
-				const delivery = this.#host.emitSessionEvent({
-					type: "auto_retry_end",
-					...end,
-					...(retryErrors ? { retryErrors } : {}),
-				});
+				const delivery = this.#host.emitSessionEvent(
+					{
+						type: "auto_retry_end",
+						...end,
+						...(retryErrors ? { retryErrors } : {}),
+					},
+					options,
+				);
 				const released = extensionWaitReleased.promise.then(() => {
 					// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
 					delivery.catch(error => {
@@ -5586,8 +5597,18 @@ export class TurnRecovery {
 			shouldContinue: () =>
 				this.#retryContinuation === continuation && !this.#retryCancelRequested && this.#retryAttempt > 0,
 			// A dropped continuation (cancel, newer prompt, abort, compaction) leaves nothing to end the saga.
-			onSkip: () => {
-				if (this.#retryContinuation !== continuation || this.#retryAttempt === 0) return;
+			onSkip: reason => {
+				if (this.#retryContinuation !== continuation) return;
+				// Nothing sent this retry, and compaction or a handoff that owns the session as the backoff ends
+				// (`session-unavailable`) sends none either: where the retry still owns the turn, the run ends on the failure.
+				if (
+					!this.#retryCancelRequested &&
+					(reason === "should-continue-false" || reason === "session-unavailable") &&
+					this.#endDroppedRetry(message, generation)
+				) {
+					return;
+				}
+				if (this.#retryAttempt === 0) return;
 				void this.#endCancelledRetry({ detachExtensions: true }).catch(error =>
 					logger.error("Closing a retry saga after its continuation was skipped threw", {
 						error: error instanceof Error ? error.message : String(error),
@@ -5650,6 +5671,53 @@ export class TurnRecovery {
 			saga.release();
 		}
 		return false;
+	}
+
+	/**
+	 * Ends the run on a scheduled retry that nothing sent, where the retry still owns the turn: no newer prompt, run,
+	 * abort or dispose took it. The failed reply the retry would have replaced is the run's answer: the session keeps it
+	 * as the last reply (`AgentSession.getLastAssistantMessage`), and a saga still open ends with its error. Without this
+	 * the run ends on the reply before the failure, and a subagent reports that it ended without answering. Returns
+	 * whether it ended the run; a retry that does not own the turn is left to the cancel path.
+	 *
+	 * The prompt generation does not tell a newer run apart: during the backoff the session reads as idle, and an
+	 * extension's `triggerTurn`, an IRC wake or a queued drain starts a run of the same prompt that answers and ends the
+	 * saga. The skip must then leave that answer, so the failure must still be the latest run's reply
+	 * ({@link TurnRecoveryHost.endedLatestRun}: no run has started, and no run has ended, since the run that met it).
+	 * `isStreaming` is no part of owning the turn: it reads true at every live skip inside the retry's own wait. The
+	 * saga's `auto_retry_end` goes to extensions detached, as the cancel path's does: a slow extension handler does not
+	 * hold the prompt open.
+	 */
+	#endDroppedRetry(failed: AssistantMessage, generation: number): boolean {
+		const attempt = this.#retryAttempt;
+		const ownsTurn =
+			this.#host.promptGeneration() === generation &&
+			!this.#host.abortInProgress() &&
+			!this.#host.isDisposed() &&
+			this.#host.endedLatestRun(failed);
+		logger.warn("A scheduled retry was dropped", {
+			ownsTurn,
+			attempt,
+			streaming: this.#host.isStreaming(),
+			sagaOpen: this.#retryPromise !== undefined,
+			retriedTurn: this.#retriedFailure === failed,
+			errorMessage: failed.errorMessage,
+		});
+		if (!ownsTurn) return false;
+		// `#recordPendingRetryError` wrote the failed reply before the retry was scheduled, so the session file already
+		// holds it: this end adds the reader's copy, and the `auto_retry_end` of a saga still open.
+		this.#host.retainTerminalFailure(failed);
+		if (attempt === 0) return true;
+		void this.#closeRetrySaga(
+			{ success: false, attempt, finalError: failed.errorMessage },
+			{},
+			{ detachExtensions: true },
+		).catch(error =>
+			logger.error("Closing the saga of a dropped retry threw", {
+				error: error instanceof Error ? error.message : String(error),
+			}),
+		);
+		return true;
 	}
 
 	/**
