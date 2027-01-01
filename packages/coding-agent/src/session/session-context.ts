@@ -798,6 +798,17 @@ function runningJobTurnStart(
 }
 
 /**
+ * Where the full display transcript bounded to `historyMessages` stored messages
+ * ({@link BuildSessionContextOptions.transcriptHistoryMessages}) starts on `path`, before a running job reaches it
+ * back ({@link runningJobTurnStart}): the window a chat that shows compacted history inline draws.
+ */
+export function displayWindowStart(path: readonly SessionEntry[], historyMessages: number): number {
+	const compaction = path.findLast((entry): entry is CompactionEntry => entry.type === "compaction") ?? null;
+	const resetBoundaryIdx = path.findLastIndex(entry => entry.type === "reset_boundary");
+	return boundedTranscriptStart(path, collapsedTranscriptStart(path, compaction, resetBoundaryIdx), historyMessages);
+}
+
+/**
  * Whether a bounded transcript that starts at `from` opens inside a run: at an agent's custom
  * message whose last reply or tool result before it is a result, or a reply that called a tool.
  * Reads only a message's role and `stopReason`, which a stowed entry keeps in memory.

@@ -29,7 +29,7 @@
 import { isProxy } from "node:util/types";
 import { isBunTestRuntime, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import { TOOL_COMMAND_TRANSPORT_TOOLS } from "../tools/tool-commands";
-import { isBlobRef } from "./blob-store";
+import { BLOB_PREFIX, isBlobRef } from "./blob-store";
 import { semanticToolResult } from "./checkpoint-entries";
 import {
 	admitColdMessageProxy,
@@ -298,6 +298,71 @@ function setRecordSlots(target: object, record: ColdRecord): void {
 export function isColdEntry(entry: object): boolean {
 	const slots: ColdEntrySlots = entry;
 	return slots[COLD_STORE] !== undefined;
+}
+
+/** Sizes {@link entryUnitsWhole} measured, each with the {@link measuredGeneration} it was measured in. */
+const measuredUnits = new WeakMap<object, { readonly generation: number; readonly units: number }>();
+/**
+ * Moves when any whole entry may have changed ({@link forgetEntryUnits} with none named): each is measured again. A
+ * cold entry keeps the size it was measured at whole, since a change to it makes it whole first and names it.
+ */
+let measuredGeneration = 0;
+/** Cold entries whose record holds a blob reference, which a read resolves to its data ({@link convertToColdEntry}). */
+const recordsHoldBlobs = new WeakSet<object>();
+
+/**
+ * A lower bound of `entry`'s size whole, its images as a read resolved them: what keeping it whole costs, in UTF-16
+ * units of its JSON text as it stands in memory. The walk stops once past `limit` and returns a value over it. A
+ * whole entry is measured once and keeps its size until {@link forgetEntryUnits} names it. A cold entry answers the
+ * size it had whole when it went cold; with no current size then, the bytes of its record, or a value over `limit`
+ * where the record holds a blob reference, whose data the record leaves out.
+ */
+export function entryUnitsWhole(entry: object, limit: number): number {
+	const slots: ColdEntrySlots = entry;
+	const cold = slots[COLD_STORE] !== undefined;
+	const measured = measuredUnits.get(entry);
+	if (measured && (cold || measured.generation === measuredGeneration)) return measured.units;
+	if (cold) return recordsHoldBlobs.has(entry) ? limit + 1 : (slots[COLD_LENGTH] ?? 0);
+	const units = jsonUnitsPast(entry, limit);
+	measuredUnits.set(entry, { generation: measuredGeneration, units });
+	return units;
+}
+
+/** Measure `entry` again at the next {@link entryUnitsWhole}, or every whole entry when none is named: it changed. */
+export function forgetEntryUnits(entry?: object): void {
+	if (entry === undefined) measuredGeneration++;
+	else measuredUnits.delete(entry);
+}
+
+/**
+ * A lower bound of `value`'s JSON text in UTF-16 units, as {@link jsonFits} counts it, which stops once past `limit`.
+ * Reads only own enumerable fields, as a serialization would.
+ */
+function jsonUnitsPast(value: object, limit: number): number {
+	let units = 0;
+	const pending: unknown[] = [value];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		if (typeof item === "string") units += item.length + 2;
+		else if (typeof item === "number" || typeof item === "boolean" || item === null) units += 1;
+		else if (Array.isArray(item)) {
+			units += item.length + 1;
+			if (units > limit) return units;
+			for (const element of item) pending.push(element);
+		} else if (typeof item === "object") {
+			units += 1;
+			for (const key in item) {
+				if (!Object.hasOwn(item, key)) continue;
+				const child: unknown = Reflect.get(item, key);
+				if (child === undefined || typeof child === "function") continue;
+				units += key.length + 3;
+				if (units > limit) return units;
+				pending.push(child);
+			}
+		}
+		if (units > limit) return units;
+	}
+	return units;
 }
 
 /** The materialized record of cold `entry`, shared and frozen. */
@@ -937,6 +1002,7 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
 	const record = recordOf(entry);
 	if (!record) throw new Error("Only a cold session entry can be copied over its record.");
 	const copy: Record<string, unknown> = {};
+	if (recordsHoldBlobs.has(entry)) recordsHoldBlobs.add(copy);
 	const shell = currentColdMessage(entry);
 	const putBack = shell ? undefined : ownedColdMessage(entry);
 	copyFields(entry, copy, entryFieldAccessors, key => {
@@ -1102,6 +1168,10 @@ export function convertToColdEntry(
 		return false;
 	}
 	const data = Buffer.from(text, "utf8");
+	if (text.includes(BLOB_PREFIX)) recordsHoldBlobs.add(entry);
+	else recordsHoldBlobs.delete(entry);
+	// A size measured before an unnamed change is stale, and a cold entry is not measured again.
+	if (measuredUnits.get(entry)?.generation !== measuredGeneration) measuredUnits.delete(entry);
 	const former = slots[COLD_FORMER];
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];

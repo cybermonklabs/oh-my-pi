@@ -258,6 +258,11 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	/** {@link getEntries} without the copy: the session's own list, which an append extends. Absent on a mirror. */
 	getEntriesView?(): readonly SessionEntry[];
 	/**
+	 * Keep whole the messages of the window the chat draws of the full transcript (`SessionManager.keepDisplayWindowWhole`);
+	 * undefined keeps none. Absent on a mirror.
+	 */
+	keepDisplayWindowWhole?(historyMessages: number | undefined): void;
+	/**
 	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
 	 * worker-homed mirror, whose readers read its entries.
 	 */
