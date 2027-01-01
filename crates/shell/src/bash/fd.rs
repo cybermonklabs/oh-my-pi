@@ -446,6 +446,10 @@ impl Drop for DrainHold {
 		// neither cuts nor wakes.
 		let mut draining = DRAINING.lock();
 		let Some(i) = draining.iter().position(|e| e.hold == self.id) else {
+			if !self.finished && self.regular.is_none() {
+				REFUSED.lock().push((self.key, self.liveness.clone()));
+				ANY_REFUSED.store(true, Ordering::Release);
+			}
 			return;
 		};
 		if draining[i].imaged {
