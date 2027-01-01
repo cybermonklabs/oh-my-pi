@@ -267,7 +267,7 @@ import { CleanseCommandController } from "./controllers/cleanse-command-controll
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
 import { ExtensionUiController } from "./controllers/extension-ui-controller";
-import { InputController } from "./controllers/input-controller";
+import { InputController, shouldSkipHistory } from "./controllers/input-controller";
 import { LiveCommandController } from "./controllers/live-command-controller";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
@@ -3860,7 +3860,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
-	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
+	/**
+	 * Hand a prompt the session dropped before dispatch (never persisted) back to an empty editor of
+	 * the main view. The drop arrives asynchronously: a draft typed meanwhile, or a worker's, stays as
+	 * it is, a prompt nobody typed goes into the input history for this session (a typed one is there
+	 * already), and a status line says that it was not sent and, when it is there, where Up brings it back.
+	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
 		this.#clearSubmissionRow();
@@ -3869,10 +3874,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!this.composer.text().trim()) {
-			const restored = recoveredPrompt(prompt);
+		const restored = recoveredPrompt(prompt);
+		if (!this.focusedAgentId && !this.composer.text().trim()) {
 			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			return;
+		}
+		// Only a prompt typed in the editor comes with its document, and it is in the input history already.
+		// One nobody typed (scheduled, an extension's) goes there for this session only, follow-ups included,
+		// unless one of its texts is a command with a secret.
+		const texts = [prompt, ...(prompt.followUps ?? [])].map(item => (typeof item === "string" ? item : item.text));
+		const recall =
+			prompt.richText !== undefined ||
+			(!texts.some(text => shouldSkipHistory(text)) &&
+				this.composer.keepInHistory(restored.richText, restored.images, restored.links));
+		if (this.focusedAgentId) {
+			this.showStatus(`Main prompt not sent.${recall ? " In the main view, empty the editor and press Up." : ""}`);
+		} else {
+			this.showStatus(
+				`Prompt not sent.${recall ? " It is in the input history: empty the editor and press Up." : ""}`,
+			);
 		}
 	}
 
