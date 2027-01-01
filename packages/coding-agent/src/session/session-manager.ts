@@ -4708,7 +4708,7 @@ export class SessionManager {
 			const found = scan.found();
 			if (!found) return this.#moveOffSessionFile("replaced");
 			// A file met where none was expected, holding an entry this manager wrote: reported, as before.
-			if (fresh && found.shared > 0) return undefined;
+			if (fresh && found.shared < 0) return undefined;
 			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
 			this.#adoptForeignEntries(found, scan.bytes(), identity);
 			this.#takeStoredTitle(contested, storedTitle);
@@ -4878,7 +4878,7 @@ export class SessionManager {
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		const found = scan.found();
 		if (!found) return this.#moveOffSessionFile("replaced");
-		if (fresh && found.shared > 0) {
+		if (fresh && found.shared < 0) {
 			this.#unreadFile = undefined;
 			this.#takenOverConflicts.delete(fresh);
 			return undefined;
