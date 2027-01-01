@@ -288,7 +288,7 @@ pub(crate) fn pin_inode(h: crate::bash::OsHandle) -> Option<std::fs::File> {
 	let raw = i32::try_from(h.0).ok()?;
 	std::fs::OpenOptions::new()
 		.read(true)
-		.custom_flags(libc::O_PATH)
+		.custom_flags(0)
 		.open(format!("/proc/self/fd/{raw}"))
 		.ok()
 }
