@@ -395,6 +395,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
+import { isRpcProxy } from "../thread/rpc";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
@@ -1815,7 +1816,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * explicit roots, mode, configured roots, and provenance.
 	 */
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
-		return this.#extensionRoots();
+		const roots = this.#extensionRoots();
+		this.#readExtensionRoots = roots;
+		return roots;
+	}
+
+	/** The roots the last read of {@link effectiveExtensionRoots} returned. */
+	#readExtensionRoots: EffectiveExtensionRoots | undefined;
+
+	/**
+	 * The roots for a reader that runs on every turn (the task tool's roster key, read with its description, and the
+	 * session tools' agent surface): as the session's last read returned them where its provider is main's own
+	 * function, a worker-hosted run's. A read there is a synchronous call to main, which parks the whole worker for as
+	 * long as main's loop is busy; every other read of {@link effectiveExtensionRoots} (a discovery, a reload, a spawn)
+	 * brings the value up to date.
+	 */
+	turnExtensionRoots(): EffectiveExtensionRoots {
+		if (this.#readExtensionRoots && isRpcProxy(this.#extensionRoots)) return this.#readExtensionRoots;
+		return this.effectiveExtensionRoots;
 	}
 
 	/**
@@ -4638,6 +4656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			effectiveExtensionRoots: () => this.effectiveExtensionRoots,
+			turnExtensionRoots: () => this.turnExtensionRoots(),
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: () => this.#extensionRunner,
 			clientBridge: () => this.#clientBridge,
