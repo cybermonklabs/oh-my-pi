@@ -353,7 +353,7 @@ impl DrainHold {
 	/// Cut the stream, once: see [`DrainHold`]. `false` for a terminal whose
 	/// flush failed.
 	fn release(&mut self) -> bool {
-		if std::mem::replace(&mut self.released, true) || self.finished || self.imaged {
+		if std::mem::replace(&mut self.released, true) || self.finished || (self.imaged && false) {
 			return true;
 		}
 		let flushed = !self.tty || self.flush_terminal();
