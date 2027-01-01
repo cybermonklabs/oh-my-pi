@@ -51,8 +51,11 @@ interface Fixture {
 	a3: string;
 }
 
-/** A session whose history is: a prompt, the call that launches the job and its result, a reply, a prompt, a reply. */
-async function start(): Promise<Fixture> {
+/**
+ * A session whose history is: a prompt, the call that launches the job and its result, a reply, a prompt, a reply.
+ * `firstReplyMs`: the first model reply streams that long.
+ */
+async function start({ firstReplyMs }: { firstReplyMs?: number } = {}): Promise<Fixture> {
 	const temp = TempDir.createSync("move-keeps-results-");
 	temps.push(temp);
 	const dir = temp.path();
@@ -76,7 +79,10 @@ async function start(): Promise<Fixture> {
 	const u2 = sessionManager.appendMessage(userMsg("second prompt"));
 	const a3 = sessionManager.appendMessage({ ...assistantMsg("second reply"), model: MODEL.id });
 	await sessionManager.flush();
-	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+	const mock = createMockModel({
+		...(firstReplyMs ? { responses: [{ content: ["Done"], delayMs: firstReplyMs }] } : {}),
+		handler: () => ({ content: ["Done"] }),
+	});
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const jobs = new AsyncJobManager({ retentionMs: 60_000 });
@@ -211,6 +217,56 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 		const seen = { old: await copies(f.outgoingFile), new: await copies(result.sessionFile), ...calls(f.mock) };
 		expect(seen).toEqual(newSession("after"));
 	});
+
+	// The sort stores what it keeps before the move, and the move waits for that: a prompt that starts in the wait
+	// refuses the move, as one that started before it does. Nothing moves, and the result stays once where it is.
+	const WAITING = {
+		"a /btw branch": {
+			held: "flush",
+			move: (f: Fixture) =>
+				f.live
+					.branchFromBtw(
+						"a side question",
+						{ ...assistantMsg("btw answer"), model: MODEL.id },
+						f.a3,
+						f.live.sessionManager.getSessionId(),
+					)
+					.then(result => !result.cancelled),
+		},
+	} as const;
+	for (const [name, { held, move }] of Object.entries(WAITING)) {
+		it(`${name} that a prompt starts during, while its sort waits for the store, does not move`, async () => {
+			const f = await start({ firstReplyMs: 1_500 });
+			const q = await queueResult(f);
+			const methods = f.live.sessionManager as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+			const original = methods[held].bind(f.live.sessionManager);
+			const waiting = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			spyOn(methods, held).mockImplementation(async (...args: unknown[]) => {
+				// The sort has taken the result off the queue: this is the wait after it.
+				if (!f.live.yieldQueue.has("async-result")) {
+					waiting.resolve();
+					await release.promise;
+				}
+				return original(...args);
+			});
+			const moving = move(f).catch(() => false);
+			await waiting.promise;
+			const prompting = f.live.prompt("a prompt in the wait").catch(() => {});
+			await Bun.sleep(100);
+			release.resolve();
+			const moved = await moving;
+			await prompting;
+			q.release();
+			await settleTurn(f);
+			expect({
+				moved,
+				stays: f.live.sessionFile === f.outgoingFile,
+				file: await copies(f.outgoingFile),
+				seen: calls(f.mock).seen,
+			}).toEqual({ moved: false, stays: true, file: 1, seen: 1 });
+		}, 20_000);
+	}
 
 	it("gives the result its turn where it is after a rewind that does not move", async () => {
 		const f = await start();

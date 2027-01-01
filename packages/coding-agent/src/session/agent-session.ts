@@ -6904,7 +6904,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `injectIdle`: a client that defers agent turns, or a user interrupt still in effect), none starts.
 	 */
 	#turnForKeptResults(): void {
+		// The session that holds them: a transition that moved on meanwhile (a switch this one was nested in) owes none.
+		const sessionId = this.sessionManager.getSessionId();
 		void (this.#resetWindowClosed?.promise ?? Promise.resolve()).then(() => {
+			if (this.sessionManager.getSessionId() !== sessionId) return;
 			if (this.isStreaming || this.agent.hasQueuedMessages()) return;
 			if (this.#clientBridge?.deferAgentInitiatedTurns) return;
 			if (this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt) return;
@@ -25023,6 +25026,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					// The awaits above let more entries come. The other path flushes again too.
 					await this.sessionManager.flushBeforeLeaving();
+					// The sort and the flush await, as the other path's do: a run admitted meanwhile refuses the fork there.
+					if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
+					this.#promptGeneration++;
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
 					modelChoice = this.sessionManager.getLastModelChange();
@@ -25255,6 +25261,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// After the checks above: the results this keeps here move the leaf. They are stored before the branch.
 				sorted = await this.#sortQueuedResults(this.sessionManager.getBranch(leafId));
 				await this.sessionManager.flush();
+				// The sort and the flush await: a prompt admitted meanwhile refuses the branch, as the checks above do.
+				// The leaf is not compared again: the results the sort kept moved it.
+				if (this.sessionManager.getSessionId() !== sessionId) {
+					throw new Error("Cannot branch /btw: session changed since /btw started");
+				}
+				this.#assertIdleForSnapshot("branch /btw");
+				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the
@@ -25593,6 +25606,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let branchTransitioned = false;
 		const sorted = await this.#sortQueuedResults(leaf === null ? [] : this.sessionManager.getBranch(leaf));
 		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, branchTransitioned) };
+		// The sort may wait for the store: a run admitted meanwhile refuses the move here too, and nothing has moved.
+		if (options.keepIf?.()) return { cancelled: true };
+		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
