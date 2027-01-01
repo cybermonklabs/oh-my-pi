@@ -21,6 +21,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { type LeaseDb, openLeaseDb, reserveWrapped, transcript, until } from "./sql-session-lease-fixture";
+import { type BeatEvent, dbControl, probedClient, tenth, serverStates } from "./sql-session-lease-probe";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const A = "01a2a555-7777-7000-8000-0000000001a0";
@@ -188,6 +189,11 @@ describe.skipIf(!URL_ENV)("a write of a session whose row's renewal never answer
  */
 async function writeBeforeTheNextBeat() {
 	await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+	// PROBE (measurement only): per-beat pool and separate-connection round trips, a steady separate-connection
+	// sampler, the loop timer and this case's phases, from the moment it arms (sql-session-lease-probe.ts).
+	await using dbc = await dbControl(db, "SELECT 1", { tag: "gate next beat", timeoutMs: 60_000 });
+	await using sst = await serverStates(db, 25, dbc);
+	const beatTrace: BeatEvent[] = [];
 	// Its own client, connected before the beat: the fixture's admin connection is single.
 	const locker = new SQL(db.dsn, { max: 1 });
 	await locker.unsafe("SELECT 1");
@@ -215,17 +221,24 @@ async function writeBeforeTheNextBeat() {
 						locked.resolve();
 						// Inside the beat's budget and every wait's bound: the subject is the pool, not the lock.
 						await Bun.sleep(200);
+						dbc.mark("lockSleepWoke");
 					})
 					.catch((err: unknown) => locked.reject(err));
+				void hold.then(() => dbc.mark("lockCommitted"));
 				await locked.promise;
+				dbc.mark("lockTaken");
 			}
 			const heartbeat = firstPass || WAITING.test(query);
 			const renewal = !renewalRan && WAITING.test(query) && query.includes(A);
-			if (renewal) renewalSent.resolve(performance.now());
+			if (renewal) {
+				dbc.mark("renewalSent");
+				renewalSent.resolve(performance.now());
+			}
 			const silent = heartbeat && renewalRan;
 			if (silent && firstPass && nextBeatAt === undefined) nextBeatAt = performance.now();
 			if (writing && fenceAt === undefined && fence.test(query)) fenceAt = performance.now();
 			const answer = await connection.unsafe(query, values);
+			if (renewal) dbc.mark("renewalAnswered");
 			if (firstPass) passes++;
 			if (renewal || silent) {
 				renewalRan = true;
@@ -238,13 +251,20 @@ async function writeBeforeTheNextBeat() {
 	});
 	const storage = await db.open({
 		lease: timings,
-		wrap: (base: SqlSessionStorageClient): SqlSessionStorageClient => ({
-			options: base.options,
-			unsafe: (query, values) => base.unsafe(query, values),
-			transaction: callback => base.transaction(callback),
-			end: () => base.end?.() ?? Promise.resolve(),
-			...reserveWrapped(base, wrap),
-		}),
+		wrap: (base: SqlSessionStorageClient): SqlSessionStorageClient => {
+			dbc.pool = base;
+			return probedClient(
+				{
+					options: base.options,
+					unsafe: (query, values) => base.unsafe(query, values),
+					transaction: callback => base.transaction(callback),
+					end: () => base.end?.() ?? Promise.resolve(),
+					...reserveWrapped(base, wrap),
+				},
+				dbc,
+				beatTrace,
+			);
+		},
 	});
 	const releases: Array<(() => void) | null | undefined> = [];
 	try {
@@ -255,6 +275,7 @@ async function writeBeforeTheNextBeat() {
 		await storage.drain();
 		const passesBefore = passes;
 		await until(() => passes > passesBefore, timings.heartbeatMs * 3, { what: "a beat" });
+		dbc.every(50, { pool: false });
 		lockNext = true;
 		const sentAt = await Promise.race([
 			renewalSent.promise,
@@ -263,6 +284,7 @@ async function writeBeforeTheNextBeat() {
 		if (sentAt === undefined) throw new Error("UNKNOWN: no renewal of A was sent");
 		// Real time: the subject is the pool's hand-off between a write and the next beat's real timer.
 		await Bun.sleep(Math.max(0, sentAt + 100 - performance.now()));
+		dbc.mark("writeStarted");
 		writing = true;
 		const started = performance.now();
 		const ownOutcome = await Promise.race([
@@ -273,6 +295,7 @@ async function writeBeforeTheNextBeat() {
 			Bun.sleep(WRITE_BOUND_MS).then(() => "still waiting"),
 		]);
 		const ownMs = Math.round(performance.now() - started);
+		dbc.mark("writeEnded");
 		const drained = await Promise.race([storage.drain().then(() => true), Bun.sleep(3000).then(() => false)]);
 		// Seen nothing is not a pass: the next beat's first pass went out and its answer was held back too.
 		await until(() => silentPasses > 0, timings.heartbeatMs * 3, { what: "a first pass after the renewal" }).catch(
@@ -293,6 +316,16 @@ async function writeBeforeTheNextBeat() {
 				nextBeatAt: nextBeatAt === undefined ? undefined : Math.round(nextBeatAt - sentAt),
 				silentPasses,
 				...result,
+			}),
+		);
+		console.log(
+			JSON.stringify({
+				probe: "gate next beat",
+				renewalSentAt: tenth(dbc.since(sentAt)),
+				fenceAt: fenceAt === undefined ? null : tenth(dbc.since(fenceAt)),
+				nextBeatAt: nextBeatAt === undefined ? null : tenth(dbc.since(nextBeatAt)),
+				db: await dbc.stop(), server: await sst.stop(),
+				beats: beatTrace,
 			}),
 		);
 		return result;
