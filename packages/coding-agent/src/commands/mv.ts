@@ -1,6 +1,7 @@
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { mvHelp } from "../cli/command-help";
 import { moveProject } from "../session/project-move";
+import { SessionStorageConfigError, SessionStorageUnsupportedError } from "../session/session-storage-config";
 
 /** Move a directory and relocate its saved OMP history. */
 export default class Move extends Command {
@@ -29,7 +30,16 @@ export default class Move extends Command {
 		if (source === undefined || destination === undefined) {
 			throw new CliUsageError("Usage: omp mv <source> <destination>");
 		}
-		const moved = await moveProject(source, destination, { virtual: flags.virtual ?? false });
+		let moved: string;
+		try {
+			moved = await moveProject(source, destination, { virtual: flags.virtual ?? false });
+		} catch (error) {
+			if (!(error instanceof SessionStorageUnsupportedError || error instanceof SessionStorageConfigError))
+				throw error;
+			process.stderr.write(`error: ${error.message}\n`);
+			process.exitCode = 1;
+			return;
+		}
 		process.stdout.write(`${moved}\n`);
 	}
 }

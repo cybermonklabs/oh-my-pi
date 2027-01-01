@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
+import { Settings } from "../config/settings";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
@@ -27,6 +28,7 @@ import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from
 import { ProjectMoveBroker } from "./project-move-broker";
 import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
 import { tryAcquireSessionLock } from "./session-storage";
+import { type ConfiguredSqlStore, configuredSqlStore, SessionStorageUnsupportedError } from "./session-storage-config";
 
 type Rename = ProjectPathMove;
 
@@ -526,6 +528,22 @@ export interface ProjectMoveOptions {
 	virtual?: boolean;
 }
 
+/**
+ * A project move refused because the project's sessions are rows in a SQL store: each row is keyed by its path under
+ * the old directory, and a move rewrites session files and this machine's indexes, never those rows.
+ */
+export class SqlSessionMoveUnsupportedError extends SessionStorageUnsupportedError {
+	readonly store: ConfiguredSqlStore;
+
+	constructor(store: ConfiguredSqlStore) {
+		super(
+			`SQL-stored sessions cannot be moved in this build: this project's sessions are in ${store.kind} (${store.label}), whose rows a move would leave under the old directory. Nothing was moved.`,
+		);
+		this.name = "SqlSessionMoveUnsupportedError";
+		this.store = store;
+	}
+}
+
 /** Move a directory and its current profile's local OMP session state without rewriting conversation text. */
 export async function moveProject(
 	source: string,
@@ -543,6 +561,13 @@ export async function moveProject(
 	if (!virtual) await requireAbsent(to);
 	if (relativePathWithinNormalizedRoot(from, to) !== null)
 		throw new CliUsageError("Cannot move a directory into itself");
+	// Refuse before anything changes when a session started in the project keeps its transcript in a SQL store, as
+	// the environment, else the profile's and the project's settings, say: the move would leave those rows behind.
+	const sqlStore = await configuredSqlStore({
+		settings: await Settings.loadReadOnly({ cwd: info ? from : to }),
+		env: process.env,
+	});
+	if (sqlStore) throw new SqlSessionMoveUnsupportedError(sqlStore);
 	// rename(2) cannot cross filesystems: such a move copies the tree and deletes the source once committed.
 	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];

@@ -80,31 +80,40 @@ export interface ResolveSessionStorageInput {
 	openOnFirstUse?: boolean;
 }
 
+/** `OMP_SESSION_STORAGE`, else `session.storage`; any value but `file` or `sql` refuses. */
+function storageKind(settings: Settings, env: NodeJS.ProcessEnv): "file" | "sql" {
+	const envKind = env[SESSION_STORAGE_ENV]?.trim();
+	// The configured value unvalidated: the handle would read a typo as the `file` default,
+	// and a misconfigured storage must refuse rather than quietly write sessions to files.
+	// The environment comes from `env`, not the handle, for the same reason.
+	const kind: unknown = envKind || (settings.rawValue(cfgSessionStorage) ?? cfgSessionStorage.default);
+	if (kind === "file" || kind === "sql") return kind;
+	const source = envKind ? SESSION_STORAGE_ENV : SESSION_STORAGE_SETTING;
+	throw new SessionStorageConfigError(`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`);
+}
+
+/** The file `OMP_SESSION_SQL_DSN_FILE`, else `session.sql.dsnFile`, names, and which of them named it. */
+function sqlDsnFile(settings: Settings, env: NodeJS.ProcessEnv): { dsnFile: string; source: string } | undefined {
+	const envPath = env[SESSION_SQL_DSN_FILE_ENV]?.trim();
+	const dsnFile = envPath || cfgSessionSqlDsnFile.layered(settings)?.trim();
+	if (!dsnFile) return undefined;
+	return { dsnFile, source: envPath ? SESSION_SQL_DSN_FILE_ENV : SESSION_SQL_DSN_FILE_SETTING };
+}
+
 /** Resolve the configured storage; see the module doc for precedence and refusals. */
 export async function resolveSessionStorage({
 	settings,
 	env,
 	openOnFirstUse = false,
 }: ResolveSessionStorageInput): Promise<SessionStorage> {
-	const envKind = env[SESSION_STORAGE_ENV]?.trim();
-	// The configured value unvalidated: the handle would read a typo as the `file` default,
-	// and a misconfigured storage must refuse rather than quietly write sessions to files.
-	// The environment comes from `env`, not the handle, for the same reason.
-	const kind: unknown = envKind || (settings.rawValue(cfgSessionStorage) ?? cfgSessionStorage.default);
-	if (kind === "file") return new FileSessionStorage();
-	if (kind !== "sql") {
-		const source = envKind ? SESSION_STORAGE_ENV : SESSION_STORAGE_SETTING;
-		throw new SessionStorageConfigError(`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`);
-	}
-
-	const envPath = env[SESSION_SQL_DSN_FILE_ENV]?.trim();
-	const dsnFile = envPath || cfgSessionSqlDsnFile.layered(settings)?.trim();
-	if (!dsnFile) {
+	if (storageKind(settings, env) === "file") return new FileSessionStorage();
+	const named = sqlDsnFile(settings, env);
+	if (!named) {
 		throw new SessionStorageConfigError(
 			`session storage is sql but no connection-string file is named: set ${SESSION_SQL_DSN_FILE_ENV} or ${SESSION_SQL_DSN_FILE_SETTING}`,
 		);
 	}
-	const source = envPath ? SESSION_SQL_DSN_FILE_ENV : SESSION_SQL_DSN_FILE_SETTING;
+	const { dsnFile, source } = named;
 
 	let dsn: string;
 	try {
@@ -139,6 +148,48 @@ export async function resolveSessionStorage({
 		void client.end().catch(() => undefined);
 		throw openFailure(source, dsnFile, err);
 	}
+}
+
+/** A `session.storage: sql` store, named without any credential its connection string holds. */
+export interface ConfiguredSqlStore {
+	/** `SQLite`, `PostgreSQL`, `MySQL or MariaDB` (one URL scheme reaches both), or `SQL` when the string names neither. */
+	kind: string;
+	/** The database file, or the URL's scheme, host, port and database: never its user, password or query. */
+	label: string;
+}
+
+/**
+ * The SQL store `settings` and `env` keep sessions in, read with {@link resolveSessionStorage}'s precedence, or
+ * `undefined` when sessions are files. It reads the connection-string file and opens no database, so it changes
+ * nothing; a storage kind other than `file` or `sql` refuses as it does at start-up.
+ */
+export async function configuredSqlStore({
+	settings,
+	env,
+}: Omit<ResolveSessionStorageInput, "openOnFirstUse">): Promise<ConfiguredSqlStore | undefined> {
+	if (storageKind(settings, env) === "file") return undefined;
+	const named = sqlDsnFile(settings, env);
+	if (!named) return { kind: "SQL", label: "no connection-string file is named" };
+	let dsn = "";
+	try {
+		dsn = (await Bun.file(named.dsnFile).text()).trim();
+	} catch {
+		// An unreadable file still says the store is SQL: the label then names the file.
+	}
+	// `Bun.SQL` reads `sqlite://<path>`, `sqlite:<path>`, `file:<path>` and `:memory:` as SQLite; a label of a URL
+	// is built from its parts, as the URL in the file may carry a password.
+	const sqlite = /^(?:sqlite|file):(?:\/\/)?([^?#]*)/i.exec(dsn);
+	if (sqlite || dsn === ":memory:") return { kind: "SQLite", label: sqlite?.[1] || dsn };
+	const url = URL.parse(dsn);
+	const scheme = url?.protocol.slice(0, -1).toLowerCase();
+	const kind =
+		scheme === "postgres" || scheme === "postgresql"
+			? "PostgreSQL"
+			: scheme === "mysql" || scheme === "mysql2" || scheme === "mariadb"
+				? "MySQL or MariaDB"
+				: undefined;
+	if (!url || !kind) return { kind: "SQL", label: `the connection string in ${named.dsnFile}` };
+	return { kind, label: `${url.protocol}//${url.host}${url.pathname}` };
 }
 
 /**
