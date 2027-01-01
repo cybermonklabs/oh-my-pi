@@ -153,7 +153,9 @@ import {
 	untilAborted,
 	VERSION,
 	withTimeout,
+	spillFileName,
 	spillUrl,
+	spillUrlIds,
 	withFileLock,
 	writeExitStderrLine,
 } from "@oh-my-pi/pi-utils";
@@ -6659,17 +6661,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Keep completed background results that a disposal would otherwise drop ({@link beginDispose},
-	 * {@link #deliverAsyncJobResult}). While the agent subscription is live they go into the transcript with no
-	 * turn, so whoever opens the transcript next has them; their receipts settle once storage confirms the write, and
-	 * a refused write discards them and tells the user which jobs ({@link #confirmKeptResults}). `onStored` runs once
-	 * storage has confirmed it. With the subscription cut (a session transition paused it, or the teardown detached it)
-	 * the transcript cannot take them: the user is told which jobs, beside the log, and their receipts are discarded.
-	 * Answers whether the transcript took them.
+	 * Keep completed background results that a disposal or a transition would otherwise drop ({@link beginDispose},
+	 * {@link #keepQueuedResults}, {@link #deliverAsyncJobResult}). While the agent subscription is live, or a transition
+	 * paused it and still stands in the conversation it leaves, they go into the transcript with no turn; their receipts
+	 * settle once storage confirms the write, and a refused write discards them and tells the user which jobs
+	 * ({@link #confirmKeptResults}). `onStored` runs once storage has confirmed it. Once that conversation takes no more
+	 * records (the teardown detached the subscription, or `left` names the session a switch has left) the user is told
+	 * which jobs and where their full output is ({@link #tellResultsLeftOut}), and their receipts are discarded. Answers
+	 * whether the transcript took them.
 	 */
-	#keepResultsAtDispose(message: AgentMessage | null, onStored?: () => void): boolean {
+	#keepResultsAtDispose(message: AgentMessage | null, onStored?: () => void, left?: LocalProtocolOptions): boolean {
 		if (!message) return false;
-		if (this.#unsubscribeAgent) {
+		// A transition that paused the subscription records them itself, at once ({@link #recordWithoutTurn}).
+		const paused = this.#unsubscribeAgent === undefined && !this.#isDisposed && !this.#idleRecordsHeld;
+		if (!left && (this.#unsubscribeAgent || paused)) {
 			// The receipt leaves the message: a discard of the records it rides with (a wake that held it and then finds
 			// the session disposed) must not settle it before storage does.
 			const committable = message as CommittableAsideMessage;
@@ -6678,7 +6683,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
 			// A record held for a transition (an idle record, or an event of a run the transition cut) is saved only
 			// once that ends, which a flush does not wait for: the close alone confirms it.
-			const savedLater = this.#idleRecordsHeld || this.#cutRun !== undefined;
+			const savedLater = !paused && (this.#idleRecordsHeld || this.#cutRun !== undefined);
 			this.#recordWithoutTurn([message]);
 			this.#confirmKeptResults(message, savedLater ? undefined : this.#messageEndPersistenceTail, {
 				...receipt,
@@ -6686,7 +6691,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return true;
 		}
-		this.#tellResultsLeftOut(message);
+		this.#tellResultsLeftOut(message, left);
 		return false;
 	}
 
@@ -6753,20 +6758,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Tell the user which jobs' results `message` holds that no transcript took, beside the log; discard its receipts.
-	 * A lost Bash result has its own notice (`#tellLostBashResult`); this one names job results, in the same place.
+	 * Tell the user which jobs' results `message` holds that did not reach the conversation they belong to, and where
+	 * their full output can still be read, beside the log; discard its receipts. `left`: the session a switch left, whose
+	 * files are looked in too. A lost Bash result has its own notice (`#tellLostBashResult`); this one names job results,
+	 * in the same place.
 	 */
-	#tellResultsLeftOut(message: AgentMessage): void {
+	#tellResultsLeftOut(message: AgentMessage, left?: LocalProtocolOptions): void {
 		const jobIds = this.#resultJobIds(message);
-		logger.warn("Completed background results missed the transcript of a session being disposed", { jobIds });
+		const files = this.#resultOutputFiles(message, left);
+		logger.warn("Completed background results missed the conversation they belong to", { jobIds, files });
+		const where = files.length > 0 ? ` Full output: ${files.join(", ")}.` : "";
 		this.emitNotice(
 			"warning",
 			jobIds.length === 1
-				? `Background job ${jobIds[0]} finished while this session was closing; its result could not be added to the transcript.`
-				: `Background jobs ${jobIds.join(", ")} finished while this session was closing; their results could not be added to the transcript.`,
+				? `Background job ${jobIds[0]} finished, but its result did not reach the conversation it belongs to.${where}`
+				: `Background jobs ${jobIds.join(", ")} finished, but their results did not reach the conversation they belong to.${where}`,
 			RESULT_LEFT_OUT_NOTICE_SOURCE,
 		);
 		discardRecordReceipts([message], new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+	}
+
+	/** The files of `left` or of this session that hold the full output of `message`'s results: spills, subagent output. */
+	#resultOutputFiles(message: AgentMessage, left: LocalProtocolOptions | undefined): string[] {
+		if (message.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return [];
+		const text = this.#getCustomMessageTextContent(message);
+		const agentIds = ((message.details as AsyncResultDetails | undefined)?.jobs ?? []).flatMap(job =>
+			job.type === "task" && job.agentId ? [job.agentId] : [],
+		);
+		const files = [left, this.#localProtocolOptions()].flatMap(session => {
+			if (!session?.getSessionId) return [];
+			const artifactsDir = session.getArtifactsDir?.();
+			const spills = spillUrlIds(text).map(id => path.join(resolveLocalRoot(session), spillFileName(id)));
+			return artifactsDir ? [...spills, ...agentIds.map(id => path.join(artifactsDir, `${id}.md`))] : spills;
+		});
+		return [...new Set(files)].filter(file => fs.existsSync(file));
+	}
+
+	/**
+	 * Keep the completed results still queued for their turn before a disposal or a transition clears the queue
+	 * ({@link #keepResultsAtDispose}, `left` as there); a passive one the open run's close drops is left to it. Answers
+	 * whether one that holds the run went in: a transition that does not go on owes it the turn the queue would give.
+	 */
+	#keepQueuedResults(left?: LocalProtocolOptions): boolean {
+		const kept = this.#keepResultsAtDispose(this.yieldQueue.take("async-result"), undefined, left);
+		if (!this.#runActive || !this.#dropsPassiveResults) {
+			this.#keepResultsAtDispose(this.yieldQueue.take("passive-job-result"), undefined, left);
+		}
+		return kept;
 	}
 
 	/**
@@ -6826,7 +6864,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * postmortem reason, by a dispose for a process that is ending, at its start and again where the deadline's wait
 	 * would be: postmortem ends the whole teardown at its 10 s cleanup deadline, which that wait would spend.
 	 */
-	#keepResultsStillFormatting(processEnd?: postmortem.Reason): void {
+	#keepResultsStillFormatting(processEnd?: postmortem.Reason, left?: LocalProtocolOptions): void {
 		const entries: AsyncResultEntry[] = [];
 		const late: Array<{ jobId: string; cause: string; artifactPath: string | undefined; cut: boolean }> = [];
 		for (const inFlight of this.#asyncDeliveriesInFlight.values()) {
@@ -6867,7 +6905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				RESULT_LEFT_OUT_NOTICE_SOURCE,
 			);
 		};
-		const written = this.#keepResultsAtDispose(buildAsyncResultBatchMessage(entries, manager), tellCut);
+		const written = this.#keepResultsAtDispose(buildAsyncResultBatchMessage(entries, manager), tellCut, left);
 		for (const { jobId, cause, artifactPath, cut } of late) {
 			logger.warn(
 				processEnd === undefined
@@ -12212,9 +12250,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// wait ends on a disposed session, in a discard.
 		this.#keepWaitingWakeResults();
 		// A completed background result still queued is owed to the transcript, not to the clear below: it is written
-		// now, while the subscription is live, or the user is told it was not ({@link #keepResultsAtDispose}).
-		this.#keepResultsAtDispose(this.yieldQueue.take("async-result"));
-		this.#keepResultsAtDispose(this.yieldQueue.take("passive-job-result"));
+		// now, while the subscription is live, or the user is told it was not ({@link #keepQueuedResults}).
+		this.#keepQueuedResults();
 		this.yieldQueue.clear();
 		this.agent.setAsideMessageProvider(undefined);
 		this.agent.hasIrcInterrupts = undefined;
@@ -12826,6 +12863,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Results left queued by a finished run still belong before the reset boundary.
 		await this.#bash.flushPending();
 		this.#eval.flushPending();
+		// A completed result still waiting for its turn stays before the reset boundary, with no turn; one still being
+		// formatted is waited for as a close waits for it.
+		await this.#settleAsyncDeliveriesInFlight();
+		this.#keepQueuedResults();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 
@@ -20932,6 +20973,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
+			// A completed result still waiting for its turn stays in the conversation being left, with no turn; one still
+			// being formatted is waited for as a close waits for it.
+			await this.#settleAsyncDeliveriesInFlight();
+			this.#keepQueuedResults();
 			this.#cancelOwnAsyncJobs();
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
@@ -24159,6 +24204,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The claim the outgoing session took while the target loaded: that of a sibling it moved to, say.
 		let claimSinceTaken: SessionClaimHandle | undefined;
 		let claimTaken = false;
+		// Whether a result that holds the run went into the outgoing transcript, and where that session keeps its files.
+		let keptForTurn = false;
+		let leftOutput: LocalProtocolOptions = {};
 		let uiTeardown: SessionUiTeardown | undefined;
 		let undoModelSettings: (() => Promise<void>) | undefined;
 		try {
@@ -24166,6 +24214,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
 				await this.#advisors.drainAndDetachRecorders();
+				// A completed result still waiting for its turn stays in the conversation this switch leaves, with no turn;
+				// one still being formatted is waited for as a close waits for it.
+				await this.#settleAsyncDeliveriesInFlight();
+				keptForTurn = this.#keepQueuedResults();
+				previousAgentMessages = [...this.agent.state.messages];
 			}
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
@@ -24193,6 +24246,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					leftSession = true;
 					previousAgentMessages = [...this.agent.state.messages];
 					this.#idleRecordsHeld = true;
+					const artifactsDir = this.sessionManager.getArtifactsDir();
+					const { sessionId } = previousSessionState;
+					leftOutput = { getArtifactsDir: () => artifactsDir, getSessionId: () => sessionId };
 					// The manager lets its present claim go with this handoff, and a rollback returns to that session.
 					if (previousSessionClaim?.sessionId !== previousSessionState.sessionId) {
 						claimSinceTaken = this.sessionManager.takeSessionClaim();
@@ -24294,8 +24350,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// As on /new: the outgoing session's background jobs share this agent id, so their
 			// results would otherwise land in the resumed transcript. Cancelled after the cwd and
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
-			// so jobs they start belong to the resumed session. Deliveries are held until now.
-			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			// so jobs they start belong to the resumed session. Deliveries are held until now. A result that reached the
+			// queue, or was still being formatted, once the conversation it belongs to was left is told of instead.
+			if (switchingToDifferentSession) {
+				this.#keepResultsStillFormatting(undefined, leftOutput);
+				this.#keepQueuedResults(leftOutput);
+				this.#cancelOwnAsyncJobs();
+			}
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
 
@@ -24611,6 +24672,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
 				}
 			}
+			// The result this switch kept still has the turn the queue would have given it, once the switch's window
+			// closes (a turn cannot start while it is open).
+			void (keptForTurn ? this.#resetWindowClosed?.promise : undefined)?.then(() => {
+				if (this.isStreaming || this.agent.hasQueuedMessages()) return;
+				this.#scheduleAgentContinue({ source: "kept-results", generation: this.#promptGeneration });
+			});
 			this.#bash.finishSessionTransition(bashTransition, false);
 			if (error === SESSION_CWD_CHANGE_REJECTED) return false;
 			throw error;

@@ -11,7 +11,7 @@ import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
-import type { AgentSessionEvent } from "../../session/agent-session";
+import { type AgentSessionEvent, RESULT_LEFT_OUT_NOTICE_SOURCE } from "../../session/agent-session";
 import { type AgentViewSession, hasOpenRun, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
@@ -2610,7 +2610,10 @@ export class EventController {
 		if (event.level === "error") {
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {
-			this.ctx.showWarning(message);
+			// A session change redraws the transcript, which would clear the warning of a result that missed it.
+			if (event.source === RESULT_LEFT_OUT_NOTICE_SOURCE && this.ctx.showWarningAfterTransition) {
+				this.ctx.showWarningAfterTransition(message);
+			} else this.ctx.showWarning(message);
 		} else {
 			this.ctx.showStatus(message, noticeFeedback(event.source));
 		}

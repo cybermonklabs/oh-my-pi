@@ -865,6 +865,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	isInitialized = false;
 	initialChatRendered = false;
 	#coldStoreWarningHolds = 0;
+	/** Warnings that wait for the session transition holding the view to end ({@link showWarningAfterTransition}). */
+	readonly #warningsAfterTransition: string[] = [];
 	readonly #coldStoreWarningBlocks = new WeakMap<ColdStoreNotice, WeakRef<TranscriptBlock>>();
 	isBashMode = false;
 	get toolOutputExpanded(): boolean {
@@ -7814,8 +7816,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			[Symbol.dispose]: () => {
 				this.#coldStoreWarningHolds--;
 				this.#showColdStoreWarnings();
+				if (this.#coldStoreWarningHolds > 0) return;
+				for (const message of this.#warningsAfterTransition.splice(0)) this.showWarning(message);
 			},
 		};
+	}
+
+	showWarningAfterTransition(message: string): void {
+		if (this.#coldStoreWarningHolds > 0) this.#warningsAfterTransition.push(message);
+		else this.showWarning(message);
 	}
 
 	#showColdStoreWarnings(): void {
