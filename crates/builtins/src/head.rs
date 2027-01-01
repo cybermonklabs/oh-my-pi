@@ -1547,7 +1547,7 @@ impl Utility for Head {
 			let _ = out.write_all(b" <==\n");
 			*first = false;
 		}
-		let limit = host.input_limit();
+		let limit = usize::MAX;
 		let mut out = host.stdout_writer();
 		for file in &options.files {
 			if host.is_cancelled() {
