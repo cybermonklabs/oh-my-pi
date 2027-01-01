@@ -65,6 +65,7 @@ function scoutSession(onPrompt: (fake: FakeSession, index: number) => unknown, o
 			observer = next;
 		},
 		trackIrcReply: () => {},
+		isIrcRecordWithdrawn: () => false,
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			const finish = observer?.([ircRecord(msg.from, msg.body, msg.id, msg.ts)]);
 			const message = yieldCall("tool-irc-yield", { data: { report: "resumed findings" } });
@@ -537,7 +538,9 @@ describe("runSubprocess soft request budget", () => {
 		fake.say(assistantText("third request"));
 		expect(fake.aborts).toBe(1);
 
-		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
+		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000, undefined, {
+			reader: AgentRegistry.global().get("PeerAgent")?.address,
+		});
 		await finishTurn(undefined);
 		expect((await relay)?.body).toMatch(/Soft request budget exceeded \(3 requests; budget 2\)/);
 		expect(lifecycleFrames.at(-1)?.status).toBe("aborted");

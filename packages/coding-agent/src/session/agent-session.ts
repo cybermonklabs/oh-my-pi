@@ -335,6 +335,7 @@ import {
 	AgentRegistry,
 	type AgentRegistryApi,
 	agentTranscriptStorage,
+	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
@@ -565,7 +566,14 @@ import { heldShellProcesses } from "../exec/bash-executor";
 import { type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
 import { reapsBackground } from "../exec/settings";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
-import { discardRecordReceipts, IrcBridge, type IrcBridgeHost, type IrcPendingSnapshot } from "./irc-bridge";
+import {
+	discardRecordReceipts,
+	IrcBridge,
+	type IrcBridgeHost,
+	type IrcPendingSnapshot,
+	IrcRecordsWithdrawnError,
+	noticeLeftConversation,
+} from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -964,6 +972,18 @@ const IDLE_DELIVERY_WINDOW_MS = 1_000;
 const RECORDS_LEFT_WITH_SESSION = "The session was replaced before the message was delivered";
 /** The same for a session that was disposed first. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+/** The same for a record bound to a conversation the agent left (`IrcMessage.toAddress`). */
+const RECORDS_LEFT_WITH_CONVERSATION = "The agent moved to another conversation before the message was delivered";
+
+/** Takes the items of `items` that `matches` out of it, in place, and returns them in order. */
+function takeMatching<T>(items: T[], matches: (item: T) => boolean): T[] {
+	const taken = items.filter(matches);
+	if (taken.length === 0) return taken;
+	const kept = items.filter(item => !matches(item));
+	items.splice(0, items.length, ...kept);
+	return taken;
+}
+
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -2543,6 +2563,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#resetHeldSends: HeldSend[] = [];
 	/** The prompts in preparation, and what each gives back if no run of its own starts. */
 	#resetPromptReturns: Array<ResetWindowEntry & { giveBack: (sameTranscript: boolean) => void }> = [];
+	/**
+	 * The address this agent takes messages for (`AgentRef.address`; see {@link setDeliveryAddress}): a message or a
+	 * record bound to another was for a conversation this session left.
+	 */
+	#deliveryAddress: number | undefined;
+	/** The conversation ({@link SessionManager.getConversationSerial}) the listeners of a new one were last told of. */
+	#publishedConversation = 0;
+	readonly #deliveryIdentityListeners = new Set<() => void>();
 	/** What each reload inside the open window raised its session's generation to; see {@link #generationNow}. */
 	readonly #reloadedGenerations = new Map<number, number>();
 	/** A hidden next-turn drain the window put back starts once the transition and its hooks are done. */
@@ -2946,28 +2974,54 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Nothing saves or draws the events of a disconnected agent, and a held record is saved before
 	 *  any is drawn, so those records take the three steps themselves. */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
-		if (records.length === 0) return;
-		if (this.#idleRecordsHeld || (this.#unsubscribeAgent === undefined && !this.#isDisposed)) {
-			for (const message of records) {
-				this.recordIdle({
-					make: () => {
-						this.#applyTaggedInputEffectsFor([message]);
-						this.agent.appendMessage(message);
-					},
-					save: () => {
-						if (message.role === "custom") this.#saveCustomMessage(message);
-						else this.#persistSessionMessageIfMissing(message);
-					},
-					paint: () => this.#paintRecord(message),
-				});
-			}
-			return;
+		// A message bound to a conversation this agent has left reaches no transcript: its sender is told.
+		const kept = [...records];
+		this.#dropLeftConversation(kept);
+		if (kept.length === 0) return;
+		const held = this.#idleRecordsHeld || (this.#unsubscribeAgent === undefined && !this.#isDisposed);
+		// One bound to an address waits out an open reset window whole: the transcript that the window leaves takes it
+		// only if the agent still takes messages for that address when the window closes.
+		const idle = held
+			? kept.splice(0)
+			: this.#resetWindowDepth > 0
+				? takeMatching(kept, record => this.#irc.boundAddress(record) !== undefined)
+				: [];
+		for (const message of idle) {
+			// Made once the reset window closes, in the conversation the agent is in then.
+			let current = false;
+			this.recordIdle({
+				...(this.#irc.boundAddress(message) !== undefined ? { bound: message } : {}),
+				make: () => {
+					const still = [message];
+					this.#dropLeftConversation(still);
+					current = still.length > 0;
+					if (!current) return;
+					this.#applyTaggedInputEffectsFor([message]);
+					this.agent.appendMessage(message);
+				},
+				save: () => {
+					if (!current) return;
+					if (message.role === "custom") this.#saveCustomMessage(message);
+					else this.#persistSessionMessageIfMissing(message);
+					this.#irc.release([message]);
+				},
+				paint: () => {
+					if (current) this.#paintRecord(message);
+				},
+			});
 		}
-		// A tagged input recorded here reached the transcript, so its deferred effects apply.
-		this.#applyTaggedInputEffectsFor(records);
-		for (const record of records) {
+		for (const record of kept) {
+			// Checked again before each event: a listener of the one before can start a new conversation.
+			const still = [record];
+			this.#dropLeftConversation(still);
+			if (still.length === 0) continue;
+			// A tagged input recorded here reached the transcript, so its deferred effects apply.
+			this.#applyTaggedInputEffectsFor(still);
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
+			this.#dropLeftConversation(still);
+			if (still.length === 0) continue;
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
+			this.#irc.release(still);
 		}
 	}
 
@@ -3196,12 +3250,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// A transition (/new, /clear, a switch) aborts long before it replaces the transcript, so
 					// let it settle first: only then does the session generation say which transcript is live.
 					if (this.isSessionTransitioning) await this.waitForSessionTransition();
-					// The transcript these records were sent to was replaced (/new, /clear, a switch): drop them with it.
+					// The transcript these records were sent to was replaced (/new, /clear, a switch): they go with it, unless
+					// bound to the conversation the agent is still in.
 					if (
 						this.#sessionGeneration !== sessionGeneration &&
 						(await this.#sessionGenerationChanged(sessionGeneration))
 					) {
-						this.#discardIrcRecords(wakeRecords, new Error(RECORDS_LEFT_WITH_SESSION));
+						this.#settleLeftGeneration(wakeRecords);
 						return;
 					}
 					// Withdrawal may remove the entire group during either wait.
@@ -3296,9 +3351,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"wake",
 					);
 				} catch (error) {
-					// A preparation that fails starts no turn: the records stay in the transcript of their session.
-					if (!(await this.#sessionGenerationChanged(sessionGeneration)) && !this.#isDisposed) {
-						this.#recordWithoutTurn(records);
+					// A preparation that fails starts no turn: the records stay in the transcript of their session. When
+					// that session ended meanwhile, they settle as the rest of its records do ({@link #settleLeftGeneration}),
+					// and the failed wake owns none of them.
+					if (!this.#isDisposed) {
+						if (await this.#sessionGenerationChanged(sessionGeneration)) {
+							this.#settleLeftGeneration(records.splice(0));
+						} else this.#recordWithoutTurn(records);
 					}
 					throw error;
 				}
@@ -3311,7 +3370,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(await this.#sessionGenerationChanged(sessionGeneration))
 				) {
 					releaseOpeners?.();
-					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
+					this.#settleLeftGeneration(records);
 					return;
 				}
 				if (this.#isDisposed) {
@@ -3319,6 +3378,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				if (this.#holdResetIrc(records)) {
+					releaseOpeners?.();
+					return;
+				}
+				// A new conversation since the records left the queues: those bound to the one left reach no transcript.
+				this.#dropLeftConversation(records);
+				if (records.length === 0) {
 					releaseOpeners?.();
 					return;
 				}
@@ -3365,6 +3430,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The observer is an outside callback and can end the session before the turn is claimed.
 				if (this.#isDisposed) {
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+					return;
+				}
+				// Or start a new conversation: the records bound to the one it left reach no prompt, and their senders are
+				// told. The observer owes them no answer.
+				this.#dropLeftConversation(records);
+				if (records.length === 0) {
+					turnError = new IrcRecordsWithdrawnError(this.#agentId ?? MAIN_AGENT_ID);
 					return;
 				}
 				// Changed rules may not wait for a person: the wake turn tells them first, as a prompt's turn does.
@@ -3591,12 +3663,75 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The records reach no transcript: drop what each one staged and discard its unwritten delivery receipt. */
 	#discardIrcRecords(records: readonly AgentMessage[], error: Error): void {
+		this.#irc.release(records);
 		this.#dropTaggedInputEffects(records);
 		discardRecordReceipts(records, error);
 	}
 
-	/** Discard what a committed transition took out of the IRC queues; a run they alone held open is checked again. */
+	/**
+	 * The records, bound to a conversation this agent has left, reach no transcript: each sender is told
+	 * ({@link noticeLeftConversation}).
+	 */
+	#dropForLeftConversation(records: readonly AgentMessage[]): void {
+		if (records.length === 0) return;
+		this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_CONVERSATION));
+		noticeLeftConversation(records, this.#agentId ?? MAIN_AGENT_ID);
+	}
+
+	/**
+	 * The last check before a prompt or a transcript takes `records`: takes out of them, in place, each one withdrawn
+	 * before (its sender was told then) and each one bound to another address of this agent than the one it takes
+	 * messages for now, which it drops.
+	 */
+	#dropLeftConversation(records: AgentMessage[]): void {
+		this.#dropForLeftConversation(this.#irc.takeLeft(records, this.#deliveryAddress));
+	}
+
+	/**
+	 * Settles IRC records of a session generation that ended (`/new`, `/clear`, a switch) before they reached a
+	 * transcript. One bound to the address this agent has now is still for the conversation it is in (`/clear`, a
+	 * rolled-back transition) and is queued again; one bound to another address is dropped and its sender told; one bound
+	 * to none leaves with the session.
+	 */
+	#settleLeftGeneration(records: readonly AgentMessage[]): void {
+		const address = this.#deliveryAddress;
+		const live = [...records];
+		const left = this.#irc.takeLeft(live, address);
+		const kept: AgentMessage[] = [];
+		const gone: AgentMessage[] = [];
+		for (const record of live) {
+			const to = this.#irc.boundAddress(record);
+			if (to === undefined || address === undefined) gone.push(record);
+			else kept.push(record);
+		}
+		this.#discardIrcRecords(gone, new Error(RECORDS_LEFT_WITH_SESSION));
+		this.#dropForLeftConversation(left);
+		if (kept.length === 0) return;
+		this.#irc.queueAside(kept);
+		this.#resumeStrandedIrcAsides();
+	}
+
+	/**
+	 * Settles what a committed transition (`/new`, `/clear`, a switch) took out of the IRC queues. A record bound to an
+	 * address of this agent waits for the close of the reset window, which gives it to the conversation the agent is in
+	 * then if it was bound to that one, and else drops it and tells its sender ({@link setDeliveryAddress}). One bound
+	 * to none leaves with the session. A run they alone held open is checked again.
+	 */
 	#settleDiscardedIrcRecords(discarded: IrcPendingSnapshot): void {
+		const records = [
+			...discarded.interrupts,
+			...discarded.asides,
+			...discarded.deferredWakes,
+			...discarded.idleWakes,
+		];
+		const bound = takeMatching(records, record => this.#irc.boundAddress(record) !== undefined);
+		this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
+		if (!this.#holdResetIrc(bound)) this.#settleLeftGeneration(bound);
+		this.#scheduleRunCheck();
+	}
+
+	/** Discards what a rewind took out of the IRC queues; a run they alone held open is checked again. */
+	#discardIrcSnapshot(discarded: IrcPendingSnapshot): void {
 		this.#discardIrcRecords(
 			[...discarded.interrupts, ...discarded.asides, ...discarded.deferredWakes, ...discarded.idleWakes],
 			new Error(RECORDS_LEFT_WITH_SESSION),
@@ -3798,6 +3933,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
 			recordIdle: record => this.recordIdle(record),
+			deliveryAddress: () => this.#deliveryAddress,
 		};
 		this.#irc = new IrcBridge(ircHost);
 		const prewalkHost: PrewalkCoordinatorHost = {
@@ -4482,6 +4618,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return thunks;
 		});
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
+		this.agent.isInputWithdrawn = this.#isInputWithdrawn;
+		this.agent.onMessageRecorded = this.#onMessageRecorded;
+		this.agent.onLiveSteeringCommitted = this.#onLiveSteeringCommitted;
+		this.agent.onLiveSteeringReturned = this.#onLiveSteeringReturned;
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
 		const sessionToolsHost: SessionToolsHost = {
 			agent: this.agent,
@@ -5030,6 +5170,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#commitRequestShape()));
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
 		this.addDisposer(this.sessionManager.onPersistenceNotice(() => this.#mirrorTodoPhases()));
+		// A new conversation outside a reset window is final as the manager tells it; one inside is told as the window
+		// closes (see #settleResetWindow), when it is known whether it stays.
+		this.#publishedConversation = this.sessionManager.getConversationSerial();
+		this.addDisposer(
+			this.sessionManager.onConversationChanged(() => {
+				if (this.#resetWindowDepth === 0) this.#publishConversation();
+			}),
+		);
 		// A move off a file another process writes copies the transcript into a sibling under a new id, which the
 		// conversation goes on in, as on every other copy.
 		this.addDisposer(
@@ -7748,6 +7896,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
 		if (event.type === "message_end") {
+			// A record the transcript takes is delivered: a new address no longer withdraws it.
+			this.#irc.release([event.message]);
 			this.#noteTitleInput(event.message);
 			this.#noteTitleDrift(event.message);
 		} else if (event.type === "message_update" && this.#titleInput) {
@@ -10479,7 +10629,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * reset window to close and lands in the conversation that follows.
 	 */
 	recordIdle(record: IdleRecord): void {
-		if (this.#idleRecordsHeld) {
+		// A record bound to an address waits out any open reset window, not only the part after the conversation that
+		// is being left takes no more: the window can end in a new address, and then the record is for none of them.
+		if (this.#idleRecordsHeld || (record.bound !== undefined && this.#resetWindowDepth > 0)) {
 			this.#resetIdleRecords.push({
 				generation: this.#sessionGeneration,
 				record,
@@ -10632,8 +10784,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#idleRecordsHeld = false;
 		if (idle.length === 0) return;
 		const paints: Array<() => void> = [];
-		for (const { generation: recordedIn, record } of idle) {
-			if (this.#generationNow(recordedIn) !== generation) {
+		const stillHeld: typeof idle = [];
+		for (const entry of idle) {
+			const { generation: recordedIn, record } = entry;
+			if (record.bound !== undefined) {
+				// It waits for the outermost window; then its make and save decide by the address the agent has.
+				if (this.#resetWindowDepth > 0) {
+					stillHeld.push(entry);
+					continue;
+				}
+			} else if (this.#generationNow(recordedIn) !== generation) {
 				logger.warn("Dropped a record held for a session that did not open");
 				continue;
 			}
@@ -10652,9 +10812,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Reset window held paint failed", { error: String(error) });
 			}
 		}
+		if (stillHeld.length > 0) this.#resetIdleRecords = [...stillHeld, ...this.#resetIdleRecords];
 	}
 
 	#settleResetWindow(): void {
+		// The window's transition is over, committed or rolled back: a new conversation gets its address before the
+		// records the window held are given to the one the session is in.
+		this.#publishConversation();
 		const generation = this.#sessionGeneration;
 		const wakes = this.#resetIrcRecords;
 		const sends = this.#resetHeldSends;
@@ -10682,8 +10846,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const records: AgentMessage[] = [];
 		for (const wake of wakes) {
-			if (this.#generationNow(wake.generation) === generation) records.push(...wake.records);
-			else this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_SESSION));
+			if (this.#generationNow(wake.generation) === generation) {
+				records.push(...wake.records);
+				continue;
+			}
+			// Of a session that did not open: a record bound to the address the agent has now is still for it.
+			const address = this.#deliveryAddress;
+			if (address !== undefined) {
+				records.push(...takeMatching(wake.records, record => this.#irc.boundAddress(record) === address));
+			}
+			this.#settleLeftGeneration(wake.records);
 		}
 		if (records.length > 0) {
 			const asides: AgentMessage[] = [];
@@ -10836,6 +11008,61 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	registerSessionChangeCallback(callback: () => void): () => void {
 		this.#sessionChangeCallbacks.add(callback);
 		return () => this.#sessionChangeCallbacks.delete(callback);
+	}
+
+	/**
+	 * Listen for a new conversation of this session ({@link SessionManager.getConversationSerial}): a reset, a switch to
+	 * another session, a branch, once it is final. A change inside a reset window (a switch, `/new`) is told as the
+	 * window closes, after the last step that can roll it back, and a rolled-back one is told nothing; a change outside
+	 * one (a branch) is told in the step that makes it. `/clear`, `/move` and a transcript that follows its parent keep
+	 * the conversation.
+	 */
+	onDeliveryIdentityChanged(listener: () => void): () => void {
+		this.#deliveryIdentityListeners.add(listener);
+		return () => this.#deliveryIdentityListeners.delete(listener);
+	}
+
+	/** The address this agent takes messages for (see {@link setDeliveryAddress}), if the registry gave it one. */
+	get deliveryAddress(): number | undefined {
+		return this.#deliveryAddress;
+	}
+
+	/**
+	 * Set the address this agent takes messages for: the registry's `AgentRef.address`, at each attach and at each new
+	 * conversation. Another address withdraws every IRC record and parent steer bound to another address that no prompt
+	 * and no transcript took yet, wherever it waits: a queue, a reset window, a parked wake, a wake or a request being
+	 * prepared ({@link IrcBridge.withdrawForAddress}). Each was for a conversation this session has left; nothing delivers
+	 * it after this, and its sender is told.
+	 */
+	setDeliveryAddress(address: number | undefined): void {
+		if (address === this.#deliveryAddress) return;
+		this.#deliveryAddress = address;
+		if (address === undefined) return;
+		let inContext: Set<AgentMessage> | undefined;
+		const dropped = this.#irc.withdrawForAddress(address, record =>
+			(inContext ??= new Set(this.agent.state.messages)).has(record),
+		);
+		if (dropped.length === 0) return;
+		const withdrawn = (record: AgentMessage): boolean => this.#irc.isWithdrawn(record);
+		for (const held of this.#resetIrcRecords) takeMatching(held.records, withdrawn);
+		for (const parked of this.#parkedIrcWakes) takeMatching(parked, withdrawn);
+		this.agent.removePendingQueuedMessages(new Set(dropped));
+		this.agent.withdrawUndeliveredQueuedMessages(withdrawn);
+		this.#dropForLeftConversation(dropped);
+	}
+
+	/** Tells the listeners of {@link onDeliveryIdentityChanged} of a conversation they were not told of yet. */
+	#publishConversation(): void {
+		const serial = this.sessionManager.getConversationSerial();
+		if (serial === this.#publishedConversation) return;
+		this.#publishedConversation = serial;
+		for (const listener of Array.from(this.#deliveryIdentityListeners)) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Conversation change listener failed", { error: String(error) });
+			}
+		}
 	}
 
 	subscribeCommandMetadataChanged(listener: CommandMetadataChangedListener): () => void {
@@ -11490,6 +11717,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
 		}
+		if (this.agent.isInputWithdrawn === this.#isInputWithdrawn) this.agent.isInputWithdrawn = undefined;
+		if (this.agent.onMessageRecorded === this.#onMessageRecorded) this.agent.onMessageRecorded = undefined;
+		if (this.agent.onLiveSteeringCommitted === this.#onLiveSteeringCommitted) {
+			this.agent.onLiveSteeringCommitted = undefined;
+		}
+		if (this.agent.onLiveSteeringReturned === this.#onLiveSteeringReturned) {
+			this.agent.onLiveSteeringReturned = undefined;
+		}
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
@@ -11697,9 +11932,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#prunedTerminalFailure = undefined;
 		// Input that no request carried goes with the conversation it was in: the model never reads it now.
 		this.#inputUnsent = false;
-		// The cleared context is a new transcript: pending IRC and asides belong to the old one, just like records still
-		// awaiting normalization or a wake (mirrors newSession()). A peer's deferred wake stays queued: it waits on a
-		// wake hold or on a turn of its own, not on the cleared transcript.
+		// The cleared context is a new transcript: pending asides belong to the old one, just like records still awaiting
+		// normalization or a wake (mirrors newSession()). A message bound to this agent's address is for the conversation,
+		// which `/clear` keeps: the close of the window gives it to the cleared transcript. A peer's deferred wake stays
+		// queued: it waits on a wake hold or on a turn of its own, not on the cleared transcript.
 		this.#sessionGeneration = ++this.#sessionGenerationSequence;
 		this.#idleRecordsHeld = true;
 		this.#settleDiscardedIrcRecords(this.#irc.clearPendingForContextReset());
@@ -13833,7 +14069,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The queues were discarded whole (new session, reset, rewind, dispose): drop every staged effect. */
 	#dropPendingTaggedInputStages(): void {
-		for (const stage of [...this.#pendingTaggedStages]) this.#dropTaggedInputStage(stage);
+		for (const stage of this.#pendingTaggedStages) this.#dropTaggedInputStage(stage);
 	}
 
 	#dropTaggedInputEffects(messages: Iterable<AgentMessage>): void {
@@ -17838,15 +18074,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#trackRunOpeners(records: readonly AgentMessage[]): (() => void) | undefined {
-		let tracked = false;
-		for (const record of records) {
-			if (queuedInputTag(record) === undefined) continue;
-			this.#runOpeners.add(record);
-			tracked = true;
-		}
-		if (!tracked) return undefined;
+		// Its own list: the caller may take records out of `records` before it releases them.
+		const openers = records.filter(record => queuedInputTag(record) !== undefined);
+		if (openers.length === 0) return undefined;
+		for (const record of openers) this.#runOpeners.add(record);
 		return () => {
-			for (const record of records) this.#runOpeners.delete(record);
+			for (const record of openers) this.#runOpeners.delete(record);
 		};
 	}
 
@@ -18011,7 +18244,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#drainedAsideRun === run) this.#drainedAsideRun = undefined;
 	}
 
-	/** The transcript records these inputs now, so they can no longer be withdrawn. */
+	/** Whether the agent's run must leave `message` out: an IRC record withdrawn for a conversation the agent left. */
+	#isInputWithdrawn = (message: AgentMessage): boolean => this.#irc.isWithdrawn(message);
+
+	/** A live steering frame carries these records to the model now: they are delivered. */
+	#onLiveSteeringCommitted = (messages: readonly AgentMessage[]): void => {
+		this.#irc.release(messages);
+	};
+
+	/**
+	 * The provider refused the frame after it was written: the model never read these records, so they wait for the
+	 * next request as undelivered again, and one bound to a conversation left meanwhile is withdrawn and its sender
+	 * told now.
+	 */
+	#onLiveSteeringReturned = (messages: readonly AgentMessage[]): void => {
+		this.#irc.restore(messages);
+		this.#dropLeftConversation([...messages]);
+	};
+
+	/**
+	 * The history holds `message` now: it can no longer be withdrawn. Not before: a listener of its `message_start` can
+	 * start a new conversation, which withdraws it, and its `message_end` then records nothing.
+	 */
+	#onMessageRecorded = (message: AgentMessage): void => {
+		this.#irc.release([message]);
+	};
+
+	/** A run emits these inputs now: they are recorded at their `message_end` ({@link #onMessageRecorded}). */
 	#onInputMessagesEmitted = (messages: readonly AgentMessage[]): void => {
 		for (const message of messages) {
 			const delivery = this.#preparedTurnDeliveries.get(message);
@@ -19125,7 +19384,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Abort can put claimed input back on the queues. Drop it after settlement,
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
 			this.#sessionGeneration = ++this.#sessionGenerationSequence;
-			this.#settleDiscardedIrcRecords(this.#irc.clearPending());
+			// What waits elsewhere (a wake or a request being prepared, a reset window) is withdrawn too: no sink takes it.
+			this.#discardIrcRecords(this.#irc.withdrawAllUndelivered(), new Error(RECORDS_LEFT_WITH_SESSION));
+			this.#discardIrcSnapshot(this.#irc.clearPending());
 			this.#clearPendingNextTurnMessages();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#releaseQueuedTtsrReservations();
@@ -21594,8 +21855,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
-	/** Delivers an IRC message into this recipient session. */
+	/**
+	 * Delivers an IRC message into this recipient session. A message bound to another address of this agent
+	 * (`IrcMessage.toAddress`) was for a conversation the session has left (a switch, `/new`, a branch), and this one
+	 * refuses it.
+	 */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+		const address = this.#deliveryAddress;
+		if (msg.toAddress !== undefined && address !== undefined && msg.toAddress !== address) {
+			return Promise.reject(
+				new Error(
+					`${msg.to} moved to another conversation; the message addressed to the one it left was not delivered.`,
+				),
+			);
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
 	}
@@ -21603,6 +21876,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */
 	isParentIrcSteer(message: AgentMessage): boolean {
 		return this.#irc.isParentSteer(message);
+	}
+
+	/** The address of the agent that sent a parent IRC steer; see {@link isParentIrcSteer}. */
+	parentIrcSteerAddress(message: AgentMessage): number | undefined {
+		return this.#irc.parentSteerAddress(message);
 	}
 
 	/** Waits for any in-flight IRC wake-turn relays. */
@@ -21623,6 +21901,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Registers an in-flight IRC wake-turn relay. */
 	trackIrcReply(pending: Promise<void>): void {
 		this.#irc.trackReply(pending);
+	}
+
+	/**
+	 * Whether `record` was withdrawn before a prompt or a transcript took it: it was bound to a conversation the agent
+	 * left (its sender was told) or a rewind forgot it. Nothing delivers it now.
+	 */
+	isIrcRecordWithdrawn(record: AgentMessage): boolean {
+		return this.#irc.isWithdrawn(record);
 	}
 
 	/**

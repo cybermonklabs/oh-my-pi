@@ -19,6 +19,18 @@ export interface LiveSteeringQueue {
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
 	/** Marks the original messages sent, independently of acknowledgment. */
 	onSent?(messages: readonly AgentMessage[]): void;
+	/** Whether the host took `message` back before it went out (the loop config's `isInputWithdrawn`). */
+	isWithdrawn?(message: AgentMessage): boolean;
+	/**
+	 * Told once the frame that carries `messages` is on the wire (or the provider accepted them without saying so):
+	 * from here the host cannot take them back. Not told of a send the transport refused before writing it.
+	 */
+	onCommitted?(messages: readonly AgentMessage[]): void;
+	/**
+	 * Told when the provider refused `messages` after {@link onCommitted}: they go to the next request, and the host can
+	 * take them back again.
+	 */
+	onReturned?(messages: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
@@ -74,18 +86,33 @@ export class LiveSteeringChannel implements LiveSteering {
 			return undefined;
 		}
 		let settled = false;
+		let committed = false;
+		const onCommitted = () => {
+			if (committed) return;
+			committed = true;
+			this.#queue.onCommitted?.(messages);
+		};
 		return {
 			messages: providerMessages,
-			markSent: () => this.#queue.onSent?.(messages),
+			// Only asks: the host keeps the input until the frame is written, so a send the transport refuses leaves it
+			// withdrawable on its way to the next request.
+			commit: () => !(this.#queue.isWithdrawn && messages.some(message => this.#queue.isWithdrawn?.(message))),
+			markSent: () => {
+				onCommitted();
+				this.#queue.onSent?.(messages);
+			},
 			accept: () => {
 				if (settled) return;
 				settled = true;
+				onCommitted();
 				this.accepted.push(...messages);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
 				this.deferred.push(...messages);
+				// Written but refused: the model never read it, so it is the host's to withdraw again.
+				if (committed) this.#queue.onReturned?.(messages);
 			},
 		};
 	}

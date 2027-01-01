@@ -42,6 +42,7 @@ describe("task agent revived after its run ended", () => {
 					observer = next;
 				},
 				trackIrcReply: () => {},
+				isIrcRecordWithdrawn: () => false,
 			},
 		});
 		let spawned: executorModule.ExecutorOptions | undefined;

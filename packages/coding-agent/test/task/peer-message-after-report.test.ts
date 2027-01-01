@@ -127,6 +127,8 @@ async function startRun(options: {
 	structured?: boolean;
 	skills?: Skill[];
 	extension?: ExtensionFactory;
+	/** The address the run's launch minted, as the task tool passes it. */
+	agentAddress?: number;
 }) {
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -152,8 +154,8 @@ async function startRun(options: {
 	});
 	cleanups.push(unregisterSink, () => authStorage.close());
 	// The peer has no session: what the subagent sends it lands on this bus waiter.
-	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });
-	const peerInbox = IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 10_000);
+	const peer = AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });
+	const peerInbox = IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 10_000, undefined, { reader: peer.address });
 	const run = runSubprocess({
 		cwd,
 		artifactsDir,
@@ -161,6 +163,7 @@ async function startRun(options: {
 		task: "report",
 		index: 0,
 		id: AGENT_ID,
+		agentAddress: options.agentAddress,
 		parentAgentId: PARENT_ID,
 		asyncJobManager: manager,
 		outputSchema: options.structured ? {} : undefined,
@@ -199,6 +202,15 @@ async function startRun(options: {
 		followUp: (outputSchema?: object) =>
 			runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "report again", artifactsDir, outputSchema }),
 	};
+}
+
+/** The getter of `prop` on the prototype chain of `target`. */
+function getterOf(target: object, prop: string): (this: unknown) => unknown {
+	for (let proto = Object.getPrototypeOf(target); proto; proto = Object.getPrototypeOf(proto)) {
+		const get = Object.getOwnPropertyDescriptor(proto, prop)?.get;
+		if (get) return get;
+	}
+	throw new Error(`${prop} has no getter`);
 }
 
 /** Lets the subagent's current turn, its relays and the parent's deliveries settle. */
@@ -273,6 +285,26 @@ function structuredResponder(proseRequest: number, data: (request: number, input
 		return { content: [{ type: "toolCall", id: `yield-${request}`, name: "yield", arguments: args }] };
 	};
 }
+
+it("registers with the address its launch minted, and takes only the messages held for that launch", async () => {
+	const registry = AgentRegistry.global();
+	const launch = registry.mintAddress();
+	const other = registry.mintAddress();
+	const bus = IrcBus.global();
+	// Held while the spawn waited to start: one for this launch, one for another agent of the id.
+	bus.park({ from: PARENT_ID, to: AGENT_ID, body: PARENT_BODY, toAddress: launch });
+	bus.park({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY, toAddress: other });
+	const child = await startRun({ agentAddress: launch });
+
+	await child.run;
+	await settle();
+	expect(registry.get(AGENT_ID)?.address).toBe(launch);
+	// Any message of any request: the held message may come before the task prompt. The same search finds the parent's
+	// message and not the peer's.
+	const seen = (body: string) => child.mock.calls.some(call => JSON.stringify(call.context.messages).includes(body));
+	expect({ parent: seen(PARENT_BODY), peer: seen(PEER_BODY) }).toEqual({ parent: true, peer: false });
+	expect(bus.take(AGENT_ID, undefined, other)).toMatchObject({ from: PEER_ID, body: PEER_BODY });
+});
 
 it("keeps the report when a peer message arrives during the final report turn, and relays the reply to the peer", async () => {
 	const report = gate(1);
@@ -399,10 +431,19 @@ it.each([false, true])(
 			release();
 		}
 		// Each firing of the idle timer asks whether messages are pending and re-arms if so: a second ask means the
-		// first firing ran to its end without parking the agent.
-		const pendingAsked = vi.spyOn(session, "ircWakesPending", "get");
+		// first firing ran to its end without parking the agent. Bun's spyOn cannot wrap a getter, so this session
+		// gets its own getter that counts the asks.
+		let pendingAsks = 0;
+		const pending = getterOf(session, "ircWakesPending");
+		Object.defineProperty(session, "ircWakesPending", {
+			configurable: true,
+			get() {
+				pendingAsks++;
+				return pending.call(this);
+			},
+		});
 		const status = () => AgentRegistry.global().get(AGENT_ID)?.status;
-		while (pendingAsked.mock.calls.length < 2 && status() !== "parked") await Bun.sleep(1);
+		while (pendingAsks < 2 && status() !== "parked") await Bun.sleep(1);
 		expect(status()).not.toBe("parked");
 		if (pooled) await session.setWorkPoolYieldItems([]);
 		else release();

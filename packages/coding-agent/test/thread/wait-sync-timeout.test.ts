@@ -140,11 +140,17 @@ describe("wait on a worker", () => {
 			const { peer, probe, crashed } = await startWorker({ agents: true });
 			const registry = AgentRegistry.global();
 			const peerSession = await mainSession("Peer");
-			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peerSession, status: "running" });
+			const peerRef = registry.register({
+				id: "Peer",
+				displayName: "Peer",
+				kind: "sub",
+				session: peerSession,
+				status: "running",
+			});
 			// `Peer` holds the question `Worker` asked for a turn of its own, so it can still answer.
 			let holdsQuestion = true;
 			vi.spyOn(peerSession, "hasQueuedIrcFrom").mockImplementation(() => holdsQuestion);
-			IrcBus.global().park({ from: "Worker", to: "Peer", body: "which codeword?" });
+			IrcBus.global().park({ from: "Worker", to: "Peer", toAddress: peerRef.address, body: "which codeword?" });
 			// When `Peer`'s turn ends, the worker's wait asks main for its pending replies, then re-checks through
 			// sync reads of main's registry and bus. Main stalls right after it answers that call, before the reads.
 			let stalled = false;

@@ -20,7 +20,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
+import { IrcBridge, type IrcBridgeHost, IrcRecordsWithdrawnError } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
 	type IrcWakeTurnMonitorOptions,
@@ -40,6 +40,11 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
 const AGENT_ID = "accepted-result";
+
+/** The address of the agent that holds `id` now: a delivery binds a message to it, so a wait reads as that agent. */
+function readerOf(id: string): number | undefined {
+	return AgentRegistry.global().get(id)?.address;
+}
 const ACCEPTED = '{"report":"accepted verdict"}';
 /** The output schema a structured (yield-returning) agent such as a workpool worker carries; ACCEPTED satisfies it. */
 const REPORT_SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
@@ -63,6 +68,8 @@ interface SessionHarness {
 	emitPrompt(text: string, role?: "user" | "developer"): void;
 	/** Developer context the agent loop injects mid-turn, such as a tool-call correction. */
 	emitLoopContext(text: string): void;
+	/** The agent loop consuming `message`, such as a queued steer. */
+	emitMessageEnd(message: AgentMessage): void;
 	wakeObserver(): WakeObserver | undefined;
 }
 
@@ -135,6 +142,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 				type: "message_end",
 				message: { role: "developer", content: [{ type: "text", text }], timestamp: Date.now() },
 			}),
+		emitMessageEnd: message => fake.emit({ type: "message_end", message }),
 		wakeObserver: () => wakeObserver,
 	};
 	const fake = fakeSession({
@@ -152,6 +160,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 				wakeObserver = observer;
 			},
 			trackIrcReply: () => {},
+			isIrcRecordWithdrawn: () => false,
 			hasIrcInterrupts: () => false,
 			asyncJobManager: options?.asyncJobManager,
 		},
@@ -600,7 +609,9 @@ describe("runSubprocess result acceptance", () => {
 
 			const finish = observer([ircRecord("Parent", "report your findings")]);
 			if (alreadyMessaged) {
-				const reply = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000);
+				const reply = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+					reader: readerOf("Parent"),
+				});
 				const receipt = await IrcBus.global().send({ from: AGENT_ID, to: "Parent", body: "Found the cause." });
 				expect(receipt.outcome).not.toBe("failed");
 				expect((await reply)?.body).toBe("Found the cause.");
@@ -654,12 +665,266 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const harness = createHarness();
 		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
-		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000);
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("Parent"),
+		});
 		harness.emitReadResult();
 		harness.emitAgentEnd();
 		await finish?.(undefined);
 		expect((await notice)?.body).toContain("ended after a tool result without answering");
 	});
+
+	it.each(["Parent", "OtherAgent"])(
+		"answers %s nothing for a wake whose records the agent's new conversation withdrew before the turn, and fails the owner's job with the reason",
+		async waker => {
+			const jobs = manager();
+			for (const id of ["Parent", "OtherAgent"]) {
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: createHarness().session,
+					status: "running",
+				});
+			}
+			const harness = createHarness({ asyncJobManager: jobs });
+			const eventBus = new EventBus();
+			using observed = statusObserver(eventBus);
+			const finish = idleChild(harness, undefined, { eventBus })([ircRecord(waker, "check the file")]);
+			const answer = IrcBus.global().wait(waker, { from: AGENT_ID }, 500, undefined, { reader: readerOf(waker) });
+			await finish?.(new IrcRecordsWithdrawnError(AGENT_ID));
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+			expect({
+				jobs: jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status),
+				status: observed.status(),
+				answer: (await answer)?.body,
+			}).toEqual({ jobs: waker === "Parent" ? ["failed"] : [], status: "aborted", answer: undefined });
+		},
+	);
+
+	it("relays the failure to the agent that held the parent's id as the turn ended, not to one that takes it while an earlier answer is delivered", async () => {
+		const gate = Promise.withResolvers<void>();
+		const reached = Promise.withResolvers<void>();
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "OtherAgent",
+			displayName: "OtherAgent",
+			kind: "sub",
+			session: {
+				deliverIrcMessage: async () => {
+					reached.resolve();
+					await gate.promise;
+					return "injected";
+				},
+			} as unknown as AgentSession,
+			status: "running",
+		});
+		const parent = { id: "Parent", displayName: "Parent", kind: "sub", status: "running" } as const;
+		registry.register({ ...parent, session: createHarness().session });
+		const harness = createHarness();
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+		harness.emitReadResult();
+		harness.emitAgentEnd();
+		const done = finish?.(undefined);
+		await reached.promise;
+		// While the answer to OtherAgent is delivered, another agent takes the parent's id.
+		registry.unregister("Parent");
+		registry.register({ ...parent, session: createHarness().session });
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("Parent"),
+		});
+		gate.resolve();
+		await done;
+		expect(await notice).toBeNull();
+	});
+
+	it("relays the failure to the agent that held the parent's id as the turn started, not to one that takes it during the turn", async () => {
+		const registry = AgentRegistry.global();
+		const parent = { id: "Parent", displayName: "Parent", kind: "sub", status: "running" } as const;
+		registry.register({ ...parent, session: createHarness().session });
+		const harness = createHarness();
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+		// During the turn, another agent takes the parent's id.
+		registry.unregister("Parent");
+		registry.register({ ...parent, session: createHarness().session });
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("Parent"),
+		});
+		harness.emitReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		expect(await notice).toBeNull();
+	});
+
+	it("relays the failure to the parent when only another instance's agent with the parent's id woke the turn", async () => {
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		const harness = createHarness();
+		const overMesh = ircRecord("Parent", "check the file");
+		Object.assign((overMesh as unknown as { details: object }).details, { viaMesh: true });
+		const finish = idleChild(harness)([overMesh]);
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("Parent"),
+		});
+		harness.emitReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		expect((await notice)?.body).toContain("ended after a tool result without answering");
+	});
+
+	it("does not count a message to an agent that took the parent's id during the turn as one to the parent", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const registry = AgentRegistry.global();
+		const parent = { id: "Parent", displayName: "Parent", kind: "main", status: "running" } as const;
+		registry.register({ ...parent, session: createHarness().session });
+		const finish = idleChild(harness)([ircRecord("Parent", "report your findings")]);
+		registry.unregister("Parent");
+		registry.register({ ...parent, session: createHarness().session });
+		const reply = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, { reader: readerOf("Parent") });
+		expect((await IrcBus.global().send({ from: AGENT_ID, to: "Parent", body: "Found the cause." })).outcome).not.toBe(
+			"failed",
+		);
+		expect((await reply)?.body).toBe("Found the cause.");
+		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		await finish?.(undefined);
+		const job = (await waiting).details?.jobs?.[0];
+		expect(job?.resultText).toContain("produced no output");
+	});
+
+	/** Registers `Parent` at a new address, as an agent that takes the id after another held it. */
+	const takeParentId = () => {
+		const registry = AgentRegistry.global();
+		registry.unregister("Parent");
+		return registry.register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		}).address;
+	};
+
+	it("relays the failure to the parent as the turn started when an agent that held its id before woke the turn", async () => {
+		const before = takeParentId();
+		takeParentId();
+		const stale = ircRecord("Parent", "check the file");
+		Object.assign((stale as unknown as { details: object }).details, { fromAddress: before });
+		const harness = createHarness();
+		const finish = idleChild(harness)([stale]);
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("Parent"),
+		});
+		harness.emitReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		expect((await notice)?.body).toContain("ended after a tool result without answering");
+	});
+
+	it.each([false, true])(
+		"publishes a failure to the parent only while the parent as the turn started holds its id (replaced during the turn: %s)",
+		async replaced => {
+			const jobs = manager();
+			const delivered: string[] = [];
+			jobs.registerDeliverySink("Parent", (_jobId, text) => {
+				delivered.push(text);
+			});
+			takeParentId();
+			const harness = createHarness({ asyncJobManager: jobs });
+			const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+			if (replaced) takeParentId();
+			const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 200, undefined, {
+				reader: readerOf("Parent"),
+			});
+			harness.emitReadResult();
+			harness.emitAgentEnd();
+			await finish?.(undefined);
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+			expect({ delivered: delivered.length, notice: await notice }).toEqual({
+				delivered: replaced ? 0 : 1,
+				notice: null,
+			});
+		},
+	);
+
+	it.each([false, true])(
+		"delivers a yield to the parent only while the parent as the turn started holds its id (replaced during the turn: %s)",
+		async replaced => {
+			const jobs = manager();
+			const delivered: string[] = [];
+			jobs.registerDeliverySink("Parent", (_jobId, text) => {
+				delivered.push(text);
+			});
+			takeParentId();
+			const harness = createHarness({ asyncJobManager: jobs });
+			const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+			if (replaced) takeParentId();
+			harness.emitTerminalYield({ report: "yielded" });
+			await finish?.(undefined);
+			await jobs.waitForAll();
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+			expect(delivered.length).toBe(replaced ? 0 : 1);
+		},
+	);
+
+	it.each([false, true])(
+		"delivers a user-resumed result to the parent only while the parent as the turn started holds its id (replaced during the turn: %s)",
+		async replaced => {
+			const jobs = manager();
+			const delivered: string[] = [];
+			jobs.registerDeliverySink("Parent", (_jobId, text) => {
+				delivered.push(text);
+			});
+			takeParentId();
+			const harness = createHarness({ asyncJobManager: jobs });
+			const observer = idleChild(harness, artifactsDir);
+			await writeAccepted(artifactsDir, "", undefined);
+			const finish = observer([
+				{ role: "user", content: "finish the report", attribution: "user", timestamp: Date.now() },
+			]);
+			if (replaced) takeParentId();
+			harness.emitAssistantText("## Report\nroot cause found");
+			await finish?.(undefined);
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+			expect(delivered.length).toBe(replaced ? 0 : 1);
+		},
+	);
+
+	it.each([false, true])(
+		"runs a job for a parent steer only for the agent that sent it (parent replaced before the steer is consumed: %s)",
+		async replaced => {
+			const jobs = manager();
+			const delivered: string[] = [];
+			jobs.registerDeliverySink("Parent", (_jobId, text) => {
+				delivered.push(text);
+			});
+			const sender = takeParentId();
+			const harness = createHarness({ asyncJobManager: jobs });
+			const steer = {
+				role: "user",
+				content: "also check the mask path",
+				attribution: "agent",
+				timestamp: Date.now(),
+			} as AgentMessage;
+			Object.assign(harness.session, {
+				isParentIrcSteer: (message: AgentMessage) => message === steer,
+				parentIrcSteerAddress: (message: AgentMessage) => (message === steer ? sender : undefined),
+			});
+			const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+			if (replaced) takeParentId();
+			harness.emitMessageEnd(steer);
+			harness.emitAssistantText("mask path checked");
+			await finish?.(undefined);
+			await jobs.waitForAll();
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+			expect(delivered).toEqual(replaced ? [] : [expect.stringContaining("mask path checked")]);
+		},
+	);
 
 	it("blocks the parent's wait on a turn its message woke and returns the turn's answer once", async () => {
 		const jobs = manager();
@@ -679,7 +944,7 @@ describe("runSubprocess result acceptance", () => {
 			resultText: "mask path fixed too",
 		});
 		// The job carries the answer; a relay message would deliver it twice.
-		expect(IrcBus.global().take("Parent")).toBeUndefined();
+		expect(IrcBus.global().take("Parent", undefined, readerOf("Parent"))).toBeUndefined();
 	});
 
 	it.each(["Parent", "OtherAgent"])(
@@ -699,7 +964,11 @@ describe("runSubprocess result acceptance", () => {
 			const observer = idleChild(harness, artifactsDir, { outputSchema: REPORT_SCHEMA, eventBus });
 			await writeAccepted(artifactsDir);
 			const relay =
-				waker === "OtherAgent" ? IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000) : undefined;
+				waker === "OtherAgent"
+					? IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000, undefined, {
+							reader: readerOf("OtherAgent"),
+						})
+					: undefined;
 
 			const finish = observer([ircRecord(waker, "which finding matters most?")]);
 			// A conversational answer: nothing asked this undriven turn for a new structured result.
@@ -739,6 +1008,7 @@ describe("runSubprocess result acceptance", () => {
 				make?.();
 				save?.();
 			},
+			deliveryAddress: () => undefined,
 		} as unknown as IrcBridgeHost);
 		Object.assign(harness.session, { deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg) });
 		const parent = parentToolSession(jobs);
@@ -772,7 +1042,9 @@ describe("runSubprocess result acceptance", () => {
 			status: "running",
 		});
 		const finish = idleChild(harness)([ircRecord("OtherAgent", "is line 42 fine?")]);
-		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("OtherAgent"),
+		});
 		turn(harness);
 		harness.emitAgentEnd();
 		await finish?.(undefined);

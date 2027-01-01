@@ -1711,6 +1711,8 @@ interface SessionManagerStateSnapshot {
 	entryChanges: EntryChanges;
 	/** Entries of `entries` that wait to be announced until they are stored (see `#pendingDurabilityNotifications`). */
 	unannounced: readonly SessionEntry[];
+	/** See {@link SessionManager.getConversationSerial}. */
+	conversationSerial: number;
 }
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
@@ -2724,6 +2726,14 @@ export class SessionManager {
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
+	/**
+	 * The conversation this manager writes (see {@link getConversationSerial}): taken anew at each reset, switch, branch
+	 * and adoption of another header, and given back by {@link restoreState}.
+	 */
+	#conversationSerial = 0;
+	/** The last serial taken. A restore gives a serial back but never lowers this, so a later change takes a new one. */
+	#conversationSerialSequence = 0;
+	#conversationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
@@ -3237,6 +3247,22 @@ export class SessionManager {
 		this.#notifyLocationListeners();
 	}
 
+	/** Another conversation: a reset, a switch, a branch, or another header a reread adopts. */
+	#conversationChanged(): void {
+		this.#conversationSerial = ++this.#conversationSerialSequence;
+		this.#notifyConversationListeners();
+	}
+
+	#notifyConversationListeners(): void {
+		for (const callback of Array.from(this.#conversationChangedCallbacks)) {
+			try {
+				callback();
+			} catch (err) {
+				logger.warn("SessionManager: conversation change hook failed", { error: String(err) });
+			}
+		}
+	}
+
 	/**
 	 * Hold this process's ownership claim on `#sessionId`, moving it off a
 	 * previous session. New drafts and write paths claim, so the first process
@@ -3620,7 +3646,10 @@ export class SessionManager {
 			stored = null;
 		}
 		if (stored === this.#expectedDiskSize || this.#sessionFile !== sessionFile) return;
+		const sessionId = this.#sessionId;
 		await this.#setSessionFile(sessionFile, { keepClaim: true });
+		// A reread that adopts another header loads another session: another conversation.
+		if (this.#sessionId !== sessionId) this.#conversationChanged();
 	}
 
 	/**
@@ -3802,6 +3831,9 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#rememberBreadcrumb(this.#cwd, next);
 		this.#claimSession();
+		// Before the persistence observers, which can send to the agent: the agent is found at its new path. The
+		// transcript is the same conversation at another path.
+		this.#notifySessionFileChanged(childFile);
 		this.#notifyPersistenceNotice({ reason: "open-elsewhere", from: childFile, to: next });
 		// The follow is over: the transcript is at its new path, and its publish is an ordinary one.
 		this.#parentMoveFollow = undefined;
@@ -4700,10 +4732,12 @@ export class SessionManager {
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
 		this.#claimSession();
+		// Before the persistence observers, which can send to the agent: the agent is found at the sibling, the same
+		// conversation at another path.
+		this.#notifySessionFileChanged(from);
 		const notice: SessionPersistenceNotice = { reason, from, to };
 		this.#noticeSessionIds.set(notice, previousSessionId);
 		this.#notifyPersistenceNotice(notice);
-		this.#notifySessionFileChanged(from);
 		return to;
 	}
 
@@ -6291,6 +6325,7 @@ export class SessionManager {
 		}
 
 		this.#setArchiveRestoreNotice(undefined);
+		this.#conversationChanged();
 		this.#notifySessionFileChanged(previousSessionFile);
 		return this.#sessionFile;
 	}
@@ -6748,6 +6783,7 @@ export class SessionManager {
 			leafId: this.#index.leafId(),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
+			conversationSerial: this.#conversationSerial,
 		};
 	}
 
@@ -6888,6 +6924,11 @@ export class SessionManager {
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		// The restored session is the one this manager's agent loop now writes.
 		if (this.#writerOwned) this.#claimSession();
+		// The conversation the state was captured in, under the serial it had: a rollback is that conversation again.
+		if (this.#conversationSerial !== snapshot.conversationSerial) {
+			this.#conversationSerial = snapshot.conversationSerial;
+			this.#notifyConversationListeners();
+		}
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -7126,6 +7167,7 @@ export class SessionManager {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		this.#refuseSwitchWhileHeld();
 		const previousSessionFile = this.#sessionFile;
+		const previousSessionId = this.#sessionId;
 		const leftMark = this.#leftSessionsMark;
 		const switched: { from: string | undefined; left?: { id: string; file: string }; onLeave?: () => void } = {
 			from: previousSessionFile,
@@ -7143,6 +7185,12 @@ export class SessionManager {
 		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
 			leftPaths.add(previousSessionFile);
 		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
+		// Another session is another conversation; a reload of the session the manager is in is the same one.
+		const reload =
+			previousSessionFile !== undefined &&
+			this.#sessionId === previousSessionId &&
+			sameJournal(this.#storage, previousSessionFile, sessionFile);
+		if (!reload) this.#conversationChanged();
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -11104,6 +11152,26 @@ export class SessionManager {
 	}
 
 	/**
+	 * The conversation this manager writes, as a number: it changes when the history the agent works from becomes
+	 * another one. That is a reset (`/new`, whatever the transcript and the session id), a switch to another session, a
+	 * branch, and the adoption of another header by a reread. The same history at another place is the same
+	 * conversation: `/move`, a move to a sibling, a transcript that follows its parent, a fork that copies the whole
+	 * session, a reload. A restore of a captured state ({@link restoreState}, a rollback) gives back the serial that state
+	 * had.
+	 */
+	getConversationSerial(): number {
+		return this.#conversationSerial;
+	}
+
+	/** Subscribe to each change of {@link getConversationSerial}, told synchronously, in the step that makes it. */
+	onConversationChanged(cb: () => void): () => void {
+		this.#conversationChangedCallbacks.add(cb);
+		return () => {
+			this.#conversationChangedCallbacks.delete(cb);
+		};
+	}
+
+	/**
 	 * The persistence failure latched for the current session file, or
 	 * `undefined`: the one a rejecting flush()/close() throws. One that sends
 	 * behind a lock of the lease row can still mend is not given before their
@@ -12871,6 +12939,8 @@ export class SessionManager {
 		this.#forceFileCreation = this.#persist;
 		this.#parentLeaseRefusedFile = undefined;
 
+		// A branch is another conversation: its history is a part of the one the agent had.
+		this.#conversationChanged();
 		if (!this.#persist) {
 			this.#sessionFile = undefined;
 			this.#fileIsCurrent = false;

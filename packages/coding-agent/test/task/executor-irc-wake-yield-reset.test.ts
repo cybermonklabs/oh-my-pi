@@ -31,6 +31,7 @@ describe("IRC wake turn yield reset", () => {
 				observer = obs;
 			},
 			trackIrcReply: () => {},
+			isIrcRecordWithdrawn: () => false,
 		} as unknown as AgentSession;
 
 		attachIrcWakeTurnMonitor(session, { id: "wake-1", agent: wakeAgent, outputSchema: {} });

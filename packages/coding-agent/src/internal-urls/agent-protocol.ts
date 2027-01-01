@@ -32,9 +32,10 @@ import {
 	agentTranscriptStorage,
 	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
-import { ensurePersistedRoster, requirePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { type MessageRecipient, resolveMessageRecipient } from "../registry/message-recipient";
+import { requirePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
-import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { executeSend, isSessionIrcEnabled, isSubagentToolSession, senderMovedError } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -274,52 +275,33 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 }
 
 /**
- * The registered agent a message to `named` means: the id itself when
- * registered (or `all`), the sender's parent for `parent`, else the one agent
- * whose id matches ignoring case. A miss keeps the name as typed so a
- * caller can discover parked refs and try again.
+ * The agent a message or a model control from this tool session that names `named` means, resolved in the caller's
+ * own session tree first (see {@link resolveMessageRecipient}). It restores only the parked agents of that tree that
+ * the name can mean. A refusal throws.
  */
-function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
-	if (named === "all" || registry.get(named)) return named;
-	if (named.toLowerCase() === "parent") {
-		const parentId = registry.get(senderId)?.parentId;
-		if (parentId) return parentId;
-	}
-	const lower = named.toLowerCase();
-	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
-	return match && others.length === 0 ? match.id : named;
-}
-
-/**
- * Whether `named` means the same agent before and after the scan of the caller's tree that a subagent no longer
- * runs at startup. That scan registers the tree's parked transcripts. Of the refs a message or a model control can
- * target, it replaces only a cold parked subagent ref (no live session) that another tree registered; it never
- * replaces a live ref or the main session. It may re-register an advisor ref on a newer transcript, but no message
- * or model control can target an advisor before or after the scan. So only `all`, a registered id whose eligibility
- * as a message or model-control target the scan cannot change, and a spawn of that id that has not started yet (an
- * id the scan must not claim before the spawn does) resolve the same without it. Anything else can mean a parked
- * agent only the scan registers or restores to this tree: a miss, a match that ignores case, `parent` without an
- * agent of that exact id, and a cold parked ref another tree may have registered.
- */
-function resolvesWithoutDiscovery(session: ToolSession, registry: AgentRegistryApi, named: string): boolean {
-	if (named === "all") return true;
-	const ref = registry.get(named);
-	if (ref) return ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null;
-	const job = session.asyncJobManager?.getJob(named);
-	return job?.agentId === named && job.status === "running";
-}
-
-/**
- * Scans the caller's tree for parked transcripts, once per root (later calls reuse the scan). A sender without
- * its own transcript scans the tree its startup used: the main session's, when its storage matches the sender's.
- */
-async function discoverParkedPeers(session: ToolSession, registry: AgentRegistryApi, senderId: string): Promise<void> {
-	const sender = registry.get(senderId);
-	await ensurePersistedRoster(
+async function resolveSessionRecipient(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): Promise<Exclude<MessageRecipient, { kind: "refused" }>> {
+	const recipient = await resolveMessageRecipient({
 		registry,
-		session.getSessionFile?.() ?? sender?.sessionFile,
-		sender && agentTranscriptStorage(sender),
-	);
+		senderId,
+		named,
+		callerFile: session.getSessionFile?.(),
+		callerStorage: session.sessionManager?.getStorage?.(),
+		// A spawn waiting for a slot has a job and no registered agent yet; a scan must not claim its id first.
+		startingJob: id => startingJobAddress(session, id),
+	});
+	if (recipient.kind === "refused") throw new Error(recipient.reason);
+	return recipient;
+}
+
+/** The address a running spawn job of this session minted for agent `id` (see {@link AsyncJob.agentAddress}). */
+function startingJobAddress(session: ToolSession, id: string): number | undefined {
+	const job = session.asyncJobManager?.getJob(id);
+	return job?.agentId === id && job.status === "running" ? job.agentAddress : undefined;
 }
 
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
@@ -526,6 +508,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!registry || !senderId || session.enableIrc === false) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
+		// The sender as the write starts: an agent that moves to another transcript takes a new address, and an answer
+		// to its message would reach that transcript.
+		const senderAddress = registry.get(senderId)?.address;
 		const pid = cfgTaskCrossInstance.get(session.settings) ? pidTarget(url) : undefined;
 		const named = pid
 			? pid.local
@@ -543,17 +528,19 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (session.getPlanModeState?.()?.enabled) {
 				throw new Error("Agent model controls are unavailable in plan mode.");
 			}
-			if (!resolvesWithoutDiscovery(session, registry, named)) {
-				await discoverParkedPeers(session, registry, senderId);
-			}
-			const to = resolveRecipient(registry, senderId, named);
+			const recipient = await resolveSessionRecipient(session, registry, senderId, named);
+			const to = recipient.id;
 			const target = controlTarget(session, registry, senderId, to);
+			// The agent resolved, in the session it runs: one that moved to another transcript has another address, though
+			// its session object stays.
+			const moved = () => recipient.kind !== "name" && registry.get(to)?.address !== recipient.address;
+			if (moved()) throw new Error(`Agent ${to} changed before the write could be applied.`);
 			const value = content.trim();
 			if (!value) throw new Error(`agent:// writes to /${field} require a non-empty value.`);
 			let change: AgentModelChange;
 			if (field === "model") {
 				change = await resolveModelChange(session, value);
-				if (controlTarget(session, registry, senderId, to) !== target) {
+				if (moved() || controlTarget(session, registry, senderId, to) !== target) {
 					throw new Error(`Agent ${to} changed sessions before the write could be applied.`);
 				}
 			} else {
@@ -569,43 +556,69 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
-			throw new Error("agent:// message target cannot have a JSON-path suffix.");
+			// A qualified id (`owner/name`) written with a bare slash reads as a JSON path of `owner`: refuse it, and show
+			// the form that names the whole id, before anything resolves `owner`.
+			throw new Error(
+				"agent:// message target cannot have a JSON-path suffix. To message a qualified id such as `owner/name`, write its slash as %2F: agent://owner%2Fname.",
+			);
 		}
-		let to = remote ? named : resolveRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
 		const progressBroadcast = "agent://all broadcasts cannot be ?progress updates.";
 		// Literal `all` is a broadcast whatever the scan finds.
 		if (progress && named === "all") throw new Error(progressBroadcast);
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		let sessionFileHint = session.getSessionFile?.();
-		if (!remote && !resolvesWithoutDiscovery(session, registry, named)) {
-			// A subagent starts without scanning its tree's persisted transcripts: scan them here, before a name
-			// the scan could resolve differently counts.
-			await discoverParkedPeers(session, registry, senderId);
-			to = resolveRecipient(registry, senderId, named);
-			// The roster is already refreshed; executeSend only needs to deliver.
-			sessionFileHint = null;
+		let to = named;
+		let toAddress: number | undefined;
+		let launch = false;
+		if (!remote) {
+			// A subagent starts without scanning its tree's persisted transcripts: the resolution restores the ones
+			// the name can mean, before a name they could resolve differently counts.
+			const recipient = await resolveSessionRecipient(session, registry, senderId, named);
+			to = recipient.id;
+			if (recipient.kind !== "name") toAddress = recipient.address;
+			launch = recipient.kind === "launch";
 		}
+		if (registry.get(senderId)?.address !== senderAddress) throw new Error(senderMovedError(senderId));
 		// Any other name is a broadcast only if it means `all` once the scan has run: before it, another tree's
 		// parked `all` can match a name the scan resolves to an exact recipient of this tree.
 		if (progress && to === "all") throw new Error(progressBroadcast);
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start. An
-		// agent run elsewhere never gets one; its bus receiver takes the message.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
+		// A spawn of this session waiting for a slot (or still opening its session) has a job but no live session
+		// yet: hold the message, bound to the agent the spawn starts, for its run to take on start. An agent run
+		// elsewhere never gets one; its bus receiver takes the message.
+		const holder = registry.get(to);
+		const started = holder !== undefined && holder.address === toAddress;
+		const heldFor =
+			toAddress !== undefined &&
+			startingJobAddress(session, to) === toAddress &&
+			(started ? !holder.session && holder.status === "running" && !IrcBus.global().hasReceiver(to) : launch)
+				? toAddress
+				: undefined;
+		if (heldFor !== undefined) {
+			IrcBus.global().park({
+				from: senderId,
+				to,
+				toAddress: heldFor,
+				body: content,
+				...(senderAddress === undefined ? {} : { fromAddress: senderAddress }),
+				...(progress ? { progress: true } : {}),
+			});
 			return {
 				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
+		// Resolved here: executeSend only delivers, to the agent the resolution found; a broadcast reaches this
+		// session's tree.
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint },
+			{
+				registry,
+				senderId,
+				...(to === "all" && !remote
+					? { sessionFileHint: session.getSessionFile?.(), sessionStorage: session.sessionManager?.getStorage?.() }
+					: { sessionFileHint: null }),
+				toAddress,
+				fromAddress: senderAddress,
+			},
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;

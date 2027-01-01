@@ -610,6 +610,21 @@ export class Agent {
 	streamFn: StreamFn;
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	/**
+	 * Whether the host withdrew `message`, input a run took but has not recorded yet: no request carries it and no
+	 * transcript records it ({@link AgentLoopConfig.isInputWithdrawn}).
+	 */
+	isInputWithdrawn?: (message: AgentMessage) => boolean;
+	/**
+	 * Told when a run's `message_end` appends `message` to the history, before listeners hear it: from here the host
+	 * can no longer withdraw it. Input a run emitted stays withdrawable until then, so a listener of its `message_start`
+	 * that withdraws it keeps it out of the transcript.
+	 */
+	onMessageRecorded?: (message: AgentMessage) => void;
+	/** Told once a live steering frame that carries `messages` was written; not for a send refused before the write. */
+	onLiveSteeringCommitted?: (messages: readonly AgentMessage[]) => void;
+	/** Told when the provider refused a written live steering frame: the host can withdraw `messages` again. */
+	onLiveSteeringReturned?: (messages: readonly AgentMessage[]) => void;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -1985,18 +2000,22 @@ export class Agent {
 
 	appendMessage(m: AgentMessage) {
 		this.#state.messages.push(m);
+		this.#settleQueuedDelivery(m);
+	}
+
+	/** `m`, run input, was recorded or withdrawn after its run emitted it: it stops counting as on its way. */
+	#settleQueuedDelivery(m: AgentMessage): void {
 		const live = this.#liveSteered.findIndex(entry => entry.message === m);
 		if (live >= 0) {
 			this.#liveSteered.splice(live, 1);
-			// The message landed in the transcript, so it stops counting as
-			// queued pending input; snapshots shrink and listeners must hear it.
+			// It stops counting as queued pending input; snapshots shrink and listeners must hear it.
 			this.#emitQueueChanged();
 			return;
 		}
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (delivery.messages[delivery.next] !== m) continue;
 			if (++delivery.next === delivery.messages.length) this.#queuedMessageDeliveries.delete(delivery);
-			// It stops showing as on its way ({@link peekDeliveringMessages}) now that it is recorded.
+			// It stops showing as on its way ({@link peekDeliveringMessages}).
 			this.#emitQueueChanged();
 			break;
 		}
@@ -2830,6 +2849,9 @@ export class Agent {
 			isUndeliveredQueuedMessage: message =>
 				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
 				this.#isUndeliveredQueuedMessage(message),
+			isInputWithdrawn: message => this.isInputWithdrawn?.(message) === true,
+			onLiveSteeringCommitted: messages => this.onLiveSteeringCommitted?.(messages),
+			onLiveSteeringReturned: messages => this.onLiveSteeringReturned?.(messages),
 			onInputMessagesEmitted: messages => {
 				if (this.#abortController !== loopAbortController) return;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
@@ -2876,12 +2898,25 @@ export class Agent {
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (
 					(event.type === "message_start" || event.type === "message_end") &&
-					this.#withdrawnMessages.get(loopAbortController)?.has(event.message) === true
+					(this.#withdrawnMessages.get(loopAbortController)?.has(event.message) === true ||
+						this.isInputWithdrawn?.(event.message) === true)
 				) {
+					if (event.type === "message_end") {
+						// Withdrawn after its start: its queue delivery ends here as a recorded one's would, so the end of
+						// the run does not queue it again.
+						if (partial === event.message) partial = null;
+						if (this.#state.streamMessage === event.message) this.#state.streamMessage = null;
+						const inputs = this.#queuedInputEmissions;
+						if (inputs?.controller === loopAbortController) inputs.emitted.delete(event.message);
+						this.#settleQueuedDelivery(event.message);
+					}
 					continue;
 				}
 				if (event.type === "agent_end") {
-					const messages = event.messages.filter(m => !this.#withdrawnMessages.get(loopAbortController)?.has(m));
+					const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+					const messages = event.messages.filter(
+						m => withdrawn?.has(m) !== true && this.isInputWithdrawn?.(m) !== true,
+					);
 					if (messages.length < event.messages.length) event = { ...event, messages };
 				}
 				if (
@@ -2918,6 +2953,7 @@ export class Agent {
 						}
 						this.#state.streamMessage = null;
 						this.appendMessage(event.message);
+						this.onMessageRecorded?.(event.message);
 						const inputs = this.#queuedInputEmissions;
 						if (inputs?.controller === loopAbortController) inputs.emitted.delete(event.message);
 						break;

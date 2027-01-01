@@ -461,6 +461,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onInputMessagesEmitted?: (messages: readonly AgentMessage[]) => void;
 
 	/**
+	 * Whether the host withdrew `message`, input this run took but has not emitted yet: no request carries it and no
+	 * transcript records it. Asked where the run takes queued input in, right before a request goes out (a request
+	 * whose input was withdrawn meanwhile is prepared again without it) and right before a live steering frame goes out.
+	 */
+	isInputWithdrawn?: (message: AgentMessage) => boolean;
+
+	/**
 	 * Peeks whether steering messages are queued, without consuming them.
 	 *
 	 * Polled while a tool batch runs (in "wait" mode, only when the batch holds an
@@ -508,6 +515,17 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
 	/** Called synchronously once the provider's socket has sent the live frame that carries `messages`. */
 	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
+	/**
+	 * Called synchronously once the provider has written the live frame that carries `messages` (or accepted them
+	 * without saying so), after {@link isInputWithdrawn} let them go: from here the model may read them, whatever the
+	 * host does next. A send refused before the write is not reported, so the host can still withdraw the input.
+	 */
+	onLiveSteeringCommitted?: (messages: readonly AgentMessage[]) => void;
+	/**
+	 * Called synchronously when the provider refused the live frame after {@link onLiveSteeringCommitted} reported it:
+	 * the model never read `messages`, which go to the next request, so the host can withdraw them again.
+	 */
+	onLiveSteeringReturned?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.
@@ -637,8 +655,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after
-	 * `beforeModelCall`, cancellation checks and provider-context transforms, so the request is
-	 * actually dispatched. `context` is the provider context the request is built from.
+	 * `beforeModelCall`, cancellation checks and provider-context transforms. `context` is the provider
+	 * context the request is built from. Only the {@link isInputWithdrawn} check follows: a request whose
+	 * input the callback withdraws stops there, and is prepared again without it or does not go out.
 	 */
 	onModelCallDispatch?: (context: Context) => void;
 

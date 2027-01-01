@@ -99,7 +99,10 @@ function answerNext(socket: MockWebSocket, text: string, open = false): void {
 }
 
 /** A source holding one steering message; records how the provider settled it. */
-function oneShotSteering(text: string): { source: LiveSteering; settled: () => "accepted" | "rejected" | undefined } {
+function oneShotSteering(
+	text: string,
+	commit?: () => boolean,
+): { source: LiveSteering; settled: () => "accepted" | "rejected" | undefined } {
 	let claimed = false;
 	let outcome: "accepted" | "rejected" | undefined;
 	const settle = (value: "accepted" | "rejected") => () => {
@@ -116,7 +119,7 @@ function oneShotSteering(text: string): { source: LiveSteering; settled: () => "
 		claim: async (): Promise<LiveSteerClaim | undefined> => {
 			if (claimed) return undefined;
 			claimed = true;
-			return { messages: [user(text)], accept: settle("accepted"), reject: settle("rejected") };
+			return { messages: [user(text)], commit, accept: settle("accepted"), reject: settle("rejected") };
 		},
 	};
 	return { source, settled: () => outcome };
@@ -330,6 +333,21 @@ describe("codex live steering", () => {
 		expectCreate(1, "resp_1", [steerInput("one more thing")]);
 	});
 
+	it("sends no steer its caller takes back before it goes out, and hands it back", async () => {
+		installSocket((frame, socket) => {
+			if (frame.type !== "response.create") return;
+			emit(socket, created("resp_1"), ...messageFrames("msg_1", "Hi"));
+			setTimeout(() => emit(socket, completed("resp_1")), 100);
+		});
+		const steering = oneShotSteering("taken back", () => false);
+		const first = await turn(new Map(), [user("Hello")], { liveSteering: steering.source });
+		expect({ settled: steering.settled(), steers: steers(), stop: first.stopReason }).toEqual({
+			settled: "rejected",
+			steers: [],
+			stop: "stop",
+		});
+	});
+
 	it("replays without steering when the native turn lane rejects it", async () => {
 		installScript([created("resp_1")], refuseOnNativeLane, socket => answerNext(socket, "Hi"));
 		const { state, hello, first, settled } = await steeredTurn("Hello", "one more thing");
@@ -434,6 +452,51 @@ describe("codex live steering", () => {
 			steerInput("Hello"),
 			steerInput("one more thing"),
 		]);
+	});
+
+	it("tells no send of a steer its closed socket refused before writing it, and hands it back", async () => {
+		// The response ends once the pump has settled the steer.
+		const settled = Promise.withResolvers<void>();
+		installSocket((frame, socket) => {
+			if (frame.type !== "response.create") return;
+			queueMicrotask(() => {
+				for (const event of [created("resp_1"), ...messageFrames("msg_1", "Hi")]) socket.sendJson(event);
+				// Closed before the pump submits: the steer fails before any write.
+				socket.readyState = 3;
+			});
+			void settled.promise.then(() => socket.sendJson(completed("resp_1")));
+		});
+		const calls: string[] = [];
+		const settle = (call: string) => () => {
+			calls.push(call);
+			settled.resolve();
+		};
+		let claimed = false;
+		const source: LiveSteering = {
+			wait: async signal => {
+				if (!claimed || signal.aborted) return;
+				const { promise, resolve } = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => resolve(), { once: true });
+				await promise;
+			},
+			claim: async () => {
+				if (claimed) return undefined;
+				claimed = true;
+				return {
+					messages: [user("refused")],
+					commit: () => calls.push("commit") > 0,
+					markSent: () => void calls.push("markSent"),
+					accept: settle("accept"),
+					reject: settle("reject"),
+				};
+			},
+		};
+		const first = await turn(new Map(), [user("Hello")], { liveSteering: source });
+		expect({ calls, steers: steers(), stop: first.stopReason }).toEqual({
+			calls: ["commit", "reject"],
+			steers: [],
+			stop: "stop",
+		});
 	});
 });
 

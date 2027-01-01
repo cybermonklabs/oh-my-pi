@@ -125,6 +125,7 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 				},
 				getToolByName: () => undefined,
 				trackIrcReply: () => {},
+				isIrcRecordWithdrawn: () => false,
 				subscribe(fn: (event: AgentSessionEvent) => void) {
 					listeners.add(fn);
 					return () => listeners.delete(fn);
@@ -239,6 +240,7 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 				},
 				setWorkPoolYieldItems: async () => {},
 				trackIrcReply: () => {},
+				isIrcRecordWithdrawn: () => false,
 				isParentIrcSteer: () => false,
 				waitForTurnObservations: async () => {
 					await wakeSettled;

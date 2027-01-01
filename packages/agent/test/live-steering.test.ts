@@ -13,6 +13,11 @@ import type {
 } from "@oh-my-pi/pi-agent-core/types";
 import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	type CodexSteerAck,
+	CodexSteerPump,
+	type CodexSteerSocket,
+} from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createUserMessage } from "./helpers";
 
@@ -318,5 +323,155 @@ describe("agent loop live steering", () => {
 		expect(userTexts(started)).toEqual(["start"]);
 		expect(ended.flatMap(userTexts)).toEqual(["start"]);
 		expect(agent.peekSteeringQueue()).toEqual([]);
+	});
+});
+
+describe("live steering through the Codex steer pump when the host changes its address", () => {
+	interface AddressChangeRun {
+		/** The text of each provider request's messages. */
+		contexts: string[][];
+		/** The text of each message the run recorded (message_end), in order. */
+		recorded: string[];
+		/** The text of each withdrawn input whose sender got the notice. */
+		notices: string[];
+		/** Steer frames the socket wrote. */
+		writes: number;
+	}
+
+	/**
+	 * A run whose first response submits one queued steer through the real pump to the socket `socket` builds. The
+	 * host holds the steer from the time it is queued until the loop says it is committed, and again once the loop
+	 * returns it; `changeAddress` withdraws what the host still holds, with one notice each, as a new conversation
+	 * address does, and a steer returned after that is withdrawn at once. With `afterPump`, the host changes its
+	 * address once the pump has settled the submission and before the response ends.
+	 */
+	async function addressChangeRun(
+		socket: (host: { changeAddress(): void; wrote(): void }) => CodexSteerSocket,
+		afterPump = false,
+	): Promise<AddressChangeRun> {
+		const steer = createUserMessage("STEER");
+		const queue: AgentMessage[] = [];
+		const held = new Set<AgentMessage>();
+		const withdrawn = new Set<AgentMessage>();
+		const notices: string[] = [];
+		let writes = 0;
+		let moved = false;
+		const host = {
+			changeAddress: () => {
+				moved = true;
+				for (const message of held) {
+					withdrawn.add(message);
+					notices.push(textOf(message as Message));
+				}
+				held.clear();
+			},
+			wrote: () => {
+				writes++;
+			},
+		};
+		const inner = socket(host);
+		const submitted = Promise.withResolvers<void>();
+		const observed: CodexSteerSocket = {
+			steer: (previousResponseId, input, onSent) => {
+				const ack = inner.steer(previousResponseId, input, onSent);
+				ack.then(
+					() => submitted.resolve(),
+					() => submitted.resolve(),
+				);
+				return ack;
+			},
+		};
+		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
+		const contexts: string[][] = [];
+		const streamFn: StreamFn = async (model, context, options) => {
+			contexts.push(context.messages.map(textOf));
+			if (contexts.length === 1) {
+				const live = options?.liveSteering;
+				if (!live) throw new Error("live steering was not offered");
+				queue.push(steer);
+				held.add(steer);
+				const pump = new CodexSteerPump(live, observed, messages =>
+					messages.map(message => ({ role: "user", content: [{ type: "input_text", text: textOf(message) }] })),
+				);
+				pump.start("resp_1");
+				await submitted.promise;
+				await pump.finish();
+				if (afterPump) host.changeAddress();
+			}
+			return mock.stream(model, context, options);
+		};
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm,
+			getSteeringMessages: async () => queue.splice(0),
+			waitForSteeringMessages: async () => {},
+			isInputWithdrawn: message => withdrawn.has(message),
+			onLiveSteeringCommitted: messages => {
+				for (const message of messages) held.delete(message);
+			},
+			onLiveSteeringReturned: messages => {
+				for (const message of messages) if (!withdrawn.has(message)) held.add(message);
+				if (moved) host.changeAddress();
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const run = agentLoop([createUserMessage("start")], context, config, undefined, streamFn);
+		const recorded: string[] = [];
+		for await (const event of run as AsyncIterable<AgentEvent>) {
+			if (event.type === "message_end") recorded.push(textOf(event.message as Message));
+		}
+		await run.result();
+		return { contexts, recorded, notices, writes };
+	}
+
+	it("takes back a steer the socket refused before writing it when the address changes later, with one notice", async () => {
+		// Refuses before any write, as the Codex socket does once it is closed.
+		const run = await addressChangeRun(
+			() => ({ steer: () => Promise.reject(new Error("websocket connection is unavailable")) }),
+			true,
+		);
+		expect({
+			writes: run.writes,
+			notices: run.notices,
+			requests: run.contexts.filter(texts => texts.some(text => text.includes("STEER"))).length,
+			recorded: run.recorded.includes("STEER"),
+		}).toEqual({ writes: 0, notices: ["STEER"], requests: 0, recorded: false });
+	});
+
+	it("keeps a steer written before the address changes: no notice, and the record carries it once", async () => {
+		const ack = Promise.withResolvers<CodexSteerAck>();
+		const run = await addressChangeRun(host => ({
+			steer: (_previousResponseId, _input, onSent) => {
+				host.wrote();
+				onSent?.();
+				// The address changes while the written steer waits for its acknowledgement.
+				host.changeAddress();
+				ack.resolve({ accepted: true, id: "steer_1" });
+				return ack.promise;
+			},
+		}));
+		expect({
+			writes: run.writes,
+			notices: run.notices,
+			recorded: run.recorded.filter(text => text === "STEER").length,
+		}).toEqual({ writes: 1, notices: [], recorded: 1 });
+	});
+
+	it("takes back a steer the server refused after it was written, when the address changed meanwhile, with one notice", async () => {
+		const run = await addressChangeRun(host => ({
+			steer: (_previousResponseId, _input, onSent) => {
+				host.wrote();
+				onSent?.();
+				// The address changes while the written steer waits for its acknowledgement, which then refuses it.
+				host.changeAddress();
+				return Promise.resolve({ accepted: false, code: "response_already_completed" });
+			},
+		}));
+		expect({
+			writes: run.writes,
+			notices: run.notices,
+			requests: run.contexts.filter(texts => texts.some(text => text.includes("STEER"))).length,
+			recorded: run.recorded.includes("STEER"),
+		}).toEqual({ writes: 1, notices: ["STEER"], requests: 0, recorded: false });
 	});
 });

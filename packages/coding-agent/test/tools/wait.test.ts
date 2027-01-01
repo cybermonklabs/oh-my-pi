@@ -1105,6 +1105,7 @@ describe("wait", () => {
 					make?.();
 					save?.();
 				},
+				deliveryAddress: () => undefined,
 			} as unknown as IrcBridgeHost);
 			const registry = AgentRegistry.global();
 			const live = {
@@ -1194,6 +1195,95 @@ describe("wait", () => {
 			job.resolve("built");
 			expect((await waiting).details?.jobs?.[0]).toMatchObject({ status: "completed" });
 			expect(pending()).toMatchObject([{ from: "Peer", broadcast: true }]);
+		});
+	});
+
+	describe("the hand-off of mail to a waiting caller", () => {
+		test("hands the caller the mail a failed hand-off buffered for it as soon as it waits", async () => {
+			const { child } = registerParentAndChild({ subagent: true });
+			// Broadcast legs the caller's session could not take: the bus keeps them, bound to the caller.
+			vi.spyOn(child, "deliverIrcMessage")
+				.mockRejectedValueOnce(new Error("session closing"))
+				.mockRejectedValueOnce(new Error("session closing"));
+			for (const body of ["everyone: status", "everyone: stop"]) {
+				expect((await send("Main", "Child", body, { broadcast: true })).outcome).toBe("failed");
+			}
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(false);
+			await waiting;
+			expect(child.delivered.map(msg => msg.body)).toEqual(["everyone: status", "everyone: stop"]);
+		});
+
+		test("does not hand a message that ended the wait to another agent that took the caller's id before the hand-off", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
+			const other = new LiveSession();
+			const bus = IrcBus.global();
+			const wait = bus.wait.bind(bus);
+			// The bus leg takes the message for `Child`; another agent takes the id before the wait hands it over.
+			vi.spyOn(bus, "wait").mockImplementation(async (agentId, filter, timeoutMs, signal, options) => {
+				const message = await wait(agentId, filter, timeoutMs, signal, options);
+				if (message) {
+					registry.unregister("Child");
+					registry.register({ id: "Child", displayName: "Child", kind: "sub", session: other.session });
+				}
+				return message;
+			});
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(true);
+			await answer();
+			await waiting;
+			expect({ child: child.delivered, other: other.delivered }).toEqual({ child: [], other: [] });
+		});
+
+		test.each([
+			["another agent took the caller's id before the hand-off", "replaced"],
+			["no agent holds the caller's id at the hand-off", "gone"],
+			["the caller's session refuses it at the hand-off", "refused"],
+		] as const)("tells the sender of a message that ended the wait, in answer to it, when %s", async (_, drop) => {
+			const { registry, main, child } = registerParentAndChild({ subagent: true });
+			const other = new LiveSession();
+			const bus = IrcBus.global();
+			const wait = bus.wait.bind(bus);
+			const realSend = bus.send.bind(bus);
+			const sends: Promise<unknown>[] = [];
+			vi.spyOn(bus, "send").mockImplementation(msg => {
+				const sent = realSend(msg);
+				sends.push(sent);
+				return sent;
+			});
+			if (drop === "refused") {
+				vi.spyOn(child, "deliverIrcMessage").mockRejectedValueOnce(new Error("Child started a new conversation"));
+			}
+			let woke: IrcMessage | undefined;
+			vi.spyOn(bus, "wait").mockImplementation(async (agentId, filter, timeoutMs, signal, options) => {
+				const message = await wait(agentId, filter, timeoutMs, signal, options);
+				if (message) {
+					woke = message;
+					if (drop !== "refused") registry.unregister("Child");
+					if (drop === "replaced") {
+						registry.register({ id: "Child", displayName: "Child", kind: "sub", session: other.session });
+					}
+				}
+				return message;
+			});
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(true);
+			const receipt = await answer("MAIL_DROPPED_AT_HAND_OFF");
+			await waiting;
+			// The notice is sent as the hand-off drops the message: every send has settled once these have.
+			await Promise.all(sends);
+			const notices = main.delivered.filter(
+				msg => msg.body.includes("was not delivered") && msg.body.includes("MAIL_DROPPED_AT_HAND_OFF"),
+			);
+			expect({
+				receipt: receipt.outcome,
+				delivered: [...child.delivered, ...other.delivered].map(msg => msg.body),
+				notices: notices.map(msg => ({ from: msg.from, replyTo: msg.replyTo, wakeRelay: msg.wakeRelay })),
+			}).toEqual({
+				receipt: "injected",
+				delivered: [],
+				notices: [{ from: "Child", replyTo: woke?.id, wakeRelay: true }],
+			});
 		});
 	});
 

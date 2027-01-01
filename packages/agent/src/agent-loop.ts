@@ -1668,9 +1668,13 @@ async function runLoopBody(
 				errorFromAgentLoop: true,
 			};
 			stream.push({ type: "turn_start" });
-			emitInputs([...messagesToEmit, ...queued]);
-			currentContext.messages.push(...queued, stopped);
-			newMessages.push(...queued, stopped);
+			// Input the host withdrew while the hook chose reaches no transcript and no end-of-run message list.
+			const inputs = [...messagesToEmit, ...queued];
+			dropWithdrawnInputs(inputs, currentContext, newMessages, config);
+			const kept = queued.filter(message => inputs.includes(message));
+			emitInputs(inputs);
+			currentContext.messages.push(...kept, stopped);
+			newMessages.push(...kept, stopped);
 			stream.push({ type: "message_start", message: stopped });
 			stream.push({ type: "message_end", message: stopped });
 			await emitTurnEnd(stream, currentContext, stopped, [], config, signal, { willContinue: false }, true);
@@ -1709,7 +1713,21 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					const adopted = pendingMessages;
+					// Input the host withdrew after the poll took it reaches no request and no transcript. A copy: the queue
+					// that handed the batch over may still track the array.
+					const adopted = [...pendingMessages];
+					dropWithdrawnInputs(adopted, currentContext, newMessages, config);
+					if (
+						adopted.length === 0 &&
+						turnMessages.length === 0 &&
+						leavesNothingToAnswer(currentContext.messages)
+					) {
+						// It was all this request had to answer: none goes out.
+						prep.end("withdrawn", 0);
+						pendingMessages = [];
+						hasMoreToolCalls = false;
+						continue;
+					}
 					let committed = 0;
 					try {
 						for (const message of adopted) {
@@ -1733,6 +1751,8 @@ async function runLoopBody(
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
 				const emitTurnInputs = () => {
+					// A request that fails or stops before it goes out still records its input, except what the host withdrew.
+					dropWithdrawnInputs(turnMessages, currentContext, newMessages, config);
 					emitInputs(
 						signal?.aborted
 							? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
@@ -1810,6 +1830,21 @@ async function runLoopBody(
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+				const turnWithdrawn = dropWithdrawnInputs(turnMessages, currentContext, newMessages, config);
+				// Input of an earlier request of the run, withdrawn before its transcript recorded it (the conversation
+				// changed as its request went out), goes out in no later request either.
+				if (dropWithdrawnInputs([...newMessages], currentContext, newMessages, config) || turnWithdrawn) {
+					// Input the host withdrew while the request was prepared: it is prepared again without that input, or
+					// none goes out when that input was all it had to answer.
+					prep.end("withdrawn", turnMessages.length);
+					messagesToEmit = [...turnMessages];
+					hasMoreToolCalls = !(
+						turnMessages.length === 0 &&
+						!turnOpen &&
+						leavesNothingToAnswer(currentContext.messages)
+					);
+					continue;
+				}
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
 				}
@@ -1867,6 +1902,10 @@ async function runLoopBody(
 						pausedOnRoute = true;
 					}
 					preparedProviderCall.routeChosen = config.chooseRoute !== undefined && !pausedOnRoute;
+					const isInputWithdrawn = config.isInputWithdrawn;
+					if (isInputWithdrawn) {
+						preparedProviderCall.inputWithdrawn = () => turnMessages.some(input => isInputWithdrawn(input));
+					}
 					message = await streamAssistantResponse(
 						currentContext,
 						config,
@@ -1884,6 +1923,8 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+							// The last step before the provider takes the request: no request carries withdrawn input.
+							if (preparedProviderCall.inputWithdrawn?.()) throw new WithdrawnInputError();
 							prep.laps.lap("requestSetupMs");
 							prep.end("sent", turnMessages.length);
 							emitTurnInputs();
@@ -1915,6 +1956,35 @@ async function runLoopBody(
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
+					if (err instanceof WithdrawnInputError && !inputsEmitted) {
+						dropWithdrawnInputs(turnMessages, currentContext, newMessages, config);
+						prep.end("withdrawn", turnMessages.length);
+						if (turnMessages.length > 0 || !leavesNothingToAnswer(currentContext.messages)) {
+							// Prepared again without the withdrawn input, in the turn this request opened.
+							messagesToEmit = [...turnMessages];
+							hasMoreToolCalls = true;
+							continue;
+						}
+						// The withdrawn input was all this request had to answer: the turn it opened ends as a gate stop's does.
+						const stopMessage = createGateStopMessage(preparedProviderCall.model, err.message);
+						currentContext.messages.push(stopMessage);
+						newMessages.push(stopMessage);
+						stream.push({ type: "message_start", message: stopMessage });
+						stream.push({ type: "message_end", message: stopMessage });
+						await emitTurnEnd(
+							stream,
+							currentContext,
+							stopMessage,
+							[],
+							config,
+							signal,
+							{ willContinue: false },
+							true,
+						);
+						turnOpen = false;
+						endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+						return;
+					}
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 						prep.end("failed", turnMessages.length);
@@ -2356,6 +2426,48 @@ interface PreparedProviderCall {
 	routeChosen?: boolean;
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
+	/** Whether the host withdrew input this call carries ({@link AgentLoopConfig.isInputWithdrawn}); asked before it goes out. */
+	inputWithdrawn?: () => boolean;
+}
+
+/** A request whose input the host withdrew ({@link AgentLoopConfig.isInputWithdrawn}) stops before it goes out. */
+class WithdrawnInputError extends Error {
+	constructor() {
+		super("Input withdrawn before the request carrying it went out");
+		this.name = "WithdrawnInputError";
+	}
+}
+
+/**
+ * Takes the input the host withdrew ({@link AgentLoopConfig.isInputWithdrawn}) out of `turnMessages`, the run's context
+ * and its new messages: no request carries it and no transcript records it. Returns whether there was any.
+ */
+function dropWithdrawnInputs(
+	turnMessages: AgentMessage[],
+	currentContext: AgentContext,
+	newMessages: AgentMessage[],
+	config: AgentLoopConfig,
+): boolean {
+	const isWithdrawn = config.isInputWithdrawn;
+	if (!isWithdrawn) return false;
+	const withdrawn = new Set(turnMessages.filter(message => isWithdrawn(message)));
+	if (withdrawn.size === 0) return false;
+	for (const list of [turnMessages, currentContext.messages, newMessages]) {
+		for (let i = list.length - 1; i >= 0; i--) {
+			if (withdrawn.has(list[i])) list.splice(i, 1);
+		}
+	}
+	discardAsides([...withdrawn], new Error("Input withdrawn before a request carried it"));
+	return true;
+}
+
+/**
+ * Whether a context gives a request nothing to answer: it is empty, or it ends on the model's own reply. A request
+ * whose withdrawn input leaves its context so does not go out.
+ */
+function leavesNothingToAnswer(messages: readonly AgentMessage[]): boolean {
+	const last = lastContextMessage(messages);
+	return last === undefined || last.role === "assistant";
 }
 
 /** Request preparation that took at least this long logs at warn, so a slow step shows without debug logs. */
@@ -2376,7 +2488,7 @@ class RequestPreparation {
 	}
 
 	/** Logs the phases unless already logged; `inputMessages` counts the input the request carries. */
-	end(outcome: "sent" | "aborted" | "stopped" | "failed", inputMessages: number): void {
+	end(outcome: "sent" | "aborted" | "stopped" | "failed" | "withdrawn", inputMessages: number): void {
 		if (this.#ended) return;
 		this.#ended = true;
 		const fields = { outcome, inputMessages, ...this.laps.record() };
@@ -2430,6 +2542,9 @@ function openLiveSteering(
 			return messages;
 		},
 		onSent: config.onLiveSteeringSent,
+		isWithdrawn: config.isInputWithdrawn,
+		onCommitted: config.onLiveSteeringCommitted,
+		onReturned: config.onLiveSteeringReturned,
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
@@ -2627,6 +2742,8 @@ async function streamAssistantResponse(
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
 
+	// Before the request takes a step of the run: input withdrawn while the credential was read stops it here.
+	if (providerCall.inputWithdrawn?.()) throw new WithdrawnInputError();
 	const chatStepNumber = stepCounter.count;
 	stepCounter.count += 1;
 	const chatSpan = startChatSpan(telemetry, model, {
@@ -2721,8 +2838,10 @@ async function streamAssistantResponse(
 			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
-			onProviderStart?.();
+			// The dispatch callback runs before the last guard: a callback that starts a new conversation withdraws the
+			// input this request carries, and the guard stops it before the provider takes it.
 			config.onModelCallDispatch?.(llmContext);
+			onProviderStart?.();
 			const sentTools = promptToolWireTools ?? llmContext.tools;
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
 				lacksInjectedIntent(name, args, sentTools, context.tools);
