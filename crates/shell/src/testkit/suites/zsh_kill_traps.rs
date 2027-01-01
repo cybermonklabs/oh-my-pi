@@ -1,0 +1,686 @@
+//! zsh `kill` of the shell itself with a trapped signal (zsh 5.9
+//! `bin_kill`, `zhandler`, `dotrapargs`): the signals are queued while
+//! `kill` reads its operands and handled before it returns, so each trap
+//! runs inside the command, after its messages and with its redirections,
+//! and `kill`'s own status then replaces `$?`. Expected output comes from
+//! `zsh -f -c` 5.9 (`zsh -f -i < input` for the interactive rows).
+
+use super::zsh;
+use crate::{
+	bash::{ModeId, Origin, Script, ShellInit},
+	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+};
+
+fn out(s: &str) -> (String, String, i32) {
+	(s.into(), String::new(), 0)
+}
+
+#[test]
+fn a_function_trap_runs_inside_kill() {
+	assert_eq!(zsh("TRAPUSR1() { print hi; }; kill -USR1 $$; echo after:$?"), out("hi\nafter:0\n"));
+	assert_eq!(
+		zsh("TRAPUSR1() { echo T:$?; }; false; kill -USR1 $$; echo after:$?"),
+		out("T:1\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("TRAPUSR1() { print $((1/0)); }; kill -USR1 $$ $$; echo after:$?"),
+		("after:0\n".into(), "TRAPUSR1: division by zero\nTRAPUSR1: division by zero\n".into(), 0)
+	);
+}
+
+#[test]
+fn kills_status_replaces_the_status_the_trap_left() {
+	assert_eq!(
+		zsh("trap 'print $((1/0))' USR1; kill -USR1 $$; echo after:$?"),
+		("after:0\n".into(), "zsh:1: division by zero\n".into(), 0)
+	);
+	assert_eq!(
+		zsh("trap 'echo T:$?' USR1; false; kill -USR1 $$; echo after:$?"),
+		out("T:1\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T:$?; print $((1/0))' USR1; kill -USR1 $$ $$; echo after:$?"),
+		(
+			"T:0\nT:1\nafter:0\n".into(),
+			"zsh:1: division by zero\nzsh:1: division by zero\n".into(),
+			0
+		)
+	);
+}
+
+#[test]
+fn each_operand_naming_the_shell_runs_the_trap_once() {
+	assert_eq!(
+		zsh("trap 'echo T' USR1; kill -USR1 $$ $$ $$; echo after:$?"),
+		out("T\nT\nT\nafter:0\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo U1' USR1; trap 'echo U2' USR2; kill -USR2 $$; kill -USR1 $$ $$; echo after:$?"
+		),
+		out("U2\nU1\nU1\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T:$?' USR1; f() { false; kill -USR1 $$ $$; }; f; echo after:$?"),
+		out("T:1\nT:1\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("f() { echo T; }; trap f USR1; kill -USR1 $$ $$; echo after:$?"),
+		out("T\nT\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("TRAPUSR1() { echo T; return 0 }; kill -USR1 $$ $$; echo after:$?"),
+		out("T\nT\nafter:0\n")
+	);
+}
+
+#[test]
+fn the_traps_run_with_kills_redirections_after_its_messages() {
+	assert_eq!(
+		zsh("trap 'echo T:$1' USR1; kill -USR1 $$ $$ >/dev/null; echo after:$?"),
+		out("after:0\n")
+	);
+	assert_eq!(
+		zsh("exec 2>&1; trap 'echo T' USR1; kill -USR1 $$ nosuch $$; echo after:$?"),
+		out("zsh:kill:1: illegal pid: nosuch\nT\nT\nafter:1\n")
+	);
+	assert_eq!(
+		// A pid no process can have (the test host signals no real one).
+		zsh("exec 2>&1; TRAPUSR1() { echo T; }; kill -USR1 nosuch $$ 1073741999; echo after:$?"),
+		out(
+			"zsh:kill:1: illegal pid: nosuch\nzsh:kill:1: kill 1073741999 failed: no such \
+			 process\nT\nafter:2\n"
+		)
+	);
+}
+
+#[test]
+fn a_return_in_the_trap_returns_with_kills_status() {
+	assert_eq!(
+		zsh("trap 'return 3' USR1; f() { kill -USR1 $$ nosuch; echo f:$?; }; f; echo after:$?"),
+		("after:1\n".into(), "f:kill: illegal pid: nosuch\n".into(), 0)
+	);
+	assert_eq!(
+		zsh(
+			"trap 'return 3' USR1; f() { for i in 1 2; do kill -USR1 $$; echo i$i; done; echo f; }; \
+			 f; echo after:$?"
+		),
+		out("after:0\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T; return 4' USR1; f() { kill -USR1 $$ $$; echo f:$?; }; f; echo after:$?"),
+		out("T\nT\nafter:0\n")
+	);
+}
+
+#[test]
+fn a_function_traps_nonzero_return_ends_the_line_and_the_traps() {
+	assert_eq!(zsh("TRAPUSR1() { return 3 }; kill -USR1 $$; echo after:$?"), out(""));
+	assert_eq!(
+		zsh("TRAPUSR1() { return 3 }; for i in 1 2; do kill -USR1 $$; echo i$i; done; echo after:$?"),
+		out("")
+	);
+	assert_eq!(zsh("TRAPUSR1() { echo T; return 3 }; kill -USR1 $$ $$; echo after:$?"), out("T\n"));
+	assert_eq!(
+		zsh("TRAPUSR1() { echo T; return 3 }; f() { kill -USR1 $$ $$; echo f; }; f; echo after:$?"),
+		out("T\n")
+	);
+	// In a function too, and in its loop: kill's status 0 is the shell's.
+	assert_eq!(
+		zsh("TRAPUSR1(){ return 3; }; f(){ kill -USR1 $$; print no; }; f; print after:$?"),
+		out("")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR1(){ return 3; }; f(){ for i in 1; do kill -USR1 $$; print no; done; print inf; \
+			 }; f; print after:$?"
+		),
+		out("")
+	);
+	// After an interrupt `$?` keeps the status the trap returned.
+	assert_eq!(
+		zsh("TRAPINT() { echo T; return 3 }; kill -INT $$ $$; echo after:$?"),
+		("T\n".into(), String::new(), 3)
+	);
+	assert_eq!(
+		zsh("TRAPQUIT() { echo T; return 3 }; kill -QUIT $$ $$; echo after:$?"),
+		("T\n".into(), String::new(), 3)
+	);
+	// One nested in a list trap ends that trap alone, which leaves `$?` 1.
+	assert_eq!(
+		zsh(
+			"TRAPUSR1() { echo T; return 3 }; trap 'echo U2:$?; kill -USR1 $$; echo tail' USR2; f() \
+			 { kill -USR2 $$ $$; echo f; }; f; echo after:$?"
+		),
+		out("U2:0\nT\nU2:1\nT\nf\nafter:0\n")
+	);
+	// Also when the nested signal comes from another process.
+	assert_eq!(
+		zsh(
+			"TRAPUSR1() { echo T; return 3 }; trap 'echo U2:$?; (kill -USR1 $$); echo tail' USR2; \
+			 f() { kill -USR2 $$ $$; echo f; }; f; echo after:$?"
+		),
+		out("U2:0\nT\nU2:1\nT\nf\nafter:0\n")
+	);
+	// A trap that ends in an error forces no return, and `$?` is `kill`'s;
+	// a function trap whose `kill` ran such a trap goes on, and its own
+	// `return 3` then ends the line.
+	let err = |o: &str, e: &str| (o.to_owned(), e.to_owned(), 0);
+	assert_eq!(
+		zsh("TRAPUSR1() { print $((1/0)); return 3; }; kill -USR1 $$; echo after:$?"),
+		err("after:0\n", "TRAPUSR1: division by zero\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR1() { print $((1/0)); return 3; }; f() { kill -USR1 $$; echo f:$?; }; f; echo \
+			 after:$?"
+		),
+		err("f:0\nafter:0\n", "TRAPUSR1: division by zero\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR2() { print $((1/0)); }; TRAPUSR1() { kill -USR2 $$; echo t1:$?; return 3; }; \
+			 f() { kill -USR1 $$; echo f:$?; }; f; echo after:$?"
+		),
+		err("t1:0\n", "TRAPUSR2: division by zero\n")
+	);
+}
+
+#[test]
+fn an_exit_in_the_trap_exits_once_kill_is_done() {
+	let exits = |s: &str| (s.to_owned(), String::new(), 7);
+	assert_eq!(zsh("TRAPUSR1() { echo T; exit 7; }; kill -USR1 $$; echo after:$?"), exits("T\n"));
+	assert_eq!(zsh("TRAPUSR1() { echo T; exit 7; }; kill -USR1 $$ $$; echo after:$?"), exits("T\n"));
+	assert_eq!(
+		zsh("TRAPUSR1() { echo T; exit 7; }; f() { kill -USR1 $$ $$; echo f; }; f; echo after:$?"),
+		exits("T\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T; exit 7' USR1; f() { kill -USR1 $$ $$; echo f; }; f; echo after:$?"),
+		exits("T\nT\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap '{ echo T; exit 7; } always { echo A; }' USR1; f() { kill -USR1 $$ $$; echo f; }; \
+			 f; echo after:$?"
+		),
+		exits("T\nA\nT\nA\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo T; exit 7' USR1; f() { g() { kill -USR1 $$; echo g; }; g; echo f; }; f; echo \
+			 after:$?"
+		),
+		exits("T\n")
+	);
+	// The trap's forced return leaves `$?` at zsh's `trap_return`.
+	assert_eq!(
+		zsh("trap 'echo T:$?; exit 7' USR1; f() { kill -USR1 $$ $$; }; f"),
+		exits("T:0\nT:-2\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T:$?; g' USR1; g() { exit 7; }; f() { kill -USR1 $$ $$; }; f"),
+		exits("T:0\nT:-3\n")
+	);
+	// The depth counts from where `exit` ran, not from the last function
+	// that returned; a new `exit` starts again.
+	assert_eq!(
+		zsh("trap 'echo T:$?; g' USR1; h() { exit 7; }; g() { h; }; f() { kill -USR1 $$ $$; }; f"),
+		exits("T:0\nT:-4\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo T:$?; g' USR1; i() { exit 7; }; h() { i; }; g() { h; }; f() { kill -USR1 $$ \
+			 $$; }; f"
+		),
+		exits("T:0\nT:-5\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR2() { echo U2; exit 7; }; i=0; trap 'echo T:$?; case $((++i)) in 1) kill -USR2 \
+			 $$;; 2) exit 9;; esac' USR1; f(){ kill -USR1 $$ $$ $$; echo tail; }; f; echo after"
+		),
+		("T:0\nU2\nT:1\nT:-2\n".into(), String::new(), 9)
+	);
+}
+
+#[test]
+fn an_exit_in_a_function_trap_inside_a_function_is_an_error_until_it_returns() {
+	let exits = |s: &str| (s.to_owned(), String::new(), 7);
+	assert_eq!(
+		zsh(
+			"TRAPUSR2() { echo U2; exit 7; }; f() { kill -USR2 $$; echo function-tail; }; g() { f; \
+			 echo g-tail; }; g; echo after"
+		),
+		exits("U2\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR2() { echo U2; exit 7; }; trap 'echo U1:$?; kill -USR2 $$; echo trap-tail' USR1; \
+			 f() { kill -USR1 $$ $$; echo function-tail; }; f; echo after:$?"
+		),
+		exits("U1:0\nU2\nU1:1\nU2\nfunction-tail\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR2() { echo U2; exit 7; }; trap 'echo U1; h; echo trap-tail' USR1; h() { kill \
+			 -USR2 $$; echo h-tail; }; f() { kill -USR1 $$; echo function-tail; }; f; echo after:$?"
+		),
+		exits("U1\nU2\nfunction-tail\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPUSR2() { echo U2; exit 7; }; f() { eval 'kill -USR2 $$; echo eval-tail'; echo \
+			 function-tail; }; f; echo after:$?"
+		),
+		exits("U2\n")
+	);
+	// The error keeps a function's own EXIT trap from running.
+	assert_eq!(
+		zsh(
+			"trap 'echo GLOBAL:$?' EXIT; TRAPUSR1() { echo T; exit 7; }; f() { trap 'echo LOCAL:$?' \
+			 EXIT; kill -USR1 $$ $$; echo after:$?; }; f"
+		),
+		exits("T\nGLOBAL:7\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo GLOBAL:$?' EXIT; trap 'echo T; exit 7' USR1; f() { trap 'echo LOCAL:$?' \
+			 EXIT; kill -USR1 $$ $$; echo after:$?; }; f"
+		),
+		exits("T\nT\nLOCAL:0\nGLOBAL:7\n")
+	);
+}
+
+#[test]
+fn a_pending_exit_forces_only_the_trap_it_ran_in() {
+	let exits = |s: &str| (s.to_owned(), String::new(), 7);
+	let u2 = "TRAPUSR2() { echo U2; exit 7; }; ";
+	// A later trap that returns normally, or calls a function, or runs
+	// `eval`, is not the one the `exit` forced.
+	for hup in ["return 0", "false"] {
+		assert_eq!(
+			zsh(&format!(
+				"{u2}TRAPHUP() {{ echo H; {hup}; }}; i=0; trap 'echo U1; if (( ++i == 1 )); then kill \
+				 -USR2 $$; else kill -HUP $$; echo kept; fi' USR1; f() {{ kill -USR1 $$ $$; echo \
+				 function-tail; }}; f; echo after"
+			)),
+			exits("U1\nU2\nU1\nH\nkept\nfunction-tail\n")
+		);
+	}
+	assert_eq!(
+		zsh(&format!(
+			"{u2}i=0; trap 'echo U1; if (( ++i == 1 )); then kill -USR2 $$; else eval \"echo H\"; \
+			 echo kept; fi' USR1; f() {{ kill -USR1 $$ $$; echo function-tail; }}; f; echo after"
+		)),
+		exits("U1\nU2\nU1\nH\nkept\nfunction-tail\n")
+	);
+	// A function's return then ends that trap's text alone.
+	assert_eq!(
+		zsh(&format!(
+			"{u2}h() {{ echo H; }}; i=0; trap 'echo U1; if (( ++i == 1 )); then kill -USR2 $$; else \
+			 h; echo kept; fi' USR1; f() {{ kill -USR1 $$ $$; echo function-tail; }}; f; echo after"
+		)),
+		exits("U1\nU2\nU1\nH\nfunction-tail\n")
+	);
+	assert_eq!(
+		zsh(&format!(
+			"{u2}h() {{ echo H; }}; i=0; trap 'echo U1; if (( ++i == 1 )); then (kill -USR2 $$); \
+			 else h; echo kept; fi' USR1; f() {{ (kill -USR1 $$); (kill -USR1 $$); echo \
+			 function-tail; }}; f; echo after"
+		)),
+		exits("U1\nU2\nU1\nH\nfunction-tail\n")
+	);
+	// An `exit` in a `.` file does not force the trap the file runs in (zsh
+	// `source` makes `trap_state` inactive).
+	assert_eq!(
+		zsh(
+			"TRAPUSR1() { echo T; . =(print -r -- 'exit 7; echo no'); echo t-tail; }; f() { kill \
+			 -USR1 $$; echo f-tail; }; f; echo top"
+		),
+		exits("T\nf-tail\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo T:$?; . =(print -r -- \"exit 7; echo no\"); echo t-tail' USR1; f() { kill \
+			 -USR1 $$ $$; echo f-tail; }; f; echo top"
+		),
+		exits("T:0\nT:0\nf-tail\n")
+	);
+}
+
+#[test]
+fn eval_and_dot_end_the_error_but_not_the_pending_exit() {
+	let exits = |s: &str| (s.to_owned(), String::new(), 7);
+	let u2 = "TRAPUSR2() { echo U2; exit 7; }; ";
+	assert_eq!(
+		zsh(&format!(
+			"{u2}trap 'echo T:$?; eval \"kill -USR2 $$; echo eval-tail\"; echo trap-tail' USR1; f() \
+			 {{ kill -USR1 $$ $$; echo function-tail; }}; f; echo after"
+		)),
+		exits("T:0\nU2\nT:0\nU2\nfunction-tail\n")
+	);
+	assert_eq!(
+		zsh(&format!(
+			"{u2}trap 'echo T:$?; eval \"(kill -USR2 $$); echo eval-tail\"; echo trap-tail' USR1; \
+			 f() {{ (kill -USR1 $$); (kill -USR1 $$); echo function-tail; }}; f; echo after"
+		)),
+		exits("T:0\nU2\nT:0\nU2\nfunction-tail\n")
+	);
+	// `eval` returns the error flag, `.` 128 less `SOURCE_ERROR`.
+	assert_eq!(
+		zsh(&format!(
+			"{u2}f() {{ trap 'echo LOCAL:$?' EXIT; eval 'kill -USR2 $$; echo eval-tail'; echo \
+			 function-tail; }}; f; echo after:$?"
+		)),
+		exits("U2\nLOCAL:1\n")
+	);
+	assert_eq!(
+		zsh(&format!(
+			"{u2}f() {{ trap 'echo LOCAL:$?' EXIT; . =(print -r -- 'kill -USR2 $$; echo src-tail'); \
+			 echo function-tail; }}; f; echo after:$?"
+		)),
+		exits("U2\nLOCAL:126\n")
+	);
+	assert_eq!(
+		zsh(". =(print -r -- ': $((1/0)); echo no') 2>/dev/null; echo st:$?"),
+		out("st:126\n")
+	);
+	assert_eq!(
+		zsh(
+			"f() { . =(print -r -- ': $((1/0)); echo no') 2>/dev/null; echo st:$?; }; f; echo \
+			 after:$?"
+		),
+		out("st:126\nafter:0\n")
+	);
+}
+
+#[test]
+fn a_function_traps_exit_ends_the_trap_before_the_callers_always_lists() {
+	let exits = |s: &str| (s.to_owned(), String::new(), 7);
+	let u2 = "TRAPUSR2() { echo U2; exit 7; }; ";
+	let always = "always { echo ALWAYS:$?:$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0; }";
+	// The error the forced return sets reaches the caller's always-list:
+	// `$?` is `kill`'s, or the trap's after a signal from another process.
+	assert_eq!(
+		zsh(&format!(
+			"{u2}f() {{ {{ kill -USR2 $$; echo try-tail; }} {always}; echo function-tail; }}; f; \
+			 echo after"
+		)),
+		exits("U2\nALWAYS:0:1\n")
+	);
+	assert_eq!(
+		zsh(&format!(
+			"{u2}f() {{ {{ (kill -USR2 $$); echo try-tail; }} {always}; echo function-tail; }}; f; \
+			 echo after"
+		)),
+		exits("U2\nALWAYS:-2:1\n")
+	);
+	// With no function left the shell exits at once.
+	assert_eq!(
+		zsh(&format!("{u2}{{ kill -USR2 $$; echo try-tail; }} {always}; echo after")),
+		exits("U2\n")
+	);
+	assert_eq!(
+		zsh(&format!("{u2}{{ (kill -USR2 $$); echo try-tail; }} {always}; echo after")),
+		exits("U2\n")
+	);
+	// A function's always-lists and EXIT trap run as it returns, before its
+	// caller's always-list.
+	assert_eq!(
+		zsh(
+			"f() { { g; echo ft; } always { echo FA; }; }; g() { trap 'echo GX' EXIT; { exit 7; } \
+			 always { echo GA; }; }; f"
+		),
+		exits("GA\nGX\nFA\n")
+	);
+	// A function an always-list calls meanwhile runs to its end; the
+	// always-list then returns too (zsh `exit_level` stays where `exit` ran).
+	assert_eq!(
+		zsh(
+			"f() { { h; } always { g; echo after-g; }; }; h() { exit 7; }; g() { echo G; }; f; echo \
+			 top"
+		),
+		exits("G\n")
+	);
+	// The always-lists below the last function do not run.
+	assert_eq!(
+		zsh(
+			"TRAPZERR() { echo Z:$?; exit 7; }; f() { false; echo f-tail; }; { f; } always { echo \
+			 A:$?:$TRY_BLOCK_ERROR; }; echo after"
+		),
+		exits("Z:1\n")
+	);
+}
+
+#[test]
+fn an_exit_in_any_function_trap_is_the_traps_forced_return() {
+	let exits = |s: &str| (s.to_owned(), String::new(), 7);
+	assert_eq!(zsh("TRAPZERR() { echo Z; exit 7; }; false; echo after"), exits("Z\n"));
+	assert_eq!(
+		zsh("TRAPZERR() { echo Z; exit 7; }; f() { false; echo f-tail; }; f; echo after"),
+		exits("Z\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPZERR() { echo Z; exit 7; }; f() { g() { false; echo g-tail; }; g; echo f-tail; }; \
+			 f; echo after"
+		),
+		exits("Z\n")
+	);
+	assert_eq!(
+		zsh("TRAPZERR() { echo Z; g; }; g() { exit 7; }; f() { false; echo f-tail; }; f; echo after"),
+		exits("Z\n")
+	);
+	assert_eq!(
+		zsh("TRAPZERR() { echo Z; exit 7; }; f() { eval false; echo f-tail:$?; }; f; echo after"),
+		exits("Z\n")
+	);
+	// The function's own EXIT trap does not run; the forced return leaves
+	// `$?` -2 for the always-list.
+	assert_eq!(
+		zsh(
+			"TRAPZERR() { echo Z:$?; exit 7; }; trap 'echo X:$?' EXIT; f() { trap 'echo L:$?' EXIT; \
+			 false; echo f-tail; }; f; echo after"
+		),
+		exits("Z:1\nX:7\n")
+	);
+	assert_eq!(
+		zsh(
+			"TRAPZERR() { echo Z; exit 7; }; f() { { false; echo t; } always { echo A:$?; }; echo \
+			 f-tail; }; f; echo after"
+		),
+		exits("Z\nA:-2\n")
+	);
+	assert_eq!(
+		zsh("TRAPDEBUG() { echo D; exit 7; }; f() { echo f1; }; f; echo after"),
+		exits("D\n")
+	);
+	// The same in a signal trap that `kill` runs.
+	assert_eq!(
+		zsh("TRAPUSR1(){ exit 7; }; f(){ kill -USR1 $$; print after; }; f; print top"),
+		exits("")
+	);
+	assert_eq!(
+		zsh(
+			"g(){ exit 7; }; TRAPUSR1(){ g; print tno; }; f(){ kill -USR1 $$; print after; }; f; \
+			 print top"
+		),
+		exits("")
+	);
+	assert_eq!(zsh("TRAPUSR1(){ exit 7; }; kill -USR1 $$; print top"), exits(""));
+	assert_eq!(
+		zsh("TRAPUSR1(){ print T; }; f(){ { exit 7; } always { kill -USR1 $$; print A:$?; }; }; f"),
+		exits("T\nA:0\n")
+	);
+	assert_eq!(
+		zsh("f(){ trap 'exit 7; print no' USR1; kill -USR1 $$; print after; }; f; print top"),
+		exits("")
+	);
+}
+
+#[test]
+fn a_return_no_trap_forced_ends_the_trap_alone() {
+	assert_eq!(
+		zsh(
+			"trap 'echo U1; kill -USR2 $$; echo inside' USR1; trap 'echo U2; return 4' USR2; f() { \
+			 kill -USR1 $$ $$; echo function; }; f; echo after:$?"
+		),
+		out("U1\nU2\nU1\nU2\nfunction\nafter:0\n")
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo U1; kill -USR2 $$; echo inside' USR1; trap 'echo U2; return 4' USR2; f() { \
+			 kill -USR1 $$ nosuch; echo function:$?; }; f; echo after:$?"
+		),
+		("U1\nU2\nfunction:1\nafter:0\n".into(), "f:kill: illegal pid: nosuch\n".into(), 0)
+	);
+	assert_eq!(
+		zsh(
+			"trap 'echo U2; return 4' USR2; TRAPUSR1() { kill -USR2 $$; echo inside; }; f() { kill \
+			 -USR1 $$ $$; echo function; }; f; echo after:$?"
+		),
+		out("U2\nU2\nfunction\nafter:0\n")
+	);
+	// A trap the signal of a subshell's `kill` runs.
+	assert_eq!(
+		zsh(
+			"trap 'echo U1; kill -USR2 $$; echo inside' USR1; trap 'echo U2; return 4' USR2; f() { \
+			 (kill -USR1 $$); echo function:$?; }; f; echo after:$?"
+		),
+		out("U1\nU2\nfunction:0\nafter:0\n")
+	);
+}
+
+#[test]
+fn a_bare_return_under_posix_traps_ends_the_trap_alone() {
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T; false; return; echo trap-tail' USR1; f() { kill -USR1 \
+			 $$ $$; echo function; }; f; echo after:$?"
+		),
+		out("T\nT\nfunction\nafter:0\n")
+	);
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T:$?; false; return; echo tail' USR1; f() { true; kill \
+			 -USR1 $$; echo function:$?; }; f; echo after:$?"
+		),
+		out("T:0\nfunction:0\nafter:0\n")
+	);
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; TRAPUSR1() { echo T; false; return; }; f() { kill -USR1 $$ $$; echo \
+			 function; }; f; echo after:$?"
+		),
+		out("T\nT\nfunction\nafter:0\n")
+	);
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T; false; return; echo trap-tail' USR1; f() { (kill \
+			 -USR1 $$); echo function; }; f; echo after:$?"
+		),
+		out("T\nfunction\nafter:0\n")
+	);
+	// A return with a status is forced; outside a function one leaves.
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T; return 5; echo tail' USR1; f() { kill -USR1 $$ $$; \
+			 echo function; }; f; echo after:$?"
+		),
+		out("T\nT\nafter:0\n")
+	);
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T; false; return; echo tail' USR1; kill -USR1 $$; echo \
+			 after:$?"
+		),
+		("T\n".into(), String::new(), 1)
+	);
+	// `--` is the option break: `return --` is bare, `return -- 1` is not.
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T; false; return --' USR1; f() { kill -USR1 $$; echo \
+			 function; }; f"
+		),
+		out("T\nfunction\n")
+	);
+	assert_eq!(
+		zsh(
+			"setopt POSIX_TRAPS; trap 'echo T; false; return -- 1' USR1; f() { kill -USR1 $$; echo \
+			 function; }; f"
+		),
+		out("T\n")
+	);
+}
+
+#[test]
+fn a_trap_an_earlier_one_removed_does_not_run() {
+	assert_eq!(
+		zsh("trap 'echo T:$?; trap - USR1' USR1; false; kill -USR1 $$ $$; echo after:$?"),
+		out("T:1\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T:$?; trap - TERM' TERM; false; kill -TERM $$ $$; echo after:$?"),
+		out("T:1\nafter:0\n")
+	);
+	assert_eq!(
+		zsh("trap 'echo T:$?; trap \"\" USR1' USR1; false; kill -USR1 $$ $$; echo after:$?"),
+		out("T:1\nafter:0\n")
+	);
+}
+
+#[test]
+fn a_signal_sent_in_its_own_trap_runs_the_trap_after_it() {
+	assert_eq!(
+		zsh(
+			"x=; trap 'echo T:$?; if [[ -z $x ]]; then x=1; kill -USR1 $$; echo in:$?; fi' USR1; \
+			 false; kill -USR1 $$; echo after:$?"
+		),
+		out("T:1\nin:0\nT:1\nafter:0\n")
+	);
+}
+
+#[test]
+fn a_chld_the_shell_sends_itself_runs_no_trap() {
+	assert_eq!(zsh("trap 'echo c' CHLD; kill -CHLD $$; echo after:$?"), out("after:0\n"));
+}
+
+/// An interactive zsh reading `input` (`zsh -f -i < input`): its stdout and
+/// its status when the input ends.
+fn interactive(input: &str) -> (String, i32) {
+	let init =
+		ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), interactive: true, ..skeleton_init(&[]) };
+	let mut rig = Rig::new(FakeHost::new().with_stdin(input.as_bytes()), init);
+	let status =
+		rig.run(Script { origin: Origin::Stdin, ..Script::command(Vec::new()) }, Fault::None);
+	(String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(), status)
+}
+
+#[test]
+fn at_the_interactive_command_line_the_traps_end_as_in_a_function() {
+	// The trap's forced return ends the line once `kill` is done, with
+	// `kill`'s status.
+	assert_eq!(
+		interactive(
+			"trap 'echo T; return 4; echo tail' USR1\nkill -USR1 $$; echo after:$?\necho next:$?\n"
+		),
+		("T\nnext:0\n".into(), 0)
+	);
+	// The return `kill` then makes ends only the trap it ran in.
+	assert_eq!(
+		interactive(
+			"trap 'echo U1; kill -USR2 $$; echo inside' USR1; trap 'echo U2; return 4' USR2\nkill \
+			 -USR1 $$; echo after:$?\necho next:$?\n"
+		),
+		("U1\nU2\nafter:0\nnext:0\n".into(), 0)
+	);
+	// So does a bare return under POSIX_TRAPS.
+	assert_eq!(
+		interactive(
+			"setopt POSIX_TRAPS; trap 'echo T; false; return; echo tail' USR1\nkill -USR1 $$; echo \
+			 after:$?\necho next:$?\n"
+		),
+		("T\nafter:0\nnext:0\n".into(), 0)
+	);
+}
