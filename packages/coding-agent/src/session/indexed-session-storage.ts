@@ -3091,8 +3091,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		const pinOwner = options?.pinOwner;
 		const digest = payloadDigest("move", src, dst, noReplace);
 		// A retry answers its request's outcome before the ENOENT and EEXIST preflights (CHAIN9 section 6).
-		if (options?.retry && this.#takesReceipts)
-			return this.#answerRetry(this.#retried(options.retry, "move", [src, dst], digest));
+		if (options?.retry && this.#takesReceipts) {
+			const retried = this.#retried(options.retry, "move", [src, dst], digest);
+			if (retried.state !== "void") return this.#answerRetry(retried);
+		}
 		// Its tokens, the source's and the destination's (an empty slot too), are taken when the call is queued
 		// (CHAIN9 section 7; r6 section 13, 14:07Z).
 		const tokens = this.#takeTokens("move", [src, dst], pinOwner);
