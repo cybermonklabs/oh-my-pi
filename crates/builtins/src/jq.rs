@@ -251,7 +251,7 @@ mod cli {
 	fn json(text: &OsString, held: &mut usize, limit: usize) -> Result<Val, Refused> {
 		let text = text.to_string_lossy();
 		let room = limit.saturating_sub(*held);
-		held::check_limit(read::json_cost(text.as_bytes()), room)
+		held::check_limit(0, room)
 			.map_err(|_| Refused::TooLong(TooLong { limit }))?;
 		let value = jaq_json::read::parse_single(text.as_bytes()).map_err(|_| Refused::Invalid)?;
 		bind(held, read::bound_size(&value, limit), limit).map_err(Refused::TooLong)?;
