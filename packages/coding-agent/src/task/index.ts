@@ -43,8 +43,9 @@ import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
-import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { AsyncJobError, type AsyncJobManagerApi, type AsyncJobRunContext, type AsyncJobRunResult } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
+import { RetainedArtifactsSlot } from "../async/retained-artifacts";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
@@ -70,7 +71,8 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "./structured-subagent";
-import { type SpawnPermit, SpawnRun } from "./spawn-run";
+import { observeOptionalStep, runOptionalStep, settlementOf, warnOptionalStep } from "./optional-step";
+import { type SpawnPermit, SpawnRun, type SpawnRunOwner } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
@@ -672,6 +674,99 @@ export function composeSpawnAdvisory(args: {
 	);
 }
 
+/**
+ * What one task call holds from adopting its runs until it returns: the runs no owner holds yet, which the call stops
+ * when it ends; the background jobs it started, which it names even when it fails; and each item that got neither a
+ * job nor an owner, which a failed call names beside the jobs.
+ */
+interface TaskCallLedger {
+	unowned: Set<SpawnRun>;
+	started: Array<{ agentId: string; jobId: string }>;
+	/** One line per item the call did not start or stopped, with the reason. */
+	dropped: string[];
+}
+
+/** The job manager refused a spawn's job, or its registration could not be built: no job exists to own the run. */
+class TaskRegistrationRejected extends Error {}
+
+/**
+ * The text of a thrown value without the "Error: " prefix `errorText` keeps. Never throws: the catches that use it
+ * must still discard the runs and name the jobs.
+ */
+function thrownMessage(error: unknown): string {
+	try {
+		if (error instanceof Error) return `${error.message}`;
+	} catch {
+		// A throwing `message` getter, or a proxy whose prototype lookup throws: take the text that never throws.
+	}
+	return errorText(error);
+}
+
+/** `value instanceof type`, and false where the check itself throws (a revoked proxy as the thrown value). */
+function isInstanceOf<T>(value: unknown, type: abstract new (...args: never[]) => T): value is T {
+	try {
+		return value instanceof type;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Give `run` to its inline owner. Attaching replays the run's last report to the owner; when that report throws, the
+ * owner fails without the run, so stop the run rather than let it go on with no owner.
+ */
+function attachOrDiscard(run: SpawnRun, owner: Parameters<SpawnRun["attach"]>[0]): void {
+	try {
+		run.attach(owner);
+	} catch (error) {
+		run.discard("the run's owner failed on its last report");
+		throw error;
+	}
+}
+
+/** The run's agent id for the call's account of it. Never throws: a run whose identity cannot be read is named so. */
+function runName(run: SpawnRun): string {
+	try {
+		return run.identity.agentId ?? "(unnamed)";
+	} catch {
+		return "(unreadable)";
+	}
+}
+
+/**
+ * Send `update` to the call's `onUpdate`. A synchronous throw reaches the caller as before (the agent loop's hook
+ * failed the call); a rejected promise the callback returns, or one whose `then` or `constructor` cannot be read, is
+ * logged, never left unhandled.
+ */
+function sendUpdate(
+	onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined,
+	update: AgentToolResult<TaskToolDetails>,
+): void {
+	observeOptionalStep("a task call's progress update", onUpdate?.(update));
+}
+
+/** A background spawn's registered job: its id, and its settle hooks, bound at registration so nothing looks it up. */
+interface RegisteredSpawnJob {
+	readonly jobId: string;
+	readonly whenSettled: (step: string, hook: () => void) => void;
+}
+
+/**
+ * Name what a failed call already did: the background jobs it started, which run on and report when done (a caller
+ * that saw only the failure would start the same work again), and the items it did not start or stopped.
+ */
+function callFailure(error: unknown, ledger: TaskCallLedger): unknown {
+	const { started, dropped } = ledger;
+	if (started.length === 0 && dropped.length === 0) return error;
+	const lines = [thrownMessage(error)];
+	if (started.length > 0) {
+		const jobs = started.map(job => `\`${job.agentId}\` (job \`${job.jobId}\`)`).join(", ");
+		lines.push(`Background jobs this call started run on and report when done: ${jobs}.`);
+	}
+	if (dropped.length > 0) lines.push(`Items this call did not start or stopped: ${dropped.join("; ")}.`);
+	return new Error(lines.join("\n"), { cause: error });
+}
+
 /** Sentinel for async jobs whose subagent finished with a failing result; progress is already updated. */
 class TaskJobError extends AsyncJobError {}
 
@@ -754,6 +849,471 @@ function asyncCallState(
 		if (status === "failed" || status === "aborted") failed = true;
 	}
 	return failed ? "failed" : "completed";
+}
+
+/** A spawn as {@link TaskBatchDetails} reads it: its call index, its agent id and whether it runs inline. */
+interface BatchSpawn {
+	readonly index: number;
+	readonly agentId: string;
+	readonly blocking: boolean;
+}
+
+/**
+ * What a task call's background jobs report: its progress rows, the merged results of its inline spawns, its started
+ * job ids and each spawned agent's latest later-turn report. Each job row of the call keeps this object, through its
+ * progress reports and its widget, until the row is evicted; the tool keeps it through each spawned agent's
+ * later-turn sink while the registry knows the agent; and each inline run keeps it through its progress sink for as
+ * long as the run lives, which a kept-alive agent's session can make the session's lifetime. So it holds data only
+ * and reaches no run. The call's own scope lists every spawn with its run: a row or a sink that closed over that scope
+ * kept the whole finished batch alive, its subagents' tool output included, for as long as any one of them was held.
+ */
+class TaskBatchDetails {
+	/** One progress record per spawn, in call order; a background job updates its own record in place. */
+	readonly progress: AgentProgress[];
+	/** The started background jobs, in start order. */
+	readonly jobIds: string[] = [];
+	readonly results: SingleResult[] = [];
+	usage: Usage | undefined;
+	outputPaths: string[] | undefined;
+	projectAgentsDir: string | null = null;
+	primaryJobId: string;
+	readonly #spawns: readonly BatchSpawn[];
+	/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per read. */
+	readonly #wakeRuns = new Map<string, WakeJobUpdate>();
+	readonly #startedAt: number;
+
+	constructor(spawns: readonly (BatchSpawn & { progress: AgentProgress })[], primaryJobId: string, startedAt: number) {
+		this.progress = spawns.map(spawn => spawn.progress);
+		this.#spawns = spawns.map(({ index, agentId, blocking }) => ({ index, agentId, blocking }));
+		this.primaryJobId = primaryJobId;
+		this.#startedAt = startedAt;
+	}
+
+	/** The call's details now, reported for `jobId` (the first started job by default). */
+	read(jobId = this.primaryJobId): TaskToolDetails {
+		const progress = this.progress.map((row, index) => {
+			const wake = this.#wakeRuns.get(this.#spawns[index].agentId);
+			return wake ? { ...wake.progress, status: wake.state } : { ...row };
+		});
+		return {
+			projectAgentsDir: this.projectAgentsDir,
+			results: [...this.results],
+			totalDurationMs: Date.now() - this.#startedAt,
+			usage: this.usage,
+			outputPaths: this.outputPaths,
+			progress,
+			async: {
+				state: asyncCallState(this.#spawns, progress),
+				jobId,
+				...(this.jobIds.length > 1 ? { jobIds: [...this.jobIds] } : {}),
+				type: "task",
+			},
+		};
+	}
+
+	/**
+	 * A sink for `agentId`'s later-turn jobs: it keeps the agent's latest report and sends the call's details to
+	 * `onUpdate`. Made here, it closes over this object and `onUpdate` alone, not over the call.
+	 */
+	wakeSink(
+		agentId: string,
+		onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined,
+	): (update: WakeJobUpdate) => void {
+		return update => {
+			this.#wakeRuns.set(agentId, update);
+			sendUpdate(onUpdate, { content: [{ type: "text", text: update.text }], details: this.read(update.jobId) });
+		};
+	}
+
+	/**
+	 * A progress sink for the inline spawns: it replaces the record of the spawn at call index `index` and sends the
+	 * call's details to `onUpdate`. Made here, it closes over this object, `label` and `onUpdate` alone, not over the
+	 * call.
+	 */
+	inlineProgress(
+		label: string,
+		onUpdate: AgentToolUpdateCallback<TaskToolDetails>,
+	): (index: number, progress: AgentProgress) => void {
+		return (index, progress) => {
+			const position = this.#spawns.findIndex(spawn => spawn.index === index);
+			if (position >= 0) this.progress[position] = { ...progress, index };
+			const text = `Running ${label} inline...`;
+			sendUpdate(onUpdate, { content: [{ type: "text", text }], details: this.read() });
+		};
+	}
+}
+
+/**
+ * The progress sink an inline run of a task call keeps: it passes the run's own progress record to `onItemProgress`
+ * under `index`. A run keeps its sink after it settles, and a kept-alive agent's session can keep the run, so the sink
+ * is made here and not in `#runSyncSpawns`, whose scope lists every inline spawn of the call with its run.
+ */
+function inlineRunSink(
+	index: number,
+	onItemProgress: (index: number, progress: AgentProgress) => void,
+): AgentToolUpdateCallback<TaskToolDetails> {
+	return update => {
+		const progress = update.details?.progress?.[0];
+		if (progress) onItemProgress(index, progress);
+	};
+}
+
+/**
+ * The progress reporter of a task call whose spawns all run inline: it keeps each spawn's latest progress record and
+ * sends them all to `onUpdate`. Each inline run keeps it through its sink, so it is made here and not in
+ * `#executeSyncFanout`, whose scope lists every spawn of the call with its run.
+ */
+function syncFanoutProgress(
+	count: number,
+	startTime: number,
+	onUpdate: AgentToolUpdateCallback<TaskToolDetails>,
+): (index: number, progress: AgentProgress) => void {
+	const latestProgress = new Map<number, AgentProgress>();
+	return (index, progress) => {
+		latestProgress.set(index, { ...progress, index });
+		sendUpdate(onUpdate, {
+			content: [{ type: "text", text: `Running ${count} agents...` }],
+			details: {
+				projectAgentsDir: null,
+				results: [],
+				totalDurationMs: Date.now() - startTime,
+				progress: Array.from(latestProgress.entries())
+					.sort((a, b) => a[0] - b[0])
+					.map(([, latest]) => latest),
+			},
+		});
+	};
+}
+
+/** Longest wait for a background task's follow-up hint; without it the job delivers its result with no hint. */
+const FOLLOW_UP_HINT_MS = 5_000;
+
+/**
+ * The follow-up hint of one background task: optional text appended to its result. `requireAgent` gives none when
+ * the registry does not know the agent (a run that failed before it registered). Never rejects.
+ */
+type FollowUpHint = (aborted: boolean, requireAgent: boolean) => Promise<string>;
+
+/** A background task job's outcome, read once from its run as the run settles. */
+type SpawnJobOutcome =
+	| {
+			readonly kind: "result";
+			readonly failed: boolean;
+			readonly aborted: boolean;
+			readonly text: string;
+			readonly structured?: AsyncJobRunResult["structured"];
+	  }
+	/** The run stopped before its body ran: its owner aborted it while it waited for a slot, or before its body. */
+	| { readonly kind: "not-started" }
+	| { readonly kind: "error"; readonly message: string };
+
+/**
+ * One background task job's hold on its run, from the registration until the job row goes: the run's outcome, read
+ * once as the run settles; the job's abort, bound to the run; the reporter the job's body brings; and the slot the
+ * run's retained artifacts go to. The row keeps it, so it holds this one spawn's run, data and callbacks only.
+ *
+ * The outcome comes from the run alone. Progress reports, the marking of the row as running, the call's updates and
+ * the follow-up hint are optional steps: each runs on its own through {@link runOptionalStep}, and none is awaited
+ * before the job's result but the hint, which is bounded.
+ */
+class SpawnJob {
+	/** Bound to the job's row at registration; the run deposits what it retains here. */
+	readonly artifacts = new RetainedArtifactsSlot();
+	readonly #abort = new AbortController();
+	readonly #run: SpawnRun;
+	readonly #agentId: string;
+	readonly #progress: AgentProgress;
+	readonly #batch: TaskBatchDetails;
+	readonly #hint: FollowUpHint;
+	readonly #createdAt = Date.now();
+	/** Observed from construction, so the run's settling is seen even if the job's body never runs. Never rejects. */
+	readonly #outcome: Promise<SpawnJobOutcome>;
+	#report: AsyncJobRunContext["reportProgress"] | undefined;
+	#bodyRan = false;
+	/** Set once the job's row settled; hooks added later run at once. */
+	#rowSettled = false;
+	readonly #settleHooks: Array<{ step: string; hook: () => void }> = [];
+	/** A report is in flight (a worker's request to main); {@link #pendingReport} waits behind it. */
+	#reporting = false;
+	#pendingReport: (() => string) | undefined;
+	/** Set once the outcome is read: a late "running" step must not follow the final report. */
+	#ended = false;
+
+	constructor(run: SpawnRun, agentId: string, progress: AgentProgress, batch: TaskBatchDetails, hint: FollowUpHint) {
+		this.#run = run;
+		this.#agentId = agentId;
+		this.#progress = progress;
+		this.#batch = batch;
+		this.#hint = hint;
+		this.#outcome = run.result.then(
+			result => this.#readResult(result),
+			error => this.#readFailure(error),
+		);
+	}
+
+	/** Give the run to this job, which registered. Never throws: whatever this step meets, the job owns the run. */
+	adopt(): void {
+		runOptionalStep("attaching a background task's run to its job", () => this.#run.attach(this.#owner()), {
+			agentId: this.#agentId,
+		});
+	}
+
+	/**
+	 * The job's row settled; the manager calls this through the registration's `onSettled`, so no lookup of the row
+	 * can lose it. A body that never ran (main never called it) cannot stop the run, so stop it here. Then the settle
+	 * hooks run, each on its own.
+	 */
+	settled(): void {
+		if (this.#rowSettled) return;
+		this.#rowSettled = true;
+		if (!this.#bodyRan) {
+			runOptionalStep(
+				"stopping the run of a background task job that settled before its body ran",
+				() => this.#abort.abort(new Error("the background job settled before its body ran")),
+				{ agentId: this.#agentId },
+			);
+		}
+		for (const { step, hook } of this.#settleHooks.splice(0)) runOptionalStep(step, hook, { agentId: this.#agentId });
+	}
+
+	/** Run `hook` once the job's row settles, or now if it has. A hook that throws is logged as `step`. */
+	whenSettled(step: string, hook: () => void): void {
+		if (this.#rowSettled) runOptionalStep(step, hook, { agentId: this.#agentId });
+		else this.#settleHooks.push({ step, hook });
+	}
+
+	/** The job's body: binds the job's cancel and reporter to the run, then returns the run's outcome. */
+	async run(context: AsyncJobRunContext, queuedText: () => string): Promise<string | AsyncJobRunResult> {
+		this.#bodyRan = true;
+		const { signal, reportProgress, markRunning } = context;
+		this.#report = reportProgress;
+		const cancel = () => this.#abort.abort(signal.reason);
+		if (signal.aborted) cancel();
+		else signal.addEventListener("abort", cancel, { once: true });
+		try {
+			// Without the text, a run behind the cap reads as started and shows no progress until a slot frees.
+			if (this.#run.waitingForSlot) this.report(queuedText);
+			const running = () => {
+				if (this.#ended) return;
+				runOptionalStep("marking a background task running", markRunning, { agentId: this.#agentId });
+				this.#progress.status = "running";
+				this.report(() => `Running background task ${this.#agentId}...`);
+			};
+			observeOptionalStep(
+				"reporting a background task running",
+				this.#run.started.then(running, () => {}),
+			);
+			return await this.#finish(await this.#outcome);
+		} finally {
+			signal.removeEventListener("abort", cancel);
+		}
+	}
+
+	/**
+	 * Send the job's progress with the call's details. Optional: a failure is logged. At most one report is in flight:
+	 * while one is pending (on a worker, a request to main), the newest later report waits and replaces older ones.
+	 * The job's `last` report goes at once, so a report that never answers cannot hold back the job's final state.
+	 */
+	report(text: () => string, last = false): void {
+		if (!this.#report) return;
+		if (last) this.#pendingReport = undefined;
+		else if (this.#reporting) {
+			this.#pendingReport = text;
+			return;
+		}
+		this.#sendReport(text);
+	}
+
+	#sendReport(text: () => string): void {
+		const report = this.#report;
+		if (!report) return;
+		let sent: unknown;
+		runOptionalStep(
+			"a background task's progress report",
+			() => {
+				sent = report(text(), this.#batch.read() as unknown as Record<string, unknown>);
+				return sent;
+			},
+			{ agentId: this.#agentId },
+		);
+		if (sent === null || (typeof sent !== "object" && typeof sent !== "function")) return;
+		this.#reporting = true;
+		const next = (): void => {
+			this.#reporting = false;
+			const pending = this.#pendingReport;
+			this.#pendingReport = undefined;
+			if (pending) this.#sendReport(pending);
+		};
+		// A promise of our own that never throws here: a hostile `sent` (a `then` or `constructor` getter that
+		// throws) only settles it, and nothing here throws into the job's outcome.
+		void settlementOf(sent).then(next, next);
+	}
+
+	/** The run's owner: the job's abort, the job's progress, and the job's artifact slot. None of them throws. */
+	#owner(): SpawnRunOwner {
+		return {
+			signal: this.#abort.signal,
+			onUpdate: update => {
+				runOptionalStep("forwarding a background task's progress", () => this.#forward(update), {
+					agentId: this.#agentId,
+				});
+			},
+			onArtifactsRetained: cleanup => this.artifacts.deposit(cleanup),
+		};
+	}
+
+	/** Copy the live metrics of the run's progress, then report it. */
+	#forward(update: AgentToolResult<TaskToolDetails>): void {
+		const progress = this.#progress;
+		const nextProgress = update.details?.progress?.[0];
+		if (nextProgress) {
+			// The job body owns status and identity (id/index/agent);
+			// copy only the live metrics the subagent streams so the
+			// polling row reflects the resolved model, reasoning level,
+			// and running counters without reverting the "running"
+			// status back to the subagent's initial "pending" snapshot.
+			progress.description = nextProgress.description ?? progress.description;
+			progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
+			progress.resolvedModel = nextProgress.resolvedModel;
+			progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
+			progress.resolvedThinkingLevel = nextProgress.resolvedThinkingLevel;
+			progress.resolvedModelIsFallback = nextProgress.resolvedModel
+				? nextProgress.resolvedModelIsFallback
+				: undefined;
+			progress.advisor = nextProgress.advisor ?? progress.advisor;
+			progress.completionPercent = nextProgress.completionPercent ?? progress.completionPercent;
+			progress.stage = nextProgress.stage ?? progress.stage;
+			progress.watch = nextProgress.watch ?? progress.watch;
+			progress.resolvedModelRoute = nextProgress.resolvedModelRoute ?? progress.resolvedModelRoute;
+			progress.tokens = nextProgress.tokens;
+			progress.requests = nextProgress.requests;
+			progress.contextTokens = nextProgress.contextTokens;
+			progress.contextWindow = nextProgress.contextWindow;
+			progress.cost = nextProgress.cost;
+			progress.toolCount = nextProgress.toolCount;
+			progress.currentTool = nextProgress.currentTool;
+			progress.currentToolArgs = nextProgress.currentToolArgs;
+			progress.currentToolArgsKey = nextProgress.currentToolArgsKey;
+			progress.currentToolIntent = nextProgress.currentToolIntent;
+			progress.currentToolStartMs = nextProgress.currentToolStartMs;
+			progress.lastIntent = nextProgress.lastIntent;
+			progress.recentTools = nextProgress.recentTools.slice();
+			progress.recentOutput = nextProgress.recentOutput.slice();
+			progress.retryState = nextProgress.retryState;
+			progress.retryFailure = nextProgress.retryFailure;
+		}
+		const text =
+			update.content.find(part => part.type === "text")?.text ?? `Running background task ${this.#agentId}...`;
+		this.report(() => text);
+	}
+
+	/** The outcome of a run that returned its payload. Never throws. */
+	#readResult(result: AgentToolResult<TaskToolDetails>): SpawnJobOutcome {
+		this.#ended = true;
+		let outcome: SpawnJobOutcome;
+		try {
+			const singleResult = result.details?.results[0];
+			// A missing result means the sync path failed at the tool level
+			// (results: []) — treat it as a failure, not success. A runner
+			// error on a zero exit (changes captured but not landed, or a
+			// retained workspace) is a failure too: the work needs manual
+			// recovery, which a "completed" job would hide. Mirrors the sync
+			// path's status derivation. `isError` marks a child that finished
+			// before a later step (isolation merge, nested patch apply) threw.
+			const failed =
+				result.isError === true ||
+				!singleResult ||
+				(singleResult.aborted ?? false) ||
+				singleResult.exitCode !== 0 ||
+				singleResult.error !== undefined;
+			outcome = {
+				kind: "result",
+				failed,
+				aborted: singleResult?.aborted === true,
+				text: result.content.find(part => part.type === "text")?.text ?? "(no output)",
+				structured: singleResult?.structuredOutput,
+			};
+		} catch (error) {
+			// The run returned: it started, whatever its signal says now.
+			return this.#failed({ kind: "error", message: `the run's result could not be read: ${thrownMessage(error)}` });
+		}
+		runOptionalStep("recording a background task's result", () => this.#recordResult(result, outcome), {
+			agentId: this.#agentId,
+		});
+		return outcome;
+	}
+
+	/** The outcome of a run whose result rejected: stopped before its body ran, or failed. Never throws. */
+	#readFailure(error: unknown): SpawnJobOutcome {
+		// Stopped before its body ran (while it waited for a slot, or discarded first): nothing started. A body that
+		// ran and then failed, stopped or not, reports its own error.
+		const notStarted = this.#run.aborted && !this.#run.bodyStarted;
+		return this.#failed(notStarted ? { kind: "not-started" } : { kind: "error", message: thrownMessage(error) });
+	}
+
+	/** Record a run that gave no result to deliver, then return its outcome. Never throws. */
+	#failed(outcome: Exclude<SpawnJobOutcome, { kind: "result" }>): SpawnJobOutcome {
+		this.#ended = true;
+		runOptionalStep("recording a background task's result", () => {
+			this.#progress.status = outcome.kind === "not-started" ? "aborted" : "failed";
+			if (outcome.kind === "error") this.#progress.durationMs = Math.max(0, Date.now() - this.#createdAt);
+		});
+		return outcome;
+	}
+
+	/** Copy the run's final figures to the job's progress row. */
+	#recordResult(result: AgentToolResult<TaskToolDetails>, outcome: SpawnJobOutcome): void {
+		const progress = this.#progress;
+		const singleResult = result.details?.results[0];
+		const failed = outcome.kind === "result" && outcome.failed;
+		progress.status = singleResult?.aborted ? "aborted" : failed ? "failed" : "completed";
+		progress.durationMs = singleResult?.durationMs ?? Math.max(0, Date.now() - this.#createdAt);
+		progress.tokens = singleResult?.tokens ?? 0;
+		progress.requests = singleResult?.requests ?? 0;
+		progress.contextTokens = singleResult?.contextTokens;
+		progress.contextWindow = singleResult?.contextWindow;
+		progress.cost = singleResult?.usage?.cost.total ?? 0;
+		progress.extractedToolData = singleResult?.extractedToolData;
+		progress.retryFailure = singleResult?.retryFailure;
+		progress.retryState = undefined;
+		progress.description = singleResult?.description ?? progress.description;
+		progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
+		progress.advisor = singleResult?.advisor ?? progress.advisor;
+		progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
+		if (singleResult?.resolvedModel) {
+			progress.resolvedModel = singleResult.resolvedModel;
+			progress.resolvedModelIdentity = singleResult.resolvedModelIdentity;
+			progress.resolvedThinkingLevel = singleResult.resolvedThinkingLevel;
+			progress.resolvedModelIsFallback = singleResult.resolvedModelIsFallback;
+		} else {
+			delete progress.resolvedModel;
+			delete progress.resolvedModelIdentity;
+			delete progress.resolvedThinkingLevel;
+			delete progress.resolvedModelIsFallback;
+		}
+	}
+
+	/** Report the outcome, then return it as the job's result or throw it as the job's failure. */
+	async #finish(outcome: SpawnJobOutcome): Promise<string | AsyncJobRunResult> {
+		const agentId = this.#agentId;
+		switch (outcome.kind) {
+			case "not-started":
+				// Publish the aborted card before throwing: nothing else settles a run that never started.
+				this.report(() => `Aborted background task ${agentId} before execution`, true);
+				throw new Error("Aborted before execution");
+			case "error":
+				this.report(() => `Background task ${agentId} failed.`, true);
+				throw new TaskJobError(`${outcome.message}${await this.#hint(false, true)}`);
+			case "result": {
+				const status = outcome.failed ? "failed" : "complete";
+				this.report(() => `Background task ${agentId} ${status}.`, true);
+				const text = `${outcome.text}${await this.#hint(outcome.aborted, false)}`;
+				// Mark the job itself failed; the failed agent stays interrogable.
+				if (outcome.failed) throw new TaskJobError(text, outcome.structured);
+				return outcome.structured ? { text, structured: outcome.structured } : text;
+			}
+		}
+	}
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1086,7 +1646,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				});
 			}
 		} catch (error) {
-			logger.warn("task: failed to retire discarded speculative agent", { agentId, error: String(error) });
+			logger.warn("task: failed to retire discarded speculative agent", { agentId, error: errorText(error) });
 		}
 	}
 
@@ -1124,8 +1684,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return this.#spawnSemaphore;
 	}
 
+	/** Free a permit. The settings read that resizes the slots is optional: a failure there must not keep the permit. */
 	#releaseSpawnSemaphore(): void {
-		this.#getSpawnSemaphore().release();
+		runOptionalStep("resizing the subagent slots", () => this.#getSpawnSemaphore());
+		this.#spawnSemaphore?.release();
 	}
 
 	/**
@@ -1175,18 +1737,37 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const launchSession = this.#launchSessions.get(toolCallId);
 		this.#launchSessions.delete(toolCallId);
+		const ledger: TaskCallLedger = { unowned: new Set(), started: [], dropped: [] };
+		// Settle the call once, then stop what it still holds: a step after the settling cannot change its outcome.
+		let outcome: { result: AgentToolResult<TaskToolDetails> } | { error: unknown };
 		try {
-			return await this.#dispatch(toolCallId, rawParams, launchSession, signal, onUpdate);
-		} finally {
-			// No-op once dispatch adopted; otherwise nothing launched early may outlive the call.
-			launchSession?.discard("task call settled without adopting speculative launches");
+			outcome = { result: await this.#dispatch(toolCallId, rawParams, launchSession, ledger, signal, onUpdate) };
+		} catch (error) {
+			outcome = { error };
 		}
+		// A run still here never got an owner (the call failed first, or no worker attached it); stop it. Deleting the
+		// run being visited is safe while iterating a Set.
+		for (const run of ledger.unowned) {
+			ledger.unowned.delete(run);
+			const reason = "task call ended before it gave the run an owner";
+			// The discard aborts before it reads anything of the run, and never throws; neither does `runName`.
+			run.discard(reason);
+			ledger.dropped.push(`\`${runName(run)}\`: stopped (${reason})`);
+		}
+		// No-op once dispatch adopted; otherwise nothing launched early may outlive the call.
+		runOptionalStep("stopping a task call's unadopted speculative launches", () =>
+			launchSession?.discard("task call settled without adopting speculative launches"),
+		);
+		// The jobs it started run on and report when done: a caller told only of the failure would start them again.
+		if ("error" in outcome) throw callFailure(outcome.error, ledger);
+		return outcome.result;
 	}
 
 	async #dispatch(
 		toolCallId: string,
 		rawParams: unknown,
 		launchSession: TaskLaunchSession | undefined,
+		ledger: TaskCallLedger,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
@@ -1216,9 +1797,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			try {
 				await describeEvalTools(this.session, evalToolNames, signal);
 			} catch (error) {
-				return createTaskModeError(
-					`Task execution failed: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				return createTaskModeError(`Task execution failed: ${thrownMessage(error)}`);
 			}
 		}
 		const resolvedAgents = normalizedSpawnParams.map(spawn => spawn.agent ?? defaultAgent);
@@ -1229,7 +1808,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				try {
 					return { policy: await this.#resolveSpawnPreflight(spawn) };
 				} catch (error) {
-					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
+					return { error: isInstanceOf(error, StructuredSubagentError) ? thrownMessage(error) : errorText(error) };
 				}
 			}),
 		);
@@ -1262,10 +1841,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// becomes a background job here; a run launched under the other mode
 		// (settings flipped mid-stream) cannot be re-homed and starts over.
 		const adopted = launchSession ? await launchSession.adopt(normalizedSpawnParams) : new Map<number, SpawnRun>();
+		// The call alone holds the adopted runs until it gives each to an owner: from here, a throw stops them.
+		for (const run of adopted.values()) ledger.unowned.add(run);
 		for (const [index, run] of adopted) {
 			if (run.identity.detached === (manager !== undefined && !itemBlocking[index])) continue;
-			run.discard("task execution mode changed after speculative launch");
 			adopted.delete(index);
+			ledger.unowned.delete(run);
+			run.discard("task execution mode changed after speculative launch");
 		}
 		const depthCapacity = canSpawnAtDepth(
 			cfgTaskMaxRecursionDepth.get(this.session.settings),
@@ -1295,6 +1877,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				defaultAgent,
 				signal,
 				onUpdate,
+				ledger.unowned,
 			);
 			return appendAdvisory(result, advisory);
 		}
@@ -1368,36 +1951,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// if any spawn failed. A later turn of a spawned agent replaces that
 		// spawn's row with its own job's progress and outcome. Blocking spawns
 		// run inline below and land in `results` before the call returns, so
-		// post-return job updates never drop them.
-		let primaryJobId = asyncSpawns[0].agentId;
-		/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per build. */
-		const wakeRuns = new Map<string, WakeJobUpdate>();
-		const syncResults: SingleResult[] = [];
-		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
-		let syncUsage: Usage | undefined;
-		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
-		let syncOutputPaths: string[] | undefined;
-		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
-			const progress = spawns.map(spawn => {
-				const wake = wakeRuns.get(spawn.agentId);
-				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
-			});
-			return {
-				projectAgentsDir: syncProjectAgentsDir,
-				results: [...syncResults],
-				totalDurationMs: Date.now() - callStartedAt,
-				usage: syncUsage,
-				outputPaths: syncOutputPaths,
-				progress,
-				async: {
-					state: asyncCallState(spawns, progress),
-					jobId,
-					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
-					type: "task",
-				},
-			};
-		};
+		// post-return job updates never drop them. The jobs and the later-turn
+		// sinks outlive this call, so they get `batch` and never a closure of
+		// this scope: this scope holds every spawn's run.
+		const batch = new TaskBatchDetails(spawns, asyncSpawns[0].agentId, callStartedAt);
 
 		const started: Array<{ agentId: string; jobId: string; run: SpawnRun }> = [];
 		const failedSchedules: string[] = [];
@@ -1420,8 +1977,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId: spawn.agentId,
 					detached: true,
 				});
+			// The call alone holds a run it launched here until the run's job registers.
+			ledger.unowned.add(run);
 			try {
-				const jobId = this.#registerSpawnJob({
+				const { jobId, whenSettled } = this.#registerSpawnJob({
 					manager,
 					toolCallId,
 					spawnParams,
@@ -1429,22 +1988,28 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run,
 					progress: spawn.progress,
 					ircEnabled,
-					buildDetails: buildAsyncDetails,
+					batch,
 					onUpdate,
 					deliveryGroup,
+					ledger,
 				});
 				if (deliveryGroup) waveCount += 1;
-				if (started.length === 0) primaryJobId = jobId;
+				if (started.length === 0) batch.primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId, run });
-				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
-					wakeRuns.set(spawn.agentId, update);
-					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
-				});
+				batch.jobIds.push(jobId);
+				this.#setWakeJobSink(spawn.agentId, batch.wakeSink(spawn.agentId, onUpdate), whenSettled);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
+				// A step after the registration guards itself, so only a refused registration means no job owns the run.
+				// Anything else must not discard a run a job may own: the call fails and names the jobs it started.
+				if (!(error instanceof TaskRegistrationRejected)) throw error;
+				const message = thrownMessage(error);
 				// The run already executes or waits for a slot; without its job nothing would own it.
+				ledger.unowned.delete(run);
 				run.discard(`background job registration failed: ${message}`);
-				failedSchedules.push(`${spawn.agentId}: ${message}`);
+				// A streamed run may have entered its body before the refusal: then it was stopped, not "not started".
+				const phase = run.bodyStarted ? "stopped" : "not started";
+				ledger.dropped.push(`\`${spawn.agentId}\`: ${phase} (${message})`);
+				failedSchedules.push(`${spawn.agentId}: ${message} (run ${phase})`);
 				spawn.progress.status = "failed";
 			}
 		}
@@ -1468,7 +2033,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			// at registration may hold its slot.
 			const listed = started.map(({ agentId, jobId, run }) => ({ agentId, jobId, queued: run.waitingForSlot }));
 			const queuedCount = listed.filter(entry => entry.queued).length;
-			const slotWait = `no subagent slot is free (task.maxConcurrency ${cfgTaskMaxConcurrency.get(this.session.settings)}); ${queuedCount === 1 ? "it starts" : "each starts"} when one frees`;
+			const starts = queuedCount === 1 ? "it starts" : "each starts";
+			const slotWait =
+				queuedCount === 0
+					? ""
+					: `no subagent slot is free (${this.#maxConcurrencyText()}); ${starts} when one frees`;
 			const queuedSummary =
 				queuedCount === 0
 					? ""
@@ -1500,9 +2069,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (syncSpawns.length === 0) {
 			if (spawns.length === 1) {
 				const { agentId } = started[0];
-				onUpdate?.({
+				sendUpdate(onUpdate, {
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
-					details: buildAsyncDetails(),
+					details: batch.read(),
 				});
 				return appendAdvisory(
 					{
@@ -1512,14 +2081,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								text: renderSpawnFeedback(false),
 							},
 						],
-						details: buildAsyncDetails(),
+						details: batch.read(),
 					},
 					advisory,
 				);
 			}
-			onUpdate?.({
+			sendUpdate(onUpdate, {
 				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
+				details: batch.read(),
 			});
 			return appendAdvisory(
 				{
@@ -1529,7 +2098,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							text: renderSpawnFeedback(false),
 						},
 					],
-					details: buildAsyncDetails(),
+					details: batch.read(),
 				},
 				advisory,
 			);
@@ -1539,63 +2108,69 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// subset runs inline and gates the call's return — exactly what each
 		// agent type declares (`blocking: true` = the parent waits on it).
 		const syncLabel = syncSpawns.map(spawn => `\`${spawn.agentId}\``).join(", ");
-		onUpdate?.({
+		sendUpdate(onUpdate, {
 			content: [
 				{
 					type: "text",
 					text: `Running ${syncLabel} inline; ${started.length} background agent${started.length === 1 ? "" : "s"} spawned...`,
 				},
 			],
-			details: buildAsyncDetails(),
+			details: batch.read(),
 		});
 		const payloads = await this.#runSyncSpawns({
 			toolCallId,
 			params,
 			defaultAgent,
 			signal,
+			unowned: ledger.unowned,
 			spawns: syncSpawns.map(spawn => ({
 				item: spawn.item,
 				index: spawn.index,
 				preAllocatedId: spawn.agentId,
 				run: spawn.run,
 			})),
-			onItemProgress: onUpdate
-				? (index, progress) => {
-						const spawn = spawns.find(candidate => candidate.index === index);
-						if (spawn) spawn.progress = { ...progress, index };
-						onUpdate({
-							content: [{ type: "text", text: `Running ${syncLabel} inline...` }],
-							details: buildAsyncDetails(),
-						});
-					}
-				: undefined,
+			// An inline run keeps this sink, and a kept-alive agent's session keeps its run: made by
+			// `batch`, the sink reaches no run of the call.
+			onItemProgress: onUpdate ? batch.inlineProgress(syncLabel, onUpdate) : undefined,
 		});
 		const merged = mergeSyncPayloads(
 			syncSpawns.map(spawn => ({ item: spawn.item, index: spawn.index })),
 			payloads,
 		);
-		syncResults.push(...merged.results);
-		syncUsage = merged.usage;
-		syncOutputPaths = merged.outputPaths;
-		syncProjectAgentsDir = merged.projectAgentsDir;
+		batch.results.push(...merged.results);
+		batch.usage = merged.usage;
+		batch.outputPaths = merged.outputPaths;
+		batch.projectAgentsDir = merged.projectAgentsDir;
 		// Settle the inline spawns' progress rows from their merged results so
 		// post-return job updates carry final statuses, not the last snapshot.
+		// The inline sink replaces a spawn's record in `batch`, so settle that one.
 		for (let position = 0; position < syncSpawns.length; position++) {
 			const spawn = syncSpawns[position];
+			const progress = batch.progress[spawns.indexOf(spawn)];
 			const result = merged.results.find(r => r.id === spawn.agentId);
 			if (result) {
-				spawn.progress.status = result.aborted
+				progress.status = result.aborted
 					? "aborted"
 					: result.exitCode === 0 && !result.error
 						? "completed"
 						: "failed";
-				spawn.progress.durationMs = result.durationMs;
+				progress.durationMs = result.durationMs;
 			} else {
-				spawn.progress.status = payloads[position] ? "failed" : "aborted";
+				progress.status = payloads[position] ? "failed" : "aborted";
 			}
 		}
 
-		const spawnedSummary = started.length > 0 ? renderSpawnFeedback(true) : scheduleFailureSummary.trim();
+		let spawnedSummary = scheduleFailureSummary.trim();
+		if (started.length > 0) {
+			try {
+				spawnedSummary = renderSpawnFeedback(true);
+			} catch (error) {
+				// The inline results are in hand: a reply note that fails must not replace them. Name the jobs plainly.
+				warnOptionalStep("rendering a mixed task call's spawn feedback", error);
+				const jobs = started.map(({ agentId, jobId }) => `\`${agentId}\` (job \`${jobId}\`)`).join(", ");
+				spawnedSummary = `Background jobs started: ${jobs}.${scheduleFailureSummary}`;
+			}
+		}
 		const text = [merged.contentParts.join("\n\n"), spawnedSummary]
 			.filter(section => section.trim().length > 0)
 			.join("\n\n");
@@ -1603,7 +2178,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			{
 				content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
 				...(merged.isError ? { isError: true } : {}),
-				details: buildAsyncDetails(),
+				details: batch.read(),
 			},
 			advisory,
 		);
@@ -1616,19 +2191,27 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * keep the call's update callback and progress snapshot for the session's lifetime.
 	 */
 	#setWakeJobSink(
-		manager: AsyncJobManagerApi,
-		jobId: string,
 		agentId: string,
 		sink: (update: WakeJobUpdate) => void,
+		whenSettled: RegisteredSpawnJob["whenSettled"],
 	): void {
 		this.#wakeJobSinks.set(agentId, sink);
-		this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
-			if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
-		});
-		const dropIfUnregistered = () => {
+		try {
+			this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
+				if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
+			});
+		} catch (error) {
+			// On a worker the registry subscribes through a call to the host, which can time out. The job owns its run,
+			// so this loses only the drop on a `removed` event; the job's settling still drops the sink, and the next
+			// sink subscribes again.
+			logger.warn("task: could not watch the agent registry for removed agents", {
+				agentId,
+				error: errorText(error),
+			});
+		}
+		whenSettled("dropping a settled background task's wake-job sink", () => {
 			if (!AgentRegistry.global().get(agentId)) this.#dropWakeJobSink(agentId);
-		};
-		void manager.getJob(jobId)?.promise.then(dropIfUnregistered, dropIfUnregistered);
+		});
 	}
 
 	#dropWakeJobSink(agentId: string): void {
@@ -1639,9 +2222,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/**
 	 * Register one background job that runs a single spawn to completion and
-	 * delivers its yield text. The job body mirrors the sync path; `buildDetails`
-	 * supplies the (possibly batch-shared) progress snapshot, whose `progress`
+	 * delivers its yield text. The job body mirrors the sync path; `batch`
+	 * gives the (possibly batch-shared) progress snapshot, whose `progress`
 	 * statuses decide the call's aggregate state.
+	 *
+	 * Once the manager returns the job's id, the job owns `run`: the run leaves the call's `unowned` and joins its
+	 * `started` before any later step, and no later step can refuse the job or stop the run.
 	 */
 	#registerSpawnJob(options: {
 		manager: AsyncJobManagerApi;
@@ -1652,13 +2238,98 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		run: SpawnRun;
 		progress: AgentProgress;
 		ircEnabled: boolean;
-		buildDetails: () => TaskToolDetails;
+		/** The call's shared details. The job row keeps it, so it is data only: never a closure over the call. */
+		batch: TaskBatchDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 		/** See {@link AsyncJob.deliveryGroup}. */
 		deliveryGroup?: string;
-	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
-		const buildFollowUpHint = async (aborted: boolean): Promise<string> => {
+		/** The call's ledger: once the job registers, the job takes `run` out of `unowned` and joins `started`. */
+		ledger: TaskCallLedger;
+	}): RegisteredSpawnJob {
+		// Destructured once: no closure below keeps `options` or the ledger, which list the call's other spawns.
+		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, batch, onUpdate, deliveryGroup } =
+			options;
+		const { ledger } = options;
+		let job: SpawnJob;
+		let jobId: string;
+		// Built inside the `try`: a registration whose arguments cannot be built is refused like one the manager refuses.
+		try {
+			const hint = this.#followUpHint(spawnParams, agentId, ircEnabled);
+			const spawnJob = new SpawnJob(run, agentId, progress, batch, hint);
+			job = spawnJob;
+			jobId = manager.register("task", agentId, context => spawnJob.run(context, () => this.#queuedText(agentId)), {
+				id: agentId,
+				agentId,
+				queued: true,
+				ownerId: this.session.getAgentId?.() ?? undefined,
+				deliveryGroup,
+				retainedArtifacts: spawnJob.artifacts,
+				// Bound with the row: no later lookup of the job (a call that can fail on a worker) can lose it.
+				onSettled: () => spawnJob.settled(),
+				widgetInputs: createTaskWidgetInputs({
+					manager,
+					agentId,
+					tools: () => run.tools,
+					progress,
+					intent: this.session.getToolCallIntent?.(toolCallId),
+				}),
+				onProgress: text => {
+					runOptionalStep(
+						"a background task's progress update to its call",
+						() => onUpdate?.({ content: [{ type: "text", text }], details: batch.read() }),
+						{ agentId },
+					);
+				},
+			});
+		} catch (error) {
+			throw new TaskRegistrationRejected(thrownMessage(error), { cause: error });
+		}
+		// The job owns its run from here, and the call reports it whatever fails later.
+		ledger.unowned.delete(run);
+		ledger.started.push({ agentId, jobId });
+		job.adopt();
+		// A spawn that ends without ever registering its agent (cancelled while
+		// queued, or failed before its session opened) never takes the messages
+		// held for it; drop them so none reach a later agent of the same id.
+		job.whenSettled("dropping the messages held for a background task's agent", () => {
+			if (AgentRegistry.global().get(agentId)) return;
+			const bus = IrcBus.existing();
+			let held = bus?.take(agentId);
+			while (held) held = bus?.take(agentId);
+		});
+		const registered = job;
+		return { jobId, whenSettled: (step, hook) => registered.whenSettled(step, hook) };
+	}
+
+	/** The progress text of a background task whose run waits for a subagent slot. */
+	#queuedText(agentId: string): string {
+		return `Queued for a subagent slot (${this.#maxConcurrencyText()}, all held); ${agentId} starts when one frees.`;
+	}
+
+	/** "task.maxConcurrency N" for a reply or a report. Never throws: a settings read that fails leaves out the N. */
+	#maxConcurrencyText(): string {
+		try {
+			return `task.maxConcurrency ${cfgTaskMaxConcurrency.get(this.session.settings)}`;
+		} catch (error) {
+			warnOptionalStep("reading task.maxConcurrency", error);
+			return "task.maxConcurrency";
+		}
+	}
+
+	/**
+	 * The follow-up hint of one background task: the template telling the caller how to reach the agent. It is
+	 * bounded by {@link FOLLOW_UP_HINT_MS} and gives no hint when its lookups fail or run long; the job keeps its run's
+	 * result either way.
+	 *
+	 * Stated limit: the bound covers only waits it can interrupt. On a worker the agent registry's `get` and `list`
+	 * are synchronous calls to main (thread/services/agents-remote.ts:102-103) with no asynchronous form, and each
+	 * blocks this thread until main answers or `DEFAULT_SYNC_TIMEOUT_MS` passes (120 s, thread/rpc.ts:312 and
+	 * :680-683). So on a worker a slow main can hold the job's result that long before the bound takes effect.
+	 */
+	#followUpHint(spawnParams: TaskParams, agentId: string, ircEnabled: boolean): FollowUpHint {
+		const render = async (aborted: boolean, requireAgent: boolean): Promise<string> => {
+			const candidate = AgentRegistry.global().get(agentId);
+			if (requireAgent && !candidate) return "";
 			// Isolated runs are parked without a reviver once the run ends
 			// (`finalizeSubagentLifecycle`), so "message it" would point the
 			// caller at a follow-up path that no longer exists. The template says
@@ -1672,7 +2343,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				sessionStorage: this.session.sessionManager?.getStorage?.(),
 			};
 			const transcriptAvailable = await hasResolvableTranscript(agentId, caller);
-			const candidate = AgentRegistry.global().get(agentId);
 			const ref =
 				candidate && agentTranscriptStorage(candidate) === callerTranscriptStorage(caller) ? candidate : undefined;
 			return `\n\n${prompt.render(taskFollowUpTemplate, {
@@ -1684,194 +2354,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				transcriptAvailable,
 			})}`;
 		};
-		const jobId = manager.register(
-			"task",
-			agentId,
-			async ({ jobId, signal: runSignal, reportProgress, markRunning }) => {
-				const startedAt = Date.now();
-				const forwardSyncProgress: AgentToolUpdateCallback<TaskToolDetails> = async update => {
-					const nextProgress = update.details?.progress?.[0];
-					if (nextProgress) {
-						// The job body owns status and identity (id/index/agent);
-						// copy only the live metrics the subagent streams so the
-						// polling row reflects the resolved model, reasoning level,
-						// and running counters without reverting the "running"
-						// status back to the subagent's initial "pending" snapshot.
-						progress.description = nextProgress.description ?? progress.description;
-						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
-						progress.resolvedModel = nextProgress.resolvedModel;
-						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
-						progress.resolvedThinkingLevel = nextProgress.resolvedThinkingLevel;
-						progress.resolvedModelIsFallback = nextProgress.resolvedModel
-							? nextProgress.resolvedModelIsFallback
-							: undefined;
-						progress.advisor = nextProgress.advisor ?? progress.advisor;
-						progress.completionPercent = nextProgress.completionPercent ?? progress.completionPercent;
-						progress.stage = nextProgress.stage ?? progress.stage;
-						progress.watch = nextProgress.watch ?? progress.watch;
-						progress.resolvedModelRoute = nextProgress.resolvedModelRoute ?? progress.resolvedModelRoute;
-						progress.tokens = nextProgress.tokens;
-						progress.requests = nextProgress.requests;
-						progress.contextTokens = nextProgress.contextTokens;
-						progress.contextWindow = nextProgress.contextWindow;
-						progress.cost = nextProgress.cost;
-						progress.toolCount = nextProgress.toolCount;
-						progress.currentTool = nextProgress.currentTool;
-						progress.currentToolArgs = nextProgress.currentToolArgs;
-						progress.currentToolArgsKey = nextProgress.currentToolArgsKey;
-						progress.currentToolIntent = nextProgress.currentToolIntent;
-						progress.currentToolStartMs = nextProgress.currentToolStartMs;
-						progress.lastIntent = nextProgress.lastIntent;
-						progress.recentTools = nextProgress.recentTools.slice();
-						progress.recentOutput = nextProgress.recentOutput.slice();
-						progress.retryState = nextProgress.retryState;
-						progress.retryFailure = nextProgress.retryFailure;
-					}
-					const updateText =
-						update.content.find(part => part.type === "text")?.text ?? `Running background task ${agentId}...`;
-					await reportProgress(updateText, buildDetails() as unknown as Record<string, unknown>);
-				};
-				run.attach({
-					signal: runSignal,
-					onUpdate: forwardSyncProgress,
-					onArtifactsRetained: cleanup => {
-						// Tie the retained temp directory's lifetime to this job
-						// row: the manager runs `cleanup` exactly once, on
-						// eviction or manager disposal, instead of it leaking
-						// for the process lifetime. Look up by the resolved
-						// `jobId`, not the requested `agentId` — `register()`
-						// suffixes `jobId` on collision, and looking up the
-						// requested id would hit an unrelated pre-existing row.
-						const job = manager.getJob(jobId);
-						if (job) job.retainedArtifactsCleanup = cleanup;
-						else void cleanup();
-					},
-				});
-				// Without the text, a run behind the cap reads as started and shows no progress until a slot frees.
-				if (run.waitingForSlot) {
-					await reportProgress(
-						`Queued for a subagent slot (task.maxConcurrency ${cfgTaskMaxConcurrency.get(this.session.settings)}, all held); ${agentId} starts when one frees.`,
-						buildDetails() as unknown as Record<string, unknown>,
-					);
-				}
-				// An acquire-time abort and a post-acquire abort take the same
-				// path: the progress status has to settle even when the spawn
-				// never reached the executor, otherwise the batch aggregate state
-				// stays "running" forever.
-				const permitHeld = await run.started.then(
-					() => true,
-					() => false,
-				);
-				if (!permitHeld || runSignal.aborted) {
-					progress.status = "aborted";
-					// Publish the aborted card before throwing: nothing else settles a run that never started.
-					await reportProgress(
-						`Aborted background task ${agentId} before execution`,
-						buildDetails() as unknown as Record<string, unknown>,
-					);
-					throw new Error("Aborted before execution");
-				}
-				try {
-					markRunning();
-					progress.status = "running";
-					await reportProgress(
-						`Running background task ${agentId}...`,
-						buildDetails() as unknown as Record<string, unknown>,
-					);
-					const result = await run.result;
-					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
-					const singleResult = result.details?.results[0];
-					// A missing result means the sync path failed at the tool level
-					// (results: []) — treat it as a failure, not success. A runner
-					// error on a zero exit (changes captured but not landed, or a
-					// retained workspace) is a failure too: the work needs manual
-					// recovery, which a "completed" job would hide. Mirrors the sync
-					// path's status derivation. `isError` marks a child that finished
-					// before a later step (isolation merge, nested patch apply) threw.
-					const resultFailed =
-						result.isError === true ||
-						!singleResult ||
-						(singleResult.aborted ?? false) ||
-						singleResult.exitCode !== 0 ||
-						singleResult.error !== undefined;
-					progress.status = singleResult?.aborted ? "aborted" : resultFailed ? "failed" : "completed";
-					progress.durationMs = singleResult?.durationMs ?? Math.max(0, Date.now() - startedAt);
-					progress.tokens = singleResult?.tokens ?? 0;
-					progress.requests = singleResult?.requests ?? 0;
-					progress.contextTokens = singleResult?.contextTokens;
-					progress.contextWindow = singleResult?.contextWindow;
-					progress.cost = singleResult?.usage?.cost.total ?? 0;
-					progress.extractedToolData = singleResult?.extractedToolData;
-					progress.retryFailure = singleResult?.retryFailure;
-					progress.retryState = undefined;
-					progress.description = singleResult?.description ?? progress.description;
-					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
-					progress.advisor = singleResult?.advisor ?? progress.advisor;
-					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
-					if (singleResult?.resolvedModel) {
-						progress.resolvedModel = singleResult.resolvedModel;
-						progress.resolvedModelIdentity = singleResult.resolvedModelIdentity;
-						progress.resolvedThinkingLevel = singleResult.resolvedThinkingLevel;
-						progress.resolvedModelIsFallback = singleResult.resolvedModelIsFallback;
-					} else {
-						delete progress.resolvedModel;
-						delete progress.resolvedModelIdentity;
-						delete progress.resolvedThinkingLevel;
-						delete progress.resolvedModelIsFallback;
-					}
-					const statusText = resultFailed
-						? `Background task ${agentId} failed.`
-						: `Background task ${agentId} complete.`;
-					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
-					const deliveryText = `${finalText}${await buildFollowUpHint(singleResult?.aborted === true)}`;
-					const structured = singleResult?.structuredOutput;
-					if (resultFailed) {
-						// Mark the job itself failed; the failed agent stays interrogable.
-						throw new TaskJobError(deliveryText, structured);
-					}
-					return structured ? { text: deliveryText, structured } : deliveryText;
-				} catch (error) {
-					if (error instanceof TaskJobError) {
-						throw error;
-					}
-					progress.status = "failed";
-					progress.durationMs = Math.max(0, Date.now() - startedAt);
-					const statusText = `Background task ${agentId} failed.`;
-					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
-					const message = error instanceof Error ? error.message : String(error);
-					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
-					throw new TaskJobError(`${message}${hint}`);
-				}
-			},
-			{
-				id: agentId,
-				agentId,
-				queued: true,
-				ownerId: this.session.getAgentId?.() ?? undefined,
-				deliveryGroup: options.deliveryGroup,
-				widgetInputs: createTaskWidgetInputs({
-					manager,
-					agentId,
-					tools: () => run.tools,
-					progress,
-					intent: this.session.getToolCallIntent?.(toolCallId),
-				}),
-				onProgress: text => {
-					onUpdate?.({ content: [{ type: "text", text }], details: buildDetails() });
-				},
-			},
-		);
-		// A spawn that ends without ever registering its agent (cancelled while
-		// queued, or failed before its session opened) never takes the messages
-		// held for it; drop them so none reach a later agent of the same id.
-		const dropHeld = () => {
-			if (AgentRegistry.global().get(agentId)) return;
-			const bus = IrcBus.existing();
-			let held = bus?.take(agentId);
-			while (held) held = bus?.take(agentId);
+		return async (aborted, requireAgent) => {
+			// Armed before the lookups start: a synchronous part of them cannot start the bound late.
+			const { promise: timedOut, resolve } = Promise.withResolvers<string>();
+			const timer = setTimeout(() => {
+				const late = new Error(`no hint within ${FOLLOW_UP_HINT_MS} ms`);
+				warnOptionalStep("a background task's follow-up hint", late, { agentId });
+				resolve("");
+			}, FOLLOW_UP_HINT_MS);
+			timer.unref();
+			const hint = Promise.try(() => render(aborted, requireAgent)).catch(error => {
+				warnOptionalStep("a background task's follow-up hint", error, { agentId });
+				return "";
+			});
+			try {
+				return await Promise.race([hint, timedOut]);
+			} finally {
+				clearTimeout(timer);
+			}
 		};
-		void manager.getJob(jobId)?.promise.then(dropHeld, dropHeld);
-		return jobId;
 	}
 
 	/**
@@ -1888,6 +2389,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		defaultAgent: string,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
+		/** Runs the call holds that no owner holds yet: each leaves once it is attached here. */
+		unowned?: Set<SpawnRun>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		if (spawns.length === 1) {
 			const spawn = spawns[0]!;
@@ -1900,38 +2403,22 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId: spawn.preAllocatedId,
 					detached: false,
 				});
-			run.attach({ signal, onUpdate });
+			attachOrDiscard(run, { signal, onUpdate });
+			unowned?.delete(run);
 			return await run.result;
 		}
 
 		const startTime = Date.now();
-		const latestProgress = new Map<number, AgentProgress>();
-		const emitCombined = () => {
-			onUpdate?.({
-				content: [{ type: "text", text: `Running ${spawns.length} agents...` }],
-				details: {
-					projectAgentsDir: null,
-					results: [],
-					totalDurationMs: Date.now() - startTime,
-					progress: Array.from(latestProgress.entries())
-						.sort((a, b) => a[0] - b[0])
-						.map(([, progress]) => progress),
-				},
-			});
-		};
-
 		const payloads = await this.#runSyncSpawns({
 			toolCallId,
 			params,
 			defaultAgent,
 			signal,
+			unowned,
 			spawns,
-			onItemProgress: onUpdate
-				? (index, progress) => {
-						latestProgress.set(index, { ...progress, index });
-						emitCombined();
-					}
-				: undefined,
+			// Each inline run keeps this reporter, and a kept-alive agent's session keeps its run: made
+			// outside this scope, the reporter reaches no run of the call.
+			onItemProgress: onUpdate ? syncFanoutProgress(spawns.length, startTime, onUpdate) : undefined,
 		});
 
 		const merged = mergeSyncPayloads(spawns, payloads);
@@ -1963,6 +2450,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		spawns: SyncSpawnRef[];
 		signal?: AbortSignal;
 		onItemProgress?: (index: number, progress: AgentProgress) => void;
+		/** Runs the call holds that no owner holds yet: each leaves once its worker attaches it. */
+		unowned?: Set<SpawnRun>;
 	}): Promise<(AgentToolResult<TaskToolDetails> | undefined)[]> {
 		const { toolCallId, params, defaultAgent, spawns, signal, onItemProgress } = args;
 		const { results } = await mapWithConcurrencyLimitAllSettled(
@@ -1978,15 +2467,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						agentId: spawn.preAllocatedId,
 						detached: false,
 					});
-				run.attach({
+				attachOrDiscard(run, {
 					signal: workerSignal,
-					onUpdate: onItemProgress
-						? update => {
-								const progress = update.details?.progress?.[0];
-								if (progress) onItemProgress(spawn.index, progress);
-							}
-						: undefined,
+					onUpdate: onItemProgress ? inlineRunSink(spawn.index, onItemProgress) : undefined,
 				});
+				args.unowned?.delete(run);
 				try {
 					await run.started;
 				} catch (error) {
@@ -2040,9 +2525,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
-		const context = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
 		let latestProgress: AgentProgress | undefined;
 		try {
+			// Read inside the `try`: a settings read that throws gives the run's error payload, never a rejection.
+			const context = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
 			const execution = await runStructuredSubagent({
 				session: this.session,
 				invocationKind: "task",
@@ -2083,7 +2569,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(onWakeJob ? { onWakeJob } : {}),
 				onProgress: progress => {
 					latestProgress = { ...progress, recentTools: progress.recentTools.slice() };
-					onUpdate?.({
+					return onUpdate?.({
 						content: [{ type: "text", text: `Running agent ${progress.id}...` }],
 						details: {
 							projectAgentsDir: null,
@@ -2101,16 +2587,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				execution.mergeSummary,
 			);
 		} catch (error) {
-			const message = error instanceof StructuredSubagentError ? error.message : String(error);
+			// Checks and formatters that never throw: a hostile thrown value must not escape the run's payload.
+			const structured = isInstanceOf(error, StructuredSubagentError) ? error : undefined;
+			const message = structured ? thrownMessage(structured) : errorText(error);
 			// A child that finished before the failure keeps its exit status,
 			// usage, and artifact path. `error` is set so nothing reads a zero
 			// exit code as a completed run.
-			const settled = error instanceof StructuredSubagentError ? error.result : undefined;
-			const cause = error instanceof StructuredSubagentError ? error.cause : undefined;
+			const settled = structured?.result;
+			const cause = structured?.cause;
 			const salvaged = settled
 				? {
 						...settled,
-						error: settled.error ?? (cause instanceof Error ? cause.message : message),
+						error: settled.error ?? (isInstanceOf(cause, Error) ? thrownMessage(cause) : message),
 					}
 				: undefined;
 			return {
