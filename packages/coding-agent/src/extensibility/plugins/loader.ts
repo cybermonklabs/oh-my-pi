@@ -20,6 +20,7 @@ import { getConfigDirPaths } from "../../config";
 import { registerPluginCacheInvalidator, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { findExtensionDirectoryIndex, resolveExtensionDirectory } from "../extensions/directory-resolution";
 import { installLegacyPiSpecifierShim } from "./legacy-pi-compat";
+import { resolvePluginDirectory } from "./marketplace/cache";
 import { normalizePluginRuntimeConfig } from "./runtime-config";
 import type { InstalledPlugin, PluginManifest, PluginRuntimeConfig, ProjectPluginOverrides } from "./types";
 
@@ -187,7 +188,10 @@ async function collectPluginsAtRoot(
 			});
 			continue;
 		}
-		const pluginPkgPath = path.join(nodeModulesPath, name, "package.json");
+		// The manifest and every entry it names come from one directory: for a marketplace install, the copy
+		// its cache key's record names when the read starts, which a reinstall never changes.
+		const pluginDir = await resolvePluginDirectory(path.join(nodeModulesPath, name));
+		const pluginPkgPath = path.join(pluginDir, "package.json");
 		let pluginPkg: { version: string; omp?: PluginManifest; pi?: PluginManifest };
 		let manifest: PluginManifest | undefined;
 		try {
@@ -235,7 +239,7 @@ async function collectPluginsAtRoot(
 		plugins.push({
 			name,
 			version: pluginPkg.version,
-			path: path.join(nodeModulesPath, name),
+			path: pluginDir,
 			scope,
 			manifest,
 			enabledFeatures,

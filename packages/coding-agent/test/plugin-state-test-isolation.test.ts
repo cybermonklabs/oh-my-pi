@@ -571,14 +571,79 @@ test("uninstalls the plugin from the project", async () => {
 		expect({
 			...result,
 			developer: developerState(),
+			// The key goes; its copy waits out the day a running session may still import from it.
 			ownCache:
-				spelling === "own" ? fs.readdirSync(path.dirname(ownCache)).filter(name => name.includes(cacheName)) : null,
+				spelling === "own"
+					? fs
+							.readdirSync(path.dirname(ownCache))
+							.filter(name => name.includes(cacheName))
+							.map(name => name.replace(/@_[0-9a-f]{5}$/, "@_<copy>"))
+					: null,
 		}).toEqual({
 			projectRegistry: path.join(projectPlugins, "installed_plugins.json"),
 			listed: false,
 			developer: before,
-			ownCache: spelling === "own" ? [] : null,
+			ownCache: spelling === "own" ? [`${cacheName}@_<copy>`] : null,
 		});
+	},
+	30_000,
+);
+
+// A manager given the developer's plugin cache, as a test that spells `~/.omp/plugins/cache/plugins`
+// gets, staged and published copies there: an install or reinstall added `.stage-` leases, `@_` copies
+// and links beside the developer's plugins. An install cannot go ahead without writing that cache, so it
+// is refused before the first write, whether the version is there already or not.
+test.each([
+	["a version the developer's cache lacks", false],
+	["a version the developer's cache holds as a plain directory", true],
+] as const)(
+	"refuses to install or reinstall into the developer's plugin cache %s, writing nothing there",
+	async (_label, present) => {
+		const home = path.join(root, "home");
+		const developerCache = path.join(home, ".omp", "plugins", "cache", "plugins");
+		const key = path.join(developerCache, "test-marketplace___hello-plugin___1.0.0");
+		fs.mkdirSync(developerCache, { recursive: true });
+		if (present) {
+			fs.mkdirSync(key);
+			fs.writeFileSync(path.join(key, "package.json"), JSON.stringify({ name: "hello-plugin", version: "1.0.0" }));
+		}
+		const listing = () => fs.readdirSync(developerCache, { recursive: true }).map(String).sort();
+		const before = listing();
+		const own = path.join(root, "own");
+		const result = await runChildTest<{ cache: string; outcomes: string[] }>(
+			"developer-cache-install.test.ts",
+			`import { test } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
+import { MarketplaceManager } from ${JSON.stringify(marketplaceUrl)};
+
+test("installs and reinstalls into the developer's cache", async () => {
+	const cache = path.join(os.homedir(), ".omp", "plugins", "cache", "plugins");
+	const manager = new MarketplaceManager({
+		marketplacesRegistryPath: ${JSON.stringify(path.join(own, "marketplaces.json"))},
+		installedRegistryPath: ${JSON.stringify(path.join(own, "installed_plugins.json"))},
+		marketplacesCacheDir: ${JSON.stringify(path.join(own, "marketplaces"))},
+		pluginsCacheDir: cache,
+	});
+	await manager.addMarketplace(${JSON.stringify(path.join(import.meta.dir, "marketplace", "fixtures", "valid-marketplace"))});
+	const outcomes = [];
+	for (const force of [false, true]) {
+		outcomes.push(
+			await manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user", force }).then(
+				() => "installed",
+				error => (error instanceof Error ? error.message : String(error)),
+			),
+		);
+	}
+	console.log("RESULT " + JSON.stringify({ cache, outcomes }));
+});
+`,
+		);
+		expect({ cache: result.cache, listing: listing() }).toEqual({ cache: developerCache, listing: before });
+		expect(result.outcomes).toEqual([
+			expect.stringContaining("developer's plugin cache"),
+			expect.stringContaining("developer's plugin cache"),
+		]);
 	},
 	30_000,
 );

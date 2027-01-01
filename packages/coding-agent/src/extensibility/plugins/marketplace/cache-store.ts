@@ -1,38 +1,43 @@
 /**
- * Staging copies, published copies, pending and previous links, retirement records and legacy markers in
- * the marketplace cache. The marketplace manager changes them under its cache lock: `stagePluginCache`
+ * Staging copies, published copies, current-copy records, pending links and retirement records in the
+ * marketplace cache. The marketplace manager changes them under its cache lock: `stagePluginCache`
  * prepares a copy before the lock, and its `publish()` runs under it. The marketplace index does not
  * export this module.
  *
  * Format. A key is `<cache>/<marketplace>___<plugin>___<version>`. This omp publishes each copy as the
- * key, `@_` and five hex digits, and makes the key a link to the current copy. Every other name it
- * derives from a key has a fixed length, `.<kind>-<hash>` or `.<kind>-<hash>-<generation>`, where the hash
- * is the first 16 hex digits of the SHA-256 of the key's name and the generation is the five hex digits
- * of the copy the entry belongs to:
+ * key, `@_` and five hex digits, and never changes it after that. The key's current-copy record (see
+ * currentCopyRecordPath) names the current copy, and one rename of a regular file replaces it, which every
+ * supported system does in one step: that rename is the publication. The key itself is made once, as a
+ * link (a junction on Windows) to the first copy, and then stays as it is until nothing names it; or it is
+ * an older omp's plain directory, which stays. Registries and runtime links name the key, and readers read
+ * the copy the record names (see resolvePluginDirectory), so a reinstall switches every scope at once and
+ * never replaces, moves or removes a name a reader may be resolving. An older omp, which knows no record,
+ * keeps reading the key's first copy or plain directory, which stays loadable.
+ *
+ * Every other name derived from a key has a fixed length, `.<kind>-<hash>` or `.<kind>-<hash>-<generation>`,
+ * where the hash is cacheKeyHash of the key's name and the generation is the five hex digits of the copy the
+ * entry belongs to:
  *   - `.stage-<hash>-<generation>`: a copy being prepared, with `….lock`, the lease its install holds;
- *   - `.link-<hash>-<generation>`: a link to a new copy, renamed over the key to publish it;
- *   - `.prev-<hash>` and `.prev-next-<hash>-<generation>`: a link to the copy before the current one;
+ *   - `.current-<hash>`: the current-copy record, and `.current-<hash>-<generation>`, the record a
+ *     publication writes and then renames over it;
+ *   - `.link-<hash>-<generation>`: a link to a copy, renamed to the key when the key is missing;
  *   - `.trash-<hash>-<generation>`: a copy queued for deletion outside the lock;
- *   - `.retire-<hash>`: a file naming a key that a registry write may leave unreferenced;
- *   - `.legacy-<hash>`: a file naming a key that was an older omp's plain directory, and the copy its
- *     conversion keeps.
+ *   - `.retire-<hash>`: a file naming a key that a registry write may leave unreferenced.
  * So every key of at most 248 bytes, the longest release 1 accepted, fits every name, and
  * collectCacheKeys recovers the key of an entry from its link target or its content.
  *
- * Provenance. Only a copy with this omp's suffix is ever deleted automatically, and never while a known
- * registry, runtime link or link record of the cache names it. Other copies stay: the fork's release 1
+ * Provenance. Only a copy with this omp's suffix is ever deleted automatically, never while a known
+ * registry or runtime link names it, never while the key links to it, and never for
+ * {@link REPLACED_COPY_GRACE_MS} after it stopped being current. Other copies stay: the fork's release 1
  * published same-version reinstall copies as the key, `@` and six letters or digits (from mkdtemp), the
  * upstream link-swap change as the key, `@` and six hex digits, and both named them directly in
- * registries and runtime links. A plain directory at the key, which older omps made for a first install,
- * stays too, and so do the link and the copy a conversion of it leaves. A project missing from the index
- * may still name any of these, and nothing can show that it stopped. The cost is disk space.
+ * registries and runtime links. A project missing from the index may still name any of these, and nothing
+ * can show that it stopped. The cost is disk space.
  */
-import { createHash } from "node:crypto";
 import type * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { renameExchange } from "@oh-my-pi/pi-natives/fs-publication";
 import {
 	type FileLockHandle,
 	hasFsCode,
@@ -46,22 +51,24 @@ import { linkPluginDirectory, readPluginDirectoryLink } from "../directory-link"
 
 import {
 	assertCacheKeyFits,
+	cacheKeyHash,
 	cacheKeyIsPublished,
+	currentCopyRecordPath,
 	DEPENDENCY_INSTALL_ARGS,
 	getCachedPluginPath,
 	getPublishedCacheVersion,
-	isValidVersionForCache,
+	isCacheKeyName,
+	readCurrentCopyRecord,
 	readDeclaredDependencies,
 } from "./cache";
-import { CACHE_BASENAME_RE, GENERATION_SUFFIX_RE, OWN_GENERATION_SUFFIX_RE } from "./cache-format";
-import { isValidNameSegment } from "./types";
+import { GENERATION_SUFFIX_RE, OWN_GENERATION_SUFFIX_RE } from "./cache-format";
 
 /** An auxiliary entry: its kind, its key's hash and, for the kinds one publication owns, its generation. */
-const AUXILIARY_NAME_RE =
-	/^\.(stage|link|prev-next|prev|trash|retire|legacy)-([0-9a-f]{16})(?:-([0-9a-f]{5}))?(\.lock)?$/;
-/** A staging directory of release 1, from mkdtemp: `.`, the key and six letters or digits. */
-const RELEASE_1_STAGING_RE = /^\.(.+)[a-zA-Z0-9]{6}$/;
-/** How long a copy stays after it stops being current, for running sessions that still import from it. */
+const AUXILIARY_NAME_RE = /^\.(stage|link|current|trash|retire)-([0-9a-f]{16})(?:-([0-9a-f]{5}))?(\.lock)?$/;
+/**
+ * How long a copy stays after it stops being current, replaced by a reinstall or retired with its key: a
+ * running session that read the plugin from it imports its files lazily, as late as this after the switch.
+ */
 const REPLACED_COPY_GRACE_MS = 24 * 60 * 60 * 1000;
 /** The suffix of a staging lease's lock file on Unix; Windows names a mutex instead and leaves no file. */
 const LEASE_FILE_SUFFIX = ".lock";
@@ -69,45 +76,27 @@ const LEASE_FILE_SUFFIX = ".lock";
 /** The names derived from `key`, beside it in its cache directory. */
 function cacheNames(key: string) {
 	const dir = path.dirname(key);
-	const hash = createHash("sha256").update(path.basename(key)).digest("hex").slice(0, 16);
+	const hash = cacheKeyHash(path.basename(key));
+	const record = currentCopyRecordPath(dir, path.basename(key));
 	return {
 		hash,
+		record,
+		pendingRecord: (generation: string) => `${record}-${generation}`,
 		staging: (generation: string) => path.join(dir, `.stage-${hash}-${generation}`),
 		pending: (generation: string) => path.join(dir, `.link-${hash}-${generation}`),
-		previous: path.join(dir, `.prev-${hash}`),
-		pendingPrevious: (generation: string) => path.join(dir, `.prev-next-${hash}-${generation}`),
 		trash: (generation: string) => path.join(dir, `.trash-${hash}-${generation}`),
 		retirement: path.join(dir, `.retire-${hash}`),
-		legacyMarker: path.join(dir, `.legacy-${hash}`),
 	};
 }
 
-/** Five random hex digits: the generation of a copy, of its staging directory and of its pending links. */
+/** Five random hex digits: the generation of a copy, of its staging directory and of its pending entries. */
 function generationId(): string {
 	return crypto.getRandomValues(new Uint8Array(3)).toHex().slice(0, 5);
-}
-
-/**
- * A free name for the copy a conversion keeps of an older omp's plain directory: the key, `@` and six hex
- * digits. That is an older omp's form, which nothing deletes automatically.
- */
-async function freeLegacyCopyPath(key: string): Promise<string> {
-	for (;;) {
-		const copy = `${key}@${crypto.getRandomValues(new Uint8Array(3)).toHex()}`;
-		if (!(await lstatIfPresent(copy))) return copy;
-	}
 }
 
 /** What a link in the cache should store: the target's name, or its full path for a Windows junction. */
 function linkTarget(copy: string): string {
 	return process.platform === "win32" ? copy : path.basename(copy);
-}
-
-function isCacheKeyName(name: string): boolean {
-	const parts = CACHE_BASENAME_RE.exec(name);
-	return (
-		parts !== null && isValidNameSegment(parts[1]) && isValidNameSegment(parts[2]) && isValidVersionForCache(parts[3])
-	);
 }
 
 /** The key a copy in `dir` belongs to: the copy's path without its suffix. */
@@ -129,19 +118,19 @@ async function readCacheDirectory(cacheDir: string): Promise<nodeFs.Dirent[]> {
 	}
 }
 
-/** The lines of a retirement record or legacy marker; none when it is missing. */
-async function readRecord(file: string): Promise<string[]> {
+/** The first line of a retirement or current-copy record; none when it is missing. */
+async function readRecordKey(file: string): Promise<string> {
 	try {
-		return (await fs.readFile(file, "utf8")).split("\n");
+		return (await fs.readFile(file, "utf8")).split("\n", 1)[0];
 	} catch (error) {
-		if (isEnoent(error)) return [];
+		if (isEnoent(error)) return "";
 		throw error;
 	}
 }
 
-/** Write a record and flush it to disk before anything that depends on it. */
-async function writeRecord(file: string, lines: readonly string[], flag: "w" | "wx"): Promise<void> {
-	const handle = await fs.open(file, flag);
+/** Write a new record and flush it to disk before anything that depends on it. */
+async function writeNewRecord(file: string, lines: readonly string[]): Promise<void> {
+	const handle = await fs.open(file, "wx");
 	try {
 		await handle.writeFile(`${lines.join("\n")}\n`);
 		await handle.sync();
@@ -151,23 +140,18 @@ async function writeRecord(file: string, lines: readonly string[], flag: "w" | "
 }
 
 export interface CacheEntry {
-	kind: "key" | "generation" | "pending" | "previous" | "pending-previous" | "displaced" | "retirement" | "legacy";
+	kind: "key" | "generation" | "pending" | "record" | "retirement";
 	path: string;
 	/** A copy's suffix: `@_` and five hex digits, or an older omp's `@` and six letters or digits. */
 	generation?: string;
-	/** A link's target, resolved. */
+	/** A pending link's target, resolved. */
 	target?: string;
-	/** For `pending` and `pending-previous`: the generation of the publication that made the link. */
-	publication?: string;
-	/** For `legacy`: the copy the conversion keeps of the plain directory. */
-	legacyCopy?: string;
 }
 
 /**
  * Each key in `cacheDir` and the entries an interrupted operation on it can leave. An auxiliary entry's key
- * comes from its link target or its content, and counts only when its hash matches. A directory at a
- * pending link's name is the plain directory a stopped conversion traded for that link ("displaced"); it
- * belongs to the visible key with its hash. Staging, leases and trash are left to sweepCacheDirectory.
+ * comes from its link target or its content, and counts only when its hash matches. Staging, leases,
+ * pending records and trash are left to sweepCacheDirectory.
  */
 export async function collectCacheKeys(cacheDir: string): Promise<Map<string, CacheEntry[]>> {
 	const dir = path.resolve(cacheDir);
@@ -177,7 +161,6 @@ export async function collectCacheKeys(cacheDir: string): Promise<Map<string, Ca
 		if (entries) entries.push(entry);
 		else keys.set(key, [entry]);
 	};
-	const displaced: Array<{ hash: string; entry: CacheEntry }> = [];
 	for (const dirent of await readCacheDirectory(dir)) {
 		const file = path.join(dir, dirent.name);
 		const auxiliary = AUXILIARY_NAME_RE.exec(dirent.name);
@@ -192,57 +175,40 @@ export async function collectCacheKeys(cacheDir: string): Promise<Map<string, Ca
 		const [, kind, hash, publication, lease] = auxiliary;
 		if (lease) continue;
 		const ofHash = (key: string | undefined) => (key && cacheNames(key).hash === hash ? key : undefined);
-		if (kind === "link" && publication && dirent.isDirectory()) {
-			displaced.push({ hash, entry: { kind: "displaced", path: file } });
-		} else if (
-			dirent.isSymbolicLink() &&
-			((kind === "link" && publication) ||
-				(kind === "prev-next" && publication) ||
-				(kind === "prev" && !publication))
-		) {
+		if (kind === "link" && publication && dirent.isSymbolicLink()) {
 			const target = await readPluginDirectoryLink(file);
 			const key = typeof target === "string" ? ofHash(keyOfCopy(dir, target)) : undefined;
-			if (!key || typeof target !== "string") continue;
-			const linkKind = kind === "link" ? "pending" : kind === "prev" ? "previous" : "pending-previous";
-			add(key, { kind: linkKind, path: file, target, generation: target.slice(key.length), publication });
-		} else if ((kind === "retire" || kind === "legacy") && !publication && dirent.isFile()) {
-			const [keyName = "", copyName] = await readRecord(file);
+			if (key && typeof target === "string") add(key, { kind: "pending", path: file, target });
+		} else if ((kind === "retire" || kind === "current") && !publication && dirent.isFile()) {
+			const keyName = await readRecordKey(file);
 			const key = isCacheKeyName(keyName) ? ofHash(path.join(dir, keyName)) : undefined;
-			if (!key) continue;
-			const copy = copyName ? path.join(dir, copyName) : undefined;
-			const legacyCopy = kind === "legacy" && copy && keyOfCopy(dir, copy) === key ? copy : undefined;
-			add(key, { kind: kind === "retire" ? "retirement" : "legacy", path: file, legacyCopy });
+			if (key) add(key, { kind: kind === "retire" ? "retirement" : "record", path: file });
 		}
-	}
-	for (const { hash, entry } of displaced) {
-		const key = [...keys.keys()].find(candidate => cacheNames(candidate).hash === hash);
-		if (key) add(key, entry);
 	}
 	return keys;
 }
 
 /**
- * Queue earlier operations' trash for deletion, whatever its key, and remove staging nobody holds: this
- * omp's staging directories and lease files whose lease is free, and release 1's staging directories once
- * a day old. Release 1 took no lease, so age is the only sign that its install stopped.
+ * Queue earlier operations' trash for deletion, whatever its key; remove the records a publication
+ * stopped before renaming, and the staging directories and lease files no install holds. Only call it
+ * under the cache lock, which every publication holds. Staging that older omps left (release 1's
+ * `.<key>` and six letters or digits) stays: they took no lease, so nothing shows that their install
+ * stopped, and a directory's modification time does not follow the files written inside it.
  */
 export async function sweepCacheDirectory(cacheDir: string, trash: Set<string>): Promise<void> {
 	const dir = path.resolve(cacheDir);
-	const cutoff = Date.now() - REPLACED_COPY_GRACE_MS;
 	const staging = new Set<string>();
 	for (const dirent of await readCacheDirectory(dir)) {
-		const file = path.join(dir, dirent.name);
 		const auxiliary = AUXILIARY_NAME_RE.exec(dirent.name);
-		if (auxiliary) {
-			const [, kind, hash, generation, lease] = auxiliary;
-			if (kind === "trash" && generation && !lease && dirent.isDirectory()) trash.add(file);
-			else if (kind === "stage" && generation && (lease ? dirent.isFile() : dirent.isDirectory())) {
-				staging.add(path.join(dir, `.stage-${hash}-${generation}`));
-			}
-			continue;
+		if (!auxiliary) continue;
+		const file = path.join(dir, dirent.name);
+		const [, kind, hash, generation, lease] = auxiliary;
+		if (!generation) continue;
+		if (kind === "trash" && !lease && dirent.isDirectory()) trash.add(file);
+		else if (kind === "current" && !lease && dirent.isFile()) await fs.rm(file, { force: true });
+		else if (kind === "stage" && (lease ? dirent.isFile() : dirent.isDirectory())) {
+			staging.add(path.join(dir, `.stage-${hash}-${generation}`));
 		}
-		const key = dirent.isDirectory() ? RELEASE_1_STAGING_RE.exec(dirent.name)?.[1] : undefined;
-		if (key && isCacheKeyName(key) && (await fs.lstat(file)).mtimeMs <= cutoff) trash.add(file);
 	}
 	await removeUnheldStaging(staging);
 }
@@ -256,7 +222,7 @@ export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlyS
 		// A `bun test` process never writes the developer's plugin state (see isDeveloperPluginStateInTestRunner).
 		if (isDeveloperPluginStateInTestRunner(file)) continue;
 		try {
-			await writeRecord(file, [path.basename(key)], "wx");
+			await writeNewRecord(file, [path.basename(key)]);
 		} catch (error) {
 			if (!hasFsCode(error, "EEXIST")) throw error;
 		}
@@ -274,18 +240,39 @@ export interface CacheKeyReferences {
 }
 
 /**
- * Repair the key's link from its durable records, then queue the copies nothing needs for deletion outside
- * the lock. `repair` runs for a registered key; `reclaim` for a key no known registry or runtime link
- * names, once a retirement record says a registry write left it.
+ * Start the grace period of one of this omp's copies: its modification time records when it stopped
+ * being current. A missing copy needs none.
+ */
+async function startGracePeriod(copy: string): Promise<void> {
+	if (!OWN_GENERATION_SUFFIX_RE.test(GENERATION_SUFFIX_RE.exec(copy)?.[0] ?? "")) return;
+	const now = new Date();
+	await fs.utimes(copy, now, now).catch(error => {
+		if (!isEnoent(error)) throw error;
+	});
+}
+
+/**
+ * Make the key a link to `target` through the pending link `stagedLink`. Only for a key that is missing or
+ * a link to a missing copy, which no reader can load, as Windows cannot rename over a junction.
+ */
+async function publishCacheLink(target: string, stagedLink: string, key: string): Promise<void> {
+	await linkPluginDirectory(linkTarget(target), stagedLink);
+	if (process.platform === "win32" && (await readPluginDirectoryLink(key))) await fs.unlink(key);
+	await renameWithRetries(stagedLink, key);
+}
+
+/**
+ * Repair the key from its durable records, then queue the copies nothing needs for deletion outside the
+ * lock. `repair` runs for a registered key; `reclaim` for a key no known registry or runtime link names,
+ * once a retirement record says a registry write left it. Returns false while a reclaim must run again:
+ * a known runtime link still names one of the key's entries, or a copy waits out its grace period.
  *
- * Only a copy with this omp's suffix ever goes, and never one a known registry or runtime link names. In
- * `repair` it also stays while it is the key's current or previous copy, and for
- * {@link REPLACED_COPY_GRACE_MS} after it stopped being current (its directory's modification time records
- * when), for running sessions that still import from it. In `reclaim` the key's link and previous record go
- * first and its copies after them, unless a runtime link names the key or the key is legacy: an older omp's
- * plain directory, or the link a conversion of one left (its legacy marker records that). Such a key stays
- * with its current and previous copies, as a project missing from the index may still name a legacy one;
- * the cost is disk space.
+ * Only a copy with this omp's suffix ever goes, and never one a known registry or runtime link names, the
+ * key links to, or the current-copy record names while the key stays, nor one that stopped being current
+ * less than {@link REPLACED_COPY_GRACE_MS} ago (its directory's modification time records when), for
+ * running sessions that still import from it. A reclaim retires the key itself unless a runtime link names
+ * it or it is an older omp's plain directory: it starts the grace period of the copies a reader may have
+ * pinned (the key's link target and the current copy), removes the key's link, then its record.
  */
 export async function repairCachedPlugin(
 	key: string,
@@ -293,25 +280,15 @@ export async function repairCachedPlugin(
 	references: CacheKeyReferences,
 	mode: "repair" | "reclaim",
 	trash: Set<string>,
-): Promise<void> {
+): Promise<boolean> {
 	const names = cacheNames(key);
+	const dir = path.dirname(key);
 	const generations = new Set(entries.filter(entry => entry.kind === "generation").map(entry => entry.path));
-	let previous = await readPluginDirectoryLink(names.previous);
+	const record = await readCurrentCopyRecord(dir, path.basename(key));
 	let live = await readPluginDirectoryLink(key);
-	const marker = entries.find(entry => entry.kind === "legacy");
-	// A conversion stopped after it traded the plain directory for the link: give the directory a copy name.
-	for (const entry of entries) {
-		if (entry.kind !== "displaced") continue;
-		const recorded = marker?.legacyCopy;
-		const legacyCopy = recorded && !(await lstatIfPresent(recorded)) ? recorded : await freeLegacyCopyPath(key);
-		await renameWithRetries(entry.path, legacyCopy);
-		generations.add(legacyCopy);
-		if (previous === undefined && typeof live === "string") {
-			await setPreviousCopy(key, legacyCopy, generationId());
-			previous = legacyCopy;
-		}
-	}
 	if (mode === "repair" && references.registered && !(await cacheKeyIsPublished(key))) {
+		// The key is missing, or links to a missing copy: link it to the copy a stopped first publication
+		// staged a link to, else to the current copy.
 		const pending = entries.filter(
 			entry => entry.kind === "pending" && entry.target && generations.has(entry.target),
 		);
@@ -319,160 +296,82 @@ export async function repairCachedPlugin(
 			if (process.platform === "win32" && live) await fs.unlink(key);
 			await renameWithRetries(pending[0].path, key);
 			live = pending[0].target;
-		} else if (typeof previous === "string" && generations.has(previous)) {
-			await publishCacheLink(previous, names.pending(generationId()), key);
-			live = previous;
+		} else if (record && generations.has(record.current)) {
+			await publishCacheLink(record.current, names.pending(generationId()), key);
+			live = record.current;
 		}
 	}
-	for (const entry of entries) {
-		if (entry.kind !== "pending-previous") continue;
-		const publishedBy = entry.publication && live === `${key}@_${entry.publication}`;
-		if (mode === "repair" && publishedBy && entry.target && generations.has(entry.target)) {
-			if (process.platform === "win32" && previous) await fs.unlink(names.previous);
-			await renameWithRetries(entry.path, names.previous);
-			previous = entry.target;
-		} else {
-			await fs.rm(entry.path, { force: true });
-		}
+	// A missing key keeps nothing: a runtime link that names it loads nothing already. An older omp's plain
+	// directory stays as the key, since a registry this omp cannot see may name it, but its record goes, so
+	// its copies wait out their grace period like any other.
+	const keepsRecord = mode === "repair" || (live !== undefined && references.protects(key));
+	if (!keepsRecord) {
+		for (const copy of new Set([live, record?.current])) if (typeof copy === "string") await startGracePeriod(copy);
+		if (typeof live === "string") await fs.unlink(key);
+		await fs.rm(names.record, { force: true });
 	}
-	const legacy = live === null || marker !== undefined;
-	const keepsLink = mode === "repair" || legacy || references.protects(key);
-	if (!keepsLink && typeof live === "string") await fs.unlink(key);
 	const graceCutoff = Date.now() - REPLACED_COPY_GRACE_MS;
+	// Whether a later reclaim must finish this one: an entry stays that a known runtime link names (the key is
+	// one of the entries when present), or a copy waits out its grace period.
+	let held = false;
 	for (const entry of entries) {
-		if (references.protects(entry.path)) continue;
-		if (entry.kind === "pending" || (entry.kind === "previous" && !keepsLink)) {
+		if (references.protects(entry.path)) {
+			held = true;
+			continue;
+		}
+		if (entry.kind === "pending") {
 			await fs.rm(entry.path, { force: true });
 			continue;
 		}
 		const generation = entry.generation ?? "";
 		if (entry.kind !== "generation" || !OWN_GENERATION_SUFFIX_RE.test(generation)) continue;
-		if (keepsLink && (entry.path === live || entry.path === previous)) continue;
-		if (mode === "repair" && (await fs.lstat(entry.path)).mtimeMs > graceCutoff) continue;
+		if (keepsRecord && (entry.path === live || entry.path === record?.current || entry.path === record?.previous)) {
+			continue;
+		}
+		if ((await fs.lstat(entry.path)).mtimeMs > graceCutoff) {
+			held = true;
+			continue;
+		}
 		const target = names.trash(generation.slice(2));
 		await renameWithRetries(entry.path, target);
 		trash.add(target);
 	}
 	if (mode === "reclaim") await removeAbandonedStagingCopies(key);
-}
-
-async function publishCacheLink(target: string, stagedLink: string, destination: string): Promise<void> {
-	await linkPluginDirectory(linkTarget(target), stagedLink);
-	if (process.platform === "win32" && (await readPluginDirectoryLink(destination))) await fs.unlink(destination);
-	await renameWithRetries(stagedLink, destination);
-}
-
-/** Point the key's previous record at `copy`, through a pending link that one rename publishes. */
-async function setPreviousCopy(key: string, copy: string, generation: string): Promise<void> {
-	const names = cacheNames(key);
-	await publishCacheLink(copy, names.pendingPrevious(generation), names.previous);
+	return mode === "repair" || !held;
 }
 
 /**
- * Start the grace period of each of this omp's copies of `key` among `replaced`, the paths the scopes a
- * publication switches named before it: a copy's modification time records when it stopped being current.
+ * Publish the staged copy as the key's current copy and return the key, the path registries and runtime
+ * links name. The copy takes its name, the copy readers pinned until now starts its grace period, and the
+ * current-copy record is replaced in one rename: from that moment every reader of the key reads the new
+ * copy. A key that is missing, or links to a missing copy, is then made a link to the new copy; a key that
+ * loads, a link or an older omp's plain directory, stays as it is.
  */
-async function startGracePeriod(key: string, current: string, replaced: Iterable<string>): Promise<void> {
-	const dir = path.dirname(key);
-	const physicalDir = await fs.realpath(dir).catch(() => dir);
-	const now = new Date();
-	for (const file of new Set(replaced)) {
-		const resolved = path.resolve(file);
-		const parent = path.dirname(resolved);
-		const spelled = parent === dir ? resolved : path.join(dir, path.basename(resolved));
-		if (parent !== dir && (await fs.realpath(parent).catch(() => parent)) !== physicalDir) continue;
-		if (spelled === current || keyOfCopy(dir, spelled) !== key) continue;
-		if (!OWN_GENERATION_SUFFIX_RE.test(spelled.slice(key.length))) continue;
-		await fs.utimes(spelled, now, now).catch(error => {
-			if (!isEnoent(error)) throw error;
-		});
-	}
-}
-
-/**
- * Publish the staged copy as the key's current copy. Returns the path registries and runtime links should
- * name: the key, or the new copy itself where an older omp's plain directory stays at the key (see
- * publishBesideLegacyDirectory). `replaced` lists the paths that the scopes this install switches named.
- */
-async function publishStagedCache(
-	stagingPath: string,
-	key: string,
-	generation: string,
-	replaced: Iterable<string>,
-): Promise<string> {
+async function publishStagedCache(stagingPath: string, key: string, generation: string): Promise<string> {
 	const names = cacheNames(key);
-	const target = `${key}@_${generation}`;
-	if (await lstatIfPresent(target)) throw new Error(`Plugin cache generation exists: ${target}`);
-	const current = await readPluginDirectoryLink(key);
-	if (current === null) return await publishBesideLegacyDirectory(stagingPath, key, generation, replaced);
-	await renameWithRetries(stagingPath, target);
-	await startGracePeriod(key, target, current ? [...replaced, current] : replaced);
-	const pendingPrevious = names.pendingPrevious(generation);
-	if (current) await linkPluginDirectory(linkTarget(current), pendingPrevious);
-	const pending = names.pending(generation);
-	await linkPluginDirectory(linkTarget(target), pending);
-	// Windows replaces a junction by unlinking it first, so there the key is missing until the rename
-	// below: a session starting in that moment does not find the plugin. A POSIX rename replaces the link
-	// in one step.
-	if (process.platform === "win32" && current) await fs.unlink(key);
-	await renameWithRetries(pending, key);
-	if (current) {
-		if (process.platform === "win32" && (await readPluginDirectoryLink(names.previous))) {
-			await fs.unlink(names.previous);
-		}
-		await renameWithRetries(pendingPrevious, names.previous);
+	const keyName = path.basename(key);
+	const copy = `${key}@_${generation}`;
+	if (await lstatIfPresent(copy)) throw new Error(`Plugin cache generation exists: ${copy}`);
+	const record = await readCurrentCopyRecord(path.dirname(key), keyName);
+	const live = await readPluginDirectoryLink(key);
+	await renameWithRetries(stagingPath, copy);
+	const replaced = record?.current ?? (typeof live === "string" ? live : undefined);
+	if (replaced) await startGracePeriod(replaced);
+	const replacedName = replaced ? path.basename(replaced) : "";
+	const isOwnCopy =
+		replacedName.startsWith(keyName) && OWN_GENERATION_SUFFIX_RE.test(replacedName.slice(keyName.length));
+	const pendingRecord = names.pendingRecord(generation);
+	await writeNewRecord(pendingRecord, [keyName, path.basename(copy), isOwnCopy ? replacedName : ""]);
+	try {
+		// Windows refuses this rename while an antivirus scanner or another process holds the record without
+		// shared delete access; it is retried in place, never by moving the record away first.
+		await renameWithRetries(pendingRecord, names.record);
+	} catch (error) {
+		await fs.rm(pendingRecord, { force: true }).catch(() => {});
+		throw error;
 	}
+	if (live !== null && !(await cacheKeyIsPublished(key))) await publishCacheLink(copy, names.pending(generation), key);
 	return key;
-}
-
-/**
- * Publish beside an older omp's plain directory at the key. Where the system can trade two names in one
- * step (Linux `renameat2` with `RENAME_EXCHANGE`), a link to the new copy takes the directory's place in
- * that step, so every scope that names the key switches at once and finds the plugin at every moment. The
- * directory then moves to a copy name of an older omp's form, which the legacy marker, written and flushed
- * first, records. Elsewhere (Windows, macOS, a Linux filesystem without the flag) the directory never
- * moves, as any move would leave the key missing for a moment: the new copy is returned for the scopes
- * this install reaches to name directly, as release 1 did, and other scopes keep loading the directory.
- * A `bun test` process takes that path too for the developer's plugin state, which it never moves.
- */
-async function publishBesideLegacyDirectory(
-	stagingPath: string,
-	key: string,
-	generation: string,
-	replaced: Iterable<string>,
-): Promise<string> {
-	const names = cacheNames(key);
-	const target = `${key}@_${generation}`;
-	const exchanges = process.platform !== "win32" && !isDeveloperPluginStateInTestRunner(names.legacyMarker);
-	const legacyCopy = exchanges ? await recordLegacyKey(key) : undefined;
-	await renameWithRetries(stagingPath, target);
-	await startGracePeriod(key, target, replaced);
-	if (!legacyCopy) return target;
-	const pending = names.pending(generation);
-	await linkPluginDirectory(linkTarget(target), pending);
-	if ((await renameExchange(pending, key)).outcome !== "exchanged") {
-		await fs.unlink(pending);
-		return target;
-	}
-	await renameWithRetries(pending, legacyCopy);
-	await setPreviousCopy(key, legacyCopy, generation);
-	return key;
-}
-
-/**
- * Mark the key as legacy before its plain directory is converted, and return the free copy name the
- * directory will take, which the marker records. A marker an earlier conversion wrote keeps its name.
- */
-async function recordLegacyKey(key: string): Promise<string> {
-	const { legacyMarker } = cacheNames(key);
-	const [keyName, copyName] = await readRecord(legacyMarker);
-	if (keyName === path.basename(key) && copyName) {
-		const recorded = path.join(path.dirname(key), copyName);
-		if (keyOfCopy(path.dirname(key), recorded) === key && !(await lstatIfPresent(recorded))) return recorded;
-	}
-	const legacyCopy = await freeLegacyCopyPath(key);
-	await writeRecord(legacyMarker, [path.basename(key), path.basename(legacyCopy)], "w");
-	return legacyCopy;
 }
 
 async function lstatIfPresent(filePath: string): Promise<nodeFs.Stats | undefined> {
@@ -537,14 +436,15 @@ export async function removeAbandonedStagingCopies(logicalPath: string): Promise
 
 export interface StagedPluginCache extends AsyncDisposable {
 	readonly logicalPath: string;
-	/**
-	 * Publish the copy under the cache lock and return the path to register (see publishStagedCache).
-	 * `replaced` lists the paths the scopes this install switches named before it.
-	 */
-	publish(replaced?: Iterable<string>): Promise<string>;
+	/** Publish the copy under the cache lock and return the path to register (see publishStagedCache). */
+	publish(): Promise<string>;
 }
 
-/** Prepare an unpublished copy before taking the marketplace write lock. */
+/**
+ * Prepare an unpublished copy before taking the marketplace write lock. A `bun test` process is refused
+ * the developer's plugin cache before anything is written there (see isDeveloperPluginStateInTestRunner):
+ * an install cannot go ahead without writing that cache.
+ */
 export async function stagePluginCache(
 	sourcePath: string,
 	cacheDir: string,
@@ -553,6 +453,9 @@ export async function stagePluginCache(
 	version: string,
 	prepare?: (stagingPath: string) => Promise<void>,
 ): Promise<StagedPluginCache> {
+	if (isDeveloperPluginStateInTestRunner(cacheDir)) {
+		throw new Error(`A bun test process does not install into the developer's plugin cache: ${cacheDir}`);
+	}
 	const logicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
 	// Before anything is created, the cache directory included: only the copy's name grows with the key.
 	assertCacheKeyFits(logicalPath);
@@ -578,8 +481,8 @@ export async function stagePluginCache(
 	let published = false;
 	return {
 		logicalPath,
-		async publish(replaced = []) {
-			const targetPath = await publishStagedCache(stagingPath, logicalPath, generation, replaced);
+		async publish() {
+			const targetPath = await publishStagedCache(stagingPath, logicalPath, generation);
 			published = true;
 			return targetPath;
 		},

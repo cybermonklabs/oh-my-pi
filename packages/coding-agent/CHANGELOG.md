@@ -74,6 +74,7 @@
 
 ### Fixed
 
+- A same-version marketplace reinstall (`omp plugin install --force`) keeps every scope loadable at each write, also when the process is stopped partway, with no repair step: cache copies no longer change once published, a current-copy record renamed into place names the current one, and the version path is never replaced. A replaced or retired copy stays for 24 hours for running sessions. The plugin lockfile and registries are replaced in one rename without moving the old file first, and the staging directories of an older omp's install are left alone.
 - A turn in a long session that comes back after a break no longer ends later: while the turn runs, the composer no longer plans an idle trim of the whole branch at each new entry for its cold-resume chip. It asks again when the run has ended, so the chip shows after a break as before.
 - An idle full-screen session with IRC cards in view no longer uses about 8% of a core. A card's age ("5m ago") repaints when the minute turns, not on every 80 ms animation tick, and a spinner no longer repaints the cards beside it.
 - An interactive start no longer keeps a CPU core busy for seconds to many minutes in a repository with many pack files: the Git mention list reads its 80 recent commits with one `git log`, which ends after 10 seconds and at the session's end, instead of the native log, and shows branches, tags and changes without waiting for the commits. Without git, the list shows no commits. That `git log` runs no program that the repository's own config names.

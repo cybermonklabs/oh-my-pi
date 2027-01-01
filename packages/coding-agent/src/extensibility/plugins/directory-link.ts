@@ -14,6 +14,11 @@ export async function linkPluginDirectory(target: string, linkPath: string): Pro
 /**
  * Point `linkPath` at `target`. Outside Windows an existing link is replaced by one rename, so the
  * name never goes missing; anything else at the path is removed first.
+ *
+ * Windows limit: a junction cannot be renamed over another, so there the old link is removed before the
+ * new one is created, and a process stopped between the two leaves the name missing until a later install
+ * links it again. A same-version reinstall keeps a runtime link that already names its version and does
+ * not come here; a version upgrade or a runtime package rename does.
  */
 export async function publishPluginDirectoryLink(target: string, linkPath: string): Promise<void> {
 	const previous = await readPluginDirectoryLink(linkPath);

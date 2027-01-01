@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { clearClaudePluginRootsCache, listClaudePluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { discoverExtensionPaths, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import {
@@ -21,9 +21,16 @@ import {
 	MarketplaceManager,
 	readInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
-import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import fixture from "../fixtures/marketplace-release-1-cache.json";
+import { currentCopyRecordPath, resolvePluginDirectory } from "../../src/extensibility/plugins/marketplace/cache";
+
+/** Age every copy in `dir` past the day a replaced or retired copy is kept. */
+function expireGrace(dir: string): void {
+	const longAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+	for (const name of fs.readdirSync(dir))
+		if (name.includes("@_")) fs.utimesSync(path.join(dir, name), longAgo, longAgo);
+}
 
 const PLUGIN = fixture.plugin;
 const MARKETPLACE = fixture.marketplace;
@@ -38,7 +45,6 @@ const PUBLISHED_AT = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
 /** Suffixes release 1's mkdtemp can produce: one that looks like six hex digits and one that does not. */
 const RELEASE_1_SUFFIXES = ["a123bc", "Abc12D"] as const;
 const OWN_COPY_RE = /^@_[0-9a-f]{5}$/;
-const OLDER_COPY_RE = /^@[a-zA-Z0-9]{6}$/;
 
 type Scenario = (typeof fixture.scenarios)[number];
 type Loaded = { commands: string[]; errors: unknown[] };
@@ -286,15 +292,15 @@ describe("a marketplace cache that release 1 wrote, under review", () => {
 		},
 	);
 
-	// A conversion without an exchanging rename, or a reinstall stopped before its registry write, leaves an
-	// indexed project's runtime link naming one of this omp's copies directly. That copy stays however long
+	// A reinstall stopped before its registry write can leave an indexed project's runtime link naming one of
+	// this omp's copies directly. That copy stays however long
 	// ago it was replaced, while the link names it.
 	it.each(["doctor --fix", "user uninstall"] as const)(
 		"keeps this omp's copy an indexed project's runtime link names, a day after it was replaced, through %s",
 		async operation => {
 			restore("user-and-project-reinstalled");
 			await userManager().installPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "user" });
-			const copy = fs.realpathSync(path.join(cacheDir, KEY));
+			const copy = await resolvePluginDirectory(path.join(cacheDir, KEY));
 			const link = runtimeLink(projectRegistry);
 			fs.unlinkSync(link);
 			fs.symlinkSync(copy, link, "dir");
@@ -302,7 +308,7 @@ describe("a marketplace cache that release 1 wrote, under review", () => {
 			for (let reinstall = 0; reinstall < 2; reinstall++) {
 				await userManager().installPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "user" });
 			}
-			expect(fs.realpathSync(path.join(cacheDir, KEY))).not.toBe(copy);
+			expect(await resolvePluginDirectory(path.join(cacheDir, KEY))).not.toBe(copy);
 			fs.utimesSync(copy, PUBLISHED_AT, PUBLISHED_AT);
 
 			await operations[operation](userManager());
@@ -342,188 +348,408 @@ describe("a marketplace cache that release 1 wrote, under review", () => {
 		}).toEqual({ copy: true, linkResolves: true, moved: loads });
 	});
 
-	// Release 1 staged each copy as `.<key>XXXXXX` and took no lease, so only age shows it was abandoned.
-	it("removes release 1's staging directories once a day old, and keeps younger ones", async () => {
+	/**
+	 * Release 1's copy publication, as its cachePlugin made it: a staging directory `.<key>` and six mkdtemp
+	 * characters, filled from the source, then renamed to `<key>@<those six characters>`. It took no lease.
+	 * `pause` runs once the staging directory is filled and before it is published.
+	 */
+	async function release1Publication(pause: (staging: string) => Promise<void>): Promise<string> {
+		const prefix = path.join(cacheDir, `.${KEY}`);
+		const staging = await fsp.mkdtemp(prefix);
+		await fsp.cp(sourcePlugin, staging, { recursive: true });
+		await pause(staging);
+		const copy = `${path.join(cacheDir, KEY)}@${staging.slice(prefix.length)}`;
+		await fsp.rename(staging, copy);
+		return copy;
+	}
+
+	// Release 1 staged each copy as `.<key>XXXXXX` and took no lease, so nothing shows that its install
+	// stopped: a directory's modification time does not follow the files written inside it.
+	it("keeps release 1's staging directories, new or a day old, so a paused release 1 install still publishes", async () => {
 		restore("user-reinstalled");
-		const abandoned = path.join(cacheDir, `.${KEY}Qw3rT9`);
-		const recent = path.join(cacheDir, `.${KEY}Zx81Lm`);
-		for (const staging of [abandoned, recent]) put(path.join(staging, "package.json"), "{}");
-		fs.utimesSync(abandoned, PUBLISHED_AT, PUBLISHED_AT);
-
-		await userManager().checkPluginCache("fix");
-
-		expect({ abandoned: exists(abandoned), recent: exists(recent), user: await loadCommands(other, home) }).toEqual({
-			abandoned: false,
-			recent: true,
+		const outcomes = [];
+		for (const aged of [false, true]) {
+			const filled = Promise.withResolvers<string>();
+			const resume = Promise.withResolvers<void>();
+			const publication = release1Publication(async staging => {
+				if (aged) fs.utimesSync(staging, PUBLISHED_AT, PUBLISHED_AT);
+				filled.resolve(staging);
+				await resume.promise;
+			}).then(
+				copy => exists(path.join(copy, "package.json")),
+				(error: unknown) => String(error),
+			);
+			const staging = await Promise.race([filled.promise, publication.then(result => Promise.reject(result))]);
+			try {
+				await userManager().checkPluginCache("fix");
+			} finally {
+				resume.resolve();
+			}
+			outcomes.push({ aged, stagingKept: exists(staging), published: await publication });
+		}
+		expect({ outcomes, user: await loadCommands(other, home) }).toEqual({
+			outcomes: [
+				{ aged: false, stagingKept: true, published: true },
+				{ aged: true, stagingKept: true, published: true },
+			],
 			user: loads,
 		});
 	});
 
-	describe("converting release 1's plain version directory", () => {
-		const INTERRUPTION = "test interruption of a plain directory conversion";
+	/** The copy a scope loads: one of the two copies a test reinstall chooses between, never neither. */
+	function loadsOneCopy(loaded: Loaded): boolean {
+		return (
+			loaded.errors.length === 0 &&
+			(loaded.commands.join() === COMMAND || loaded.commands.join() === RELOADED_COMMAND)
+		);
+	}
 
-		/** Both scopes on a plain directory at the version path, as release 1's first install left them. */
-		async function arrangePlainDirectory(): Promise<string> {
-			const user = await projectManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
-			await projectManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
-			const key = path.join(cacheDir, KEY);
-			expect(user.installPath).toBe(key);
-			if (fs.lstatSync(key).isSymbolicLink()) {
-				const copy = fs.realpathSync(key);
-				fs.unlinkSync(key);
-				fs.renameSync(copy, key);
-			}
-			for (const name of fs.readdirSync(cacheDir)) {
-				if (name !== KEY) fs.rmSync(path.join(cacheDir, name), { recursive: true, force: true });
-			}
-			expect(fs.lstatSync(key).isDirectory()).toBe(true);
-			put(path.join(sourcePlugin, "extension.ts"), extensionSource(RELOADED_COMMAND));
-			return key;
+	/**
+	 * Run `operation` while the code under test takes its Windows branches (junctions, and no rename over
+	 * an existing directory) on this system's real filesystem.
+	 */
+	async function withWindowsBranches<T>(operation: () => Promise<T>): Promise<T> {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!platform) throw new Error("process.platform has no property descriptor");
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			return await operation();
+		} finally {
+			Object.defineProperty(process, "platform", platform);
 		}
+	}
 
-		/**
-		 * Run a same-version user reinstall from the project and stop it before its `stop`th filesystem write
-		 * under the cache lock, as a kill would, leaving everything it wrote so far. Returns the writes made,
-		 * or undefined when the reinstall finished before it reached that write. Without `exchanges` the
-		 * exchanging rename reports itself unsupported, as off Linux.
-		 */
-		async function reinstallStoppingBefore(stop: number, exchanges: boolean): Promise<string[] | undefined> {
-			let locked = false;
-			const writes: string[] = [];
-			const check = (write: string, file: unknown) => {
-				if (!locked) return;
-				writes.push(`${write} ${typeof file === "string" ? path.basename(file) : String(file)}`);
-				if (writes.length === stop) throw new Error(INTERRUPTION);
-			};
-			const withFileLock = piUtils.withFileLock;
-			const spies: Array<{ mockRestore(): void }> = [
-				spyOn(piUtils, "withFileLock").mockImplementation((subject, operation, lockOptions) =>
-					withFileLock(
-						subject,
-						async () => {
-							locked = true;
-							try {
-								return await operation();
-							} finally {
-								locked = false;
-							}
-						},
-						lockOptions,
-					),
+	/**
+	 * Turn what installs of this omp left into what release 1's first install leaves: a plain directory at
+	 * the version path holding the copy it names, and nothing else in the cache.
+	 */
+	function putPlainDirectoryAtVersionPath(): string {
+		const key = path.join(cacheDir, KEY);
+		if (fs.lstatSync(key).isSymbolicLink()) {
+			const copy = fs.realpathSync(key);
+			fs.unlinkSync(key);
+			fs.renameSync(copy, key);
+		}
+		for (const name of fs.readdirSync(cacheDir)) {
+			if (name !== KEY) fs.rmSync(path.join(cacheDir, name), { recursive: true, force: true });
+		}
+		expect(fs.lstatSync(key).isDirectory()).toBe(true);
+		return key;
+	}
+
+	/** The user scope on a plain directory at the version path, as release 1's first install left it. */
+	async function userOnPlainDirectory(): Promise<string> {
+		await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
+		return putPlainDirectoryAtVersionPath();
+	}
+
+	/** The source of the next reinstall: `replacement.ts` in place of `extension.ts`, with another command. */
+	function replaceSourceEntry(): void {
+		put(path.join(sourcePlugin, "package.json"), {
+			name: PLUGIN,
+			version: VERSION,
+			omp: { extensions: ["./replacement.ts"] },
+		});
+		put(path.join(sourcePlugin, "replacement.ts"), extensionSource(RELOADED_COMMAND));
+		fs.rmSync(path.join(sourcePlugin, "extension.ts"), { force: true });
+	}
+
+	// A discovery reads a plugin's manifest, then resolves and imports the entries it names. A reinstall
+	// between those steps must not leave it resolving the old manifest's entries in the new copy.
+	it.each(["this omp's layout", "release 1's plain directory"] as const)(
+		"loads the copy a discovery read before a same-version reinstall over %s switched it",
+		async layout => {
+			if (layout === "this omp's layout") await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
+			else await userOnPlainDirectory();
+			expect(await loadCommands(other, home)).toEqual(loads);
+			clearClaudePluginRootsCache();
+			const read = await getEnabledPlugins(other, { home });
+			replaceSourceEntry();
+			await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user", force: true });
+			const paths = await discoverExtensionPaths(read.flatMap(resolvePluginExtensionPaths), other, undefined, {
+				ambient: false,
+			});
+			const { extensions, errors } = await loadExtensions(paths, other);
+			expect({
+				overlapping: {
+					commands: extensions.flatMap(extension => [...extension.commands.keys()]),
+					errors: [...errors] as unknown[],
+				},
+				fresh: await loadCommands(other, home),
+			}).toEqual({ overlapping: loads, fresh: { commands: [RELOADED_COMMAND], errors: [] } });
+		},
+	);
+
+	// The registry's plugin roots are read once and their files later (commands, skills, agents, hooks).
+	it("keeps serving the copy a registry plugin root named when it was read, across a same-version reinstall", async () => {
+		await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
+		const rootOf = async () => {
+			clearClaudePluginRootsCache();
+			const root = (await listClaudePluginRoots(home, other)).roots.find(entry => entry.id === PLUGIN_ID);
+			if (!root) throw new Error("The registry lists no root for the plugin");
+			return root.path;
+		};
+		const before = await rootOf();
+		replaceSourceEntry();
+		await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user", force: true });
+		const after = await rootOf();
+		expect({
+			before: [exists(path.join(before, "extension.ts")), exists(path.join(before, "replacement.ts"))],
+			after: [exists(path.join(after, "extension.ts")), exists(path.join(after, "replacement.ts"))],
+		}).toEqual({ before: [true, false], after: [false, true] });
+	});
+
+	// Where no exchanging rename exists (Windows, and elsewhere off Linux), a reinstall beside release 1's
+	// plain directory must not hand a project a copy that cleanup deletes once the project leaves the index.
+	it.each(["doctor --fix", "user uninstall"] as const)(
+		"keeps what a project reinstalled without an exchanging rename loads once the project leaves the index, through %s",
+		async operation => {
+			restore("user-and-project-reinstalled");
+			await withWindowsBranches(() =>
+				projectManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "project", force: true }),
+			);
+			const link = runtimeLink(projectRegistry);
+			const named = fs.readlinkSync(link);
+			expect(await loadCommands(project, home)).toEqual(loads);
+			unindex();
+			put(path.join(sourcePlugin, "extension.ts"), extensionSource(RELOADED_COMMAND));
+			await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user", force: true });
+			// A day passes: every copy is past any grace period.
+			for (const name of fs.readdirSync(cacheDir)) {
+				if (name.startsWith(`${KEY}@`)) fs.utimesSync(path.join(cacheDir, name), PUBLISHED_AT, PUBLISHED_AT);
+			}
+
+			if (operation === "user uninstall") await userManager().uninstallPlugin(PLUGIN_ID, "user");
+			else await userManager().checkPluginCache("fix");
+
+			const loaded = await loadCommands(project, home);
+			expect({
+				named: exists(named),
+				linkResolves: fs.existsSync(link),
+				loaded,
+				oneCopy: loadsOneCopy(loaded),
+			}).toEqual({
+				named: true,
+				linkResolves: true,
+				loaded: expect.anything(),
+				oneCopy: true,
+			});
+		},
+	);
+
+	const WRITE_INTERRUPTION = "test interruption after a write";
+
+	/** Back to the added marketplace alone, its plugin source as the fixture first wrote it. */
+	function resetInstalls(): void {
+		const userRoot = path.dirname(userRegistry);
+		for (const file of [
+			cacheDir,
+			userRegistry,
+			getProjectRegistriesIndexPath(userRegistry),
+			path.join(userRoot, "node_modules"),
+			path.join(userRoot, "omp-plugins.lock.json"),
+			path.dirname(projectRegistry),
+		]) {
+			piUtils.removeSyncWithRetries(file);
+		}
+		setSourceVersion(VERSION);
+		fs.rmSync(path.join(sourcePlugin, "replacement.ts"), { force: true });
+		put(path.join(sourcePlugin, "extension.ts"), extensionSource(COMMAND));
+	}
+
+	/**
+	 * Run `operation` and stop it right after its `stop`th filesystem write under the cache lock, as a kill
+	 * would, leaving everything it wrote. Returns the writes made, or undefined when it finished first.
+	 * With "Windows" the code under test takes its Windows branches (see withWindowsBranches).
+	 */
+	async function runStoppingAfterWrite(
+		stop: number,
+		platform: "POSIX" | "Windows",
+		operation: () => Promise<unknown>,
+	): Promise<string[] | undefined> {
+		let locked = false;
+		const writes: string[] = [];
+		const wrote = (write: string, file: unknown) => {
+			if (!locked) return;
+			writes.push(`${write} ${typeof file === "string" ? path.basename(file) : String(file)}`);
+			if (writes.length === stop) throw new Error(WRITE_INTERRUPTION);
+		};
+		const withFileLock = piUtils.withFileLock;
+		const spies: Array<{ mockRestore(): void }> = [
+			spyOn(piUtils, "withFileLock").mockImplementation((subject, fn, lockOptions) =>
+				withFileLock(
+					subject,
+					async () => {
+						locked = true;
+						try {
+							return await fn();
+						} finally {
+							locked = false;
+						}
+					},
+					lockOptions,
 				),
-			];
-			const exchange = fsPublication.renameExchange;
+			),
+		];
+		for (const api of new Set([fsp, fs.promises])) {
+			const { rename, symlink, unlink, rm, writeFile, utimes, open } = api;
 			spies.push(
-				spyOn(fsPublication, "renameExchange").mockImplementation(async (from, to) => {
-					check("exchange", to);
-					return exchanges ? exchange(from, to) : { outcome: "unsupported" };
+				spyOn(api, "rename").mockImplementation(async (from, to) => {
+					await rename(from, to);
+					wrote("rename", to);
+				}),
+				spyOn(api, "symlink").mockImplementation(async (target, file, type) => {
+					await symlink(target, file, type);
+					wrote("symlink", file);
+				}),
+				spyOn(api, "unlink").mockImplementation(async file => {
+					await unlink(file);
+					wrote("unlink", file);
+				}),
+				spyOn(api, "rm").mockImplementation(async (file, rmOptions) => {
+					await rm(file, rmOptions);
+					wrote("rm", file);
+				}),
+				spyOn(api, "writeFile").mockImplementation(async (file, data, writeOptions) => {
+					await writeFile(file, data, writeOptions);
+					wrote("writeFile", file);
+				}),
+				spyOn(api, "utimes").mockImplementation(async (file, atime, mtime) => {
+					await utimes(file, atime, mtime);
+					wrote("utimes", file);
+				}),
+				spyOn(api, "open").mockImplementation(async (file, flags, mode) => {
+					const handle = await open(file, flags, mode);
+					if (typeof flags === "string" && /[wax]/.test(flags)) {
+						try {
+							wrote("open", file);
+						} catch (error) {
+							await handle.close();
+							throw error;
+						}
+					}
+					return handle;
 				}),
 			);
-			for (const api of [fsp, fs.promises]) {
-				const { rename, symlink, unlink, rm, writeFile, utimes } = api;
-				spies.push(
+		}
+		try {
+			if (platform === "Windows") await withWindowsBranches(operation);
+			else await operation();
+			return undefined;
+		} catch (error) {
+			if (!(error instanceof Error) || error.message !== WRITE_INTERRUPTION) throw error;
+			return writes;
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+	}
+
+	/** Each starting layout, and the directories a session starts in to load each scope it installs. */
+	const reinstallLayouts = {
+		"this omp's layout": async () => {
+			await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
+			return [other];
+		},
+		"release 1's copy": async () => {
+			restore("user-reinstalled");
+			return [other];
+		},
+		"release 1's plain directory in both scopes": async () => {
+			await projectManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
+			await projectManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
+			putPlainDirectoryAtVersionPath();
+			return [other, project];
+		},
+	};
+	type ReinstallLayout = keyof typeof reinstallLayouts;
+
+	it.each(
+		(Object.keys(reinstallLayouts) as ReinstallLayout[]).flatMap(layout =>
+			(["POSIX", "Windows"] as const).map(platform => [layout, platform] as const),
+		),
+	)(
+		"keeps every scope loading after each write of a same-version reinstall over %s, with %s link rules",
+		async (layout, platform) => {
+			const stops: string[] = [];
+			const unloadable: unknown[] = [];
+			for (let stop = 1; stop < 200; stop++) {
+				const scopes = await reinstallLayouts[layout]();
+				for (const at of scopes) expect(await loadCommands(at, home)).toEqual(loads);
+				put(path.join(sourcePlugin, "extension.ts"), extensionSource(RELOADED_COMMAND));
+				const writes = await runStoppingAfterWrite(stop, platform, () =>
+					projectManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user", force: true }),
+				);
+				if (!writes) {
+					const finished = [];
+					for (const at of scopes) finished.push(await loadCommands(at, home));
+					expect({ unloadable, finished }).toEqual({
+						unloadable: [],
+						finished: scopes.map(() => ({ commands: [RELOADED_COMMAND], errors: [] })),
+					});
+					expect(stops.length).toBeGreaterThan(3);
+					return;
+				}
+				const stoppedAfter = writes.at(-1) ?? "nothing";
+				stops.push(stoppedAfter);
+				// A fresh session in each scope, with no repair between the stop and the load.
+				for (const at of scopes) {
+					const loaded = await loadCommands(at, home);
+					if (!loadsOneCopy(loaded)) unloadable.push({ stoppedAfter, at: path.basename(at), loaded });
+				}
+				resetInstalls();
+			}
+			throw new Error("The reinstall never finished");
+		},
+		300_000,
+	);
+
+	// The system can refuse to rename over the runtime lock (Windows answers EPERM for a file held open
+	// without shared delete access). A stop must never find the lock moved out of the way, as then no
+	// scope loads any plugin.
+	it.each(["same-version reinstall", "upgrade"] as const)(
+		"keeps the runtime lock in place when the system refuses to replace it during a %s",
+		async operation => {
+			await userManager().installPlugin(PLUGIN, MARKETPLACE, { scope: "user" });
+			const lock = path.join(path.dirname(userRegistry), "omp-plugins.lock.json");
+			expect(await loadCommands(other, home)).toEqual(loads);
+			const manager = userManager();
+			if (operation === "upgrade") await publishNextVersion(manager);
+			const moves: string[] = [];
+			let refused = false;
+			const spies = [...new Set([fsp, fs.promises])].flatMap(api => {
+				const { rename, unlink, rm } = api;
+				return [
 					spyOn(api, "rename").mockImplementation(async (from, to) => {
-						check("rename", to);
+						if (to === lock && !refused) {
+							refused = true;
+							throw Object.assign(new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`), {
+								code: "EPERM",
+							});
+						}
 						await rename(from, to);
-					}),
-					spyOn(api, "symlink").mockImplementation(async (target, file, type) => {
-						check("symlink", file);
-						await symlink(target, file, type);
+						if (from === lock) moves.push(`rename ${path.basename(String(to))}`);
+						if (from === lock) throw new Error("stopped right after moving the runtime lock");
 					}),
 					spyOn(api, "unlink").mockImplementation(async file => {
-						check("unlink", file);
 						await unlink(file);
+						if (file === lock) moves.push("unlink");
 					}),
 					spyOn(api, "rm").mockImplementation(async (file, rmOptions) => {
-						check("rm", file);
 						await rm(file, rmOptions);
+						if (file === lock) moves.push("rm");
 					}),
-					spyOn(api, "writeFile").mockImplementation(async (file, data, writeOptions) => {
-						check("writeFile", file);
-						await writeFile(file, data, writeOptions);
-					}),
-					spyOn(api, "utimes").mockImplementation(async (file, atime, mtime) => {
-						check("utimes", file);
-						await utimes(file, atime, mtime);
-					}),
-				);
-			}
+				];
+			});
 			try {
-				await projectManager().installPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "user" });
-				return undefined;
-			} catch (error) {
-				if (!(error instanceof Error) || error.message !== INTERRUPTION) throw error;
-				return writes;
+				if (operation === "upgrade") await manager.upgradePlugin(PLUGIN_ID, "user").catch(() => {});
+				else await manager.installPlugin(PLUGIN, MARKETPLACE, { scope: "user", force: true }).catch(() => {});
 			} finally {
 				for (const spy of spies) spy.mockRestore();
 			}
-		}
-
-		/** The copy a scope loads: the plain directory's or the reinstall's, never neither and never both. */
-		function oneCopy(loaded: Loaded): boolean {
-			return (
-				loaded.errors.length === 0 &&
-				(loaded.commands.join() === COMMAND || loaded.commands.join() === RELOADED_COMMAND)
-			);
-		}
-
-		/** Stop the conversion after each of its writes in turn; each stop names the write it came after. */
-		async function stopAfterEachWrite(
-			exchanges: boolean,
-		): Promise<{ stops: string[]; unloadable: unknown[]; exchanged: boolean }> {
-			const unloadable: unknown[] = [];
-			const stops: string[] = [];
-			for (let stop = 1; stop < 200; stop++) {
-				const key = await arrangePlainDirectory();
-				const writes = await reinstallStoppingBefore(stop, exchanges);
-				if (!writes) return { stops, unloadable, exchanged: fs.lstatSync(key).isSymbolicLink() };
-				const stoppedAfter = writes.at(-2) ?? "nothing";
-				stops.push(stoppedAfter);
-				// A fresh session in each scope, with no repair between the stop and the load.
-				const user = await loadCommands(other, home);
-				const inProject = await loadCommands(project, home);
-				if (!oneCopy(user) || !oneCopy(inProject)) unloadable.push({ stoppedAfter, user, project: inProject });
-				// Back to no install at all, with the marketplace still added, for the next stop.
-				const userRoot = path.dirname(userRegistry);
-				for (const file of [
-					cacheDir,
-					userRegistry,
-					getProjectRegistriesIndexPath(userRegistry),
-					path.join(userRoot, "node_modules"),
-					path.join(userRoot, "omp-plugins.lock.json"),
-					path.dirname(projectRegistry),
-				]) {
-					piUtils.removeSyncWithRetries(file);
-				}
-				put(path.join(sourcePlugin, "extension.ts"), extensionSource(COMMAND));
-			}
-			throw new Error("The reinstall never finished");
-		}
-
-		it.skipIf(process.platform !== "linux")(
-			"keeps every scope loadable after each write of an exchanging conversion",
-			async () => {
-				const { stops, unloadable, exchanged } = await stopAfterEachWrite(true);
-				expect({ exchanged, unloadable }).toEqual({ exchanged: true, unloadable: [] });
-				// The stop right after the exchange is the moment a rename-based conversion lost the plugin.
-				expect(stops).toContain(`exchange ${KEY}`);
-				expect(stops.length).toBeGreaterThan(5);
-			},
-			300_000,
-		);
-
-		it("keeps every scope loadable after each write of a conversion without an exchanging rename", async () => {
-			const { stops, unloadable, exchanged } = await stopAfterEachWrite(false);
-			// Without an exchange the plain directory stays, and both scopes name the new copy directly.
-			expect({ exchanged, unloadable }).toEqual({ exchanged: false, unloadable: [] });
-			expect(stops.length).toBeGreaterThan(3);
-			const named = [...(await installPaths(userRegistry)), ...(await installPaths(projectRegistry))];
-			expect(named.map(file => path.basename(file).slice(KEY.length))).toEqual([
-				expect.stringMatching(OWN_COPY_RE),
-				expect.stringMatching(OWN_COPY_RE),
-			]);
-		}, 300_000);
-	});
+			const loaded = await loadCommands(other, home);
+			expect({ moves, lock: exists(lock), loaded }).toEqual({ moves: [], lock: true, loaded: loads });
+		},
+	);
 });
 
 describe("cache names release 1 accepted", () => {
@@ -621,11 +847,19 @@ describe("cache names release 1 accepted", () => {
 			.filter(name => name !== ".marketplace.lock")
 			.sort();
 
-	const onFilesystemWith255ByteNames = () =>
-		process.platform !== "win32" && longestName(path.join(root, "probe")) === 255;
+	// Whether the temporary directory's file system holds 255-byte names, probed while the module loads so
+	// the tests below skip, and report a skip, where it does not.
+	const namesHold255Bytes = (() => {
+		if (process.platform === "win32") return false;
+		const probe = fs.mkdtempSync(path.join(os.tmpdir(), "omp-name-probe-"));
+		try {
+			return longestName(probe) === 255;
+		} finally {
+			piUtils.removeSyncWithRetries(probe);
+		}
+	})();
 
-	it.each([241, 248])("installs, reinstalls and uninstalls a %i-byte key", async length => {
-		if (!onFilesystemWith255ByteNames()) return;
+	it.skipIf(!namesHold255Bytes).each([241, 248])("installs, reinstalls and uninstalls a %i-byte key", async length => {
 		const manager = await addMarketplace(length);
 		const key = keyFor(length);
 		expect(Buffer.byteLength(path.basename(key))).toBe(length);
@@ -648,74 +882,70 @@ describe("cache names release 1 accepted", () => {
 			expect.stringMatching(OWN_COPY_RE),
 		]);
 		expect(await state()).toEqual({ registered: [], link: false, lock: undefined, loaded: nothing });
+		// The copies wait out the day a running session may import from them; the next pass removes them.
+		expect(cacheListing().filter(name => !name.startsWith(".retire-"))).toEqual(copies.toSorted());
+		expireGrace(cacheDir);
+		await manager.checkPluginCache("fix");
 		expect(cacheListing()).toEqual([]);
 	});
 
-	it("converts a 248-byte plain directory on reinstall and uninstalls it, keeping its legacy copies", async () => {
-		if (!onFilesystemWith255ByteNames()) return;
+	it.skipIf(!namesHold255Bytes)("keeps a 248-byte plain directory through a reinstall and its uninstall", async () => {
 		const manager = await addMarketplace(248);
 		const key = keyFor(248);
 		await manager.installPlugin(NAME, MARKET, { scope: "user" });
 		const copy = fs.realpathSync(key);
 		fs.unlinkSync(key);
 		fs.renameSync(copy, key);
-		for (const name of fs.readdirSync(cacheDir)) {
-			if (name.startsWith(".prev-")) fs.unlinkSync(path.join(cacheDir, name));
-		}
+		fs.rmSync(currentCopyRecordPath(cacheDir, path.basename(key)));
 
 		const reinstalled = await manager.installPlugin(NAME, MARKET, { force: true, scope: "user" });
 		const afterReinstall = await state();
 		await manager.uninstallPlugin(ID, "user");
 
-		expect(reinstalled.installPath).toBe(process.platform === "linux" ? key : expect.stringContaining(key));
-		expect(afterReinstall).toEqual({
-			registered: [reinstalled.installPath],
-			link: true,
-			lock: expect.any(Object),
-			loaded: loads,
-		});
+		expect(reinstalled.installPath).toBe(key);
+		expect(afterReinstall).toEqual({ registered: [key], link: true, lock: expect.any(Object), loaded: loads });
 		expect(await state()).toEqual({ registered: [], link: false, lock: undefined, loaded: nothing });
-		// A plain directory at the version path, and the copy its conversion keeps, are an older omp's:
-		// a moved project may still load them, so they stay. The cost is disk space.
-		const suffixes = cacheListing()
-			.filter(name => name.startsWith(`${path.basename(key)}@`))
-			.map(name => name.slice(path.basename(key).length));
-		expect({ key: exists(key), legacyCopies: suffixes.filter(suffix => OLDER_COPY_RE.test(suffix)).length }).toEqual({
-			key: true,
-			legacyCopies: process.platform === "linux" ? 1 : 0,
-		});
+		// A plain directory at the version path is an older omp's: a moved project may still load it, so it
+		// stays. The cost is disk space. The copy the reinstall published waits out its day, then goes.
+		expireGrace(cacheDir);
+		await manager.checkPluginCache("fix");
+		expect(cacheListing()).toEqual([path.basename(key)]);
 	});
 
-	it("uninstalls a 255-byte plain directory an older omp installed, removing nothing before it can finish", async () => {
-		if (!onFilesystemWith255ByteNames()) return;
-		const manager = await addMarketplace(255);
-		const key = keyFor(255);
-		put(path.join(key, "package.json"), {
-			name: PACKAGE,
-			version: versionFor(255),
-			omp: { extensions: ["./extension.ts"] },
-		});
-		put(path.join(key, "extension.ts"), extensionSource(COMMAND));
-		const time = new Date().toISOString();
-		put(userRegistry, {
-			version: 2,
-			plugins: {
-				[ID]: [{ scope: "user", installPath: key, version: versionFor(255), installedAt: time, lastUpdated: time }],
-			},
-		});
-		put(lockPath, {
-			plugins: { [PACKAGE]: { version: versionFor(255), enabledFeatures: null, enabled: true } },
-			settings: {},
-		});
-		fs.mkdirSync(path.dirname(link), { recursive: true });
-		fs.symlinkSync(key, link, "dir");
-		expect((await state()).loaded).toEqual(loads);
+	it.skipIf(!namesHold255Bytes)(
+		"uninstalls a 255-byte plain directory an older omp installed, removing nothing before it can finish",
+		async () => {
+			const manager = await addMarketplace(255);
+			const key = keyFor(255);
+			put(path.join(key, "package.json"), {
+				name: PACKAGE,
+				version: versionFor(255),
+				omp: { extensions: ["./extension.ts"] },
+			});
+			put(path.join(key, "extension.ts"), extensionSource(COMMAND));
+			const time = new Date().toISOString();
+			put(userRegistry, {
+				version: 2,
+				plugins: {
+					[ID]: [
+						{ scope: "user", installPath: key, version: versionFor(255), installedAt: time, lastUpdated: time },
+					],
+				},
+			});
+			put(lockPath, {
+				plugins: { [PACKAGE]: { version: versionFor(255), enabledFeatures: null, enabled: true } },
+				settings: {},
+			});
+			fs.mkdirSync(path.dirname(link), { recursive: true });
+			fs.symlinkSync(key, link, "dir");
+			expect((await state()).loaded).toEqual(loads);
 
-		await manager.uninstallPlugin(ID, "user");
+			await manager.uninstallPlugin(ID, "user");
 
-		expect(await state()).toEqual({ registered: [], link: false, lock: undefined, loaded: nothing });
-		expect(exists(key)).toBe(true);
-	});
+			expect(await state()).toEqual({ registered: [], link: false, lock: undefined, loaded: nothing });
+			expect(exists(key)).toBe(true);
+		},
+	);
 
 	it("refuses a 249-byte key before it creates the cache directory", async () => {
 		const manager = await addMarketplace(249);

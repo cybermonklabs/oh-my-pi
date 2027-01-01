@@ -10,6 +10,7 @@ import {
 	readInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { currentCopyRecordPath } from "../../src/extensibility/plugins/marketplace/cache";
 
 const MARKETPLACE = "test-marketplace";
 const A = "plugin-a";
@@ -129,12 +130,12 @@ describe("concurrent marketplace mutations of different plugins", () => {
 	it("keeps an unrelated uninstall that overlaps a forced reinstall in the same scope", async () => {
 		const first = new MarketplaceManager(opts);
 		const second = new MarketplaceManager(opts);
-		const key = path.join(opts.pluginsCacheDir, "test-marketplace___plugin-a___1.0.0");
+		const record = currentCopyRecordPath(opts.pluginsCacheDir, "test-marketplace___plugin-a___1.0.0");
 		const barrier = checkpoint();
 		const rename = fsp.rename;
 		const publication = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
 			await rename(from, to);
-			if (to === key) await barrier.pause();
+			if (to === record) await barrier.pause();
 		});
 		await overlapMutations(
 			barrier,

@@ -20,7 +20,12 @@ import { refreshBunGitCache } from "./bun-git-cache";
 import { linkPluginDirectory, readPluginDirectoryLink } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
-import { DEPENDENCY_INSTALL_ARGS, logicalCachePath, readDeclaredDependencies } from "./marketplace/cache";
+import {
+	DEPENDENCY_INSTALL_ARGS,
+	logicalCachePath,
+	readDeclaredDependencies,
+	resolvePluginDirectory,
+} from "./marketplace/cache";
 import { assertRuntimePackageName, MarketplaceManager } from "./marketplace/manager";
 import {
 	getInstalledPluginsRegistryPath,
@@ -307,10 +312,12 @@ export class PluginManager {
 	}
 	async #resolvePlugin(
 		fallbackName: string,
-		pluginPath: string,
+		linkPath: string,
 		config: PluginRuntimeConfig,
 		projectOverrides: ProjectPluginOverrides,
 	): Promise<InstalledPlugin | undefined> {
+		// One directory for the manifest and its entries (see resolvePluginDirectory).
+		const pluginPath = await resolvePluginDirectory(linkPath);
 		let pluginPkg: RuntimePackageJson;
 		try {
 			pluginPkg = await Bun.file(path.join(pluginPath, "package.json")).json();
@@ -352,7 +359,7 @@ export class PluginManager {
 					// Legacy registries written before `scope` was added omit the field;
 					// `listClaudePluginRoots` treats those as user-scoped, so do the same.
 					if ((entry.scope ?? "user") !== "user") return;
-					const packageJsonPath = path.join(entry.installPath, "package.json");
+					const packageJsonPath = path.join(await resolvePluginDirectory(entry.installPath), "package.json");
 					const parsedId = parsePluginId(pluginId);
 					let packageName = parsedId?.name ?? pluginId;
 					try {
@@ -1392,11 +1399,13 @@ export class PluginManager {
 				for (const entry of entries) {
 					if (checkedInstallPaths.has(entry.installPath)) continue;
 					checkedInstallPaths.add(entry.installPath);
+					// The copy readers of the install load now (see resolvePluginDirectory).
+					const installDir = await resolvePluginDirectory(entry.installPath);
 					const isInstalled = (dependency: string) =>
-						fs.existsSync(path.join(entry.installPath, "node_modules", dependency));
+						fs.existsSync(path.join(installDir, "node_modules", dependency));
 					let declared: string[];
 					try {
-						declared = await readDeclaredDependencies(entry.installPath);
+						declared = await readDeclaredDependencies(installDir);
 					} catch (error) {
 						// One unreadable manifest fails its own check, not the whole doctor run.
 						checks.push({
@@ -1410,7 +1419,7 @@ export class PluginManager {
 					if (missing.length === 0) continue;
 					let fixed = false;
 					if (options.fix) {
-						const install = await runBunCli(DEPENDENCY_INSTALL_ARGS, entry.installPath);
+						const install = await runBunCli(DEPENDENCY_INSTALL_ARGS, installDir);
 						fixed = install.exitCode === 0 && missing.every(isInstalled);
 					}
 					checks.push({

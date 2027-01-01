@@ -33,6 +33,7 @@ import {
 import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { CustomTool } from "../capability/tool";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
+import { resolvePluginDirectory } from "../extensibility/plugins/marketplace/cache";
 import type { MCPRequestIdFormat } from "../mcp/types";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
@@ -1588,6 +1589,14 @@ async function loadClaudePluginRoots(
 			}
 		}
 	}
+
+	// A registry names a marketplace install by its cache key. Its files are read from the copy the key's
+	// current-copy record names now, which a later reinstall never changes (see resolvePluginDirectory).
+	await Promise.all(
+		[...roots, ...projectRoots].map(async root => {
+			root.path = await resolvePluginDirectory(root.path);
+		}),
+	);
 
 	// Project entries shadow user entries for the same plugin ID.
 	if (projectRoots.length > 0) {

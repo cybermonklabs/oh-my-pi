@@ -15,6 +15,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { PluginRuntimeConfig } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { currentCopyRecordPath, resolvePluginDirectory } from "../../src/extensibility/plugins/marketplace/cache";
+
+/** Age every copy in `dir` past the day a replaced or retired copy is kept. */
+function expireGrace(dir: string): void {
+	const longAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+	for (const name of fs.readdirSync(dir))
+		if (name.includes("@_")) fs.utimesSync(path.join(dir, name), longAgo, longAgo);
+}
 
 const PLUGIN = "hello-plugin";
 const MARKETPLACE = "test-marketplace";
@@ -294,23 +302,28 @@ describe("marketplace cache and runtime state", () => {
 		expectRuntimeLink(projectLink, projectInstall.installPath);
 	});
 
-	it("keeps the previous generation, and an older one for a day after it was replaced", async () => {
-		const initial = await fsp.realpath(installed.installPath);
+	it("keeps the version path's first copy, the previous copy, and an older one for a day after it was replaced", async () => {
+		const current = () => resolvePluginDirectory(installed.installPath);
+		// The version path links to its first copy for good: an older omp reads that one.
+		const initial = await current();
 		await install(true);
-		const next = await fsp.realpath(installed.installPath);
+		const next = await current();
 		expect(initial === next).toBe(false);
-		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(true);
 		await install(true);
-		const latest = await fsp.realpath(installed.installPath);
+		const latest = await current();
 		expect(latest === next).toBe(false);
-		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(true);
-		expect(await Bun.file(path.join(next, "extension.ts")).exists()).toBe(true);
+		for (const copy of [initial, next]) expect(await Bun.file(path.join(copy, "extension.ts")).exists()).toBe(true);
 		const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
-		await fsp.utimes(initial, twoDaysAgo, twoDaysAgo);
+		await fsp.utimes(next, twoDaysAgo, twoDaysAgo);
 		await install(true);
-		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(false);
-		expect(await Bun.file(path.join(next, "extension.ts")).exists()).toBe(true);
-		expect(await Bun.file(path.join(latest, "extension.ts")).exists()).toBe(true);
+		const newest = await current();
+		const kept = async (copy: string) => await Bun.file(path.join(copy, "extension.ts")).exists();
+		expect({
+			initial: await kept(initial),
+			next: await kept(next),
+			latest: await kept(latest),
+			newest: await kept(newest),
+		}).toEqual({ initial: true, next: false, latest: true, newest: true });
 	});
 
 	it("moves every project on the reinstalled version to the new copy", async () => {
@@ -406,10 +419,15 @@ describe("marketplace cache and runtime state", () => {
 			cache: [path.basename(replacement.installPath)],
 		});
 
-		// Uninstalling the version removes it as main does, with the links left at its former paths.
+		// Uninstalling the version retires it, with the links left at its former paths. Its copies wait out the
+		// day a running session may still import from them; the next pass after that removes them.
 		await active.uninstallPlugin(PLUGIN_ID, "project");
-		const named = exists(cacheDir) ? fs.readdirSync(cacheDir).filter(entry => entry.includes(PLUGIN)) : [];
-		expect(named).toEqual([]);
+		const named = () => (exists(cacheDir) ? fs.readdirSync(cacheDir).filter(entry => entry.includes(PLUGIN)) : []);
+		expect(named().every(entry => /@_[0-9a-f]{5}$/.test(entry))).toBe(true);
+		expireGrace(cacheDir);
+		await active.checkPluginCache("fix");
+		expect(named()).toEqual([]);
+		expect(fs.readdirSync(cacheDir).filter(entry => /^\.(current|retire)-/.test(entry))).toEqual([]);
 	});
 
 	// A Windows ACL and a root user both ignore the mode bits this test sets.
@@ -604,8 +622,12 @@ describe("marketplace cache and runtime state", () => {
 		await manager.uninstallPlugin(PLUGIN_ID, "user");
 
 		expect(exists(installed.installPath)).toBe(false);
-		expect(exists(replacement)).toBe(false);
 		expect(exists(link)).toBe(false);
+		// The upgrade's copy waits out the day a running session may import from it.
+		expect(exists(replacement)).toBe(true);
+		expireGrace(cacheDir);
+		await manager.checkPluginCache("fix");
+		expect(exists(replacement)).toBe(false);
 	});
 
 	// The atomic replacement this observes is a POSIX rename over the link; Windows relinks a junction.
@@ -668,8 +690,8 @@ describe("marketplace cache and runtime state", () => {
 			version: VERSION,
 			omp: { extensions: ["./extension.ts"] },
 		});
-		const rename = fs.promises.rename;
-		const interrupt = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+		const rename = fsp.rename;
+		const interrupt = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
 			await rename(from, to);
 			if (to === lockPath && (await lock()).plugins[renamed]) {
 				throw new Error("test interruption after the renamed runtime lock was written");
@@ -731,7 +753,9 @@ describe("marketplace cache and runtime state", () => {
 		}
 		const [replacement] = (await registered()) ?? [];
 		if (!replacement) throw new Error("The replacement must already be registered");
-		expect((await Bun.file(path.join(replacement.installPath, "package.json")).json()).name).toBe(renamed);
+		expect(
+			(await Bun.file(path.join(await resolvePluginDirectory(replacement.installPath), "package.json")).json()).name,
+		).toBe(renamed);
 
 		await manager.uninstallPlugin(PLUGIN_ID, "user");
 
@@ -859,7 +883,13 @@ describe("marketplace cache and runtime state", () => {
 				{ name: "writing the registry", write: "rename", at: file => file === registryPath },
 			];
 			const steps: Step[] = [
-				{ name: "publishing the cache copy", write: "rename", at: file => file === installed.installPath },
+				{
+					name: "publishing the cache copy",
+					write: "rename",
+					at: file =>
+						file ===
+						currentCopyRecordPath(path.dirname(installed.installPath), path.basename(installed.installPath)),
+				},
 				...userSteps,
 			];
 
@@ -889,7 +919,7 @@ describe("marketplace cache and runtime state", () => {
 				const check = (write: FsWrite, file: fs.PathLike) => {
 					if (write === step.write && typeof file === "string" && step.at(file)) throw new Error(INTERRUPTION);
 				};
-				// The runtime lock goes through `fs.promises`; the other writes through `node:fs/promises`.
+				// Writes go through `node:fs/promises` and `fs.promises`, so both are watched.
 				const spies = [fsp, fs.promises].flatMap(api => {
 					const { rename, symlink, unlink, rm } = api;
 					return [
@@ -1144,6 +1174,8 @@ describe("marketplace cache and runtime state", () => {
 					expect(Object.keys((await readInstalledPluginsRegistry(projectRegistryPath)).plugins)).toEqual([
 						"other-plugin@other-market",
 					]);
+					expireGrace(cacheDir);
+					await active.checkPluginCache("fix");
 					expect(fs.readdirSync(cacheDir).filter(name => name.includes("___hello-plugin___"))).toEqual([]);
 				},
 			);

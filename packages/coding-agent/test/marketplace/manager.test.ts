@@ -18,6 +18,7 @@ import {
 import { writePluginRuntimeConfig } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/runtime-config";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { resolvePluginDirectory } from "../../src/extensibility/plugins/marketplace/cache";
 
 type Json = Record<string, unknown>;
 type Scope = "user" | "project";
@@ -387,11 +388,17 @@ describe("MarketplaceManager", () => {
 		await manager.addMarketplace(path.join(root, "marketplace"));
 
 		const installed = await manager.installPlugin("widget", "deps-market");
-		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
+		expect(importCachedDependency(await resolvePluginDirectory(installed.installPath))).toEqual({
+			exitCode: 0,
+			value: "42",
+		});
 
 		put(path.join(dependency, "index.js"), "export const value = 43;\n");
 		const upgraded = await manager.upgradePlugin("widget@deps-market");
-		expect(importCachedDependency(upgraded.installPath)).toEqual({ exitCode: 0, value: "43" });
+		expect(importCachedDependency(await resolvePluginDirectory(upgraded.installPath))).toEqual({
+			exitCode: 0,
+			value: "43",
+		});
 
 		put(path.join(source, "package.json"), {
 			name: "widget",
@@ -399,7 +406,10 @@ describe("MarketplaceManager", () => {
 			dependencies: { missing: "file:./vendor/missing" },
 		});
 		await expect(manager.upgradePlugin("widget@deps-market")).rejects.toThrow(/install dependencies/);
-		expect(importCachedDependency(upgraded.installPath)).toEqual({ exitCode: 0, value: "43" });
+		expect(importCachedDependency(await resolvePluginDirectory(upgraded.installPath))).toEqual({
+			exitCode: 0,
+			value: "43",
+		});
 	});
 
 	it("doctor reports a marketplace plugin whose cached dependencies are missing, and repairs them with fix", async () => {
@@ -422,7 +432,10 @@ describe("MarketplaceManager", () => {
 			message: "Installed missing dependencies: local-dep",
 			fixed: true,
 		});
-		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
+		expect(importCachedDependency(await resolvePluginDirectory(installed.installPath))).toEqual({
+			exitCode: 0,
+			value: "42",
+		});
 	});
 
 	it("doctor reports a cached plugin whose package.json cannot be read instead of failing", async () => {
@@ -465,7 +478,10 @@ describe("MarketplaceManager", () => {
 			message: "Installed missing dependencies: local-dep",
 			fixed: true,
 		});
-		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
+		expect(importCachedDependency(await resolvePluginDirectory(installed.installPath))).toEqual({
+			exitCode: 0,
+			value: "42",
+		});
 	});
 
 	it("installs mixed-case plugin names without duplicating them in the npm plugin list", async () => {
@@ -626,7 +642,8 @@ describe("MarketplaceManager", () => {
 
 		const enabled = await getEnabledPlugins(root, { home });
 		expect(enabled.map(plugin => [plugin.name, plugin.path])).toEqual([
-			["hello-plugin", path.join(pluginsDir, "node_modules", "hello-plugin")],
+			// A discovery pins the copy the current-copy record names when it reads the plugin.
+			["hello-plugin", await resolvePluginDirectory(path.join(pluginsDir, "node_modules", "hello-plugin"))],
 		]);
 		const extensionRoots = await listOmpExtensionRoots({
 			cwd: home,
@@ -649,7 +666,9 @@ describe("MarketplaceManager", () => {
 
 		const link = path.join(projectPlugins, "node_modules", "hello-plugin");
 		const enabled = await getEnabledPlugins(anchor, { home });
-		expect(enabled.map(plugin => [plugin.name, plugin.path])).toEqual([["hello-plugin", link]]);
+		expect(enabled.map(plugin => [plugin.name, plugin.path])).toEqual([
+			["hello-plugin", await resolvePluginDirectory(link)],
+		]);
 		expect(fs.realpathSync(link)).toBe(
 			fs.realpathSync(path.join(userPlugins, "cache", "plugins", "test-marketplace___hello-plugin___1.0.0")),
 		);
@@ -895,7 +914,7 @@ describe("MarketplaceManager", () => {
 
 	it("reinstall requires force, and force replaces the copy and keeps the enabled state", async () => {
 		const [first] = await installHelloIn("user");
-		const firstGeneration = fs.realpathSync(first.installPath);
+		const firstGeneration = await resolvePluginDirectory(first.installPath);
 		const beforeRefusal = marketplaceState();
 		await expect(installHello()).rejects.toThrow();
 		expect(marketplaceState()).toEqual(beforeRefusal);
@@ -903,7 +922,7 @@ describe("MarketplaceManager", () => {
 
 		const second = await installHello({ force: true });
 		expect(second.installPath).toBe(first.installPath);
-		expect(fs.realpathSync(second.installPath)).not.toBe(firstGeneration);
+		expect(await resolvePluginDirectory(second.installPath)).not.toBe(firstGeneration);
 		expect(fs.existsSync(firstGeneration)).toBe(true);
 		expect((await registered("user"))?.[0]?.installPath).toBe(second.installPath);
 		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));

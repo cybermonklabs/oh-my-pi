@@ -175,7 +175,8 @@ describe("a marketplace cache that release 1 wrote", () => {
 		expect({ afterReinstall, previousKeptAfterRepair: exists(previous), loads: await loadCommands(other) }).toEqual({
 			afterReinstall: {
 				installPath: path.join(cacheDir, KEY),
-				versionPathIsLink: true,
+				// Release 1's plain directory stays the version path; the current-copy record names the new copy.
+				versionPathIsLink: false,
 				previousKept: true,
 				loads,
 			},

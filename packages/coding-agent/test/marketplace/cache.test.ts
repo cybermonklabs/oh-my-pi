@@ -12,6 +12,7 @@ import {
 	stagePluginCache,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/cache-store";
 import { hasFsCode, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { resolvePluginDirectory } from "../../src/extensibility/plugins/marketplace/cache";
 
 describe("isValidVersionForCache", () => {
 	it("accepts up to 128 chars without path separators or traversal", () => {
@@ -60,8 +61,10 @@ describe("stagePluginCache", () => {
 		await fsp.writeFile(path.join(source, "plugin.json"), "second");
 		const next = await publish(source);
 		expect(next).toBe(path.join(cacheDir, "HexRaysSA___p___1.0.0"));
-		expect(await Bun.file(path.join(key, "plugin.json")).text()).toBe("second");
-		expect(await Bun.file(path.join(key, "stale.txt")).exists()).toBe(false);
+		// Readers pin the copy the current-copy record names; the version path keeps linking to the first copy.
+		const current = await resolvePluginDirectory(key);
+		expect(await Bun.file(path.join(current, "plugin.json")).text()).toBe("second");
+		expect(await Bun.file(path.join(current, "stale.txt")).exists()).toBe(false);
 		expect((await fsp.readdir(cacheDir)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
 	});
 

@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { resolvePluginDirectory } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/cache";
 import {
 	getInstalledPlugin,
 	readInstalledPluginsRegistry,
@@ -12,6 +13,9 @@ import {
 	controlCommand,
 	extensionSource,
 	fixturePaths,
+	KILL_PLATFORMS,
+	type KillPlatform,
+	type KillReceipt,
 	type LoadReceipt,
 	marketplace,
 	type Mode,
@@ -20,7 +24,6 @@ import {
 	plugin,
 	pluginId,
 	type Publication,
-	type PublicationPhase,
 	version,
 	workerArg,
 } from "../fixtures/cache-publication-worker";
@@ -28,6 +31,7 @@ import {
 const CHILD_TIMEOUT_MS = 90_000;
 const worker = path.join(import.meta.dir, "..", "fixtures", "cache-publication-worker.ts");
 const bunConfig = path.resolve(import.meta.dir, "../../../../bunfig.toml");
+const KEY_NAME = `${marketplace}___${plugin}___${version}`;
 
 async function createFixture(arm: string): Promise<void> {
 	const { home, project, catalog } = fixturePaths(arm);
@@ -57,7 +61,7 @@ function spawnWorker(
 	arm: string,
 	mode: Mode,
 	receipt: string,
-	writer?: { phase: PublicationPhase; ipc: (message: unknown) => void },
+	writer?: { phase: string; platform?: KillPlatform; ipc?: (message: unknown) => void },
 ) {
 	const { home, project } = fixturePaths(arm);
 	const env = {
@@ -80,6 +84,7 @@ function spawnWorker(
 			arm,
 			receipt,
 			writer?.phase ?? "",
+			writer?.platform ?? "",
 		],
 		{
 			cwd: project,
@@ -128,24 +133,25 @@ async function runToCompletion(arm: string, mode: "seed" | "read", receipt: stri
 	}
 }
 
-async function loadedCommands(arm: string, receiptName: string): Promise<string[]> {
+/** The fixture's commands a fresh session loads, each from a copy of its own plugin's cache key. */
+async function loadedCommands(arm: string, receiptName: string): Promise<{ commands: string[]; errors: string[] }> {
 	const receiptPath = path.join(arm, receiptName);
 	const pid = await runToCompletion(arm, "read", receiptPath);
 	const receipt: LoadReceipt = await Bun.file(receiptPath).json();
 	expect(receipt.pid).toBe(pid);
-	expect(receipt.errors).toEqual([]);
-	const { plugins } = fixturePaths(arm);
+	const cache = await fs.realpath(path.join(fixturePaths(arm).plugins, "cache", "plugins"));
 	const commands: string[] = [];
 	for (const extension of receipt.extensions) {
 		for (const command of extension.commands) {
 			if (command !== oldCommand && command !== newCommand && command !== controlCommand) continue;
-			const name = command === controlCommand ? control : plugin;
-			const linkEntry = path.join(plugins, "node_modules", name, "extension.ts");
-			expect(await fs.realpath(extension.path)).toBe(await fs.realpath(linkEntry));
+			const copy = path.dirname(await fs.realpath(extension.path));
+			const keyName = `${marketplace}___${command === controlCommand ? control : plugin}___${version}`;
+			expect(path.dirname(copy)).toBe(cache);
+			expect(path.basename(copy)).toMatch(new RegExp(`^${keyName}(@_[0-9a-f]{5})?$`));
 			commands.push(command);
 		}
 	}
-	return commands.sort();
+	return { commands: commands.sort(), errors: receipt.errors };
 }
 
 function isPublication(message: unknown): message is Publication {
@@ -163,29 +169,45 @@ function isPublication(message: unknown): message is Publication {
 	);
 }
 
-type Outcome = "kill-before" | "kill-after" | "convert-kill-before" | "convert-kill-after" | "complete";
+type Outcome = "kill-before" | "kill-after" | "plain-kill-before" | "plain-kill-after" | "complete";
+
+/** The command of the copy a registry's install path reads now, or what else that copy's entry holds. */
+async function registryCopy(registeredPath: string): Promise<string | null> {
+	try {
+		const source = await Bun.file(path.join(await resolvePluginDirectory(registeredPath), "extension.ts")).text();
+		return [oldCommand, newCommand].find(command => extensionSource(command) === source) ?? source;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		return null;
+	}
+}
 
 async function reinstall(arm: string, outcome: Outcome) {
 	await createFixture(arm);
 	await runToCompletion(arm, "seed", path.join(arm, "seed.json"));
-	expect(await loadedCommands(arm, "before.json")).toEqual([oldCommand, controlCommand].sort());
+	expect(await loadedCommands(arm, "before.json")).toEqual({
+		commands: [oldCommand, controlCommand].sort(),
+		errors: [],
+	});
 	const { plugins, catalog } = fixturePaths(arm);
 	const registry = path.join(plugins, "installed_plugins.json");
 	const before = await Bun.file(registry).text();
 	const link = path.join(plugins, "node_modules", plugin);
 	const oldLink = await fs.readlink(link);
-	const cacheKey = path.join(plugins, "cache", "plugins", "race-market___race-plugin___1.0.0");
-	const converts = outcome === "convert-kill-before" || outcome === "convert-kill-after";
-	// An older omp left a plain directory at the version path, which the reinstall converts into a link.
-	if (converts && (await fs.lstat(cacheKey)).isSymbolicLink()) {
+	const cache = path.join(plugins, "cache", "plugins");
+	const cacheKey = path.join(cache, KEY_NAME);
+	const plain = outcome === "plain-kill-before" || outcome === "plain-kill-after";
+	// An older omp left a plain directory at the version path, which stays; the record names the new copy.
+	if (plain && (await fs.lstat(cacheKey)).isSymbolicLink()) {
 		const previous = await fs.realpath(cacheKey);
 		await fs.unlink(cacheKey);
 		await fs.rename(previous, cacheKey);
+		for (const name of await fs.readdir(cache)) if (name.startsWith(".current-")) await fs.rm(path.join(cache, name));
 	}
 	const originalCopy = await fs.realpath(cacheKey);
 	await Bun.write(path.join(catalog, "plugins", plugin, "extension.ts"), extensionSource(newCommand));
 
-	const phase = outcome === "kill-before" || outcome === "convert-kill-before" ? "before" : "after";
+	const phase = outcome === "kill-before" || outcome === "plain-kill-before" ? "before" : "after";
 	const ready = Promise.withResolvers<unknown>();
 	const writerReceipt = path.join(arm, "writer.json");
 	const process = spawnWorker(arm, "replace", writerReceipt, { phase, ipc: ready.resolve });
@@ -199,8 +221,9 @@ async function reinstall(arm: string, outcome: Outcome) {
 		if (!isPublication(event) || event.pid !== process.child.pid || event.phase !== phase) {
 			throw new Error("Wrong writer or phase at publication barrier");
 		}
-		expect(event.to).toBe(cacheKey);
-		if (phase === "before") expect((await fs.lstat(event.from)).isSymbolicLink()).toBe(true);
+		expect(path.dirname(event.to)).toBe(cache);
+		expect(path.basename(event.to)).toMatch(/^\.current-[0-9a-f]{16}$/);
+		if (phase === "before") expect((await fs.lstat(event.from)).isFile()).toBe(true);
 		expect(process.child.exitCode).toBeNull();
 		expect(process.child.signalCode).toBeNull();
 		if (outcome === "complete") process.child.send("release-publication");
@@ -217,17 +240,10 @@ async function reinstall(arm: string, outcome: Outcome) {
 	} finally {
 		await process.close();
 	}
-	const commands = await loadedCommands(arm, "fresh-after.json");
+	const { commands } = await loadedCommands(arm, "fresh-after.json");
 	const registeredPath = getInstalledPlugin(await readInstalledPluginsRegistry(registry), pluginId)?.[0]?.installPath;
 	if (!registeredPath) throw new Error("The reinstall lost the registry entry");
-	let registryCopy: string | null = null;
-	try {
-		const source = await Bun.file(path.join(registeredPath, "extension.ts")).text();
-		registryCopy = [oldCommand, newCommand].find(command => extensionSource(command) === source) ?? source;
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
-	}
-	return { commands, registryCopy, originalCopy, cacheKey };
+	return { commands, registryCopy: await registryCopy(registeredPath), originalCopy, cacheKey };
 }
 
 // This contract observes the POSIX signal used to end the exact writer and a real runtime symlink.
@@ -241,6 +257,9 @@ it.skipIf(process.platform === "win32")(
 			const beforePublish = await reinstall(path.join(root, "before-publish"), "kill-before");
 			const interrupted = await reinstall(path.join(root, "interrupted"), "kill-after");
 			const complete = await reinstall(path.join(root, "complete"), "complete");
+			// An older omp's plain directory at the version path stays, and the record switches it too.
+			const beforePlain = await reinstall(path.join(root, "before-plain"), "plain-kill-before");
+			const afterPlain = await reinstall(path.join(root, "after-plain"), "plain-kill-after");
 			expect({
 				beforePublishDiscovery: beforePublish.commands,
 				beforePublishRegistryCopy: beforePublish.registryCopy,
@@ -249,36 +268,109 @@ it.skipIf(process.platform === "win32")(
 				completedDiscovery: complete.commands,
 				completedRegistryCopy: complete.registryCopy,
 				retainedCopy: await Bun.file(path.join(complete.originalCopy, "extension.ts")).text(),
+				beforePlainDiscovery: beforePlain.commands,
+				beforePlainRegistryCopy: beforePlain.registryCopy,
+				afterPlainDiscovery: afterPlain.commands,
+				afterPlainRegistryCopy: afterPlain.registryCopy,
+				plainDirectoryKept: (await fs.lstat(afterPlain.cacheKey)).isDirectory(),
 			}).toEqual({
 				beforePublishDiscovery: [oldCommand, controlCommand].sort(),
 				beforePublishRegistryCopy: oldCommand,
-				interruptedDiscovery: ["cache-probe-new", "cache-probe-working-control"],
-				interruptedRegistryCopy: "cache-probe-new",
+				interruptedDiscovery: [newCommand, controlCommand].sort(),
+				interruptedRegistryCopy: newCommand,
 				completedDiscovery: [newCommand, controlCommand].sort(),
 				completedRegistryCopy: newCommand,
-				retainedCopy: extensionSource("cache-probe-old"),
+				retainedCopy: extensionSource(oldCommand),
+				beforePlainDiscovery: [oldCommand, controlCommand].sort(),
+				beforePlainRegistryCopy: oldCommand,
+				afterPlainDiscovery: [newCommand, controlCommand].sort(),
+				afterPlainRegistryCopy: newCommand,
+				plainDirectoryKept: true,
 			});
-			// Converting an older omp's plain directory trades a link with it in one step, so a kill on
-			// either side of that step leaves the plugin loading. Only Linux has the exchanging rename;
-			// elsewhere the reinstall leaves the directory in place and never swaps the registered path.
-			if (process.platform === "linux") {
-				const beforeConversion = await reinstall(path.join(root, "before-conversion"), "convert-kill-before");
-				const afterConversion = await reinstall(path.join(root, "after-conversion"), "convert-kill-after");
-				expect({
-					beforeConversionDiscovery: beforeConversion.commands,
-					beforeConversionRegistryCopy: beforeConversion.registryCopy,
-					afterConversionDiscovery: afterConversion.commands,
-					afterConversionRegistryCopy: afterConversion.registryCopy,
-				}).toEqual({
-					beforeConversionDiscovery: [oldCommand, controlCommand].sort(),
-					beforeConversionRegistryCopy: oldCommand,
-					afterConversionDiscovery: [newCommand, controlCommand].sort(),
-					afterConversionRegistryCopy: newCommand,
-				});
-			}
 		} finally {
 			await fs.rm(scratch, { recursive: true, force: true });
 		}
 	},
 	300_000,
+);
+
+/** Copy an arm to `to` as it is, its links unchanged: the runtime links name absolute paths inside it. */
+async function copyArm(from: string, to: string): Promise<void> {
+	await fs.rm(to, { recursive: true, force: true });
+	await fs.cp(from, to, { recursive: true, verbatimSymlinks: true });
+}
+
+// A real SIGKILL right after each filesystem change of a same-version reinstall, then a fresh session: it
+// loads the plugin every time, from the old copy or the new one. With win32 the writer takes the Windows
+// branches on this system's filesystem; win32-refused also has its first current-copy record rename
+// refused (EPERM), so the kills land around the retry in place as well.
+it.skipIf(process.platform === "win32").each(KILL_PLATFORMS)(
+	"a fresh session loads the plugin after a SIGKILL at every write of a same-version reinstall, with %s rules",
+	async platform => {
+		const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cache-publication-kill-"));
+		try {
+			const root = await fs.realpath(scratch);
+			await fs.mkdir(path.join(root, "bun-transpiler"));
+			const arm = path.join(root, "arm");
+			const seeded = path.join(root, "seeded");
+			await createFixture(arm);
+			await runToCompletion(arm, "seed", path.join(arm, "seed.json"));
+			await Bun.write(
+				path.join(fixturePaths(arm).catalog, "plugins", plugin, "extension.ts"),
+				extensionSource(newCommand),
+			);
+			await copyArm(arm, seeded);
+			// The reader can fail: with the runtime link gone it finds no plugin.
+			await fs.rm(path.join(fixturePaths(arm).plugins, "node_modules", plugin));
+			expect(await loadedCommands(arm, "control.json")).toEqual({ commands: [controlCommand], errors: [] });
+
+			const outcomes: Array<{ after: string; commands: string[]; errors: string[] }> = [];
+			let writes: string[] = [];
+			for (let killAt = 1; ; killAt++) {
+				if (killAt > 200) throw new Error("The reinstall never finished");
+				await copyArm(seeded, arm);
+				const receipt = path.join(arm, "kill.json");
+				const writer = spawnWorker(arm, "kill-at", receipt, { phase: String(killAt), platform });
+				const result = await writer.done.finally(() => writer.close());
+				const killed: KillReceipt = await Bun.file(receipt).json();
+				if (result.timedOut) throw new Error(`The writer hit its watchdog: ${result.stderr}`);
+				if (killed.complete) {
+					if (result.code !== 0) throw new Error(`The reinstall failed: ${JSON.stringify(result)}`);
+					writes = killed.writes;
+					outcomes.push({ after: "completion", ...(await loadedCommands(arm, "read.json")) });
+					break;
+				}
+				expect(writer.child.signalCode).toBe("SIGKILL");
+				expect(killed.writes).toHaveLength(killAt);
+				outcomes.push({ after: killed.writes.at(-1) ?? "", ...(await loadedCommands(arm, "read.json")) });
+			}
+			const unloadable = outcomes.filter(
+				({ commands, errors }) =>
+					errors.length > 0 ||
+					(commands.join() !== [oldCommand, controlCommand].sort().join() &&
+						commands.join() !== [newCommand, controlCommand].sort().join()),
+			);
+			const switchedAt = outcomes.findIndex(({ commands }) => commands.includes(newCommand));
+			const recordRename = writes.findIndex(write => /^rename \.current-[0-9a-f]{16}$/.test(write));
+			expect({
+				unloadable,
+				// The sessions switch to the new copy exactly when the record's rename lands.
+				switchedAt: outcomes[switchedAt]?.after,
+				recordRename: writes[recordRename],
+				oldUntilThen: outcomes.slice(0, switchedAt).every(({ commands }) => commands.includes(oldCommand)),
+				newFromThen: outcomes.slice(switchedAt).every(({ commands }) => commands.includes(newCommand)),
+				refused: writes.some(write => write.startsWith("refused rename .current-")),
+			}).toEqual({
+				unloadable: [],
+				switchedAt: writes[recordRename],
+				recordRename: expect.stringMatching(/^rename \.current-/),
+				oldUntilThen: true,
+				newFromThen: true,
+				refused: platform === "win32-refused",
+			});
+		} finally {
+			await fs.rm(scratch, { recursive: true, force: true });
+		}
+	},
+	600_000,
 );

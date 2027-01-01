@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { promises } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getEnabledPlugins } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
-import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
+import { resolvePluginDirectory } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/cache";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 
 let fixture: TempDir;
@@ -19,6 +20,21 @@ const keyName = "repair-market___p___1.0.0";
 /** The hash in the cache's auxiliary names (docs/marketplace.md): the first 16 hex digits of the key name's SHA-256. */
 function nameHash(name: string): string {
 	return createHash("sha256").update(name).digest("hex").slice(0, 16);
+}
+
+/** The version's current-copy record (docs/marketplace.md), renamed over to publish each reinstall. */
+function recordPath(): string {
+	return path.join(cache, `.current-${nameHash(keyName)}`);
+}
+
+/** A day and more passes for every copy of the version: each is past its grace period. */
+async function expireGrace(): Promise<void> {
+	const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+	for (const name of await fs.readdir(cache)) {
+		if (name.startsWith(`${keyName}@`) || name.startsWith("repair-market___p___2.0.0@")) {
+			await fs.utimes(path.join(cache, name), twoDaysAgo, twoDaysAgo);
+		}
+	}
 }
 
 function marketplaceOptions(projectInstalledRegistryPath?: string) {
@@ -40,21 +56,19 @@ async function killAtRename(
 	} = {},
 ) {
 	const module = path.resolve(import.meta.dir, "../../src/extensibility/plugins/marketplace/manager.ts");
-	// A conversion of a plain version directory puts its link there with an exchanging rename, not a rename.
 	const code = `
 		import { spyOn } from "bun:test";
 		import * as fs from "node:fs/promises";
 		import { promises } from "node:fs";
-		import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 		import { MarketplaceManager } from ${JSON.stringify(module)};
 		const manager = new MarketplaceManager(${JSON.stringify(marketplaceOptions(options.project))});
 		const stop = () => process.kill(process.pid, "SIGKILL");
-		for (const [api, rename] of [[fs, fs.rename], [promises, promises.rename], [fsPublication, fsPublication.renameExchange]]) {
-			spyOn(api, api === fsPublication ? "renameExchange" : "rename").mockImplementation(async (from, to) => {
+		for (const api of new Set([fs, promises])) {
+			const rename = api.rename;
+			spyOn(api, "rename").mockImplementation(async (from, to) => {
 				if (to === ${JSON.stringify(destination)} && ${options.phase === "before"}) stop();
-				const result = await rename(from, to);
+				await rename(from, to);
 				if (to === ${JSON.stringify(destination)}) stop();
-				return result;
 			});
 		}
 		switch (${JSON.stringify(operation)}) {
@@ -120,9 +134,16 @@ test("an uninstall retry reclaims the exact retired version after the last regis
 	await manager.uninstallPlugin(pluginId).catch(error => {
 		if (!(error instanceof Error) || !error.message.includes("is not installed")) throw error;
 	});
-	expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___"))).toEqual([
+	const versions = async () => (await fs.readdir(cache)).filter(name => name.includes("repair-market___p___")).sort();
+	// The version path goes at once; its copy stays for a day, for running sessions that import from it.
+	expect(await versions()).toEqual([
 		"repair-market___p___1.0.0-rc.1",
+		expect.stringMatching(/^repair-market___p___1\.0\.0@_[0-9a-f]{5}$/),
 	]);
+	await expireGrace();
+	await manager.checkPluginCache("fix");
+	expect(await versions()).toEqual(["repair-market___p___1.0.0-rc.1"]);
+	expect(await Bun.file(path.join(cache, `.retire-${nameHash(keyName)}`)).exists()).toBe(false);
 	expect(await Bun.file(path.join(other, "package.json")).json()).toMatchObject({ version: "1.0.0-rc.1" });
 });
 
@@ -135,31 +156,44 @@ test.skipIf(process.platform === "win32").each(["p", "p@repair-market"])(
 		await fs.cp(cache, retiredCache, { recursive: true, verbatimSymlinks: true });
 		await fs.writeFile(path.join(retiredCache, `.retire-${nameHash(keyName)}`), `${keyName}\n`);
 		await Bun.write(path.join(plugins, "installed_plugins.json"), '{"version":2,"plugins":{}}');
-		const child = Bun.spawn(
-			[
-				process.execPath,
-				"--no-env-file",
-				path.resolve(import.meta.dir, "../../src/cli.ts"),
-				"plugin",
-				"uninstall",
-				name,
-			],
-			{
-				env: { HOME: home, PATH: process.env.PATH, TMPDIR: home },
-				cwd: home,
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: 45_000,
-			},
-		);
-		const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-		expect(status).toBe(1);
-		expect(stderr).toContain(`${name} is not installed`);
-		expect(
-			(await fs.readdir(retiredCache)).filter(file => file.includes(keyName) || file.includes(nameHash(keyName))),
-		).toEqual([]);
+		const retry = async () => {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"--no-env-file",
+					path.resolve(import.meta.dir, "../../src/cli.ts"),
+					"plugin",
+					"uninstall",
+					name,
+				],
+				{
+					env: { HOME: home, PATH: process.env.PATH, TMPDIR: home },
+					cwd: home,
+					stdout: "pipe",
+					stderr: "pipe",
+					timeout: 45_000,
+				},
+			);
+			const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+			expect(status).toBe(1);
+			expect(stderr).toContain(`${name} is not installed`);
+			return (await fs.readdir(retiredCache))
+				.filter(file => file.includes(keyName) || file.includes(nameHash(keyName)))
+				.sort();
+		};
+		// The version path and its record go; the copy and the retirement record stay for the copy's day of
+		// grace, and a retry after it finishes.
+		expect(await retry()).toEqual([
+			`.retire-${nameHash(keyName)}`,
+			expect.stringMatching(new RegExp(`^${keyName}@_[0-9a-f]{5}$`)),
+		]);
+		const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+		for (const file of await fs.readdir(retiredCache)) {
+			if (file.startsWith(`${keyName}@`)) await fs.utimes(path.join(retiredCache, file), twoDaysAgo, twoDaysAgo);
+		}
+		expect(await retry()).toEqual([]);
 	},
-	60_000,
+	90_000,
 );
 
 test.each(["doctor", "unrelated install"] as const)(
@@ -183,7 +217,13 @@ test.each(["doctor", "unrelated install"] as const)(
 		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(true);
 		if (operation === "doctor") await manager.checkPluginCache("fix");
 		else await manager.installPlugin("q", "repair-market");
-		expect((await fs.readdir(cache)).filter(name => /repair-market___p___1\.0\.0/.test(name))).toEqual([]);
+		const oldVersion = async () => (await fs.readdir(cache)).filter(name => /repair-market___p___1\.0\.0/.test(name));
+		// The retired version path goes; its copy stays for a day, then the next pass removes it.
+		expect(await oldVersion()).toEqual([expect.stringMatching(/^repair-market___p___1\.0\.0@_[0-9a-f]{5}$/)]);
+		await expireGrace();
+		if (operation === "doctor") await manager.checkPluginCache("fix");
+		else await manager.installPlugin("q", "repair-market", { force: true });
+		expect(await oldVersion()).toEqual([]);
 		expect(await Bun.file(fixture.join("node_modules", "p", "package.json")).json()).toMatchObject({
 			version: "2.0.0",
 		});
@@ -220,35 +260,21 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 	},
 );
 
-// A conversion trades the plain directory for the link with one exchanging rename, so a stop right after it
-// leaves the version loadable. Off Linux no conversion moves the directory at all
-// (release-1-review-controls.test.ts stops that one after each write).
-test.skipIf(process.platform !== "linux")("repairs a stopped cache conversion from the pending link", async () => {
+// An older omp's plain directory at the version path never moves: a reinstall stopped right after it replaced
+// the current-copy record serves the new copy through the directory's path, and repair keeps both.
+test("switches an older omp's plain version directory through the record, and keeps it", async () => {
 	const initial = await fs.realpath(key);
 	await fs.unlink(key);
 	await fs.rename(initial, key);
-	const exchange = fsPublication.renameExchange;
-	const stop = spyOn(fsPublication, "renameExchange").mockImplementation(async (from, to) => {
-		const result = await exchange(from, to);
-		if (to === key) throw new Error("stopped after exchanging the legacy directory");
-		return result;
-	});
-	try {
-		await expect(manager.installPlugin("p", "repair-market", { force: true })).rejects.toThrow(
-			"stopped after exchanging the legacy directory",
-		);
-	} finally {
-		stop.mockRestore();
-	}
-	expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: "new" });
+	await fs.rm(recordPath());
+	await killAtRename("reinstall", recordPath());
+	expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: "old" });
+	expect(await Bun.file(path.join(await currentCopy(key), "package.json")).json()).toMatchObject({ mark: "new" });
 	await manager.setPluginEnabled(pluginId, true);
-	expect(await Bun.file(fixture.join("node_modules", "p", "package.json")).json()).toMatchObject({ mark: "new" });
-	// The plain directory now has a copy name and stays, with the marker that records where it came from.
-	const copies = (await fs.readdir(cache)).filter(name => name.startsWith(`${keyName}@`));
-	expect(await Promise.all(copies.map(copy => Bun.file(path.join(cache, copy, "package.json")).json()))).toEqual(
-		expect.arrayContaining([expect.objectContaining({ mark: "old" }), expect.objectContaining({ mark: "new" })]),
-	);
-	expect(await Bun.file(path.join(cache, `.legacy-${nameHash(keyName)}`)).exists()).toBe(true);
+	const runtime = await resolvePluginDirectory(fixture.join("node_modules", "p"));
+	expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ mark: "new" });
+	expect((await fs.lstat(key)).isDirectory()).toBe(true);
+	expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: "old" });
 });
 
 test.skipIf(process.platform === "win32")(
@@ -261,6 +287,7 @@ test.skipIf(process.platform === "win32")(
 		await Bun.write(registry, '{"version":2,"plugins":{}}');
 		await fs.unlink(key);
 		await fs.writeFile(path.join(cache, `.retire-${nameHash(keyName)}`), `${keyName}\n`);
+		await expireGrace();
 		const generated: string[] = [];
 		const rename = fs.rename;
 		const observe = spyOn(fs, "rename").mockImplementation(async (from, to) => {
@@ -279,35 +306,86 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test.skipIf(process.platform === "win32")("never removes the version path before replacing its symlink", async () => {
-	const unlink = fs.unlink;
-	const remove = fs.rm;
+/**
+ * Watch the version path while `operation` runs. After each rename, link, unlink or removal, note the
+ * mutation when the path is missing then; and note each mutation that names the path itself, as its
+ * source or destination.
+ */
+async function watchVersionPath(operation: () => Promise<unknown>): Promise<{ gaps: string[]; touches: string[] }> {
 	const gaps: string[] = [];
-	const observe = async () => {
+	const touches: string[] = [];
+	const after = async (mutation: string, ...files: unknown[]) => {
+		if (files.includes(key)) touches.push(mutation);
 		try {
 			await fs.lstat(key);
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
-			gaps.push(key);
+			gaps.push(mutation);
 		}
 	};
-	const mutations = [
-		spyOn(fs, "unlink").mockImplementation(async file => {
-			await unlink(file);
-			if (file === key) await observe();
-		}),
-		spyOn(fs, "rm").mockImplementation(async (file, options) => {
-			await remove(file, options);
-			if (file === key) await observe();
-		}),
-	];
+	const name = (file: unknown) => path.basename(String(file));
+	const spies = [...new Set([fs, promises])].flatMap(api => {
+		const { rename, symlink, unlink, rm } = api;
+		return [
+			spyOn(api, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				await after(`rename ${name(from)} -> ${name(to)}`, from, to);
+			}),
+			spyOn(api, "symlink").mockImplementation(async (target, file, type) => {
+				await symlink(target, file, type);
+				await after(`symlink ${name(file)}`, file);
+			}),
+			spyOn(api, "unlink").mockImplementation(async file => {
+				await unlink(file);
+				await after(`unlink ${name(file)}`, file);
+			}),
+			spyOn(api, "rm").mockImplementation(async (file, options) => {
+				await rm(file, options);
+				await after(`rm ${name(file)}`, file);
+			}),
+		];
+	});
 	try {
-		await manager.installPlugin("p", "repair-market", { force: true });
+		await operation();
 	} finally {
-		for (const mutation of mutations) mutation.mockRestore();
+		for (const spy of spies) spy.mockRestore();
 	}
-	expect(gaps).toEqual([]);
-	expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: "new" });
+	return { gaps, touches };
+}
+
+/** The copy a reader loads for `version`: the one its current-copy record names, else the path's target. */
+async function currentCopy(version: string): Promise<string> {
+	const name = path.basename(version);
+	try {
+		const [recorded, copy] = (await fs.readFile(path.join(cache, `.current-${nameHash(name)}`), "utf8")).split("\n");
+		if (recorded === name && copy) return path.join(cache, copy);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	return fs.realpath(version);
+}
+
+// The oracle below must see a rename that moves the version path away as well as a removal: this is
+// the fault it exists to catch.
+test("the version path watch reports a rename that moves the path away and back", async () => {
+	const aside = `${key}.aside`;
+	expect(
+		await watchVersionPath(async () => {
+			await fs.rename(key, aside);
+			await fs.rename(aside, key);
+		}),
+	).toEqual({
+		gaps: [`rename ${keyName} -> ${keyName}.aside`],
+		touches: [`rename ${keyName} -> ${keyName}.aside`, `rename ${keyName}.aside -> ${keyName}`],
+	});
+});
+
+test("a same-version reinstall never moves, replaces or removes the version path", async () => {
+	expect(await watchVersionPath(() => manager.installPlugin("p", "repair-market", { force: true }))).toEqual({
+		gaps: [],
+		touches: [],
+	});
+	expect(await Bun.file(path.join(await currentCopy(key), "package.json")).json()).toMatchObject({ mark: "new" });
 });
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -321,7 +399,8 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		try {
 			await expect(fs.readFile(project)).rejects.toMatchObject({ code: "EACCES" });
 			for (const mark of ["third", "fourth", "fifth"]) {
-				// A day passes between reinstalls, so only the current and previous copies must stay.
+				// A day passes between reinstalls, so only the key's first copy (its link's target) and the current
+				// and previous copies must stay.
 				const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
 				for (const name of await fs.readdir(cache)) {
 					if (name.startsWith("repair-market___p___1.0.0@")) {
@@ -333,7 +412,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 				const copies = (await fs.readdir(cache, { withFileTypes: true })).filter(
 					entry => entry.isDirectory() && entry.name.startsWith("repair-market___p___1.0.0@"),
 				);
-				expect(copies).toHaveLength(2);
+				expect(copies).toHaveLength(3);
 				const marks = await Promise.all(
 					copies.map(async entry => (await Bun.file(path.join(cache, entry.name, "package.json")).json()).mark),
 				);
@@ -349,24 +428,26 @@ test.skipIf(process.platform === "win32").each([
 	{ phase: "before" as const, expected: "old", expectedLive: "second" },
 	{ phase: "after" as const, expected: "second", expectedLive: "third" },
 ])(
-	"retains the correct previous import when a writer stops $phase the cache swap",
+	"retains the correct previous import when a writer stops $phase the record swap",
 	async ({ phase, expected, expectedLive }) => {
 		const source = path.dirname(manifest);
 		const entry = `export const late = () => import("./late.ts");`;
 		await Bun.write(path.join(source, "entry.ts"), entry);
 		await Bun.write(path.join(source, "late.ts"), 'export default "old"');
 		await manager.installPlugin("p", "repair-market", { force: true });
-		const original = await fs.realpath(key);
+		const original = await currentCopy(key);
 		const originalSession = await import(path.join(original, "entry.ts"));
 		await Bun.write(manifest, '{"name":"p","version":"1.0.0","mark":"second"}');
 		await Bun.write(path.join(source, "late.ts"), 'export default "second"');
 		await manager.installPlugin("p", "repair-market", { force: true });
-		const previous = await fs.realpath(key);
+		const previous = await currentCopy(key);
 		const previousSession = await import(path.join(previous, "entry.ts"));
 		await Bun.write(manifest, '{"name":"p","version":"1.0.0","mark":"third"}');
 		await Bun.write(path.join(source, "late.ts"), 'export default "third"');
-		await killAtRename("reinstall", key, { phase });
-		expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: expectedLive });
+		await killAtRename("reinstall", recordPath(), { phase });
+		expect(await Bun.file(path.join(await currentCopy(key), "package.json")).json()).toMatchObject({
+			mark: expectedLive,
+		});
 		await manager.checkPluginCache("fix");
 		const session = phase === "before" ? originalSession : previousSession;
 		expect((await session.late()).default).toBe(expected);
@@ -392,8 +473,13 @@ test.skipIf(process.platform === "win32")(
 		).toBe(true);
 		await manager.checkPluginCache("fix");
 		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "1.0.0" });
-		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___2.0.0"))).toEqual([]);
+		// The unregistered version path goes; its copy stays for a day, for sessions that may have read it.
+		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___2.0.0"))).toEqual([
+			expect.stringMatching(/^repair-market___p___2\.0\.0@_[0-9a-f]{5}$/),
+		]);
 		await manager.uninstallPlugin(pluginId);
+		await expireGrace();
+		await manager.checkPluginCache("fix");
 		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___"))).toEqual([]);
 	},
 );
@@ -410,6 +496,8 @@ test.skipIf(process.platform === "win32")(
 		await manager.checkPluginCache("fix");
 		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
 		await manager.uninstallPlugin(pluginId);
+		await expireGrace();
+		await manager.checkPluginCache("fix");
 		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___"))).toEqual([]);
 	},
 );
@@ -516,9 +604,8 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-// Off Linux a conversion never moves the plain directory (release-1-review-controls.test.ts covers that one).
-test.skipIf(process.platform !== "linux")(
-	"keeps a moved project's version when a retry stops again after a stopped cache conversion",
+test.skipIf(process.platform === "win32")(
+	"keeps a moved project's version when a retry stops again after a reinstall stopped at its record",
 	async () => {
 		const projectManager = new MarketplaceManager(
 			marketplaceOptions(fixture.join("project", "installed_plugins.json")),
@@ -529,8 +616,8 @@ test.skipIf(process.platform !== "linux")(
 		await fs.unlink(entry.installPath);
 		await fs.rename(generation, entry.installPath);
 		await fs.rename(fixture.join("project"), fixture.join("moved"));
-		await killAtRename("reinstall", key, { phase: "before" });
-		// Stopped just before the exchange, the version path is still the plain directory: never empty.
+		await killAtRename("reinstall", recordPath(), { phase: "before" });
+		// Stopped just before the record's rename, the version path is still the plain directory: never empty.
 		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(true);
 		await killAtRename("reinstall", registry, { phase: "before" });
 		expect((await Bun.file(registry).json()).plugins).toEqual({});
@@ -576,14 +663,14 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test.skipIf(process.platform === "win32").each(["completes", "stops after the cache swap"])(
+test.skipIf(process.platform === "win32").each(["completes", "stops after the record swap"])(
 	"keeps the copy a running session imports from when the second reinstall %s and repair runs",
 	async outcome => {
 		const source = path.dirname(manifest);
 		await Bun.write(path.join(source, "entry.ts"), 'export const late = () => import("./late.ts");');
 		await Bun.write(path.join(source, "late.ts"), 'export default "first"');
 		await manager.installPlugin("p", "repair-market", { force: true });
-		const first = await fs.realpath(key);
+		const first = await currentCopy(key);
 		const session = await import(path.join(first, "entry.ts"));
 		// The copy was installed days ago; its day of grace starts when a reinstall replaces it.
 		const threeDaysAgo = new Date(Date.now() - 72 * 60 * 60 * 1000);
@@ -592,7 +679,7 @@ test.skipIf(process.platform === "win32").each(["completes", "stops after the ca
 		await manager.installPlugin("p", "repair-market", { force: true });
 		await Bun.write(path.join(source, "late.ts"), 'export default "third"');
 		if (outcome === "completes") await manager.installPlugin("p", "repair-market", { force: true });
-		else await killAtRename("reinstall", key);
+		else await killAtRename("reinstall", recordPath());
 		await manager.checkPluginCache("fix");
 		expect((await session.late()).default).toBe("first");
 	},
@@ -601,20 +688,117 @@ test.skipIf(process.platform === "win32").each(["completes", "stops after the ca
 test.skipIf(process.platform === "win32")(
 	"removes a replaced copy once a day has passed since it stopped being current",
 	async () => {
-		const copies = [await fs.realpath(key)];
-		for (const mark of ["second", "third", "fourth"]) {
+		const copies = [await currentCopy(key)];
+		for (const mark of ["second", "third", "fourth", "fifth"]) {
 			await Bun.write(manifest, JSON.stringify({ name: "p", version: "1.0.0", mark }));
 			await manager.installPlugin("p", "repair-market", { force: true });
-			copies.push(await fs.realpath(key));
+			copies.push(await currentCopy(key));
 		}
 		const exists = () => Promise.all(copies.map(copy => Bun.file(path.join(copy, "package.json")).exists()));
-		expect(await exists()).toEqual([true, true, true, true]);
+		expect(await exists()).toEqual([true, true, true, true, true]);
+		expect(await fs.realpath(key)).toBe(copies[0]);
 		const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000);
 		await fs.utimes(copies[0], hoursAgo(25), hoursAgo(25));
-		await fs.utimes(copies[1], hoursAgo(23), hoursAgo(23));
-		await fs.utimes(copies[2], hoursAgo(25), hoursAgo(25));
+		await fs.utimes(copies[1], hoursAgo(25), hoursAgo(25));
+		await fs.utimes(copies[2], hoursAgo(23), hoursAgo(23));
+		await fs.utimes(copies[3], hoursAgo(25), hoursAgo(25));
 		await manager.checkPluginCache("fix");
-		// The third copy is the previous one, which stays however long ago it was replaced.
-		expect(await exists()).toEqual([false, true, true, true]);
+		// The first copy is the version path's target, which an older omp reads, and the fourth is the previous
+		// one: both stay however long ago they were replaced. The third is in its day of grace.
+		expect(await exists()).toEqual([true, false, true, true, true]);
 	},
 );
+
+// An older omp (release 1, or upstream) knows no current-copy record: it reads the version path, which this
+// omp makes once, as a link to the first copy, and never changes. That copy stays while the path does.
+test("an older omp reading the version path keeps loading its first copy after several reinstalls and repairs", async () => {
+	const first = await fs.realpath(key);
+	for (const mark of ["second", "third", "fourth"]) {
+		await Bun.write(manifest, JSON.stringify({ name: "p", version: "1.0.0", mark }));
+		await manager.installPlugin("p", "repair-market", { force: true });
+		await expireGrace();
+		await manager.checkPluginCache("fix");
+	}
+	expect({
+		target: await fs.realpath(key),
+		olderOmp: await Bun.file(path.join(key, "package.json")).json(),
+		current: await Bun.file(path.join(await resolvePluginDirectory(key), "package.json")).json(),
+		// The repairs ran: every copy but the first, the previous and the current one went.
+		copies: (await fs.readdir(cache)).filter(name => name.startsWith(`${keyName}@`)).length,
+	}).toEqual({
+		target: first,
+		olderOmp: expect.objectContaining({ mark: "old" }),
+		current: expect.objectContaining({ mark: "fourth" }),
+		copies: 3,
+	});
+});
+
+// A running session imports a plugin's files lazily, from the copy it read. An uninstall retires the version,
+// and that copy stays for REPLACED_COPY_GRACE_MS (a day) after it; the first pass after the day removes it.
+test.skipIf(process.platform === "win32")(
+	"keeps a retired copy a running session imports from for a day after uninstall, then removes it",
+	async () => {
+		const source = path.dirname(manifest);
+		await Bun.write(path.join(source, "entry.ts"), 'export const late = () => import("./late.ts");');
+		await Bun.write(path.join(source, "late.ts"), 'export default "installed"');
+		await manager.installPlugin("p", "repair-market", { force: true });
+		const copy = await resolvePluginDirectory(key);
+		const session = await import(path.join(copy, "entry.ts"));
+		// Installed days ago: its day of grace starts when the uninstall retires it.
+		const threeDaysAgo = new Date(Date.now() - 72 * 60 * 60 * 1000);
+		await fs.utimes(copy, threeDaysAgo, threeDaysAgo);
+		await manager.uninstallPlugin(pluginId);
+		await manager.checkPluginCache("fix");
+		const retirement = path.join(cache, `.retire-${nameHash(keyName)}`);
+		expect({
+			versionPath: await Bun.file(path.join(key, "package.json")).exists(),
+			record: await Bun.file(recordPath()).exists(),
+			retirement: await Bun.file(retirement).exists(),
+			late: (await session.late()).default,
+		}).toEqual({ versionPath: false, record: false, retirement: true, late: "installed" });
+		await expireGrace();
+		await manager.checkPluginCache("fix");
+		expect({
+			copy: await Bun.file(path.join(copy, "late.ts")).exists(),
+			retirement: await Bun.file(retirement).exists(),
+		}).toEqual({ copy: false, retirement: false });
+	},
+);
+
+// A publication renames a complete, flushed record over the old one, so a reader never sees a partial one;
+// whatever else it finds there, it reads the version path's target, which holds a complete copy.
+test("a reader reads the version path's target when the current-copy record is torn, foreign or names a missing copy", async () => {
+	await manager.installPlugin("p", "repair-market", { force: true });
+	const current = await resolvePluginDirectory(key);
+	const first = await fs.realpath(key);
+	// The record names another copy than the target, so a fallback to the target is visible.
+	expect(current).not.toBe(first);
+	const record = await fs.readFile(recordPath(), "utf8");
+	const records: Record<string, string> = {
+		torn: record.slice(0, -4),
+		"without its last newline": record.slice(0, -1),
+		foreign: record.replace(keyName, "repair-market___q___1.0.0"),
+		"naming a missing copy": `${keyName}\n${keyName}@_fffff\n\n`,
+		"naming an older omp's copy": `${keyName}\n${keyName}@abcdef\n\n`,
+		empty: "",
+	};
+	const read: Record<string, string> = {};
+	for (const [name, text] of Object.entries(records)) {
+		await fs.writeFile(recordPath(), text);
+		read[name] = await resolvePluginDirectory(key);
+	}
+	await fs.rm(recordPath());
+	read.missing = await resolvePluginDirectory(key);
+	await fs.writeFile(recordPath(), record);
+	read.complete = await resolvePluginDirectory(key);
+	expect(read).toEqual({
+		torn: first,
+		"without its last newline": first,
+		foreign: first,
+		"naming a missing copy": first,
+		"naming an older omp's copy": first,
+		empty: first,
+		missing: first,
+		complete: current,
+	});
+});
