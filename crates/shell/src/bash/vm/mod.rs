@@ -871,6 +871,14 @@ pub struct Kernel {
 	pub reported_usage:     Option<(RunId, crate::bash::host::ProcUsage)>,
 	/// The signal the root shell died of ([`Shell::killed_by`]); not imaged.
 	pub killed_by:          Option<i32>,
+	/// The root's process has ended, and its host steps on what it left
+	/// running ([`Shell::leave`]): the root takes no reap or signal of its
+	/// own any more. Imaged: a process that continues the shell
+	/// ([`Shell::hand_over`]) goes on without the root.
+	pub root_left:          bool,
+	/// While [`Shell::hand_over`] images the shell: the OS handles of the
+	/// host objects that go with the image, by slot. Not imaged.
+	pub passing:            Option<Vec<crate::bash::host::OsHandle>>,
 	/// `exec`s the system refused, replacing a run submitted with
 	/// [`Script::too_long_to_host`], pending its completion report; not
 	/// imaged, like `exec_signals`.
@@ -913,6 +921,11 @@ pub struct Kernel {
 	/// ended though the job runs on. Dropped when the job ends; not imaged
 	/// (a restored shell signals the job's vproc).
 	pub pid_owners:         Vec<(u32, Vpid, Vpid)>,
+	/// The live vprocs that bash and zsh run in processes of their own, as
+	/// a host that gives forks processes starts them
+	/// ([`crate::bash::Host::fork_process`], [`ForkLinks`]). Not imaged:
+	/// rebuilt from the vprocs at a restore.
+	pub forks:              ForkLinks,
 	/// Vprocs whose builtin is about to report job state and asked first to
 	/// take in the exits already available ([`Kernel::ask_exits`]). Each
 	/// stays here until the scheduler answers it after a turn
@@ -1165,6 +1178,8 @@ impl Kernel {
 			run_usage: HashMap::new(),
 			reported_usage: None,
 			killed_by: None,
+			root_left: false,
+			passing: None,
 			exec_refusals: HashMap::new(),
 			reported_refusal: None,
 			bangs: Vec::new(),
@@ -1174,6 +1189,7 @@ impl Kernel {
 			bang_kin: Vec::new(),
 			settled: Vec::new(),
 			pid_owners: Vec::new(),
+			forks: ForkLinks::default(),
 			exits_asked: Vec::new(),
 			exits_taken: Vec::new(),
 			chld_asked: Vec::new(),
@@ -1680,6 +1696,63 @@ impl Kernel {
 			.iter()
 			.find(|&&(p, ..)| p == pid)
 			.map(|&(_, owner, _)| owner)
+	}
+
+	/// The fork whose process `vpid` runs in, and its forked ancestors,
+	/// nearest first ([`ForkLinks::chain`]); empty for a vproc the root's
+	/// process runs.
+	pub fn fork_chain(&self, vpid: Vpid) -> Vec<Vpid> {
+		self.forks.chain(vpid)
+	}
+
+	/// The OS pid of the process `vpid` runs in, when it is a fork's and
+	/// the host gives forks processes of their own
+	/// ([`crate::bash::Host::fork_process`]). A job whose pid is still to
+	/// be settled ([`proc::Bang`]) is known by it from now on, as bash's
+	/// forked child is by its pid at once.
+	pub fn fork_pid(&mut self, host: &mut dyn Host, vpid: Vpid) -> Option<u32> {
+		let chain = self.fork_chain(vpid);
+		let own = self.forks.process_of(vpid);
+		if chain.first() != Some(&own) {
+			return None;
+		}
+		let pid = host.fork_process(&chain)?;
+		// The vproc that decides the job's pid: the job's own, or the last
+		// stage of the pipeline it is.
+		if let Some(bang) = self
+			.bangs
+			.iter()
+			.find(|b| self.forks.process_of(b.vproc) == own && b.stage != proc::BangStage::Callout)
+			.copied()
+		{
+			self.settle_bang(bang.vproc, Some(pid));
+		}
+		Some(pid)
+	}
+
+	/// The OS pid of the process of `job`, an asynchronous child of `reader`
+	/// (`$!`: a background job, a process substitution, a coprocess) whose
+	/// pid no program decides ([`Self::bang_pending`]), where the host gives
+	/// forks processes of their own: started now if it has none, as bash's
+	/// forked child has its pid at once. A child made in this turn is linked
+	/// here ([`ForkLinks`]), before [`Shell::step`]'s adoption does. The job
+	/// tables and every `$!` naming it take the pid as the turn ends
+	/// ([`Kernel::settled`]).
+	pub fn job_process(&mut self, host: &mut dyn Host, reader: &Vproc, job: Vpid) -> Option<u32> {
+		if !host.forks_have_processes() || self.bang_pending(job) {
+			return None;
+		}
+		if let Some(p) = self.spawned.iter().find(|p| p.vpid == job)
+			&& p.parent == Some(reader.vpid)
+			&& let Some(link) = self.forks.link_of(p, Some(reader))
+		{
+			self.forks.add(job, link);
+		}
+		let pid = self.fork_pid(host, job)?;
+		if !self.settled.contains(&(job, pid)) {
+			self.settled.push((job, pid));
+		}
+		Some(pid)
 	}
 
 	/// Child vproc `vpid` of `parent` ended with `status`; the record stays
@@ -3060,7 +3133,7 @@ impl Shell {
 			self.adopt(cx);
 			self.end_orphans(cx, Some(ran));
 			if !self.k.bangs.is_empty() {
-				self.decide_waited_bangs(ran, used);
+				self.decide_waited_bangs(ran, used, cx.host);
 			}
 			self.job_events(cx);
 			if !self.k.exits_asked.is_empty()
@@ -3088,6 +3161,26 @@ impl Shell {
 			vp.image = Some(image);
 			vp.locale_gen = locale_gen;
 			edits.apply(vp);
+		}
+		for i in 0..self.k.spawned.len() {
+			let p = &self.k.spawned[i];
+			let q = p.parent.and_then(|v| {
+				self
+					.procs
+					.iter()
+					.chain(self.k.spawned.iter())
+					.find(|x| x.vpid == v)
+			});
+			// One `$!` read in the turn that made it linked already
+			// ([`Kernel::job_process`]).
+			if self.k.forks.has(p.vpid) {
+				continue;
+			}
+			let link = self.k.forks.link_of(p, q.map(|b| &**b));
+			if let Some(link) = link {
+				let vpid = self.k.spawned[i].vpid;
+				self.k.forks.add(vpid, link);
+			}
 		}
 		for p in &self.k.spawned {
 			if p.lineage.detached
@@ -3143,6 +3236,11 @@ impl Shell {
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
 				jobctl::forget_vproc(&mut self.k, p.vpid);
+				// Its forks that live on are its ancestor's now, as a
+				// real shell's orphans are no longer its children.
+				if self.k.forks.ended(p.vpid) {
+					cx.host.fork_ended(p.vpid);
+				}
 				// A job that ended undecided keeps its virtual pid.
 				self.k.settle_bang(p.vpid, None);
 				self.k.forget_deferral(p.vpid);
@@ -3348,8 +3446,10 @@ impl Shell {
 	/// so a job that runs without end never holds the reader. Until then
 	/// the job runs on and may still `exec` its program, which gives it the
 	/// program's OS pid, as bash's forked child is known by its pid at once.
-	/// `ran` just ran `used` ops.
-	fn decide_waited_bangs(&mut self, ran: Vpid, used: u32) {
+	/// `ran` just ran `used` ops. A job whose fork the host gives a process
+	/// of its own is known by that process's pid at once
+	/// ([`Kernel::fork_pid`]).
+	fn decide_waited_bangs(&mut self, ran: Vpid, used: u32, host: &mut dyn Host) {
 		let mut i = 0;
 		while let Some(&bang) = self.k.bangs.get(i) {
 			let read = bang.stage != proc::BangStage::Callout
@@ -3360,6 +3460,10 @@ impl Shell {
 				});
 			if !read {
 				i += 1;
+				continue;
+			}
+			// It leaves `bangs` settled: index `i` now holds the next one.
+			if self.k.fork_pid(host, bang.vproc).is_some() {
 				continue;
 			}
 			let (waits, on_its_way) = self.bang_waits(bang.vproc, ran);
@@ -3459,6 +3563,11 @@ impl Shell {
 		let Some(i) = parent.and_then(|v| self.procs.iter().position(|p| p.vpid == v)) else {
 			return;
 		};
+		// A root that has ended ([`Shell::leave`]) reaps no child: no notice,
+		// no `CHLD` trap, no job of it is told.
+		if self.k.root_left && i == 0 {
+			return;
+		}
 		let owner = self.process_ended(i, vpid, proc::ProcState::ended(status, died_of));
 		// bash's foreground job of it ([`proc::Job::foreground`]) is done
 		// once it, or each process of the pipeline it is a stage of, ended.
@@ -3731,11 +3840,13 @@ impl Shell {
 				let unwinds = trapped
 					|| (sig != Signal::Kill && self.procs[i].has_code() && !self.procs[i].transient);
 				if unwinds {
-					// A spawn still pending never starts: the cancelled command
-					// is not resumed (the trap is the last action).
+					// A spawn still pending is dropped: the cancelled command is
+					// not resumed (the trap is the last action). A program a
+					// fork's process may have started already is ended as a
+					// dropped one is.
 					for frame in &mut self.procs[i].frames {
 						if let Some(sc) = frame.scratch.as_mut()
-							&& matches!(sc.live, Live::Spawn(_))
+							&& matches!(sc.live, Live::Spawn(_) | Live::Sent(_))
 						{
 							sc.live = Live::None;
 						}
@@ -3877,20 +3988,35 @@ impl Shell {
 	/// run on (released: the root's process died of `sig`,
 	/// [`Self::release_foreground`]).
 	fn end(&mut self, cx: &mut Cx<'_>, i: usize, sig: Signal, status: i32, externals: bool) {
+		self.end_with(cx, i, Some(sig), status, externals);
+	}
+
+	/// [`Self::end`]; with `sig` `None`, a vproc let go ([`Shell::outlived`]):
+	/// it ends with `status` and no signal, its task and externals left as
+	/// they are.
+	fn end_with(
+		&mut self,
+		cx: &mut Cx<'_>,
+		i: usize,
+		sig: Option<Signal>,
+		status: i32,
+		externals: bool,
+	) {
 		let vpid = self.procs[i].vpid;
 		self.drop_take_in(vpid);
 		self.k.debug_skips.retain(|skip| skip.vproc != vpid);
 		self.procs[i].pending_break = None;
 		let pipeline = runs_pipeline(&self.procs[i]);
 		self.k.set_int_note(vpid, None);
-		if self.procs[i].parent.is_some() {
-			self.k.dies_of(vpid, sig);
-		} else {
-			self.k.died_of(vpid);
+		match sig {
+			Some(sig) if self.procs[i].parent.is_some() => self.k.dies_of(vpid, sig),
+			_ => {
+				self.k.died_of(vpid);
+			},
 		}
 		let p = &mut self.procs[i];
 		for f in &mut p.frames {
-			if let Some(sc) = f.scratch.as_mut() {
+			if let (Some(sc), Some(sig)) = (f.scratch.as_mut(), sig) {
 				match &mut sc.live {
 					Live::Task(t) => t.signal(sig),
 					Live::Ext(e) if externals => {
@@ -4180,8 +4306,8 @@ impl Shell {
 	/// ([`exec::release_externals`]): the root's own and those of each vproc
 	/// of [`Self::foreground_tree`]. bash's `termsig_handler` and zsh's
 	/// `zexit` end the shell's process alone, and so does a signal's default
-	/// action: the processes of its foreground command go on. Shell code of
-	/// a stage or a subshell runs in obash's process, and ends with it.
+	/// action: the processes of its foreground command go on. Its shell code
+	/// goes on too, for a host that steps it ([`Shell::leave`]).
 	fn release_foreground(&mut self) {
 		let tree = self.foreground_tree(false);
 		for p in self
@@ -4190,6 +4316,64 @@ impl Shell {
 			.filter(|p| p.parent.is_none() || tree.contains(&p.vpid))
 		{
 			exec::release_externals(p);
+		}
+	}
+
+	/// Vproc `i`, not the root, dies of `sig` with `status` as a member of
+	/// the shell's process group ([`Sender::Group`]): what it runs had the
+	/// signal from the kernel, and runs on unless that ends it, as the
+	/// children of a real subshell the signal killed do.
+	fn group_member_dies(&mut self, cx: &mut Cx<'_>, i: usize, sig: Signal, status: i32) {
+		exec::release_externals(&mut self.procs[i]);
+		self.end(cx, i, sig, status, false);
+	}
+
+	/// The vprocs beside the root in the shell's OS process group, which a
+	/// signal to that group reaches ([`Self::deliver`]): every one without
+	/// job control; with it only those of command substitutions, whose
+	/// processes stay in the shell's group (a job, the foreground one too,
+	/// has a group of its own). Not a zsh `( … )` run in place of its
+	/// parent, which is the parent's process; with `int_foreground`, not the
+	/// root's foreground command either, which bash's `INT` reaches its own
+	/// way ([`Self::int_to_foreground`]).
+	fn group_members(&self, int_foreground: bool) -> Vec<Vpid> {
+		let foreground = if int_foreground {
+			self.foreground_tree(false)
+		} else {
+			Vec::new()
+		};
+		self
+			.procs
+			.iter()
+			.skip(1)
+			.filter(|p| {
+				!p.in_place()
+					&& !foreground.contains(&p.vpid)
+					&& jobctl::in_shell_group(&self.k, p.vpid)
+			})
+			.map(|p| p.vpid)
+			.collect()
+	}
+
+	/// End the zsh `( … )`s vproc `i` runs in place of itself
+	/// ([`Self::in_place_end`]), innermost first, with `status` and `sig`:
+	/// they are its process, and die with it. Before `i` itself, whose end
+	/// then drops what their ends told it.
+	fn end_in_place(&mut self, cx: &mut Cx<'_>, i: usize, sig: Signal, status: i32) {
+		let mut chain = Vec::new();
+		let mut at = i;
+		while let Some(j) = self
+			.procs
+			.iter()
+			.position(|q| q.parent == Some(self.procs[at].vpid) && q.in_place())
+		{
+			chain.push(self.procs[j].vpid);
+			at = j;
+		}
+		for vpid in chain.into_iter().rev() {
+			if let Some(j) = self.procs.iter().position(|p| p.vpid == vpid) {
+				self.end(cx, j, sig, status, false);
+			}
 		}
 	}
 
@@ -4281,7 +4465,7 @@ impl Shell {
 					return;
 				},
 			};
-			if let Err(err) = self.take(cx, i, i, Signal::Int, n, trap, false) {
+			if let Err(err) = self.take(cx, i, i, Signal::Int, n, trap, false, Sender::Kernel) {
 				self.k.fail(err);
 				return;
 			}
@@ -4293,14 +4477,20 @@ impl Shell {
 	/// zsh `( … )` the root runs in place of itself, [`Self::in_place_end`])
 	/// is due ([`trapped`]); without one, what the shell does itself
 	/// ([`untrapped::decide`]). `pass_on`: the signal was sent to more than
-	/// the shell's own process, so what `i` runs gets it too. One step for
+	/// the shell's own process, so what `i` runs gets it too; `sender`, who
+	/// sent it: a vproc the kernel gave its process group's signal to
+	/// ([`Sender::Group`]) dies of it leaving what it runs to the kernel's
+	/// signal ([`Self::group_member_dies`]). One step for
 	/// [`Self::deliver`] and [`Self::int_to_foreground`]: the job change of
 	/// a stop or continue, if any.
 	///
 	/// # Errors
 	///
 	/// A store failure reading the held set, an option or the EXIT trap.
-	#[expect(clippy::too_many_arguments, reason = "the signal, its trap and its reach, one step")]
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "the signal, its trap, sender and reach, one step"
+	)]
 	fn take(
 		&mut self,
 		cx: &mut Cx<'_>,
@@ -4310,6 +4500,7 @@ impl Shell {
 		n: u64,
 		trap: Option<bool>,
 		pass_on: bool,
+		sender: Sender,
 	) -> Result<Option<(Vpid, Option<Signal>)>, StoreError> {
 		let platform = self.k.engine.config().platform;
 		if let Some(ignored) = trap {
@@ -4333,6 +4524,7 @@ impl Shell {
 				}
 				if root {
 					self.release_foreground();
+					self.end_in_place(cx, i, sig, status);
 				}
 				exec::zsh_hup_exit(&mut self.k, &mut self.procs[i], cx);
 			},
@@ -4350,7 +4542,10 @@ impl Shell {
 				if root {
 					self.k.killed_by = Some(i32::from(sig.number(platform)));
 					self.release_foreground();
+					self.end_in_place(cx, i, sig, status);
 					self.end(cx, i, sig, status, false);
+				} else if sender == Sender::Group {
+					self.group_member_dies(cx, i, sig, status);
 				} else {
 					self.kill(cx, i, sig, status);
 				}
@@ -4375,10 +4570,16 @@ impl Shell {
 					// The root shell dies of the signal: a process host dies of it
 					// too ([`Shell::killed_by`]), and leaves its foreground command
 					// running, its own program too, as the kernel's signal to a
-					// real shell does.
+					// real shell does ([`Self::release_foreground`]); the zsh
+					// `( … )` it runs in place of itself is its process, and dies
+					// with it.
 					self.k.killed_by = Some(i32::from(sig.number(platform)));
 					self.release_foreground();
+					self.end_in_place(cx, i, sig, status);
 					self.end(cx, i, sig, status, false);
+				},
+				DefaultAction::Terminate if sender == Sender::Group => {
+					self.group_member_dies(cx, i, sig, status);
 				},
 				DefaultAction::Terminate => self.kill(cx, i, sig, status),
 				DefaultAction::Stop | DefaultAction::Continue => {
@@ -4419,6 +4620,7 @@ impl Shell {
 		let (target, sender) = match target {
 			SigTarget::Group(v) => (SigTarget::Vpid(v), Sender::Kernel),
 			SigTarget::Outside(v) => (SigTarget::Vpid(v), Sender::Process),
+			SigTarget::Alone(v) => (SigTarget::Vpid(v), Sender::Alone),
 			target => (target, Sender::Shell),
 		};
 		// A foreground job's processes are the shell's own children, with no
@@ -4457,9 +4659,10 @@ impl Shell {
 			.find_map(|v| self.k.units.get(v).map(|u| u.token));
 		let mut hits: Vec<usize> = (0..self.procs.len())
 			.filter(|&i| match target {
-				SigTarget::Vpid(v) | SigTarget::Group(v) | SigTarget::Outside(v) => {
-					self.procs[i].vpid == v
-				},
+				SigTarget::Vpid(v)
+				| SigTarget::Group(v)
+				| SigTarget::Outside(v)
+				| SigTarget::Alone(v) => self.procs[i].vpid == v,
 				SigTarget::All => true,
 				SigTarget::Job(_) => unit.map_or_else(
 					|| {
@@ -4497,14 +4700,15 @@ impl Shell {
 		}
 		// The kernel's `INT` reaches every process of the group: each bash
 		// process of the foreground command has it too. One from another
-		// process may be the group's or the shell's alone, which a signal does
-		// not tell apart: it is taken as the group's
+		// process the host did not tell apart ([`SigTarget::Outside`]) may be
+		// the group's or the shell's alone: it is taken as the group's
 		// ([`Self::int_to_foreground`]). Who gets it is fixed before the root
 		// takes it ([`Self::int_targets`]).
-		let foreground = if sender != Sender::Shell
+		let foreground = if matches!(sender, Sender::Kernel | Sender::Process)
 			&& sig == Signal::Int
 			&& target == SigTarget::Vpid(root.0)
 			&& root.1.dialect() == crate::bash::ids::Dialect::Bash
+			&& !self.k.root_left
 		{
 			match self.int_targets(cx, n) {
 				Some(targets) => Some(targets),
@@ -4513,6 +4717,27 @@ impl Shell {
 		} else {
 			None
 		};
+		// A signal to the shell's process group reaches each process of it
+		// (a terminal's; a `kill` of the group the host told apart; once the
+		// root's process has ended, any that reaches the process running what
+		// it left, [`Shell::leave`]): each vproc of the group beside the root
+		// takes it by its own trap or default, what it runs having it from
+		// the kernel ([`Self::group_members`]).
+		let members = if target == SigTarget::Vpid(root.0)
+			&& sig != Signal::Chld
+			&& (sender == Sender::Kernel || (self.k.root_left && sender == Sender::Process))
+		{
+			self.group_members(foreground.is_some())
+		} else {
+			Vec::new()
+		};
+		for &v in &members {
+			if let Some(i) = self.procs.iter().position(|p| p.vpid == v)
+				&& !hits.contains(&i)
+			{
+				hits.push(i);
+			}
+		}
 		if unit.is_none() {
 			self.callout_trees(&mut hits);
 		}
@@ -4520,6 +4745,12 @@ impl Shell {
 		// Vprocs this signal stopped or continued (job states follow).
 		let mut changed: Vec<(Vpid, Option<Signal>)> = Vec::new();
 		for &i in hits.iter().rev() {
+			// The root's process has ended ([`Shell::leave`]): nothing of it
+			// takes a signal.
+			if self.k.root_left && i == 0 {
+				continue;
+			}
+			let member = members.contains(&self.procs[i].vpid);
 			// A signal to the shell is the process's: its trap is the one of
 			// the zsh `( … )` the root runs in place of itself, if it does
 			// ([`Self::in_place_end`]), which runs it.
@@ -4569,6 +4800,7 @@ impl Shell {
 			// the program inherits ignored), and the shell ends as the program
 			// does. `CHLD` comes from the engine's children.
 			if target == SigTarget::Vpid(root.0)
+				&& !member
 				&& sig != Signal::Chld
 				&& trap != Some(true)
 				&& forward_to_program(&mut self.k, &mut self.procs[own], sig, sender != Sender::Kernel)
@@ -4576,6 +4808,18 @@ impl Shell {
 				continue;
 			}
 			let terminating = trap.is_none() && sig.default_action() == DefaultAction::Terminate;
+			// A member of the group: what it runs had the signal from the
+			// kernel, the engine's own tasks excepted. One that is just its
+			// program, or waits only for children the signal reaches, ends
+			// as they do.
+			if member {
+				if terminating && transparent(&self.procs[i], true).is_some() {
+					continue;
+				}
+				if !terminating {
+					signal_tasks(&mut self.procs[i], sig);
+				}
+			}
 			// A signal to the shell PID does not also target its foreground child.
 			// A terminating child is signaled once by `kill`, not here and there.
 			if target != SigTarget::Vpid(root.0) && !terminating {
@@ -4632,7 +4876,8 @@ impl Shell {
 			}
 			// A signal sent to more than the shell reaches what it runs too;
 			// the shell does not wait for that to end.
-			match self.take(cx, i, own, sig, n, trap, target != SigTarget::Vpid(root.0)) {
+			let sender = if member { Sender::Group } else { sender };
+			match self.take(cx, i, own, sig, n, trap, target != SigTarget::Vpid(root.0), sender) {
 				Ok(Some(change)) => changed.push(change),
 				Ok(None) => {},
 				Err(err) => {
@@ -4854,6 +5099,127 @@ impl Shell {
 		self.k.killed_by
 	}
 
+	/// The root's process has ended: its last script was reported done
+	/// ([`Step::Done`]), or it died of a signal ([`Self::killed_by`]). What
+	/// a real shell leaves running when it ends goes on without it: its
+	/// background jobs and process substitutions, and after a signal it sent
+	/// itself (`kill $$`) the command it ran, whose stages, subshells and
+	/// substitutions are the real shell's children. A process host steps the
+	/// shell on until [`Self::outlived`] is `false`, then ends its process.
+	/// From now on the root reaps nothing and takes no signal, as a shell
+	/// that is gone.
+	pub fn leave(&mut self) {
+		self.k.root_left = true;
+	}
+
+	/// Whether in-engine work the root left running goes on after
+	/// [`Self::leave`]: a vproc with code, or output to settle, that is not
+	/// stopped. One that is just its program goes first, when nothing above
+	/// it but vprocs that only wait for their own `( … )` or stages is left
+	/// to read its end: the program runs on as its own process, as the real
+	/// shell's child it stands for does.
+	pub fn outlived(&mut self, cx: &mut Cx<'_>) -> bool {
+		while let Some(i) = (1..self.procs.len()).find(|&i| self.let_go(i)) {
+			exec::release_externals(&mut self.procs[i]);
+			self.end_with(cx, i, None, 0, false);
+		}
+		self.procs.iter().any(|p| p.has_work() && !p.stopped)
+	}
+
+	/// Whether a vproc started since the last step has not had its first
+	/// turn yet, and could have it now: not stopped, not blocked. A real
+	/// shell's forked child runs beside the shell from the fork on; a host
+	/// that moves the work to another process ([`Self::hand_over`]) gives
+	/// each such vproc its turn first, so its own redirections are made in
+	/// this process, as the child made them at once.
+	pub fn has_fresh(&self) -> bool {
+		self
+			.procs
+			.iter()
+			.any(|p| self.fresh.contains(&p.vpid) && p.has_work() && !p.stopped && p.blocked.is_none())
+	}
+
+	/// Whether a vproc waits for a program a fork's process was asked to
+	/// start ([`Live::Sent`]): the program may run already,
+	/// so the start is neither dropped nor imaged. A host that moves the
+	/// work to another process ([`Self::hand_over`]) lets each such start
+	/// be answered first.
+	pub fn starts_in_flight(&self) -> bool {
+		self.procs.iter().any(|p| {
+			p.frames.iter().any(|f| {
+				f.scratch
+					.as_ref()
+					.is_some_and(|sc| matches!(sc.live, Live::Sent(_)))
+			})
+		})
+	}
+
+	/// Whether, beside the live root, a vproc runs shell code of its own:
+	/// not one that is just its program or only waits for its `( … )` or
+	/// stages ([`transparent`]), nor a zsh `( … )` run in place of its
+	/// parent. A signal sent to the shell's process group reaches what such
+	/// a vproc stands for, and the host tells such a signal from one sent to
+	/// the shell's pid while one runs ([`SigTarget::Alone`]).
+	pub fn signal_work(&self) -> bool {
+		!self.k.root_left
+			&& self
+				.procs
+				.iter()
+				.skip(1)
+				.any(|p| !p.in_place() && transparent(p, false).is_none())
+	}
+
+	/// Whether vproc `i` is just its program ([`transparent`]) and nothing
+	/// of the engine is left to read its end ([`Self::outlived`]): each
+	/// vproc above it, up to the root or one already gone, only waits for
+	/// its own `( … )` or stages.
+	fn let_go(&self, i: usize) -> bool {
+		if transparent(&self.procs[i], false) != Some(true) {
+			return false;
+		}
+		let root = self.procs[0].vpid;
+		let mut parent = self.procs[i].parent;
+		while let Some(v) = parent {
+			if v == root {
+				return true;
+			}
+			let Some(p) = self.procs.iter().find(|p| p.vpid == v) else {
+				return true;
+			};
+			if p.parent.is_none() || transparent(p, true).is_none() {
+				return false;
+			}
+			parent = p.parent;
+		}
+		false
+	}
+
+	/// `Ready` once every chunk the shell's writers handed to a host file
+	/// is out of this process ([`crate::bash::File::poll_settle`]: a writer
+	/// thread takes a chunk at once and writes it later). A process that
+	/// continues the shell from an image ([`Self::hand_over`]) writes what
+	/// is still queued, after them.
+	pub fn poll_settled(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+		let handed = |w: &PendingWrite| w.handed.file.clone();
+		let mut pending = false;
+		for p in &self.procs {
+			let scratch_writes = p
+				.frames
+				.iter()
+				.filter_map(|f| f.scratch.as_ref()?.exec.as_ref())
+				.flat_map(|e| &e.writes);
+			let held = p.out.iter().chain(scratch_writes).filter_map(handed);
+			for h in p.fds.iter().map(|(_, h)| h.clone()).chain(held) {
+				pending |= h.poll_settle(cx).is_pending();
+			}
+		}
+		if pending {
+			std::task::Poll::Pending
+		} else {
+			std::task::Poll::Ready(())
+		}
+	}
+
 	/// The `exec` the system refused, replacing `run`, if `run` was
 	/// submitted with [`Script::too_long_to_host`] (a line too long) or
 	/// [`Script::refusals_to_host`] (any refusal). Ask immediately after its
@@ -4884,9 +5250,9 @@ impl Shell {
 				self.procs.iter().any(|p| {
 					self.in_job(p.vpid, job.vpid)
 						&& (p.frames.iter().any(|f| {
-							f.scratch
-								.as_ref()
-								.is_some_and(|sc| matches!(sc.live, Live::Ext(_) | Live::Spawn(_)))
+							f.scratch.as_ref().is_some_and(|sc| {
+								matches!(sc.live, Live::Ext(_) | Live::Spawn(_) | Live::Sent(_))
+							})
 						}) || nested::is_nested_root(store, p))
 				})
 			})
@@ -5288,9 +5654,16 @@ enum Sender {
 	/// place of itself, in that group too, has it already.
 	Kernel,
 	/// Another process ([`SigTarget::Outside`], `SI_USER`): to the shell's
-	/// pid alone or to its process group, which the signal does not tell
+	/// pid alone or to its process group, which the host did not tell
 	/// apart.
 	Process,
+	/// Another process, to the shell's pid alone ([`SigTarget::Alone`]):
+	/// what the shell runs does not get it.
+	Alone,
+	/// The kernel, to the shell's process group, as a vproc of that group
+	/// beside the root takes it ([`Shell::group_members`]): what the vproc
+	/// runs has it already.
+	Group,
 }
 
 /// bash's `INT` as a vproc has it ([`Kernel::int_notes`]).
@@ -5405,12 +5778,209 @@ fn forward_to_program(k: &mut Kernel, p: &mut Vproc, sig: Signal, give: bool) ->
 			}
 			true
 		},
-		Live::Spawn(_) => {
+		Live::Spawn(_) | Live::Sent(_) => {
 			k.forward = k.forward.with(sig);
 			true
 		},
 		_ => false,
 	}
+}
+
+/// Whether bash and zsh run `p` in a process of its own ([`ForkLinks`]): a
+/// child vproc, but a `( … )` the root runs in place of itself
+/// ([`Vproc::in_place`]).
+fn forked(p: &Vproc) -> bool {
+	p.parent.is_some() && !p.in_place()
+}
+
+/// The live vprocs bash and zsh run in processes of their own ([`forked`]),
+/// as a host that gives forks processes starts them
+/// ([`crate::bash::Host::fork_process`]).
+#[derive(Debug, Default)]
+pub struct ForkLinks {
+	/// Each fork with a process of its own, and its nearest such ancestor
+	/// (`None`: the root's process).
+	up:     HashMap<Vpid, Option<Vpid>>,
+	/// Forks that run in another fork's process, and that fork: a `( … )`
+	/// that is all its parent runs ([`runs_child_within`]).
+	within: HashMap<Vpid, Vpid>,
+	/// Forks with no process between a process and its children here: the
+	/// vproc of a background job whose whole command is a pipeline, whose
+	/// stages the shell forks itself ([`pipeline_job_apart`]). No chain
+	/// names them.
+	skips:  Vec<Vpid>,
+}
+
+/// Where a new fork goes ([`ForkLinks::link_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkLink {
+	/// A process of its own, a child of this fork's (`None`: the root's).
+	Own(Option<Vpid>),
+	/// In this fork's process.
+	Within(Vpid),
+}
+
+impl ForkLinks {
+	/// The links of `procs`, as [`Self::add`] made them, parents first.
+	pub(super) fn of(procs: &[Box<Vproc>]) -> Self {
+		let mut links = Self::default();
+		let mut order: Vec<&Vproc> = procs.iter().map(|p| &**p).collect();
+		order.sort_by_key(|p| p.vpid);
+		for p in order {
+			let q = p
+				.parent
+				.and_then(|v| procs.iter().find(|x| x.vpid == v))
+				.map(|q| &**q);
+			if let Some(link) = links.link_of(p, q) {
+				links.add(p.vpid, link);
+			}
+			if pipeline_job_apart(p) {
+				links.skip(p.vpid);
+			}
+		}
+		links
+	}
+
+	/// Where the new vproc `p` goes, `q` its parent as it is now; `None`
+	/// for one the process of its parent runs ([`forked`]).
+	pub(super) fn link_of(&self, p: &Vproc, q: Option<&Vproc>) -> Option<ForkLink> {
+		if !forked(p) {
+			return None;
+		}
+		let Some(q) = q else {
+			return Some(ForkLink::Own(None));
+		};
+		let process = self.process_of(q.vpid);
+		if !self.up.contains_key(&process) {
+			return Some(ForkLink::Own(None));
+		}
+		Some(if runs_child_within(q) || p.in_fork() {
+			ForkLink::Within(process)
+		} else if forks_stages_beside(q) {
+			ForkLink::Own(self.up.get(&process).copied().flatten())
+		} else {
+			ForkLink::Own(Some(process))
+		})
+	}
+
+	pub(super) fn add(&mut self, vpid: Vpid, link: ForkLink) {
+		match link {
+			ForkLink::Own(up) => {
+				self.up.insert(vpid, up);
+			},
+			ForkLink::Within(process) => {
+				self.within.insert(vpid, process);
+			},
+		}
+	}
+
+	/// Whether fork `vpid` is linked ([`Self::add`]).
+	pub(super) fn has(&self, vpid: Vpid) -> bool {
+		self.up.contains_key(&vpid) || self.within.contains_key(&vpid)
+	}
+
+	/// Fork `vpid` has no process of its own between its parent's and its
+	/// children's ([`Self::skips`]).
+	pub(super) fn skip(&mut self, vpid: Vpid) {
+		if !self.skips.contains(&vpid) {
+			self.skips.push(vpid);
+		}
+	}
+
+	/// The fork whose process `vpid` runs in: itself, or the one it runs
+	/// within.
+	pub fn process_of(&self, vpid: Vpid) -> Vpid {
+		self.within.get(&vpid).copied().unwrap_or(vpid)
+	}
+
+	/// The fork whose process `vpid` runs in and its forked ancestors,
+	/// nearest first; empty for a vproc the root's process runs.
+	pub fn chain(&self, vpid: Vpid) -> Vec<Vpid> {
+		let mut chain = Vec::new();
+		let mut at = Some(self.process_of(vpid));
+		for _ in 0..=self.up.len() {
+			let Some(v) = at else {
+				break;
+			};
+			let Some(&up) = self.up.get(&v) else {
+				break;
+			};
+			if !self.skips.contains(&v) {
+				chain.push(v);
+			}
+			at = up;
+		}
+		chain
+	}
+
+	/// Vproc `vpid` ended: whether it was a fork with a process of its own.
+	/// Its forks that live on are its ancestor's now, as a real shell's
+	/// orphans are no longer its children.
+	pub(super) fn ended(&mut self, vpid: Vpid) -> bool {
+		self.within.remove(&vpid);
+		self.within.retain(|_, process| *process != vpid);
+		self.skips.retain(|&v| v != vpid);
+		let Some(up) = self.up.remove(&vpid) else {
+			return false;
+		};
+		for link in self.up.values_mut() {
+			if *link == Some(vpid) {
+				*link = up;
+			}
+		}
+		true
+	}
+}
+
+/// The spawn `q`'s innermost frame is at.
+fn current_spawn(q: &Vproc) -> Option<&ir::SpawnIr> {
+	let f = q.frames.last()?;
+	let u = f.unit.as_deref()?;
+	let op = u.ops.get(f.pc as usize)?;
+	(op.code == ir::Opcode::Spawn)
+		.then(|| u.spawns.get(op.a as usize))
+		.flatten()
+}
+
+/// Whether all `q` runs now is the `( … )` it started, whose process is
+/// `q`'s then: bash runs the `( … )` of `( … ) &` and `( … ) | cat` in the
+/// fork's own process (`CMD_NO_FORK`), zsh a fork's last `( … )`
+/// ([`transparent`]).
+fn runs_child_within(q: &Vproc) -> bool {
+	transparent(q, true) == Some(false)
+		&& current_spawn(q).is_some_and(|s| s.kind == ir::SpawnKind::Subshell)
+}
+
+/// Whether `q` is a background job's vproc that runs the last stage of the
+/// pipeline that is its whole command itself (zsh's `last1`): zsh forks
+/// the other stages from the shell that started the job, and the job's
+/// process is that last stage's.
+fn forks_stages_beside(q: &Vproc) -> bool {
+	let [.., below, top] = q.frames.as_slice() else {
+		return false;
+	};
+	q.parent.is_some() && top.kind == proc::FrameKind::Stage && at_job_pipeline(below)
+}
+
+/// Whether `p` is a background job's vproc whose whole command is a
+/// pipeline whose stages all run apart from it: bash forks them from the
+/// shell that started the job, whose `$!` is the last stage's.
+fn pipeline_job_apart(p: &Vproc) -> bool {
+	p.parent.is_some() && p.frames.last().is_some_and(at_job_pipeline) && !forks_stages_beside(p)
+}
+
+/// Whether frame `f` is at the `Spawn` of the pipeline that is its
+/// background job's whole command ([`exec::job_pipeline`]).
+fn at_job_pipeline(f: &proc::Frame) -> bool {
+	f.unit.as_deref().is_some_and(|u| {
+		u.ops.get(f.pc as usize).is_some_and(|op| {
+			op.code == ir::Opcode::Spawn
+				&& u
+					.spawns
+					.get(op.a as usize)
+					.is_some_and(|s| s.kind == ir::SpawnKind::Pipeline)
+		}) && exec::job_pipeline(u, f.pc)
+	})
 }
 
 /// Whether `p`'s innermost frame runs, or is starting, an external in place
@@ -5440,6 +6010,16 @@ fn signal_lives(p: &mut Vproc, sig: Signal, cont: bool) {
 				},
 				_ => {},
 			}
+		}
+	}
+}
+
+/// Pass `sig` on to the builtin tasks `p` runs now, not its externals
+/// (which had it from the kernel, [`Sender::Group`]).
+fn signal_tasks(p: &mut Vproc, sig: Signal) {
+	for frame in &mut p.frames {
+		if let Some(Live::Task(task)) = frame.scratch.as_mut().map(|sc| &mut sc.live) {
+			task.signal(sig);
 		}
 	}
 }
@@ -5481,7 +6061,7 @@ pub(super) fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 			let last = if bash {
 				sc.exec.as_ref().is_some_and(|e| e.no_fork.subshell_exec())
 			} else {
-				code_at(frame.pc + 1) == Some(ir::Opcode::SubExit)
+				killed::zsh_ends_fork(unit, &frame.loops, frame.pc + 1)
 			};
 			(exec || last || callout).then_some(true)
 		},

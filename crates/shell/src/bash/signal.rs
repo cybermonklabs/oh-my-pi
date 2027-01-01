@@ -474,12 +474,14 @@ pub enum SigTarget {
 	/// One virtual process.
 	Vpid(Vpid),
 	/// One virtual process, as the kernel signalled its OS process group (a
-	/// terminal's `INT`, `QUIT` or hangup `HUP`): a program it runs in place
-	/// of itself, in that group too, has the signal from the kernel already.
+	/// terminal's `INT`, `QUIT` or hangup `HUP`, or a `kill` of the group the
+	/// host told apart): each process of that group has the signal from the
+	/// kernel already, a program it runs in place of itself too, and each
+	/// other vproc of the group takes it by its own trap or default.
 	Group(Vpid),
 	/// One virtual process, as another process signalled its OS process
 	/// (`SI_USER`: a `kill`): that process alone, or its whole process group
-	/// (`kill -INT -PGID`, `timeout`), which the signal does not tell apart.
+	/// (`kill -INT -PGID`, `timeout`), which the host did not tell apart.
 	Outside(Vpid),
 	/// Every process of a job (and its externals' process group).
 	Job(JobId),
@@ -492,4 +494,8 @@ pub enum SigTarget {
 	/// A virtual process and every descendant: the process group of a
 	/// forked zsh subshell (`zpty -d` sends `SIGHUP` to it).
 	Tree(Vpid),
+	/// One virtual process, as another process signalled its OS process
+	/// alone, which the host told apart from a signal to its process group
+	/// (a process host's sentinel): what it runs does not get it.
+	Alone(Vpid),
 }

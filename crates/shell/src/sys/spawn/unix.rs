@@ -1422,6 +1422,181 @@ fn started(
 	}))
 }
 
+/// The descriptors of an external a helper process starts for the shell
+/// ([`remote_io`]), with this process's side of them: the pumps between the
+/// engine's objects and the pipes the external gets, and the lifecycle the
+/// helper's reports feed ([`RemoteLife`]).
+pub(crate) struct RemoteIo {
+	/// Per target fd (0, 1, 2, then the extra fds in order), what the helper
+	/// installs there.
+	pub slots: Vec<(i32, RemoteSlot)>,
+	/// The descriptors to pass, by [`RemoteSlot::Fd`] index: open until
+	/// this is dropped (after the helper has its copies).
+	fds:       Vec<Source>,
+	/// The pumps and the lifecycle.
+	pub life:  RemoteLife,
+}
+
+/// What a helper installs at one target fd of an external ([`RemoteIo`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteSlot {
+	/// The descriptor passed at this index.
+	Fd(usize),
+	/// `/dev/null`.
+	Null,
+	/// Closed.
+	Closed,
+}
+
+impl RemoteIo {
+	/// The descriptors to pass, in [`RemoteSlot::Fd`] order.
+	pub(crate) fn fds(&self) -> Vec<RawFd> {
+		self.fds.iter().map(AsRawFd::as_raw_fd).collect()
+	}
+
+	/// `more` passed after the descriptors of the slots (the engine keeps
+	/// them open for the spawn call).
+	pub(crate) fn with_more(mut self, more: Vec<RawFd>) -> Self {
+		self.fds.extend(more.into_iter().map(Source::Host));
+		self
+	}
+
+	/// The helper has its copies: close ours, so that the pumps see end of
+	/// file when the external (and what it forks) closes its own.
+	pub(crate) fn sent(&mut self) {
+		self.fds.clear();
+	}
+}
+
+/// This process's side of an external a helper runs: the pumps, polled as
+/// a [`UnixProc`] polls its own, and the lifecycle the helper's reports of
+/// the external's changes feed.
+pub(crate) struct RemoteLife {
+	tracker: Arc<Tracker>,
+	pumps:   Pumps,
+}
+
+impl RemoteLife {
+	/// As [`ExtProc::poll_wait`]: the exit, once reported and every output
+	/// pump delivered.
+	pub(crate) fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
+		self.pumps.poll_exit(cx, &self.tracker)
+	}
+
+	/// As [`ExtProc::poll_event`].
+	pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
+		self.pumps.poll_event(cx, &self.tracker)
+	}
+
+	/// What feeds the helper's reports in, for another thread.
+	pub(crate) fn reporter(&self) -> RemoteReporter {
+		RemoteReporter(Arc::clone(&self.tracker))
+	}
+
+	/// The engine sent it `sig` ([`ExtProc::signal`]).
+	pub(crate) fn signalled(&self, sig: Signal) {
+		self.tracker.lock().signalled(sig);
+	}
+
+	/// Its exit was reported.
+	pub(crate) fn exited(&self) -> bool {
+		self.tracker.lock().has_exited()
+	}
+
+	/// Its lifecycle at `now`, for another process of the shell to go on
+	/// from; `None` while a pump or feed of the engine's objects runs here.
+	pub(crate) fn image(&self, now: Instant) -> Option<crate::sys::LifecycleImage> {
+		if !self.pumps.is_idle() {
+			return None;
+		}
+		self.tracker.lock().image(now)
+	}
+}
+
+/// Feeds a helper's reports of an external into its [`RemoteLife`].
+#[derive(Clone)]
+pub(crate) struct RemoteReporter(Arc<Tracker>);
+
+impl RemoteReporter {
+	/// The reporter of an external another process of the shell tracked
+	/// ([`RemoteLife::image`]), at `now`; of one it did not track when
+	/// `image` is `None` (nothing polls that one).
+	pub(crate) fn from_image(image: Option<&crate::sys::LifecycleImage>, now: Instant) -> Self {
+		Self(image.map_or_else(|| Tracker::new(0), |image| Tracker::from_image(image, now)))
+	}
+
+	/// The lifecycle this reporter feeds, with no pump: an external another
+	/// process of the shell handed on.
+	pub(crate) fn life(&self) -> RemoteLife {
+		RemoteLife {
+			tracker: Arc::clone(&self.0),
+			pumps:   Pumps::new(Vec::new(), Vec::new(), &self.0),
+		}
+	}
+
+	/// The helper reported `event`.
+	pub(crate) fn report(&self, event: ProcEvent) {
+		match event {
+			ProcEvent::Exited(status) => {
+				let _ = self.0.exited(status);
+			},
+			other => self.0.changed(other),
+		}
+	}
+}
+
+/// Prepare `stdio` and `extra_fds` of an external a helper process starts:
+/// an engine object gets an OS pipe and a pump here, as for a spawn of our
+/// own; an inherited descriptor is passed as it is.
+pub(super) fn remote_io(
+	shared: &Shared,
+	stdio: [StdioSpec; 3],
+	extra_fds: Vec<(i32, StdioSpec)>,
+) -> io::Result<RemoteIo> {
+	let mut pumps = Vec::new();
+	let mut feeds = Vec::new();
+	let mut fds = Vec::new();
+	let mut slots = Vec::with_capacity(3 + extra_fds.len());
+	let [stdin, stdout, stderr] = stdio;
+	for (target, spec, dir) in [(0, stdin, Dir::In), (1, stdout, Dir::Out), (2, stderr, Dir::Out)] {
+		slots.push((target, remote_slot(shared, spec, dir, &mut pumps, &mut feeds, &mut fds)?));
+	}
+	for (fd, spec) in extra_fds {
+		if fd < 3 {
+			return Err(invalid(format!("extra fd {fd} overlaps stdio")));
+		}
+		if matches!(spec, StdioSpec::Closed) {
+			continue;
+		}
+		slots.push((fd, remote_slot(shared, spec, Dir::Probe, &mut pumps, &mut feeds, &mut fds)?));
+	}
+	let tracker = Tracker::new(pumps.iter().map(Pump::outputs).sum());
+	let pumps = Pumps::new(pumps, feeds, &tracker);
+	Ok(RemoteIo { slots, fds, life: RemoteLife { tracker, pumps } })
+}
+
+/// One target of [`remote_io`].
+fn remote_slot(
+	shared: &Shared,
+	spec: StdioSpec,
+	dir: Dir,
+	pumps: &mut Vec<Pump>,
+	held: &mut Vec<Arc<Feed>>,
+	fds: &mut Vec<Source>,
+) -> io::Result<RemoteSlot> {
+	let source = match spec {
+		StdioSpec::Null => return Ok(RemoteSlot::Null),
+		StdioSpec::Closed => return Ok(RemoteSlot::Closed),
+		StdioSpec::Inherit(h) => Source::Host(RawFd::try_from(h.0).map_err(invalid)?),
+		other => match child_end(shared, other, dir, pumps, held)? {
+			Some(f) => Source::Owned(f.into()),
+			None => return Ok(RemoteSlot::Null),
+		},
+	};
+	fds.push(source);
+	Ok(RemoteSlot::Fd(fds.len() - 1))
+}
+
 /// Whether a try failed because the program was busy: a process holds it
 /// open for writing (`ETXTBSY`).
 fn is_busy<T>(tried: &io::Result<T>) -> bool {
@@ -3679,17 +3854,62 @@ fn escalate_at(
 	let family: Arc<[ProcInfo]> = family.into();
 	let theirs = Arc::clone(&family);
 	let fallback = journal.clone();
+	let running = Escalating::start();
 	let started = crate::sys::thread::spawn_helper(
 		thread::Builder::new()
 			.name("obash-kill".into())
 			.stack_size(SMALL_STACK),
-		move || escalate(&waiter, scope, kill_at, &theirs, &journal),
+		move || {
+			escalate(&waiter, scope, kill_at, &theirs, &journal);
+			drop(running);
+		},
 	);
 	if started.is_err() {
+		let _running = Escalating::start();
 		let now = Instant::now();
 		tracker.lock().schedule_kill(now);
 		escalate(tracker, scope, now, &family, &fallback);
 	}
+}
+
+/// How many escalations ([`escalate_at`]) this process runs.
+static ESCALATING: Mutex<usize> = Mutex::new(0);
+
+/// Signalled when [`ESCALATING`] falls to 0.
+static SETTLED: Condvar = Condvar::new();
+
+/// One escalation counted in [`ESCALATING`] while it lives.
+struct Escalating;
+
+impl Escalating {
+	fn start() -> Self {
+		*ESCALATING.lock() += 1;
+		Self
+	}
+}
+
+impl Drop for Escalating {
+	fn drop(&mut self) {
+		let mut running = ESCALATING.lock();
+		*running -= 1;
+		if *running == 0 {
+			SETTLED.notify_all();
+		}
+	}
+}
+
+/// Wait until every external this process abandoned while it ran had its
+/// KILL step, or until `deadline`; whether they all had. A process that
+/// exits ends the threads that take those steps: one that would not leave
+/// such an external running waits here first.
+pub(crate) fn settle_escalations(deadline: Instant) -> bool {
+	let mut running = ESCALATING.lock();
+	while *running > 0 {
+		if SETTLED.wait_until(&mut running, deadline).timed_out() {
+			return *running == 0;
+		}
+	}
+	true
 }
 
 /// After `kill_at`: KILL the scope if its leader is still running (under the

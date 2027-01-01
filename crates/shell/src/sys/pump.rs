@@ -512,6 +512,12 @@ impl Pumps {
 		Self { tasks, feeds, orphan_key: WaitKey::default() }
 	}
 
+	/// Whether it moves nothing: no pump and no feed (an external whose
+	/// descriptors are all OS ones).
+	pub fn is_idle(&self) -> bool {
+		self.tasks.is_empty() && self.feeds.is_empty()
+	}
+
 	/// Move what can move now; every side that cannot go on has registered
 	/// `cx`'s waker. Input pumps are dropped once `tracker` cancelled them.
 	/// Also advances retained [`orphan`] work. The exit polls

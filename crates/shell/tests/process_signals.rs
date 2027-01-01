@@ -6255,8 +6255,8 @@ fn sent(
 /// is gone, or sleep on, as the real bash's `& wait` rows of
 /// [`bash_acts_on_int_only_once_its_foreground_command_died_of_it`] left
 /// theirs, thousands of them over repeated runs. The shell is `/bin/sh`,
-/// which leaves its background command running as bash does (obash ends
-/// its own with itself). The command writes its pid to `$F.pid` first; a
+/// which leaves its background command running as bash and obash do. The
+/// command writes its pid to `$F.pid` first; a
 /// process ended by then is gone, or a zombie its new parent has yet to
 /// reap ([`pty_support::live`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]

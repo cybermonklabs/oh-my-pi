@@ -388,6 +388,152 @@ pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op)
 	}
 }
 
+/// Whether zsh runs the external or the `( … )` of `op` (whose ops end
+/// before `after`, else the external's next op) in the process of a fork
+/// (`vp`, in its base frame), as its `last1` does (exec.c 3571-3573): the
+/// whole command of a pipeline stage or a background job (`execcmd_exec`
+/// forks it as the process), or the fork's last command while no trap counts
+/// ([`zsh_fork_counts_a_trap`]) and no `=( )` file or process substitution
+/// is to clean up (`files`, zsh `havefiles`, [`zsh_files`]). The last
+/// command ends the list of a `( … )` ([`zsh_ends_fork`]), or of a command
+/// or process substitution, which runs its text a complete command at a
+/// time: the command the complete command's `last1` reaches
+/// ([`Unit::tails`]) once no text is left, in a `for` on its last word
+/// ([`zsh_last_pass`]). The process is then the program's or the
+/// subshell's. zsh only; a `( … )` the root runs in place of itself has no
+/// fork.
+pub(super) fn zsh_fork_exec(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	op: Op,
+	after: Option<u32>,
+	files: bool,
+) -> bool {
+	if vp.mode.dialect() != Dialect::Zsh || vp.parent.is_none() || vp.in_place() || !vp.transient {
+		return false;
+	}
+	let [f] = vp.frames.as_slice() else {
+		return false;
+	};
+	let Some(u) = f.unit.as_deref() else {
+		return false;
+	};
+	let next = after.unwrap_or(f.pc + 1);
+	// The stage's first op is the command's own, and only the command's
+	// end (its `Leave`, `PopRedir`) comes before the stage's `SubExit`.
+	let whole = matches!(
+		base_spawn(u, f.pc),
+		Some((s, i)) if matches!(s.kind, SpawnKind::Background | SpawnKind::Pipeline)
+			&& u.ops.get(s.stages[i].entry as usize).is_some_and(|o| o.node == op.node)
+	) && u.ops.get(next as usize..).is_some_and(|rest| {
+		rest
+			.iter()
+			.find(|o| !(o.node == op.node && matches!(o.code, Opcode::Leave | Opcode::PopRedir)))
+			.is_some_and(|o| o.code == Opcode::SubExit)
+	});
+	let last = match &f.kind {
+		FrameKind::Script { src, pos, aux, .. } => {
+			(pos.0 as usize) >= src.len()
+				&& aux.as_ref().is_none_or(|a| a.pending.is_none())
+				&& u.tails.binary_search(&op.node).is_ok()
+				&& f.loops.iter().all(zsh_last_pass)
+		},
+		_ => zsh_ends_fork(u, &f.loops, next),
+	};
+	whole || (last && !files && !zsh_fork_counts_a_trap(k, cx, vp).unwrap_or(true))
+}
+
+/// zsh `havefiles`: a process substitution or `=( )` file of the op
+/// running is open, which keeps the shell to clean up after the command
+/// ([`zsh_fork_exec`]).
+pub(super) fn zsh_files(vp: &Vproc) -> bool {
+	!vp.procsubs().is_empty() || vp.zsh.as_ref().is_some_and(|z| !z.tempfiles.is_empty())
+}
+
+/// Whether a trap makes zsh fork the last command of fork `vp` (zsh 5.9,
+/// measured): an `EXIT` trap the fork set (its parent's does not run
+/// there), a `ZERR` or `DEBUG` trap with an action, its own or inherited, a
+/// signal trap with an action the fork set (an inherited one does not
+/// count: `entersubsh` took it off), and a trap function (`TRAPINT`),
+/// inherited or its own. `trap '' SIG` counts in none.
+fn zsh_fork_counts_a_trap(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<bool, StoreError> {
+	let traps = state::listed_traps(&k.root, cx.store, vp)?;
+	let counted = traps.iter().any(|(key, rec)| match (key, rec) {
+		(KeyBuf::Trap(key @ (TrapKey::Exit | TrapKey::Signal(_))), Record::Trap { action, .. }) => {
+			!action.is_empty() && vp.own_traps.has(*key)
+		},
+		(KeyBuf::Trap(TrapKey::Err | TrapKey::Debug), Record::Trap { action, .. }) => {
+			!action.is_empty()
+		},
+		_ => false,
+	});
+	if counted {
+		return Ok(true);
+	}
+	let platform = k.engine.config().platform;
+	let keys = [TrapKey::Exit, TrapKey::Err, TrapKey::Debug]
+		.into_iter()
+		.chain(Signal::iter().map(TrapKey::Signal));
+	for key in keys {
+		if trap::find_func_trap(cx.store, vp, key, platform, |_, _| ())?.is_some() {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Whether the fork whose code `u` is ends at `pc` with nothing the script
+/// could see before its `SubExit`, `loops` the loops it is in: past the
+/// `Leave` of a `{ }`, an `if` or a `case` (not of a `[[ ]]` or `(( ))`,
+/// which xtrace may close), a `PopRedir`, a `CaseEnd`, forward `Jmp`s (the
+/// end of an `if` branch, a `;;` arm) and the end of a loop's body whose
+/// loop ends there ([`zsh_last_pass`]: a `for` on its last word). zsh's
+/// `last1` as the code keeps it: it passes into a `{ }`, every branch of an
+/// `if`, each `case` arm that ends with `;;` and a `for` body on its last
+/// word.
+pub(super) fn zsh_ends_fork(u: &Unit, loops: &[LoopRec], mut pc: u32) -> bool {
+	let mut depth = loops.len();
+	for _ in 0..u.ops.len() {
+		let Some(op) = u.ops.get(pc as usize) else {
+			return false;
+		};
+		match op.code {
+			Opcode::SubExit => return true,
+			Opcode::Leave
+				if u
+					.nodes
+					.get(op.node as usize)
+					.is_some_and(|n| matches!(n.kind, NodeKind::Cond | NodeKind::Arith)) =>
+			{
+				return false;
+			},
+			Opcode::Leave
+			| Opcode::PopRedir
+			| Opcode::CaseEnd
+			| Opcode::Nop
+			| Opcode::LoopNote
+			| Opcode::LoopExit => pc += 1,
+			Opcode::Jmp if op.a > pc => pc = op.a,
+			Opcode::LoopBack => {
+				let Some(rec) = depth.checked_sub(1).and_then(|d| loops.get(d)) else {
+					return false;
+				};
+				if !matches!(rec.kind, LoopKind::For { .. } | LoopKind::ForMulti { .. })
+					|| !zsh_last_pass(rec)
+					|| rec.exit <= pc
+				{
+					return false;
+				}
+				depth -= 1;
+				pc = rec.exit;
+			},
+			_ => return false,
+		}
+	}
+	false
+}
+
 /// Whether a trap makes bash fork a `( … )`'s last command
 /// (`should_optimize_fork`): a signal trap with an action set in the
 /// subshell (an inherited one is reset there, an ignoring one does not

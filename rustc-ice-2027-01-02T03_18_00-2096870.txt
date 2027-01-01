@@ -1,0 +1,28 @@
+thread 'main' panicked at /cargo/registry/25cdd57fae9f0462/ignore-0.4.25/src/gitignore.rs:232:9:
+path is expected to be under the root
+stack backtrace:
+   0:     0x7fd991054fc5 - <std[87c3bd01f2bdf2b7]::backtrace::Backtrace>::create
+   1:     0x7fd991054f15 - <std[87c3bd01f2bdf2b7]::backtrace::Backtrace>::force_capture
+   2:     0x7fd98fe5ccc2 - std[87c3bd01f2bdf2b7]::panicking::update_hook::<alloc[73487fec8f90cfd9]::boxed::Box<rustc_driver_impl[e1e64a3e86136295]::install_ice_hook::{closure#1}>>::{closure#0}
+   3:     0x7fd99106b662 - std[87c3bd01f2bdf2b7]::panicking::panic_with_hook
+   4:     0x7fd9910486e4 - std[87c3bd01f2bdf2b7]::panicking::panic_handler::{closure#0}
+   5:     0x7fd991040a09 - std[87c3bd01f2bdf2b7]::sys::backtrace::__rust_end_short_backtrace::<std[87c3bd01f2bdf2b7]::panicking::panic_handler::{closure#0}, !>
+   6:     0x7fd99104a47d - __rustc[4826107360a4be02]::rust_begin_unwind
+   7:     0x7fd98e15212c - core[4826107360a4be02]::panicking::panic_fmt
+   8:     0x5648fe0c81be - <rustfmt_nightly[99421a534d14d23d]::ignore_path::IgnorePathSet>::is_match
+   9:     0x5648fe042b72 - <scoped_tls[2c1e21fbdc621045]::ScopedKey<rustc_span[c186317f95251781]::SessionGlobals>>::with::<<rustfmt_nightly[99421a534d14d23d]::Session<std[87c3bd01f2bdf2b7]::io::stdio::Stdout>>::format_input_inner::{closure#0}, core[4826107360a4be02]::result::Result<rustfmt_nightly[99421a534d14d23d]::FormatReport, rustfmt_nightly[99421a534d14d23d]::ErrorKind>>
+  10:     0x5648fe03dd5f - rustfmt[4eb4d5bbb84e0831]::format_and_emit_report::<std[87c3bd01f2bdf2b7]::io::stdio::Stdout>
+  11:     0x5648fe0526b3 - rustfmt[4eb4d5bbb84e0831]::execute
+  12:     0x5648fe04e7ba - rustfmt[4eb4d5bbb84e0831]::main
+  13:     0x5648fe04ca0b - std[87c3bd01f2bdf2b7]::sys::backtrace::__rust_begin_short_backtrace::<fn() -> std[87c3bd01f2bdf2b7]::process::ExitCode, std[87c3bd01f2bdf2b7]::process::ExitCode>
+  14:     0x5648fe04d389 - std[87c3bd01f2bdf2b7]::rt::lang_start::<std[87c3bd01f2bdf2b7]::process::ExitCode>::{closure#0}
+  15:     0x7fd99298855b - std[87c3bd01f2bdf2b7]::rt::lang_start_internal
+  16:     0x5648fe05df18 - main
+  17:     0x7fd98bc35ca8 - <unknown>
+  18:     0x7fd98bc35d65 - __libc_start_main
+  19:     0x5648fdf23d76 - <unknown>
+  20:                0x0 - <unknown>
+
+
+rustc version: 1.102.0-nightly (a27f10be2 2026-12-13)
+platform: x86_64-unknown-linux-gnu

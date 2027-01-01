@@ -114,6 +114,7 @@ fn spawn_with(
 		redirs: None,
 		ctty: None,
 		on_busy: crate::bash::OnBusy::Retry,
+		fork: None,
 	})
 	.unwrap()
 }
@@ -706,6 +707,7 @@ mod exit_order {
 				redirs:      None,
 				ctty:        None,
 				on_busy:     crate::bash::OnBusy::Retry,
+				fork:        None,
 			})
 			.unwrap();
 		let waker = Waker::from(Arc::clone(&wakes));

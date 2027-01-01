@@ -271,6 +271,21 @@ pub(super) fn target(
 		}
 	}
 	match u32::try_from(pid) {
+		// `$$` once the root's process ended ([`crate::bash::Shell::leave`]):
+		// a pid like any other. The process that continues the shell kills
+		// it, as a real shell's orphan does, and finds it gone once it exited;
+		// in the root's own process it is gone already.
+		Ok(p) if p > 0 && p == ctx.k.shell_pid && ctx.k.root_left => {
+			if ctx.cx.host.shell_pid() == p {
+				Err(TargetError::NoSuchProcess)
+			} else {
+				ctx.cx
+					.host
+					.signal_process(pid, send.signal())
+					.map(|()| None)
+					.map_err(TargetError::Host)
+			}
+		},
 		Ok(p) if p > 0 && p == ctx.k.shell_pid => Ok(Some(SigTarget::Vpid(Vpid(base)))),
 		Ok(p) if p > 0 && p == ctx.vp.vpid.0 => Ok(Some(SigTarget::Vpid(ctx.vp.vpid))),
 		Ok(_) if live.is_some() => Ok(live.map(SigTarget::Vpid)),

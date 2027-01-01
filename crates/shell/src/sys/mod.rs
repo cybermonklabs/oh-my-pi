@@ -95,6 +95,11 @@ pub use crate::sys::{
 	},
 	wakers::{WaitKey, Wakers},
 };
+#[cfg(unix)]
+pub(crate) use crate::sys::{
+	lifecycle::LifecycleImage,
+	spawn::{RemoteIo, RemoteLife, RemoteReporter, RemoteSlot, settle_escalations},
+};
 
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.

@@ -43,6 +43,12 @@ pub struct NativeHost {
 	signals:   Signals,
 	/// Inherited fds above 2, handed to the shell once at creation.
 	inherited: Vec<(i32, Box<dyn File>)>,
+	/// The host objects a shell image passed on with their OS handles, by
+	/// slot, each taken once by the restore ([`Self::continue_from`]).
+	passed:    Vec<Option<Box<dyn File>>>,
+	/// The parent of the process that handed this one the shell
+	/// ([`Self::continue_from`]); `None`: this process's own.
+	parent:    Option<u32>,
 	/// Signals ignored when the first process of this shell started; a
 	/// process the fault injector re-executes inherits `trap ''`
 	/// dispositions too, so it takes the set over instead of asking the OS.
@@ -67,6 +73,22 @@ pub struct NativeHost {
 	/// The shell runs inside another runtime's process
 	/// ([`crate::process::ProcessOptions::embedded`]).
 	embedded:  bool,
+	/// In-engine work beside the root runs ([`Self::witness`]).
+	#[cfg(unix)]
+	working:   bool,
+	/// The root's process ended and the work it left runs on here
+	/// ([`Self::root_left`]).
+	#[cfg(unix)]
+	left:      bool,
+	/// The processes of the shell's forks ([`super::helper`]): standalone,
+	/// in a binary that serves them; `None` keeps every fork in this
+	/// process.
+	#[cfg(unix)]
+	helpers:   Option<super::helper::Helpers>,
+	/// The shell [`Self::bind_signals`] bound, for the externals restored
+	/// before it ([`crate::bash::Host::restore_ext`]).
+	#[cfg(unix)]
+	bound:     Arc<std::sync::OnceLock<(ControlHandle, Vpid)>>,
 }
 
 /// Where a process shell offers pi's extras ([`NativeHost::offer_extras`]).
@@ -215,6 +237,8 @@ impl NativeHost {
 			timers: Timers::default(),
 			signals: Signals::default(),
 			inherited,
+			passed: Vec::new(),
+			parent: None,
 			ignored,
 			user: std::cell::OnceCell::new(),
 			bridge: None,
@@ -224,6 +248,15 @@ impl NativeHost {
 			sockets: crate::sys::socket::NativeSockets,
 			extras: None,
 			embedded,
+			#[cfg(unix)]
+			working: false,
+			#[cfg(unix)]
+			left: false,
+			#[cfg(unix)]
+			helpers: (!embedded && super::helper::serves())
+				.then(|| super::helper::Helpers::new(super::relaunch::bits_of_set(ignored))),
+			#[cfg(unix)]
+			bound: Arc::default(),
 		}
 	}
 
@@ -272,6 +305,12 @@ impl NativeHost {
 		// The signals wake one shell at a time: the earlier one first stops.
 		self.bridge = None;
 		let wake = WakeOnSignal::new(&ctl);
+		#[cfg(unix)]
+		if let Some(helpers) = &mut self.helpers {
+			helpers.bind(ctl.clone());
+		}
+		#[cfg(unix)]
+		let _ = self.bound.set((ctl.clone(), root));
 		self.bridge = Some((ctl, root, wake));
 	}
 
@@ -281,6 +320,135 @@ impl NativeHost {
 	#[cfg(unix)]
 	pub const fn entry_ignored(&self) -> crate::bash::SigSet {
 		self.ignored
+	}
+
+	/// Continue the shell another process handed over
+	/// ([`crate::bash::Shell::hand_over`]): the files it passed on, by slot,
+	/// which `Shell::restore` takes ([`crate::bash::Host::passed_fd`]), and
+	/// its parent, which stays the shell's (`$PPID` does not follow the
+	/// process that runs a subshell). Call before the restore.
+	#[cfg(unix)]
+	pub fn continue_from(&mut self, passed: Vec<Option<Box<dyn File>>>, ppid: u32) {
+		self.passed = passed;
+		self.parent = Some(ppid);
+	}
+
+	/// Still the fork helpers for a handoff's image
+	/// ([`super::helper::Helpers::freeze`]); an error leaves them as they
+	/// were.
+	#[cfg(unix)]
+	pub(super) fn freeze_helpers(&mut self) -> io::Result<()> {
+		self
+			.helpers
+			.as_mut()
+			.map_or(Ok(()), super::helper::Helpers::freeze)
+	}
+
+	/// Whether a fork helper has a start outstanding
+	/// ([`super::helper::Helpers::starting`]): the helpers cannot be still
+	/// until it is answered.
+	#[cfg(unix)]
+	pub(super) fn helpers_starting(&self) -> bool {
+		self
+			.helpers
+			.as_ref()
+			.is_some_and(super::helper::Helpers::starting)
+	}
+
+	/// The handoff failed: the helpers go on with this process
+	/// ([`super::helper::Helpers::thaw`]).
+	#[cfg(unix)]
+	pub(super) fn thaw_helpers(&mut self) {
+		if let Some(helpers) = &mut self.helpers {
+			helpers.thaw();
+		}
+	}
+
+	/// The helpers' registry and its descriptors, for the process the work
+	/// goes to ([`super::helper::Helpers::image`]); `None` without helpers.
+	#[cfg(unix)]
+	pub(super) fn helpers_image(&self) -> io::Result<Option<(Vec<u8>, Vec<std::os::fd::OwnedFd>)>> {
+		self
+			.helpers
+			.as_ref()
+			.map(super::helper::Helpers::image)
+			.transpose()
+	}
+
+	/// Another process goes on with the work: this one tells the helpers
+	/// nothing more.
+	#[cfg(unix)]
+	pub(super) fn helpers_handed(&self) {
+		if let Some(helpers) = &self.helpers {
+			helpers.handed();
+		}
+	}
+
+	/// Go on with the helpers another process handed over, from their
+	/// registry's image and descriptors; call before the restore, and
+	/// [`Self::resume_helpers`] once this process runs the work.
+	#[cfg(unix)]
+	pub(super) fn continue_helpers(
+		&mut self,
+		image: &[u8],
+		fds: Vec<std::os::fd::OwnedFd>,
+	) -> io::Result<()> {
+		let ignored = super::relaunch::bits_of_set(self.ignored);
+		self.helpers = Some(super::helper::Helpers::restore(image, fds, ignored)?);
+		Ok(())
+	}
+
+	/// Read the handed-over helpers' links and watch their processes
+	/// ([`super::helper::Helpers::resume`]).
+	#[cfg(unix)]
+	pub(super) fn resume_helpers(&mut self) -> io::Result<()> {
+		self
+			.helpers
+			.as_mut()
+			.map_or(Ok(()), super::helper::Helpers::resume)
+	}
+
+	/// In-engine work beside the root runs (`work`) or has ended
+	/// ([`crate::bash::Shell::signal_work`]): meanwhile the sentinel runs,
+	/// which tells a signal sent to the process group from one sent to the
+	/// pid, and each signal whose default would end that work with obash is
+	/// caught ([`crate::process::sentinel`],
+	/// [`Signals::set_work`](super::signals::Signals::set_work)).
+	/// Standalone, in a binary that serves the sentinel; call from the
+	/// thread that drives the shell, whose end ends the sentinel.
+	#[cfg(unix)]
+	pub fn witness(&mut self, work: bool) {
+		if self.embedded || work == self.working || !super::sentinel::serves() {
+			return;
+		}
+		self.working = work;
+		if work {
+			super::sentinel::witness().want(true);
+			self.signals.set_work(true, |_| true);
+		} else {
+			// What the root left still takes those signals ([`Self::root_left`]).
+			if !self.left {
+				self.signals.set_work(false, |_| true);
+			}
+			super::sentinel::witness().want(false);
+		}
+	}
+
+	/// The root's process ended ([`crate::bash::Shell::leave`]), and the
+	/// work it left runs on in this process: from now on each signal whose
+	/// default would end that work with obash is caught, so that each
+	/// vproc takes one sent to the process group by its own trap or
+	/// default, as each process a real shell forked does
+	/// ([`Signals::set_work`](super::signals::Signals::set_work)). No
+	/// sentinel: with no root, no signal is the shell's alone. Standalone
+	/// only.
+	#[cfg(unix)]
+	pub fn root_left(&mut self) {
+		if self.embedded || self.left {
+			return;
+		}
+		self.left = true;
+		self.signals.set_work(true, |_| true);
 	}
 
 	/// Forward OS signals captured by active traps to the root vproc.
@@ -360,6 +528,19 @@ impl crate::bash::Host for NativeHost {
 		Err(io::ErrorKind::Unsupported.into())
 	}
 
+	/// A program a fork's helper runs, which the process that handed the
+	/// work to this one held ([`Self::continue_helpers`]).
+	fn restore_ext(&mut self, pid: u32, state: &[u8]) -> io::Result<Box<dyn ExtProc>> {
+		#[cfg(unix)]
+		if let Some(helpers) = &mut self.helpers {
+			let child = helpers.restore_proxy(pid, state)?;
+			let to = SignalsTo::Later(Arc::clone(&self.bound));
+			return Ok(Box::new(SignalsOnExit { child, to }));
+		}
+		let _ = (pid, state);
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
 	/// Launches at once (a local process, no I/O to wait for): the future is
 	/// already complete, but for a program the kernel refuses as busy
 	/// (`ETXTBSY`), which is tried again after waits on this host's timers
@@ -378,9 +559,27 @@ impl crate::bash::Host for NativeHost {
 				None => child,
 			};
 			match bridge {
-				Some((ctl, root)) => Box::new(SignalsOnExit { child, ctl, root }),
+				Some((ctl, root)) => Box::new(SignalsOnExit { child, to: SignalsTo::Bound(ctl, root) }),
 				None => child,
 			}
+		};
+		// A fork's external: its fork's process starts it.
+		#[cfg(unix)]
+		let spec = match (spec.fork, self.helpers.as_mut()) {
+			(Some(fork), Some(helpers)) => {
+				let chain = fork.chain.to_vec();
+				match helpers.spawn(&self.spawner, spec, &chain, fork.exec) {
+					Ok(super::helper::HelperSpawn::Here(spec)) => spec,
+					Ok(super::helper::HelperSpawn::Done(child)) => {
+						return Box::pin(std::future::ready(Ok(bridged(child))));
+					},
+					Ok(super::helper::HelperSpawn::Pending(starting)) => {
+						return Box::pin(async move { starting.await.map(bridged) });
+					},
+					Err(err) => return Box::pin(std::future::ready(Err(err))),
+				}
+			},
+			_ => spec,
 		};
 		match self.spawner.start(spec) {
 			crate::sys::Started::Done(spawned) => Box::pin(std::future::ready(spawned.map(bridged))),
@@ -398,6 +597,41 @@ impl crate::bash::Host for NativeHost {
 	/// Unix spawns fork: the child opens any path of the host's filesystem.
 	fn child_opens(&mut self, _path: &BStr) -> bool {
 		cfg!(unix)
+	}
+
+	/// The fork's helper process ([`super::helper`]), started when first
+	/// needed; `None` where no helpers serve, or when it cannot start (the
+	/// fork is known by its virtual pid then).
+	fn fork_process(&mut self, chain: &[Vpid]) -> Option<u32> {
+		#[cfg(unix)]
+		if let Some(helpers) = &mut self.helpers {
+			return match helpers.process(chain) {
+				Ok(pid) => Some(pid),
+				Err(err) => {
+					eprintln!("obash: cannot start the process of a subshell: {err}");
+					None
+				},
+			};
+		}
+		let _ = chain;
+		None
+	}
+
+	fn fork_ended(&mut self, vpid: Vpid) {
+		#[cfg(unix)]
+		if let Some(helpers) = &mut self.helpers {
+			helpers.ended(vpid);
+		}
+		let _ = vpid;
+	}
+
+	/// Forks have processes of their own where helpers serve
+	/// ([`super::helper::serves`]): a standalone unix obash.
+	fn forks_have_processes(&self) -> bool {
+		#[cfg(unix)]
+		return self.helpers.is_some();
+		#[cfg(not(unix))]
+		false
 	}
 
 	fn signal_process(&mut self, pid: i32, signal: Option<crate::bash::Signal>) -> io::Result<()> {
@@ -456,6 +690,10 @@ impl crate::bash::Host for NativeHost {
 		std_stream(fd)
 	}
 
+	fn passed_fd(&mut self, slot: u32) -> Option<Box<dyn File>> {
+		self.passed.get_mut(slot as usize).and_then(Option::take)
+	}
+
 	fn now_ns(&self) -> u64 {
 		self.start.elapsed().as_nanos() as u64
 	}
@@ -484,10 +722,12 @@ impl crate::bash::Host for NativeHost {
 		#[cfg(unix)]
 		{
 			// SAFETY: getppid has no preconditions.
-			unsafe { libc::getppid() as u32 }
+			self
+				.parent
+				.unwrap_or_else(|| unsafe { libc::getppid() as u32 })
 		}
 		#[cfg(not(unix))]
-		0
+		self.parent.unwrap_or(0)
 	}
 
 	fn user(&self) -> UserInfo {
@@ -663,8 +903,30 @@ impl crate::bash::Host for NativeHost {
 /// the exit returns.
 struct SignalsOnExit {
 	child: Box<dyn ExtProc>,
-	ctl:   ControlHandle,
-	root:  Vpid,
+	to:    SignalsTo,
+}
+
+/// The shell a [`SignalsOnExit`] hands the signals to.
+enum SignalsTo {
+	Bound(ControlHandle, Vpid),
+	/// An external restored before the host was bound: the shell it binds,
+	/// once bound.
+	#[cfg(unix)]
+	Later(Arc<std::sync::OnceLock<(ControlHandle, Vpid)>>),
+}
+
+impl SignalsTo {
+	fn dispatch(&self) {
+		match self {
+			Self::Bound(ctl, root) => Signals::dispatch(ctl, *root),
+			#[cfg(unix)]
+			Self::Later(bound) => {
+				if let Some((ctl, root)) = bound.get() {
+					Signals::dispatch(ctl, *root);
+				}
+			},
+		}
+	}
 }
 
 impl ExtProc for SignalsOnExit {
@@ -674,7 +936,7 @@ impl ExtProc for SignalsOnExit {
 
 	fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
 		let status = std::task::ready!(self.child.poll_wait(cx));
-		Signals::dispatch(&self.ctl, self.root);
+		self.to.dispatch();
 		Poll::Ready(status)
 	}
 
@@ -682,7 +944,7 @@ impl ExtProc for SignalsOnExit {
 	/// signals caught until then go first.
 	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
 		let event = std::task::ready!(self.child.poll_event(cx));
-		Signals::dispatch(&self.ctl, self.root);
+		self.to.dispatch();
 		Poll::Ready(event)
 	}
 
@@ -708,6 +970,10 @@ impl ExtProc for SignalsOnExit {
 
 	fn release(&mut self) {
 		self.child.release();
+	}
+
+	fn checkpoint(&mut self) -> Option<Vec<u8>> {
+		self.child.checkpoint()
 	}
 }
 

@@ -2928,7 +2928,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// A spawn the host has not finished (`Live::Spawn`) is polled again
 			// as it is: its redirections and job id were handed over with the
 			// first call.
-			if let Live::Spawn(pending) = &mut scratch(vp).live {
+			if let Live::Spawn(pending) | Live::Sent(pending) = &mut scratch(vp).live {
 				let mut tcx = Context::from_waker(&k.waker);
 				return match pending.as_mut().poll(&mut tcx) {
 					Poll::Pending => Some(Flow::Block(WaitKey::Spawn { path })),
@@ -3059,20 +3059,32 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let replaced = redirs
 				.as_ref()
 				.map_or_else(Vec::new, |r| replaced_before_read(&r.list));
+			// The fork whose process starts it, and whether it ends that
+			// fork as its process: bash's `exec` of a subshell's last
+			// command, zsh's of a fork's, and `exec cmd` in either.
+			let chain = if in_place {
+				Vec::new()
+			} else {
+				k.fork_chain(vp.vpid)
+			};
+			let fork_exec = !chain.is_empty()
+				&& (subshell_exec
+					|| matches!(st(vp).control, Some(Transfer::Exec))
+					|| super::killed::zsh_fork_exec(k, cx, vp, op, None, super::killed::zsh_files(vp)));
 			let spec = SpawnSpec {
 				path: BStr::new(&path),
 				argv: &argv,
 				env: &env,
 				cwd: BStr::new(&vp.cwd),
 				stdio: [
-					stdio_spec(&vp.fds.handle(0), false),
+					input_spec(k, &vp.fds.handle(0)),
 					stdio_spec(&vp.fds.handle(1), true),
 					stdio_spec(&vp.fds.handle(2), true),
 				],
 				extra_fds: extra_fds(vp)
 					.iter()
 					.filter(|(fd, _)| !replaced.contains(fd))
-					.map(|(fd, h)| (*fd, stdio_spec(h, false)))
+					.map(|(fd, h)| (*fd, input_spec(k, h)))
 					.collect(),
 				pgroup,
 				tag,
@@ -3088,6 +3100,8 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					.and_then(|z| z.ctty.0.as_ref())
 					.and_then(crate::bash::fd::FdRef::os_handle),
 				on_busy: on_busy(k, vp.vpid, child_redirs),
+				fork: (!chain.is_empty())
+					.then_some(crate::bash::ForkAt { chain: &chain, exec: fork_exec }),
 			};
 			let mut pending = cx.host.spawn(spec);
 			let mut tcx = Context::from_waker(&k.waker);
@@ -3099,7 +3113,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					argv: &argv,
 				}),
 				Poll::Pending => {
-					scratch(vp).live = Live::Spawn(pending);
+					scratch(vp).live = if !chain.is_empty() && cx.host.forks_have_processes() {
+						Live::Sent(pending)
+					} else {
+						Live::Spawn(pending)
+					};
 					Some(Flow::Block(WaitKey::Spawn { path }))
 				},
 			}
@@ -6848,6 +6866,17 @@ fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 		StdioSpec::Inherit(os)
 	} else {
 		StdioSpec::Pipe(h.clone())
+	}
+}
+
+/// [`stdio_spec`] of `h` as an input: the null input of an asynchronous
+/// command ([`Kernel::null_input`]) is the null device, as bash's
+/// `/dev/null` is, with no pipe and pump between it and the program.
+fn input_spec(k: &Kernel, h: &FdRef) -> StdioSpec {
+	if k.null_input.as_ref().is_some_and(|null| null.same(h)) {
+		StdioSpec::Null
+	} else {
+		stdio_spec(h, false)
 	}
 }
 

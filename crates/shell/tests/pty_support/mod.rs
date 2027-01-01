@@ -1020,6 +1020,17 @@ impl Pty {
 			thread::sleep(Duration::from_millis(10));
 		}
 	}
+
+	/// Wait until the terminal side hung up: no process holds it any more,
+	/// the shell's and every process it left; all of the output.
+	///
+	/// # Errors
+	///
+	/// `TimedOut` (with the output so far) when a process still holds it.
+	pub fn wait_hung_up(&mut self, timeout: Duration) -> io::Result<String> {
+		self.wait_output(timeout, |_, hung_up, _| hung_up)?;
+		Ok(self.output())
+	}
 }
 
 impl Drop for Pty {

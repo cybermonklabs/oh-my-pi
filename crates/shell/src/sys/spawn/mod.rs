@@ -89,6 +89,8 @@ pub(crate) use self::unix::Escalation;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use self::unix::seccomp::timed_waits;
+#[cfg(unix)]
+pub(crate) use self::unix::{RemoteIo, RemoteLife, RemoteReporter, RemoteSlot, settle_escalations};
 #[cfg(windows)]
 use self::windows as imp;
 use crate::{
@@ -422,6 +424,22 @@ impl NativeSpawner {
 			drop(changes);
 			Started::Done(imp::spawn(&self.shared, spec))
 		}
+	}
+
+	/// The descriptors of an external a helper process starts for the
+	/// shell, with this process's pumps for the engine objects among them
+	/// (`crate::process`'s helpers).
+	///
+	/// # Errors
+	///
+	/// When a pipe or the null device cannot be opened.
+	#[cfg(unix)]
+	pub(crate) fn remote_io(
+		&self,
+		stdio: [StdioSpec; 3],
+		extra_fds: Vec<(i32, StdioSpec)>,
+	) -> io::Result<imp::RemoteIo> {
+		imp::remote_io(&self.shared, stdio, extra_fds)
 	}
 
 	/// Processes still alive in the groups, sessions (Unix) or jobs

@@ -96,6 +96,7 @@ impl Rest {
 			redirs,
 			ctty,
 			on_busy,
+			fork: None,
 		})
 	}
 }
@@ -159,6 +160,7 @@ pub(super) fn split(spec: SpawnSpec<'_>) -> (Names, Rest) {
 		redirs,
 		ctty,
 		on_busy,
+		fork: _,
 	} = spec;
 	let names = Names {
 		path: BString::from(path.as_bytes()),

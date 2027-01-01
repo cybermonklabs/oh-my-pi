@@ -219,6 +219,18 @@ fn zsh_mod_system_parameters_are_read_only() {
 	assert_eq!(st, 1);
 }
 
+/// The fake host gives forks no processes of their own
+/// ([`crate::bash::Host::forks_have_processes`] is `false`): a `( … )` the
+/// root runs in place of itself is known by its own virtual pid, as every
+/// subshell is there. (With processes, it shows the root's pid, as in zsh:
+/// `tests/fork_processes.rs`, `sub_in_place`.)
+#[test]
+fn zsh_mod_system_in_place_subshell_pid_without_fork_processes() {
+	let (out, err, st) =
+		zsh("zmodload zsh/system; ( [[ $sysparams[pid] == $$ ]] && echo same || echo apart )");
+	assert_eq!((out.as_str(), err.as_str(), st), ("apart\n", "", 0));
+}
+
 #[test]
 fn zsh_mod_system_parameters_need_the_module() {
 	let (out, _, st) = zsh("print -r -- \"[${#errnos}]\"; zmodload zsh/system; print ${+sysparams}");
