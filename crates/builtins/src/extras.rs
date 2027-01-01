@@ -20,6 +20,8 @@ pub use crate::{
 	openfile::Fd,
 	speech::{SpeechAudio, SpeechHost, SpeechOutcome, SpeechRequest, SpeechVoice},
 };
+#[cfg(unix)]
+pub use crate::locale::{LocaleObject, locale_object, newlocale_calls};
 #[allow(unused_imports, reason = "used by whichever table entries the enabled features compile")]
 use crate::host::{AsyncUtility, Process, Utility, run_async_utility, run_process, run_utility};
 

@@ -3599,6 +3599,44 @@ mod tests {
 		}
 	}
 
+	/// grep answers the same in a UTF-8 locale and in the C locale on its
+	/// first run there, when its start-up loads the locale (the test has a
+	/// process of its own, so nothing loaded one before), and on every run
+	/// after, when it finds the locale kept and loads nothing: each matcher
+	/// that reads characters sees `é` as one letter under UTF-8 and as two
+	/// bytes under C. Failure mode: a kept locale object that answered for
+	/// another locale environment, or one that a later run read differently.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn grep_reads_its_locale_the_same_on_every_run() {
+		use crate::locale::{keep_system_locales, newlocale_calls};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		keep_system_locales();
+		// The name `crate::locale::utf8_locale` gives, without its probe,
+		// which would load the locale before grep does.
+		let utf8 = "C.UTF-8";
+		for run in 0..3 {
+			// `run_parsed` runs grep on this thread, whose calls the count is.
+			let before = newlocale_calls();
+			for args in [&["-c", "[[:alpha:]]"][..], &["-c", "^.$"], &["-ci", "É"], &["-Fic", "É"]] {
+				for (locale, expected) in [(utf8, (0, "1\n")), ("C", (1, "0\n"))] {
+					let (mut host, capture) = Host::for_test_async("grep", "é\n", "/");
+					host.set_test_var("LC_ALL", locale);
+					let code = run_parsed(args, &mut host).await;
+					assert_eq!((code, capture.out().as_str()), expected, "run {run}: LC_ALL={locale} grep {args:?}");
+				}
+			}
+			let loads = newlocale_calls() - before;
+			match run {
+				0 => assert_ne!(loads, 0, "the first run loads its locales"),
+				_ => assert_eq!(loads, 0, "run {run} finds its locales kept"),
+			}
+		}
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn basic_mode_is_posix_bre_and_extended_mode_is_strict() {
 		let (code, out, err) = run(&["-A", "1", "fail)"], "ok\n(1 fail)\nnext\n").await;
