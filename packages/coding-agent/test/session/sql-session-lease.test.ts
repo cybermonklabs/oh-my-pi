@@ -857,6 +857,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					// Half a beat after it, and half a beat before the expiry from the same send, a write waits its bound.
 					const lateAt = ref.startedAt + validityMs + lease.heartbeatMs / 2;
 					await sleepUntil(lateAt);
+					// PLANT: the row's timer for the late write overruns 300 ms.
+					await Bun.sleep(300);
 					const late: Probe = { startedAt: performance.now() };
 					const lateWrite = probes.run(late, () => storage.writeText(second, transcript(OTHER_ID, "late")));
 					const lateDone = lateWrite.then(
