@@ -46,6 +46,11 @@ export function daemonLockHeld(): boolean {
 	return FileLock.isHeld(daemonLockPath());
 }
 
+export interface IsolatedDaemonOptions {
+	/** Gives up the setup: once it fired, `create()` throws with the env as it was, and removes the dir it made. */
+	signal?: AbortSignal;
+}
+
 export class IsolatedDaemon {
 	readonly dir: string;
 	readonly #previousDir: string | undefined;
@@ -58,20 +63,36 @@ export class IsolatedDaemon {
 		this.#previousTcp = previousTcp;
 	}
 
-	static async create(): Promise<IsolatedDaemon> {
+	/**
+	 * Makes the dir and points the env at it. The env is read and written only after the last await, in one step:
+	 * `dispose()` puts back what it held then, and a `signal` that fired before leaves it untouched.
+	 */
+	static async create(options: IsolatedDaemonOptions = {}): Promise<IsolatedDaemon> {
+		const { signal } = options;
+		if (signal?.aborted) throw new Error("No isolated daemon was set up: its signal fired");
 		// Short base: the endpoint is a Unix socket under this dir.
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
+		try {
+			await closeDaemonClient();
+			if (signal?.aborted) throw new Error("No isolated daemon was set up: its signal fired while it set up");
+		} catch (error) {
+			// The caller gave up (its hook timed out) while this set up, or the close failed: nobody will dispose of
+			// the dir.
+			fs.rm(dir, { recursive: true, force: true }).catch(() => {
+				// Already gone.
+			});
+			throw error;
+		}
 		const previousDir = process.env[DAEMON_DIR_ENV];
 		const previousTcp = process.env[DAEMON_TCP_ENV];
-		await closeDaemonClient();
 		process.env[DAEMON_DIR_ENV] = dir;
 		delete process.env[DAEMON_TCP_ENV];
 		return new IsolatedDaemon(dir, previousDir, previousTcp);
 	}
 
 	/** An isolated running daemon for clients that can probe but must not auto-start it. */
-	static async running(): Promise<IsolatedDaemon> {
-		const harness = await IsolatedDaemon.create();
+	static async running(options?: IsolatedDaemonOptions): Promise<IsolatedDaemon> {
+		const harness = await IsolatedDaemon.create(options);
 		try {
 			harness.track((await daemonClient()).welcome.daemon.pid);
 			return harness;
