@@ -309,8 +309,8 @@ impl DrainHold {
 				if regular {
 					if at.is_some() && fd.seek(crate::bash::fs::SeekFrom::Current(0)).ok() == at {
 						let _ = fd.seek(crate::bash::fs::SeekFrom::End(0));
+						refuse(key, Liveness::Descriptor(fd.liveness()));
 					}
-					refuse(key, Liveness::Descriptor(fd.liveness()));
 				} else {
 					refuse(key, Liveness::Process);
 				}
