@@ -27,6 +27,9 @@ function git(cwd: string, ...args: string[]): void {
 		cwd,
 		env: {
 			...Bun.env,
+			// The box's git config (a `tag.gpgsign`, say) must not change what the test repositories hold.
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_CONFIG_NOSYSTEM: "1",
 			GIT_AUTHOR_NAME: "Test",
 			GIT_AUTHOR_EMAIL: "test@example.com",
 			GIT_COMMITTER_NAME: "Test",
@@ -126,10 +129,11 @@ interface FakeGit {
 
 /**
  * A `git` whose `log` writes its arguments and pid, waits for the gate when `gated`, then runs the real log; with
- * `failFirst`, the first log gives nothing and fails. A real process stands in for the slow log, so fake timers cannot
- * hold it. Every other command is the real git's.
+ * `failFirst`, the first log gives nothing and fails; with `outlivesStop`, a log ignores the signal that stops it, as a
+ * git held in slow I/O does, and ends only through the gate. A real process stands in for the slow log, so fake timers
+ * cannot hold it. Every other command is the real git's.
  */
-function fakeGit(gated: boolean, failFirst = false): FakeGit {
+function fakeGit(gated: boolean, failFirst = false, outlivesStop = false): FakeGit {
 	const temp = TempDir.createSync("pi-fake-git-");
 	temps.push(temp);
 	const dir = temp.path();
@@ -141,6 +145,7 @@ function fakeGit(gated: boolean, failFirst = false): FakeGit {
 	};
 	const failed = path.join(dir, "failed");
 	const beforeLog =
+		(outlivesStop ? "trap '' TERM; " : "") +
 		(gated ? `while [ ! -e '${fake.gate}' ]; do sleep 0.02; done; ` : "") +
 		(failFirst ? `[ -e '${failed}' ] || { : > '${failed}'; exit 1; }; ` : "");
 	fs.writeFileSync(
@@ -448,6 +453,60 @@ describe("GitRefsMentionPart recent commits", () => {
 				await waitUntil(() => lines(fake.pids).every(pid => ended(Number(pid))));
 			}
 		});
+	});
+
+	it("reads again when a refresh for another HEAD ended the log of the snapshot still shown", async () => {
+		const dir = repository(["first", "second"]);
+		git(dir, "tag", "v1.0");
+		const fake = fakeGit(true);
+		const part = new GitRefsMentionPart(() => dir);
+
+		await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			try {
+				// The list of HEAD is drawn, its log still running, when HEAD goes away and comes back before that read ends.
+				void part.queryAsync(commitQuery, new AbortController().signal, () => {});
+				expect(await waitUntil(() => published(part))).toBe(true);
+				git(dir, "checkout", "-q", "--detach", "HEAD~1");
+				const away = part.queryAsync(commitQuery, new AbortController().signal, () => {});
+				git(dir, "checkout", "-q", "main");
+				expect(await away).toBeNull();
+				expect(part.querySync(commitQuery).loading).toBe(true);
+			} finally {
+				fs.writeFileSync(fake.gate, "");
+			}
+			const back = await answer(part, commitQuery);
+			expect(rows(back === "no answer" ? null : back).map(row => row.slice(8))).toEqual(["second", "first"]);
+		});
+		await waitUntil(() => lines(fake.pids).every(pid => ended(Number(pid))));
+	});
+
+	it("gives an open list no rows of another directory that its slow log outlived", async () => {
+		const dir = repository(["first", "second"]);
+		git(dir, "tag", "v1.0");
+		const other = repository(["other"]);
+		git(other, "tag", "v2.0");
+		let cwd = dir;
+		const part = new GitRefsMentionPart(() => cwd);
+		const fake = fakeGit(true, false, true);
+
+		const open = await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			try {
+				const pending = part.queryAsync(commitQuery, new AbortController().signal, () => {});
+				expect(await waitUntil(() => published(part))).toBe(true);
+				// The other directory's snapshot is published while the first directory's stopped log still runs.
+				cwd = other;
+				void part.queryAsync(commitQuery, new AbortController().signal, () => {});
+				expect(await waitUntil(() => rows(part.querySync(bareQuery)).some(row => row.startsWith("v2.0")))).toBe(
+					true,
+				);
+				return pending;
+			} finally {
+				fs.writeFileSync(fake.gate, "");
+			}
+		});
+
+		expect(await open).toBeNull();
+		await waitUntil(() => lines(fake.pids).every(pid => ended(Number(pid))));
 	});
 
 	it.each(["HEAD", "directory"] as const)(

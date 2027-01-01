@@ -380,7 +380,12 @@ export class GitRefsMentionPart implements MentionPart {
 		this.#inflight = { key, promise };
 		// One log per provider: a refresh for another directory or HEAD ends the running one first.
 		if (this.#log?.key !== key) {
-			this.#log?.stop.abort();
+			const ended = this.#log;
+			ended?.stop.abort();
+			// Its early snapshot, if still the current one, never gets the commits: it counts as stale, so a query there
+			// reads again rather than showing it without commits and without loading until its 15 s are over.
+			if (ended?.late && ended.late.snapshot === this.#snapshot)
+				this.#snapshot = { ...ended.late.snapshot, loadedAt: 0 };
 			const stop = new AbortController();
 			const started = head.commit
 				? { key, stop, lines: gitLogOnelines(cwd, head.commit, COMMIT_LOG_COUNT, stop.signal) }
