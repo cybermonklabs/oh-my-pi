@@ -9597,7 +9597,8 @@ pub fn set_try_block_error(vp: &mut Vproc, value: i64) {
 		.flat_map(|f| f.loops.iter_mut().rev())
 		.find(|r| matches!(r.kind, LoopKind::Try { always: true, .. }))
 	{
-		*error = value;
+		// MUTANT: assigning TRY_BLOCK_ERROR in an always-list does nothing.
+		let _ = error;
 		return;
 	}
 	vp.zsh_state().try_errflag = (value != -1).then_some(value);
