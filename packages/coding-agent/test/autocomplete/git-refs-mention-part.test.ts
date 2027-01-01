@@ -4,8 +4,9 @@
  * failing git, the list works without commits and shows no error. Reading them runs no program the repository names.
  *
  * A key matches a ref by fuzzy search only when fewer than 100 refs match by substring. The fuzzy texts of the ref names
- * are built from a list's first query on, in slices, by name, and a refresh adds the new names before it publishes;
- * they go 15 s after the list's last query. The list draws the rows, order and count it drew before.
+ * are built from a list's first query on, in slices, by name, and a refresh adds the new names before it publishes; a
+ * key that lacks at most one slice of them builds those in its own frame. They go 15 s after the list's last query.
+ * The list draws the rows, order and count it drew before.
  */
 import { afterEach, describe, expect, it, setSystemTime, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -619,6 +620,17 @@ function parserRepository(): string {
 	return dir;
 }
 
+/** {@link parserRepository} with 2,500 more branches, which no query here matches: more texts than one slice. */
+function bigParserRepository(): string {
+	const dir = parserRepository();
+	addRefs(
+		dir,
+		"heads",
+		Array.from({ length: 2_500 }, (_, i) => `topic/zz-${i}`),
+	);
+	return dir;
+}
+
 function gitQuery(query: string): MentionQuery {
 	return { trigger: "@", prefix: `@git:${query}`, query, rawBody: `git:${query}`, syntaxLock: "vcs" };
 }
@@ -671,6 +683,22 @@ async function fakeSlices(): Promise<void> {
 	}
 }
 
+/** Under fake timers: runs the timers that are due, and lets I/O in, until `promise` settles. The clock stays. */
+async function driven<T>(promise: Promise<T>): Promise<T> {
+	let done = false;
+	const settle = () => {
+		done = true;
+	};
+	promise.then(settle, settle);
+	while (!done) {
+		vi.advanceTimersByTime(0);
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+	}
+	return promise;
+}
+
 describe("GitRefsMentionPart fuzzy matches", () => {
 	const topRows = alphaBranches(25).map(name => `git-branch ${name}`);
 	/** The fuzzy texts `part`'s frame for `typed` matched against. */
@@ -714,27 +742,41 @@ describe("GitRefsMentionPart fuzzy matches", () => {
 	});
 
 	it("builds no fuzzy texts for a snapshot that warm() read while no list was open", async () => {
-		const part = await warmed(parserRepository());
+		const part = await warmed(bigParserRepository());
 		await Bun.sleep(50);
 
 		expect(matchedTexts(part, "prsr")).toHaveLength(0);
 	});
 
 	it("builds the texts after a list's first query, so a later key matches by fuzzy search in its own frame", async () => {
-		const part = await warmed(parserRepository());
+		const part = await warmed(bigParserRepository());
 
 		vi.useFakeTimers();
 		try {
 			part.querySync(bareQuery);
 			await fakeSlices();
-			expect(matchedTexts(part, "prsr")).toHaveLength(5);
+			expect(matchedTexts(part, "prsr")).toHaveLength(2_505);
 		} finally {
 			vi.useRealTimers();
 		}
 	});
 
-	it("gives a key that came before the build ended its fuzzy rows after its frame", async () => {
+	it("builds the texts a key lacks in its own frame when they are one slice at most", async () => {
 		const part = await warmed(parserRepository());
+		const q = gitQuery("prsr");
+
+		part.querySync(bareQuery);
+		const frame = part.querySync(q);
+		expect(frame.loading).toBe(false);
+		expect(drawn(q, frame).rows).toEqual([
+			"git-branch feature-parser",
+			"commit rework the parser",
+			"tag v1.0-parser",
+		]);
+	});
+
+	it("gives a key that lacks more than a slice of texts its fuzzy rows after its frame", async () => {
+		const part = await warmed(bigParserRepository());
 		const q = gitQuery("prsr");
 
 		part.querySync(bareQuery);
@@ -747,8 +789,37 @@ describe("GitRefsMentionPart fuzzy matches", () => {
 		expect(drawn(q, part.querySync(q)).rows).toHaveLength(3);
 	});
 
+	it("gives a key that lacks more than a slice of texts its fuzzy rows once they are built, while a slow log runs", async () => {
+		const dir = bigParserRepository();
+		const fake = fakeGit(true);
+		const q = gitQuery("prsr");
+
+		await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			try {
+				const part = await warmed(dir);
+				part.querySync(bareQuery);
+				const shown: string[][] = [];
+				const result = part.queryAsync(q, new AbortController().signal, partial => {
+					shown.push(drawn(q, partial).rows);
+				});
+				expect(await waitUntil(() => shown.some(rows => rows.includes("git-branch feature-parser")))).toBe(true);
+				expect(shown[0]).not.toContain("git-branch feature-parser");
+				expect(shown.at(-1)).toEqual(["git-branch feature-parser", "tag v1.0-parser"]);
+				fs.writeFileSync(fake.gate, "");
+				expect(drawn(q, (await result)!).rows).toEqual([
+					"git-branch feature-parser",
+					"commit rework the parser",
+					"tag v1.0-parser",
+				]);
+			} finally {
+				fs.writeFileSync(fake.gate, "");
+			}
+		});
+		await waitUntil(() => lines(fake.pids).every(pid => ended(Number(pid))));
+	});
+
 	it("looks up no SHA for a key whose pass waited only for the texts, as before they could be pending", async () => {
-		const dir = parserRepository();
+		const dir = bigParserRepository();
 		const part = await warmed(dir);
 		const details = spyOn(Object.getPrototypeOf(vcs.git(dir)!), "commitDetails");
 		const hex: MentionQuery = { trigger: "@", prefix: "@abcde", query: "abcde", rawBody: "abcde" };
@@ -826,13 +897,12 @@ describe("GitRefsMentionPart fuzzy matches", () => {
 		expect(drawn(gitQuery("prsr"), part.querySync(gitQuery("prsr"))).rows).toContain("git-branch new-parser");
 	});
 
-	it("ranks a key's query once, and drops the texts 15 s after the list's last query", async () => {
+	it("ranks a key's query once, and drops the texts and the last answer 15 s after the list's last query", async () => {
 		const part = await loaded(parserRepository());
 
 		vi.useFakeTimers();
-		let first: unknown[] = [];
 		try {
-			first = matchedTexts(part, "prsr");
+			const first = matchedTexts(part, "prsr");
 			expect(first).toHaveLength(5);
 			// The same query again on the same snapshot (a key asks up to three times) reuses the answer.
 			expect(matchedTexts(part, "prsr")).toHaveLength(0);
@@ -840,16 +910,42 @@ describe("GitRefsMentionPart fuzzy matches", () => {
 			expect(sameObjects(matchedTexts(part, "prs"), first)).toBe(true);
 			vi.advanceTimersByTime(10_000);
 			expect(sameObjects(matchedTexts(part, "prsr"), first)).toBe(true);
-			// 15 s without a query: the texts are gone, and the next key starts their build again.
+			// 15 s without a query: the texts and the answer are gone. The same query ranks again, with new texts.
 			vi.advanceTimersByTime(15_000);
-			expect(matchedTexts(part, "prs")).toHaveLength(0);
-			await fakeSlices();
+			const rebuilt = matchedTexts(part, "prsr");
+			expect(rebuilt).toHaveLength(5);
+			expect(rebuilt.some(text => first.includes(text))).toBe(false);
 		} finally {
 			vi.useRealTimers();
 		}
-		expect(drawn(gitQuery("prs"), await refined(part, gitQuery("prs"))).rows).toContain("git-branch feature-parser");
-		const rebuilt = matchedTexts(part, "prsr");
-		expect(rebuilt).toHaveLength(5);
-		expect(rebuilt.some(text => first.includes(text))).toBe(false);
+		expect(drawn(gitQuery("prsr"), part.querySync(gitQuery("prsr"))).rows).toContain("git-branch feature-parser");
+	});
+
+	it("drops the texts 15 s after the list's last query, also when that query's refresh outlasted those 15 s", async () => {
+		const dir = parserRepository();
+		const part = await loaded(dir);
+		const hold = holdFirstBranchRead(dir);
+		const q = gitQuery("prsr");
+
+		vi.useFakeTimers();
+		try {
+			setSystemTime(new Date(Date.now() + 16_000));
+			const match = spyOn(FuzzyQuery.prototype, "match");
+			const result = part.queryAsync(q, new AbortController().signal, () => {});
+			expect(hold.started()).toBe(true);
+			// The 15 s end while the refresh reads: the texts go, and the query's answer builds them again.
+			vi.advanceTimersByTime(16_000);
+			hold.release();
+			expect(drawn(q, (await driven(result))!).rows).toHaveLength(3);
+			const answered: unknown[] = match.mock.calls.map(([text]) => text);
+			match.mockRestore();
+			expect(answered).toHaveLength(5);
+
+			vi.advanceTimersByTime(15_000);
+			expect(matchedTexts(part, "prs").some(text => answered.includes(text))).toBe(false);
+		} finally {
+			vi.useRealTimers();
+			setSystemTime();
+		}
 	});
 });

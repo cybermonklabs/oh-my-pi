@@ -48,7 +48,10 @@ const SNAPSHOT_TTL_MS = 15_000;
 const FUZZY_PASS_MAX_MATCHES = 100;
 /** The fuzzy texts (about 1.2 KB each) go this long after a list's last query. */
 const FUZZY_TEXTS_IDLE_MS = SNAPSHOT_TTL_MS;
-/** Fuzzy texts built in one slice, a few milliseconds of work, before the build lets input and frames run. */
+/**
+ * Fuzzy texts built in one slice, a few milliseconds of work, before the build lets input and frames run. A key that
+ * lacks at most this many builds them in its own frame.
+ */
 const FUZZY_TEXT_SLICE = 2_000;
 const HEX_PREFIX_RE = /^[0-9a-f]{5,40}$/i;
 /** A whole SHA-1 or SHA-256 commit id: HEAD of a repository nobody trusted yet goes into argv only in this form. */
@@ -345,6 +348,16 @@ function wantsRefs(subKind: MentionSubKind | undefined): boolean {
 	);
 }
 
+/**
+ * The fuzzy texts of one directory's ref names and commit subjects, by text. `complete` is the snapshot whose every
+ * name has its text.
+ */
+interface FuzzyTexts {
+	readonly cwd: string;
+	readonly byText: Map<string, FuzzyText>;
+	complete?: VcsSnapshot;
+}
+
 /** The one `git log` a {@link GitRefsMentionPart} runs, by directory and HEAD. */
 interface CommitLog {
 	readonly key: string;
@@ -361,12 +374,14 @@ export class GitRefsMentionPart implements MentionPart {
 	#inflight: { key: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
 	#log: CommitLog | undefined;
 	/**
-	 * The fuzzy texts of one directory's ref names and commit subjects, by text, while a list is in use: building one
-	 * costs far more than matching it, and a new snapshot reuses the texts of the names it shares with the old one.
-	 * `complete` is the snapshot whose every name has its text.
+	 * The fuzzy texts while a list is in use: building one costs far more than matching it, and a new snapshot reuses
+	 * the texts of the names it shares with the old one.
 	 */
-	#texts: { readonly cwd: string; readonly byText: Map<string, FuzzyText>; complete?: VcsSnapshot } | undefined;
-	/** Runs from a list's query until {@link FUZZY_TEXTS_IDLE_MS} after its last one; then the texts go. */
+	#texts: FuzzyTexts | undefined;
+	/**
+	 * Runs from a list's query until {@link FUZZY_TEXTS_IDLE_MS} after its last one; then the texts and the last answer
+	 * go.
+	 */
 	#idle: NodeJS.Timeout | undefined;
 	/** The build of a snapshot's missing texts that a list's query started. */
 	#build: { readonly snap: VcsSnapshot; readonly done: Promise<boolean> } | undefined;
@@ -499,8 +514,21 @@ export class GitRefsMentionPart implements MentionPart {
 		this.#idle = setTimeout(() => {
 			this.#idle = undefined;
 			this.#texts = undefined;
+			this.#lastAnswer = undefined;
 		}, FUZZY_TEXTS_IDLE_MS);
 		this.#idle.unref();
+	}
+
+	/**
+	 * `cwd`'s texts. New ones come with their drop: a query whose refresh or log outlasted the list's idle time builds
+	 * them after that time ended, and they would otherwise stay until the next query.
+	 */
+	#textsOf(cwd: string): FuzzyTexts {
+		if (this.#texts?.cwd !== cwd) {
+			this.#texts = { cwd, byText: new Map() };
+			if (!this.#idle) this.#touch();
+		}
+		return this.#texts;
 	}
 
 	/**
@@ -509,8 +537,7 @@ export class GitRefsMentionPart implements MentionPart {
 	 * directory changed first.
 	 */
 	async #addTexts(snap: VcsSnapshot): Promise<boolean> {
-		let texts = this.#texts;
-		if (texts?.cwd !== snap.cwd) this.#texts = texts = { cwd: snap.cwd, byText: new Map() };
+		const texts = this.#textsOf(snap.cwd);
 		if (texts.complete === snap) return true;
 		const ended = () => this.#texts !== texts || this.#getCwd() !== snap.cwd;
 		await Bun.sleep(0);
@@ -545,8 +572,8 @@ export class GitRefsMentionPart implements MentionPart {
 	}
 
 	/**
-	 * The answer to `q`. `pending` when it lacks fuzzy matches whose texts are not built yet (in the first few frames
-	 * after a list's first query): {@link #buildTexts} builds them.
+	 * The answer to `q`. `pending` when it lacks fuzzy matches because more than {@link FUZZY_TEXT_SLICE} of their texts
+	 * are not built yet (in a big repository's first frames after a list's first query): {@link #buildTexts} builds them.
 	 */
 	#querySnapshot(
 		q: MentionQuery,
@@ -703,13 +730,24 @@ export class GitRefsMentionPart implements MentionPart {
 		}
 
 		// From 100 substring matches on, no fuzzy match would show. Below that, each candidate needs its text.
-		const texts = this.#texts?.cwd === snap.cwd ? this.#texts.byText : undefined;
 		const fuzzyPass = scored.length < FUZZY_PASS_MAX_MATCHES;
-		const pending =
-			fuzzyPass &&
-			(unmatchedBranches.some(name => !texts?.has(name)) ||
-				unmatchedCommits.some(idx => !texts?.has(snap.commits[idx]!.subject)) ||
-				unmatchedTags.some(name => !texts?.has(name)));
+		let texts = this.#texts?.cwd === snap.cwd ? this.#texts.byText : undefined;
+		let pending = false;
+		if (fuzzyPass) {
+			const missing: string[] = [];
+			const need = (text: string) => {
+				if (missing.length <= FUZZY_TEXT_SLICE && !texts?.has(text)) missing.push(text);
+			};
+			for (const branch of unmatchedBranches) need(branch);
+			for (const idx of unmatchedCommits) need(snap.commits[idx]!.subject);
+			for (const tag of unmatchedTags) need(tag);
+			// A slice at most: built here, so the key draws the rows it will keep, in its own frame.
+			pending = missing.length > FUZZY_TEXT_SLICE;
+			if (!pending && missing.length > 0) {
+				texts = this.#textsOf(snap.cwd).byText;
+				for (const text of missing) if (!texts.has(text)) texts.set(text, new FuzzyText(text));
+			}
+		}
 		if (fuzzyPass && !pending) {
 			for (const branch of unmatchedBranches) {
 				const hit = fuzzyQuery.match(texts!.get(branch)!);
@@ -784,9 +822,18 @@ export class GitRefsMentionPart implements MentionPart {
 		if (!snap) return null;
 		const late = this.#log?.late?.snapshot === snap ? this.#log.late : undefined;
 		if (late) {
-			// An open list shows what there is and gets the commits once the log has ended (or met its limit).
-			onPartial(this.#querySnapshot(q, snap, true).result);
+			// An open list shows what there is and gets the commits once the log has ended (or met its limit); a key that
+			// waits for its texts gets its fuzzy rows once they are built, not only at that end.
+			const first = this.#querySnapshot(q, snap, true);
+			onPartial(first.result);
+			let joined = false;
+			if (first.pending) {
+				void this.#buildTexts(late.snapshot).then(built => {
+					if (built && !joined && !signal.aborted) onPartial(this.#querySnapshot(q, late.snapshot, true).result);
+				});
+			}
 			await settledOrAborted(late.joined, signal);
+			joined = true;
 			if (signal.aborted || this.#snapshot?.cwd !== cwd) return null;
 			snap = this.#snapshot;
 		}

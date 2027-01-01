@@ -1,8 +1,9 @@
 /**
  * Contract: in the `@` list, a key whose Git refs match by fuzzy search draws those rows in its own frame once the list's
- * snapshot is there: the rows do not move after the frame, and Enter inserts the row that Down selected. That holds in
- * the Git scope, in the mixed list under Files, and in the fallback of weak categories. While a stale snapshot is read
- * again, its rows still include the fuzzy matches.
+ * snapshot is there, also when it comes in one burst with the `@` (a paste) in a repository of ordinary size: the rows
+ * do not move after the frame, and Enter inserts the row that Down selected. That holds in the Git scope, in the mixed
+ * list under Files, and in the fallback of weak categories. While a stale snapshot is read again, its rows still
+ * include the fuzzy matches.
  */
 import { afterEach, describe, expect, it, setSystemTime, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -258,6 +259,18 @@ describe("Git fuzzy rows in the @ list", () => {
 			await until(() => list.refs.dirtyFiles().size > 0);
 			list.type("@");
 			await Bun.sleep(50);
+			await typeAndPick(list, c);
+		},
+	);
+
+	it.each(Object.keys(CASES))(
+		"draw in the key's own frame in %s, for keys that come in one burst with the @ on a snapshot read at startup",
+		async name => {
+			const c = CASES[name]!;
+			const list = mentionList(repository(c.branches), c.others());
+			list.refs.warm();
+			await until(() => list.refs.dirtyFiles().size > 0);
+			list.type("@");
 			await typeAndPick(list, c);
 		},
 	);
