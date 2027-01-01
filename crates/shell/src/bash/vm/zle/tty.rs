@@ -143,7 +143,9 @@ impl Tty {
 			return;
 		};
 		if self.fetch {
-			if !frozen && let Ok(now) = term.attrs(h) {
+			// MUTANT: zle -I reads the modes again even when frozen.
+			let _ = frozen;
+			if let Ok(now) = term.attrs(h) {
 				self.set_modes(k, now);
 			}
 			self.fetch = false;
