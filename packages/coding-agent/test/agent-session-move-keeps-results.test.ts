@@ -7,7 +7,9 @@
  * A dispose, or a transition that the move starts, before the move's end keeps what the move took in the conversation
  * the session is in then. A result still being formatted when the move starts is waited for a short while; one that
  * comes after the move's sort is told of. A result that a `wake: "all"` wave holds for a member still running goes by
- * its launch too. Read from the session files on disk, the current branch and the model calls.
+ * its launch too. A `task` job's row, which holds its retained artifacts and a hook for its settle, settles once and
+ * releases the artifacts once across a move that carries, holds or cancels it. Read from the session files on disk, the
+ * current branch and the model calls.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -16,6 +18,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import type { RetainedArtifacts } from "@oh-my-pi/pi-coding-agent/async/retained-artifacts";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -95,7 +98,12 @@ async function start({
 	});
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const jobs = new AsyncJobManager({ retentionMs: 60_000, ...(waveHoldMs ? { waveHoldMs: () => waveHoldMs } : {}) });
+	// No grace before a released row's retained artifacts go: a row shows its release within the test.
+	const jobs = new AsyncJobManager({
+		retentionMs: 60_000,
+		retainedArtifactsCleanupGraceMs: 0,
+		...(waveHoldMs ? { waveHoldMs: () => waveHoldMs } : {}),
+	});
 	AsyncJobManager.setInstance(jobs);
 	const settings = Settings.isolated({ "compaction.enabled": false, "memory.backend": "off", "todo.enabled": false });
 	const live = new AgentSession({
@@ -657,6 +665,111 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 		expect(seen).toEqual({ outcome: "failed", old: 1, calls: 1, seen: 1, during: [false] });
 		expect(await keptAtDispose(f)).toBe(0);
 	}, 20_000);
+});
+
+/**
+ * A `task` job of the launch, registered as the task tool registers one: with its call, its retained artifacts and a
+ * hook for its settle. Counts the hook's calls and the manager's releases of the artifacts.
+ */
+function registerTaskJob(f: Fixture, run: Parameters<AsyncJobManager["register"]>[2]) {
+	let settled = 0;
+	let released = 0;
+	const artifacts: RetainedArtifacts = {
+		get held() {
+			return released === 0;
+		},
+		release: async () => {
+			released += 1;
+		},
+	};
+	f.jobs.register("task", "launched task", run, {
+		id: "job",
+		ownerId: OWNER,
+		toolCallId: CALL,
+		retainedArtifacts: artifacts,
+		onSettled: () => {
+			settled += 1;
+		},
+	});
+	return { settled: () => settled, released: () => released };
+}
+
+/** A completed `task` job's result of the launch, on the queue, its idle turn held until `release`. */
+async function queueTaskResult(f: Fixture) {
+	const flush = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+	const row = registerTaskJob(f, async () => MARKER);
+	await f.jobs.waitForAll();
+	for (let i = 0; i < 200 && !f.live.yieldQueue.has("async-result"); i++) await Bun.sleep(5);
+	expect(f.live.yieldQueue.has("async-result")).toBe(true);
+	return { ...row, release: () => flush.mockRestore() };
+}
+
+/** Wait a while for the artifacts' release, which runs once the row's delivery has settled. */
+async function releaseSeen(row: { released: () => number }) {
+	for (let i = 0; i < 200 && row.released() === 0; i++) await Bun.sleep(5);
+}
+
+describe("a move of the conversation and a task job's row", () => {
+	it("sends a completed task job's result once with its launch at an entry fork, and settles and releases its row once", async () => {
+		const f = await start();
+		const q = await queueTaskResult(f);
+		expect(await f.live.fork(f.a3)).toBe(true);
+		const copyFile = f.live.sessionFile;
+		q.release();
+		await settle(f);
+		await releaseSeen(q);
+		const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
+		expect({ ...seen, settled: q.settled(), released: q.released() }).toEqual({
+			...newSession("after"),
+			settled: 1,
+			released: 1,
+		});
+		expect(await keptAtDispose(f)).toBe(0);
+		expect({ settled: q.settled(), released: q.released() }).toEqual({ settled: 1, released: 1 });
+	});
+
+	it("keeps once a task job's result that an entry fork holds when a dispose comes, and settles and releases its row once", async () => {
+		const f = await start();
+		const q = await queueTaskResult(f);
+		const held = holdFlushAfterSort(f);
+		const forking = f.live.fork(f.a3).catch(() => false);
+		await held.entered;
+		const disposing = f.live.dispose();
+		await Bun.sleep(100);
+		held.open();
+		await forking;
+		await disposing;
+		q.release();
+		await releaseSeen(q);
+		expect({
+			old: await copies(f.outgoingFile),
+			all: await allCopies(f),
+			...calls(f.mock),
+			settled: q.settled(),
+			released: q.released(),
+		}).toEqual({ old: 1, all: 1, calls: 0, seen: 0, settled: 1, released: 1 });
+	});
+
+	it("settles a running task job that an entry fork cancels once, at the fork, and releases its row once", async () => {
+		const f = await start();
+		const row = registerTaskJob(f, ({ signal }) => {
+			const { promise, reject } = Promise.withResolvers<string>();
+			signal.addEventListener("abort", () => reject(new Error("stopped by the move")), { once: true });
+			return promise;
+		});
+		expect(await f.live.fork(f.a3)).toBe(true);
+		await f.jobs.waitForAll();
+		await settle(f);
+		expect({ settled: row.settled(), all: await allCopies(f), ...calls(f.mock) }).toEqual({
+			settled: 1,
+			all: 0,
+			calls: 0,
+			seen: 0,
+		});
+		expect(await keptAtDispose(f)).toBe(0);
+		await releaseSeen(row);
+		expect({ settled: row.settled(), released: row.released() }).toEqual({ settled: 1, released: 1 });
+	});
 });
 
 /** The wave key a `wake: "all"` task call gives its jobs. */
