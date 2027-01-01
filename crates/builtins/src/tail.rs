@@ -958,7 +958,7 @@ mod chunks {
 				// would count against the limit bytes that are never printed.
 				if let Some(first) = self
 					.chunks
-					.pop_front_if(|first| self.bytes - first.bytes as u64 >= self.num_print)
+					.pop_front_if(|first| self.bytes - first.bytes as u64 > self.num_print)
 				{
 					chunk = first;
 					self.bytes -= chunk.bytes as u64;
