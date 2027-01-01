@@ -77,9 +77,11 @@ const CASE_TIMEOUT_MS = 45_000;
  * runs, so two in a row are about one run in 2000.
  */
 const CASES = 2;
+/** PLANT (i-c'): how many cases still get a table release 8 ms late. */
+let lateTableReleases = 1;
 
 /** A row lock or the table lock, held on a client of its own until the returned function lets it go. */
-async function holdLock(client: SQL, statement: string): Promise<() => Promise<void>> {
+async function holdLock(client: SQL, statement: string, beforeCommit?: string): Promise<() => Promise<void>> {
 	const locked = Promise.withResolvers<void>();
 	const unlock = Promise.withResolvers<void>();
 	const held = client
@@ -87,6 +89,7 @@ async function holdLock(client: SQL, statement: string): Promise<() => Promise<v
 			await transaction.unsafe(statement);
 			locked.resolve();
 			await unlock.promise;
+			if (beforeCommit) await transaction.unsafe(beforeCommit);
 		})
 		.catch((err: unknown) => locked.reject(err));
 	await locked.promise;
@@ -227,7 +230,12 @@ async function waitBehindTableLock(caseNo: number): Promise<Case> {
 			if (first) passes++;
 			if (locking) {
 				// The table lock is taken as the first pass answers, before any wait goes out.
-				unlockT = await holdLock(lockerT, `LOCK TABLE ${db.leaseTable} IN SHARE MODE`);
+				// PLANT (i-c'): the table's release sleeps 8 ms in its transaction before its COMMIT, in the first case.
+				unlockT = await holdLock(
+					lockerT,
+					`LOCK TABLE ${db.leaseTable} IN SHARE MODE`,
+					lateTableReleases-- > 0 ? "SELECT pg_catalog.pg_sleep(0.008)" : undefined,
+				);
 				firstPass.resolve(performance.now());
 			}
 			return answer;

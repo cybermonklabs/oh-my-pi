@@ -1454,7 +1454,7 @@ function leaseWaitBudgetMs(heartbeatMs: number): number {
  * 249 ms and the oldest aged to 50.5 s against a 30 s expiry, where the fixed
  * bound renewed both at every beat (measured on E9, bf0055bb).
  */
-const LEASE_WAIT_FLOOR_MS = 500;
+const LEASE_WAIT_FLOOR_MS = 454; // PLANT (i-c') a 454 ms bound
 /**
  * What a beat's wait adds to its lock bound for its `statement_timeout`
  * ({@link LeaseQueries.heartbeatWaitingText}): `lock_timeout` bounds each
