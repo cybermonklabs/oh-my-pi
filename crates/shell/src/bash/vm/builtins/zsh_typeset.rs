@@ -1048,7 +1048,7 @@ fn typeset_single(
 	let special_path = locallevel.is_some()
 		&& on & PM_LOCAL != 0
 		&& on & PM_HIDE == 0
-		&& specials::is_stored_tie_scalar(pname)
+		&& pname == b"PATH"
 		&& pm
 			.as_ref()
 			.is_none_or(|p| p.scope.is_none() && p.flags.bits() & PM_HIDE != 0 && off & PM_HIDE != 0);
