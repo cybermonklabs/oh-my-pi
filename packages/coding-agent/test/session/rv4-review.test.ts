@@ -951,7 +951,7 @@ function reference(body: string): string | undefined {
 	const entry = parse(window.subarray(start, end));
 	if (!entry || entry.type !== "session" || typeof entry.id !== "string") return undefined;
 	const id = entry.id;
-	if (id === "" || id.length > 255 || id.includes("\0") || !id.isWellFormed()) return undefined;
+	if (id === "" || id.length > 255 || id.includes("\0") || !id.isWellFormed() || /^\s|\s$/.test(id)) return undefined;
 	return id.replace(/[A-Z]/g, ch => ch.toLowerCase());
 }
 
