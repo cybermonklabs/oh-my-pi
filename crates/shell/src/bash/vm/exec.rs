@@ -3092,7 +3092,7 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 			for rec in f.loops[keep + 1..].iter().rev() {
 				status = left_loop_status(f, rec, status);
 			}
-			let ends = test_ends(f, &f.loops[keep], status);
+			let ends = false;
 			f.loops.truncate(keep + 1);
 			let LoopRec { depth, exit, cont: next, .. } = f.loops[keep];
 			vp.status = status;
