@@ -1440,10 +1440,22 @@ fn expand(
 					},
 				}
 			}
+			let special = !var.attrs.contains(Attrs::ZSH_ORDINARY);
 			for &other in prompt_siblings(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh, &name) {
 				state::scope_set(&mut k.root, cx.store, vp, top, other, Some(var.clone()));
 			}
 			state::scope_set(&mut k.root, cx.store, vp, top, &name, Some(var));
+			// zsh's setter of a special tie's scalar splits the temporary
+			// value too ([`super::zsh::specials::scalar_stored`]).
+			if special
+				&& vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+				&& let Some(super::zsh::specials::Special::TiedScalar(t)) =
+					super::zsh::specials::lookup(&name)
+				&& let Err(err) = super::zsh::specials::scalar_stored_in(&mut k.root, cx.store, vp, t)
+			{
+				k.fail(err);
+				return Some(Flow::Discard(1));
+			}
 			builtins::emit_assignment_at(k, cx, vp, &name, Level::Dynamic, node);
 		}
 		// bash's `sv_path` runs for a temporary `PATH` too. zsh empties the
@@ -2669,10 +2681,12 @@ fn scope_vars(
 /// (`local -h PATH=$B; PATH=$C g`) stays that ordinary parameter in the
 /// function's scope, as its temporary is ([`lookup`]): `g`'s search and
 /// `$path` read the special past it (zsh 5.9 runs the caller's `$A/p`).
+/// One to a special tie's scalar goes through its setter, which splits
+/// the value ([`super::zsh::specials::scalar_stored`]).
 fn ordinary_temps(
-	k: &Kernel,
+	k: &mut Kernel,
 	cx: &mut Cx<'_>,
-	vp: &Vproc,
+	vp: &mut Vproc,
 	zsh: bool,
 	vars: &mut VarMap,
 ) -> Result<(), StoreError> {
@@ -2680,10 +2694,15 @@ fn ordinary_temps(
 		return Ok(());
 	}
 	for (name, var) in vars.iter_mut() {
-		if let Some(var) = var
-			&& state::hidden_local(&k.root, cx.store, vp, name)?
-		{
+		let Some(var) = var else {
+			continue;
+		};
+		if state::hidden_local(&k.root, cx.store, vp, name)? {
 			var.attrs = var.attrs.with(Attrs::ZSH_ORDINARY);
+		} else if let Some(super::zsh::specials::Special::TiedScalar(t)) =
+			super::zsh::specials::lookup(name)
+		{
+			super::zsh::specials::scalar_stored_in(&mut k.root, cx.store, vp, t)?;
 		}
 	}
 	Ok(())

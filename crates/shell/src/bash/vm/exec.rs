@@ -2676,7 +2676,9 @@ pub fn drop_scratch(
 /// after `PATH=$C hash -p $B/p p`. zsh 5.9 does so after a function only
 /// (`PATH=$C g`, its scope restoring `PATH` through the setter); a
 /// builtin's temporary `PATH` emptied the table once, at the assignment
-/// ([`command`]'s lookup), and a `hash` pin made under it stays.
+/// ([`command`]'s lookup), and a `hash` pin made under it stays. Its
+/// scope restores a special tie's scalar through the setter all the same
+/// ([`super::zsh::specials::end_tie_scope`]).
 pub fn close_prefix_scope(
 	root: &mut Root,
 	store: &mut dyn StateStore,
@@ -2686,6 +2688,11 @@ pub fn close_prefix_scope(
 	if vp.mode.dialect() != Dialect::Zsh || matches!(target, Some(Target::Function(_))) {
 		state::close_scope(root, store, vp);
 	} else {
+		if let Some(top) = state::scope_count(root, vp).checked_sub(1)
+			&& let Err(err) = super::zsh::specials::end_tie_scope(root, store, vp, top)
+		{
+			root.fail(err);
+		}
 		state::drop_scope(root, store, vp);
 	}
 }

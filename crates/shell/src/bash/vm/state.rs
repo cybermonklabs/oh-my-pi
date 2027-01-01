@@ -3375,7 +3375,10 @@ fn binds_search_var(
 /// value the scope hid comes back, and a name hashed while the scope's own
 /// value was in force may now be another file. bash 5.2.37 and zsh 5.9
 /// both search again, so after a function with a `local PATH` returns the
-/// caller's own file runs. A store failure is kept on `root`.
+/// caller's own file runs. In zsh the scalar of a special tie the scope
+/// bound comes back through its setter
+/// ([`super::zsh::specials::end_tie_scope`]). A store failure is kept on
+/// `root`.
 pub fn close_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
 	if let Some(top) = scope_count(root, vp).checked_sub(1) {
 		match binds_search_var(root, store, vp, top) {
@@ -3386,6 +3389,11 @@ pub fn close_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) 
 			},
 			Ok(false) => {},
 			Err(err) => root.fail(err),
+		}
+		if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			&& let Err(err) = super::zsh::specials::end_tie_scope(root, store, vp, top)
+		{
+			root.fail(err);
 		}
 	}
 	drop_scope(root, store, vp)

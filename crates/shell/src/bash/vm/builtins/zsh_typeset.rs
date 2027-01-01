@@ -1116,6 +1116,9 @@ fn typeset_single(
 				let kept = specials::hand_save_to_scalar(ex, array, i)?;
 				second = kept.is_some();
 				create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+				// The new special starts empty through its setter: zsh 5.9's
+				// `f() { local CDPATH; print ${#cdpath}; }` prints `1`.
+				specials::scalar_stored(ex, t)?;
 				if let (Some(v), AsgVal::None, Some(Special::TiedArray(at))) =
 					(kept, &value, specials::lookup(array))
 				{

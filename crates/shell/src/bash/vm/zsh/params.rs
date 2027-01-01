@@ -1915,6 +1915,14 @@ fn store_param_as(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool, store: Sto
 	{
 		specials::mark_array_unset(ex, t, false)?;
 	}
+	// zsh's setter of a special tie's scalar splits the value into the
+	// array: `PATH=` makes `path` one empty word ([`specials::scalar_stored`]).
+	if store == Store::Value
+		&& let Some(Special::TiedScalar(t)) = pm.special
+		&& !pm.flags.contains(PmFlags::ORDINARY)
+	{
+		specials::scalar_stored(ex, t)?;
+	}
 	let level = level_for(pm);
 	state::store_var(
 		&mut ex.k.root,
@@ -1999,11 +2007,9 @@ fn sync_tie(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 			PValue::Scalar(s) => s.clone(),
 			_ => pm.text(),
 		};
-		let items: Vec<BString> = if s.is_empty() {
-			Vec::new()
-		} else {
-			s.split(|&c| c == sep).map(BString::from).collect()
-		};
+		// zsh `colonsplit`: an empty scalar is one empty word (zsh 5.9's
+		// `typeset -T FOO foo; FOO=; print ${#foo}` prints `1`).
+		let items: Vec<BString> = s.split(|&c| c == sep).map(BString::from).collect();
 		(array, indexed(items))
 	} else {
 		let items = match &pm.value {

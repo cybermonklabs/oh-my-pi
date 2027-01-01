@@ -1895,6 +1895,15 @@ pub enum MiscKey {
 	/// takes the name out (zsh `createparam`); absent: none
 	/// (`crate::bash::vm::zsh::specials`).
 	ZshUnsetTieArrays,
+	/// zsh: the array sides of special ties whose empty scalar holds one
+	/// empty word (`Record::Words` of array names): zsh's setter of `PATH`
+	/// splits the value, so `PATH=` makes `path` `( '' )`, as `path=('')`
+	/// does, while `path=()` leaves it with none (zsh 5.9: `PATH=; print
+	/// ${#path}` prints `1`). A store of the scalar puts the name in, one
+	/// of the array takes it out unless its value is one empty word;
+	/// absent: none, as the empty scalars the shell starts with
+	/// (`crate::bash::vm::zsh::specials`).
+	ZshTieEmptyWord,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1988,6 +1997,7 @@ impl MiscKey {
 			| Self::ZshPathChecked
 			| Self::Profile
 			| Self::ZshUnsetTieArrays
+			| Self::ZshTieEmptyWord
 			| Self::HeldIgnored => true,
 		}
 	}

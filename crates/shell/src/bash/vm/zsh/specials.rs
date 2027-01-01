@@ -34,11 +34,12 @@ use super::{
 use crate::bash::{
 	diag::Diag,
 	ids::Platform,
-	store::{Attrs, Key, KeyBuf, MiscKey, Record, Table, VarValue},
+	store::{Attrs, Key, KeyBuf, MiscKey, Record, StateStore, StoreError, Table, VarValue},
 	syntax::zsh::tok::span,
 	vm::{
 		builtins::{zsh_mod_curses::CursesParam, zsh_mod_example::ExParam},
 		expand::{Expander, Stop, X},
+		proc::Vproc,
 		state::{self, Var},
 	},
 	zshopt::ZshOpt,
@@ -71,7 +72,7 @@ pub enum Tie {
 
 impl Tie {
 	/// Every tie.
-	const ALL: [Self; 10] = [
+	pub const ALL: [Self; 10] = [
 		Self::Path,
 		Self::Fpath,
 		Self::Cdpath,
@@ -2004,17 +2005,84 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 /// The value of the array side `t` of a special tie, split from its
 /// scalar: unset with the scalar (`unset MANPATH`), and the special
 /// scalar itself past a local hiding it (zsh 5.9: `local -h PATH=/q;
-/// print $path` prints the caller's).
+/// print $path` prints the caller's). An empty scalar is one empty word
+/// when a store left it so ([`MiscKey::ZshTieEmptyWord`]), else none.
 pub fn tied_array_value(ex: &mut Expander<'_, '_>, t: Tie) -> X<Option<PValue>> {
 	let Some(v) = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
 	else {
 		return Ok(None);
 	};
 	let sep = t.separator(ex.k.engine.config().platform);
-	Ok(Some(PValue::Array(match v.as_scalar() {
-		Some(s) if !s.is_empty() => s.split(|&c| c == sep).map(BString::from).collect(),
-		_ => Vec::new(),
-	})))
+	let words = match v.as_scalar() {
+		Some(s) if !s.is_empty() => Some(s.split(|&c| c == sep).map(BString::from).collect()),
+		Some(_) => None,
+		None => Some(Vec::new()),
+	};
+	let words = match words {
+		Some(w) => w,
+		None if tie_marked(ex, MiscKey::ZshTieEmptyWord, t)? => vec![BString::default()],
+		None => Vec::new(),
+	};
+	Ok(Some(PValue::Array(words)))
+}
+
+/// zsh's setter of the scalar of tie `t` splits the value it stores into
+/// the array (`colonsplit`), so an empty one is one empty word: zsh 5.9's
+/// `path=(); PATH=; print ${#path}` prints `1`. Called at each store of
+/// the special scalar's value, not of a local hiding it.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn scalar_stored(ex: &mut Expander<'_, '_>, t: Tie) -> X<()> {
+	Ok(scalar_stored_in(&mut ex.k.root, ex.cx.store, ex.vp, t)?)
+}
+
+/// [`scalar_stored`] over the state itself: a command's prefix
+/// assignment (`CDPATH= f`) and a value the shell imports.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn scalar_stored_in(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	t: Tie,
+) -> Result<(), StoreError> {
+	if t == Tie::ZshEvalContext {
+		return Ok(());
+	}
+	mark_tie_in(root, store, vp, MiscKey::ZshTieEmptyWord, t, true)
+}
+
+/// zsh `scanendscope`, and the end of a command's prefix assignments, put
+/// the value that scope `i`'s binding of a special tie's scalar hid back
+/// through the scalar's setter ([`scalar_stored`]): zsh 5.9's `path=();
+/// f() { local PATH=/x; }; f; print ${#path}` prints `1`. A local hiding
+/// the special (`local -h PATH`) set nothing. Called as the scope goes.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn end_tie_scope(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	i: usize,
+) -> Result<(), StoreError> {
+	if !state::scope_may_bind(root, vp, i) {
+		return Ok(());
+	}
+	for t in Tie::ALL {
+		if t == Tie::ZshEvalContext {
+			continue;
+		}
+		if matches!(
+			state::scope_var(store, vp, i, t.scalar().as_bytes())?,
+			Some(Some(v)) if !v.attrs.contains(Attrs::ZSH_ORDINARY)
+		) {
+			mark_tie_in(root, store, vp, MiscKey::ZshTieEmptyWord, t, true)?;
+		}
+	}
+	Ok(())
 }
 
 /// The array side `t` of a special tie takes `value`, joined into the
@@ -2030,6 +2098,8 @@ pub fn store_tied_array(ex: &mut Expander<'_, '_>, t: Tie, value: PValue) -> X<(
 		PValue::Scalar(s) => vec![s],
 		PValue::Hash(h) => h.into_iter().flat_map(|(k, v)| [k, v]).collect(),
 	};
+	// `path=('')` joins to the same empty scalar as `path=()`.
+	let empty_word = matches!(words.as_slice(), [w] if w.is_empty());
 	let joined = BString::from(words.join(&[sep][..]));
 	let name = t.scalar().as_bytes();
 	let attrs = state::lookup_special_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
@@ -2037,6 +2107,7 @@ pub fn store_tied_array(ex: &mut Expander<'_, '_>, t: Tie, value: PValue) -> X<(
 		.without(Attrs::INVISIBLE);
 	let var = state::Var::scalar(joined, attrs);
 	state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
+	mark_tie(ex, MiscKey::ZshTieEmptyWord, t, empty_word)?;
 	if !array_bound_locally(ex, t)? {
 		mark_array_unset(ex, t, false)?;
 	}
@@ -2054,8 +2125,13 @@ fn array_bound_locally(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
 /// Whether an `unset` left the global array side of tie `t` unset
 /// ([`MiscKey::ZshUnsetTieArrays`]).
 pub fn array_marked_unset(ex: &mut Expander<'_, '_>, t: Tie) -> X<bool> {
+	tie_marked(ex, MiscKey::ZshUnsetTieArrays, t)
+}
+
+/// Whether the `Record::Words` of `key` holds the array name of tie `t`.
+fn tie_marked(ex: &mut Expander<'_, '_>, key: MiscKey, t: Tie) -> X<bool> {
 	Ok(matches!(
-		state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshUnsetTieArrays))?,
+		state::record(ex.cx.store, ex.vp, Key::Misc(key))?,
 		Some(Record::Words(w)) if w.iter().any(|n| n == t.array().as_bytes())
 	))
 }
@@ -2086,7 +2162,25 @@ pub fn revive_tied_array(ex: &mut Expander<'_, '_>, t: Tie) -> X<()> {
 /// Mark (`on`) or clear the global array side of tie `t` as unset
 /// ([`MiscKey::ZshUnsetTieArrays`]).
 pub fn mark_array_unset(ex: &mut Expander<'_, '_>, t: Tie, on: bool) -> X<()> {
-	let mut words = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshUnsetTieArrays))? {
+	mark_tie(ex, MiscKey::ZshUnsetTieArrays, t, on)
+}
+
+/// Put the array name of tie `t` in (`on`) or take it out of the
+/// `Record::Words` of `key`.
+fn mark_tie(ex: &mut Expander<'_, '_>, key: MiscKey, t: Tie, on: bool) -> X<()> {
+	Ok(mark_tie_in(&mut ex.k.root, ex.cx.store, ex.vp, key, t, on)?)
+}
+
+/// [`mark_tie`] over the state itself.
+fn mark_tie_in(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	key: MiscKey,
+	t: Tie,
+	on: bool,
+) -> Result<(), StoreError> {
+	let mut words = match state::record(store, vp, Key::Misc(key))? {
 		Some(Record::Words(w)) => w.clone(),
 		_ => Vec::new(),
 	};
@@ -2099,13 +2193,7 @@ pub fn mark_array_unset(ex: &mut Expander<'_, '_>, t: Tie, on: bool) -> X<()> {
 		words.push(BString::from(name));
 	}
 	let rec = (!words.is_empty()).then_some(Record::Words(words));
-	state::store_record(
-		&mut ex.k.root,
-		ex.cx.store,
-		ex.vp,
-		KeyBuf::Misc(MiscKey::ZshUnsetTieArrays),
-		rec,
-	);
+	state::store_record(root, store, vp, KeyBuf::Misc(key), rec);
 	Ok(())
 }
 

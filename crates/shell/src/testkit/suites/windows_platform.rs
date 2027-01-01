@@ -1947,3 +1947,159 @@ fn a_zsh_unset_of_one_tie_side_under_a_local_path_leaves_the_global_array_unset(
 		assert_eq!(seen, want, "five controls, then the global `path` left unset, on {platform:?}");
 	}
 }
+
+/// zsh 5.9's setter of a special tie's scalar splits the value it stores
+/// (`colonsplit`), so an empty scalar is one empty word: `PATH=` makes
+/// `path` `( '' )`, as `path=('')` does, and only `path=()` leaves it with
+/// none. So for every special tie (`PATH`, `FPATH`, `CDPATH`, `MANPATH`,
+/// `MODULE_PATH`, `MAILPATH`, `PSVAR`, `FIGNORE`, `WATCH`) after an
+/// assignment (plain, `export`, `typeset`, `+=`, `read`, `${X::=}`, a
+/// subscript), a function's `local X`, a prefix assignment and an `unset`,
+/// and when a scope that bound the scalar ends (zsh puts the value back
+/// through the setter, also over `path=()`); and for a `typeset -T` pair.
+/// A local hiding the special (`local -h`) sets nothing. After `unset
+/// WATCH` a function's `local WATCH` leaves `WATCH` unset, so `watch+=(b)`
+/// is one word. The join kept only the scalar and read an empty one as no
+/// word (`${#path}` was 0). The controls (`x=()`, `x=('' '')`, `X=:`,
+/// `x=(''); x=()`, the hidden locals, a first `typeset -T`) read the same
+/// at the join. One assertion per platform holds every case.
+#[test]
+fn an_empty_zsh_tie_scalar_is_one_empty_word() {
+	// `@X@`/`@x@`: the tie's scalar and array; `@S@`: its separator.
+	const SHOW: &str = r#"print -r -- ${#@x@} "<${(j:,:)@x@}>" "<$@X@>""#;
+	const SPECIAL: [(&str, &str); 27] = [
+		("@x@=(); @show@", "0 <> <>\n"),
+		("@X@=; @show@", "1 <> <>\n"),
+		("@x@=(''); @show@", "1 <> <>\n"),
+		("@x@=('' ''); @show@", "2 <,> <@S@>\n"),
+		("@X@=@S@; @show@", "2 <,> <@S@>\n"),
+		("@x@=(''); @x@=(); @show@", "0 <> <>\n"),
+		("@x@=(); @X@=; @show@", "1 <> <>\n"),
+		("@X@=; @x@+=(b); @show@", "2 <,b> <@S@b>\n"),
+		("@x@=(); export @X@=; @show@", "1 <> <>\n"),
+		("@x@=(); typeset @X@=; @show@", "1 <> <>\n"),
+		("@X@=/a; f() { local @X@=; @show@; }; f; @show@", "1 <> <>\n1 </a> </a>\n"),
+		("@x@=(); f() { local @X@; @show@; }; f; @show@", "1 <> <>\n1 <> <>\n"),
+		("@x@=(); f() { local @X@=/y; }; f; @show@", "1 <> <>\n"),
+		("@X@=; f() { local @x@; @show@; }; f; @show@", "0 <> <>\n1 <> <>\n"),
+		("@X@=; f() { local @X@; @x@=(); }; f; @show@", "1 <> <>\n"),
+		("@x@=(); f() { local -h @X@=; @show@; }; f; @show@", "0 <> <>\n0 <> <>\n"),
+		("@X@=; f() { local -h @X@=/y; @x@=(); }; f; @show@", "0 <> <>\n"),
+		("@X@=/a; unset @X@; @X@=; @show@", "1 <> <>\n"),
+		("g() { @show@; }; @x@=(); @X@= g; @show@", "1 <> <>\n1 <> <>\n"),
+		("g() { :; }; @x@=(); @X@=/y g; @show@", "1 <> <>\n"),
+		("@x@=(); @X@= true; @show@", "1 <> <>\n"),
+		("@x@=(); (@X@=; @show@); @show@", "1 <> <>\n0 <> <>\n"),
+		("@x@=(); @x@[1]=; @show@", "1 <> <>\n"),
+		("@x@=(); @X@+=; @show@", "1 <> <>\n"),
+		("@x@=(); print -r -- '' | read @X@; @show@", "1 <> <>\n"),
+		("@x@=(); : ${@X@::=}; @show@", "1 <> <>\n"),
+		("unset @X@; f() { local @X@=/c; }; f; @x@+=(b); @show@", "2 <,b> <@S@b>\n"),
+	];
+	const USER: [(&str, &str); 13] = [
+		("typeset -T @X@ @x@; @show@", "0 <> <>\n"),
+		("typeset -T @X@ @x@; @X@=; @show@", "1 <> <>\n"),
+		("typeset -T @X@ @x@; @x@=(''); @show@", "1 <> <>\n"),
+		("typeset -T @X@ @x@; @X@=@S@; @show@", "2 <,> <@S@>\n"),
+		("typeset -T @X@ @x@; @x@=(); @X@=; @show@", "1 <> <>\n"),
+		("typeset -T @X@ @x@; @X@=; @x@+=(b); @show@", "2 <,b> <@S@b>\n"),
+		("typeset -T @X@ @x@; @x@=(); export @X@=; @show@", "1 <> <>\n"),
+		("typeset -T @X@ @x@; @x@=(); typeset @X@=; @show@", "1 <> <>\n"),
+		("@X@=; typeset -T @X@ @x@; @show@", "1 <> <>\n"),
+		("typeset -T @X@= @x@; @show@", "1 <> <>\n"),
+		("typeset -UT @X@ @x@; @X@=@S@; @show@", "1 <> <>\n"),
+		("typeset -T @X@ @x@; f() { local -T @X@ @x@; @X@=; @show@; }; f", "1 <> <>\n"),
+		("typeset -T @X@ @x@; @x@=(); @X@+=; @show@", "1 <> <>\n"),
+	];
+	let fs = search_fs();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let (mut seen, mut want) = (Vec::new(), Vec::new());
+		let ties = [
+			("PATH", "path"),
+			("FPATH", "fpath"),
+			("CDPATH", "cdpath"),
+			("MANPATH", "manpath"),
+			("MODULE_PATH", "module_path"),
+			("MAILPATH", "mailpath"),
+			("PSVAR", "psvar"),
+			("FIGNORE", "fignore"),
+			("WATCH", "watch"),
+		];
+		for (scalar, array) in ties {
+			let dirs = matches!(scalar, "PATH" | "FPATH" | "CDPATH" | "MANPATH" | "MODULE_PATH");
+			let sep = if dirs && platform == Platform::Windows {
+				";"
+			} else {
+				":"
+			};
+			let fill = |t: &str| {
+				t.replace("@show@", SHOW)
+					.replace("@X@", scalar)
+					.replace("@x@", array)
+					.replace("@S@", sep)
+			};
+			for (src, out) in SPECIAL {
+				let out = if array == "watch" && src.starts_with("unset") {
+					"1 <b> <>\n"
+				} else {
+					out
+				};
+				seen.push((fill(src), zsh_search(&fs, platform, &fill(src)).0));
+				want.push((fill(src), fill(out)));
+			}
+		}
+		for (src, out) in USER {
+			let fill = |t: &str| {
+				t.replace("@show@", SHOW)
+					.replace("@X@", "FOO")
+					.replace("@x@", "foo")
+					.replace("@S@", ":")
+			};
+			seen.push((fill(src), zsh_search(&fs, platform, &fill(src)).0));
+			want.push((fill(src), fill(out)));
+		}
+		assert_eq!(seen, want, "an empty tie scalar and its controls, on {platform:?}");
+	}
+}
+
+/// zsh 5.9 imports a special tie's scalar through its setter, so an empty
+/// one in the environment is one empty word (`${#cdpath}` is 1), and `:`
+/// is two. zsh never imports `MODULE_PATH` or `WATCH`: `module_path` keeps
+/// its one directory and `watch` stays empty. The join read an empty
+/// imported scalar as no word. The controls: with nothing imported the
+/// lists are zsh's defaults, and `:` is two words at the join too.
+#[test]
+fn an_empty_zsh_tie_scalar_from_the_environment_is_one_empty_word() {
+	let names = ["PATH", "FPATH", "CDPATH", "MANPATH", "MAILPATH", "PSVAR", "FIGNORE", "WATCH"];
+	let src = "print -r -- ${#path} ${#fpath} ${#cdpath} ${#manpath} ${#mailpath} ${#psvar} \
+	           ${#fignore} ${#watch} ${#module_path}";
+	for platform in [Platform::Linux, Platform::Windows] {
+		// `Some(true)`: each name's separator; `Some(false)`: empty.
+		let run = |value: Option<bool>| {
+			let sep = |n: &str| {
+				let dirs = matches!(n, "PATH" | "FPATH" | "CDPATH" | "MANPATH");
+				if dirs && platform == Platform::Windows {
+					";"
+				} else {
+					":"
+				}
+			};
+			let env = match value {
+				Some(two) => names
+					.iter()
+					.map(|n| (BString::from(*n), BString::from(if two { sep(n) } else { "" })))
+					.collect(),
+				None => Vec::new(),
+			};
+			let init =
+				ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), env, ..ShellInit::default() };
+			let cfg = EngineConfig { platform, ..EngineConfig::default() };
+			let mut rig = Rig::with_config(FakeHost::new(), init, cfg);
+			rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+			String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
+		};
+		let seen = [run(None), run(Some(true)), run(Some(false))];
+		let want = ["4 3 0 0 0 0 0 0 1\n", "2 2 2 2 2 2 2 0 1\n", "1 1 1 1 1 1 1 0 1\n"];
+		assert_eq!(seen, want, "the defaults, `:` and an empty value imported, on {platform:?}");
+	}
+}
