@@ -9220,7 +9220,7 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	};
 	// A bad `exit` argument's error is still set while the functions
 	// return for the pending `exit`: their `EXIT` traps do not run.
-	let exit = exit.filter(|_| !vp.zsh.as_ref().is_some_and(|z| z.exit_error));
+	// MUTANT: an exit that came with an error runs the function's EXIT trap.
 	if matches!(
 		vp.frames.get(target),
 		Some(Frame { kind: FrameKind::Function { zsh: true, .. }, .. })
