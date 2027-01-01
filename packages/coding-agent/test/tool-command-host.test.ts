@@ -7,12 +7,20 @@ import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createToolCommandHandler, toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
+import { extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { createReadToolDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import {
 	resolveToolCommand,
 	type ToolCommandDispatch,
@@ -20,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TerminalGraphicsDecoder } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
 import type { ShellCommandRequest } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -569,5 +578,168 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 		const reply = await handler({ ...request("remote", argv), cwd: elsewhere });
 		expect(reply.exitCode).toBe(0);
 		expect(reply.stdout).toBe(`remote:${remotePath}\n`);
+	});
+});
+
+describe("a programmatic tool command whose output the tool cut", () => {
+	it.each<[string, AgentToolContext | undefined]>([
+		// An agent session's context: the host marks every dispatch programmatic.
+		["an agent context", {} as AgentToolContext],
+		// An SDK or extension running the tool directly: no context, and the session has none to give.
+		["no context", undefined],
+	])("writes the cut notice to stderr and keeps it off stdout, with %s", async (_case, context) => {
+		using dir = TempDir.createSync("omp-tool-command-cut-");
+		// 20 files of 10 matching lines of 487 bytes: about 97 KB of matches, over grep's 50 KB byte cap.
+		const line = `needle ${"x".repeat(480)}`;
+		for (let i = 0; i < 20; i++) await Bun.write(dir.join(`f${i}.txt`), `${line}\n`.repeat(10));
+		const session = commandSession([], { cwd: dir.path() });
+		const grep = wrapToolWithMetaNotice(new GrepTool(session));
+		const dispatches: ToolCommandDispatch[] = [];
+		const handler = createToolCommandHandler({
+			session: commandSession([grep], { cwd: dir.path() }),
+			toolCallId: "call",
+			context,
+			onDispatch: dispatch => dispatches.push(dispatch),
+		});
+
+		const reply = await handler({
+			...request("grep", ["--pattern", "needle", "--path", dir.path()]),
+			cwd: dir.path(),
+		});
+
+		const meta = (dispatches[0]?.inner as { meta?: OutputMeta } | undefined)?.meta;
+		expect(meta?.truncation).toBeDefined();
+		const notice = formatOutputNotice(meta).trimStart();
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stderr).toBe(`${notice}\n`);
+		expect(reply.stdout).toContain("needle");
+		expect(reply.stdout).not.toContain(notice.split("\n")[0]!);
+	});
+
+	/** A 4000-line file: past the page a model's `:raw` read gets, so the model sees a cut page with a notice. */
+	async function writeBigFile(dir: TempDir): Promise<{ file: string; text: string }> {
+		const text = Array.from({ length: 4000 }, (_, i) => `line ${i + 1}`).join("\n");
+		const file = dir.join("big.txt");
+		await Bun.write(file, `${text}\n`);
+		return { file, text };
+	}
+
+	function readSession(cwd: string): ToolSession {
+		return commandSession([], { cwd, settings: Settings.isolated({ "read.summarize.enabled": false }) });
+	}
+
+	function resultText(result: AgentToolResult<unknown>): string {
+		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+	}
+
+	it.each<[string, (tool: ReadTool) => Tool]>([
+		["wrapped", tool => wrapToolWithMetaNotice(tool)],
+		// Mounted as it is: no wrapper resolves the mode, so the read matches its own call id to the host's mark.
+		["unwrapped", tool => tool],
+	])("gives a contextless %s `read` command a large file's `:raw` bytes whole", async (_case, mount) => {
+		using dir = TempDir.createSync("omp-tool-command-read-");
+		const { file, text } = await writeBigFile(dir);
+		const read = mount(new ReadTool(readSession(dir.path())));
+		const model = await read.execute("model-call", { path: `${file}:raw` });
+		expect(resultText(model)).not.toContain("line 4000");
+		// An SDK or extension running the tool directly: no context, and the session has none to give.
+		const handler = createToolCommandHandler({
+			session: commandSession([read], { cwd: dir.path() }),
+			toolCallId: "call",
+		});
+
+		const reply = await handler({ ...request("read", ["--path", `${file}:raw`]), cwd: dir.path() });
+
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout.trimEnd()).toBe(text);
+		expect(reply.stderr).toBe("");
+	});
+
+	it.each<[string, (outer: Tool) => Promise<unknown>]>([
+		// The host marks the tool command's call id; the read inside it runs under another.
+		[
+			"a tool command",
+			outer =>
+				createToolCommandHandler({ session: commandSession([outer]), toolCallId: "call" })(request("outer", [])),
+		],
+		[
+			"a call with a programmatic context",
+			outer => outer.execute("outer-call", {}, undefined, undefined, { programmatic: true } as AgentToolContext),
+		],
+	])("gives a read nested under another call id the model's page inside %s", async (_case, run) => {
+		using dir = TempDir.createSync("omp-nested-read-");
+		const { file } = await writeBigFile(dir);
+		const args = { path: `${file}:raw` };
+		const page = resultText(await new ReadTool(readSession(dir.path())).execute("nested-call", args));
+		expect(page).not.toContain("line 4000");
+		const nested = new ReadTool(readSession(dir.path()));
+		let nestedText: string | undefined;
+		const outerSchema = type({});
+		const outer = wrapToolWithMetaNotice<AgentTool<typeof outerSchema>>({
+			name: "outer",
+			label: "Outer",
+			description: "Reads a file through a read call of its own.",
+			parameters: outerSchema,
+			async execute() {
+				// Not wrapped and given no context, as a tool calling another tool's class directly.
+				nestedText = resultText(await nested.execute("nested-call", args));
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+
+		await run(outer);
+
+		expect(nestedText).toBe(page);
+	});
+
+	it("gives a legacy read tool's own read the whole file when a program makes the call", async () => {
+		using dir = TempDir.createSync("omp-legacy-read-");
+		const { file, text } = await writeBigFile(dir);
+		// Mounted as a session mounts an extension's tool: the adapter, then the output wrapper. The definition runs its
+		// read with no tool context, so only the call id carries the mode to it.
+		const definition = createReadToolDefinition(dir.path());
+		const runner = {
+			servesToolCommandLine: () => false,
+			createContext: () => ({}),
+			getNativeDelegationGuidance: () => undefined,
+		} as unknown as ExtensionRunner;
+		const sourceInfo = extensionToolSourceInfo(definition, "<test>");
+		const read = wrapToolWithMetaNotice(
+			new RegisteredToolAdapter({ definition, extensionPath: "<test>", sourceInfo }, runner),
+		);
+
+		// The context of a call whose result a program parses, as the read behind a cursor edit passes it.
+		const result = await read.execute("legacy-call", { path: `${file}:raw` }, undefined, undefined, {
+			programmatic: true,
+		} as AgentToolContext);
+
+		expect(resultText(result).trimEnd()).toBe(text);
+	});
+
+	it("keeps an extension's own fields under details.meta out of the notice and the exit status", async () => {
+		const extSchema = type({});
+		const ext: AgentTool<typeof extSchema> = {
+			name: "ext",
+			label: "Ext",
+			description: "An extension tool with its own meta fields.",
+			parameters: extSchema,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "ok" }],
+					details: { meta: { diagnostics: { count: 0 }, label: "mine" } },
+				};
+			},
+		};
+		const handler = createToolCommandHandler({
+			session: commandSession([ext]),
+			toolCallId: "call",
+			context: {} as AgentToolContext,
+		});
+
+		const reply = await handler(request("ext", []));
+
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout).toBe("ok\n");
+		expect(reply.stderr).toBe("");
 	});
 });

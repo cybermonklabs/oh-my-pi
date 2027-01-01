@@ -25,6 +25,8 @@ export type BashAccess = "read" | "write" | "execute";
 export interface BashToolDetails {
 	/** Jobs the command left running, independent of its own exit code. */
 	backgroundJobs?: readonly PublishedShellJob[];
+	/** The run went to a forked shell and left jobs there that later calls' `wait`, `jobs` and `%N` cannot see. */
+	forkJobsInvisible?: true;
 	meta?: OutputMeta;
 	timeoutSeconds?: number;
 	requestedTimeoutSeconds?: number;
