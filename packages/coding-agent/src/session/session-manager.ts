@@ -9239,29 +9239,42 @@ export class SessionManager {
 		const keys: number[] = [];
 		const shells: SessionEntry[] = [];
 		const index = new SessionEntryIndex();
-		await this.#visitTranscript(filePath, { ...options, contentSnapshotBytes: undefined }, raw => {
-			if (!header) {
-				header = raw as SessionHeader;
-				return;
-			}
-			if (!migration) {
-				if (SessionManager.#needsIndexCheck(header, raw, unindexed)) {
-					needsIndexCheck = true;
-					return false;
+		let collectedThrough = 0;
+		const collectParsedBodies = (_start: number, end: number): void => {
+			// The pass keeps only shells, but discarded bodies can fill the heap
+			// between automatic collections.
+			if (end - collectedThrough < 64 * 1024 * 1024) return;
+			Bun.gc(true);
+			collectedThrough = end;
+		};
+		await this.#visitTranscript(
+			filePath,
+			{ ...options, contentSnapshotBytes: undefined },
+			raw => {
+				if (!header) {
+					header = raw as SessionHeader;
+					return;
 				}
-				migration = new SessionEntryMigration(header, unindexed ?? false);
-				migration.migrate(header);
-			}
-			if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
-			const shell = policyShellOf(raw);
-			const key = planKeyOf(shell);
-			// Migrate the shell itself. A legacy kept index can name a future record and update this shell later.
-			migration.migrate(shell);
-			if (raw.type === "session" && options.fork) return;
-			keys.push(key);
-			shells.push(shell);
-			index.insert(shell);
-		});
+				if (!migration) {
+					if (SessionManager.#needsIndexCheck(header, raw, unindexed)) {
+						needsIndexCheck = true;
+						return false;
+					}
+					migration = new SessionEntryMigration(header, unindexed ?? false);
+					migration.migrate(header);
+				}
+				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
+				const shell = policyShellOf(raw);
+				const key = planKeyOf(shell);
+				// Migrate the shell itself. A legacy kept index can name a future record and update this shell later.
+				migration.migrate(shell);
+				if (raw.type === "session" && options.fork) return;
+				keys.push(key);
+				shells.push(shell);
+				index.insert(shell);
+			},
+			collectParsedBodies,
+		);
 		if (needsIndexCheck) return undefined;
 		if (count && count.unindexed !== unindexed) throw new SessionReadConflictError(filePath);
 		index.settleLeaf(shells);
