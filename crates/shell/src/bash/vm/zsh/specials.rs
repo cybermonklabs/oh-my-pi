@@ -935,7 +935,7 @@ pub fn tie_locals(ex: &mut Expander<'_, '_>) -> X<Vec<Tie>> {
 		}
 		let scalar = matches!(
 			state::scope_var(ex.cx.store, ex.vp, top, t.scalar().as_bytes())?,
-			Some(Some(v)) if !v.attrs.contains(Attrs::ZSH_ORDINARY)
+			Some(Some(_))
 		);
 		let array = matches!(
 			state::scope_var(ex.cx.store, ex.vp, top, t.array().as_bytes())?,
