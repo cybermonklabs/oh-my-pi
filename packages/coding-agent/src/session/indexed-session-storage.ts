@@ -3694,8 +3694,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		digest: string,
 		owner: object | undefined,
 		effect: RequestEffect,
-		tokens: Map<string, PinToken> = this.#takeTokens(kind, paths, owner),
+		_tokens?: Map<string, PinToken>,
 	): RequestEntry {
+		const tokens = this.#takeTokens(kind, paths, owner);
 		const expect = new Map<string, RequestExpectation>();
 		const terminal = Promise.withResolvers<JournalOutcome>();
 		const handle = new SessionWriteHandle(terminal.promise);
