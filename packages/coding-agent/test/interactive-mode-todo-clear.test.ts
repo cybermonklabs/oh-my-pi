@@ -141,7 +141,7 @@ describe("InteractiveMode todo HUD", () => {
 		expect(render()).not.toContain("stale main task");
 	});
 
-	it("reads no branch to load the HUD of a session without a to-do list, and reads it for one with a list", async () => {
+	it("copies no branch to load the HUD of a session, without a to-do list or with one", async () => {
 		const manager = SessionManager.inMemory(harness.dir);
 		const loaded = newSession(manager);
 		const reads = vi.spyOn(manager, "getBranch");
@@ -149,7 +149,9 @@ describe("InteractiveMode todo HUD", () => {
 		expect(reads).not.toHaveBeenCalled();
 		loaded.setTodoPhases(todos("Plan", { task: "in_progress" }));
 		await mode.reloadTodos(loaded);
-		expect(reads).toHaveBeenCalled();
+		// The list is loaded, so the HUD looked for its saved choice.
+		expect(mode.todoPhases).toHaveLength(1);
+		expect(reads).not.toHaveBeenCalled();
 		await loaded.dispose();
 	});
 

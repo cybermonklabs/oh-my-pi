@@ -192,7 +192,7 @@ import {
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
-import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
+import { createTodoHudStateData, TODO_HUD_STATE_CUSTOM_TYPE, todoHudVisibility } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
 import { readArtifactText } from "../spotlight/sink";
@@ -4524,7 +4524,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
 		// With no plan the HUD shows nothing, and setting the phases again reads the choice: no branch to read.
-		const persisted = phases.length > 0 ? getTodoHudVisibility(owner.sessionManager.getBranch(), phases) : undefined;
+		const persisted = phases.length > 0 ? todoHudVisibility(owner.sessionManager, phases) : undefined;
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
