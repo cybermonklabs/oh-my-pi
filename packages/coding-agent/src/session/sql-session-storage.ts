@@ -5690,6 +5690,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						)
 					: undefined;
 			if (text) {
+				// STALL (scratch, not for push): the database holds the first eight beats' first passes 900 ms after
+				// their update, inside their transaction, as a stalled commit would.
+				if (round <= 8) text.push("SELECT pg_sleep(0.9)");
 				const answers = await this.#postgres<readonly SqlSessionStorageResult[]>(
 					"heartbeat",
 					"write",
