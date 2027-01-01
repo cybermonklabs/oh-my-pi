@@ -1025,6 +1025,7 @@ impl GitRepo {
 			for kind in omp_iso::clone_candidates(preferred) {
 				match self.worktree_add_cloned(&pending, id, kind, options.keep_changes) {
 					Ok(()) => {
+						notes.extend(pending.unlocked_note());
 						notes.extend(pending.finish(lock));
 						return Ok(WorktreeAddResult { cloned_with: Some(kind), clone_error, notes });
 					},
@@ -1049,6 +1050,7 @@ impl GitRepo {
 		if options.keep_changes {
 			self.seed_worktree_changes(path, &pending.admin, id)?;
 		}
+		notes.extend(pending.unlocked_note());
 		notes.extend(pending.finish(lock));
 		Ok(WorktreeAddResult { cloned_with: None, clone_error, notes })
 	}
@@ -3087,14 +3089,27 @@ const ADD_IN_PROGRESS: &str = "omp-add-in-progress";
 const LOCK_WHILE_ADDING: &str = "initializing\n";
 
 /// A linked worktree's registration from its first write until
-/// [`GitRepo::worktree_add`] finishes. It is locked from the start, as git
-/// locks it (with the caller's reason, or git's `initializing`), and holds
-/// [`ADD_IN_PROGRESS`] locked by this process where the filesystem can lock
-/// it. Dropped before [`Self::finish`], it removes the tree and the
-/// registration.
+/// [`GitRepo::worktree_add`] finishes. It appears in `worktrees/` whole and
+/// locked, as git locks it (with the caller's reason, or git's
+/// `initializing`), and holds [`ADD_IN_PROGRESS`] locked by this process
+/// where the filesystem can lock it. Dropped before [`Self::finish`], it
+/// removes the tree and the registration.
 struct PendingWorktree {
 	path:     PathBuf,
+	/// The registration: `worktrees/<id>` of the common dir, or, until
+	/// [`Self::begin`] moves it there, its staging beside `worktrees/`.
 	admin:    PathBuf,
+	/// The common dir, whose registration lock `Drop` takes to delete the
+	/// registration.
+	common:   PathBuf,
+	/// The registration lock [`Self::begin`] holds while it writes the
+	/// registration. The lock is not reentrant: a failure in `begin` drops
+	/// the pending worktree while `begin` holds it, and `Drop` deletes the
+	/// registration under this guard instead of waiting for the lock again.
+	guard:    Option<omp_iso::worktree_registration::RegistrationGuard>,
+	/// Whether [`Self::begin`] ran without the registration lock, where the
+	/// filesystem answered `ENOLCK` ([`lock_registrations`]).
+	unlocked: bool,
 	/// What `locked` holds while the add runs.
 	locked:   String,
 	/// What the registration's `HEAD` holds, without its final newline.
@@ -3115,25 +3130,32 @@ impl PendingWorktree {
 	/// start, as `git worktree add --lock --reason <lock>` writes it: git's
 	/// `write_file` completes non-empty content that lacks a final newline
 	/// with one, and writes an empty reason as an empty file.
+	///
+	/// The registration is written under the repository's registration lock
+	/// (`omp_iso::worktree_registration`): a `git worktree add` of omp's
+	/// rcopy backend, which holds that lock, reads every registration and
+	/// dies on one still being written (its `commondir` there but empty).
+	/// It is written whole, `locked` first, in a staging directory beside
+	/// `worktrees/`, where git looks for no registration, and moved into
+	/// `worktrees/` by one rename that replaces nothing
+	/// ([`publish_registration`]). Git's own `git worktree prune`, which
+	/// takes no omp lock (git 2.54 and later start one in the background
+	/// after a commit), removes at once a registration that has neither
+	/// `locked` nor `gitdir`; one made in place could go between its `mkdir`
+	/// and its `locked`. Where the filesystem has no locks at all
+	/// ([`lock_registrations`]), the add runs without the lock, as git's.
 	fn begin(path: &Path, common: &Path, head: &str, lock: Option<&str>) -> Result<Self> {
-		let root = common.join("worktrees");
-		fs::create_dir_all(&root)?;
-		let admin = loop {
-			let admin = root.join(worktree_admin_name(common, path));
-			match fs::create_dir(&admin) {
-				Ok(()) => break admin,
-				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
-				Err(err) => return Err(err.into()),
-			}
-		};
-		let locked = match lock {
-			Some(reason) if !reason.is_empty() && !reason.ends_with('\n') => format!("{reason}\n"),
-			Some(reason) => reason.to_owned(),
-			None => LOCK_WHILE_ADDING.to_owned(),
-		};
+		let registration = lock_registrations(common)?;
+		sweep_staged_registrations(common);
+		let admin = common.join(staged_registration_name());
+		fs::create_dir(&admin)?;
+		let locked = lock_text(lock);
 		let mut pending = Self {
 			path: path.to_path_buf(),
 			admin,
+			common: common.to_path_buf(),
+			unlocked: registration.is_none(),
+			guard: registration,
 			locked,
 			head: head.to_owned(),
 			marker: None,
@@ -3143,18 +3165,80 @@ impl PendingWorktree {
 				.map(|meta| meta.permissions()),
 			finished: false,
 		};
-		// The lock comes first, as in git's own add, so `git worktree prune`
-		// never takes the registration while it is being written.
-		fs::write(pending.admin.join("locked"), &pending.locked)?;
-		pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
-		fs::write(
-			pending.admin.join("gitdir"),
-			format!("{}\n", git_metadata_path(&path.join(".git"))),
-		)?;
-		fs::write(pending.admin.join("commondir"), "../..\n")?;
-		fs::write(pending.admin.join("HEAD"), format!("{head}\n"))?;
+		#[cfg(test)]
+		test_hooks::registration_dir_made(&pending.admin);
+		pending.write_registration()?;
+		// On Unix the marker goes into the staging, locked, before the rename,
+		// so the registration is never in `worktrees/` without it: an add
+		// killed after the rename leaves one the reclaim takes. Elsewhere a
+		// directory holding an open file cannot be renamed, and no reclaim
+		// runs; there the marker goes in closed and unlocked, and its locked
+		// replacement follows the rename.
+		#[cfg(unix)]
+		{
+			pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
+		}
+		// Elsewhere the marker goes in unlocked, closed, and is locked after
+		// the rename: an intact marker already makes the reclaim refuse.
+		#[cfg(not(unix))]
+		fs::write(pending.admin.join(ADD_IN_PROGRESS), pending.record(None))?;
+		match publish_registration(common, path, &pending.admin) {
+			Ok(admin) => pending.admin = admin,
+			// No rename here replaces nothing: made in place, as git makes it.
+			Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+				if let Some(marker) = pending.marker.take() {
+					release(marker);
+				}
+				fs::remove_dir_all(&pending.admin)?;
+				pending.admin = make_registration_in_place(common, path)?;
+				// `locked` and the marker first, as before the rename.
+				fs::write(pending.admin.join("locked"), &pending.locked)?;
+				pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
+				pending.write_registration()?;
+			},
+			Err(err) => return Err(err.into()),
+		}
+		if pending.marker.is_none() {
+			pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
+			// No lock here: no marker either, as before.
+			#[cfg(not(unix))]
+			if pending.marker.is_none() {
+				let _ = fs::remove_file(pending.admin.join(ADD_IN_PROGRESS));
+			}
+		}
+		pending.guard = None;
 		pending.make_tree()?;
 		Ok(pending)
+	}
+
+	/// The note for the caller of an add that ran without the registration
+	/// lock, so that a kernel out of lock records is seen: `ENOLCK` also means
+	/// that ([`lock_registrations`]).
+	fn unlocked_note(&self) -> Option<String> {
+		#[cfg(unix)]
+		let why = "flock answered ENOLCK (no lock daemon on this filesystem, or the kernel is out \
+		           of lock records)";
+		#[cfg(not(unix))]
+		let why = "the filesystem refuses file locks";
+		self.unlocked.then(|| {
+			format!(
+				"the worktree registration was written without the repository's registration lock: \
+				 {why}"
+			)
+		})
+	}
+
+	/// Writes the registration's files into [`Self::admin`]: `locked` first,
+	/// as git's own add writes it, then `gitdir`, `commondir` and `HEAD`.
+	fn write_registration(&self) -> Result<()> {
+		fs::write(self.admin.join("locked"), &self.locked)?;
+		fs::write(
+			self.admin.join("gitdir"),
+			format!("{}\n", git_metadata_path(&self.path.join(".git"))),
+		)?;
+		fs::write(self.admin.join("commondir"), "../..\n")?;
+		fs::write(self.admin.join("HEAD"), format!("{}\n", self.head))?;
+		Ok(())
 	}
 
 	/// The marker's content for a tree directory marked `mark`.
@@ -3253,7 +3337,11 @@ impl PendingWorktree {
 impl Drop for PendingWorktree {
 	/// An add that returns before it finished removes what it made: the tree
 	/// (an empty directory again where one was) and the registration. The
-	/// marker is released last, so no reclaim can take the registration
+	/// registration is deleted under the repository's registration lock:
+	/// the one [`Self::begin`] still holds when it fails, else taken here
+	/// ([`lock_registrations`]). Where that lock cannot be had, the
+	/// registration stays, still locked, as an interrupted add leaves it.
+	/// The marker is released last, so no reclaim can take the registration
 	/// while it is still there.
 	fn drop(&mut self) {
 		if self.finished {
@@ -3271,7 +3359,14 @@ impl Drop for PendingWorktree {
 			let _ = fs::create_dir_all(&self.path);
 			let _ = restore_mode(&self.path, mode);
 		}
-		let _ = fs::remove_dir_all(&self.admin);
+		let registration = match self.guard.take() {
+			Some(held) => Ok(Some(held)),
+			None => lock_registrations(&self.common),
+		};
+		if registration.is_ok() {
+			let _ = fs::remove_dir_all(&self.admin);
+		}
+		drop(registration);
 		#[cfg(test)]
 		test_hooks::before_marker_release(&self.admin);
 		if let Some(marker) = self.marker.take() {
@@ -3472,6 +3567,245 @@ fn lock_marker(admin: &Path, record: &str) -> Result<Option<fs::File>> {
 fn release(marker: fs::File) {
 	let _ = marker.unlock();
 	drop(marker);
+}
+
+/// Holds the registration lock of the repository whose common dir is
+/// `common` (`omp_iso::worktree_registration`) for a step of an omp-vcs add.
+/// `None` where the filesystem has no locks at all (`flock` answers
+/// `ENOLCK`, as on an NFS mount without a lock daemon): an add there runs as
+/// git's does, without the lock, as it ran before the lock. Limit: `ENOLCK`
+/// has two meanings. Where the filesystem has no lock daemon (NFS) no step
+/// holds the lock (the rcopy backend refuses to start there). But the kernel
+/// also answers `ENOLCK` when it is out of lock records (flock(2)); then a
+/// holder can run, and its `git worktree add` can read this registration
+/// while it is written, or, for `Drop`, deleted. Any other failure to take
+/// the lock is an error.
+fn lock_registrations(
+	common: &Path,
+) -> io::Result<Option<omp_iso::worktree_registration::RegistrationGuard>> {
+	match omp_iso::worktree_registration::lock_worktree_registrations(common) {
+		Ok(guard) => Ok(Some(guard)),
+		Err(_) if filesystem_has_no_locks(common) => Ok(None),
+		Err(err) => Err(err),
+	}
+}
+
+/// Whether the filesystem of `common` refuses every lock: a lock of the
+/// registration lock file that does not wait fails with the error that
+/// says so ([`refuses_every_lock`]). A lock file that cannot be opened says
+/// nothing of the filesystem.
+fn filesystem_has_no_locks(common: &Path) -> bool {
+	fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(common.join(omp_iso::worktree_registration::LOCK_FILE))
+		.is_ok_and(|file| match file.try_lock() {
+			Err(fs::TryLockError::Error(err)) => refuses_every_lock(&err),
+			_ => false,
+		})
+}
+
+/// Whether `err`, from a lock that does not wait, says that the filesystem
+/// has no locks at all: `ENOLCK` on Unix (an NFS mount without a lock
+/// daemon), `ERROR_NOT_SUPPORTED` elsewhere. Any other error (`EIO`, a
+/// permission) says nothing of a holder, and the step fails.
+fn refuses_every_lock(err: &io::Error) -> bool {
+	#[cfg(unix)]
+	{
+		err.raw_os_error() == Some(libc::ENOLCK)
+	}
+	#[cfg(not(unix))]
+	{
+		err.kind() == io::ErrorKind::Unsupported
+	}
+}
+
+/// What `locked` holds while an add runs: the caller's reason, as `git
+/// worktree add --lock --reason <lock>` writes it, else git's
+/// `initializing`.
+fn lock_text(lock: Option<&str>) -> String {
+	match lock {
+		Some(reason) if !reason.is_empty() && !reason.ends_with('\n') => format!("{reason}\n"),
+		Some(reason) => reason.to_owned(),
+		None => LOCK_WHILE_ADDING.to_owned(),
+	}
+}
+
+/// Prefix of a registration an add writes beside `worktrees/` and then
+/// moves in whole ([`publish_registration`]).
+const STAGED_REGISTRATION: &str = "omp-adding-worktree-";
+
+/// The files an add writes into a staged registration.
+const STAGED_FILES: [&str; 4] = ["locked", "gitdir", "commondir", "HEAD"];
+
+/// How old a staged registration must be before an add takes it for one a
+/// killed add left where no process can be asked whether it still runs: a
+/// live add moves its own into `worktrees/` at once.
+#[cfg(not(unix))]
+const STALE_STAGED_REGISTRATION: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A name for a registration this process stages: [`STAGED_REGISTRATION`],
+/// then the pid, the time and a count, all digits, so the sweep can tell it
+/// from any other name ([`staging_process`]).
+fn staged_registration_name() -> String {
+	static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let stamp = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |since| since.as_nanos());
+	let count = STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	format!("{STAGED_REGISTRATION}{}-{stamp}-{count}", std::process::id())
+}
+
+/// The process that staged the registration `name` names, when `name` is
+/// one [`staged_registration_name`] gives.
+fn staging_process(name: &str) -> Option<u32> {
+	let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+	let mut fields = name.strip_prefix(STAGED_REGISTRATION)?.split('-');
+	let pid = fields.next().filter(|&field| digits(field))?;
+	let well_formed = fields.next().is_some_and(digits)
+		&& fields.next().is_some_and(digits)
+		&& fields.next().is_none();
+	if well_formed { pid.parse().ok() } else { None }
+}
+
+/// Removes the registrations adds staged in `common` and never moved into
+/// `worktrees/`: the add was killed between the two. Git never reads them.
+/// An entry goes only when its name is one [`staged_registration_name`]
+/// gives, it is a directory holding nothing but files an add stages
+/// ([`STAGED_FILES`] and its [`ADD_IN_PROGRESS`] marker), and the process
+/// that staged it has ended (on Unix, `kill` with signal 0 finds no such
+/// process; elsewhere the entry is over an hour old). Anything else stays;
+/// a failure is left for the next add.
+fn sweep_staged_registrations(common: &Path) {
+	let Ok(entries) = fs::read_dir(common) else {
+		return;
+	};
+	for entry in entries.filter_map(std::result::Result::ok) {
+		let Some(pid) = staging_process(&entry.file_name().to_string_lossy()) else {
+			continue;
+		};
+		let dir = entry.path();
+		let Ok(meta) = fs::symlink_metadata(&dir) else {
+			continue;
+		};
+		if !meta.is_dir() || !staging_has_ended(pid, &meta) {
+			continue;
+		}
+		let Ok(files) = fs::read_dir(&dir) else {
+			continue;
+		};
+		let staged: Option<Vec<PathBuf>> = files
+			.map(|file| {
+				let file = file.ok()?;
+				let name = file.file_name();
+				let name = name.to_str()?;
+				let known = STAGED_FILES.contains(&name) || name.starts_with(ADD_IN_PROGRESS);
+				(known && file.file_type().is_ok_and(|kind| kind.is_file())).then(|| file.path())
+			})
+			.collect();
+		if let Some(files) = staged {
+			for file in files {
+				let _ = fs::remove_file(file);
+			}
+			let _ = fs::remove_dir(&dir);
+		}
+	}
+}
+
+/// Whether the add that staged a registration in process `pid`, whose
+/// staging directory has the metadata `meta`, has ended: `kill` with no
+/// signal finds no such process. One that exists, or that this process may
+/// not signal, runs.
+#[cfg(unix)]
+fn staging_has_ended(pid: u32, _meta: &fs::Metadata) -> bool {
+	let Ok(pid) = libc::pid_t::try_from(pid) else {
+		return false;
+	};
+	if pid <= 0 {
+		return false;
+	}
+	// SAFETY: signal 0 sends nothing; it only checks that the process exists.
+	let status = unsafe { libc::kill(pid, 0) };
+	status == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Elsewhere no process is asked: a staging over an hour old is a dead
+/// add's.
+#[cfg(not(unix))]
+fn staging_has_ended(_pid: u32, meta: &fs::Metadata) -> bool {
+	meta
+		.modified()
+		.ok()
+		.and_then(|at| at.elapsed().ok())
+		.is_some_and(|age| age > STALE_STAGED_REGISTRATION)
+}
+
+/// Moves the registration written whole at `staged` into `worktrees/` of
+/// `common`, under a free name for the tree `path`, and returns where it
+/// went. The rename replaces nothing
+/// (`omp_iso::worktree_registration::rename_no_replace`): a name another
+/// registrar took since it was chosen fails it with `AlreadyExists`, and the
+/// next name is tried. A stock `git worktree prune` that leaves
+/// `worktrees/` empty removes the directory (git's
+/// `delete_worktrees_dir_if_empty`), so it is made again. Fails with
+/// `Unsupported`, having moved nothing, where no rename replaces nothing.
+fn publish_registration(common: &Path, path: &Path, staged: &Path) -> io::Result<PathBuf> {
+	let root = common.join("worktrees");
+	let mut remade = 0;
+	loop {
+		make_worktrees_dir(&root)?;
+		let admin = root.join(worktree_admin_name(common, path));
+		match omp_iso::worktree_registration::rename_no_replace(staged, &admin) {
+			Ok(()) => return Ok(admin),
+			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
+			Err(err) if err.kind() == io::ErrorKind::NotFound && staged.is_dir() && remade < 8 => {
+				remade += 1;
+			},
+			Err(err) => return Err(err),
+		}
+	}
+}
+
+/// Makes `worktrees/` in a common dir, which exists. One already there
+/// counts as made, even when a stock `git worktree prune` removes it at once
+/// (git's `delete_worktrees_dir_if_empty`): the rename or `mkdir` into it
+/// then fails with `NotFound`, and the caller makes it again.
+/// `fs::create_dir_all` fails instead: after its `mkdir` answers `EEXIST` it
+/// checks that the path is a directory, and returns that `EEXIST` when a
+/// prune removed it in between (2 of 3000 adds on the Ubuntu runner).
+fn make_worktrees_dir(root: &Path) -> io::Result<()> {
+	match fs::create_dir(root) {
+		Ok(()) => Ok(()),
+		Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+			#[cfg(test)]
+			test_hooks::worktrees_dir_seen(root);
+			Ok(())
+		},
+		Err(err) => Err(err),
+	}
+}
+
+/// Makes a registration directory for the tree `path` in `worktrees/` of
+/// `common` with `mkdir`, which takes no name another registrar holds, and
+/// returns it: the fallback of [`PendingWorktree::begin`] where no rename
+/// replaces nothing (a filesystem that refuses the flag, as NFS and CIFS
+/// do, or a system with no such rename). The limit, there only: a stock
+/// `git worktree prune` between this `mkdir` and the `locked` written next
+/// removes the registration, as it can during git's own add, and the add
+/// then fails with `NotFound`.
+fn make_registration_in_place(common: &Path, path: &Path) -> io::Result<PathBuf> {
+	let root = common.join("worktrees");
+	let mut remade = 0;
+	loop {
+		make_worktrees_dir(&root)?;
+		let admin = root.join(worktree_admin_name(common, path));
+		match fs::create_dir(&admin) {
+			Ok(()) => return Ok(admin),
+			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
+			Err(err) if err.kind() == io::ErrorKind::NotFound && remade < 8 => remade += 1,
+			Err(err) => return Err(err),
+		}
+	}
 }
 
 /// The tree a `worktrees/<id>` administration entry names: its `gitdir`
@@ -3687,8 +4021,24 @@ fn take_abandoned_add(
 			},
 		}
 		let note = reclaim_tree(common, admin, tree, made.as_ref(), head, &refuse)?;
-		// Moved while the marker is held, so no other add can take it first.
+		// Moved while the marker is held, so no other add can take it first,
+		// and under the repository's registration lock, so no omp `git
+		// worktree add` reads it as it goes.
+		let registration = omp_iso::worktree_registration::lock_worktree_registrations(common)
+			.map_err(|err| {
+				Error::backend(
+					"git worktree add",
+					format!(
+						"the registration {} of an interrupted worktree add of '{}' stays: {err}; what \
+						 that add left in '{}' is gone",
+						admin.display(),
+						tree.display(),
+						tree.display()
+					),
+				)
+			})?;
 		let moved = move_registration(common, admin)?;
+		drop(registration);
 		Ok(Some(Reclaimed { note, moved }))
 	}
 	#[cfg(not(unix))]
@@ -3918,12 +4268,51 @@ mod test_hooks {
 		static BEFORE_TREE_REMOVAL: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static AFTER_REGISTRATION_MOVED: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static BEFORE_ENTRY_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+		static REGISTRATION_DIR_MADE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+		static WORKTREES_DIR_SEEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		#[cfg(target_os = "linux")]
 		static UNLINK_ERROR: RefCell<Option<ErrnoHook>> = const { RefCell::new(None) };
 		#[cfg(target_os = "linux")]
 		static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 		#[cfg(target_os = "linux")]
 		static MOUNT_IDS: std::cell::Cell<MountIds> = const { std::cell::Cell::new(MountIds::Statx) };
+	}
+
+	/// Runs `hook` with the new registration's directory as soon as an add
+	/// on this thread has made it, before it writes `locked` there, until
+	/// [`clear`]: where git's own add, and an add that makes its
+	/// registration in place, leave a registration that `git worktree
+	/// prune` removes at once.
+	pub fn set_registration_dir_made(hook: impl FnMut(&Path) + 'static) {
+		REGISTRATION_DIR_MADE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+	}
+
+	pub fn registration_dir_made(dir: &Path) {
+		REGISTRATION_DIR_MADE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().as_mut() {
+				hook(dir);
+			}
+		});
+	}
+
+	/// Runs `hook` with `worktrees/` when an add on this thread found it
+	/// already there, until [`clear`].
+	pub fn set_worktrees_dir_seen(hook: impl FnMut(&Path) + 'static) {
+		WORKTREES_DIR_SEEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+	}
+
+	pub fn worktrees_dir_seen(dir: &Path) {
+		WORKTREES_DIR_SEEN.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().as_mut() {
+				hook(dir);
+			}
+		});
+	}
+
+	/// Makes an add on this thread find no rename that replaces nothing, as
+	/// on NFS or CIFS, until [`clear`].
+	pub fn set_exclusive_rename_unsupported() {
+		omp_iso::worktree_registration::test_hooks::set_exclusive_rename_unsupported(true);
 	}
 
 	/// Where the reclaim's walks on this thread take mount ids from.
@@ -4042,6 +4431,9 @@ mod test_hooks {
 		BEFORE_TREE_REMOVAL.with(|slot| *slot.borrow_mut() = None);
 		AFTER_REGISTRATION_MOVED.with(|slot| *slot.borrow_mut() = None);
 		BEFORE_ENTRY_OPEN.with(|slot| *slot.borrow_mut() = None);
+		REGISTRATION_DIR_MADE.with(|slot| *slot.borrow_mut() = None);
+		WORKTREES_DIR_SEEN.with(|slot| *slot.borrow_mut() = None);
+		omp_iso::worktree_registration::test_hooks::set_exclusive_rename_unsupported(false);
 		#[cfg(target_os = "linux")]
 		UNLINK_ERROR.with(|slot| *slot.borrow_mut() = None);
 		#[cfg(target_os = "linux")]
@@ -4132,6 +4524,10 @@ fn prune_empty_parents(
 	Ok(())
 }
 
+/// A name in `worktrees/` of `common` that no entry holds, for the tree
+/// `path`: its file name, with a number after it if that is taken. A
+/// dangling symlink there holds its name too, so that an exclusive `mkdir`
+/// or rename to it, which fails, is not tried again forever.
 fn worktree_admin_name(common: &Path, path: &Path) -> String {
 	let base = path
 		.file_name()
@@ -4140,7 +4536,7 @@ fn worktree_admin_name(common: &Path, path: &Path) -> String {
 		.unwrap_or("worktree");
 	let mut name = base.to_owned();
 	let mut n = 1;
-	while common.join("worktrees").join(&name).exists() {
+	while fs::symlink_metadata(common.join("worktrees").join(&name)).is_ok() {
 		name = format!("{base}{n}");
 		n += 1;
 	}
@@ -5721,6 +6117,223 @@ mod tests {
 			vec![false],
 			"the marker was released while the registration was still there"
 		);
+	}
+
+	/// Asserts that the registration the linked worktree `tree` names is
+	/// whole and that git can use it: `gitdir`, `commondir` and `HEAD` there
+	/// and not empty, and `git status` in the tree succeeds.
+	fn assert_registration_whole(tree: &Path) {
+		let pointer = fs::read_to_string(tree.join(".git")).unwrap();
+		let admin = PathBuf::from(pointer.trim_end().strip_prefix("gitdir: ").unwrap());
+		for file in ["gitdir", "commondir", "HEAD"] {
+			let text = fs::read_to_string(admin.join(file))
+				.unwrap_or_else(|err| panic!("{}: {err}", admin.join(file).display()));
+			assert!(!text.trim().is_empty(), "the registration's {file} is empty");
+		}
+		git(tree, &["status", "--porcelain"]);
+	}
+
+	/// The add options of a plain detached add with no clone.
+	fn plain_add() -> WorktreeAddOptions {
+		WorktreeAddOptions {
+			detach:       true,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+			lock:         None,
+		}
+	}
+
+	/// Stock `git worktree prune` removes at once a registration that has
+	/// neither `locked` nor `gitdir` (git 2.54 and later start one in the
+	/// background after a commit). The seam runs one where the add has made
+	/// its registration's directory and not yet written `locked`, where
+	/// git's own add, and one that makes its registration in place, would
+	/// lose it. The add still finishes with its registration whole. The dead
+	/// registration the prune removes there shows that it ran.
+	#[test]
+	fn a_git_prune_where_the_add_made_its_registration_dir_takes_nothing() {
+		let (temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let common = repo.info().common_dir.clone();
+		let dead = trees.path().join("dead");
+		git(temp.path(), &["worktree", "add", "-q", "--detach", dead.to_str().unwrap(), "HEAD"]);
+		fs::remove_dir_all(&dead).unwrap();
+		let dead_registration = common.join("worktrees").join("dead");
+		assert!(dead_registration.is_dir());
+		let root = temp.path().to_path_buf();
+		let pruned = std::rc::Rc::new(std::cell::Cell::new(0));
+		let count = std::rc::Rc::clone(&pruned);
+		test_hooks::set_registration_dir_made(move |_| {
+			git(&root, &["worktree", "prune"]);
+			count.set(count.get() + 1);
+		});
+		let tree = trees.path().join("wt");
+		let added = repo.worktree_add(&tree, "HEAD", plain_add());
+		test_hooks::clear();
+		assert_eq!(pruned.get(), 1, "the seam ran no prune");
+		assert!(!dead_registration.exists(), "control: the prune at the seam removed nothing");
+		added.expect("the add, with a git worktree prune where it made its registration dir");
+		assert_registration_whole(&tree);
+	}
+
+	/// Stock `git worktree prune` removes an empty `worktrees/` (git's
+	/// `delete_worktrees_dir_if_empty`). The seam removes it right after the
+	/// add found it there, where `fs::create_dir_all` answers `EEXIST`; the
+	/// add makes it again and finishes with its registration whole.
+	#[test]
+	fn a_prune_that_removes_worktrees_after_the_add_found_it_takes_nothing() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let common = repo.info().common_dir.clone();
+		fs::create_dir_all(common.join("worktrees")).unwrap();
+		let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+		let count = std::rc::Rc::clone(&seen);
+		test_hooks::set_worktrees_dir_seen(move |root| {
+			if count.get() == 0 {
+				fs::remove_dir(root).unwrap();
+			}
+			count.set(count.get() + 1);
+		});
+		let tree = trees.path().join("wt");
+		let added = repo.worktree_add(&tree, "HEAD", plain_add());
+		test_hooks::clear();
+		assert!(seen.get() >= 1, "control: the add never found worktrees/ there");
+		added.expect("the add, with worktrees/ removed after it found it");
+		assert_registration_whole(&tree);
+	}
+
+	/// Where no rename replaces nothing (NFS, CIFS), the add makes its
+	/// registration in place and locks it at once, as git's own add does,
+	/// and leaves no staging behind.
+	#[test]
+	fn an_add_without_an_exclusive_rename_makes_its_registration_in_place() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let common = repo.info().common_dir.clone();
+		let tree = trees.path().join("wt");
+		test_hooks::set_exclusive_rename_unsupported();
+		let added = repo.worktree_add(&tree, "HEAD", plain_add());
+		test_hooks::clear();
+		added.unwrap();
+		assert_registration_whole(&tree);
+		let staged: Vec<_> = fs::read_dir(&common)
+			.unwrap()
+			.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+			.filter(|name| name.starts_with(STAGED_REGISTRATION))
+			.collect();
+		assert!(staged.is_empty(), "{staged:?}");
+	}
+
+	/// An add removes the staging an add killed before it moved it into
+	/// `worktrees/` left, and nothing else: not a live add's, not one
+	/// holding a file no add stages, not one no add named.
+	#[cfg(unix)]
+	#[test]
+	fn an_add_removes_only_the_staging_a_dead_add_left() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let mut ended = Command::new("true").spawn().unwrap();
+		let ended_pid = ended.id();
+		ended.wait().unwrap();
+		let staging = |name: String, files: &[&str]| {
+			let dir = common.join(name);
+			fs::create_dir(&dir).unwrap();
+			for file in files {
+				fs::write(dir.join(file), "x\n").unwrap();
+			}
+			dir
+		};
+		let dead = staging(format!("{STAGED_REGISTRATION}{ended_pid}-1-0"), &STAGED_FILES);
+		let live = staging(format!("{STAGED_REGISTRATION}{}-1-0", std::process::id()), &["locked"]);
+		let foreign = staging(format!("{STAGED_REGISTRATION}{ended_pid}-2-0"), &["locked", "notes"]);
+		let unnamed = staging(format!("{STAGED_REGISTRATION}backup"), &["locked"]);
+		let trees = tempfile::tempdir().unwrap();
+		repo
+			.worktree_add(&trees.path().join("wt"), "HEAD", plain_add())
+			.unwrap();
+		assert!(!dead.exists(), "a dead add's staging stayed");
+		for kept in [&live, &foreign, &unnamed] {
+			assert!(kept.is_dir(), "{} was removed", kept.display());
+		}
+	}
+
+	/// The registration lock is not reentrant, and a failing `begin` drops
+	/// its pending worktree while it holds it: the pending worktree's `Drop`
+	/// removes the staging under that guard and returns, and the lock is
+	/// free afterwards. A `Drop` that waited for the lock again would never
+	/// return, and nextest's bound would name this test.
+	#[test]
+	fn a_begin_that_fails_under_the_registration_lock_returns_and_lets_it_go() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		fs::write(common.join("worktrees"), "not a directory\n").unwrap();
+		let trees = tempfile::tempdir().unwrap();
+		let head = git(repo.root(), &["rev-parse", "HEAD"]);
+		let begun = PendingWorktree::begin(&trees.path().join("wt"), &common, &head, None);
+		assert!(begun.is_err(), "begin made a registration in a `worktrees` that is a file");
+		drop(omp_iso::worktree_registration::lock_worktree_registrations(&common).unwrap());
+		let staged: Vec<_> = fs::read_dir(&common)
+			.unwrap()
+			.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+			.filter(|name| name.starts_with(STAGED_REGISTRATION))
+			.collect();
+		assert!(staged.is_empty(), "{staged:?}");
+	}
+
+	/// A failed add's `Drop` deletes its registration under the registration
+	/// lock: while another step holds it, the registration stays.
+	#[test]
+	fn drop_deletes_the_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let trees = tempfile::tempdir().unwrap();
+		let head = git(repo.root(), &["rev-parse", "HEAD"]);
+		let pending = PendingWorktree::begin(&trees.path().join("wt"), &common, &head, None).unwrap();
+		let admin = pending.admin.clone();
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || drop(pending),
+			|| {
+				assert!(
+					admin.join("gitdir").is_file(),
+					"Drop deleted the registration under a held lock"
+				);
+			},
+		);
+		assert_eq!(registrations(&common), Vec::<String>::new(), "Drop left the registration");
+	}
+
+	/// The reclaim of an abandoned add takes its registration out of
+	/// `worktrees/` under the registration lock: while another step holds
+	/// it, the registration stays.
+	#[cfg(unix)]
+	#[test]
+	fn reclaim_takes_the_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let admin = abandoned_add(&repo, &tree, None);
+		fs::remove_dir_all(&tree).unwrap();
+		let root = repo.root().to_path_buf();
+		let waiting_admin = admin.clone();
+		while_waiting_for_the_registration_lock(
+			&common,
+			move || {
+				let notes = GitRepo::require(&root)
+					.unwrap()
+					.worktree_reclaim_abandoned(&tree)
+					.unwrap();
+				assert_eq!(notes.len(), 1, "{notes:?}");
+			},
+			|| {
+				assert!(
+					waiting_admin.join("gitdir").is_file(),
+					"the reclaim took the registration under a held lock"
+				);
+			},
+		);
+		assert!(!admin.exists(), "the reclaim left the registration");
 	}
 
 	/// git only warns when it cannot remove its lock at the end of an add;
@@ -7429,9 +8042,10 @@ mod tests {
 		use std::os::unix::fs::PermissionsExt;
 		let temp = tempfile::tempdir().unwrap();
 		let linked = temp.path().join("linked");
-		let pending =
-			PendingWorktree::begin(&linked, &temp.path().join("common"), "ref: refs/heads/main", None)
-				.unwrap();
+		// The registration lock lives in the common dir, which must exist.
+		let common = temp.path().join("common");
+		fs::create_dir(&common).unwrap();
+		let pending = PendingWorktree::begin(&linked, &common, "ref: refs/heads/main", None).unwrap();
 		let nested = linked.join("cache/nested");
 		fs::create_dir_all(&nested).unwrap();
 		fs::write(nested.join("data"), "generated\n").unwrap();

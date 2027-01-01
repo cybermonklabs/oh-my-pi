@@ -66,6 +66,7 @@ fn no_flock_child() {
 			lock: None,
 		})
 		.unwrap_or_else(|err| panic!("ADD FAILED: {err}"));
+	eprintln!("ADD NOTES {:?}", result.notes);
 	eprintln!("ADD OK cloned_with={:?} clone_error={:?}", result.cloned_with, result.clone_error);
 }
 
@@ -125,6 +126,10 @@ fn an_add_succeeds_where_the_filesystem_refuses_flock() {
 		assert!(
 			output.status.success() && stderr.contains("ADD OK"),
 			"{clone}: the add failed without flock:\n{stderr}"
+		);
+		assert!(
+			stderr.contains("written without the repository's registration lock"),
+			"{clone}: the add gave no note that it ran without the lock:\n{stderr}"
 		);
 		assert_eq!(fs::read_to_string(target.join("a.txt")).unwrap(), "tracked\n", "{clone}");
 		let admin = fs::read_dir(source.join(".git/worktrees"))
