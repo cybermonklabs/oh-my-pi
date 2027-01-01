@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -58,7 +59,11 @@ describe("AgentSession triggerTurn aside", () => {
 	 * `onSessionStop` runs while the finished run still holds the session: after the loop's last aside poll, before it settles.
 	 * `responses` answer the first model requests; later ones answer "Acknowledged.".
 	 */
-	async function createHarness(onSessionStop?: () => Promise<void>, responses?: MockResponse[]): Promise<Harness> {
+	async function createHarness(
+		onSessionStop?: () => Promise<void>,
+		responses?: MockResponse[],
+		extend?: ExtensionFactory,
+	): Promise<Harness> {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const mock = createMockModel({
 			provider: "openai",
@@ -80,13 +85,16 @@ describe("AgentSession triggerTurn aside", () => {
 		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		let extensionRunner: ExtensionRunner | undefined;
-		if (onSessionStop) {
+		if (onSessionStop || extend) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
-					pi.on("session_stop", async () => {
-						await onSessionStop();
-					});
+					if (onSessionStop) {
+						pi.on("session_stop", async () => {
+							await onSessionStop();
+						});
+					}
+					extend?.(pi);
 				},
 				tempDir.path(),
 				new EventBus(),
@@ -393,9 +401,11 @@ describe("AgentSession triggerTurn aside", () => {
 			// The held peer message waits for a turn of its own; the aside that rode its wake folds.
 			expect(mock.calls).toHaveLength(1);
 			expect(persisted(session, "PASSIVE_BEHIND_PEER")).toBe(true);
+			expect(session.hasPendingMessages).toBe(true);
 
 			releaseHold();
 			await settle(session);
+			expect(session.hasPendingMessages).toBe(false);
 			expect(mock.calls).toHaveLength(2);
 			expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("HOLD_PEER_NOTE");
 		} finally {
@@ -1669,6 +1679,108 @@ describe("AgentSession triggerTurn aside", () => {
 		// The interrupted loop pauses for the new aside, whose turn closes the run.
 		expect(requestsContaining(mock, "CARD_DURING_ABORT")).toBe(1);
 		expect(runEvents).toEqual(["pause", "end"]);
+	});
+
+	it("tells extensions that the run an Esc stopped has ended before the turn of an aside that waited in it starts", async () => {
+		const told: string[] = [];
+		const { session, mock, runEvents } = await createHarness(undefined, undefined, pi => {
+			pi.on("agent_start", () => {
+				told.push("start");
+			});
+			pi.on("agent_end", event => {
+				told.push(event.willContinue ? "end, goes on" : "end");
+			});
+		});
+		const streamReached = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		mock.push(async () => {
+			streamReached.resolve();
+			await releaseStream.promise;
+			return { content: ["Interrupted."] };
+		});
+		const run = session.prompt("LIVE_RUN");
+		await streamReached.promise;
+		await session.sendCustomMessage(card("CARD_IN_RUN"), { deliverAs: "aside", triggerTurn: true });
+		expect(session.hasPendingMessages).toBe(true);
+
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+		releaseStream.resolve();
+		await aborted;
+		await run;
+		await setImmediate();
+
+		// The card waits out the idle delivery window: no turn runs, and one is owed.
+		expect(session.isStreaming).toBe(false);
+		expect(told).toEqual(["start", "end"]);
+		expect(session.hasPendingMessages).toBe(true);
+		expect(session.queuedMessageCount).toBe(0);
+
+		await settle(session);
+		expect(told).toEqual(["start", "end", "start", "end"]);
+		expect(session.hasPendingMessages).toBe(false);
+		expect(requestsContaining(mock, "CARD_IN_RUN")).toBe(1);
+		expect(runEvents).toEqual(["pause", "end"]);
+	});
+
+	it("has nothing pending at the end of a run an Esc stopped when what waited in it gets no turn", async () => {
+		const ends: Array<{ goesOn: boolean; pending: boolean }> = [];
+		let live: AgentSession | undefined;
+		const { session, mock } = await createHarness(undefined, undefined, pi => {
+			pi.on("agent_end", event => {
+				ends.push({ goesOn: event.willContinue === true, pending: live?.hasPendingMessages === true });
+			});
+		});
+		live = session;
+		const streamReached = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		mock.push(async () => {
+			streamReached.resolve();
+			await releaseStream.promise;
+			return { content: ["Interrupted."] };
+		});
+		const run = session.prompt("LIVE_RUN");
+		await streamReached.promise;
+		await session.sendCustomMessage(card("PASSIVE_IN_RUN"), { deliverAs: "aside" });
+
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+		releaseStream.resolve();
+		await aborted;
+		await run;
+		await settle(session);
+
+		expect(ends).toEqual([{ goesOn: false, pending: false }]);
+		expect(session.hasPendingMessages).toBe(false);
+		expect(session.isRunActive).toBe(false);
+		expect(persisted(session, "PASSIVE_IN_RUN")).toBe(true);
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("counts a peer's message to an idle session as pending until its turn has it", async () => {
+		const { session, mock } = await createHarness();
+		const streamReached = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		mock.push(async () => {
+			streamReached.resolve();
+			await releaseStream.promise;
+			return { content: ["Woken."] };
+		});
+
+		await session.deliverIrcMessage({
+			id: "peer-at-idle",
+			from: "Peer",
+			to: "Main",
+			body: "AT_IDLE",
+			ts: Date.now(),
+		});
+		expect(session.isStreaming).toBe(false);
+		expect(session.hasPendingMessages).toBe(true);
+
+		await streamReached.promise;
+		expect(session.isStreaming).toBe(true);
+		expect(session.hasPendingMessages).toBe(false);
+		releaseStream.resolve();
+		await settle(session);
+		expect(requestsContaining(mock, "AT_IDLE")).toBe(1);
 	});
 
 	it("keeps an interrupted run open for an ordinary peer queued while drains are paused", async () => {

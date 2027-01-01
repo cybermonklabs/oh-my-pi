@@ -1095,7 +1095,10 @@ export interface ExtensionContext {
 	isIdle(): boolean;
 	/** Abort the current agent operation */
 	abort(): void;
-	/** Whether there are queued messages waiting */
+	/**
+	 * Whether a message still waits for its turn: a queued steer or follow-up, or an aside, another agent's message
+	 * or a background result. While the session is idle, one that waits starts a turn by itself.
+	 */
 	hasPendingMessages(): boolean;
 	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
 	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;

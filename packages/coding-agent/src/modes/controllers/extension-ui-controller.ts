@@ -431,7 +431,7 @@ export class ExtensionUiController {
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
-			hasPendingMessages: () => session.queuedMessageCount > 0,
+			hasPendingMessages: () => session.hasPendingMessages,
 			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
