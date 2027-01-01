@@ -1,10 +1,9 @@
 /**
  * Opening a SQL session by path with `throwIfMissing` (as `--resume <path>`,
- * export and share do) reads a transcript under the 8 MiB streaming threshold
- * twice: once whole, then once more in chunks to check that nothing changed
- * in between. Another process that holds the session may rewrite it while the
- * second read runs. The open must then read the transcript again and come up
- * with one whole body (the old or the new), never fail with the read race.
+ * export and share do) probes the transcript's header, then reads the
+ * transcript whole. Another process that holds the session may rewrite it
+ * between the two reads. The open must then come up with one whole body (the
+ * old or the new), never fail with the read race.
  * Each case runs against SQLite always and against PostgreSQL when
  * `OMP_TEST_SQL_POSTGRES_URL` names a database.
  */
@@ -35,7 +34,7 @@ function sessionFile(db: LeaseDb): string {
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SessionManager.open of a SQL session another process rewrites (${adapter})`, () => {
-		it("opens one whole body when the holder rewrites the transcript after the first chunk of the open's re-read", async () => {
+		it("opens one whole body when the holder rewrites the transcript after the open's first read of it", async () => {
 			// If this regresses, `omp --resume <path>` (and export, share) of a session another process is
 			// compacting fails with "was replaced or removed while it was read; read it again" instead of opening.
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -49,16 +48,24 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const reader = await db.open({ lease: STILL });
 			await reader.refresh();
 			const readChunks = reader.readChunks.bind(reader);
+			const readStoredSlices = reader.readStoredSlices.bind(reader);
 			let raced = false;
-			// The holder's full rewrite lands right after the first chunk of bytes any read of the transcript took.
+			const race = async (): Promise<void> => {
+				if (raced) return;
+				raced = true;
+				await holder.writeLinesAtomic(file, body("b"), { expectedSize: holder.statSync(file).size });
+				await holder.drain();
+			};
+			spyOn(reader, "readStoredSlices").mockImplementation(async (...args: Parameters<typeof readStoredSlices>) => {
+				const slices = await readStoredSlices(...args);
+				await race();
+				return slices;
+			});
 			spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 				(async function* () {
 					for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
 						yield chunk;
-						if (raced || !(chunk instanceof Uint8Array)) continue;
-						raced = true;
-						await holder.writeLinesAtomic(file, body("b"), { expectedSize: holder.statSync(file).size });
-						await holder.drain();
+						if (chunk instanceof Uint8Array) await race();
 					}
 				})(),
 			);

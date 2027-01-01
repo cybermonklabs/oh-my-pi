@@ -188,6 +188,7 @@ import {
 	inspectSessionRestoreState,
 	isArchivedSessionPath,
 	type RestoredSession,
+	readRestoreSessionId,
 	restoreArchivedSession,
 	recordSessionRestoreMove,
 	recordSessionRestoreRewrite,
@@ -7286,9 +7287,10 @@ export class SessionManager {
 		const paired = archivedSessionPathForLive(requestedFile);
 		const inspectionFailure = (error: unknown) =>
 			SessionManager.#recoveryError("Cannot inspect local archive recovery state", requestedFile, paired, error);
+		const restoreId = readRestoreSessionId(requestedFile);
 		let archiveFile: string | undefined;
 		try {
-			archiveFile = await archiveForSessionRestore(requestedFile);
+			archiveFile = await archiveForSessionRestore(requestedFile, restoreId);
 		} catch (error) {
 			const inspection = await inspectSessionRestoreState(requestedFile).catch(() => {
 				throw inspectionFailure(error);
@@ -7305,7 +7307,7 @@ export class SessionManager {
 		if (!paired && archiveFile === undefined) return { kind: "none" };
 		let incomplete = archiveFile !== undefined;
 		if (!incomplete) {
-			const inspection = await inspectSessionRestoreState(requestedFile).catch(error => {
+			const inspection = await inspectSessionRestoreState(requestedFile, undefined, restoreId).catch(error => {
 				throw inspectionFailure(error);
 			});
 			if (inspection.state === "unknown") {
@@ -7620,6 +7622,18 @@ export class SessionManager {
 					this.#lacksEntries()
 				) {
 					throw this.#diskFailure ?? new SessionStillWrittenError();
+				}
+				// A fail-closed open reads its transcript once, after its probe yields. A file the store no longer holds
+				// is not adopted: the stat throws ENOENT, and nothing is stored at the path. On the file store that is a
+				// transcript deleted since the read; a key-indexed store answers from its own index. The stat is
+				// synchronous, so nothing runs between it and the adoption below. A refreshing store read its current
+				// row above. An archive recovery reports a file gone here as it reports one its load found missing.
+				if (options?.throwIfMissing && !refreshWithRead && !staysLive && !movedOff && !readAgain) {
+					try {
+						this.#storage.statSync(resolvedSessionFile);
+					} catch (error) {
+						throw SessionManager.#recoveryLoadError(requestedFile, recovery, error);
+					}
 				}
 			} catch (error) {
 				loaded.coldStore?.close();
@@ -13426,11 +13440,11 @@ export class SessionManager {
 		// the file again, fresh, with the content snapshot that proves its archive lineage. Redis reads the header,
 		// transcript and point metadata together at #setSessionFile's fresh-read stage: the constructor below only
 		// records the provisional workspace and makes its flat directory, and `opened` then selects the final
-		// workspace from the header actually loaded. Other stores retain the earlier probe and snapshot check: a
-		// streamed transcript yields only its header here (its first 4 KiB); its entries are read below.
+		// workspace from the header actually loaded. Other stores probe here: a fail-closed open and a streamed transcript
+		// yield only the header (its first 4 KiB), and their entries are read below; any other open keeps the probe's load.
 		let probed: { header: SessionHeader | undefined; loaded: SessionLoadResult | undefined };
 		if (recovery.kind !== "none") {
-			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true }).catch(error => {
+			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true, headOnly: true }).catch(error => {
 				throw SessionManager.#recoveryLoadError(key, recovery, error);
 			});
 			if (probed.loaded) {
@@ -13445,6 +13459,7 @@ export class SessionManager {
 			probed = await probeSessionFile(key, storage, {
 				throwIfMissing: options?.throwIfMissing,
 				digest: options?.throwIfMissing,
+				headOnly: options?.throwIfMissing,
 			});
 		}
 		const probedCwd = probed.header?.cwd;
@@ -13468,13 +13483,15 @@ export class SessionManager {
 			manager.#launchSessionDir = options?.launchSessionDir ? path.resolve(options.launchSessionDir) : "";
 		}
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		// Fail-closed callers yield while probing the recorded cwd. Before
+		// A fail-closed probe parses the transcript only when its head alone holds
+		// no valid header, and yields while probing the recorded cwd. Before
 		// adoption, fingerprint the current stored bytes and title, and parse
 		// again only if they differ from the snapshot parsed above. A deleted,
 		// truncated, or replaced transcript, or one whose stored header changed
 		// under a title slot that shows the same display bytes, then still fails
-		// closed, and a stable session is read once more but parsed only once. A
-		// streamed transcript was not parsed above: it streams in after the probe.
+		// closed. A transcript whose head the probe read alone was not parsed
+		// above: it is read once, after the probe, and #setSessionFile refuses
+		// it if it is gone by adoption.
 		// Recovery never reuses the probe, with or without `throwIfMissing`.
 		const preloaded =
 			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, loadPath, probed.loaded))
@@ -13758,13 +13775,14 @@ export class SessionManager {
 		/** The copy of `picked` to resume, or undefined while another omp process writes it. */
 		const resumableCopy = async (picked: string): Promise<string | undefined> => {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(picked) === path.resolve(breadcrumb.sessionFile);
+			const selected = !fromBreadcrumb && picked === recentSelection?.path ? recentSelection : undefined;
 			const continuation = fromBreadcrumb
 				? await findNewestSessionContinuation(picked, storage)
-				: picked === recentSelection?.path
-					? recentSelection.continuation
+				: selected
+					? selected.continuation
 					: await findRecentSessionContinuation(picked, storage);
 			const resumable = continuation?.session.path ?? picked;
-			if (storage.isSessionOwnedElsewhere?.(resumable)) {
+			if (storage.isSessionOwnedElsewhere?.(resumable, continuation?.session.id ?? selected?.id)) {
 				logger.debug("Not continuing a session another omp process writes", { sessionFile: resumable });
 				return undefined;
 			}

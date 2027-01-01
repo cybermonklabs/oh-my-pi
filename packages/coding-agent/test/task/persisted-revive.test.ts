@@ -1784,27 +1784,72 @@ describe("fail-closed revival", () => {
 		return { sessionFile, revive: () => reviver(ref) };
 	}
 
-	// Fail closed without minting: the missing path stays missing. The snapshot-read case deletes the
-	// file inside open's own (single-shot) read, so only the publish-time re-read observes it.
+	// Fail closed without minting: the missing path stays missing. The header-probe case deletes the file
+	// inside open's header probe, before the probe yields, so only open's one read of the transcript
+	// observes it. The snapshot-read case deletes it inside that read, so only the check at adoption
+	// observes it. The settle case deletes it after that read, while open still awaits the entry of the
+	// cwd its read found, so a check made right after the read cannot observe it. Each hooked case also
+	// checks that its hook ran.
 	it.each([
-		{ name: "between the peek and the locked open", inSnapshotRead: false },
-		{ name: "between open's snapshot read and its adoption", inSnapshotRead: true },
-	])("refuses a transcript deleted $name", async ({ inSnapshotRead }) => {
+		{ name: "between the peek and the locked open", during: "none" },
+		{ name: "between open's header probe and its read", during: "head" },
+		{ name: "between open's snapshot read and its adoption", during: "read" },
+		{ name: "after open's read, while open settles before its adoption", during: "settle" },
+	] as const)("refuses a transcript deleted $name", async ({ during }) => {
 		const { sessionFile, revive } = await peeked();
 		const originalReadText = FileSessionStorage.prototype.readText;
-		if (!inSnapshotRead) await fs.promises.rm(sessionFile);
-		else {
+		const originalReadTextSlices = FileSessionStorage.prototype.readTextSlices;
+		let deleted = false;
+		if (during === "none") {
+			await fs.promises.rm(sessionFile);
+			deleted = true;
+		} else if (during === "head") {
+			vi.spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementationOnce(async function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["readTextSlices"]>
+			) {
+				const slices = await originalReadTextSlices.apply(this, args);
+				await fs.promises.rm(args[0]);
+				deleted = true;
+				return slices;
+			});
+		} else if (during === "read") {
 			vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
 				this: FileSessionStorage,
 				p: string,
 			) {
 				const text = await originalReadText.call(this, p);
 				await fs.promises.rm(p);
+				deleted = true;
 				return text;
+			});
+		} else {
+			// Another writer replaces the transcript inside open's header probe with one that records another
+			// cwd, so after its read open awaits whether that cwd can be entered; the transcript goes then.
+			const movedCwd = makeTempDir();
+			const originalAccess = fs.promises.access;
+			vi.spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementationOnce(async function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["readTextSlices"]>
+			) {
+				const slices = await originalReadTextSlices.apply(this, args);
+				const lines = (await fs.promises.readFile(args[0], "utf8")).split("\n");
+				const header = lines.findIndex(line => line.startsWith('{"type":"session"'));
+				lines[header] = JSON.stringify({ ...JSON.parse(lines[header] ?? ""), cwd: movedCwd });
+				await fs.promises.writeFile(args[0], lines.join("\n"));
+				return slices;
+			});
+			vi.spyOn(fs.promises, "access").mockImplementation(async (file, mode) => {
+				if (!deleted && String(file) === movedCwd) {
+					await fs.promises.rm(sessionFile);
+					deleted = true;
+				}
+				return originalAccess(file, mode);
 			});
 		}
 
 		await expect(revive()).rejects.toThrow(/ENOENT/);
+		expect(deleted).toBe(true);
 		expect(await Bun.file(sessionFile).exists()).toBe(false);
 	});
 
