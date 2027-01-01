@@ -49,6 +49,7 @@ import { type BuiltSkillPromptMessage, loadSkillPrompt } from "../../extensibili
 import { sendOperatorMessage } from "../../registry/agent-chat";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { AgentRegistry } from "../../registry/agent-registry";
+import { ModelClientShutdownError, sessionEndFailures } from "../../registry/session-close";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -2370,8 +2371,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * or the client never learns the failure (review 3983906393). The durability
 	 * loss is mirrored on stderr and the exit code is nonzero. An
 	 * `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved ends the same
-	 * way, exit 1, its own stop line on stderr naming the reason. A dispose
-	 * rejection with no latched store failure still surfaces to the caller.
+	 * way, exit 1, its own stop line on stderr naming the reason. A model client
+	 * that failed to shut down did so after the transcript closed: it is
+	 * reported in a `notice` frame and on stderr, and the exit goes on as
+	 * without it. A dispose that failed at several steps rejects with one
+	 * AggregateError of them, so each is looked for inside it. A dispose
+	 * rejection that holds any other failure still surfaces to the caller.
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
@@ -2390,24 +2395,37 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// process.exit() cannot await the host's registered exit callback.
 			await disposeLocalMcpHost();
 		} catch (error) {
-			if (error instanceof SessionExclusiveStopError) {
-				await disposeLocalMcpHost();
+			// The latch holds the latest failure, which may not be the one the observer first heard.
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			const failures = sessionEndFailures(error);
+			const known = failures.every(
+				failure =>
+					failure instanceof ModelClientShutdownError ||
+					failure instanceof SessionExclusiveStopError ||
+					(latched !== undefined && failure === latched),
+			);
+			if (failures.length === 0 || !known) throw error;
+			for (const failure of failures) {
+				if (!(failure instanceof ModelClientShutdownError)) continue;
+				output({ type: "notice", level: "warning", message: failure.message, source: "model-client-shutdown" });
+				process.stderr.write(`${failure.message}\n`);
+			}
+			await disposeLocalMcpHost();
+			if (failures.some(failure => failure instanceof SessionExclusiveStopError)) {
 				await outputWriter.close();
 				return postmortem.exitAfterCleanup(1);
 			}
-			// The latch holds the latest failure, which may not be the one the observer first heard.
-			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
-			await disposeLocalMcpHost();
-			// The notice frame this failure queued must reach the client before the
-			// process ends (review 3983906393).
-			await outputWriter.close();
-			try {
-				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(latched.message));
-			} catch {
-				// A mirror that cannot be written must not cost the exit code.
+			if (latched && failures.includes(latched)) {
+				// The notice frame this failure queued must reach the client before the
+				// process ends (review 3983906393).
+				await outputWriter.close();
+				try {
+					await writeStderrLineFlushed(formatPersistenceDurabilityFailure(latched.message));
+				} catch {
+					// A mirror that cannot be written must not cost the exit code.
+				}
+				return postmortem.exitAfterCleanup(1);
 			}
-			return postmortem.exitAfterCleanup(1);
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.

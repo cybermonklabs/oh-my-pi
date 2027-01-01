@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { toError } from "../src/type-guards";
+import { findErrors, safeErrorMessage, toError } from "../src/type-guards";
 
 function expectFallback(error: Error | undefined, input: unknown, errorConstructor: ErrorConstructor) {
 	let message: string | undefined;
@@ -155,5 +155,91 @@ describe("toError", () => {
 		const result = toError(error);
 		expect(result).toBe(error);
 		expect(result.name).toBe("AbortError");
+	});
+});
+
+/** An Error whose `message` getter throws. */
+function unreadableError(): Error {
+	const error = new Error();
+	Object.defineProperty(error, "message", {
+		get() {
+			throw new Error("reading the message failed");
+		},
+	});
+	return error;
+}
+
+describe("safeErrorMessage", () => {
+	it("reads an Error's message and a thrown value's text", () => {
+		expect(safeErrorMessage(new Error("failure"))).toBe("failure");
+		expect(safeErrorMessage("plain text")).toBe("plain text");
+	});
+
+	it("does not throw when reading the message throws", () => {
+		expect(safeErrorMessage(unreadableError())).toBe("(the error's message could not be read)");
+	});
+});
+
+describe("findErrors", () => {
+	class Wanted extends Error {}
+	const isWanted = (candidate: unknown) => candidate instanceof Wanted;
+
+	it("finds the error itself", () => {
+		const wanted = new Wanted("itself");
+		expect(findErrors(wanted, isWanted)).toEqual([wanted]);
+	});
+
+	it("finds errors inside AggregateErrors at any depth, in order", () => {
+		const first = new Wanted("first");
+		const second = new Wanted("second");
+		const error = new AggregateError([new Error("other"), first, new AggregateError([second], "inner")], "outer");
+		const found = findErrors(error, isWanted);
+		expect(found).toHaveLength(2);
+		expect(found[0]).toBe(first);
+		expect(found[1]).toBe(second);
+	});
+
+	it("finds an error in a cause chain, and in an AggregateError's cause after its errors", () => {
+		const deep = new Wanted("deep");
+		const chained = new Error("outer", { cause: new Error("middle", { cause: deep }) });
+		expect(findErrors(chained, isWanted)).toEqual([deep]);
+		const inErrors = new Wanted("in errors");
+		const inCause = new Wanted("in cause");
+		const found = findErrors(new AggregateError([inErrors], "both", { cause: inCause }), isWanted);
+		expect(found).toHaveLength(2);
+		expect(found[0]).toBe(inErrors);
+		expect(found[1]).toBe(inCause);
+	});
+
+	it("does not search inside a match", () => {
+		const outer = new Wanted("outer", { cause: new Wanted("inner") });
+		expect(findErrors(outer, isWanted)).toEqual([outer]);
+	});
+
+	it("finds nothing in an error that holds no match", () => {
+		expect(findErrors(new AggregateError([new Error("a")], "b", { cause: "c" }), isWanted)).toEqual([]);
+		expect(findErrors(undefined, isWanted)).toEqual([]);
+	});
+
+	it("ends on a cycle, and does not throw on unreadable values or a check that throws", () => {
+		const wanted = new Wanted("past the cycle");
+		const looped = new Error("looped");
+		const aggregate = new AggregateError([looped, wanted], "cycle");
+		looped.cause = aggregate;
+		expect(findErrors(aggregate, isWanted)).toEqual([wanted]);
+		const unreadable = new Error("unreadable cause");
+		Object.defineProperty(unreadable, "cause", {
+			get() {
+				throw new Error("reading the cause failed");
+			},
+		});
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const mixed = new AggregateError([unreadable, proxy, unreadableError(), wanted], "mixed");
+		const found = findErrors(mixed, candidate => {
+			if (candidate === proxy) throw new Error("the check failed");
+			return isWanted(candidate);
+		});
+		expect(found).toEqual([wanted]);
 	});
 });
