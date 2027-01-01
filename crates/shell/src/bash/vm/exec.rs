@@ -9739,7 +9739,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		.iter()
 		.position(function)
 		.unwrap_or(vp.frames.len());
-	let base = if exits.is_some() { lowest } else { floor };
+	let base = floor;
 	// zsh `dotrapargs`: a trap that an interrupt's error ends leaves `$?` 1
 	// (`traperr`) for the code below it, the always-list it reaches first
 	// too (the innermost try-list above the base).
