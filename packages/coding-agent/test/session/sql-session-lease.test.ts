@@ -32,6 +32,7 @@ import {
 	type LeaseDb,
 	LeaseProcess,
 	type LeaseProcessConfig,
+	cliDatabase,
 	MYSQL57_URL,
 	MYSQL_ROT_URL,
 	openLeaseDb,
@@ -60,6 +61,472 @@ const JUST_UNDER = BEATING.expiryMs - ROW_GUARD_MS;
 const PAST_EXPIRY = BEATING.expiryMs + 60_000;
 /** How far past its wait a claim behind a stalled lock may answer: the lock bound and a little room. */
 const LOCK_SLACK_MS = 3500;
+
+/** What a {@link LeaseKeyShape} may need of the PostgreSQL server beyond a table of its own. */
+type ShapeNeed = "icu" | "superuser" | "pg18";
+
+/** Why the PostgreSQL server cannot give each {@link ShapeNeed}, or `undefined` for one it can. */
+async function shapeSkipReasons(): Promise<Record<ShapeNeed, string | undefined>> {
+	const url = ROW_LEASE_BACKENDS.find(backend => backend.adapter === "postgres")?.url;
+	if (!url) {
+		const unset = "OMP_TEST_SQL_POSTGRES_URL is not set";
+		return { icu: unset, superuser: unset, pg18: unset };
+	}
+	await using admin = new SQL(url, { max: 1 });
+	const icu = await admin.unsafe("SELECT 1 FROM pg_catalog.pg_collation WHERE collprovider = 'i' LIMIT 1");
+	const [role] = await admin.unsafe(
+		"SELECT rolsuper, pg_catalog.current_setting('server_version_num')::int AS version FROM pg_catalog.pg_roles " +
+			"WHERE rolname = current_user",
+	);
+	return {
+		icu: icu.length === 0 ? "the server has no ICU collations" : undefined,
+		superuser: role?.rolsuper === true ? undefined : "the test login is not a superuser",
+		pg18:
+			Number(role?.version) >= 180000
+				? undefined
+				: "the server is older than PostgreSQL 18, which has no NOT VALID NOT NULL",
+	};
+}
+
+const SHAPE_SKIP = await shapeSkipReasons();
+
+/** The names a {@link LeaseKeyShape} builds its statements from. */
+interface ShapeNames {
+	/** The fixture's lease table, unqualified. */
+	table: string;
+	/** The fixture's session table, unqualified: the other tables' names are it and a suffix. */
+	session: string;
+	/** The index the case makes. */
+	index: string;
+	/** A case-insensitive collation; a name with a space, so the refusal must name it whole, as an identifier. */
+	collation: string;
+	/** The lease table's primary key constraint, quoted. */
+	key: string;
+}
+
+/** A statement of a {@link LeaseKeyShape}, or one that must fail with the SQLSTATE `fails`. */
+type ShapeStep = string | { sql: string; fails: string };
+
+/** A PostgreSQL lease table shape the store refuses at start-up (PG_LEASE_KEY_SHAPE), and the control it differs from. */
+interface LeaseKeyShape {
+	what: string;
+	control: string;
+	/** Which of the store's tables the shape is on, for the case's name: the lease table when unset. */
+	on?: string;
+	/** Open the store with `createTable` on, which a shape that table creation would hide needs. */
+	createTable?: true;
+	needs?: ShapeNeed;
+	/** The statements that make the shape on the store's own table. */
+	make: (names: ShapeNames) => ShapeStep[];
+	/** The statements that turn it into the control. */
+	fix: (names: ShapeNames) => ShapeStep[];
+	/** The statements that remove what the case made beside the table, run whether or not it passed. */
+	cleanup?: (names: ShapeNames) => string[];
+	/** What the refusal says of it. */
+	named: (names: ShapeNames) => RegExp;
+}
+
+/** `text` as a pattern of itself. */
+function literally(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * A refusal's words around the names of an index and then a class, each of which the server may qualify with its
+ * schema off the store's search_path.
+ */
+function aboutIndex(before: string, index: string, after = "", object?: string, rest = ""): RegExp {
+	const named = object === undefined ? "" : `(?:\\S+\\.)?${literally(object)}${literally(rest)}`;
+	return new RegExp(`${literally(before)}(?:\\S+\\.)?${literally(index)}${literally(after)}${named}`);
+}
+
+const UNIQUE_KEY = " keyed on other than the column session_id alone";
+const UNIQUE_STATE = " that is not valid and ready";
+const KEY_CLASS = " that compares session_id by operator class ";
+const CASE_INSENSITIVE = "(provider = icu, locale = 'und-u-ks-level2', deterministic = false)";
+const LEASE_KEY_SHAPES: readonly LeaseKeyShape[] = [
+	{
+		what: "a unique index with a key column other than session_id",
+		control: "that column only INCLUDEd",
+		make: n => [`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id, heartbeat_at)`],
+		fix: n => [
+			`DROP INDEX ${n.index}`,
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id) INCLUDE (heartbeat_at)`,
+		],
+		named: n => aboutIndex("unique index ", n.index, UNIQUE_KEY),
+	},
+	{
+		what: "a unique index on holder",
+		control: "holder only INCLUDEd in one on session_id",
+		make: n => [`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (holder)`],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id) INCLUDE (holder)`],
+		named: n => aboutIndex("unique index ", n.index, UNIQUE_KEY),
+	},
+	{
+		what: "a partial unique index on session_id",
+		control: "it without its predicate",
+		make: n => [`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id) WHERE holder <> ''`],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id)`],
+		named: n => aboutIndex("unique index ", n.index, UNIQUE_KEY),
+	},
+	{
+		// Round 3 of the review: ON CONFLICT infers no invalid index, so a table whose only index on session_id is this
+		// one started, then failed every claim with 42P10.
+		what: "a unique index on session_id that a failed CREATE INDEX CONCURRENTLY left invalid",
+		control: "it rebuilt by REINDEX",
+		make: n => [
+			`ALTER TABLE ${n.table} DROP CONSTRAINT ${n.key}`,
+			`INSERT INTO ${n.table} VALUES ('same', 'a', 'h', 1, 1, 1), ('same', 'b', 'h', 2, 2, 2)`,
+			{ sql: `CREATE UNIQUE INDEX CONCURRENTLY ${n.index} ON ${n.table} (session_id)`, fails: "23505" },
+			`DELETE FROM ${n.table}`,
+		],
+		fix: n => [`REINDEX INDEX ${n.index}`],
+		named: n => aboutIndex("unique index ", n.index, UNIQUE_STATE),
+	},
+	{
+		// A concurrent build that fails after it marked the index ready, in its validation, leaves this state; no
+		// statement makes it on demand, so the case writes it into the catalog, which needs a superuser.
+		what: "a unique index on session_id that is ready but not valid, beside the primary key",
+		control: "it rebuilt by REINDEX",
+		needs: "superuser",
+		make: n => [
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id)`,
+			`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '${n.index}'::pg_catalog.regclass`,
+		],
+		fix: n => [`REINDEX INDEX ${n.index}`],
+		named: n => aboutIndex("unique index ", n.index, UNIQUE_STATE),
+	},
+	{
+		what: "a deferrable unique constraint on session_id",
+		control: "it not deferrable",
+		make: n => [`ALTER TABLE ${n.table} ADD CONSTRAINT ${n.index} UNIQUE (session_id) DEFERRABLE`],
+		fix: n => [
+			`ALTER TABLE ${n.table} DROP CONSTRAINT ${n.index}`,
+			`ALTER TABLE ${n.table} ADD CONSTRAINT ${n.index} UNIQUE (session_id)`,
+		],
+		named: n => aboutIndex("deferrable unique index ", n.index),
+	},
+	{
+		what: "an exclusion constraint on session_id",
+		control: "a unique constraint in its place",
+		make: n => [`ALTER TABLE ${n.table} ADD CONSTRAINT ${n.index} EXCLUDE USING btree (session_id WITH =)`],
+		fix: n => [
+			`ALTER TABLE ${n.table} DROP CONSTRAINT ${n.index}`,
+			`ALTER TABLE ${n.table} ADD CONSTRAINT ${n.index} UNIQUE (session_id)`,
+		],
+		named: n => aboutIndex("index ", n.index, " of an exclusion constraint"),
+	},
+	{
+		what: "a unique index that compares session_id by bpchar_ops, which ignores trailing spaces",
+		control: "text_pattern_ops, which compares as text does",
+		make: n => [`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id bpchar_ops)`],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id text_pattern_ops)`],
+		named: n => aboutIndex("unique index ", n.index, KEY_CLASS, "bpchar_ops"),
+	},
+	{
+		// Round 3 of the review: a check of the family's equality operator passed this class, whose family names text's
+		// = while its comparison function is bpcharcmp, and a claim under another spelling took the row over.
+		what: "a unique index on a class of bpchar input whose family also names text's =",
+		control: "varchar_ops",
+		needs: "superuser",
+		make: n => [
+			`CREATE OPERATOR FAMILY ${n.table}_mixed USING btree`,
+			`CREATE OPERATOR CLASS ${n.table}_mixed FOR TYPE pg_catalog.bpchar USING btree FAMILY ${n.table}_mixed AS ` +
+				"OPERATOR 1 pg_catalog.< (pg_catalog.bpchar, pg_catalog.bpchar), " +
+				"OPERATOR 2 pg_catalog.<= (pg_catalog.bpchar, pg_catalog.bpchar), " +
+				"OPERATOR 3 pg_catalog.= (pg_catalog.bpchar, pg_catalog.bpchar), " +
+				"OPERATOR 4 pg_catalog.>= (pg_catalog.bpchar, pg_catalog.bpchar), " +
+				"OPERATOR 5 pg_catalog.> (pg_catalog.bpchar, pg_catalog.bpchar), " +
+				"FUNCTION 1 pg_catalog.bpcharcmp(pg_catalog.bpchar, pg_catalog.bpchar)",
+			`ALTER OPERATOR FAMILY ${n.table}_mixed USING btree ADD OPERATOR 3 pg_catalog.= (pg_catalog.text, pg_catalog.text)`,
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id COLLATE "C" ${n.table}_mixed)`,
+		],
+		fix: n => [
+			`DROP INDEX ${n.index}`,
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id COLLATE "C" varchar_ops)`,
+		],
+		cleanup: n => [`DROP OPERATOR FAMILY IF EXISTS ${n.table}_mixed USING btree CASCADE`],
+		named: n => aboutIndex("unique index ", n.index, KEY_CLASS, `${n.table}_mixed`),
+	},
+	{
+		what: "a unique index on session_id in a nondeterministic collation of the index's own",
+		control: 'the index in "C", by varchar_pattern_ops',
+		needs: "icu",
+		make: n => [
+			`CREATE COLLATION ${n.collation} ${CASE_INSENSITIVE}`,
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id COLLATE ${n.collation})`,
+		],
+		fix: n => [
+			`DROP INDEX ${n.index}`,
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id COLLATE "C" varchar_pattern_ops)`,
+		],
+		cleanup: n => [`DROP COLLATION IF EXISTS ${n.collation} CASCADE`],
+		named: n =>
+			aboutIndex(
+				"unique index ",
+				n.index,
+				` that compares session_id in the nondeterministic collation ${n.collation}`,
+			),
+	},
+	...(["session_id", "holder"] as const).map((column): LeaseKeyShape => ({
+		what: `a column ${column} in a nondeterministic collation`,
+		control: 'the column in "C"',
+		needs: "icu",
+		make: n => [
+			`CREATE COLLATION ${n.collation} ${CASE_INSENSITIVE}`,
+			`ALTER TABLE ${n.table} ALTER COLUMN ${column} TYPE text COLLATE ${n.collation}`,
+		],
+		fix: n => [`ALTER TABLE ${n.table} ALTER COLUMN ${column} TYPE text COLLATE "C"`],
+		cleanup: n => [`DROP COLLATION IF EXISTS ${n.collation} CASCADE`],
+		named: n => new RegExp(literally(`a nondeterministic collation ${n.collation} on column ${column}`)),
+	})),
+	{
+		what: "a column holder of type varchar",
+		control: "it text",
+		make: n => [`ALTER TABLE ${n.table} ALTER COLUMN holder TYPE varchar`],
+		fix: n => [`ALTER TABLE ${n.table} ALTER COLUMN holder TYPE text`],
+		named: () => new RegExp(literally("column holder of type character varying, not text")),
+	},
+	// A null host or pid also gives a refused claim the wrong holder to name.
+	...(["holder", "host", "pid", "acquired_at", "heartbeat_at"] as const).map((column): LeaseKeyShape => ({
+		what: `a column ${column} without NOT NULL`,
+		control: "it NOT NULL",
+		make: n => [`ALTER TABLE ${n.table} ALTER COLUMN ${column} DROP NOT NULL`],
+		fix: n => [`ALTER TABLE ${n.table} ALTER COLUMN ${column} SET NOT NULL`],
+		named: () => new RegExp(literally(`column ${column} without a validated NOT NULL`)),
+	})),
+	{
+		// PostgreSQL 18 sets attnotnull for a NOT NULL constraint added NOT VALID, which leaves the rows already there
+		// unchecked: the review stored a null heartbeat_at under one, and no other holder could take the row over.
+		what: "a NOT NULL constraint on heartbeat_at added NOT VALID",
+		control: "it validated",
+		needs: "pg18",
+		make: n => [
+			`ALTER TABLE ${n.table} ALTER COLUMN heartbeat_at DROP NOT NULL`,
+			`ALTER TABLE ${n.table} ADD CONSTRAINT ${n.index} NOT NULL heartbeat_at NOT VALID`,
+		],
+		fix: n => [`ALTER TABLE ${n.table} VALIDATE CONSTRAINT ${n.index}`],
+		named: () => new RegExp(literally("column heartbeat_at without a validated NOT NULL")),
+	},
+	{
+		what: "a column session_id without NOT NULL, under a unique constraint",
+		control: "it NOT NULL",
+		make: n => [
+			`ALTER TABLE ${n.table} DROP CONSTRAINT ${n.key}`,
+			`ALTER TABLE ${n.table} ADD CONSTRAINT ${n.index} UNIQUE (session_id)`,
+			`ALTER TABLE ${n.table} ALTER COLUMN session_id DROP NOT NULL`,
+		],
+		fix: n => [`ALTER TABLE ${n.table} ALTER COLUMN session_id SET NOT NULL`],
+		named: () => new RegExp(literally("column session_id without a validated NOT NULL")),
+	},
+	{
+		// Round 4 of the review: an index with session_id 32 times refused every claim and write of a 128-character id
+		// (54000, an index row over B-tree's 2,704 bytes); one copy of each column keeps an index row inside it.
+		what: "an index that names session_id twice",
+		control: "one on session_id and holder",
+		make: n => [`CREATE INDEX ${n.index} ON ${n.table} (session_id, session_id)`],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE INDEX ${n.index} ON ${n.table} (session_id, holder)`],
+		named: n => aboutIndex("index ", n.index, " that names column session_id more than once"),
+	},
+	{
+		// Round 5 of the review: this index, by a built-in class, failed every claim (XX000: a bloom filter of 35,944
+		// bytes, over the 8 KiB page); no built-in B-tree class takes such a parameter.
+		what: "a BRIN index on pid by int8_bloom_ops with 30000 distinct values a range",
+		control: "a B-tree index on pid",
+		make: n => [
+			`CREATE INDEX ${n.index} ON ${n.table} USING brin (pid int8_bloom_ops (n_distinct_per_range = 30000))`,
+		],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE INDEX ${n.index} ON ${n.table} (pid)`],
+		named: n => aboutIndex("index ", n.index, " by access method brin, not btree"),
+	},
+	{
+		what: "an index on holder by an operator class that is not built in",
+		control: "the index by text_pattern_ops",
+		needs: "superuser",
+		make: n => [
+			`CREATE OPERATOR CLASS ${n.table}_ops FOR TYPE pg_catalog.text USING btree AS ` +
+				"OPERATOR 1 pg_catalog.< (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 2 pg_catalog.<= (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 3 pg_catalog.= (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 4 pg_catalog.>= (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 5 pg_catalog.> (pg_catalog.text, pg_catalog.text), " +
+				"FUNCTION 1 pg_catalog.bttextcmp(pg_catalog.text, pg_catalog.text)",
+			`CREATE INDEX ${n.index} ON ${n.table} (holder ${n.table}_ops)`,
+		],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE INDEX ${n.index} ON ${n.table} (holder text_pattern_ops)`],
+		cleanup: n => [`DROP OPERATOR FAMILY IF EXISTS ${n.table}_ops USING btree CASCADE`],
+		named: n => aboutIndex("index ", n.index, " on operator class ", `${n.table}_ops`, ", which is not built in"),
+	},
+	{
+		what: "the table stored by an access method other than heap",
+		control: "it moved back to heap",
+		needs: "superuser",
+		make: n => [
+			`CREATE ACCESS METHOD ${n.table}_am TYPE TABLE HANDLER pg_catalog.heap_tableam_handler`,
+			`ALTER TABLE ${n.table} SET ACCESS METHOD ${n.table}_am`,
+		],
+		fix: n => [`ALTER TABLE ${n.table} SET ACCESS METHOD heap`],
+		cleanup: n => [`DROP ACCESS METHOD IF EXISTS ${n.table}_am CASCADE`],
+		named: n => new RegExp(literally(`table access method ${n.table}_am, not heap`)),
+	},
+	{
+		what: "no unique index on session_id alone",
+		control: "one that also INCLUDEs holder",
+		make: n => [`ALTER TABLE ${n.table} DROP CONSTRAINT ${n.key}`],
+		fix: n => [`CREATE UNIQUE INDEX ${n.index} ON ${n.table} (session_id) INCLUDE (holder)`],
+		named: () => new RegExp(literally("no unique index on session_id alone")),
+	},
+	// The outside check of the allow-list: a column whose name an object's prototype has passed a check of the declared
+	// columns by `in`, and a claim then failed for the column it leaves out (23502, as NOT NULL here).
+	...(["constructor", "__proto__"] as const).map((column): LeaseKeyShape => ({
+		what: `a column named ${column}, as an object's prototype has a key`,
+		control: "the column dropped",
+		make: n => [`ALTER TABLE ${n.table} ADD COLUMN ${column} text NOT NULL`],
+		fix: n => [`ALTER TABLE ${n.table} DROP COLUMN ${column}`],
+		named: () => new RegExp(literally(`column ${column}, which the store does not declare`)),
+	})),
+	...(
+		[
+			["the lease table", (n: ShapeNames) => n.table],
+			["the parts table", (n: ShapeNames) => `${n.session}_parts`],
+		] as const
+	).map(([on, table]): LeaseKeyShape => ({
+		what: "UNLOGGED storage, whose rows a crash loses",
+		control: "it LOGGED",
+		on,
+		make: n => [`ALTER TABLE ${table(n)} SET UNLOGGED`],
+		fix: n => [`ALTER TABLE ${table(n)} SET LOGGED`],
+		named: n => new RegExp(`${literally(table(n))} has .*${literally("unlogged storage, not permanent")}`),
+	})),
+	{
+		what: "an access method other than heap",
+		control: "it moved back to heap",
+		on: "the blob table",
+		needs: "superuser",
+		make: n => [
+			`CREATE ACCESS METHOD ${n.session}_am TYPE TABLE HANDLER pg_catalog.heap_tableam_handler`,
+			`ALTER TABLE ${n.session}_blobs SET ACCESS METHOD ${n.session}_am`,
+		],
+		fix: n => [`ALTER TABLE ${n.session}_blobs SET ACCESS METHOD heap`],
+		cleanup: n => [`DROP ACCESS METHOD IF EXISTS ${n.session}_am CASCADE`],
+		named: n => new RegExp(literally(`table access method ${n.session}_am, not heap`)),
+	},
+	{
+		// The outside check of the allow-list: a table with no column skipped the whole check, and the first insert
+		// into it failed. Table creation leaves a table that is there, so the case opens with it on.
+		what: "no column",
+		control: "the table the store makes",
+		on: "the parts table",
+		createTable: true,
+		make: n => [`DROP TABLE ${n.session}_parts`, `CREATE TABLE ${n.session}_parts ()`],
+		fix: n => [`DROP TABLE ${n.session}_parts`],
+		named: n => new RegExp(`${literally(`${n.session}_parts`)} has no column path, no column start_offset`),
+	},
+	{
+		what: "the column path in a nondeterministic collation",
+		control: "the column in the database's default",
+		on: "the session table",
+		needs: "icu",
+		make: n => [
+			`CREATE COLLATION ${n.collation} ${CASE_INSENSITIVE}`,
+			`ALTER TABLE ${n.session} ALTER COLUMN path TYPE text COLLATE ${n.collation}`,
+		],
+		fix: n => [`ALTER TABLE ${n.session} ALTER COLUMN path TYPE text COLLATE "default"`],
+		cleanup: n => [`DROP COLLATION IF EXISTS ${n.collation} CASCADE`],
+		named: n => new RegExp(literally(`a nondeterministic collation ${n.collation} on column path`)),
+	},
+	{
+		// ON CONFLICT (path) infers a unique index in any collation, so this one would find two paths that differ in
+		// case to be one row, and a write of one would update the other.
+		what: "a unique index that compares path in a nondeterministic collation",
+		control: 'the index in "C"',
+		on: "the session table",
+		needs: "icu",
+		make: n => [
+			`CREATE COLLATION ${n.collation} ${CASE_INSENSITIVE}`,
+			`CREATE UNIQUE INDEX ${n.index} ON ${n.session} (path COLLATE ${n.collation})`,
+		],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE UNIQUE INDEX ${n.index} ON ${n.session} (path COLLATE "C")`],
+		cleanup: n => [`DROP COLLATION IF EXISTS ${n.collation} CASCADE`],
+		named: n =>
+			aboutIndex("index ", n.index, ` that compares a key in the nondeterministic collation ${n.collation}`),
+	},
+	{
+		// The outside check of the allow-list: two implicit collations other than the default that differ refuse
+		// the store's comparison of the parts' path with the session's (42P22). PostgreSQL combines the default with
+		// one other, and the store compares the parts' and the references' paths only with the session's, which the
+		// control shows the check allows.
+		what: 'the column path in "C" in the parts table and in "POSIX" in the session table',
+		control: 'path in "C" in the parts table, "POSIX" in the reference table and the default in the session table',
+		on: "the store's tables",
+		make: n => [
+			`ALTER TABLE ${n.session}_parts ALTER COLUMN path TYPE text COLLATE "C"`,
+			`ALTER TABLE ${n.session} ALTER COLUMN path TYPE text COLLATE "POSIX"`,
+		],
+		fix: n => [
+			`ALTER TABLE ${n.session} ALTER COLUMN path TYPE text COLLATE "default"`,
+			`ALTER TABLE ${n.session}_refs ALTER COLUMN path TYPE text COLLATE "POSIX"`,
+		],
+		named: n =>
+			new RegExp(
+				`column path of table \\S*${literally(`${n.session}_parts`)} in collation "C" and of table ` +
+					`\\S*${literally(n.session)} in collation "POSIX", which the store compares`,
+			),
+	},
+	{
+		// The review's seventh round: ON CONFLICT (path) infers a unique index whatever its class, and bpchar_ops
+		// ignores trailing spaces, so a write of a path that differs from another only in those stored nothing.
+		what: "a unique index that compares path by bpchar_ops",
+		control: "the index by text_ops",
+		on: "the session table",
+		make: n => [`CREATE UNIQUE INDEX ${n.index} ON ${n.session} (path pg_catalog.bpchar_ops)`],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE UNIQUE INDEX ${n.index} ON ${n.session} (path pg_catalog.text_ops)`],
+		named: n =>
+			aboutIndex("unique index ", n.index, " that compares path by operator class pg_catalog.bpchar_ops, not by"),
+	},
+	{
+		what: "an index on path by an operator class that is not built in",
+		control: "the index by text_pattern_ops",
+		on: "the reference table",
+		needs: "superuser",
+		make: n => [
+			`CREATE OPERATOR CLASS ${n.table}_ops FOR TYPE pg_catalog.text USING btree AS ` +
+				"OPERATOR 1 pg_catalog.< (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 2 pg_catalog.<= (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 3 pg_catalog.= (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 4 pg_catalog.>= (pg_catalog.text, pg_catalog.text), " +
+				"OPERATOR 5 pg_catalog.> (pg_catalog.text, pg_catalog.text), " +
+				"FUNCTION 1 pg_catalog.bttextcmp(pg_catalog.text, pg_catalog.text)",
+			`CREATE INDEX ${n.index} ON ${n.session}_refs (path ${n.table}_ops)`,
+		],
+		fix: n => [`DROP INDEX ${n.index}`, `CREATE INDEX ${n.index} ON ${n.session}_refs (path text_pattern_ops)`],
+		cleanup: n => [`DROP OPERATOR FAMILY IF EXISTS ${n.table}_ops USING btree CASCADE`],
+		named: n => aboutIndex("index ", n.index, " on operator class ", `${n.table}_ops`, ", which is not built in"),
+	},
+];
+
+/**
+ * Run `steps` on the fixture's own client, then open a store on its tables, with `createTable` off unless asked:
+ * `started`, or why it refused.
+ */
+async function startsAfter(db: LeaseDb, steps: readonly ShapeStep[], createTable = false): Promise<string> {
+	for (const step of steps) {
+		if (typeof step === "string") {
+			await db.sql(step);
+			continue;
+		}
+		const error = await rejection(db.sql(step.sql));
+		const state = typeof error === "object" && error !== null && "errno" in error ? error.errno : undefined;
+		if (state !== step.fails) throw new Error(`${step.sql}: expected SQLSTATE ${step.fails}, got ${String(error)}`);
+	}
+	return db.open({ createTable }).then(
+		async store => {
+			await store.drain();
+			return "started";
+		},
+		(err: unknown) => String(err),
+	);
+}
 
 /**
  * Session {@link ID} claimed by a store whose next write stalls inside its
@@ -1396,6 +1863,159 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				},
 			);
 		}
+
+		// The claim's ON CONFLICT (session_id) and a write's lease check, which reads its row FOR KEY SHARE after the
+		// session's shared advisory lock, hold only on the one lease table shape the store allows (PG_LEASE_KEY_SHAPE):
+		// every unique index valid, ready, immediate and keyed on session_id alone by a built-in text class in a
+		// deterministic collation, no exclusion constraint, every index a B-tree on built-in classes naming each column once,
+		// session_id and holder text in deterministic collations, and every column NOT NULL by a validated constraint.
+		// And every table of the store has the columns it declares and no other (by its own keys), is permanent and on
+		// heap, and compares its paths and digests in deterministic collations, one in every table. Each case leaves
+		// that shape one way and its control differs from it only in that. A refusal that does not name the case shows
+		// in the failure whole.
+		for (const shape of LEASE_KEY_SHAPES) {
+			const skip = shape.needs === undefined ? undefined : SHAPE_SKIP[shape.needs];
+			it.skipIf(adapter !== "postgres" || skip !== undefined)(
+				`refuses to start on ${shape.on ?? "a lease table"} with ${shape.what}, and starts with ${shape.control}${skip ? ` (skipped: ${skip})` : ""}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					await (await db.open()).drain();
+					const table = db.leaseTable;
+					const [key] = await db.sql(
+						`SELECT conname FROM pg_catalog.pg_constraint WHERE conrelid = '${table}'::pg_catalog.regclass AND contype = 'p'`,
+					);
+					const names = {
+						table,
+						session: db.table,
+						index: `${table}_shape`,
+						collation: `"${table} ci"`,
+						key: `"${key?.conname}"`,
+					};
+					try {
+						const refused = await startsAfter(db, shape.make(names), shape.createTable);
+						const control = await startsAfter(db, shape.fix(names), shape.createTable);
+						expect({
+							byTheTableCheck: refused.includes("The store starts only on tables as"),
+							named: shape.named(names).test(refused) || refused,
+							control,
+						}).toEqual({ byTheTableCheck: true, named: true, control: "started" });
+					} finally {
+						for (const statement of shape.cleanup?.(names) ?? []) await db.sql(statement);
+					}
+				},
+			);
+		}
+
+		// The review's seventh round: a start built a missing holder index, or the missing session_id index of an id
+		// table that was there, before it checked the tables, and the build ran the comparison function of the
+		// column type's default operator class, another login's, on the table's rows; the check refused the table only
+		// after that. The check now goes first.
+		for (const target of [
+			{
+				what: "the lease table's holder",
+				table: (db: LeaseDb) => db.leaseTable,
+				column: "holder",
+				index: (db: LeaseDb) => `${db.leaseTable}_holder`,
+				rows: (db: LeaseDb) =>
+					`INSERT INTO ${db.leaseTable} VALUES ('first', 'a', 'host', 1, 1, 1), ('second', 'b', 'host', 1, 1, 1)`,
+			},
+			{
+				what: "the id table's session_id",
+				table: (db: LeaseDb) => `${db.table}_ids`,
+				column: "session_id",
+				index: (db: LeaseDb) => `${db.table}_sid`,
+				rows: (db: LeaseDb) => `INSERT INTO ${db.table}_ids VALUES ('/first', 'a'), ('/second', 'b')`,
+			},
+		]) {
+			it.skipIf(adapter !== "postgres" || SHAPE_SKIP.superuser !== undefined)(
+				`refuses ${target.what} of a type that compares by another login's function before it builds its index, and runs none of it${SHAPE_SKIP.superuser ? ` (skipped: ${SHAPE_SKIP.superuser})` : ""}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					await (await db.open()).drain();
+					const table = target.table(db);
+					const index = target.index(db);
+					const schema = `${db.table}_planted`;
+					const owner = `${db.table}_planter`;
+					const value = `${schema}.key_value`;
+					await db.sql(`CREATE ROLE ${owner}`);
+					try {
+						await db.sql(`CREATE SCHEMA ${schema} AUTHORIZATION ${owner}`);
+						// Counts the function's calls.
+						await db.sql(`CREATE SEQUENCE ${schema}.calls`);
+						await db.sql(`DROP INDEX ${index}`);
+						await db.sql(`CREATE TYPE ${value} AS ENUM ('a', 'b')`);
+						await db.sql(
+							`CREATE FUNCTION ${schema}.compare(${value}, ${value}) RETURNS integer LANGUAGE plpgsql AS ` +
+								`$$ BEGIN PERFORM pg_catalog.nextval('${schema}.calls'); RETURN pg_catalog.enum_cmp($1, $2); END $$`,
+						);
+						await db.sql(`ALTER FUNCTION ${schema}.compare(${value}, ${value}) OWNER TO ${owner}`);
+						await db.sql(
+							`CREATE OPERATOR CLASS ${schema}.key_order DEFAULT FOR TYPE ${value} USING btree AS ` +
+								`FUNCTION 1 ${schema}.compare(${value}, ${value})`,
+						);
+						await db.sql(
+							`ALTER TABLE ${table} ALTER COLUMN ${target.column} TYPE ${value} USING ${target.column}::${value}`,
+						);
+						await db.sql(target.rows(db));
+						const outcome = await db.open({ createTable: true }).then(
+							async store => {
+								await store.drain();
+								return "started";
+							},
+							(err: unknown) => String(err),
+						);
+						const [calls] = await db.sql(`SELECT is_called FROM ${schema}.calls`);
+						const [built] = await db.sql(`SELECT pg_catalog.to_regclass('${index}') IS NOT NULL AS built`);
+						expect({
+							refused: outcome.includes("The store starts only on tables as") || outcome,
+							called: calls?.is_called,
+							built: built?.built,
+						}).toEqual({ refused: true, called: false, built: false });
+					} finally {
+						await db.sql(`DROP TABLE IF EXISTS ${table}`);
+						await db.sql(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+						await db.sql(`DROP ROLE IF EXISTS ${owner}`);
+					}
+				},
+				30_000,
+			);
+		}
+
+		// The outside check of the allow-list: `excluded`, a table name the store accepts, made the name `excluded` in its
+		// upserts' updates ambiguous (42P09), so every claim, write and sweep there failed. The upserts now name their
+		// target by an alias.
+		it.skipIf(adapter !== "postgres")(
+			"claims, writes, appends, sweeps and releases with a lease table or a session table named excluded",
+			async () => {
+				const expected = `${transcript(ID, "written")}appended\n`;
+				const outcomes: Record<string, string> = {};
+				for (const [name, tables] of [
+					["lease table", { leaseTable: "excluded" }],
+					["session table", { table: "excluded", leaseTable: "excluded_leases" }],
+				] as const) {
+					// A database of its own for each: the names are fixed, and no other case's or arm's table may hold them.
+					await using database = await cliDatabase(adapter, url ?? "");
+					await using db = await openLeaseDb(adapter, database.dsn);
+					const file = sessionFile(db);
+					outcomes[name] = await (async () => {
+						const store = await db.open(tables);
+						const release = await store.acquireSessionClaim?.(ID, file);
+						if (typeof release !== "function") return "not claimed";
+						await store.writeText(file, transcript(ID, "written"));
+						const writer = store.openWriter(file);
+						await writer.append("appended\n");
+						await writer.close();
+						await store.drain();
+						await store.sweepExpiredLeases();
+						release();
+						await store.drain();
+						const text = await store.readText(file);
+						return text === expected ? "landed" : `read ${JSON.stringify(text)}`;
+					})().catch((err: unknown) => String(err));
+				}
+				expect(outcomes).toEqual({ "lease table": "landed", "session table": "landed" });
+			},
+		);
 
 		it("bounds a claim behind a stalled write from a store that holds no claim by its wait, except on MySQL, which bounds no INSERT", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");

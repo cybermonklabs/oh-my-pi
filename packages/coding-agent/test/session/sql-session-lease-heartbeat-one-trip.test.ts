@@ -88,7 +88,7 @@ describe.skipIf(!URL_ENV || POSTGRES_TRANSACTION_POOLER)("a PostgreSQL heartbeat
 		const storage = await db.open({
 			lease: LEASE,
 			wrap: client => {
-				gated = gatedClient(client, new RegExp(`session_id = '${A}' AND holder = '[0-9a-f]{32}' FOR SHARE`));
+				gated = gatedClient(client, new RegExp(`session_id = '${A}' AND holder = '[0-9a-f]{32}' FOR KEY SHARE`));
 				return gated.client;
 			},
 		});
