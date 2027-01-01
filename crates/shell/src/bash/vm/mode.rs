@@ -493,6 +493,10 @@ pub fn init_zsh_options(
 			state::set_zsh_option(root, store, vp, opt, on)?;
 		}
 	}
+	// zsh `restrictparam` over `rparams` as `restricted` comes on (`zsh -r`).
+	if state::zsh_option(root, store, vp, ZshOpt::Restricted)? {
+		super::zsh::params::restrict_params(root, store, vp)?;
+	}
 	set_mode(root, store, vp, start.mode);
 	Ok(())
 }

@@ -87,8 +87,8 @@ use serde::{Deserialize, Serialize};
 use self::lower::lower;
 pub(crate) use self::lower::{
 	ANON, abort_unit, ansi_c, ansi_c_with, function_from_parsed, function_from_source,
-	function_from_source_at, lower_compound, lower_deferred, lower_deferred_hashed, lower_text,
-	materialize, replay_hasher, replay_id, syntax_unit,
+	function_from_source_aliased, function_from_source_at, lower_compound, lower_deferred,
+	lower_deferred_hashed, lower_text, materialize, replay_hasher, replay_id, syntax_unit,
 };
 use crate::bash::{
 	event::{EventKind, EventMask, NodeKind, RedirKind},
@@ -97,7 +97,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 35;
 
 /// Opcodes.
 #[derive(

@@ -334,6 +334,10 @@ pub fn apply(
 ) -> Result<(), Halt> {
 	let redirs = &unit.redirs[list as usize];
 	let zsh = unit.mode.dialect() == Dialect::Zsh;
+	// zsh under `noexec`: each target is expanded (its process
+	// substitutions started) and checked, and nothing is opened or closed
+	// (exec.c:3641-3679); here-documents and here-strings are not expanded.
+	let dry = zsh && super::exec::zsh_noexec(k, cx, vp, unit);
 	let multios =
 		zsh && state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Multios).unwrap_or(true);
 	loop {
@@ -353,11 +357,13 @@ pub fn apply(
 				None => return Ok(()),
 			}
 		};
-		if multios && done == 0 && io(vp).zsh.as_ref().is_none_or(|z| z.multio.is_empty()) {
+		if multios && !dry && done == 0 && io(vp).zsh.as_ref().is_none_or(|z| z.multio.is_empty()) {
 			seed_pipeline(vp, unit);
 		}
 		let target = if let Some(t) = io(vp).redir.target.clone().or(copy) {
 			t
+		} else if dry && matches!(r.op, RedirKind::HereDoc | RedirKind::HereString) {
+			BString::default()
 		} else if zsh {
 			let mut words = zsh_target(k, vp, cx, unit, r, multios, line)?;
 			if words.len() > 1 {
@@ -389,7 +395,21 @@ pub fn apply(
 			t
 		};
 		let before = io(vp).saved.len();
-		if zsh {
+		if dry {
+			let pipe = match &r.target {
+				RedirTargetIr::Word(w) => {
+					let s = super::exec::word_source(unit, *w);
+					match r.op {
+						RedirKind::In => s.starts_with(b"<("),
+						RedirKind::Out | RedirKind::Clobber => s.starts_with(b">("),
+						RedirKind::ReadWrite => s.starts_with(b"<(") || s.starts_with(b">("),
+						_ => false,
+					}
+				},
+				RedirTargetIr::HereDoc { .. } => false,
+			};
+			zsh_dry(k, vp, cx, r, &target, pipe, line)?;
+		} else if zsh {
 			match zsh_install(k, vp, cx, r, &target, line, multios) {
 				// The open may need the reader of `$!` to open the other end.
 				// Keep the job's virtual pid before parking on that rendezvous.
@@ -430,7 +450,8 @@ pub fn apply(
 				res => res?,
 			}
 		}
-		if let RedirFdIr::Var(name) = &r.fd
+		if !dry
+			&& let RedirFdIr::Var(name) = &r.fd
 			&& !state::option(&mut k.root, cx.store, vp, OptId::VarredirClose).unwrap_or(false)
 			&& let Some(fd) = var_fd(k, vp, cx, name)
 		{
@@ -450,8 +471,10 @@ pub fn apply(
 		progress.done += 1;
 		progress.target = None;
 		sc.logs[Slot::Redirs as usize].clear();
-		tap_file(vp, cx, unit, r, &target);
-		if k.mask.contains(crate::bash::event::EventKind::Redirect) {
+		if !dry {
+			tap_file(vp, cx, unit, r, &target);
+		}
+		if !dry && k.mask.contains(crate::bash::event::EventKind::Redirect) {
 			let fd = match r.fd {
 				RedirFdIr::Num(n) => n as i32,
 				_ => default_fd(r.op),
@@ -717,7 +740,7 @@ fn zsh_target(
 		super::zsh::zglob::expand_globs(k, vp, cx, &mut fields, &globs, line).map_err(Halt::Flow)?;
 	}
 	if r.op == RedirKind::DupIn && fields.len() != 1 {
-		return Err(fail(k, vp, cx, line, zsh_msg("file number expected".into())));
+		return Err(file_number_expected(k, vp, cx, line));
 	}
 	Ok(fields)
 }
@@ -1431,6 +1454,43 @@ fn zsh_msg(msg: String) -> Diag {
 	Diag::Usage { msg: msg.into() }
 }
 
+/// zsh `xpandredir`'s `zerr` for `<&` whose word is no file number or is
+/// several (glob.c:2168, 2174): the error flag ends the command line with
+/// status 1, also under `noexec` (exec.c:3669).
+fn file_number_expected(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Halt {
+	k.diag(cx, vp, line, zsh_msg("file number expected".into()));
+	Halt::Flow(Flow::Discard(1))
+}
+
+/// zsh `xpandredir`'s file number of `<&DIGITS` / `>&DIGITS`: `zstrtol`
+/// (utils.c:2389) into the `int` `fd2`. A value past 64 bits stops at the
+/// digit that overflowed, and one past the signed range loses its last
+/// digit, each with `number truncated after N digits`; the `int` keeps the
+/// low 32 bits (`<&4294967297` is fd 1).
+fn zsh_fd_number(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, digits: &[u8], line: u32) -> i32 {
+	let mut calc: u64 = 0;
+	let mut trunc = None;
+	for (i, &c) in digits.iter().enumerate() {
+		let next = calc.wrapping_mul(10).wrapping_add(u64::from(c - b'0'));
+		if next < calc {
+			trunc = Some(i);
+			break;
+		}
+		calc = next;
+	}
+	if trunc.is_none() && i64::try_from(calc).is_err() {
+		trunc = Some(digits.len() - 1);
+		calc /= 10;
+	}
+	if let Some(n) = trunc {
+		let msg = format!("number truncated after {n} digits: {}", digits.as_bstr());
+		k.diag(cx, vp, line, zsh_msg(msg));
+	}
+	// The `int` conversion keeps the low 32 bits.
+	let low = u32::try_from(calc & u64::from(u32::MAX)).unwrap_or_default();
+	i32::from_ne_bytes(low.to_ne_bytes())
+}
+
 /// zsh's `%e`: `strerror` with its first letter in lower case. Also the
 /// command layer's message for an external that did not start.
 pub(super) fn zsh_errno(err: &std::io::Error) -> String {
@@ -1710,23 +1770,31 @@ fn zsh_install(
 				};
 				Some(if output { co.write } else { co.read })
 			} else if !target.is_empty() && target.iter().all(u8::is_ascii_digit) {
-				std::str::from_utf8(target)
-					.ok()
-					.and_then(|s| s.parse().ok())
+				Some(zsh_fd_number(k, vp, cx, target, line))
 			} else {
 				None
 			};
 			let Some(src) = src else {
-				if output && matches!(r.fd, RedirFdIr::Default) {
-					// `>& file`: `&> file`.
-					restricted_write(k, vp, cx, line)?;
-					let flags = zsh_flags(k, vp, cx, r, target, line)?;
-					let h = zsh_open(k, vp, cx, target, flags, line)?;
+				if !output {
+					return Err(file_number_expected(k, vp, cx, line));
+				}
+				// `>& file`: `&> file`; `N>& file` writes the file on `N`
+				// and on 2 (glob.c:2170 `REDIR_ERRWRITE`, exec.c:3858).
+				restricted_write(k, vp, cx, line)?;
+				let flags = zsh_flags(k, vp, cx, r, target, line)?;
+				let h = zsh_open(k, vp, cx, target, flags, line)?;
+				if matches!(r.fd, RedirFdIr::Default) {
 					place_on(k, vp, cx, 1, h.clone(), true)?;
 					return place_on(k, vp, cx, 2, h, true);
 				}
-				let d = zsh_msg(format!("file number expected: {}", target.as_bstr()));
-				return Err(fail(k, vp, cx, line, d));
+				let fd = zsh_target_fd(k, vp, cx, r).map_err(|d| fail(k, vp, cx, line, d))?;
+				if let RedirFdIr::Var(name) = &r.fd {
+					set_fd(vp, fd, Some(h.clone()));
+					assign_fd_var(k, vp, cx, name, fd, false, line)?;
+				} else {
+					place_on(k, vp, cx, fd, h.clone(), true)?;
+				}
+				return place_on(k, vp, cx, 2, h, true);
 			};
 			let Some(h) = vp.fds.get(src).cloned().filter(FdRef::is_open) else {
 				return Err(fail(k, vp, cx, line, zsh_msg(format!("{src}: bad file descriptor"))));
@@ -1768,6 +1836,54 @@ fn zsh_install(
 			place_on(k, vp, cx, fd, h, r.op != RedirKind::In)
 		},
 	}
+}
+
+/// zsh redirection `r` to `target` under `noexec` (exec.c:3667-3679):
+/// checked as [`zsh_install`] checks it before it opens anything (`<&`
+/// needs a file number, a redirection writing a file fails under
+/// `restricted`), and nothing is opened, duplicated or closed. `pipe`: the
+/// target is a process substitution (zsh `REDIR_INPIPE`/`REDIR_OUTPIPE`,
+/// parse.c:2291-2307), whose `{var}` is checked as when it runs
+/// (`checkclobberparam`, exec.c:3647); it writes no file.
+fn zsh_dry(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	r: &RedirIr,
+	target: &BString,
+	pipe: bool,
+	line: u32,
+) -> Result<(), Halt> {
+	if pipe {
+		if matches!(r.fd, RedirFdIr::Var(_)) {
+			zsh_target_fd(k, vp, cx, r).map_err(|d| fail(k, vp, cx, line, d))?;
+		}
+		return Ok(());
+	}
+	let writes = match r.op {
+		RedirKind::Out
+		| RedirKind::Append
+		| RedirKind::Clobber
+		| RedirKind::ReadWrite
+		| RedirKind::OutErr
+		| RedirKind::AppendErr => true,
+		RedirKind::DupIn | RedirKind::DupOut => {
+			let number = !target.is_empty() && target.iter().all(u8::is_ascii_digit);
+			if number || matches!(target.as_slice(), b"-" | b"p") {
+				false
+			} else if r.op == RedirKind::DupIn {
+				return Err(file_number_expected(k, vp, cx, line));
+			} else {
+				// `N>& file` writes a file (glob.c:2170).
+				true
+			}
+		},
+		_ => false,
+	};
+	if writes {
+		restricted_write(k, vp, cx, line)?;
+	}
+	Ok(())
 }
 
 /// zsh's `IS_WRITE_FILE` check under `restricted`: a redirection writing a

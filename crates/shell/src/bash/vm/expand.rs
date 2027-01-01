@@ -647,6 +647,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 		super::zsh::subst::arith_value(self, text)
 	}
 
+	/// `(( ))` and an arithmetic `for` header's part (`for_part`) under zsh's
+	/// `XTRACE`: [`super::zsh::subst::arith_traced`].
+	pub fn zsh_arith_traced(&mut self, text: &[u8], for_part: bool) -> X<super::zsh::math::Number> {
+		super::zsh::subst::arith_traced(self, text, for_part)
+	}
+
 	/// Evaluate arithmetic text (expanded first) once.
 	pub fn arith(&mut self, text: &[u8]) -> X<i64> {
 		let expanded = self.expand_text(text)?;

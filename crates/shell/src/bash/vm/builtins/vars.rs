@@ -1503,8 +1503,10 @@ pub fn define_function(
 	let posix = state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
 	// bash's `valid_function_word`: no `$`, process substitution or quoting
 	// in the name as written; in POSIX mode no special builtin's name, and
-	// a rejected name is fatal (status 2).
-	let rejected = if func_name_quoted(&f.name) {
+	// a rejected name is fatal (status 2). zsh's `execfuncdef` takes any
+	// name its words expand to (`'a$b' () { … }`).
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let rejected = if !zsh && func_name_quoted(&f.name) {
 		Some(Diag::InvalidIdent { name: f.name.clone() })
 	} else if posix
 		&& IntrinsicId::from_name(&f.name).is_some_and(crate::bash::vm::command::is_special)
@@ -1521,6 +1523,20 @@ pub fn define_function(
 		vp.status = 1;
 		return Flow::Next;
 	}
+	store_function(k, vp, cx, f, line, traced)
+}
+
+/// [`define_function`] after its name checks, which bash makes of a name
+/// as written: intern the body and store the function record. zsh/parameter's
+/// `setfunction` (`functions[NAME]=…`) takes any name.
+pub fn store_function(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	f: &FuncIr,
+	line: u32,
+	traced: bool,
+) -> Flow {
 	// Uncalled bodies need only their persistent descriptor, not a second
 	// copy in the executable-unit cache.
 	let compiled = f
@@ -1572,7 +1588,8 @@ pub fn define_function(
 		}
 		fresh
 	} else {
-		attrs
+		// A new definition is its signal's trap again in zsh terms.
+		attrs.without(Attrs::ZSH_TRAP_OFF)
 	};
 	// zsh records its `scriptfilename` (a `-c` string's functions are
 	// `zsh`'s, not `$0`'s), bash `BASH_SOURCE[0]`.
@@ -1598,6 +1615,23 @@ pub fn define_function(
 		file,
 	};
 	state::store_record(&mut k.root, cx.store, vp, KeyBuf::Func(f.name.clone()), Some(rec));
+	// zsh `shfunctab->addnode`: the new definition replaces the node
+	// `disable -f` flagged, so the function is on again.
+	if mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& let Ok(Some(Record::Words(off))) =
+			state::record(cx.store, vp, Key::Misc(crate::bash::store::MiscKey::ZshDisabledFuncs))
+		&& off.contains(&f.name)
+	{
+		let rest: Vec<BString> = off.iter().filter(|n| **n != f.name).cloned().collect();
+		let rec = (!rest.is_empty()).then_some(Record::Words(rest));
+		state::store_record(
+			&mut k.root,
+			cx.store,
+			vp,
+			KeyBuf::Misc(crate::bash::store::MiscKey::ZshDisabledFuncs),
+			rec,
+		);
+	}
 	vp.status = 0;
 	Flow::Next
 }

@@ -64,6 +64,20 @@ const RESWDS: &[u8] = b"! [[ { } case coproc declare do done elif else end esac 
 	float for foreach function if integer local nocorrect readonly repeat select then time typeset \
 	until while";
 
+/// `$reswords` (`dis`: `$dis_reswords`), zsh/parameter `getreswords`: the
+/// reserved words in `reswdtab`'s order (`createreswdtable`: a 23-bucket
+/// table filled from `reswds`), those `disable -r` turned off (`off`) or
+/// the others.
+pub fn reswords(off: &[BString], dis: bool) -> Vec<BString> {
+	let words: Vec<&[u8]> = word_list(RESWDS).collect();
+	super::zsh_module::hash_order(words.iter().copied(), 23)
+		.into_iter()
+		.map(|i| words[i])
+		.filter(|w| off.iter().any(|o| o.as_slice() == *w) == dis)
+		.map(BString::from)
+		.collect()
+}
+
 /// zsh's precommand modifiers in its builtin table (`BIN_PREFIX`), space
 /// separated.
 const PREFIXES: &[u8] = b"- builtin command exec noglob";
@@ -275,6 +289,18 @@ pub fn alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 					ctx.store_record(KeyBuf::ZshAlias { suffix: false, name: name.into() }, None);
 					ctx.store_record(KeyBuf::Alias(name.into()), Some(Record::Alias(text)));
 				}
+				// zsh `aliastab->addnode`: the new alias replaces the node
+				// `disable -a`/`-s` flagged, so it is on again.
+				let key = if suffix {
+					MiscKey::ZshDisabledSuffixAliases
+				} else {
+					MiscKey::ZshDisabledAliases
+				};
+				let mut off = words(ctx, key)?;
+				if off.iter().any(|n| n.as_slice() == name) {
+					off.retain(|n| n.as_slice() != name);
+					set_words(ctx, key, off);
+				}
 			},
 			eq => {
 				let name = head(arg, eq.unwrap_or(arg.len()));
@@ -358,23 +384,30 @@ fn remove(ctx: &mut Ctx<'_, '_>, ht: Ht, name: &[u8]) -> Result<bool, Need> {
 		},
 		Ht::Func => {
 			let platform = ctx.k.engine.config().platform;
-			// A `TRAPxxx` function is its signal's trap, under any of the
-			// signal's names: removing one name removes the trap function
-			// there is (zsh's `removeshfuncnode` calls `removetrap`), which
-			// `func_changing` does for a trap name.
-			let names = super::trap::func_key(name, platform).map_or_else(
-				|| vec![BString::from(name)],
-				|key| super::trap::func_names(key, platform),
-			);
-			let mut found = false;
-			for n in &names {
-				found |= ctx.function(n)?.is_some();
-			}
-			if found {
-				let removed = super::trap::FuncChange::Removed;
-				if super::trap::func_changing(ctx.k, ctx.cx, ctx.vp, name, removed)?.is_none() {
+			let Some(key) = super::trap::func_key(name, platform) else {
+				let found = ctx.function(name)?.is_some();
+				if found {
 					ctx.store_record(KeyBuf::Func(BString::from(name)), None);
 				}
+				return Ok(found);
+			};
+			// A `TRAPxxx` name: zsh's `removeshfuncnode` calls `removetrap`,
+			// which unsets the signal's trap whatever it is and finds a
+			// function only when that is the trap, under any of the signal's
+			// names (not one `disable -f` took off it), which `func_changing`
+			// removes.
+			let found =
+				super::trap::find_func_trap(ctx.cx.store, ctx.vp, key, platform, |_, _| ())?.is_some();
+			if found {
+				super::trap::func_changing(
+					ctx.k,
+					ctx.cx,
+					ctx.vp,
+					name,
+					super::trap::FuncChange::Removed,
+				)?;
+			} else {
+				super::trap::zsh_unsettrap(ctx, key)?;
 			}
 			found
 		},
@@ -394,6 +427,82 @@ fn remove(ctx: &mut Ctx<'_, '_>, ht: Ht, name: &[u8]) -> Result<bool, Need> {
 			found
 		},
 	})
+}
+
+/// `unset 'TABLE[NAME]'` for the zsh/parameter tables whose elements have an
+/// unset function: zsh unsets the element's own node. In the alias and
+/// function tables (`aliases`, `dis_aliases`, `galiases`, `functions`, …)
+/// that node is set only while `NAME` is an entry of the table's kind and
+/// state (`getalias`, `getfunction`: `DISABLED` for a `dis_` table); then
+/// `unsetpmalias`, `unsetpmsalias` or `unsetpmfunction` removes the entry.
+/// `unsetpmcommand` and `unsetpmnameddir` remove the entry there is, and
+/// `unsetpmoption` turns a known option off (an unknown one's node is
+/// unset, so nothing happens); its `can't change option` is not printed
+/// unless `warn` (zsh's `zwarn` is silent while `unset` has an error
+/// set). `false`: `sp` is none of these tables.
+///
+/// # Errors
+/// [`Need`] from the store.
+pub fn unset_table_elem(
+	ctx: &mut Ctx<'_, '_>,
+	sp: crate::bash::vm::zsh::specials::Special,
+	name: &[u8],
+	warn: bool,
+) -> Result<bool, Need> {
+	use crate::bash::vm::zsh::specials::Special as S;
+	let (ht, kind, dis) = match sp {
+		S::Functions => (Ht::Func, 0, false),
+		S::DisFunctions => (Ht::Func, 0, true),
+		S::Aliases => (Ht::Alias, 0, false),
+		S::DisAliases => (Ht::Alias, 0, true),
+		S::Galiases => (Ht::Alias, b'g', false),
+		S::DisGaliases => (Ht::Alias, b'g', true),
+		S::Saliases => (Ht::Suffix, b's', false),
+		S::DisSaliases => (Ht::Suffix, b's', true),
+		S::Commands | S::Nameddirs => {
+			// zsh `bin_unset` gets the node first: `getpmcommand` for a name
+			// not hashed fills the whole table under `HASH_LIST_ALL`
+			// ([`get_elem`](crate::bash::vm::zsh::specials::get_elem)).
+			if sp == S::Commands
+				&& let Err(d) = zx(ctx, |ex| crate::bash::vm::zsh::specials::get_elem(ex, sp, name))?
+			{
+				ctx.diag(d);
+			}
+			remove(ctx, if sp == S::Commands { Ht::Cmd } else { Ht::Dir }, name)?;
+			return Ok(true);
+		},
+		S::Options => {
+			if let Err(d) = zx(ctx, |ex| crate::bash::vm::zsh::specials::unset_option(ex, name, warn))?
+			{
+				ctx.diag(d);
+			}
+			return Ok(true);
+		},
+		_ => return Ok(false),
+	};
+	let (present, list) = match ht {
+		Ht::Func => (ctx.function(name)?.is_some(), MiscKey::ZshDisabledFuncs),
+		Ht::Suffix => (
+			get_alias(ctx, name, true)?.is_some_and(|a| a.kind == kind),
+			MiscKey::ZshDisabledSuffixAliases,
+		),
+		_ => {
+			(get_alias(ctx, name, false)?.is_some_and(|a| a.kind == kind), MiscKey::ZshDisabledAliases)
+		},
+	};
+	if !present {
+		return Ok(true);
+	}
+	let mut off = words(ctx, list)?;
+	if off.iter().any(|n| n.as_slice() == name) != dis {
+		return Ok(true);
+	}
+	remove(ctx, ht, name)?;
+	if dis {
+		off.retain(|n| n.as_slice() != name);
+		set_words(ctx, list, off);
+	}
+	Ok(true)
 }
 
 /// zsh `bin_unhash` for `unhash`, `unalias`, `unfunction` (and `unset
@@ -1913,6 +2022,9 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 			disabled.push(n.clone());
 		}
 	};
+	// The functions changed, for zsh's trap side of `enableshfuncnode`
+	// and `disableshfuncnode`.
+	let mut changed: Vec<BString> = Vec::new();
 	if ops.isset(b'm') {
 		let mut matched = 0;
 		for p in args {
@@ -1922,22 +2034,48 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 			};
 			for n in universe.iter().filter(|n| pat.matches(n)) {
 				set(&mut disabled, n);
+				changed.push(n.clone());
 				matched += 1;
 			}
 		}
 		set_words(ctx, key, disabled);
+		func_traps(ctx, key, &changed, enabling)?;
 		return done(if matched == 0 { 1 } else { returnval });
 	}
 	for a in args {
 		if universe.contains(a) {
 			set(&mut disabled, a);
+			changed.push(a.clone());
 		} else {
 			ctx.usage(format!("no such hash table element: {}", a.as_bstr()));
 			returnval = 1;
 		}
 	}
 	set_words(ctx, key, disabled);
+	func_traps(ctx, key, &changed, enabling)?;
 	done(returnval)
+}
+
+/// The trap side of zsh's `enable -f`/`disable -f` for each function of
+/// `names` ([`super::trap::func_trap_enable`],
+/// [`super::trap::func_trap_disable`]); `key` names the table.
+fn func_traps(
+	ctx: &mut Ctx<'_, '_>,
+	key: MiscKey,
+	names: &[BString],
+	enabling: bool,
+) -> Result<(), Need> {
+	if key != MiscKey::ZshDisabledFuncs {
+		return Ok(());
+	}
+	for n in names {
+		if enabling {
+			super::trap::func_trap_enable(ctx.k, ctx.cx, ctx.vp, n)?;
+		} else {
+			super::trap::func_trap_disable(ctx.k, ctx.cx, ctx.vp, n)?;
+		}
+	}
+	Ok(())
 }
 
 /// zsh `pat_enables`: `enable -p`/`disable -p` over the pattern
