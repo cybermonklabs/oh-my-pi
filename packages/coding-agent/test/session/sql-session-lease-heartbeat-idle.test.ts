@@ -910,6 +910,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		let targetLocked = false;
 		/** First passes that found the target locked: from the first, only a wait can renew it. */
 		let armedLocks = 0;
+		/** PLANT: the late pass's unlock, left for the next pass to run. */
+		let plantUnlock: (() => Promise<void>) | undefined;
 		// Only the target is locked across each first pass (and freed inside the bound); the older rows are held
 		// continuously below. So the first pass takes neither, and only a wait can renew either.
 		// The target is freed 120 ms after its first pass reached this wrapper, or when that pass answers if that
@@ -920,21 +922,41 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// finds the target locked.
 		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				if (armed && query.includes("SKIP LOCKED") && plantUnlock) {
+					// PLANT (the review's interleaving): this pass comes while `targetLocked` is still set, skips the
+					// lock setup, and reaches the server after the late pass's unlock has committed.
+					const unlockNow = plantUnlock;
+					plantUnlock = undefined;
+					await unlockNow();
+					return connection.unsafe(query, values);
+				}
 				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
 					targetLocked = true;
 					const passAt = performance.now();
 					const unlock = await db.lockLeaseRow(targetId);
 					armedLocks++;
+					const late = armedLocks === 2;
 					try {
-						return await connection.unsafe(query, values);
+						const answer = await connection.unsafe(query, values);
+						// PLANT: the second armed pass answers 495 ms late.
+						if (late) await Bun.sleep(495);
+						return answer;
 					} finally {
-						setTimeout(
-							() => {
+						if (late) {
+							// PLANT: its zero-delay unlock runs only as the next pass goes out.
+							plantUnlock = async () => {
 								targetLocked = false;
-								void unlock();
-							},
-							Math.max(0, passAt + 120 - performance.now()),
-						);
+								await unlock();
+							};
+						} else {
+							setTimeout(
+								() => {
+									targetLocked = false;
+									void unlock();
+								},
+								Math.max(0, passAt + 120 - performance.now()),
+							);
+						}
 					}
 				}
 				return connection.unsafe(query, values);
