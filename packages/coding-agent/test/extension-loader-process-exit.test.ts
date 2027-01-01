@@ -24,10 +24,38 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 		return filePath;
 	};
 
+	/**
+	 * The environment of a probe child. The child is no `bun test` process, so the guards that keep a
+	 * test run out of the developer's state do not hold in it: an interactive mode there opens their
+	 * input history, and logs and caches go into their config root. It gets a home and an agent dir of
+	 * its own in the test's temp dir, and none of the variables that place state elsewhere.
+	 */
+	const probeEnv = (): Record<string, string | undefined> => {
+		const home = project.join("home");
+		const env: Record<string, string | undefined> = {
+			...process.env,
+			HOME: home,
+			USERPROFILE: home,
+			PI_CODING_AGENT_DIR: path.join(home, ".omp", "agent"),
+		};
+		const placing = [
+			"OMP_CONFIG_ROOT",
+			"PI_CONFIG_DIR",
+			"OMP_PROFILE",
+			"PI_PROFILE",
+			"XDG_DATA_HOME",
+			"XDG_STATE_HOME",
+			"XDG_CACHE_HOME",
+		];
+		for (const key of placing) delete env[key];
+		return env;
+	};
+
 	const runProbe = async (probe: string, preload: string[] = []) => {
 		const preloadArgs = preload.flatMap(file => ["--preload", file]);
 		const proc = Bun.spawn([process.execPath, ...preloadArgs, "-e", probe], {
 			cwd: path.resolve(import.meta.dir, "../../.."),
+			env: probeEnv(),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",

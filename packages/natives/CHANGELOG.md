@@ -1566,3 +1566,4 @@
 - Fixed macOS `el.press()` and `el.perform()` reporting `AxFailed` when the app did not answer in time, such as a press that opens a modal dialog; they now report `AxUnconfirmed` ([#15156](https://github.com/can1357/oh-my-pi/pull/15156) by [@will-bogusz](https://github.com/will-bogusz))
 
 Older entries are archived in [packages/natives/CHANGELOG.md@65f6bc57b768](https://github.com/cybermonklabs/oh-my-pi/blob/65f6bc57b76875cf78a7b3a3f818cfc961db14fb/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@54c29c974b1d](https://github.com/cybermonklabs/oh-my-pi/blob/54c29c974b1dcfd8264569fd818874499c7b835c/packages/natives/CHANGELOG.md).

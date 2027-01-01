@@ -1133,3 +1133,4 @@
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
 
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@434ab5654808](https://github.com/cybermonklabs/oh-my-pi/blob/434ab565480862ee0529632513c2ff494b3ea126/packages/coding-agent/CHANGELOG.md).
+Older entries are archived in [packages/coding-agent/CHANGELOG.md@c119da67eb6f](https://github.com/cybermonklabs/oh-my-pi/blob/c119da67eb6f4d72ff3c82f14ccccc3e06c80ba0/packages/coding-agent/CHANGELOG.md).
