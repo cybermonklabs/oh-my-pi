@@ -120,12 +120,13 @@ fn print_columns_and_pattern_filter() {
 	assert_eq!(out, "a  c\nb  d\nabc ade\n");
 }
 
-/// `print -c` with no `$COLUMNS` (no terminal) fits 80 columns, as zsh's
-/// `zterm_columns` does; it printed one word per line.
+/// `print -c` without a terminal fits `$COLUMNS` as zsh starts it, 0: one
+/// word per line (zsh 5.9 `zsh -f -c`); a prefix `COLUMNS=6` fits two
+/// columns.
 #[test]
-fn print_c_without_columns_uses_eighty() {
+fn print_c_without_a_terminal_prints_a_word_per_line() {
 	let (out, ..) = zsh("print -c a b c d; COLUMNS=6 print -c a b c d");
-	assert_eq!(out, "a  b  c  d\na  c\nb  d\n");
+	assert_eq!(out, "a\nb\nc\nd\na  c\nb  d\n");
 }
 
 /// `h[k]=v` one key at a time (an in-place edit of the stored table) lists

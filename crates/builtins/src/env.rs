@@ -634,16 +634,13 @@ impl Run<'_> {
 		})
 	}
 
-	/// The exported environment `env` starts from, in name order: the shell
-	/// keeps no `environ` order to preserve.
+	/// The exported environment `env` starts from, in the order the shell
+	/// gives it (its own export order, as a child's `environ` has it).
 	fn initial_environment(&self) -> Vec<(String, String)> {
-		let mut initial: Vec<(String, String)> = self
-			.host
+		self.host
 			.env()
 			.map(|(name, value)| (name.to_owned(), value.to_owned()))
-			.collect();
-		initial.sort_unstable();
-		initial
+			.collect()
 	}
 
 	/// The quoting style for printed entries: `QUOTING_STYLE`, else
@@ -679,6 +676,21 @@ impl Run<'_> {
 		};
 		let escape =
 			|text: &[u8]| os_bytes_lossy(&escape_name(&os_string(text), style, encoding)).into_owned();
+		// A value follows `NAME=`, where `=` and a leading `#` mean nothing to
+		// a shell: they alone do not quote it (uucore's rules are for a word
+		// on its own), so `A=b=c` and `H=#1` print as GNU `env` prints them.
+		let escape_value = |value: &[u8]| {
+			let plain: Vec<u8> = value
+				.iter()
+				.enumerate()
+				.map(|(i, &c)| if c == b'=' || (i == 0 && c == b'#') { b'_' } else { c })
+				.collect();
+			if escape(&plain) == plain {
+				value.to_vec()
+			} else {
+				escape(value)
+			}
+		};
 		let mut out = self.host.stdout_writer();
 		let mut written = Ok(());
 		for entry in env {
@@ -695,7 +707,7 @@ impl Run<'_> {
 					line.push(b'=');
 					// "VAR=" rather than "VAR=''".
 					if !value.is_empty() {
-						line.extend(escape(value));
+						line.extend(escape_value(value));
 					}
 				}
 			}
@@ -1596,7 +1608,7 @@ mod tests {
 			[("KEEP", "k"), ("DROP", "d")].map(|(name, value)| (name.to_string(), value.to_string())).into();
 		let cwd = std::env::temp_dir();
 		let mut invocation = Invocation::new(vec!["four-runs".into()], cwd.clone(), omp_vfs::Fs::native());
-		invocation.env = vars.clone();
+		invocation.env = crate::host::sorted_env(vars.clone());
 		invocation.stdio = [Fd::Closed, Fd::File(output.try_clone().unwrap()), Fd::Closed];
 		invocation.commands = Some(Box::new(crate::host::TestRunner::new(
 			vars,
@@ -1631,6 +1643,72 @@ mod tests {
 			"DROP=d",
 			"KEEP=k",
 		]);
+	}
+
+	/// What `env` with no operand prints for the environment `vars`, in that
+	/// order.
+	#[cfg(unix)]
+	async fn print_env(vars: &[(&str, &str)]) -> String {
+		use std::io::{Read, Seek};
+
+		use crate::extras::{Fd, Invocation};
+
+		let mut output = tempfile::tempfile().unwrap();
+		let mut invocation =
+			Invocation::new(vec!["env".into()], std::env::temp_dir(), omp_vfs::Fs::native());
+		invocation.env = vars.iter().map(|&(name, value)| (name.to_owned(), value.to_owned())).collect();
+		invocation.stdio = [Fd::Closed, Fd::File(output.try_clone().unwrap()), Fd::Closed];
+		assert_eq!(crate::extras::run(invocation).await, 0);
+		output.rewind().unwrap();
+		let mut text = String::new();
+		output.read_to_string(&mut text).unwrap();
+		text
+	}
+
+	/// What the system's `env` prints for the environment `vars`, which the
+	/// standard library hands it in name order.
+	#[cfg(unix)]
+	fn system_env(vars: &[(&str, &str)]) -> String {
+		let out = std::process::Command::new("/usr/bin/env")
+			.env_clear()
+			.envs(vars.iter().copied())
+			.output()
+			.unwrap();
+		assert!(out.status.success());
+		String::from_utf8(out.stdout).unwrap()
+	}
+
+	/// The environment prints in the order the shell hands it over. In name
+	/// order, which is how the standard library hands a child its
+	/// environment, it prints byte for byte as the system's `env` does, with
+	/// the literal style too; by default a value that needs quoting prints
+	/// shell-quoted.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn the_environment_prints_in_the_order_the_shell_gives_it() {
+		let given = [("LC_ALL", "C"), ("ZED", "1"), ("ALPHA", "two"), ("MID", "a-b")];
+		assert_eq!(print_env(&given).await, "LC_ALL=C\nZED=1\nALPHA=two\nMID=a-b\n");
+		let sorted = [("ALPHA", "two"), ("LC_ALL", "C"), ("MID", "a-b"), ("ZED", "1")];
+		assert_eq!(print_env(&sorted).await, system_env(&sorted));
+		let literal = [("LC_ALL", "C"), ("N", "a\nb"), ("QUOTING_STYLE", "literal"), ("S", "b c")];
+		assert_eq!(print_env(&literal).await, system_env(&literal));
+		let quoted = [("LC_ALL", "C"), ("S", "b c"), ("N", "a\nb")];
+		assert_eq!(print_env(&quoted).await, "LC_ALL=C\nS='b c'\nN='a'$'\\n''b'\n");
+	}
+
+	/// A value with `=` in it or `#` at its start and nothing else a shell
+	/// would read prints as the system's `env` prints it (GNU coreutils 9.7:
+	/// `A=b=c`, `H=#1`): after `NAME=` neither means anything to a shell.
+	/// Control: a value that needs quoting for another reason is quoted
+	/// whole, and a leading `~`, which an assignment expands, stays quoted.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_value_quotes_only_for_what_a_shell_reads_after_the_name() {
+		let plain = [("A", "b=c"), ("E", "="), ("H", "#1"), ("LC_ALL", "C"), ("M", "a=b=c"), ("X", "x#")];
+		assert_eq!(print_env(&plain).await, system_env(&plain));
+		assert_eq!(print_env(&plain).await, "A=b=c\nE==\nH=#1\nLC_ALL=C\nM=a=b=c\nX=x#\n");
+		let quoted = [("LC_ALL", "C"), ("Q", "a=b c"), ("T", "#a b"), ("U", "~")];
+		assert_eq!(print_env(&quoted).await, "LC_ALL=C\nQ='a=b c'\nT='#a b'\nU='~'\n");
 	}
 
 	#[tokio::test]

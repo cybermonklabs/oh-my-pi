@@ -395,25 +395,30 @@ crate::bash::packed_names::packed_names!(Via);
 /// Arguments of [`Host::start`].
 pub struct Invocation<'a> {
 	/// Command name and arguments, after expansion.
-	pub argv:      &'a [BString],
+	pub argv:          &'a [BString],
 	/// Environment of the command.
-	pub env:       &'a EnvView,
+	pub env:           &'a EnvView,
+	/// `env` holds the command word as `_`, for the program the command
+	/// stands for: the host puts the file that program is in its place, as
+	/// the shell that runs it would (`crate::extras::invocation`). `false`
+	/// in the environment a utility passed, which keeps the utility's `_`.
+	pub names_program: bool,
 	/// Working directory.
-	pub cwd:       &'a BStr,
+	pub cwd:           &'a BStr,
 	/// fds 0, 1, 2.
-	pub stdio:     [FdRef; 3],
+	pub stdio:         [FdRef; 3],
 	/// Further fds (`3>file cmd`).
-	pub extra_fds: &'a [(i32, FdRef)],
+	pub extra_fds:     &'a [(i32, FdRef)],
 	/// Output tag of this execution.
-	pub tag:       CmdTag,
+	pub tag:           CmdTag,
 	/// Virtual process running it.
-	pub vpid:      Vpid,
+	pub vpid:          Vpid,
 	/// File-creation mask: the shell's `umask`.
-	pub umask:     u32,
+	pub umask:         u32,
 	/// Arguments that are job specs (`%1`, `%%`, `%name`) naming a job of the
 	/// invoking shell that runs a program, each with that program's OS pid:
 	/// what `jobs -x` would put in their place. Empty when none is.
-	pub jobs:      &'a [(BString, u32)],
+	pub jobs:          &'a [(BString, u32)],
 }
 
 /// A native command running on host threads or inline.
@@ -1068,40 +1073,68 @@ impl StdFd {
 pub struct OsHandle(pub u64);
 
 /// Environment of one command: exported variables plus per-command
-/// assignments, sorted by name. Cheap to clone.
+/// assignments, sorted by name, or in the order the shell keeps its
+/// environment ([`Self::ordered`]). Cheap to clone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EnvView(Arc<[(BString, BString)]>);
+pub struct EnvView {
+	pairs:  Arc<[(BString, BString)]>,
+	/// `pairs` is in name order (a lookup searches it).
+	sorted: bool,
+}
 
 impl EnvView {
-	/// View over `pairs`; later duplicates win.
+	/// View over `pairs` in name order; later duplicates win.
 	pub fn new(mut pairs: Vec<(BString, BString)>) -> Self {
 		pairs.reverse();
 		pairs.sort_by(|a, b| a.0.cmp(&b.0));
 		pairs.dedup_by(|later, earlier| later.0 == earlier.0);
-		Self(pairs.into())
+		Self { pairs: pairs.into(), sorted: true }
+	}
+
+	/// View over `pairs` in their order, the one the shell passes them in
+	/// (zsh's `environ`: an entry keeps its place, a new one goes at the
+	/// end; bash's tables in turn): a later duplicate replaces the earlier
+	/// one's value where it is.
+	pub fn ordered(pairs: Vec<(BString, BString)>) -> Self {
+		let mut out: Vec<(BString, BString)> = Vec::with_capacity(pairs.len());
+		let mut at: hashbrown::HashMap<BString, usize> = hashbrown::HashMap::new();
+		for (name, value) in pairs {
+			if let Some(&i) = at.get(&name) {
+				out[i].1 = value;
+			} else {
+				at.insert(name.clone(), out.len());
+				out.push((name, value));
+			}
+		}
+		Self { pairs: out.into(), sorted: false }
 	}
 
 	/// Value of `name`.
 	pub fn get(&self, name: &[u8]) -> Option<&BStr> {
-		let i = self
-			.0
-			.binary_search_by(|(k, _)| k.as_slice().cmp(name))
-			.ok()?;
-		Some(BStr::new(&self.0[i].1))
+		let i = if self.sorted {
+			self
+				.pairs
+				.binary_search_by(|(k, _)| k.as_slice().cmp(name))
+				.ok()?
+		} else {
+			self.pairs.iter().position(|(k, _)| k.as_slice() == name)?
+		};
+		Some(BStr::new(&self.pairs[i].1))
 	}
 
-	/// `(name, value)` pairs in name order.
+	/// `(name, value)` pairs in the view's order (by name, or as the shell
+	/// keeps them).
 	pub fn iter(&self) -> impl ExactSizeIterator<Item = (&BStr, &BStr)> {
-		self.0.iter().map(|(k, v)| (BStr::new(k), BStr::new(v)))
+		self.pairs.iter().map(|(k, v)| (BStr::new(k), BStr::new(v)))
 	}
 
 	/// Number of variables.
 	pub fn len(&self) -> usize {
-		self.0.len()
+		self.pairs.len()
 	}
 
 	/// Whether the environment is empty.
 	pub fn is_empty(&self) -> bool {
-		self.0.is_empty()
+		self.pairs.is_empty()
 	}
 }

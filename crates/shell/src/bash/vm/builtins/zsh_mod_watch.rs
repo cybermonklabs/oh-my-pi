@@ -209,7 +209,7 @@ pub fn check(ex: &mut Expander<'_, '_>) -> X<Vec<u8>> {
 		return Ok(Vec::new());
 	}
 	let last = load(ex)?.lastwatch;
-	let logcheck = params::getsparam(ex, b"LOGCHECK")?.map_or(0, |v| params::parse_int(&v));
+	let logcheck = params::getsparam(ex, b"LOGCHECK")?.map_or(0, |v| params::parse_scalar_int(&v));
 	let now = ex.cx.host.wall().secs;
 	if now.saturating_sub(last) > logcheck {
 		return dowatch(ex);

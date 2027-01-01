@@ -51,7 +51,7 @@ use crate::bash::{
 	vm::{
 		builtins::{Ctx, zsh_module},
 		expand::{Expander, Stop, X},
-		mode,
+		jobctl, mode,
 		state::{self, Level, Var},
 	},
 	zshopt::ZshOpt,
@@ -241,28 +241,31 @@ pub enum PValue {
 #[derive(Clone, Debug)]
 pub struct Param {
 	/// Name.
-	pub name:    BString,
+	pub name:        BString,
 	/// zsh flags (type, attributes, `UNSET`, `SPECIAL`, …).
-	pub flags:   PmFlags,
+	pub flags:       PmFlags,
 	/// `-L/-R/-Z` width (0: none).
-	pub width:   u16,
+	pub width:       u16,
 	/// Integer output base or float precision (0: default).
-	pub base:    u8,
+	pub base:        u8,
+	/// A computed special's base was chosen (`typeset -i`, with a number
+	/// or without: 0), not the one zsh's table gives it.
+	pub base_chosen: bool,
 	/// Value.
-	pub value:   PValue,
+	pub value:       PValue,
 	/// The special it is, when zsh code sees one.
-	pub special: Option<Special>,
+	pub special:     Option<Special>,
 	/// The scope binding it (`state::binding_scope`); `None`: global.
-	pub scope:   Option<usize>,
+	pub scope:       Option<usize>,
 	/// `typeset -T` partner and separator (built-in ties included).
-	pub tied:    Option<(BString, u8)>,
+	pub tied:        Option<(BString, u8)>,
 	/// The value was not computed: a keyed special
 	/// ([`Special::keyed`]) about to be read through one key, which
 	/// [`specials::get_elem`] answers alone. [`Param::materialize`]
 	/// computes the whole value for every other use.
-	pub lazy:    bool,
+	pub lazy:        bool,
 	/// The stored attributes (association table size included).
-	attrs:       Attrs,
+	attrs:           Attrs,
 }
 
 impl Param {
@@ -278,6 +281,7 @@ impl Param {
 			flags,
 			width: 0,
 			base: 0,
+			base_chosen: false,
 			value,
 			special: None,
 			scope: None,
@@ -301,6 +305,7 @@ impl Param {
 			flags,
 			width: 0,
 			base: 0,
+			base_chosen: false,
 			value,
 			special: Some(sp),
 			scope: None,
@@ -739,6 +744,7 @@ fn param_of(
 		} else {
 			var.attrs.base()
 		},
+		base_chosen: false,
 		value,
 		special: None,
 		scope,
@@ -907,7 +913,17 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 			} else if (defer == Defer::All && sp != Special::Seconds)
 				|| (defer == Defer::Keyed && sp.keyed())
 			{
-				Param::lazy_special(name, sp, ex.k.engine.config().platform)
+				let mut p = Param::lazy_special(name, sp, ex.k.engine.config().platform);
+				if sp.flags().type_bits() == PmFlags::INTEGER {
+					match specials::special_base(ex, name)? {
+						Some(b) => {
+							p.base = b;
+							p.base_chosen = true;
+						},
+						None => p.base = sp.default_base(),
+					}
+				}
+				p
 			} else {
 				specials::param(ex, sp, name)?
 			};
@@ -1377,8 +1393,9 @@ impl Value {
 	}
 }
 
-/// The value of a stored integer (`[base#]digits`, `0x…`), 0 when it does
-/// not parse.
+/// The value of a stored integer (`[base#]digits`, `0x…`, and `0…` in base
+/// 8: `convbase` writes base 8 so under `CBASES` and `OCTAL_ZEROES`), 0
+/// when it does not parse.
 pub fn parse_int(s: &[u8]) -> i64 {
 	let s = s.trim_with(|c| c == ' ');
 	let (neg, s) = match s.split_first() {
@@ -1393,6 +1410,8 @@ pub fn parse_int(s: &[u8]) -> i64 {
 		(b, tail(s, h + 1))
 	} else if s.starts_with(b"0x") || s.starts_with(b"0X") {
 		(16, tail(s, 2))
+	} else if s.len() > 1 && s[0] == b'0' && s[1].is_ascii_digit() {
+		(8, tail(s, 1))
 	} else {
 		(10, s)
 	};
@@ -1407,6 +1426,42 @@ pub fn parse_int(s: &[u8]) -> i64 {
 		v = v.wrapping_mul(i64::from(base)).wrapping_add(i64::from(d));
 	}
 	if neg { v.wrapping_neg() } else { v }
+}
+
+/// A number a plain scalar holds (`KEYTIMEOUT=010`, `LISTMAX`): as
+/// [`parse_int`], but a leading `0` is decimal (zsh's `mathevali` of the
+/// text without `OCTAL_ZEROES`).
+pub fn parse_scalar_int(s: &[u8]) -> i64 {
+	let t = s.trim_with(|c| c == ' ');
+	let (neg, d) = match t.split_first() {
+		Some((b'-', r)) => (true, r),
+		_ => (false, t),
+	};
+	match d {
+		[b'0', c, ..] if c.is_ascii_digit() => {
+			let n = parse_int(d.trim_start_with(|c| c == '0'));
+			if neg { n.wrapping_neg() } else { n }
+		},
+		_ => parse_int(s),
+	}
+}
+
+/// zsh's C variable behind the stored integer special `name`
+/// (`zterm_columns`, `zterm_lines`, `zsh_funcnest`): the value of its
+/// variable, which `unset` leaves as it was (`stdunsetfn`,
+/// params.c:3727-3758); `None` when the shell has no such variable.
+///
+/// # Errors
+/// A store failure.
+pub fn integer_special_value(
+	root: &state::Root,
+	store: &mut dyn crate::bash::store::StateStore,
+	vp: &crate::bash::vm::proc::Vproc,
+	name: &[u8],
+) -> Result<Option<i64>, crate::bash::store::StoreError> {
+	Ok(state::lookup_declared(root, store, vp, name)?
+		.and_then(Var::as_scalar)
+		.map(parse_int))
 }
 
 /// The value of a stored float, 0.0 when it does not parse.
@@ -1799,6 +1854,22 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 		}
 		return Ok(());
 	}
+	let sized_pm;
+	let pm = match zterm_set(ex, pm)? {
+		Some(n) => {
+			sized_pm = Param { value: PValue::Scalar(int_text(ex, pm, n)?), ..pm.clone() };
+			&sized_pm
+		},
+		None => pm,
+	};
+	let errno_pm;
+	let pm = match errno_cut(ex, pm) {
+		Some(n) => {
+			errno_pm = Param { value: PValue::Scalar(int_text(ex, pm, n)?), ..pm.clone() };
+			&errno_pm
+		},
+		None => pm,
+	};
 	// The scalar of a `typeset -UT` tie keeps its words unique (zsh's
 	// colon-array `setfn` with `PM_UNIQUE`).
 	let uniq_pm;
@@ -1886,6 +1957,354 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	// zsh `arrfixenv`: a new `PATH` empties the command hash table.
 	if pm.name == "PATH" {
 		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+	}
+	Ok(())
+}
+
+/// zsh `zlevarsetfn` for `LINES` and `COLUMNS` (params.c:3995-4001):
+/// [`zterm_assigned`]; `None`: `pm` is stored as it is.
+fn zterm_set(ex: &mut Expander<'_, '_>, pm: &Param) -> X<Option<i64>> {
+	let Some(i) = zterm_index(pm.special, &pm.name) else {
+		return Ok(None);
+	};
+	let n = match &pm.value {
+		PValue::Scalar(v) if pm.flags.type_bits() == PmFlags::INTEGER => parse_int(v),
+		_ => return Ok(None),
+	};
+	Ok(zterm_assigned(ex.k, ex.cx, ex.vp, i, n)?.filter(|&v| v != n))
+}
+
+/// zsh `errnosetfn` (params.c:4773-4778): `ERRNO` is the C library's
+/// `errno`, an `int`; a number past its range is cut to one, with the
+/// warning `errno truncated on assignment`. The cut number; `None`: `pm`
+/// is stored as it is.
+fn errno_cut(ex: &mut Expander<'_, '_>, pm: &Param) -> Option<i64> {
+	if !matches!(pm.special, Some(Special::Plain(_))) || pm.name != "ERRNO" {
+		return None;
+	}
+	let n = match &pm.value {
+		PValue::Scalar(v) if pm.flags.type_bits() == PmFlags::INTEGER => parse_int(v),
+		_ => return None,
+	};
+	let cut = i64::from(n as i32);
+	if cut == n {
+		return None;
+	}
+	let d = Diag::Warning { msg: BString::from("errno truncated on assignment") };
+	ex.k.diag(ex.cx, ex.vp, ex.line, d);
+	Some(cut)
+}
+
+/// Which of zsh's `zterm_lines` (0) and `zterm_columns` (1) the special
+/// `sp` named `name` is.
+pub(crate) fn zterm_index(sp: Option<Special>, name: &[u8]) -> Option<usize> {
+	match (sp, name) {
+		(Some(Special::Plain(_)), b"LINES") => Some(0),
+		(Some(Special::Plain(_)), b"COLUMNS") => Some(1),
+		_ => None,
+	}
+}
+
+/// zsh `zlevarsetfn` → `adjustwinsize(2)` or `(3)` for `LINES` (`i` 0)
+/// or `COLUMNS` (1) set to `n` (params.c:3995-4001, utils.c:1862-1935):
+/// the terminal's size is read and held ([`jobctl::held_size`]), then
+/// `adjustlines`/`adjustcolumns` keeps a positive `n`, which the held
+/// size takes, and gives a number not positive the terminal's size, or
+/// [`zterm_fallback`]'s where it is none (utils.c:1804-1843). `None`
+/// without a terminal: the number stays (utils.c:1873-1874).
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn zterm_assigned(
+	k: &mut crate::bash::vm::Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &crate::bash::vm::proc::Vproc,
+	i: usize,
+	n: i64,
+) -> Result<Option<i64>, crate::bash::store::StoreError> {
+	let Some(mut held) = jobctl::tty_size(k, cx, vp) else {
+		return Ok(None);
+	};
+	let v = if n > 0 {
+		held[i] = i64::from(n as u16);
+		n
+	} else if held[i] > 0 {
+		held[i]
+	} else {
+		zterm_fallback(k, cx, vp, i)?
+	};
+	jobctl::hold_size(k, vp, held);
+	Ok(Some(v))
+}
+
+/// The value `adjustlines`/`adjustcolumns` gives `LINES` (`i` 0) or
+/// `COLUMNS` (1) set to a number not positive in a command's prefix
+/// assignment (which the command's process makes, not the shell): the
+/// terminal's size, or [`zterm_fallback`]'s where it is none; `None`
+/// without a terminal.
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn zterm_adjusted(
+	k: &mut crate::bash::vm::Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &crate::bash::vm::proc::Vproc,
+	i: usize,
+) -> Result<Option<i64>, crate::bash::store::StoreError> {
+	let Some(size) = jobctl::tty_size(k, cx, vp) else {
+		return Ok(None);
+	};
+	if size[i] > 0 {
+		return Ok(Some(size[i]));
+	}
+	Ok(Some(zterm_fallback(k, cx, vp, i)?))
+}
+
+/// zsh `adjustlines`/`adjustcolumns` where the terminal gives no size
+/// (utils.c:1814-1818, 1839-1843): in an interactive shell, `tclines` (`i`
+/// 0) or `tccolumns` (1), the numbers the terminal database gave as it
+/// started ([`jobctl::tc_size`]; read again from `$TERM` after a restore),
+/// else 24 or 80.
+///
+/// # Errors
+/// A store failure.
+fn zterm_fallback(
+	k: &mut crate::bash::vm::Kernel,
+	cx: &mut crate::bash::vm::Cx<'_>,
+	vp: &crate::bash::vm::proc::Vproc,
+	i: usize,
+) -> Result<i64, crate::bash::store::StoreError> {
+	let mut tc = -1;
+	if state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Interactive)? {
+		if let Some(nums) = jobctl::tc_size(k) {
+			return Ok(if nums[i] > 0 { nums[i] } else { [24, 80][i] });
+		}
+		let root = &k.root;
+		let mut get = |name: &[u8]| -> Result<Option<BString>, crate::bash::store::StoreError> {
+			Ok(state::lookup(root, cx.store, vp, name)?
+				.and_then(Var::as_scalar)
+				.map(BString::from))
+		};
+		if let Some(term) = get(b"TERM")? {
+			let (terminfo, dirs, home) = (get(b"TERMINFO")?, get(b"TERMINFO_DIRS")?, get(b"HOME")?);
+			let tenv = super::terminfo_db::TermEnv {
+				terminfo:      terminfo.as_deref().map(|v| v.as_slice()),
+				terminfo_dirs: dirs.as_deref().map(|v| v.as_slice()),
+				home:          home.as_deref().map(|v| v.as_slice()),
+			};
+			if let Some(ti) = super::terminfo_db::load(&term, &tenv) {
+				tc = i64::from(ti.tc_num(["li", "co"][i]).unwrap_or(-1));
+			}
+		}
+	}
+	Ok(if tc > 0 { tc } else { [24, 80][i] })
+}
+
+/// zsh `adjustwinsize(0)` once a foreground job gave the terminal back
+/// (jobs.c:586, signals.c:553-554), or `adjustwinsize(1)` for a
+/// `SIGWINCH` the shell took (`signalled`, signals.c:686-687), with the
+/// terminal `real` rows and columns (utils.c:1862-1909). Unsignalled, a
+/// size that differs from the one the shell held (`shttyinfo.winsize`,
+/// [`jobctl::held_size`]; after a restore, `LINES` and `COLUMNS` as
+/// `unsigned short`s, 0 for a value not positive) is a resize it missed
+/// while the job owned the terminal, taken as a signalled one
+/// (utils.c:1876-1879). Signalled, or where the value is not positive,
+/// the value becomes the size, or [`zterm_fallback`]'s where it is none;
+/// otherwise it stays and the held size takes it (utils.c:1809-1812,
+/// 1834-1837). zsh writes its C variable: a read-only `LINES` or
+/// `COLUMNS` takes the new value too, an unset one keeps it unset, an
+/// exported one passes it on (`setiparam`, utils.c:1904-1907).
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn zterm_winsize(ex: &mut Expander<'_, '_>, real: [i64; 2], signalled: bool) -> X<()> {
+	const NAMES: [&[u8]; 2] = [b"LINES", b"COLUMNS"];
+	let mut vars: [Option<Var>; 2] = [None, None];
+	for (i, name) in NAMES.into_iter().enumerate() {
+		vars[i] = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?.cloned();
+	}
+	let old = vars
+		.each_ref()
+		.map(|v| v.as_ref().and_then(Var::as_scalar).map_or(0, parse_int));
+	let held = jobctl::held_size(ex.k)
+		.unwrap_or_else(|| old.map(|v| if v > 0 { i64::from(v as u16) } else { 0 }));
+	let signalled = signalled || (held != real && held[0] != 0 && held[1] != 0);
+	let mut kept = real;
+	for (i, var) in vars.into_iter().enumerate() {
+		let Some(var) = var else {
+			continue;
+		};
+		let mut n = old[i];
+		if signalled || n <= 0 {
+			n = real[i];
+		} else {
+			kept[i] = i64::from(n as u16);
+		}
+		if n <= 0 {
+			n = zterm_fallback(ex.k, ex.cx, ex.vp, i)?;
+		}
+		// `adjustlines` and `adjustcolumns` report a change against the old
+		// value as a C `int` (`oldlines`, `oldcolumns`, utils.c:1806, 1831,
+		// 1825, 1850): a value past the `int` range that the new size equals
+		// once cut takes the size, and the environment keeps the entry it had;
+		// one that stays differs from its own cut, and an exported one is
+		// passed on again (in its base).
+		let changed = n != i64::from(old[i] as i32);
+		if n == old[i] && !changed {
+			continue;
+		}
+		let text = math::convbase(n, i32::from(var.attrs.base()), arith::math_options(ex)?);
+		// `setiparam` only when the environment has an entry (`zgetenv`).
+		let exported = var.attrs.contains(Attrs::EXPORT) && !var.attrs.contains(Attrs::ZSH_NO_ENV);
+		if exported && !changed {
+			keep_env_spelling(ex, NAMES[i])?;
+		}
+		let var = Var { value: VarValue::Str(BString::from(text)), ..var };
+		state::edit_var(
+			&mut ex.k.root,
+			ex.cx.store,
+			ex.vp,
+			NAMES[i],
+			Level::Dynamic,
+			state::VarEdit::Replace(var),
+		)?;
+		if exported && changed {
+			drop_foreign_env(ex, NAMES[i])?;
+		}
+	}
+	jobctl::hold_size(ex.k, ex.vp, kept);
+	Ok(())
+}
+
+/// zsh writing the C variable behind the stored integer special `name`
+/// (`zoptind` in `bin_getopts`): the value becomes `n` in the variable's
+/// base, whatever its attributes (read-only, unset, exported) say, which
+/// stay.
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn store_integer_special(ex: &mut Expander<'_, '_>, name: &[u8], n: i64) -> X<()> {
+	let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?.cloned() else {
+		return Ok(());
+	};
+	// No `addenv`: the environment keeps what it had.
+	keep_env_spelling(ex, name)?;
+	let text = math::convbase(n, i32::from(var.attrs.base()), arith::math_options(ex)?);
+	let var = Var { value: VarValue::Str(BString::from(text)), ..var };
+	state::edit_var(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		name,
+		Level::Dynamic,
+		state::VarEdit::Replace(var),
+	)?;
+	Ok(())
+}
+
+/// zsh changing the value or base of the exported parameter `name`
+/// without `addenv` (`typeset -i8` of an exported integer, `getopts`
+/// writing `zoptind`): the environment keeps the entry it has, in
+/// [`MiscKey::ForeignEnv`], until the shell exports the parameter again
+/// ([`drop_foreign_env`]). An entry kept already stays.
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn keep_env_spelling(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)? else {
+		return Ok(());
+	};
+	if !var.attrs.contains(Attrs::EXPORT)
+		|| var.attrs.contains(Attrs::INVISIBLE)
+		|| var.attrs.contains(Attrs::ZSH_NO_ENV)
+	{
+		return Ok(());
+	}
+	let VarValue::Str(s) = &var.value else {
+		return Ok(());
+	};
+	let text = stored_float_display(var.attrs, s).unwrap_or_else(|| s.clone());
+	let mut words = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ForeignEnv))? {
+		Some(Record::Words(w)) => w.clone(),
+		_ => Vec::new(),
+	};
+	if words
+		.iter()
+		.any(|e| e.split(|&c| c == b'=').next() == Some(name))
+	{
+		return Ok(());
+	}
+	let mut entry = BString::from(name);
+	entry.push(b'=');
+	entry.extend_from_slice(&text);
+	words.push(entry);
+	state::store_record(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		KeyBuf::Misc(MiscKey::ForeignEnv),
+		Some(Record::Words(words)),
+	);
+	Ok(())
+}
+
+/// zsh `typeset -x name` making `name` without a value: exported, with no
+/// environment entry until it is assigned or typeset again
+/// ([`Attrs::ZSH_NO_ENV`]).
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn mark_no_env(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	let Some(mut var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?.cloned()
+	else {
+		return Ok(());
+	};
+	if var.attrs.contains(Attrs::EXPORT) {
+		var.attrs = var.attrs.with(Attrs::ZSH_NO_ENV);
+		state::edit_var(
+			&mut ex.k.root,
+			ex.cx.store,
+			ex.vp,
+			name,
+			Level::Dynamic,
+			state::VarEdit::Replace(var),
+		)?;
+	}
+	Ok(())
+}
+
+/// zsh `scanendscope` as a function's scope ends: each local exported
+/// with an entry takes it out of the environment as it goes (`delenv`),
+/// and the parameter it hid, if exported, gets its own (`export_param`),
+/// so an entry kept for the name ([`MiscKey::ForeignEnv`]) goes too.
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn drop_scope_env(ex: &mut Expander<'_, '_>) -> X<()> {
+	let Some(Record::Words(w)) = state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ForeignEnv))?
+	else {
+		return Ok(());
+	};
+	let names: Vec<BString> = w
+		.iter()
+		.map(|e| BString::from(e.split(|&c| c == b'=').next().unwrap_or_default()))
+		.collect();
+	let Some(top) = state::scope_count(&ex.k.root, ex.vp).checked_sub(1) else {
+		return Ok(());
+	};
+	let mut gone = Vec::new();
+	for name in names {
+		if let Some(Some(var)) = state::scope_var(ex.cx.store, ex.vp, top, &name)?
+			&& var.attrs.contains(Attrs::EXPORT)
+			&& !var.attrs.contains(Attrs::ZSH_NO_ENV)
+			&& !var.attrs.contains(Attrs::INVISIBLE)
+		{
+			gone.push(name);
+		}
+	}
+	if !gone.is_empty() {
+		let names: Vec<&[u8]> = gone.iter().map(|n| n.as_slice()).collect();
+		drop_foreign_entries(&mut ex.k.root, ex.cx.store, ex.vp, &names)?;
 	}
 	Ok(())
 }
@@ -2104,18 +2523,30 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &other, state::UnsetKeeps::AllScoped);
 	}
 	drop_shadowing_privates(ex, pm)?;
+	// zsh `unsetparam_pm`: an exported parameter leaves the environment
+	// (`delenv`), the entry it was imported from included.
+	if pm.flags.contains(PmFlags::EXPORTED) {
+		drop_foreign_env(ex, &pm.name)?;
+	}
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
 	// unset, with its flags (`export`, its type), so a later assignment
-	// exports it again.
+	// exports it again. An integer one keeps its value (`stdunsetfn`
+	// leaves the C variable), which the shell still uses: `COLUMNS` for
+	// `print -c` and `select`, `FUNCNEST` for the nesting check.
 	if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
 		&& let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &pm.name)?.cloned()
 	{
+		let value = if pm.flags.type_bits() == PmFlags::INTEGER {
+			var.value
+		} else {
+			VarValue::Str(BString::default())
+		};
 		let var = Var {
 			attrs: var
 				.attrs
 				.with(Attrs::INVISIBLE)
 				.without(Attrs::ZSH_DEFAULTED),
-			value: VarValue::Str(BString::default()),
+			value,
 		};
 		state::edit_var(
 			&mut ex.k.root,
@@ -2177,6 +2608,53 @@ fn drop_tie(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 		Some(Record::Words(kept))
 	};
 	state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::Misc(MiscKey::ZshTies), rec);
+	Ok(())
+}
+
+/// Remove the environment entry for `name` that the shell passes on as it
+/// came ([`MiscKey::ForeignEnv`]: one zsh does not import, or an imported
+/// integer in its own spelling): zsh's environment holds a parameter's
+/// own entry once the shell exports it, and none once it is unset or no
+/// longer exported (`addenv`, `delenv`).
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn drop_foreign_env(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	drop_foreign_entries(&mut ex.k.root, ex.cx.store, ex.vp, &[name])?;
+	Ok(())
+}
+
+/// [`drop_foreign_env`] of each of `names`.
+///
+/// # Errors
+/// A store failure.
+pub(crate) fn drop_foreign_entries(
+	root: &mut state::Root,
+	store: &mut dyn crate::bash::store::StateStore,
+	vp: &mut crate::bash::vm::proc::Vproc,
+	names: &[&[u8]],
+) -> Result<(), crate::bash::store::StoreError> {
+	let of = |e: &BString| names.contains(&e.split(|&c| c == b'=').next().unwrap_or_default());
+	let kept: Vec<BString> = match state::record(store, vp, Key::Misc(MiscKey::ForeignEnv))? {
+		Some(Record::Words(w)) if w.iter().any(of) => w.iter().filter(|e| !of(e)).cloned().collect(),
+		_ => return Ok(()),
+	};
+	let rec = (!kept.is_empty()).then_some(Record::Words(kept));
+	state::store_record(root, store, vp, KeyBuf::Misc(MiscKey::ForeignEnv), rec);
+	Ok(())
+}
+
+/// zsh `assignstrvalue`/`setnumvalue` of an exported parameter, or of any
+/// scalar or number under `ALLEXPORT` (`export_param`): the environment
+/// takes the new value, in place of the entry the parameter was imported
+/// from.
+fn exported_assigned(ex: &mut Expander<'_, '_>, pm: &mut Param) -> X<()> {
+	if !pm.flags.contains(PmFlags::EXPORTED) && opt(ex, ZshOpt::Allexport)? {
+		pm.flags = pm.flags.with(PmFlags::EXPORTED);
+	}
+	if pm.flags.contains(PmFlags::EXPORTED) {
+		drop_foreign_env(ex, &pm.name)?;
+	}
 	Ok(())
 }
 
@@ -2332,6 +2810,7 @@ impl Value {
 				return Err(bad_assign(&self.pm.name, "attempt to set associative array to scalar"));
 			},
 		}
+		exported_assigned(ex, &mut self.pm)?;
 		store_param_assignment(ex, &self.pm, trace)
 	}
 
@@ -2751,15 +3230,27 @@ fn direct_type(v: &Var) -> Option<PmFlags> {
 		.then_some(ty)
 }
 
-/// The direct ([`direct_type`]) variable `name` (raw): its type and its
-/// output base (an integer's `typeset -i N`).
+/// The direct ([`direct_type`]) variable `name` (raw) an assignment stores
+/// in place: its type and its output base (an integer's `typeset -i N`).
+/// Not one under `ALLEXPORT` that is not exported: the assignment exports
+/// it, on the general path ([`exported_assigned`]).
 fn direct_var(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<(PmFlags, u8)>> {
 	if !plain_ident(name) || specials::lookup(name).is_some() {
 		return Ok(None);
 	}
-	Ok(read_var(ex, name)?
+	let Some((ty, base, exported)) = read_var(ex, name)?
 		.0
-		.and_then(|v| direct_type(v).map(|ty| (ty, v.attrs.base()))))
+		.and_then(|v| direct_type(v).map(|ty| (ty, v.attrs.base(), v.attrs.contains(Attrs::EXPORT))))
+	else {
+		return Ok(None);
+	};
+	// An exported one's environment entry follows the general path's store
+	// (`export_param`: a kept spelling goes, `ZSH_NO_ENV` ends), as does
+	// any variable under `ALLEXPORT`.
+	if exported || opt(ex, ZshOpt::Allexport)? {
+		return Ok(None);
+	}
+	Ok(Some((ty, base)))
 }
 
 /// The text `$name` substitutes (metafied) when `name` is a direct scalar
@@ -3048,11 +3539,13 @@ fn setnumvalue(
 			let t = int_text(ex, &v.pm, val.to_int())?;
 			v.pm.value = PValue::Scalar(t);
 			v.pm.flags = v.pm.flags.without(PmFlags::UNSET);
+			exported_assigned(ex, &mut v.pm)?;
 			store_param_assignment(ex, &v.pm, true)
 		},
 		(false, PmFlags::EFLOAT | PmFlags::FFLOAT) => {
 			v.pm.value = PValue::Scalar(float_store(val.to_float()));
 			v.pm.flags = v.pm.flags.without(PmFlags::UNSET);
+			exported_assigned(ex, &mut v.pm)?;
 			store_param_assignment(ex, &v.pm, true)
 		},
 		_ => {
@@ -3772,8 +4265,30 @@ pub fn set_flags(
 		createparam(ex, name, flags, width, base, Level::Dynamic);
 		return Ok(());
 	};
+	// zsh `typeset_single`: exporting a set parameter puts its value in the
+	// environment (`addenv`); `+x` takes the entry out (`delenv`), the one
+	// it was imported from included.
+	let was = pm.flags.contains(PmFlags::EXPORTED);
+	if was != flags.contains(PmFlags::EXPORTED) && (was || !pm.flags.contains(PmFlags::UNSET)) {
+		drop_foreign_env(ex, name)?;
+	}
 	let old_type = pm.flags.type_bits();
 	let new_type = flags.type_bits();
+	// A set, exported parameter keeps its environment entry through a
+	// change of its flags (`typeset -i8 n`: `addenv` only without an
+	// entry); a change of type makes the entry again in the new value's
+	// spelling (`tc`: `unsetparam_pm`, then `setsparam`).
+	if was
+		&& flags.contains(PmFlags::EXPORTED)
+		&& !pm.flags.contains(PmFlags::UNSET)
+		&& pm.special.is_none_or(Special::is_plain)
+	{
+		if old_type == new_type {
+			keep_env_spelling(ex, name)?;
+		} else {
+			drop_foreign_env(ex, name)?;
+		}
+	}
 	let text = pm.text();
 	pm.flags = PmFlags(
 		(flags.0 & !(PmFlags::SPECIAL.0 | PmFlags::LOCAL.0)) | (pm.flags.0 & PmFlags::UNSET.0),
@@ -3784,6 +4299,13 @@ pub fn set_flags(
 		if sp == Special::Seconds {
 			specials::set_seconds_type(ex, new_type, base);
 			return Ok(());
+		}
+		// `typeset -i 16 RANDOM`: the output base of an integer special
+		// (`pm->base`); its table's needs no record until one is chosen.
+		if sp.flags().type_bits() == PmFlags::INTEGER && new_type == PmFlags::INTEGER {
+			let chosen = specials::special_base(ex, name)?.is_some();
+			let keep = chosen || base != sp.default_base();
+			specials::set_special_base(ex, name, keep.then_some(base))?;
 		}
 		// `typeset ±U path`: the array side of a special tie, whose value its
 		// scalar's record holds, marks its uniqueness there (scoped with
