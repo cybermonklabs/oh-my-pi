@@ -302,7 +302,7 @@
     {"path": ".github/sami/push-release-tag.sh", "pinned": "whole file", "sha256": "b5b958b4ecf985026ab5efaf31fdc9bf0c10f9afc755ff9e5a0bc17efcd73cc0"},
     {"path": ".github/sami/release-candidate.sh", "pinned": "whole file", "sha256": "0e44ddeb7e7e1b71954dd35b2b52e2c8bcda42a3b4d2306ed00c7c683f2307e1"},
     {"path": ".github/sami/rust-test-cargo-workspaces.txt", "pinned": "whole file", "sha256": "621b3f793f56c15ac4b20539fd9104951c460b8a954bad97d64d98e217193030"},
-    {"path": ".github/sami/rust-test-child-entries.txt", "pinned": "whole file", "sha256": "13d28cb0ff471f13b942b2ea0eb560a902a35aec42c4aedf6117d75009244600"},
+    {"path": ".github/sami/rust-test-child-entries.txt", "pinned": "whole file", "sha256": "033b3d275a36eea1f35930c6f15a7af5fb7728bd91facda95eb581a517f0eb50"},
     {"path": ".github/sami/rust-test-doctest-forms.awk", "pinned": "whole file", "sha256": "cbac66426bfbefa872bc90172392caed7643b6d7f910fe2e9bc94978f4ff0442"},
     {"path": ".github/sami/rust-test-early-listings.sh", "pinned": "whole file", "sha256": "47a7950dd1104a2880969b8e999c0705fc09a2b860ac02720b21cca92c4c8c2e"},
     {"path": ".github/sami/rust-test-ignored-root.txt", "pinned": "whole file", "sha256": "7104978c37d3e9cc30dc84f6d9b55a160319db2e99a9cf2d3ff5c8d10a51872e"},
