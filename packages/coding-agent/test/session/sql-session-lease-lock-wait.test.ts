@@ -156,6 +156,29 @@ function countLeaseChecks(db: LeaseDb) {
 	};
 }
 
+/** A client wrapper that counts the heartbeat updates the server has answered, in transactions and reserved connections. */
+function countBeats(db: LeaseDb) {
+	const beat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = `);
+	let answered = 0;
+	const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			const answer = await connection.unsafe(query, values);
+			if (beat.test(query)) answered++;
+			return answer;
+		},
+	});
+	return {
+		wrap: (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(connection => callback(watch(connection))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, watch),
+		}),
+		answered: () => answered,
+	};
+}
+
 /** Resolves with the end of the next retry on `storage`, which its session names when a first refusal starts it. */
 function retryStarted(storage: SqlSessionStorage): Promise<number> {
 	const started = Promise.withResolvers<number>();
@@ -915,10 +938,11 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 	}, 30_000);
 
 	// If this regresses, the session is told that its entry is saved, and the older write then erases it.
-	it("writes nothing under a claim that lapsed behind the lock while an older write without a claim is open, though a heartbeat made its own row fresh again, and stores the entry once after it", async () => {
+	it("writes nothing under a claim that lapsed behind the lock while an older write without a claim is open, whose heartbeats leave its row lapsed, and stores the entry once after it", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		const lease = { expiryMs: 6000, heartbeatMs: 500 };
-		const { file, storage, manager, notices } = await resumed(db, lease);
+		const beats = countBeats(db);
+		const { file, storage, manager, notices } = await resumed(db, lease, beats.wrap);
 		// This store claims nothing, so its heartbeat interval only sets how long the server lets its open write idle.
 		const { older, gate } = await openOlderWriter(db, { ...lease, heartbeatMs: 1 });
 		const row = async () => (await db.leases(ID)).map(({ holder, ageMs }) => ({ holder, fresh: ageMs < 2000 }));
@@ -939,9 +963,9 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 			} finally {
 				await unlock();
 			}
-			await until(async () => (await row()).some(({ fresh }) => fresh), 5000, {
-				what: "a heartbeat to refresh the row",
-			});
+			// Heartbeats reach the row but leave it lapsed: the older write holds the session's lock.
+			const answered = beats.answered();
+			await until(() => beats.answered() >= answered + 2, 5000, { what: "two heartbeats to be answered" });
 			// The session sends the entry again every 250 ms. An entry that no lock refuses is stored well before 1.5 s.
 			await until(async () => (await occurrences(db, file, TEXT)) > 0, 1500).catch(() => undefined);
 			expect({
@@ -950,7 +974,7 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 				lost: storage.sessionClaimLost?.(ID),
 			}).toEqual({
 				stored: transcript(ID, "original user turn"),
-				row: [{ holder: held?.holder, fresh: true }],
+				row: [{ holder: held?.holder, fresh: false }],
 				lost: false,
 			});
 
@@ -1141,10 +1165,12 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 		}, 60_000);
 	}
 
-	// If this regresses, a late heartbeat makes the claim look held, and the older write then erases the session's entry.
-	it("writes nothing of its session while an older write without a claim is open, though a late heartbeat made its own row fresh, and stores the entry once after it", async () => {
+	// If this regresses, a late heartbeat makes the row fresh while the older write is open, and the older write then
+	// erases the session's entry.
+	it("writes nothing of its session while an older write without a claim is open, though a late heartbeat reached its row, which it leaves lapsed, and stores the entry once after it", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		let heartbeat: GatedClient | undefined;
+		const beats = countBeats(db);
 		const storage = await db.open({
 			lease: LEASE,
 			wrap: client => {
@@ -1154,7 +1180,7 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 					new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = `),
 					"before",
 				);
-				return heartbeat.client;
+				return beats.wrap(heartbeat.client);
 			},
 		});
 		if (!heartbeat) throw new Error("the claiming store's client was not gated");
@@ -1171,10 +1197,10 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 			gate.close();
 			olderWrite = settled(older.writeText(file, transcript(ID, "older write without a claim")));
 			await gate.paused();
+			const answered = beats.answered();
 			heartbeat.open();
-			await until(async () => (await ownRow()).some(row => row.fresh), 10_000, {
-				what: "the late heartbeat to refresh the row",
-			});
+			await until(() => beats.answered() > answered, 10_000, { what: "the late heartbeat to be answered" });
+			expect(await ownRow()).toEqual(left);
 
 			const { manager, notices } = await opened(storage, file);
 			const retry = retryStarted(storage);
@@ -1187,7 +1213,7 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 				lost: storage.sessionClaimLost?.(ID),
 			}).toEqual({
 				stored: transcript(ID, "original user turn"),
-				row: left.map(({ holder }) => ({ holder, fresh: true })),
+				row: left,
 				lost: false,
 			});
 
