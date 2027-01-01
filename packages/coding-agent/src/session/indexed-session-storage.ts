@@ -3890,10 +3890,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			...callerBase,
 			...(pinned ? { expectedSize: pin.size, expectedTag: pin.tag, pinned: true } : {}),
 			request: entry.request,
-			admit: () => {
-				admitted = this.#tokensHold(entry);
-				return admitted;
-			},
+			admit: () => true,
 			onBase: (at, revision) => {
 				if (!entry.expect.has(at)) entry.expect.set(at, revision);
 			},
