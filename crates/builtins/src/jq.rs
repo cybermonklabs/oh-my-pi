@@ -1205,7 +1205,7 @@ mod read {
 		beside: usize,
 		limit: usize,
 	) -> io::Result<Vec<u8>> {
-		let mut held = held::Held::with_limit(limit);
+		let mut held = held::Held::with_limit(usize::MAX);
 		held.charge(beside)?;
 		held.read_to_end(read)?;
 		Ok(held.into_vec())
