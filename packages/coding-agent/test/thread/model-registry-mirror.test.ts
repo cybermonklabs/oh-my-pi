@@ -5,13 +5,15 @@ import * as path from "node:path";
 import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
-import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
+import type { MirrorProbe, RosterAnswers, StreamRecord } from "../fixtures/model-registry-mirror-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
@@ -407,6 +409,209 @@ describe("worker model registry mirror", () => {
 		expect(await probe.available(registry, "opencode-zen", id)).toBe(false);
 		await probe.hydrateCredentialScopedModelCaches(registry);
 		expect(await probe.available(registry, "opencode-zen", id)).toBe(true);
+	});
+
+	/** What `registry` offers of `provider`, as the fixture's `rosterAnswers` reads it on a mirror. */
+	function rosterAnswers(registry: ModelRegistry, provider: string, ids: readonly string[]): RosterAnswers {
+		const ofProvider = (models: readonly { provider: string; id: string }[]) =>
+			models.filter(model => model.provider === provider).map(model => model.id);
+		return {
+			available: ofProvider(registry.getAvailable()),
+			direct: ofProvider(registry.getAvailableForProviders(new Set([provider]))),
+			found: ids.map(id => registry.find(provider, id)?.id),
+		};
+	}
+
+	// A worker has its own copy of the process-wide catalog rules, which a rule changed only on main never reaches. An
+	// endpoint-hosts rule that makes a gateway the provider's own endpoint moves the provider off the gateway's roster.
+	// Once main's registry follows that rule, after main's next pass, and again once the rule is removed, the worker
+	// must list and find what main and a registry built there then offer: it reads the roster its owner reads. An
+	// extension's own roster stays. If this regresses, the worker keeps the gateway's roster or never takes it back,
+	// reads the wrong stored list, or drops the rows of main's pass at the provider's own endpoint.
+	it.each([
+		["an online pass listed the gateway's roster", "online", "before rule"],
+		["the gateway's roster came from an earlier session's stored list", "stored", "before rule"],
+		["the worker subscribes after the rule, before main reads", "online", "after rule"],
+		["the rule changes while main's online pass asks the gateway", "during pass", "before rule"],
+	] as const)(
+		"a worker mirror reads the roster main reads across an endpoint-hosts rule set only on main: %s",
+		async (_title, roster, subscribe) => {
+			const provider = "anthropic";
+			const listed = "claude-sonnet-4-5";
+			const gatewayOnly = "claude-gateway-only-worker";
+			const stored = "claude-stored-own-endpoint";
+			const gateway = "https://worker-gateway.example.invalid/v1";
+			const ids = [listed, gatewayOnly, stored];
+			const cacheDbPath = path.join(dir, "models.db");
+			const rule = () => setRuntimeProviderRule(provider, { "endpoint-hosts": [new URL(gateway).hostname] });
+			/** Set for the one pass during whose request to the gateway the rule changes. */
+			let ruleInPass = false;
+			const registries: ModelRegistry[] = [];
+			/** A main-thread registry with the provider registered at the gateway. */
+			const make = () => {
+				const made = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+					cacheDbPath,
+					fetch: async input => {
+						if (!String(input).startsWith(`${gateway}/models`)) return new Response("", { status: 404 });
+						// Main's pass is asking the gateway when the rule changes; the pass lands after.
+						if (ruleInPass) {
+							ruleInPass = false;
+							rule();
+						}
+						return Response.json({ data: [{ id: listed }, { id: gatewayOnly }], has_more: false });
+					},
+				});
+				registries.push(made);
+				made.registerProvider(provider, { api: "anthropic-messages", baseUrl: gateway, apiKey: "key" });
+				return made;
+			};
+			writeModelCache(
+				resolveModelCacheProviderId(provider),
+				Date.now(),
+				[{ ...getBundledModel(provider, listed), id: stored, name: "Stored row" }],
+				false,
+				"",
+				cacheDbPath,
+			);
+			try {
+				if (roster === "stored") {
+					// An earlier session's online pass stored the gateway's roster; this one reads it and asks nothing.
+					const earlier = make();
+					await earlier.refreshProvider(provider, "online");
+					earlier.dispose();
+				}
+				const owner = make();
+				owner.registerProvider(
+					DYNAMIC_PROVIDER,
+					{
+						baseUrl: "https://unit-dynamic-mirror.example.invalid/v1",
+						api: "openai-completions",
+						apiKey: "dynamic-literal-key",
+						fetchDynamicModels: async () => [modelDefinition("dyn-roster")],
+					},
+					DYNAMIC_SOURCE,
+				);
+				await owner.refreshRuntimeProviders("online");
+				const extension = async () => {
+					const onMain = rosterAnswers(owner, DYNAMIC_PROVIDER, ["dyn-roster"]);
+					expect(onMain.found).toEqual(["dyn-roster"]);
+					expect(await probe.rosterAnswers(owner, DYNAMIC_PROVIDER, ["dyn-roster"])).toEqual(onMain);
+				};
+				if (subscribe === "before rule") await probe.rosterAnswers(owner, provider, ids);
+				ruleInPass = roster === "during pass";
+				if (roster !== "stored") await owner.refreshProvider(provider, "online");
+				expect(ruleInPass).toBe(false);
+				await flushToMirrors();
+				if (roster !== "during pass") {
+					// Before the rule the gateway's roster applies on the worker as on main.
+					const gatewayRoster = rosterAnswers(owner, provider, ids);
+					expect(gatewayRoster.found).toEqual([listed, gatewayOnly, undefined]);
+					if (subscribe === "before rule") {
+						expect(await probe.rosterAnswers(owner, provider, ids)).toEqual(gatewayRoster);
+					}
+					rule();
+				}
+				// Oracle: a main-thread registry built from the same inputs after the rule.
+				const expected = rosterAnswers(make(), provider, ids);
+				expect(expected.found).toEqual([listed, undefined, stored]);
+				if (subscribe === "after rule" || roster === "during pass") {
+					// Main followed the rule before any read of its own: as the worker subscribed, or as the pass landed.
+					expect(await probe.rosterAnswers(owner, provider, ids)).toEqual(expected);
+				}
+				const ownerAnswers = rosterAnswers(owner, provider, ids);
+				await flushToMirrors();
+				expect({ main: ownerAnswers, worker: await probe.rosterAnswers(owner, provider, ids) }).toEqual({
+					main: expected,
+					worker: expected,
+				});
+				await extension();
+				// Main's next pass asks the gateway, now the provider's own endpoint, and replaces the provider's own
+				// stored list. The worker must read that pass's rows, authority and mark as main and a registry built
+				// after it do.
+				await owner.refreshProvider(provider, "online");
+				const afterPass = rosterAnswers(make(), provider, ids);
+				expect(afterPass.found.slice(0, 2)).toEqual([listed, gatewayOnly]);
+				const ownerAfterPass = rosterAnswers(owner, provider, ids);
+				await flushToMirrors();
+				expect({ main: ownerAfterPass, worker: await probe.rosterAnswers(owner, provider, ids) }).toEqual({
+					main: afterPass,
+					worker: afterPass,
+				});
+
+				setRuntimeProviderRule(provider, undefined);
+				const restored = rosterAnswers(make(), provider, ids);
+				// Without the rule the gateway's stored roster applies again. In the row whose rule changes during main's
+				// pass, that pass stored the gateway's list before main's registry read the rule at the pass's landing.
+				expect(restored.found).toEqual([listed, gatewayOnly, undefined]);
+				const ownerRestored = rosterAnswers(owner, provider, ids);
+				await flushToMirrors();
+				expect({ main: ownerRestored, worker: await probe.rosterAnswers(owner, provider, ids) }).toEqual({
+					main: restored,
+					worker: restored,
+				});
+				await extension();
+			} finally {
+				setRuntimeProviderRule(provider, undefined);
+				for (const made of registries) made.dispose();
+			}
+		},
+		120_000,
+	);
+
+	// A rule a registration sets reaches a worker with that registration, but main can drop it alone: another registry
+	// that unregisters the provider drops its rule in main's copy of the rules only. Once main's registry follows that,
+	// the worker must take back the gateway's roster though its own copy still holds the rule. If this regresses, the
+	// worker keeps offering the provider's own catalog while main offers the gateway's roster.
+	it("takes back the gateway's roster on a worker when main alone drops a rule a registration set", async () => {
+		const provider = "anthropic";
+		const listed = "claude-sonnet-4-5";
+		const gatewayOnly = "claude-gateway-only-worker-drop";
+		const gateway = "https://worker-drop-gateway.example.invalid/v1";
+		const ids = [listed, gatewayOnly];
+		const cacheDbPath = path.join(dir, "models.db");
+		const registries: ModelRegistry[] = [];
+		/** A main-thread registry with the provider registered at the gateway, with `rules` when given. */
+		const make = (rules?: Readonly<Record<string, unknown>>) => {
+			const made = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+				cacheDbPath,
+				fetch: async input =>
+					String(input).startsWith(`${gateway}/models`)
+						? Response.json({ data: [{ id: listed }, { id: gatewayOnly }], has_more: false })
+						: new Response("", { status: 404 }),
+			});
+			registries.push(made);
+			made.registerProvider(provider, {
+				api: "anthropic-messages",
+				baseUrl: gateway,
+				apiKey: "key",
+				...(rules ? { rules } : {}),
+			});
+			return made;
+		};
+		try {
+			// An earlier session stored the gateway's roster while the gateway was not the provider's own endpoint.
+			const earlier = make();
+			await earlier.refreshProvider(provider, "online");
+			earlier.dispose();
+			const owner = make({ "endpoint-hosts": [new URL(gateway).hostname] });
+			const withRule = rosterAnswers(owner, provider, ids);
+			expect(withRule.found).toEqual([listed, undefined]);
+			expect(await probe.rosterAnswers(owner, provider, ids)).toEqual(withRule);
+
+			setRuntimeProviderRule(provider, undefined);
+			// Oracle: a main-thread registry built after the rule was dropped, registered without it.
+			const expected = rosterAnswers(make(), provider, ids);
+			expect(expected.found).toEqual([listed, gatewayOnly]);
+			const ownerAnswers = rosterAnswers(owner, provider, ids);
+			await flushToMirrors();
+			expect({ main: ownerAnswers, worker: await probe.rosterAnswers(owner, provider, ids) }).toEqual({
+				main: expected,
+				worker: expected,
+			});
+		} finally {
+			setRuntimeProviderRule(provider, undefined);
+			for (const made of registries) made.dispose();
+		}
 	});
 
 	it("drops providers main unregisters or whose extension source goes away", async () => {
