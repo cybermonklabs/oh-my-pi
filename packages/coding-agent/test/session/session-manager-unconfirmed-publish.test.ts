@@ -13,6 +13,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { formatPersistenceNotice } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
+import { NO_JOURNAL_TAG } from "@oh-my-pi/pi-coding-agent/session/journal-revision";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { readTerminalBreadcrumbEntry } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import {
@@ -687,24 +689,32 @@ const ENDINGS: { ending: string; end: (manager: SessionManager) => Promise<void>
  * session's journal is read back and kept beside the other writer's entries (`merged`, as before), and another
  * session's is left (`moves off`).
  */
-const OCCUPANTS: { occupant: string; content: (own: string, id: string) => string; outcome: "moves off" | "merged" }[] =
-	[
-		{
-			occupant: "another session",
-			content: () => storedTranscript(`01a1f200-0000-7000-8000-${"ff".padStart(12, "0")}`, "their turn"),
-			outcome: "moves off",
-		},
-		{
-			occupant: "another writer's transcript of the same session id",
-			content: (_own, id) => storedTranscript(id, "their turn"),
-			outcome: "merged",
-		},
-		{
-			occupant: "a transcript with the same header, entry ids and length but another text",
-			content: own => own.replace("the first turn", "another's turn"),
-			outcome: "moves off",
-		},
-	];
+const OCCUPANTS: {
+	occupant: string;
+	content: (own: string, id: string) => string;
+	outcome: "moves off";
+	/** The sibling holds their turn too: the session read their transcript as its own before it left. */
+	takesTheirs?: boolean;
+}[] = [
+	{
+		occupant: "another session",
+		content: () => storedTranscript(`01a1f200-0000-7000-8000-${"ff".padStart(12, "0")}`, "their turn"),
+		outcome: "moves off",
+	},
+	{
+		occupant: "another writer's transcript of the same session id",
+		content: (_own, id) => storedTranscript(id, "their turn"),
+		// The create's pin (CHAIN9 r6 section 7) is refused, and the read back does not prove their bytes an append to
+		// the ones it held: the pin-proof rule writes no such row over in place (before it, the session merged here).
+		outcome: "moves off",
+		takesTheirs: true,
+	},
+	{
+		occupant: "a transcript with the same header, entry ids and length but another text",
+		content: own => own.replace("the first turn", "another's turn"),
+		outcome: "moves off",
+	},
+];
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a new session's first write that lands without its answer (${adapter})`, () => {
@@ -814,6 +824,53 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 		}, 30_000);
 
+		// If this regresses, the write after a first publish that landed without its answer is compared by size alone:
+		// another writer's change of the same length between the settle and that write is overwritten. PPf; PPctlf has
+		// no other writer. The settle answers replayed and pins the create (CHAIN9 r6 section 7): nothing is read back.
+		// The other writer's change lands after that settle, before the next write.
+		for (const peer of [true, false]) {
+			it(`${peer ? "PPf" : "PPctlf"}: a first publish settled as landed, then ${peer ? "another writer's change of the same length before the next write: the change stays, and the session goes on in a sibling" : "no other write: the next write lands in place"}`, async () => {
+				const store = await openLossyStore(adapter, url ?? "");
+				const manager = await saveWithoutAnswer(store);
+				const file = manager.getSessionFile() ?? "";
+				const own = (await store.db.row(file))?.content ?? "";
+				const edited = own.replace("the first turn", "the FIRST turn");
+				if (edited === own || Buffer.byteLength(edited) !== Buffer.byteLength(own)) {
+					throw new Error("UNKNOWN: the other writer's change is not one of the same length");
+				}
+				store.away = false;
+				// The settle the next write runs first (CHAIN9 r6 section 6), run here so the change comes after it.
+				await store.storage.settleRequests!([file]);
+				const pin = store.storage.pinnedRevision?.(file, manager);
+				if (peer) {
+					const writer = await store.db.open({ claims: false });
+					await writer.refresh({ paths: [file] });
+					await writer.writeText(file, edited);
+					await writer.drain();
+				}
+				manager.appendMessage(userMessage("the next turn"));
+				const outcome = await rejectionOf(manager.flush());
+				const at = manager.getSessionFile() ?? "";
+				const journal = (await store.db.row(file))?.content ?? "";
+				const sibling = at === file ? null : ((await store.db.row(at))?.content ?? null);
+				expect({
+					outcome,
+					pinned: pin !== undefined && pin.size === Buffer.byteLength(own) && pin.tag !== NO_JOURNAL_TAG,
+					samePath: at === file,
+					journalAsLeft: peer ? journal === edited : undefined,
+					turns: messageTexts(storedRecords(peer ? journal : (sibling ?? journal))),
+					siblingTurns: sibling === null ? null : messageTexts(storedRecords(sibling)),
+				}).toEqual({
+					outcome: undefined,
+					pinned: true,
+					samePath: !peer,
+					journalAsLeft: peer ? true : undefined,
+					turns: peer ? ["the FIRST turn"] : ["the first turn", "the next turn"],
+					siblingTurns: peer ? ["the first turn", "the next turn"] : null,
+				});
+			}, 30_000);
+		}
+
 		// If this regresses, a session left while its commands ran loses their output: the copy that saves it is refused
 		// at its session's own file, and again as it closes.
 		it("stores each output of commands that outlive their session once, beside what another writer added", async () => {
@@ -868,7 +925,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 30_000);
 
 		// If this regresses, a session whose first write got no answer writes over the file another writer put there.
-		for (const { occupant, content, outcome } of OCCUPANTS) {
+		for (const { occupant, content, outcome, takesTheirs } of OCCUPANTS) {
 			it(`keeps ${occupant} another writer put at its file once its first write is settled as landed: ${outcome}`, async () => {
 				const store = await openLossyStore(adapter, url ?? "");
 				const manager = await saveWithoutAnswer(store);
@@ -894,26 +951,39 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}
 				const closing = await rejectionOf(manager.close());
 				const at = manager.getSessionFile() ?? "";
+				const newId = manager.getSessionId();
 				const stored = (await store.db.row(file))?.content;
 				const ours = ["the first turn", "the next turn", "the turn after it"];
 
 				expect({
 					outcomes,
 					closing,
-					notices: notices.map(notice => notice.reason),
-					sameId: manager.getSessionId() === id,
+					notices,
+					// What the user reads: the file left changed on disk (another writer replaced it), and the new file,
+					// named by the new session id, that the session saves to from now on.
+					texts: notices.map(notice => {
+						const text = formatPersistenceNotice(notice);
+						return {
+							why: text.includes("changed on disk and no longer reads as this session"),
+							left: text.includes(path.basename(file)),
+							newId: text.includes(newId),
+						};
+					}),
+					namesNewId: path.basename(at).includes(newId),
+					sameId: newId === id,
 					paths: await store.db.paths(),
-					stored: outcome === "moves off" ? stored : messageTexts(storedRecords(stored ?? null)),
-					sibling:
-						outcome === "moves off" ? messageTexts(storedRecords((await store.db.row(at))?.content ?? null)) : [],
+					stored,
+					sibling: messageTexts(storedRecords((await store.db.row(at))?.content ?? null)),
 				}).toEqual({
 					outcomes: [undefined, undefined],
 					closing: undefined,
-					notices: outcome === "moves off" ? ["replaced"] : [],
-					sameId: outcome === "merged",
-					paths: outcome === "moves off" ? [file, at].sort() : [file],
-					stored: outcome === "moves off" ? theirs : ["their turn", ...ours],
-					sibling: outcome === "moves off" ? ours : [],
+					notices: [{ reason: "replaced", from: file, to: at }],
+					texts: [{ why: true, left: true, newId: true }],
+					namesNewId: true,
+					sameId: false,
+					paths: [file, at].sort(),
+					stored: theirs,
+					sibling: takesTheirs ? ["their turn", ...ours] : ours,
 				});
 			}, 30_000);
 		}
