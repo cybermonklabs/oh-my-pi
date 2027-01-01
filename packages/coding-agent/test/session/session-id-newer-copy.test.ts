@@ -245,6 +245,38 @@ describe("1. omp --resume <whole id>", () => {
 	}, 60_000);
 });
 
+/** An entry written to the other copy after the last turn both copies hold, and whether the conversation moved by it. */
+const LATER_ENTRIES: Record<string, { moves: boolean; entry: object }> = {
+	"a branch summary": {
+		moves: true,
+		entry: { type: "branch_summary", fromId: "u1", summary: "what the branch tried" },
+	},
+	"an extension's message": {
+		moves: true,
+		entry: { type: "custom_message", customType: "reminder", content: "the build is done", display: true },
+	},
+	"a change of the model": { moves: false, entry: { type: "model_change", model: "anthropic/claude-sonnet-4-5" } },
+	"a change of the thinking level": { moves: false, entry: { type: "thinking_level_change", thinkingLevel: "high" } },
+	"an extension's stored state": { moves: false, entry: { type: "custom", customType: "reminder", data: { due: 1 } } },
+};
+
+describe("the entry that makes a copy the newest", () => {
+	// If this regresses, a resume opens a copy without the last thing said, or moves to a copy on another machine only
+	// because a setting was changed there.
+	for (const [name, { moves, entry }] of Object.entries(LATER_ENTRIES)) {
+		it(`${moves ? "is" : "is never"} ${name}`, async () => {
+			const { storage, cwd, local, other } = await storeTwoCopies(
+				"another machine's sessions root",
+				OLDER_TURNS,
+				OLDER_TURNS,
+			);
+			const later = { ...entry, id: "e1", parentId: `u${OLDER_TURNS.length}`, timestamp: NEWER_TURNS.at(-1) };
+			await store(storage, [[other, `${await storage.readText(other)}${JSON.stringify(later)}\n`]]);
+			expect((await launch(["--resume", ID], cwd, storage)).file).toBe(moves ? other : local);
+		}, 30_000);
+	}
+});
+
 describe("2. omp --resume <prefix or legacy id>", () => {
 	it("opens the newer copy for a prefix of the id", async () => {
 		const { storage, cwd, other } = await storeTwoCopies("another machine's sessions root", OLDER_TURNS, NEWER_TURNS);

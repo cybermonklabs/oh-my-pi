@@ -4,7 +4,8 @@
  * search reads the heads of the later files together and only the continuing file in full; the ACP
  * lists read the store's paths and times once and the
  * modification-time groups needed for a page (`_omp/projects/list`: in each project directory one header, plus one for
- * each newer non-empty file that is no session). Each gives the answer a full listing gives, except the
+ * each newer non-empty file that is no session); and the archive's lists of every project read every path once in a
+ * process, then only what changed. Each gives the answer a full listing gives, except the
  * directory-level count, activity, and title rules a test below names. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and
  * `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
  */
@@ -16,13 +17,18 @@ import {
 	isEmptySession,
 	listAllSessions,
 	listProjectsByCwd,
+	listRecentProjects,
+	listRecentSessions,
 	listSessionPage,
 	listSessions,
 	sessionFilesForIdPrefix,
 	type SessionInfo,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { mapWithConcurrencyLimit } from "@oh-my-pi/pi-coding-agent/task/parallel";
+import { SQL } from "bun";
+import { Longest, recordClient } from "../helpers/longest-value";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
@@ -555,5 +561,314 @@ describe("keyed reads of the session listings", () => {
 				expect(failedReads.single).toBeGreaterThan(0);
 			},
 		);
+
+		// If this regresses, each `archive.projects()` and `archive.sessions(project="*")` reads every path of the store
+		// again, or keeps showing what another process has since changed, moved or deleted.
+		it.skipIf(!url)(
+			`the archive's lists of every project read every path once, then only what other processes changed, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const PROJECTS = 6;
+				const EACH = 15;
+				const file = (project: number, n: number) =>
+					sessionPath(`${ROOT}/--p${project}--`, n, sessionId(project * EACH + n));
+				const text = (project: number, n: number) =>
+					sessionText(sessionId(project * EACH + n), n, { cwd: `/work/p${project}`, turns: [["m1", "hi", n]] });
+				/** Write `path` with the time `hours` after the base time, as a process with any clock does. */
+				const write = async (path: string, body: string, hours: number) => {
+					await writer.writeText(path, body);
+					await writer.drain();
+					const mtimeMs = BASE_MS + hours * 3_600_000;
+					await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, path]);
+				};
+				for (let project = 0; project < PROJECTS; project++) {
+					for (let n = 0; n < EACH; n++) await write(file(project, n), text(project, n), project * EACH + n);
+				}
+
+				let indexRows = 0;
+				const open = () =>
+					db.open({
+						claims: false,
+						load: false,
+						wrap: client =>
+							recordClient(client, new Longest(), undefined, (_query, rows) => {
+								for (const row of rows.flat() as object[]) if ("path" in row && "mtime_ms" in row) indexRows++;
+							}),
+					});
+				const store = await open();
+				const previous = defaultSessionStorage();
+				/** What both lists of `storage` show, and the paths they read for it. */
+				const lists = async (storage: SqlSessionStorage) => {
+					setDefaultSessionStorage(storage);
+					try {
+						indexRows = 0;
+						const sessions = await listRecentSessions({ limit: 5, sessionsRoot: ROOT });
+						const projects = await listRecentProjects(10, { sessionsRoot: ROOT });
+						return {
+							sessions: sessions.map(session => session.path),
+							projects: Object.fromEntries(projects.map(each => [each.cwd, each.sessionCount])),
+							read: indexRows,
+						};
+					} finally {
+						setDefaultSessionStorage(previous);
+					}
+				};
+
+				const first = await lists(store);
+				expect(first.sessions).toEqual([14, 13, 12, 11, 10].map(n => file(5, n)));
+				expect(first.read).toBe(PROJECTS * EACH);
+				expect(await lists(store)).toEqual({ ...first, read: 0 });
+				// An ordinary read that finds nothing new leaves the next call nothing to read.
+				await store.refresh();
+				expect(await lists(store)).toEqual({ ...first, read: 0 });
+
+				// A new turn, a delete, a new session, a session written by a clock that is days behind, and a move, which
+				// keeps the file's size and time.
+				const now = 200;
+				await write(
+					file(0, 3),
+					`${text(0, 3)}${JSON.stringify({ type: "custom", id: "c1", parentId: "m1" })}\n`,
+					now,
+				);
+				await writer.unlink(file(5, 14));
+				await write(file(7, 1), text(7, 1), now + 1);
+				await write(file(2, 30), text(2, 30), 3);
+				const last = await lists(store);
+				// A move stores the time its own index holds, which `write` has since changed.
+				await writer.refresh({ paths: [file(4, 14)] });
+				await writer.rename(file(4, 14), file(3, 20));
+				await writer.drain();
+
+				const after = await lists(store);
+				expect({ sessions: after.sessions, projects: after.projects }).toEqual({
+					sessions: [file(7, 1), file(0, 3), file(5, 13), file(5, 12), file(5, 11)],
+					projects: {
+						"/work/p0": EACH,
+						"/work/p1": EACH,
+						"/work/p2": EACH + 1,
+						"/work/p4": EACH + 1,
+						"/work/p5": EACH - 1,
+						"/work/p7": 1,
+					},
+				});
+				const whole = await lists(await open());
+				expect({ ...after, read: whole.read }).toEqual(whole);
+				// SQLite, in this process, tells only that another connection committed.
+				if (adapter === "sqlite") expect([last.read, after.read]).toEqual([whole.read, whole.read]);
+				else expect(Math.max(last.read, after.read)).toBeLessThan(10);
+			},
+			60_000,
+		);
+
+		// If this regresses, the list keeps a session at a path it had only between the two statements of one call. On
+		// SQLite every hour counts as changed after another connection's commit, and the move below would wait for the
+		// queue that the statement it lands before holds.
+		it.skipIf(!url || adapter === "sqlite")(
+			`an update of the whole list that a move lands in shows the session where it is once it moved back, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const files = [1, 2, 3].map(n => sessionPath(DIR, n, sessionId(n)));
+				const [moved = "", changed = ""] = files;
+				const away = sessionPath(`${ROOT}/--away--`, 1, sessionId(1));
+				for (const [n, file] of files.entries()) await writer.writeText(file, sessionText(sessionId(n + 1), n + 1));
+				await writer.drain();
+				await db.sql(`UPDATE ${db.table} SET mtime_ms = @1`, [BASE_MS]);
+				await writer.refresh();
+
+				let moveNext = false;
+				const store = await db.open({
+					claims: false,
+					load: false,
+					wrap: client =>
+						recordingClient(client, [], {
+							recording: () => false,
+							// The sums are read by then, and the rows of the hour are not.
+							before: sql => {
+								if (!moveNext || !sql.startsWith("SELECT path, mtime_ms, byte_len")) return undefined;
+								moveNext = false;
+								return writer.rename(moved, away).then(() => writer.drain());
+							},
+						}),
+				});
+				await store.refreshChanged();
+				await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [BASE_MS + 1, changed]);
+				moveNext = true;
+				await store.refreshChanged();
+				expect({ moveNext, listed: store.listAllSync().sort() }).toEqual({
+					moveNext: false,
+					listed: [away, ...files.slice(1)].sort(),
+				});
+
+				await writer.rename(away, moved);
+				await writer.drain();
+				await store.refreshChanged();
+				expect(store.listAllSync().sort()).toEqual([...files].sort());
+			},
+			60_000,
+		);
+
+		// If this regresses, the list keeps a session at a path that it got from an ordinary read, or from this store's
+		// own rename, after another process moved the session back or deleted it.
+		it.skipIf(!url)(
+			`an update of the whole list takes back a path that came from elsewhere, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const store = await db.open({ claims: false, load: false });
+				const [home = "", beside = "", lone = ""] = [1, 2, 3].map(n => sessionPath(DIR, n, sessionId(n)));
+				const [away = "", loneAway = ""] = [1, 3].map(n => sessionPath(`${ROOT}/--away--`, n, sessionId(n)));
+				for (const file of [home, beside, lone]) await writer.writeText(file, sessionText(sessionId(1), 1));
+				await writer.drain();
+				const at = (file: string, mtimeMs: number) =>
+					db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+				const move = (from: string, to: string) =>
+					db.sql(`UPDATE ${db.table} SET path = @1 WHERE path = @2`, [to, from]);
+				await at(home, BASE_MS);
+				await at(beside, BASE_MS);
+				await at(lone, BASE_MS + 5 * 3_600_000);
+				const list = async () => {
+					await store.refreshChanged();
+					return store.listAllSync().sort();
+				};
+				const all = [home, beside, lone].sort();
+				expect(await list()).toEqual(all);
+
+				await move(home, away);
+				await store.refresh();
+				await move(away, home);
+				const afterRead = await list();
+				await store.refresh();
+				await store.rename(home, away);
+				await store.drain();
+				await move(away, home);
+				const afterRename = await list();
+				await store.refresh();
+				// The only session of its hour: once it is deleted, no row names that hour.
+				await move(lone, loneAway);
+				await store.refresh();
+				await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [loneAway]);
+				expect({ afterRead, afterRename, afterDelete: await list() }).toEqual({
+					afterRead: all,
+					afterRename: all,
+					afterDelete: [home, beside].sort(),
+				});
+			},
+			60_000,
+		);
+
+		// If this regresses, of two calls at once the older answer can land last, and the list keeps what it says.
+		it.skipIf(!url || adapter !== "postgres")(
+			`two updates of the whole list at once leave no session at a path it has left, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const [home = "", other = ""] = [1, 2].map(n => sessionPath(DIR, n, sessionId(n)));
+				const away = sessionPath(`${ROOT}/--away--`, 1, sessionId(1));
+				for (const file of [home, other]) await writer.writeText(file, sessionText(sessionId(1), 1));
+				await writer.drain();
+				const at = (file: string, mtimeMs: number) =>
+					db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+				const move = (from: string, to: string) =>
+					db.sql(`UPDATE ${db.table} SET path = @1 WHERE path = @2`, [to, from]);
+				await at(home, BASE_MS);
+				await at(other, BASE_MS + 5 * 3_600_000);
+
+				let step: "off" | "first's rows" | "first's answer" | "second's rows" = "off";
+				let second: Promise<void> | undefined;
+				const secondReads = Promise.withResolvers<void>();
+				const firstDone = Promise.withResolvers<void>();
+				const store = await db.open({
+					claims: false,
+					load: false,
+					wrap: client =>
+						recordingClient(client, [], {
+							recording: () => false,
+							before: sql => {
+								const rows = sql.startsWith("SELECT path, mtime_ms, byte_len");
+								if (step === "first's rows" && rows) step = "first's answer";
+								else if (step === "first's answer" && sql === "COMMIT") {
+									step = "second's rows";
+									return (async () => {
+										await move(away, home);
+										await at(other, BASE_MS + 5 * 3_600_000 + 1);
+										second = store.refreshChanged();
+										// Calls that take turns send nothing here, so this wait has an end of its own.
+										await Promise.race([secondReads.promise, Bun.sleep(300)]);
+									})();
+								} else if (step === "second's rows" && rows) {
+									step = "off";
+									secondReads.resolve();
+									return firstDone.promise;
+								}
+								return undefined;
+							},
+						}),
+				});
+				await store.refreshChanged();
+				await move(home, away);
+				step = "first's rows";
+				await store.refreshChanged();
+				firstDone.resolve();
+				await second;
+				await store.refreshChanged();
+				expect({ second: second !== undefined, listed: store.listAllSync().sort() }).toEqual({
+					second: true,
+					listed: [home, other].sort(),
+				});
+			},
+			60_000,
+		);
+
+		// If this regresses, a search of titles fails, or misses a title, in a store that holds it.
+		it.skipIf(!url)(
+			`findTitles takes a query of many words, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await db.open({ claims: false });
+				const words = Array.from({ length: 1_100 }, (_unused, n) => `w${n}x`);
+				const [held = "", other = ""] = [1, 2].map(n => sessionPath(DIR, n, sessionId(n)));
+				for (const [file, title] of [
+					[held, words.join(" ")],
+					[other, "another title"],
+				]) {
+					await store.writeText(file ?? "", sessionText(sessionId(1), 1));
+					await db.sql(`UPDATE ${db.table} SET title = @1 WHERE path = @2`, [title, file]);
+				}
+				expect((await store.findTitles(words))?.map(row => row.path)).toEqual([held]);
+			},
+			60_000,
+		);
 	}
+
+	const postgres = LEASE_BACKENDS.find(({ adapter }) => adapter === "postgres")?.url;
+	// Turkish lower-cases I to a dotless i, which no word a search asks for holds.
+	it.skipIf(!postgres)("findTitles finds a title in capitals in a database with Turkish collation", async () => {
+		await using db = await openLeaseDb("postgres", postgres ?? "");
+		const store = await db.open({ claims: false });
+		const file = sessionPath(DIR, 1, sessionId(1));
+		await store.writeText(file, sessionText(sessionId(1), 1));
+		await db.sql(`ALTER TABLE ${db.table} ALTER COLUMN title TYPE text COLLATE "tr-x-icu"`);
+		await db.sql(`UPDATE ${db.table} SET title = @1`, ["REINDEX THE TABLE"]);
+		expect(await store.findTitles(["reindex"])).toEqual([{ path: file, title: "REINDEX THE TABLE" }]);
+	});
+
+	// PRAGMA data_version moves only for another connection's commits.
+	it("an update of the whole list shows a rename by another store on the same SQLite connection", async () => {
+		const client = new SQL("sqlite::memory:");
+		try {
+			const store = await SqlSessionStorage.create({ client });
+			const other = await SqlSessionStorage.create({ client });
+			const [before = "", after = ""] = [1, 2].map(n => sessionPath(DIR, n, sessionId(1)));
+			await other.writeText(before, sessionText(sessionId(1), 1));
+			await store.refreshChanged();
+			expect(store.listAllSync()).toEqual([before]);
+			await other.rename(before, after);
+			await store.refreshChanged();
+			expect(store.listAllSync()).toEqual([after]);
+		} finally {
+			await client.end();
+		}
+	});
 });

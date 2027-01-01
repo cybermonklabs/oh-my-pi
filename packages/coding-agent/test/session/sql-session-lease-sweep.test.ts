@@ -9,7 +9,7 @@
  * the version reported as 10.5, which has no `SKIP LOCKED`, so the store locks and deletes each row on its
  * own with `NOWAIT`.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import {
@@ -276,6 +276,78 @@ describe("the sweep of expired lease rows", () => {
 					release?.();
 				}
 			},
+		);
+
+		// If this regresses, no heartbeat ever sweeps, or every store of a fleet deletes again each hour it counts itself.
+		it.skipIf(!url)(
+			`sweeps by one store's heartbeat an hour after the open, and by no other within the database's hour, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const now = performance.now.bind(performance);
+				let skew = 0;
+				const clock = spyOn(performance, "now").mockImplementation(() => now() + skew);
+				const releases: Array<(() => void) | null | undefined> = [];
+				try {
+					const stores: Array<{ sent: SentStatement[]; lost(): boolean | undefined }> = [];
+					for (const n of [11, 12]) {
+						const sent: SentStatement[] = [];
+						const store = await db.open({
+							lease: { expiryMs: 600_000, heartbeatMs: 50 },
+							wrap: client => recordingClient(client, sent),
+						});
+						const own = session(n);
+						await store.writeText(own.file, transcript(own.id, "own"));
+						await store.drain();
+						releases.push(await store.acquireSessionClaim?.(own.id, own.file));
+						stores.push({ sent, lost: () => store.sessionClaimLost?.(own.id) });
+					}
+					/** Six heartbeats more of each store: an attempt to sweep that one of them starts is then over. */
+					const sixBeats = async () => {
+						const beats = ({ sent }: { sent: SentStatement[] }) =>
+							sent.filter(({ sql }) => /^UPDATE \S+ SET heartbeat_at = /.test(sql)).length;
+						const before = stores.map(beats);
+						await until(() => stores.every((each, n) => beats(each) >= before[n] + 6), 20_000, {
+							what: "six heartbeats of each store",
+						});
+					};
+					const attempts = () =>
+						stores.map(({ sent }) => sent.filter(({ values }) => values.includes(MARKER)).length > 0);
+					const deletes = () =>
+						stores.flatMap(({ sent }) => sent.filter(({ sql }) => sql.startsWith("DELETE FROM "))).length;
+					const forget = () => {
+						for (const { sent } of stores) sent.length = 0;
+					};
+
+					await leaseRow(db, "stale-2d", 2 * DAY_MS);
+					await leaseRow(db, "stale-23h59", DAY_MS - 60_000);
+					await leaseRow(db, "stale-24h01", DAY_MS + 60_000);
+					skew = HOUR_MS + 60_000;
+					await until(async () => !(await leaseIds(db)).includes("stale-2d"), 20_000, {
+						what: "a heartbeat's sweep",
+					});
+					await sixBeats();
+					const kept = [session(11).id, session(12).id, MARKER, "stale-23h59"];
+					expect(await leaseIds(db)).toEqual([...kept].sort());
+
+					await leaseRow(db, "stale-later", 2 * DAY_MS);
+					forget();
+					await sixBeats();
+					expect({ attempts: attempts(), deletes: deletes() }).toEqual({ attempts: [false, false], deletes: 0 });
+
+					// Each store counts an hour again; the database's marker is minutes old.
+					skew += HOUR_MS + 60_000;
+					forget();
+					await until(() => attempts().every(Boolean), 20_000, { what: "an attempt of each store" });
+					await sixBeats();
+					expect(deletes()).toBe(0);
+					expect(await leaseIds(db)).toEqual([...kept, "stale-later"].sort());
+					expect(stores.map(each => each.lost())).toEqual([false, false]);
+				} finally {
+					clock.mockRestore();
+					for (const release of releases) release?.();
+				}
+			},
+			90_000,
 		);
 
 		it.skipIf(!url)(

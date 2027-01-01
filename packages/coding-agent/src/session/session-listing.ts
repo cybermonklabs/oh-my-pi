@@ -2836,6 +2836,7 @@ export async function findSessionContinuation(
 	options: FindSessionContinuationOptions = {},
 ): Promise<SessionContinuation | undefined> {
 	const target = path.resolve(sessionPath);
+	// Only the file's id and creation time count here: its prompt and replies can lie anywhere in it.
 	const start = await scanSessionFile(target, storage, { withStatus: false, fresh: true, lineScan: false });
 	const named = parseSessionFileName(target);
 	const replaced =
@@ -3409,7 +3410,8 @@ async function newestSessionFiles(
 	let files: string[];
 	try {
 		// One directory's files need only that directory; a pattern across project directories needs every session.
-		await storage.refresh?.(pattern.includes("/") ? undefined : { dirs: [root] });
+		if (slash < 0) await storage.refresh?.({ dirs: [root] });
+		else await (storage.refreshChanged ?? storage.refresh)?.call(storage);
 		if (!(storage instanceof FileSessionStorage)) {
 			files =
 				slash >= 0

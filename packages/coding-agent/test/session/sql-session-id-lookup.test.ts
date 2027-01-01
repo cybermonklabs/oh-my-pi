@@ -297,6 +297,77 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		}
 	});
 
+	// If this regresses, a session another launch stored while this one took its claim gets a second, empty session
+	// under the same id.
+	it("opens a session stored between this launch's claim and the check it makes under it, and stores no second one", async () => {
+		await using w = await world(home);
+		const claim = w.storage.acquireSessionClaim?.bind(w.storage);
+		if (!claim) throw new Error("the store claims no sessions");
+		let stored: string | undefined;
+		const claims = spyOn(w.storage, "acquireSessionClaim").mockImplementation(async (...args) => {
+			const release = await claim(...args);
+			stored ??= await w.store(w.otherDir, fileName(1, X), sessionText(X, w.otherCwd));
+			return release;
+		});
+		let manager: SessionManager | undefined;
+		try {
+			manager = await createSessionManager(
+				parseArgs(["--session-id", X]),
+				w.roleCwd,
+				Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			);
+			if (!stored) throw new Error("the launch took no claim");
+			expect(manager?.getSessionFile()).toBe(stored);
+			await manager?.flush();
+			expect(await w.db.paths()).toEqual([stored]);
+			expect((await w.db.sql(`SELECT path FROM ${w.db.table}_ids`)).map(row => row.path)).toEqual([stored]);
+		} finally {
+			claims.mockRestore();
+			await manager?.close();
+		}
+	});
+
+	// If this regresses, `--resume` opens the session that another build wrote over the one the key names.
+	it("finds no session by a whole id or a prefix where a stale row names another project's file that holds another session", async () => {
+		await using w = await world(home);
+		const stale = await w.store(w.otherDir, fileName(1, X), sessionText(Y, w.otherCwd));
+		await w.db.sql(`UPDATE ${w.db.table}_ids SET session_id = @1 WHERE path = @2`, [X, stale]);
+		for (const key of [X, X.slice(0, 8)]) {
+			await expect(
+				createSessionManager(
+					parseArgs(["--resume", key]),
+					w.roleCwd,
+					Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				),
+			).rejects.toThrow(`Session "${key}" not found.`);
+		}
+	});
+
+	// If this regresses, a launch starts a second, empty session under the id of one that its own directory holds. Such
+	// a header gets no id row, so only the directory's own files can show it.
+	for (const [name, extra] of [
+		["ends past the first 64 KiB", { note: "x".repeat(66_000) }],
+		["nests more than 1,000 levels", { deep: JSON.parse(`${"[".repeat(1000)}${"]".repeat(1000)}`) }],
+	] as const) {
+		it(`refuses --session-id for a session of the launch directory whose header ${name}, and stores no second one`, async () => {
+			for (const named of [fileName(1, X), "current.jsonl"]) {
+				await using w = await world(home);
+				const [header = "{}", ...rest] = sessionText(X, w.roleCwd).split("\n");
+				const text = [JSON.stringify({ ...JSON.parse(header), ...extra }), ...rest].join("\n");
+				const stored = await w.store(w.roleDir, named, text);
+				expect(await w.storage.findPathsById(X)).toEqual([]);
+				await expect(
+					createSessionManager(
+						parseArgs(["--session-id", X]),
+						w.roleCwd,
+						Settings.isolated({ "marketplace.autoUpdate": "off" }),
+					),
+				).rejects.toThrow(`Session "${X}" not found.`);
+				expect(await w.db.paths(), named).toEqual([stored]);
+			}
+		});
+	}
+
 	it("finds id prefixes by the ids headers name, with no load of every path", async () => {
 		await using w = await world(home);
 		const agree = await w.store(w.roleDir, fileName(1, X), sessionText(X, w.roleCwd));

@@ -128,6 +128,12 @@ const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
 /** The index load: every session row's path, time and size. */
 const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
+/** The session rows added up by the hour of their time, and the rows of the hours that differ from the index. */
+const INDEX_HOURS =
+	/^SELECT hour, count\(\*\) AS files, .* FROM "public"\.omp_session_files OFFSET 0\) AS f GROUP BY hour$/;
+const HOURS_LOAD =
+	/^SELECT path, mtime_ms, byte_len, .* AS path_mark FROM "public"\.omp_session_files WHERE mtime_ms \/ 3600000 > /;
+const TITLES_LIKE = /^SELECT path, title FROM "public"\.omp_session_files WHERE title IS NOT NULL /;
 /** A whole read: the session row's content, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
@@ -458,9 +464,15 @@ function answer(
 	}
 
 	// The index load: each session's path, time and size.
-	if (INDEX_LOAD.test(sql)) {
-		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })));
+	if (INDEX_LOAD.test(sql) || HOURS_LOAD.test(sql)) {
+		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size, path_mark: 0 })));
 	}
+	if (INDEX_HOURS.test(sql)) {
+		const sizes = [...server.sessions.values()];
+		const bytes = sizes.reduce((sum, size) => sum + size, 0);
+		return reply([{ hour: 0, files: sizes.length, bytes, offsets: sizes.length, paths: 0 }]);
+	}
+	if (TITLES_LIKE.test(sql)) return reply([]);
 	// A scoped load: the rows of the paths it names, or of the paths under the directory it names (its value that
 	// ends with the separator).
 	if (sql.startsWith(`SELECT path, mtime_ms, byte_len FROM ${SESSIONS} WHERE `)) {
@@ -2044,6 +2056,19 @@ const OPERATIONS = {
 		},
 		sites: [[INDEX_LOAD, "read"]],
 	},
+	loadIndexChanges: {
+		async drive(fake) {
+			const storage = await claiming(fake);
+			await storage.refresh();
+			fake.server.sessions.set("/sessions/p/another.jsonl", 7);
+			await storage.refreshChanged();
+			expect(storage.statSync("/sessions/p/another.jsonl").size).toBe(7);
+		},
+		sites: [
+			[INDEX_HOURS, "read"],
+			[HOURS_LOAD, "read"],
+		],
+	},
 	readFull: {
 		async drive(fake) {
 			await (await claiming(fake)).readText(FILE);
@@ -2491,6 +2516,12 @@ const OPERATIONS = {
 			expect(await (await claiming(fake)).findPathsNamedFor(ID)).toEqual([]);
 		},
 		sites: [[/^SELECT path, .* WHERE path COLLATE "C" LIKE \$1 ESCAPE '!'$/, "read"]],
+	},
+	findTitles: {
+		async drive(fake) {
+			expect(await (await claiming(fake)).findTitles(["retries"])).toEqual([]);
+		},
+		sites: [[TITLES_LIKE, "read"]],
 	},
 	findPathsByIdPrefix: {
 		async drive(fake) {

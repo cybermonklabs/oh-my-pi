@@ -328,8 +328,9 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 /** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
 const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
 /**
- * The prefix {@link probeSessionFile} reads of a streamed transcript for its header: the 256-byte title slot and
- * an ordinary header fit, where a first page of the storage's chunks is a megabyte or more.
+ * The prefix {@link probeSessionFile} reads of a streamed transcript, and {@link readSessionHeaderId} of a file in a
+ * key-indexed store, for its header: the 256-byte title slot and an ordinary header fit, where a first page of the
+ * storage's chunks is a megabyte or more.
  */
 const SESSION_HEADER_PROBE_BYTES = 4096;
 
@@ -339,7 +340,8 @@ const HEADER_INCOMPLETE = Symbol("header-incomplete");
 /**
  * Read the session id from a bounded header prefix in the storage holding it: a key-indexed backend reads that
  * prefix as stored ({@link readStoredSlices}), so the id is that of the header a load adopts
- * ({@link loadSessionFile}), not of one a title laid over the head shows.
+ * ({@link loadSessionFile}), not of one a title laid over the head shows. It reads {@link SESSION_HEADER_PROBE_BYTES},
+ * then up to {@link SESSION_HEADER_READ_LIMIT} only of a longer file whose header those do not hold whole.
  */
 export async function readSessionHeaderId(
 	filePath: string,
@@ -347,8 +349,13 @@ export async function readSessionHeaderId(
 ): Promise<string | undefined> {
 	try {
 		if (storage instanceof FileSessionStorage) return (await readSessionHeaderPrefix(filePath))?.header.id;
-		const [prefix] = await readStoredSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0);
-		return sessionIdFromContent(prefix);
+		const [prefix] = await readStoredSlices(storage, filePath, SESSION_HEADER_PROBE_BYTES, 0);
+		const id = sessionIdFromContent(prefix);
+		// A character the window cuts decodes to U+FFFD, which takes no fewer bytes than were cut: a shorter head is the
+		// whole file.
+		if (id !== undefined || Buffer.byteLength(prefix) < SESSION_HEADER_PROBE_BYTES) return id;
+		const [window] = await readStoredSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0);
+		return sessionIdFromContent(window);
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
 		throw err;

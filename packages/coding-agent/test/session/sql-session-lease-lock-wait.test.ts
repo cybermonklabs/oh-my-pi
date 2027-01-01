@@ -52,6 +52,8 @@ const SHORT_WINDOW = { expiryMs: 8000, heartbeatMs: 3000 };
 const WINDOW_END_MS = SHORT_WINDOW.expiryMs + 5000;
 /** An expiry a test can wait out, whose claim stays proven through a batch's refused write and its repair's, 2 s each. */
 const BATCH_LEASE = { expiryMs: 8000, heartbeatMs: 1000 };
+/** Longer than one send behind a lock and the pause after it: 2 s at the write's fence, then 250 ms. */
+const RESEND_CYCLE_MS = 2500;
 const HOUR_MS = 60 * 60 * 1000;
 const LOCK_TIMEOUT = { cause: { errno: "55P03" } };
 const TEXT = "behind the lock";
@@ -451,6 +453,54 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 			reported: errors.length,
 			failure: manager.getPersistenceFailure(),
 		}).toEqual({ closed: "done", stored: [1, 1], reported: 1, failure: undefined });
+	}, 120_000);
+
+	// If this regresses, a session that has reported the loss goes on asking a locked database every few seconds, or
+	// stores the entry by itself after the user was told that it is not saved.
+	it("sends nothing after it reported a lock past one lease expiry, also once the lock is gone, until the next entry", async () => {
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const checks = countLeaseChecks(db);
+		const { file, manager, errors, notices } = await resumed(db, SHORT_WINDOW, checks.wrap);
+		const unlock = await db.lockLeaseRow(ID);
+		let flushed: unknown;
+		let atReport = Number.NaN;
+		let atUnlock = Number.NaN;
+		try {
+			manager.appendMessage(userTurn(TEXT));
+			flushed = await settled(manager.flush());
+			atReport = checks.sent();
+			await Bun.sleep(2 * RESEND_CYCLE_MS);
+			atUnlock = checks.sent();
+		} finally {
+			await unlock();
+		}
+		// A heartbeat that lands shows that the store's own connection passes the row again.
+		await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < RESEND_CYCLE_MS, 15_000, {
+			what: "a heartbeat after the lock",
+		});
+		await Bun.sleep(RESEND_CYCLE_MS);
+		expect(flushed).toMatchObject(LOCK_TIMEOUT);
+		expect({
+			sentWhileLocked: atUnlock - atReport,
+			sentAfterwards: checks.sent() - atUnlock,
+			stored: await occurrences(db, file, TEXT),
+			inMemory: JSON.stringify(manager.getEntries()).split(TEXT).length - 1,
+			reported: errors.length,
+			id: manager.getSessionId(),
+			notices,
+		}).toEqual({
+			sentWhileLocked: 0,
+			sentAfterwards: 0,
+			stored: 0,
+			inMemory: 1,
+			reported: 1,
+			id: ID,
+			notices: [],
+		});
+		manager.appendMessage(userTurn("after the lock"));
+		await manager.flush();
+		expect([await occurrences(db, file, TEXT), await occurrences(db, file, "after the lock")]).toEqual([1, 1]);
+		await manager.close();
 	}, 120_000);
 
 	it("publishes a new session's first entry once after a 5 s lock", async () => {
