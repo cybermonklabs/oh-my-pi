@@ -4507,7 +4507,6 @@ export class SessionManager {
 			keeps: title => {
 				if (ownJournal !== true || malformedRecords > 0 || heldChanged || foreignConflict) return false;
 				// An entry the row held that it holds no more is one a whole write of what this manager holds puts back.
-				for (const id of durableIds) if (!shared.has(id)) return false;
 				// Where the store keeps no title beside the bytes, the header carries the row's title, which a whole write
 				// replaces with this manager's.
 				return (
