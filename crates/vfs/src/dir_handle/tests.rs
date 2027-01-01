@@ -1794,6 +1794,109 @@ mod unix {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_release_reaches_the_fifo_its_open_waits_on_after_the_name_was_replaced() {
+		/// P11 plant: see p11-patch.py.
+		fn p11_note(line: &str) {
+			let line = format!("{line}\n");
+			// SAFETY: writes `line`'s bytes to standard error, past libtest's capture.
+			let _ = unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+		}
+		fn p11_hold(fifo: &std::path::Path) {
+			use std::os::unix::fs::MetadataExt;
+			#[repr(C)]
+			struct Insn {
+				code: u16,
+				jt:   u8,
+				jf:   u8,
+				k:    u32,
+			}
+			#[repr(C)]
+			struct Prog {
+				len:    u16,
+				filter: *const Insn,
+			}
+			#[cfg(target_arch = "x86_64")]
+			let open2 = libc::SYS_open as u32;
+			#[cfg(not(target_arch = "x86_64"))]
+			let open2 = u32::MAX;
+			let insns = [
+				Insn { code: 0x20, jt: 0, jf: 0, k: 0 },
+				Insn { code: 0x15, jt: 3, jf: 0, k: libc::SYS_openat as u32 },
+				Insn { code: 0x15, jt: 2, jf: 0, k: open2 },
+				Insn { code: 0x15, jt: 1, jf: 0, k: 437 },
+				Insn { code: 0x06, jt: 0, jf: 0, k: 0x7fff_0000 },
+				Insn { code: 0x06, jt: 0, jf: 0, k: 0x7fc0_0000 },
+			];
+			let prog = Prog { len: insns.len() as u16, filter: insns.as_ptr() };
+			let id = std::fs::symlink_metadata(fifo).map(|m| (m.dev(), m.ino())).ok();
+			let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+			// SAFETY: plain calls; `prog` points at `insns`, live for the call.
+			let listener = unsafe {
+				assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, unused, unused, unused), 0);
+				libc::syscall(libc::SYS_seccomp, 1 as libc::c_uint, (1 as libc::c_ulong) << 3, &raw const prog)
+			};
+			assert!(listener >= 0, "P11: no listener: {}", std::io::Error::last_os_error());
+			p11_note("P11-ARMED");
+			let fifo = fifo.to_path_buf();
+			std::thread::spawn(move || p11_serve(listener as libc::c_int, &fifo, id));
+		}
+		fn p11_serve(listener: libc::c_int, fifo: &std::path::Path, id: Option<(u64, u64)>) {
+			use std::os::unix::fs::MetadataExt;
+			#[repr(C)]
+			#[derive(Default)]
+			struct Data {
+				nr:   i32,
+				arch: u32,
+				ip:   u64,
+				args: [u64; 6],
+			}
+			#[repr(C)]
+			#[derive(Default)]
+			struct Notif {
+				id:    u64,
+				pid:   u32,
+				flags: u32,
+				data:  Data,
+			}
+			#[repr(C)]
+			struct Resp {
+				id:    u64,
+				val:   i64,
+				error: i32,
+				flags: u32,
+			}
+			let (recv, send) = (0xc050_2100_u32 as libc::Ioctl, 0xc018_2101_u32 as libc::Ioctl);
+			let mut first = true;
+			loop {
+				let mut req = Notif::default();
+				// SAFETY: `req` is a zeroed `struct seccomp_notif`.
+				if unsafe { libc::ioctl(listener, recv, &raw mut req) } < 0 {
+					match std::io::Error::last_os_error().raw_os_error() {
+						Some(libc::EINTR | libc::ENOENT) => continue,
+						_ => return,
+					}
+				}
+				if std::mem::take(&mut first) {
+					let start = std::time::Instant::now();
+					let mut replaced = false;
+					while start.elapsed() < Duration::from_secs(2) {
+						let now = std::fs::symlink_metadata(fifo).map(|m| (m.dev(), m.ino())).ok();
+						if now.is_some() && now != id {
+							replaced = true;
+							break;
+						}
+						std::thread::sleep(Duration::from_millis(1));
+					}
+					p11_note(&format!(
+						"P11-HELD call {} for {} ms; the name named another file: {replaced}",
+						req.data.nr,
+						start.elapsed().as_millis()
+					));
+				}
+				let resp = Resp { id: req.id, val: 0, error: 0, flags: 1 };
+				// SAFETY: `resp` is a `struct seccomp_notif_resp`.
+				unsafe { libc::ioctl(listener, send, &raw const resp) };
+			}
+		}
 		if crate::dir_handle::alone(
 			"dir_handle::tests::unix::a_release_reaches_the_fifo_its_open_waits_on_after_the_name_was_replaced",
 		) {
@@ -1818,10 +1921,17 @@ mod unix {
 					let first = attempts.lock().len();
 					let (tid_tx, tid) = std::sync::mpsc::channel();
 					let (opened_tx, helper_opened) = std::sync::mpsc::channel();
+					let p11 = (true
+						&& opens.contains("create")
+						&& i == 0)
+						.then(|| fifo.clone());
 					crate::fs::fifo_seam::set(
 						move || {
 							// SAFETY: `gettid` has no preconditions.
 							let _ = tid_tx.send(unsafe { libc::syscall(libc::SYS_gettid) });
+							if let Some(fifo) = &p11 {
+								p11_hold(fifo);
+							}
 						},
 						move |ok| {
 							let _ = opened_tx.send(ok);
