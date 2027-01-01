@@ -2902,7 +2902,7 @@ fn zmodload_features(
 						zfmt("module `{}' {}: `{}'", &[
 							modname,
 							what.as_bytes(),
-							&fes[iarg].printable_arg(),
+							&args[iarg].clone(),
 						]),
 					));
 				}
