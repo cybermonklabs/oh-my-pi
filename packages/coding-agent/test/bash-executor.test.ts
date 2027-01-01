@@ -233,6 +233,84 @@ describe("executeBash", () => {
 		}
 	});
 
+	// A quiet start, so the first live frame holds only a few records at the journal's front, then a journal long
+	// enough to evict from the front.
+	const LONG_RUN = 'sleep 0.3; for i in $(seq 1 3400); do echo "$i"; done';
+	// One process whose output grows in the journal's last output record.
+	const GROWING = `/bin/sh -c ${shellQuote("printf first; sleep 0.3; printf second")}`;
+
+	it("settles a long run's final frame from its last live frame, exactly as the whole snapshot", async () => {
+		const snapshot = vi.spyOn(piNatives.RunTrace.prototype, "snapshot");
+		const result = await run(`${LONG_RUN}; ${GROWING}`, { minimize: false, onTrace: () => {} });
+		expect(result.exitCode).toBe(0);
+		const trace = result.trace;
+		if (!trace) throw new Error("Expected a final trace");
+		expect(trace.status).toBe(0);
+		expect(trace.historyTruncated).toBe(true);
+		expect(trace.history?.findLast(record => record.kind === "Output")).toMatchObject({ text: "firstsecond" });
+		// The final frame is read as a change from the last live frame: the whole journal is not parsed again.
+		expect(snapshot).not.toHaveBeenCalled();
+		// The run has ended, so the native model is at the final revision.
+		const full = attachedShellVisualization(trace)?.snapshot();
+		expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+		// Sealed like a live frame, so the secret boundary reads only the records that are new in it.
+		expect(Object.isFrozen(trace.history)).toBe(true);
+	});
+
+	/**
+	 * Rejects every live update after the first, so the last valid frame stays the run's first one. An update that
+	 * carries the run's end passes unless `rejectEnd` is set.
+	 */
+	const keepFirstLiveFrame = (rejectEnd: boolean) => {
+		const since = piNatives.RunTrace.prototype.snapshotSince;
+		let passed = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "snapshotSince").mockImplementation(function (
+			this: piNatives.RunTrace,
+			seq: number,
+		) {
+			const update = since.call(this, seq);
+			const ended = (JSON.parse(update) as { snapshot?: { status?: number } }).snapshot?.status !== undefined;
+			if (passed++ === 0 || (ended && !rejectEnd)) return update;
+			return "null";
+		});
+	};
+
+	it.each([
+		["output that grows at the end", `${LONG_RUN}; ${GROWING}`, 5000],
+		["a run its timeout kills", `${LONG_RUN}; printf partial; sleep 30`, 2000],
+	])("settles %s exactly from a live frame whose records the journal has all evicted", async (_, command, timeout) => {
+		keepFirstLiveFrame(false);
+		const snapshot = vi.spyOn(piNatives.RunTrace.prototype, "snapshot");
+		const frames: ShellTrace[] = [];
+		const result = await run(command, { minimize: false, timeout, onTrace: trace => frames.push(trace) });
+		const trace = result.trace;
+		if (!trace) throw new Error("Expected a final trace");
+		expect(trace.status).toBeDefined();
+		// Two frames reached the card: the first live one, and the final one read against it.
+		expect(frames).toHaveLength(2);
+		expect(frames[1]).toBe(trace);
+		// None of the first frame's records is left in the journal.
+		const first = frames[0]?.history ?? [];
+		expect(first.length).toBeGreaterThan(0);
+		expect(trace.historyTruncated).toBe(true);
+		expect(trace.history?.some(record => first.includes(record))).toBe(false);
+		expect(snapshot).not.toHaveBeenCalled();
+		const full = attachedShellVisualization(trace)?.snapshot();
+		expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+	});
+
+	it("reads the whole final snapshot when the final update is rejected too", async () => {
+		keepFirstLiveFrame(true);
+		const snapshot = vi.spyOn(piNatives.RunTrace.prototype, "snapshot");
+		const result = await run(`${LONG_RUN}; printf last`, { minimize: false, onTrace: () => {} });
+		const trace = result.trace;
+		if (!trace) throw new Error("Expected a final trace");
+		expect(trace.status).toBe(0);
+		expect(snapshot).toHaveBeenCalledTimes(1);
+		const full = attachedShellVisualization(trace)?.snapshot();
+		expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+	});
+
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
 		const result = await run("v=$(printf '\\377'); : \"$v\"; echo done", { onTrace: () => {} });
 		expect(result.output.trim()).toBe("done");

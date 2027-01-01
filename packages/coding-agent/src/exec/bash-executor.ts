@@ -344,12 +344,13 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	let warned = false;
 	const forward = (version: number, final = false): void => {
 		last = version;
-		let frame: TraceFrame | undefined;
-		if (final) {
+		// The final frame is read against the last valid one like a live frame, so a long run's end neither parses
+		// nor redacts its whole journal again. The whole snapshot is read only when that read is rejected: a
+		// rejected update must not suppress the authoritative final frame.
+		let frame = readTraceFrame(trace, latest);
+		if (!frame && final) {
 			const snapshot: unknown = JSON.parse(trace.snapshot());
 			if (isShellTrace(snapshot)) frame = { snapshot, historyStart: 0 };
-		} else {
-			frame = readTraceFrame(trace, latest);
 		}
 		if (!frame) {
 			if (!warned) logger.warn("Native shell returned an invalid execution trace", { version });
