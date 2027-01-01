@@ -5955,6 +5955,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// turn instead of one this run's monitor would take as the result.
 	let releaseIrcWakes: (() => void) | undefined;
 	let registryAbortUnsubscribe: (() => void) | null = null;
+	// Set when this run's agent was killed (its registry ref turned `aborted`): nothing reads its result as work done,
+	// so its cleanup frees the run's slot at once and goes on behind.
+	let killed = false;
 	let reviveSession: AgentReviver | null = null;
 	const wakeOptions: IrcWakeTurnMonitorOptions = {
 		id,
@@ -6609,12 +6612,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// prompt race and owning async task job settle promptly.
 				registryAbortUnsubscribe = registry.onChange(event => {
 					if (event.type === "status_changed" && event.ref === runRef && event.ref.status === "aborted") {
+						killed = true;
 						monitor.requestAbort("signal");
 					}
 				});
 				// Close the subscribe-after-read race with a kill that landed while
 				// createAgentSession was returning.
-				if (runRef.status === "aborted") monitor.requestAbort("signal");
+				if (runRef.status === "aborted") {
+					killed = true;
+					monitor.requestAbort("signal");
+				}
 			}
 			// Todos are parent-owned bookkeeping and stripped from subagents —
 			// except under prewalk, whose plan nudge + todo gate require the
@@ -6805,7 +6812,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
 		} finally {
-			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;
+			// A killed run waits for none of its cleanup: a tool that ignores the abort must not hold the slot.
+			const cleanupDeadlineAt = killed ? Date.now() : Date.now() + cleanupGraceMs;
 			const cleanupChangeStatus =
 				worktree === undefined
 					? "This task was not isolated, so its changes may remain in the working directory."
@@ -6822,7 +6830,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// a non-aborted run to `aborted`, which discarded valid `agent()`
 				// results (issue #9670). The deferred work still completes
 				// asynchronously via `lateCleanups`/`onCleanupDeferred`.
-				if (!aborted) return;
+				// A kill asked for the cleanup to go on behind: that is no failure of the run.
+				if (!aborted || killed) return;
 				exitCode = 1;
 				abortReasonText = `cleanup exceeded ${cleanupGraceMs} ms`;
 				error ??= `Task aborted. Cleanup did not finish within ${cleanupGraceMs} ms. ${cleanupChangeStatus}`;

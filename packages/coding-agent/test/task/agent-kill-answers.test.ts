@@ -180,6 +180,22 @@ async function closed(host: Host, id: string): Promise<void> {
 	await AgentLifecycleManager.global().whenReleased(id);
 }
 
+/** Longest a killed run may hold its slot after the kill answers. A real clock, as for {@link ANSWER_MS}. */
+const SLOT_MS = 3_000;
+
+/** Whether the job running agent `id` settles, which frees its slot, within {@link SLOT_MS}. */
+async function slotFreed(host: Host, id: string): Promise<boolean> {
+	const job = host.root.asyncJobManager?.getJob(id);
+	if (!job) throw new Error(`No job ${id}`);
+	const timer = Promise.withResolvers<false>();
+	const timeout = setTimeout(() => timer.resolve(false), SLOT_MS);
+	try {
+		return await Promise.race([job.promise.then(() => true as const), timer.promise]);
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
 describe("write proc://<id>/kill of a running subagent", () => {
 	it("answers while a tool of the subagent ignores the abort, and the subagent runs nothing after", async () => {
 		await using host = await openHost();
@@ -198,6 +214,8 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		expect(answer.text).toContain("tool calls of it still run: stuck {}");
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
 		expect(host.root.asyncJobManager?.getJob("Worker")?.status).not.toBe("running");
+		// The run's slot is free while the tool still runs.
+		expect(await slotFreed(host, "Worker")).toBe(true);
 
 		host.stuck.finish();
 		await closed(host, "Worker");
@@ -220,6 +238,7 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		if (answer === "no answer") return;
 		expect(answer.text).toContain("tool calls of it still run: task ");
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
+		expect(await slotFreed(host, "Worker")).toBe(true);
 
 		host.stuck.finish();
 		await closed(host, "Worker");
