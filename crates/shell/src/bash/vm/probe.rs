@@ -160,7 +160,7 @@ fn input_too_large(input: &mut Vec<u8>, limit: usize) -> BString {
 }
 
 /// The text of [`input_too_large`] for `limit`.
-fn limit_message(limit: usize) -> BString {
+pub fn limit_message(limit: usize) -> BString {
 	let size = if limit.is_multiple_of(1 << 20) {
 		format!("{} MiB", limit >> 20)
 	} else {
