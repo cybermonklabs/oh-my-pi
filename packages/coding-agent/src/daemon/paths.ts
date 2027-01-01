@@ -2,12 +2,30 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getDaemonDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
+import {
+	getDaemonDir,
+	hasFsCode,
+	isBunTestRunner,
+	isBunTestRuntime,
+	isEacces,
+	isEisdir,
+	isEnoent,
+} from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
 
 /** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/daemon`. */
 export function daemonDir(): string {
 	return process.env[DAEMON_DIR_ENV] || getDaemonDir();
+}
+
+/**
+ * Whether this is a test process, in any thread of the test runner or a child marked
+ * `PI_TEST_RUNTIME=1`, with no private daemon dir (`OMP_DAEMON_DIR`) that a test set. It must never
+ * reach or spawn the user's daemon. A worker thread does not see a dir its test set after the
+ * worker started; a test that needs the daemon there passes the dir to the worker.
+ */
+export function testRunnerWithoutDaemonDir(): boolean {
+	return (isBunTestRunner() || isBunTestRuntime()) && !process.env[DAEMON_DIR_ENV]?.trim();
 }
 
 /** Unix socket or Windows named pipe the daemon listens on. */

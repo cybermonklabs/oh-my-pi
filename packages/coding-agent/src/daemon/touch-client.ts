@@ -1,7 +1,7 @@
 import { TouchOwner } from "@oh-my-pi/pi-natives";
 import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "./client";
-import { daemonTokenPath, daemonTouchEndpoint } from "./paths";
+import { daemonTokenPath, daemonTouchEndpoint, testRunnerWithoutDaemonDir } from "./paths";
 import type { DaemonClient } from "./protocol";
 
 /** The writer capability for one tool step; close it when the step ends. */
@@ -66,8 +66,13 @@ function getLink(sock: string): OwnerLink {
 	}
 }
 
-/** Open a route for one tool step; missing touch tracking must not fail the tool. */
+/**
+ * Open a route for one tool step; missing touch tracking must not fail the tool. A test process gets
+ * no route unless a test set a private daemon dir: opening one starts the user's daemon. A TCP
+ * address alone does not count, because the route's endpoint and token live in the daemon dir.
+ */
 export async function openDaemonTouch(step: string): Promise<DaemonTouchRoute | undefined> {
+	if (testRunnerWithoutDaemonDir()) return undefined;
 	let link: OwnerLink | undefined;
 	try {
 		link = getLink(daemonTouchEndpoint());
