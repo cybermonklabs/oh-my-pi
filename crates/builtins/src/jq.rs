@@ -3454,7 +3454,7 @@ impl<R: BufRead> TestLines<R> {
 	/// the limit, which end the tests.
 	fn next_line(&mut self) -> Option<String> {
 		let mut line = Vec::new();
-		match crate::held::read_until(&mut self.read, b'\n', &mut line, self.limit) {
+		match crate::held::read_until(&mut self.read, b'\n', &mut line, usize::MAX) {
 			Ok(0) | Err(_) => None,
 			Ok(_) => {
 				self.n += 1;
