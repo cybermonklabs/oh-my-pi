@@ -10708,6 +10708,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const hooks = this.#hooksOf(id, base?.admit);
 		// Released receipts go inside this write's transaction (section 4b); they leave the queue here, so a write
 		// running beside this one names others, and come back to it unless this write gets the commit proof.
+		for (const [old, track] of this.#requestTracks) {
+			const age = ((track as { age?: number }).age ?? 0) + 1;
+			(track as { age?: number }).age = age;
+			if (old === id || age <= 2) continue;
+			this.#requestTracks.delete(old);
+			this.#receiptsToDelete.push(old);
+		}
 		const released = this.#receiptsToDelete.splice(0, RECEIPT_DELETE_BATCH);
 		const steps: JournalSteps = {
 			id,
