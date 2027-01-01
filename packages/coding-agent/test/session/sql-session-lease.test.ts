@@ -46,6 +46,7 @@ import {
 	transcript,
 	until,
 } from "./sql-session-lease-fixture";
+import { dbControl } from "./sql-session-lease-probe";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, across
@@ -1132,6 +1133,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				`refuses ${write.name} when a takeover commits while the write is open, before its fence, and changes nothing`,
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
+					// PROBE (measurement only): steady pool (the owner's) and separate-connection round trips, the loop
+					// timer and this case's phases (sql-session-lease-probe.ts); printed 1 s before the timeout too.
+					const tag = `takeover mid-write (${adapter}) ${write.name}`;
+					await using dbc = await dbControl(db, "SELECT 1", { tag, timeoutMs: TAKEOVER_MID_WRITE_TIMEOUT_MS });
+					dbc.every(25);
 					let gate: GatedClient | undefined;
 					// The held fence locks the row with this read. A PostgreSQL append sends it in
 					// the opening's simple query, so the gate stops that entire round trip.
@@ -1141,20 +1147,25 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const owner = await db.open({
 						lease: STILL,
 						wrap: client => {
+							dbc.pool = client;
 							gate = gatedClient(client, fence, "before");
 							return gate.client;
 						},
 					});
+					dbc.mark("ownerOpened");
 					if (!gate) throw new Error("expected a gated client");
 					const file = sessionFile(db);
 					const other = sessionFile(db, OTHER_ID);
 					const release = await owner.acquireSessionClaim?.(ID, file);
+					dbc.mark("ownerClaimed");
 					expect(release).toBeFunction();
 					await owner.writeText(file, transcript(ID, "owner"));
 					if (write.otherSession) await owner.writeText(other, transcript(OTHER_ID, "unclaimed"));
 					await owner.drain();
+					dbc.mark("ownerWrote");
 					await db.ageLease(ID, STILL.expiryMs + 60_000);
 					const before = await watchedRows(db, file, other);
+					dbc.mark("aged");
 
 					// The write's transaction is open and has not reached its fence.
 					gate.close();
@@ -1163,11 +1174,18 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						(err: unknown) => err,
 					);
 					await gate.paused();
+					dbc.mark("paused");
 					// Another holder takes the session over, and commits, while the write waits.
 					const taker = await db.open({ lease: STILL });
+					dbc.mark("takerOpened");
 					const releaseTaker = await taker.acquireSessionClaim?.(ID, file);
+					dbc.mark("takerClaimed");
 					expect(releaseTaker).toBeFunction();
 					gate.open();
+					dbc.mark("gateOpened");
+					await outcome;
+					dbc.mark("outcome");
+					console.log(JSON.stringify({ probe: tag, db: await dbc.stop() }));
 
 					expect(await outcome).toBeInstanceOf(SessionLeaseLostError);
 					expect(Bun.deepEquals(await watchedRows(db, file, other), before)).toBe(true);
