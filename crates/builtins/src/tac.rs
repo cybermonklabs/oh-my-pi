@@ -225,7 +225,7 @@ fn reverse_lines(
 	name: &OsStr,
 	mut read_before: impl FnMut(usize, &mut [u8]) -> Result<(), TacError>,
 ) -> Result<(), TacError> {
-	let max_held = host.input_limit();
+	let max_held = usize::MAX;
 	let max_window = max_held.saturating_add(separator.len());
 	let too_long = || TacError::TooLong(name.to_owned(), held::TooLong { limit: max_held }.into());
 	let finder = memmem::FinderRev::new(separator);
@@ -382,7 +382,7 @@ fn tac(
 		None
 	};
 
-	let limit = host.input_limit();
+	let limit = usize::MAX;
 	for filename in filenames {
 		if host.is_cancelled() {
 			break;
