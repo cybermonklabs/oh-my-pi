@@ -56,8 +56,14 @@ export type SessionTeardown = (reason?: postmortem.Reason) => Promise<void>;
  * `session_exit` diagnostic carries the real trigger (`sigterm`, `sighup`,
  * `uncaught_exception`, …) instead of the generic `"dispose"` that plain
  * programmatic disposal records. First call wins: a signal arriving after a
- * keypress-initiated teardown awaits the in-flight promise and its reason is
- * dropped — by then the exit entry is already being written as a normal exit.
+ * keypress-initiated teardown awaits the in-flight promise and its reason
+ * does not reach this teardown — by then the exit entry is already being
+ * written as a normal exit. The mode's postmortem callback tells the session
+ * right after this teardown's synchronous start has marked it disposing
+ * (`AgentSession.markProcessEnding`, which a session not disposing ignores),
+ * before `saveDraft` spends the cleanup window, so the session still keeps
+ * its completed background results at once and names on stderr any it
+ * could not.
  *
  * `saveDraft` failures are logged but never abort the disposal chain — a
  * draft-write error must not leak background bash/task jobs or skip the

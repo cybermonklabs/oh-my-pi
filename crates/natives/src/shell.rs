@@ -39,7 +39,9 @@ use omp_shell::{
 	units::{UnitEvent, UnitExit, UnitExitKind, UnitInfo, UnitListener},
 };
 
-use self::{commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem};
+use self::{
+	change_privacy::RunPrivacy, commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem,
+};
 use crate::task;
 
 /// Native non-executing visualization transformations.
@@ -407,6 +409,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
 			extras:        Some(task::filesystem_runtime()),
+			cancel_grace:  None,
 		}
 	}
 }
@@ -968,10 +971,11 @@ pub struct ShellRunResult {
 	/// The command ended with `errexit` (`set -e`) on; the next run starts
 	/// with it off.
 	pub errexit:           bool,
-	/// The output callback stopped receiving output before the command's
-	/// output ended: a forward stalled past the per-chunk deadline or the
-	/// callback failed, and later output was discarded so the child could not
-	/// wedge. The exit status is still the command's own.
+	/// Output may be missing: a reader failed with an I/O error, a sink
+	/// disconnected, a reader was cancelled before EOF without draining,
+	/// a reader exceeded its shutdown deadline, a forward stalled past the
+	/// per-chunk deadline, or the callback failed. The exit status is still
+	/// the command's own.
 	///
 	/// With `runStreams`, also set when a stream was cut off before its end:
 	/// by a read error, a cancel or timeout, or because a background job still
@@ -980,6 +984,11 @@ pub struct ShellRunResult {
 	/// With `observeJobs`: tracked units still live at the run's end. Empty
 	/// otherwise.
 	pub jobs:              Vec<ShellJobInfo>,
+	/// True when output the command wrote was dropped: the command ended
+	/// within its timeout, but past the timeout the output consumer took
+	/// nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
+	/// The exit code is still the command's. Absent otherwise.
+	pub output_dropped:    Option<bool>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -995,6 +1004,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			errexit:           value.errexit,
 			jobs:              value.jobs.into_iter().map(Into::into).collect(),
 			output_incomplete: value.incomplete,
+			output_dropped:    value.output_dropped.then_some(true),
 		}
 	}
 }
@@ -1061,9 +1071,12 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let (run_options, cancel_token) = options.into_core();
+		let (run_options, cancel_token, privacy) = options.into_core();
 		let inner = Arc::clone(&self.inner);
 		task::future(env, "shell.run", async move {
+			if let Some(privacy) = privacy {
+				privacy.resolved().await?;
+			}
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
 			let mut result = inner
 				.run(run_options, chunk_tx, cancel_token.into_core())
@@ -1091,9 +1104,12 @@ impl Shell {
 		#[napi(ts_arg_type = "(error: Error | null, chunk: Buffer) => void")]
 		on_stderr: ThreadsafeFunction<Buffer, UnknownReturnValue>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let (run_options, cancel_token) = options.into_core();
+		let (run_options, cancel_token, privacy) = options.into_core();
 		let inner = Arc::clone(&self.inner);
 		task::future(env, "shell.runStreams", async move {
+			if let Some(privacy) = privacy {
+				privacy.resolved().await?;
+			}
 			// At most 512 KiB queued per descriptor (eight 64 KiB reads).
 			const BYTE_QUEUE_CHUNKS: usize = 8;
 			let (stdout, out) = flume::bounded(BYTE_QUEUE_CHUNKS);
@@ -1120,6 +1136,18 @@ impl Shell {
 	#[napi]
 	pub async fn abort(&self) -> Result<()> {
 		self.inner.abort().await;
+		Ok(())
+	}
+
+	/// End this shell's session now, as collecting the last reference to the
+	/// shell does: its background jobs end (processes are killed, in-engine
+	/// work such as `while :; do :; done &` stops), and a later `run` starts
+	/// a fresh session. The processes of jobs a run observed (`observeJobs`)
+	/// stay with the host that observes them, as at a collection. Waits for a
+	/// command in flight to finish first.
+	#[napi]
+	pub async fn close(&self) -> Result<()> {
+		self.inner.close().await;
 		Ok(())
 	}
 
@@ -1246,10 +1274,15 @@ pub struct HeldProcess {
 /// `argv[0]` naming it (`zsh`, `bash` or `sh` pick the dialect), as a real
 /// shell gets it. Synchronous: blocks the calling thread until the shell
 /// exits and returns the status the process should exit with (0–255; 101
-/// after a panic). The shell uses the process's own stdin, stdout, stderr,
-/// terminal and inherited descriptors (duplicated, never taken over); the
-/// job-control and termination signals the runtime handles are reset to
-/// their defaults for the run and restored after it.
+/// after a panic). A shell that died of a signal (an `INT` it acts on,
+/// `kill -TERM $$`) does not return: the process dies of the same signal,
+/// as the real shell's does, once the runtime has its dispositions back.
+/// Only this entry ends its process so: the in-process shell (`Shell`,
+/// `executeShell`) ends the run with 128 + the signal's number. The shell
+/// uses the process's own stdin, stdout, stderr, terminal and inherited
+/// descriptors (duplicated, never taken over); the job-control and
+/// termination signals the runtime handles are reset to their defaults for
+/// the run and restored after it.
 #[napi]
 pub fn run_shell_main(argv: Vec<String>) -> i32 {
 	// On Windows pi's utilities stand in for the Unix tools `PATH` lacks.
@@ -1257,8 +1290,10 @@ pub fn run_shell_main(argv: Vec<String>) -> i32 {
 		embedded: true,
 		extras:   cfg!(windows).then_some(omp_shell::process::ExtrasOrder::AfterPath),
 	};
-	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| omp_shell::process::main(argv, opts)))
-		.unwrap_or(101)
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		omp_shell::process::main(argv, opts).end()
+	}))
+	.unwrap_or(101)
 }
 
 /// Execute a command in the embedded bash engine.
@@ -1318,13 +1353,16 @@ pub(crate) const BRIDGE_QUEUE_CHUNKS: usize = 64;
 pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ShellRunOptions<'_> {
-	fn into_core(self) -> (CoreShellRunOptions, task::CancelToken) {
+	/// The core's options, the run's cancel token, and the privacy boundaries to
+	/// await before the command begins.
+	fn into_core(self) -> (CoreShellRunOptions, task::CancelToken, Option<RunPrivacy>) {
 		let cancel_token = match &self.deadline {
 			Some(deadline) => {
 				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), self.signal)
 			},
 			None => task::CancelToken::new(self.timeout_ms, self.signal),
 		};
+		let (fs, privacy) = self.filesystem.map(ShellFilesystem::into_run_fs).unzip();
 		let run_options = CoreShellRunOptions {
 			term_signal:  self
 				.term_signal
@@ -1333,7 +1371,7 @@ impl ShellRunOptions<'_> {
 			cwd:          self.cwd,
 			env:          self.env,
 			timeout_ms:   self.timeout_ms,
-			filesystem:   self.filesystem.map(ShellFilesystem::into_fs),
+			filesystem:   fs,
 			pipe_taps:    self.streams.map(|streams| Arc::clone(&streams.taps)),
 			trace:        self.trace.map(|trace| Arc::clone(&trace.inner)),
 			speech:       self.speech.map(ShellSpeech::into_host),
@@ -1341,7 +1379,7 @@ impl ShellRunOptions<'_> {
 			observe_jobs: self.observe_jobs.unwrap_or(false),
 			job_limit:    self.job_limit,
 		};
-		(run_options, cancel_token)
+		(run_options, cancel_token, privacy.flatten())
 	}
 }
 
@@ -1486,8 +1524,8 @@ const INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// pipe reader can otherwise keep a sender alive forever; aborting the pump
 /// drops its `flume::Receiver`, disconnecting that reader.
 ///
-/// Marks `result` `output_incomplete` when the pump stopped before the output
-/// ended, so a run whose tail was discarded never reads as lossless.
+/// Also marks `result` `output_incomplete` when the pump stopped before the
+/// output ended, preserving any incompleteness already reported by the reader.
 async fn await_drain(
 	handle: Option<napi::tokio::task::JoinHandle<bool>>,
 	result: &mut Result<ShellRunResult>,
@@ -1674,6 +1712,115 @@ mod tests {
 		);
 	}
 
+	/// A healthy pump cannot recover bytes left unread when core ends the
+	/// drain of a backpressured reader. Both shell entrypoints must keep that
+	/// loss flag even when every accepted bridge chunk is forwarded.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn await_drain_preserves_core_incompleteness_after_a_clean_pump_drain() {
+		use std::os::fd::AsRawFd as _;
+
+		// Without a deadline core drains at its consumer's pace, and the held
+		// forward would hold the run. Past this one, core ends the stalled
+		// drain after its 2 s stall bound: long after the command ended, and
+		// well inside the `FORWARD_STALL_TIMEOUT / 2` bound below.
+		const DEADLINE: Duration = Duration::from_secs(5);
+
+		// As in core's output_drain::pipe_capacity, measure a real pipe rather
+		// than assuming a kernel default. Core uses the same std::io::pipe.
+		let capacity = {
+			let (reader, _writer) = std::io::pipe().expect("capacity probe");
+			// SAFETY: F_GETPIPE_SZ only queries the pipe, kept open by reader.
+			let size = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+			usize::try_from(size).expect("F_GETPIPE_SZ")
+		};
+		// A pipeful of newlines makes the reader's first decoded chunk
+		// nonempty. The last one-byte sentinel cannot fit until that read
+		// frees space, then remains unread while the first send is parked.
+		let command = format!("printf '%s' '{}'; printf S", "\n".repeat(capacity));
+
+		for persistent in [false, true] {
+			time::timeout(FORWARD_STALL_TIMEOUT / 2, async {
+				let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+				let (entered_tx, entered) = flume::bounded::<()>(1);
+				let (release, gate) = flume::bounded::<()>(1);
+				let (observed_tx, observed) = flume::bounded(1);
+				let handle = napi::tokio::spawn(async move {
+					let received = Arc::new(parking_lot::Mutex::new(String::new()));
+					let forwarded = Arc::clone(&received);
+					let mut first = Some((entered_tx, gate));
+					let complete =
+						pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, move |payload: String| {
+							let first = first.take();
+							let forwarded = Arc::clone(&forwarded);
+							async move {
+								if let Some((entered_tx, gate)) = first {
+									entered_tx.try_send(()).expect("signal first forward");
+									gate.recv_async().await.expect("release first forward");
+								}
+								forwarded.lock().push_str(&payload);
+								true
+							}
+						})
+						.await;
+					let received = std::mem::take(&mut *received.lock());
+					observed_tx
+						.try_send((complete, received))
+						.expect("record pump completion");
+					complete
+				});
+				let mut accepted = "primed\n".to_string();
+				tx.send(accepted.clone()).expect("prime the pump");
+				entered.recv_async().await.expect("first forward entered");
+				for i in 0..BRIDGE_QUEUE_CHUNKS {
+					let chunk = format!("accepted-{i}\n");
+					accepted.push_str(&chunk);
+					tx.try_send(chunk).expect("fill the held bridge queue");
+				}
+				assert_eq!(tx.len(), BRIDGE_QUEUE_CHUNKS);
+
+				let core = if persistent {
+					CoreShell::new(None)
+						.run(
+							CoreShellRunOptions { command: command.clone(), ..Default::default() },
+							Some(tx),
+							CancelToken::with_timeout(Some(DEADLINE)),
+						)
+						.await
+				} else {
+					super::core_execute_shell(
+						super::CoreShellExecuteOptions { command: command.clone(), ..Default::default() },
+						Some(tx),
+						CancelToken::with_timeout(Some(DEADLINE)),
+					)
+					.await
+				}
+				.expect("real core run must finish while the forward is held");
+				let mut result = Ok(ShellRunResult::from(core));
+				release
+					.try_send(())
+					.expect("release before the forward stalls");
+				await_drain(Some(handle), &mut result).await;
+
+				let (complete, received) = observed
+					.recv_async()
+					.await
+					.expect("pump completion and forwarded output");
+				assert!(complete, "the pump must drain every accepted chunk cleanly");
+				assert!(received.starts_with(&accepted), "accepted output was lost or reordered");
+				assert!(!received.contains('S'), "the fixture must leave the written sentinel unread");
+				let result = result.expect("native run result");
+				assert_eq!(result.exit_code, Some(0));
+				assert!(!result.cancelled);
+				assert!(!result.timed_out);
+				assert!(result.minimized.is_none());
+				assert!(result.output_incomplete, "a clean pump must not hide core reader loss");
+			})
+			.await
+			.expect("core shutdown and bridge drain must finish before the forward stall deadline");
+		}
+	}
+
 	/// Regression for #18250: when the pump stops forwarding before the output
 	/// ends (a stalled consumer), a successful run keeps its exit status but is
 	/// marked `output_incomplete` instead of reading as lossless.
@@ -1699,6 +1846,16 @@ mod tests {
 		assert!(result.output_incomplete, "a dropped tail must mark the run incomplete");
 	}
 
+	#[tokio::test]
+	async fn await_drain_keeps_a_reader_shutdown_loss_after_the_pump_finishes() {
+		let handle = napi::tokio::spawn(async { true });
+		let mut native = run_result(Some(0), false);
+		native.output_incomplete = true;
+		let mut result = Ok(native);
+		await_drain(Some(handle), &mut result).await;
+		assert!(result.expect("run result").output_incomplete);
+	}
+
 	fn run_result(exit_code: Option<i32>, timed_out: bool) -> ShellRunResult {
 		ShellRunResult {
 			exit_code,
@@ -1711,6 +1868,7 @@ mod tests {
 			errexit: false,
 			output_incomplete: false,
 			jobs: Vec::new(),
+			output_dropped: None,
 		}
 	}
 
@@ -1785,6 +1943,55 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn embedded_external_command_runs_in_its_own_session() {
+		use std::{
+			collections::HashMap, ffi::CString, fs::File, io::Write as _,
+			os::unix::ffi::OsStrExt as _, path::PathBuf,
+		};
+
+		/// A FIFO the child holds on until the test has read its session, so
+		/// the child is still alive however late that read comes. Dropping it
+		/// releases the child and removes the FIFO, also when an assertion
+		/// fails.
+		struct Hold {
+			path:   PathBuf,
+			writer: Option<File>,
+		}
+
+		impl Hold {
+			fn new() -> Self {
+				let path =
+					std::env::temp_dir().join(format!("pi-natives-session-hold-{}", std::process::id()));
+				let _ = std::fs::remove_file(&path);
+				let c_path = CString::new(path.as_os_str().as_bytes()).expect("temp path has no NUL");
+				// SAFETY: `c_path` is a valid NUL-terminated path.
+				let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+				assert_eq!(made, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+				Self { path, writer: None }
+			}
+
+			/// Writes the line that ends the child's `read`. The descriptor
+			/// stays open until drop, so the line stays in the FIFO even when
+			/// the child opens it later.
+			fn release(&mut self) -> std::io::Result<()> {
+				if self.writer.is_none() {
+					// Read-write opens of a FIFO never wait for the other end.
+					let mut fifo = File::options().read(true).write(true).open(&self.path)?;
+					fifo.write_all(b"\n")?;
+					self.writer = Some(fifo);
+				}
+				Ok(())
+			}
+		}
+
+		impl Drop for Hold {
+			fn drop(&mut self) {
+				let _ = self.release();
+				let _ = std::fs::remove_file(&self.path);
+			}
+		}
+
+		let mut hold = Hold::new();
+		let env = HashMap::from([("HOLD".to_string(), hold.path.to_string_lossy().into_owned())]);
 		let shell = CoreShell::new(None);
 		let (tx, rx) = flume::unbounded::<String>();
 		let handle = tokio::spawn(async move {
@@ -1792,9 +1999,11 @@ mod tests {
 				.run(
 					CoreShellRunOptions {
 						term_signal:  None,
-						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
+						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; exec 3<>\"$HOLD\"; read -r \
+						               line <&3'"
+							.to_string(),
 						cwd:          None,
-						env:          None,
+						env:          Some(env),
 						timeout_ms:   None,
 						filesystem:   None,
 						pipe_taps:    None,
@@ -1828,18 +2037,53 @@ mod tests {
 		// return value is checked below.
 		let child_sid = unsafe { libc::getsid(child_pid) };
 		assert!(child_sid > 0, "getsid({child_pid}) failed: {}", std::io::Error::last_os_error());
-		let result = handle
+		// Release the child: the line ends its `read`, so `sh` exits 0.
+		hold.release().expect("release the child");
+		let result = time::timeout(Duration::from_secs(30), handle)
 			.await
+			.expect("the child did not exit after its release")
 			.expect("shell task panicked")
 			.expect("shell run");
+		drop(hold);
 		assert_eq!(result.exit_code, Some(0));
 		assert_ne!(child_sid, host_sid);
 		assert_eq!(child_sid, child_pid);
 	}
 
+	/// Waits until process `pid` sleeps in a blocking call: state `S` in
+	/// `/proc/<pid>/stat`, looked at 1 ms apart at first and at most 20 ms
+	/// apart later.
+	#[cfg(target_os = "linux")]
+	async fn wait_until_asleep(pid: i32) {
+		let deadline = time::Instant::now() + Duration::from_secs(30);
+		let mut pause = Duration::from_millis(1);
+		loop {
+			let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+			// `pid (comm) state ...`: comm may hold spaces and parentheses, so
+			// the state is the first field after the last `)`.
+			if stat
+				.rsplit_once(')')
+				.is_some_and(|(_, rest)| rest.trim_start().starts_with('S'))
+			{
+				return;
+			}
+			assert!(time::Instant::now() < deadline, "process {pid} never went to sleep");
+			time::sleep(pause).await;
+			pause = (pause * 2).min(Duration::from_millis(20));
+		}
+	}
+
+	/// Off Linux there is no `/proc` to see the process blocked, so the old
+	/// setup sleep stays.
+	#[cfg(not(target_os = "linux"))]
+	async fn wait_until_asleep(_pid: i32) {
+		time::sleep(Duration::from_millis(10)).await;
+	}
+
 	#[tokio::test]
 	async fn read_output_stops_when_cancelled_before_pipe_eof() {
 		let shell = CoreShell::new(None);
+		let (tx, rx) = flume::unbounded::<String>();
 		let mut cancel = CancelToken::default();
 		let abort = cancel.emplace_abort_token();
 		let handle = tokio::spawn(async move {
@@ -1847,7 +2091,9 @@ mod tests {
 				.run(
 					CoreShellRunOptions {
 						term_signal:  None,
-						command:      "/bin/sh -c 'sleep 30 & wait'".to_string(),
+						// `sh` prints its pid once the background job holds the
+						// output pipe, then waits for that job.
+						command:      "/bin/sh -c 'sleep 30 & printf \"%d\\n\" \"$$\"; wait'".to_string(),
 						cwd:          None,
 						env:          None,
 						timeout_ms:   None,
@@ -1859,13 +2105,22 @@ mod tests {
 						observe_jobs: false,
 						job_limit:    None,
 					},
-					None,
+					Some(tx),
 					cancel,
 				)
 				.await
 		});
 
-		time::sleep(Duration::from_millis(10)).await;
+		// Cancel only once the background job holds the pipe open and `sh`
+		// sleeps in `wait`, so the pipe cannot reach EOF on its own.
+		let sh_pid = time::timeout(Duration::from_secs(30), rx.recv_async())
+			.await
+			.expect("sh never printed its pid")
+			.expect("missing sh pid chunk")
+			.trim()
+			.parse::<i32>()
+			.expect("sh pid parses");
+		wait_until_asleep(sh_pid).await;
 		abort.abort(AbortReason::Signal);
 		let result = time::timeout(Duration::from_secs(3), handle)
 			.await

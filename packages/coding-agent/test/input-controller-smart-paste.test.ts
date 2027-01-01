@@ -256,7 +256,7 @@ describe("InputController.handleClipboardTextRawPaste", () => {
 	it("inserts clipboard text verbatim, and reports an empty clipboard", async () => {
 		const full = createContext({ readImage: async () => null, readText: async () => "raw $TEXT" });
 		await full.controller.handleClipboardTextRawPaste();
-		expect(full.insertText).toHaveBeenCalledWith("raw $TEXT");
+		expect(full.insertText).toHaveBeenCalledWith("raw $TEXT", true);
 		expect(full.ctx.showStatus).not.toHaveBeenCalled();
 
 		const empty = createContext(EMPTY_CLIPBOARD);

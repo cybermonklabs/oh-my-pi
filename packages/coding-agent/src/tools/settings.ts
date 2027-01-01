@@ -732,7 +732,7 @@ export const cfgGrepEnabled = register({
 export const cfgGrepContextBefore = register({
 	id: "grep.contextBefore",
 	type: "number",
-	default: 0,
+	default: 1,
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
@@ -751,7 +751,7 @@ export const cfgGrepContextBefore = register({
 export const cfgGrepContextAfter = register({
 	id: "grep.contextAfter",
 	type: "number",
-	default: 0,
+	default: 3,
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
@@ -1359,14 +1359,14 @@ export const cfgAsyncMaxJobs = register({
 	default: 100,
 });
 
-// Print mode waits for the run's background jobs by default: each job's async-result wakes the
-// same session, as the TUI does, and `-p` exits once nothing can resume the run. Turning it off
-// makes `-p` single-shot again: it disposes after the last prompt
+// With this on, print mode waits for the run's background jobs: each job's async-result wakes the
+// same session, as the TUI does, and `-p` exits once nothing can resume the run. Off (the default)
+// keeps `-p` single-shot: it disposes after the last prompt
 // (issues #10363, #20971).
 export const cfgAsyncPrintWake = register({
 	id: "async.printWake",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tools",
 		group: "Execution",

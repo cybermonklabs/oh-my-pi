@@ -589,7 +589,7 @@ describe("Bedrock native compaction transport", () => {
 
 			await expectTimeout({ anthropicCompaction: {} }, 1_200_000);
 			// Ordinary Converse turns keep the global pre-header default, not the model idle window.
-			await expectTimeout({}, 900_000);
+			await expectTimeout({}, 300_000);
 			await expectTimeout({ anthropicCompaction: {}, streamIdleTimeoutMs: 1_500_000 }, 1_500_000);
 			await withEnv({ PI_STREAM_FIRST_EVENT_TIMEOUT_MS: "5" }, async () => {
 				await expectTimeout(

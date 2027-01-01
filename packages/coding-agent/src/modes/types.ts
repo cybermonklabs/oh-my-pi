@@ -661,11 +661,10 @@ export interface InteractiveModeContext {
 	 * `true` once `renderInitialMessages` has rendered the session transcript
 	 * into `shell.transcript` at least once.
 	 *
-	 * Extension chat-rebuilds (`ExtensionUiController.#applyCustomMessageDisplay`)
-	 * are gated on this: rebuilding before the initial render would plant a
-	 * session-derived component into the chat that `renderInitialMessages` then
-	 * both re-renders from session entries AND re-appends via
-	 * `preserveExistingChat`, duplicating the message (issue #1955).
+	 * An idle session's custom message is drawn from its event only once this is
+	 * `true`: drawn before, `renderInitialMessages` would both render it from its
+	 * session entry AND re-append it via `preserveExistingChat`, duplicating the
+	 * message (issue #1955).
 	 */
 	initialChatRendered: boolean;
 	isBashMode: boolean;
@@ -937,9 +936,11 @@ export interface InteractiveModeContext {
 	cancelPendingSubmission(): boolean;
 	/**
 	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
-	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
-	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
-	 * the turn already produced output or no user prompt started it; the caller then stops it the ordinary way.
+	 * hand its prompt back to the editor, as a cancelled submission would, when nothing else goes on
+	 * in the session; what arrives as the turn stops keeps it instead. `beforeAbort` runs first so the
+	 * caller can drain the queues the interrupt would otherwise drop. False when the turn already
+	 * produced output, no user prompt started it, or the session holds other work; the caller then
+	 * stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
@@ -1135,6 +1136,8 @@ export interface InteractiveModeContext {
 	showSessionSelector(source?: ForeignSessionSource): void;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
+	/** Delay cold-store warnings until the session transition and its transcript replays finish. */
+	deferColdStoreWarnings?(): Disposable;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
 	handleSessionDeleteCommand(): Promise<void>;
 	showOAuthSelector(mode: "login" | "logout", providerId?: string): Promise<void>;

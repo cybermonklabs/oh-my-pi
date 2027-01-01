@@ -238,3 +238,28 @@ it.each([
 	expect(requestCount).toBe(1);
 	expect(result.stopReason).toBe("error");
 });
+
+it("sends a stream that broke before its first checkpoint once when the caller owns the retries", async () => {
+	const requestsFor = async (maxHttpAttempts: number | undefined) => {
+		let requests = 0;
+		const result = await withServer(
+			providerStream => {
+				requests++;
+				providerStream.once("data", () => {
+					providerStream.respond({ ":status": 200, "content-type": "application/connect+proto" });
+					providerStream.end();
+				});
+			},
+			model =>
+				streamCursor(model, context, {
+					apiKey: "test-token",
+					maxHttpAttempts,
+					providerRetryWait: async () => {},
+				}).result(),
+		);
+		expect(result.stopReason).toBe("error");
+		return requests;
+	};
+	expect(await requestsFor(undefined)).toBeGreaterThan(1);
+	expect(await requestsFor(1)).toBe(1);
+});

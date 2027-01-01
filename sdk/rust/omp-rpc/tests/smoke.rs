@@ -265,7 +265,12 @@ fn smoke_scripted_model() {
 		.current_dir(&repo)
 		.env("PI_CODING_AGENT_DIR", &agent_dir)
 		// The edit mode decides whether a read comes back with line numbers.
-		.env("PI_EDIT_VARIANT", "sloppy");
+		.env("PI_EDIT_VARIANT", "sloppy")
+		// A key in the environment (the rust_test job sets one for smoke_real_server)
+		// makes the provider's models compaction candidates for the 1.2 MB prompt below
+		// (resolveCompactionModelCandidates, session-maintenance.ts). That provider does
+		// not answer here, and the prompt runs past its 60 s.
+		.env_remove("ANTHROPIC_API_KEY");
 	let reads: Arc<Mutex<Vec<String>>> = Arc::default();
 	let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
 	let (seen_reads, seen_writes) = (Arc::clone(&reads), Arc::clone(&writes));

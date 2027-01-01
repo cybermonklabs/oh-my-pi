@@ -170,13 +170,13 @@ Limits:
 
 ## Let subagents start their own subagents
 
-By default they cannot. `task.maxRecursionDepth` counts generations from your session:
+By default they can, one level down. `task.maxRecursionDepth` counts generations from your session:
 
 | Value | Effect |
 |---|---|
 | `0` | No subagents at all. |
-| `1` (default) | Your session can start subagents. They cannot start their own. |
-| `2`, `3` | One or two more levels. |
+| `1` | Your session can start subagents. They cannot start their own. |
+| `2` (default), `3` | One or two more levels. |
 | `-1` | No limit. |
 
 Raise it only when a subagent's job really is to coordinate. Every level multiplies cost.
@@ -192,7 +192,7 @@ Every subagent is a separate model session, so parallel work multiplies requests
 | `task.maxRuntimeMs` | `0` | Wall-clock limit per subagent in milliseconds. `0` means no limit. |
 | `task.agentIdleTtlMs` | `420000` | How long an idle subagent stays in memory before it is parked (7 minutes). `0` turns the timer off; `task.maxIdleAgents` still applies. |
 | `task.maxIdleAgents` | `16` | How many finished subagents stay in memory at once. Past this, the ones idle longest are parked right away, before their idle timer runs out. `0` removes the limit. |
-| `task.maxRecursionDepth` | `1` | Generations of subagents allowed. |
+| `task.maxRecursionDepth` | `2` | Generations of subagents allowed. |
 | `task.eager` | `default` | How strongly the main agent is pushed to delegate: `default`, `preferred`, or `always`. |
 
 > [!WARNING]
@@ -246,7 +246,7 @@ Choices you make in `/agents` are saved in your settings and win over the file's
 | omp does the work itself instead of delegating. | Ask explicitly ("use three subagents, one per package"), or set `task.eager` to `preferred` or `always`. |
 | A named agent is unknown. | Open `/agents`. Check the exact, case-sensitive name and that the agent is enabled. Press <Kbd>Ctrl</Kbd>+<Kbd>R</Kbd> after editing a file. |
 | A subagent stays queued. | Running agents have reached `task.maxConcurrency`, or the provider is rate-limiting. Wait, or reduce the number of agents. |
-| A subagent cannot start its own subagents. | `task.maxRecursionDepth` is `1` by default. Set it to `2` or higher. |
+| A subagent cannot start its own subagents. | `task.maxRecursionDepth` is set below `2`. Set it to `2` or higher. |
 | The main agent cannot isolate a task. | Turn on `task.isolation.enabled`, run inside a Git repository, and leave plan mode. |
 | **Isolated subagent execution could not be prepared: …** | The message names the cause: no Git repository, or uncommitted changes too large to snapshot. Commit or clean up, then retry. |
 | A result is partial. | The subagent hit its request budget or runtime limit, or was stopped. Open it in the Agent Hub and send a follow-up with the remaining work. |

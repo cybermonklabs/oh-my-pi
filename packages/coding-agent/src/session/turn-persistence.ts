@@ -55,6 +55,8 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 		case "toolResult":
 			return `toolResult:${message.timestamp}:${message.toolCallId}:${message.toolName}`;
 		case "user":
+			// Two inputs of one millisecond can have the same words, and the caller's ID tells them apart.
+			return `user:${message.timestamp}:${message.attribution ?? ""}${message.tag === undefined ? "" : `:${message.tag}`}`;
 		case "developer":
 			return `${message.role}:${message.timestamp}:${message.attribution ?? ""}`;
 		case "fileMention":

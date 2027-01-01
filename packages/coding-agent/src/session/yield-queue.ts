@@ -64,6 +64,17 @@ export interface IdleDelivery extends Settlement {
 	readonly messages: AgentMessage[];
 }
 
+/** Entries {@link YieldQueue.hold} took out of the queue unbuilt, each with its receipt; `take` settles them once. */
+export interface HeldDelivery<P> {
+	/** The held values, in queue order. */
+	readonly values: readonly P[];
+	/**
+	 * Build them as {@link YieldQueue.take} builds a kind's entries, with `isStale` as the staleness filter: the
+	 * survivors' receipts ride the message, which the caller must commit or discard. Null when none survives.
+	 */
+	take(isStale: (entry: P) => boolean): AgentMessage | null;
+}
+
 export class YieldQueue {
 	readonly #options: YieldQueueOptions;
 	readonly #dispatchers = new Map<string, StoredDispatcher>();
@@ -158,6 +169,14 @@ export class YieldQueue {
 		});
 	}
 
+	/** Non-consuming check for an entry that {@link takeIdle} would deliver, so that waits for a turn of its own. */
+	hasIdleDeliverable(): boolean {
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (!dispatcher.skipIdleFlush && this.hasDeliverable(kind)) return true;
+		}
+		return false;
+	}
+
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
 		for (const [kind, dispatcher] of this.#dispatchers) {
@@ -249,6 +268,23 @@ export class YieldQueue {
 		return thunks;
 	}
 
+	/**
+	 * Drain one kind now and hand back the batched message its entries build, or null when the kind has nothing
+	 * deliverable: the dispatcher's staleness filter runs as it does in a flush, and the surviving entries' receipts
+	 * ride the message, so the caller must commit or discard it or they never settle. For a host that is about to drop
+	 * the queue and still has somewhere to put what is in it.
+	 */
+	take(kind: string): AgentMessage | null {
+		const dispatcher = this.#dispatchers.get(kind);
+		if (!dispatcher) return null;
+		const entries = this.#drain(kind);
+		if (entries.length === 0) return null;
+		const built = this.#build(kind, dispatcher, entries);
+		if (!built) return null;
+		this.#attachEntrySettlement(built);
+		return built.message;
+	}
+
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving
 	 *  any pending idle-flush for other kinds intact); otherwise drop everything. */
 	clear(kind?: string): void {
@@ -266,6 +302,31 @@ export class YieldQueue {
 	/** Clear a scheduled-flush latch when its host task is cancelled before running. */
 	cancelIdleFlushScheduling(): void {
 		this.#idleFlushPending = false;
+	}
+
+	/**
+	 * Remove every entry of `kind`, the ones its dispatcher says are not ready yet included, and hand them back unbuilt
+	 * with their receipts, so a {@link clear} leaves them alone. For a host that drops the queue but must ask elsewhere
+	 * before it builds them. Undefined when `kind` has no entry.
+	 */
+	hold<P>(kind: string): HeldDelivery<P> | undefined {
+		const dispatcher = this.#dispatchers.get(kind);
+		const entries = this.#entries.get(kind);
+		if (!dispatcher || !entries || entries.length === 0) return undefined;
+		this.#entries.delete(kind);
+		let pending: StoredEntry[] | undefined = entries;
+		return {
+			values: entries.map(entry => entry.value as P),
+			take: isStale => {
+				const held = pending ?? [];
+				pending = undefined;
+				if (held.length === 0) return null;
+				const built = this.#build(kind, { ...dispatcher, isStale: entry => isStale(entry as P) }, held);
+				if (!built) return null;
+				this.#attachEntrySettlement(built);
+				return built.message;
+			},
+		};
 	}
 
 	#scheduleIdleFlush(): void {

@@ -1,5 +1,5 @@
 import { expect, it, mock } from "bun:test";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { FetchImpl, WireRequestObserver } from "@oh-my-pi/pi-ai/types";
 import { lastDispatchOrigin, transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { modelFixture } from "./helpers/uai9";
 
@@ -119,4 +119,42 @@ it.each([
 	pause.resolve();
 	expect(await sending).toBe(refuses ? "expired while held" : "sent");
 	expect(steps).toEqual(refuses ? ["hold", "check"] : ["hold", "check", "send"]);
+});
+
+it("shows a request's wire observer each POST body only once the local fetch took it", async () => {
+	const model = modelFixture({
+		id: "capture-at-dispatch",
+		api: "openai-completions",
+		provider: "test-capture-at-dispatch",
+		baseUrl: "https://capture-at-dispatch.invalid/v1",
+	});
+	const events: unknown[] = [];
+	let throws = true;
+	const observe: WireRequestObserver = (transport, _model, _url, _headers, body) => {
+		events.push([transport, body]);
+	};
+	const send: FetchImpl = () => {
+		events.push("fetch entered");
+		if (throws) throw new Error("synchronous local failure");
+		return Promise.resolve(new Response("passed to transport"));
+	};
+	const { fetch } = withTransportFetch(model, { fetch: send, onWireRequest: observe });
+	const url = `${model.baseUrl}/chat/completions`;
+	await expect(fetch!(url, { method: "POST", body: "not sent" })).rejects.toThrow("synchronous local failure");
+	expect(events).toEqual(["fetch entered"]);
+	throws = false;
+	await fetch!(url, { method: "POST", body: "sent" });
+	await fetch!(url, { method: "GET" });
+	expect(events).toEqual(["fetch entered", "fetch entered", ["http", "sent"], "fetch entered"]);
+	// A later pass over the same options adds the observer no second time.
+	const again = withTransportFetch(model, { fetch, onWireRequest: observe });
+	expect(again.fetch).toBe(fetch);
+	// An observer that throws neither refuses nor fails the request.
+	const failing = withTransportFetch(model, {
+		fetch: send,
+		onWireRequest: () => {
+			throw new Error("observer failure");
+		},
+	});
+	expect(await (await failing.fetch!(url, { method: "POST", body: "{}" })).text()).toBe("passed to transport");
 });

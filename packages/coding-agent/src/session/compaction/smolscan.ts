@@ -18,7 +18,7 @@
  * query rather than firing speculatively on an idle timer.
  */
 
-import type { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { type CompactionResult, estimateShakeEntryTokens, type SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type AssistantMessage,
@@ -27,6 +27,7 @@ import {
 	type Context,
 	type Effort,
 	type Model,
+	type OneshotRetryOptions,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
@@ -98,6 +99,8 @@ export interface RunSmolscanOptions {
 	signal?: AbortSignal;
 	completeImpl?: SmolscanCompleteFn;
 	onAttempt?: (message: AssistantMessage) => void;
+	/** Added to the one repeat of a failed request. */
+	retry?: Pick<OneshotRetryOptions, "providerRetried" | "onRetry">;
 }
 
 /** One flattened transcript record cells are built from. */
@@ -974,10 +977,12 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 					apiKey: options.apiKey,
 					reasoning: options.reasoning,
 					signal: options.signal,
+					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 					oneOff: true,
 				},
 			),
 		{
+			...options.retry,
 			maxAttempts: 2,
 			signal: options.signal,
 			provider: options.smolModel.provider,

@@ -2020,6 +2020,12 @@ export function resolveRoutedModelSelector(
 	};
 }
 
+/** A saved session model selector, resolved: the model and the effort its suffix names. */
+export interface RestoredSessionModel {
+	model: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+}
+
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with an
  * upstream route and thinking suffix) to a registered chat-transport model
@@ -2035,7 +2041,7 @@ export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
 	options?: { keyless?: boolean },
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+): RestoredSessionModel | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
 	if (!resolved) return undefined;
 	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:

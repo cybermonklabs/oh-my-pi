@@ -20,6 +20,7 @@ import type {
 	ArchivePrompt,
 	ArchiveRecap,
 	ArchiveSession,
+	ArchiveSearchHit,
 	ArchiveSessionDetail,
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
@@ -27,7 +28,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-import { closeSessionIndex, listSessionRecaps } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import {
+	closeSessionIndex,
+	listSessionRecaps,
+	recordSessionRecap,
+} from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
@@ -37,8 +42,9 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -297,6 +303,146 @@ for (const backend of BACKENDS) {
 			async () => {
 				const sessions = await view<ArchiveSession[]>({ action: "sessions", project: "../lib" }, fx.app);
 				expect(sessions.map(session => session.id)).toEqual([fx.b.id]);
+			},
+			TIMEOUT_MS,
+		);
+
+		it(
+			"search finds a session by its title and its recap, in its project or in every one",
+			async () => {
+				// The index of messages reads transcripts on disk; the view waits for it only a moment.
+				if (backend.name === "file") await syncTranscriptIndex();
+				const search = async (query: string, scope: { project?: string } = {}) => {
+					const hits = await view<ArchiveSearchHit[]>({ action: "search", query, ...scope }, fx.app);
+					return hits.map(({ id, project: cwd, matches }) => ({
+						id,
+						cwd,
+						found: matches.map(match => match.source).filter(source => source === "title" || source === "recap"),
+					}));
+				};
+				expect({
+					own: await search("login"),
+					ownOfOther: await search("parser"),
+					every: await search("parser", { project: "*" }),
+					byRecap: await search("one pass", { project: "*" }),
+					none: await search("nothing of the kind", { project: "*" }),
+				}).toEqual({
+					own: [{ id: fx.a.id, cwd: fx.app, found: ["title", "recap"] }],
+					ownOfOther: [],
+					every: [{ id: fx.b.id, cwd: fx.lib, found: ["title", "recap"] }],
+					byRecap: [{ id: fx.b.id, cwd: fx.lib, found: ["recap"] }],
+					none: [],
+				});
+			},
+			TIMEOUT_MS,
+		);
+
+		// If this regresses, a model takes "no sessions" for an answer about messages that nothing searched.
+		it(
+			"search says when it did not look at messages",
+			async () => {
+				const session = toolSession(fx.app);
+				const result = await createArchivePrelude(session).invoke(
+					{ action: "search", query: "validates both fields", project: "*" },
+					{ session, toolCallId: "archive-storage" },
+				);
+				const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+				expect(text.includes("messages are not searched")).toBe(backend.name !== "file");
+			},
+			TIMEOUT_MS,
+		);
+
+		// If this regresses, a session shows with the recap of the one its file is named for, one in a file with no id in
+		// its name is never found, or a hit comes from a transcript on this machine's disk.
+		it.skipIf(backend.name === "file")(
+			"search knows a stored session by its header, once, and reads no transcript on disk",
+			async () => {
+				const own = await seed(backend);
+				try {
+					const storage = defaultSessionStorage();
+					const [held, named, unnamed] = ["c1", "c2", "c3"].map(
+						tail => `01a1f900-0000-7000-8000-0000000000${tail}`,
+					);
+					if (!held || !named || !unnamed) throw new Error("three ids");
+					const timestamp = "2026-12-05T00:00:00.000Z";
+					const transcript = (id: string, content: string) =>
+						[
+							{ type: "session", version: 3, id, timestamp, cwd: own.lib },
+							{ type: "message", id: "m1", parentId: null, timestamp, message: { role: "user", content } },
+						]
+							.map(entry => `${JSON.stringify(entry)}\n`)
+							.join("");
+					const nameFor = (id: string) => `2026-12-05T00-00-00-000Z_${id}.jsonl`;
+					const newest = path.join(path.dirname(own.b.file), nameFor(named));
+					for (const [file, id, title] of [
+						[path.join(path.dirname(own.a.file), nameFor(held)), held, "Quarterly ledger"],
+						[newest, held, "Quarterly ledger"],
+						[path.join(path.dirname(own.b.file), "current.jsonl"), unnamed, "Ledger import"],
+					] as const) {
+						await storage.writeText(file, transcript(id, "hello"));
+						await storage.updateSessionTitle(file, { title, source: "auto", updatedAt: timestamp });
+					}
+					for (const [id, recap] of [
+						[held, "Balanced the accounts."],
+						[named, "Painted the fence."],
+						[unnamed, "Imported the accounts."],
+					] as const)
+						recordSessionRecap(id, own.lib, recap);
+					const onDisk = path.join(getSessionsDir(), "--on-disk--", nameFor(own.a.id));
+					fs.mkdirSync(path.dirname(onDisk), { recursive: true });
+					fs.writeFileSync(onDisk, transcript(own.a.id, "a zebra crossing"));
+					await syncTranscriptIndex();
+
+					const search = async (query: string) =>
+						(await view<ArchiveSearchHit[]>({ action: "search", query, project: "*" }, own.app))
+							.map(({ id, file, matches }) => ({ id, file, by: matches.map(match => match.source) }))
+							.sort((x, y) => x.id.localeCompare(y.id));
+					const current = path.join(path.dirname(own.b.file), "current.jsonl");
+					expect({
+						title: await search("ledger"),
+						recap: await search("accounts"),
+						recapOfTheName: await search("fence"),
+						messageOnDisk: await search("zebra"),
+					}).toEqual({
+						title: [
+							{ id: held, file: newest, by: ["title"] },
+							{ id: unnamed, file: current, by: ["title"] },
+						],
+						recap: [
+							{ id: held, file: newest, by: ["recap"] },
+							{ id: unnamed, file: current, by: ["recap"] },
+						],
+						recapOfTheName: [],
+						messageOnDisk: [],
+					});
+				} finally {
+					await own.dispose();
+				}
+			},
+			TIMEOUT_MS,
+		);
+
+		// If this regresses, a session whose header line is too long for an id row is not found by its recap.
+		it.skipIf(backend.name === "file")(
+			"search finds a session with no id row by its recap",
+			async () => {
+				const own = await seed(backend);
+				try {
+					const storage = defaultSessionStorage();
+					const id = "01a1f900-0000-7000-8000-0000000000d1";
+					const timestamp = "2026-12-05T00:00:00.000Z";
+					const file = path.join(path.dirname(own.b.file), `2026-12-05T00-00-00-000Z_${id}.jsonl`);
+					const header = { type: "session", version: 3, id, timestamp, cwd: own.lib, note: "x".repeat(70_000) };
+					const turn = { type: "message", id: "m1", parentId: null, timestamp };
+					const message = { role: "user", content: "hello" };
+					await storage.writeText(file, `${JSON.stringify(header)}\n${JSON.stringify({ ...turn, message })}\n`);
+					expect(await storage.findPathsById?.(id)).toEqual([]);
+					recordSessionRecap(id, own.lib, "Mended the hedge.");
+					const hits = await view<ArchiveSearchHit[]>({ action: "search", query: "hedge", project: "*" }, own.app);
+					expect(hits.map(hit => ({ id: hit.id, file: hit.file }))).toEqual([{ id, file }]);
+				} finally {
+					await own.dispose();
+				}
 			},
 			TIMEOUT_MS,
 		);

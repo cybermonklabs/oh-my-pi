@@ -8,9 +8,9 @@ run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.
 # sjawhar-agent[bot] can push release-candidate and sami (below), and the
 # jobs here decide what each push publishes.
 #   1. Push the composed candidate to release-candidate. That push runs every
-#      job here but publish: bazel_lock (MODULE.bazel.lock against the
-#      composed tree), carry, version, release_binary (it builds,
-#      smoke-tests and uploads the archives), attest (it attests the
+#      job here but candidate and publish: bazel_lock (MODULE.bazel.lock
+#      against the composed tree), carry, version, release_binary (it
+#      builds, smoke-tests and uploads the archives), attest (it attests the
 #      archives, their sidecars and the release notes) and
 #      release_cache_prune. The same push runs sami-checks.yml, the Rust
 #      tests (sami-rust-test.yml) among its checks; they report, and publish
@@ -23,17 +23,21 @@ run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.
 #      (the command is in the summary) and go back to step 2. Its run reads
 #      the lock current and builds.
 #   3. Fast-forward sami to exactly that commit.
-#   4. The push to sami runs only publish; it never rebuilds. Releases use
-#      that run's attested archives, their sidecars and complete attested
-#      notes, unchanged. See publish's shared-action limitation and manual
-#      procedure below.
+#   4. The push to sami runs only candidate and publish; neither rebuilds.
+#      Releases use that run's attested archives, their sidecars and complete
+#      attested notes, unchanged. See publish's shared-action limitation and
+#      manual procedure below.
 # For a pushed sami commit that carries this file and
-# .github/sami/release-candidate.sh as they are here: with no green
-# release-candidate run of that commit, publish fails and publishes nothing. An
-# archive whose sha256 is not the one the candidate run attested is refused
-# and named with both digests, and nothing is published. A candidate whose
-# carry check named a release older than the newest one is refused too: a
-# release published after that check was not compared with it. A run on sami
+# .github/sami/release-candidate.sh as they are here: with no sami-build run
+# of a push to release-candidate at that commit, of any status, the candidate
+# job writes the notice "no candidate at <commit>: nothing to publish",
+# publish does not run, and the run is green: such a push is no release.
+# With such runs of which none is green (each failed, was cancelled, or is
+# queued or running), publish fails and publishes nothing. An archive whose
+# sha256 is not the one the candidate run attested is refused and named with
+# both digests, and nothing is published. A candidate whose carry check named
+# a release older than the newest one is refused too: a release published
+# after that check was not compared with it. A run on sami
 # other than that push (a dispatch) runs no job. A dispatch on another ref
 # builds and smoke-tests, and attests nothing, while that ref carries this
 # file: GitHub runs the dispatched ref's own sami-build.yml, so a ref whose copy
@@ -73,11 +77,12 @@ permissions:
 
 # Only release_binary may restore or save GitHub Actions caches: it sets
 # cache-mode: write, and every other job gets a cache token that can do
-# neither. Harness cases W1 to W5, W9 to W11, W13 to W22, W26, W27 and W38
-# (.github/sami/tests/run.sh) keep it so. The Rust tests, which run test code
-# with root on their runners on the same push, are in sami-rust-test.yml,
-# whose jobs have cache-mode none (its header says which cases keep it so),
-# so that code cannot write an entry that release_binary restores.
+# neither. Harness cases W1 to W5, W9 to W11, W13 to W22, W26, W27, W38 and
+# W112 to W114 (.github/sami/tests/run.sh) keep it so. The Rust tests, which
+# run test code with root on their runners on the same push, are in
+# sami-rust-test.yml, whose jobs have cache-mode none (its header says which
+# cases keep it so), so that code cannot write an entry that release_binary
+# restores.
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode
 cache-mode: none
 
@@ -265,7 +270,9 @@ jobs:
     # not an ancestor of this one and nothing else notices when a composition
     # drops or reverts what the previous release carried (v18.16.0 lost two
     # commits of v18.13.3 that way). Fails unless every previous-release commit
-    # is carried or named in .github/sami/carried-drops.txt.
+    # is carried or named in .github/sami/carried-drops.txt. It also fails on
+    # release notes that GitHub would refuse as a release body (over 125000
+    # characters) or that are not valid UTF-8, before any tag exists.
     # A run on sami (a push or a dispatch) builds nothing: publish takes the
     # candidate run's archives and notes.
     if: ${{ github.ref != 'refs/heads/sami' }}
@@ -290,7 +297,12 @@ jobs:
           fetch-tags: true
       - name: Fetch upstream trunk
         run: git fetch --no-tags https://github.com/can1357/oh-my-pi.git main:refs/remotes/upstream/main
+      # shell: bash runs the block with -e and pipefail whatever a defaults
+      # key says, so a failed check stops the job before the upload. Harness
+      # cases W93 to W100 (.github/sami/tests/run.sh) keep this step, the
+      # upload right after it and attest's needs: carry as they are.
       - name: Check carriage against the newest v*-sami.* tag
+        shell: bash
         run: |
           bash .github/sami/carry-check.sh --new HEAD --upstream upstream/main --notes "$RUNNER_TEMP/carry-notes.md"
           cat "$RUNNER_TEMP/carry-notes.md" >>"$GITHUB_STEP_SUMMARY"
@@ -337,13 +349,15 @@ jobs:
     if: ${{ !cancelled() && github.ref != 'refs/heads/sami' && needs.version.result == 'success' && needs.bazel_lock.outputs.lock != 'regenerated' }}
     cache-mode: write
     # Each leg sets the id of its own mise-* artifact, which the attest job
-    # downloads by id. The other legs' outputs are empty, and an empty output
-    # is not set and does not clear the value its own leg set (GitHub's
-    # workflow syntax, "Using Job Outputs in a Matrix Job").
+    # downloads by id; the linux-x64 leg also sets the id of its
+    # natives-linux-x64 artifact. The other legs' outputs are empty, and an
+    # empty output is not set and does not clear the value its own leg set
+    # (GitHub's workflow syntax, "Using Job Outputs in a Matrix Job").
     outputs:
       mise-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}
       mise-darwin-arm64-artifact-id: ${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
       mise-linux-arm64-artifact-id: ${{ matrix.target == 'linux-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
+      natives-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-natives.outputs.artifact-id || '' }}
     env:
       # The release build cache. The restore and save steps must name the
       # same paths. The bounds keep one entry per target small next to
@@ -375,7 +389,11 @@ jobs:
         include:
           - runner: ubuntu-22.04
             target: linux-x64
-            native_targets: linux-x64
+            # Two addons: pi_natives.linux-x64.node (x86-64-v2) and
+            # pi_natives.linux-x64-modern.node (x86-64-v3), which the binary
+            # loads where /proc/cpuinfo lists avx2. The binary embeds both, a
+            # step below starts each one, and attest attests both files.
+            native_targets: linux-x64 linux-x64-modern
           # GitHub retired the macOS 14 image on 2026-11-02, and refuses
           # macos-14 since. macos-15 is the host upstream's CI builds
           # darwin-arm64 on; a newer host can raise the binary's minimum macOS.
@@ -501,6 +519,36 @@ jobs:
           out="$(HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/data" "$bin" --smoke-test)"
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -qxF 'smoke-test: ok'
+      # The linux-x64 binary embeds both addons and picks one at its start:
+      # the modern addon where /proc/cpuinfo lists avx2, else the x86-64-v2
+      # one. Each variant starts here with a fresh natives directory, and must
+      # extract the very addon the native build made, under the directory its
+      # sha256 names. A modern start extracts the modern addon alone, since
+      # the x86-64-v2 one is extracted only after the modern one fails to
+      # load. attest attests the same two files, so a binary that dropped
+      # either addon, or embedded other bytes, is not released.
+      - name: Check the binary's two embedded addons
+        if: matrix.target == 'linux-x64'
+        run: |
+          fail() { echo "::error title=Embedded addons::$1"; exit 1; }
+          grep -qw avx2 /proc/cpuinfo || fail "this runner's CPU lists no avx2, so the modern addon cannot start here"
+          bin="./packages/coding-agent/binaries/omp-linux-x64"
+          for variant in modern baseline; do
+            if [ "$variant" = modern ]; then addon=pi_natives.linux-x64-modern.node; else addon=pi_natives.linux-x64.node; fi
+            sha="$(sha256sum "packages/natives/native/$addon" | cut -d' ' -f1)"
+            runtime_dir="$(mktemp -d)"
+            out="$(HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/data" PI_NATIVES_DIR="$runtime_dir/natives" PI_NATIVE_VARIANT="$variant" "$bin" --smoke-test)"
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -qxF 'smoke-test: ok' || fail "the $variant start printed no 'smoke-test: ok'"
+            extracted="$(cd "$runtime_dir/natives" && find . -name '*.node' -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')"
+            echo "PI_NATIVE_VARIANT=$variant extracted: $extracted"
+            # A healthy start extracts one file: every thread and child the smoke test starts should take
+            # the start's variant. A second one means the modern addon failed to load and the start fell
+            # back, or some thread or child of the start took the other variant.
+            [ "$(find "$runtime_dir/natives" -name '*.node' | wc -l)" = 1 ] &&
+              [ -n "$(find "$runtime_dir/natives" -path "*/embedded-$sha/$addon" -type f)" ] ||
+              fail "the $variant start extracted [$extracted], not $addon with sha256 $sha alone"
+          done
       - name: Package mise asset
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -527,6 +575,20 @@ jobs:
           path: |
             release/*.tar.gz
             release/*.tar.gz.sha256
+          if-no-files-found: error
+      # The two linux-x64 addons, which attest attests by this artifact's id,
+      # one step each: a run without the modern addon fails there and
+      # publishes nothing. publish downloads only mise-* and release-notes,
+      # so these files are no release asset.
+      - name: Upload the linux-x64 addons
+        id: upload-natives
+        if: matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: natives-linux-x64
+          path: |
+            packages/natives/native/pi_natives.linux-x64.node
+            packages/natives/native/pi_natives.linux-x64-modern.node
           if-no-files-found: error
       # Only a push to release-candidate saves the cache; a dispatch or any other
       # event only restores. cache-mode takes no expression, so this condition
@@ -607,16 +669,18 @@ jobs:
   attest:
     # The only job that can sign: no other job, and not the workflow, holds
     # id-token: write. It attests the archives and their sidecars that the
-    # three legs of release_binary uploaded, and the release notes carry
-    # uploaded, once all four succeeded, and runs no repository code: no
-    # checkout and no run step, only actions/download-artifact and
-    # actions/attest-build-provenance, pinned by commit. It downloads the
-    # four artifacts by the ids their upload steps gave: a job of this run
-    # can delete an artifact and upload another under its name, but not
-    # under its id, so what it attests is what carry and release_binary
-    # uploaded. Each file has its own attest step, so a missing file fails
-    # this job and the candidate run is red before sami moves. Harness cases
-    # W39 to W67 and W70 to W72
+    # three legs of release_binary uploaded, the two linux-x64 addons
+    # (x86-64-v2 and x86-64-v3) that the linux-x64 leg built and its binary
+    # embeds, and the release notes carry uploaded, once all four succeeded,
+    # and runs no repository code: no checkout and no run step, only
+    # actions/download-artifact and actions/attest-build-provenance, pinned by
+    # commit. It downloads the five artifacts by the ids their upload steps
+    # gave: a job of this run can delete an artifact and upload another under
+    # its name, but not under its id, so what it attests is what carry and
+    # release_binary uploaded. Each file has its own attest step, so a missing
+    # file fails this job and the candidate run is red before sami moves: a
+    # release cannot drop the modern addon without this job failing. Harness
+    # cases W39 to W67, W70 to W72, W89 to W91 and W99 (attest needs carry)
     # (.github/sami/tests/run.sh) keep it so. It runs only on a push to
     # release-candidate, so the public transparency log gets no trial entries.
     # This if: does not keep a dispatch run's files out of a release: GitHub
@@ -643,12 +707,12 @@ jobs:
       - name: Download the archives and the release notes
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }},${{ needs.release_binary.outputs.mise-linux-arm64-artifact-id }}
+          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }},${{ needs.release_binary.outputs.mise-linux-arm64-artifact-id }},${{ needs.release_binary.outputs.natives-linux-x64-artifact-id }}
           path: ${{ runner.temp }}/attest
       # One step per file: a subject-path that matches no file fails its
       # step ("Could not find subject at path", actions/attest's
       # src/subject.ts at 508db95d, which this action runs), so a missing
-      # archive, sidecar or notes file fails the job.
+      # archive, sidecar, addon or notes file fails the job.
       - name: Attest the linux-x64 archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -673,6 +737,14 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/attest/mise-linux-arm64/*.tar.gz.sha256
+      - name: Attest the linux-x64 addon
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attest/natives-linux-x64/pi_natives.linux-x64.node
+      - name: Attest the linux-x64 modern addon
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attest/natives-linux-x64/pi_natives.linux-x64-modern.node
       - name: Attest the release notes
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -760,25 +832,75 @@ jobs:
               if (later) printf "LATER %d entries a later push saved while this job ran\n", later
               printf "CACHES %d entries of this ref after, %.2f GB\n", total, s / 1e9; exit bad }' caches.tsv after.tsv
 
+  candidate:
+    # A push to sami runs this job and publish, and nothing else. This job
+    # asks whether release-candidate has a sami-build run of a push at the
+    # pushed commit, of any status (.github/sami/release-candidate.sh
+    # exists). With none, the push is no release: the job writes the notice
+    # "no candidate at <commit>: nothing to publish", publish does not run,
+    # and the run is green. Before this job every such push ended red, in
+    # publish's search for the candidate (run 53010585846). With one or more,
+    # publish runs and takes only a green one, so when none of them is green
+    # (each failed, was cancelled, or is queued or running) publish fails. A
+    # failed or incomplete query fails this job: publish does not run, and
+    # the run is red. The job holds actions: read, to list the runs, and
+    # contents: read; it has no environment, no cache-mode of its own and no
+    # cache step. Its if: is the push-to-sami test that publish's if: holds
+    # too; its checkout is publish's. publish needs it and runs only when it
+    # reads exists=true. Harness cases W101 to W115
+    # (.github/sami/tests/run.sh) keep it so.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
+    name: Find a candidate run of this commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      exists: ${{ steps.exists.outputs.exists }}
+    env:
+      CANDIDATE_BRANCH: release-candidate
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-build.yml:candidate"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Look for a candidate run
+        id: exists
+        run: bash .github/sami/release-candidate.sh exists
+
   publish:
-    # A push to sami runs only this job, and it builds nothing. It takes the
-    # green sami-build run of release-candidate at the same commit, downloads
-    # that run's archives, their sidecars and the release notes, and
-    # publishes them only after .github/sami/release-candidate.sh checks that
-    # each one is a file that run attested (its attest job, on the push,
+    # A push to sami runs only candidate and this job, and neither builds
+    # anything. This job runs when candidate found a sami-build run of
+    # release-candidate at the same commit. It takes the green one,
+    # downloads that run's archives, their sidecars and the release notes,
+    # and publishes them only after .github/sami/release-candidate.sh checks
+    # that each one is a file that run attested (its attest job, on the push,
     # signed by sami-build.yml at refs/heads/release-candidate) and that there
     # is exactly one archive and its sidecar per release target. A red
-    # release_binary or attest leaves the candidate run red, so no run is
-    # found and nothing is published; sami-checks.yml's run, the Rust tests
-    # among it, is not read. The checkout has the tags: the check names the
-    # newest release, which the candidate's notes must name.
+    # release_binary or attest leaves the candidate run red, so no green run
+    # is found, this job fails and nothing is published; sami-checks.yml's
+    # run, the Rust tests among it, is not read. The checkout has the tags:
+    # the check names the newest release, which the candidate's notes must
+    # name.
     # The complete UTF-8 release body is the verified carry-notes.md file:
     # Previous release first, then Automated build and Commit information,
     # carry findings and disclosures. No prefix or suffix may be added, so
     # the release step gets that file as body_path and no body text.
     # The release step sets no target_commitish: for a tag that does not
     # exist the release API would create it at the default branch, so the
-    # tag step creates it at the built commit first.
+    # tag step creates it at the built commit first (harness cases W73 to
+    # W88 and W92, .github/sami/tests/run.sh, keep both steps and their
+    # order). The carry job fails on notes over GitHub's 125000-character
+    # limit for a release body, before any tag exists (W93 to W100).
     # After the job publishes, compare the SHA256 of the release body with
     # that of the attested file, hashed as step 4 says. If the job stops
     # before the release exists, or the hashes differ, use the approved
@@ -800,13 +922,41 @@ jobs:
     #    Then record the final body's SHA256 and the attested file's SHA256;
     #    they must match. Body hashes cover the exact UTF-8 text returned by
     #    the releases API, decoded without JSON quoting or an added newline.
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
+    # 5. The tag step runs before the release step, so a re-run passes over a
+    #    tag that already names the commit and recovers from a release step
+    #    that failed once. If GitHub refuses the release for these attested
+    #    files every time, step 3 too (the files cannot change, so only a new
+    #    candidate can fix them), the pushed tag has no published release:
+    #      git ls-remote --tags origin "refs/tags/$tag"    # names the commit
+    #      gh api "repos/cybermonklabs/oh-my-pi/releases/tags/$tag"
+    #                         # "Not Found (HTTP 404)": no published release
+    #    The release step makes a draft before it uploads and publishes, and
+    #    gh release view finds drafts too, so look for a draft left behind:
+    #      gh release view "$tag" --repo cybermonklabs/oh-my-pi --json isDraft
+    #                         # "release not found", or isDraft true
+    #    If the API returns a release (HTTP 200) or isDraft is false, a
+    #    release is published: stop, and delete nothing. Do not do this step
+    #    while a publish run of this commit is queued or running.
+    #    The next candidate's carry check and notes check would take that tag
+    #    as the previous release. After approval, and before the next
+    #    candidate goes to release-candidate, delete the draft (if any), then
+    #    the tag:
+    #      gh release delete "$tag" --repo cybermonklabs/oh-my-pi --yes
+    #      git push origin ":refs/tags/$tag"
+    # This job runs on candidate's if:, and only when candidate found a
+    # sami-build run of release-candidate at the commit (W101 to W115).
+    needs: candidate
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' && needs.candidate.outputs.exists == 'true' }}
     runs-on: ubuntu-22.04
     environment: sami-release-tag
-    # One publish at a time: a second push to sami waits for the first, and
-    # then its notes check sees the release the first one published. GitHub
-    # keeps one waiting run per group; a third push cancels the waiting one,
-    # which then publishes nothing.
+    # One publish at a time: a second publish waits for the one that reached
+    # the group first, and then its notes check sees the release that one
+    # published. publish asks for the group when its run's candidate job has
+    # ended, so of two pushes close together the later one can publish first;
+    # the notes check then refuses the earlier one, and nothing wrong is
+    # published. GitHub keeps one waiting run per group; a third publish
+    # cancels the waiting one, which then publishes nothing. A push with no
+    # candidate run does not ask for the group.
     concurrency:
       group: sami-publish
       cancel-in-progress: false

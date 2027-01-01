@@ -782,7 +782,7 @@ function getSessionListWorkerCount(fileCount: number): number {
 interface SessionScanOptions {
 	withStatus: boolean;
 	fresh?: boolean;
-	lineScan?: boolean;
+	lineScan?: boolean | "nonempty";
 }
 
 /**
@@ -848,7 +848,7 @@ async function scanSessionFileOnce(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat: SessionStorageStat | undefined,
-	options: { lastPass: boolean; fresh: boolean; lineScan: boolean },
+	options: { lastPass: boolean; fresh: boolean; lineScan: boolean | "nonempty" },
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	// A key-indexed store answers the synchronous stat only for a path it loaded.
@@ -862,7 +862,7 @@ async function scanSessionFileOnce(
 	const cache = getSessionScanCache(storage);
 	// `withStatus` (the tail window) and `lineScan` (the line pass) change what a
 	// scan reads and returns, so each variant is cached under its own key.
-	const cacheKey = `${withStatus ? "s" : "h"}${options.lineScan ? "" : "w"}\0${file}`;
+	const cacheKey = `${withStatus ? "s" : "h"}${options.lineScan === true ? "" : options.lineScan ? "n" : "w"}\0${file}`;
 	const cached = options.fresh ? undefined : validScanEntry(cache, cacheKey, stat);
 	if (cached) {
 		return cached.info ? { ...cached.info } : undefined;
@@ -935,7 +935,11 @@ async function scanSessionFileOnce(
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		const needPrompt = !firstMessage;
 		const needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && options.lineScan) {
+		const untilNonempty = options.lineScan === "nonempty";
+		const settled =
+			untilNonempty && (!needTurn || hasNameText(firstMessage) || hasNameText(listedTitle(header, entries)));
+		let turnUnknown = needTurn && size > SESSION_LIST_PREFIX_BYTES && (!options.lineScan || settled);
+		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && options.lineScan && !settled) {
 			/** What one pass over the transcript's lines found: its first prompt and whether it holds a reply. */
 			const found: { prompt: string; promptEntry?: TurnEntry; turn: boolean } = { prompt: "", turn: false };
 			const scannedRecords: EntryPatchRecord[] = [];
@@ -958,17 +962,22 @@ async function scanSessionFileOnce(
 						found.promptEntry = entry;
 					}
 				}
+				if (
+					untilNonempty &&
+					(found.turn ||
+						hasNameText(found.prompt) ||
+						hasNameText(found.promptEntry && listedPrompt(recordText(found.promptEntry.message.content))))
+				) {
+					turnUnknown = !found.turn;
+					return true;
+				}
 				return (!needPrompt || found.prompt !== "" || found.promptEntry !== undefined) && (!needTurn || found.turn);
 			};
 			const apply = (): void => {
 				if (found.turn) assistantTurns = 1;
 				if (found.promptEntry) {
 					applyEntryPatches<object>([found.promptEntry, ...scannedRecords, ...tailRecords]);
-					const prompt = recordText(found.promptEntry.message.content);
-					found.prompt =
-						prompt.length <= SESSION_LIST_PREFIX_BYTES
-							? prompt
-							: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
+					found.prompt = listedPrompt(recordText(found.promptEntry.message.content));
 				}
 				if (found.prompt) {
 					firstMessage = found.prompt;
@@ -1019,7 +1028,7 @@ async function scanSessionFileOnce(
 			modified: mtime,
 			messageCount,
 			// Without the line pass a turn the windows miss is unknown, not absent.
-			assistantTurns: needTurn && size > SESSION_LIST_PREFIX_BYTES && !options.lineScan ? undefined : assistantTurns,
+			assistantTurns: turnUnknown ? undefined : assistantTurns,
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
@@ -1127,9 +1136,8 @@ function timeGroupEnd(stated: readonly StatedSessionFile[], start: number): numb
 async function* sessionGroups(
 	stated: readonly StatedSessionFile[],
 	storage: SessionStorage,
-	withStatus: boolean,
+	scan: SessionScanOptions,
 	from = 0,
-	fresh = false,
 	needed: () => number = () => 1,
 ): AsyncGenerator<{ sessions: SessionInfo[]; start: number; end: number }> {
 	for (let start = from; start < stated.length;) {
@@ -1142,7 +1150,7 @@ async function* sessionGroups(
 			storage instanceof FileSessionStorage
 				? getSessionListWorkerCount(batch.length)
 				: Math.min(SESSION_LIST_MAX_WORKERS, batch.length),
-			({ file, stat }) => scanSessionFile(file, storage, { withStatus, fresh }, stat),
+			({ file, stat }) => scanSessionFile(file, storage, scan, stat),
 		);
 		for (let groupStart = start; groupStart < end;) {
 			const groupEnd = timeGroupEnd(stated, groupStart);
@@ -1418,9 +1426,8 @@ export async function listSessionPage(
 	for await (const group of sessionGroups(
 		stated,
 		storage,
-		true,
+		{ withStatus: true },
 		options.cursor?.file ?? 0,
-		false,
 		() => skip + options.limit - sessions.length,
 	)) {
 		const kept = group.sessions.filter(
@@ -1586,6 +1593,16 @@ export function isEmptySession(session: SessionInfo): boolean {
 	if (sanitizeSessionName(session.title)) return false;
 	if (sanitizeSessionName(session.firstMessage === "(no messages)" ? undefined : session.firstMessage)) return false;
 	return true;
+}
+
+function hasNameText(text: string | undefined): boolean {
+	return text !== "(no messages)" && !!sanitizeSessionName(text);
+}
+
+function listedPrompt(prompt: string): string {
+	return prompt.length <= SESSION_LIST_PREFIX_BYTES
+		? prompt
+		: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
 }
 
 function visibleInPicker(session: SessionInfo, pinnedIds: ReadonlySet<string>): boolean {
@@ -1868,6 +1885,7 @@ export async function findMostRecentNonEmptySession(
 /** One recent-session selection, including the copy its conversation continued in, when it moved. */
 export interface RecentSessionSelection {
 	path: string;
+	id: string;
 	continuation: SessionContinuation | undefined;
 }
 
@@ -1883,7 +1901,11 @@ export async function findMostRecentSessionWithContinuation(
 	const scanned = new Map<string, SessionInfo>();
 	const picked = await mostRecentNonEmptySession(sessionDir, storage, scanned);
 	if (!picked) return undefined;
-	return { path: picked.path, continuation: await recentSessionContinuation(picked, storage, scanned) };
+	return {
+		path: picked.path,
+		id: picked.id,
+		continuation: await recentSessionContinuation(picked, storage, scanned),
+	};
 }
 
 /** The fresh scans of this selection only, optionally retained for its continuation step. */
@@ -1899,7 +1921,11 @@ async function mostRecentNonEmptySession(
 		const files = await listLoadedSessionDirFiles(sessionDir, storage);
 		// Status comes from the tail lifecycle, not just the head. A reply past
 		// the head window must keep a session from being skipped as empty.
-		for await (const { sessions } of sessionGroups(statNewestFirstSync(files, storage), storage, true, 0, true)) {
+		for await (const { sessions } of sessionGroups(statNewestFirstSync(files, storage), storage, {
+			withStatus: true,
+			fresh: true,
+			lineScan: "nonempty",
+		})) {
 			for (const session of sessions) scanned?.set(path.resolve(session.path), session);
 			const found = sessions.find(session => !isForeignSession(session) && !isEmptySession(session));
 			if (found) return found;
@@ -2810,7 +2836,8 @@ export async function findSessionContinuation(
 	options: FindSessionContinuationOptions = {},
 ): Promise<SessionContinuation | undefined> {
 	const target = path.resolve(sessionPath);
-	const start = await scanSessionFile(target, storage, { withStatus: false, fresh: true });
+	// Only the file's id and creation time count here: its prompt and replies can lie anywhere in it.
+	const start = await scanSessionFile(target, storage, { withStatus: false, fresh: true, lineScan: false });
 	const named = parseSessionFileName(target);
 	const replaced =
 		named !== undefined &&
@@ -3049,7 +3076,11 @@ export async function findRecentSessionContinuation(
 	sessionPath: string,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
-	const picked = await scanSessionFile(path.resolve(sessionPath), storage, { withStatus: false, fresh: true });
+	const picked = await scanSessionFile(path.resolve(sessionPath), storage, {
+		withStatus: false,
+		fresh: true,
+		lineScan: false,
+	});
 	return picked ? recentSessionContinuation(picked, storage) : undefined;
 }
 
@@ -3202,7 +3233,11 @@ async function continuationsAfter(
 		// The fresh scan resolves incomplete heads with its bounded header window.
 		return stored === undefined || stored.header?.continuationOf !== undefined;
 	});
-	const sessions = await collectSessionsFromFiles(continuing, storage, { withStatus: false, fresh: true });
+	const sessions = await collectSessionsFromFiles(continuing, storage, {
+		withStatus: false,
+		fresh: true,
+		lineScan: false,
+	});
 	for (const file of later) {
 		const session = scanned?.get(path.resolve(file));
 		if (session?.continuationOf) sessions.push(session);
@@ -3375,7 +3410,8 @@ async function newestSessionFiles(
 	let files: string[];
 	try {
 		// One directory's files need only that directory; a pattern across project directories needs every session.
-		await storage.refresh?.(pattern.includes("/") ? undefined : { dirs: [root] });
+		if (slash < 0) await storage.refresh?.({ dirs: [root] });
+		else await (storage.refreshChanged ?? storage.refresh)?.call(storage);
 		if (!(storage instanceof FileSessionStorage)) {
 			files =
 				slash >= 0

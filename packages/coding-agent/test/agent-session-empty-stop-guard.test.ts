@@ -11,6 +11,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -415,5 +416,149 @@ describe("AgentSession empty stop guard", () => {
 		expect(h.reminderCount()).toBe(0);
 		expect(h.messages().at(-1)?.role).toBe("assistant");
 		expect(assistantTexts(h.messages())).toEqual(texts);
+	});
+});
+
+/** A newer turn's input, stored while an older run's end waits. */
+const NEWER_INPUT = "newer turn's input";
+
+/** The stored branch's rows in order: inputs, the newer input, reminders, custom prompts, replies (reason, text). */
+function storedRows(session: AgentSession): string[] {
+	const stored: string[] = [];
+	for (const entry of session.sessionManager.getBranch()) {
+		if (entry.type === "custom_message") stored.push(`custom: ${entry.customType}`);
+		if (entry.type !== "message") continue;
+		const { message } = entry;
+		if (message.role === "user" && message.content === NEWER_INPUT) stored.push(NEWER_INPUT);
+		else if (message.role === "user") stored.push("user");
+		else if (message.role === "developer") stored.push("reminder");
+		else if (message.role === "assistant") stored.push(`reply: ${message.stopReason}: ${assistantTexts([message])}`);
+	}
+	return stored;
+}
+
+/**
+ * Sends a custom prompt that accepts an empty reply, holds the run's empty-stop handling once the run's messages are
+ * stored, and runs `whileHeld` before it goes on.
+ */
+async function runAcceptedEmptyStop(session: AgentSession, whileHeld: () => void | Promise<void>): Promise<void> {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const original = TurnRecovery.prototype.handleEmptyAssistantStop;
+	let held = false;
+	vi.spyOn(TurnRecovery.prototype, "handleEmptyAssistantStop").mockImplementation(async function (
+		this: TurnRecovery,
+		...args: Parameters<TurnRecovery["handleEmptyAssistantStop"]>
+	) {
+		if (!held) {
+			held = true;
+			// The run's messages are stored once the writes in flight settle: what `whileHeld` stores lands after them.
+			await session.settleInFlightMessagePersistence();
+			entered.resolve();
+			await release.promise;
+		}
+		return original.apply(this, args);
+	});
+	const sent = session.sendCustomMessage(
+		{ customType: "test.accept", content: "Run an accepted empty turn", display: false, attribution: "agent" },
+		{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+	);
+	try {
+		await withTimeout(entered.promise, 5_000, "The accepted empty stop's end did not run");
+		await whileHeld();
+	} finally {
+		release.resolve();
+		await sent.catch(() => undefined);
+		await session.waitForIdle();
+	}
+}
+
+/** The live context's rows in order: the accepted prompt, custom messages by type, replies (reason, text). */
+function liveRows(session: AgentSession): string[] {
+	return session.agent.state.messages.flatMap(message => {
+		if (message.role === "custom") return [`custom: ${message.customType}`];
+		if (message.role === "assistant") return [`reply: ${message.stopReason}: ${assistantTexts([message])}`];
+		return [];
+	});
+}
+
+// An accepted terminal empty stop takes its empty reply and the custom prompt it answered off the stored branch by
+// moving the leaf back past them. A newer turn's input stored while the run's end waits sits after the reply: it stays
+// on the branch, and only the reply and its prompt leave. The control (no newer input) takes both off and stores
+// nothing in their place.
+describe("AgentSession accepted empty stop place", () => {
+	it.each([false, true])(
+		"keeps a newer input on the branch when an accepted empty stop leaves it (newer: %p)",
+		async newerInput => {
+			const { session } = await createHarness([emptyStop(), reply("spare")]);
+			await runAcceptedEmptyStop(session, () => {
+				if (newerInput) {
+					session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+				}
+			});
+			expect(storedRows(session)).toEqual(newerInput ? [NEWER_INPUT] : []);
+		},
+	);
+
+	// A row written beside the branch records the leaf it left in place (`activeLeafId`), here the empty reply. Once a
+	// branch switch selects that row, the reply's discard copies it back onto the branch: the copy selects itself, so
+	// neither the reply nor its prompt come back.
+	it("keeps a row written beside the branch and then selected on the branch", async () => {
+		const { session } = await createHarness([emptyStop(), reply("spare")]);
+		await runAcceptedEmptyStop(session, () => {
+			const { sessionManager } = session;
+			const rowId = sessionManager.appendMessageToBranch(
+				{ role: "user", content: NEWER_INPUT, timestamp: Date.now() },
+				sessionManager.getLeafId(),
+			);
+			sessionManager.branch(rowId);
+		});
+		expect(storedRows(session)).toEqual([NEWER_INPUT]);
+	});
+
+	// A context message that lands after the empty reply while the run's end waits (an advisor card, recorded through
+	// message events as `recordWithoutTurn` does) stays in the live context and on the branch; the reply and the prompt
+	// leave both.
+	it("keeps an advisor card that lands after the empty reply in context", async () => {
+		const { session } = await createHarness([emptyStop(), reply("spare")]);
+		await runAcceptedEmptyStop(session, async () => {
+			const card: AgentMessage = {
+				role: "custom",
+				customType: "advisor",
+				content: "A concern",
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			session.agent.emitExternalEvent({ type: "message_start", message: card });
+			session.agent.emitExternalEvent({ type: "message_end", message: card });
+			await session.settleInFlightMessagePersistence();
+		});
+		expect({ live: liveRows(session), stored: storedRows(session) }).toEqual({
+			live: ["custom: advisor"],
+			stored: ["custom: advisor"],
+		});
+	});
+
+	// A display-only fleet row saved while the run waits for its reply (here as soon as the prompt is stored) sits
+	// between the prompt and the reply. The prompt leaves the branch; the fleet row stays.
+	it("takes the prompt off the branch, not a fleet row stored between it and the reply", async () => {
+		const { session } = await createHarness([emptyStop(), reply("spare")]);
+		const append = SessionManager.prototype.appendCustomMessageEntry;
+		vi.spyOn(SessionManager.prototype, "appendCustomMessageEntry").mockImplementation(function (
+			this: SessionManager,
+			...args: Parameters<SessionManager["appendCustomMessageEntry"]>
+		) {
+			const id = append.apply(this, args);
+			if (args[0] === "test.accept") {
+				append.call(this, "test.fleet", "A fleet row", true, undefined, "agent", Date.now(), true);
+			}
+			return id;
+		});
+		await runAcceptedEmptyStop(session, () => {});
+		expect({ live: liveRows(session), stored: storedRows(session) }).toEqual({
+			live: [],
+			stored: ["custom: test.fleet"],
+		});
 	});
 });

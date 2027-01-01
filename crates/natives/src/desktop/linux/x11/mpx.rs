@@ -1701,7 +1701,7 @@ impl Owner {
 	/// namespace): such masters use a name recovery never matches.
 	fn current() -> Option<Self> {
 		let pid = std::process::id();
-		let stat = fs::read_to_string("/proc/self/stat").ok()?;
+		let stat = read_stat("/proc/self/stat").ok()?;
 		if stat.split_whitespace().next()?.parse::<u32>().ok()? != pid {
 			return None;
 		}
@@ -1773,7 +1773,7 @@ fn start_ticks(stat: &str) -> Option<u64> {
 /// another thread of its process, which still owns its masters. Linux and
 /// gVisor count the exited leader and every thread not yet released.
 fn process_start(pid: u32) -> io::Result<u64> {
-	let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+	let stat = read_stat(&format!("/proc/{pid}/stat"))?;
 	let state = stat_fields(&stat).and_then(|mut fields| fields.next());
 	let threads = stat_fields(&stat).and_then(|mut fields| fields.nth(17)?.parse::<u32>().ok());
 	if state == Some("X") || (state == Some("Z") && threads.is_none_or(|count| count <= 1)) {
@@ -1781,6 +1781,12 @@ fn process_start(pid: u32) -> io::Result<u64> {
 	}
 	start_ticks(&stat)
 		.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))
+}
+
+/// A process name may contain non-UTF-8 bytes; keep the fields after it
+/// readable.
+fn read_stat(path: &str) -> io::Result<String> {
+	Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 #[cfg(test)]
@@ -1825,15 +1831,9 @@ mod tests {
 		assert!(!foreign.is_stale_for(&OWNER, gone), "other machine or namespace");
 	}
 
-	/// Set by [`LeaderGone::start`] for its child: `leader_exits_first` does
-	/// nothing without it, so `--include-ignored` cannot end the leader of
-	/// the test runner itself.
-	const HELPER: &str = "OMP_NATIVES_LEADER_EXIT_HELPER";
+	/// Only the re-executed helper may end its leader thread.
+	const HELPER: &str = "PI_NATIVES_LEADER_EXIT_HELPER";
 
-	/// The child process of [`LeaderGone`]: its leader thread exits, from a
-	/// SIGUSR1 handler this test body sends it, while this thread runs on.
-	/// libtest runs each test on a thread of its own, so the leader is free;
-	/// [`LeaderGone::start`] fails if no thread of the child lives on.
 	#[test]
 	#[ignore = "run in a child process by LeaderGone::start"]
 	fn leader_exits_first() {
@@ -1860,12 +1860,7 @@ mod tests {
 	impl LeaderGone {
 		fn start() -> Self {
 			let child = std::process::Command::new(std::env::current_exe().unwrap())
-				.args([
-					"--ignored",
-					"--exact",
-					"--test-threads=2",
-					"desktop::linux::x11::mpx::tests::leader_exits_first",
-				])
+				.args(["--ignored", "--exact", "desktop::linux::x11::mpx::tests::leader_exits_first"])
 				.env(HELPER, "1")
 				.stdout(std::process::Stdio::null())
 				.stderr(std::process::Stdio::null())
@@ -1934,7 +1929,7 @@ mod tests {
 		let owner = owner_of(gone.pid());
 		assert!(
 			!owner.is_stale_for(&CURRENT, process_start),
-			"another session would take or release a live owner's pair"
+			"reap_orphans would remove a live owner's masters"
 		);
 	}
 

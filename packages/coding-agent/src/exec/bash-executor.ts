@@ -42,7 +42,8 @@ import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { LIVE_IDLE_RATIO, LIVE_MAX_MS } from "./live-frames";
 import {
-	hasShellJobTransport,
+	afterShellJobRows,
+	hasLiveShellJobRows,
 	keepsShellJobs,
 	shellJobController,
 	type ShellJobLaunch,
@@ -57,6 +58,7 @@ import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
+	cfgBashSeccompTracking,
 	cfgShellMinimizer,
 	cfgShellPath,
 	type ShellMinimizerSettings,
@@ -244,6 +246,12 @@ const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/**
+ * Keeps Linux syscall tracking, and the `no_new_privs` its filter sets, off a launch when set and not
+ * `""`, `0` or `false` (any case). The shell honours it on a launch that also carries the preload hook.
+ */
+const NO_SECCOMP_ENV = "PI_DISABLE_SECCOMP_TRACKING";
 
 /** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
@@ -442,9 +450,10 @@ const shellSessionsInUse = new Set<string>();
  * still running. A per-call `:async:` Shell or a released one is normally
  * dropped at teardown, which SIGKILLs its children via kill-on-drop. Keeping
  * the reference alive lets the process survive across turns; the Shell is
- * dropped once its last
- * background job exits (reaped by the poll loop below). Children stay
- * kill-on-drop, so they still die when the harness tears the Shell down on exit.
+ * dropped once its last background job exits (reaped by the poll loop below),
+ * and closed then, or once its last published job row retires (see
+ * {@link closeReleasedShell}). Children stay kill-on-drop, so they still die
+ * when the harness tears the Shell down on exit.
  * Each maps to the session key it ran under, for {@link heldShellProcesses}.
  */
 const retainedShells = new Map<Shell, string>();
@@ -499,13 +508,34 @@ export async function drainAbortedShells(agentSessionKey: string | undefined): P
 	await Promise.all(pending);
 }
 
-/** Keeps `shell` alive while it has live background jobs; whether it had any. */
+/**
+ * Ends the session of a released `shell` that nothing retains, as collecting the
+ * last reference to it would, but now: its in-engine background work
+ * (`! while :; do …; done &`) stops at once instead of at a garbage collection
+ * nobody schedules. A shell with published job rows is closed once the last one
+ * retires: a row's job and output live in the shell's session until then.
+ */
+function closeReleasedShell(shell: Shell): void {
+	afterShellJobRows(shell, () => {
+		void shell.close().catch(error => logger.warn("Closing a released shell failed", { error: String(error) }));
+	});
+}
+
+/** A released `shell`: retained while it has live background jobs, else closed. Whether it was retained. */
+async function retainOrCloseShell(shell: Shell, sessionKey: string): Promise<boolean> {
+	if (await retainShellWithLiveBackgroundJobs(shell, sessionKey)) return true;
+	closeReleasedShell(shell);
+	return false;
+}
+
+/** Keeps `shell` alive while it has live background jobs, and closes it once they end; whether it had any. */
 async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: string): Promise<boolean> {
-	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
-	// still needs the old retention path if one of those left an external behind, and so does a
-	// shell whose rows retire at session end without a kill (`bash.reapBackground` off).
+	// Live job rows have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
+	// still needs the old retention path if one of those left an external or a nested shell
+	// behind, and so does a shell whose rows retire at session end without a kill
+	// (`bash.reapBackground` off). A shell whose rows all retired is counted like any other.
 	const onlyObserved = () =>
-		hasShellJobTransport(shell) &&
+		hasLiveShellJobRows(shell) &&
 		!keepsShellJobs(shell) &&
 		!shell.heldProcesses().some(proc => proc.job === undefined);
 	if (onlyObserved()) return false;
@@ -524,10 +554,12 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 				if (remaining > 0 && !onlyObserved()) return;
 				clearInterval(interval);
 				retainedShells.delete(shell);
+				closeReleasedShell(shell);
 			})
 			.catch(() => {
 				clearInterval(interval);
 				retainedShells.delete(shell);
+				closeReleasedShell(shell);
 			});
 	}, RETAIN_REAP_INTERVAL_MS);
 	interval.unref?.();
@@ -560,7 +592,7 @@ interface ShellRelease {
  */
 async function releasePersistentShell(
 	{ sessionKey, shell, options }: ShellRelease,
-	{ reset }: { reset: boolean },
+	{ reset, run }: { reset: boolean; run?: Promise<unknown> },
 ): Promise<void> {
 	shellSessionsInUse.delete(sessionKey);
 	const releasedWhileInUse = shellSessions.get(sessionKey) !== shell;
@@ -581,13 +613,20 @@ async function releasePersistentShell(
 		shellSessions.delete(sessionKey);
 	}
 	// Dropping the only reference to a per-call `:async:` or released Shell
-	// SIGKILLs any `nohup`/`&` children (kill-on-drop). If the command left a live
-	// background job, retain the Shell so the process survives across turns; it is
-	// reaped once its last job exits and still dies with the harness. A reset
-	// session tears down.
-	if (!reset) {
-		await retainShellWithLiveBackgroundJobs(shell, sessionKey);
-	}
+	// SIGKILLs any `nohup`/`&` children (kill-on-drop) once it is collected. If
+	// the command left a live background job, retain the Shell so the process
+	// survives across turns; it is reaped once its last job exits and still dies
+	// with the harness. Otherwise close it now, so the work it holds ends now. A
+	// reset session tears down too, without retention: once `run`, a native run
+	// dispatched on it that may not hold the session yet, settled, or a close that
+	// came first would leave the session that run then makes.
+	if (!reset) await retainOrCloseShell(shell, sessionKey);
+	else if (run)
+		void run.then(
+			() => closeReleasedShell(shell),
+			() => closeReleasedShell(shell),
+		);
+	else closeReleasedShell(shell);
 }
 
 /**
@@ -634,15 +673,16 @@ function isShellSessionOwnedBy(key: string, agentSessionKey: string): boolean {
  * {@link isShellSessionOwnedBy}: the id itself or one namespace of it). The map
  * is process-global, so without this each disposed session keeps its native
  * shell for the life of the process. A Shell with live background jobs is
- * retained until they exit, matching the `:async:` teardown; an in-flight run
- * keeps its own reference and retains live background jobs when it settles.
+ * retained until they exit, matching the `:async:` teardown, and any other is
+ * closed; an in-flight run keeps its own reference and does the same when it
+ * settles.
  */
 export function releaseShellSessions(agentSessionKey: string | undefined): void {
 	if (!agentSessionKey) return;
 	for (const [key, shell] of shellSessions) {
 		if (!isShellSessionOwnedBy(key, agentSessionKey)) continue;
 		shellSessions.delete(key);
-		if (!shellSessionsInUse.has(key)) void retainShellWithLiveBackgroundJobs(shell, key);
+		if (!shellSessionsInUse.has(key)) void retainOrCloseShell(shell, key);
 	}
 }
 
@@ -1047,7 +1087,17 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
 	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
 	const touchTracked = Boolean(options?.filesystem?.onFileChange);
-	const seccompTracking = touchTracked && hasSeccompTracking();
+	// The seccomp filter sets `no_new_privs`, so a set-user-ID program it covers (a `sudo` that Python or
+	// make starts) runs without its privileges. `bash.seccompTracking: false`, or the variable inherited
+	// on, keeps it off every launch; the interpreter preloads report what Python, Node and Bun write.
+	const inheritedOff = commandEnv[NO_SECCOMP_ENV] ?? shellEnv[NO_SECCOMP_ENV];
+	const seccompOff =
+		!cfgBashSeccompTracking.get(settings) ||
+		(inheritedOff !== undefined &&
+			inheritedOff !== "" &&
+			inheritedOff !== "0" &&
+			inheritedOff.toLowerCase() !== "false");
+	const seccompTracking = touchTracked && !seccompOff && hasSeccompTracking();
 	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
@@ -1081,7 +1131,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		shellSessionsInUse.add(sessionKey);
 	}
 	// A fork's run settled: carry what it set into the session's shell, and keep
-	// the fork alive while background jobs it started run (dropping it kills them).
+	// the fork alive while background jobs it started run (dropping it kills
+	// them). A fork nothing keeps is closed: `adopt` copies only its variables.
 	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
 	const controller = launch && shellJobController(launch.manager);
 	let admission: ShellJobAdmission | undefined;
@@ -1090,6 +1141,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (!sessionBusy) return {};
 		const carried = busyShell?.adopt(executionShell) ?? false;
 		const jobs = launch ? !!published?.length : await retainShellWithLiveBackgroundJobs(executionShell, sessionKey);
+		if (!jobs) closeReleasedShell(executionShell);
 		return { fork: { carried, jobs } };
 	};
 	const userSignal = options?.signal;
@@ -1159,6 +1211,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	let resetSession = false;
 	// Set when the command returns before its native run settled.
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
+	// The native run once dispatched; a command that throws after this resets its session.
+	let dispatched: Promise<ShellRunResult> | undefined;
 	const runTrace = options?.onTrace ? new RunTrace(finalCommand) : undefined;
 	const tracePoll = runTrace && options?.onTrace ? pollRunTrace(runTrace, options.onTrace) : undefined;
 	// The last snapshot once the run settled (any outcome); `stop()` is idempotent past the first call.
@@ -1171,7 +1225,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
-		const hook = preloadHooks ? await touchHookDir() : undefined;
+		// The shell leaves the filter off only on a launch that carries the hook, so seccompOff stages it too.
+		const hook = preloadHooks || seccompOff ? await touchHookDir() : undefined;
 		if (touchTracked) {
 			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
 			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
@@ -1184,17 +1239,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				...(await dump("cancelled")),
 			};
 		}
-		const runEnv = touchRoute
+		// The shell adds the hook to each launch; its variables hold only the user's values.
+		const hookEnv = hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {};
+		const trackedEnv = touchRoute
 			? {
 					...commandEnv,
-					// The shell adds the hook to each launch; its variables hold only the user's values.
-					...(hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {}),
+					...hookEnv,
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
 					[TOUCH_SYNC_ENV]: "0",
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
+		// Without a touch route the hook still goes with the variable, or the filter and its `no_new_privs`
+		// stay; the preloads report only to a `PI_TOUCH_SOCK`.
+		const runEnv = seccompOff ? { ...trackedEnv, ...hookEnv, [NO_SECCOMP_ENV]: "1" } : trackedEnv;
 		if (controller && launch) {
 			admission = await controller.admit(executionShell, launch);
 		}
@@ -1220,6 +1279,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
+		dispatched = runPromise;
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
@@ -1371,7 +1431,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			if (unsettled) {
 				releaseOnceSettled(release, unsettled.run, unsettled.cleanup);
 			} else {
-				await releasePersistentShell(release, { reset: resetSession });
+				await releasePersistentShell(release, { reset: resetSession, run: resetSession ? dispatched : undefined });
 			}
 		}
 	}

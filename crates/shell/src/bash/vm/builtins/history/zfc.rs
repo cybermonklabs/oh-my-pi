@@ -30,7 +30,7 @@ use crate::bash::{
 	vm::{
 		builtins::{Control, Ctx, Need, Outcome, R, done, zsh_args::Ops, zsh_quote::niceformat},
 		exec::push_script,
-		proc::{FrameKind, ScriptKind, Vproc},
+		proc::{FrameKind, PendingWrite, ScriptKind, Vproc},
 		state::{self, Level, Root, Var},
 	},
 	zshopt::ZshOpt,
@@ -825,11 +825,8 @@ fn rerun(ctx: &mut Ctx<'_, '_>, h: Hist, text: BString, editor: &[u8]) -> R {
 			return done(1);
 		},
 	};
-	// zsh `stuff`: the file goes to standard error first.
-	let unwritten = super::write_now(&*ctx, 2, &contents).to_vec();
-	if !unwritten.is_empty() {
-		ctx.out_fd(2, &unwritten);
-	}
+	// zsh `stuff`: write and settle the file on stderr before running it.
+	ctx.vp.out.push_back(PendingWrite::new(2, contents.clone()));
 	let event = contents
 		.strip_suffix(b"\n")
 		.unwrap_or(contents.as_slice())

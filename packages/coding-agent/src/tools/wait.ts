@@ -247,8 +247,14 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, delivering } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
+		if (delivering) {
+			// Still being delivered (a parked agent is revived first): the agent sees it once delivered, and a failed
+			// delivery tells the caller in a message.
+			replies.from.push(to);
+			continue;
+		}
 		const peer = mesh && parsePeerAddress(to);
 		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
 			// Another instance's agent: its state is not visible here, so a live instance can still answer.
@@ -431,6 +437,11 @@ function noReplyText(replies: PendingReplies): string {
 		return `${idList(replies.elsewhere)} runs outside this session and cannot message back; its turn results reach its owner as job results. Go on without a reply.`;
 	}
 	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
+}
+
+/** Whether a job's result starts the agent's next turn when the run is over, as in an interactive host. */
+function jobsStartTurns(session: ToolSession): boolean {
+	return session.backgroundLifecycle === "interactive" || session.hostTakesAgentTurns === true;
 }
 
 function elapsedReport(
@@ -658,7 +669,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (idleTimeout !== this.#descriptionFor) {
 			this.#description = prompt.render(waitDescription, {
 				endTurn: this.#endTurn,
-				externalHost: this.session.backgroundLifecycle !== "interactive",
+				externalHost: !jobsStartTurns(this.session),
 				subagent: (this.session.taskDepth ?? 0) > 0,
 				ladder: idleTimeout === "ladder",
 				untilNews: idleTimeout === "none",
@@ -1207,8 +1218,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
 					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
-					const watchedOnly =
-						this.session.backgroundLifecycle !== "interactive" && liveJobs.every(job => job.holdsRun === false);
+					const watchedOnly = !jobsStartTurns(this.session) && liveJobs.every(job => job.holdsRun === false);
 					const text = `${report}\n\n${elapsedReport("No job finished", span, this.#endTurn, blocking, watchedOnly)}`;
 					const picks = elapsedTails?.picks.filter(pick =>
 						liveJobs.some(job => job.id === pick.key.jobId && job.generation === pick.key.generation),

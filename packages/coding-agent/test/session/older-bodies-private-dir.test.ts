@@ -1,15 +1,7 @@
 /**
- * Where a resumed session keeps the bodies before its cut, and where a full
- * rewrite on indexed storage keeps its body until the store has it, by what
- * the temporary directory holds and whether the account id can be read. A
- * directory there is private only when it is a real directory (not a link to
- * one) this account owns with mode exactly 0700, as the store makes it: the
- * older-entry store and the spool use a file in one, and otherwise keep the
- * bodies compressed in memory (the store) or stream the rewrite from its lines
- * (the spool), warning once each. Where the account id cannot be read
- * (Windows) both keep the bodies in memory and log nothing. Each scenario runs
- * in a process of its own, so a warning logged once per process is that
- * process's first.
+ * Exercise the older-entry store and the synchronous and asynchronous rewrite
+ * spools in a child process. Check which directories they open, which notices
+ * they emit, and what stays on disk after they exit.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -105,18 +97,19 @@ async function setUp(privateDirs: PrivateDirs | undefined): Promise<{ file: stri
 function refusedDirs(uid: number | undefined): OlderBodiesProbeResult {
 	return {
 		resumes: [
-			{ storeInMemory: true, coldEntries: 2, readsBack: true },
-			{ storeInMemory: true, coldEntries: 2, readsBack: true },
+			{ storeInMemory: true, storeBacking: "memory", coldEntries: 2, readsBack: true, notices: expect.any(Array) },
+			{ storeInMemory: true, storeBacking: "memory", coldEntries: 2, readsBack: true, notices: expect.any(Array) },
 		],
 		rewritesStored: [true, true],
 		streamed: 2,
 		opened: [],
+		openedIn: [],
 		warnings: [COLD_WARNING, SPOOL_WARNING],
 		underTmp: [`omp-cold-${uid}`, `omp-spool-${uid}`],
 	};
 }
 
-async function probe(scenario: string, tmp: string, file: string): Promise<OlderBodiesProbeResult> {
+async function runProbe(scenario: string, tmp: string, file: string): Promise<string> {
 	const child = Bun.spawn([process.execPath, probePath, scenario, tmp, file], {
 		cwd: path.join(import.meta.dir, "../../../.."),
 		env: { ...process.env, PI_CODING_AGENT_DIR: path.join(path.dirname(file), "agent") },
@@ -129,7 +122,11 @@ async function probe(scenario: string, tmp: string, file: string): Promise<Older
 		child.exited,
 	]);
 	expect(exitCode, stderr).toBe(0);
-	return JSON.parse(stdout) as OlderBodiesProbeResult;
+	return stdout;
+}
+
+async function probe(scenario: string, tmp: string, file: string): Promise<OlderBodiesProbeResult> {
+	return JSON.parse(await runProbe(scenario, tmp, file)) as OlderBodiesProbeResult;
 }
 
 afterEach(() => {
@@ -148,18 +145,19 @@ describe("older entry bodies and rewrite bodies by the temporary directory", () 
 		it("use a file in a directory this account owns with mode 0700", async () => {
 			const { file, tmp } = await setUp({ mode: 0o700 });
 			const result = await probe("private", tmp, file);
-			const uid = process.getuid?.();
+			const uid = process.getuid!();
 			expect({
 				...result,
 				opened: result.opened.map(name => path.dirname(name)),
 			}).toEqual({
 				resumes: [
-					{ storeInMemory: false, coldEntries: 2, readsBack: true },
-					{ storeInMemory: false, coldEntries: 2, readsBack: true },
+					{ storeInMemory: false, storeBacking: "primary", coldEntries: 2, readsBack: true, notices: [] },
+					{ storeInMemory: false, storeBacking: "primary", coldEntries: 2, readsBack: true, notices: [] },
 				],
 				rewritesStored: [true, true],
 				streamed: 2,
 				opened: [`omp-cold-${uid}`, `omp-cold-${uid}`, `omp-spool-${uid}`, `omp-spool-${uid}`],
+				openedIn: Array.from({ length: 4 }, () => ({ mode: 0o700, uid })),
 				warnings: [],
 				underTmp: [`omp-cold-${uid}`, `omp-spool-${uid}`],
 			});
@@ -167,20 +165,62 @@ describe("older entry bodies and rewrite bodies by the temporary directory", () 
 			for (const name of result.underTmp) expect(await fs.promises.readdir(path.join(tmp, name))).toEqual([]);
 		}, 30_000);
 
-		// If this regresses, the store or the spool writes unmasked bodies into a directory whose mode omp
-		// did not set (owner-only but not 0700), or stops warning, or warns at every resume and rewrite.
-		it("keep the bodies in memory and stream the rewrites, warning once each, in an owner-only 0300 directory", async () => {
-			const { file, tmp } = await setUp({ mode: 0o300 });
-			expect(await probe("owner-only-0300", tmp, file)).toEqual(refusedDirs(process.getuid?.()));
+		it("removes the fresh spool directory before an exit can run after creation", async () => {
+			const { file, tmp } = await setUp({ mode: 0o755 });
+			const uid = process.getuid!();
+			const fresh = await runProbe("exit-during-spool-open", tmp, file);
+			expect(fresh).toMatch(new RegExp(`^omp-spool-${uid}-[a-zA-Z0-9]+$`));
+			expect(fs.readdirSync(tmp).sort()).toEqual([`omp-cold-${uid}`, `omp-spool-${uid}`]);
 		}, 30_000);
 
-		// If this regresses, the store or the spool follows a link planted under the temporary directory
-		// and writes unmasked bodies into whatever directory it names, here one this account owns with
-		// mode 0700, so only the link itself is wrong.
-		it("keep the bodies in memory and stream the rewrites, warning once each, where the directories are links to 0700 directories of this account's", async () => {
-			const { file, tmp } = await setUp({ mode: 0o700, linked: true });
-			expect(await probe("linked", tmp, file)).toEqual(refusedDirs(process.getuid?.()));
+		it("logs a fresh cold-store directory once across two resumes", async () => {
+			const { file, tmp } = await setUp({ mode: 0o755 });
+			const result = await probe("fallback", tmp, file);
+			expect(result.resumes.map(resume => resume.storeBacking)).toEqual(["fallback", "fallback"]);
+			expect(result.warnings.filter(warning => warning.includes("fresh private temporary directory"))).toEqual([
+				"Older session entries use a fresh private temporary directory",
+			]);
 		}, 30_000);
+
+		it.each([
+			["an owner-only 0300 directory", { mode: 0o300 }, /EACCES|must be mode 0700/],
+			["a symlink to a private directory", { mode: 0o700, linked: true }, /is a symlink/],
+			["a refused file open", { mode: 0o700 }, /EACCES: test refused/],
+		] as const)(
+			"uses a fresh private directory for cold records and both rewrites after %s",
+			async (failure, dirs, reason) => {
+				const scenario = failure === "a refused file open" ? "open-failure" : "fallback";
+				const { file, tmp } = await setUp(dirs);
+				const result = await probe(scenario, tmp, file);
+				const uid = process.getuid!();
+				expect(result.resumes).toEqual(
+					Array.from({ length: 2 }, () => ({
+						storeInMemory: false,
+						storeBacking: "fallback",
+						coldEntries: 2,
+						readsBack: true,
+						notices: [expect.stringMatching(reason)],
+					})),
+				);
+				expect(result.rewritesStored).toEqual([true, true]);
+				expect(result.streamed).toBe(2);
+				const parents = result.opened.map(name => path.dirname(name));
+				expect(parents).toEqual([
+					expect.stringMatching(new RegExp(`^omp-cold-${uid}-.+$`)),
+					expect.stringMatching(new RegExp(`^omp-cold-${uid}-.+$`)),
+					expect.stringMatching(new RegExp(`^omp-spool-${uid}-.+$`)),
+					expect.stringMatching(new RegExp(`^omp-spool-${uid}-.+$`)),
+				]);
+				expect(new Set(parents).size).toBe(4);
+				expect(result.openedIn).toEqual(Array.from({ length: 4 }, () => ({ mode: 0o700, uid })));
+				expect(result.underTmp).toEqual([`omp-cold-${uid}`, `omp-spool-${uid}`]);
+				// The open-failure child exits with both stores still live.
+				expect(fs.readdirSync(tmp).sort()).toEqual(result.underTmp);
+				for (const parent of parents) expect(fs.existsSync(path.join(tmp, parent))).toBe(false);
+				expect(result.warnings).not.toContain(SPOOL_WARNING);
+			},
+			30_000,
+		);
 
 		// If this regresses, the store or the spool writes unmasked bodies into a directory another account
 		// made first under this account's name, which that account can read whatever its mode.
@@ -189,7 +229,11 @@ describe("older entry bodies and rewrite bodies by the temporary directory", () 
 			// named for that id, which this account makes, are another account's to it.
 			const other = (process.getuid?.() ?? 0) + 1;
 			const { file, tmp } = await setUp({ mode: 0o700, uid: other });
-			expect(await probe("other-account", tmp, file)).toEqual(refusedDirs(other));
+			const result = await probe("other-account", tmp, file);
+			expect(result).toEqual(refusedDirs(other));
+			for (const resume of result.resumes) {
+				expect(resume.notices).toEqual([expect.stringContaining("is owned by uid")]);
+			}
 		}, 30_000);
 	});
 
@@ -201,12 +245,13 @@ describe("older entry bodies and rewrite bodies by the temporary directory", () 
 		const result = await probe("no-account-id", tmp, file);
 		expect(result).toEqual({
 			resumes: [
-				{ storeInMemory: true, coldEntries: 2, readsBack: true },
-				{ storeInMemory: true, coldEntries: 2, readsBack: true },
+				{ storeInMemory: true, storeBacking: "memory", coldEntries: 2, readsBack: true, notices: [] },
+				{ storeInMemory: true, storeBacking: "memory", coldEntries: 2, readsBack: true, notices: [] },
 			],
 			rewritesStored: [true, true],
 			streamed: 2,
 			opened: [],
+			openedIn: [],
 			warnings: [],
 			underTmp: [],
 		});

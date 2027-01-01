@@ -16,7 +16,7 @@ use std::{
 /// `shell -c script` with `$D` set to `dir`, stdin `/dev/null` and stdout
 /// and stderr pipes, leading a process group of its own, which the test
 /// owns ([`Owned`]).
-pub fn start(shell: &str, script: &str, dir: &Path) -> Owned {
+pub fn start(shell: &Path, script: &str, dir: &Path) -> Owned {
 	use std::os::unix::process::CommandExt;
 
 	let child = Command::new(shell)
@@ -81,6 +81,8 @@ impl Owned {
 	/// `hung` and the kill run while the shell cannot be reaped, so the
 	/// group's number names no other group meanwhile. A shell reaped just
 	/// after the limit gives an `Err` that says so, and `hung` is not called.
+	/// A wait that ends with no result (the reap failed, or a pipe's reader
+	/// panicked) is no hang: it panics.
 	pub fn end_within(
 		self,
 		limit: Duration,
@@ -91,20 +93,26 @@ impl Owned {
 		let (tx, done) = mpsc::channel();
 		let reaping = Arc::clone(&reaped);
 		thread::spawn(move || tx.send(self.end_reaping(&reaping)));
-		done.recv_timeout(limit).map_err(|_| {
-			let said = {
-				let reaped = reaped.lock().unwrap();
-				if *reaped {
-					format!("the shell ended, but only after {limit:?}")
-				} else {
-					let said = hung(group);
-					kill_group(group);
-					said
-				}
-			};
-			let _ = done.recv_timeout(limit);
-			said
-		})
+		match done.recv_timeout(limit) {
+			Ok(out) => Ok(out),
+			Err(mpsc::RecvTimeoutError::Timeout) => {
+				let said = {
+					let reaped = reaped.lock().unwrap();
+					if *reaped {
+						format!("the shell ended, but only after {limit:?}")
+					} else {
+						let said = hung(group);
+						kill_group(group);
+						said
+					}
+				};
+				let _ = done.recv_timeout(limit);
+				Err(said)
+			},
+			Err(mpsc::RecvTimeoutError::Disconnected) => {
+				panic!("the thread that waits for the shell ended with no result")
+			},
+		}
 	}
 }
 

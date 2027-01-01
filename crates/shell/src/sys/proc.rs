@@ -15,6 +15,49 @@ use bstr::BString;
 
 use crate::bash::{Platform, Signal};
 
+/// Makes this thread's reads of `/proc/<pid>/stat` fail with `errno`, for
+/// `pid` (`None`: every pid), until the guard is dropped: `/proc` absent, or
+/// one process's read refused, simulated.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			sys::FAIL_READS.with_borrow_mut(Vec::clear);
+		}
+	}
+	sys::FAIL_READS.set(fails);
+	Restore
+}
+
+/// Makes this thread's identity-pinned signals to the given pids fail until
+/// the guard is dropped, without changing the process table.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn fail_signals(fails: Vec<(i32, i32)>) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			sys::FAIL_SIGNALS.with_borrow_mut(Vec::clear);
+		}
+	}
+	sys::FAIL_SIGNALS.set(fails);
+	Restore
+}
+
+/// Runs `f` and returns, with its result, the pid of each read of
+/// `/proc/<pid>/stat` this thread made meanwhile, in order: how much of the
+/// process table a scan reads, independent of how long it takes.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn record_stat_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<i32>) {
+	let outer = sys::STAT_READS.replace(Some(Vec::new()));
+	let out = f();
+	let reads = sys::STAT_READS.replace(outer).unwrap_or_default();
+	(out, reads)
+}
+
 /// One process of the table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcInfo {
@@ -45,9 +88,10 @@ pub enum ProcState {
 	Sleeping,
 	/// Stopped by a signal or traced.
 	Stopped,
-	/// Exited, not yet reaped.
+	/// Exited: not yet reaped (`Z`), or being released (`X`, dead). Every
+	/// caller asks whether the process has exited, which both answer.
 	Zombie,
-	/// Anything else (idle kernel threads, being created, dead).
+	/// Anything else (idle kernel threads, being created).
 	Other,
 }
 
@@ -56,9 +100,62 @@ pub fn list() -> io::Result<Vec<ProcInfo>> {
 	sys::list()
 }
 
+/// The number of pids that libproc's `proc_listallpids` returned, `n`, or
+/// the failure it stands for. libproc returns 0, not -1, when the system
+/// call fails (its `proc_listpids` turns the -1 into 0:
+/// `libsyscall/wrappers/libproc/libproc.c:45-73`, xnu-11417.140.69), and a
+/// list of every process holds the caller at least, so 0 is a failure, as
+/// a negative count is: read as an empty table it would leave every
+/// session and group without members.
+#[cfg_attr(
+	not(target_os = "macos"),
+	allow(dead_code, reason = "macOS's list reads it; its test runs everywhere")
+)]
+fn listallpids_count(n: i32) -> io::Result<usize> {
+	match usize::try_from(n) {
+		Ok(n) if n > 0 => Ok(n),
+		_ => Err(io::Error::last_os_error()),
+	}
+}
+
 /// The process `pid`, if it exists.
+///
+/// On Linux a process whose leader thread has exited while another thread of
+/// it has not reads as [`ProcState::Other`], not [`ProcState::Zombie`]: it
+/// runs (or is exiting) until its last thread is gone, and holds what it
+/// opened until then.
 pub fn info(pid: i32) -> Option<ProcInfo> {
 	sys::info(pid)
+}
+
+/// The process `pid`, for a check that must not miss one the caller may
+/// signal.
+///
+/// `Ok(None)` only when the failed read proves no signal of the caller's
+/// reaches it: it exited (`ESRCH`), or the read was refused (`ENOENT`,
+/// `EACCES`, `EPERM`: another user's process under `hidepid`) and
+/// `kill(pid, 0)` confirms the caller can signal no such process. `Err` for
+/// any other failure, which proves nothing: no descriptor or memory left, an
+/// I/O error, a line that does not parse, or a refused read of a process the
+/// caller can still signal (no `/proc`, another pid namespace's, or a
+/// set-user-ID child the caller started).
+pub fn read(pid: i32) -> io::Result<Option<ProcInfo>> {
+	match sys::read(pid) {
+		Ok(found) => Ok(Some(found)),
+		Err(error) if out_of_reach(pid, &error) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
+/// Whether `error`, a failure to read the process `pid`, proves that no
+/// signal of the caller's reaches it (see [`read`]).
+pub(crate) fn out_of_reach(pid: i32, error: &io::Error) -> bool {
+	match error.raw_os_error() {
+		Some(libc::ESRCH) => true,
+		// SAFETY: signal 0 sends nothing; it only checks the pid.
+		Some(libc::ENOENT | libc::EACCES | libc::EPERM) => (unsafe { libc::kill(pid, 0) }) != 0,
+		_ => false,
+	}
 }
 
 /// The current instant in [`ProcInfo::start`] units: every process that
@@ -103,11 +200,16 @@ pub fn kill_group(pgid: i32, sig: Signal) -> io::Result<Vec<ProcInfo>> {
 	signal_all(group_members(pgid)?, sig)
 }
 
+/// Signals every one of `procs` that is not a zombie, and continues each
+/// stopped one it signalled; returns those it signalled.
 fn signal_all(mut procs: Vec<ProcInfo>, sig: Signal) -> io::Result<Vec<ProcInfo>> {
 	procs.retain(|p| p.state != ProcState::Zombie);
 	let mut sent = Vec::with_capacity(procs.len());
 	for p in procs {
 		if signal_pinned(&p, sig)? {
+			if p.state == ProcState::Stopped {
+				let _ = sys::signal_pinned(&p, libc::SIGCONT);
+			}
 			sent.push(p);
 		}
 	}
@@ -118,6 +220,17 @@ fn signal_all(mut procs: Vec<ProcInfo>, sig: Signal) -> io::Result<Vec<ProcInfo>
 /// `Ok(false)` when it has exited or the pid now names another process.
 pub fn signal_pinned(p: &ProcInfo, sig: Signal) -> io::Result<bool> {
 	sys::signal_pinned(p, i32::from(sig.number(Platform::current())))
+}
+
+/// A pidfd of whichever process holds `pid` now
+/// ([`omp_builtins::proc_sys::pidfd_open`]).
+///
+/// # Errors
+///
+/// A failure that shows neither the process gone nor pidfds unavailable.
+#[cfg(target_os = "linux")]
+pub(crate) fn pidfd_open(pid: i32) -> io::Result<omp_builtins::proc_sys::Pidfd> {
+	omp_builtins::proc_sys::pidfd_open(pid)
 }
 
 /// `roots` and every process descended from them in `table`, a snapshot of
@@ -187,17 +300,26 @@ pub fn family(table: &[ProcInfo], roots: &[ProcInfo]) -> Vec<ProcInfo> {
 /// process acts on `TERM` only once continued, and one whose tracer is gone
 /// stays stopped forever. A process that refuses (`EPERM`, a setuid member)
 /// does not spare the rest.
-pub fn signal_each<'a>(procs: impl IntoIterator<Item = &'a ProcInfo>, sig: i32) -> usize {
+pub fn signal_each<'a>(
+	procs: impl IntoIterator<Item = &'a ProcInfo>,
+	sig: i32,
+) -> io::Result<usize> {
 	let mut sent = 0;
+	let mut complete = Ok(());
 	for p in procs.into_iter().filter(|p| p.state != ProcState::Zombie) {
-		if matches!(sys::signal_pinned(p, sig), Ok(true)) {
-			sent += 1;
-			if p.state == ProcState::Stopped {
-				let _ = sys::signal_pinned(p, libc::SIGCONT);
-			}
+		match sys::signal_pinned(p, sig) {
+			Ok(true) => {
+				sent += 1;
+				if p.state == ProcState::Stopped {
+					let continued = sys::signal_pinned(p, libc::SIGCONT).map(drop);
+					complete = complete.and(continued);
+				}
+			},
+			Ok(false) => {},
+			Err(error) => complete = complete.and(Err(error)),
 		}
 	}
-	sent
+	complete.map(|()| sent)
 }
 
 /// Split a Linux `/proc/<pid>/stat` line into `(comm, fields after comm)`.
@@ -235,7 +357,12 @@ fn parse_stat(pid: i32, line: &[u8]) -> Option<ProcInfo> {
 		b'R' => ProcState::Running,
 		b'S' | b'D' => ProcState::Sleeping,
 		b'T' | b't' => ProcState::Stopped,
-		b'Z' => ProcState::Zombie,
+		// `X` (dead): the zombie was taken by its parent's wait, or nobody
+		// waits for it, and it is being released; it no longer runs and its
+		// pid is about to be freed (`task_state_array` in fs/proc/array.c;
+		// `wait_task_zombie` and `exit_notify` in kernel/exit.c). gVisor writes
+		// `X (dead)` for its dead tasks too (pkg/sentry/kernel/task_sched.go).
+		b'Z' | b'X' => ProcState::Zombie,
 		_ => ProcState::Other,
 	};
 	Some(ProcInfo {
@@ -249,15 +376,40 @@ fn parse_stat(pid: i32, line: &[u8]) -> Option<ProcInfo> {
 	})
 }
 
+/// A `Z` leader with another unreleased thread still belongs to a running
+/// process. Linux and gVisor count the exited leader in `num_threads`
+/// (field 20); `X` is dead regardless of that count. (`/proc/<pid>/task`
+/// would name the threads, but gVisor stops listing it once the leader has
+/// exited.)
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "Linux-only outside tests; the rule is tested everywhere")
+)]
+fn live_leader(mut p: ProcInfo, line: &[u8]) -> ProcInfo {
+	let Some((_, mut fields)) = split_stat(line) else {
+		return p;
+	};
+	let zombie_letter = fields.next().and_then(<[u8]>::first) == Some(&b'Z');
+	let threads = fields
+		.nth(16)
+		.and_then(|count| std::str::from_utf8(count).ok()?.parse::<u32>().ok());
+	if zombie_letter && threads.is_some_and(|count| count > 1) {
+		p.state = ProcState::Other;
+	}
+	p
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
 	use std::{
 		fs,
 		io::{self, Read},
-		os::fd::{AsRawFd, FromRawFd, OwnedFd},
+		os::fd::AsRawFd,
 	};
 
-	use super::{ProcInfo, parse_stat};
+	use omp_builtins::proc_sys::{self, Pidfd};
+
+	use super::{ProcInfo, live_leader, parse_stat};
 
 	pub fn list() -> io::Result<Vec<ProcInfo>> {
 		let mut out = Vec::new();
@@ -279,18 +431,62 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let mut file = fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+		read(pid).ok()
+	}
+
+	#[cfg(any(test, feature = "test-support"))]
+	thread_local! {
+		/// Reads of `/proc/<pid>/stat` on this thread fail with the paired
+		/// `errno`, for that pid (`None`: every pid): `/proc` absent, or one
+		/// process's read refused, without the kernel's help.
+		pub(crate) static FAIL_READS: std::cell::RefCell<Vec<(Option<i32>, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+		/// Refused signals on this thread, independent of table reads.
+		pub(crate) static FAIL_SIGNALS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+		/// While set, the pid of each read of `/proc/<pid>/stat` on this
+		/// thread (see [`super::record_stat_reads`]).
+		pub(crate) static STAT_READS: std::cell::RefCell<Option<Vec<i32>>> =
+			const { std::cell::RefCell::new(None) };
+	}
+
+	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
+	/// parse.
+	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
+		#[cfg(any(test, feature = "test-support"))]
+		STAT_READS.with_borrow_mut(|reads| {
+			if let Some(reads) = reads {
+				reads.push(pid);
+			}
+		});
+		#[cfg(any(test, feature = "test-support"))]
+		if let Some(errno) = FAIL_READS.with_borrow(|fails| {
+			fails
+				.iter()
+				.find(|(at, _)| at.is_none_or(|at| at == pid))
+				.map(|&(_, errno)| errno)
+		}) {
+			return Err(io::Error::from_raw_os_error(errno));
+		}
+		let mut file = fs::File::open(format!("/proc/{pid}/stat"))?;
 		// The kernel hands over the whole line in one read when it fits (52
 		// numbers and a name of at most 64 bytes do); `fs::read` grows from
 		// 32 bytes a read at a time (a spawn reads its child's).
 		let mut buf = [0; 1024];
-		let n = file.read(&mut buf).ok()?;
-		if n < buf.len() {
-			return parse_stat(pid, &buf[..n]);
-		}
-		let mut line = buf.to_vec();
-		file.read_to_end(&mut line).ok()?;
-		parse_stat(pid, &line)
+		let n = file.read(&mut buf)?;
+		// A longer line is read to its end; either way the line is parsed and
+		// judged on one path.
+		let mut long = Vec::new();
+		let line = if n < buf.len() {
+			&buf[..n]
+		} else {
+			long.extend_from_slice(&buf);
+			file.read_to_end(&mut long)?;
+			&long[..]
+		};
+		parse_stat(pid, line)
+			.map(|p| live_leader(p, line))
+			.ok_or_else(|| io::ErrorKind::InvalidData.into())
 	}
 
 	pub fn now() -> io::Result<u64> {
@@ -306,23 +502,21 @@ mod sys {
 		Ok((ns * hz / 1_000_000_000) as u64)
 	}
 
-	fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
-		// SAFETY: pidfd_open takes scalar arguments and returns a new fd.
-		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		if fd < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		// SAFETY: a successful pidfd_open returned a descriptor we now own.
-		Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-	}
-
 	pub fn signal_pinned(p: &ProcInfo, sig: i32) -> io::Result<bool> {
-		let pidfd = match pidfd_open(p.pid) {
-			Ok(fd) => Some(fd),
-			Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-			// Kernels before 5.3: fall back to a start-time recheck.
-			Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => None,
-			Err(e) => return Err(e),
+		#[cfg(any(test, feature = "test-support"))]
+		if let Some(errno) = FAIL_SIGNALS.with_borrow(|fails| {
+			fails
+				.iter()
+				.find(|(pid, _)| *pid == p.pid)
+				.map(|&(_, errno)| errno)
+		}) {
+			return Err(io::Error::from_raw_os_error(errno));
+		}
+		let pidfd = match proc_sys::pidfd_open(p.pid)? {
+			Pidfd::Open(fd) => Some(fd),
+			Pidfd::Gone => return Ok(false),
+			// Kernels before 5.3, or a seccomp/LSM policy: recheck start time.
+			Pidfd::Unavailable => None,
 		};
 		// With the pidfd open the pid cannot be reused for another process
 		// while we check that it still names the scanned one.
@@ -361,27 +555,25 @@ mod sys {
 	use std::{ffi::CStr, io, mem, ptr};
 
 	use bstr::BString;
+	use omp_builtins::proc_sys;
 
 	use super::{ProcInfo, ProcState};
 
 	pub fn list() -> io::Result<Vec<ProcInfo>> {
 		// SAFETY: a null buffer with size 0 is libproc's sizing query.
-		let reported = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-		if reported <= 0 {
-			return Err(io::Error::last_os_error());
-		}
+		let reported =
+			super::listallpids_count(unsafe { libc::proc_listallpids(ptr::null_mut(), 0) })?;
 		// Leave room for processes started since the sizing query.
-		let capacity = (reported as usize).saturating_mul(2).max(1024);
+		let capacity = reported.saturating_mul(2).max(1024);
 		let mut pids = vec![0i32; capacity];
 		let bytes = i32::try_from(capacity * mem::size_of::<i32>())
 			.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
 		// SAFETY: `pids` is writable for `bytes` bytes; libproc writes at most
 		// that and returns the number of pids.
-		let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-		if n < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		pids.truncate((n as usize).min(capacity));
+		let n = super::listallpids_count(unsafe {
+			libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes)
+		})?;
+		pids.truncate(n.min(capacity));
 		Ok(pids
 			.into_iter()
 			.filter(|&pid| pid > 0)
@@ -389,14 +581,22 @@ mod sys {
 			.collect())
 	}
 
-	fn bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
+	/// `PROC_PIDTBSDINFO` of `pid`. libproc's `proc_pidinfo` returns 0 and
+	/// sets `errno` when the call fails; a short answer is `InvalidData`.
+	fn bsdinfo(pid: i32) -> io::Result<libc::proc_bsdinfo> {
 		// SAFETY: proc_bsdinfo is plain C integers and arrays, valid zeroed.
 		let mut bi: libc::proc_bsdinfo = unsafe { mem::zeroed() };
 		let size = mem::size_of::<libc::proc_bsdinfo>() as i32;
 		// SAFETY: `bi` is writable for `size` bytes; arg 1 includes zombies.
 		let got =
 			unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut bi).cast(), size) };
-		(got >= size).then_some(bi)
+		if got <= 0 {
+			return Err(io::Error::last_os_error());
+		}
+		if got < size {
+			return Err(io::ErrorKind::InvalidData.into());
+		}
+		Ok(bi)
 	}
 
 	fn c_name(raw: &[libc::c_char]) -> &[u8] {
@@ -406,34 +606,68 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let bi = bsdinfo(pid)?;
-		// SAFETY: plain syscall without pointer arguments.
-		let sid = unsafe { libc::getsid(pid) };
+		read(pid).ok()
+	}
+
+	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
+		let bi = match bsdinfo(pid) {
+			// The kernel keeps this record of another user's process from us.
+			// Such a process still links ours to their ancestors.
+			Err(refused) if refused.raw_os_error() == Some(libc::EPERM) => {
+				return read_any_users(pid).ok_or(refused);
+			},
+			read => read?,
+		};
 		let name = c_name(&bi.pbi_name);
 		let name = if name.is_empty() {
 			c_name(&bi.pbi_comm)
 		} else {
 			name
 		};
-		let state = match bi.pbi_status {
+		Ok(ProcInfo {
+			pid,
+			ppid: bi.pbi_ppid as i32,
+			pgid: bi.pbi_pgid as i32,
+			sid: session(pid),
+			state: state(bi.pbi_status),
+			name: BString::from(name),
+			start: start(bi.pbi_start_tvsec, bi.pbi_start_tvusec),
+		})
+	}
+
+	/// `pid` from the record that is open to every user, with the same start
+	/// time as in the full one; the name is cut to 16 bytes.
+	fn read_any_users(pid: i32) -> Option<ProcInfo> {
+		let record = proc_sys::kinfo_proc(pid)?;
+		let (seconds, micros) = record.start_time()?;
+		Some(ProcInfo {
+			pid,
+			ppid: record.ppid(),
+			pgid: record.pgid(),
+			sid: session(pid),
+			state: state(record.status()),
+			name: BString::from(record.comm()),
+			start: start(seconds, micros),
+		})
+	}
+
+	fn session(pid: i32) -> i32 {
+		// SAFETY: plain syscall without pointer arguments.
+		unsafe { libc::getsid(pid) }
+	}
+
+	const fn state(status: u32) -> ProcState {
+		match status {
 			2 => ProcState::Running,  // SRUN
 			3 => ProcState::Sleeping, // SSLEEP
 			4 => ProcState::Stopped,  // SSTOP
 			5 => ProcState::Zombie,   // SZOMB
 			_ => ProcState::Other,
-		};
-		Some(ProcInfo {
-			pid,
-			ppid: bi.pbi_ppid as i32,
-			pgid: bi.pbi_pgid as i32,
-			sid,
-			state,
-			name: BString::from(name),
-			start: bi
-				.pbi_start_tvsec
-				.saturating_mul(1_000_000)
-				.saturating_add(bi.pbi_start_tvusec),
-		})
+		}
+	}
+
+	const fn start(seconds: u64, micros: u64) -> u64 {
+		seconds.saturating_mul(1_000_000).saturating_add(micros)
 	}
 
 	pub fn now() -> io::Result<u64> {
@@ -464,6 +698,125 @@ mod sys {
 mod tests {
 	use super::*;
 
+	/// A failed assertion or runner termination also ends this fixture when
+	/// the spawning test thread exits.
+	fn sleeper() -> std::process::Command {
+		let mut command = std::process::Command::new("sleep");
+		command.arg(crate::testkit::child::LIFETIME.as_secs().to_string());
+		crate::testkit::child::dies_with_this_process(&mut command);
+		command
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn launchd_is_read_though_it_is_roots() {
+		let launchd = info(1).expect("no record of launchd");
+		assert_eq!((launchd.ppid, launchd.name.as_slice()), (0, &b"launchd"[..]));
+		assert_ne!(launchd.start, 0, "launchd's start time");
+	}
+
+	/// A service owns what runs below its `sudo`, and only the parents tell.
+	/// Each start time is checked too, since it pins a signal to its target.
+	#[test]
+	#[cfg_attr(
+		not(target_os = "macos"),
+		ignore = "needs `sudo` without a password; macOS alone hides records of other users"
+	)]
+	fn parents_are_read_up_through_sudo() {
+		use std::{
+			io::BufRead as _,
+			process::{Command, Stdio},
+		};
+
+		/// Owner, parent, group and start of `pid`, which `ps` reads whoever
+		/// owns it.
+		fn ps(pid: i32) -> (u32, i32, i32, String) {
+			let out = Command::new("ps")
+				.args(["-o", "uid=", "-o", "ppid=", "-o", "pgid=", "-o", "lstart=", "-p"])
+				.arg(pid.to_string())
+				.envs([("LC_ALL", "C"), ("TZ", "UTC")])
+				.output()
+				.expect("start ps");
+			let row = String::from_utf8_lossy(&out.stdout);
+			let row: Vec<&str> = row.split_whitespace().collect();
+			let [uid, ppid, pgid, started @ ..] = row.as_slice() else {
+				panic!("ps has no process {pid}: {out:?}");
+			};
+			let number = |field: &str| field.parse().expect("a number from ps");
+			(uid.parse().expect("a uid"), number(ppid), number(pgid), started.join(" "))
+		}
+
+		let mut service = match crate::testkit::child::below_sudo() {
+			Ok(service) => service,
+			Err(why) => {
+				eprintln!("parents_are_read_up_through_sudo: skipped: {why}");
+				return;
+			},
+		};
+		// The last process reads to the end of a pipe that only this test holds
+		// open, so the chain ends with the test, however that ends.
+		let mut service = service
+			.args(["sh", "-c", "echo $$; read -r _"])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(service.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let mut pid: i32 = line
+			.trim()
+			.parse()
+			.unwrap_or_else(|_| panic!("the process below sudo gave no pid: {line:?}"));
+
+		let table = list().unwrap();
+		let mut owners = Vec::new();
+		let mut child_start = u64::MAX;
+		loop {
+			let (uid, ppid, pgid, started) = ps(pid);
+			let p = table
+				.iter()
+				.find(|p| p.pid == pid)
+				.unwrap_or_else(|| panic!("no record of process {pid}, of uid {uid}"));
+			assert_eq!((p.ppid, p.pgid), (ppid, pgid), "parent and group of process {pid}");
+			assert!(matches!(p.state, ProcState::Running | ProcState::Sleeping), "{p:?}");
+			assert!(p.start > 0 && p.start <= child_start, "{p:?} starts after {child_start}");
+			// Linux counts from the boot, in ticks, which no date gives exactly.
+			if cfg!(target_os = "macos") {
+				let date = Command::new("date")
+					.args(["-u", "-r", &(p.start / 1_000_000).to_string(), "+%a %b %e %T %Y"])
+					.env("LC_ALL", "C")
+					.output()
+					.expect("start date");
+				let date = String::from_utf8_lossy(&date.stdout);
+				let date: Vec<&str> = date.split_whitespace().collect();
+				assert_eq!(date.join(" "), started, "start of process {pid}");
+			}
+			if uid == 0 {
+				assert_eq!(p.name, "sudo");
+			}
+			owners.push(uid);
+			if pid == service.id() as i32 {
+				break;
+			}
+			(pid, child_start) = (p.ppid, p.start);
+		}
+		assert!(owners.contains(&0), "no process of root's in the chain: {owners:?}");
+		service.wait().unwrap();
+	}
+
+	/// A count from `proc_listallpids` is one only above 0: libproc gives 0
+	/// for a failed system call, and a list of every process holds the
+	/// caller, so 0 and a negative count are failures, not an empty table.
+	#[test]
+	fn a_process_count_of_none_is_a_failure() {
+		assert_eq!(listallpids_count(3).ok(), Some(3), "a list of 3");
+		for n in [0, -1] {
+			assert!(listallpids_count(n).is_err(), "proc_listallpids's answer {n} read as a count");
+		}
+	}
+
 	#[test]
 	fn stat_lines_with_hostile_command_names_parse() {
 		let line = b"4242 (a) b (c) R 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n";
@@ -473,6 +826,25 @@ mod tests {
 		assert_eq!(p.state, ProcState::Running);
 		assert_eq!(p.start, 987654);
 		assert!(parse_stat(1, b"1 (init) Z 0").is_none(), "truncated line");
+	}
+
+	/// A process read between its parent's wait and its release shows `X`
+	/// (dead). It has exited, as a zombie has: every caller that asks
+	/// whether a process still runs checks for [`ProcState::Zombie`].
+	#[test]
+	fn a_dead_process_reads_as_exited() {
+		let line = |state: &str| {
+			format!(
+				"4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n"
+			)
+		};
+		for state in ["X", "Z"] {
+			let p = parse_stat(4242, line(state).as_bytes()).expect("parses");
+			assert_eq!(p.state, ProcState::Zombie, "state {state}");
+			assert_eq!(p.start, 987654);
+		}
+		let p = parse_stat(4242, line("R").as_bytes()).expect("parses");
+		assert_eq!(p.state, ProcState::Running, "the control: a running process");
 	}
 
 	#[test]
@@ -496,10 +868,7 @@ mod tests {
 		assert!(me.start <= since, "an existing process started before now()");
 		// Linux start times have clock-tick (10 ms) resolution.
 		std::thread::sleep(std::time::Duration::from_millis(30));
-		let mut child = std::process::Command::new("/bin/sleep")
-			.arg("5")
-			.spawn()
-			.unwrap();
+		let mut child = sleeper().spawn().unwrap();
 		let start = info(child.id() as i32).unwrap().start;
 		child.kill().unwrap();
 		child.wait().unwrap();
@@ -508,11 +877,157 @@ mod tests {
 	}
 
 	#[test]
-	fn pinned_signal_skips_a_process_whose_start_time_changed() {
-		let mut child = std::process::Command::new("/bin/sleep")
-			.arg("5")
+	fn a_zombie_line_with_another_thread_reads_as_other() {
+		let line = |state: &str, threads: u32| {
+			format!(
+				"4242 (a) b) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 987654 \
+				 0 0\n"
+			)
+		};
+		let read = |state, threads| {
+			let line = line(state, threads);
+			live_leader(parse_stat(4242, line.as_bytes()).unwrap(), line.as_bytes()).state
+		};
+		assert_eq!(read("Z", 2), ProcState::Other, "the leader exited, a thread runs");
+		assert_eq!(read("Z", 3), ProcState::Other);
+		assert_eq!(read("Z", 1), ProcState::Zombie, "only the exited leader is left");
+		assert_eq!(read("X", 2), ProcState::Zombie, "X (dead) has exited whatever the count");
+		assert_eq!(read("S", 2), ProcState::Sleeping, "a running leader keeps its state");
+	}
+
+	/// Only the re-executed helper may end its leader thread.
+	#[cfg(target_os = "linux")]
+	const HELPER: &str = "PI_SHELL_LEADER_EXIT_HELPER";
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run in a child process by LeaderGone::start"]
+	fn leader_exits_first() {
+		extern "C" fn end_this_thread(_: libc::c_int) {
+			// SAFETY: ends the calling thread alone; the process runs on.
+			unsafe { libc::syscall(libc::SYS_exit, 0) };
+		}
+		if std::env::var_os(HELPER).is_none() {
+			return;
+		}
+		// SAFETY: a handler for a signal only this process sends itself.
+		unsafe { libc::signal(libc::SIGUSR1, end_this_thread as *const () as libc::sighandler_t) };
+		let me = std::process::id() as i32;
+		// SAFETY: the process id is the leader's thread id.
+		unsafe { libc::syscall(libc::SYS_tgkill, me, me, libc::SIGUSR1) };
+		loop {
+			std::thread::park();
+		}
+	}
+
+	/// A process-group leader with an exited main thread; reaped on drop.
+	#[cfg(target_os = "linux")]
+	struct LeaderGone(std::process::Child);
+
+	#[cfg(target_os = "linux")]
+	impl LeaderGone {
+		fn start() -> Self {
+			use std::os::unix::process::CommandExt;
+			let child = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--ignored", "--exact", "sys::proc::tests::leader_exits_first"])
+				.env(HELPER, "1")
+				.process_group(0)
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null())
+				.spawn()
+				.unwrap();
+			let gone = Self(child);
+			wait_for_zombie_line(gone.pid(), "the helper's leader exits");
+			let status = std::fs::read_to_string(format!("/proc/{}/status", gone.pid())).unwrap();
+			assert!(
+				status.lines().any(|l| l
+					.strip_prefix("Threads:")
+					.is_some_and(|n| n.trim().parse::<u32>().is_ok_and(|n| n > 1))),
+				"the helper kept no live thread (did --exact select leader_exits_first?): {status}"
+			);
+			gone
+		}
+
+		fn pid(&self) -> i32 {
+			self.0.id() as i32
+		}
+
+		fn kill_unreaped(&mut self) {
+			self.0.kill().unwrap();
+			// SAFETY: the unreaped child's pid still names it.
+			let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, self.pid(), 0) } as libc::c_int;
+			assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+			let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+			// SAFETY: one valid pollfd; 30 s only bounds a hang.
+			let ready = unsafe { libc::poll(&raw mut poll, 1, 30_000) };
+			// SAFETY: this pidfd belongs to the test.
+			unsafe { libc::close(fd) };
+			assert_eq!(ready, 1, "the killed child's threads did not all exit in 30 s");
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for LeaderGone {
+		fn drop(&mut self) {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	fn wait_for_zombie_line(pid: i32, what: &str) {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+		while std::fs::read(format!("/proc/{pid}/stat"))
+			.ok()
+			.and_then(|line| split_stat(&line)?.1.next()?.first().copied())
+			!= Some(b'Z')
+		{
+			assert!(std::time::Instant::now() < deadline, "{what}: no Z line in 30 s");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_group_kill_reaches_a_process_whose_leader_has_exited() {
+		use std::os::unix::process::ExitStatusExt;
+		let mut gone = LeaderGone::start();
+		let pid = gone.pid();
+		let read = info(pid).map(|p| p.state);
+		let sent = kill_group(pid, Signal::Kill).unwrap();
+		assert!(
+			sent.iter().any(|p| p.pid == pid),
+			"the kill skipped a live process (read as {read:?}): {sent:?}"
+		);
+		assert_eq!(gone.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_process_with_only_its_exited_leader_left_stays_a_zombie() {
+		use std::os::unix::process::CommandExt;
+		let mut child = std::process::Command::new("/bin/true")
+			.process_group(0)
 			.spawn()
 			.unwrap();
+		let pid = child.id() as i32;
+		wait_for_zombie_line(pid, "true exits");
+		assert_eq!(info(pid).map(|p| p.state), Some(ProcState::Zombie));
+		assert!(kill_group(pid, Signal::Kill).unwrap().is_empty(), "a zombie is not signalled");
+		assert!(child.wait().unwrap().success());
+
+		let mut gone = LeaderGone::start();
+		gone.kill_unreaped();
+		assert_eq!(info(gone.pid()).map(|p| p.state), Some(ProcState::Zombie), "after every thread");
+		assert!(
+			kill_group(gone.pid(), Signal::Kill).unwrap().is_empty(),
+			"a zombie is not signalled"
+		);
+	}
+
+	#[test]
+	fn pinned_signal_skips_a_process_whose_start_time_changed() {
+		let mut child = sleeper().spawn().unwrap();
 		let pid = child.id() as i32;
 		let mut p = info(pid).unwrap();
 		p.start = p.start.wrapping_add(1);
@@ -522,5 +1037,125 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+
+	/// Kills the process it holds when dropped, if that still runs: a
+	/// fixture process the test cannot reap, even when the test fails.
+	#[cfg(target_os = "linux")]
+	struct Stray(ProcInfo);
+
+	#[cfg(target_os = "linux")]
+	impl Drop for Stray {
+		fn drop(&mut self) {
+			let _ = signal_pinned(&self.0, Signal::Kill);
+		}
+	}
+
+	/// The race of a session sweep ([`kill_session`]: a scan of the process
+	/// table, then a signal to each live member it read), in its order: the
+	/// scan reads the session's leader running; the leader then exits, and
+	/// its parent reaps it while another process of the session runs on, so
+	/// its pid still names the session and its group, but no process; then
+	/// the signals go out. The leader is passed over as exited, and the
+	/// member is still killed. The leader goes first, so a sweep that stopped
+	/// at it would leave the member unsignalled. `pidfd_open` of that pid
+	/// fails with `EINVAL` before Linux 6.16 and with `ESRCH` from 6.16 on.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_session_kill_passes_over_a_leader_reaped_after_the_scan() {
+		use std::{
+			io::BufRead as _,
+			os::unix::process::CommandExt as _,
+			process::{Command, Stdio},
+		};
+		let sleep = crate::testkit::child::on_path("sleep");
+		let lifetime = crate::testkit::child::LIFETIME.as_secs();
+		let mut leader = Command::new("/bin/sh");
+		leader
+			.args(["-c", &format!("{sleep} {lifetime} & echo $!; wait")])
+			.stdout(Stdio::piped());
+		crate::testkit::child::dies_with_this_process(&mut leader);
+		// SAFETY: setsid is async-signal-safe.
+		unsafe {
+			leader.pre_exec(|| {
+				libc::setsid();
+				Ok(())
+			});
+		}
+		let mut leader = leader.spawn().unwrap();
+		let sid = leader.id() as i32;
+		let mut line = String::new();
+		std::io::BufReader::new(leader.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let member = Stray(info(line.trim().parse().unwrap()).expect("the member runs"));
+		let mut scanned = session_members(sid).unwrap();
+		// The leader first, whatever order the scan read them in.
+		scanned.sort_by_key(|p| p.pid != sid);
+		let read: Vec<i32> = scanned.iter().map(|p| p.pid).collect();
+		assert_eq!(
+			read,
+			[sid, member.0.pid],
+			"the scan reads the leader and the member: {scanned:?}"
+		);
+		leader.kill().unwrap();
+		leader.wait().unwrap();
+		assert!(info(sid).is_none(), "the leader is reaped");
+		assert_eq!(info(member.0.pid).map(|p| p.sid), Some(sid), "the member's session");
+		let sent = signal_all(scanned, Signal::Kill).expect("the reaped leader is passed over");
+		let sent: Vec<i32> = sent.iter().map(|p| p.pid).collect();
+		assert_eq!(sent, [member.0.pid], "the member alone is signalled");
+	}
+}
+
+/// Test support for checks that need a process short of descriptors: each
+/// runs as an ignored test of this binary in a child process, which lowers
+/// its own descriptor limit.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod short_of_descriptors {
+	/// The variable naming the pid a child test judges.
+	const PID: &str = "PI_SHELL_TEST_PROBE_PID";
+
+	/// Runs the ignored test `test` (its whole path) in a child process of
+	/// this test binary, to judge `pid`: `Err` with the child's output
+	/// unless it ran, and passed. The caller cleans up before it asserts.
+	pub(crate) fn run(test: &str, pid: u32) -> Result<(), String> {
+		let probe = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+			.env(PID, pid.to_string())
+			.output()
+			.unwrap();
+		let out = String::from_utf8_lossy(&probe.stdout);
+		let err = String::from_utf8_lossy(&probe.stderr);
+		if !probe.status.success() {
+			return Err(format!("{test} failed: {out}{err}"));
+		}
+		if !out.contains("1 passed") {
+			return Err(format!("{test} did not run: {out}{err}"));
+		}
+		Ok(())
+	}
+
+	/// In the child test, the pid to judge; `None` when no parent test
+	/// started it (`--include-ignored` runs it on its own, with nothing to
+	/// judge).
+	pub(crate) fn pid() -> Option<i32> {
+		std::env::var(PID)
+			.ok()
+			.map(|pid| pid.parse().expect("a pid"))
+	}
+
+	/// No file opens from now on in this process.
+	pub(crate) fn leave_none() {
+		limit(0);
+	}
+
+	fn limit(files: u64) {
+		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: `limit` is writable for the call.
+		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+		limit.rlim_cur = files;
+		// SAFETY: `limit` is readable for the call; this process only.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
 	}
 }

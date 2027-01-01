@@ -63,8 +63,14 @@ export const VcsJjWorkspace = nativeBindings.VcsJjWorkspace ?? missingNativeClas
 export const VcsRepo = nativeBindings.VcsRepo ?? missingNativeClass("VcsRepo");
 
 // functions
+export const __ompCloseNativeLog = nativeBindings.__ompCloseNativeLog ?? missingNativeExport("__ompCloseNativeLog");
+export const __ompFinishNativeLogStderr = nativeBindings.__ompFinishNativeLogStderr ?? missingNativeExport("__ompFinishNativeLogStderr");
 export const __ompInstallTokioRuntime = nativeBindings.__ompInstallTokioRuntime ?? missingNativeExport("__ompInstallTokioRuntime");
+export const __ompNativeLogAtExit = nativeBindings.__ompNativeLogAtExit ?? missingNativeExport("__ompNativeLogAtExit");
+export const __ompNativeLogWriteStderr = nativeBindings.__ompNativeLogWriteStderr ?? missingNativeExport("__ompNativeLogWriteStderr");
 export const __ompSetGrammarDir = nativeBindings.__ompSetGrammarDir ?? missingNativeExport("__ompSetGrammarDir");
+export const __ompSetNativeLogSink = nativeBindings.__ompSetNativeLogSink ?? missingNativeExport("__ompSetNativeLogSink");
+export const __ompTakeNativeLogRecords = nativeBindings.__ompTakeNativeLogRecords ?? missingNativeExport("__ompTakeNativeLogRecords");
 export const __piNativesBuildVersion = nativeBindings.__piNativesBuildVersion;
 export const agentCursorArt = nativeBindings.agentCursorArt ?? missingNativeExport("agentCursorArt");
 export const analyzeBashApproval = nativeBindings.analyzeBashApproval ?? missingNativeExport("analyzeBashApproval");
@@ -164,10 +170,12 @@ export const processInfo = nativeBindings.processInfo ?? missingNativeExport("pr
 export const processInfoAsync = nativeBindings.processInfoAsync ?? missingNativeExport("processInfoAsync");
 export const processOutputFiles = nativeBindings.processOutputFiles ?? missingNativeExport("processOutputFiles");
 export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("rasterizeSvg");
+export const readFileBeneath = nativeBindings.readFileBeneath ?? missingNativeExport("readFileBeneath");
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readMacFileUrlsFromClipboard = nativeBindings.readMacFileUrlsFromClipboard ?? missingNativeExport("readMacFileUrlsFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
+export const renameNoReplace = nativeBindings.renameNoReplace ?? missingNativeExport("renameNoReplace");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderPdfPage = nativeBindings.renderPdfPage ?? missingNativeExport("renderPdfPage");
@@ -305,6 +313,15 @@ export const MacOSAppearance = {
 export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
+};
+export const ReadSkip = {
+	Large: "large",
+	Binary: "binary",
+};
+export const RenameNoReplaceOutcome = {
+	Moved: "moved",
+	Occupied: "occupied",
+	Unsupported: "unsupported",
 };
 export const ShellAccess = {
 	Read: "read",

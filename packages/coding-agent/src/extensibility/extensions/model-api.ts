@@ -26,7 +26,7 @@ export function createExtensionModelQuery(
 	getRouter: () => ModelRouter,
 ): ExtensionModelQuery {
 	return {
-		list: () => modelRegistry.getAvailable(),
+		list: () => modelRegistry.getAvailable().slice(),
 		current: () => getModel(),
 		// resolveModelRoleValue expands a role alias (`@slow`) to its full configured
 		// priority list and tries each pattern — the same path core selection uses — so a

@@ -6,3 +6,6 @@
 # <name>`, after the other root runs. It fails unless each runs there, and
 # when one prints `UNKNOWN:` there.
 # One per line: <bazel test target> <libtest test name>  <what it needs root for>.
+//crates/iso:iso_test cow::tests::a_clone_refused_for_a_device_leaves_nothing  mknod of a character device (CAP_MKNOD) as the clone's source (cow.rs:1277); as another user the mknod fails, and the test says it skipped and returns (cow.rs:1278-1279)
+//crates/vfs:vfs_test dir_handle::tests::unix::a_masked_create_dir_at_returns_the_error_of_setting_the_mode  its second half: a directory root owns put at the name while the process acts as another user (dir_handle/tests.rs:1249-1306); as another user it says that half checked nothing and returns (dir_handle/tests.rs:1242-1248)
+//crates/vfs:vfs_test dir_handle::tests::unix::chown_at_changes_the_entry_named  chown_at to other ids, and of a symlink itself (dir_handle/tests.rs:665-676); as another user it says that part was not checked (dir_handle/tests.rs:678-679)

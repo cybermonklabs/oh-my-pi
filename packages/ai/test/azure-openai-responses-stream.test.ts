@@ -141,6 +141,74 @@ describe("azure openai responses streaming", () => {
 		expect(capturedBody?.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "replacement" }] }]);
 	});
 
+	it.each([
+		{
+			label: "attaches a previous response",
+			previous: "resp_old" as string | undefined,
+			prefixBinding: true,
+			refused: true,
+		},
+		{ label: "keeps the built chain", previous: undefined, prefixBinding: true, refused: false },
+		{
+			label: "attaches one on a model without prefix binding",
+			previous: "resp_old",
+			prefixBinding: false,
+			refused: false,
+		},
+	])(
+		"after an opted-in prompt replacement, a payload hook that $label is refused: $refused",
+		async ({ previous, prefixBinding, refused }) => {
+			const model: Model<"azure-openai-responses"> = {
+				...azureModel,
+				reasoning: true,
+				thinking: { ...azureModel.thinking, prefixBinding } as Model<"azure-openai-responses">["thinking"],
+			};
+			const sent: Array<Record<string, unknown>> = [];
+			const fetchMock: FetchImpl = async (_input, init) => {
+				if (typeof init?.body === "string") sent.push(JSON.parse(init.body) as Record<string, unknown>);
+				return sseResponse([
+					{
+						type: "response.completed",
+						response: {
+							status: "completed",
+							usage: {
+								input_tokens: 1,
+								output_tokens: 1,
+								total_tokens: 2,
+								input_tokens_details: { cached_tokens: 0 },
+							},
+						},
+					},
+				]);
+			};
+
+			const result = await streamAzureOpenAIResponses(
+				model,
+				{ systemPromptReplacedAt: 2_000, messages: [user()] },
+				{
+					...azureOptions,
+					fetch: fetchMock,
+					onPayload: async payload => ({
+						...(payload as Record<string, unknown>),
+						...(previous === undefined ? {} : { previous_response_id: previous }),
+					}),
+				},
+			).result();
+
+			if (refused) {
+				expect(result.stopReason).toBe("error");
+				expect(result.errorMessage).toContain(
+					"A replaced Responses system prompt cannot reuse a previous response ID",
+				);
+				expect(sent).toEqual([]);
+			} else {
+				expect(result.stopReason).toBe("stop");
+				expect(sent).toHaveLength(1);
+				expect(sent[0]?.previous_response_id).toBe(previous);
+			}
+		},
+	);
+
 	it("omits reasoning summaries when model compatibility disables them", async () => {
 		const model: Model<"azure-openai-responses"> = buildModel({
 			...azureModel,

@@ -4,6 +4,9 @@
 
 ### Added
 
+- `StreamOptions.connectTimeoutMs` gives up an HTTP attempt whose connection does not come up in that time; without it, packets that vanish hold an attempt for about two minutes. `OneshotRetryOptions.providerRetried(failure)` keeps `retryTransientCompletion` from repeating what the provider repeated already.
+- `ResolvedApiKey` names the kind of credential behind its bearer (`credentialType`: `oauth` or `api_key`) and, for an OAuth grant that another login minted, that login (`loginProvider`). `KeyCascade.getWithCredential` fills both.
+- `dispatchWhenOpen(hold, signal, send)` (`@oh-my-pi/pi-ai/utils/dispatch-hold`) sends in the step a `beforeDispatch` hook lets a request go, for a client that takes no such hook. `prewarmOpenAICodexResponses` takes a `beforeDispatch`, asked right before it opens a socket, and `prewarmModelConnection` a `skipIf`, asked right before it sends.
 - `UserMessage` has an optional `tag`, a caller's correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `LiveSteerClaim` has an optional `markSent()`, called once live steering was sent to the provider ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `StreamOptions.onSend` tells when a request goes out, for each model that `reportsSend()` names.
@@ -13,18 +16,57 @@
 - `StreamOptions.retryRateLimits: false` hands an HTTP 429 back after one request, with its retry hint in the error, for a caller that can send the request to another model. Anthropic Messages, OpenAI chat completions, OpenAI Responses, Azure OpenAI Responses and GitLab Duo's routes to them repeat it otherwise, up to 10 times on Anthropic Messages. `retryTransientCompletion` and `AuthGatewayRouter.route` take the same option, and `supportsRateLimitRetryControl(model)` tells whether a model's provider reads it.
 - `gatewayChatAdmission` and `gatewayCanServe` tell what the auth gateway's chat route would do with a request before it sends anything.
 - `isCreditBalanceTooLow(message)` recognizes Anthropic's rejection for an empty prepaid balance, and `calculateCreditBalanceBackoffMs` gives the wait before the request is worth repeating.
+- `StreamOptions.toolFreeTurn`: with `toolChoice: "none"`, the caller runs no tool call of the reply, so the Anthropic Messages adapter keeps the tools and sends no `tool_choice` (Anthropic keys its cached messages on it). It still sends `none` when the request after `onPayload` declares a tool the provider runs itself (a typed tool, an MCP server, or a gateway's own web search). Other adapters ignore it.
+- The Anthropic Console sign-in (`anthropic-console`, billed as API usage) is a login again. It is stored under `anthropic`, beside a Claude Pro/Max login of the same organization, and keyed by its workspace. A Console login that an earlier omp stored is used again.
+- `Context.systemPromptReplacedAt` marks when an extension deliberately replaced the leading system prompt. For a model that binds its reasoning to the prompt prefix (`thinking.prefixBinding`), the OpenAI Responses, Azure OpenAI Responses and OpenAI Codex transports replay no reasoning or thinking signature from turns at or before it. A model that reads its Responses input append-only gets no `DeveloperMessage.promptChange` message from before it either. A request whose `onPayload` hook changes the previous response ID it was built with (adds one, swaps it or removes it) fails instead of being sent.
+
+### Changed
+
+- `StreamOptions.maxHttpAttempts` now also bounds Azure OpenAI, Codex over SSE, Google, Ollama, Bedrock, Kiro and Cursor requests; before, those providers repeated a failed request whatever the caller asked for.
+- The stream watchdogs wait 300 s by default again, for the first event and between events, not 900 s: with `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and `PI_STREAM_IDLE_TIMEOUT_MS` unset, a stuck host ends an attempt after 5 minutes, not 15, unless the model's catalog entry or an OpenAI-specific variable sets another window. A slow one-shot completion that needs longer sets those variables; the `providers.streamFirstEventTimeoutSeconds` and `providers.streamIdleTimeoutSeconds` settings reach session turns only.
+- The image clients and the speech transport put the code of a failed reply on the error they raise, at an error status, in a reply that failed at HTTP 200 and in a failed hosted image stream, so `isCyberPolicyRefusal` recognizes OpenAI's `cyber_policy` refusal whatever message comes with it. `ProviderResponseError` has an optional `code`.
 
 ### Fixed
 
+- A rate limit that Anthropic reports inside its stream goes back to the caller after one request. Before, the adapter sent the whole request again up to ten times within a minute, against the same limit, when no other model could take the turn.
+- `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.
+- `OPENAI_BASE_URL` replaces `https://api.openai.com/v1` on every request of a built-in `openai` model (chat, the Codex socket opened at startup, embeddings, transcription, speech, images, judgments); before, these requests sent the key and the prompt to OpenAI.
+- A `bedrock-mantle` provider with a `baseUrl` of its own (a gateway) lists its models there, and calls each model it lists there, on every wire. Before, each start sent its key to the AWS region's Bedrock Mantle endpoint instead.
+- A request over the `google-generative-ai` API names a discovered model as its endpoint listed it (`google/<model>` at some gateways). Before, it sent the shortened id, and the gateway did not know the model.
+- Embedding, speech, transcription, Gemini Interactions and Ollama requests also name a discovered model as its endpoint listed it, and OpenAI Responses and Codex requests send `reasoning.mode` only for a model that reasons.
+- A stored login that only a later omp can refresh stays in the store unused. Before, the first start deleted it or the subscription login of the same organization as a duplicate.
+- A login stored under another provider (`store-as`) that refreshes on its own records itself as `loginProvider` at sign-in, and its grant refreshes through that login's client and token endpoint. A recorded login that never refreshes (`refresh "none"`) keeps refreshing through the provider it is stored under.
+- `isSameOAuthAccount` tells a workspace-scoped login (an Anthropic Console sign-in) apart from the subscription login of the same account and organization, as their identity keys do.
+- A tool call whose arguments nest more than 1,000 arrays and objects inside each other is refused like invalid JSON, and the model is told. Such a call stayed in the history, and past about 10,000 levels every later request of its session failed with `Maximum call stack size exceeded`, after a restart too.
 - A request that `beforeDispatch` held is asked about again (`addModelCallGuard`) before it is sent, also when it is a provider's own repeat over HTTP or its route was chosen (`StreamOptions.routeChosen`). A refused repeat ends the call with a reply marked `heldByModelCallGuard`.
 - A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
+- A request that a `beforeDispatch` hook holds keeps its limits on the wait for a response: they stop during the hold, so a retry held past them goes out instead of failing with a timeout. Codex asks the hook before each WebSocket connect, `response.create` and steering input, and gets its attestation after the wait; Cursor asks it before each run.
+- `onSseEvent` hears of a WebSocket frame only once the socket has taken it, and before the reply to it.
 - A model that reads its Responses input append-only (`isAppendOnlyModel`) sends an added tool as an `additional_tools` item on any host, not only at the catalog endpoint, and that item declares its tools without `strict` and without schema `pattern`s.
 - A Responses request replays only the tool records of its own provider and model. A session that went to another model and came back no longer has its declared tools rewritten from the other model's record.
+- An append-only model's strict-tools fallback drops only `strict` from its top-level tools and keeps each declaration's schema as sent. It takes the fallback only for a refusal that names no function or names a tool the refused request declared top-level with `strict: true`; a refusal of a carried or unknown tool leaves the declarations as they are.
+- After that fallback, the response's `responsesToolControls` record `withoutStrict`, so later requests over the transcript, a resumed one included, keep the top-level tools without `strict` instead of sending them strict again.
+- A Responses request records each tool it adds in an `additional_tools` item with the definition it sent: `ResponsesToolControls.added` holds `Tool` objects, or names in a record from an earlier release. Later requests replay that item from the record, so a resumed conversation sends it unchanged also when its tool is gone from the context or was defined anew while it was stopped. A name-only record still takes the context's definition. An earlier release that resumes such a record reads the stored definitions as unknown names: its next request misses the prompt cache once and sends those tools again in a new item.
+- Thinking Off on a model that reads its Responses input append-only (`isAppendOnlyModel`) runs at the model's lowest supported effort, which goes like any other effort change: as a `configuration_update` item where the model takes one, so the request-level `reasoning` and the cached prefix stay. No `none` effort and no Juice instruction go out.
+- A model that reads its Responses input append-only and takes no `configuration_update` item keeps the conversation's request-level effort until a compaction rewrites the history. Before, each effort change rewrote the request-level `reasoning` and the next request missed the cached prefix; the new effort now takes effect on the first request after the compaction.
+- A restarted conversation on a model that reads its Responses input append-only keeps its effort: each response records the effort the request kept stable (`AssistantMessage.responsesEffortControls`), and when the provider session state holds none, the next request plans against the newest record. Before, the first request after a restart sent its own effort at the request level and dropped the earlier `configuration_update` items, so it missed the cached prefix.
 - Anthropic and OpenAI Responses requests keep the prompt cache after a resume drops an empty error turn.
 - A connection that dies without an HTTP status now has its own error flag, `AIError.Flag.Connection`. A chunked body or a stream that a gateway cut ("premature close", `TransferEncodingError`) counts as retryable.
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.
+- An OpenAI error that arrives inside a stream (a Responses `error` event or failed response, or a Chat Completions error chunk) keeps the machine code it names, as the new `ProviderResponseError.code`. A `cyber_policy` refusal that arrives this way counts as one, as an HTTP refusal does, also when its sentence does not name the code: it is not sent again, and `RefusalWalk` skips the other OpenAI models after it. A refusal whose sentence asks for a retry is still taken for a transient error.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
+- A Claude reply that comes through a gateway, Bedrock or Vertex keeps its redacted reasoning and the mark of a server-side fallback. Before, the stored turn lost them, and Anthropic refused the next request because its latest assistant message had changed.
+- `validateToolArguments` keeps the fields a closed schema does not name at every depth for a tool with `lenientArgValidation`, a flag that `Tool` now has. Before, it deleted the ones below the root and told nobody, so a subagent's report lost them.
+- A Responses or Codex turn that `max_output_tokens` ended runs no tool call when an item of one ended `incomplete`, or when a function call's `arguments.done` was blank and no whole arguments had streamed: it ends at `length`. Before, a call with half its input, or with none, ran.
+- Such a turn also runs no call that only the response's final `output` lists `incomplete` or `in_progress`, or whose item states no status after a blank `arguments.done`. The auth gateway's `/v1/responses` route sends a cut call with the status `incomplete`, and at `length` every call when none is known as the cut one. Before, it sent each as `completed`, and a second omp behind the gateway ran it.
+- Such a turn also runs no call when its ids do not tell which call an event or item belongs to: two calls share an id or an output index, an event or item names the keys of two calls, or an event names none while the turn has two or more calls. Before, a call could run with another call's arguments.
+- A Codex tool call no longer runs with the arguments of an item that names another call and has no output index: the item reaches no call, and the turn ends at `length`.
+- Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
+- Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
+- A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
+- A request to a model that reads its Responses input append-only (`isAppendOnlyModel`) whose tools carry MCP credentials sends the effort change it plans in `reasoning`, not as a `configuration_update` item, and records no change for it: the next request places the item before its own turn. Its response's effort record (`responsesEffortControls`) holds no change either, so this holds after a restart too.
+- Tool call arguments padded past OpenAI's length limit with JSON whitespace no longer fail requests ([#22945](https://github.com/can1357/oh-my-pi/pull/22945))
 
 ## [19.9.0] - 2026-12-29
 
@@ -2072,195 +2114,4 @@
 - Fixed Anthropic OAuth requests omitting the tool-array cache breakpoint, so tool definitions are now cached across session rewrites and sibling subagents ([#11660](https://github.com/can1357/oh-my-pi/pull/11660) by [@camjac251](https://github.com/camjac251)).
 - Fixed Amazon Bedrock OpenAI models rejecting image-bearing tool results by sending each image as a sibling user content block ([#11681](https://github.com/can1357/oh-my-pi/issues/11681)).
 
-## [18.1.17] - 2026-09-10
-
-### Fixed
-
-- Fixed transient Python HTTP/2 stream resets and HTTP/1.1 chunked response interruptions being treated as terminal errors when forwarded by a proxy ([#11160](https://github.com/can1357/oh-my-pi/pull/11160) by [@cyriusweng](https://github.com/cyriusweng)).
-- Ollama cache hits now populate cached-token usage: `prompt_eval_cached_count` from the `/api/chat` done chunk maps to `cacheRead`, with `input` reduced to the uncached portion, so status-line `cache_turn`/`cache_hit` segments and cache-prefix audits report real hit rates instead of false misses.
-- Fixed requests that run across a price change being costed at the newer rate; peak/off-peak estimates now use the rate in effect when the request started.
-- Fixed GitHub Copilot Business seats getting HTTP 403 on every model while the same token succeeds with a Chat client identity: chat and model-policy requests now identify as `copilot-chat`, denied requests retry once as the Copilot CLI (`copilot-developer-cli`), and `COPILOT_INTEGRATION_ID` pins the `Copilot-Integration-Id` header up front; model discovery keeps the CLI identity and the 403 message names the identity and the remedies ([#11372](https://github.com/can1357/oh-my-pi/issues/11372)).
-
-## [18.1.16] - 2026-09-09
-
-### Fixed
-
-- Anthropic `credits_required` responses now rotate to another account instead of retrying the same one: the entitlement wall is a quota outcome, so a session no longer repeats the request against an account that cannot serve the model ([#11333](https://github.com/can1357/oh-my-pi/pull/11333) by [@AshishKumar4](https://github.com/AshishKumar4)).
-- Codex SSE streams that end without a terminal completion event now retry when replay-safe and remain transient errors when partial output prevents replay ([#11349](https://github.com/can1357/oh-my-pi/issues/11349)).
-- Anthropic subscription usage now falls back to the canonical `api.anthropic.com` OAuth usage endpoint when a custom provider `baseUrl` does not serve it, instead of leaving the report to rate-limit headers — those carry the model-scoped weekly window only on responses for that model family, so `/usage` could report a scoped window far below its real utilization.
-
-## [18.1.15] - 2026-09-08
-
-### Fixed
-
-- GitHub Copilot sign-in keeps the GitHub-owned Copilot CLI OAuth app on Enterprise domains: private instances run their own OAuth registry and reject the github.com-registered OpenCode client, which is now used only for public github.com sign-ins ([#11285](https://github.com/can1357/oh-my-pi/pull/11285) by [@H4vC](https://github.com/H4vC))
-- GitHub Copilot sign-in uses the minimal-grant OpenCode OAuth app again (`read:user` only): GitHub renders each app's existing per-user grant on the consent page, so Enterprise organizations that block the Copilot CLI app's broad historic grant can log in as on 18.1.4. API request identity still mimics the Copilot CLI, and tokens minted by either app keep working ([#11280](https://github.com/can1357/oh-my-pi/pull/11280) by [@H4vC](https://github.com/H4vC)).
-- GitHub Copilot plan/model-policy 403s no longer count as credential failures for credential-lifetime decisions: the token is valid, so stored credentials are preserved instead of wiped ([#11280](https://github.com/can1357/oh-my-pi/pull/11280) by [@H4vC](https://github.com/H4vC)).
-- Fixed custom `google-generative-ai` providers failing mid-turn model fallback when Gemini 3 tool calls are replayed without their original thought signature ([#11270](https://github.com/can1357/oh-my-pi/issues/11270)).
-- Fixed Linux `zcode://` (Z.AI coding-plan) OAuth sign-in hanging at the paste prompt after a successful browser authorization: native scheme registration now runs `update-desktop-database`, so `xdg-desktop-portal-gtk` resolves the handler on the first attempt instead of reporting "No Apps available" and no longer routes the callback to a stale transaction directory ([#11279](https://github.com/can1357/oh-my-pi/issues/11279)).
-
-## [18.1.14] - 2026-09-07
-
-### Fixed
-
-- Fixed reasoning-off requests (e.g. GitHub Copilot `gpt-6-astra`) surfacing `400 Unsupported value: 'none' … Supported values are: …` instead of retrying at the lowest allowed effort: the reasoning-effort fallback now recognizes `Supported values` phrasing ([#11128](https://github.com/can1357/oh-my-pi/pull/11128) by [@H4vC](https://github.com/H4vC)).
-- Fixed Cursor GPT off-tier requests sending raw `-none` sibling ids (e.g. `gpt-5.6-sol-none-fast`), which the Run endpoint rejects; they now normalize to the base model id with no reasoning parameter, matching every other effort tier ([#11128](https://github.com/can1357/oh-my-pi/pull/11128) by [@H4vC](https://github.com/H4vC)).
-
-## [18.1.12] - 2026-09-06
-
-### Added
-
-- Added Muse Code subscription sign-in, credential refresh, inference, and quota reporting in `/usage`, with durable rate-limit backoff so quota refresh recovers instead of repeatedly retrying.
-
-### Fixed
-
-- Fixed Codex compaction timeouts triggering prolonged retries instead of advancing to the next compaction method.
-
-## [18.1.11] - 2026-09-05
-
-### Fixed
-
-- Fixed OpenCode Go usage polls (`GET /zen/go/v1/usage`) missing `x-opencode-session` and omp's `User-Agent`: background polls now attribute with the stable install id so the requests OpenCode flags as `Bun fetch` carry the required session header.
-- GitHub Copilot sign-in now requests only basic profile access, restoring login for Enterprise organizations that reject repository, gist, and Codespaces permissions ([#10656](https://github.com/can1357/oh-my-pi/issues/10656)).
-
-## [18.1.9] - 2026-09-04
-
-### Added
-
-- Added recoverable native custom-scheme OAuth callbacks for macOS, Linux desktops, and Windows, with a manual fallback for unavailable or remote sessions.
-
-### Fixed
-
-- Fixed Gemini tool continuations through custom Anthropic Messages proxies and OpenAI Responses relays, preserving tool-call and result associations across multi-turn requests.
-
-## [18.1.8] - 2026-09-03
-
-### Added
-
-- Added GPT-6 Astra support for preserving prompt caching when changing the thinking level during a conversation across the OpenAI and OpenAI Codex providers.
-
-### Changed
-
-- Updated OpenAI Codex requests to improve routing by communicating the selected model and service tier across Responses, WebSocket, and remote-compaction requests.
-
-## [18.1.7] - 2026-09-03
-
-### Fixed
-
-- Fixed DeepSeek-family Responses replay (e.g. opencode-go) rejecting a resumed thinking-mode turn with `400 The reasoning_text in the thinking mode must be passed back to the API` when compaction dropped the turn's reasoning; a non-empty placeholder is now synthesized instead of an empty `reasoning_text` ([#10690](https://github.com/can1357/oh-my-pi/issues/10690)).
-- Fixed pi-native streams treating a connection that closed before its terminal event as a successful empty response; incomplete streams and namespaced gateway 5xx failures now remain retryable.
-
-## [18.1.6] - 2026-09-03
-
-### Breaking Changes
-
-- Renamed `claudeCodeSessionId` to `sessionId` in `AnthropicClientOptionsArgs`.
-- Renamed `openAISessionId` to `sessionId` in `OpenAIRequestSetupOptions`.
-
-### Added
-
-- Added Amazon Bedrock `requestMetadata` support for cost and usage attribution in AWS invocation logs.
-
-### Changed
-
-- Codex GPT-5.6 requests now use full Responses by default, enabling independent tool calls to run in parallel; provider-native compaction continues to use catalog-selected Responses Lite.
-- Inference requests now identify as omp by default while preserving explicit provider and OAuth User-Agent fingerprints. Amazon Bedrock requests use an `omp/<version>` User-Agent by default and honor configured `User-Agent` overrides.
-
-### Fixed
-
-- Fixed Antigravity usage reporting to match the official client's five-hour and weekly quota buckets.
-- Anthropic and OpenRouter credit-exhaustion errors now automatically switch to a sibling account instead of stopping the turn with a retry hint.
-- Fixed OpenCode Go and Zen requests by including the required stable per-conversation session identification.
-- Improved Anthropic prompt caching so explicit cache breakpoints preserve reusable tools and system prompts when the message tail changes.
-- Anthropic and OpenRouter 402 credit-exhaustion errors ("would exceed your available credits", "Insufficient credits") now switch to a sibling account instead of stopping the turn with a retry hint.
-
-## [18.1.5] - 2026-09-03
-
-### Added
-
-- Added `/login abliteration` with API key validation against `/v1/models`, supporting the `ABLITERATION_API_KEY` and `ABLIT_KEY` environment variables.
-
-### Changed
-
-- Modernized provider authentication and token refresh across the catalog, with shared support for API-key, authorization-code, and device-code sign-in flows and clearer sign-in progress messages for OpenRouter, Kimi, and xAI.
-
-### Fixed
-
-- GitHub Copilot now uses the official Copilot CLI identity and OAuth application for requests and new sign-ins, restoring access to client-gated models while preserving existing credentials.
-- GitHub Copilot now reports `model_not_supported` responses immediately instead of repeatedly retrying unsupported models.
-- Improved account recovery after Google rate limits are lifted earlier than the reported reset time.
-- Fixed unmetered autocomplete models being reported as exhausted when quota is limited.
-- Fixed Gemini 3 cross-model sessions in Cloud Code Assist when replaying tool calls without a thought signature.
-- Fixed Cursor models behind an authentication gateway incorrectly retrying valid client-declared tool calls.
-- Fixed reasoning from models that prefill `<think>` (including DeepSeek-R1 and hosted Qwen3-Thinking) being shown in the response instead of as a separate thinking block.
-
-## [18.1.3] - 2026-09-02
-
-### Fixed
-
-- Fixed Gemini 3 sessions on Antigravity/Cloud Code Assist and Vertex AI getting permanently stuck on `400 INVALID_ARGUMENT` after a turn with parallel tool calls ([#9638](https://github.com/can1357/oh-my-pi/issues/9638)).
-- Preserved Anthropic thinking now survives side requests, tool-description drift, turn-scoped reminders, and recoverable prefix mismatches without corrupting the conversation prefix.
-- Fixed Anthropic-compatible endpoints backed by Amazon Bedrock permanently rejecting a session once an unsigned thinking block entered its history. The transport now recognizes Bedrock's `ValidationException … thinking.signature: Field required` as the same unsigned-thinking rejection it already heals for other signing proxies, so it demotes the unsigned block to text, retries once, and remembers the endpoint for the rest of the session instead of failing every turn and walking the model fallback chain.
-- Fixed the DeepSeek DSML markup healer leaking orphan `</｜DSML｜parameter>`/`</｜DSML｜invoke>` close tags into visible text, which poisoned long-session history and reinforced the model's XML-protocol mimicry until tool calls stopped dispatching ([#10556](https://github.com/can1357/oh-my-pi/issues/10556)).
-- Fixed repeated parallel tool-call batches bypassing the configured loop guard.
-- Fixed Cursor tool-schema composition failures by projecting unsupported keywords only for confirmed Fable models; Grok and other Cursor models retain canonical schemas.
-- Fixed API-key account rotation to honor provider-reported quota reset windows, including overlapping exhausted windows ([#10325](https://github.com/can1357/oh-my-pi/pull/10325) by [@usr-bin-roygbiv](https://github.com/usr-bin-roygbiv)).
-
-## [18.1.2] - 2026-09-01
-
-### Added
-
-- Added thinking controls for Amazon Bedrock models.
-- Added dynamic mid-conversation updates for Anthropic system prompts, tools, and reasoning effort.
-- Added deferred tool loading and prompt caching for Anthropic models.
-- Added configurable handling for invalid Anthropic thinking blocks through `anthropicPrefixMismatchBehavior`.
-
-### Fixed
-
-- Fixed compatibility issues with Anthropic thinking and prompt-cache breakpoints across deployments, preserving valid reasoning context while preventing invalid-signature errors.
-- Fixed incorrect operating-system information reported in request headers on non-Linux systems.
-- Fixed Google Antigravity quota handling so requests rotate to another account with available usage instead of unnecessarily switching models.
-- Fixed Anthropic authentication for newer models by updating the Claude Code request fingerprint.
-
-## [18.1.0] - 2026-09-01
-
-### Added
-
-- Added an optional `completeSimple` callback that observes every result, including results from internal thinking-loop retries.
-- Added compatibility options for Anthropic-compatible proxies that reject `context_management` and OpenAI Responses proxies that provide incomplete reasoning-summary streams.
-- Added ClinePass API-key authentication via the official `CLINE_API_KEY` environment variable, with account validation, actionable subscription and quota errors, support for eligible ClinePass model rosters, and rolling quota-window reporting in `omp usage`.
-- Added Devin router-model support, including assignment of the concrete model before each request, routed-model metadata, credit usage reporting, and plan, quota-window, and account details through `omp usage`.
-
-### Changed
-
-- Provider behavior is now driven by each model's resolved compatibility, identity, thinking, and behavior policies rather than model-name matching, improving support for model-specific request formatting, vision, reasoning, routing, pricing, and quota handling.
-- Devin integrations now use the current released CLI identity and support parallel tool calls when the model declares that capability.
-
-### Fixed
-
-- Fixed OpenAI remote-compaction replay for persisted sessions, allowing sessions with previously stored compaction items to resume successfully.
-- Fixed Cursor Fable requests failing when advertised tools used JSON Schema composition keywords.
-- Fixed Z.AI (GLM Coding Plan) browser sign-in by using the registered CLI callback address.
-- Fixed OpenAI Codex/Responses tool results being lost when composite call identifiers could not be paired with the corresponding assistant call.
-- Fixed native OpenAI Responses history replay becoming stuck on malformed or truncated function-call arguments; invalid history items are now discarded so the session can recover.
-
-## [18.0.11] - 2026-08-29
-
-### Fixed
-
-- Fixed automatic session retries for Anthropic-compatible streams that end prematurely without a completion signal.
-- Fixed Gemini 3.x tool-call continuations through OpenAI-compatible endpoints.
-- Fixed credential fallback for HTTP 402 payment-required and deactivated-workspace responses, preventing them from being misclassified as quota exhaustion.
-- Fixed Perplexity email sign-in for accounts protected by authenticator-based two-factor authentication.
-- Fixed Qianfan API-key login validation for keys that cannot access the validation model.
-- Fixed Z.AI browser sign-in to report an occupied callback port before opening the browser.
-
-## [18.0.9] - 2026-08-28
-
-### Fixed
-
-- Improved OAuth sign-in flows, including a fallback message when the browser cannot automatically close the OAuth success tab.
-- Fixed Cloudflare AI Gateway onboarding and routing so gateway account and endpoint configuration is preserved correctly while gateway credentials are not sent as upstream OpenAI authorization headers.
-- Fixed Codex OAuth quota handling so chat and Spark usage remain independent, legacy shared quota limits continue to work, and incomplete usage reports are not incorrectly treated as unlimited.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@b07ddb6ca524](https://github.com/can1357/oh-my-pi/blob/b07ddb6ca52430f54152e66b4212a3b8d524171b/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@7d740bacac68](https://github.com/cybermonklabs/oh-my-pi/blob/7d740bacac68220d57241807fb63c1ec92f223f4/packages/ai/CHANGELOG.md).

@@ -1,6 +1,7 @@
 import {
 	type Agent,
 	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
 	ASIDE_MESSAGE_DISCARD,
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
@@ -34,6 +35,11 @@ export interface IrcPendingSnapshot {
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Settle, as delivered, the receipt each record carries: call it once the records are in the transcript. */
+export function commitRecordReceipts(records: readonly AgentMessage[]): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 }
 
 /** Discard each record's delivery receipt when the record will never reach the transcript. */
@@ -107,9 +113,14 @@ export class IrcBridge {
 		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
 	}
 
+	/** Whether a wake is parked for a turn of its own after the run or contract that parked it. */
+	hasDeferredWakes(): boolean {
+		return this.#deferredWakes.length > 0;
+	}
+
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
-		return this.hasWakeable() || this.#deferredWakes.length > 0;
+		return this.hasWakeable() || this.hasDeferredWakes();
 	}
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
@@ -243,12 +254,17 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Takes matching records, with their companions, out of every queue a tagged input can wait in. */
+	/** Takes matching records, with their companions, out of the queues a tagged input can wait in, except
+	 *  {@link withdrawIdleWakes}'s. */
 	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
 		const removed = takeQueuedGroups(this.#asides, matches);
 		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
-		removed.push(...takeQueuedGroups(this.#idleWakes, matches));
 		return removed;
+	}
+
+	/** Takes matching records out of the wakes held for the idle delivery window. */
+	withdrawIdleWakes(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		return takeQueuedGroups(this.#idleWakes, matches);
 	}
 
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
@@ -373,11 +389,17 @@ export class IrcBridge {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 	}
 
-	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
-	flushPending(): void {
+	/**
+	 * Persists queued IRC records that missed their step-boundary injection, idle wakes included. `keep` takes, in
+	 * order, each record it answers true for: a disposing session's completed background results, which it writes
+	 * itself so their receipts settle.
+	 */
+	flushPending(keep?: (record: AgentMessage) => boolean): void {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
+			if (keep?.(record)) continue;
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 }

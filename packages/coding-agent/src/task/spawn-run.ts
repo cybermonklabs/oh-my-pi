@@ -24,6 +24,8 @@ export interface SpawnLaunchTiming {
 export interface SpawnPermit {
 	acquire(signal: AbortSignal): Promise<void>;
 	release(): void;
+	/** Permits free now; without it a run is never known to wait for one. */
+	available?(): number;
 }
 
 /** Everything the run body needs from its `SpawnRun`. */
@@ -56,6 +58,7 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	#waitingForSlot: boolean;
 	readonly #retire: (() => Promise<void>) | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
@@ -66,6 +69,11 @@ export class SpawnRun {
 	readonly started: Promise<SpawnLaunchTiming>;
 	/** The run's payload; rejects only when `started` does. */
 	readonly result: Promise<AgentToolResult<TaskToolDetails>>;
+
+	/** Whether the run waits for a permit: none was free when it asked, and it neither got one nor stopped asking since. */
+	get waitingForSlot(): boolean {
+		return this.#waitingForSlot;
+	}
 
 	/**
 	 * Acquire a permit, then run `body` and release the permit when it settles.
@@ -79,9 +87,17 @@ export class SpawnRun {
 	) {
 		this.#retire = retire;
 		const invokedAt = Date.now();
-		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
+		this.#waitingForSlot = (permit.available?.() ?? 1) <= 0;
+		this.started = permit
+			.acquire(this.#controller.signal)
+			.finally(() => {
+				this.#waitingForSlot = false;
+			})
+			.then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		this.result = this.started.then(async timing => {
 			try {
+				// A run discarded between its slot and its body does no work: the body would set up a subagent only to stop.
+				if (this.#discarded) throw this.#controller.signal.reason;
 				return await body({
 					signal: this.#controller.signal,
 					timing,

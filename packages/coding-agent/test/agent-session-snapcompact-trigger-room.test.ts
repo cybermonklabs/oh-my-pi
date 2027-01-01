@@ -173,7 +173,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(low).toBeLessThan(payloadCap(OPUS));
 	});
 
-	it("lets a large trigger plan past the default 3 MB of frames on the official endpoint", async () => {
+	it("lets a large trigger plan past the default frame byte budget on the official endpoint", async () => {
 		// A proxy keeps the default byte cap (agent-session-snapcompact-budget); the official endpoint does not.
 		const frames = (await planFrames(OPUS, { "compaction.thresholdTokens": 600_000 })).frames;
 		const shape = snapcompact.resolveShape(OPUS);

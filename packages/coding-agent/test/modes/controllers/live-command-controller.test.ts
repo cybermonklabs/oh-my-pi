@@ -174,6 +174,15 @@ describe("LiveCommandController", () => {
 		expect(ends).toEqual([undefined]);
 	});
 
+	it("asks for and reports no voice in an extension session on OpenAI's API", async () => {
+		const { ctx } = createContext({ "live.provider": "openai" });
+		const { controller, created } = stubbed(ctx, () => ({ sdpAnswer: "v=0 answer" }));
+		const live = await controller.startRemote({ sdpOffer: "v=0 offer", voice: "cove" });
+		expect(created[0]?.voice).toBeUndefined();
+		expect(live.voice).toBeUndefined();
+		await live.stop();
+	});
+
 	it("lets exactly one of two starts queued behind a closing session win", async () => {
 		const { ctx } = createContext();
 		const cleanup = Promise.withResolvers<void>();

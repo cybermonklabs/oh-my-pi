@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type CompactionSettings, compact, type SummaryOptions } from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
 import { makePreparation, sonnet, textReply } from "./helpers/tagent2";
@@ -74,6 +75,18 @@ describe("compaction short summary isolation", () => {
 		["truncated", () => textReply("I fixed the thing and", "length")],
 	])("a %s short summary keeps the full summary and omits shortSummary", async (_name, reply) => {
 		await expectKeepsFullSummaryOnly({ completeImpl: completeWith(reply) });
+	});
+
+	test("a limit on the provider's time that ends the short summary keeps the full summary", async () => {
+		const controller = new AbortController();
+		const limit = new AIError.StreamTimeoutError("No model provider answered");
+		const completeImpl = completeWith(() => {
+			controller.abort(limit);
+			throw limit;
+		});
+		const result = await run({ completeImpl }, undefined, controller.signal);
+		expect(result.summary.startsWith(FULL_SUMMARY)).toBe(true);
+		expect("shortSummary" in result).toBe(false);
 	});
 
 	test("an aborted short-summary response cancels the compaction", async () => {

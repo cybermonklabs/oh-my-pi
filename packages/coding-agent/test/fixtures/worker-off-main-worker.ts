@@ -11,6 +11,7 @@ import { Agent, type AgentMessage, type AsideBoundary, type AsideMessage } from 
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Shell } from "@oh-my-pi/pi-natives";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { executeCancel } from "../../src/async/job-control";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { getFileChangePrivacyAsync } from "../../src/exec/file-change-privacy";
@@ -84,6 +85,10 @@ type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Pr
 /** The executor's wake-turn observer on this worker's session, once `armWakeMonitor` attached it. */
 let wakeObserver: WakeObserver | undefined;
 let meterTimer: Timer | undefined;
+/** Reached by a format step once `holdArtifact` holds this session's artifact allocation. */
+const artifactReached = Promise.withResolvers<void>();
+/** Ends the hold `holdArtifact` put on this session's artifact allocation. */
+const artifactRelease = Promise.withResolvers<void>();
 let meterLast = 0;
 let meterLongest = 0;
 
@@ -259,6 +264,60 @@ const probe: OffMainProbe = async (op, ...args) => {
 		case "dispose":
 			await current().dispose();
 			return true;
+		// Dispose this worker's session and return the job results it wrote to the transcript while this probe's
+		// subscription was live, that is before the dispose detached. args[0] "sigterm": the process is ending.
+		case "disposeKeeping": {
+			const kept: unknown[] = [];
+			const unsubscribe = current().subscribe(event => {
+				if (event.type !== "message_end") return;
+				const { message } = event;
+				if (message.role === "custom" && message.customType === "async-result") kept.push(message.content);
+			});
+			try {
+				await current().dispose(args[0] === "sigterm" ? { reason: postmortem.Reason.SIGTERM } : {});
+			} finally {
+				unsubscribe();
+			}
+			return kept;
+		}
+		// Begin this worker's session's dispose and run no full dispose after it, as a teardown that throws after
+		// `beginDispose` leaves it; return the job results written to the transcript within args[0] ms.
+		case "beginDisposeKeeping": {
+			const kept: unknown[] = [];
+			const written = Promise.withResolvers<void>();
+			const unsubscribe = current().subscribe(event => {
+				if (event.type !== "message_end") return;
+				const { message } = event;
+				if (message.role !== "custom" || message.customType !== "async-result") return;
+				kept.push(message.content);
+				written.resolve();
+			});
+			try {
+				current().beginDispose();
+				await Promise.race([written.promise, Bun.sleep(Number(args[0]))]);
+			} finally {
+				unsubscribe();
+			}
+			return kept;
+		}
+		// Hold this session's artifact allocation, the format step of a result too long to carry inline, until
+		// `releaseArtifact`; `artifactHeld` returns once a format step reached it.
+		case "holdArtifact": {
+			const manager = current().sessionManager;
+			const allocate = manager.allocateArtifactPath.bind(manager);
+			manager.allocateArtifactPath = async (...params) => {
+				artifactReached.resolve();
+				await artifactRelease.promise;
+				return allocate(...params);
+			};
+			return true;
+		}
+		case "artifactHeld":
+			await artifactReached.promise;
+			return true;
+		case "releaseArtifact":
+			artifactRelease.resolve();
+			return true;
 		case "openNotify": {
 			const send = current().openAsyncNotify({
 				id: String(args[0]),
@@ -378,6 +437,16 @@ const probe: OffMainProbe = async (op, ...args) => {
 		case "wakeTurnStart": {
 			if (!wakeObserver) throw new Error("arm the wake monitor first");
 			return wakeObserver([ircMessage(String(args[0]))]) !== undefined;
+		}
+		// The native job limit a shell run of this worker's agent gets from main's free slots: `undefined` is none.
+		case "shellLimit": {
+			if (!mainManager) throw new Error("open the worker session first");
+			const admission = await shellJobController(mainManager).admit();
+			try {
+				return { unlimited: admission.jobLimit === undefined, slots: admission.jobLimit ?? null };
+			} finally {
+				admission.release();
+			}
 		}
 		// A shell run of this worker's agent whose command args[0] leaves a background job: the run's admit, the job's
 		// publish and its end go to main's job manager. Returns the job's id.

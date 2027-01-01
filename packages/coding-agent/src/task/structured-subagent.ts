@@ -1284,7 +1284,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				// Retained rather than cleaned up now: the caller (e.g. an async
 				// job body) owns disposing it once the retained handle is no
 				// longer needed, instead of it leaking for the process lifetime.
-				request.onArtifactsRetained(temporaryHolds.releaseResult);
+				// A deferred cleanup (an isolated agent's release, say) may still
+				// write the artifacts: the disposal waits for it, as above.
+				const releaseResult = temporaryHolds.releaseResult;
+				const pending = deferredCleanup;
+				request.onArtifactsRetained(pending ? () => pending.then(releaseResult, releaseResult) : releaseResult);
 			}
 		}
 	}

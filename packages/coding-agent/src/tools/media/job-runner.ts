@@ -102,7 +102,7 @@ export async function runHostedJob(
 	mode: "run" | "submit" = "run",
 ): Promise<MediaJob> {
 	throwIfAborted(signal);
-	const submitted = client.submit(model, input);
+	const submitted = client.submit(model, input, signal);
 	try {
 		const job = await untilAborted(signal, submitted);
 		return mode === "submit" ? job : await client.wait(job, signal);

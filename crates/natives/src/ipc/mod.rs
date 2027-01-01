@@ -715,8 +715,8 @@ mod tests {
 		impl Accept for Attempts {
 			type Peer = u8;
 
-			async fn accept(&mut self) -> io::Result<Self::Peer> {
-				self.0.next().expect("no further accept needed")
+			fn accept(&mut self) -> impl Future<Output = io::Result<Self::Peer>> + Send {
+				std::future::ready(self.0.next().expect("no further accept needed"))
 			}
 		}
 

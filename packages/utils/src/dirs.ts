@@ -2,7 +2,10 @@
  * Centralized path helpers for omp config directories.
  *
  * Uses PI_CONFIG_DIR (default ".omp") for the config root and
- * PI_CODING_AGENT_DIR to override the agent directory.
+ * PI_CODING_AGENT_DIR to override the agent directory. OMP_CONFIG_ROOT, an
+ * absolute path, replaces the home-relative config root on every OS, and
+ * OMP_DOWNLOAD_ROOT names a second config root that holds only the
+ * version-fixed downloads (see getConfigRootOverride and downloadSubdir).
  *
  * On Linux, if XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME environment
  * variables are set, paths are redirected to XDG-compliant locations under
@@ -15,10 +18,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
+import { __resetNativesDirForTests, getNativesDir } from "@oh-my-pi/pi-natives/natives-dir";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
-import { isBunTestRuntime } from "./test-runtime";
+import { isPidAlive } from "./pid";
+import { bunTestRunnerId, isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
 export const APP_NAME: string = "omp";
@@ -137,9 +142,30 @@ function readProfileFromEnvSafe(): string | undefined {
 	}
 }
 
-/** Profile-independent config root (~/.omp), shared by every omp profile. */
+/**
+ * `OMP_CONFIG_ROOT` from `env`: an absolute path that replaces `~/<PI_CONFIG_DIR>` as the
+ * config root, so every profile, the default agent directory, and all state, data and
+ * caches move under it. `~` is expanded; a relative or empty value is ignored.
+ */
+export function getConfigRootOverride(env: Record<string, string | undefined> = process.env): string | undefined {
+	return resolveAbsoluteDir(env.OMP_CONFIG_ROOT);
+}
+
+/** Profile-independent config root (~/.omp, or `OMP_CONFIG_ROOT`), shared by every omp profile. */
 export function getBaseConfigRoot(): string {
-	return path.join(os.homedir(), getConfigDirName());
+	return getConfigRootOverride() ?? path.join(os.homedir(), getConfigDirName());
+}
+
+/**
+ * `OMP_DOWNLOAD_ROOT`: a config root (laid out as `~/.omp` is) that holds omp's
+ * version-fixed downloads in place of the config root, so several config roots can
+ * share one copy. Only downloads whose bytes are fixed by their version live there: the
+ * Chromium build, the native addon and its grammars, the FastEmbed models and runtime, and
+ * the tiny models with their runtimes. `~` is expanded; a relative or empty value is ignored.
+ */
+function downloadSubdir(...subdir: string[]): string | undefined {
+	const root = resolveAbsoluteDir(process.env.OMP_DOWNLOAD_ROOT);
+	return root === undefined ? undefined : path.join(root, ...subdir);
 }
 
 function getProfileConfigRoot(profile: string | undefined): string {
@@ -710,6 +736,7 @@ export function __resetProfileSnapshotForTests(): void {
 export function __resetDirsFromEnvForTests(): void {
 	activeProfile = readProfileFromEnvSafe();
 	__resetProfileSnapshotForTests();
+	__resetNativesDirForTests();
 	refreshDirsFromEnv();
 }
 
@@ -875,6 +902,381 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
 }
 
 /**
+ * The roots holding the plugin state (plugins directory, marketplaces registry) that omp uses
+ * with the environment this process started with: the home config root, `$XDG_DATA_HOME/omp`
+ * when set, and under each the directory of the profile active at startup, where the resolver
+ * keeps that profile's state. Filled in Bun's test runner only, when this module loads and again
+ * once `env.ts` has applied OMP's `.env` files ({@link captureDeveloperPluginStateRoots}), so a home
+ * or XDG directory a test makes for itself is not taken for the developer's.
+ */
+const DEVELOPER_PLUGIN_STATE_ROOTS: string[] = [];
+
+/**
+ * The variables that place plugin state: the home, the config dir name, the XDG data home, the
+ * profile, the agent dir, which holds one of OMP's `.env` files, and the temp dir names.
+ */
+const STARTUP_ENV_KEYS = [
+	"HOME",
+	"PI_CONFIG_DIR",
+	"XDG_DATA_HOME",
+	...PROFILE_ENV_KEYS,
+	"PI_CODING_AGENT_DIR",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+] as const;
+type StartupEnv = Partial<Record<(typeof STARTUP_ENV_KEYS)[number], string>>;
+/** The variables of {@link STARTUP_ENV_KEYS} that OMP's `.env` files may set. */
+const PLUGIN_STATE_ENV_KEYS = ["PI_CONFIG_DIR", "XDG_DATA_HOME"] as const;
+
+/**
+ * {@link STARTUP_ENV_KEYS} as `process.env` held them when this module loaded, with the home as the
+ * resolver took it ({@link RESOLVER_HOME}): the closest view of the start environment where the
+ * platform keeps no copy of it.
+ */
+const LOAD_ENV: StartupEnv = {
+	HOME: RESOLVER_HOME,
+	PI_CONFIG_DIR: process.env.PI_CONFIG_DIR,
+	XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+	OMP_PROFILE: process.env.OMP_PROFILE,
+	PI_PROFILE: process.env.PI_PROFILE,
+	PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+};
+
+/**
+ * {@link STARTUP_ENV_KEYS} as this process started with them, and whether they come from the
+ * environment block the kernel gave the process at exec. On Linux they do: `/proc/self/environ`,
+ * which no change to `process.env` reaches, also one a test makes before it first loads this
+ * module, and which every thread of the process reads alike; where a name occurs twice, the first
+ * value, as `getenv` reads it. Elsewhere, or when that file cannot be read, {@link LOAD_ENV}.
+ */
+function readStartupEnv(): { env: StartupEnv; exec: boolean } {
+	if (process.platform !== "linux") return { env: LOAD_ENV, exec: false };
+	let block: string;
+	try {
+		block = fs.readFileSync("/proc/self/environ", "utf8");
+	} catch {
+		return { env: LOAD_ENV, exec: false };
+	}
+	const env: StartupEnv = {};
+	for (const entry of block.split("\0")) {
+		const separator = entry.indexOf("=");
+		const key = STARTUP_ENV_KEYS.find(name => name === entry.slice(0, separator));
+		if (separator > 0 && key !== undefined) env[key] ??= entry.slice(separator + 1);
+	}
+	return { env, exec: true };
+}
+let startupEnv: { env: StartupEnv; exec: boolean } | undefined;
+
+/** The start environment ({@link readStartupEnv}), read the first time a test process needs it. */
+function getStartupEnv(): { env: StartupEnv; exec: boolean } {
+	startupEnv ??= readStartupEnv();
+	return startupEnv;
+}
+
+/** The profile `env` selects, as the resolver reads it; undefined for the default or an invalid name. */
+function startupProfile(env: StartupEnv): string | undefined {
+	try {
+		return resolveProfileEnv(env.OMP_PROFILE, env.PI_PROFILE);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * OMP's own `.env` files that `env.ts` reads for the environment `env`, in the order it applies
+ * them: the agent dir's, the config root's, the home's. The profile's config root and agent dir as
+ * the resolver derives them, or in the default profile an agent dir `PI_CODING_AGENT_DIR` names.
+ */
+function ompEnvFilePaths(env: StartupEnv): string[] {
+	const home = env.HOME || RESOLVER_HOME;
+	const baseRoot = path.join(home, env.PI_CONFIG_DIR || CONFIG_DIR_NAME);
+	const profile = startupProfile(env);
+	const configRoot = profile ? path.join(baseRoot, "profiles", profile) : baseRoot;
+	const agentDir =
+		!profile && env.PI_CODING_AGENT_DIR ? path.resolve(env.PI_CODING_AGENT_DIR) : path.join(configRoot, "agent");
+	return [path.join(agentDir, ".env"), path.join(configRoot, ".env"), path.join(home, ".env")];
+}
+
+/**
+ * @internal Startup seam for `env.ts`, which calls it with OMP's `.env` files right after applying
+ * them, in the order it applies them, and with its parser for such a file: an `XDG_DATA_HOME` or
+ * `PI_CONFIG_DIR` set there moves the developer's plugin state. This adds to
+ * {@link DEVELOPER_PLUGIN_STATE_ROOTS} the roots of the environment this process started with
+ * ({@link readStartupEnv}), with each of those two keys it lacks taken from the first file that
+ * sets it, as `env.ts` would apply the files to that environment. It does so for `envFiles`, the
+ * files of the profile and home the resolver uses, and again for the files of the start
+ * environment's profile and home ({@link ompEnvFilePaths}), read with `readEnvFile`: a test that
+ * selects another profile or home before it first loads pi-utils has `env.ts` read that one's
+ * files, not the developer's. The profile comes from the start environment alone, as `env.ts`
+ * picks the profile before it reads the files. It reads neither the live environment nor the
+ * resolver built from it: a value set after startup, such as an XDG data root a test selects, is
+ * the test's, not the developer's. Does nothing outside Bun's test runner, the only process that
+ * reads those roots.
+ */
+export function captureDeveloperPluginStateRoots(
+	envFiles: readonly Readonly<Record<string, string>>[] = [],
+	readEnvFile?: (file: string) => Readonly<Record<string, string>>,
+): void {
+	if (!isBunTestRunner()) return;
+	const startup = getStartupEnv().env;
+	addDeveloperPluginStateRoots(startup, envFiles);
+	if (readEnvFile) addDeveloperPluginStateRoots(startup, ompEnvFilePaths(startup).map(readEnvFile));
+}
+
+/** Adds the roots of `startup` with the keys it lacks from `envFiles` (see captureDeveloperPluginStateRoots). */
+function addDeveloperPluginStateRoots(
+	startup: StartupEnv,
+	envFiles: readonly Readonly<Record<string, string>>[],
+): void {
+	const env: StartupEnv = { ...startup };
+	for (const file of envFiles) {
+		for (const key of PLUGIN_STATE_ENV_KEYS) env[key] ||= file[key];
+	}
+	const roots = [path.join(env.HOME || RESOLVER_HOME, env.PI_CONFIG_DIR || CONFIG_DIR_NAME)];
+	if (env.XDG_DATA_HOME) roots.push(path.join(env.XDG_DATA_HOME, APP_NAME));
+	const profile = startupProfile(env);
+	if (profile) roots.push(...roots.map(root => path.join(root, "profiles", profile)));
+	for (const root of roots) {
+		if (!DEVELOPER_PLUGIN_STATE_ROOTS.includes(root)) DEVELOPER_PLUGIN_STATE_ROOTS.push(root);
+	}
+}
+captureDeveloperPluginStateRoots();
+
+const TEST_PLUGIN_STATE_DIR_PREFIX = "omp-test-plugins-";
+/**
+ * The name form {@link testPluginStatePath} gives a process's directory:
+ * `<prefix><pid>-<pidns>-<instance>`, with the pid as `process.pid` prints it, the pid namespace as
+ * {@link getPidNamespace} gives it, and the instance as {@link testPluginStateInstance} gives it:
+ * a process start time in clock ticks, or a version 4 UUID.
+ */
+const TEST_PLUGIN_STATE_DIR_NAME = new RegExp(
+	`^${TEST_PLUGIN_STATE_DIR_PREFIX}([1-9]\\d*)-(0|[1-9]\\d*)-(?:\\d+|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$`,
+);
+
+/**
+ * What tells this process from an earlier one with the same pid, the same in every thread of it, so
+ * that all of them name one plugin state directory whichever thread loads this module first. On
+ * Linux, the process start time `/proc/self/stat` gives (field 22, clock ticks since boot), which
+ * each thread reads alike. Elsewhere, or when that file cannot be read, the id the runner's main
+ * thread shares with the worker threads it starts after it loaded this module ({@link
+ * bunTestRunnerId}): there, a worker started before that keeps an id, and so a directory, of its own.
+ * Read the first time a test process names its plugin state directory, never at load.
+ */
+function testPluginStateInstance(): string {
+	if (process.platform === "linux") {
+		try {
+			const stat = fs.readFileSync("/proc/self/stat", "utf8");
+			// The command name, field 2, may hold spaces and parentheses: the fields after it start
+			// after its last `)`, field 3 first.
+			const startTime = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+			if (startTime !== undefined && /^\d+$/.test(startTime)) return startTime;
+		} catch {}
+	}
+	return bunTestRunnerId() ?? crypto.randomUUID();
+}
+let pidNamespaceRead = false;
+let pidNamespace: string | undefined;
+/**
+ * This process's pid namespace: the inode number `/proc/self/ns/pid` names, or `0` on a platform
+ * without pid namespaces. A pid names a process only inside its namespace, and a test process in a
+ * container or under `unshare --pid` can share this temp dir with pids this process cannot see.
+ * Undefined on Linux when `/proc/self/ns/pid` cannot be read: the namespace is then unknown. Read
+ * the first time a test process names or cleans up plugin state directories, never at load.
+ */
+function getPidNamespace(): string | undefined {
+	if (!pidNamespaceRead) {
+		pidNamespaceRead = true;
+		try {
+			pidNamespace = /^pid:\[([1-9]\d*)\]$/.exec(fs.readlinkSync("/proc/self/ns/pid"))?.[1];
+		} catch {}
+		pidNamespace ??= process.platform === "linux" ? undefined : "0";
+	}
+	return pidNamespace;
+}
+/**
+ * The file a `bun test` process puts in its plugin state directory when it first names that
+ * directory ({@link testPluginStatePath}). The cleanup removes only a directory that holds it, so a
+ * directory that only has the name form, which another program may have made, stays.
+ */
+const TEST_PLUGIN_STATE_MARKER = ".omp-test-plugin-state";
+let testPluginStateRoot: string | undefined;
+
+/**
+ * Removes the plugin state directories of `bun test` processes that have stopped, which their
+ * names (`omp-test-plugins-<pid>-<pidns>-<instance>`) tell. A `bun test` process emits no `exit`, also
+ * after a timeout, so it cannot remove its own directory; the next test process that makes one does.
+ * The OS temp dir is shared, so only a real directory in that name form ({@link
+ * TEST_PLUGIN_STATE_DIR_NAME}) that holds the {@link TEST_PLUGIN_STATE_MARKER} file goes, and where
+ * the platform has user ids only one this user owns: another entry with the prefix, a file, a link,
+ * a directory without the marker, or another user's directory stays. A directory
+ * from another pid namespace stays too: its pid may belong to a live process this one cannot see.
+ * A later test process of that namespace removes it, and when the namespace has gone, the OS temp
+ * dir's own cleanup does. When this process cannot tell its own namespace, it removes nothing.
+ */
+function removeStoppedTestPluginStateDirs(tmpDir: string): void {
+	const namespace = getPidNamespace();
+	if (namespace === undefined) return;
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(tmpDir);
+	} catch {
+		return;
+	}
+	const uid = process.getuid?.();
+	for (const entry of entries) {
+		const match = TEST_PLUGIN_STATE_DIR_NAME.exec(entry);
+		if (!match || match[2] !== namespace) continue;
+		const pid = Number(match[1]);
+		if (pid === process.pid || isPidAlive(pid)) continue;
+		const dir = path.join(tmpDir, entry);
+		try {
+			const stat = fs.lstatSync(dir);
+			if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid)) continue;
+			if (!fs.lstatSync(path.join(dir, TEST_PLUGIN_STATE_MARKER)).isFile()) continue;
+			fs.rmSync(dir, { recursive: true, force: true });
+		} catch {}
+	}
+}
+
+/**
+ * The developer's own `subpath` (plugins directory, marketplaces registry) under each root and
+ * under each profile of a root (`<root>/profiles/<name>`), whichever profile is active. Any of
+ * them may be a link into a dotfiles checkout. Undefined when a root's profiles cannot be
+ * determined: listing `<root>/profiles` fails with anything but a missing directory.
+ */
+function developerPluginStatePaths(subpath: string): string[] | undefined {
+	const paths: string[] = [];
+	for (const root of DEVELOPER_PLUGIN_STATE_ROOTS) {
+		paths.push(path.join(root, subpath));
+		let profiles: string[];
+		try {
+			profiles = fs.readdirSync(path.join(root, "profiles"));
+		} catch (error) {
+			if (isEnoent(error) || isEnotdir(error)) continue;
+			return undefined;
+		}
+		for (const profile of profiles) paths.push(path.join(root, "profiles", profile, subpath));
+	}
+	return paths;
+}
+
+/**
+ * Whether a plugin path names the developer's plugin state (`subpath` of a root): it lies inside
+ * one of {@link DEVELOPER_PLUGIN_STATE_ROOTS} as spelled, or under another spelling its
+ * directory does (`getPluginsDir(home)` with a symlink to the home), or the path itself resolves
+ * into a root (a temp home whose `plugins` links to any profile's) or into one of the
+ * developer's own `subpath`s ({@link developerPluginStatePaths}: one that links to a plugins
+ * directory which itself links into a dotfiles checkout). The spelled check comes first because
+ * `~/.omp/plugins` may be a symlink out of the config root that is still the developer's. When
+ * the developer's profiles cannot be listed, a path outside the roots counts as theirs too.
+ */
+function isDeveloperPluginState(resolved: string, subpath: string): boolean {
+	if (DEVELOPER_PLUGIN_STATE_ROOTS.some(root => pathIsWithinLexical(root, resolved))) return true;
+	const realDir = comparablePath(path.dirname(resolved), { throughMissing: true });
+	const realPath = comparablePath(resolved, { throughMissing: true });
+	const inRoot = DEVELOPER_PLUGIN_STATE_ROOTS.some(root => {
+		const realRoot = comparablePath(root, { throughMissing: true });
+		return pathIsWithinLexical(realRoot, realDir) || pathIsWithinLexical(realRoot, realPath);
+	});
+	if (inRoot) return true;
+	const developerPaths = developerPluginStatePaths(subpath);
+	return (
+		developerPaths === undefined ||
+		developerPaths.some(developerPath =>
+			pathIsWithinLexical(comparablePath(developerPath, { throughMissing: true }), realPath),
+		)
+	);
+}
+
+/**
+ * Whether an entry of the plugins directory `dir`, or of its `node_modules`, is a link that
+ * resolves into the developer's plugin state ({@link isDeveloperPluginState}). A temp home whose
+ * `plugins/node_modules` links to the developer's would have an install or `link` replace the
+ * developer's packages, though the plugins directory itself is the temp home's. The link's own
+ * target counts too: a link to a developer file that does not exist yet resolves to the link
+ * itself, and a write through it would create the developer's file.
+ */
+function hasEntryLinkedToDeveloperPluginState(dir: string): boolean {
+	for (const parent of [dir, path.join(dir, "node_modules")]) {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(parent, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (!entry.isSymbolicLink()) continue;
+			const link = path.join(parent, entry.name);
+			if (isDeveloperPluginState(link, "plugins")) return true;
+			let target: string;
+			try {
+				target = path.resolve(parent, fs.readlinkSync(link));
+			} catch {
+				continue;
+			}
+			if (isDeveloperPluginState(target, "plugins")) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Keeps `bun test` processes out of the developer's plugin state. Plugin tests point
+ * PluginManager at a temp directory by spying on the getters below; a test body that outlives
+ * its test (a timeout) runs on after `afterEach` restored the spies, and its next install wrote
+ * the developer's `~/.omp/plugins`. So in a process Bun's test runner runs test files in
+ * ({@link isBunTestRunner}), a plugin path that names the developer's state
+ * ({@link isDeveloperPluginState}) becomes `subpath` in a directory of the process's own under
+ * the temp dir it started with ({@link ownTestPluginStatePath}).
+ * Paths under a home or XDG directory the test made itself are left as they are, unless the
+ * developer's profiles cannot be determined ({@link developerPluginStatePaths}), and so are those
+ * of a process the test spawns, which the runner does not run, marked with `PI_TEST_RUNTIME` or
+ * not: the test chooses that child's HOME, and a child that inherits it uses that home's state.
+ */
+function testPluginStatePath(resolved: string, subpath: string): string {
+	if (!isBunTestRunner() || !isDeveloperPluginState(resolved, subpath)) return resolved;
+	return ownTestPluginStatePath(subpath);
+}
+
+/**
+ * `subpath` in the plugin state directory of this `bun test` process, under the temp dir it started
+ * with ({@link testPluginStateParent}). Its name carries what tells this process from an earlier one
+ * with its pid ({@link testPluginStateInstance}), so every thread of the process names the same
+ * directory, as all of them name the developer's outside a test. The thread that names it first
+ * makes it, with the {@link TEST_PLUGIN_STATE_MARKER} file; a later test process removes it once
+ * this one has stopped ({@link removeStoppedTestPluginStateDirs}).
+ */
+function ownTestPluginStatePath(subpath: string): string {
+	if (testPluginStateRoot === undefined) {
+		const parent = testPluginStateParent();
+		removeStoppedTestPluginStateDirs(parent);
+		const id = testPluginStateInstance();
+		const root = path.join(parent, `${TEST_PLUGIN_STATE_DIR_PREFIX}${process.pid}-${getPidNamespace() ?? "0"}-${id}`);
+		try {
+			fs.mkdirSync(root, { mode: 0o700 });
+			fs.writeFileSync(path.join(root, TEST_PLUGIN_STATE_MARKER), "");
+		} catch {}
+		testPluginStateRoot = root;
+	}
+	return path.join(testPluginStateRoot, subpath);
+}
+
+/**
+ * The directory a `bun test` process keeps its plugin state directory in: the temp dir as
+ * `os.tmpdir()` names it for the environment the process started with (`TMPDIR`, then `TMP`, then
+ * `TEMP`, then `/tmp`), so that a worker thread which set a temp dir of its own before it first
+ * loaded this module names the main thread's directory. Where no copy of the start environment
+ * exists ({@link readStartupEnv}), `os.tmpdir()`.
+ */
+function testPluginStateParent(): string {
+	const startup = getStartupEnv();
+	if (!startup.exec) return os.tmpdir();
+	const dir = startup.env.TMPDIR || startup.env.TMP || startup.env.TEMP || "/tmp";
+	return dir.length > 1 && dir.endsWith("/") ? dir.slice(0, -1) : dir;
+}
+
+/**
  * Get the plugins directory (~/.omp/plugins or its XDG equivalent).
  *
  * No-arg form (production callers) goes through the XDG-aware DirResolver so
@@ -882,13 +1284,66 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
  * isolation: when it differs from `os.homedir()` it short-circuits the resolver
  * and returns `<home>/<configDir>/plugins` so tests with a temp HOME get a
  * deterministic path. Passing `os.homedir()` explicitly is identical to the
- * no-arg form — XDG semantics are preserved.
+ * no-arg form — XDG semantics are preserved. A `bun test` process gets a
+ * directory of its own in place of the developer's (see testPluginStatePath),
+ * and in place of one with an entry that links into the developer's
+ * (see hasEntryLinkedToDeveloperPluginState).
  */
 export function getPluginsDir(home?: string): string {
-	if (home !== undefined && home !== RESOLVER_HOME) {
-		return path.join(home, getConfigDirName(), "plugins");
+	const resolved =
+		home !== undefined && home !== RESOLVER_HOME
+			? path.join(home, getConfigDirName(), "plugins")
+			: dirs.rootSubdir("plugins", "data");
+	const pluginsDir = testPluginStatePath(resolved, "plugins");
+	if (pluginsDir !== resolved || !isBunTestRunner() || !hasEntryLinkedToDeveloperPluginState(resolved)) {
+		return pluginsDir;
 	}
+	return ownTestPluginStatePath("plugins");
+}
+
+/**
+ * The plugins directory the no-arg {@link getPluginsDir} names before a `bun test` process puts a
+ * directory of its own in place of the developer's (see testPluginStatePath). For checks that ask
+ * whether a path is the user's own root, which must see that root in a test too; never write here.
+ * @internal
+ */
+export function getResolvedPluginsDir(): string {
 	return dirs.rootSubdir("plugins", "data");
+}
+
+/**
+ * A project's plugin registry (`<project>/.omp/plugins/installed_plugins.json`), which the project
+ * resolvers return for reads and writes alike, as a `bun test` process may use it. The project's
+ * `package.json`, lock file and `node_modules` sit next to it. When the registry leads into the
+ * developer's plugin state through a link (the project's `.omp`, its `plugins` directory, or an
+ * entry there such as the registry file itself; see isDeveloperPluginState and
+ * hasEntryLinkedToDeveloperPluginState), a project-scoped change would write the developer's
+ * files, so the process gets a registry in its own directory (see ownTestPluginStatePath).
+ * Outside Bun's test runner, `registryPath` as given.
+ * @internal
+ */
+export function isolateTestProjectRegistryPath(registryPath: string): string {
+	if (!isBunTestRunner()) return registryPath;
+	const pluginsDir = path.dirname(registryPath);
+	if (!isDeveloperPluginState(pluginsDir, "plugins") && !hasEntryLinkedToDeveloperPluginState(pluginsDir)) {
+		return registryPath;
+	}
+	return ownTestPluginStatePath(path.join("project-plugins", path.basename(registryPath)));
+}
+
+/**
+ * @internal Whether a `bun test` process must neither write nor delete `target`: in a process Bun's
+ * test runner runs test files in ({@link isBunTestRunner}), `target` names the developer's plugin
+ * state or resolves into it, as a plugins directory or a marketplaces registry would (see
+ * isDeveloperPluginState). For paths the getters here do not give, which the plugin code checks
+ * before it writes or deletes them: a path a registry stores, such as a plugin's `installPath`,
+ * which a project's registry may share with the developer's, and the staging file of a write.
+ * Always false outside the test runner.
+ */
+export function isDeveloperPluginStateInTestRunner(target: string): boolean {
+	if (!isBunTestRunner()) return false;
+	const resolved = path.resolve(target);
+	return isDeveloperPluginState(resolved, "plugins") || isDeveloperPluginState(resolved, "marketplaces.json");
 }
 
 /** Where npm installs packages (~/.omp/plugins/node_modules). */
@@ -915,12 +1370,12 @@ export function getRemoteDir(): string {
  * Expand a leading `~` and require an absolute result. Returns `undefined` for
  * empty/whitespace input or a path that is still relative after expansion.
  *
- * Worktree bases and the natives directory are process-global: a worktree base
- * is consumed by both creation (PR checkout, task isolation) and cleanup
- * (`omp worktree`), and every launch extracts or loads the native addon from
- * the same natives directory. A relative value would resolve against whatever
- * cwd happened to launch `omp`, so those readers could disagree — we refuse it
- * rather than silently bind it to cwd.
+ * Worktree bases, the natives directory and the config and download roots are
+ * process-global: a worktree base is consumed by both creation (PR checkout,
+ * task isolation) and cleanup (`omp worktree`), and every launch extracts or
+ * loads the native addon from the same natives directory. A relative value
+ * would resolve against whatever cwd happened to launch `omp`, so those
+ * readers could disagree — we refuse it rather than silently bind it to cwd.
  */
 function resolveAbsoluteDir(value: string | undefined): string | undefined {
 	const trimmed = value?.trim();
@@ -994,9 +1449,9 @@ export function getAntigravityCliDir(): string {
 	return dirs.rootSubdir("antigravity-cli", "data");
 }
 
-/** Get the puppeteer sandbox directory (~/.omp/puppeteer). */
+/** Get the puppeteer sandbox directory, where the managed Chromium is downloaded (~/.omp/puppeteer; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getPuppeteerDir(): string {
-	return dirs.rootSubdir("puppeteer", "cache");
+	return downloadSubdir("puppeteer") ?? dirs.rootSubdir("puppeteer", "cache");
 }
 
 /**
@@ -1021,6 +1476,11 @@ export function getBrowserRelayInstallRegistryFile(): string {
 /** Get the profile root for Chromium browsers the browser tool spawns via `app.path` (~/.omp/browser-profiles). */
 export function getBrowserProfilesDir(): string {
 	return dirs.rootSubdir("browser-profiles", "state");
+}
+
+/** Get the directory of saved browser storage states (~/.omp/browser-state, or `<OMP_CONFIG_ROOT>/browser-state`). */
+export function getBrowserStateDir(): string {
+	return path.join(getBaseConfigRoot(), "browser-state");
 }
 
 /** Get DOCS_RS cache directory () */
@@ -1115,14 +1575,16 @@ export function getBunStubDir(): string {
 	return dirs.rootSubdir(path.join("cache", "bun-stub"), "cache");
 }
 
-/** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed). */
+/** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getFastembedCacheDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
+	return downloadSubdir("cache", "fastembed") ?? dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
 }
 
-/** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime). */
+/** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getFastembedRuntimeDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache");
+	return (
+		downloadSubdir("cache", "fastembed-runtime") ?? dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache")
+	);
 }
 
 /**
@@ -1134,10 +1596,11 @@ export function getNativeGrammarsDir(): string {
 	return path.join(getNativesDir(), "grammars");
 }
 
-/** Get the natives directory. PI_NATIVES_DIR overrides the usual cache root; relative values are ignored. */
-export function getNativesDir(): string {
-	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ?? dirs.rootSubdir("natives", "cache");
-}
+/**
+ * The natives directory, one answer per process and the same for every profile: the addon loader resolves it with
+ * this function, so the grammars the agent downloads are the ones the addon loads.
+ */
+export { getNativesDir };
 
 /** Get the stats database path (~/.omp/stats.db). */
 export function getStatsDbPath(): string {
@@ -1240,9 +1703,18 @@ export function getModelCatalogCachePath(agentDir?: string): string {
 	return path.join(getAgentCacheDir(agentDir), "models-catalog.bin");
 }
 
-/** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
+/**
+ * Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default:
+ * $XDG_CACHE_HOME/omp/cache/tiny-models). Its parent holds the version-keyed runtimes the tiny
+ * models run on. Without an explicit `agentDir`, `OMP_DOWNLOAD_ROOT` moves it to
+ * `<download root>/agent/cache/tiny-models`.
+ */
 export function getTinyModelsCacheDir(agentDir?: string): string {
-	return path.join(getAgentCacheDir(agentDir), "tiny-models");
+	const tinyModels = path.join("cache", "tiny-models");
+	return (
+		(agentDir === undefined ? downloadSubdir("agent", tinyModels) : undefined) ??
+		path.join(getAgentCacheDir(agentDir), "tiny-models")
+	);
 }
 
 /** Get the document conversion cache directory (~/.omp/agent/cache/document-conversions; XDG default: $XDG_CACHE_HOME/omp/cache/document-conversions). */
@@ -1400,10 +1872,15 @@ export function getDaemonRuntimeDir(projectDir: string): string {
 	return path.join(dirs.rootSubdir(path.join("run", "daemons"), "state"), key);
 }
 
-/** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */
+/**
+ * Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json).
+ * Adopts a legacy registry on first XDG resolution. A `bun test` process gets a registry of its
+ * own in place of the developer's (see testPluginStatePath).
+ */
 export function getMarketplacesRegistryPath(): string {
-	const registryPath = dirs.rootSubdir("marketplaces.json", "data");
-	adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
+	const resolved = dirs.rootSubdir("marketplaces.json", "data");
+	const registryPath = testPluginStatePath(resolved, "marketplaces.json");
+	if (registryPath === resolved) adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
 	return registryPath;
 }
 

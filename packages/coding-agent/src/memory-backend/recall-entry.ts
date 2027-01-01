@@ -9,7 +9,7 @@
  * the block holds, so a resume can report what changed since as a new message
  * rather than rewriting the block.
  */
-import type { SessionEntry } from "../session/session-entries";
+import type { CustomMessageEntry, SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
@@ -135,14 +135,19 @@ function isMemoryRecallChangesDetails(details: unknown): details is MemoryRecall
  * when the branch needs a fresh recall: none was recorded since the last context
  * reset, or no turn followed one (a branch that edits the first prompt asks a
  * different question). A withdrawn recall is never reused, whatever follows it.
+ * Several scopes name one source of recalls under the forms releases recorded it
+ * in; the latest recall under any of them counts.
  */
 export function findPersistedRecall(
 	sessionManager: Pick<SessionManager, "getBranch">,
-	scope: string,
+	scope: string | readonly string[],
 ): PersistedRecall | undefined {
+	const scopes: readonly string[] = typeof scope === "string" ? [scope] : scope;
 	const entries: SessionEntry[] = sessionManager.getBranch();
 	let turnFollowed = false;
-	let reported: RecalledMemory[] | undefined;
+	// The change reports after the recall, newest first. Their details are read only once that recall is found:
+	// a long session holds thousands of reports whose bodies lie in the cold store.
+	const reports: CustomMessageEntry[] = [];
 	let withdrawn: Set<string> | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
@@ -150,9 +155,7 @@ export function findPersistedRecall(
 		if (entry.type === "message") {
 			turnFollowed = true;
 		} else if (entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
-			if (reported === undefined && isMemoryRecallChangesDetails(entry.details) && entry.details.scope === scope) {
-				reported = entry.details.memories;
-			}
+			reports.push(entry);
 		} else if (entry.type === "custom" && entry.customType === MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE) {
 			if (isMemoryRecallWithdrawnEntryData(entry.data)) (withdrawn ??= new Set()).add(entry.data.entryId);
 		} else if (
@@ -161,9 +164,16 @@ export function findPersistedRecall(
 			entry.customType === MEMORY_RECALL_ENTRY_TYPE &&
 			!withdrawn?.has(entry.id) &&
 			isMemoryRecallEntryData(entry.data) &&
-			entry.data.scope === scope
+			scopes.includes(entry.data.scope)
 		) {
-			return { text: entry.data.text, memories: reported ?? entry.data.memories, query: entry.data.query };
+			let memories = entry.data.memories;
+			for (const report of reports) {
+				if (isMemoryRecallChangesDetails(report.details) && scopes.includes(report.details.scope)) {
+					memories = report.details.memories;
+					break;
+				}
+			}
+			return { text: entry.data.text, memories, query: entry.data.query };
 		}
 	}
 	return undefined;

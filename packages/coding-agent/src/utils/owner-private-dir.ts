@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 
 export interface OwnerPrivateDirStat {
 	isSymlink: boolean;
@@ -48,7 +48,16 @@ class PrivateTempFile {
 	readonly #fd: number;
 	#closed = false;
 
-	constructor(fd: number) {
+	/**
+	 * @param filesystemDir A directory on the filesystem that holds the file, where its free space is read: the
+	 *   directory the file was opened in, or, for a fresh directory, which is removed once the file is unlinked, the
+	 *   directory that held that one.
+	 */
+	constructor(
+		fd: number,
+		readonly filesystemDir: string,
+		readonly fallbackReason?: string,
+	) {
 		this.#fd = fd;
 	}
 
@@ -78,20 +87,68 @@ class PrivateTempFile {
 export type { PrivateTempFile };
 
 /**
- * Open a new file, mode 0600, in {@link privateTempDir}, made 0700 when
- * missing and used only when it is a directory (not a link to one) that
- * account `uid` owns with mode 0700, and unlink it once open: its disk is
- * freed when the descriptor closes, and a killed process leaves nothing.
- * Throws when the directory or the file cannot be made or opened
- * (`os.tmpdir()` read-only, under a regular file, full, out of descriptors)
- * or the directory is refused; a file it opened and could not unlink is
- * closed and removed.
+ * Open a file in the usual owner-private directory, or in a fresh private
+ * sibling if the usual directory or its file cannot be used. Unlink the file
+ * once open so its bytes are freed when the descriptor closes. Remove the
+ * fresh directory as soon as the file is unlinked. A relative `os.tmpdir()`
+ * is resolved once, here, so the directory the file records for its free
+ * space stays the one that holds it when the working directory changes.
  *
  * @param label Human-readable directory role prefixed to a refusal's message.
  */
 export function openPrivateTempFile(prefix: string, uid: number, label: string): PrivateTempFile {
-	const dir = privateTempDir(prefix, uid);
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const dir = path.resolve(privateTempDir(prefix, uid));
+	try {
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		return openInPrivateDir(dir, uid, label);
+	} catch (error) {
+		const reason = toError(error).message;
+		try {
+			return openFreshPrivateTempFile(prefix, uid, label, reason);
+		} catch (freshError) {
+			throw fallbackError(reason, freshError);
+		}
+	}
+}
+
+/** Open a file in a fresh directory, bypassing the usual directory. */
+export function openFreshPrivateTempFile(prefix: string, uid: number, label: string, reason: string): PrivateTempFile {
+	let dir: string | undefined;
+	let file: PrivateTempFile | undefined;
+	try {
+		dir = fs.mkdtempSync(`${path.resolve(privateTempDir(prefix, uid))}-`);
+		file = openInPrivateDir(dir, uid, label, path.dirname(dir), reason);
+		fs.rmdirSync(dir);
+		return file;
+	} catch (error) {
+		file?.close();
+		if (dir !== undefined) removeFreshDirAfterFailure(dir);
+		throw error;
+	}
+}
+
+/** Retry cleanup after a failed open or removal without replacing the original error. */
+function removeFreshDirAfterFailure(dir: string): void {
+	try {
+		fs.rmdirSync(dir);
+	} catch (error) {
+		logger.debug("Could not remove fresh private temporary directory", { dir, error: toError(error).message });
+	}
+}
+
+function fallbackError(reason: string, error: unknown): Error {
+	return new Error(`${reason}. Opening a file in a fresh private directory also failed: ${toError(error).message}`, {
+		cause: error,
+	});
+}
+
+function openInPrivateDir(
+	dir: string,
+	uid: number,
+	label: string,
+	filesystemDir = dir,
+	fallbackReason?: string,
+): PrivateTempFile {
 	assertOwnerPrivateDir(dir, label, { uid, repairMode: false });
 	const file = path.join(dir, `${process.pid}-${crypto.randomUUID()}`);
 	const fd = fs.openSync(file, "wx+", 0o600);
@@ -102,13 +159,26 @@ export function openPrivateTempFile(prefix: string, uid: number, label: string):
 		fs.rmSync(file, { force: true });
 		throw error;
 	}
-	return new PrivateTempFile(fd);
+	return new PrivateTempFile(fd, filesystemDir, fallbackReason);
 }
 
-/** {@link openPrivateTempFile} through asynchronous opens and writes, leaving the event loop free. */
+/** Open the usual file asynchronously. Create and unlink a fallback without yielding. */
 export async function openPrivateTempFileAsync(prefix: string, uid: number, label: string): Promise<PrivateTempFile> {
-	const dir = privateTempDir(prefix, uid);
-	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+	const dir = path.resolve(privateTempDir(prefix, uid));
+	try {
+		await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+		return await openInPrivateDirAsync(dir, uid, label);
+	} catch (error) {
+		const reason = toError(error).message;
+		try {
+			return openFreshPrivateTempFile(prefix, uid, label, reason);
+		} catch (freshError) {
+			throw fallbackError(reason, freshError);
+		}
+	}
+}
+
+async function openInPrivateDirAsync(dir: string, uid: number, label: string): Promise<PrivateTempFile> {
 	assertOwnerPrivateDir(dir, label, { uid, repairMode: false });
 	const file = path.join(dir, `${process.pid}-${crypto.randomUUID()}`);
 	const { promise, resolve, reject } = Promise.withResolvers<number>();
@@ -124,7 +194,7 @@ export async function openPrivateTempFileAsync(prefix: string, uid: number, labe
 		await fs.promises.rm(file, { force: true });
 		throw error;
 	}
-	return new PrivateTempFile(fd);
+	return new PrivateTempFile(fd, dir);
 }
 
 /** How {@link assertOwnerPrivateDir} checks a directory. */

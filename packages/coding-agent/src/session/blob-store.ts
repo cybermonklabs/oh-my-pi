@@ -230,13 +230,16 @@ export interface SessionBlobTier {
 	 */
 	referenceRoots?(): Promise<Set<string>>;
 	/**
-	 * `omp gc`'s sweep: delete the blobs created before `beforeMs` that no
+	 * `omp gc`'s sweep: delete the blobs older than `graceMs` that no
 	 * session's references name and `referenced` (the hashes GC read from
 	 * transcripts or complete references, with the parts each parted one lists) lacks, and the
-	 * parts of a deleted parted blob that `referenced` lacks. Without `apply`,
-	 * only counts.
+	 * parts of a deleted parted blob that `referenced` lacks. A blob's age is
+	 * read on the database's clock at both ends: the insert stamps it, and the
+	 * sweep compares it with the database's time less `graceMs`, so neither
+	 * the writer's clock nor the collector's decides it. Without `apply`, only
+	 * counts.
 	 */
-	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep>;
 	/**
 	 * The parts each parted blob of `hashes` lists in its own row, one level, as the tier reads it back; a blob
 	 * the tier lacks or holds whole is not in the answer. gc keeps them with each blob a transcript names,

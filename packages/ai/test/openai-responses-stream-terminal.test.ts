@@ -8,13 +8,15 @@
 //    input on the stored content block and drop the transient `partialJson`
 //    accumulation buffer, mirroring the function_call branch.
 import { describe, expect, test } from "bun:test";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
-import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
+import { encodeResponse, encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { readSse, streamOf } from "./helpers/tai7";
+import { readSse, type SseFrame, streamOf } from "./helpers/tai7";
 
 type Ev = Record<string, unknown>;
 type Emitted = { type?: string } & Record<string, unknown>;
@@ -276,6 +278,253 @@ describe("processResponsesStream: terminal events", () => {
 		const { output } = await run(frames.filter(frame => frame.event).map(frame => frame.data));
 
 		expect(output.stopReason).toBe(reason);
+	});
+
+	const whole = '{"path":"a.txt"}';
+	const fnDone = (id: string, args: string, index = 0) =>
+		ev("function_call_arguments.done", { output_index: index, item_id: id, arguments: args });
+	const screenshot: Ev = {
+		type: "computer_call",
+		id: "cu",
+		call_id: "call_cu",
+		actions: [{ type: "screenshot" }],
+		pending_safety_checks: [],
+	};
+	const cutListing = (output: unknown) => incomplete("max_output_tokens", { output });
+
+	// A host can skip `output_item.done`; the terminal `output` then still states each item's status. It only
+	// marks a call cut, never finishes one.
+	test.each<[string, Ev[], unknown, "length" | "toolUse"]>([
+		["a call listed incomplete", [], [{ ...fnCall("fc", whole), status: "incomplete" }], "length"],
+		["a call listed in_progress", [], [{ ...fnCall("fc", whole), status: "in_progress" }], "length"],
+		["a call listed by its item id alone", [], [{ type: "function_call", id: "fc", status: "incomplete" }], "length"],
+		[
+			"a completed item listed incomplete",
+			[itemDone({ ...fnCall("fc", whole), status: "completed" }, 0)],
+			[{ ...fnCall("fc", whole), status: "incomplete" }],
+			"length",
+		],
+		["a call listed completed", [], [{ ...fnCall("fc", whole), status: "completed" }], "toolUse"],
+		["another item listed incomplete", [], [message("msg", [], "incomplete")], "toolUse"],
+		["a list that is no array", [], {}, "toolUse"],
+	])("reads the terminal output of a max-output turn: %s", async (_name, items, listing, stopReason) => {
+		const { output } = await run([added(fnCall("fc"), 0), fnDone("fc", whole), ...items, cutListing(listing)]);
+		expect(output.stopReason).toBe(stopReason);
+	});
+
+	test.each<[string, Ev, unknown, "length" | "toolUse"]>([
+		["an item without a status", fnCall("fc", whole), undefined, "length"],
+		[
+			"an item without a status that is listed completed",
+			fnCall("fc", whole),
+			[{ ...fnCall("fc", whole), status: "completed" }],
+			"length",
+		],
+		["a completed item", { ...fnCall("fc", whole), status: "completed" }, undefined, "toolUse"],
+		["a completed item without arguments", { ...fnCall("fc", ""), status: "completed" }, undefined, "toolUse"],
+	])("reads a blank arguments.done followed by %s", async (_name, item, listing, stopReason) => {
+		const { output } = await run([added(fnCall("fc"), 0), fnDone("fc", ""), itemDone(item, 0), cutListing(listing)]);
+		expect(output.stopReason).toBe(stopReason);
+	});
+
+	/** A cut turn as the auth gateway relays it: the frames it sends, and what an omp client reads from them. */
+	async function throughGateway(events: Ev[]) {
+		const relay = new AssistantMessageEventStream();
+		const sent = readSse(encodeStream(relay, "gpt-test"));
+		const upstream = makeOutput();
+		relay.push({ type: "start", partial: upstream });
+		await processResponsesStream(source(events), upstream, relay, model);
+		relay.push({ type: "done", reason: "length", message: upstream });
+		return readAsClient(await sent);
+	}
+	async function readAsClient(sent: SseFrame[]) {
+		const frames = sent.filter(frame => frame.event).map(frame => frame.data);
+		const statusOf = (item: unknown) => [(item as Ev).call_id, (item as Ev).status];
+		const terminal = frames.at(-1)?.response as { output: unknown[] };
+		return {
+			client: (await run(frames)).output,
+			frames,
+			items: frames.filter(frame => frame.type === "response.output_item.done").map(frame => statusOf(frame.item)),
+			listed: terminal.output.map(statusOf),
+		};
+	}
+	const finishedCall = [
+		added(fnCall("done"), 0),
+		fnDelta("done", whole),
+		fnDone("done", whole),
+		itemDone({ ...fnCall("done", whole), status: "completed" }, 0),
+	];
+
+	test.each<[string, Ev[], [string, string][]]>([
+		[
+			"a call whose item ended incomplete",
+			[
+				added(fnCall("cut"), 0),
+				fnDone("cut", whole),
+				itemDone({ ...fnCall("cut", whole), status: "incomplete" }, 0),
+				incomplete("max_output_tokens"),
+			],
+			[["call_cut", "incomplete"]],
+		],
+		[
+			"a custom call whose item ended incomplete",
+			[
+				added(customCall("cut", ""), 0),
+				customInputDone("cut", patch),
+				itemDone({ ...customCall("cut", patch), status: "incomplete" }, 0),
+				incomplete("max_output_tokens"),
+			],
+			[["call_cut", "incomplete"]],
+		],
+		[
+			"a call without an item, beside a finished one",
+			[
+				...finishedCall,
+				added(fnCall("cut"), 1),
+				fnDelta("cut", whole, 1),
+				fnDone("cut", whole, 1),
+				cutListing([{ ...fnCall("cut", whole), status: "incomplete" }]),
+			],
+			[
+				["call_done", "completed"],
+				["call_cut", "incomplete"],
+			],
+		],
+		[
+			"a call that only the terminal output marks cut, before a finished one",
+			[
+				added(fnCall("cut"), 1),
+				fnDone("cut", whole, 1),
+				itemDone(fnCall("cut", whole), 1),
+				...finishedCall,
+				cutListing([{ ...fnCall("cut", whole), status: "incomplete" }]),
+			],
+			[
+				["call_cut", "incomplete"],
+				["call_done", "completed"],
+			],
+		],
+		[
+			"a call cut inside its arguments, beside a finished one",
+			[
+				...finishedCall,
+				added(fnCall("cut"), 1),
+				fnDelta("cut", '{"path":"a', 1),
+				fnDone("cut", '{"path":"a', 1),
+				incomplete("max_output_tokens"),
+			],
+			[
+				["call_done", "completed"],
+				["call_cut", "incomplete"],
+			],
+		],
+		[
+			"a computer call that only the terminal output marks cut",
+			[
+				added({ ...screenshot, status: "in_progress" }, 0),
+				itemDone({ ...screenshot, status: "completed" }, 0),
+				cutListing([{ ...screenshot, status: "incomplete" }]),
+			],
+			[["call_cu", "incomplete"]],
+		],
+	])("the gateway encoder tells its client of %s", async (_name, events, statuses) => {
+		const { client, items, listed } = await throughGateway(events);
+		expect(items).toEqual(statuses);
+		expect(listed).toEqual(statuses);
+		expect(client.stopReason).toBe("length");
+	});
+
+	// A client that reads no item status runs a custom call whose `input.done` arrived.
+	test("the gateway encoder sends no input.done for a custom call that was cut", async () => {
+		const { frames } = await throughGateway([
+			added(customCall("cut", ""), 0),
+			customInputDone("cut", patch),
+			itemDone({ ...customCall("cut", patch), status: "incomplete" }, 0),
+			incomplete("max_output_tokens"),
+		]);
+		expect(frames.map(frame => frame.type)).not.toContain("response.custom_tool_call_input.done");
+	});
+
+	// Chat Completions names no cut call at `length`: any of them may be cut, also one whose JSON parses.
+	test("the gateway encoder sends every call of a Chat Completions length turn incomplete", async () => {
+		const chunk = (delta: Ev, finish_reason: string | null = null) => ({
+			id: "chatcmpl-cut",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: "gpt-test",
+			choices: [{ index: 0, delta, finish_reason }],
+		});
+		const call = (index: number, id: string) => ({
+			index,
+			id,
+			type: "function",
+			function: { name: "read", arguments: whole },
+		});
+		const chunks = [
+			chunk({ role: "assistant", tool_calls: [call(0, "call_a")] }),
+			chunk({ tool_calls: [call(1, "call_b")] }),
+			chunk({}, "length"),
+		];
+		const body = [...chunks.map(value => JSON.stringify(value)), "[DONE]"].map(data => `data: ${data}\n\n`).join("");
+		const upstream = streamOpenAICompletions(
+			buildModel({
+				id: "gpt-test",
+				name: "GPT Test",
+				api: "openai-completions",
+				provider: "openai",
+				baseUrl: "https://api.openai.com/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 2048,
+			}),
+			{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+			{
+				apiKey: "test-key",
+				fetch: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+			},
+		);
+		const { client, items, listed } = await readAsClient(await readSse(encodeStream(upstream, "gpt-test")));
+		const statuses = [
+			["call_a", "incomplete"],
+			["call_b", "incomplete"],
+		];
+		expect(items).toEqual(statuses);
+		expect(listed).toEqual(statuses);
+		expect(client.stopReason).toBe("length");
+	});
+
+	test("the gateway's non-streaming body states each call's status", async () => {
+		const statuses = (message: AssistantMessage) =>
+			(encodeResponse(message, "gpt-test").output as Ev[]).map(item => [item.call_id, item.status]);
+		const cut = await run([
+			...finishedCall,
+			added(fnCall("cut"), 1),
+			fnDelta("cut", '{"path":"a', 1),
+			incomplete("max_output_tokens"),
+		]);
+		expect(statuses(cut.output)).toEqual([
+			["call_done", "completed"],
+			["call_cut", "incomplete"],
+		]);
+
+		const { output: unmarked } = await run([
+			...finishedCall,
+			itemDone(customCall("ct", patch), 1),
+			itemDone({ ...screenshot, status: "completed" }, 2),
+			completed(),
+		]);
+		expect(statuses(unmarked)).toEqual([
+			["call_done", "completed"],
+			["call_ct", "completed"],
+			["call_cu", "completed"],
+		]);
+		expect(statuses({ ...unmarked, stopReason: "length" })).toEqual([
+			["call_done", "incomplete"],
+			["call_ct", "incomplete"],
+			["call_cu", "incomplete"],
+		]);
 	});
 
 	test.each([

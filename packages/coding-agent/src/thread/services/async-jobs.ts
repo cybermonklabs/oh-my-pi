@@ -213,6 +213,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		queued: options?.queued,
 		foreground: options?.foreground,
 		deliveryGroup: options?.deliveryGroup,
+		noDeadline: options?.noDeadline,
 		intent: options?.intent,
 		toolCallId: options?.toolCallId,
 		process: feed?.process,

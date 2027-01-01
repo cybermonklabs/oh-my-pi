@@ -50,7 +50,7 @@ The agent asks the session once per run, before the run sends or records anythin
 - passes `retry.usageAwareFallback`: a fallback, or the requested model on its return, gets no request once every account of it has spent its usage; at the reserve, or held by a policy block or a rejected login, it serves only when no model after it can, and
 - has a credential.
 
-When every candidate cools, the run waits for the soonest cooldown if it ends within `retry.maxDelayMs`. Past that bound the run records its input, sends nothing and ends with an error turn; its `agent_end` carries `stop: { code: "model_cooldown", reason, retryable: true, route, retryAtMs }`. When no candidate may serve and none cools, the code is `no_route`, which is not retryable. A candidate passed over for its credential alone still serves as a last resort, and its request fails with the missing key.
+When every candidate cools, the run waits for the soonest cooldown if it ends within `retry.maxDelayMs`. Past that bound the run records its input, sends nothing and ends with an error turn; its `agent_end` carries `stop: { code: "model_cooldown", reason, retryable: true, route, retryAtMs }`. When no candidate may serve and none cools, the code is `no_route`, which is not retryable. Either stop comes with an error notice from `model-router` that gives its `reason` whole; the TUI shows it even where the error turn's banner shows a label instead (a usage limit's). A candidate passed over for its credential alone still serves as a last resort, and its request fails with the missing key.
 
 A run in flight is judged the same way before each new turn, so a model that another session cools gets no further request from it: the run ends at that turn boundary, with its tool results recorded, and the next one goes on on a fallback, waits for the soonest cooldown, or ends with `model_cooldown`.
 
@@ -116,11 +116,15 @@ The normalized classifier recognizes the transient categories above from structu
 
 Beyond `isRetryableError(...)`, empty generic aborts may enter the same retry engine when no user, dispose, or streaming-edit-guard abort is in progress. An interrupted turn whose tool calls already have matching results can also be continued safely: the failed assistant/tool-result sequence is preserved so completed side effects are not replayed. Resolved stream stalls and HTTP/2 stream resets (`NGHTTP2_INTERNAL_ERROR`, `NGHTTP2_REFUSED_STREAM`, `HTTP2StreamReset`) use the same preserve-and-continue path. Cursor idle-stall recovery continues after every emitted tool call has a result; the Connect stream is already closed by the idle abort. An HTTP/2 RST is the same: the stream is already dead. A text-only turn (no tool calls) that fails mid-stream after its reply text rendered cannot be replayed without duplicating that text, so it keeps the partial turn and continues with a developer reminder (`stream-stall-continue.md`) to resume where it stopped, up to 3 attempts per prompt while auto-retry is enabled (`TurnRecovery.handleCommittedTextStreamStall`).
 
+A 429 that carries `x-should-retry: false` moves to the next model of the chain at once. With no other model to serve it, the turn waits on its own model, for the time the 429 states or, without one, for the usual window of a rate limit (about 30 s), within `retry.maxRetries` and `retry.maxDelayMs`. A server error with that header ends it.
+
 Non-retryable hard errors may consult a configured fallback chain when switching models is the recovery; without a successful switch they do not back off and retry the same failing model. `retry.fallbackOn` narrows which errors consult a chain: `usage-limit` keeps every other error on the current model (retryable ones back off and retry until the budget runs out, hard errors surface), and `except-usage-limit` keeps usage limits off the chain. Fireworks Fast-to-base degradation is an intrinsic one-shot safety net and can run even when `retry.enabled` is false.
 
 Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.
 
-These reminders (`stream-stall-continue.md`; `malformed-function-call-retry.md` or `schema-enforcement-retry.md`) are hidden `continue-reminder` custom messages, stored right after the turn they continue. The model reads them as developer messages.
+A rate limit (HTTP 429, not a usage limit) that cuts a reply after its text rendered goes through the standard retry lifecycle with the turn kept: once the wait is over, or on the next model of the chain, a text-only turn continues from a reminder, and a turn with tool calls from their results.
+
+These reminders (`stream-stall-continue.md`; `rate-limit-continue.md`; `malformed-function-call-retry.md` or `schema-enforcement-retry.md`) are hidden `continue-reminder` custom messages, stored right after the turn they continue. The model reads them as developer messages.
 
 Retry state is owned by `TurnRecovery`:
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, type Mock, spyOn, test, vi } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -134,3 +135,38 @@ test("RotatingFileSink batching rotates at maxBytes exactly as an unbatched sink
 	expect(unbatched.writes).toBe(records.length);
 	expect(batched.writes).toBe(batched.files.length);
 });
+
+test("RotatingFileSink's batch flush timer runs in no async context of the write that armed it", async () => {
+	const storage = new AsyncLocalStorage<string>();
+	const opened = Promise.withResolvers<string | null>();
+	const control = Promise.withResolvers<string | null>();
+	const sink = new RotatingFileSink({
+		directory: dir,
+		filenamePrefix: "omp",
+		filenameSuffix: "1234",
+		maxBytes: 1_000_000,
+		maxFiles: 5,
+		batch: { intervalMs: 1, maxBytes: FLUSH_BYTES },
+		// The batch's first write opens the file, so this runs in the flush timer's callback.
+		onRotate: () => opened.resolve(storage.getStore() ?? null),
+	});
+	storage.run("writer", () => {
+		sink.write(JSON.stringify({ message: "in-context-record" }));
+		// Control: a timer armed directly in the same context runs in it.
+		setTimeout(() => control.resolve(storage.getStore() ?? null), 1);
+	});
+	// Bounded: a batch that no timer flushes fails here, not at the test timeout.
+	let bound: NodeJS.Timeout | undefined;
+	const unflushed = new Promise<string>(resolve => {
+		bound = setTimeout(resolve, 5_000, "no flush within 5 s");
+	});
+	const flushTimer = await Promise.race([opened.promise, unflushed]);
+	clearTimeout(bound);
+	const seen = { flushTimer, control: await control.promise };
+	sink.close();
+	expect({ ...seen, written: messages(dir) }).toEqual({
+		flushTimer: null,
+		control: "writer",
+		written: ["in-context-record"],
+	});
+}, 30_000);

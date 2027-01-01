@@ -17,8 +17,8 @@
 #     bazelisk query, build and info, and test binaries that list their tests
 #     (cases E*); rust-test-listings-drift.sh (cases D*).
 #   - rust-test-tmpdir.sh, and libtest-bound.py (its own selftest) under it.
-#   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
-#     with a stub in place of gh (cases RC-*).
+#   - release-candidate.sh, publish's and candidate's checks, by
+#     release-candidate-harness.sh with a stub in place of gh (cases RC-*).
 #   - push-release-tag.sh, the SSH tag transport and credential cleanup, by
 #     push-release-tag-harness.sh with offline transports (ST-ssh-tag-harness).
 #   - carry-check.sh, against committed Git fixtures (cases CC-*); includes
@@ -34,7 +34,20 @@
 #     lines publish_lint allows, so no if:, continue-on-error, body text or
 #     folded value gets in; the workflow names publish and its steps once and
 #     is written so that each line's indentation fixes its place in the YAML,
-#     so those steps are the ones GitHub reads (publish_lint, W73 to W88).
+#     so those steps are the ones GitHub reads (publish_lint, W73 to W88 and
+#     W92, the tag step moved after the release step).
+#   - sami-build.yml's carry and attest: carry's carry-check.sh --notes step,
+#     which fails on notes GitHub would refuse as a release body, is exactly
+#     the step notes_lint allows, with shell: bash; the step right after it
+#     uploads those notes as upload-notes; and attest needs carry, so the
+#     notes it attests passed the check (notes_lint, W93 to W100).
+#   - sami-build.yml's candidate, which tells publish whether release-candidate
+#     has a sami-build run at the pushed commit: it holds actions: read and
+#     contents: read alone, has no cache-mode, environment, continue-on-error
+#     or cache step, runs on the push-to-sami test that publish's if: holds
+#     too, and checks out with publish's checkout; publish needs it and runs
+#     only when it found a run (candidate_job_lint, W101 to W111 and W115;
+#     cache_lint reads it too, W112 to W114).
 #   - the candidate branch: every file that names the branch a candidate is
 #     pushed to names the same one (candidate_lint, cases C*).
 #   - the build seed: gate-seed.sh, against stubs of bazelisk and gh (its
@@ -1675,7 +1688,7 @@ ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strfti
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-typed run K15-only-doctest-prints-typed-test-object 1 "crates/diff:doc src/lib.rs - f \\(line 3\\) printed and is not in" '' 'exit 9'
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-typed-suite run K16-only-doctest-prints-typed-suite-object 1 "crates/diff:doc src/lib.rs - f \\(line 3\\) printed and is not in" '' 'exit 9'
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" DOCQ="$DOC" CARGO_MODE=doc-ignored NOT_MSG='stub:|::error' run K17-only-crate-doctests-unify-features-over-the-workspace 0 'crates/diff src/lib.rs - g \(line 9\) \(cargo.s log\)' '' 'exit 9'
-# X1-X3 (CiReview2 at 32e3af7a): a flaky test the RUST_TEST_ONLY run does run.
+# X1-X3 (a review at 32e3af7a): a flaky test the RUST_TEST_ONLY run does run.
 # X1 failed, then passed: KNOWN, and the stub refuses an only-* invocation
 # without the retry flag. X2 failed on every attempt: NEW, exit 1. X3
 # passed: a notice.
@@ -2331,17 +2344,17 @@ if [ -z "$only" ] || [[ L1-libtest-bound-selftest =~ $only ]]; then
 fi
 
 # --- release-candidate.sh ------------------------------------------------------
-# release-candidate-harness.sh checks publish's find and verify against a stub
-# gh. Each case it declares (case_, fcase, or a check that prints PASS or FAIL
-# itself) on a line that is not a comment is a case here, named RC-<its
-# name>, and fails unless the harness reports it exactly once, as PASS, and
-# reaches its summary line. RC-harness-summary fails unless that line counts
-# at least one passed and 0 failed, so a case this list misses cannot fail
-# unseen. verify needs GNU find (-printf) and sha256sum; a runner that lacks
-# either (macOS's find has no -printf) skips the cases, counts them, and
-# names what it lacks.
+# release-candidate-harness.sh checks publish's find and verify, and
+# candidate's exists, against a stub gh. Each case it declares (case_, fcase,
+# ecase, or a check that prints PASS or FAIL itself) on a line that is not a
+# comment is a case here, named RC-<its name>, and fails unless the harness
+# reports it exactly once, as PASS, and reaches its summary line.
+# RC-harness-summary fails unless that line counts at least one passed and 0
+# failed, so a case this list misses cannot fail unseen. verify needs GNU
+# find (-printf) and sha256sum; a runner that lacks either (macOS's find has
+# no -printf) skips the cases, counts them, and names what it lacks.
 rc_harness="$here/release-candidate-harness.sh"
-rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase) //; s/^echo "PASS //; s/"$//' | sort -u)
+rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase|ecase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase|ecase) //; s/^echo "PASS //; s/"$//' | sort -u)
 harness-summary"
 rc_want=()
 for n in $rc_names; do
@@ -2406,7 +2419,7 @@ cc_case() (
 	empty-body | blank-body | missing-without-content | inverse-without-content | \
 	named-revert-without-content | missing-with-content | inverse-with-content | \
 	named-revert-with-content | allowed-missing | allowed-inverse | \
-	patch-equivalent | bad-allow) ;;
+	patch-equivalent | patch-equivalent-with-content | ancestor-with-content | bad-allow) ;;
 	*) echo "unknown carry fixture: $mode" >&2; exit 2 ;;
 	esac
 	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 TMPDIR="$w/tmp"
@@ -2440,7 +2453,7 @@ cc_case() (
 		git add source
 		git commit -qm 'Remove B' -m "This reverts commit $previous."
 		;;
-	patch-equivalent)
+	patch-equivalent | patch-equivalent-with-content)
 		git checkout -q --detach "$upstream"
 		echo 'upstream movement' >base
 		git add base
@@ -2552,6 +2565,18 @@ BODY
 		# the notes disclose the drop though no finding is made.
 		if grep -qE '^  (allowed|FAIL) ' "$w/check.log"; then echo 'unexpected whole-commit finding'; exit 1; fi
 		;;
+	ancestor-with-content)
+		# The previous release is an ancestor and the body lists content
+		# that is not carried: the notes claim history, not carriage.
+		grep -qxF "Every commit of it is in this release's history." "$w/notes"
+		;;
+	patch-equivalent-with-content)
+		grep -qxF "Every commit of it is in this release's history or has the same patch in it." "$w/notes"
+		;;
+	patch-equivalent)
+		# Without a body, nothing in the notes says that content is not carried.
+		grep -qxF 'Every commit of it is carried.' "$w/notes"
+		;;
 	esac
 	if [ "${#note_args[@]}" -gt 0 ]; then
 		[ "$(head -n 1 "$w/notes")" = "Previous release: $previous (${previous:0:12})." ]
@@ -2563,6 +2588,10 @@ BODY
 			# newlines (or none) included, and hold it once.
 			tail -c "$(($(wc -c <"$w/body")))" "$w/notes" >"$w/actual-body"
 			cmp "$w/body" "$w/actual-body"
+			if grep -qxF 'Every commit of it is carried.' "$w/notes"; then
+				echo 'the notes say every commit is carried above content that is not carried'
+				exit 1
+			fi
 			[ "$(grep -cF 'Old commit:' "$w/notes")" = 1 ]
 		elif grep -qF 'Old commit:' "$w/notes"; then
 			echo 'the notes hold a body that is not new in the --new commit'
@@ -2606,7 +2635,91 @@ ccrun CC-content-does-not-allow-named-revert 1 named-revert-with-content
 ccrun CC-legacy-allow-missing-still-works 0 allowed-missing
 ccrun CC-legacy-allow-inverse-still-works 0 allowed-inverse
 ccrun CC-legacy-patch-equivalence-still-works 0 patch-equivalent
+ccrun CC-content-notes-claim-history-not-carriage 0 ancestor-with-content
+ccrun CC-content-notes-patch-equivalent-claim-no-carriage 0 patch-equivalent-with-content
 ccrun CC-legacy-reason-required 2 bad-allow
+
+# GitHub refuses a release body over 125000 characters ("body is too long
+# (maximum is 125000 characters)"), and publish pushes the tag before it
+# creates the release. So carry-check.sh fails when the notes it writes are
+# over that limit. It counts characters (code points), not bytes or UTF-16
+# units: the padding is "é", two bytes and one character, after one U+1F600,
+# four bytes, one character and two UTF-16 units, so notes of exactly 125000
+# characters are more than 125000 bytes and more than 125000 UTF-16 units.
+# cc_size_case <dir> <0, 1 or invalid>: notes of exactly the limit plus 0 or 1
+# characters, or a padding byte that is not UTF-8.
+cc_size_case() (
+	set -e
+	w="$1" extra="$2" limit=125000
+	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 TMPDIR="$w/tmp"
+	cd "$w/repo"
+	git -c init.defaultBranch=main init -q
+	git config user.email h@example.invalid
+	git config user.name harness
+	printf 'A\n' >source
+	git add source
+	git commit -qm upstream
+	upstream="$(git rev-parse HEAD)"
+	printf 'A\nB\nC\n' >source
+	git commit -qam 'Add B and C'
+	previous="$(git rev-parse HEAD)"
+	printf 'A\nC\n' >source
+	git commit -qam 'Remove only B'
+	base="$(git rev-parse HEAD)"
+	: >"$w/allow"
+	content=.github/sami/content-drops.md
+	chars() { iconv -f UTF-8 -t UTF-32LE "$1" | wc -c | awk '{print $1 / 4}'; }
+	# notes_with <n> [<byte>]: on base, commit a content-drops.md whose body
+	# pads with <n> "é" (and <byte>), and run carry-check.sh; its exit is $got.
+	notes_with() {
+		git checkout -q --detach "$base"
+		mkdir -p "$(dirname "$content")"
+		{
+			printf 'Previous release commit: %s\n\nPadding: \360\237\230\200 ' "$previous"
+			printf '%*s' "$1" '' | sed 's/ /é/g'
+			printf '%b\n' "${2:-}"
+		} >"$content"
+		git add "$content"
+		git commit -qm "Pad the notes with $1 characters"
+		if bash "$repo/.github/sami/carry-check.sh" --prev "$previous" --new HEAD --upstream "$upstream" --allow "$w/allow" --notes "$w/notes" >"$w/check.log" 2>&1; then got=0; else got=$?; fi
+		cat "$w/check.log"
+	}
+	notes_with 1
+	[ "$got" = 0 ]
+	fixed=$(($(chars "$w/notes") - 1))
+	if [ "$extra" = invalid ]; then
+		notes_with 1 '\377'
+		[ "$got" = 2 ] || { echo "expected exit 2, got $got"; exit 1; }
+		grep -qF 'could not read the notes' "$w/check.log"
+		exit 0
+	fi
+	notes_with $((limit + extra - fixed))
+	# The fixture is what it says: the notes are exactly limit + extra
+	# characters, more bytes than the limit and more UTF-16 units than it.
+	[ "$(chars "$w/notes")" = $((limit + extra)) ]
+	[ "$(wc -c <"$w/notes")" -gt "$limit" ]
+	[ "$(iconv -f UTF-8 -t UTF-16LE "$w/notes" | wc -c)" -gt $((2 * limit)) ]
+	if [ "$extra" = 0 ]; then
+		[ "$got" = 0 ] || { echo "expected exit 0, got $got"; exit 1; }
+	else
+		[ "$got" = 2 ] || { echo "expected exit 2, got $got"; exit 1; }
+		grep -qF "$((limit + extra)) characters" "$w/check.log"
+		grep -qF "$limit characters" "$w/check.log"
+	fi
+)
+ccsize() {
+	local name="$1" extra="$2" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/carry.XXXXXX")"
+	mkdir -p "$w/repo/.github/sami" "$w/tmp"
+	out="$(cc_size_case "$w" "$extra" 2>&1)"
+	rc=$?
+	verdict "$name" 0 "$rc" '' "$out"
+	if [ "$rc" != 0 ]; then printf '%s\n' "$out" | sed 's/^/    | /'; fi
+}
+ccsize CC-notes-at-the-release-body-limit-pass 0
+ccsize CC-notes-over-the-release-body-limit-fail 1
+ccsize CC-notes-not-utf8-fail invalid
 
 # --- the jobs' caches -------------------------------------------------------------
 # cache_lint <workflow> <bun-install action> <bazel-cache action> <jobs>:
@@ -2661,9 +2774,10 @@ ccrun CC-legacy-reason-required 2 bad-allow
 # uploaded under their names later. Its if: is exactly the push to
 # release-candidate test; its one block-style artifact-ids line names exactly
 # carry's notes-artifact-id and release_binary's three mise-*-artifact-id
-# outputs, which are those jobs' upload steps' artifact ids; and each of the
-# seven release files (three archives, three sidecars, the notes) has an
-# attest-build-provenance step of its own whose one subject-path names it,
+# outputs and its natives-linux-x64-artifact-id, which are those jobs' upload
+# steps' artifact ids; and each of the nine files (three archives, three
+# sidecars, the linux-x64 leg's x86-64-v2 and x86-64-v3 addons, the notes) has
+# an attest-build-provenance step of its own whose one subject-path names it,
 # with no step if: and no continue-on-error, so a missing file fails the
 # job; and it has no line that is not a key, which YAML would fold into the
 # value above it, past these line checks; and its artifact-ids line has no
@@ -2807,7 +2921,7 @@ cache_lint() {
 					echo "attest has continue-on-error, so a failed attest step would not fail the job: $(printf '%s\n' "$coe" | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
 					ok=0
 				fi
-				# The download's artifact-ids name the four ids the upload steps
+				# The download's artifact-ids name the five ids the upload steps
 				# gave, each once and by its needs output, in one block-style line
 				# with no quote and no #: inside quotes, " #" is part of the value
 				# (download-artifact reads "<id> #" as <id>), not a comment.
@@ -2820,7 +2934,7 @@ cache_lint() {
 					ok=0
 				else
 					bad="$(printf '%s\n' "$idl" | sed -E 's/^ +artifact-ids[[:space:]]*:[[:space:]]*//' | tr ',' '\n' | awk '
-						BEGIN { want["needs.carry.outputs.notes-artifact-id"]; want["needs.release_binary.outputs.mise-linux-x64-artifact-id"]; want["needs.release_binary.outputs.mise-darwin-arm64-artifact-id"]; want["needs.release_binary.outputs.mise-linux-arm64-artifact-id"] }
+						BEGIN { want["needs.carry.outputs.notes-artifact-id"]; want["needs.release_binary.outputs.mise-linux-x64-artifact-id"]; want["needs.release_binary.outputs.mise-darwin-arm64-artifact-id"]; want["needs.release_binary.outputs.mise-linux-arm64-artifact-id"]; want["needs.release_binary.outputs.natives-linux-x64-artifact-id"] }
 						{ sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
 						/^\$\{\{[ \t]*needs\.[A-Za-z0-9_-]+\.outputs\.[A-Za-z0-9_-]+[ \t]*\}\}$/ { n = $0; sub(/^\$\{\{[ \t]*/, "", n); sub(/[ \t]*\}\}$/, "", n); if (n in want) seen[n]++; else print "OTHER\t" $0; next }
 						{ print "LITERAL\t" $0 }
@@ -2835,7 +2949,8 @@ cache_lint() {
 				for d in "carry	      notes-artifact-id: \${{ steps.upload-notes.outputs.artifact-id }}	upload-notes" \
 					"release_binary	      mise-linux-x64-artifact-id: \${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise" \
 					"release_binary	      mise-darwin-arm64-artifact-id: \${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise" \
-					"release_binary	      mise-linux-arm64-artifact-id: \${{ matrix.target == 'linux-arm64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise"; do
+					"release_binary	      mise-linux-arm64-artifact-id: \${{ matrix.target == 'linux-arm64' && steps.upload-mise.outputs.artifact-id || '' }}	upload-mise" \
+					"release_binary	      natives-linux-x64-artifact-id: \${{ matrix.target == 'linux-x64' && steps.upload-natives.outputs.artifact-id || '' }}	upload-natives"; do
 					IFS=$'\t' read -r dj dl ds <<<"$d"
 					awk -v j="  $dj:" '$0 == j { on = 1; next } on && (/^  [A-Za-z_][A-Za-z0-9_-]*:$/ || /^[^ #]/) { exit } on' "$wf" >"$scratch/out.yml"
 					if ! grep -qxF "$dl" "$scratch/out.yml" || ! awk -v id="        id: $ds" 'function f() { if (hit && !done) { printf "%s", s; done = 1 } s = ""; hit = 0 } /^      - / { f() } { s = s $0 "\n"; if ($0 == id) hit = 1 } END { f() }' "$scratch/out.yml" | grep -qE '^        uses: actions/upload-artifact@[0-9a-f]{40}( +#.*)?$'; then
@@ -2860,13 +2975,13 @@ cache_lint() {
 					{ s = s $0 "\n"; l[++k] = $0 }
 					END { flush() }')"
 				bad="$(printf '%s\n' "$subj" | awk -F'\t' '
-					BEGIN { t = "${{ runner.temp }}/attest/"; want[t "mise-linux-x64/*.tar.gz"]; want[t "mise-linux-x64/*.tar.gz.sha256"]; want[t "mise-darwin-arm64/*.tar.gz"]; want[t "mise-darwin-arm64/*.tar.gz.sha256"]; want[t "mise-linux-arm64/*.tar.gz"]; want[t "mise-linux-arm64/*.tar.gz.sha256"]; want[t "release-notes/carry-notes.md"] }
+					BEGIN { t = "${{ runner.temp }}/attest/"; want[t "mise-linux-x64/*.tar.gz"]; want[t "mise-linux-x64/*.tar.gz.sha256"]; want[t "mise-darwin-arm64/*.tar.gz"]; want[t "mise-darwin-arm64/*.tar.gz.sha256"]; want[t "mise-linux-arm64/*.tar.gz"]; want[t "mise-linux-arm64/*.tar.gz.sha256"]; want[t "natives-linux-x64/pi_natives.linux-x64.node"]; want[t "natives-linux-x64/pi_natives.linux-x64-modern.node"]; want[t "release-notes/carry-notes.md"] }
 					$1 == "MULTI" { print "MULTI\t" $2; next }
 					$1 == "PATH" { if ($2 in want) seen[$2]++; else print "EXTRA\t" $2 }
 					END { for (w in want) if (seen[w] != 1) print "MISSING\t" w "\t" (seen[w] + 0) }')"
 				printf '%s\n' "$bad" | awk -F'\t' '
 					$1 == "MULTI" { sub(/^ +/, "", $2); printf "attest has an attest-build-provenance step that does not give one subject-path on its line, so a missing file might not fail it: [%s]\n", $2 }
-					$1 == "EXTRA" { printf "attest attests [%s], which is not one of the release'"'"'s seven files\n", $2 }
+					$1 == "EXTRA" { printf "attest attests [%s], which is not one of the nine files it must attest\n", $2 }
 					$1 == "MISSING" { printf "attest has %d attest steps of its own for [%s], not 1, so that file could be missing and the run still green\n", $3, $2 }'
 				[ -z "$bad" ] || ok=0
 			fi
@@ -2877,7 +2992,7 @@ cache_lint() {
 				echo "release_cache_prune: no action; no listed interpreter or downloader, git, ./, ../ or .github/ path or GITHUB_WORKSPACE; each gh call names actions/caches or gh cache outside a comment"
 			fi
 			if [ "$ok" = 1 ] && [ "$job" = attest ]; then
-				echo "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' four ids; one attest step per release file"
+				echo "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' five ids; one attest step per release file"
 			fi
 		fi
 		[ "$ok" = 1 ] || rc=1
@@ -3006,6 +3121,13 @@ wlint W37-release-cache-prune-gh-caches-in-a-comment 1 'release_cache_prune call
 # A push to another ref only restores, sami included: the guard names
 # release-candidate (W38).
 wlint W38-release-binary-save-on-sami 1 'release_binary saves a cache on an event other than a push to release-candidate$' "s/github.ref == 'refs\/heads\/release-candidate' \&\& !cancelled() \&\& steps.release-cache-bound/github.ref == 'refs\/heads\/sami' \&\& !cancelled() \&\& steps.release-cache-bound/" ''
+# candidate, which tells publish whether a candidate run exists, holds no
+# cache token either: cache_lint reads it as any job but release_binary, and
+# refuses a cache-mode of its own (W112), a cache step (W113) and actions:
+# write (W114). candidate_job_lint (W101 to W111, W115) holds the whole job.
+wlint W112-candidate-cache-mode-write 1 'candidate has a cache-mode line other than \[    cache-mode: none\]: \[    cache-mode: write\]' 's/^  candidate:$/&\n    cache-mode: write/' ''
+wlint W113-candidate-cache-step 1 'candidate has an actions/cache step' 's|^      - name: Look for a candidate run$|      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0\n&|' ''
+wlint W114-candidate-actions-write 1 'candidate names an actions permission other than read or none, which only release_cache_prune may hold: \[      actions: write\]' '/^  candidate:$/,/^  publish:$/s/^      actions: read$/      actions: write/' ''
 # attest holds id-token: write, so it runs no member code: no action but
 # download-artifact and attest-build-provenance (W40), each pinned by commit
 # (W51), no run step (W41, W48 in flow style), no download of another run's
@@ -3016,17 +3138,19 @@ wlint W38-release-binary-save-on-sami 1 'release_binary saves a cache on an even
 # permission other than read or none. attest runs only on a push to
 # release-candidate (W54 without the event test, W55 with ||), downloads
 # exactly the upload steps'
-# four ids by their needs outputs (W56 another output, W57 a literal id,
-# W71 the linux-arm64 id left out), which are the upload steps' artifact ids
-# (W60, W72 release_binary without its linux-arm64 output), and attests each
+# five ids by their needs outputs (W56 another output, W57 a literal id,
+# W71 the linux-arm64 id left out, W90 the linux-x64 addons' id left out),
+# which are the upload steps' artifact ids (W60, W72 release_binary without
+# its linux-arm64 output, W91 without its addons' output), and attests each
 # release file in a step of its own with one path (W58 two paths in one step,
-# W59 the notes' step gone, W70 the linux-arm64 archive's step gone), with no
-# step skipped by an if: (W61) or let fail by continue-on-error (W62), no
-# line that YAML would fold into the if: (W63), the artifact-ids (W64) or a
-# subject-path (W65), and no quote or # on the artifact-ids line (W66
-# " #,<id>" inside quotes, W67 the quoted value continued on a line that
+# W59 the notes' step gone, W70 the linux-arm64 archive's step gone, W89 the
+# x86-64-v3 addon's step gone, so a release cannot drop that addon unseen),
+# with no step skipped by an if: (W61) or let fail by continue-on-error
+# (W62), no line that YAML would fold into the if: (W63), the artifact-ids
+# (W64) or a subject-path (W65), and no quote or # on the artifact-ids line
+# (W66 " #,<id>" inside quotes, W67 the quoted value continued on a line that
 # starts with #).
-wlint W39-attest-rule 0 "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' four ids; one attest step per release file" '' ''
+wlint W39-attest-rule 0 "attest: only actions/download-artifact and actions/attest-build-provenance, pinned by commit; no run step; no other run, repository or token; downloads by artifact id; if: a push to release-candidate; artifact-ids: the upload steps' five ids; one attest step per release file" '' ''
 wlint W40-attest-checkout 1 'attest uses an action other than actions/download-artifact and actions/attest-build-provenance pinned by commit, so it could run member code: \[      - uses: actions/checkout@' 's|^      - name: Download the archives and the release notes$|      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n&|' ''
 wlint W41-attest-run-step 1 'attest has a run step, so it could run member code: \[      - run: bash \.github/sami/carry-check\.sh\]' 's|^      - name: Download the archives and the release notes$|      - run: bash .github/sami/carry-check.sh\n&|' ''
 wlint W42-attest-download-of-another-run 1 'attest names another run, repository or token, so it could attest files this run did not build: \[          run-id: 1\]' '/^  attest:$/,/^  release_cache_prune:$/s|^          path: \${{ runner.temp }}/attest$|&\n          run-id: 1|' ''
@@ -3058,6 +3182,9 @@ wlint W67-attest-artifact-ids-quoted-hash-folded 1 "attest's artifact-ids line h
 wlint W70-attest-linux-arm64-archive-step-gone 1 'attest has 0 attest steps of its own for \[\$\{\{ runner\.temp \}\}/attest/mise-linux-arm64/\*\.tar\.gz\], not 1, so that file could be missing and the run still green' '/^      - name: Attest the linux-arm64 archive$/,/^          subject-path: .*mise-linux-arm64\/\*\.tar\.gz$/d' ''
 wlint W71-attest-artifact-ids-without-linux-arm64 1 "attest's artifact-ids do not name \\[\\\$\\{\\{ needs\\.release_binary\\.outputs\\.mise-linux-arm64-artifact-id \\}\\}\\] exactly once" 's/,\${{ needs\.release_binary\.outputs\.mise-linux-arm64-artifact-id }}//' ''
 wlint W72-release-binary-without-linux-arm64-output 1 "release_binary does not give attest its upload step's artifact id: it lacks \\[      mise-linux-arm64-artifact-id: " '/^      mise-linux-arm64-artifact-id: /d' ''
+wlint W89-attest-modern-addon-step-gone 1 'attest has 0 attest steps of its own for \[\$\{\{ runner\.temp \}\}/attest/natives-linux-x64/pi_natives\.linux-x64-modern\.node\], not 1, so that file could be missing and the run still green' '/^      - name: Attest the linux-x64 modern addon$/,/^          subject-path: .*pi_natives\.linux-x64-modern\.node$/d' ''
+wlint W90-attest-artifact-ids-without-the-addons 1 "attest's artifact-ids do not name \\[\\\$\\{\\{ needs\\.release_binary\\.outputs\\.natives-linux-x64-artifact-id \\}\\}\\] exactly once" 's/,\${{ needs\.release_binary\.outputs\.natives-linux-x64-artifact-id }}$//' ''
+wlint W91-release-binary-without-the-addons-output 1 "release_binary does not give attest its upload step's artifact id: it lacks \\[      natives-linux-x64-artifact-id: " '/^      natives-linux-x64-artifact-id: /d' ''
 # publish_lint <workflow>: publish makes the release tag at the built commit
 # before the release exists, and the release body is the attested notes file
 # alone. The lint holds publish's tag step and its one
@@ -3276,17 +3403,276 @@ plint W85-flow-step-with-a-comment 1 '^the workflow has lines outside the form t
 plint W86-sequence-line-continues-a-value 1 '^the workflow has lines outside the form this lint reads line by line: \[2: a line continues the value above it:   - continued\]$' 's|^name: Build sami branch$|&\n  - continued|'
 plint W87-alias-in-a-flow-collection 1 '^the workflow has lines outside the form this lint reads line by line: \[2: anchor, alias, tag or indicator in a flow collection: env2: \{A: &shared value, B: \*shared\}\]$' 's|^name: Build sami branch$|&\nenv2: {A: \&shared value, B: *shared}|'
 plint W88-run-posts-a-release-through-gh-api 1 '^the workflow names action-gh-release 1 times, not once, or writes a release through gh or the REST API$' 's|^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$|&\n      - run: gh api -X POST repos/o/r/releases -f tag_name=x|'
+# The tag step moved after the release step: the release API would make the
+# tag at the default branch, and the tag step would then pass over it or stop.
+plint W92-publish-releases-before-the-tag-step 1 '^publish has no step before its release step that is exactly the tag step this lint allows, so the release could be made without the tag at the built commit: $' '/^      - name: Tag the verified commit over SSH$/,/^        run: bash \.github\/sami\/push-release-tag\.sh$/{H;d;};/^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$/{p;x;s/^\n//;}'
+
+# candidate_job_lint <workflow>: candidate, the job that tells publish whether
+# release-candidate has a sami-build run at the pushed commit, holds
+# actions: read and contents: read and no other permission; it sets no
+# cache-mode, environment or continue-on-error and has no cache step; its
+# if: is the push-to-sami test that publish's if: holds too; it checks out
+# with publish's checkout, pinned by the same commit; and it gives publish
+# its exists output. publish needs it and runs only when that output reads
+# true. A candidate job with a write permission could change the repository
+# or its runs, and one with a cache token could save an entry that
+# release_binary restores; one with continue-on-error would end a failed
+# search green; one on a narrower if: would skip publish on a release push
+# and end that run green; one whose checkout came from another commit could
+# run other code under its token; and a publish that does not need it, or
+# does not test its output, ends red each push with no candidate run, as
+# before. The lint holds the job's lines, comments aside, to exactly the
+# lines below (the checkout's commit pin aside, which must be the commit of
+# publish's checkout), and publish's needs: and if: to exactly the two lines
+# below. It reads the workflow through yaml_lines, as publish_lint does, and
+# the workflow must name candidate and publish once each, under jobs.
+candidate_job="$(
+	cat <<'EOF'
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
+    name: Find a candidate run of this commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      exists: ${{ steps.exists.outputs.exists }}
+    env:
+      CANDIDATE_BRANCH: release-candidate
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Job identity
+        env:
+          SC_JOB: "sami-build.yml:candidate"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
+      - uses: actions/checkout@<commit>
+        with:
+          persist-credentials: false
+      - name: Look for a candidate run
+        id: exists
+        run: bash .github/sami/release-candidate.sh exists
+EOF
+)"
+publish_gate="$(
+	cat <<'EOF'
+    needs: candidate
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' && needs.candidate.outputs.exists == 'true' }}
+EOF
+)"
+candidate_job_lint() {
+	local wf="$1" rc=0 d j n pin_c pin_p
+	d="$(mktemp -d "$scratch/candidate-job.XXXXXX")"
+	yaml_lines "$wf" >"$d/lines.tsv"
+	if grep -q '^BAD' "$d/lines.tsv"; then
+		echo "the workflow has lines outside the form this lint reads line by line: $(grep '^BAD' "$d/lines.tsv" | cut -f 2- | awk -F'\t' '{ printf "%s[%s: %s: %s]", (NR > 1 ? " " : ""), $1, $2, $3 }')"
+		return 1
+	fi
+	cut -f 2- "$d/lines.tsv" >"$d/structure.yml"
+	for j in candidate publish; do
+		n="$(awk -v j="  $j:" '/^[^ ]/ { root = $0 } $0 == j { n++; if (root != "jobs:") n += 100 } END { print n + 0 }' "$d/structure.yml")"
+		if [ "$n" != 1 ]; then
+			echo "the workflow does not name $j exactly once, under jobs: ($n)"
+			return 1
+		fi
+		awk -v j="  $j:" '$0 == j { on = 1; next } on { match($0, /^ */); if (RLENGTH <= 2) exit; print }' "$d/structure.yml" >"$d/$j.yml"
+	done
+	sed -E 's/^(      - uses: actions\/checkout@)[0-9a-f]{40}( +#.*)?$/\1<commit>/' "$d/candidate.yml" >"$d/candidate.txt"
+	if [ "$(cat "$d/candidate.txt")" != "$candidate_job" ]; then
+		echo "candidate is not exactly the job this lint allows: $(step_diff "$candidate_job" "$d/candidate.txt")"
+		rc=1
+	fi
+	# Its checkout is publish's one checkout: the same action at the same commit.
+	pin_c="$(grep -oE '^      - uses: actions/checkout@[0-9a-f]{40}' "$d/candidate.yml" | sed 's/^ *- uses: //' || true)"
+	pin_p="$(grep -oE '^      - uses: actions/checkout@[0-9a-f]{40}' "$d/publish.yml" | sed 's/^ *- uses: //' || true)"
+	if [ -z "$pin_p" ] || [ "$(printf '%s\n' "$pin_p" | grep -c .)" != 1 ] || [ "$pin_c" != "$pin_p" ]; then
+		echo "candidate's checkout [$pin_c] is not publish's one checkout [$pin_p], so it could run code from another commit"
+		rc=1
+	fi
+	grep -E '^    (needs|if):' "$d/publish.yml" >"$d/gate.txt" || true
+	if [ "$(cat "$d/gate.txt")" != "$publish_gate" ]; then
+		echo "publish's needs: and if: are not exactly the two lines this lint allows, so publish need not wait for candidate or run only when it found a run: $(step_diff "$publish_gate" "$d/gate.txt")"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "candidate: exactly the job this lint allows: actions: read and contents: read, no cache-mode, environment, continue-on-error or cache step, the push-to-sami test of publish's if:, publish's checkout; publish needs it and runs only when its exists output is true"
+	fi
+	return "$rc"
+}
+# cjlint <name> <want> <message regex> <sed for sami-build.yml>:
+# candidate_job_lint on the repository's workflow, edited by the sed script
+# (an empty one leaves it as it is).
+cjlint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/cjlint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-build.yml" >"$w/sami-build.yml"
+	if [ -n "${4:-}" ] && cmp -s "$repo/.github/workflows/sami-build.yml" "$w/sami-build.yml"; then
+		verdict "$name" "$want" 98 "$msg" "cjlint: the edit changed nothing"
+		return 0
+	fi
+	out="$(candidate_job_lint "$w/sami-build.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+cjlint W101-candidate-job-and-publish-gate 0 "^candidate: exactly the job this lint allows" ''
+cjlint W102-candidate-contents-write 1 "^candidate is not exactly the job this lint allows: \\[- {7}contents: read\\] \\[\\+ {7}contents: write\\]$" '/^  candidate:$/,/^  publish:$/s/^      contents: read$/      contents: write/'
+cjlint W103-candidate-actions-write 1 "^candidate is not exactly the job this lint allows: \\[- {7}actions: read\\] \\[\\+ {7}actions: write\\]$" '/^  candidate:$/,/^  publish:$/s/^      actions: read$/      actions: write/'
+cjlint W104-candidate-write-all 1 "^candidate is not exactly the job this lint allows: \\[- {5}permissions:\\] \\[- {7}contents: read\\] \\[- {7}actions: read\\] \\[\\+ {5}permissions: write-all\\]$" '/^  candidate:$/,/^  publish:$/{/^      contents: read$/d;/^      actions: read$/d;s/^    permissions:$/    permissions: write-all/;}'
+cjlint W105-candidate-cache-mode-write 1 "^candidate is not exactly the job this lint allows: \\[\\+ {5}cache-mode: write\\]$" 's/^  candidate:$/&\n    cache-mode: write/'
+cjlint W106-candidate-cache-step 1 "^candidate is not exactly the job this lint allows: \\[\\+ {7}- uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4\\.3\\.0\\]$" 's|^      - name: Look for a candidate run$|      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0\n&|'
+cjlint W107-candidate-environment 1 "^candidate is not exactly the job this lint allows: \\[\\+ {5}environment: sami-release-tag\\]$" 's/^  candidate:$/&\n    environment: sami-release-tag/'
+cjlint W108-candidate-continue-on-error 1 "^candidate is not exactly the job this lint allows: \\[\\+ {5}continue-on-error: true\\]$" 's/^  candidate:$/&\n    continue-on-error: true/'
+cjlint W109-candidate-on-every-push 1 "^candidate is not exactly the job this lint allows: \\[- {5}if: .*refs/heads/sami' \\}\\}\\] \\[\\+ {5}if: \\\$\\{\\{ github\\.event_name == 'push' \\}\\}\\]$" "/^  candidate:\$/,/^  publish:\$/s/ && github\\.ref == 'refs\\/heads\\/sami' }}\$/ }}/"
+cjlint W110-publish-without-needs 1 "^publish's needs: and if: are not exactly the two lines this lint allows, so publish need not wait for candidate or run only when it found a run: \\[- {5}needs: candidate\\]$" '/^    needs: candidate$/d'
+cjlint W111-publish-runs-without-a-candidate-run 1 "^publish's needs: and if: are not exactly the two lines this lint allows, so publish need not wait for candidate or run only when it found a run: \\[- {5}if: .* && needs\\.candidate\\.outputs\\.exists == 'true' \\}\\}\\] \\[\\+ {5}if: .*refs/heads/sami' \\}\\}\\]$" "s/ && needs\\.candidate\\.outputs\\.exists == 'true' }}\$/ }}/"
+# A checkout pinned by another commit keeps the lines the job allows, but not
+# publish's checkout.
+NOT_MSG='is not exactly the job' cjlint W115-candidate-checkout-at-another-commit 1 "^candidate's checkout \\[actions/checkout@0{40}\\] is not publish's one checkout \\[actions/checkout@[0-9a-f]{40}\\], so it could run code from another commit$" '/^  candidate:$/,/^  publish:$/s/actions\/checkout@[0-9a-f]\{40\}/actions\/checkout@0000000000000000000000000000000000000000/'
+
+# notes_lint <workflow>: the notes that attest signs, and that publish later
+# takes as the release body, are the file that carry's check wrote and
+# passed. carry-check.sh with --notes writes the notes, and fails on a
+# finding, on notes that are not valid UTF-8 and on notes over the 125000
+# characters that GitHub takes as a release body (the CC-notes-* cases).
+# carry's next step uploads that file, and attest downloads it by that step's
+# artifact id (W60). So the size check runs before attest, and a body that
+# GitHub would refuse fails the candidate run, before publish pushes a tag.
+# The lint holds carry's check step and its upload step to exactly the lines
+# below, the action's commit pin aside, with the upload step right after the
+# check step: a step between them could rewrite the file, and a
+# continue-on-error on the check or an if: such as always() on the upload
+# would upload notes that the check refused. The check step names shell:
+# bash, which runs its block with -e and pipefail whatever a defaults key
+# says: under a defaults shell of `bash {0}` the block would go on past a
+# failed check, and the step would pass. It holds attest's needs to
+# exactly the line below, so attest runs only after carry passed (cache_lint
+# holds attest's if: to one with no status function). It reads the workflow
+# through yaml_lines, as publish_lint does, and takes each step's lines from
+# the workflow itself, without blank and comment-only lines, so the text of
+# a run block is compared too.
+carry_check_step='      - name: Check carriage against the newest v*-sami.* tag
+        shell: bash
+        run: |
+          bash .github/sami/carry-check.sh --new HEAD --upstream upstream/main --notes "$RUNNER_TEMP/carry-notes.md"
+          cat "$RUNNER_TEMP/carry-notes.md" >>"$GITHUB_STEP_SUMMARY"'
+carry_upload_step='      - name: Upload the release notes
+        id: upload-notes
+        uses: actions/upload-artifact@<commit>
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/carry-notes.md
+          if-no-files-found: error'
+attest_needs='    needs: [carry, release_binary]'
+notes_lint() {
+	local wf="$1" rc=0 d j n end k a b chk up s
+	d="$(mktemp -d "$scratch/notes.XXXXXX")"
+	yaml_lines "$wf" >"$d/lines.tsv"
+	if grep -q '^BAD' "$d/lines.tsv"; then
+		echo "the workflow has lines outside the form this lint reads line by line: $(grep '^BAD' "$d/lines.tsv" | cut -f 2- | awk -F'\t' '{ printf "%s[%s: %s: %s]", (NR > 1 ? " " : ""), $1, $2, $3 }')"
+		return 1
+	fi
+	for j in carry attest; do
+		n="$(cut -f 2- "$d/lines.tsv" | awk -v j="  $j:" '/^[^ ]/ { root = $0 } $0 == j { n++; if (root != "jobs:") n += 100 } END { print n + 0 }')"
+		if [ "$n" != 1 ]; then
+			echo "the workflow does not name $j exactly once, under jobs: ($n)"
+			return 1
+		fi
+	done
+	# carry's structure lines, numbered as in the workflow, and the number of
+	# the first line after the job.
+	awk -F'\t' '$2 == "  carry:" { on = 1; next } on { match($2, /^ */); if (RLENGTH <= 2) exit; print }' "$d/lines.tsv" >"$d/carry.tsv"
+	end="$(awk -F'\t' '$2 == "  carry:" { on = 1; next } on { match($2, /^ */); if (RLENGTH <= 2) { print $1; exit } }' "$d/lines.tsv")"
+	[ -n "$end" ] || end="$(awk 'END { print NR + 1 }' "$wf")"
+	n="$(grep -c $'\t    steps:$' "$d/carry.tsv" || true)"
+	if [ "$n" != 1 ]; then
+		echo "carry has $n lines [    steps:], not 1"
+		return 1
+	fi
+	# One file per carry step: its lines from the workflow, the upload action's
+	# pin and the comment after it written as <commit>.
+	awk -F'\t' -v end="$end" '
+		{ match($2, /^ */); ind = RLENGTH }
+		ind == 4 { if (s) print s "\t" $1; s = ""; on = ($2 == "    steps:"); next }
+		on && ind == 6 && $2 ~ /^      - / { if (s) print s "\t" $1; s = $1 }
+		END { if (s) print s "\t" end }
+	' "$d/carry.tsv" >"$d/steps.tsv"
+	k=0
+	while IFS=$'\t' read -r a b; do
+		k=$((k + 1))
+		awk -v a="$a" -v b="$b" 'NR >= a && NR < b && !/^ *(#.*)?$/' "$wf" |
+			sed -E 's/^(        uses: actions\/upload-artifact@)[0-9a-f]{40}( +#.*)?$/\1<commit>/' >"$d/$k.yml"
+	done <"$d/steps.tsv"
+	chk=''
+	for s in $(seq 1 "$k"); do
+		if [ "$(cat "$d/$s.yml")" = "$carry_check_step" ]; then
+			chk="$s"
+			break
+		fi
+	done
+	if [ -z "$chk" ]; then
+		s="$(grep -l 'carry-check\.sh' "$d"/[0-9]*.yml 2>/dev/null | head -n 1 || true)"
+		echo "carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check.sh passed: ${s:+$(step_diff "$carry_check_step" "$s")}"
+		rc=1
+	fi
+	up="$(grep -lxF '        id: upload-notes' "$d"/[0-9]*.yml 2>/dev/null | sed 's|.*/||; s|\.yml$||' | sort -n)"
+	n="$(printf '%s' "$up" | grep -c . || true)"
+	if [ "$n" != 1 ]; then
+		echo "carry has $n steps with [        id: upload-notes], not 1"
+		return 1
+	fi
+	if [ "$(cat "$d/$up.yml")" != "$carry_upload_step" ]; then
+		echo "carry's upload-notes step is not exactly the one this lint allows: $(step_diff "$carry_upload_step" "$d/$up.yml")"
+		rc=1
+	fi
+	if [ -n "$chk" ] && [ "$up" != $((chk + 1)) ]; then
+		echo "carry's upload-notes step is step $up, not the step right after its check step (step $chk), so the file it uploads need not be the one the check passed"
+		rc=1
+	fi
+	s="$(awk -F'\t' '$2 == "  attest:" { on = 1; next } on { match($2, /^ */); if (RLENGTH <= 2) exit; if ($2 ~ /^    needs:/) print $2 }' "$d/lines.tsv")"
+	if [ "$s" != "$attest_needs" ]; then
+		echo "attest's needs is not exactly [$attest_needs], so attest could run when carry's check failed: $(printf '%s\n' "${s:-none}" | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "carry: its check step runs carry-check.sh --notes, and the step right after it uploads that file as upload-notes, each exactly the step this lint allows; attest needs carry"
+	fi
+	return "$rc"
+}
+# nlint <name> <want> <message regex> <sed for sami-build.yml>: notes_lint on
+# the repository's workflow, edited by the sed script (an empty one leaves it
+# as it is).
+nlint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/nlint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-build.yml" >"$w/sami-build.yml"
+	out="$(notes_lint "$w/sami-build.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+nlint W93-carry-checks-the-notes-then-uploads-them 0 '^carry: its check step runs carry-check\.sh --notes, and the step right after it uploads that file as upload-notes' ''
+nlint W94-carry-uploads-the-notes-before-the-check 1 "^carry's upload-notes step is step 4, not the step right after its check step \\(step 5\\)" '/^  carry:$/,/^  version:$/{/^      - name: Check carriage against the newest v\*-sami\.\* tag$/,/GITHUB_STEP_SUMMARY"$/{H;d;};/^          if-no-files-found: error$/{p;x;s/^\n//;};}'
+nlint W95-carry-check-continue-on-error 1 "^carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check\\.sh passed: \\[\\+ {9}continue-on-error: true\\]$" 's|^      - name: Check carriage against the newest v\*-sami\.\* tag$|&\n        continue-on-error: true|'
+nlint W96-carry-upload-runs-after-a-failed-check 1 "^carry's upload-notes step is not exactly the one this lint allows: \\[\\+ {9}if: \\\$\\{\\{ always\\(\\) \\}\\}\\]$" 's|^        id: upload-notes$|&\n        if: ${{ always() }}|'
+nlint W97-carry-step-between-check-and-upload 1 "^carry's upload-notes step is step 6, not the step right after its check step \\(step 4\\)" 's|^          cat "\$RUNNER_TEMP/carry-notes\.md" >>"\$GITHUB_STEP_SUMMARY"$|&\n      - run: printf x >>"$RUNNER_TEMP/carry-notes.md"|'
+nlint W98-carry-check-without-the-notes-flag 1 "^carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check\\.sh passed: \\[- {11}bash .* --notes .*\\] \\[\\+ {11}bash \\.github/sami/carry-check\\.sh --new HEAD --upstream upstream/main\\]$" 's| --notes "\$RUNNER_TEMP/carry-notes\.md"$||'
+nlint W99-attest-needs-without-carry 1 "^attest's needs is not exactly \\[    needs: \\[carry, release_binary\\]\\], so attest could run when carry's check failed: \\[    needs: \\[release_binary\\]\\]$" 's/^    needs: \[carry, release_binary\]$/    needs: [release_binary]/'
+nlint W100-carry-check-shell-not-pinned 1 "^carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check\\.sh passed: \\[- {9}shell: bash\\]$" '/^      - name: Check carriage against the newest v\*-sami\.\* tag$/,/GITHUB_STEP_SUMMARY"$/{/^        shell: bash$/d;}'
 
 # --- the candidate branch's name -------------------------------------------------
 # candidate_lint <dir>: every place that names the branch a release candidate
 # is pushed to names one branch. The places: sami-build.yml's push trigger
 # (beside sami), each github.ref test in its jobs and steps (beside sami:
 # release_binary's cache bound and save steps, attest, release_cache_prune),
-# publish's CANDIDATE_BRANCH, sami-checks.yml's push trigger and its run
-# name's github.ref test, sc.py plan's push ref, and
+# candidate's and publish's CANDIDATE_BRANCH, sami-checks.yml's push trigger
+# and its run name's github.ref test, sc.py plan's push ref, and
 # release-candidate-harness.sh's CANDIDATE_BRANCH. release-candidate.sh
-# names the branch only as $CANDIDATE_BRANCH: once in its run search, once in
-# its signer and once in its --source-ref, and no refs/heads/<name> literally.
+# names the branch only as $CANDIDATE_BRANCH: once in its run search (which
+# find and exists share), once in its signer and once in its --source-ref,
+# and no refs/heads/<name> literally.
 # A place that names no branch, or a file it cannot read, is UNKNOWN, and
 # fails: a check that read nothing has not passed.
 push_branches() { # <workflow>: the branches of on.push.branches, one a line
@@ -3394,17 +3780,17 @@ clint() {
 cb_build=.github/workflows/sami-build.yml
 cb_checks=.github/workflows/sami-checks.yml
 cb_rc=.github/sami/release-candidate.sh
-# C0: the files as they are name one branch. C1 to C13 each put the old name,
-# sami-candidate, back in one place, and each fails (C1 and C3 are the only
-# two that cache_lint also sees, as W1 and W39). C14 and C15: a place that
-# names nothing is UNKNOWN.
+# C0: the files as they are name one branch. C1 to C13 and C16 each put the
+# old name, sami-candidate, back in one place, and each fails (C1 and C3 are
+# the only two that cache_lint also sees, as W1 and W39). C14 and C15: a
+# place that names nothing is UNKNOWN.
 NOT_MSG='INCONSISTENT|UNKNOWN|otherwise than|literally' clint C0-candidate-branch-one-name 0 '^CONSISTENT: the candidate branch is release-candidate, in 7 places'
 clint C1-attest-if 1 'INCONSISTENT: the candidate branch has 2 names: release-candidate sami-candidate' "$cb_build" "/{{ github.event_name == 'push' && github.ref == 'refs\\/heads\\/release-candidate' }}/s/release-candidate/sami-candidate/"
 clint C2-cache-bound-if 1 'INCONSISTENT' "$cb_build" '/steps.release-cache.outputs.cache-hit/s/refs\/heads\/release-candidate/refs\/heads\/sami-candidate/'
 clint C3-cache-save-if 1 'INCONSISTENT' "$cb_build" '/steps.release-cache-bound.outputs.save/s/refs\/heads\/release-candidate/refs\/heads\/sami-candidate/'
 clint C4-release-cache-prune-if 1 'INCONSISTENT' "$cb_build" "/!cancelled() && github.event_name == 'push' && github.ref/s/release-candidate/sami-candidate/"
 clint C5-build-push-trigger 1 'INCONSISTENT' "$cb_build" 's/^      - release-candidate$/      - sami-candidate/'
-clint C6-publish-candidate-branch 1 'INCONSISTENT' "$cb_build" 's/CANDIDATE_BRANCH: release-candidate/CANDIDATE_BRANCH: sami-candidate/'
+clint C6-publish-candidate-branch 1 'INCONSISTENT' "$cb_build" '/^  publish:$/,$s/CANDIDATE_BRANCH: release-candidate/CANDIDATE_BRANCH: sami-candidate/'
 clint C7-checks-push-trigger 1 'INCONSISTENT' "$cb_checks" 's/^      - release-candidate$/      - sami-candidate/'
 clint C8-checks-run-name 1 'INCONSISTENT' "$cb_checks" '/&& format(/s/refs\/heads\/release-candidate/refs\/heads\/sami-candidate/'
 clint C9-sc-plan-push-ref 1 'INCONSISTENT' .github/sami-checks/sc.py 's/ref == "refs\/heads\/release-candidate"/ref == "refs\/heads\/sami-candidate"/'
@@ -3414,6 +3800,7 @@ clint C12-find-run-search-branch 1 "release-candidate.sh's run search names the 
 clint C13-rc-harness-candidate-branch 1 'INCONSISTENT' .github/sami/tests/release-candidate-harness.sh 's/CANDIDATE_BRANCH=release-candidate/CANDIDATE_BRANCH=sami-candidate/'
 clint C14-checks-trigger-names-none 1 'UNKNOWN: sami-checks.yml push trigger names no branch' "$cb_checks" '/^      - release-candidate$/d'
 clint C15-sc-py-empty 1 'UNKNOWN: sc.py plan push ref names no branch' .github/sami-checks/sc.py 'd'
+clint C16-candidate-job-candidate-branch 1 'INCONSISTENT' "$cb_build" '/^  candidate:$/,/^  publish:$/s/CANDIDATE_BRANCH: release-candidate/CANDIDATE_BRANCH: sami-candidate/'
 
 # --- rust-test-parity.sh ---------------------------------------------------------
 # prun <name> <want> <message regex> <rules: JSON lines>: the parity script in
@@ -3987,7 +4374,7 @@ EOF
 		SEED_DIR="$dir" SEED_ARCHIVE="$archive" OMP_BAZEL_RC="$rcf" \
 		bash --noprofile --norc "$seed_sh" build //crates/... 2>&1)"
 	rc=$?
-	out+=$'\n'"step outputs: $(tr '\n' ' ' <"$w/build.out" 2>/dev/null)"
+	out+=$'\n'"step outputs: $(tr '\n' ' ' 2>/dev/null <"$w/build.out")"
 	if [ -f "$archive" ]; then
 		# The number the step published must be the archive's own, in its log and
 		# in its output, not a number of the right shape: every reader checks the

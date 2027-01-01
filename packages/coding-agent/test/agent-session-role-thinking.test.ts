@@ -447,15 +447,43 @@ describe("AgentSession role model thinking behavior", () => {
 	});
 
 	it("preserves the resolved auto level when a later classification fails", async () => {
-		classifier().mockResolvedValueOnce(Effort.Low).mockRejectedValueOnce(new Error("classifier down"));
-		autoSession();
+		const classifierSpy = classifier()
+			.mockResolvedValueOnce(Effort.Low)
+			.mockRejectedValueOnce(new Error("classifier down"));
+		// Classifies every prompt: it takes a new effort after the newest message.
+		autoSession(anthropic("claude-opus-5-5"));
 		await session.prompt("Handle a straightforward update");
 		const receiptCount = thinkingEntries().length;
 		await session.prompt("Investigate another update");
 
+		expect(classifierSpy).toHaveBeenCalledTimes(2);
 		expectAuto(Effort.Low, Effort.Low);
 		expect(thinkingEntries()).toHaveLength(receiptCount);
 	});
+
+	it.each([
+		{ provider: "anthropic", id: "claude-opus-4-8", sends: "the request's own effort", later: Effort.Low },
+		{ provider: "azure", id: "gpt-6-astra", sends: "the request's own effort", later: Effort.Low },
+		{ provider: "openai", id: "gpt-5.5", sends: "the request's own effort", later: Effort.Low },
+		{ provider: "anthropic", id: "claude-opus-5-5", sends: "per-message effort", later: Effort.High },
+		{ provider: "openai", id: "gpt-6-astra", sends: "`configuration_update`", later: Effort.High },
+		{ provider: "openai-codex", id: "gpt-6.3-astra", sends: "`configuration_update`", later: Effort.High },
+	] as const)(
+		"thinks at $later on the second auto prompt of $provider/$id ($sends)",
+		async ({ provider, id, later }) => {
+			const model = getBundledModel(provider, id);
+			if (!model) throw new Error(`Expected ${provider}/${id} to be bundled`);
+			authStorage.keys.setRuntime(provider, "test-key");
+			const classifierSpy = classifier().mockResolvedValueOnce(Effort.Low).mockResolvedValueOnce(Effort.High);
+			autoSession(model);
+			await session.prompt("Fix a typo");
+			expectAuto(Effort.Low, Effort.Low);
+			await session.prompt("Redesign the storage layer");
+
+			expectAuto(later, later);
+			expect(classifierSpy).toHaveBeenCalledTimes(later === Effort.Low ? 1 : 2);
+		},
+	);
 
 	it("skips classification for synthetic turns", async () => {
 		const classifierSpy = classifier().mockResolvedValue(Effort.XHigh);

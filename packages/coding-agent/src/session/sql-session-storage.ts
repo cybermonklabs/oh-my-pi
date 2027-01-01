@@ -6,6 +6,8 @@ import { type FileLockHandle, getBlobsDir, isEnoent, logger, postmortem, Snowfla
 import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
+	exitWritesDeadline,
+	INDEX_HOUR_MS,
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
@@ -13,6 +15,7 @@ import {
 	type SessionStorageChunk,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
+	type SessionStorageIndexHour,
 	type SessionStorageReadTitle,
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
@@ -42,6 +45,7 @@ import {
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
+import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
 
 /**
@@ -272,6 +276,17 @@ interface DialectQueries {
 	/** Warm the synchronous index from session rows only: path, size and time, never content or title. */
 	loadIndex: string;
 	/**
+	 * The session rows added up by the hour of their time (`hour`, {@link INDEX_HOUR_MS}): see
+	 * {@link SessionStorageIndexHour}. `paths` changes with the paths of the hour: a sum of their hashes, or on SQLite,
+	 * which has no hash of text, a number that changes when another connection commits anything.
+	 */
+	indexHours: string;
+	/**
+	 * {@link loadIndex} with each row's share of `paths` (`path_mark`): of every row, or of `count` of those hours, bound
+	 * as `@h0` to `@h<count - 1>`, and of every hour after `@newest`.
+	 */
+	loadMarked(count?: number): Statement;
+	/**
 	 * {@link loadIndex} of the rows under the directory prefix `@dir` (a
 	 * directory and its separator, `@len` characters), in one read of the
 	 * directory's range (see `underDirectory` in {@link buildQueries}): on
@@ -290,6 +305,11 @@ interface DialectQueries {
 	loadPaths(count: number): Statement;
 	/** Each stored file whose path is `LIKE @pattern`, with `!` as the escape character. */
 	loadNamed: Statement;
+	/**
+	 * Path and title of each stored file whose title, in lower case, is `LIKE` each of `@w0` to `@w<count - 1>`, or holds
+	 * a character outside ASCII: the database folds its case and accents by other rules than the caller.
+	 */
+	titlesLike(count: number): Statement;
 	/**
 	 * PostgreSQL: the index `<table>_cpath` on `path COLLATE "C"`, which
 	 * {@link loadUnder} reads by; MySQL's and SQLite's `path` compares by code
@@ -595,13 +615,19 @@ interface DialectQueries {
 		| undefined;
 	/** The blob table, `<table>_blobs`: one row per SHA-256 of a blob a session references and cannot draw again. */
 	createBlobsTable: string;
-	/** Add a blob row unless its hash has one; answers a row only when it added one (MySQL: `affectedRows`). */
+	/**
+	 * Add a blob row unless its hash has one; answers a row only when it added one (MySQL: `affectedRows`). The row's
+	 * `created_ms` is the database's clock as the statement runs, never the writer's.
+	 */
 	insertBlob: Statement;
 	/** The hash, bytes and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`. */
 	selectBlobs(count: number): Statement;
 	/** The hash and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`; reads no content. */
 	selectBlobSizes(count: number): Statement;
-	/** The hashes of `count` rows created before `@before`, bound as `@h0` to `@h<count - 1>`. */
+	/**
+	 * The hashes of `count` rows (`@h0` to `@h<count - 1>`) created more than `@grace` milliseconds before the
+	 * database's clock as the statement runs.
+	 */
 	oldBlobs(count: number): Statement;
 	/**
 	 * Of `count` hashes (`h0`…), the parted blobs' rows, whose bytes are their list of parts (see
@@ -623,7 +649,10 @@ interface DialectQueries {
 	 * reference to them, exclusive for a delete that may remove them.
 	 */
 	lockBlobs(count: number, exclusive: boolean): Statement;
-	/** Blob rows created before `@before` that no reference row names, with their sizes. */
+	/**
+	 * Blob rows created more than `@grace` milliseconds before the database's clock as the statement runs that no
+	 * reference row names, with their sizes.
+	 */
 	sweepCandidates: Statement;
 	/** MySQL and MariaDB: the server's `max_allowed_packet`, which bounds the blob an insert can carry. */
 	maxPacket: Statement | undefined;
@@ -849,10 +878,18 @@ interface LeaseQueries {
 	/**
 	 * Refresh `@holder`'s leases of the `count` sessions `@sid0` … this store
 	 * still holds a live claim on, and no other row of its: a row whose
-	 * release gave up is left to expire. Returns their `session_id` (MySQL
-	 * reads them back with `heldBy`).
+	 * release gave up is left to expire. The store reads the rows back with
+	 * `heldBy`. PostgreSQL's returns the `session_id` of each row it
+	 * refreshed; with `skipLocked` it locks only the rows no other transaction
+	 * locks (`FOR NO KEY UPDATE SKIP LOCKED`), so it never waits for a write's
+	 * held fence, and a row that `heldBy` finds and it did not refresh was
+	 * locked. `heartbeatText` is PostgreSQL's `heartbeat` and `heldBy` with the
+	 * holder and the session ids written in as {@link fenceText} writes them,
+	 * for a heartbeat's one simple query; `undefined` when one is not of its
+	 * form.
 	 */
-	heartbeat(count: number): Statement;
+	heartbeat(count: number, skipLocked?: boolean): Statement;
+	heartbeatText: ((holder: string, sids: readonly string[], skipLocked: boolean) => string[] | undefined) | undefined;
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
@@ -975,6 +1012,14 @@ interface IndexRow {
 	byte_len: number | bigint | string | null;
 	mtime_ms: number | bigint | string;
 }
+
+/** A row of `DialectQueries.loadMarked`. */
+interface MarkedIndexRow extends IndexRow {
+	path_mark: number | bigint | string;
+}
+
+/** A row of `DialectQueries.indexHours`; PostgreSQL and MySQL give a sum as decimal text. */
+type IndexHourRow = Record<"hour" | "paths" | keyof SessionStorageIndexHour, number | bigint | string>;
 
 /**
  * The title metadata columns of the session row a read takes them from, in
@@ -1324,11 +1369,16 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
- * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
- * A heartbeat gives up promptly behind a conflicting claim, release or
- * sweep, and cannot keep a row locked if it stalls before COMMIT.
+ * The PostgreSQL heartbeat's local lock wait bound: a heartbeat gives up
+ * promptly behind a conflicting claim, release or sweep. A heartbeat whose
+ * holder or session ids cannot be written into its one simple query sends
+ * its statements one by one, and takes the bound for idleness too, so it
+ * cannot keep a row locked if it stalls before COMMIT.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
+interface SessionIdRow {
+	session_id: string;
+}
 /** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
@@ -1479,6 +1529,8 @@ const MYSQL_PLAIN_STAGING_CHARS = MYSQL_PATH_CHARS - STAGING_MARK.length - STAGI
 const HASHED_STAGING = "#omp-staging/";
 /** Hashes one blob size read asks for. */
 const BLOB_READ_BATCH = 100;
+/** Words one `DialectQueries.titlesLike` compares: SQLite refuses an expression more than 1,000 levels deep. */
+const TITLE_WORDS = 16;
 /** Paths one {@link SqlSessionStorageBackend.readHeads} statement reads the heads of. */
 const HEAD_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
@@ -1712,7 +1764,7 @@ const PG_NO_RESERVE =
 /** The warning of each PostgreSQL connection the store closes because no transaction can repair it (see `#postgres`). */
 const PG_REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
 /** The operation a PostgreSQL transaction of the store runs for, as {@link PG_REPAIR_WARNING} names it. */
-type PgOperation =
+export type PgOperation =
 	| "open"
 	| "loadIndex"
 	| "readFull"
@@ -1730,6 +1782,7 @@ type PgOperation =
 	| "findPathsById"
 	| "findPathsNamedFor"
 	| "findPathsByIdPrefix"
+	| "findTitles"
 	| "claim"
 	| "heartbeat"
 	| "release"
@@ -1743,6 +1796,20 @@ type PgOperation =
 	| "blob.reference"
 	| "blob.mark"
 	| "blob.sweep";
+/**
+ * The lane a PostgreSQL transaction of the store waits for a connection in
+ * (see `sql-session-postgres-lanes.ts`) unless its caller names one. Reads,
+ * start-up and the lease's claim, heartbeat and release are interactive: a
+ * person or a starting session waits for them, and a heartbeat that waits
+ * behind the queue loses the lease. Every other write is bulk; a full write
+ * that creates a session names the interactive lane itself.
+ */
+export function pgTransactionLane(operation: PgOperation, mode: "read" | "write" | "start-up"): PgLane {
+	if (mode !== "write") return "interactive";
+	return operation === "open" || operation === "claim" || operation === "heartbeat" || operation === "release"
+		? "interactive"
+		: "bulk";
+}
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -1768,6 +1835,10 @@ function isPgReadOnlyRefusal(error: unknown): boolean {
  * and `refused` when it ended there with the read-only check's refusal.
  */
 type PgTransactionState = "unopened" | "open" | "over" | "ended" | "refused";
+interface PgFirstTrip {
+	readonly statements: readonly string[];
+	readonly commits?: boolean;
+}
 /**
  * Where an error in answer to an append's first round trip (see `#postgres`)
  * leaves its transaction. The read-only check's refusal is read first: it is
@@ -1918,6 +1989,8 @@ const SQLITE_WRITE_SLOTS = 1024;
 interface SqliteWrites {
 	/** Writes that can change every path: directory deletes. */
 	every: number;
+	/** Renames of a session, which change no session's size or time (see `SqlSessionStorageBackend.loadIndexChanges`). */
+	renames: number;
 	/** Writes that change a path's bytes or title, including both paths of a rename. */
 	readonly slots: Uint32Array;
 }
@@ -1934,7 +2007,7 @@ const sqliteClientWrites = new WeakMap<SqlSessionStorageClient, SqliteWrites>();
 function sqliteWrites(client: SqlSessionStorageClient): SqliteWrites {
 	let writes = sqliteClientWrites.get(client);
 	if (!writes) {
-		writes = { every: 0, slots: new Uint32Array(SQLITE_WRITE_SLOTS) };
+		writes = { every: 0, renames: 0, slots: new Uint32Array(SQLITE_WRITE_SLOTS) };
 		sqliteClientWrites.set(client, writes);
 	}
 	return writes;
@@ -2384,6 +2457,17 @@ function buildQueries(
 	const mysql = adapter === "mysql";
 	const integer = adapter === "sqlite" ? "INTEGER" : "BIGINT";
 	const mysqlTable = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
+	// Milliseconds since the epoch on the database's own clock as the statement runs (PostgreSQL's now() would be its
+	// transaction's start): a blob row's `created_ms`, and the time its age is judged at. MySQL and MariaDB count from
+	// the UTC time, which no session time zone shifts: on MySQL, and on MariaDB before 11.7, UNIX_TIMESTAMP(NOW())
+	// maps a local time back to the epoch, and gives the hour a clock change repeats the epoch of its first pass.
+	// SQLite's clock is the process's own, read as a whole millisecond count (julianday is a double) and rounded
+	// back to it.
+	const databaseNowMs = mysql
+		? "(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(3)) DIV 1000)"
+		: adapter === "sqlite"
+			? "CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)"
+			: "(extract(epoch from clock_timestamp()) * 1000)::bigint";
 	const contentBytes = {
 		postgres: "convert_to(content, 'UTF8')",
 		mysql: "cast(content AS binary)",
@@ -2411,6 +2495,14 @@ function buildQueries(
 	const position = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS integer)` : expr);
 	// PostgreSQL types a bare parameter from its first use; offsets past 2^31 need bigint.
 	const bigint = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS bigint)` : expr);
+	// A row's hour since the epoch, a whole number: `/` of two integers is one on PostgreSQL and SQLite, not on MySQL.
+	const hour = `mtime_ms ${mysql ? "DIV" : "/"} ${INDEX_HOUR_MS}`;
+	// What a path adds to `DialectQueries.indexHours`' `paths`.
+	const pathMark = {
+		postgres: "pg_catalog.hashtext(path)",
+		mysql: "crc32(path)",
+		sqlite: "(SELECT data_version FROM pragma_data_version)",
+	}[adapter];
 	const rowColumns = "path, content, mtime_ms, title, title_source, title_updated_at, byte_len";
 	const rowValues = "@path, '', @mtime, @title, @title_source, @title_updated_at, @len";
 	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
@@ -2678,6 +2770,19 @@ function buildQueries(
 			}[adapter],
 		),
 		loadIndex: `SELECT path, mtime_ms, byte_len FROM ${table}`,
+		indexHours:
+			"SELECT hour, count(*) AS files, sum(byte_len) AS bytes, sum(past) AS offsets, sum(path_mark) AS paths " +
+			`FROM (SELECT ${hour} AS hour, byte_len, mtime_ms % ${INDEX_HOUR_MS} AS past, ${pathMark} AS path_mark FROM ${table}` +
+			// PostgreSQL has no statistics on the hour. Without the fence it expects as many hours as times, and sorts every
+			// row with its path on disk instead of adding up in a small hash.
+			`${adapter === "postgres" ? " OFFSET 0" : ""}) AS f GROUP BY hour`,
+		loadMarked: count => {
+			const hours = Array.from({ length: count ?? 0 }, (_unused, n) => bigint(`@h${n}`)).join(", ");
+			return sql(
+				`SELECT path, mtime_ms, byte_len, ${pathMark} AS path_mark FROM ${table}` +
+					(count === undefined ? "" : ` WHERE ${hour} > ${bigint("@newest")} OR ${hour} IN (${hours})`),
+			);
+		},
 		loadUnder: sql(
 			`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ` +
 				(adapter === "postgres"
@@ -2693,6 +2798,16 @@ function buildQueries(
 			`SELECT path, mtime_ms, byte_len FROM ${table} ` +
 				`WHERE path${adapter === "postgres" ? ' COLLATE "C"' : ""} LIKE @pattern ESCAPE '!'`,
 		),
+		titlesLike: count => {
+			// A Turkish collation lower-cases I to a letter outside ASCII.
+			const lowered = `lower(title${adapter === "postgres" ? ' COLLATE "C"' : ""})`;
+			const words = Array.from({ length: count }, (_unused, n) => `${lowered} LIKE @w${n}`).join(" AND ");
+			const characters = `${mysql ? "char_length" : "length"}(title)`;
+			return sql(
+				`SELECT path, title FROM ${table} WHERE title IS NOT NULL ` +
+					`AND (${byteLengthOf("title")} <> ${characters} OR (${words}))`,
+			);
+		},
 		createPathIndex:
 			adapter === "postgres" ? `CREATE INDEX IF NOT EXISTS ${name}_cpath ON ${table} (path COLLATE "C")` : undefined,
 		createPartsPathIndex:
@@ -2907,14 +3022,17 @@ function buildQueries(
 				`)`,
 		insertBlob: sql(
 			`INSERT INTO ${blobs} (sha256, content, byte_len, mime_type, created_ms) ` +
-				`VALUES (@sha256, @content, @len, @mime, @created) ` +
+				`VALUES (@sha256, @content, @len, @mime, ${databaseNowMs}) ` +
 				(mysql ? "ON DUPLICATE KEY UPDATE sha256 = sha256" : "ON CONFLICT (sha256) DO NOTHING RETURNING sha256"),
 		),
 		selectBlobs: count =>
 			sql(`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		selectBlobSizes: count => sql(`SELECT sha256, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		oldBlobs: count =>
-			sql(`SELECT sha256 FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) AND created_ms < @before`),
+			sql(
+				`SELECT sha256 FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) ` +
+					`AND created_ms < ${databaseNowMs} - @grace`,
+			),
 		partLists: count =>
 			sql(
 				`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) ` +
@@ -2936,7 +3054,8 @@ function buildQueries(
 					(adapter === "sqlite" ? "" : exclusive ? " FOR UPDATE" : mysql ? " LOCK IN SHARE MODE" : " FOR SHARE"),
 			),
 		sweepCandidates: sql(
-			`SELECT b.sha256 AS sha256, b.byte_len AS byte_len FROM ${blobs} AS b WHERE b.created_ms < @before ` +
+			`SELECT b.sha256 AS sha256, b.byte_len AS byte_len FROM ${blobs} AS b ` +
+				`WHERE b.created_ms < ${databaseNowMs} - @grace ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${refs} AS r WHERE r.sha256 = b.sha256)`,
 		),
 		// Not through `sql`, which reads `@name` as a bound value.
@@ -3189,6 +3308,13 @@ function buildLeaseQueries(
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	const heldFence = `${heldRow} FOR SHARE`;
+	const heldOf = (holder: string, sids: string): string =>
+		`SELECT session_id FROM ${leases} WHERE holder = ${holder} AND session_id IN (${sids})`;
+	const beatOf = (holder: string, sids: string, skipLocked: boolean): string =>
+		skipLocked
+			? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (` +
+				`${heldOf(holder, sids)} FOR NO KEY UPDATE SKIP LOCKED) RETURNING session_id`
+			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (${sids}) RETURNING session_id`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3228,13 +3354,21 @@ function buildLeaseQueries(
 			`UPDATE ${leases} SET acquired_at = CASE WHEN holder = @holder THEN acquired_at ELSE ${now} END, ` +
 				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now} WHERE session_id = @sid`,
 		),
-		heartbeat: count =>
+		heartbeat: (count, skipLocked = false) =>
 			sql(
-				`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})` +
-					(mysql ? "" : " RETURNING session_id"),
+				mysql
+					? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})`
+					: beatOf("@holder", sessions(count), skipLocked),
 			),
-		heldBy: count =>
-			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
+		heartbeatText: mysql
+			? undefined
+			: (holder, sids, skipLocked) => {
+					if (!HOLDER_RE.test(holder) || sids.length === 0) return undefined;
+					if (!sids.every(sid => CANONICAL_SESSION_ID_RE.test(sid))) return undefined;
+					const list = sids.map(sid => `'${sid}'`).join(", ");
+					return [beatOf(`'${holder}'`, list, skipLocked), heldOf(`'${holder}'`, list)];
+				},
+		heldBy: count => sql(heldOf("@holder", sessions(count))),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
@@ -3736,16 +3870,31 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * `path`: each write of `path` landed the blobs its content names before
 	 * it committed, and another session's queued image or release, which more
 	 * sessions writing images or closing can keep in flight, is not waited for.
+	 * Each wait says so while it lasts (see {@link waitSaying}).
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
 			await super.drain(path);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
-			// stays queued, and the drain does not reject for it.
-			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
+			// stays queued, and the drain does not reject for it. The land is one pass over the blobs queued so far,
+			// any session's: blobs land in the order they were queued.
+			if (path === undefined && this.#backend.blobs.queued > 0) {
+				let land: Promise<void> | undefined = this.#backend.blobs.land().catch(() => undefined);
+				await this.waitSaying({ path }, "the blob writes queued so far, any session's", () => {
+					const pass = land;
+					land = undefined;
+					return pass ? [pass] : [];
+				});
+			}
 		} finally {
-			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
+			if (path === undefined)
+				await this.waitSaying({ path }, "every lease release of the store", () => this.#backend.releasesInFlight());
+			else
+				await this.waitSaying({ path }, "the lease release that covers this path", () => {
+					const release = this.#backend.releaseInFlight(path);
+					return release ? [release] : [];
+				});
 		}
 	}
 
@@ -3807,6 +3956,11 @@ class SqlBlobTier implements SessionBlobTier {
 
 	constructor(backend: SqlSessionStorageBackend) {
 		this.#backend = backend;
+	}
+
+	/** How many blobs wait to land: queued, or failed and queued again. */
+	get queued(): number {
+		return this.#queued.size;
 	}
 
 	store(hash: string, data: Buffer, mimeType: string | undefined): void {
@@ -3999,8 +4153,8 @@ class SqlBlobTier implements SessionBlobTier {
 		return this.#backend.referencedBlobRoots();
 	}
 
-	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
-		return this.#backend.sweepBlobs(referenced, beforeMs, apply);
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep> {
+		return this.#backend.sweepBlobs(referenced, graceMs, apply);
 	}
 
 	blobParts(hashes: readonly string[]): Promise<Map<string, string[]>> {
@@ -4036,7 +4190,7 @@ function inList(prefix: string, count: number): string {
 }
 
 /** `items` bound as `@<prefix>0` … for an IN list built with the same prefix. */
-function listValues(prefix: string, items: readonly string[]): StatementValues {
+function listValues(prefix: string, items: readonly (string | number)[]): StatementValues {
 	return Object.fromEntries(items.map((item, index) => [`${prefix}${index}`, item]));
 }
 
@@ -4101,6 +4255,8 @@ interface LeaseClaim {
 	 */
 	state: "pending" | "held" | "lost";
 	foreign: boolean;
+	/** Whether its own claim statement refused it: this store never held the lease, so no write commits under it. */
+	refused: boolean;
 	/**
 	 * Whether this claim statement gave up on a lock another transaction held on the lease: its wait for the row's
 	 * lock reached the statement's bound, or the session's advisory lock was busy at each try until that bound ran out.
@@ -4219,7 +4375,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
-	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releasesSettledFor}). */
+	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releaseInFlight}). */
 	readonly #releasesByPath = new Map<string, Promise<void>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
@@ -4265,6 +4421,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #checkTables}), only by the prefix test, which scans the table.
 	 */
 	#scopeReads: "range" | "scan" = "range";
+	/** `paths` of each hour as the last {@link loadIndexChanges} left the index, and {@link SqliteWrites.renames} then. */
+	#indexPaths: ReadonlyMap<number, number> = new Map();
+	#indexRenames: number | undefined;
 	/** The largest blob the table takes on this server, once read (see {@link maxBlobBytes}). */
 	#maxBlobBytes: Promise<number> | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
@@ -4486,6 +4645,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refs: 0,
 				state: "pending",
 				foreign: false,
+				refused: false,
 				lockedOut: false,
 				attempt: undefined,
 				heldRound: 0,
@@ -4646,7 +4806,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const released = previous
 			.then(async () => {
 				// The claim's paths stay fenced while their queued writes settle, and so does every key the lease
-				// fences by its name alone (#fencesOf): a write queued there commits under this lease.
+				// fences by its name alone (#fencesOf): a write queued there commits under this lease. Under a refused
+				// claim none commits, and its acquire waits for this release, so such a write must not hold it.
 				const names = new Set([file, ...claim.paths.keys()]);
 				// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
 				const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
@@ -4656,7 +4817,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					queued =>
 						!revived() &&
 						(names.has(queued) ||
-							(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId),
+							(!claim.refused &&
+								(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId)),
 					() => {
 						if (revived()) return;
 						this.#leases.delete(sessionId);
@@ -4755,7 +4917,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#armExitRelease(): void {
 		if (this.#cancelExitRelease) return;
-		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(), {
+		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(true), {
 			exitOnly: true,
 			afterOthers: true,
 			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
@@ -4768,9 +4930,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
 	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
 	 * own). Entries a session manager holds but never handed to the store are not written.
+	 *
+	 * `atExit`, from the exit callback alone: a release waits for those writes only until the exit stops waiting for
+	 * queued writes ({@link exitWritesDeadline}, by which the store's exit wait has named each such write's file). A
+	 * claim whose writes settled by then is given up as before. One with a write still queued keeps its claim and its
+	 * lease row, which expires on its own once the process ends: that write can still land before the process ends,
+	 * and no other process takes the session while it can. The release itself stops waiting, so the exit ends
+	 * within postmortem's pass. A release already in flight when the exit starts keeps its own wait.
 	 */
-	async releaseHeld(): Promise<void> {
-		const settle = this.#exitSettle ?? (async () => {});
+	async releaseHeld(atExit = false): Promise<void> {
+		const waitForWrites = this.#exitSettle ?? (async () => {});
+		const settle: ClaimSettle = atExit
+			? async (paths, fenced, quiet) => {
+					// `quiet` gives the claim up. The wait's first scan runs at once, so a claim with nothing queued is
+					// given up also past the bound; a scan after the bound no longer gives it up.
+					let inBound = true;
+					const left = Math.max(0, exitWritesDeadline() - Date.now());
+					await withinBound(
+						waitForWrites(paths, fenced, () => inBound && quiet?.()),
+						left,
+					);
+					inBound = false;
+				}
+			: waitForWrites;
 		for (const claim of this.#leases.values()) {
 			// A claim whose last reference is gone is releasing already.
 			if (claim.refs <= 0) continue;
@@ -4815,16 +4997,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
 	}
 
-	/**
-	 * Resolve once every claim release in flight that fences `path` has finished ({@link releaseInFlight}). Another
-	 * lease's release is not waited for.
-	 */
-	async releasesSettledFor(path: string): Promise<void> {
-		for (;;) {
-			const release = this.releaseInFlight(path);
-			if (!release) return;
-			await release;
-		}
+	/** The claim releases in flight; a drain of the whole store waits until none is left. */
+	releasesInFlight(): Promise<void>[] {
+		return [...this.#releases.values()];
 	}
 
 	/**
@@ -5046,11 +5221,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#markLost(claim: LeaseClaim): void {
 		if (claim.state === "lost") return;
-		const refused = claim.state === "pending";
+		claim.refused = claim.state === "pending";
 		claim.state = "lost";
 		const details = { sessionId: claim.sessionId, leaseTable: this.#leaseTable };
 		if (claim.foreign) logger.warn("Session path holds another session; not claimed", details);
-		else if (refused) logger.debug("Session held by another process; not claimed", details);
+		else if (claim.refused) logger.debug("Session held by another process; not claimed", details);
 		else logger.warn("Session claim lost to another process", details);
 		for (const listener of claim.listeners) queueMicrotask(listener);
 	}
@@ -5073,13 +5248,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link release}) is left to expire instead of staying held while the
 	 * store lives. On PostgreSQL a heartbeat is a write of {@link #postgres}
 	 * from its first try, so the read-only check refuses it as it refuses every
-	 * write; then one message sets its lock and idle-in-transaction bounds with
-	 * `SET LOCAL` (see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), so no
-	 * session setting crosses a transaction-mode pool, and the update binds
-	 * the holder token and the session ids. Its row locks can last through the
-	 * runner's COMMIT round trip and conflict with a held fence's
-	 * `FOR SHARE`. A heartbeat the server ended for idleness (SQLSTATE 25P03,
-	 * the client stalled between its statements) runs once more within the
+	 * write. Its opening, that check, its lock bound (`SET LOCAL lock_timeout`,
+	 * see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), the update with the
+	 * holder token and the session ids written in
+	 * ({@link LeaseQueries.heartbeatText}) and its `COMMIT` go in one simple
+	 * query: a client that stalls between two answers leaves no transaction
+	 * idle, and the update's row locks last only while the server runs it. The
+	 * update skips a row another transaction locks, such as this store's own
+	 * write behind its held fence, so that write cannot hold up the other
+	 * claims. The claims whose rows it skipped get one more update, in a
+	 * transaction of their own that waits for their rows within the bound: a
+	 * row whose write ends within it is refreshed as the write ends, and a
+	 * claim whose row stays locked keeps its validity as it is, neither
+	 * refreshed nor lost, for a later beat to settle. A session id that
+	 * cannot be written in sends the bounds and the update, its values bound,
+	 * as statements of their own, under the same bound for idleness. A
+	 * heartbeat whose one query ended its connection with no answer, or that
+	 * the server ended for idleness (SQLSTATE 25P03), runs once more within the
 	 * same beat, on a new connection, from its opening (see {@link #postgres});
 	 * its claims' validity still counts from the first attempt's send.
 	 * A heartbeat whose transaction or COMMIT answer is lost otherwise is a
@@ -5097,23 +5282,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			const values: Record<string, string> = { holder: this.#holder };
 			for (const [index, claim] of live.entries()) values[`sid${index}`] = claim.sessionId;
-			let refreshed: Array<{ session_id: string }> = [];
+			let refreshed: SessionIdRow[] = [];
+			let held: SessionIdRow[] = [];
 			if (this.#adapter === "postgres") {
-				refreshed = await this.#postgres("heartbeat", "write", async transaction => {
-					await transaction.unsafe(
-						`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
-							`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
-					);
-					return (await run(transaction, lease.heartbeat(live.length), values)) as Array<{ session_id: string }>;
-				});
+				[refreshed, held] = await this.#pgBeat(
+					lease,
+					live.map(claim => claim.sessionId),
+					true,
+				);
+				const done = new Set(refreshed.map(row => row.session_id));
+				const locked = held.map(row => row.session_id).filter(id => !done.has(id));
+				if (locked.length > 0) {
+					try {
+						const [late] = await this.#pgBeat(lease, locked, false);
+						refreshed = [...refreshed, ...late];
+					} catch (err) {
+						logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+					}
+				}
 			} else {
 				// Two statements on their own, in no transaction: a lock wait timeout of the update (with
 				// `innodb_rollback_on_timeout` ON or OFF) fails this heartbeat alone, and leaves no transaction
 				// for the read after it to run outside. The read takes no lock.
 				await run(this.#client, lease.heartbeat(live.length), values);
-				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as Array<{ session_id: string }>;
+				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as SessionIdRow[];
+				held = refreshed;
 			}
-			const alive = new Set(refreshed.map(row => row.session_id));
+			const beaten = new Set(refreshed.map(row => row.session_id));
+			const alive = new Set([...beaten, ...held.map(row => row.session_id)]);
 			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
@@ -5121,6 +5317,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					this.#markLost(claim);
 					continue;
 				}
+				if (!beaten.has(claim.sessionId)) continue;
 				claim.lapsed ||= performance.now() > claim.validUntil;
 				claim.validUntil = Math.max(claim.validUntil, validUntil);
 			}
@@ -5145,6 +5342,38 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} finally {
 			this.#beating = false;
 		}
+	}
+
+	async #pgBeat(
+		lease: LeaseQueries,
+		ids: readonly string[],
+		skipLocked: boolean,
+	): Promise<[SessionIdRow[], SessionIdRow[]]> {
+		const texts = lease.heartbeatText?.(this.#holder, ids, skipLocked);
+		if (texts) {
+			return this.#postgres(
+				"heartbeat",
+				"write",
+				async (_transaction, answers) =>
+					[answers.at(-3) ?? [], answers.at(-2) ?? []] as [SessionIdRow[], SessionIdRow[]],
+				{
+					statements: [`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`, ...texts],
+					commits: true,
+				},
+			);
+		}
+		const values: Record<string, string> = { holder: this.#holder };
+		for (const [index, id] of ids.entries()) values[`sid${index}`] = id;
+		return this.#postgres("heartbeat", "write", async transaction => {
+			await transaction.unsafe(
+				`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
+					`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
+			);
+			const beat = (await run(transaction, lease.heartbeat(ids.length, skipLocked), values)) as SessionIdRow[];
+			if (beat.length === ids.length) return [beat, beat] as [SessionIdRow[], SessionIdRow[]];
+			const rows = (await run(transaction, lease.heldBy(ids.length), values)) as SessionIdRow[];
+			return [beat, rows] as [SessionIdRow[], SessionIdRow[]];
+		});
 	}
 
 	/**
@@ -5415,16 +5644,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		operation: PgOperation,
 		fences: readonly LeaseFence[],
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		lane?: PgLane,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work);
+		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work, lane);
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
 		for (;;) {
 			try {
-				await this.#transaction(operation, async transaction => {
-					await this.#runFences(transaction, lease, fences, deadline);
-					await work(transaction);
-				});
+				await this.#transaction(
+					operation,
+					async transaction => {
+						await this.#runFences(transaction, lease, fences, deadline);
+						await work(transaction);
+					},
+					lane,
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof FenceLockRefused)) throw err;
@@ -5543,7 +5777,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						}
 						await work(transaction);
 					},
-					after,
+					{ statements: after },
 					() => {
 						fenced = false;
 					},
@@ -5865,9 +6099,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *    with an error naming `operation`.
 	 *
 	 * With `after`, a write (an append, see {@link #appendTransaction}) sends
-	 * step 2, step 3 as {@link PG_READ_ONLY_CHECK} and the statements of
-	 * `after` in one simple query, its first round trip, and hands `work` the
-	 * results of `after`, one per statement. The check fails on a default the
+	 * step 2, step 3 as {@link PG_READ_ONLY_CHECK} and `after.statements` in
+	 * one simple query, its first round trip, and hands `work` their results,
+	 * one per statement. With `after.commits` (a heartbeat, see {@link #beat})
+	 * that query ends with `COMMIT`, whose answer is the transaction's: `work`
+	 * reads the results and sends nothing, so no statement of the transaction
+	 * waits for the client. The check fails on a default the
 	 * store honours, before any statement of `after` runs: the transaction
 	 * fails with {@link READ_ONLY_REFUSAL} as in step 3. An error in that
 	 * query's answer is a failed opening only when it answered `BEGIN`
@@ -5875,7 +6112,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * a statement of `after`) the transaction is ended and the error thrown,
 	 * once. A connection that ended in that query (any `FATAL`, a `COMMIT`
 	 * after its error that cannot run, or no answer at all) left nothing
-	 * behind, since the query commits nothing: the store runs the attempt
+	 * behind, since the query commits nothing, unless it ends with `COMMIT`,
+	 * which only statements that can run twice do: the store runs the attempt
 	 * once more on a new connection, whose fence is read again. Which one it
 	 * was, {@link pgFirstRoundTripEnd} tells.
 	 *
@@ -5921,21 +6159,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * be read as the attempt that ended before it.
 	 * `work` must never wait for another transaction of this store: in a pool
 	 * of one server connection it would wait for its own.
+	 *
+	 * Each attempt waits for its connection in `lane` (see
+	 * {@link pgTransactionLane} and `sql-session-postgres-lanes.ts`).
 	 */
 	async #postgres<T>(
 		operation: PgOperation,
 		mode: "read" | "write" | "start-up",
 		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
-		after?: readonly string[],
+		after?: PgFirstTrip,
 		onAttempt?: () => void,
+		lane: PgLane = pgTransactionLane(operation, mode),
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		let endedOnce = false;
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
-			const reserving = this.#client.reserve?.();
-			if (!reserving) throw new Error(PG_NO_RESERVE);
-			const reserved = await reserving;
+			const reserved = await this.#reserve(lane);
 			// What a failure leaves of this attempt's transaction.
 			let state: PgTransactionState = "unopened";
 			let result: T;
@@ -5950,9 +6190,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
+					const sent = after.commits ? [...after.statements, "COMMIT"] : after.statements;
 					let first: SqlSessionStorageResult;
 					try {
-						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...after].join("; "));
+						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...sent].join("; "));
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
@@ -5963,12 +6204,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					state = "open";
 					// A simple query of several statements answers one result each.
 					const results = first as unknown as SqlSessionStorageResult[];
-					answers = results.slice(results.length - after.length);
+					answers = results.slice(results.length - sent.length);
 				}
 				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 				result = await work(reserved, answers);
-				committed = await reserved.unsafe("COMMIT");
+				committed = after?.commits ? (answers.at(-1) ?? []) : await reserved.unsafe("COMMIT");
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
 				// 25P03 proves nothing committed, even at COMMIT; a second must not use another retry's budget.
@@ -6037,6 +6278,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * A connection of the client's pool for one transaction of `lane`: through
+	 * the pool's lane gate when the client says how many connections its pool
+	 * holds (`Bun.SQL` does), else in the pool's own order.
+	 */
+	async #reserve(lane: PgLane): Promise<SqlSessionStorageReservedConnection> {
+		const client = this.#client;
+		const reserve = client.reserve?.bind(client);
+		if (!reserve) throw new Error(PG_NO_RESERVE);
+		const gate = pgLaneGate(client);
+		return gate ? gate.reserve(lane, reserve) : reserve();
+	}
+
+	/**
 	 * Whether `err` is the error {@link #postgres} threw after its last
 	 * repairless attempt. Its operation exhausted {@link PG_REPAIR_RETRIES}
 	 * + 1 repairless attempts and closed their connections, so no retry of the store runs it
@@ -6088,8 +6342,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#transaction(
 		operation: PgOperation,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		lane?: PgLane,
 	): Promise<void> {
-		if (this.#adapter === "postgres") return this.#retryConflicts(() => this.#postgres(operation, "write", work));
+		if (this.#adapter === "postgres") {
+			return this.#retryConflicts(() => this.#postgres(operation, "write", work, undefined, undefined, lane));
+		}
 		if (this.#adapter === "mysql") return this.#retryConflicts(() => this.#client.transaction(work));
 		return this.#exclusive(async () => {
 			await this.#client.unsafe("BEGIN IMMEDIATE");
@@ -6459,6 +6716,60 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * {@link SessionStorageBackend.loadIndexChanges}: one statement adds the rows up by hour, and one reads the hours that
+	 * differ. The server scans the table for each, and sends only those sums and hours. The second also reads what was
+	 * written since the first: the hour that was the newest then, and any later one. Else a file written between the two
+	 * would be missing from its old hour and from the index until the next call. `paths` of an hour it reads is added up
+	 * from its own rows, so it always belongs to the paths the index has.
+	 */
+	async loadIndexChanges(
+		held: ReadonlyMap<number, SessionStorageIndexHour>,
+	): Promise<{ hours: ReadonlySet<number>; rows: SessionStorageIndexEntry[] }> {
+		let renames: number | undefined;
+		const stored = (await this.#exclusive(() => {
+			renames = this.#sqliteWrites?.renames;
+			return this.#readOne("loadIndex", this.#q.indexHours, {});
+		})) as unknown as IndexHourRow[];
+		const known = renames === this.#indexRenames ? this.#indexPaths : undefined;
+		const hours = new Set(held.keys());
+		const paths = new Map<number, number>();
+		let newest = 0;
+		for (const row of stored) {
+			const hour = rowNumber(row.hour);
+			const sums = held.get(hour);
+			newest = Math.max(newest, hour);
+			if (
+				sums?.files === rowNumber(row.files) &&
+				sums.bytes === rowNumber(row.bytes) &&
+				sums.offsets === rowNumber(row.offsets) &&
+				known?.get(hour) === rowNumber(row.paths)
+			) {
+				hours.delete(hour);
+				paths.set(hour, rowNumber(row.paths));
+			} else hours.add(hour);
+		}
+		const rows: SessionStorageIndexEntry[] = [];
+		if (hours.size > 0) {
+			const whole = hours.size > BLOB_READ_BATCH;
+			for (const hour of whole ? held.keys() : [newest]) hours.add(hour);
+			if (whole) paths.clear();
+			else paths.delete(newest);
+			const query = this.#q.loadMarked(whole ? undefined : hours.size);
+			const values = whole ? {} : { ...listValues("h", [...hours]), newest };
+			const read = (await this.#exclusive(() => this.#readOne("loadIndex", query, values))) as unknown;
+			for (const row of read as MarkedIndexRow[]) {
+				const entry = this.#indexEntry(row);
+				const hour = Math.floor(entry.mtimeMs / INDEX_HOUR_MS);
+				paths.set(hour, (paths.get(hour) ?? 0) + rowNumber(row.path_mark));
+				rows.push(entry);
+			}
+		}
+		this.#indexPaths = paths;
+		this.#indexRenames = renames;
+		return { hours, rows };
+	}
+
+	/**
 	 * The stored files whose id row names `id`, in lower case, with their size
 	 * and time from the session table (a row whose file is gone is left out);
 	 * none for an id no row holds ({@link sessionIdRowKey}: PostgreSQL would
@@ -6478,6 +6789,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!this.#createTable) return [];
 		const pattern = `%!_${id.replace(/[!%_]/g, "!$&")}.jsonl`;
 		return this.#indexRows("findPathsNamedFor", this.#q.loadNamed, { pattern });
+	}
+
+	async findTitles(words: readonly string[]): Promise<Array<{ path: string; title: string }>> {
+		// Letters and digits only, so no word holds a wildcard of LIKE. Fewer words than asked only find more titles.
+		const patterns = [...new Set(words)].slice(0, TITLE_WORDS).map(word => `%${word}%`);
+		const query = this.#q.titlesLike(patterns.length);
+		const rows = await this.#exclusive(() => this.#readOne("findTitles", query, listValues("w", patterns)));
+		return rows as unknown as Array<{ path: string; title: string }>;
 	}
 
 	/**
@@ -6507,11 +6826,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		values: StatementValues = {},
 	): Promise<SessionStorageIndexEntry[]> {
 		const rows = (await this.#exclusive(() => this.#readOne(operation, query, values))) as IndexRow[];
-		return rows.map(row => ({
+		return rows.map(row => this.#indexEntry(row));
+	}
+
+	#indexEntry(row: IndexRow): SessionStorageIndexEntry {
+		return {
 			path: row.path,
 			size: this.#measured(row.path, row.byte_len),
 			mtimeMs: rowNumber(row.mtime_ms),
-		}));
+		};
 	}
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
@@ -6747,7 +7070,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * connection before the end digest query, so two readers cannot each hold
 	 * one connection while waiting for another in a pool of two.
 	 */
-	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		firstPageBytes = FIRST_PAGE_SPAN_BYTES,
+	): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
@@ -6761,9 +7089,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let failed = false;
 		try {
 			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
-				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot));
+				yield* this.#inReadSnapshot(snapshot =>
+					this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot, firstPageBytes),
+				);
 			} else {
-				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined);
+				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined, firstPageBytes);
 			}
 		} catch (err) {
 			failed = true;
@@ -6803,12 +7133,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		maxBytes: number | undefined,
 		pass: ChunksPass,
 		snapshot: SqlSessionStorageTransaction | undefined,
+		firstPageBytes: number,
 	): AsyncGenerator<SessionStorageChunk> {
 		pass.snapshot = snapshot;
 		try {
 			const start = await this.#startPass(path, fromByte, pass, maxBytes);
 			yield { title: pass.title };
-			yield* this.#passBytes(path, fromByte, pass, start, maxBytes);
+			yield* this.#passBytes(path, fromByte, pass, start, maxBytes, firstPageBytes);
 		} finally {
 			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
 			pass.snapshot = undefined;
@@ -6966,6 +7297,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		pass: ChunksPass,
 		{ row, size }: { row: ChunksStartRow; size: number },
 		length?: number,
+		firstPageBytes = FIRST_PAGE_SPAN_BYTES,
 	): AsyncGenerator<Uint8Array> {
 		const stop = length === undefined ? size : Math.min(size, fromByte + length);
 		const toEnd = stop === size;
@@ -6994,7 +7326,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			yield head;
 		}
 		if (fromByte >= stop) return;
-		for (let span = FIRST_PAGE_SPAN_BYTES; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
+		for (let span = firstPageBytes; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
 			// The first page starts at the part `fromByte` lies in, but spans from `fromByte` itself.
 			const reach = Math.max(pass.next, fromByte) + span;
 			const end = cut === null ? reach : Math.min(reach, cut);
@@ -7150,16 +7482,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							new Bun.SHA256().update(bytes.subarray(range.start, range.start + range.bytes)).digest("hex"),
 						),
 					);
+		// A write that creates the session is part of opening it (see pgTransactionLane).
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes, kept);
-				await this.#setIdRow(transaction, path, sid);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
+			this.#fencedTransaction(
+				"writeFull",
+				fences,
+				async transaction => {
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes, kept);
+					await this.#setIdRow(transaction, path, sid);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+				},
+				expectedSize === null ? "interactive" : undefined,
+			),
 		);
 	}
 
@@ -7201,9 +7539,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
 		const staging = `${stagingAt(now)}-${Snowflake.next()}`;
 		const fences = this.#fencesOf([path]);
+		// A write that creates the session is part of opening it (see pgTransactionLane): its staging, its swap
+		// and its cleanup alike.
+		const lane = expectedSize === null ? "interactive" : undefined;
 		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work);
+			await this.#fencedTransaction("writeFullStream", fences, work, lane);
 		};
 		let landed = false;
 		try {
@@ -7297,7 +7638,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
 				// Another check would wait for the same lock. No other write names this staging path.
-				else if (landed) await this.#transaction("writeFullStream", removeStaged);
+				else if (landed) await this.#transaction("writeFullStream", removeStaged, lane);
 			} catch {
 				// The write's own failure is the one to report; the path's next full write removes this set once it is stale.
 			}
@@ -7848,7 +8189,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async insertBlob(hash: string, data: Uint8Array, mimeType: string | undefined, limit: number): Promise<boolean> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
-		const created = Date.now();
 		let added = false;
 		await this.#fencedTransaction("blob.insert", [], async transaction => {
 			const parts = new Map<string, Uint8Array>();
@@ -7863,7 +8203,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			const content = keys.length > 0 ? Buffer.from(keys.join(""), "latin1") : data;
 			const insert = async (sha256: string, bytes: Uint8Array, len: number, mime: string | null) => {
-				const result = await run(transaction, this.#q.insertBlob, { sha256, content: bytes, len, mime, created });
+				const result = await run(transaction, this.#q.insertBlob, { sha256, content: bytes, len, mime });
 				return this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			};
 			// Which parts the table holds, read without a lock, so a part there is not sent again.
@@ -8126,13 +8466,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * `omp gc`'s sweep of the blob table: drop the references of paths that
 	 * have no session row to the blobs the table holds, then delete each blob
-	 * row created before `beforeMs` that no reference names and `referenced`
+	 * row older than `graceMs` by the database's clock (see
+	 * {@link SessionBlobTier.sweep}) that no reference names and `referenced`
 	 * (the hashes GC read from transcripts or complete references, with their
 	 * listed parts) lacks, as a session delete does (see
 	 * {@link #deleteOrphans}), but for a part of a deleted parted blob that
 	 * `referenced` holds. Without `apply`, only counts.
 	 */
-	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
+	async sweepBlobs(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		if (apply) {
@@ -8161,7 +8502,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		const rows = (await this.#exclusive(() =>
-			this.#readOne("blob.sweep", this.#q.sweepCandidates, { before: beforeMs }),
+			this.#readOne("blob.sweep", this.#q.sweepCandidates, { grace: graceMs }),
 		)) as BlobSizeRow[];
 		const sizes = new Map(
 			rows.filter(row => !referenced.has(row.sha256)).map(row => [row.sha256, rowNumber(row.byte_len)]),
@@ -8184,7 +8525,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				deleted = await this.#deleteOrphans(
 					transaction,
 					batch.filter(hash => locked.has(hash)),
-					beforeMs,
+					graceMs,
 					referenced,
 				);
 			});
@@ -8552,6 +8893,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#fencedTransaction("move", fences, async transaction => {
 			this.#wrote(src);
 			this.#wrote(dst);
+			if (this.#sqliteWrites) this.#sqliteWrites.renames++;
 			// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
 			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
@@ -8847,7 +9189,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Delete each blob row of `locked` (rows {@link #lockBlobRows} locked in
-	 * this transaction, with their parts) created before `beforeMs` that no
+	 * this transaction, with their parts) older than `graceMs` that no
 	 * reference names any more, with eligible parts of a parted one; answers
 	 * the hashes deleted. A write that found the row locks it shared before
 	 * adding its reference, so the read of the references sees each such write
@@ -8862,12 +9204,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * transactions change under their own blob locks. This one's row lock
 	 * alone keeps every reference to it from changing. A part `keep` holds is
 	 * not taken with its parted blob (gc's sweep: a transcript needs it,
-	 * whatever references name it).
+	 * whatever references name it). A row's age is the database's clock as the
+	 * read runs less its `created_ms`, which the insert stamped from the same
+	 * clock, so a writer's clock behind or a deleter's clock ahead does not age
+	 * a blob written within the grace.
 	 */
 	async #deleteOrphans(
 		transaction: SqlSessionStorageTransaction,
 		locked: readonly string[],
-		beforeMs = Date.now() - BLOB_DELETE_GRACE_MS,
+		graceMs = BLOB_DELETE_GRACE_MS,
 		keep?: ReadonlySet<string>,
 	): Promise<string[]> {
 		if (locked.length === 0) return [];
@@ -8875,7 +9220,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		for (const batch of batches(locked, BLOB_READ_BATCH)) {
 			const rows = (await run(transaction, this.#q.oldBlobs(batch.length), {
 				...listValues("h", batch),
-				before: beforeMs,
+				grace: graceMs,
 			})) as HashRow[];
 			for (const row of rows) eligible.push(row.sha256);
 		}
@@ -8906,7 +9251,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.blobs.forget(orphans);
 		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
 		const taken = keep === undefined ? parts : parts.filter(part => !keep.has(part));
-		return [...orphans, ...(await this.#deleteOrphans(transaction, taken, beforeMs, keep))];
+		return [...orphans, ...(await this.#deleteOrphans(transaction, taken, graceMs, keep))];
 	}
 
 	/**

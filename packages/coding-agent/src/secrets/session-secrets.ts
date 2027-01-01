@@ -44,6 +44,8 @@ export class SessionSecrets {
 		readonly cwd: () => string,
 		readonly keyDir?: string,
 		initial?: SecretObfuscator,
+		/** Projects besides the session cwd's whose `.omp/secrets.yml` every registry this session builds loads. */
+		readonly extraProjectDirs?: readonly string[],
 	) {
 		this.#obfuscator = initial;
 	}
@@ -194,6 +196,7 @@ export class SessionSecrets {
 			keyDir: this.keyDir,
 			includeScanner: isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)),
 			namedSecrets,
+			extraProjectDirs: this.extraProjectDirs,
 		});
 	}
 

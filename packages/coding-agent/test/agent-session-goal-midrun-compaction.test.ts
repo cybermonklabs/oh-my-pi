@@ -21,6 +21,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const SUMMARY = "MID-RUN-COMPACTED";
+const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 
@@ -119,6 +120,12 @@ describe("AgentSession mid-run threshold compaction", () => {
 			toolResultDetails?: unknown;
 			contextTokensSource?: "server" | "estimate";
 			tool?: AgentTool;
+			/** Runs inside the default tool. */
+			duringTool?: () => Promise<void> | void;
+			/** Turns that call the tool before the run answers; only the first is over the threshold. */
+			toolTurns?: number;
+			/** The turn whose request the provider refuses as longer than the window. */
+			overflowTurn?: number;
 			/** Derive the session's settings from the resolved parent settings (subagent chains). */
 			wrapSettings?: (parent: Settings) => Settings;
 		} = {},
@@ -155,10 +162,13 @@ describe("AgentSession mid-run threshold compaction", () => {
 			label: "Bash",
 			description: "Mock bash tool",
 			parameters: type({}),
-			execute: async () => ({
-				content: [{ type: "text" as const, text: "tool output" }],
-				...(options.toolResultDetails === undefined ? {} : { details: options.toolResultDetails }),
-			}),
+			execute: async () => {
+				await options.duringTool?.();
+				return {
+					content: [{ type: "text" as const, text: "tool output" }],
+					...(options.toolResultDetails === undefined ? {} : { details: options.toolResultDetails }),
+				};
+			},
 		};
 
 		const mock = createMockModel({
@@ -167,11 +177,15 @@ describe("AgentSession mid-run threshold compaction", () => {
 			handler: context => {
 				observedContexts.push(context.messages.map(message => JSON.stringify(message)));
 				if (observedContexts.length === 2) secondProviderCall.resolve();
-				return observedContexts.length === 1
+				const turn = observedContexts.length;
+				if (turn === options.overflowTurn) {
+					return { stopReason: "error", errorMessage: "prompt is too long: 250000 tokens > 200000 maximum" };
+				}
+				return turn <= (options.toolTurns ?? 1)
 					? {
-							content: [{ type: "toolCall", id: "tc-0", name: tool.name, arguments: { cmd: "pwd" } }],
+							content: [{ type: "toolCall", id: `tc-${turn - 1}`, name: tool.name, arguments: { cmd: "pwd" } }],
 							usage: {
-								input: 50_000,
+								input: turn === 1 ? 50_000 : 200,
 								output: 100,
 								...(options.contextTokensSource && {
 									contextTokens: 200,
@@ -182,7 +196,7 @@ describe("AgentSession mid-run threshold compaction", () => {
 					: {
 							content: ["All done."],
 							usage: {
-								input: 200,
+								input: turn === 1 ? 50_000 : 200,
 								output: 100,
 								...(options.contextTokensSource && {
 									contextTokens: 200,
@@ -248,6 +262,219 @@ describe("AgentSession mid-run threshold compaction", () => {
 
 		expect(compactSpy).toHaveBeenCalledTimes(compacts ? 1 : 0);
 		if (compacts) expect(nextContext()).toContain(SUMMARY);
+	});
+
+	describe("mode instructions", () => {
+		const enter = {
+			plan: session => session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" }),
+			goal: session => session.setGoalModeState(activeGoalState()),
+			vibe: session => session.setVibeModeState({ enabled: true }),
+		} satisfies Record<string, (session: AgentSession) => void>;
+		const modes = ["plan", "goal", "vibe"] as const;
+		/** Over the threshold only by the first turn's usage; the summary replaces all but the newest message. */
+		const foldsRunOpening = { "compaction.thresholdTokens": 20_000, "compaction.keepRecentTokens": 1 };
+
+		/** The part of a request's messages that a provider reads, and its prompt cache compares. */
+		const said = (context: string[]) =>
+			context.map(message => {
+				const { role, content } = JSON.parse(message);
+				return JSON.stringify([role, content]);
+			});
+		/** A goal's instructions state its budget counters, which move with each turn. */
+		const uncounted = (message: string | undefined) => message?.replace(/used: \d+/g, "used: #");
+		const copies = (context: string[], instructions: string) =>
+			said(context).filter(message => uncounted(message) === uncounted(instructions)).length;
+
+		it.each(modes)("the request after a compaction ends on the %s mode instructions it folded", async mode => {
+			const { session, observedContexts } = createHarness(foldsRunOpening, { toolTurns: 2 });
+			enter[mode](session);
+			const compactSpy = mockCompaction();
+
+			await session.prompt("work on the release");
+			await session.prompt("go on");
+
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			const [opening, afterCompaction, nextStep, nextPrompt] = observedContexts;
+			const instructions = said(opening)[0];
+			expect(opening).toHaveLength(2);
+			expect(afterCompaction.join("\n")).toContain(SUMMARY);
+			expect(copies(afterCompaction, instructions)).toBe(1);
+			expect(uncounted(said(afterCompaction).at(-1))).toBe(uncounted(instructions));
+			// Later requests replay it from there, so the cached prefix holds, and only a prompt brings its own copy.
+			expect(said(nextStep).slice(0, afterCompaction.length)).toEqual(said(afterCompaction));
+			expect(copies(nextStep, instructions)).toBe(1);
+			expect(said(nextPrompt).slice(0, nextStep.length)).toEqual(said(nextStep));
+			expect(copies(nextPrompt.slice(nextStep.length), instructions)).toBe(1);
+		});
+
+		it.each(modes)("the retry after an overflow in a run ends on the %s mode instructions it folded", async mode => {
+			const { session, observedContexts } = createHarness(
+				{ ...foldsRunOpening, "compaction.midTurnEnabled": false },
+				{ overflowTurn: 2 },
+			);
+			enter[mode](session);
+			const compactSpy = mockCompaction();
+
+			await session.prompt("work on the release");
+			await session.waitForIdle();
+
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			const [opening, , retry] = observedContexts;
+			const instructions = said(opening)[0];
+			expect(retry.join("\n")).toContain(SUMMARY);
+			expect(copies(retry, instructions)).toBe(1);
+			expect(uncounted(said(retry).at(-1))).toBe(uncounted(instructions));
+		});
+
+		it.each(modes)(
+			"a message queued behind a turn the compaction follows keeps the %s mode instructions",
+			async mode => {
+				const { session, observedContexts } = createHarness(foldsRunOpening, { toolTurns: 0 });
+				enter[mode](session);
+				mockCompaction();
+				let queued: Promise<void> | undefined;
+				session.subscribe(event => {
+					if (event.type === "message_start" && event.message.role === "assistant") {
+						queued ??= session.followUp("one more thing");
+					}
+				});
+
+				await session.prompt("work on the release");
+				await queued;
+				await session.waitForIdle();
+
+				const [opening, answering] = observedContexts;
+				expect(answering.join("\n")).toContain(SUMMARY);
+				expect(answering.at(-1)).toContain("one more thing");
+				expect(copies(answering, said(opening)[0])).toBe(1);
+			},
+		);
+
+		it("goal instructions already queued when the compaction folds the old ones go out once", async () => {
+			const { session, observedContexts } = createHarness(foldsRunOpening, {
+				duringTool: () => session.sendGoalModeContext({ deliverAs: "steer" }),
+			});
+			enter.goal(session);
+			mockCompaction();
+
+			await session.prompt("work on the release");
+
+			const [opening, afterCompaction] = observedContexts;
+			expect(afterCompaction.join("\n")).toContain(SUMMARY);
+			expect(copies(afterCompaction, said(opening)[0])).toBe(1);
+		});
+
+		it("goal instructions that the compaction keeps get no second copy", async () => {
+			// The seeded older turns are what the summary replaces: the kept tail reaches back over this run.
+			const { session, observedContexts } = createHarness(
+				{ "compaction.keepRecentTokens": 1_000 },
+				{ contextTokensSource: "estimate" },
+			);
+			enter.goal(session);
+			mockCompaction();
+
+			await session.prompt("work on the release");
+
+			const [opening, afterCompaction] = observedContexts;
+			expect(opening.join("\n")).toContain("old work");
+			expect(afterCompaction.join("\n")).toContain(SUMMARY);
+			expect(afterCompaction.join("\n")).not.toContain("old work");
+			expect(copies(afterCompaction, said(opening).at(-2)!)).toBe(1);
+			expect(JSON.parse(afterCompaction.at(-1)!).role).toBe("toolResult");
+		});
+
+		it("plan mode instructions that the running loop still sends get no second copy", async () => {
+			// Images dropped while a tool runs leave the stored history at once, and the loop's own messages as they are.
+			let dropped: { removed: number } | undefined;
+			const { session, observedContexts } = createHarness(
+				{ "compaction.enabled": false },
+				{
+					duringTool: async () => {
+						dropped = await session.dropImages();
+					},
+				},
+			);
+			enter.plan(session);
+
+			await session.prompt("work on the release", {
+				images: [{ type: "image", data: PIXEL_PNG, mimeType: "image/png" }],
+			});
+
+			const [opening, nextStep] = observedContexts;
+			expect(dropped?.removed).toBe(1);
+			expect(copies(nextStep, said(opening)[0])).toBe(1);
+			expect(JSON.parse(nextStep.at(-1)!).role).toBe("toolResult");
+		});
+
+		it.each(modes)("the prompt after a run that ended in a compaction brings the only %s mode copy", async mode => {
+			const { session, observedContexts } = createHarness(
+				{ ...foldsRunOpening, "compaction.midTurnEnabled": false, "compaction.autoContinue": false },
+				{ toolTurns: 0 },
+			);
+			enter[mode](session);
+			const compactSpy = mockCompaction();
+
+			await session.prompt("work on the release");
+			await session.waitForIdle();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			await session.prompt("go on");
+
+			const [opening, nextPrompt] = observedContexts;
+			const instructions = said(opening)[0];
+			expect(nextPrompt.join("\n")).toContain(SUMMARY);
+			expect(copies(nextPrompt, instructions)).toBe(1);
+			expect(uncounted(said(nextPrompt).at(-2))).toBe(uncounted(instructions));
+			expect(nextPrompt.at(-1)).toContain("go on");
+		});
+
+		it("a compaction outside every mode adds no message to the next request", async () => {
+			const { session, observedContexts } = createHarness(foldsRunOpening);
+			mockCompaction();
+
+			await session.prompt("work on the release");
+
+			expect(observedContexts[0]).toHaveLength(1);
+			expect(observedContexts[1].join("\n")).toContain(SUMMARY);
+			expect(JSON.parse(observedContexts[1].at(-1)!).role).toBe("toolResult");
+		});
+
+		it.each(modes)(
+			"a compaction after %s mode was left in the run adds no message to the next request",
+			async mode => {
+				const { session, observedContexts } = createHarness(foldsRunOpening, {
+					duringTool: () => {
+						session.setPlanModeState(undefined);
+						session.setGoalModeState(undefined);
+						session.setVibeModeState(undefined);
+					},
+				});
+				enter[mode](session);
+				mockCompaction();
+
+				await session.prompt("work on the release");
+
+				expect(observedContexts[0]).toHaveLength(2);
+				expect(observedContexts[1].join("\n")).toContain(SUMMARY);
+				expect(JSON.parse(observedContexts[1].at(-1)!).role).toBe("toolResult");
+			},
+		);
+
+		it.each(modes)("a step without a compaction sends no second copy of the %s mode instructions", async mode => {
+			const { session, observedContexts } = createHarness({
+				...foldsRunOpening,
+				"compaction.midTurnEnabled": false,
+			});
+			enter[mode](session);
+			const compactSpy = mockCompaction();
+
+			await session.prompt("work on the release");
+
+			const duringRun = observedContexts[1];
+			expect(duringRun.join("\n")).not.toContain(SUMMARY);
+			expect(copies(duringRun, said(observedContexts[0])[0])).toBe(1);
+			expect(JSON.parse(duringRun.at(-1)!).role).toBe("toolResult");
+			expect(compactSpy).not.toHaveBeenCalled();
+		});
 	});
 
 	it.each([

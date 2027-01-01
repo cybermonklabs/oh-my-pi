@@ -6,9 +6,9 @@
 
 mod obash_support;
 
-use std::os::unix::process::CommandExt;
+use std::{fs::File, os::unix::process::CommandExt, time::Duration};
 
-use crate::obash_support::{obash, output};
+use crate::obash_support::{finish, obash, output};
 
 /// Run `script` as `zsh -f -c script`: stdout, stderr, status.
 fn zsh(script: &str) -> (String, String, i32) {
@@ -233,6 +233,84 @@ zpty -w x hello; w=$?; print w=$w
 print -r -- st=$? ${(q+)line}
 zpty -d x",
 		"w=0\nst=0 $'hello\\C-M\\n'\n",
+		"",
+	);
+}
+
+/// `zpty -w` without strings writes standard input, which obash reads whole
+/// before it writes (zsh streams it and has no limit). One byte past the
+/// input limit (`EngineConfig::input_limit`, 256 MiB) it writes nothing, so
+/// it fails with status 1 and the limit's message: status 0 told the caller
+/// a write went that never did, and it waited for the reply. A write inside
+/// the limit reaches the command in the same run (its line comes back), so
+/// the row cannot pass by failing every write.
+#[test]
+fn zsh_mod_zpty_write_past_the_input_limit_fails() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let big = dir.path().join("big");
+	// Sparse: 256 MiB + 1 NUL bytes, read like any others.
+	File::create(&big)
+		.and_then(|f| f.set_len((256 << 20) + 1))
+		.expect("write the input");
+	let script = "zmodload zsh/zpty
+zpty x cat
+zpty -w x hello; print small=$?
+zpty -r x line; print -r -- reply=${line%%$'\\r'*}
+zpty -w x < $1; print big=$?
+zpty -d x";
+	let child = obash()
+		.arg0("zsh")
+		.args(["-f", "-c", script, "zsh"])
+		.arg(&big)
+		.spawn()
+		.expect("spawn");
+	// Reading 256 MiB can pass `output`'s 30 s on a loaded host; this bound
+	// is past nextest's (4 x 60 s), the one that acts.
+	let out = finish(child, Duration::from_secs(300));
+	drop(dir);
+	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+	let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+	assert!(
+		stdout.starts_with("small=0\nreply=hello\n"),
+		"the write inside the limit did not reach the command, so this row proves nothing: stdout \
+		 {stdout:?} stderr {stderr:?}"
+	);
+	assert_eq!(
+		stdout, "small=0\nreply=hello\nbig=1\n",
+		"a write past the limit reported success: stderr {stderr:?}"
+	);
+	assert_eq!(stderr, "zsh:zpty:5: input exceeds 256 MiB, the most a read keeps\n");
+	assert_eq!(out.status.code(), Some(0), "stdout {stdout:?} stderr {stderr:?}");
+}
+
+/// A write to the pty that fails makes `zpty -w` fail with status 1 and no
+/// message, as zsh 5.9 does once the command has ended: `ptywritestr`
+/// returns `fin + 1` when nothing was written, and `ptywrite` returns 1
+/// (zpty.c:730-739, 765-766). The failed write left status 0, so the caller
+/// waited for the reply to a line the command never got.
+///
+/// The test fails the write on the pty's own fd: closed, then reopened on
+/// /dev/full (`ENOSPC`). zsh refuses to close that fd ("used by shell, not
+/// closed"); obash lets a script close it, and every failed write to the pty
+/// takes the same path. A write to a live `cat` in the same run still comes
+/// back, so the test cannot pass by failing every write.
+#[test]
+fn zsh_mod_zpty_failed_write_fails() {
+	check(
+		"zmodload zsh/zpty
+zpty a cat
+zpty -w a hello; print small=$?
+zpty -r a line; print -r -- reply=${line%%$'\\r'*}
+zpty -d a
+zpty b true
+fd=$REPLY
+sleep 0.2
+exec {fd}>&-
+zpty -w b lost; print closed=$?
+exec {full}>/dev/full
+(( full == fd )) || print -r -- not reused: $full $fd
+zpty -w b lost; print full=$?",
+		"small=0\nreply=hello\nclosed=1\nfull=1\n",
 		"",
 	);
 }

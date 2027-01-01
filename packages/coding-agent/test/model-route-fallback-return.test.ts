@@ -1671,10 +1671,10 @@ describe("retry.fallbackReturn", () => {
 
 describe("retry.fallbackReturn: where a held session compacts", () => {
 	/** A second session over `first`'s transcript, as a resume or a revived subagent opens it: its agent starts on Opus. */
-	function resume(first: RowSession, settings: Record<string, unknown> = {}): RowSession {
+	function resume(first: RowSession, settings: Record<string, unknown> = {}, reply = "ok"): RowSession {
 		return detour(RATE_LIMITED, {
 			sessionManager: first.sessionManager,
-			answer: () => ({ content: ["ok"] }),
+			answer: () => ({ content: [reply] }),
 			settings,
 		});
 	}
@@ -1698,8 +1698,11 @@ describe("retry.fallbackReturn: where a held session compacts", () => {
 	it("compaction: a held session resumed over the same transcript writes its handoff on the fallback", async () => {
 		const first = detour(RATE_LIMITED);
 		await fallBack(first.live);
-		const second = resume(first);
-		await settle(second.live.compact(undefined, { mode: "handoff" }));
+		const second = resume(first, {}, "## Goal\nContinue from here");
+		await second.live.compact(undefined, { mode: "handoff" });
+		expect(JSON.stringify(second.sessionManager.getBranch().find(entry => entry.type === "compaction"))).toContain(
+			"Continue from here",
+		);
 		expect(second.requests.length).toBeGreaterThan(0);
 		expect(new Set(routesOf(second.requests))).toEqual(new Set([GPT_ROUTE]));
 	});

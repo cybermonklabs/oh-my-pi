@@ -259,7 +259,9 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		if (existing) {
 			if (isConnected(existing)) return existing;
 			browsers.delete(key);
-			await disposeBrowserHandle(existing, { kill: false });
+			// A tab may still hold a handle whose own connection dropped: its worker keeps a connection of its own. The
+			// last release disposes that handle, and with it the handle's lease on a shared browser.
+			if (existing.refCount === 0) await disposeBrowserHandle(existing, { kill: false });
 			continue;
 		}
 		// The tool wrapper's `untilAborted` only rejects its outer promise on abort; without this check the open would

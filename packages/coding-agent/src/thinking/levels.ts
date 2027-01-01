@@ -130,7 +130,8 @@ export function shouldDisableReasoning(level: ThinkingLevel | undefined): boolea
 
 /**
  * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
- * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
+ * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only; the
+ * Azure provider sends none, whatever the model takes).
  * Only these models honor a request's `minimizeEffort`.
  */
 export function takesPerMessageEffort(model: Model): boolean {
@@ -140,6 +141,7 @@ export function takesPerMessageEffort(model: Model): boolean {
 	return (
 		"supportsConfigurationUpdate" in compat &&
 		compat.supportsConfigurationUpdate === true &&
+		model.api !== "azure-openai-responses" &&
 		model.reasoningMode !== "pro"
 	);
 }

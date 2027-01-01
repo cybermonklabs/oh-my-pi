@@ -49,6 +49,7 @@ import {
 import { agentPauseGate } from "./pause";
 import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
 import { filterProviderReplayMessages } from "./replay-policy";
+import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { SentToolDefinitions } from "./sent-tool-definitions";
 import { sameToolSchemas, sameToolSpec, type WireTools, wireModelKey } from "./wire-tools";
 import { Tokenizer } from "./tokenizer";
@@ -487,6 +488,8 @@ export class Agent {
 	#transformProviderContext?: AgentOptions["transformProviderContext"];
 	#transformSideProviderContext?: AgentOptions["transformSideProviderContext"];
 	#sentToolDefinitions = new SentToolDefinitions();
+	/** What this Agent's previous main request sent per call; side requests leave it alone. */
+	readonly #repeatedPerCallMessages = new RepeatedPerCallMessages();
 	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
@@ -585,6 +588,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#systemPromptReplacedAt?: () => number | undefined;
 	#onModelCallDispatch?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
@@ -602,6 +606,11 @@ export class Agent {
 	#toolCallsSentUnresolved = new Set<string>();
 	/** One notice per late result, so its `message_start` and `message_end` carry the same object. */
 	#lateToolResultNotices = new WeakMap<ToolResultMessage, UserMessage>();
+	/**
+	 * The event that {@link emitExternalEvent} gives its listeners now, while they hear it: it came from outside every
+	 * run of this agent. A message can end twice, once from outside and once in a run, so the mark is on the event.
+	 */
+	#externalEvent: AgentEvent | undefined;
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -1200,11 +1209,11 @@ export class Agent {
 	}
 
 	/**
-	 * Tokenizer for the active model. The instance is replaced whenever the
-	 * active model's encoding, image or thinking-replay pricing, or
-	 * replayed-reasoning reader changes (see {@link setModel}), or its Responses
-	 * session turns cold or warm, so callers must not cache it across model
-	 * switches or requests.
+	 * Tokenizer for the active model. The instance is replaced whenever what it
+	 * counts changes ({@link Tokenizer.countingKey}: the active model's identity,
+	 * encoding, image or thinking-replay pricing or replayed-reasoning reader,
+	 * see {@link setModel}), or its Responses session turns cold or warm, so
+	 * callers must not cache it across model switches or requests.
 	 */
 	get tokenizer(): Tokenizer {
 		// The provider warms or closes a session inside a request, so the replay
@@ -1219,10 +1228,9 @@ export class Agent {
 	}
 
 	/**
-	 * Swap the tokenizer only when the encoding, image or thinking-replay
-	 * pricing, replayed-reasoning reader or native-history replay state
-	 * actually changes, so the warm
-	 * per-message memo survives same-pricing model switches.
+	 * Swap the tokenizer only when what it counts actually changes
+	 * ({@link Tokenizer.countsAlike}), so the warm per-message memo survives a
+	 * switch to a copy of the same model that counts alike.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
 		const options = { nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) };
@@ -1318,6 +1326,9 @@ export class Agent {
 				: normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
 		if (wire?.superseded && !withoutNativeTools) context.supersededTools = [...wire.superseded];
+		// Like the main loop, so a side request replays no reasoning bound to a prompt an extension replaced.
+		const systemPromptReplacedAt = this.#systemPromptReplacedAt?.();
+		if (systemPromptReplacedAt !== undefined) context.systemPromptReplacedAt = systemPromptReplacedAt;
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
@@ -1689,6 +1700,14 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
+	/**
+	 * Read before each model call: when an extension last deliberately replaced the leading system prompt
+	 * ({@link AgentContext.systemPromptReplacedAt}).
+	 */
+	setSystemPromptReplacedAt(fn: (() => number | undefined) | undefined): void {
+		this.#systemPromptReplacedAt = fn;
+	}
+
 	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
 	setOnModelCallDispatch(fn: (() => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
@@ -1812,7 +1831,21 @@ export class Agent {
 				break;
 		}
 
-		this.#emit(event);
+		const outer = this.#externalEvent;
+		this.#externalEvent = event;
+		try {
+			this.#emit(event);
+		} finally {
+			this.#externalEvent = outer;
+		}
+	}
+
+	/**
+	 * Whether listeners hear `event` from {@link emitExternalEvent}, from outside every run of this agent. Ask while
+	 * you hear the event: the answer is false once its listeners have returned.
+	 */
+	isExternalEvent(event: AgentEvent): boolean {
+		return event === this.#externalEvent;
 	}
 
 	// State mutators
@@ -1884,9 +1917,25 @@ export class Agent {
 	}
 
 	replaceMessages(ms: AgentMessage[]) {
+		const previous = this.#state.messages;
 		// New array assignment is intentional: caller-owned `ms` may be mutated
 		// after handoff; snapshot it so external mutations cannot leak in.
-		this.#state.messages = ms.slice();
+		const next = ms.slice();
+		this.#state.messages = next;
+		// A message the new history drops (a compaction's summarized turns) can
+		// outlive it as a session entry whose body moved to a store; the
+		// tokenizer's memo must not keep its count for the session's life.
+		// The old messages the new history starts with are kept; when they are
+		// all of the old history (an append), nothing was dropped.
+		const shared = Math.min(previous.length, next.length);
+		let prefix = 0;
+		while (prefix < shared && previous[prefix] === next[prefix]) prefix++;
+		if (prefix === previous.length) return;
+		const kept = new Set(next);
+		for (let index = prefix; index < previous.length; index++) {
+			const message = previous[index]!;
+			if (!kept.has(message)) this.#tokenizer.forget(message);
+		}
 	}
 
 	/** Signal after a queue transition has settled its pending, claim, and
@@ -2587,6 +2636,7 @@ export class Agent {
 
 		const context: AgentContext = {
 			systemPrompt: this.#state.systemPrompt,
+			systemPromptReplacedAt: this.#systemPromptReplacedAt?.(),
 			messages: this.#state.messages.slice(),
 			tools: this.#state.tools,
 			standbyTools: this.#standbyTools,
@@ -2709,6 +2759,7 @@ export class Agent {
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
 			sentToolDefinitions: this.#sentToolDefinitions,
+			repeatedPerCallMessages: this.#repeatedPerCallMessages,
 			transformContext: this.#transformContext,
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
@@ -2721,6 +2772,7 @@ export class Agent {
 					await Bun.sleep(0);
 				}
 				context.systemPrompt = this.#state.systemPrompt;
+				context.systemPromptReplacedAt = this.#systemPromptReplacedAt?.();
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				const syncModel = this.#requestModel(run, model);
 				context.tools = this.#toolsForModel(syncModel);

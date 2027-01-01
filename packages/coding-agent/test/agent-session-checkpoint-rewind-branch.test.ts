@@ -238,6 +238,20 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		);
 	});
 
+	it("ends the request after a rewind on the plan mode instructions, which no stored entry holds", async () => {
+		const { session, mock } = await createHarness(cycle());
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await session.prompt("investigate with a checkpoint");
+
+		const [opening, , afterRewind] = mock.calls.map(({ context }) => context.messages.map(messageText));
+		const instructions = opening![0]!;
+		expect(opening).toHaveLength(2);
+		expect(afterRewind!.join("\n")).toContain("findings");
+		expect(afterRewind!.filter(text => text === instructions)).toHaveLength(1);
+		expect(afterRewind!.at(-1)).toBe(instructions);
+	});
+
 	const siblingTurn = (report: string): MockResponse => ({
 		content: [
 			{ type: "toolCall", id: "rewind", name: "rewind", arguments: { report } },

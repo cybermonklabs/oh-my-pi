@@ -213,6 +213,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part:        0,
 			timeout_ns:  None,
 			squeeze_nul: false,
+			escapes:     None,
 			span_parts:  false,
 		};
 		match ctx.probe(probe)? {
@@ -240,6 +241,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part,
 			timeout_ns: None,
 			squeeze_nul: false,
+			escapes: None,
 			span_parts: true,
 		};
 		Ok(match ctx.probe(probe)? {

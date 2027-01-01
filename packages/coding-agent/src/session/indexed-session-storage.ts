@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
@@ -11,6 +11,7 @@ import {
 	childDirNames,
 	childKeyName,
 	joinSessionLines,
+	SCAN_LINES_READ_BYTES,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -61,6 +62,21 @@ export interface SessionStorageBackendScope {
 export interface SessionStorageScopeWithIds {
 	rows: Iterable<SessionStorageIndexEntry>;
 	found: SessionStorageIndexEntry[] | undefined;
+}
+
+/** The stretch of write times one {@link SessionStorageIndexHour} adds up, in milliseconds. */
+export const INDEX_HOUR_MS = 3_600_000;
+
+function indexHour(entry: IndexEntry): number {
+	return Math.floor(entry.mtimeMs / INDEX_HOUR_MS);
+}
+
+/** The files last written in one hour since the epoch, added up. */
+export interface SessionStorageIndexHour {
+	files: number;
+	bytes: number;
+	/** Each file's milliseconds past the hour: whole times would add up past 2^53. */
+	offsets: number;
 }
 
 /**
@@ -137,6 +153,17 @@ export interface SessionStorageBackend {
 	 * only when it sets {@link scopeReads}.
 	 */
 	loadIndex(scope?: SessionStorageBackendScope): Promise<Iterable<SessionStorageIndexEntry>>;
+	/**
+	 * Where the store differs from an index that holds `held`, its files by the hour of their time: those hours, and
+	 * every file the store holds in them. The sums decide, never a clock, so a write that another machine's clock dates
+	 * hours early counts too. A move keeps a file's size and time, so the backend also compares the paths with those of
+	 * its last answer: the caller leaves an hour out of `held` when its paths have since changed in any other way, and an
+	 * hour left out is given. So the first call gives every hour. Optional: without it
+	 * {@link IndexedSessionStorage.refreshChanged} reads every session.
+	 */
+	loadIndexChanges?(
+		held: ReadonlyMap<number, SessionStorageIndexHour>,
+	): Promise<{ hours: ReadonlySet<number>; rows: SessionStorageIndexEntry[] }>;
 	/**
 	 * How {@link loadIndex} reads a scope: `"range"` accepts bounded prefixes (SQL key ranges, or Redis cursor
 	 * scans with MATCH); `"scan"` reads each path by key but a directory only by reading past every row
@@ -229,7 +256,12 @@ export interface SessionStorageBackend {
 	 * without it the storage has no readChunks, and its callers read the whole
 	 * text.
 	 */
-	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	readChunks?(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		firstPageBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -318,6 +350,8 @@ export interface SessionStorageBackend {
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/** See {@link SessionStorage.findPathsNamedFor}. */
 	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[]>;
+	/** See {@link SessionStorage.findTitles}. */
+	findTitles?(words: readonly string[]): Promise<Array<{ path: string; title: string }>>;
 	/**
 	 * The stored files whose id row's id starts with `prefix`: see
 	 * {@link SessionStorage.findPathsByIdPrefix}, whose rule for `prefix` the
@@ -438,6 +472,62 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 }
 
 const RESOLVED = Promise.resolve();
+
+/**
+ * How long a process exit waits, at most, for the writes still queued on its session stores, from the first exit
+ * callback of a store (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines
+ * that name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
+ * still has time to delete its rows.
+ */
+const EXIT_WAIT_BOUND_MS = 7_000;
+/** When this process's exit stops waiting for queued session writes; set by the first exit callback of a store. */
+let exitWaitUntil: number | undefined;
+
+/**
+ * When this process's exit stops waiting for the writes still queued on its session stores: the first call starts
+ * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait, and a SQL store's lease release at exit, share it.
+ * Called only from exit-only callbacks, so only once the process exits.
+ */
+export function exitWritesDeadline(): number {
+	exitWaitUntil ??= Date.now() + EXIT_WAIT_BOUND_MS;
+	return exitWaitUntil;
+}
+
+/** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. */
+async function settledWithin(work: readonly Promise<unknown>[], ms: number): Promise<"done" | "timeout"> {
+	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => resolve("timeout"), ms);
+	timer.unref();
+	try {
+		return await Promise.race([Promise.allSettled(work).then(() => "done" as const), timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Name each of `files`, whose queued writes the exit stopped waiting for, once on stderr and once in the log; `named`
+ * holds the files this store named already. The write can still land before the process ends, so its entries may
+ * be lost, not surely.
+ */
+function reportUnstored(files: readonly string[], named: Set<string>): void {
+	for (const file of files) {
+		if (named.has(file)) continue;
+		named.add(file);
+		logger.error("Session store: a write was not stored when the exit stopped waiting; its entries may be lost", {
+			file,
+			waitedMs: EXIT_WAIT_BOUND_MS,
+		});
+		// A terminal its owner declared gone can block a write to fd 2 (see postmortem.declareTerminalDead).
+		if (postmortem.isTerminalDeclaredDead()) continue;
+		try {
+			fs.writeSync(
+				2,
+				`${APP_NAME}: the session store did not store a write to ${file} within ${EXIT_WAIT_BOUND_MS / 1000} s of exit; its last entries may be lost\n`,
+			);
+		} catch {}
+	}
+}
 
 /**
  * Queued, unsettled append bytes on one store, across all its paths, above
@@ -577,6 +667,8 @@ class PathIndex {
 	#spelledAncestors: Set<string> | undefined;
 	readonly #spelledFiles = new Map<string, Map<string, readonly string[]>>();
 	readonly #spelledDirs = new Map<string, readonly string[]>();
+	/** The hours ({@link INDEX_HOUR_MS}) whose keys {@link set}, {@link delete} or {@link noteHours} changed. */
+	readonly changedHours = new Set<number>();
 
 	has(key: string): boolean {
 		return this.#entries.has(key);
@@ -588,6 +680,7 @@ class PathIndex {
 
 	set(key: string, entry: IndexEntry): void {
 		this.#rebaseRelativeKeys();
+		this.noteHours(this.#entries.get(key), entry);
 		if (!this.#entries.has(key)) {
 			// On Windows a rooted key with no drive (`\x`) resolves against the current drive, so it moves with the
 			// working directory too.
@@ -609,6 +702,7 @@ class PathIndex {
 
 	delete(key: string): void {
 		this.#rebaseRelativeKeys();
+		this.noteHours(this.#entries.get(key), undefined);
 		if (this.#entries.delete(key)) {
 			this.#link(key, -1, this.#relativeDirs.get(key) ?? path.resolve(path.dirname(key)));
 			this.#relativeDirs.delete(key);
@@ -616,6 +710,15 @@ class PathIndex {
 			if (this.#spelledKeys.delete(key)) this.#invalidateSpelledAncestors();
 			else this.#invalidateSpelledListings();
 		}
+	}
+
+	/** Note the hours of an entry that came, went or changed its hour. */
+	noteHours(before: IndexEntry | undefined, after: IndexEntry | undefined): void {
+		const from = before && indexHour(before);
+		const to = after && indexHour(after);
+		if (from === to) return;
+		if (from !== undefined) this.changedHours.add(from);
+		if (to !== undefined) this.changedHours.add(to);
 	}
 
 	keys(): IterableIterator<string> {
@@ -1037,18 +1140,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	#nextMtimeMs = 0;
 	/** Paths changed locally while each in-flight backend read of the index ({@link #merge}) ran. */
 	readonly #refreshWindows = new Set<Set<string>>();
+	/** Ends with the {@link refreshChanged} calls made so far. */
+	#changesRead: Promise<void> = Promise.resolve();
 	/**
-	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or of
-	 * the whole store, reports it.
+	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or a
+	 * drain with no path, reports it. A failure is reported only for its own paths: on a store that every
+	 * in-process session shares, another session's refused write is not this session's to report.
 	 */
 	readonly #drainErrors = new Map<string, Error>();
-	/**
-	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
-	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
-	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
-	 * and the failure counts only against its own paths (see {@link #drainErrors}).
-	 */
-	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1074,6 +1173,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/**
+	 * Cancels this store's exit wait ({@link #armExitWait}): set from the store's first write until the exit, and in an
+	 * exit while the wait runs.
+	 */
+	#cancelExitWait: (() => void) | undefined;
+	/** The files this store's exit wait has named as not stored, so each is named once. */
+	readonly #namedAtExit = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -1181,6 +1287,63 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (this.#backend.scopeReads === undefined) return;
 		}
 		await this.#loadIndex(scope);
+	}
+
+	/** {@link SessionStorage.refreshChanged}, by the backend's {@link SessionStorageBackend.loadIndexChanges}. */
+	async refreshChanged(): Promise<void> {
+		if (!this.#backend.loadIndexChanges) return this.refresh();
+		if (this.#deferredOpen) await this.pendingOpen();
+		// One at a time: two answers can arrive in the other order than the backend gave them, and its sums of the paths
+		// then belong to the one that the index no longer has.
+		const read = this.#changesRead.then(() => this.#readChanges());
+		this.#changesRead = read.catch(() => {});
+		return read;
+	}
+
+	async #readChanges(): Promise<void> {
+		// The hours this call answers for. One whose paths changed is left out of `held`, and counts here even when the
+		// store has no file in it, which names no hour.
+		const answered = new Set(this.#index.changedHours);
+		const held = new Map<number, SessionStorageIndexHour>();
+		for (const key of this.#index.keys()) {
+			const entry = this.#index.get(key);
+			if (!entry) continue;
+			const hour = indexHour(entry);
+			if (answered.has(hour)) continue;
+			const sums = held.get(hour) ?? { files: 0, bytes: 0, offsets: 0 };
+			sums.files++;
+			sums.bytes += entry.size;
+			sums.offsets += entry.mtimeMs - hour * INDEX_HOUR_MS;
+			held.set(hour, sums);
+		}
+		await this.#merge(
+			async () => {
+				const changes = await this.#backend.loadIndexChanges?.(held);
+				for (const hour of changes?.hours ?? []) answered.add(hour);
+				return changes?.rows;
+			},
+			() =>
+				[...this.#index.keys()].filter(key => {
+					const entry = this.#index.get(key);
+					return entry !== undefined && answered.has(indexHour(entry));
+				}),
+			(_found, kept) => {
+				for (const hour of answered) this.#index.changedHours.delete(hour);
+				for (const [path, stored] of kept) this.#index.noteHours(this.#index.get(path), stored);
+				this.#recordWhole();
+			},
+		);
+	}
+
+	/**
+	 * Every path is loaded from now on: the scoped records answer nothing more, and would keep each path loaded by its
+	 * key before.
+	 */
+	#recordWhole(): void {
+		this.#loadedAll = true;
+		this.#loadedDirs.clear();
+		this.#loadedPaths.clear();
+		this.#loadedPrefixes.clear();
 	}
 
 	/**
@@ -1315,14 +1478,8 @@ export class IndexedSessionStorage implements SessionStorage {
 							...paths,
 						],
 			() => {
-				if (whole) {
-					// Every path is loaded from now on: the scoped records answer nothing more, and would keep each
-					// path loaded by its key before.
-					this.#loadedAll = true;
-					this.#loadedDirs.clear();
-					this.#loadedPaths.clear();
-					this.#loadedPrefixes.clear();
-				} else if (!this.#loadedAll) {
+				if (whole) this.#recordWhole();
+				else if (!this.#loadedAll) {
 					for (const dir of dirs) this.#loadedDirs.add(dir);
 					for (const file of paths) this.#loadedPaths.add(file);
 					for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
@@ -1338,7 +1495,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * and drop each path of `covered` (the paths the read answers for, called
 	 * once it returned) that it did not return; then record what the read
 	 * loaded (`recordLoaded`), in the same turn. A path this storage has a write in
-	 * flight for, or changed while the read ran, keeps its entry. A last hold
+	 * flight for, or changed while the read ran, keeps its entry: `recordLoaded` gets
+	 * each such path that the read answered for, with what it returned for it. A last hold
 	 * released on such a path while the read ran is let go only once the
 	 * read has recorded its coverage, or failed ({@link _evictReleasedPath}):
 	 * a directory the read loaded then keeps the entry, and the path stays
@@ -1347,7 +1505,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	async #merge(
 		read: () => Promise<Iterable<SessionStorageIndexEntry> | undefined>,
 		covered: () => Iterable<string>,
-		recordLoaded: (found: readonly SessionStorageIndexEntry[]) => void,
+		recordLoaded: (
+			found: readonly SessionStorageIndexEntry[],
+			kept: ReadonlyArray<readonly [path: string, stored: IndexEntry | undefined]>,
+		) => void,
 	): Promise<SessionStorageIndexEntry[] | undefined> {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
@@ -1358,15 +1519,21 @@ export class IndexedSessionStorage implements SessionStorage {
 			const fresh = new Map<string, IndexEntry>();
 			for (const row of found) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
 			const settled = (path: string): boolean => !window.has(path) && !this.#pendingFrames.has(path);
+			const kept: Array<readonly [string, IndexEntry | undefined]> = [];
 			for (const path of covered()) {
-				if (!fresh.has(path) && settled(path)) this.#index.delete(path);
+				if (fresh.has(path)) continue;
+				if (settled(path)) this.#index.delete(path);
+				else kept.push([path, undefined]);
 			}
 			for (const [path, entry] of fresh) {
-				if (!settled(path)) continue;
+				if (!settled(path)) {
+					kept.push([path, entry]);
+					continue;
+				}
 				this.#index.set(path, entry);
 				if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
 			}
-			recordLoaded(found);
+			recordLoaded(found, kept);
 			return found;
 		} finally {
 			this.#refreshWindows.delete(window);
@@ -1455,11 +1622,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * How long a store wait waits before it says it still waits (see {@link waitSaying}); each later time waits twice
+	 * as long as the time before, up to {@link storeWaitLogMaxIntervalMs}. Tests shorten it.
+	 * @internal
+	 */
+	static storeWaitLogIntervalMs = 10_000;
+
+	/**
+	 * The longest a store wait that still waits goes without saying so again (see {@link waitSaying}).
+	 * @internal
+	 */
+	static storeWaitLogMaxIntervalMs = 5 * 60_000;
+
+	/**
 	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
 	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
-	 * on `path`, else a failure on another path while no write has landed on the store since it (it may be the store
-	 * refusing every write), once per path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain, and a write still in flight on another path is never waited for.
+	 * on `path` not reported before. A write still in flight on another path is never waited for, and a failure on
+	 * another path is never reported to `path`'s drain: every in-process session writes through one store, so one
+	 * session's refused write is no other session's to report, also while no write has landed since it. Either
+	 * wait says so while it lasts (see {@link waitSaying}).
 	 */
 	async drain(path?: string): Promise<void> {
 		if (path === undefined) {
@@ -1470,16 +1651,13 @@ export class IndexedSessionStorage implements SessionStorage {
 			// it can still publish under a reopened path. An asynchronous write
 			// still waiting for its turn, or preparing its body, has queued
 			// nothing yet, so its place in the write order counts too.
-			while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-				await Promise.allSettled([
-					...this.#drainPending,
-					...this.#pathPending.values(),
-					...this.#asyncWriteTail.values(),
-				]);
-			}
+			await this.waitSaying({ path }, "every write of the store", () => [
+				...this.#drainPending,
+				...this.#pathPending.values(),
+				...this.#asyncWriteTail.values(),
+			]);
 			const first = this.#drainErrors.values().next().value;
 			this.#drainErrors.clear();
-			this.#unconfirmedFailure = undefined;
 			if (first) throw first;
 			return;
 		}
@@ -1490,24 +1668,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this._settlePath(path);
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
-		const unconfirmed = this.#unconfirmedFailure;
-		if (own) {
-			unconfirmed?.reportedTo.add(path);
-			throw own;
-		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			throw unconfirmed.error;
-		}
+		if (own) throw own;
 	}
 
 	/** {@link SessionStorage.drainSessions}. */
 	async drainSessions(files: () => readonly string[]): Promise<void> {
-		for (;;) {
-			const open = this._openWork(files());
-			if (open.length === 0) return;
-			await Promise.allSettled(open);
-		}
+		await this.waitSaying({ files: files() }, "the writes of these sessions and their subagents", () =>
+			this._openWork(files()),
+		);
 	}
 
 	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
@@ -1526,11 +1694,58 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * order; an operation queued meanwhile is waited for too. Reports no failure: that stays for the path's drain.
 	 */
 	protected async _settlePath(path: string): Promise<void> {
-		for (;;) {
+		await this.waitSaying({ path }, "the writes queued for this path", () => {
+			const work: Promise<void>[] = [];
 			const queued = this.#pathPending.get(path);
+			if (queued) work.push(queued);
 			const ordered = this.#asyncWriteTail.get(path);
-			if (queued === undefined && ordered === undefined) return;
-			await Promise.allSettled([queued, ordered]);
+			if (ordered) work.push(ordered);
+			return work;
+		});
+	}
+
+	/**
+	 * Wait until `work()` names nothing left. A wait says so when it starts, with what it drains (`subject`: the
+	 * path, or the session files) and what it waits for (`waitsFor`), and the paths that still hold a write; again,
+	 * as a warning, after {@link IndexedSessionStorage.storeWaitLogIntervalMs} and then after twice the gap before
+	 * each time, up to {@link IndexedSessionStorage.storeWaitLogMaxIntervalMs}, while it waits; and how long it
+	 * took, once it said so again. A wait that finds nothing to wait for says nothing. The store's own drain waits,
+	 * and a backend's (the SQL store's lease releases and blob land), say so through it, so a wait that holds a
+	 * session is in the log with what holds it.
+	 */
+	protected async waitSaying(
+		subject: { path?: string; files?: readonly string[] },
+		waitsFor: string,
+		work: () => Promise<void>[],
+	): Promise<void> {
+		let pending = work();
+		if (pending.length === 0) return;
+		const started = Date.now();
+		const state = () => {
+			const paths = this._pathsWithQueuedWrites();
+			return { ...subject, waitsFor, pendingPaths: paths.length, firstPendingPaths: paths.slice(0, 5) };
+		};
+		logger.debug("Session store drain waits", state());
+		let said = false;
+		let timer: NodeJS.Timeout | undefined;
+		const sayAfter = (delayMs: number) => {
+			timer = setTimeout(() => {
+				said = true;
+				logger.warn("Session store drain still waiting", { ...state(), waitedMs: Date.now() - started });
+				sayAfter(Math.min(delayMs * 2, IndexedSessionStorage.storeWaitLogMaxIntervalMs));
+			}, delayMs);
+			// The wait never holds the process open by itself.
+			timer.unref?.();
+		};
+		sayAfter(IndexedSessionStorage.storeWaitLogIntervalMs);
+		try {
+			while (pending.length > 0) {
+				await Promise.allSettled(pending);
+				pending = work();
+			}
+		} finally {
+			clearTimeout(timer);
+			if (said) logger.debug("Session store drain waited", { ...subject, waitsFor, waitedMs: Date.now() - started });
 		}
 	}
 
@@ -1834,6 +2049,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#loadFound(() => this.#backend.findPathsNamedFor?.(id));
 	}
 
+	/** {@link SessionStorage.findTitles}, as the backend answers it; a title update still queued here is not among them. */
+	async findTitles(words: readonly string[]): Promise<Array<{ path: string; title: string }> | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return await this.#backend.findTitles?.(words);
+	}
+
 	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it, each file loaded as {@link findPathsById} loads it. */
 	async findPathsByIdPrefix(prefix: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		if (this.#deferredOpen) await this.pendingOpen();
@@ -2118,10 +2339,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link readChunks}: the backend's chunks from `fromByte`, with the title
 	 * slot the read's own title makes laid over a read that starts inside it.
 	 */
-	async *#readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
+	async *#readChunks(path: string, fromByte: number, firstPageBytes?: number): AsyncGenerator<Uint8Array> {
 		await this.#prepareChunkRead(path);
 		const start = Math.max(0, fromByte);
-		yield* titledChunks(this.#backendChunks(path, start), start);
+		yield* titledChunks(this.#backendChunks(path, start, undefined, firstPageBytes), start);
 	}
 
 	/**
@@ -2158,8 +2379,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * ignores the limit reads on), from a backend that advertised chunked reads in the constructor: the start
 	 * record, then the stored bytes.
 	 */
-	#backendChunks(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk> {
-		return this.#backend.readChunks!(path, fromByte, maxBytes);
+	#backendChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		firstPageBytes?: number,
+	): AsyncIterable<SessionStorageChunk> {
+		return this.#backend.readChunks!(path, fromByte, maxBytes, firstPageBytes);
 	}
 
 	/** Read raw stored bytes for confirmation, stopping at the first chunk beyond the intended body's size. */
@@ -2183,7 +2409,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
 		// A backend without chunked reads is read whole once, as readText reads it.
 		const chunks = this.#backend.readChunks
-			? this.#readChunks(path, 0)
+			? this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)
 			: [Buffer.from(await this.readText(path), "utf-8")];
 		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
 		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -2761,18 +2987,14 @@ export class IndexedSessionStorage implements SessionStorage {
 						throw err;
 					}),
 			)
-			.then(wrote => {
-				// A write landed: the store accepts writes, so an earlier failure
-				// was not the whole store's.
-				if (wrote !== false) this.#unconfirmedFailure = undefined;
-			});
+			// A task that wrote nothing (`false`) settles as one that wrote.
+			.then(() => {});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
 				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
 			}
 			throw error;
 		});
@@ -2781,6 +3003,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
 		}
+		this.#armExitWait();
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
@@ -2829,6 +3052,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const settled = Promise.withResolvers<void>();
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
 		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		this.#armExitWait();
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
@@ -2852,6 +3076,72 @@ export class IndexedSessionStorage implements SessionStorage {
 			await write();
 		} finally {
 			reservation.release();
+		}
+	}
+
+	/**
+	 * Make a process exit wait for the writes queued on this store: postmortem's exit-only callback, registered once
+	 * at the store's first write, which holds the store only weakly. At exit it waits until no write is queued on the
+	 * whole store, or until the exit's bound ({@link exitWritesDeadline}), and then names each file whose write was not
+	 * stored. It is no `afterOthers` callback, so a SQL store's lease release, which is, starts once this has settled.
+	 * In an exit it is registered again by the next write once its wait ended, and postmortem runs a registration made
+	 * during the exit at once and waits for it: a write queued later in the exit (a session that a teardown closes, or
+	 * whose aborted run ends then) is waited for too, within the same bound. A close in a running process still waits
+	 * for its own files alone (`SessionManager.close`): only the exit, when no session goes on, waits for every one.
+	 */
+	#armExitWait(): void {
+		if (this.#cancelExitWait) return;
+		const store = new WeakRef(this);
+		const waitAtExit = (): Promise<void> | undefined => {
+			const live = store.deref();
+			return live === undefined ? undefined : live.#waitAtExit();
+		};
+		this.#cancelExitWait = postmortem.register("session-store-writes", waitAtExit, {
+			exitOnly: true,
+			deadlineMs: EXIT_WAIT_BOUND_MS,
+		});
+	}
+
+	/** Whether any write is queued on the store, or holds its place in a path's write order. */
+	#hasQueuedWrites(): boolean {
+		return this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0 || this.#drainPending.size > 0;
+	}
+
+	/**
+	 * The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. The
+	 * first exit callback of any store starts the exit's bound, also when it finds nothing queued.
+	 */
+	#waitAtExit(): Promise<void> | undefined {
+		const until = exitWritesDeadline();
+		if (!this.#hasQueuedWrites()) {
+			this.#disarmExitWait();
+			return undefined;
+		}
+		return this.#waitForQueuedWrites(until);
+	}
+
+	/**
+	 * Cancel this store's exit wait, so the next write registers it again. Called in the same tick as the check that
+	 * found the store idle or the bound spent, so no write queued in between goes without a wait.
+	 */
+	#disarmExitWait(): void {
+		this.#cancelExitWait?.();
+		this.#cancelExitWait = undefined;
+	}
+
+	/** Wait until no write is queued on the store, also one queued meanwhile, until `until`; then name what is left. */
+	async #waitForQueuedWrites(until: number): Promise<void> {
+		try {
+			while (this.#hasQueuedWrites()) {
+				const left = until - Date.now();
+				const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
+				if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
+					reportUnstored(this._pathsWithQueuedWrites(), this.#namedAtExit);
+					return;
+				}
+			}
+		} finally {
+			this.#disarmExitWait();
 		}
 	}
 }
