@@ -1847,6 +1847,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				id: agentId,
 				agentId,
 				queued: true,
+				// Where its result goes when the conversation moves: with the call that launched it.
+				toolCallId,
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				deliveryGroup: options.deliveryGroup,
 				widgetInputs: createTaskWidgetInputs({

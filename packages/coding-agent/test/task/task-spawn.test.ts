@@ -207,6 +207,12 @@ describe("task spawn routing", () => {
 		expect(runs.spy.mock.calls.map(([options]) => options.modelOverride)).toEqual([["openai/gpt-4.1-mini"]]);
 	});
 
+	it("records on the spawned job the call that launched it, for a move of the conversation to follow", async () => {
+		mockRuns();
+		const { settle } = await setup();
+		expect((await settle("Launched")).toolCallId).toBe("tc-Launched");
+	});
+
 	it("owes the parent no reply once the spawn job of the child it messaged has delivered", async () => {
 		const runs = mockGatedRuns();
 		const registry = AgentRegistry.global();

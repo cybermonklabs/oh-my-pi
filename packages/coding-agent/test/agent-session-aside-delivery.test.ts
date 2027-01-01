@@ -1728,6 +1728,66 @@ describe("AgentSession aside delivery", () => {
 		}, 20_000);
 	}
 
+	// The same when a rewind in place comes meanwhile and does not move: the rewind keeps the result in this
+	// conversation while the wake or the IRC queue still holds it, and the wake leaves the records kept. It is written
+	// and drawn once, and at most one turn carries it, once.
+	for (const where of ["wake", "window"] as const) {
+		it(`keeps a job result ${where === "wake" ? "whose IRC wake parked" : "that the IRC queue holds"} behind a compaction once across a rewind that comes meanwhile`, async () => {
+			const sessionManager = SessionManager.inMemory(tempDir.path());
+			const delivered = await deliverJobResultDuringAnotherRun(
+				{ content: ["working"], delayMs: 60_000 },
+				undefined,
+				sessionManager,
+			);
+			const { current, mock } = delivered;
+			let drawn = 0;
+			current.subscribe(event => {
+				if (event.type === "message_end" && JSON.stringify(event.message).includes("BUILD_RESULT_TEXT")) drawn++;
+			});
+			const parked = Promise.withResolvers<void>();
+			const compaction = Promise.withResolvers<void>();
+			let held = false;
+			const hold = spyOn(SessionMaintenance.prototype, "waitForContextReplacement").mockImplementation(() => {
+				if (held || new Error().stack?.includes("startIrcWake") !== (where === "wake")) return undefined;
+				held = true;
+				parked.resolve();
+				return compaction.promise;
+			});
+			try {
+				// The abort ends the other run before it takes the aside; the stranded result's wake parks.
+				await current.abort();
+				await parked.promise;
+				const requests = mock.calls.length;
+				const rewinding = current.abortForRewind();
+				for (let turn = 0; turn < 50; turn++) await setImmediate();
+				compaction.resolve();
+				expect(await rewinding).toBe(false);
+				// As the rewind's caller does when it does not move.
+				current.releaseHeldResults();
+				await Promise.race([delivered.settled, Bun.sleep(2_000)]);
+				await current.waitForIdle();
+				await Bun.sleep(300);
+				await current.waitForIdle();
+				const after = mock.calls.slice(requests);
+				const seen = {
+					kept: resultEntries(delivered.written()).length,
+					drawn,
+					inContext: JSON.stringify(current.agent.state.messages).split("BUILD_RESULT_TEXT").length - 1,
+					atMostOneTurn: after.length <= 1,
+					mostInRequest: Math.max(
+						0,
+						...after.map(call => JSON.stringify(call.context.messages).split("BUILD_RESULT_TEXT").length - 1),
+					),
+				};
+				console.log(`[parked ${where} rewind] ${JSON.stringify({ ...seen, turns: after.length })}`);
+				expect(seen).toEqual({ kept: 1, drawn: 1, inContext: 1, atMostOneTurn: true, mostInRequest: after.length });
+			} finally {
+				compaction.resolve();
+				hold.mockRestore();
+			}
+		}, 20_000);
+	}
+
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
 		// newSession() disconnects the agent before bumping the generation; an aside resolving in that
 		// gap must not wake agent.prompt() on the disconnected agent.

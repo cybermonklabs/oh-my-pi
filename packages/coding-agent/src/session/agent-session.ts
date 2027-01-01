@@ -830,7 +830,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "./turn-recovery";
-import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
+import { type IdleDelivery, type StoredEntry, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
 export * from "./agent-session-types";
@@ -1553,6 +1553,10 @@ type SetSessionNameWithTrigger = (
 	source?: SessionTitleSource,
 	trigger?: SessionNameTrigger,
 ) => Promise<boolean>;
+/** Completed results taken off the yield queue with their receipts, by queue kind. */
+type TakenResults = Array<[kind: string, entries: StoredEntry[]]>;
+/** What a move's sort hands on, and whether it kept here a result owed a turn (`AgentSession#endMove`). */
+type SortedResults = { carried: TakenResults; kept: boolean };
 
 /** The operator's latest message while an auto-titled session is unnamed: what its title names. */
 interface TitleInput {
@@ -2335,6 +2339,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * running at its deadline ({@link #keepResultsStillFormatting}).
 	 */
 	readonly #asyncDeliveriesInFlight = new Map<Promise<unknown>, AsyncDeliveryInFlight>();
+	/** The completed results {@link abortForRewind} took off the queue, for the move of its rewind ({@link navigateTree}). */
+	#heldForRewind: TakenResults = [];
 	/**
 	 * The records each wake turn holds while it waits to start, with the session generation it started in: the
 	 * preparation of an idle flush's turn (the yield queue's `injectIdle`) or of an IRC wake ({@link #startIrcWake}),
@@ -4637,8 +4643,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return "deferred";
 					}
-					// No transition kept any of them meanwhile: each waits for this turn with the post-prompt tasks before it
-					// keeps, and the yield queue starts no idle turn while one runs.
+					// No transition or rewind kept any of them meanwhile: each waits for this turn with the post-prompt tasks
+					// before it keeps (a rewind in its abort), and the yield queue starts no idle turn while one runs.
 					if (this.#holdResetIrc(messages)) return "deferred";
 					// A run that started meanwhile keeps its own system prompt and takes the deliveries as asides.
 					if (this.agent.state.isStreaming) {
@@ -6819,20 +6825,86 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * does not drop it and its idle flush takes it (`skipIdleFlush`). A transition that does not go on owes it that turn.
 	 */
 	#keepQueuedResults(left?: LocalProtocolOptions): boolean {
+		// What a rewind holds goes with the queue: the conversation it belongs to is being left.
+		this.#carryResults(this.#heldForRewind.splice(0));
 		const kept = this.#keepResultsAtDispose(this.yieldQueue.take("async-result"), undefined, left);
 		if (this.#runActive && this.#dropsPassiveResults) return kept;
 		const passiveKept = this.#keepResultsAtDispose(this.yieldQueue.take("passive-job-result"), undefined, left);
 		return kept || (passiveKept && !this.#dropsPassiveResults);
 	}
 
+	/** Take the queued completed results `pick` selects off the queue, with their receipts ({@link #carryResults}). */
+	#takeResults(pick: (entry: AsyncResultEntry) => boolean): TakenResults {
+		return ["async-result", "passive-job-result"].map((kind): [string, StoredEntry[]] => [
+			kind,
+			this.yieldQueue.takeEntries(kind, value => pick(value as AsyncResultEntry)),
+		]);
+	}
+
+	/** Queue again results {@link #takeResults} took, in this delivery epoch: a cancel since then retires none of them. */
+	#carryResults(taken: TakenResults): void {
+		const epoch = this.#asyncDeliveryEpoch;
+		for (const [kind, entries] of taken) {
+			this.yieldQueue.restore(kind, entries, value => ({ ...(value as AsyncResultEntry), epoch }));
+		}
+	}
+
+	/**
+	 * Before a move onto `path` (an entry fork, a branch, a /btw branch, a rewind), each completed result still queued,
+	 * or held for the rewind, goes by where its launch, the tool call of its job, is. One whose launch `path` holds too
+	 * is handed back, for {@link #carryResults} to queue after the move, where it gets its turn. One whose launch only
+	 * the conversation being left holds, or whose job recorded none, goes into that conversation now, with no turn, and
+	 * is stored before the move ({@link #storeKeptResults}). Answers also whether one kept here is owed a turn
+	 * ({@link #keepQueuedResults}): a move that fails gives it that turn ({@link #endMove}).
+	 */
+	async #sortQueuedResults(path: readonly SessionEntry[]): Promise<SortedResults> {
+		this.#carryResults(this.#heldForRewind.splice(0));
+		const launches = new Set(
+			path.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.toolCallId] : [],
+			),
+		);
+		const carried = this.#takeResults(entry => launches.has(entry.job?.toolCallId ?? ""));
+		const kept = this.#keepQueuedResults();
+		await this.#storeKeptResults();
+		return { carried, kept };
+	}
+
+	/** After a move: queue the results its sort handed on; if it did not move, give those it kept here their turn. */
+	#endMove(sorted: SortedResults, moved: boolean): void {
+		this.#carryResults(sorted.carried);
+		if (sorted.kept && !moved) this.#turnForKeptResults();
+	}
+
+	/**
+	 * Wait, a short while at most, until the store's chain of messages has taken the results kept above: their writes
+	 * go through it, and a move of the conversation (a reset boundary, another leaf or session) does not. That chain
+	 * does not wait for the store, and a reply it still stores keeps the run going, which refuses such a move; the
+	 * bound keeps any later wait in it from holding the move long.
+	 */
+	async #storeKeptResults(): Promise<void> {
+		await withTimeout(
+			this.#messageEndPersistenceTail,
+			LEAVE_RESULT_DELAY_BOUND_MS,
+			"Timed out storing the messages before the conversation moved",
+		).catch(error =>
+			logger.warn("The conversation moved before messages still being stored", { error: String(error) }),
+		);
+	}
+
+	/** Queue again the completed results {@link abortForRewind} held, where the session is: its rewind did not move. */
+	releaseHeldResults(): void {
+		this.#carryResults(this.#heldForRewind.splice(0));
+	}
+
 	/**
 	 * Give the results that a transition kept ({@link #keepQueuedResults}) and then did not go on the turn the queue
-	 * would have given them, once its window closes: a turn cannot start while it is open. Where the idle turn of the
-	 * queue would have folded them into context without a turn (the yield queue's `injectIdle`: a client that defers
-	 * agent turns, or a user interrupt still in effect), none starts.
+	 * would have given them, once its window closes, where it opened one: a turn cannot start while it is open.
+	 * Where the idle turn of the queue would have folded them into context without a turn (the yield queue's
+	 * `injectIdle`: a client that defers agent turns, or a user interrupt still in effect), none starts.
 	 */
 	#turnForKeptResults(): void {
-		void this.#resetWindowClosed?.promise.then(() => {
+		void (this.#resetWindowClosed?.promise ?? Promise.resolve()).then(() => {
 			if (this.isStreaming || this.agent.hasQueuedMessages()) return;
 			if (this.#clientBridge?.deferAgentInitiatedTurns) return;
 			if (this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt) return;
@@ -13027,16 +13099,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// transcript and the model-context rebuild start emission after the latest
 		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
 		// on-disk record and the plain `transcript:true` export path keep the full
-		// pre-reset history. The results kept above are stored first: their writes go through the message persistence
-		// chain, which this append does not. That chain does not wait for the store, and a reply it still stores keeps
-		// the run going, which refuses the clear; the bound keeps any later wait in it from holding the clear long.
-		await withTimeout(
-			this.#messageEndPersistenceTail,
-			LEAVE_RESULT_DELAY_BOUND_MS,
-			"Timed out storing the messages before the reset boundary",
-		).catch(error =>
-			logger.warn("The reset boundary went before messages still being stored", { error: String(error) }),
-		);
+		// pre-reset history. The results kept above are stored first ({@link #storeKeptResults}).
+		await this.#storeKeptResults();
 		this.sessionManager.appendResetBoundary();
 		resetWindow.close();
 		// The manager reports a latched persistence failure once. A clear removes
@@ -20640,12 +20704,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `keepTurn` (Esc taking back a prompt the model has not answered) the turn started no work, so
 	 * the session's jobs and results stay. `keepTurn` is asked once the run has settled, before queue
 	 * drains resume: true keeps every queue and pending record as an ordinary stop does, and returns true.
+	 * Without it, the completed results wait for the move ({@link navigateTree}), which sorts them by their launch, or
+	 * for {@link releaseHeldResults}.
 	 */
 	async abortForRewind(options?: { keepTurn?: () => boolean }): Promise<boolean> {
 		let kept = false;
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
-			if (!options?.keepTurn) this.#cancelOwnAsyncJobs();
+			if (!options?.keepTurn) {
+				// One still being formatted at the bound goes into this conversation, as at a switch.
+				await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
+				this.#heldForRewind.push(...this.#takeResults(() => true));
+				this.#cancelOwnAsyncJobs();
+				this.#keepResultsStillFormatting();
+			}
 			await Promise.all([
 				this.waitForIdle(),
 				this.waitForAdmittedSubmissions(),
@@ -20658,6 +20730,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Abort can put claimed input back on the queues. Drop it after settlement,
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
+			// A completed result that a wake turn or the IRC queue holds stays in this conversation, with no turn.
+			this.#keepWaitingWakeResults();
+			this.#keepIrcResults();
 			this.#sessionGeneration = ++this.#sessionGenerationSequence;
 			this.#settleDiscardedIrcRecords(this.#irc.clearPending());
 			this.#clearPendingNextTurnMessages();
@@ -24927,6 +25002,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const resumeSpillClaims = leafId && options.copyArtifacts ? this.#bash.pauseSpillClaims() : undefined;
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
+		// The completed results whose launch the new session holds: queued there once the move is done, or back here,
+		// where a move that fails gives those it kept their turn.
+		let sorted: SortedResults = { carried: [], kept: false };
+		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, sessionTransitioned) };
 		try {
 			const bashTransition = this.#bash.beginSessionTransition();
 			this.#maintenance.cancelSpeculation();
@@ -24938,6 +25017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
+				sorted = await this.#sortQueuedResults(leafId ? this.sessionManager.getBranch(leafId) : []);
 				// The newest model change of the branch left behind, read just before the move.
 				let modelChoice: ModelChangeEntry | undefined;
 				if (!leafId) {
@@ -25154,6 +25234,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		let billed: ModelUsageEntry | undefined;
+		// The completed results whose launch the branch holds: queued there once the move is done, or back here, where a
+		// move that fails gives those it kept their turn.
+		let sorted: SortedResults = { carried: [], kept: false };
+		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, sessionTransitioned) };
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
@@ -25168,6 +25252,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
+				// After the checks above: the results this keeps here move the leaf. They are stored before the branch.
+				sorted = await this.#sortQueuedResults(this.sessionManager.getBranch(leafId));
+				await this.sessionManager.flush();
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the
@@ -25500,6 +25587,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.keepIf?.()) return { cancelled: true };
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
+		// A completed result goes where its launch is: one the new leaf holds is queued again once the move is done,
+		// or where it was if the move fails, and then one kept here gets its turn.
+		const leaf = draft ? draft.parentId : landingId;
+		let branchTransitioned = false;
+		const sorted = await this.#sortQueuedResults(leaf === null ? [] : this.sessionManager.getBranch(leaf));
+		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, branchTransitioned) };
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
@@ -25566,7 +25659,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
 		const bashTransition = this.#bash.beginSessionTransition();
 		let summaryEntry: BranchSummaryEntry | undefined;
-		let branchTransitioned = false;
 		try {
 			if (summaryText) {
 				// Create summary at target position (can be null for root)

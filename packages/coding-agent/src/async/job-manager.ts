@@ -195,9 +195,10 @@ export interface AsyncJob {
 	 */
 	intent?: string;
 	/**
-	 * The tool call whose run this job is (an `eval` cell, a `bash` command). A session tool
+	 * The tool call whose run this job is (an `eval` cell, a `bash` command, a `task` spawn). A session tool
 	 * called from inside that run (eval's tool bridge, a shell tool command) carries it as
-	 * `parentToolCallId`, so it can tell the job it runs in from the jobs it may wait on.
+	 * `parentToolCallId`, so it can tell the job it runs in from the jobs it may wait on. A move of the
+	 * conversation to another leaf or session queues the job's completed result where this call is.
 	 */
 	toolCallId?: string;
 	/**

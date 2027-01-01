@@ -61,6 +61,7 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 			navigateTree,
 			isBusyForSnapshot: false,
 			resumeAfterAskReanswer: vi.fn(() => order.push("resume")),
+			releaseHeldResults: () => {},
 		},
 		statusLine: { refresh: () => {} },
 		shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => null },

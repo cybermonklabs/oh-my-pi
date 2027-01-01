@@ -34,7 +34,8 @@ interface StoredDispatcher {
 	skipIdleFlush?: boolean;
 }
 
-interface StoredEntry {
+/** A queued entry with its receipt, as {@link YieldQueue.takeEntries} hands it back. */
+export interface StoredEntry {
 	value: unknown;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
@@ -254,6 +255,25 @@ export class YieldQueue {
 		if (!built) return null;
 		this.#attachEntrySettlement(built);
 		return built.message;
+	}
+
+	/** Remove the entries of `kind` whose value `pick` selects and hand them back, receipts and all, for {@link restore}. */
+	takeEntries(kind: string, pick: (value: unknown) => boolean): StoredEntry[] {
+		const entries = this.#entries.get(kind) ?? [];
+		const taken = entries.filter(entry => pick(entry.value));
+		this.#entries.set(
+			kind,
+			entries.filter(entry => !taken.includes(entry)),
+		);
+		return taken;
+	}
+
+	/** Queue again entries {@link takeEntries} took, each value as `update` rewrites it, with their receipts. */
+	restore(kind: string, entries: readonly StoredEntry[], update: (value: unknown) => unknown): void {
+		for (const entry of entries) {
+			if (this.#enqueue(kind, { ...entry, value: update(entry.value) })) continue;
+			entry.reject?.(new Error(`Yield queue entry ignored for unregistered kind: ${kind}`));
+		}
 	}
 
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving

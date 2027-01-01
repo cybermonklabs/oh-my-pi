@@ -857,6 +857,97 @@ describe("a background result of the conversation that is left", () => {
 		}, 30_000);
 	}
 
+	/** Each transition that keeps the result, and the turns the result then starts: one only where it does not go on. */
+	const KEEPING = {
+		"a newSession() that goes on": { turns: 0, run: (live: AgentSession) => live.newSession() },
+		"a newSession() that the store refuses": {
+			turns: 1,
+			run: (live: AgentSession) => {
+				vi.spyOn(live.sessionManager, "isSavedForNewSession").mockReturnValue(false);
+				return live.newSession().catch(() => false);
+			},
+		},
+		"a switchSession() that goes on": {
+			turns: 0,
+			run: (live: AgentSession, _dir: string, otherFile: string) => live.switchSession(otherFile),
+		},
+		"a switchSession() to a file that cannot be loaded": {
+			turns: 1,
+			run: (live: AgentSession, dir: string) => {
+				const broken = path.join(dir, "broken.jsonl");
+				fs.mkdirSync(broken);
+				return live.switchSession(broken).catch(() => false);
+			},
+		},
+		"a resetSessionContext() that goes on": { turns: 0, run: (live: AgentSession) => live.resetSessionContext() },
+	} as const;
+	for (const [name, { turns, run }] of Object.entries(KEEPING)) {
+		it(`kept by ${name} starts ${turns === 1 ? "one turn" : "no turn"}, and none while a transition goes on`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, otherFile, outgoingFile } = await start(dir.path());
+			// On disk first: a clear goes on in the same file, which the store writes only once it holds a reply.
+			const callsBefore = await onDisk(live, mock);
+			const during: boolean[] = [];
+			live.subscribe(event => {
+				if (event.type === "agent_start") during.push(live.isSessionTransitioning);
+			});
+			await queueResult(live, jobs, MARKER);
+
+			await run(live, dir.path(), otherFile);
+			if (turns > 0) await until(() => mock.calls.length > callsBefore);
+			await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+			await live.waitForIdle();
+			await Bun.sleep(200);
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			expect({ outgoing: await copies(outgoingFile), turns: mock.calls.length - callsBefore, during }).toEqual({
+				outgoing: 1,
+				turns,
+				during: Array(turns).fill(false),
+			});
+		});
+	}
+
+	// A switch that a refused switch starts as it rolls back (its mode reconciler) runs in that switch's window, which
+	// stays open after the inner one ends: the turn the inner one owes waits for the outer window to close.
+	it("kept by a switch that is refused inside a refused switch starts one turn once the outer switch ends", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path());
+		const callsBefore = await onDisk(live, mock);
+		const during: boolean[] = [];
+		live.subscribe(event => {
+			if (event.type === "agent_start") during.push(live.isSessionTransitioning);
+		});
+		const outer = path.join(dir.path(), "broken-outer.jsonl");
+		const inner = path.join(dir.path(), "broken-inner.jsonl");
+		fs.mkdirSync(outer);
+		fs.mkdirSync(inner);
+		let nested: Promise<boolean> | undefined;
+		live.setSessionSwitchReconciler(async () => {
+			if (nested) return;
+			// The outer switch kept nothing: the result finishes during its rollback, and the inner switch keeps it.
+			await queueResult(live, jobs, MARKER);
+			nested = live.switchSession(inner).catch(() => false);
+			await nested;
+		});
+
+		const switched = await live.switchSession(outer).catch(() => false);
+		await until(() => mock.calls.length > callsBefore, 3_000).catch(() => {});
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+		await Bun.sleep(200);
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+
+		expect({
+			switched,
+			nested: await nested,
+			outgoing: await copies(outgoingFile),
+			turns: mock.calls.length - callsBefore,
+			during,
+		}).toEqual({ switched: false, nested: false, outgoing: 1, turns: 1, during: [false] });
+	});
+
 	it("kept in a write that storage refuses, at a switch that is refused, reaches the conversation once", async () => {
 		using dir = TempDir.createSync("leave-result-");
 		const { live, jobs, mock, notices } = await start(dir.path());
