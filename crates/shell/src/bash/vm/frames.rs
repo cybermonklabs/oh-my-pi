@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 48;
+pub const FRAMES_VERSION: u32 = 61;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -382,7 +382,7 @@ struct FrameImage {
 	return_trap_local: bool,
 	trace_local:       bool,
 	debug_errexit:     bool,
-	err_reported:      bool,
+	err:               super::proc::ErrFlags,
 	ignore_errexit:    bool,
 	command_loop:      bool,
 	fork_line:         Option<u32>,
@@ -662,7 +662,7 @@ impl Shell {
 					return_trap_local: f.return_trap_local,
 					trace_local: f.trace_local,
 					debug_errexit: f.debug_errexit,
-					err_reported: f.err_reported,
+					err: f.err,
 					ignore_errexit: f.ignore_errexit,
 					command_loop: f.flags.command_loop(),
 					fork_line: f.fork_line,
@@ -1307,7 +1307,7 @@ impl Shell {
 				frame.return_trap_local = f.return_trap_local;
 				frame.trace_local = f.trace_local;
 				frame.debug_errexit = f.debug_errexit;
-				frame.err_reported = f.err_reported;
+				frame.err = f.err;
 				frame.ignore_errexit = f.ignore_errexit;
 				frame.flags.set_command_loop(f.command_loop);
 				frame.fork_line = f.fork_line;
