@@ -97,7 +97,7 @@ impl OrderChecker {
 	/// check. It takes `line`'s buffer and gives `line` its own, so comm holds
 	/// the line once, never a copy beside it.
 	fn keep(&mut self, line: &mut Vec<u8>) {
-		std::mem::swap(&mut self.last_line, line);
+		self.last_line.clone_from(line);
 	}
 }
 
