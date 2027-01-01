@@ -243,6 +243,35 @@ async function countLoadCollections<T>(load: () => Promise<T>, coldStoreHeapUsed
 	}
 }
 
+it("inserts the metadata and body passes without growing their index link arrays", async () => {
+	using dir = TempDir.createSync("@omp-cold-two-pass-");
+	const file = await writeSession(dir.path(), lateCompaction());
+	const copies = vi.spyOn(Uint32Array.prototype, "set");
+	const passes = new Map<SessionEntryIndex, number>();
+	const insert = SessionEntryIndex.prototype.insert;
+	const inserts = vi.spyOn(SessionEntryIndex.prototype, "insert").mockImplementation(function (
+		this: SessionEntryIndex,
+		entry: SessionEntry,
+	) {
+		const before = copies.mock.calls.length;
+		insert.call(this, entry);
+		passes.set(this, (passes.get(this) ?? 0) + copies.mock.calls.length - before);
+	});
+	const manager = await open(file).finally(() => {
+		inserts.mockRestore();
+		copies.mockRestore();
+	});
+	try {
+		expect(loadPlan(manager)).toEqual({ entries: 603, disagreements: 0, abandoned: false, stoppedAt: null });
+		const [scout, metadata, body] = [...passes.values()];
+		expect(passes.size).toBe(3);
+		expect(scout).toBeGreaterThan(0);
+		expect([metadata, body]).toEqual([0, 0]);
+	} finally {
+		await manager.close();
+	}
+});
+
 it.each([
 	[300, ["eden", "eden"]],
 	[360, ["eden", "eden", "full"]],
@@ -748,6 +777,26 @@ it("abandons the plan when the entire journal is rewritten between passes", asyn
 		expect(changed).toBe(true);
 		expect(manager.getBranch().at(-1)?.id).toBe("replacement-149");
 		await expectColdOffContext(manager, file);
+	} finally {
+		await manager.close();
+	}
+});
+
+it("releases excess link storage when a planned body pass reads a much shorter journal", async () => {
+	using dir = TempDir.createSync("@omp-cold-two-pass-");
+	const file = await writeSession(dir.path(), lateCompaction());
+	const replacement = journalText(dir.path(), userChain("replacement-", 150, BODY));
+	const slices = vi.spyOn(Uint32Array.prototype, "slice");
+	let copiedLinks = 0;
+	const { manager, changed } = await openAfterPlan(file, () => fs.writeFileSync(file, replacement)).finally(() => {
+		copiedLinks = slices.mock.calls.filter(([start, end]) => start === 0 && end === 150).length;
+		slices.mockRestore();
+	});
+	try {
+		expect(changed).toBe(true);
+		expect(loadPlan(manager)).toMatchObject({ abandoned: true, stoppedAt: 0 });
+		expect(manager.getBranch().at(-1)?.id).toBe("replacement-149");
+		expect(copiedLinks).toBe(2);
 	} finally {
 		await manager.close();
 	}

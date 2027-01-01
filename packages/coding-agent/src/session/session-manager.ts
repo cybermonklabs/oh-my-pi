@@ -880,12 +880,18 @@ export function newestCopiedEntryId(path: readonly SessionEntry[]): string | und
 /** Log slots and id slots an empty {@link SessionEntryIndex} starts with. */
 const MIN_INDEX_SLOTS = 16;
 
+function hashSlotWords(ids: number): number {
+	let capacity = MIN_INDEX_SLOTS;
+	while (ids * 4 > capacity * 3) capacity *= 2;
+	return capacity * 2;
+}
+
 /**
- * `old`, an open-addressed table of (32-bit hash, value) slot pairs with 0 for an empty value, at twice its capacity:
- * each pair moved to the first free slot from its hash.
+ * Resize an open-addressed table of (32-bit hash, value) pairs. Each occupied slot moves to the first free slot from
+ * its hash.
  */
-function grownHashSlots(old: Uint32Array): Uint32Array<ArrayBuffer> {
-	const slots = new Uint32Array(old.length * 2);
+function resizeHashSlots(old: Uint32Array, words: number): Uint32Array<ArrayBuffer> {
+	const slots = new Uint32Array(words);
 	const mask = slots.length / 2 - 1;
 	for (let from = 0; from < old.length; from += 2) {
 		if (old[from + 1] === 0) continue;
@@ -1065,16 +1071,16 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	 * `2 * i` and the log index plus one at `2 * i + 1`, 0 for an empty slot, doubled past three quarters full. A slot
 	 * whose hash matches answers only when the entry at its log index has the asked id: an entry's id never changes.
 	 */
-	#idSlots = new Uint32Array(MIN_INDEX_SLOTS * 2);
+	#idSlots: Uint32Array<ArrayBuffer>;
 	#stringIds = 0;
 	/** The first log index of each id that is not a string, which a journal's unchecked fields can hold. */
 	#otherIds: Map<unknown, number> | undefined;
 	/** The newest entry of each id inserted more than once. */
 	#latest: Map<unknown, SessionEntry> | undefined;
 	/** At the first log index of an id: the log index plus one of the newest child of that id, 0 for none. */
-	#newestChild = new Uint32Array(MIN_INDEX_SLOTS);
+	#newestChild: Uint32Array<ArrayBuffer>;
 	/** At a child's log index: the log index plus one of the next older child of the same parent id, 0 for none. */
-	#olderSibling = new Uint32Array(MIN_INDEX_SLOTS);
+	#olderSibling: Uint32Array<ArrayBuffer>;
 	/** The log index plus one of the newest entry whose parent is null, 0 for none. */
 	#newestRoot = 0;
 	/**
@@ -1118,6 +1124,28 @@ export class SessionEntryIndex implements SessionEntryLookup {
 		| { branch: readonly SessionEntry[]; scanned: number; input: number; cacheRead: number; cacheWrite: number }
 		| undefined;
 
+	constructor(expectedEntries = 0, expectedStringIds = expectedEntries) {
+		this.#idSlots = new Uint32Array(hashSlotWords(expectedStringIds));
+		const linkSlots = Math.max(expectedEntries, MIN_INDEX_SLOTS);
+		this.#newestChild = new Uint32Array(linkSlots);
+		this.#olderSibling = new Uint32Array(linkSlots);
+	}
+
+	get stringIdCount(): number {
+		return this.#stringIds;
+	}
+
+	/** Return surplus storage when the journal read after planning holds fewer entries or IDs. */
+	fitStorage(): void {
+		const idWords = hashSlotWords(this.#stringIds);
+		if (this.#idSlots.length > idWords) this.#idSlots = resizeHashSlots(this.#idSlots, idWords);
+		const linkSlots = Math.max(this.#log.length, MIN_INDEX_SLOTS);
+		if (this.#olderSibling.length > linkSlots * 2) {
+			this.#newestChild = this.#newestChild.slice(0, linkSlots);
+			this.#olderSibling = this.#olderSibling.slice(0, linkSlots);
+		}
+	}
+
 	clear(): void {
 		this.#log = [];
 		this.#idSlots = new Uint32Array(MIN_INDEX_SLOTS * 2);
@@ -1144,9 +1172,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	rebuild(entries: readonly SessionEntry[], each?: (entry: SessionEntry, position: number) => void): void {
 		this.clear();
 		// Sized for every entry up front: the pass below grows no typed storage.
-		let capacity = MIN_INDEX_SLOTS;
-		while (entries.length * 4 > capacity * 3) capacity *= 2;
-		this.#idSlots = new Uint32Array(capacity * 2);
+		this.#idSlots = new Uint32Array(hashSlotWords(entries.length));
 		this.#reserveLinks(entries.length);
 		for (let position = 0; position < entries.length; position++) {
 			const entry = entries[position]!;
@@ -1307,7 +1333,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 		}
 		slots[2 * slot] = hash;
 		slots[2 * slot + 1] = at + 1;
-		if (++this.#stringIds * 8 > slots.length * 3) this.#idSlots = grownHashSlots(slots);
+		if (++this.#stringIds * 8 > slots.length * 3) this.#idSlots = resizeHashSlots(slots, slots.length * 2);
 		return -1;
 	}
 
@@ -1978,6 +2004,7 @@ interface LoadPlan {
 	/** Advisory keys by position in the body pass, taken before migration assigns ids. */
 	readonly keys: Uint32Array;
 	readonly cold: Uint8Array;
+	readonly stringIds: number;
 }
 
 const NEEDS_PLAN = Symbol("needsLoadPlan");
@@ -9261,7 +9288,6 @@ export class SessionManager {
 		const count = unindexed === undefined ? undefined : new UnindexedCount();
 		const keys: number[] = [];
 		const shells: SessionEntry[] = [];
-		const index = new SessionEntryIndex();
 		await this.#visitTranscript(
 			filePath,
 			{ ...options, contentSnapshotBytes: undefined },
@@ -9286,7 +9312,6 @@ export class SessionManager {
 				if (raw.type === "session" && options.fork) return;
 				keys.push(key);
 				shells.push(shell);
-				index.insert(shell);
 			},
 			(start, end) => {
 				collection.noteParsed(end - start);
@@ -9295,13 +9320,15 @@ export class SessionManager {
 		);
 		if (needsIndexCheck) return undefined;
 		if (count && count.unindexed !== unindexed) throw new SessionReadConflictError(filePath);
-		index.settleLeaf(shells);
+		const index = new SessionEntryIndex();
+		index.rebuild(shells);
 		const path = index.branchView();
 		const rules = coldRules(path, undefined, index.branchFacts());
 		return {
 			migrationMode: (migration ?? new SessionEntryMigration(header, unindexed ?? false)).mode,
 			keys: Uint32Array.from(keys),
 			cold: coldBoundaryUnder(shells, path, rules).cold,
+			stringIds: index.stringIdCount,
 		};
 	}
 
@@ -9356,7 +9383,7 @@ export class SessionManager {
 		// the blob tier's pass reads them, so without a tier none are collected.
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
 		const entries: SessionEntry[] = [];
-		const index = new SessionEntryIndex();
+		const index = new SessionEntryIndex(plan?.keys.length, plan?.stringIds);
 		// Fresh entry indexes, noted in this pass and adopted with the entries.
 		const indexes = freshEntryIndexes(entries);
 		const intake: {
@@ -9499,6 +9526,7 @@ export class SessionManager {
 			}
 			if (header && !migration) migration = startMigration(header);
 			if (active && entries.length < active.keys.length) stopPlan(entries.length);
+			if (plan) index.fitStorage();
 			index.settleLeaf(entries);
 			const path = this.#coldStoreEnabled ? index.branchView() : [];
 			const facts = this.#coldStoreEnabled ? index.branchFacts() : undefined;
