@@ -914,5 +914,102 @@ for (const { adapter, url } of BACKENDS) {
 				);
 			}, 120_000);
 		}
+
+		// N2 for each write of the manager still bound to the original A binding. A manager on a worker makes A, and a
+		// manager on another worker opens it. The first moves A to B; the tree's move fails and the move rolls back, so
+		// the transcript is back at A at a new placement, and the first manager's worker ends. The other manager then
+		// writes: an entry, or its whole body (a header change). The thread refuses its writer handle by name, and the
+		// manager continues in a sibling that holds the write once: no error reports the write lost, and A holds none
+		// of it. Control: with no move, the write lands at A and the manager stays there.
+		for (const write of ["an entry", "its whole body"] as const) {
+			for (const moved of [true, false]) {
+				it(`N2: keeps the write of a manager bound to the original A binding in a sibling once (${write}${moved ? "" : ", no move, control"})`, async () => {
+					const { thread, main, dir } = await open();
+					const worker = thread.client("worker");
+					const other = thread.client("other-worker");
+					const manager = SessionManager.create(dir, `${dir}/a`, worker);
+					manager.appendMessage(userTurn("before the move"));
+					manager.appendMessage(createAssistantMessage("a reply before the move"));
+					await within(thread, "the manager's flush", manager.flush());
+					const a = manager.getSessionFile();
+					if (!a) throw new Error("UNKNOWN: the manager allocated no session file");
+					const session = manager.getSessionId();
+					const b = path.join(`${dir}/b`, path.basename(a));
+					// The tree's move fails after the session's own rename committed, and the move rolls back.
+					await main.writeText(`${a.slice(0, -".jsonl".length)}/child.jsonl`, header("child-session"));
+					await main.writeText(`${b.slice(0, -".jsonl".length)}/child.jsonl`, header("blocking-session"));
+					const stale = await within(
+						thread,
+						"the other manager's open",
+						SessionManager.open(a, `${dir}/a`, other),
+					);
+					const errors: string[] = [];
+					const notices: string[] = [];
+					stale.onPersistenceError(error => errors.push(`${error.name}: ${error.message}`));
+					const place = (file: string): string => (file === a ? "A" : file);
+					stale.onPersistenceNotice(notice => notices.push(`${notice.reason} from ${place(notice.from)}`));
+					const move = moved
+						? await within(thread, "the move", outcome(manager.moveTo(dir, `${dir}/b`)))
+						: "no move";
+					// The moving manager's worker ends before the other manager writes, as in the rows above.
+					await within(thread, "the worker's close", closePeer(thread, main, worker));
+					const before = { a: sessionOf(await stored(main, a)), b: sessionOf(await stored(main, b)) };
+					const key = "set by the manager bound to the original A binding";
+					let written = "answered";
+					let entryId = "";
+					if (write === "an entry") entryId = stale.appendMessage(userTurn("from the original A binding"));
+					else written = await within(thread, "the whole write", outcome(stale.setTaskPromptCacheKey(key)));
+					const flushed = await within(thread, "the other manager's flush", outcome(stale.flush()));
+					const file = stale.getSessionFile();
+					await within(thread, "the other worker's close", closePeer(thread, main, other));
+					const exit = await main.drainAndRelease(EXIT_BOUND_MS);
+					const actual = {
+						a: await stored(main, a),
+						sibling: file && file !== a ? await stored(main, file) : "none",
+					};
+					console.log(
+						JSON.stringify({
+							row: "N2 stale writer",
+							adapter,
+							write,
+							moved,
+							move,
+							before,
+							written,
+							flushed,
+							file,
+							errors,
+							notices,
+							exit: exit.spool,
+							actual,
+						}),
+					);
+					// How many times `text` holds the write: the entry, or the header the whole write set.
+					const holds = (text: string): number =>
+						write === "an entry"
+							? (counts(text, [entryId])[entryId] ?? 0)
+							: lines(text).filter(line => line.type === "session" && line.taskPromptCacheKey === key).length;
+					expect({
+						before,
+						written,
+						flushed,
+						left: file !== a,
+						a: holds(actual.a),
+						sibling: holds(actual.sibling),
+						errors,
+						notices,
+					}).toEqual({
+						before: { a: session, b: "absent" },
+						written: "answered",
+						flushed: "answered",
+						left: moved,
+						a: moved ? 0 : 1,
+						sibling: moved ? 1 : 0,
+						errors: [],
+						notices: moved ? ["replaced from A"] : [],
+					});
+				}, 120_000);
+			}
+		}
 	});
 }
