@@ -3487,14 +3487,18 @@ export class SessionMaintenance {
 	/**
 	 * Once the context has grown {@link COMPACTION_RETRY_GROWTH} of the ceiling past a failed pass or a speculation
 	 * that failed for good, forget those failures: every configured method gets another try on the larger context.
+	 * Where that lies past the window (the default trigger leaves less than a quarter of itself above it below a
+	 * window of about 860k), the try comes halfway from the failure to the window instead.
 	 */
 	#expireCompactionFailures(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || !Number.isFinite(contextTokens)) return;
 		const growth = Math.ceil(
 			COMPACTION_RETRY_GROWTH * resolveThresholdTokens(contextWindow, this.#compactionSettings),
 		);
+		const grownPast = (failedAt: number) =>
+			contextTokens >= failedAt + Math.max(1, Math.min(growth, Math.floor((contextWindow - failedAt) / 2)));
 		const speculations = this.#failedSpeculations;
-		if (speculations && contextTokens >= speculations.tokens + growth) {
+		if (speculations && grownPast(speculations.tokens)) {
 			logger.debug("Retrying compaction methods whose speculation failed: the context grew past the failure", {
 				methods: [...speculations.methods],
 				failedAtTokens: speculations.tokens,
@@ -3502,7 +3506,7 @@ export class SessionMaintenance {
 			});
 			this.#failedSpeculations = undefined;
 		}
-		if (this.#compactionFailed() && contextTokens >= this.#failedCompactionTokens + growth) {
+		if (this.#compactionFailed() && grownPast(this.#failedCompactionTokens)) {
 			logger.debug("Retrying every compaction method: the context grew past the failed pass", {
 				failedAtTokens: this.#failedCompactionTokens,
 				contextTokens,

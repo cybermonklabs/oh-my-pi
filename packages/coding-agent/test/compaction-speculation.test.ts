@@ -29,6 +29,7 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
+	cfgCompactionThresholdPercent,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const CONTEXT_WINDOW = 100_000;
@@ -773,9 +774,19 @@ describe("async speculative compaction", () => {
 	const shakeFreeingALittle = () =>
 		vi.fn(async () => ({ mode: "elide" as const, toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 500 }));
 
-	/** A session whose every summary grows the context and whose shake frees too little: a dead end. */
-	function deadEndSession(overrides: Partial<Pick<SessionMaintenanceHost, "shake">> & { barrier?: () => void } = {}) {
-		const first = boundaryAt(THRESHOLD + 1_000);
+	/**
+	 * A session whose every summary grows the context and whose shake frees too little: a dead end. With a
+	 * `window`, the model has that window and the default trigger; otherwise a 50% trigger on the default model.
+	 */
+	function deadEndSession(
+		overrides: Partial<Pick<SessionMaintenanceHost, "shake">> & { barrier?: () => void; window?: number } = {},
+	) {
+		const { window } = overrides;
+		if (window) model = { ...model, contextWindow: window };
+		const trigger = window
+			? compactionModule.resolveThresholdTokens(window, compactionModule.DEFAULT_COMPACTION_SETTINGS)
+			: THRESHOLD;
+		const first = boundaryAt(trigger + 1_000);
 		appendShortConversation(first);
 		maintenance = createMaintenance({
 			asyncEnabled: false,
@@ -786,6 +797,7 @@ describe("async speculative compaction", () => {
 			},
 			shake: overrides.shake ?? shakeFreeingALittle(),
 		});
+		if (window) cfgCompactionThresholdPercent.override(maintenanceSettings, -1);
 		agent.replaceMessages(sessionManager.buildSessionContext().messages);
 		const activeMessages = agent.state.messages;
 		const compactSpy = stubCompact(() => ({ summary: "expanding summary ".repeat(20_000) }));
@@ -797,7 +809,7 @@ describe("async speculative compaction", () => {
 			activeMessages.push(next);
 			return midRun(next);
 		};
-		return { first: () => midRun(first), turnAt, compactSpy };
+		return { first: () => midRun(first), turnAt, compactSpy, trigger };
 	}
 
 	it("tries every method again once the context has grown well past a failed pass", async () => {
@@ -809,6 +821,22 @@ describe("async speculative compaction", () => {
 		expect(session.compactSpy).toHaveBeenCalledTimes(1);
 		// A quarter of the ceiling past the failed pass, the summary gets another try.
 		await session.turnAt(THRESHOLD + 1_000 + THRESHOLD / 4 + 1_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ window: 200_000, quarterPastWindow: true },
+		{ window: 400_000, quarterPastWindow: true },
+		{ window: 1_000_000, quarterPastWindow: false },
+	])("tries again before a $window-token window at the default trigger", async ({ window, quarterPastWindow }) => {
+		const session = deadEndSession({ window });
+		await session.first();
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		// Whether a quarter of the trigger past the failure lies beyond the window; the retry comes before it either way.
+		expect(session.trigger + 1_000 + session.trigger / 4 > window).toBe(quarterPastWindow);
+		await session.turnAt(session.trigger + 5_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		await session.turnAt(window - 10_000);
 		expect(session.compactSpy).toHaveBeenCalledTimes(2);
 	});
 
