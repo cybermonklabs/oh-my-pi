@@ -22,6 +22,7 @@ import {
 	stopPendingStartupComposer,
 	takeStartupComposerLease,
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
+import * as textPrediction from "@oh-my-pi/pi-coding-agent/predict/client";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -874,6 +875,19 @@ describe("early Enter without a prepaint frame, as on --resume", () => {
 
 		expect(await mode.getUserInput()).toEqual(expect.objectContaining({ text: "alpha" }));
 		expect(mode.composer.text()).toBe("");
+	});
+
+	it("asks no word predictor while a word is typed", async () => {
+		// The word predictor runs in the per-user daemon, which outlives the test file; it is not under test. The mode's
+		// provider asks for a backend on each render of a word unless completion is off, whatever the predictor holds.
+		const backend = vi.spyOn(textPrediction, "textPredictionBackend");
+		h = await createModeHarness({ startTerminal: true });
+		const { mode, term } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		term.type("alpha");
+		await term.waitFor(() => mode.composer.text() === "alpha");
+		await term.settle();
+		expect(backend).not.toHaveBeenCalled();
 	});
 
 	/**
