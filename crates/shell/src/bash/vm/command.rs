@@ -6922,14 +6922,20 @@ pub(super) fn exported_functions(
 	Ok(())
 }
 
-/// Encode a function in the two environment spellings programs import.
+/// Encode a function in the two environment spellings programs import,
+/// with the text bash's `export -f` gives (`() {  body\n}`, which sets the
+/// lines a child reports); text that does not read back as a bash function
+/// keeps its `declare -f` body.
 pub(super) fn export_function(name: &[u8], source: &[u8], out: &mut Vec<(BString, BString)>) {
-	let body = source
-		.strip_prefix(name)
-		.and_then(|s| s.strip_prefix(b" () \n"))
-		.unwrap_or(source);
-	let mut value = BString::from("() ");
-	value.extend_from_slice(body);
+	let value = crate::bash::ir::export_text(source).unwrap_or_else(|| {
+		let body = source
+			.strip_prefix(name)
+			.and_then(|s| s.strip_prefix(b" () \n"))
+			.unwrap_or(source);
+		let mut value = BString::from("() ");
+		value.extend_from_slice(body);
+		value
+	});
 	let mut prefix = BString::from("BASH_FUNC_");
 	prefix.extend_from_slice(name);
 	for suffix in [b"%%".as_slice(), b"()".as_slice()] {

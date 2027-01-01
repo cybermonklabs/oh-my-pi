@@ -13,7 +13,7 @@ use crate::bash::{
 	vm::{
 		exec::{Jump, push_script},
 		locale,
-		probe::{absolute, candidates, dev_fd},
+		probe::{absolute, candidates, dev_fd, path_separator},
 		proc::{Probe, ProbeResult, ScriptKind},
 		quote,
 	},
@@ -58,7 +58,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		&& opt.as_slice() == b"--omp-source-snapshot"
 		&& let Some(snapshot) = ctx.vp.source_snapshot.clone()
 	{
-		return source_text(ctx, file, file, snapshot.path.as_bytes(), &[], &snapshot.bytes);
+		return source_text(ctx, file, snapshot.path.as_bytes(), &[], &snapshot.bytes);
 	}
 	let (search_arg, args) = match args {
 		[p, path, rest @ ..] if p.as_slice() == b"-p" => (Some(path), rest),
@@ -77,20 +77,37 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	};
 	let posix = ctx.option(OptId::Posix)?;
 	let mut path = None;
+	// bash's `find_path_file` names what it found `dir/file` (`./file` for
+	// an empty entry), relative as the entry is.
+	let mut found = None;
 	if !file.contains(&b'/') {
+		// bash's `path_value`: an unset `PATH` searches nothing (the name is
+		// read as given), an empty one the working directory.
 		let search = match search_arg {
 			Some(p) if p.is_empty() => Some(BString::from(".")),
 			Some(p) => Some(p.clone()),
-			None if ctx.option(OptId::Sourcepath)? => Some(ctx.scalar(b"PATH")?.unwrap_or_default()),
+			None if ctx.option(OptId::Sourcepath)? => ctx.scalar(b"PATH")?,
 			None => None,
 		};
 		if let Some(search) = search {
 			let cwd = ctx.vp.cwd.clone();
-			for cand in candidates(&search, file, &cwd, ctx.k.engine.config().platform, &[]) {
+			let platform = ctx.k.engine.config().platform;
+			let dirs = search.split(|&c| c == path_separator(platform));
+			for (cand, dir) in candidates(&search, file, &cwd, platform, &[])
+				.into_iter()
+				.zip(dirs)
+			{
 				if let ProbeResult::Stat(Some(st)) =
 					ctx.probe(Probe::Stat { path: cand.clone(), follow: true })?
 					&& st.kind == StatKind::File
 				{
+					let mut name = BString::from(if dir.is_empty() { b".".as_slice() } else { dir });
+					let windows = platform == crate::bash::ids::Platform::Windows;
+					if !(name.ends_with(b"/") || windows && name.ends_with(b"\\")) {
+						name.push(b'/');
+					}
+					name.extend_from_slice(file);
+					found = Some(name);
 					path = Some(cand);
 					break;
 				}
@@ -105,7 +122,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 	}
 	// bash's `_evalfile` names the file it found.
-	let shown = path.clone().unwrap_or_else(|| file.clone());
+	let shown = found.unwrap_or_else(|| file.clone());
 	let path = path.unwrap_or_else(|| absolute(&ctx.vp.cwd, file));
 	if bang_before_read(ctx, &path) {
 		return Err(Need::Park(WaitKey::Signal));
@@ -129,12 +146,11 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			return done(1);
 		},
 	};
-	source_text(ctx, file, &shown, &path, rest, &text)
+	source_text(ctx, &shown, &path, rest, &text)
 }
 
 fn source_text(
 	ctx: &mut Ctx<'_, '_>,
-	file: &BString,
 	shown: &BString,
 	path: &[u8],
 	rest: &[BString],
@@ -157,12 +173,13 @@ fn source_text(
 		let clean: Vec<_> = text.iter().copied().filter(|&c| c != 0).collect();
 		push_script(ctx.vp, &clean, 1, ScriptKind::Source);
 	}
-	// `BASH_SOURCE` shows the name as given.
+	// `BASH_SOURCE` shows the file `_evalfile` read: the name as given, or
+	// where the path search found it.
 	crate::bash::vm::callstack::push_source(
 		ctx.k,
 		ctx.cx.store,
 		ctx.vp,
-		file.clone(),
+		shown.clone(),
 		ctx.line,
 		rest,
 		restore,

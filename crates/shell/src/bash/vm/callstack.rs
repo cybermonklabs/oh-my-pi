@@ -303,6 +303,73 @@ pub fn definition_file(
 	state::dollar0(store, vp, &k.argv0)
 }
 
+/// The name bash's messages start with (`get_name_for_error`): in a shell
+/// that is not interactive, `BASH_SOURCE[0]` when it is not empty (the
+/// innermost function's file, the `.` file being read, the script), else
+/// `$0` (after any `BASH_ARGV0` assignment). `None` in an interactive
+/// shell, whose messages keep the shell's name.
+///
+/// # Errors
+///
+/// A store failure reading the run origin or `$0`.
+pub fn error_name(
+	k: &Kernel,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<Option<BString>, StoreError> {
+	if matches!(
+		state::record(store, vp, Key::Misc(MiscKey::Interactive))?,
+		Some(Record::Misc(v)) if v.as_slice() == b"1"
+	) {
+		return Ok(None);
+	}
+	let innermost = vp.calls.iter().rev().find_map(|c| match &c.kind {
+		CallKind::Function { file, .. } | CallKind::Source { file, .. } => Some(file.clone()),
+		CallKind::Args(_) => None,
+	});
+	let source = match innermost {
+		Some(file) => file,
+		None if has_main(store, vp)? => main_file(k, store, vp)?,
+		None => BString::default(),
+	};
+	if !source.is_empty() {
+		return Ok(Some(source));
+	}
+	state::dollar0(store, vp, &k.argv0).map(Some)
+}
+
+/// The file of the innermost `.` level: what bash's parser names as its
+/// input (`yy_input_name`) while it reads that file.
+pub fn source_file(vp: &Vproc) -> Option<&BString> {
+	vp.calls.iter().rev().find_map(|c| match &c.kind {
+		CallKind::Source { file, .. } => Some(file),
+		_ => None,
+	})
+}
+
+/// bash's `yy_input_name` for the shell's own input: `-c` for the `-c`
+/// string, else `$0` as it was when the shell set its input up (the
+/// script's name, or standard input's: `with_input_from_buffered_stream`
+/// with `dollar_vars[0]`), which a later `BASH_ARGV0` assignment does not
+/// change.
+///
+/// # Errors
+///
+/// A store failure reading the run origin or the shell's name.
+pub fn own_input_name(
+	k: &Kernel,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<BString, StoreError> {
+	if matches!(
+		state::record(store, vp, Key::Misc(MiscKey::RunOrigin))?,
+		Some(Record::Misc(origin)) if origin.as_slice() == b"c"
+	) {
+		return Ok(BString::from("-c"));
+	}
+	main_file(k, store, vp)
+}
+
 /// bash's `get_bashargcv`: reading `BASH_ARGC`/`BASH_ARGV` outside any
 /// function pushes the base (the positional parameters) once, so later
 /// listings show it. Called by the expander's dynamic-variable read.

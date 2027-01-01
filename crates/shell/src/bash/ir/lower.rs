@@ -410,6 +410,18 @@ pub fn function_from_source(src: &[u8], mode: ModeId, features: syn::Features) -
 	lone_function(syn::Parser::new(src, features, syn::NO_ALIASES), src, mode, features)
 }
 
+/// [`function_from_source`] with `src`'s first line numbered `line`.
+pub fn function_from_source_numbered(
+	src: &[u8],
+	mode: ModeId,
+	features: syn::Features,
+	line: u32,
+) -> Option<FuncIr> {
+	let parser =
+		syn::Parser::new(src, features, syn::NO_ALIASES).with_pos(syn::Pos { offset: 0, line });
+	lone_function(parser, src, mode, features)
+}
+
 /// A function definition with `src`'s first line numbered `line`, retaining
 /// its parsed body until first call. An autoloaded file wrapped in a
 /// definition on line 0 keeps the file's line numbers.
@@ -2238,6 +2250,23 @@ fn func_source(cmd: st::Command<'_>, name: &[u8], mode: ModeId) -> BString {
 		},
 		_ => BString::from(syn::print(cmd, syn::PrintStyle::DeclareF)),
 	}
+}
+
+/// The environment value of an exported function whose canonical text is
+/// `source` (`declare -f`'s, which reads back as the same definition):
+/// bash's one-line function text ([`syn::export_text`]). `None` when
+/// `source` does not read back as one bash function definition (zsh
+/// text); `extglob` is on for the read, as the text can hold its patterns.
+/// A name that is a reserved word (`time () …`) reads back only after the
+/// `function` keyword.
+pub fn export_text(source: &[u8]) -> Option<BString> {
+	let read = |text: &[u8]| {
+		let command = syn::Parser::new(text, syn::Features::EXTGLOB, syn::NO_ALIASES)
+			.next_command()?
+			.ok()?;
+		syn::export_text(command.list()).map(BString::from)
+	};
+	read(source).or_else(|| read(&[b"function ".as_slice(), source].concat()))
 }
 
 /// bash's `u32toutf8` (lib/sh/unicode.c): UTF-8 without validity checks,
