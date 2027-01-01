@@ -2899,7 +2899,7 @@ fn zmodload_features(
 					};
 					msgs.push(Msg::Nam(
 						nam,
-						zfmt("module `{}' {}: `{}'", &[modname, what.as_bytes(), &fe.printable_arg()]),
+						zfmt("module `{}' {}: `{}'", &[modname, what.as_bytes(), &args[iarg].clone()]),
 					));
 				}
 				return Ok(1);
