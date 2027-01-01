@@ -924,6 +924,9 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		 */
 		const trace: Array<{ pass: true; locked: boolean } | { pass: false; target: boolean; answered: boolean }> = [];
 		let waitsInFlight = 0;
+		// PLANT: armed passes so far, and the late pass's unlock, left for the next pass to run.
+		let plantPasses = 0;
+		let plantUnlock: (() => Promise<void>) | undefined;
 		// Only the target is locked across each first pass (and freed inside the bound); the older rows are held
 		// continuously below. So the first pass takes neither, and only a wait can renew either.
 		// The target is freed 120 ms after its first pass reached this wrapper, or when that pass answers if that
@@ -937,6 +940,21 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// goes out while the target's lock is being let go, which would let it find the target free and renew it.
 		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				if (armed && query.includes("SKIP LOCKED") && plantUnlock) {
+					// PLANT (the review's interleaving): this pass comes while the late pass's hold is still held, skips
+					// the lock setup, and reaches the server after that hold's unlock has committed.
+					const unlockNow = plantUnlock;
+					plantUnlock = undefined;
+					const hold = holding;
+					const pass = { pass: true as const, locked: true };
+					trace.push(pass);
+					await unlockNow();
+					try {
+						return await connection.unsafe(query, values);
+					} finally {
+						pass.locked = hold !== undefined && holding === hold;
+					}
+				}
 				if (armed && query.includes("SKIP LOCKED")) {
 					const passAt = performance.now();
 					await released;
@@ -947,17 +965,30 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 					released = unlocked.promise;
 					const pass = { pass: true as const, locked: true };
 					trace.push(pass);
+					const late = ++plantPasses === 2;
 					try {
-						return await connection.unsafe(query, values);
+						const answer = await connection.unsafe(query, values);
+						// PLANT: the second armed pass answers 495 ms late.
+						if (late) await Bun.sleep(495);
+						return answer;
 					} finally {
 						pass.locked = holding === hold;
-						setTimeout(
-							() => {
+						if (late) {
+							// PLANT: its hold is let go only as the next pass goes out (see above).
+							plantUnlock = async () => {
 								holding = undefined;
-								void unlock().then(unlocked.resolve, unlocked.resolve);
-							},
-							Math.max(0, passAt + 120 - performance.now()),
-						);
+								await unlock();
+								unlocked.resolve();
+							};
+						} else {
+							setTimeout(
+								() => {
+									holding = undefined;
+									void unlock().then(unlocked.resolve, unlocked.resolve);
+								},
+								Math.max(0, passAt + 120 - performance.now()),
+							);
+						}
 					}
 				}
 				if (armed && trace.length > 0 && waiting.test(query)) {
