@@ -4,7 +4,8 @@
  * into the conversation that is left, with no turn, and never into the one that follows. It reaches the conversation
  * once: a later return to it reads the result from the file and gets no second copy as a turn, and a switch that does
  * not go on gives it the one turn the queue would have. A result that comes only after the switch left the file is
- * told of, with where its full output is, and the warning stays on screen after the new conversation is drawn.
+ * told of, with where its full output is, and the warning stays on screen after the new conversation is drawn. A
+ * result that a `wake: "all"` wave holds for a job still running is kept the same way.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -1012,6 +1013,193 @@ describe("a background result of the conversation that is left", () => {
 			turns: mock.calls.length,
 			inRequest: mostInOneRequest(mock),
 		}).toEqual({ refused: 1, told: 1, turns: 1, inRequest: 1 });
+	});
+});
+
+/** A job body that runs until its job is cancelled. */
+function runUntilCancelled({ signal }: { signal: AbortSignal }): Promise<string> {
+	const { promise, reject } = Promise.withResolvers<string>();
+	signal.addEventListener("abort", () => reject(new Error("stopped by the transition")), { once: true });
+	return promise;
+}
+
+/**
+ * Start two jobs as a `wake: "all"` task call does: "job" finishes with {@link MARKER}, "runner" runs until the
+ * transition stops it. Resolve once the wave holds the result of "job" while "runner" runs. `wave: false`: the same two
+ * jobs with no wave; resolve once the result waits on the queue.
+ */
+async function heldWaveResult(live: AgentSession, jobs: AsyncJobManager, { wave = true } = {}) {
+	const group = wave ? { deliveryGroup: "wave:launch" } : {};
+	jobs.register("task", "runner", runUntilCancelled, { id: "runner", ownerId: OWNER, ...group });
+	jobs.register("task", "outgoing", async () => MARKER, { id: "job", ownerId: OWNER, ...group });
+	await until(() => jobs.getJob("job")?.status === "completed");
+	if (!wave) await until(() => live.yieldQueue.has("async-result"));
+	await Bun.sleep(20);
+	expect({
+		held: jobs.getJob("job")?.waveHeldUntil !== undefined,
+		queued: live.yieldQueue.has("async-result"),
+	}).toEqual({
+		held: wave,
+		queued: !wave,
+	});
+}
+
+describe("a background result that a wave holds for a job still running, in the conversation that is left", () => {
+	// Before, the transition's cancel of the running job released the wave after the transition kept the queue, and
+	// the eviction that follows the cancel dropped the result: no copy anywhere and no word.
+	for (const [name, leave] of Object.entries(LEAVE)) {
+		for (const wave of [true, false]) {
+			it(`${wave ? "" : "control: with no wave, "}goes into the conversation left at ${name}`, async () => {
+				using dir = TempDir.createSync("leave-result-");
+				const { live, jobs, mock, otherFile, outgoingFile, notices } = await start(dir.path());
+				await heldWaveResult(live, jobs, { wave });
+
+				expect(await leave(live, otherFile)).toBe(true);
+				expect(live.hasPendingMessages).toBe(false);
+				await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+				await live.waitForIdle();
+				await live.sessionManager.flush();
+
+				expect({
+					outgoing: await copies(outgoingFile),
+					next: await copies(live.sessionFile),
+					turns: mock.calls.length,
+					told: notices.filter(notice => notice.startsWith(MISSED)).length,
+				}).toEqual({ outgoing: 1, next: 0, turns: 0, told: 0 });
+			});
+		}
+	}
+
+	// The release ends the wave's batching: a job of the wave that ends between the release and the stop of the jobs
+	// delivers alone at once, and the transition keeps it as the result of any job that ends during it.
+	for (const [name, leave] of Object.entries(LEAVE)) {
+		it(`keeps also the result of a job of the wave that ends after the release, at ${name}`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, otherFile, outgoingFile, notices } = await start(dir.path());
+			const gate = Promise.withResolvers<void>();
+			jobs.register("task", "second", () => gate.promise.then(() => FIRST), {
+				id: "second",
+				ownerId: OWNER,
+				deliveryGroup: "wave:launch",
+			});
+			await heldWaveResult(live, jobs);
+			const release = jobs.releaseOwnerWaves.bind(jobs);
+			vi.spyOn(jobs, "releaseOwnerWaves").mockImplementation(async ownerId => {
+				const ids = await release(ownerId);
+				await until(() => live.yieldQueue.has("async-result"));
+				gate.resolve();
+				await until(() => jobs.getJob("second")?.status === "completed");
+				return ids;
+			});
+
+			expect(await leave(live, otherFile)).toBe(true);
+			await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			const outgoing = await Bun.file(outgoingFile).text();
+			expect({
+				outgoing: await copies(outgoingFile),
+				second: outgoing.split(FIRST).length - 1,
+				next: await copies(live.sessionFile),
+				turns: mock.calls.length,
+				told: notices.filter(notice => notice.startsWith(MISSED)).length,
+			}).toEqual({ outgoing: 1, second: 1, next: 0, turns: 0, told: 0 });
+		});
+	}
+
+	// A worker's job manager can answer late, or its result can reach the session late: the transition goes on at the
+	// end of the one wait it allows, and names the result it could not keep. That wait also bounds the one for a result
+	// of another job still being formatted: the transition does not wait for it afresh.
+	const LATE = {
+		"whose release the job manager answers only after the transition": (jobs: AsyncJobManager) => {
+			const answer = Promise.withResolvers<string[]>();
+			vi.spyOn(jobs, "releaseOwnerWaves").mockImplementation(() => answer.promise);
+			return () => answer.resolve(["job"]);
+		},
+		"that does not reach the session within the transition's wait": (jobs: AsyncJobManager) => {
+			vi.spyOn(jobs, "releaseOwnerWaves").mockResolvedValue(["job"]);
+			return () => {};
+		},
+	} as const;
+	for (const [name, late] of Object.entries(LATE)) {
+		it(`is named in a notice, ${name}`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile, notices } = await start(dir.path());
+			await heldWaveResult(live, jobs);
+			const manager = live.sessionManager;
+			const allocating = Promise.withResolvers<void>();
+			const allocate = manager.allocateArtifactPath.bind(manager);
+			vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+				allocating.resolve();
+				await Bun.sleep(6_000);
+				return allocate(...args);
+			});
+			jobs.register("task", "slow", async () => "y".repeat(200_000), { id: "slow", ownerId: OWNER });
+			await allocating.promise;
+			const answer = late(jobs);
+
+			const started = Date.now();
+			expect(await live.newSession()).toBe(true);
+			const waited = Date.now() - started;
+			answer();
+			await Bun.sleep(50);
+			await live.sessionManager.flush();
+
+			expect({
+				outgoing: await copies(outgoingFile),
+				turns: mock.calls.length,
+				told: notices.filter(notice => notice === MISSED).length,
+				withinOneWait: waited < 3_000,
+			}).toEqual({ outgoing: 0, turns: 0, told: 1, withinOneWait: true });
+		});
+	}
+
+	it("stays before a clear and out of the conversation that follows it", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path());
+		await heldWaveResult(live, jobs);
+
+		expect(await live.resetSessionContext()).toBeDefined();
+		expect(live.hasPendingMessages).toBe(false);
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+		await live.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+		await live.prompt("after the clear");
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+
+		const lines = (await Bun.file(outgoingFile).text()).split("\n");
+		const result = lines.findIndex(line => line.includes(MARKER));
+		const boundary = lines.findIndex(line => line.includes('"reset_boundary"'));
+		expect({ copies: await copies(outgoingFile), beforeBoundary: result >= 0 && result < boundary }).toEqual({
+			copies: 1,
+			beforeBoundary: true,
+		});
+		expect(mock.calls).toHaveLength(1);
+		expect(mostInOneRequest(mock)).toBe(0);
+	});
+
+	it("gets its one turn when a switch is refused by a target file that cannot be loaded", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path());
+		await heldWaveResult(live, jobs);
+		const broken = path.join(dir.path(), "broken.jsonl");
+		fs.mkdirSync(broken);
+
+		expect(await live.switchSession(broken).catch(() => false)).toBe(false);
+		expect(live.sessionFile).toBe(outgoingFile);
+		await until(() => mock.calls.length > 0);
+		await live.waitForIdle();
+		await Bun.sleep(200);
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+
+		expect({
+			outgoing: await copies(outgoingFile),
+			turns: mock.calls.length,
+			inRequest: mostInOneRequest(mock),
+		}).toEqual({ outgoing: 1, turns: 1, inRequest: 1 });
 	});
 });
 

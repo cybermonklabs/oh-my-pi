@@ -237,6 +237,7 @@ export type AsyncJobManagerProtocol = {
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
+	releaseOwnerWaves: RpcMethod<[ownerId: string], string[]>;
 	getEvictedJob: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], EvictedJob | undefined>;
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;
 	waitForAll: RpcMethod<[], void>;
