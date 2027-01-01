@@ -772,10 +772,21 @@ fn typeset_single(
 		&& let Some(p) = pm.as_ref()
 		&& let Some(sp) = p.special.filter(|&s| computed(s))
 	{
-		let flags = PmFlags::from_bits((pmf | on) & !(off | PM_LOCAL));
 		let (width, base) = (p.width, p.base);
 		let array_param = pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0;
 		let level = locallevel.filter(|_| pmf & PM_READONLY != 0);
+		// zsh `newspecial` gives the new local the type, the flags given and
+		// `PM_SPECIAL`, and keeps `PM_READONLY`: a module special's `PM_HIDE`
+		// and `PM_HIDEVAL` go (zsh 5.9's `f() { local -H +h EPOCHSECONDS;
+		// print ${(t)EPOCHSECONDS}; }` prints
+		// `integer-local-readonly-hideval-special`, without `-H`
+		// `integer-local-readonly-special`).
+		let kept = if level.is_some() {
+			pm_type(pmf) | (pmf & (PM_READONLY | PM_SPECIAL))
+		} else {
+			pmf
+		};
+		let flags = PmFlags::from_bits((kept | on) & !(off | PM_LOCAL));
 		let made = px(ctx, |ex| {
 			if let Some(i) = level {
 				crate::bash::vm::zsh::specials::make_local(ex, sp, pname, i)?;
@@ -1068,7 +1079,9 @@ fn typeset_single(
 	// special for `local PATH` (zsh `newspecial` reads its `-h`), and is
 	// one for `local +h PATH`. One an `unset` dropped (`local -h PATH;
 	// unset path` in a function: [`state::detached`]) has no node left, so
-	// a later `local PATH` is ordinary.
+	// a later `local PATH` is ordinary, and so is a module's that no module
+	// provides and no autoload stub names (zsh 5.9's `unset WATCH; f() {
+	// local WATCH=/c; print ${(t)WATCH}; }; f` prints `scalar-local`).
 	let special_path = locallevel.is_some()
 		&& on & PM_LOCAL != 0
 		&& on & PM_HIDE == 0
@@ -1076,7 +1089,11 @@ fn typeset_single(
 		&& pm
 			.as_ref()
 			.is_none_or(|p| p.scope.is_none() && p.flags.bits() & PM_HIDE != 0 && off & PM_HIDE != 0)
-		&& px(ctx, |ex| Ok(state::detached(ex.cx.store, ex.vp, pname)?.is_none()))? == Some(true);
+		&& px(ctx, |ex| {
+			let module = specials::lookup(pname).is_some_and(|s| s.module().is_some());
+			Ok(state::detached(ex.cx.store, ex.vp, pname)?.is_none()
+				&& (!module || super::zsh_module::param_listed(ex.cx.store, ex.vp, pname)?))
+		})? == Some(true);
 	// A stored plain special that was never set (`COLUMNS`, `LINES`,
 	// `TERMINFO`, `LC_ALL`, …) has no binding here either, but zsh's node
 	// of it always exists, so `local COLUMNS=3+4` in a function is a new

@@ -962,6 +962,7 @@ impl Tables {
 				self.mods.remove(i);
 				return 1;
 			}
+			self.boot(msgs, &name);
 			return r;
 		};
 		if self.mods[i].loaded {
@@ -1003,6 +1004,7 @@ impl Tables {
 			self.mods[i].loaded = false;
 			return 1;
 		}
+		self.boot(msgs, &name);
 		r
 	}
 
@@ -1016,6 +1018,30 @@ impl Tables {
 		requires
 			.iter()
 			.all(|r| self.require_module(msgs, r.as_bytes(), None, false) != 1)
+	}
+
+	/// What a module's `boot_` changes in the tables. zsh/watch's looks up
+	/// `watch` and `WATCH` (`paramtab->getnode`), which loads the feature
+	/// of each whose autoload stub is left (zsh `loadparamnode`): a load
+	/// with a feature list still enables both sides while their stubs are
+	/// left (zsh 5.9's `zmodload -F zsh/watch -p:WATCH; zmodload -lF
+	/// zsh/watch` lists `+p:WATCH` and `+p:watch`, with no stub left), and
+	/// a side whose stub went stays off (after `unset WATCH`, `: $watch`
+	/// lists `-p:WATCH`). Its module is loaded, so no other boot runs.
+	fn boot(&mut self, msgs: &mut Vec<Msg>, name: &[u8]) {
+		if name != b"zsh/watch" {
+			return;
+		}
+		for side in [&b"watch"[..], b"WATCH"] {
+			let Some(stub) = self.auto(b'p', side).cloned() else {
+				continue;
+			};
+			if stub.module.as_slice() != name {
+				continue;
+			}
+			self.remove_auto(b'p', side);
+			self.ensurefeature(msgs, name, b'p', (!stub.autoall).then_some(side));
+		}
 	}
 
 	/// zsh `do_load_module`/`module_linked`: whether the module's code
@@ -1530,16 +1556,27 @@ fn run_hooks_ex(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) -> X
 	watch_features(ex, before, after)
 }
 
+/// Whether zsh/watch's side `name` is a parameter in `t`: its feature is
+/// on, or its autoload stub is left (a use of the name loads the
+/// feature).
+fn watch_side(t: &Tables, name: &[u8]) -> bool {
+	t.provider(&feature_name(b'p', name)).is_some() || t.auto(b'p', name).is_some()
+}
+
 /// zsh/watch's `WATCH` and `watch` share one variable, each side a
-/// feature of the module. A side whose feature is off is no parameter,
-/// so its name is an ordinary one ([`state::set_detached`]): an `unset` of
-/// its autoload stub leaves it off when the module loads (zsh 5.9's
-/// `unset WATCH; print ${+watch}; print ${(t)WATCH}` prints `1` and an
-/// empty line, and a later `WATCH=/x` is a plain scalar `$watch` never
-/// shows), and `zmodload -F zsh/watch -p:WATCH` turns it off. Turning a
-/// side off that was on empties the variable (zsh unsets the parameter);
-/// turning it on again gives the special back, empty. Unloaded, neither
-/// name is held.
+/// feature of the module. A side that is no parameter (its feature off
+/// and no autoload stub of it left, [`watch_side`]) has an ordinary name
+/// ([`state::set_detached`]): an `unset` of its autoload stub leaves it
+/// off when the module loads (zsh 5.9's `unset WATCH; print ${+watch};
+/// print ${(t)WATCH}` prints `1` and an empty line, and a later
+/// `WATCH=/x` is a plain scalar `$watch` never shows), and `zmodload -F
+/// zsh/watch -p:WATCH` turns it off. Turning a side off that was on
+/// empties the variable (zsh unsets the parameter); turning it on again
+/// gives the special back, empty. Unloaded, neither name is held, and
+/// the module's `WATCH` goes: zsh deletes a module's parameters when it
+/// unloads it, and the autoload stubs give them back empty (zsh 5.9's
+/// `WATCH=/x; zmodload -u zsh/watch; print -r -- "<$WATCH>" "<$watch>"`
+/// prints `<> <>`).
 fn watch_features(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) -> X<()> {
 	let was = before.module_loaded(b"zsh/watch");
 	let loaded = after.module_loaded(b"zsh/watch");
@@ -1549,7 +1586,7 @@ fn watch_features(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) ->
 	let tie = specials::Tie::Watch;
 	for name in [&b"WATCH"[..], b"watch"] {
 		let feature = feature_name(b'p', name);
-		let on = after.provider(&feature).is_some();
+		let on = watch_side(after, name);
 		let was_on = was && before.provider(&feature).is_some();
 		let held = state::detached(ex.cx.store, ex.vp, name)?.is_some();
 		if loaded && !on && !held {
@@ -1558,7 +1595,16 @@ fn watch_features(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) ->
 				specials::store_tied_array(ex, tie, params::PValue::Array(Vec::new()))?;
 			}
 			if name == b"WATCH" {
-				if was_on {
+				// `WATCH` held the variable while it was a parameter (its
+				// feature on, or its autoload stub left); the record holds it
+				// from now on, emptied when the feature went.
+				let mut kept = BString::default();
+				if was && watch_side(before, name) {
+					if !was_on {
+						kept = state::lookup(&ex.k.root, ex.cx.store, ex.vp, name)?
+							.and_then(|v| v.as_scalar())
+							.map_or_else(BString::default, |s| BString::from(s.to_vec()));
+					}
 					state::store_var(
 						&mut ex.k.root,
 						ex.cx.store,
@@ -1568,13 +1614,13 @@ fn watch_features(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) ->
 						state::Level::Global,
 					);
 				}
-				state::set_detached(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(&[]));
+				state::set_detached(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(&kept));
 			} else {
 				state::set_detached(&mut ex.k.root, ex.cx.store, ex.vp, name, None);
 			}
 		} else if held && (on || !loaded) {
 			state::clear_detached(&mut ex.k.root, ex.cx.store, ex.vp, name);
-			if on && name == b"WATCH" {
+			if on && loaded && name == b"WATCH" {
 				let var = state::Var::scalar(BString::default(), Attrs::NONE);
 				state::store_var(
 					&mut ex.k.root,
@@ -1585,6 +1631,8 @@ fn watch_features(ex: &mut Expander<'_, '_>, before: &Tables, after: &Tables) ->
 					state::Level::Global,
 				);
 			}
+		} else if !loaded && !held && name == b"WATCH" {
+			state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, name, None, state::Level::Global);
 		}
 	}
 	Ok(())
@@ -1780,6 +1828,8 @@ pub fn param_state(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<ParamStat
 	let before = t.clone();
 	let mut msgs = Vec::new();
 	t.remove_auto(b'p', name);
+	// zsh/watch's boot loads the other side too while its stub is left
+	// (Tables::boot).
 	t.ensurefeature(&mut msgs, &stub.module, b'p', (!stub.autoall).then_some(name));
 	let ok = t.provider(&feature).is_some();
 	if !ok {

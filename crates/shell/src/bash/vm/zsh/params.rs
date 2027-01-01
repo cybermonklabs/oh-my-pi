@@ -877,7 +877,13 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 	// Only ordinary parameters need the stored value. A computed special
 	// uses its backing binding's attributes, never a copy of its value.
 	let hide = !pstate.unhidden && sp.is_some_and(|s| s.flags().contains(PmFlags::HIDE));
-	let hidden = attrs.is_some_and(|a| a.contains(Attrs::ZSH_ORDINARY) || (hide && scope.is_some()));
+	// A binding of the name hides a `PM_HIDE` special, unless it is the
+	// special's own local (`typeset +h EPOCHSECONDS` in a function:
+	// [`specials::make_local`]).
+	let hidden = attrs.is_some_and(|a| {
+		a.contains(Attrs::ZSH_ORDINARY)
+			|| (hide && scope.is_some() && !a.contains(Attrs::ZSH_LOCAL_SPECIAL))
+	});
 	// A read of one key leaves an ordinary association in the store
 	// ([`stored_elem`] looks the key up there).
 	let mut keyed_stored = false;
@@ -943,9 +949,20 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 			}
 			// A local of a read-only special is no longer `PM_RO_BY_DESIGN`
 			// (zsh's `newspecial` keeps only `PM_READONLY`), so `typeset -p`
-			// lists it.
+			// lists it. zsh's new flags are the type, the ones given and
+			// `PM_SPECIAL`, so a module special's `PM_HIDE` and `PM_HIDEVAL`
+			// go: zsh 5.9's `f() { typeset +h EPOCHSECONDS; print
+			// ${(t)EPOCHSECONDS}; }` prints `integer-local-readonly-special`,
+			// and a local the function calls makes of the name is the special
+			// again.
 			if local {
 				p.flags = p.flags.with(PmFlags::LOCAL).without(PmFlags::RO_BY_DESIGN);
+				if !matches!(sp, Special::Zle(_) | Special::Comp(_)) {
+					p.flags = p.flags.without(PmFlags::HIDE).without(PmFlags::HIDEVAL);
+					if attrs.is_some_and(|a| a.contains(Attrs::ZSH_HIDEVAL)) {
+						p.flags = p.flags.with(PmFlags::HIDEVAL);
+					}
+				}
 				p.scope = scope;
 			}
 			if let Special::TiedArray(t) = sp {
@@ -4074,8 +4091,28 @@ pub fn set_flags_given(
 			}
 			return Ok(());
 		}
-		// `typeset ±h` on a module's `PM_HIDE` special.
-		if sp.module().is_some() && sp.flags().contains(PmFlags::HIDE) {
+		// `typeset ±H` on a special's own local in a function
+		// ([`specials::make_local`]): zsh keeps `PM_HIDEVAL` on that node
+		// ([`getparam`] reads it back).
+		if let Some(i) = pm.scope
+			&& let Some(mut var) = state::scope_var(ex.cx.store, ex.vp, i, name)?
+				.flatten()
+				.filter(|v| v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL))
+		{
+			let hideval = flags.contains(PmFlags::HIDEVAL);
+			if var.attrs.contains(Attrs::ZSH_HIDEVAL) != hideval {
+				var.attrs = if hideval {
+					var.attrs.with(Attrs::ZSH_HIDEVAL)
+				} else {
+					var.attrs.without(Attrs::ZSH_HIDEVAL)
+				};
+				state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, i, name, Some(var));
+			}
+		}
+		// `typeset ±h` on a module's `PM_HIDE` special. Its own local in a
+		// function (`typeset +h EPOCHSECONDS` there) has no `PM_HIDE` of the
+		// global's: zsh 5.9 keeps the global `-hide` after the function.
+		if sp.module().is_some() && sp.flags().contains(PmFlags::HIDE) && pm.scope.is_none() {
 			let hide = flags.contains(PmFlags::HIDE);
 			crate::bash::vm::builtins::zsh_module::set_param_hidden(ex, name, hide)?;
 		}

@@ -1980,7 +1980,7 @@ fn an_empty_zsh_tie_scalar_is_one_empty_word() {
 		("@X@=; @show@", "1 <> <>\n"),
 		("@x@=(''); @show@", "1 <> <>\n"),
 		("@x@=('' ''); @show@", "2 <,> <@S@>\n"),
-		("@X@=@S@; @show@", "2 <,> <@S@>\n"),
+		("@X@='@S@'; @show@", "2 <,> <@S@>\n"),
 		("@x@=(''); @x@=(); @show@", "0 <> <>\n"),
 		("@x@=(); @X@=; @show@", "1 <> <>\n"),
 		("@X@=; @x@+=(b); @show@", "2 <,b> <@S@b>\n"),
@@ -2388,16 +2388,24 @@ fn a_zsh_typeset_h_on_the_global_path_makes_a_local_path_ordinary() {
 /// `integer-local-readonly-special` there and in a function it calls,
 /// `typeset ZSH_SUBSHELL` prints its value, a second `local status`
 /// prints `status=0`, and `typeset -p status` lists it. The engine showed
-/// the global special (no `-local`, nothing printed). The controls: a
+/// the global special (no `-local`, nothing printed). A module's read-only
+/// special (zsh/datetime's `EPOCHSECONDS`, `PM_HIDE` and `PM_HIDEVAL`)
+/// gets such a local from `typeset +h` or `local +h` in a function: zsh's
+/// new flags drop `-hide` and `-hideval` (`integer-local-readonly-special`,
+/// and `typeset -p` shows the value), the global keeps them, a local a
+/// called function makes of the name is the special again, and a value
+/// for it fails. The engine showed `integer-local-readonly-hideval`, an
+/// ordinary local, in the called function. The controls: a
 /// writable computed special (`EGID`), `$?` after the local ends, the
-/// top-level `typeset -p` that lists none of them, and `unset` of the
-/// local, which fails. The printed base is left out: zsh 5.9 prints
+/// top-level `typeset -p` that lists none of them, `unset` of the
+/// local, which fails, and `local EPOCHSECONDS`, which is an ordinary
+/// local. The printed base is left out: zsh 5.9 prints
 /// `typeset -i10 -r status=0`, and `-i10 -r` becomes `-ir`, the form
 /// without a base. One assertion holds every case.
 #[test]
 fn a_zsh_local_of_a_read_only_special_is_a_local() {
 	let fs = search_fs();
-	let cases: [(&str, &str); 9] = [
+	let cases: [(&str, &str); 16] = [
 		// Controls.
 		("f() { local EGID; print -r -- ${(t)EGID}; }; f", "integer-local-special\n"),
 		("f() { local status; false; }; f; print -r -- $?", "1\n"),
@@ -2405,6 +2413,10 @@ fn a_zsh_local_of_a_read_only_special_is_a_local() {
 		(
 			"f() { local status; unset status; print -r -- st=$?; }; f 2>&1",
 			"f: read-only variable: status\n",
+		),
+		(
+			"zmodload zsh/datetime; f() { local EPOCHSECONDS; print -r -- ${(t)EPOCHSECONDS}; }; f",
+			"scalar-local\n",
 		),
 		// The local.
 		(
@@ -2431,6 +2443,35 @@ fn a_zsh_local_of_a_read_only_special_is_a_local() {
 			"f() { local status; x=$(typeset -p status); print -r -- ${x/-i10 -/-i}; }; f",
 			"typeset -ir status=0\n",
 		),
+		(
+			"zmodload zsh/datetime; f() { typeset +h EPOCHSECONDS; print -r -- ${(t)EPOCHSECONDS}; \
+			 }; f; print -r -- ${(t)EPOCHSECONDS}",
+			"integer-local-readonly-special\ninteger-readonly-hide-hideval-special\n",
+		),
+		(
+			"zmodload zsh/datetime; () { typeset +h EPOCHSECONDS; g() { local EPOCHSECONDS; print -r \
+			 -- ${(t)EPOCHSECONDS}; }; g; }",
+			"integer-local-readonly-special\n",
+		),
+		(
+			"zmodload zsh/datetime; f() { local +h EPOCHSECONDS; print -r -- ${(t)EPOCHSECONDS}; }; f",
+			"integer-local-readonly-special\n",
+		),
+		(
+			"zmodload zsh/datetime; f() { local -H +h EPOCHSECONDS; print -r -- ${(t)EPOCHSECONDS}; \
+			 }; f",
+			"integer-local-readonly-hideval-special\n",
+		),
+		(
+			"zmodload zsh/datetime; f() { typeset +h EPOCHSECONDS; [[ $(typeset -p EPOCHSECONDS) == \
+			 'typeset -ir EPOCHSECONDS='<-> ]] && print -r -- value; }; f",
+			"value\n",
+		),
+		(
+			"zmodload zsh/datetime; f() { typeset +h EPOCHSECONDS; g() { local EPOCHSECONDS=3; print \
+			 -r -- in; }; g; print -r -- after; }; f 2>&1; print -r -- end",
+			"g: read-only variable: EPOCHSECONDS\n",
+		),
 	];
 	for platform in [Platform::Linux, Platform::Windows] {
 		let seen: Vec<String> = cases
@@ -2438,7 +2479,7 @@ fn a_zsh_local_of_a_read_only_special_is_a_local() {
 			.map(|(src, _)| zsh_search(&fs, platform, src).0)
 			.collect();
 		let want: Vec<String> = cases.iter().map(|(_, out)| (*out).to_owned()).collect();
-		assert_eq!(seen, want, "four controls, then the local, on {platform:?}");
+		assert_eq!(seen, want, "five controls, then the local, on {platform:?}");
 	}
 }
 
@@ -2537,17 +2578,24 @@ fn a_zsh_numeric_parameter_declared_without_a_value_is_0() {
 /// a function's plain local) is never `$watch`. `unset watch` makes
 /// `watch` a plain name the same way, `zmodload -F zsh/watch -p:WATCH`
 /// empties the variable and takes `WATCH` away, and a `WATCH` of the
-/// shell makes `+p:WATCH` fail ("Can't add module parameter"). The engine
-/// kept `WATCH` the special's own variable after all of these. The
+/// shell makes `+p:WATCH` fail ("Can't add module parameter"). Loading
+/// the module for one side enables the other while its stub is left
+/// (`WATCH=; zmodload -lF zsh/watch` lists `+p:watch`, and `${#watch}`
+/// is 1), so an `unset WATCH` after `watch=(a b)` unsets the special and
+/// empties the variable. The engine kept `WATCH` the special's own
+/// variable after all of these, enabled only the side it loaded for, and
+/// made `WATCH` a plain name at such an `unset`. The
 /// controls (an assignment or a local after the unset, the other side
-/// unset, a set `WATCH`) read the same at the join. One assertion per
-/// platform holds every case.
+/// unset, a set `WATCH`, an unload of the module, which deletes its
+/// `WATCH` and leaves its autoload stubs, and `zmodload -F zsh/watch
+/// -p:WATCH` before a use of `WATCH`) read the same at the join. One
+/// assertion per platform holds every case.
 #[test]
 fn a_zsh_watch_side_whose_feature_is_off_is_no_parameter() {
 	let fs = search_fs();
-	let cases: [(&str, i32, &str, &str); 26] = [
+	let cases: [(&str, i32, &str, &str); 34] = [
 		// Controls: an assignment after the unset, the other side unset, a local
-		// after it, a set `WATCH`.
+		// after it, a set `WATCH`, an unload, `-p:WATCH` before a use.
 		(
 			"unset WATCH; WATCH=/x; print -r -- ${(t)WATCH} ${(t)watch} $watch",
 			0,
@@ -2570,6 +2618,26 @@ fn a_zsh_watch_side_whose_feature_is_off_is_no_parameter() {
 			r#"WATCH=/a; f() { local WATCH=/c; }; f; watch+=(b); print -r -- "<$WATCH>" ${(t)WATCH} ${#watch}"#,
 			0,
 			"</a:b> scalar-special 2\n",
+			"",
+		),
+		(
+			r#"WATCH=/x; zmodload -u zsh/watch; print -r -- "<$WATCH>" "<$watch>" ${(t)WATCH}"#,
+			0,
+			"<> <> scalar-special\n",
+			"",
+		),
+		(
+			"zmodload zsh/watch; zmodload -u zsh/watch; print -r -- ${+WATCH} ${(t)WATCH}; WATCH=/q; \
+			 print -r -- ${(t)WATCH} ${+watch}",
+			0,
+			"1 scalar-special\nscalar-special 1\n",
+			"",
+		),
+		(
+			"zmodload -F zsh/watch -p:WATCH; print -r -- ${+WATCH} ${(t)WATCH} ${+watch} ${(t)watch} \
+			 ${#watch}; watch=(m); print -r -- ${+WATCH} $watch",
+			0,
+			"1 scalar-special 1 array-special 0\n1 m\n",
 			"",
 		),
 		// `unset WATCH` of the autoload stub: zsh/watch loads with no `WATCH`.
@@ -2610,7 +2678,7 @@ fn a_zsh_watch_side_whose_feature_is_off_is_no_parameter() {
 			"",
 		),
 		(
-			"unset WATCH; f() { local WATCH=/c; }; f; print -r -- ${(t)WATCH}; typeset -p WATCH watch",
+			"unset WATCH; f() { local WATCH=/c; }; f; print -r -- ${(t)WATCH}; typeset -p WATCH",
 			1,
 			"\n",
 			"zsh:typeset:1: no such variable: WATCH\n",
@@ -2723,6 +2791,34 @@ fn a_zsh_watch_side_whose_feature_is_off_is_no_parameter() {
 			"zsh:1: Can't add module parameter `WATCH': parameter already exists\nzsh:zsh/watch:1: \
 			 error when adding parameter `WATCH'\n",
 		),
+		// Loading the module for one side enables the other while its stub
+		// is left.
+		(
+			"WATCH=; print -r -- ${#watch}; zmodload -lF zsh/watch",
+			0,
+			"1\n-b:log\n+p:WATCH\n+p:watch\n",
+			"",
+		),
+		(
+			"print -r -- ${#watch}; zmodload -lF zsh/watch; print -r -- ${(t)WATCH}",
+			0,
+			"0\n-b:log\n+p:WATCH\n+p:watch\nscalar-special\n",
+			"",
+		),
+		(
+			": $watch; unset WATCH; print -r -- ${+WATCH} ${(t)WATCH}; zmodload -lF zsh/watch",
+			0,
+			"0\n-b:log\n+p:WATCH\n+p:watch\n",
+			"",
+		),
+		(
+			"watch=(a b); unset WATCH; print -r -- ${+WATCH} $watch; WATCH=/z; print -r -- $watch \
+			 ${(t)WATCH}",
+			0,
+			"0\n/z scalar-special\n",
+			"",
+		),
+		("unset WATCH; f() { local watch=(c); }; f; print -r -- ${+WATCH} ${(t)WATCH}", 0, "0\n", ""),
 	];
 	for platform in [Platform::Linux, Platform::Windows] {
 		let seen: Vec<(i32, String, String)> = cases
@@ -2736,6 +2832,51 @@ fn a_zsh_watch_side_whose_feature_is_off_is_no_parameter() {
 			.iter()
 			.map(|(_, st, out, err)| (*st, (*out).to_owned(), (*err).to_owned()))
 			.collect();
-		assert_eq!(seen, want, "four controls, then the cases, on {platform:?}");
+		assert_eq!(seen, want, "seven controls, then the cases, on {platform:?}");
+	}
+}
+
+/// zsh/watch's boot looks up `watch` and `WATCH`, which loads the feature
+/// of each whose autoload stub is left: a load with a feature list
+/// enables both sides while their stubs are left (zsh 5.9's `zmodload -F
+/// zsh/watch -p:WATCH; zmodload -lF zsh/watch` lists `-b:log`,
+/// `+p:WATCH`, `+p:watch`), and a side whose stub went stays off. The
+/// join listed the sides its list named or left out as off. The control:
+/// `-F -p:WATCH` on the loaded module, where no boot runs.
+#[test]
+fn a_zsh_watch_load_enables_each_side_whose_stub_is_left() {
+	let fs = search_fs();
+	let s = "; zmodload -lF zsh/watch; print -r -- ${+WATCH} ${(t)WATCH} ${+watch} ${(t)watch}";
+	let both = "+p:WATCH\n+p:watch\n1 scalar-special 1 array-special\n";
+	let cases: [(String, String); 6] = [
+		// Control.
+		(
+			"zmodload zsh/watch; zmodload -F zsh/watch -p:WATCH; zmodload -lF zsh/watch".to_owned(),
+			"+b:log\n-p:WATCH\n+p:watch\n".to_owned(),
+		),
+		// Both sides on.
+		(format!("zmodload -F zsh/watch -p:WATCH{s}"), format!("-b:log\n{both}")),
+		(format!("zmodload -F zsh/watch -p:watch{s}"), format!("-b:log\n{both}")),
+		(format!("zmodload -F zsh/watch +b:log{s}"), format!("+b:log\n{both}")),
+		(format!("zmodload -F zsh/watch +p:WATCH{s}"), format!("-b:log\n{both}")),
+		// The side whose stub went.
+		(
+			"unset WATCH; zmodload -F zsh/watch -b:log; zmodload -lF zsh/watch".to_owned(),
+			"-b:log\n-p:WATCH\n+p:watch\n".to_owned(),
+		),
+	];
+	for platform in [Platform::Linux, Platform::Windows] {
+		let seen: Vec<(i32, String, String)> = cases
+			.iter()
+			.map(|(src, _)| {
+				let (st, out, err, _) = zsh_full(&fs, platform, src);
+				(st, out, err)
+			})
+			.collect();
+		let want: Vec<(i32, String, String)> = cases
+			.iter()
+			.map(|(_, out)| (0, out.clone(), String::new()))
+			.collect();
+		assert_eq!(seen, want, "one control, then the sides the boot loads, on {platform:?}");
 	}
 }
