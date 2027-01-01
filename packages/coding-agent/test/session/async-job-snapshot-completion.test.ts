@@ -5,6 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { useSessionHarness } from "../helpers/agent-session-8";
 
 describe.skipIf(process.platform === "win32")("native shell children on session dispose", () => {
@@ -12,6 +13,8 @@ describe.skipIf(process.platform === "win32")("native shell children on session 
 	it.each(["interactive", "externalHost"] as const)(
 		"applies the %s policy to an unregistered nohup job",
 		async lifecycle => {
+			// A daemon the session starts is this test's own, shut down at its end.
+			await using _daemon = await IsolatedDaemon.create();
 			const manager = new AsyncJobManager({ backgroundLifecycle: lifecycle });
 			const sessionManager = SessionManager.inMemory(harness.cwd);
 			const tools: ToolSession = {

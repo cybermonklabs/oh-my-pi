@@ -547,17 +547,20 @@ export async function adoptService(
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(name)) throw new ToolError(SERVICE_NAME_RULE);
 	if (pid === process.pid) throw new ToolError(`pid ${pid} is this omp process`);
-	const retire =
+	const adoption =
 		session.asyncJobManager &&
-		shellJobController(session.asyncJobManager).prepareAdoption(pid, {
+		(await shellJobController(session.asyncJobManager).prepareAdoption(pid, {
 			ownerId: session.getAgentId?.() ?? undefined,
-		});
+		}));
 	const persist = cfgLaunchPersist.get(session.settings);
+	const ref = await serviceRef(session, name);
+	// The job can end or change hands during the awaits: look again right before the transfer.
+	adoption?.confirm();
 	const { unit } = await request(
 		session,
 		{
 			op: "open",
-			...(await serviceRef(session, name)),
+			...ref,
 			label: name,
 			adopt: pid,
 			// Held like a started service: on this process's lease, or until stopped.
@@ -568,7 +571,7 @@ export async function adoptService(
 		},
 		signal,
 	);
-	const retiredJobId = retire?.();
+	const retiredJobId = adoption?.retire();
 	track(session, unit);
 	trackUnownedLease(session, unit);
 	return { unit, retiredJobId };

@@ -230,6 +230,9 @@ pub(super) struct State {
 	/// `posix_spawn` cannot set another, so such specs take the fork path.
 	umask:       Option<u32>,
 	groups:      Mutex<Groups>,
+	/// What to call once each of these unreaped processes is reaped
+	/// ([`ExtProc::on_reaped`]).
+	reap_hooks:  Mutex<Vec<(i32, crate::bash::ReapHook)>>,
 	/// The libc extension that lets `posix_spawn` set the child's cwd.
 	#[cfg(target_os = "macos")]
 	add_chdir:   Option<posix::AddChdir>,
@@ -478,6 +481,7 @@ impl State {
 		Self {
 			umask: umask.or_else(process_umask),
 			groups: Mutex::new(Groups { list: Vec::new(), next_sweep: SWEEP }),
+			reap_hooks: Mutex::new(Vec::new()),
 			#[cfg(target_os = "macos")]
 			add_chdir: posix::add_chdir(),
 			#[cfg(test)]
@@ -536,11 +540,29 @@ impl State {
 
 	/// Retire a process-only scope before its pid can be reused, reaping the
 	/// process; its resource usage. Readers hold this lock while collecting
-	/// the process table too.
+	/// the process table too. Then the process's reap hook runs, if any.
 	fn reap(&self, pid: i32) -> libc::rusage {
-		let mut gs = self.groups.lock();
-		gs.list.retain(|s| *s != Scope::Process { pid });
-		reap(pid)
+		let usage = {
+			let mut gs = self.groups.lock();
+			gs.list.retain(|s| *s != Scope::Process { pid });
+			reap(pid)
+		};
+		let hook = {
+			let mut hooks = self.reap_hooks.lock();
+			hooks
+				.iter()
+				.position(|&(p, _)| p == pid)
+				.map(|i| hooks.swap_remove(i).1)
+		};
+		if let Some(hook) = hook {
+			hook();
+		}
+		usage
+	}
+
+	/// Call `hook` once unreaped process `pid` is reaped ([`Self::reap`]).
+	fn on_reaped(&self, pid: i32, hook: crate::bash::ReapHook) {
+		self.reap_hooks.lock().push((pid, hook));
 	}
 }
 
@@ -3586,6 +3608,18 @@ impl ExtProc for UnixProc {
 	/// calls) still reaches it; nothing else ends it.
 	fn release(&mut self) {
 		self.detached = true;
+	}
+
+	/// Every reap of the process goes through the spawner's state: the one
+	/// here ([`Self::usage`]), the drop's, and a waiter's once the handle is
+	/// gone.
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		if self.reaped {
+			hook();
+		} else {
+			self.shared.state.on_reaped(self.pid, hook);
+		}
+		None
 	}
 }
 

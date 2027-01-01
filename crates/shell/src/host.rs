@@ -67,6 +67,10 @@ pub trait SpawnObserver: Send + Sync {
 	/// `pid`'s exit was observed, or the engine abandoned it (the spawner
 	/// then terminates it in the background).
 	fn released(&self, pid: u32);
+	/// `pid` was reaped, after [`Self::released`]: gone, its pid free for the
+	/// OS to reuse. Called from the thread that reaped it. A host that cannot
+	/// tell calls it as it drops the handle ([`ExtProc::on_reaped`]).
+	fn reaped(&self, _pid: u32, _lineage: Lineage) {}
 }
 
 /// The shell's standard streams, replaced for each run.
@@ -749,7 +753,9 @@ impl Launcher {
 			Some(observer) => {
 				let pid = child.pid();
 				observer.spawned(pid, lineage);
-				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
+				let reaped = Arc::clone(observer);
+				let unreaped = child.on_reaped(Box::new(move || reaped.reaped(pid, lineage)));
+				Box::new(Observed { child, observer: Arc::clone(observer), released: false, unreaped })
 			},
 			None => child,
 		}
@@ -1276,6 +1282,10 @@ impl crate::bash::Host for PiHost {
 		self.units.identify(token, number, pid, detached);
 	}
 
+	fn unit_deciding(&mut self, token: JobToken, deciding: bool) {
+		self.units.deciding(token, deciding);
+	}
+
 	fn poll_unit_output(&mut self, token: JobToken, cx: &mut Context<'_>) -> Poll<()> {
 		let Some(unit) = self.unit_pumps.get_mut(&token) else {
 			return Poll::Ready(());
@@ -1586,6 +1596,9 @@ struct Observed {
 	child:    Box<dyn ExtProc>,
 	observer: Arc<dyn SpawnObserver>,
 	released: bool,
+	/// The observer's reap hook, where the child cannot tell its reap: called
+	/// as this handle drops.
+	unreaped: Option<crate::bash::ReapHook>,
 }
 
 impl Observed {
@@ -1631,11 +1644,18 @@ impl ExtProc for Observed {
 	fn release(&mut self) {
 		self.child.release();
 	}
+
+	fn on_reaped(&mut self, hook: crate::bash::ReapHook) -> Option<crate::bash::ReapHook> {
+		self.child.on_reaped(hook)
+	}
 }
 
 impl Drop for Observed {
 	fn drop(&mut self) {
 		self.release();
+		if let Some(reaped) = self.unreaped.take() {
+			reaped();
+		}
 	}
 }
 

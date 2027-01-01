@@ -312,6 +312,12 @@ pub trait Host {
 		_detached: bool,
 	) {
 	}
+	/// Whether unit `token`'s pid is still to be decided by the program its
+	/// lone command may spawn (`$!`, `proc::Bang`): `true` as it starts when
+	/// it is, `false` once it keeps its virtual pid after all (it ran another
+	/// program, or none). A decision for the program's pid comes through
+	/// [`Self::unit_identified`] instead.
+	fn unit_deciding(&mut self, _token: JobToken, _deciding: bool) {}
 	/// `Ready` once the output unit `token` wrote so far reached where the
 	/// host forwards it; otherwise registers `cx`'s waker. Asked before the
 	/// ended command vproc is reaped, so a `wait` for it returns after its
@@ -839,6 +845,9 @@ pub enum StdioSpec {
 	File(Box<dyn File>),
 }
 
+/// What [`ExtProc::on_reaped`] calls once the process is reaped.
+pub type ReapHook = Box<dyn FnOnce() + Send>;
+
 /// A running external process.
 pub trait ExtProc: Send {
 	/// OS process id.
@@ -893,6 +902,14 @@ pub trait ExtProc: Send {
 	/// kit's sweep does). The default does nothing (a host whose processes
 	/// end with the handle).
 	fn release(&mut self) {}
+	/// Call `hook` once the process is reaped: gone, its pid free for the OS
+	/// to reuse. That can be after this handle is dropped: a dropped handle
+	/// of a running process leaves it to TERM, a KILL after the grace, and a
+	/// waiter that reaps it. A host that cannot tell gives `hook` back (the
+	/// default), and the caller calls it as it drops the handle.
+	fn on_reaped(&mut self, hook: ReapHook) -> Option<ReapHook> {
+		Some(hook)
+	}
 }
 
 /// Where the writer of a tapped stream is in the script: the pipeline stage
