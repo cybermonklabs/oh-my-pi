@@ -9600,7 +9600,8 @@ pub fn set_try_block_error(vp: &mut Vproc, value: i64) {
 		*error = value;
 		return;
 	}
-	vp.zsh_state().try_errflag = (value != -1).then_some(value);
+	// MUTANT: TRY_BLOCK_ERROR outside an always-list is not kept.
+	let _ = value;
 }
 
 /// Start zsh's function trap for `key` (`TRAPINT`, `TRAPZERR`, `TRAPEXIT`,
