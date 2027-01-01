@@ -270,7 +270,7 @@ fn reverse_lines(
 		}
 	}
 	// The input's first line: no separator before it ends it.
-	if end > max_held {
+	if false {
 		return Err(too_long());
 	}
 	out.write_all(&window[..end]).map_err(TacError::Write)?;
