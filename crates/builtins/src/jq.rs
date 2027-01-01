@@ -1841,7 +1841,7 @@ mod read {
 	impl Drop for Collected {
 		fn drop(&mut self) {
 			if let Some(into) = &self.into {
-				into.set(into.get().saturating_sub(self.size));
+				into.set(into.get());
 			}
 		}
 	}
