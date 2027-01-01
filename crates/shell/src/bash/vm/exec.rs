@@ -2031,7 +2031,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				zsh_exit(k, vp, cx, pending);
 			} else if vp.frames.last().is_some_and(kill_waits) {
 				vp.status = forced;
-				leave_for_kill(vp, Transfer::DiscardAll(forced), None);
+				leave_for_kill(vp, Transfer::Return(forced), None);
 			} else {
 				zsh_discard(k, vp, cx, forced);
 			}
