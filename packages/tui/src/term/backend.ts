@@ -720,6 +720,16 @@ export class TermBackend {
 	}
 
 	/**
+	 * Paint `node`, a main block not shown yet, at the width the next frame paints main blocks at, so that frame
+	 * finds it painted (see {@link paintNode}'s cache). Another width by then paints it again.
+	 */
+	paintAhead(node: UiNode): void {
+		const columns = Math.max(1, this.#driver.columns);
+		const lane = untrack(() => this.#options.screen?.() === "fullscreen" && this.#lane(columns));
+		this.#paint(node, lane ? columns - 1 : columns);
+	}
+
+	/**
 	 * Scroll the fullscreen transcript window: by `by` (a page is the window less one row), or by a
 	 * row count (negative: up). Scrolling to the end follows the tail again. False when no window is
 	 * on screen (inline mode, a fullscreen layer up): the caller's key goes elsewhere.
@@ -1679,6 +1689,11 @@ export class TermBackend {
 		return this.#index.read();
 	}
 
+	/** Whether the fullscreen session draws its scrollbar lane, one column right of the transcript. */
+	#lane(screenWidth: number): boolean {
+		return screenWidth > 1 && (this.#options.scrollbar?.() ?? true);
+	}
+
 	/**
 	 * The fullscreen session frame (before layers): the transcript window over the dock pinned to the
 	 * bottom row. The window follows the tail, or starts at {@link #anchor} (clamped to the
@@ -1711,7 +1726,7 @@ export class TermBackend {
 		}
 		const room = Math.max(0, height - dockRows);
 		const main = this.#surface.main();
-		const lane = screenWidth > 1 && (this.#options.scrollbar?.() ?? true);
+		const lane = this.#lane(screenWidth);
 		const width = lane ? screenWidth - 1 : screenWidth;
 		const doc = this.#document(width);
 		const size = (i: number): number => doc.entry(main[i]!)?.size ?? 0;

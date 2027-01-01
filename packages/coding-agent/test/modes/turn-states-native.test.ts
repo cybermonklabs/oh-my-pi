@@ -254,6 +254,9 @@ describe("turn states", () => {
 		new InputController(mode).setupKeyHandlers();
 		mode.syncComposerState();
 		await using ui = await nativeShell(mode.shell);
+		// The native shell is the mode's shell now: the model switch's event must not start it again on the
+		// mode's plain terminal, which would leave the native host running for the test files after this one.
+		mode.isInitialized = true;
 
 		const meter = () => ui.node("meter", "context");
 		const cancelling = expect.objectContaining({ act: "compaction.cancel" });

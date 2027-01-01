@@ -220,6 +220,14 @@ export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnap
 	return { sourceEntryId, fingerprint: todoPhasesFingerprint(latest) };
 }
 
+/** The saved HUD choice in `entry`, when it targets the snapshot `sourceEntryId` with `fingerprint` exactly. */
+function hudChoice(entry: SessionEntry, sourceEntryId: string, fingerprint: string): TodoHudVisibility | undefined {
+	if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) return undefined;
+	const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
+	if (data?.sourceEntryId !== sourceEntryId || data.fingerprint !== fingerprint) return undefined;
+	return data.visibility === "dismissed" || data.visibility === "revealed" ? data.visibility : undefined;
+}
+
 /** Return the persisted HUD choice only when it targets the current canonical snapshot exactly. */
 export function getTodoHudVisibility(
 	entries: SessionEntry[],
@@ -228,16 +236,31 @@ export function getTodoHudVisibility(
 	const snapshot = getLatestTodoSnapshotIdentity(entries);
 	if (!snapshot || snapshot.fingerprint !== todoPhasesFingerprint(phases)) return undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) continue;
-		const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
-		if (
-			data?.sourceEntryId === snapshot.sourceEntryId &&
-			data.fingerprint === snapshot.fingerprint &&
-			(data.visibility === "dismissed" || data.visibility === "revealed")
-		) {
-			return data.visibility;
-		}
+		const choice = hudChoice(entries[i], snapshot.sourceEntryId, snapshot.fingerprint);
+		if (choice) return choice;
+	}
+	return undefined;
+}
+
+/**
+ * {@link getTodoHudVisibility} of `session`'s branch: the newest snapshot from {@link latestTodoPhases}'s scan, and a
+ * choice read back from the branch's end only down to that snapshot, since a choice for it is saved after it. A
+ * session without a branch view (a mirror) reads its branch copy as before.
+ */
+export function todoHudVisibility(
+	session: Pick<SessionManager, "getBranch"> & Partial<Pick<SessionManager, "getBranchView" | "editRevision">>,
+	phases: readonly TodoPhase[],
+): TodoHudVisibility | undefined {
+	if (!session.getBranchView || session.editRevision === undefined) {
+		return getTodoHudVisibility(session.getBranch(), phases);
+	}
+	const snapshot = newestTodoSnapshot(session as Pick<SessionManager, "getBranchView" | "editRevision">);
+	const fingerprint = snapshot && todoPhasesFingerprint(snapshot.phases);
+	if (!snapshot || !fingerprint || fingerprint !== todoPhasesFingerprint(phases)) return undefined;
+	const branch = session.getBranchView();
+	for (let i = branch.length - 1; i >= 0 && branch[i] !== snapshot.entry; i--) {
+		const choice = hudChoice(branch[i]!, snapshot.entry.id, fingerprint);
+		if (choice) return choice;
 	}
 	return undefined;
 }
@@ -273,10 +296,12 @@ interface TodoScan {
 const todoScans = new WeakMap<readonly SessionEntry[], TodoScan>();
 
 /**
- * {@link getLatestTodoPhasesFromEntries} of `session`'s branch. Every prune asks, so a later call reads only the
- * entries added since, and the newest snapshot itself.
+ * The newest to-do snapshot of `session`'s branch, with its phases. Every call reads only the entries added since the
+ * last, and the newest snapshot itself.
  */
-export function latestTodoPhases(session: Pick<SessionManager, "getBranchView" | "editRevision">): TodoPhase[] {
+function newestTodoSnapshot(
+	session: Pick<SessionManager, "getBranchView" | "editRevision">,
+): { entry: SessionEntry; phases: TodoPhase[] } | undefined {
 	const branch = session.getBranchView();
 	const { editRevision } = session;
 	let scan = todoScans.get(branch);
@@ -291,7 +316,13 @@ export function latestTodoPhases(session: Pick<SessionManager, "getBranchView" |
 	}
 	scan.scanned = branch.length;
 	phases ??= scan.newest && canonicalTodoPhases(scan.newest);
-	return phases ? clonePhases(phases) : [];
+	return phases && scan.newest ? { entry: scan.newest, phases } : undefined;
+}
+
+/** {@link getLatestTodoPhasesFromEntries} of `session`'s branch. Every prune asks, so a later call reads little. */
+export function latestTodoPhases(session: Pick<SessionManager, "getBranchView" | "editRevision">): TodoPhase[] {
+	const newest = newestTodoSnapshot(session);
+	return newest ? clonePhases(newest.phases) : [];
 }
 
 /** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */
