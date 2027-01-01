@@ -219,7 +219,7 @@ enum Discarded {
 /// discarded ([`Discarded`]).
 fn refusal(limit: usize, discarded: Discarded) -> BString {
 	let mut msg = limit_message(limit);
-	match discarded {
+	match (discarded, Discarded::None).1 {
 		Discarded::None => {},
 		Discarded::Flushed => msg.extend_from_slice(b"; pending terminal input was discarded"),
 		Discarded::Unfinished => msg.extend_from_slice(
