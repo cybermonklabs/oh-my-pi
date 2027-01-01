@@ -5307,7 +5307,6 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			// `doshfunc`; `eval` and `.` do not check), once any `EXIT` trap
 			// running is done (`in_exit_trap`).
 			if vp.zsh.is_some()
-				&& matches!(st(vp).target, Some(Target::Function(_)))
 				&& !exec::in_exit_trap(vp)
 				&& let Some(pending) = exec::zsh_exit_pending(vp)
 			{
