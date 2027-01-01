@@ -52,11 +52,13 @@ import {
 import { copyColdEntry, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import {
 	approvedPlanFileOf,
+	assistantCacheTokens,
 	COLD_ENTRY_MARKS,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,
 	coldLiveVoiceScopeMark,
 	customMessageOpensUserTurn,
+	isColdMessage,
 	isEvalActivityEntry,
 } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import type { EntryPatch } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
@@ -126,6 +128,16 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 		},
 	],
 	"omp.coldToolCalls": [{ name: "collectPendingToolCalls", read: entry => collectPendingToolCalls([entry]) }],
+	"omp.coldCacheTokens": [
+		{
+			name: "assistantCacheTokens",
+			read: entry => {
+				if (entry.type !== "message") return undefined;
+				const { cacheRead, cacheWrite } = assistantCacheTokens(entry);
+				return { cacheRead, cacheWrite };
+			},
+		},
+	],
 	"omp.coldCheckpointTool": [
 		{ name: "isSuccessfulCheckpointEntry", read: isSuccessfulCheckpointEntry },
 		{ name: "checkpointStartedAtFromEntry", read: checkpointStartedAtFromEntry },
@@ -145,7 +157,6 @@ const NOT_FACTS: Readonly<Record<string, true>> = {
 	"omp.coldStore": true,
 	"omp.coldOffset": true,
 	"omp.coldLength": true,
-	"omp.coldMessage": true,
 	"omp.coldFormer": true,
 	"omp.coldOwner": true,
 	"omp.coldMarksAgain": true,
@@ -786,13 +797,10 @@ async function readStored(run: Run): Promise<{ manager: SessionManager; dir: str
 
 /** Each own symbol of `entry` and of its cold message, with the object that holds it. */
 function hiddenSlots(entry: SessionEntry): [object, symbol][] {
-	const slots: [object, symbol][] = [];
-	for (const symbol of Object.getOwnPropertySymbols(entry)) {
-		slots.push([entry, symbol]);
-		const value: unknown = Reflect.get(entry, symbol);
-		if (symbol.description === "omp.coldMessage" && typeof value === "object" && value !== null) {
-			for (const inner of Object.getOwnPropertySymbols(value)) slots.push([value, inner]);
-		}
+	const slots = Object.getOwnPropertySymbols(entry).map((symbol): [object, symbol] => [entry, symbol]);
+	const message: unknown = entry.type === "message" ? entry.message : undefined;
+	if (typeof message === "object" && message !== null && isColdMessage(message)) {
+		for (const inner of Object.getOwnPropertySymbols(message)) slots.push([message, inner]);
 	}
 	return slots;
 }
