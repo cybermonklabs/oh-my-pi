@@ -123,7 +123,11 @@ function localTranscriptStorage(session: AgentSessionHandle | null): SessionStor
 	return session && isLocalAgentSession(session) ? session.sessionManager?.getStorage?.() : undefined;
 }
 
-function setTranscriptStorage(ref: AgentRef, storage: SessionStorage | undefined): void {
+/**
+ * Record `storage` as the store of `ref`'s transcript ({@link agentTranscriptStorage}); a file store, or none, records
+ * nothing. The thread link sets it on a worker's copy of a ref (`thread/services/identity`).
+ */
+export function setAgentTranscriptStorage(ref: AgentRef, storage: SessionStorage | undefined): void {
 	storage = customSessionStorage(storage);
 	if (storage) {
 		Object.defineProperty(ref, kTranscriptStorage, { value: storage, configurable: true });
@@ -303,7 +307,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			lifecycle: input.lifecycle,
 			...(input.runsElsewhere ? { runsElsewhere: true as const } : {}),
 		};
-		setTranscriptStorage(ref, input.sessionStorage ?? localTranscriptStorage(input.session));
+		setAgentTranscriptStorage(ref, input.sessionStorage ?? localTranscriptStorage(input.session));
 		Object.defineProperty(ref, kMintedRef, { value: true });
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
@@ -540,7 +544,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
-		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
+		if (isLocalAgentSession(session)) setAgentTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
 			if (

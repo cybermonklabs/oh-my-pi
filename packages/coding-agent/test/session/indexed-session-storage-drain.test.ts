@@ -4,11 +4,14 @@
  * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
  * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
  * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
- * path and a session manager's close wait for. Last, what `SessionManager.flushSyncThenConfirm()` promises a host that
- * must know its entries are stored before it goes on.
+ * flush or close. A drain with no path reports every failure: a single one as itself, several each with its path.
+ * The store names the path a failure was recorded under (`refusalPath`); a close names each failure its drains took,
+ * with that path; a refusal that the drain of a session the manager left takes reaches the manager's persistence
+ * observers as that transcript's (`LeftTranscriptWriteError`). Also which queued writes a drain of one path and a
+ * session manager's close wait for. Last, what `SessionManager.flushSyncThenConfirm()` promises a host that must know
+ * its entries are stored before it goes on.
  */
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
@@ -17,7 +20,12 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+// Namespace imports for what this change adds (`LeftTranscriptWriteError`, `SessionWriteRefusalsError`): on a tree
+// without them the file still loads, so its rows read red one by one beside the rows that pass there.
+import * as sessionManagerModule from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionStorageModule from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
@@ -170,6 +178,98 @@ async function storeWithRefusedAppend(): Promise<{
 	return { backend, storage, a, b };
 }
 
+/**
+ * An indexed store whose next drain of `refuseDrainOf` that runs while `refuseWhen()` holds rejects with `refusal` once
+ * its own wait has ended, and, with `holdRefusal` set, once that has settled too (`refusalHeld` says it waits).
+ */
+class RefusingDrainStorage extends IndexedSessionStorage {
+	refuseDrainOf: string | undefined;
+	refusal: Error | undefined;
+	refuseWhen: () => boolean = () => true;
+	holdRefusal: Promise<void> | undefined;
+	refusalHeld = false;
+
+	override async drain(path?: string): Promise<void> {
+		await super.drain(path);
+		if (path === undefined || path !== this.refuseDrainOf || !this.refusal || !this.refuseWhen()) return;
+		const refusal = this.refusal;
+		this.refusal = undefined;
+		if (this.holdRefusal) {
+			this.refusalHeld = true;
+			await this.holdRefusal;
+		}
+		throw refusal;
+	}
+}
+
+/** `value[key]` when `value` is an object that has it. */
+function field(value: unknown, key: string): unknown {
+	return typeof value === "object" && value !== null && key in value ? Reflect.get(value, key) : undefined;
+}
+
+/** The line a close writes for each failure its drains took (`SessionManager.close`). */
+const CLOSE_REFUSAL_LINE = "The session store refused a write, maybe another session's, before a session closed";
+
+/** The close's refusal lines `warn` saw: the path each names, whether it is the refused path, and the error. */
+function closeRefusalLines(warn: Mock<typeof logger.warn>): Array<{ path: unknown; pathIs: unknown; error: unknown }> {
+	return warn.mock.calls
+		.filter(([message]) => message === CLOSE_REFUSAL_LINE)
+		.map(([, details]) => ({
+			path: field(details, "path"),
+			pathIs: field(details, "pathIs"),
+			error: field(details, "error"),
+		}));
+}
+
+type Leave = "switch" | "fork" | "newSession";
+
+/** A stored session other than the manager's, closed, for a switch to move to. */
+async function storedSession(storage: IndexedSessionStorage): Promise<string> {
+	const target = SessionManager.create("/cwd", "/sessions/target", storage);
+	target.appendMessage({ role: "user", content: "the target's question", timestamp: Date.now() });
+	target.appendMessage(assistant("the target's answer"));
+	await target.close();
+	return target.getSessionFile() as string;
+}
+
+/** Move `manager` off its session the way `operation` does; a switch moves to `target`. */
+async function leave(manager: SessionManager, operation: Leave, target: string): Promise<void> {
+	if (operation === "switch") await manager.setSessionFile(target);
+	else if (operation === "fork") await manager.fork();
+	else await manager.newSession();
+}
+
+/** Whether `value` is an instance of the class `module` exports as `name` (false where the tree has no such class). */
+function isExported(module: object, name: string, value: unknown): boolean {
+	const exported = Reflect.get(module, name);
+	return typeof exported === "function" && value instanceof exported;
+}
+
+/** The refused writes to a transcript it left that `manager` reports from now on, and the error lines it logs. */
+function watchLeftReports(manager: SessionManager): {
+	reported: () => Array<{ sessionFile: unknown; cause: unknown }>;
+	logged: () => unknown[];
+	stop: () => void;
+} {
+	const reports: Error[] = [];
+	const unsubscribe = manager.onPersistenceError(error => {
+		if (isExported(sessionManagerModule, "LeftTranscriptWriteError", error)) reports.push(error);
+	});
+	const error = vi.spyOn(logger, "error");
+	return {
+		reported: () =>
+			reports.map(report => ({ sessionFile: field(report, "sessionFile"), cause: field(report.cause, "message") })),
+		logged: () =>
+			error.mock.calls
+				.filter(([message]) => message === "Session persistence error.")
+				.map(([, details]) => field(details, "sessionFile")),
+		stop: () => {
+			unsubscribe();
+			error.mockRestore();
+		},
+	};
+}
+
 describe("IndexedSessionStorage.drain", () => {
 	it("while no write has landed since a failure, reports it to the drain of every path, once each", async () => {
 		const { storage, a, b } = await storeWithRefusedAppend();
@@ -189,13 +289,66 @@ describe("IndexedSessionStorage.drain", () => {
 		await expect(storage.drain(a)).resolves.toBeUndefined();
 	});
 
-	it("kept as before: a drain with no path reports the first failure of any path, once", async () => {
+	it("a drain with no path reports a single failure as itself, once", async () => {
 		const { storage, a, b } = await storeWithRefusedAppend();
 		await storage.writeTextAtomic(b, "b, later\n");
 
 		await expect(storage.drain()).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain()).resolves.toBeUndefined();
 		await expect(storage.drain(a)).resolves.toBeUndefined();
+	});
+
+	// A review finding on E9 (a whole-store drain kept the first failure and cleared the rest): before the fix this
+	// row failed, the drain rejecting with a's failure alone and b's reported nowhere.
+	it("a drain with no path reports every failure, each with its path, once", async () => {
+		const { backend, storage, a, b } = await storeWithRefusedAppend();
+		backend.failing = b;
+		const writer = storage.openWriter(b);
+		writer.appendSync?.("refused too\n");
+		await writer.flush().catch(() => undefined);
+		backend.failing = undefined;
+
+		const error = await storage.drain().then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		const failures = isExported(sessionStorageModule, "SessionWriteRefusalsError", error)
+			? field(error, "failures")
+			: undefined;
+		expect({
+			refused: backend.refused,
+			named: Array.isArray(failures)
+				? failures.map(failure => ({
+						path: field(failure, "path"),
+						error: field(field(failure, "error"), "message"),
+					}))
+				: undefined,
+			again: await storage.drain().then(
+				() => "resolved",
+				() => "rejected",
+			),
+		}).toEqual({
+			refused: 2,
+			named: [
+				{ path: a, error: `the store refused a write to ${a}` },
+				{ path: b, error: `the store refused a write to ${b}` },
+			],
+			again: "resolved",
+		});
+	});
+
+	it("names the path a failure was recorded under, for the drain of another path that reports it", async () => {
+		const { storage, a, b } = await storeWithRefusedAppend();
+
+		const error = await storage.drain(b).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		expect({
+			reported: field(error, "message"),
+			refusedOn: storage.refusalPath(error),
+			neverRecorded: storage.refusalPath(new Error("never recorded")),
+		}).toEqual({ reported: `the store refused a write to ${a}`, refusedOn: a, neverRecorded: undefined });
 	});
 
 	it("a parent's close lands when its own write landed after a subagent's refused append, and the subagent's own close still reports it", async () => {
@@ -253,6 +406,266 @@ describe("IndexedSessionStorage.drain", () => {
 		await expect(storage.drain(childFile)).rejects.toThrow(`the store refused a write to ${childFile}`);
 		backend.failing = undefined;
 	});
+
+	// A drain inside the close's disk-work queue TAKES the failure it reports, and the queue resolves a lease-fence
+	// refusal as nothing failed, so before the fix the close named it nowhere (the join's close drained under
+	// `.catch(() => undefined)`). Its store cannot say whose refusal it was, so the line says the path is the one drained.
+	it("a close names a lease-fence refusal its drain took inside the disk-work queue, as the path it drained", async () => {
+		const storage = new RefusingDrainStorage(new PathFailingBackend());
+		await storage.initialize();
+		const session = SessionManager.create("/cwd", "/sessions/main", storage);
+		session.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+		session.appendMessage(assistant("the answer"));
+		await session.flush();
+		const file = session.getSessionFile() as string;
+		const refusal = new SessionLeaseLostError(file, session.getSessionId());
+		storage.refuseDrainOf = file;
+		storage.refusal = refusal;
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			await session.close().catch(() => undefined);
+			expect({ taken: storage.refusal === undefined, named: closeRefusalLines(warn) }).toEqual({
+				taken: true,
+				named: [{ path: file, pathIs: "drained", error: refusal.message }],
+			});
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	// The store-wide hint: with no write landed since a subagent's refusal, the parent's close drains its own key and
+	// the store reports the subagent's failure there. Before the fix the close named it under nobody; now under the
+	// subagent's path, as refused there.
+	it("a close names another session's refusal its drain took under the session that was refused", async () => {
+		const { backend, storage } = await indexedStore();
+		const parent = SessionManager.create("/cwd", "/sessions/main", storage);
+		parent.appendMessage({ role: "user", content: "the parent's question", timestamp: Date.now() });
+		parent.appendMessage(assistant("the parent's answer"));
+		await parent.flush();
+		const child = await SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {
+			initialCwd: "/cwd",
+		});
+		child.appendMessage(assistant("the child's first answer"));
+		await child.flush();
+		const childFile = child.getSessionFile() as string;
+		backend.failing = childFile;
+		child.appendMessage(assistant("the child's refused answer"));
+		await until(() => backend.refused > 0, "the child's refused append");
+		await nextTurn();
+		backend.failing = undefined;
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			await parent.close().catch(() => undefined);
+			expect(closeRefusalLines(warn)).toEqual([
+				{ path: childFile, pathIs: "refused", error: `the store refused a write to ${childFile}` },
+			]);
+		} finally {
+			warn.mockRestore();
+		}
+		await child.close().catch(() => undefined);
+	});
+
+	// A fork and a new session drain the session they leave before they move, so a flush of the new file, which waits
+	// for no write of a session left, still finds the writes the session made before the call landed. Green at the base
+	// too: it guards that drain, which the per-path drain of a flush no longer stands in for.
+	for (const operation of ["fork", "newSession"] as const) {
+		it(`after a ${operation}, a flush returns once the writes to the session it left have landed`, async () => {
+			const { backend, storage } = await indexedStore();
+			const session = SessionManager.create("/cwd", "/sessions/main", storage);
+			session.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+			session.appendMessage(assistant("the answer"));
+			await session.flush();
+			const file = session.getSessionFile() as string;
+			// An append to the stored transcript: the first write of a session writes its whole body instead.
+			const hold = backend.hold(file);
+			session.appendMessage(assistant("the held answer"));
+			const moving = operation === "fork" ? session.fork() : session.newSession();
+			await until(() => hold.waiting() > 0, "the held write");
+			// The write is let go 200 ms on, whatever the call and the flush do by then.
+			const release = setTimeout(() => hold.release(), 200);
+			try {
+				await moving;
+				await session.flush();
+				expect({
+					moved: session.getSessionFile() !== file,
+					stored: backend.files.get(file)?.includes("the held answer") ?? false,
+				}).toEqual({ moved: true, stored: true });
+			} finally {
+				clearTimeout(release);
+				hold.release();
+			}
+			await session.close().catch(() => undefined);
+		});
+	}
+
+	// A drain takes the refusal it reports out of the store's record, so the drain of the session a call left is the one
+	// place that refusal can be said. Before the fix the switch drained it under `.catch(() => undefined)`, and nothing
+	// said the left transcript lacks the write.
+	for (const operation of ["switch", "fork", "newSession"] as const) {
+		it(`after a ${operation}, a refusal the drain of the session it left takes is reported as that transcript's, and the call stands`, async () => {
+			const storage = new RefusingDrainStorage(new PathFailingBackend());
+			await storage.initialize();
+			const target = await storedSession(storage);
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+			manager.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+			manager.appendMessage(assistant("the answer"));
+			await manager.flush();
+			const left = manager.getSessionFile() as string;
+			const refusal = new Error(`the store refused a write to ${left}`);
+			storage.refuseDrainOf = left;
+			storage.refusal = refusal;
+			// Only a drain once the manager is in its new file: the join's switch and fork drain the session first, and a
+			// refusal there is the call's (the call rejects, or the session's own persistence error reports it).
+			storage.refuseWhen = () => manager.getSessionFile() !== left;
+			const reports = watchLeftReports(manager);
+			try {
+				await leave(manager, operation, target);
+				// A fork and a new session do not wait for the drain, and a flush waits for no write of a session left; a
+				// close does.
+				await manager.close();
+				expect({
+					moved: manager.getSessionFile() !== left,
+					taken: storage.refusal === undefined,
+					reported: reports.reported(),
+					logged: reports.logged(),
+				}).toEqual({
+					moved: true,
+					taken: true,
+					reported: [{ sessionFile: left, cause: refusal.message }],
+					logged: [left],
+				});
+			} finally {
+				reports.stop();
+			}
+		});
+
+		// Nobody may go untold: a write still queued when the call starts can refuse inside the call, which then
+		// rejects with the refusal; one that refuses after the call has left reaches the drain of the session left,
+		// which reports it (the row above).
+		it(`a write to the session a ${operation} leaves that the store refuses is told, by the call or by a report naming that transcript`, async () => {
+			const { backend, storage } = await indexedStore();
+			const target = await storedSession(storage);
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+			manager.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+			manager.appendMessage(assistant("the answer"));
+			await manager.flush();
+			const left = manager.getSessionFile() as string;
+			const refusal = `the store refused a write to ${left}`;
+			const reports = watchLeftReports(manager);
+			try {
+				backend.failing = left;
+				manager.appendMessage(assistant("the refused answer"));
+				const callError = await leave(manager, operation, target).then(
+					() => undefined,
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+				await until(() => backend.refused > 0, "the refused write to the session left");
+				// A refusal after the call stays in the store's record until the drain of the session left takes it, which
+				// a close waits for.
+				await manager.close().catch(() => undefined);
+				backend.failing = undefined;
+				const refusals = reports.reported().filter(report => report.sessionFile === left);
+				expect({
+					stored: backend.files.get(left)?.includes("the refused answer") ?? false,
+					told: (callError?.includes(refusal) ?? false) || refusals.some(report => report.cause === refusal),
+				}).toEqual({ stored: false, told: true });
+			} finally {
+				reports.stop();
+				backend.failing = undefined;
+			}
+		});
+	}
+
+	// A fork and a new session do not wait for the drain of the session they left, and a flush waits for no write of a
+	// session left, so a close does: the refusal that drain takes is the last word on the left transcript, and a caller
+	// that closed has heard it. Without that wait the close returned before the drain reported.
+	for (const operation of ["fork", "newSession"] as const) {
+		it(`after a ${operation}, a close returns once the drain of the session it left has reported its refusal`, async () => {
+			const storage = new RefusingDrainStorage(new PathFailingBackend());
+			await storage.initialize();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+			manager.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+			manager.appendMessage(assistant("the answer"));
+			await manager.flush();
+			const left = manager.getSessionFile() as string;
+			const refusal = new Error(`the store refused a write to ${left}`);
+			const hold = Promise.withResolvers<void>();
+			storage.refuseDrainOf = left;
+			storage.refusal = refusal;
+			storage.refuseWhen = () => manager.getSessionFile() !== left;
+			storage.holdRefusal = hold.promise;
+			const reports = watchLeftReports(manager);
+			try {
+				await leave(manager, operation, left);
+				await until(() => storage.refusalHeld, "the held drain of the session left");
+				let returned = false;
+				const settling = manager.close().then(
+					() => {
+						returned = true;
+					},
+					() => {
+						returned = true;
+					},
+				);
+				// More turns than a call that waits for nothing takes.
+				for (let turn = 0; turn < 200; turn++) await nextTurn();
+				const returnedWhileHeld = returned;
+				hold.resolve();
+				await settling;
+				expect({ returnedWhileHeld, reported: reports.reported() }).toEqual({
+					returnedWhileHeld: false,
+					reported: [{ sessionFile: left, cause: refusal.message }],
+				});
+			} finally {
+				hold.resolve();
+				reports.stop();
+			}
+		});
+	}
+
+	// The store names the path of a refusal by the error it recorded. A backend that throws one error object for
+	// writes to two paths records it under each, so each session's close must still name its own path.
+	for (const shared of [false, true]) {
+		it(`a close names its own refused path when the backend refused two sessions' writes with ${shared ? "one reused error object" : "two error objects"}`, async () => {
+			const sharedFailure = new Error("the backend refused both writes");
+			class Backend extends PathFailingBackend {
+				readonly denied = new Set<string>();
+				override async append(file: string, line: string): Promise<void> {
+					if (this.denied.has(file)) throw shared ? sharedFailure : new Error("the backend refused both writes");
+					return super.append(file, line);
+				}
+			}
+			const backend = new Backend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			const managers: SessionManager[] = [];
+			for (const name of ["one", "two"]) {
+				const manager = SessionManager.create("/cwd", `/sessions/${name}`, storage);
+				manager.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+				manager.appendMessage(assistant("the answer"));
+				await manager.flush();
+				managers.push(manager);
+			}
+			const paths = managers.map(manager => manager.getSessionFile() as string);
+			for (const file of paths) {
+				backend.denied.add(file);
+				const writer = storage.openWriter(file);
+				writer.appendSync?.("refused\n");
+				await writer.flush().catch(() => undefined);
+				backend.denied.delete(file);
+			}
+			// A write that lands: each refusal now counts against its own path alone.
+			await storage.writeTextAtomic("/sessions/healthy.jsonl", "healthy\n");
+			const warn = vi.spyOn(logger, "warn");
+			try {
+				for (const manager of managers) await manager.close().catch(() => undefined);
+				const lines = closeRefusalLines(warn).map(({ path, pathIs }) => ({ path, pathIs }));
+				expect(lines).toEqual(paths.map(path => ({ path, pathIs: "refused" })));
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
 });
 
 describe("IndexedSessionStorage.drain of one path", () => {
@@ -819,3 +1232,44 @@ describe("SessionManager.flushSyncThenConfirm", () => {
 		await host.close();
 	});
 });
+
+// The final whole-store drain of a close takes the refusals still on record, maybe of another session (a late write
+// of a child). Each one reaches the caller through the manager's persistence observers as well as the log. The clean
+// control shows the row's drain ran once and that a clean close tells the caller nothing.
+for (const fails of [false, true]) {
+	it(`a refusal consumed by the final close drain reaches the caller (${fails ? "refusal" : "clean control"})`, async () => {
+		const { storage } = await indexedStore();
+		Object.defineProperty(storage, "drainSessions", { value: undefined });
+		const parent = SessionManager.create("/cwd", "/sessions/main", storage);
+		parent.appendMessage({ role: "user", content: "the parent prompt", timestamp: Date.now() });
+		parent.appendMessage(assistant("the parent answer"));
+		await parent.flush();
+		const path = "/sessions/parent/LateChild.jsonl";
+		const refusal = new Error(`late write to ${path} refused`);
+		const originalDrain = storage.drain.bind(storage);
+		let scans = 0;
+		Object.defineProperty(storage, "drain", {
+			value: async (key: string | undefined) => {
+				await originalDrain(key);
+				if (key !== undefined) return;
+				scans++;
+				if (fails) throw new sessionStorageModule.SessionWriteRefusalsError([{ path, error: refusal }]);
+			},
+		});
+		const observed: string[] = [];
+		const unsubscribe = parent.onPersistenceError(error => observed.push(error.message));
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const outcome = await parent.close().then(
+				() => "clean",
+				(error: Error) => error.message,
+			);
+			expect(scans).toBe(1);
+			expect(closeRefusalLines(warn)).toEqual(fails ? [{ path, pathIs: "refused", error: refusal.message }] : []);
+			expect([outcome, ...observed].some(message => message.includes(path))).toBe(fails);
+		} finally {
+			unsubscribe();
+			warn.mockRestore();
+		}
+	});
+}
