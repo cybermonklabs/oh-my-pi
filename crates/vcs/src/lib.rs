@@ -122,10 +122,15 @@ impl Repo {
 		}
 	}
 
-	/// Count the current staged, unstaged, and untracked changes.
-	pub fn status_summary(&self) -> Result<StatusSummary> {
+	/// Count the current staged, unstaged, and untracked changes. A triggered
+	/// `cancel` terminates git's status subprocess; Jujutsu reads in-process
+	/// and starts none.
+	pub fn status_summary(
+		&self,
+		cancel: &tokio_util::sync::CancellationToken,
+	) -> Result<StatusSummary> {
 		match self {
-			Self::Git(repo) => repo.status_summary(),
+			Self::Git(repo) => repo.status_summary(cancel),
 			Self::Jj(workspace) => workspace.status_summary(),
 		}
 	}
