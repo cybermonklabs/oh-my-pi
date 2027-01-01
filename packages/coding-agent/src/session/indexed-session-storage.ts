@@ -4213,7 +4213,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#admitsRead(path: string, ticket: number): boolean {
 		if (this.#ambiguous.has(path)) return false;
 		const fence = this.#fence.get(path);
-		return fence === undefined || (ticket > fence.changed && ticket > fence.accepted);
+		return fence === undefined || ticket > fence.changed;
 	}
 
 	/** A read with `ticket` installed its observation of `path`: it is confirmed. */
