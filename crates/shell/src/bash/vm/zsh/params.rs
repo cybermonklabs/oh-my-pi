@@ -2107,7 +2107,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
 	// unset, with its flags (`export`, its type), so a later assignment
 	// exports it again.
-	if kept_special(pm.special) && keep_unset(ex, &pm.name)? {
+	if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX) && keep_unset(ex, &pm.name)? {
 		return Ok(());
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
