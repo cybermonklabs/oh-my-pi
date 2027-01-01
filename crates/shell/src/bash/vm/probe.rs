@@ -14,12 +14,15 @@ use super::{
 	Cx, Kernel,
 	builtins::history::io::{ErrKind, HistErr, HistOp},
 	glob::Walk,
-	proc::{InputCounts, Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
+	proc::{
+		Drain, DrainState, InputCounts, LineEnd, Live, OnLimit, PathSearch, Probe, ProbeResult,
+		Scratch, Vproc,
+	},
 };
 use crate::bash::{
 	diag,
 	event::WaitKey,
-	fd::FdRef,
+	fd::{DrainHold, FdRef},
 	fs::{Access, FileKind, FsOp, FsPoll, OpenFlags, Stat, StatKind, msys_drive_path},
 	host::Deadline,
 	ids::Platform,
@@ -83,7 +86,7 @@ pub(crate) mod tally {
 #[derive(Clone, Copy)]
 struct Scan {
 	delim:       Option<u8>,
-	lines:       usize,
+	lines:       u32,
 	squeeze_nul: bool,
 	escapes:     Option<u8>,
 }
@@ -163,6 +166,16 @@ impl Scan {
 fn input_too_large(input: &mut Vec<u8>, limit: usize) -> BString {
 	drop(std::mem::take(input));
 	limit_message(limit)
+}
+
+/// What the earlier parts of the read in flight kept, oldest first: the
+/// parts of one read share the bound ([`Probe::Input`] `span_parts`), and a
+/// line end, or the backslash that escapes it, can begin in one of them.
+fn earlier_parts(sc: &Scratch) -> impl Iterator<Item = &[u8]> {
+	sc.probes().iter().filter_map(|(p, r)| match (p, r) {
+		(Probe::Input { span_parts: true, .. }, ProbeResult::Input { data, .. }) => Some(&data[..]),
+		_ => None,
+	})
 }
 
 /// The text of [`input_too_large`] for `limit`.
@@ -406,27 +419,61 @@ pub fn perform(
 				// whole even for `ReadHead`: what it consumes cannot be read again.
 				let handle = vp.fds.handle(fd);
 				let limit = k.engine.config().input_limit;
-				let input = &mut sc.io().input;
-				let mut reads = 0;
-				loop {
-					if reads == READS_PER_TURN {
-						return Err(yield_turn(&tcx, sc, InputCounts::default()));
+				let key = WaitKey::Read { fd };
+				// `Some` answers the read; `None` goes on to the drain of the
+				// line the limit cut, which `.` runs as lines: it ends at a
+				// newline.
+				let read = 'read: {
+					if sc.io().drain.is_some() {
+						break 'read None;
 					}
-					reads += 1;
-					let mut buf = [0u8; 8192];
-					match handle.poll_read(&mut tcx, &mut buf) {
-						Poll::Ready(Ok(0)) => {
-							break ProbeResult::Bytes(Ok(BString::from(std::mem::take(input))));
-						},
-						Poll::Ready(Ok(n)) if input.len() + n > limit => {
-							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
-						},
-						Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
-						Poll::Ready(Err(e)) => {
-							break ProbeResult::Bytes(Err(BString::from(diag::strerror(&e).as_bytes())));
-						},
-						Poll::Pending => return Err(WaitKey::Read { fd }),
+					let input = &mut sc.io().input;
+					let mut reads = 0;
+					loop {
+						if reads == READS_PER_TURN {
+							return Err(yield_turn(&tcx, sc, InputCounts::default()));
+						}
+						reads += 1;
+						let mut buf = [0u8; 8192];
+						// One byte past the limit tells a longer input from one that
+						// ends there; nothing past that byte is read.
+						let want = buf.len().min(limit.saturating_sub(input.len()) + 1);
+						match handle.poll_read(&mut tcx, &mut buf[..want]) {
+							Poll::Ready(Ok(0)) => {
+								break 'read Some(ProbeResult::Bytes(Ok(BString::from(std::mem::take(
+									input,
+								)))));
+							},
+							Poll::Ready(Ok(n)) if input.len() + n > limit => {
+								let refusal = input_too_large(input, limit);
+								let Some(drain) = refused_line(
+									&handle,
+									&[],
+									&buf[..n],
+									None,
+									OnLimit::DrainTo(LineEnd::byte(b'\n')),
+								) else {
+									break 'read Some(ProbeResult::Bytes(Err(refusal)));
+								};
+								sc.io().drain = Some(Box::new(DrainState { drain, hold: None }));
+								break 'read None;
+							},
+							Poll::Ready(Ok(n)) => input.extend_from_slice(&buf[..n]),
+							Poll::Ready(Err(e)) => {
+								break 'read Some(ProbeResult::Bytes(Err(BString::from(
+									diag::strerror(&e).as_bytes(),
+								))));
+							},
+							Poll::Pending => return Err(key),
+						}
 					}
+				};
+				if let Some(answer) = read {
+					answer
+				} else {
+					let seekable = handle.kind() == Some(FileKind::Regular) && !handle.is_read_ahead();
+					drain(&mut tcx, cx, sc, &handle, seekable, None, key)?;
+					ProbeResult::Bytes(Err(limit_message(limit)))
 				}
 			} else {
 				ProbeResult::Bytes(read_file(
@@ -539,6 +586,7 @@ pub fn perform(
 			squeeze_nul,
 			escapes,
 			span_parts,
+			on_limit,
 			..
 		} => {
 			let handle = input_handle(k, vp, *fd);
@@ -554,7 +602,7 @@ pub fn perform(
 				&& k.engine.config().platform == Platform::Windows;
 			let mut scan = Scan {
 				delim:       *delim,
-				lines:       (*lines).max(1) as usize,
+				lines:       (*lines).max(1),
 				squeeze_nul: *squeeze_nul && *delim != Some(0),
 				escapes:     *escapes,
 			};
@@ -562,17 +610,7 @@ pub fn perform(
 			// The parts of one read share the bound: what the earlier parts
 			// kept leaves less room for this one.
 			let room = if *span_parts {
-				let earlier: usize = sc
-					.probes()
-					.iter()
-					.filter_map(|(p, r)| match (p, r) {
-						(Probe::Input { span_parts: true, .. }, ProbeResult::Input { data, .. }) => {
-							Some(data.len())
-						},
-						_ => None,
-					})
-					.sum();
-				limit.saturating_sub(earlier)
+				limit.saturating_sub(earlier_parts(sc).map(<[u8]>::len).sum())
 			} else {
 				limit
 			};
@@ -608,99 +646,147 @@ pub fn perform(
 					(Some(at), false)
 				},
 			};
-			// The bytes so far, beside `sc.live` (the deadline).
-			let input = &mut sc.io.get_or_insert_with(Box::default).input;
-			// Bytes that are no characters do not count toward `nchars`, and
-			// a run of what keeps nothing is kept as one: NULs bash drops and
-			// continuation lines. Input of them alone stays one part that
-			// holds one or two bytes. When each NUL or continuation line ended
-			// a part, the builtin kept an answer for each and ran again over
-			// all of them, so `read -n 1 x < /dev/zero` and
-			// `yes '\' | read x` grew without end and kept nothing.
-			let mut counts = match resumed {
-				Some(counted) => counted,
-				None => scan.recount(input),
+			// A drain ends at the read's deadline: this part's, or the one an
+			// earlier part of the read set (`span_parts`). A restored op has
+			// neither (`Live` is not imaged), and a later part of zsh's `read
+			// -t` has no timeout of its own: its drain is timed again, from
+			// the restore, by the timeout of the read's earlier part, as a
+			// restored bash `read -t` is by its own.
+			let drain_at = if regular {
+				None
+			} else {
+				at.or(kept).or_else(|| {
+					let t = earlier_timeout(sc, *fd).filter(|_| *span_parts)?;
+					let at = Deadline(cx.host.now_ns().saturating_add(t));
+					sc.live = Live::ReadDeadline(at);
+					Some(at)
+				})
 			};
-			let mut reads = 0;
-			loop {
-				let done_len = nchars.is_some_and(|n| input.len() - counts.uncounted >= n);
-				let done_delim = delim.is_some() && counts.delims >= scan.lines;
-				if done_len || done_delim {
-					break ProbeResult::Input {
-						data:      line_input(std::mem::take(input), console_lines),
-						eof:       false,
-						timed_out: false,
-					};
+			let key = WaitKey::Read { fd: *fd };
+			// `Some` answers the read; `None` goes on to the drain of a line
+			// past the limit.
+			let read = 'read: {
+				if sc.io.as_ref().is_some_and(|io| io.drain.is_some()) {
+					break 'read None;
 				}
-				if reads == 0
-					&& check_first
-					&& let Some(at) = at
-					&& passed(cx, at)
-				{
-					break timed_out(input);
-				}
-				if reads == READS_PER_TURN {
-					return Err(yield_turn(&tcx, sc, counts));
-				}
-				reads += 1;
-				// On seekable fds read ahead, then give back what follows
-				// the last delimiter wanted. A line mostly fits the first,
-				// short read: what is read past it is only given back.
-				let want = match (seekable, input.is_empty()) {
-					(false, _) => 1,
-					(true, true) => 256,
-					(true, false) => 4096,
+				// The bytes so far, beside `sc.live` (the deadline).
+				let input = &mut sc.io.get_or_insert_with(Box::default).input;
+				// Bytes that are no characters do not count toward `nchars`, and
+				// a run of what keeps nothing is kept as one: NULs bash drops and
+				// continuation lines. Input of them alone stays one part that
+				// holds one or two bytes. When each NUL or continuation line ended
+				// a part, the builtin kept an answer for each and ran again over
+				// all of them, so `read -n 1 x < /dev/zero` and
+				// `yes '\' | read x` grew without end and kept nothing.
+				let mut counts = match resumed {
+					Some(counted) => counted,
+					None => scan.recount(input),
 				};
-				let want = nchars.map_or(want, |n| want.min(n - (input.len() - counts.uncounted)));
-				let start = input.len();
-				input.resize(start + want, 0);
-				let polled = handle.poll_read(&mut tcx, &mut input[start..]);
-				let got = match &polled {
-					Poll::Ready(Ok(n)) => *n,
-					_ => 0,
-				};
-				input.truncate(start + got);
-				match polled {
-					Poll::Ready(Ok(0) | Err(_)) => {
-						break ProbeResult::Input {
+				let mut reads = 0;
+				loop {
+					let done_len = nchars.is_some_and(|n| input.len() - counts.uncounted >= n);
+					let done_delim = delim.is_some() && counts.delims >= scan.lines;
+					if done_len || done_delim {
+						break 'read Some(ProbeResult::Input {
 							data:      line_input(std::mem::take(input), console_lines),
-							eof:       true,
+							eof:       false,
 							timed_out: false,
-						};
-					},
-					Poll::Ready(Ok(n)) => {
-						let took = scan.take(input, start, &mut counts);
-						if took < n {
-							let _ =
-								handle.seek(crate::bash::fs::SeekFrom::Current(took as i64 - n as i64));
-						}
-						if input.len() > room {
-							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
-						}
-					},
-					Poll::Pending => {
-						if let Some(at) = at {
-							if passed(cx, at) {
-								break timed_out(input);
+						});
+					}
+					if reads == 0
+						&& check_first
+						&& let Some(at) = at
+						&& passed(cx, at)
+					{
+						break 'read Some(timed_out(input));
+					}
+					if reads == READS_PER_TURN {
+						return Err(yield_turn(&tcx, sc, counts));
+					}
+					reads += 1;
+					// On seekable fds read ahead, then give back what follows
+					// the last delimiter wanted. A line mostly fits the first,
+					// short read: what is read past it is only given back. A
+					// read to the end (no delimiter, no count) gives nothing
+					// back, so it takes what comes.
+					let want = match (seekable, input.is_empty()) {
+						_ if delim.is_none() && nchars.is_none() => 8192,
+						(false, _) => 1,
+						(true, true) => 256,
+						(true, false) => 4096,
+					};
+					let want = nchars.map_or(want, |n| want.min(n - (input.len() - counts.uncounted)));
+					// One byte past the bound tells a longer input from one
+					// that ends there; nothing past that byte is the read's.
+					let want = want.min(room.saturating_sub(input.len()) + 1);
+					let start = input.len();
+					input.resize(start + want, 0);
+					let polled = handle.poll_read(&mut tcx, &mut input[start..]);
+					let got = match &polled {
+						Poll::Ready(Ok(n)) => *n,
+						_ => 0,
+					};
+					input.truncate(start + got);
+					match polled {
+						Poll::Ready(Ok(0) | Err(_)) => {
+							break 'read Some(ProbeResult::Input {
+								data:      line_input(std::mem::take(input), console_lines),
+								eof:       true,
+								timed_out: false,
+							});
+						},
+						Poll::Ready(Ok(n)) => {
+							let took = scan.take(input, start, &mut counts);
+							if took < n {
+								let _ =
+									handle.seek(crate::bash::fs::SeekFrom::Current(took as i64 - n as i64));
 							}
-							let mut armed = match std::mem::take(&mut sc.live) {
-								Live::ReadTimer(armed) => armed,
-								_ => Box::new((at, cx.host.timer(at))),
-							};
-							let fired = armed.1.poll(&mut tcx).is_ready();
-							sc.live = Live::ReadTimer(armed);
-							if fired {
-								break timed_out(input);
+							if input.len() > room {
+								let mut line = std::mem::take(input);
+								let earlier: Vec<&[u8]> = if *span_parts {
+									earlier_parts(sc).collect()
+								} else {
+									Vec::new()
+								};
+								let drain = refused_line(&handle, &earlier, &line, *delim, *on_limit);
+								let refusal = input_too_large(&mut line, limit);
+								let Some(drain) = drain else {
+									break 'read Some(ProbeResult::Bytes(Err(refusal)));
+								};
+								sc.io().drain = Some(Box::new(DrainState { drain, hold: None }));
+								break 'read None;
 							}
-						}
-						// The bytes so far stay for the next perform, and their
-						// count with them.
-						sc.io().counts = Some(counts);
-						#[cfg(test)]
-						tally::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						return Err(WaitKey::Read { fd: *fd });
-					},
+						},
+						Poll::Pending => {
+							if let Some(at) = at {
+								if passed(cx, at) {
+									break 'read Some(timed_out(input));
+								}
+								let mut armed = match std::mem::take(&mut sc.live) {
+									Live::ReadTimer(armed) => armed,
+									_ => Box::new((at, cx.host.timer(at))),
+								};
+								let fired = armed.1.poll(&mut tcx).is_ready();
+								sc.live = Live::ReadTimer(armed);
+								if fired {
+									break 'read Some(timed_out(input));
+								}
+							}
+							// The bytes so far stay for the next perform, and their
+							// count with them.
+							sc.io().counts = Some(counts);
+							#[cfg(test)]
+							tally::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							return Err(key);
+						},
+					}
 				}
+			};
+			if let Some(answer) = read {
+				answer
+			} else {
+				drain(&mut tcx, cx, sc, &handle, seekable, drain_at, key)?;
+				ProbeResult::Bytes(Err(limit_message(limit)))
 			}
 		},
 	};
@@ -712,6 +798,16 @@ fn passed(cx: &Cx<'_>, at: Deadline) -> bool {
 	cx.host.now_ns() >= at.0
 }
 
+/// The timeout an earlier part of the read of `fd` in flight asked for
+/// ([`Probe::Input`] `span_parts`): zsh's `read -t` asks it of the first
+/// part alone.
+fn earlier_timeout(sc: &Scratch, fd: i32) -> Option<u64> {
+	sc.probes().iter().find_map(|(p, _)| match p {
+		Probe::Input { fd: f, span_parts: true, timeout_ns, .. } if *f == fd => *timeout_ns,
+		_ => None,
+	})
+}
+
 /// The answer of an input probe out of time. Partial input is kept, as
 /// bash's `read -t` does.
 fn timed_out(input: &mut Vec<u8>) -> ProbeResult {
@@ -719,6 +815,165 @@ fn timed_out(input: &mut Vec<u8>) -> ProbeResult {
 		data:      BString::from(std::mem::take(input)),
 		eof:       false,
 		timed_out: true,
+	}
+}
+
+/// What an input probe past the limit does with the rest of the line the
+/// limit cut, `input` being what it read after the `earlier` parts of the
+/// same read (`delim` and `on_limit` as [`Probe::Input`]'s): the drain to go
+/// on with, or `None` to refuse at once. That is when the line ended in the
+/// bytes read (the stream is at the next line), and when the read leaves
+/// the rest ([`OnLimit::Leave`]), has no line end, or reads a character
+/// device (`/dev/zero` queues nothing a later reader would take, and its
+/// drain might never end): the stream is then cut inside the line
+/// ([`DrainHold::cut`]). The line ends at the whole of its end
+/// ([`OnLimit::DrainTo`]): a line of exactly the limit whose end is the byte
+/// past it ended, and so did no line whose last byte only equals that of a
+/// multibyte end. The end, and the backslash that escapes it, may begin in
+/// an earlier part: zsh's `read -d က` (E1 80 80) ends a part at each 80.
+fn refused_line(
+	handle: &FdRef,
+	earlier: &[&[u8]],
+	input: &[u8],
+	delim: Option<u8>,
+	on_limit: OnLimit,
+) -> Option<Drain> {
+	let (line_end, continued) = match on_limit {
+		OnLimit::Drain => (delim.map(LineEnd::byte), false),
+		OnLimit::DrainContinued => (delim.map(LineEnd::byte), true),
+		OnLimit::DrainTo(end) => (Some(end), false),
+		OnLimit::DrainContinuedTo(end) => (Some(end), true),
+		OnLimit::Leave => (None, false),
+	};
+	// The bytes the read took, the last first: this part's, then the earlier
+	// parts'.
+	let back = || {
+		input
+			.iter()
+			.rev()
+			.chain(earlier.iter().rev().flat_map(|p| p.iter().rev()))
+			.copied()
+	};
+	let taken = input.len() + earlier.iter().map(|p| p.len()).sum::<usize>();
+	let ends_with =
+		|end: &[u8]| taken >= end.len() && back().take(end.len()).eq(end.iter().rev().copied());
+	// An odd run of backslashes before the last `n` bytes escapes the first
+	// of them (the byte to come, when `n` is 0).
+	let escaped_before =
+		|n: usize| continued && back().skip(n).take_while(|&c| c == b'\\').count() % 2 == 1;
+	// What ends the line: the end the drain would stop at, else (a read that
+	// leaves the rest) the read's own delimiter.
+	let stop = line_end.or_else(|| delim.map(LineEnd::byte));
+	let ended = stop.is_some_and(|end| {
+		let end = end.bytes();
+		ends_with(end) && !escaped_before(end.len())
+	});
+	if ended {
+		return None;
+	}
+	let device = handle.kind() == Some(FileKind::Device);
+	let Some(end) = line_end.filter(|_| !device) else {
+		if let Some(hold) = DrainHold::of_fd(handle) {
+			hold.cut();
+		}
+		return None;
+	};
+	// The bytes of a multibyte end the read ends with (the first not
+	// escaped): the drain ends the line at the rest of them.
+	let bytes = end.bytes();
+	let matched = (1..bytes.len())
+		.rev()
+		.find(|&k| ends_with(&bytes[..k]) && !escaped_before(k))
+		.and_then(|k| u8::try_from(k).ok())
+		.unwrap_or(0);
+	// A backslash that ends the read escapes the drain's first byte; an
+	// escaped end read continues the line, so the drain starts on its next
+	// byte.
+	Some(Drain { end, continued, escaped: matched == 0 && escaped_before(0), matched })
+}
+
+/// Read and drop the rest of a line an input probe refused for passing the
+/// limit ([`ScratchIo::drain`](super::proc::ScratchIo::drain)), so the next
+/// reader of the stream, in the shell or a process it starts, starts at the
+/// next line, where it would start had the shell read the line. A seekable
+/// file is read ahead and given back what follows the line; any other
+/// stream a byte at a time, so nothing past the line is taken.
+///
+/// `Ok` when the drain ended: at its delimiter or the end of the input, or
+/// cut at deadline `at`, checked at each turn and when a read would wait.
+/// A cut, and a drain dropped before its end (a cancel, its op gone), leave
+/// the stream refused ([`DrainHold`]). `Err` is the key to wait on, or a
+/// turn given back ([`WaitKey::Turn`]).
+fn drain(
+	tcx: &mut Context<'_>,
+	cx: &mut Cx<'_>,
+	sc: &mut Scratch,
+	handle: &FdRef,
+	seekable: bool,
+	at: Option<Deadline>,
+	key: WaitKey,
+) -> Result<(), WaitKey> {
+	let end = |sc: &mut Scratch, finished: bool| {
+		let hold = sc.io().drain.take().and_then(|state| state.hold);
+		match hold {
+			Some(h) if finished => h.finish(),
+			Some(h) => h.cut(),
+			None => {},
+		}
+	};
+	// The hold comes before the first chance to wait: a drain cut at any
+	// point, a cancel before its first read included, leaves the stream
+	// refused.
+	if let Some(state) = sc.io().drain.as_mut()
+		&& state.hold.is_none()
+	{
+		state.hold = DrainHold::of_fd(handle);
+	}
+	if at.is_some_and(|at| passed(cx, at)) {
+		end(sc, false);
+		return Ok(());
+	}
+	let mut reads = 0;
+	loop {
+		if reads == READS_PER_TURN {
+			return Err(yield_turn(tcx, sc, InputCounts::default()));
+		}
+		reads += 1;
+		let Some(state) = sc.io().drain.as_mut() else {
+			return Ok(());
+		};
+		let mut buf = [0u8; 8192];
+		let want = if seekable { buf.len() } else { 1 };
+		match handle.poll_read(tcx, &mut buf[..want]) {
+			Poll::Ready(Ok(0) | Err(_)) => {
+				end(sc, true);
+				return Ok(());
+			},
+			Poll::Ready(Ok(n)) => {
+				if let Some(past) = state.drain.feed(&buf[..n]) {
+					if past < n {
+						let _ = handle.seek(crate::bash::fs::SeekFrom::Current(past as i64 - n as i64));
+					}
+					end(sc, true);
+					return Ok(());
+				}
+			},
+			Poll::Pending => {
+				if let Some(at) = at {
+					let mut armed = match std::mem::take(&mut sc.live) {
+						Live::ReadTimer(armed) => armed,
+						_ => Box::new((at, cx.host.timer(at))),
+					};
+					let fired = passed(cx, at) || armed.1.poll(tcx).is_ready();
+					sc.live = Live::ReadTimer(armed);
+					if fired {
+						end(sc, false);
+						return Ok(());
+					}
+				}
+				return Err(key);
+			},
+		}
 	}
 }
 
@@ -782,6 +1037,8 @@ pub(super) fn begin(sc: &mut Scratch, probe: &Probe) {
 		io.input.clear();
 		io.gave_turn = false;
 		io.counts = None;
+		// A drain another probe left unfinished cuts its stream.
+		io.drain = None;
 		if let Some(z) = io.zsh.as_mut() {
 			z.stats.clear();
 		}
