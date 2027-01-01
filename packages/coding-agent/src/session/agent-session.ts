@@ -663,6 +663,7 @@ import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
+	isRecordedOnInterrupt,
 	isRestorableQueuedMessage,
 	isUserAuthoredQueuedMessage,
 	isUserQueuedMessage,
@@ -4574,12 +4575,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// miss a queued notice. Entries consumed elsewhere since they queued (an
 		// eval cell awaiting the job) are dropped by the drain, so they must not
 		// cut a wait short.
-		this.agent.hasBackgroundCompletions = () =>
-			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable("passive-job-result") ||
-			this.yieldQueue.hasDeliverable("passive-job-notify");
+		this.agent.hasBackgroundCompletions = () => this.#hasBackgroundCompletions();
 		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
@@ -18354,7 +18350,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const steering = steeringAll.filter(isRestorableQueuedMessage).map(toRestoredQueuedMessage);
 		const followUp = followUpAll.filter(isRestorableQueuedMessage).map(toRestoredQueuedMessage);
 		const stays: (m: AgentMessage) => boolean = options?.forInterrupt
-			? m => m.role !== "developer" && isDisplayableQueuedMessage(m) && !isRestorableQueuedMessage(m)
+			? isRecordedOnInterrupt
 			: m => !isRestorableQueuedMessage(m) && !isHiddenUserCompanion(m);
 		// A message that stays (or, on interrupt, is recorded) keeps the hidden companions queued
 		// directly before it, as a normal delivery would; a restored prompt's companions leave with it.
@@ -19731,11 +19727,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
-	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */
-	async abortForRewind(): Promise<void> {
+	/**
+	 * Stop work owned by the abandoned conversation before a transcript edit or retry. With
+	 * `keepTurn` (Esc taking back a prompt the model has not answered) the turn started no work, so
+	 * the session's jobs and results stay. `keepTurn` is asked once the run has settled, before queue
+	 * drains resume: true keeps every queue and pending record as an ordinary stop does, and returns true.
+	 */
+	async abortForRewind(options?: { keepTurn?: () => boolean }): Promise<boolean> {
+		let kept = false;
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
-			this.#cancelOwnAsyncJobs();
+			if (!options?.keepTurn) this.#cancelOwnAsyncJobs();
 			await Promise.all([
 				this.waitForIdle(),
 				this.waitForAdmittedSubmissions(),
@@ -19743,6 +19745,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#bash.drainCancelled(),
 			]);
 			this.#eval.flushPending();
+			kept = options?.keepTurn?.() === true;
+			if (kept) return;
 
 			// Abort can put claimed input back on the queues. Drop it after settlement,
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
@@ -19755,6 +19759,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.clearAllQueues();
 			this.#toolChoiceQueue.clear();
 		});
+		return kept;
+	}
+
+	/**
+	 * Whether something besides the running turn's prompt goes on that a rewind would drop: a queued
+	 * message an interrupt records (see {@link clearQueue}), a pending IRC record or aside, tagged input
+	 * being admitted, next-turn context, a background completion waiting for delivery, or a job this
+	 * agent owns that still runs or has a delivery pending.
+	 */
+	hasWorkBesideTurn(): boolean {
+		const { agent } = this;
+		const queued = [
+			...agent.peekUndeliveredQueuedMessages(),
+			...agent.peekSteeringQueue(),
+			...agent.peekFollowUpQueue(),
+		];
+		if (queued.some(isRecordedOnInterrupt) || this.#irc.hasPending()) return true;
+		if (this.#queuedInputAdmissions.size > 0 || this.#hasPendingNextTurnMessages()) return true;
+		if (this.#hasBackgroundCompletions()) return true;
+		const manager = this.#asyncJobManager;
+		const ownerId = this.#agentId;
+		if (!manager || !ownerId) return false;
+		return manager.getRunningJobs({ ownerId }).length > 0 || manager.hasPendingDeliveries({ ownerId });
+	}
+
+	#hasBackgroundCompletions(): boolean {
+		return (
+			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
+			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
+			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
+			this.yieldQueue.hasDeliverable("passive-job-result") ||
+			this.yieldQueue.hasDeliverable("passive-job-notify")
+		);
 	}
 
 	/**

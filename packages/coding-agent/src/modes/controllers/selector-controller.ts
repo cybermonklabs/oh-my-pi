@@ -1735,18 +1735,34 @@ export class SelectorController {
 	 * Esc on a turn with no assistant output yet (see `InteractiveMode.restoreUnstartedTurn`):
 	 * take its prompt back the way Edit does on an aborted turn. Moving the leaf past the prompt
 	 * withdraws it from the branch and hands its draft to the editor; the abort that settles the
-	 * run is `#rewindTo`'s own, and it waited for idle before the move.
+	 * run is `#rewindTo`'s own, and it waited for idle before the move. Something that arrives as
+	 * the run stops (a message that abort records or that is queued, an aside, a job's result) would
+	 * be left behind by the move: the turn then stays, stopped as Esc stops an answered one, and the
+	 * next request carries the prompt and the arrival.
 	 */
 	async restoreUnstartedTurn(): Promise<void> {
-		const prompt = this.ctx.sessionManager
-			.getBranch()
-			.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
+		const session = this.ctx.session;
+		const branch = this.ctx.sessionManager.getBranch();
+		// What stands now is the turn's own, with the inputs its request carries after the prompt.
+		const stood = new Set(branch.map(entry => entry.id));
+		const keepTurn = (): boolean =>
+			session.hasWorkBesideTurn() ||
+			session.agent.hasQueuedMessages() ||
+			this.ctx.sessionManager
+				.getBranch()
+				.some(
+					entry =>
+						!stood.has(entry.id) &&
+						isTranscriptEntry(entry) &&
+						!(entry.type === "message" && entry.message.role === "assistant"),
+				);
+		const prompt = branch.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
 		if (prompt) {
-			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
+			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true, keepTurn });
 			return;
 		}
 		// The prompt has not reached the branch yet: still stop the unstarted turn.
-		await this.ctx.session.abortForRewind();
+		if (await session.abortForRewind({ keepTurn })) return;
 		await this.#rebuildEditedTranscript();
 	}
 
@@ -1776,6 +1792,8 @@ export class SelectorController {
 			silent?: boolean;
 			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
 			mergeDraft?: boolean;
+			/** Asked inside the abort once the run has settled: true leaves the branch, the editor and the queues as they are. */
+			keepTurn?: () => boolean;
 		},
 	): Promise<void> {
 		const { reopen, turn } = options;
@@ -1802,7 +1820,10 @@ export class SelectorController {
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
-				await this.ctx.session.abortForRewind();
+				if (await this.ctx.session.abortForRewind({ keepTurn: options.keepTurn })) {
+					done();
+					return;
+				}
 			}
 			// Before the first token the bubble exists, but the session may only record
 			// its user entry as the abort unwinds. Never substitute another turn by text.
