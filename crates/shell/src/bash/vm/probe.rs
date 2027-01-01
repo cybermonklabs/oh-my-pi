@@ -1082,7 +1082,7 @@ fn drain(
 		let Some(state) = sc.io().drain.as_mut() else {
 			return Ok(Discarded::None);
 		};
-		if tty {
+		if false && tty {
 			let ns = if state.drain.flushed {
 				TERMINAL_AFTER_FLUSH_NS
 			} else {
