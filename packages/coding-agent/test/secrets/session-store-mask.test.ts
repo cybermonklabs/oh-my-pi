@@ -1323,6 +1323,125 @@ describe("a cut of a held value", () => {
 		]);
 	});
 
+	// Each string below was masked, alone and cut, before a cut leaf needed a key that names a secret.
+	it.each([
+		{
+			keys: "plural keys (tokens, credentials, apiKeys)",
+			name: "DEPLOY_TOKEN",
+			document: (s: string[]) => ({ tokens: [s[0], s[3]], credentials: s[1], apiKeys: [s[2]] }),
+			secrets: [
+				"tk_plural_8Hq3Lw7Xc2Vb9Nm4Kp5Rt0Yz6U",
+				"cr_plural_2Fs7Gh1Jk8Lz3Qx6Rw9Ev4Ty5Ui",
+				"ak_plural_5Op0As3Df8Gh2Jk7Lz1Qx4Rw9Ev",
+				"plural.token.shaped.like.a.host.internal",
+			],
+		},
+		{
+			keys: "numbered keys (key1, token2)",
+			name: "SIGNING_SECRET",
+			document: (s: string[]) => ({ key1: s[0], token2: s[1], key2: s[2] }),
+			secrets: [
+				"k1_number_7Ty2Ui6Op1As5Df0Gh9Jk3Lz8Qx",
+				"t2_number_4Rw8Ev3Ty7Ui2Op6As1Df5Gh0Jk",
+				"numbered.key.shaped.like.a.host.internal",
+			],
+		},
+		{
+			keys: "pass phrase keys (passphrase, pwd)",
+			name: "VAULT_SECRET",
+			document: (s: string[]) => ({ passphrase: s[0], pwd: s[1] }),
+			secrets: ["pp_phrase_9Lz4Qx8Rw3Ev7Ty2Ui6Op1As5Df", "correct.horse.battery.staple.fixture"],
+		},
+		{
+			keys: "other secret words (authorization, jwt)",
+			name: "API_AUTH",
+			document: (s: string[]) => ({ authorization: s[0], jwt: s[1] }),
+			secrets: [
+				"az_header_3As7Df2Gh6Jk1Lz5Qx0Rw4Ev9Ty",
+				"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.Zml4dHVyZS1zaWduYXR1cmUtMDAwMQ",
+			],
+		},
+		{
+			keys: "JSON Web Key members (k, d)",
+			name: "JWT_SIGNING_KEY",
+			document: (s: string[]) => ({ kty: "oct", alg: "HS256", k: s[0], d: s[1] }),
+			secrets: ["b2N0LWtleS1maXh0dXJlLW9ubHktMDAwMDAwMDAwMDAx", "cnNhLXByaXZhdGUtZXhwb25lbnQtZml4dHVyZS0wMDAx"],
+		},
+		{
+			keys: "keys nested under a key that names a secret (secret.github)",
+			name: "PROVIDER_SECRET",
+			document: (s: string[]) => ({ secret: { github: s[0], openai: s[1] } }),
+			secrets: ["ghp_fixture0Nested1Token2Value3Abcd45", "sk-proj-fixture-nested-openai-key-0001"],
+		},
+		{
+			keys: "the value of a name and value list",
+			name: "ECS_SECRET",
+			document: (s: string[]) => [{ name: "DB_PASSWORD", value: s[0] }],
+			secrets: ["ecs_value_8Kp3Rt7Yz2Ud6Fs1Gh5Jk0Lz4Qx9"],
+		},
+		{
+			keys: "the value of a Terraform output",
+			name: "TF_OUTPUT_SECRET",
+			document: (s: string[]) => ({ db_password: { sensitive: true, type: "string", value: s[0] } }),
+			secrets: ["tf_output_1Ev5Ty9Ui4Op8As3Df7Gh2Jk6Lz0"],
+		},
+	])(
+		"masks a string of a held JSON document under $keys, alone, cut and in the document printed again",
+		({ name, document, secrets }) => {
+			const held = document([...secrets]);
+			const mask = maskerFor({ [name]: JSON.stringify(held) }).snapshot(cwd);
+			const marker = `[REDACTED:env:${name}]`;
+			const pretty = mask.maskText(JSON.stringify(held, null, 2));
+			expect({
+				alone: secrets.map(secret => mask.maskText(`a ${secret} b`)),
+				cut: secrets.map(secret => mask.maskText(`a ${secret.slice(2, 32)} b`)),
+				windowsInPretty: secrets.map(secret => heldWindows(pretty, secret)),
+			}).toEqual({
+				alone: secrets.map(() => `a ${marker} b`),
+				cut: secrets.map(() => `a ${marker} b`),
+				windowsInPretty: secrets.map(() => 0),
+			});
+		},
+	);
+
+	it("masks a string of a secrets.yml JSON document under a plural key, alone and cut", async () => {
+		const token = "yml_plural_0Qx5Rw1Ev6Ty2Ui7Op3As8Df4G";
+		await Bun.write(
+			projectYml,
+			["- type: plain", `  content: '${JSON.stringify({ tokens: [token] })}'`, "  friendlyName: vault doc"].join(
+				"\n",
+			),
+		);
+		const mask = maskerFor({}).snapshot(cwd);
+		expect([token, token.slice(3, 33)].map(part => mask.maskText(`a ${part} b`))).toEqual([
+			"a [REDACTED:secrets.yml:VAULTDOC] b",
+			"a [REDACTED:secrets.yml:VAULTDOC] b",
+		]);
+	});
+
+	it("masks an e-mail under a key that names no secret only whole, and a resource name only whole, under any key", () => {
+		const email = "deployer@acme-prod-417.iam.gserviceaccount.com";
+		const arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-AbCdEf";
+		const password = "db_pass_6Gh1Jk5Lz0Qx4Rw9Ev3Ty8Ui2Op7As";
+		const mask = maskerFor({
+			SERVICE_ACCOUNT_KEY: JSON.stringify({ type: "service_account", client_email: email }),
+			DB_SECRET: JSON.stringify({ username: "app", password, secret_arn: arn }),
+		}).snapshot(cwd);
+		const otherEmail = "member: serviceAccount:builder@other-team-9.iam.gserviceaccount.com";
+		const otherArn = "other: arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/api-XyZ123";
+		expect(
+			[`a ${email} b`, otherEmail, `a ${arn} b`, otherArn, `a ${password.slice(1, 31)} b`].map(text =>
+				mask.maskText(text),
+			),
+		).toEqual([
+			"a [REDACTED:env:SERVICE_ACCOUNT_KEY] b",
+			otherEmail,
+			"a [REDACTED:env:DB_SECRET] b",
+			otherArn,
+			"a [REDACTED:env:DB_SECRET] b",
+		]);
+	});
+
 	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
 		const upper = CUT_VALUE.toUpperCase();
 		await Bun.write(
