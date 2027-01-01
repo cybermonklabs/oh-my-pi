@@ -2960,6 +2960,25 @@ pub fn zle_curcmd(text: &[u8], cs: usize, interactive_comments: bool) -> Option<
 	s
 }
 
+/// zsh `gettokstr` on `text` (raw bytes) outside command position, as
+/// the parser reads a function's name after `function`: the token string
+/// of the one word it is (braces tokenized unless `ignorebraces`), `None`
+/// when it is not one word.
+pub fn lex_word(text: &[u8], feat: Features) -> Option<Vec<u8>> {
+	let mut raw = text.to_vec();
+	raw.push(b'\n');
+	let mut cx = Ctx::new(&raw, 0, 1, feat, crate::bash::syntax::NO_ALIASES);
+	cx.noaliases = true;
+	cx.ps.incmdpos = false;
+	cx.zshlex();
+	if cx.lx.tok != T::String || cx.errflag {
+		return None;
+	}
+	let word = core::mem::take(&mut cx.lx.buf);
+	cx.zshlex();
+	matches!(cx.lx.tok, T::Seper | T::Newlin | T::Endinput).then_some(word)
+}
+
 /// zsh `bufferwords(NULL, NULL, &index, LEXFLAGS_ZLE)` over the editor line.
 ///
 /// `text` (metafied) with the cursor at byte `cs` of its unmetafied

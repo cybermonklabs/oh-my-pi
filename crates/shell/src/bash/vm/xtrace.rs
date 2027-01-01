@@ -38,11 +38,13 @@ pub fn level(vp: &Vproc) -> u32 {
 #[inline]
 pub fn on(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	// The call the line editor makes of a hook or widget function is not
-	// a command line (zsh calls the function directly): never traced.
+	// a command line (zsh calls the function directly): never traced. A
+	// glob qualifier's code is (zsh `execode`).
 	if matches!(
 		vp.frames.last().map(|f| &f.kind),
 		Some(FrameKind::Script { what: ScriptKind::Hook, .. })
-	) {
+	) && !super::zsh::zglob::runs_qualifier_code(vp, vp.frames.len() - 1)
+	{
 		return false;
 	}
 	state::option(&mut k.root, cx.store, vp, OptId::Xtrace).unwrap_or(false)

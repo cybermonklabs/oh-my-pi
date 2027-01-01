@@ -43,7 +43,10 @@ use crate::bash::{
 	diag::Diag,
 	ids::Platform,
 	pattern::zsh::Pattern,
-	store::{Attrs, IndexedArray, Key, KeyBuf, LossyKind, MiscKey, Record, Table, VarValue},
+	store::{
+		Attrs, IndexedArray, Key, KeyBuf, LossyKind, MiscKey, Record, StateStore, StoreError, Table,
+		VarValue,
+	},
 	syntax::zsh::tok::{
 		DASH, INBRACK, MARKER, POUND, QSTRING, QUEST, STAR, STRING, at, head, metafy, span, tail,
 		unmetafy, untokenize,
@@ -52,6 +55,7 @@ use crate::bash::{
 		builtins::{Ctx, zsh_module},
 		expand::{Expander, Stop, X},
 		mode,
+		proc::Vproc,
 		state::{self, Level, Var},
 	},
 	zshopt::ZshOpt,
@@ -180,6 +184,10 @@ impl PmFlags {
 				.with(Self::HIDE)
 				.with(Self::SPECIAL)
 				.with(Self::RO_BY_DESIGN);
+		}
+		// zsh `restrictparam` makes the binding special as it restricts it.
+		if a.contains(Attrs::ZSH_RESTRICTED) {
+			f = f.with(Self::SPECIAL);
 		}
 		f
 	}
@@ -2076,8 +2084,12 @@ fn drop_shadowing_privates(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 }
 
 /// [`create`] where no parameter `name` is set (zsh `createparam` with no
-/// usable old parameter): [`refuse_private`] first.
+/// usable old parameter): [`refuse_private`] first. An unset binding
+/// `restrictparam` flagged is special in zsh, so `createparam` sets that
+/// node again and its assignment fails: `NAME: restricted`
+/// ([`check_restricted`]).
 fn create_new(ex: &mut Expander<'_, '_>, name: &[u8], flags: PmFlags) -> X<Param> {
+	check_restricted(ex, name)?;
 	refuse_private(ex, name)?;
 	create(ex, name, flags)
 }
@@ -2227,6 +2239,29 @@ impl Value {
 			if self.pm.special == Some(Special::Mapfile) {
 				// zsh/mapfile's `setpmmapfile` writes the file.
 				return crate::bash::vm::builtins::zsh_mod_mapfile::set(ex, &e.key, &new);
+			}
+			if let Some(
+				sp
+				@ (Special::Functions | Special::DisFunctions | Special::Options | Special::Commands),
+			) = self.pm.special
+			{
+				// zsh/parameter `setpmfunction`, `setpmdisfunction`,
+				// `setpmoption`, `setpmcommand`: the element's own setter.
+				match sp {
+					Special::Options => specials::set_option(ex, &e.key, &new)?,
+					Special::Commands => specials::set_command(ex, &e.key, &new)?,
+					_ => specials::set_function(ex, &e.key, &new, sp == Special::DisFunctions)?,
+				}
+				if trace {
+					super::super::builtins::emit_assignment(
+						ex.k,
+						ex.cx,
+						ex.vp,
+						&self.pm.name,
+						level_for(&self.pm),
+					);
+				}
+				return Ok(());
 			}
 			// All early-returning special setters are handled above. The
 			// ordinary assignment consumes this snapshot and stores it back.
@@ -2417,7 +2452,10 @@ impl Value {
 
 /// zsh `arrhashsetfn`: set association `pm` from key/value pairs
 /// (`Marker` triples allowed), replacing it or, with `ASSPM_AUGMENT`,
-/// adding to it.
+/// adding to it. A zsh/parameter table ([`specials::module_table`]) gets
+/// no table for an empty value, which its setter takes as nothing to do,
+/// and its `+=` sets each pair through the element's setter
+/// ([`specials::augment`]).
 fn arrhashsetfn(ex: &mut Expander<'_, '_>, pm: &mut Param, val: Vec<Vec<u8>>, flags: u32) -> X<()> {
 	let alen = val.iter().filter(|e| e.first() != Some(&MARKER)).count();
 	if alen % 2 != 0 {
@@ -2425,7 +2463,31 @@ fn arrhashsetfn(ex: &mut Expander<'_, '_>, pm: &mut Param, val: Vec<Vec<u8>>, fl
 			msg: BString::from("bad set of key/value pairs for associative array"),
 		}));
 	}
-	let mut h = if flags & ASSPM_AUGMENT != 0 {
+	let augment_all = flags & ASSPM_AUGMENT != 0;
+	let module = pm.special.filter(|&sp| specials::module_table(sp));
+	if module.is_some() && alen == 0 && !augment_all {
+		return Ok(());
+	}
+	// A zsh/parameter table's `+=` sets each pair at once: the pairs in
+	// order, the value a `[key]+=` appends to read then.
+	if let Some(sp) = module
+		&& augment_all
+	{
+		let mut pairs = Vec::new();
+		let mut it = val.into_iter();
+		while let Some(mut k) = it.next() {
+			let mut append = false;
+			if k.first() == Some(&MARKER) {
+				append = k.get(1) == Some(&b'+');
+				let Some(key) = it.next() else { break };
+				k = key;
+			}
+			let Some(v) = it.next() else { break };
+			pairs.push((BString::from(unmetafy(&k)), BString::from(unmetafy(&v)), append));
+		}
+		return specials::augment(ex, sp, pairs);
+	}
+	let mut h = if augment_all {
 		match &pm.value {
 			PValue::Hash(h) => ZHash::from_stored(h, pm.attrs),
 			_ => ZHash::new(),
@@ -2462,11 +2524,9 @@ fn arrhashsetfn(ex: &mut Expander<'_, '_>, pm: &mut Param, val: Vec<Vec<u8>>, fl
 	store_param(ex, pm)
 }
 
-/// Whether zsh flags parameter `name` `PM_RESTRICTED` (its specials flagged
-/// so, and the `rparams` list `dosetopt` restricts): under `restricted` it
-/// cannot be set. Read by the assignments here and by the environment of
-/// an external command (`addvars` with `ADDVAR_RESTRICT`).
-pub const fn is_restricted(name: &[u8]) -> bool {
+/// Whether zsh defines special `name` with `PM_RESTRICTED` (`params.c`'s
+/// special table): under `restricted` it cannot be set.
+const fn special_restricted(name: &[u8]) -> bool {
 	matches!(
 		name,
 		b"PATH"
@@ -2481,19 +2541,98 @@ pub const fn is_restricted(name: &[u8]) -> bool {
 			| b"SAVEHIST"
 			| b"USERNAME"
 			| b"IFS"
-			| b"SHELL"
-			| b"HISTFILE"
-			| b"LD_LIBRARY_PATH"
-			| b"LD_AOUT_LIBRARY_PATH"
-			| b"LD_PRELOAD"
-			| b"LD_AOUT_PRELOAD"
 	)
+}
+
+/// The `rparams` of zsh's `options.c`: parameters that are not otherwise
+/// special, which `restrictparam` flags when `restricted` comes on.
+const RPARAMS: [&[u8]; 6] = [
+	b"SHELL",
+	b"HISTFILE",
+	b"LD_LIBRARY_PATH",
+	b"LD_AOUT_LIBRARY_PATH",
+	b"LD_PRELOAD",
+	b"LD_AOUT_PRELOAD",
+];
+
+/// zsh `PM_RESTRICTED` of the binding `var` of `name` (`None`: unbound or
+/// unset): the mark `restrictparam` left on it
+/// ([`Attrs::ZSH_RESTRICTED`]), else a special's own flag unless a
+/// `local -h` hides the special.
+fn restricted_by(name: &[u8], var: Option<&Var>) -> bool {
+	let attrs = var.map_or(Attrs::NONE, |v| v.attrs);
+	attrs.contains(Attrs::ZSH_RESTRICTED)
+		|| (!attrs.contains(Attrs::ZSH_HIDE) && special_restricted(name))
+}
+
+/// Whether the binding of `name` is restricted ([`restricted_by`]): the
+/// visible one, or with `below` the innermost under scope `below` (the
+/// temporary scope of a command's prefix assignments, which hides it).
+/// Read whatever the `restricted` option says.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn restricted_binding(
+	root: &state::Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+	below: Option<usize>,
+) -> Result<bool, StoreError> {
+	let Some(top) = below else {
+		let var = state::lookup_declared(root, store, vp, name)?;
+		return Ok(restricted_by(name, var));
+	};
+	for i in (0..top).rev() {
+		if !state::scope_may_bind(root, vp, i) {
+			continue;
+		}
+		if let Some(var) = state::scope_var(store, vp, i, name)? {
+			return Ok(restricted_by(name, var.as_ref()));
+		}
+	}
+	let var = state::global_in(store, vp, name)?;
+	Ok(restricted_by(name, var))
+}
+
+/// Whether the visible binding of `name` is restricted
+/// ([`restricted_binding`]); read by the assignments here, by `unset` and
+/// by `typeset`.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn is_restricted(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
+	Ok(restricted_binding(&ex.k.root, ex.cx.store, ex.vp, name, None)?)
+}
+
+/// zsh `restrictparam` over `rparams` when `restricted` comes on: the
+/// visible binding of each takes [`Attrs::ZSH_RESTRICTED`]; a name with
+/// none gets an unset global binding that carries it.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn restrict_params(
+	root: &mut state::Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+) -> Result<(), StoreError> {
+	for name in RPARAMS {
+		let var = match state::lookup_declared(root, store, vp, name)? {
+			Some(v) => Var { attrs: v.attrs.with(Attrs::ZSH_RESTRICTED), value: v.value.clone() },
+			None => Var {
+				attrs: Attrs::INVISIBLE.with(Attrs::ZSH_RESTRICTED),
+				value: VarValue::Str(BString::default()),
+			},
+		};
+		state::store_var(root, store, vp, name, Some(var), Level::Dynamic);
+	}
+	Ok(())
 }
 
 /// zsh's `PM_RESTRICTED` check of `assignstrvalue`, `setarrvalue` and
 /// `setnumvalue`: `NAME: restricted`.
 fn check_restricted(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
-	if is_restricted(name) && opt(ex, ZshOpt::Restricted)? {
+	if opt(ex, ZshOpt::Restricted)? && is_restricted(ex, name)? {
 		return Err(bad_assign(name, "restricted"));
 	}
 	Ok(())
@@ -2845,14 +2984,15 @@ pub(super) fn assignsparam_meta(
 	if !isident(s, wide_idents(ex)?) {
 		return Err(not_ident(s));
 	}
-	// zsh `assignstrvalue`: nothing is set under `NO_EXEC`.
-	if !opt(ex, ZshOpt::Exec)? {
-		return Ok(());
-	}
+	// zsh under `NO_EXEC`: the parameter is still made (`createparam`, an
+	// array turned into a scalar), only its value is not set
+	// (`assignstrvalue`).
+	let exec_on = opt(ex, ZshOpt::Exec)?;
 	let (name, sub) = split_name(s);
 	// An existing ordinary scalar takes the value directly: no parameter
 	// to build, nothing to create, revive, warn about or keep in step.
-	if !sub
+	if exec_on
+		&& !sub
 		&& flags & ASSPM_AUGMENT == 0
 		&& direct_var(ex, name)?.map(|(ty, _)| ty) == Some(PmFlags::SCALAR)
 		&& (flags & ASSPM_WARN == 0 || !opt(ex, ZshOpt::Warnnestedvar)?)
@@ -2881,7 +3021,7 @@ pub(super) fn assignsparam_meta(
 			Some(pm) if pm.flags.contains(PmFlags::READONLY) => return Err(readonly(name)),
 			// An element of an existing parameter: nothing to warn about.
 			Some(pm) => {
-				if flags & ASSPM_AUGMENT == 0 {
+				if flags & ASSPM_AUGMENT == 0 && exec_on {
 					match assign_elem_in_place(ex, s, name, pm, &val)? {
 						InPlace::Done => return Ok(()),
 						InPlace::General(v) => revived = Some(*v),
@@ -2961,6 +3101,9 @@ pub(super) fn assignsparam_meta(
 	};
 	if flags & ASSPM_WARN != 0 {
 		check_warn_pm(ex, &v.pm, "scalar", created, true)?;
+	}
+	if !exec_on {
+		return Ok(());
 	}
 	v.pm.flags = v.pm.flags.without(PmFlags::DECLARED);
 	if flags & ASSPM_AUGMENT != 0 {
@@ -3107,13 +3250,14 @@ pub(super) fn assignaparam_meta(
 	if !isident(s, wide_idents(ex)?) {
 		return Err(not_ident(s));
 	}
-	// zsh `setarrvalue`: nothing is set under `NO_EXEC`.
-	if !opt(ex, ZshOpt::Exec)? {
-		return Ok(());
-	}
+	// zsh under `NO_EXEC`: the parameter is still made (`createparam`, a
+	// scalar turned into an array), only its value is not set
+	// (`setarrvalue`).
+	let exec_on = opt(ex, ZshOpt::Exec)?;
 	let (name, sub) = split_name(s);
 	revive_special(ex, name)?;
-	if flags & ASSPM_AUGMENT != 0
+	if exec_on
+		&& flags & ASSPM_AUGMENT != 0
 		&& flags & ASSPM_KEY_VALUE == 0
 		&& !sub
 		&& append_in_place(ex, name, &val, flags)?
@@ -3171,6 +3315,9 @@ pub(super) fn assignaparam_meta(
 	};
 	if flags & ASSPM_WARN != 0 {
 		check_warn_pm(ex, &v.pm, "array", created, may_warn_nested)?;
+	}
+	if !exec_on {
+		return Ok(());
 	}
 	if flags & ASSPM_KEY_VALUE != 0 {
 		if v.pm.flags.type_bits() == PmFlags::ARRAY {
@@ -3285,6 +3432,107 @@ pub(super) fn assignaparam_meta(
 /// A store failure.
 pub fn unset_stub(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
 	Ok(read_var(ex, name)?.0.is_none() && zsh_module::remove_param_stub(ex, name)?)
+}
+
+/// The path zsh `bin_unset` takes for `NAME[SUB]`, by the type of the
+/// parameter `NAME` found without loading a module (`getnode2`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ElemPath {
+	/// No parameter `NAME`: nothing to do.
+	Absent,
+	/// An association, which special it is: the element's own node is
+	/// unset ([`unsetparam`]).
+	Hash(Option<Special>),
+	/// A scalar or an array, an autoload stub among them: [`unset_range`].
+	Range,
+	/// Any other type: `NAME: invalid element for unset`.
+	Invalid,
+}
+
+/// [`ElemPath`] of `NAME` in `unset 'NAME[SUB]'`.
+///
+/// # Errors
+/// A store failure.
+pub fn elem_path(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<ElemPath> {
+	if read_var(ex, name)?.0.is_none()
+		&& zsh_module::param_stub_module(ex.cx.store, ex.vp, name)?.is_some()
+	{
+		return Ok(ElemPath::Range);
+	}
+	let Some(p) = getparam_type(ex, name)? else {
+		return Ok(ElemPath::Absent);
+	};
+	Ok(match p.flags.type_bits() {
+		PmFlags::HASHED => ElemPath::Hash(p.special),
+		PmFlags::SCALAR | PmFlags::ARRAY => ElemPath::Range,
+		_ => ElemPath::Invalid,
+	})
+}
+
+/// zsh `bin_unset` for an element of a scalar or an array (`NAME[SUB]`,
+/// [`ElemPath::Range`]): `getindex` picks the range, which is made empty.
+/// A scalar loses those characters; an array gets one empty element there,
+/// only when the array reaches the range's start (`arrlen_gt`), so it
+/// never grows. An empty range (a subscript whose value is 0) is
+/// `NAME: assignment to invalid subscript range`.
+///
+/// An autoload stub is a scalar whose value is its module's name
+/// (`add_autoparam`). zsh cuts the range out of that name, so a later use
+/// fails to load a module of the cut name; the engine keeps the stub and
+/// gives only the empty range's error.
+///
+/// # Errors
+/// zsh's errors: that range error, read-only, math and subscript errors.
+pub fn unset_range(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	let s = metafy(name);
+	let (base, _) = split_name(&s);
+	let stub = if read_var(ex, base)?.0.is_none() {
+		zsh_module::param_stub_module(ex.cx.store, ex.vp, base)?
+	} else {
+		None
+	};
+	let is_stub = stub.is_some();
+	let mut v = if let Some(module) = stub {
+		let mut pm = Param::new(base, PmFlags::SCALAR);
+		pm.value = PValue::Scalar(module);
+		Value::of(pm)
+	} else {
+		let Some(pm) = getparam(ex, base)? else {
+			return Ok(());
+		};
+		let isarr = if pm.flags.type_bits() == PmFlags::ARRAY {
+			SCANPM_ARRONLY
+		} else {
+			0
+		};
+		let mut v = Value::of(pm);
+		v.isarr = isarr;
+		v
+	};
+	let mut pos = base.len();
+	subscript::getindex(ex, &s, &mut pos, &mut v, SCANPM_ASSIGNING)?;
+	if v.pm.flags.contains(PmFlags::UNSET) {
+		return Ok(());
+	}
+	if is_stub {
+		if v.flags & VALFLAG_EMPTY != 0 {
+			return Err(bad_assign(base, "assignment to invalid subscript range"));
+		}
+		return Ok(());
+	}
+	if v.pm.flags.type_bits() != PmFlags::ARRAY {
+		return v.assignstrvalue(ex, b"", 0);
+	}
+	// `start` is after the element for a reverse index.
+	let start = v.start - i64::from(v.flags & VALFLAG_INV != 0);
+	let len = match &v.pm.value {
+		PValue::Array(a) => i64::try_from(a.len()).unwrap_or(i64::MAX),
+		_ => 0,
+	};
+	if len > start {
+		v.setarrvalue(ex, vec![Vec::new()])?;
+	}
+	Ok(())
 }
 
 /// zsh `createparam` on an unset module special (after `unset mapfile`,
@@ -3633,49 +3881,14 @@ pub fn unsetparam(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 		}
 		return Ok(());
 	}
-	// zsh's `bin_unset` reaches the elements of the unset zsh/mapfile
-	// special too (its hash table is still there): the file goes, the
-	// special stays unset.
-	let mapfile_unset =
-		base == b"mapfile" && crate::bash::vm::builtins::zsh_mod_mapfile::is_unset(ex)?;
-	if mapfile_unset {
-		crate::bash::vm::builtins::zsh_mod_mapfile::mark_unset(ex, false);
-	}
-	let found = target(ex, &s, 0);
-	if mapfile_unset {
-		crate::bash::vm::builtins::zsh_mod_mapfile::mark_unset(ex, true);
-	}
-	let Some(mut v) = found? else {
+	let Some(mut v) = mapfile_visible(ex, base, |ex| target(ex, &s, 0))? else {
 		return Ok(());
 	};
+	if let Some(e) = v.elem.take() {
+		return unset_elem(ex, v, &e.key);
+	}
 	if v.pm.flags.contains(PmFlags::READONLY) {
 		return Err(readonly(&v.pm.name));
-	}
-	if let Some(e) = v.elem.take() {
-		if v.pm.special == Some(Special::Mapfile) {
-			// zsh/mapfile's `unsetpmmapfile` removes the file.
-			return crate::bash::vm::builtins::zsh_mod_mapfile::unset(ex, &e.key);
-		}
-		if v.pm.special.is_none() && v.pm.tied.is_none() {
-			// zsh's tables never shrink: the other entries keep their
-			// order, so the stored table loses the one entry in place.
-			let (var, _) = read_var(ex, &v.pm.name)?;
-			if var.is_some_and(|var| matches!(var.value, VarValue::Assoc(_))) {
-				let edit = state::VarEdit::Remove(crate::bash::store::Elem::Key(BStr::new(&e.key)));
-				state::edit_var(&mut ex.k.root, ex.cx.store, ex.vp, &v.pm.name, Level::Dynamic, edit)?;
-				return Ok(());
-			}
-		}
-		v.pm.materialize(ex)?;
-		let mut h = match &v.pm.value {
-			PValue::Hash(h) => ZHash::from_stored(h, v.pm.attrs),
-			_ => return Ok(()),
-		};
-		h.remove(&e.key);
-		let (items, attrs) = h.into_stored(v.pm.attrs);
-		v.pm.attrs = attrs;
-		v.pm.value = PValue::Hash(items);
-		return store_param(ex, &v.pm);
 	}
 	if v.pm.flags.type_bits() == PmFlags::ARRAY && v.isarr == 0 {
 		// zsh: `unset 'a[i]'` sets the element to the empty string.
@@ -3683,6 +3896,87 @@ pub fn unsetparam(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 		return v.setarrvalue(ex, vec![Vec::new()]);
 	}
 	Err(bad_subscript(format!("{}: invalid element for unset", BStr::new(&unmetafy(base)))))
+}
+
+/// Run `f` with the zsh/mapfile special visible when `base` is `mapfile`
+/// and it is unset: zsh's `bin_unset` reaches the elements of the unset
+/// special too (its hash table is still there): the file goes, the special
+/// stays unset.
+fn mapfile_visible<T>(
+	ex: &mut Expander<'_, '_>,
+	base: &[u8],
+	f: impl FnOnce(&mut Expander<'_, '_>) -> X<T>,
+) -> X<T> {
+	let mapfile_unset =
+		base == b"mapfile" && crate::bash::vm::builtins::zsh_mod_mapfile::is_unset(ex)?;
+	if mapfile_unset {
+		crate::bash::vm::builtins::zsh_mod_mapfile::mark_unset(ex, false);
+	}
+	let found = f(ex);
+	if mapfile_unset {
+		crate::bash::vm::builtins::zsh_mod_mapfile::mark_unset(ex, true);
+	}
+	found
+}
+
+/// zsh `bin_unset` for `NAME[KEY]` of an association `NAME`: the text
+/// between the first `[` and the last `]` is the key as it stands, with no
+/// subscript parsing (`unsetparam(subscript)` in the table `getfn` gives),
+/// so `unset 'h[a][2]'` removes the key `a][2`.
+///
+/// # Errors
+/// As [`unsetparam`]'s element form.
+pub fn unset_hash_key(ex: &mut Expander<'_, '_>, name: &[u8], key: &[u8]) -> X<()> {
+	let Some(pm) = mapfile_visible(ex, name, |ex| getparam_lazy(ex, name))? else {
+		return Ok(());
+	};
+	if pm.flags.type_bits() != PmFlags::HASHED {
+		return Ok(());
+	}
+	unset_elem(ex, Value::of(pm), key)
+}
+
+/// Unset the element `key` of association `v` (chosen without a subscript
+/// or with the subscript taken out): zsh unsets the element's own node.
+fn unset_elem(ex: &mut Expander<'_, '_>, mut v: Value, key: &[u8]) -> X<()> {
+	if v.pm.special == Some(Special::Mapfile) {
+		// zsh/mapfile's `unsetpmmapfile` removes the file.
+		return crate::bash::vm::builtins::zsh_mod_mapfile::unset(ex, key);
+	}
+	// zsh/parameter `getpmmodule` has no node for a name not in the module
+	// table, so there is nothing to unset; a module there is a read-only
+	// node.
+	if v.pm.special == Some(Special::Modules)
+		&& !crate::bash::vm::builtins::zsh_module::module_known(ex.cx.store, ex.vp, key)?
+	{
+		return Ok(());
+	}
+	// A read-only special table's nodes are read-only under their own
+	// names (`getpmbuiltin`, `getpmparameter`, …); an ordinary
+	// association's are not, so an element of a read-only association goes.
+	if v.pm.flags.contains(PmFlags::READONLY) && v.pm.special.is_some_and(|sp| !sp.is_plain()) {
+		return Err(readonly(key));
+	}
+	if v.pm.special.is_none() && v.pm.tied.is_none() {
+		// zsh's tables never shrink: the other entries keep their order, so
+		// the stored table loses the one entry in place.
+		let (var, _) = read_var(ex, &v.pm.name)?;
+		if var.is_some_and(|var| matches!(var.value, VarValue::Assoc(_))) {
+			let edit = state::VarEdit::Remove(crate::bash::store::Elem::Key(BStr::new(key)));
+			state::edit_var(&mut ex.k.root, ex.cx.store, ex.vp, &v.pm.name, Level::Dynamic, edit)?;
+			return Ok(());
+		}
+	}
+	v.pm.materialize(ex)?;
+	let mut h = match &v.pm.value {
+		PValue::Hash(h) => ZHash::from_stored(h, v.pm.attrs),
+		_ => return Ok(()),
+	};
+	h.remove(key);
+	let (items, attrs) = h.into_stored(v.pm.attrs);
+	v.pm.attrs = attrs;
+	v.pm.value = PValue::Hash(items);
+	store_param(ex, &v.pm)
 }
 
 // ---- typeset hooks --------------------------------------------------------

@@ -271,6 +271,11 @@ pub fn exec(
 			let data = EventData::CmdStart { node_kind: NodeKind::Simple };
 			k.emit_op_at(cx, vp, op.node, data, t0);
 		}
+		// zsh `execcmd_exec` starts each simple command with `doneps4`
+		// clear ([`trace_zsh`]).
+		if let Some(z) = vp.zsh.as_deref_mut() {
+			z.doneps4 = false;
+		}
 	}
 	if k.mask.bits() != 0 {
 		let tag = st(vp).tag;
@@ -280,6 +285,13 @@ pub fn exec(
 	loop {
 		let stage = st(vp).stage;
 		match stage {
+			// zsh `execsimple` under `noexec`: an assignment statement the
+			// parser left simple is not run at all, and `$?` is 0.
+			Stage::Expand if exec::zsh_noexec_simple(k, cx, vp, unit, op) => {
+				let s = st(vp);
+				s.status = 0;
+				s.stage = Stage::Finish;
+			},
 			Stage::Expand => {
 				let queued = vp.out.len();
 				if let Some(flow) = expand(k, vp, cx, unit, op, line) {
@@ -296,16 +308,45 @@ pub fn exec(
 					return flow;
 				}
 			},
-			Stage::Redirect
-				if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
-					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Noexec)
-						.unwrap_or(false) =>
-			{
+			Stage::Redirect if exec::zsh_noexec(k, cx, vp, unit) => {
 				// zsh `execcmd_exec` under `noexec` (set while running): the
-				// words were expanded, reporting errors (assignments and
-				// filename generation do nothing); nothing runs, status 0.
+				// words were expanded, reporting errors (filename generation
+				// does nothing), and nothing runs: `$?` stays (exec.c:3911),
+				// unless no command is left: an assignment statement's is its
+				// substitutions' or 0 (exec.c:3303, 3892), precommand modifiers
+				// alone give 0. Redirections alone are `$NULLCMD`'s command, or
+				// `redirection with no command` (exec.c:3262). The redirections'
+				// targets are expanded and checked, nothing is opened
+				// (exec.c:3641-3679): a failed one gives 1. An assignment
+				// statement's were applied before its assignments ([`expand`]),
+				// which [`super::redir::apply`] does not repeat.
+				let kept = vp.status;
+				if st(vp).argv.is_empty()
+					&& cmd.assigns.is_empty()
+					&& let Some(list) = cmd.redirs
+					&& let Some(flow) = null_command(k, vp, cx, unit, list, line)
+				{
+					return flow;
+				}
+				if let Some(list) = cmd.redirs {
+					let owner = super::redir::Owner::Simple { null_forks: false };
+					match super::redir::apply(k, vp, cx, unit, list, line, owner) {
+						Ok(()) => {},
+						Err(super::redir::Halt::Flow(flow)) => return flow,
+						Err(super::redir::Halt::Failed) => {
+							let s = st(vp);
+							s.status = 1;
+							s.stage = Stage::Finish;
+							continue;
+						},
+					}
+				}
 				let s = st(vp);
-				s.status = 0;
+				if !s.argv.is_empty() {
+					s.status = kept;
+				} else if cmd.assigns.is_empty() {
+					s.status = 0;
+				}
 				s.stage = Stage::Finish;
 			},
 			Stage::Redirect => {
@@ -1122,20 +1163,47 @@ fn expand(
 		s.arrayref = arrayref;
 		s.expanded = true;
 	}
-	if !st(vp).globs.is_empty() {
+	let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let (redirs, assigns) = (cmd.redirs.is_some(), !cmd.assigns.is_empty());
+	if zsh && let Err(done) = zsh_prefix_check(k, vp, cx, op, line, redirs, assigns) {
+		return done;
+	}
+	let globbed = !st(vp).globs.is_empty();
+	if globbed {
 		// Directory walks: `CmdExpanded` reads the clock after them.
 		k.clock_stale();
+		if zsh && let Some(flow) = zsh_glob_command_words(k, cx, vp, line) {
+			return Some(flow);
+		}
+		// zsh sets `$_` from the words before it generates the file names of
+		// the ones after the command word (exec.c:3406, 3611), in the shell
+		// when the child does that; once: a qualifier's code that ran since
+		// may set it again.
+		if zsh && !zsh_glob_walking(vp) {
+			zsh_last_arg(k, vp, cx);
+		}
 		let globs = std::mem::take(&mut st(vp).globs);
 		let mut argv = std::mem::take(&mut st(vp).argv);
+		let mut child_failed = false;
 		let res = if unit.mode.dialect() != crate::bash::ids::Dialect::Zsh {
 			super::glob::expand_globs(k, vp, cx, &mut argv, &globs, line)
-		} else if zsh_noglob(&argv) {
+		} else if zsh_noglob(k, cx, vp, &argv) {
 			Ok(())
 		} else {
 			// `exec`'s options and `-a NAME` are taken before filename
 			// generation.
-			let taken = zsh_exec_words(&argv) as u32;
-			if taken == 0 {
+			let taken = zsh_exec_words(cx, vp, &argv) as u32;
+			let child = taken == 0 && zsh_glob_in_child(k, cx, vp, &argv, &globs) == GlobSite::Child;
+			if child && zsh_glob_forks(k, cx, vp, op, &globs) && !exec::zsh_noexec(k, cx, vp, unit) {
+				let s = st(vp);
+				s.argv = argv;
+				s.globs = globs;
+				return Some(zsh_glob_fork(k, vp, cx, unit, line));
+			}
+			if child {
+				super::zsh::zglob::expand_globs_forked(k, vp, cx, &mut argv, &globs, line)
+					.map(|ok| child_failed = !ok)
+			} else if taken == 0 {
 				super::zsh::zglob::expand_globs(k, vp, cx, &mut argv, &globs, line)
 			} else {
 				let globs: Vec<_> = globs.iter().filter(|(i, _)| *i >= taken).cloned().collect();
@@ -1148,12 +1216,65 @@ fn expand(
 			s.globs = globs;
 			return Some(flow);
 		}
+		if child_failed {
+			// The child exited 1 before its assignments and redirections.
+			s.status = 1;
+			s.stage = Stage::Finish;
+			return None;
+		}
 	}
-	if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+	if zsh
+		&& globbed
+		&& let Err(done) = zsh_prefix_check(k, vp, cx, op, line, redirs, assigns)
+	{
+		return done;
+	}
+	if zsh && !globbed {
 		zsh_last_arg(k, vp, cx);
 	}
+	// zsh `exec` with redirections and no command (`nullexec` 1) under
+	// `noexec` and `posixbuiltins`: `addvars` runs with no `save_params`
+	// (exec.c:3884-3888), so the prefix assignments are made as an
+	// assignment statement's are.
+	if zsh
+		&& redirs
+		&& assigns
+		&& matches!(zsh_prefix_scan(k, cx, vp), PrefixEnd::Empty { exec: Some(_), .. })
+		&& exec::zsh_noexec(k, cx, vp, unit)
+		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false)
+	{
+		let s = st(vp);
+		s.argv.clear();
+		s.arrayref.clear();
+		s.exec_as = None;
+	}
 	let assign_only = st(vp).argv.is_empty();
-	if !assign_only && !cmd.assigns.is_empty() && !st(vp).scoped {
+	if zsh && assign_only && !redirs {
+		exec::zsh_stage_ran_nothing(vp);
+	}
+	// zsh under `noexec`: a command's own assignments are made only when it
+	// runs (exec.c:3997), so none is expanded; an assignment statement's
+	// come after its redirections are expanded and checked (exec.c:3641,
+	// 3888), and a failed one makes none.
+	let noexec = zsh && exec::zsh_noexec(k, cx, vp, unit);
+	if noexec
+		&& assign_only
+		&& !cmd.assigns.is_empty()
+		&& let Some(list) = cmd.redirs
+	{
+		let owner = super::redir::Owner::Simple { null_forks: false };
+		match super::redir::apply(k, vp, cx, unit, list, line, owner) {
+			Ok(()) => {},
+			Err(super::redir::Halt::Flow(flow)) => return Some(flow),
+			Err(super::redir::Halt::Failed) => {
+				let s = st(vp);
+				s.status = 1;
+				s.stage = Stage::Finish;
+				return None;
+			},
+		}
+	}
+	if !assign_only && !noexec && !cmd.assigns.is_empty() && !st(vp).scoped {
 		// The command's temporary scope: each prefix assignment enters it
 		// as it is expanded, so later ones see earlier ones (and a `PATH=`
 		// prefix steers the lookup).
@@ -1166,7 +1287,9 @@ fn expand(
 		};
 		state::push_scope(&mut k.root, cx.store, vp, scope);
 	}
-	while st(vp).values.len() < cmd.assigns.len() + st(vp).keywords.len() {
+	while !(noexec && !assign_only)
+		&& st(vp).values.len() < cmd.assigns.len() + st(vp).keywords.len()
+	{
 		let i = st(vp).values.len();
 		if assign_only
 			&& unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
@@ -1469,7 +1592,9 @@ fn expand(
 			t_ns,
 		);
 	}
-	if xtrace::on(k, cx, vp) {
+	// zsh under `noexec` traces only an assignment statement's assignments
+	// (`addvars`): no command runs to be traced.
+	if (!noexec || (assign_only && !cmd.assigns.is_empty())) && xtrace::on(k, cx, vp) {
 		if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			trace_zsh(k, vp, cx, unit, &cmd.assigns, line);
 		} else {
@@ -1697,26 +1822,71 @@ fn zsh_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 }
 
 /// zsh's `noglob` precommand modifier among the leading precommand words
-/// (`BINF_NOGLOB`): the command's words skip filename generation.
-fn zsh_noglob(argv: &[BString]) -> bool {
-	for w in argv {
+/// (`BINF_NOGLOB`): the command's words skip filename generation. As in
+/// `execcmd_exec`'s loop, an enabled function of a word's name is the
+/// command unless `builtin` or `command` went just before, and the word
+/// after `command` and its options ([`zsh_command_options`]) is the command
+/// unless `posixbuiltins`.
+fn zsh_noglob(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, argv: &[BString]) -> bool {
+	let mut functions = true;
+	let mut at = 0;
+	while let Some(w) = argv.get(at) {
+		if functions && zsh_function(k, cx, vp, w) {
+			return false;
+		}
+		functions = false;
+		at += 1;
 		match w.as_slice() {
-			b"noglob" => return true,
-			b"-" | b"nocorrect" | b"builtin" | b"command" | b"exec" => {},
+			b"noglob" if !zsh_noglob_disabled(cx, vp) => return true,
+			b"command" => {
+				if !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false)
+				{
+					return false;
+				}
+				let rest = &argv[at..];
+				let Some((drop, _)) = zsh_command_options(rest) else {
+					return false;
+				};
+				at += (0..rest.len())
+					.find(|i| !drop.contains(i))
+					.unwrap_or(rest.len());
+			},
+			b"builtin" => {},
+			b"-" | b"nocorrect" | b"exec" => functions = true,
 			_ => return false,
 		}
 	}
 	false
 }
 
+/// Whether `disable` turned the builtin `noglob` off: then it is no
+/// precommand modifier but a command word (zsh `execcmd_exec` finds
+/// modifiers in the enabled builtins, exec.c:2978).
+fn zsh_noglob_disabled(cx: &mut Cx<'_>, vp: &Vproc) -> bool {
+	matches!(
+		state::record(cx.store, vp, Key::Misc(MiscKey::DisabledBuiltins)),
+		Ok(Some(Record::Words(w))) if w.iter().any(|w| w == b"noglob")
+	)
+}
+
+/// A zsh precommand modifier that drops out of the words: `-`,
+/// `nocorrect`, and `noglob` unless disabled.
+fn zsh_dropped_modifier(cx: &mut Cx<'_>, vp: &Vproc, w: &[u8]) -> bool {
+	match w {
+		b"-" | b"nocorrect" => true,
+		b"noglob" => !zsh_noglob_disabled(cx, vp),
+		_ => false,
+	}
+}
+
 /// zsh `execcmd_exec`'s precommand loop: how many leading words are
 /// `exec` (after `-`, `nocorrect` or `noglob`) and its options, `-a NAME`
 /// included; they are not subject to filename generation. 0 for any
 /// other command.
-fn zsh_exec_words(argv: &[BString]) -> usize {
+fn zsh_exec_words(cx: &mut Cx<'_>, vp: &Vproc, argv: &[BString]) -> usize {
 	let Some(mut i) = argv
 		.iter()
-		.position(|w| !matches!(w.as_slice(), b"-" | b"nocorrect" | b"noglob"))
+		.position(|w| !zsh_dropped_modifier(cx, vp, w))
 		.filter(|&i| argv[i].as_slice() == b"exec")
 	else {
 		return 0;
@@ -1754,15 +1924,18 @@ fn zsh_path_dirs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bo
 /// zsh's precommand modifiers before the command name (`execcmd`'s
 /// `BINF_PREFIX` loop): `-` runs the command with `-` before its `argv[0]`
 /// (`BINF_DASH`); `noglob` and `nocorrect` drop out (`noglob` acted on the
-/// glob stage already). `builtin`, `command` and `exec` resolve as builtins.
+/// glob stage already), unless an enabled function has the name.
+/// `builtin`, `command` and `exec` resolve as builtins.
 #[inline(never)]
-fn zsh_precommands(vp: &mut Vproc) {
-	let s = st(vp);
-	while s.argv.len() > 1 {
-		match s.argv[0].as_slice() {
-			b"-" => s.exec_as.get_or_insert_with(Box::default).login = true,
-			b"noglob" | b"nocorrect" => {},
-			_ => break,
+fn zsh_precommands(k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
+	while current_argv(vp).len() > 1 {
+		let word = &current_argv(vp)[0];
+		if !zsh_dropped_modifier(cx, vp, word) || zsh_function(k, cx, vp, word) {
+			break;
+		}
+		let s = st(vp);
+		if s.argv[0].as_slice() == b"-" {
+			s.exec_as.get_or_insert_with(Box::default).login = true;
 		}
 		s.argv.remove(0);
 		shift_arrayref(&mut s.arrayref);
@@ -1800,6 +1973,20 @@ fn shift_arrayref(arrayref: &mut Vec<u32>) {
 	arrayref.retain_mut(|i| {
 		let keep = *i > 0;
 		*i = i.saturating_sub(1);
+		keep
+	});
+}
+
+/// `command` dropped the word at `at`: the array-reference indexes after it
+/// move down with the words.
+fn remove_word(argv: &mut Vec<BString>, arrayref: &mut Vec<u32>, at: usize) {
+	argv.remove(at);
+	let at = at as u32;
+	arrayref.retain_mut(|i| {
+		let keep = *i != at;
+		if *i > at {
+			*i -= 1;
+		}
 		keep
 	});
 }
@@ -1878,9 +2065,12 @@ fn trace(
 /// `execshfunc` or `makecline`): `PS4`, the assignments as `name=value `
 /// (an array as `name=( a b ) `); then the words, after another `PS4` for
 /// a builtin or a function (which trace themselves), on the same line for
-/// an external command. Words through `quotedzputs`, the precommand
-/// modifiers left out; a typeset-family builtin shows its assignment
-/// arguments as `name=value` and `name=( a b )`.
+/// an external command. An external's words alone have no `PS4` when an
+/// assignment was traced since the command began (zsh's `doneps4`: the
+/// code of a glob qualifier or a math function). Words through
+/// `quotedzputs`, the precommand modifiers left out; a typeset-family
+/// builtin shows its assignment arguments as `name=value` and
+/// `name=( a b )`.
 fn trace_zsh(
 	k: &mut Kernel,
 	vp: &mut Vproc,
@@ -1923,7 +2113,15 @@ fn trace_zsh(
 	let argv = s.argv.clone();
 	let compound = s.compound.clone();
 	let prefixed = !s.values.is_empty();
+	if prefixed {
+		vp.zsh_state().doneps4 = true;
+	}
 	if argv.is_empty() {
+		// No command (exec.c:3313): a newline after what `addvars` traced,
+		// with no `PS4` of its own.
+		if !prefixed {
+			out.clear();
+		}
 		out.push(b'\n');
 		xtrace::write(k, cx, vp, out);
 		return;
@@ -1933,15 +2131,19 @@ fn trace_zsh(
 	while let Some(w) = argv.get(first) {
 		let next_is_option = argv.get(first + 1).is_some_and(|n| n.starts_with(b"-"));
 		match w.as_slice() {
-			b"-" | b"noglob" | b"nocorrect" | b"builtin" => first += 1,
+			b"-" | b"nocorrect" | b"builtin" => first += 1,
+			b"noglob" if !zsh_noglob_disabled(cx, vp) => first += 1,
 			b"command" | b"exec" if !next_is_option => first += 1,
 			_ => break,
 		}
 	}
 	let words = &argv[first..];
 	let Some(name) = words.first() else {
-		out.push(b'\n');
-		xtrace::write(k, cx, vp, out);
+		// `exec` with redirections and no command (`nullexec` 1,
+		// exec.c:3893): only what `addvars` traced, with no newline.
+		if prefixed {
+			xtrace::write(k, cx, vp, out);
+		}
 		return;
 	};
 	// Assignment arguments only when the typeset word was the command
@@ -1958,12 +2160,12 @@ fn trace_zsh(
 				| b"float"
 				| b"private"
 		);
-	let callable = prefixed && {
-		IntrinsicId::from_name(name).is_some()
-			|| state::record(cx.store, vp, Key::Func(BStr::new(name))).is_ok_and(|r| r.is_some())
-	};
-	if callable {
+	let callable = IntrinsicId::from_name(name).is_some()
+		|| state::record(cx.store, vp, Key::Func(BStr::new(name))).is_ok_and(|r| r.is_some());
+	if prefixed && callable {
 		out.extend_from_slice(&xtrace::ps4(k, cx, vp, line));
+	} else if !prefixed && !callable && vp.zsh.as_deref().is_some_and(|z| z.doneps4) {
+		out.clear();
 	}
 	for (i, w) in words.iter().enumerate() {
 		if i > 0 {
@@ -2217,6 +2419,493 @@ pub(super) fn forks_for(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	false
 }
 
+/// What zsh `execcmd_exec`'s precommand loop finds in the words on top of
+/// `vp` ([`zsh_prefix_scan`]).
+enum PrefixEnd {
+	/// A command to look up as usual, or a word the loop cannot read before
+	/// filename generation.
+	Run,
+	/// `builtin NAME` where `NAME` is no enabled builtin.
+	NoSuchBuiltin(BString),
+	/// `exec` with a bad option or no word after its options: zsh's
+	/// `zerr` (exec.c:3124, 3151, 3169), status 1 and the line aborts.
+	ExecError(String),
+	/// `exec NAME` under `restricted` (exec.c:3321): `exec: NAME:
+	/// restricted`, status 1, and the line aborts, before the redirections
+	/// and the assignments are expanded.
+	Restricted(BString),
+	/// Every word is a precommand modifier; the index of the first `exec`
+	/// among them, and whether the last is `command` (with its options),
+	/// which zsh keeps in `cflags` as `BINF_COMMAND` until the next
+	/// modifier clears it.
+	Empty { exec: Option<usize>, command: bool },
+}
+
+/// zsh `execcmd_exec`'s precommand loop (exec.c:2951-3199, 3344-3366) over
+/// the words on top of `vp`, as far as the first word filename generation
+/// has yet to expand: an enabled function comes first unless `builtin` or
+/// `command` went just before; `builtin`, `command` (with its options:
+/// [`zsh_command_options`]), `exec` (with its options), `noglob` and `-`
+/// are precommand modifiers, and each clears what `builtin` or `command`
+/// set; the word after `command` and its options is [`lookup`]'s unless
+/// `posixbuiltins`, which goes on with the loop (exec.c:3195); under
+/// `posixbuiltins` `exec` runs no builtin or function. Read only, as
+/// [`forks_for`].
+#[inline(never)]
+fn zsh_prefix_scan(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> PrefixEnd {
+	let Some(e) = current_exec(vp).filter(|e| e.target.is_none() && !e.argv.is_empty()) else {
+		return PrefixEnd::Run;
+	};
+	let posixbuiltins =
+		state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false);
+	let mode = exec::mode_of(vp);
+	let argv = &e.argv;
+	let pending = |at: usize| e.globs.iter().any(|(g, _)| *g as usize == at);
+	let (mut builtin, mut command, mut exec_at) = (false, false, None);
+	let mut at = 0;
+	while let Some(word) = argv.get(at) {
+		if pending(at) {
+			return PrefixEnd::Run;
+		}
+		if (posixbuiltins && exec_at.is_some())
+			|| (!builtin && !command && zsh_function(k, cx, vp, word))
+		{
+			return zsh_exec_run(k, cx, vp, exec_at, word);
+		}
+		let id = match word.as_slice() {
+			b"-" => None,
+			b"noglob" if !zsh_noglob_disabled(cx, vp) => None,
+			_ => {
+				let rctx = ResolveCtx { has_slash: names_path(k, word), via: Via::Builtin };
+				match resolve(k, cx, vp, word, mode, rctx) {
+					Ok(Resolved::Intrinsic(
+						id @ (IntrinsicId::Builtin | IntrinsicId::Command | IntrinsicId::Exec),
+					)) => Some(id),
+					Ok(Resolved::Intrinsic(_)) => return zsh_exec_run(k, cx, vp, exec_at, word),
+					Err(_) => return PrefixEnd::Run,
+					Ok(_) if builtin => return PrefixEnd::NoSuchBuiltin(word.clone()),
+					Ok(_) => return zsh_exec_run(k, cx, vp, exec_at, word),
+				}
+			},
+		};
+		at += 1;
+		builtin = id == Some(IntrinsicId::Builtin);
+		command = id == Some(IntrinsicId::Command);
+		if command {
+			// The options are read before filename generation: a word
+			// still to expand among them is the lookup's.
+			let rest = &argv[at..];
+			let Some((drop, _)) = zsh_command_options(rest) else {
+				// `-v` or `-V`: `whence`'s.
+				return PrefixEnd::Run;
+			};
+			let Some(name) = (0..rest.len()).find(|i| !drop.contains(i)) else {
+				// Options alone: no command (exec.c:3253, 3285).
+				break;
+			};
+			if (0..name).any(|i| pending(at + i)) {
+				return PrefixEnd::Run;
+			}
+			if !posixbuiltins {
+				if pending(at + name) {
+					return PrefixEnd::Run;
+				}
+				return zsh_exec_run(k, cx, vp, exec_at, &rest[name]);
+			}
+			at += name;
+		}
+		if id == Some(IntrinsicId::Exec) {
+			exec_at.get_or_insert(at - 1);
+			// `exec`'s options (exec.c:3116-3180): `-c`, `-l`, `-a NAME` or
+			// `-aNAME`, `--`; each needs a word after it.
+			while let Some(w) = argv.get(at).filter(|w| w.len() >= 2 && w[0] == b'-') {
+				if pending(at) {
+					return PrefixEnd::Run;
+				}
+				at += 1;
+				if at >= argv.len() {
+					return PrefixEnd::ExecError("exec requires a command to execute".into());
+				}
+				if w.as_slice() == b"--" {
+					break;
+				}
+				for (n, &c) in w.iter().enumerate().skip(1) {
+					match c {
+						b'a' => {
+							if n + 1 == w.len() {
+								at += 1;
+								if at >= argv.len() {
+									let msg = "exec flag -a requires a parameter";
+									return PrefixEnd::ExecError(msg.into());
+								}
+							}
+							break;
+						},
+						b'c' | b'l' => {},
+						_ => {
+							let msg = format!("unknown exec flag -{}", char::from(c));
+							return PrefixEnd::ExecError(msg);
+						},
+					}
+				}
+			}
+		}
+	}
+	PrefixEnd::Empty { exec: exec_at, command }
+}
+
+/// The command word `word` the precommand loop ends at: under `restricted`
+/// one that `exec` runs is refused there (exec.c:3321), else it runs.
+fn zsh_exec_run(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	exec_at: Option<usize>,
+	word: &BString,
+) -> PrefixEnd {
+	if exec_at.is_some()
+		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false)
+	{
+		return PrefixEnd::Restricted(word.clone());
+	}
+	PrefixEnd::Run
+}
+
+/// [`zsh_prefix_scan`] for [`expand`], before filename generation and again
+/// after it (zsh generates the command word's file names before it looks it
+/// up), in both cases before the redirections and the prefix assignments:
+/// `builtin NAME` with no builtin `NAME` is `no such builtin`, status 1;
+/// a bad `exec` option is an error ([`PrefixEnd::ExecError`]); words that
+/// are all precommand modifiers are no command: with redirections
+/// `redirection with no command`, an error (zsh tests `BINF_PREFIX` before
+/// `$NULLCMD`), unless there are prefix assignments, which make it a null
+/// command, or `exec`, which takes the redirections itself (the modifiers
+/// after it name no command); else, after `command`, nothing runs and
+/// status 0 with no prefix assignment made (exec.c:3285); else nothing
+/// runs, as for an empty command (the prefix assignments stay). `Err`
+/// holds what [`expand`] returns.
+#[inline(never)]
+fn zsh_prefix_check(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	op: Op,
+	line: u32,
+	redirs: bool,
+	assigns: bool,
+) -> Result<(), Option<Flow>> {
+	match zsh_prefix_scan(k, cx, vp) {
+		PrefixEnd::Run => Ok(()),
+		PrefixEnd::NoSuchBuiltin(name) => {
+			no_such_builtin(k, vp, cx, op, name);
+			exec::zsh_stage_ran_nothing(vp);
+			Err(None)
+		},
+		PrefixEnd::ExecError(msg) => {
+			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
+			Err(Some(Flow::Discard(1)))
+		},
+		PrefixEnd::Restricted(name) => {
+			let msg = format!("{}: restricted", bstr::BStr::new(&name)).into();
+			k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));
+			Err(Some(Flow::Discard(1)))
+		},
+		PrefixEnd::Empty { exec: Some(at), .. } if redirs => {
+			let s = st(vp);
+			s.argv.truncate(at + 1);
+			s.arrayref.retain(|&i| i as usize <= at);
+			Ok(())
+		},
+		PrefixEnd::Empty { .. } if redirs && !assigns => {
+			k.diag(cx, vp, line, Diag::Usage { msg: "redirection with no command".into() });
+			Err(Some(Flow::Discard(1)))
+		},
+		PrefixEnd::Empty { command: true, .. } if !redirs => {
+			exec::zsh_stage_ran_nothing(vp);
+			let s = st(vp);
+			s.status = 0;
+			s.stage = Stage::Finish;
+			Err(None)
+		},
+		PrefixEnd::Empty { .. } => {
+			let s = st(vp);
+			s.argv.clear();
+			s.arrayref.clear();
+			s.exec_as = None;
+			Ok(())
+		},
+	}
+}
+
+/// zsh `execcmd_exec` reading the options of `command` (exec.c:3012-3097)
+/// in `rest`, the words after it: a run of clusters of `p`, `v` and `V`
+/// with a `v` or `V` is `whence`'s (`None`: the `command` builtin runs);
+/// else the indexes of the words dropped before the name (the last cluster
+/// with a `p`, and a `--` that ended the run) and whether a `p` came. The
+/// run ends at `-` alone, at `--`, at a word without a leading `-`, or at a
+/// cluster with another letter, which cancels it: `command -x ls` runs `-x`.
+fn zsh_command_options(rest: &[BString]) -> Option<(Vec<usize>, bool)> {
+	let (mut p_at, mut whence, mut at) = (None, false, 0);
+	while let Some(w) = rest.get(at) {
+		if w.len() < 2 || w[0] != b'-' || w.as_slice() == b"--" {
+			break;
+		}
+		if !w[1..].iter().all(|c| matches!(c, b'p' | b'v' | b'V')) {
+			(p_at, whence) = (None, false);
+			break;
+		}
+		if w[1..].contains(&b'p') {
+			p_at = Some(at);
+		}
+		whence |= w[1..].iter().any(|c| matches!(c, b'v' | b'V'));
+		at += 1;
+	}
+	if whence {
+		return None;
+	}
+	let mut drop: Vec<usize> = p_at.into_iter().collect();
+	if rest.get(at).is_some_and(|w| w.as_slice() == b"--") {
+		drop.push(at);
+	}
+	Some((drop, p_at.is_some()))
+}
+
+/// Where zsh generates the file names of a command's words
+/// ([`zsh_glob_in_child`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobSite {
+	/// In the shell.
+	Shell,
+	/// In the child forked for an external command.
+	Child,
+	/// The command word at this index first, in the shell.
+	Word(usize),
+}
+
+/// zsh `execcmd_exec` forks for an external command before it generates
+/// file names (exec.c:3570, 3611), so an error there is the child's: it
+/// prints it and exits 1, and the shell goes on. Whether the words `argv`
+/// (the ones in `globs` not generated yet) name such a command as the
+/// precommand loop reads them: a word no enabled function (after `builtin`
+/// or `command` none is looked for) and no builtin names, reached through
+/// `-`, `noglob`, `nocorrect`, `builtin`, or `command` and its options
+/// (whatever follows it is external unless `posixbuiltins`). Not `exec`'s
+/// command (no fork). A command word filename generation has yet to
+/// expand is [`GlobSite::Word`]: the shell does that one first
+/// (exec.c:3237), then asks again.
+fn zsh_glob_in_child(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	argv: &[BString],
+	globs: &[(u32, BString)],
+) -> GlobSite {
+	let posixbuiltins =
+		state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false);
+	let mode = exec::mode_of(vp);
+	let (mut builtin, mut command) = (false, false);
+	let mut at = 0;
+	while let Some(word) = argv.get(at) {
+		if globs.iter().any(|(g, _)| *g as usize == at) {
+			return GlobSite::Word(at);
+		}
+		if command && !posixbuiltins {
+			return GlobSite::Child;
+		}
+		if !builtin && !command && zsh_function(k, cx, vp, word) {
+			return GlobSite::Shell;
+		}
+		if zsh_dropped_modifier(cx, vp, word) {
+			(builtin, command) = (false, false);
+			at += 1;
+			continue;
+		}
+		let rctx = ResolveCtx { has_slash: names_path(k, word), via: Via::Plain };
+		match resolve(k, cx, vp, word, mode, rctx) {
+			Ok(Resolved::Intrinsic(IntrinsicId::Builtin)) => (builtin, command) = (true, false),
+			Ok(Resolved::Intrinsic(IntrinsicId::Command)) => {
+				let Some((drop, _)) = zsh_command_options(&argv[at + 1..]) else {
+					return GlobSite::Shell;
+				};
+				// The name: the first word the options leave.
+				let Some(name) = (0..argv.len() - at - 1).find(|i| !drop.contains(i)) else {
+					return GlobSite::Shell;
+				};
+				at += name;
+				(builtin, command) = (false, true);
+			},
+			Ok(Resolved::Intrinsic(_)) | Err(_) => return GlobSite::Shell,
+			Ok(_) if builtin => return GlobSite::Shell,
+			Ok(_) => return GlobSite::Child,
+		}
+		at += 1;
+	}
+	GlobSite::Shell
+}
+
+/// zsh `execcmd_exec` generates the command word in the shell before it
+/// decides whether to fork (exec.c:3237), as often as the precommand loop
+/// reaches a word still to generate ([`GlobSite::Word`]): an error there is
+/// the shell's. Each step's words are kept in the command's state, so a
+/// park repeats only the step it parked in. `Some` ends the op for now.
+fn zsh_glob_command_words(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	line: u32,
+) -> Option<Flow> {
+	loop {
+		let globs = std::mem::take(&mut st(vp).globs);
+		let mut argv = std::mem::take(&mut st(vp).argv);
+		let site = if globs.is_empty()
+			|| zsh_exec_words(cx, vp, &argv) != 0
+			|| zsh_noglob(k, cx, vp, &argv)
+		{
+			GlobSite::Shell
+		} else {
+			zsh_glob_in_child(k, cx, vp, &argv, &globs)
+		};
+		let GlobSite::Word(at) = site else {
+			let s = st(vp);
+			s.argv = argv;
+			s.globs = globs;
+			return None;
+		};
+		let head: Vec<_> = globs
+			.iter()
+			.filter(|(i, _)| *i as usize == at)
+			.cloned()
+			.collect();
+		let before = argv.len();
+		let res = super::zsh::zglob::expand_globs(k, vp, cx, &mut argv, &head, line);
+		let after = argv.len();
+		let s = st(vp);
+		s.argv = argv;
+		if let Err(flow) = res {
+			s.globs = globs;
+			return Some(flow);
+		}
+		// The words after it moved by what it became.
+		s.globs = globs
+			.into_iter()
+			.filter(|(i, _)| *i as usize != at)
+			.map(|(i, g)| {
+				let i = i as usize;
+				let i = if i > at {
+					(i + after).saturating_sub(before)
+				} else {
+					i
+				};
+				(u32::try_from(i).unwrap_or(u32::MAX), g)
+			})
+			.collect();
+	}
+}
+
+/// Whether filename generation of the command on top of `vp` is under way:
+/// a park or a qualifier's code came back to it.
+fn zsh_glob_walking(vp: &mut Vproc) -> bool {
+	scratch(vp)
+		.io
+		.as_ref()
+		.and_then(|io| io.zsh.as_ref())
+		.is_some_and(|z| z.zglob.is_some())
+}
+
+/// Whether the external command on top of `vp`, whose words filename
+/// generation has yet to expand ([`GlobSite::Child`]), goes on in a child
+/// forked now ([`zsh_glob_fork`]): a word may run shell code
+/// ([`super::zsh::zglob::may_run_code`]), and `vp` is not already the
+/// process that runs it (that child, a fork made for it alone, or the
+/// shell when zsh runs the command in place of itself with no fork, its
+/// fake `exec`: [`super::killed::in_place`], exec.c:3570-3573).
+fn zsh_glob_forks(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	op: Op,
+	globs: &[(u32, BString)],
+) -> bool {
+	st(vp).control.is_none()
+		&& !(vp.frames.len() == 1 && vp.fork().at_entry())
+		&& globs
+			.iter()
+			.any(|(_, pattern)| super::zsh::zglob::may_run_code(pattern))
+		&& !super::killed::in_place(k, cx, vp, op)
+}
+
+/// zsh `execcmd_exec` forks for an external before it generates file
+/// names (exec.c:3570-3613): a glob qualifier's shell code runs in that
+/// child, so what it sets, a `cd` or an `exit` stays there. The command on
+/// top of `vp` goes on in a child that starts at its op with its state (the
+/// words expanded, file names still to generate) and runs it as `exec`
+/// does ([`Transfer::Exec`]): file names, prefix assignments,
+/// redirections, the program, then it exits with the command's status.
+/// The shell waits for it and takes that status.
+#[cold]
+#[inline(never)]
+fn zsh_glob_fork(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Arc<Unit>,
+	line: u32,
+) -> Flow {
+	if let Some(flow) = exec::fork_failed(k, vp, cx, 1, line) {
+		return flow;
+	}
+	let entry = vp.frames.last().map_or(0, |f| f.pc);
+	let mut state = Box::new(st(vp).clone());
+	state.control = Some(Transfer::Exec);
+	// What the shell queued is the shell's to write.
+	state.writes.clear();
+	let mut child = vp.child(k, cx.store, Arc::clone(unit), entry, vp.fds.clone());
+	state.tag.vpid = child.vpid;
+	child.outer_loops = exec::fork_loops(vp, true);
+	exec::zsh_subshell_traps(k, cx, &mut child, false);
+	if let Some(f) = child.frames.last_mut() {
+		let mut sc = Box::<Scratch>::default();
+		sc.exec = Some(state);
+		f.scratch = Some(sc);
+	}
+	let vpid = child.vpid;
+	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
+	k.spawned.push(Box::new(child));
+	let s = st(vp);
+	s.wait_for = vec![vpid];
+	s.waiting = Some(Awaited::Jobs { force: true });
+	s.stage = Stage::Await;
+	Flow::Block(WaitKey::Proc(vpid))
+}
+
+/// Whether `name` is a function zsh's `shfunctab` finds for a command word:
+/// defined and not turned off by `disable -f` (a host command that comes
+/// before functions aside).
+fn zsh_function(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bool {
+	(names_path(k, name) || !cx.host.preempts_functions(BStr::new(name)))
+		&& matches!(
+			state::record(cx.store, vp, Key::Func(BStr::new(name))),
+			Ok(Some(Record::Func { .. }))
+		)
+		&& !zsh_disabled(cx.store, vp, name)
+}
+
+/// zsh `execcmd_exec`'s `no such builtin: NAME` (status 1) for the word
+/// after `builtin`; bash's `builtin` names itself: `NAME: not a shell
+/// builtin`.
+fn no_such_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, name: BString) {
+	let line = line_of(vp, op.node);
+	let d = if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		Diag::Warning { msg: format!("no such builtin: {}", bstr::BStr::new(&name)).into() }
+	} else {
+		Diag::NotABuiltin { name }.by("builtin")
+	};
+	k.diag(cx, vp, line, d);
+	let s = st(vp);
+	s.status = 1;
+	s.stage = Stage::Finish;
+}
+
 /// Resolve the command name: `command`/`builtin` prefixes, functions,
 /// the host's table, then a PATH search through the pollable `Fs`.
 fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool) -> Option<Flow> {
@@ -2227,7 +2916,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 	if st(vp).target.is_none() {
 		let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		if zsh {
-			zsh_precommands(vp);
+			zsh_precommands(k, cx, vp);
 			zsh_autoresume(k, cx, vp);
 		}
 		// zsh `command NAME` runs an external (zsh `BINF_COMMAND`) unless
@@ -2243,6 +2932,25 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			.any(|bang| bang.vproc == vp.vpid && bang.stage == BangStage::SimpleJob);
 		let mut prefix = Prefix::None;
 		let target = loop {
+			// zsh: `noglob` and `-` after `builtin`, or after `command` under
+			// `posixbuiltins`, are precommand modifiers again, and clear what
+			// `builtin` or `command` set (exec.c:2984).
+			if zsh
+				&& (via == Via::Builtin
+					|| (matches!(via, Via::Command | Via::CommandP) && !external_only))
+				&& current_argv(vp).len() > 1
+				&& (current_argv(vp)[0].as_slice() == b"-"
+					|| (current_argv(vp)[0].as_slice() == b"noglob" && !zsh_noglob_disabled(cx, vp)))
+			{
+				let s = st(vp);
+				if s.argv[0].as_slice() == b"-" {
+					s.exec_as.get_or_insert_with(Box::default).login = true;
+				}
+				s.argv.remove(0);
+				shift_arrayref(&mut s.arrayref);
+				via = Via::Plain;
+				continue;
+			}
 			// Borrowed (the resolution only reads `vp`): no copy of the
 			// name per command.
 			let name = &current_argv(vp)[0];
@@ -2313,15 +3021,27 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			}
 			let detached = vp.lineage.detached;
 			let ExecState { argv, arrayref, exec_as, .. } = st(vp);
+			// The words `command` drops before the name it runs, and whether
+			// `-p` was one: zsh reads the options itself
+			// ([`zsh_command_options`]); bash's `command` drops `-p`s and
+			// `--`s. `None`: `command` runs as itself.
+			let mut command_run: Option<(Vec<usize>, bool)> = match resolved {
+				Resolved::Intrinsic(IntrinsicId::Command) if zsh => zsh_command_options(&argv[1..])
+					.filter(|(drop, _)| drop.len() + 1 < argv.len())
+					.map(|(drop, p)| (drop.into_iter().map(|i| i + 1).collect(), p)),
+				Resolved::Intrinsic(IntrinsicId::Command) => {
+					command_names(argv).map(|(at, p)| ((1..at).collect(), p))
+				},
+				_ => None,
+			};
 			match resolved {
-				Resolved::Intrinsic(IntrinsicId::Command) if command_names(argv).is_some() => {
-					argv.remove(0);
-					shift_arrayref(arrayref);
-					while argv.len() > 1 && matches!(argv[0].as_slice(), b"-p" | b"--") {
-						std_path |= argv[0].as_slice() == b"-p";
-						argv.remove(0);
-						shift_arrayref(arrayref);
+				Resolved::Intrinsic(IntrinsicId::Command) if command_run.is_some() => {
+					let (drop, p) = command_run.take().unwrap_or_default();
+					for &at in drop.iter().rev() {
+						remove_word(argv, arrayref, at);
 					}
+					remove_word(argv, arrayref, 0);
+					std_path |= p;
 					external_only = zsh
 						&& !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins)
 							.unwrap_or(false);
@@ -2337,10 +3057,16 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				Resolved::Intrinsic(IntrinsicId::Builtin) if argv.len() > 1 => {
 					argv.remove(0);
 					shift_arrayref(arrayref);
-					if argv[0].as_slice() == b"--" && argv.len() > 1 {
+					// zsh's `builtin` is a precommand modifier that reads no
+					// options: `builtin -- echo` names the builtin `--`.
+					if !zsh && argv[0].as_slice() == b"--" && argv.len() > 1 {
 						argv.remove(0);
 						shift_arrayref(arrayref);
-					} else if argv[0].len() > 1 && argv[0][0] == b'-' && argv[0].as_slice() != b"--" {
+					} else if !zsh
+						&& argv[0].len() > 1
+						&& argv[0][0] == b'-'
+						&& argv[0].as_slice() != b"--"
+					{
 						// `builtin` takes no options.
 						let msg = format!("-{}: invalid option", argv[0][1] as char).into();
 						let line = line_of(vp, op.node);
@@ -2361,11 +3087,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				},
 				_ if via == Via::Builtin && !matches!(resolved, Resolved::Intrinsic(_)) => {
 					let name = argv[0].clone();
-					let line = line_of(vp, op.node);
-					k.diag(cx, vp, line, Diag::NotABuiltin { name }.by("builtin"));
-					let s = st(vp);
-					s.status = 1;
-					s.stage = Stage::Finish;
+					no_such_builtin(k, vp, cx, op, name);
 					return None;
 				},
 				Resolved::NotFound if has_slash => {
@@ -2795,12 +3517,30 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				exec_failed(k, cx, vp);
 				return None;
 			}
-			let (msg, status) = if dir {
-				(format!("{name}: cannot execute: Is a directory"), 126)
+			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+			if zsh {
+				// zsh `execute` (exec.c:828): `exec` looks its name up on
+				// `PATH` as any command does. `command_not_found_handler`
+				// runs with its words and the shell exits with its status
+				// (`commandnotfound`, then `_realexit`); without one it is
+				// reported so.
+				exec_failed(k, cx, vp);
+				if let Some(flow) = not_found_hook(k, vp, cx, line) {
+					return Some(flow);
+				}
+				k.diag(cx, vp, line, Diag::CommandNotFound { name });
+				let s = st(vp);
+				s.status = 127;
+				s.stage = Stage::Output;
+				return None;
+			}
+			let (d, status) = if dir {
+				let msg = format!("{name}: cannot execute: Is a directory").into();
+				(Diag::Usage { msg }.by("exec"), 126)
 			} else {
-				(format!("{name}: not found"), 127)
+				(Diag::Usage { msg: format!("{name}: not found").into() }.by("exec"), 127)
 			};
-			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() }.by("exec"));
+			k.diag(cx, vp, line, d);
 			let s = st(vp);
 			s.status = status;
 			s.stage = Stage::Output;
@@ -3493,20 +4233,34 @@ fn zsh_prefix_ids(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) ->
 /// zsh `addvars` (`ADDVAR_RESTRICT`) and `execute`: under `restricted` an
 /// external command neither gets a restricted parameter in its environment
 /// nor runs when named by a path. `true`: refused (reported, status 1).
-/// Out of line: zsh only, off the bash dispatch path.
+/// A prefix assignment is restricted by the binding its temporary scope
+/// (the innermost) hides. Out of line: zsh only, off the bash dispatch
+/// path.
 #[inline(never)]
 fn zsh_restricted_external(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> bool {
 	if !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false) {
 		return false;
 	}
+	let below = st(vp)
+		.scoped
+		.then(|| state::scope_count(&k.root, vp).saturating_sub(1));
+	let names: Vec<BString> = st(vp).assigns.iter().map(|(n, _)| n.clone()).collect();
+	let mut what = None;
+	for n in names {
+		match super::zsh::params::restricted_binding(&k.root, cx.store, vp, &n, below) {
+			Ok(true) => {
+				what = Some(n);
+				break;
+			},
+			Ok(false) => {},
+			Err(err) => {
+				k.root.fail(err);
+				return false;
+			},
+		}
+	}
 	let s = st(vp);
-	let what = s
-		.assigns
-		.iter()
-		.map(|(n, _)| n)
-		.find(|n| super::zsh::params::is_restricted(n))
-		.or_else(|| Some(&s.argv[0]).filter(|a| a.contains(&b'/')))
-		.cloned();
+	let what = what.or_else(|| Some(s.argv[0].clone()).filter(|a| a.contains(&b'/')));
 	let Some(what) = what else {
 		return false;
 	};
@@ -4470,6 +5224,15 @@ pub fn call_anon(
 		}
 		return Flow::Next;
 	}
+	// zsh `noexec`: the function is not called; `$?` is 0 unless arguments
+	// made the parser call it complex, which leaves it alone
+	// ([`exec::zsh_noexec`]).
+	if exec::zsh_noexec(k, cx, vp, unit) {
+		if unit.lists[op.b as usize].is_empty() {
+			vp.status = 0;
+		}
+		return Flow::Next;
+	}
 	let words = &unit.lists[op.b as usize];
 	let record = words.iter().any(|&w| unit.words[w as usize].parks);
 	let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
@@ -5071,13 +5834,12 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 	};
 	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	if zsh && state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false) {
+		// `zerrnam` (exec.c:3322) sets `errflag`: the rest of the command
+		// line does not run.
 		let msg = format!("{name}: restricted").into();
 		k.diag(cx, vp, line, Diag::Usage { msg }.by("exec"));
-		let s = st(vp);
-		s.argv = argv;
-		s.status = 1;
-		s.stage = Stage::Output;
-		return None;
+		st(vp).argv = argv;
+		return Some(Flow::Discard(1));
 	}
 	let target = if zsh
 		&& !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins).unwrap_or(false)
@@ -6084,11 +6846,16 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	let e = st(vp);
 	let (status, t0, control) = (e.status, e.t0, e.control);
 	let notice = e.notice.take();
+	let waited = e.sub_status.is_some();
 	let in_shell = matches!(e.target, Some(Target::Function(_) | Target::Intrinsic(_)));
 	let external = matches!(
 		e.target,
 		Some(Target::External(_) | Target::Interp(_) | Target::Script(_) | Target::Refused { .. })
 	);
+	// A command substitution ran in it: zsh waited for its child.
+	if waited && vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		exec::zsh_stage_waited(vp);
+	}
 	// bash's `return` jumps out before its status reaches `$?` or
 	// `PIPESTATUS` (it sets only `return_catch_value`): the function's or
 	// `.` file's RETURN trap sees them as they were ([`Flow::Return`]).
@@ -6168,8 +6935,12 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		Some(Transfer::Exec) => {
 			// The program replaced the shell (or `exec` failed and the shell
 			// exits, `exit_shell` with no jump): bash's `time` around it
-			// never reports.
+			// never reports. zsh leaves by `_exit` or `realexit` whatever ran
+			// (exec.c:829, 4186): no `EXIT` trap.
 			exec::drop_times(vp);
+			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+				exec::spend_exit_trap(vp);
+			}
 			Flow::Exit(status, exec::Jump::Direct)
 		},
 	}
@@ -6450,7 +7221,11 @@ fn not_found_hook(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) ->
 			return Some(Flow::Discard(1));
 		},
 	}
-	let mut text = BString::from(hook);
+	// Quoted: the shell calls the function itself, so no alias of its
+	// name applies (zsh `commandnotfound`, exec.c:619).
+	let mut text = BString::from(b"'".as_slice());
+	text.extend_from_slice(hook);
+	text.push(b'\'');
 	for word in &st(vp).argv {
 		text.extend_from_slice(b" '");
 		for &c in word.iter() {

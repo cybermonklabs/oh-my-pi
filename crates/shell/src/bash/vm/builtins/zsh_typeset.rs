@@ -522,6 +522,10 @@ enum Single {
 	Fail,
 	/// `zerr`/`zerrnam`: reported, the command line is abandoned.
 	Abort,
+	/// `zerrnam` where zsh's `typeset_single` still returns the parameter
+	/// (`NAME: restricted`): reported, the command line is abandoned, the
+	/// status stays.
+	AbortKept,
 }
 
 /// The builtin's state shared by every [`typeset_single`] call.
@@ -542,6 +546,23 @@ struct Ts<'o> {
 fn zerrnam(ctx: &mut Ctx<'_, '_>, msg: String) -> Single {
 	ctx.usage(msg);
 	Single::Abort
+}
+
+/// zsh `(pm->node.flags & PM_RESTRICTED) && isset(RESTRICTED)` for the
+/// parameter `pname` names.
+fn is_restricted(ctx: &mut Ctx<'_, '_>, pname: &[u8]) -> Result<bool, Need> {
+	Ok(isset(ctx, ZshOpt::Restricted)?
+		&& matches!(zx(ctx, |ex| params::is_restricted(ex, pname))?, Ok(true)))
+}
+
+/// zsh `typeset_single`'s check of a restricted parameter
+/// ([`is_restricted`]): `NAME: restricted`.
+fn restricted(ctx: &mut Ctx<'_, '_>, pname: &[u8]) -> Result<Option<Single>, Need> {
+	if !is_restricted(ctx, pname)? {
+		return Ok(None);
+	}
+	ctx.usage(format!("{}: restricted", pname.as_bstr()));
+	Ok(Some(Single::AbortKept))
 }
 
 /// `typeset_setwidth`: the width argument of `-L`/`-R`/`-Z`; `Err` after
@@ -730,6 +751,10 @@ fn typeset_single(
 			));
 		}
 	}
+	// zsh `newspecial`: the special's restriction holds for a new local.
+	if newspecial && let Some(r) = restricted(ctx, pname)? {
+		return Ok(r);
+	}
 	// zsh `newspecial` of a computed read-only special (`local PPID`, an
 	// un-hidden module special) or `typeset +h` of a module's `PM_HIDE`
 	// one: the local copy is the special itself here (no stored variable
@@ -835,6 +860,9 @@ fn typeset_single(
 				ctx.out(&out);
 			}
 			return Ok(Single::Ok);
+		}
+		if let Some(r) = restricted(ctx, pname)? {
+			return Ok(r);
 		}
 		let mut flags = pmf | (on & !PM_READONLY);
 		if usepm == 2 {
@@ -1210,10 +1238,17 @@ pub fn typeset(
 				.filter(|p| p.flags.bits() & PM_UNSET == 0 && pat.matches(&p.name))
 			{
 				let pname = p.name.clone();
+				// zsh: `typeset -m` passes over a restricted parameter.
+				if is_restricted(ctx, &pname)? {
+					continue;
+				}
 				match typeset_single(ctx, &ts, &pname, Some(p), asg, ts.on, ts.off)? {
 					Single::Ok => {},
 					Single::Fail => returnval = 1,
 					Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
+					Single::AbortKept => {
+						return Ok(Outcome { status: returnval, control: Control::DiscardAll });
+					},
 				}
 			}
 		}
@@ -1245,6 +1280,9 @@ pub fn typeset(
 			Single::Ok => {},
 			Single::Fail => returnval = 1,
 			Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
+			Single::AbortKept => {
+				return Ok(Outcome { status: returnval, control: Control::DiscardAll });
+			},
 		}
 	}
 	done(returnval)

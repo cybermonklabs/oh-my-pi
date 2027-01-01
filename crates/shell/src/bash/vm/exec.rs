@@ -927,7 +927,7 @@ pub(super) fn spend_exit_trap(vp: &mut Vproc) {
 
 /// zsh's traps in a new subshell `child` of a zsh shell
 /// ([`builtins::trap::zsh_enter_subshell`]): `keep` for a pipeline stage.
-fn zsh_subshell_traps(k: &mut Kernel, cx: &mut Cx<'_>, child: &mut Vproc, keep: bool) {
+pub(super) fn zsh_subshell_traps(k: &mut Kernel, cx: &mut Cx<'_>, child: &mut Vproc, keep: bool) {
 	if child.mode.dialect() == Dialect::Zsh
 		&& let Err(err) = builtins::trap::zsh_enter_subshell(&mut k.root, cx.store, child, keep)
 	{
@@ -1643,8 +1643,11 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	// The zsh root shell, whose history is saved as its input ends.
 	let zsh_root = vp.mode.dialect() == Dialect::Zsh && vp.parent.is_none();
 	// `set -n`: a non-interactive shell reads its commands (reporting syntax
-	// errors) without running them.
-	let noexec = state::option(&mut k.root, cx.store, vp, OptId::Noexec).unwrap_or(false)
+	// errors) without running them. zsh's `loop` runs each event it reads
+	// (init.c:212), and `execcmd_exec` skips what `noexec` skips
+	// ([`zsh_noexec`]): words are still expanded and looked up.
+	let noexec = vp.mode.dialect() != Dialect::Zsh
+		&& state::option(&mut k.root, cx.store, vp, OptId::Noexec).unwrap_or(false)
 		&& !matches!(
 			state::record(cx.store, vp, Key::Misc(MiscKey::Interactive)),
 			Ok(Some(Record::Misc(v))) if v.as_slice() == b"1"
@@ -4431,6 +4434,10 @@ fn control_flow(
 			Some(Flow::Next)
 		},
 		Opcode::Enter if !k.mask.any_op(op.ev) => {
+			// zsh `noexec`: not entered ([`zsh_noexec_skip`]).
+			if zsh_noexec(k, cx, vp, unit) {
+				return None;
+			}
 			// `[[ ]]` and `(( ))` start a command: `BASH_COMMAND` and the
 			// DEBUG trap point.
 			let starts = starts_command(unit, op);
@@ -4454,6 +4461,155 @@ fn control_flow(
 		},
 		_ => None,
 	}
+}
+
+/// zsh with `noexec` turned on while it runs (`setopt noexec`): a simple
+/// command is expanded and looked up but not run (`execcmd_exec`,
+/// exec.c:3911), and a compound command is not entered.
+pub(super) fn zsh_noexec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit) -> bool {
+	unit.mode.dialect() == Dialect::Zsh
+		&& state::option(&mut k.root, cx.store, vp, OptId::Noexec).unwrap_or(false)
+}
+
+/// zsh `execsimple` under `noexec` (exec.c:1246): an assignment statement
+/// the parser left simple (no redirection, no array value and no process
+/// substitution in a value: parse.c:1844-1886; no pipeline, `&` or `!`
+/// around it) is not run at all: nothing is expanded or assigned, and `$?`
+/// is 0.
+pub(super) fn zsh_noexec_simple(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	unit: &Unit,
+	op: Op,
+) -> bool {
+	use crate::bash::syntax::zsh::tok::{EQUALS, INANG, INPAR, OUTANGPROC};
+	if unit.mode.dialect() != Dialect::Zsh {
+		return false;
+	}
+	let Some(cmd) = unit.cmds.get(op.a as usize) else {
+		return false;
+	};
+	if cmd.assigns.is_empty()
+		|| cmd.redirs.is_some()
+		|| unit
+			.lists
+			.get(cmd.words as usize)
+			.is_some_and(|w| !w.is_empty())
+	{
+		return false;
+	}
+	let procsubst = |w: u32| {
+		unit.words.get(w as usize).is_some_and(|word| {
+			word.parts.iter().any(|p| {
+				matches!(p, ir::Part::Zsh(t)
+					if t.windows(2).any(|c| matches!(c, [INANG | OUTANGPROC | EQUALS, INPAR])))
+			})
+		})
+	};
+	if cmd.assigns.iter().any(|a| match a.value {
+		ir::AssignVal::Scalar(w) => procsubst(w),
+		ir::AssignVal::Array(_) => true,
+	}) {
+		return false;
+	}
+	// A pipeline's stage, forked or the last one the shell runs itself
+	// (`execpline2` reaches `execcmd_exec`, exec.c:1958).
+	if (vp.frames.len() == 1 && vp.fork().at_entry())
+		|| matches!(top_frame(vp).kind, FrameKind::Stage)
+	{
+		return false;
+	}
+	let at = top_frame(vp).pc as usize;
+	if unit.ops.get(at + 1).is_some_and(|o| o.code == Opcode::Not) {
+		return false;
+	}
+	zsh_noexec(k, cx, vp, unit)
+}
+
+/// zsh under `noexec` at the op `at` that starts a compound command, a
+/// `time` pipeline or a compound command's redirections, and that op `end`
+/// closes: none of it runs, and `$?` is what zsh's parser decided. A
+/// command the parser marked complex (`cmplx`: it holds a command word, a
+/// redirection, a pipeline, `&&` or `||`, `!`, `time`, a subshell,
+/// `select` or an anonymous function with arguments, or it is a stage of
+/// a pipeline) runs through `execpline`, whose `execcmd_exec` leaves `$?`
+/// alone; any other through `execsimple`, which sets 0 (exec.c:1246).
+fn zsh_noexec_skip(vp: &mut Vproc, unit: &Unit, at: usize, end: usize, complex: bool) -> Flow {
+	let ops = &unit.ops;
+	let complex = complex
+		|| (vp.frames.len() == 1 && vp.fork().at_entry())
+		|| matches!(top_frame(vp).kind, FrameKind::Stage)
+		|| ops.get(end + 1).is_some_and(|op| op.code == Opcode::Not)
+		|| ops
+			.get(at + 1..end)
+			.unwrap_or_default()
+			.iter()
+			.any(|op| match op.code {
+				// An array assignment is complex too: its elements may hold
+				// process substitutions (parse.c:1882).
+				Opcode::Exec => unit.cmds.get(op.a as usize).is_some_and(|cmd| {
+					cmd.redirs.is_some()
+						|| cmd
+							.assigns
+							.iter()
+							.any(|a| matches!(a.value, crate::bash::ir::AssignVal::Array(_)))
+						|| unit
+							.lists
+							.get(cmd.words as usize)
+							.is_some_and(|w| !w.is_empty())
+				}),
+				Opcode::Redir | Opcode::Spawn | Opcode::Not | Opcode::TimeStart => true,
+				Opcode::BrOk | Opcode::BrFail => unit
+					.nodes
+					.get(op.node as usize)
+					.is_some_and(|n| n.kind == NodeKind::AndOr),
+				Opcode::ForIn => op.flags & Op::SELECT != 0,
+				Opcode::CallAnon => unit.lists.get(op.b as usize).is_some_and(|w| !w.is_empty()),
+				_ => false,
+			});
+	if !complex {
+		vp.status = 0;
+	}
+	Flow::Jump(end as u32 + 1)
+}
+
+/// [`zsh_noexec_skip`] from the op `at` to the first op after it with
+/// code `close` and `at`'s syntax node; the next op when there is none.
+fn zsh_noexec_skip_to(
+	vp: &mut Vproc,
+	unit: &Unit,
+	at: usize,
+	close: Opcode,
+	complex: bool,
+) -> Flow {
+	let node = unit.ops[at].node;
+	match unit.ops[at + 1..]
+		.iter()
+		.position(|o| o.code == close && o.node == node)
+	{
+		Some(n) => zsh_noexec_skip(vp, unit, at, at + 1 + n, complex),
+		None => Flow::Next,
+	}
+}
+
+/// Whether the function body `body` has redirections of its own (`f() {
+/// … } >out`): its first op applies them ([`Opcode::Redir`]). A body still
+/// to lower is lowered for the look.
+fn func_redirects(body: &Unit) -> bool {
+	let lowered;
+	let body = if body.deferred.is_some() {
+		match crate::bash::ir::materialize(body, false) {
+			Some(b) => {
+				lowered = b;
+				&lowered
+			},
+			None => return false,
+		}
+	} else {
+		body
+	};
+	body.ops.first().is_some_and(|op| op.code == Opcode::Redir)
 }
 
 /// `LoopEnter`: a `while`/`until` loop's record.
@@ -4659,6 +4815,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			vp.status = op.a as i32;
 			Flow::Next
 		},
+		Opcode::Enter if zsh_noexec(k, cx, vp, unit) => {
+			let at = top_frame(vp).pc as usize;
+			zsh_noexec_skip_to(vp, unit, at, Opcode::Leave, false)
+		},
 		Opcode::Enter => {
 			let on = k.mask.any_op(op.ev);
 			// The clock only with events on: the `CmdStart` stamp (shared
@@ -4733,6 +4893,28 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			// the redirections and any diagnostic they produce.
 			if let Some(fd) = flush_out(k, vp) {
 				return Flow::Block(WaitKey::Write { fd });
+			}
+			// zsh `noexec`: the compound command is not run; its redirections'
+			// targets are expanded and checked, nothing is opened
+			// (exec.c:3641-3679), a failed one gives 1, and they make it
+			// complex.
+			if zsh_noexec(k, cx, vp, unit) {
+				let owner = redir::Owner::Compound { undo: false, fork: false };
+				let line = compound_line(vp, line);
+				match redir::apply(k, vp, cx, unit, op.a, line, owner) {
+					Ok(()) => {},
+					Err(redir::Halt::Flow(f)) => return f,
+					Err(redir::Halt::Failed) => {
+						super::jobctl::drain_shout(k);
+						let _ = flush_queued(k, vp);
+						clear_scratch(&mut k.root, cx.store, vp);
+						vp.status = 1;
+						return Flow::Jump(op.b);
+					},
+				}
+				clear_scratch(&mut k.root, cx.store, vp);
+				let at = top_frame(vp).pc as usize;
+				return zsh_noexec_skip(vp, unit, at, (op.b as usize).saturating_sub(1), true);
 			}
 			let pc = top_frame(vp).pc;
 			// The own redirections of the command a fork was made for, and of
@@ -4973,6 +5155,14 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			vp.command_name = Some(CommandName::Cond);
 			builtins::cond_test(k, vp, cx, unit, op, line)
 		},
+		// zsh `noexec`: `execfuncdef` runs only with `EXECOPT` (exec.c:1246,
+		// 3911), so nothing is defined; a definition with redirections of
+		// its own is complex ([`zsh_noexec_skip`]).
+		Opcode::FuncDef if zsh_noexec(k, cx, vp, unit) => {
+			let at = top_frame(vp).pc as usize;
+			let complex = func_redirects(&unit.funcs[op.a as usize].body);
+			zsh_noexec_skip(vp, unit, at, at, complex)
+		},
 		Opcode::FuncDef => {
 			let f = &unit.funcs[op.a as usize];
 			// bash records a definition's line at its end.
@@ -4989,12 +5179,25 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			}
 			// zsh: defining `TRAPNAL` sets the trap (`localtraps` saves the
 			// old one).
+			let mut off = false;
 			if unit.mode.dialect() == Dialect::Zsh {
-				zsh_trap_funcdef(k, cx, vp, &f.name);
+				off = zsh_trap_funcdef(k, cx, vp, &f.name);
 				// zsh `execfuncdef`: a definition empties `$_`.
 				state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::LastArg), None);
 			}
-			builtins::define_function(k, vp, cx, f, line, op.flags & Op::TRACED != 0)
+			let flow = builtins::define_function(k, vp, cx, f, line, op.flags & Op::TRACED != 0);
+			if off
+				&& matches!(flow, Flow::Next)
+				&& let Err(err) = builtins::trap::mark_trap_off(&mut k.root, cx.store, vp, &f.name)
+			{
+				k.fail(err);
+			}
+			flow
+		},
+		// zsh `noexec`: a `time` pipeline (complex) is not run, and no report.
+		Opcode::TimeStart if zsh_noexec(k, cx, vp, unit) => {
+			let at = top_frame(vp).pc as usize;
+			zsh_noexec_skip_to(vp, unit, at, Opcode::TimeEnd, true)
 		},
 		Opcode::TimeStart => {
 			let reset_traps = vp.own_traps.reset_pending();
@@ -5114,21 +5317,29 @@ fn zsh_funcdef_expanded(
 	state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::LastArg), None);
 	for name in names {
 		let one = ir::FuncIr { name, definition: f.definition.clone(), body: f.body.clone() };
-		zsh_trap_funcdef(k, cx, vp, &one.name);
+		let off = zsh_trap_funcdef(k, cx, vp, &one.name);
 		let flow = builtins::define_function(k, vp, cx, &one, line, op.flags & Op::TRACED != 0);
 		if !matches!(flow, Flow::Next) {
 			return flow;
+		}
+		if off && let Err(err) = builtins::trap::mark_trap_off(&mut k.root, cx.store, vp, &one.name) {
+			k.fail(err);
 		}
 	}
 	Flow::Next
 }
 
-/// zsh: defining function `name` (`TRAPNAL`) sets that trap.
+/// zsh: defining function `name` (`TRAPNAL`) sets that trap
+/// ([`builtins::trap::funcdef_trap`]); `true` when the new function is
+/// not the trap after all.
 #[inline(never)]
-fn zsh_trap_funcdef(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, name: &[u8]) {
-	let defined = builtins::trap::FuncChange::Defined;
-	if let Err(err) = builtins::trap::func_changing(k, cx, vp, name, defined) {
-		k.fail(err);
+fn zsh_trap_funcdef(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, name: &[u8]) -> bool {
+	match builtins::trap::funcdef_trap(k, cx, vp, name) {
+		Ok(off) => off,
+		Err(err) => {
+			k.fail(err);
+			false
+		},
 	}
 }
 
@@ -7531,9 +7742,28 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 	}
 	let status = vp.status;
 	let sc = scratch(vp);
-	if sc.inline() == Some(InlineStage::Running) {
-		// Back from the last stage's frame.
-		sc.pipeline().inline = Some(InlineStage::Done(status));
+	if let Some(back @ (InlineStage::Running | InlineStage::Empty(_))) = sc.inline() {
+		// Back from the last stage's frame. A stage that ran nothing
+		// ([`InlineStage::Empty`]) but waited for a command substitution:
+		// zsh's SIGCHLD handler took in the earlier stages that had ended
+		// meanwhile, and when all had, `update_job` set `$?` to the job's
+		// status before the stage's own status replaced it (jobs.c:535).
+		let next = match back {
+			InlineStage::Empty(waited) => {
+				let mut all = waited;
+				if waited {
+					for (vpid, ended) in &mut sc.children {
+						if ended.is_none() {
+							*ended = k.proc_collect(cx.store, *vpid);
+						}
+						all &= ended.is_some();
+					}
+				}
+				InlineStage::Silent(all.then_some(status))
+			},
+			_ => InlineStage::Done(status),
+		};
+		sc.pipeline().inline = Some(next);
 		// bash appends the stage to the pipeline's job, named by the last
 		// command it ran ([`super::proc::JobTable::lastpipe_stage_ended`]).
 		if let Some(first) = sc.children.first().map(|&(v, _)| v) {
@@ -7558,6 +7788,10 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 	if let Some(InlineStage::Done(last)) = sc.inline() {
 		statuses.push(last);
 	}
+	let own = match sc.inline() {
+		Some(InlineStage::Silent(own)) => own,
+		_ => None,
+	};
 	// A signal ended the process whose end is the pipeline's status: its
 	// processes, for the notice.
 	let killed = sc.pipeline.as_deref_mut().and_then(|p| {
@@ -7590,7 +7824,9 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 		};
 		super::jobctl::fg_done(k, cx, vp, sig, &text, shown.as_deref());
 	}
-	vp.status = if pipefail {
+	vp.status = if let Some(own) = own {
+		own
+	} else if pipefail {
 		statuses
 			.iter()
 			.rev()
@@ -7609,6 +7845,52 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 		super::killed::pipeline_ended(k, cx, vp, unit, info, op.node, sig, procs);
 	}
 	Flow::Jump(info.end)
+}
+
+/// zsh `execcmd_exec` returned before it decided whether to fork (no such
+/// builtin, no command word, `command` alone): when that simple command is
+/// the whole last stage of a pipeline the shell runs itself, the job gets
+/// no `STAT_CURSH` (exec.c:3589), so the stage adds no status: `$?` and
+/// `pipestatus` are the earlier stages' (jobs.c:424, 534), but see
+/// [`InlineStage::Silent`].
+pub(super) fn zsh_stage_ran_nothing(vp: &mut Vproc) {
+	let n = vp.frames.len();
+	let Some(f) = vp
+		.frames
+		.last()
+		.filter(|f| f.kind == FrameKind::Stage && n >= 2)
+	else {
+		return;
+	};
+	let whole = f
+		.unit
+		.as_ref()
+		.and_then(|u| u.ops.get(f.pc as usize + 1))
+		.is_some_and(|o| o.code == Opcode::SubExit);
+	if !whole {
+		return;
+	}
+	if let Some(sc) = vp.frames[n - 2].scratch.as_mut()
+		&& sc.inline() == Some(InlineStage::Running)
+	{
+		sc.pipeline().inline = Some(InlineStage::Empty(false));
+		// zsh's `execlist` judges the pipeline's status for `errexit`,
+		// `ERR_RETURN` and the ZERR trap, not the stage's.
+		vp.frames[n - 1].ignore_errexit = true;
+	}
+}
+
+/// The stage [`zsh_stage_ran_nothing`] marked ends after a command
+/// substitution ran in it: the shell waited for that child.
+pub(super) fn zsh_stage_waited(vp: &mut Vproc) {
+	let n = vp.frames.len();
+	if n >= 2
+		&& vp.frames[n - 1].kind == FrameKind::Stage
+		&& let Some(sc) = vp.frames[n - 2].scratch.as_mut()
+		&& sc.inline() == Some(InlineStage::Empty(false))
+	{
+		sc.pipeline().inline = Some(InlineStage::Empty(true));
+	}
 }
 
 /// Source text of syntax node `node`.
@@ -8389,7 +8671,11 @@ pub fn start_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey)
 		return false;
 	}
 	let (action, trap_mode) = match state::record(cx.store, vp, Key::Trap(key)) {
-		Ok(Some(Record::Trap { action, mode })) if !action.is_empty() => (action.clone(), *mode),
+		Ok(Some(Record::Trap { action, mode }))
+			if !action.is_empty() && !builtins::trap::no_action(action) =>
+		{
+			(action.clone(), *mode)
+		},
 		// zsh: a `TRAPNAL` function is the trap (zsh `ZSIG_FUNC`).
 		Ok(None) if vp.mode.dialect() == Dialect::Zsh => return start_func_trap(k, vp, cx, key),
 		Ok(_) => return false,
@@ -8848,7 +9134,10 @@ fn repeat(
 /// zsh `execarith` (`((…))` and the arithmetic `for` header): the token
 /// text substituted, then evaluated by zsh's math; `$?` is 0 for a
 /// non-zero value, 1 for zero, 2 after an error (reported, the line goes
-/// on: zsh clears `ERRFLAG_ERROR`).
+/// on: zsh clears `ERRFLAG_ERROR`). Under `XTRACE` a `((…))` command
+/// traces `PS4((`, the substituted text, then ` ))` after the value or the
+/// error's message (exec.c:5150-5168); an arithmetic `for` header's part
+/// traces as zsh's `execfor` does ([`super::zsh::subst::arith_traced`]).
 #[inline(never)]
 fn zsh_arith(
 	k: &mut Kernel,
@@ -8859,11 +9148,24 @@ fn zsh_arith(
 	line: u32,
 ) -> Flow {
 	let text = &unit.ariths[op.a as usize];
-	let record = crate::bash::syntax::zsh::tok::has_token(text);
-	let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| match ex.zsh_arith(text) {
-		Ok(v) => Ok(Ok(v)),
-		Err(Stop::Fail(d)) => Ok(Err(d)),
-		Err(stop) => Err(stop),
+	let traced = super::xtrace::on(k, cx, vp);
+	let for_part = unit
+		.nodes
+		.get(op.node as usize)
+		.is_some_and(|n| n.kind == NodeKind::ArithFor);
+	// The trace's pieces go out once across replays: the pass is recorded.
+	let record = traced || crate::bash::syntax::zsh::tok::has_token(text);
+	let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
+		let v = if traced {
+			ex.zsh_arith_traced(text, for_part)
+		} else {
+			ex.zsh_arith(text)
+		};
+		match v {
+			Ok(v) => Ok(Ok(v)),
+			Err(Stop::Fail(d)) => Ok(Err(d)),
+			Err(stop) => Err(stop),
+		}
 	});
 	match res {
 		Ok(v) => {
@@ -8876,6 +9178,9 @@ fn zsh_arith(
 					2
 				},
 			};
+			if traced && !for_part {
+				super::xtrace::write(k, cx, vp, b" ))\n".to_vec());
+			}
 			Flow::Next
 		},
 		Err(flow) => flow,
@@ -9393,13 +9698,16 @@ pub fn set_try_block_error(vp: &mut Vproc, value: i64) -> bool {
 
 /// Start zsh's function trap for `key` (`TRAPINT`, `TRAPZERR`, `TRAPEXIT`,
 /// …: zsh `ZSIG_FUNC`), if that function is defined under one of the
-/// signal's names ([`builtins::trap::find_func_trap`]).
+/// signal's names ([`builtins::trap::find_func_trap`]) and not turned off
+/// (`dis_functions`, `disable -f`): zsh `dotrap` runs `gettrapnode(sig,
+/// 0)`, which skips a `DISABLED` node, and the trap does nothing.
 #[inline(never)]
 fn start_func_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey) -> bool {
 	let platform = k.engine.config().platform;
 	match builtins::trap::find_func_trap(cx.store, vp, key, platform, |name, rec| {
 		(name, rec.clone())
 	}) {
+		Ok(Some((name, _))) if func_disabled(cx.store, vp, &name) => false,
 		Ok(Some((name, rec))) => run_func_trap(k, vp, cx, key, name, rec),
 		Ok(None) => false,
 		Err(err) => {
@@ -9407,6 +9715,15 @@ fn start_func_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey
 			false
 		},
 	}
+}
+
+/// Whether zsh's `disable -f` or `dis_functions` turned function `name`
+/// off.
+fn func_disabled(store: &mut dyn crate::bash::store::StateStore, vp: &Vproc, name: &[u8]) -> bool {
+	matches!(
+		state::record(store, vp, crate::bash::store::Key::Misc(crate::bash::store::MiscKey::ZshDisabledFuncs)),
+		Ok(Some(Record::Words(names))) if names.iter().any(|n| n.as_slice() == name)
+	)
 }
 
 /// zsh `dotrapargs` for a function trap: a trap frame without text, and

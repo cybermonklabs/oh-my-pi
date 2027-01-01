@@ -349,7 +349,7 @@ fn hasher(key: &[u8]) -> u32 {
 /// `keys`, given in creation order: buckets in order, each chain newest
 /// first, the table growing fourfold whenever it holds twice its bucket
 /// count (`expandhashtable`). Indexes into `keys`.
-fn hash_order<'k>(keys: impl Iterator<Item = &'k [u8]>, size: usize) -> Vec<usize> {
+pub(super) fn hash_order<'k>(keys: impl Iterator<Item = &'k [u8]>, size: usize) -> Vec<usize> {
 	let mut hsize = size;
 	let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); hsize];
 	let keys: Vec<&[u8]> = keys.collect();
@@ -1808,6 +1808,28 @@ pub fn param_stub(store: &mut dyn StateStore, vp: &Vproc, name: &[u8]) -> Result
 	has_stub(store, vp, b'p', name)
 }
 
+/// The module of parameter `name` while it is an autoload stub its
+/// module has not defined yet (zsh's `PM_AUTOLOAD` parameter: a scalar
+/// whose value is that module's name, `add_autoparam`).
+///
+/// # Errors
+/// A store failure.
+pub fn param_stub_module(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<Option<BString>, StoreError> {
+	if !has_stub(store, vp, b'p', name)? {
+		return Ok(None);
+	}
+	read_tables(store, vp, |t| {
+		if t.provider(&feature_name(b'p', name)).is_some() {
+			return None;
+		}
+		t.auto(b'p', name).map(|a| a.module.clone())
+	})
+}
+
 /// Put `name` in `list` (`on`) or take it out: `true` when that changed
 /// the list.
 fn mark(list: &mut Vec<BString>, name: &[u8], on: bool) -> bool {
@@ -2000,6 +2022,19 @@ pub fn modules_param(
 	vp: &Vproc,
 ) -> Result<Vec<(BString, BString)>, StoreError> {
 	Ok(tables(store, vp)?.modules_param())
+}
+
+/// Whether `name` has a node in zsh's `modulestab`: `getpmmodule` gives no
+/// `$modules` element for any other name.
+///
+/// # Errors
+/// A store failure.
+pub fn module_known(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<bool, StoreError> {
+	Ok(tables(store, vp)?.mods.iter().any(|m| m.name == name))
 }
 
 /// `$builtins` (zsh `scanpmbuiltins`): every builtin in `builtintab`'s
