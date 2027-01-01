@@ -3,10 +3,16 @@
  * The fence's locks stop every claim, however stale the dead holder's heartbeat.
  * The idle timeout frees those locks so a restarted process can claim the session within
  * its open's wait. A live holder keeps the session when the server ends its stalled append,
- * and the append's retry on a fresh, fenced connection lands it once.
+ * and the append's retry on a fresh, fenced connection lands it once. A write whose lease
+ * check waits for a takeover's lock reads its row only after that lock, in a statement of its
+ * own, so once the takeover commits the write is refused and writes nothing.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import {
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
@@ -99,6 +105,188 @@ async function claimBlockedByRoot(db: LeaseDb): Promise<boolean> {
 		).length > 0
 	);
 }
+
+/** Whether a write's lease check of this table waits on the server for the session's advisory lock. */
+async function fenceQueued(db: LeaseDb): Promise<boolean> {
+	return (
+		(
+			await db.sql(
+				"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock' " +
+					"AND query LIKE 'SELECT pg_catalog.pg_advisory_xact_lock_shared(%' AND pg_catalog.strpos(query, @1) > 0",
+				[db.leaseTable],
+			)
+		).length > 0
+	);
+}
+
+/**
+ * The holder appends to its root session and keeps that append open, its lease check done, for `holdMs` after a
+ * release claimant (which waits for the session's exclusive advisory lock, {@link claimAsLegacy}) has queued behind
+ * it and a write of a child transcript under the same lease has queued behind that claimant; then lets the append
+ * finish. Answers how the child write ended, when, against when the append was let go, and the lease after.
+ */
+async function childBehindLegacyClaimant(db: LeaseDb, holdMs: number) {
+	const file = sessionFile(db);
+	const child = path.join(file.slice(0, -".jsonl".length), "child.jsonl");
+	const data = transcript("lease-dead-writer-child", "child during a legacy claim");
+	const lease = { expiryMs: 12_000, heartbeatMs: 1000 };
+	let gate: GatedClient | undefined;
+	const holder = await db.open({
+		lease,
+		wrap: client => {
+			gate = gatedClient(client, appendFence(db));
+			return gate.client;
+		},
+	});
+	if (!gate) throw new Error("the holder's client was not wrapped");
+	const release = await holder.acquireSessionClaim?.(ID, file);
+	if (typeof release !== "function") throw new Error("UNKNOWN: the holder did not claim the session");
+	await holder.writeText(file, transcript(ID, "root before the append"));
+	const [before] = await db.leases(ID);
+	gate.close();
+	const rootWrite = append(holder, file, "root after the gate").then(
+		() => null,
+		(err: unknown) => err,
+	);
+	let taking: Promise<boolean> | undefined;
+	try {
+		await waitForAppend(gate.paused(), rootWrite, "the root lease fence");
+		taking = claimAsLegacy(db, lease.expiryMs);
+		taking.catch(() => undefined);
+		await until(() => claimBlockedByRoot(db), 3000, { what: "the legacy claimant to wait on the root" });
+		const childStarted = performance.now();
+		let childEndedAt: number | undefined;
+		const childWrite = holder.writeText(child, data).then(
+			() => {
+				childEndedAt = performance.now();
+				return undefined;
+			},
+			(err: unknown) => {
+				childEndedAt = performance.now();
+				return err;
+			},
+		);
+		await until(() => fenceQueued(db), 3000, { what: "the child's lease check to queue behind the claimant" });
+		// Real time: the subject is the server's lock queue and the fence's real lock_timeout.
+		await Bun.sleep(holdMs);
+		const letGoAt = performance.now();
+		const endedBeforeLetGo = childEndedAt !== undefined;
+		const storedBeforeLetGo = (await db.row(child))?.content;
+		const lostBeforeLetGo = holder.sessionClaimLost?.(ID) ?? true;
+		gate.open();
+		const rootError = await rootWrite;
+		const legacyTook = await taking;
+		const childError = await childWrite;
+		const [after] = await db.leases(ID);
+		return {
+			holder,
+			child,
+			data,
+			childStarted,
+			childEndedAt,
+			letGoAt,
+			endedBeforeLetGo,
+			storedBeforeLetGo,
+			lostBeforeLetGo,
+			childError,
+			rootError,
+			legacyTook,
+			keptHolder: after?.holder === before?.holder,
+			fresh: (after?.ageMs ?? Number.POSITIVE_INFINITY) < lease.expiryMs,
+			expiryMs: lease.expiryMs,
+			release,
+		};
+	} finally {
+		gate.open();
+		await rootWrite;
+		await taking?.catch(() => undefined);
+	}
+}
+
+/** Whether a statement waits on the server for an advisory lock that the backend `pid` holds. */
+async function waitsForAdvisoryLockOf(db: LeaseDb, pid: number): Promise<boolean> {
+	return (
+		(
+			await db.sql(
+				"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' " +
+					"AND @1 = ANY (pg_catalog.pg_blocking_pids(pid))",
+				[pid],
+			)
+		).length > 0
+	);
+}
+
+/**
+ * A takeover of the holder's lease, as another process's claim makes it once the holder's heartbeat is older than
+ * the expiry: it takes the session's exclusive advisory lock, sets its own holder on the stale row, and commits only
+ * once the holder's `write` waits on the server for that lock, found by the backend it waits for, not by its text.
+ * The write's lease check then reads the row after the takeover committed. Answers how the write ended, what it
+ * left, and whose the row is.
+ */
+async function writeBehindTakeover(db: LeaseDb, write: (holder: SqlSessionStorage, file: string) => Promise<void>) {
+	const file = sessionFile(db);
+	const lease = { expiryMs: 30_000, heartbeatMs: 10_000 };
+	const holder = await db.open({ lease });
+	const release = await holder.acquireSessionClaim?.(ID, file);
+	if (typeof release !== "function") throw new Error("UNKNOWN: the holder did not claim the session");
+	const seed = transcript(ID, "before the takeover");
+	await holder.writeText(file, seed);
+	await holder.drain();
+	await db.ageLease(ID, lease.expiryMs + 1);
+	const taker = crypto.randomUUID().replaceAll("-", "");
+	await using client = new SQL(db.dsn, { max: 1 });
+	const commit = Promise.withResolvers<void>();
+	const taken = Promise.withResolvers<{ pid: number; rows: number }>();
+	const takeover = client.begin(async transaction => {
+		const table = `"public".${db.leaseTable}`;
+		const now = DB_NOW.postgres;
+		const [backend] = await transaction.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid");
+		await transaction.unsafe(
+			"SELECT pg_catalog.pg_advisory_xact_lock(7302512, pg_catalog.hashtext(pg_catalog.textcat($1, $2)))",
+			[`${table}:`, ID],
+		);
+		const rows = await transaction.unsafe(
+			`UPDATE ${table} SET holder = $1, host = 'takeover', acquired_at = ${now}, heartbeat_at = ${now} ` +
+				`WHERE session_id = $2 AND heartbeat_at < ${now} - $3 RETURNING holder`,
+			[taker, ID, lease.expiryMs],
+		);
+		taken.resolve({ pid: Number(backend?.pid), rows: rows.length });
+		await commit.promise;
+	});
+	takeover.catch((err: unknown) => taken.reject(err));
+	const { pid, rows } = await taken.promise;
+	const written = write(holder, file).then(
+		() => "written",
+		(err: unknown) => err,
+	);
+	try {
+		await until(() => waitsForAdvisoryLockOf(db, pid), 3000, {
+			what: "the write's lease check to wait for the takeover's lock",
+		});
+		commit.resolve();
+		await takeover;
+		const outcome = await written;
+		const [after] = await db.leases(ID);
+		return {
+			tookTheStaleRow: rows === 1,
+			outcome: outcome instanceof SessionLeaseLostError ? "refused as lost" : String(outcome),
+			unchanged: (await db.row(file))?.content === seed,
+			rowNamesTheTaker: after?.holder === taker,
+			lost: holder.sessionClaimLost?.(ID),
+		};
+	} finally {
+		commit.resolve();
+		await takeover.catch(() => undefined);
+		await written;
+		release();
+	}
+}
+
+/** The writes {@link writeBehindTakeover} sends: a whole write's lease check and an append's take two paths. */
+const BEHIND_TAKEOVER: Array<{ kind: string; write: (holder: SqlSessionStorage, file: string) => Promise<void> }> = [
+	{ kind: "a whole write", write: (holder, file) => holder.writeText(file, transcript(ID, "behind the takeover")) },
+	{ kind: "an append", write: (holder, file) => append(holder, file, "behind the takeover") },
+];
 
 async function withContentLock(
 	db: LeaseDb,
@@ -547,52 +735,100 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			expect(await rootWrite).toBeNull();
 		}, 60_000);
 
-		it("commits a child transcript while a legacy claimant waits behind the root append", async () => {
+		it("lets a child transcript wait behind a legacy claimant queued on a root append shorter than its lease check's 2 s, then commits it", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const file = sessionFile(db);
-			const child = path.join(file.slice(0, -".jsonl".length), "child.jsonl");
-			const data = transcript("01a1f000-0000-7000-8000-000000000d02", "child during a legacy claim");
-			const lease = { expiryMs: 12_000, heartbeatMs: 1000 };
-			let gate: GatedClient | undefined;
-			const holder = await db.open({
-				lease,
-				wrap: client => {
-					gate = gatedClient(client, appendFence(db));
-					return gate.client;
-				},
-			});
-			if (!gate) throw new Error("the holder's client was not wrapped");
-			const release = await holder.acquireSessionClaim?.(ID, file);
-			expect(release).toBeFunction();
-			await holder.writeText(file, transcript(ID, "root before the append"));
-			const [before] = await db.leases(ID);
-			gate.close();
-			const rootWrite = append(holder, file, "root after the gate").then(
-				() => null,
-				(err: unknown) => err,
-			);
-			let taking: Promise<boolean> | undefined;
+			// The append is let go 800 ms after the child's lease check queued: within that check's 2 s bound.
+			const r = await childBehindLegacyClaimant(db, 800);
 			try {
-				await waitForAppend(gate.paused(), rootWrite, "the root lease fence");
-				taking = claimAsLegacy(db, lease.expiryMs);
-				taking.catch(() => undefined);
-				await until(() => claimBlockedByRoot(db), 3000, { what: "the legacy claimant to wait on the root" });
-				await holder.writeText(child, data);
-				expect((await db.row(child))?.content).toBe(data);
-				expect(holder.sessionClaimLost?.(ID)).toBe(false);
-				gate.open();
-				expect(await rootWrite).toBeNull();
-				expect(await taking).toBe(false);
-				const [after] = await db.leases(ID);
-				expect(after?.holder).toBe(before?.holder);
-				expect((after?.ageMs ?? Infinity) < lease.expiryMs).toBe(true);
+				const stored = (await db.row(r.child))?.content;
+				expect({
+					waitedForTheRoot: !r.endedBeforeLetGo && (r.childEndedAt ?? 0) >= r.letGoAt,
+					childError: r.childError,
+					stored: stored === r.data,
+					rootError: r.rootError,
+					legacyTook: r.legacyTook,
+					keptHolder: r.keptHolder,
+					fresh: r.fresh,
+					lost: r.holder.sessionClaimLost?.(ID),
+				}).toEqual({
+					waitedForTheRoot: true,
+					childError: undefined,
+					stored: true,
+					rootError: null,
+					legacyTook: false,
+					keptHolder: true,
+					fresh: true,
+					lost: false,
+				});
 			} finally {
-				gate.open();
-				await rootWrite;
-				await taking?.catch(() => undefined);
-				release?.();
+				r.release();
 			}
 		}, 60_000);
+
+		it("refuses a child transcript queued behind a legacy claimant past its lease check's 2 s for now, keeps the claim, and stores it when sent again", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			// The append is let go 3 s after the child's lease check queued: past that check's 2 s bound.
+			const r = await childBehindLegacyClaimant(db, 3000);
+			try {
+				const refusal = r.childError;
+				const refused =
+					refusal instanceof SessionLeaseFenceTimeoutError
+						? {
+								path: refusal.path,
+								sessionId: refusal.sessionId,
+								// SessionManager sends a refused entry again until this: one expiry after the write
+								// began, which is after the call and before the refusal.
+								retryUntil:
+									refusal.retryUntil !== undefined &&
+									refusal.retryUntil >= r.childStarted + r.expiryMs &&
+									refusal.retryUntil <= (r.childEndedAt ?? Number.NEGATIVE_INFINITY) + r.expiryMs,
+							}
+						: String(refusal);
+				const before = {
+					endedBeforeLetGo: r.endedBeforeLetGo,
+					refused,
+					stored: r.storedBeforeLetGo,
+					lost: r.lostBeforeLetGo,
+				};
+				const after = {
+					rootError: r.rootError,
+					legacyTook: r.legacyTook,
+					keptHolder: r.keptHolder,
+					fresh: r.fresh,
+				};
+				// The caller sends the refused write again, as SessionManager's lock wait does (`#sendOwed`).
+				await r.holder.writeText(r.child, r.data);
+				const resent = {
+					stored: (await db.row(r.child))?.content === r.data,
+					lost: r.holder.sessionClaimLost?.(ID),
+				};
+				expect({ before, after, resent }).toEqual({
+					before: {
+						endedBeforeLetGo: true,
+						refused: { path: r.child, sessionId: ID, retryUntil: true },
+						stored: undefined,
+						lost: false,
+					},
+					after: { rootError: null, legacyTook: false, keptHolder: true, fresh: true },
+					resent: { stored: true, lost: false },
+				});
+			} finally {
+				r.release();
+			}
+		}, 60_000);
+
+		for (const { kind, write } of BEHIND_TAKEOVER) {
+			it(`refuses ${kind} whose lease check waited for a takeover's lock, once the takeover committed, and writes nothing`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				expect(await writeBehindTakeover(db, write)).toEqual({
+					tookTheStaleRow: true,
+					outcome: "refused as lost",
+					unchanged: true,
+					rowNamesTheTaker: true,
+					lost: true,
+				});
+			}, 60_000);
+		}
 
 		it("reclaims the session after a dead writer's blocked append finishes and goes idle", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
