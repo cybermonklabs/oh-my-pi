@@ -522,6 +522,10 @@ enum Single {
 	Fail,
 	/// `zerr`/`zerrnam`: reported, the command line is abandoned.
 	Abort,
+	/// An arithmetic error in the value: reported, the command line is
+	/// abandoned, the builtin's status stays (zsh's `assignsparam` still
+	/// returns the parameter, and `typeset_single` too).
+	Kept,
 }
 
 /// The builtin's state shared by every [`typeset_single`] call.
@@ -614,6 +618,22 @@ fn px<T>(
 			Ok(None)
 		},
 	}
+}
+
+/// [`px`] for a parameter's assignment: what [`typeset_single`] comes to,
+/// [`Single::Kept`] after an arithmetic error in the value.
+fn px_single(
+	ctx: &mut Ctx<'_, '_>,
+	f: impl FnOnce(&mut Expander<'_, '_>) -> X<()>,
+) -> Result<Single, Need> {
+	Ok(match zx(ctx, f)? {
+		Ok(()) => Single::Ok,
+		Err(d) => {
+			let kept = matches!(d, Diag::BadMathExpr { .. });
+			ctx.diag(d);
+			if kept { Single::Kept } else { Single::Abort }
+		},
+	})
 }
 
 /// Assign `asg`'s value to `name` (`assignsparam`/`assignaparam`).
@@ -744,14 +764,9 @@ fn typeset_single(
 		let flags = PmFlags::from_bits((pmf | on) & !(off | PM_LOCAL));
 		let (width, base) = (p.width, p.base);
 		let array_param = pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0;
-		let r = px(ctx, |ex| {
+		return px_single(ctx, |ex| {
 			params::set_flags(ex, pname, flags, width, base)?;
 			assign(ex, pname, &asg.value, array_param)
-		})?;
-		return Ok(if r.is_some() {
-			Single::Ok
-		} else {
-			Single::Abort
 		});
 	}
 	// zsh `newspecial` of a writable computed special (`local SECONDS=5`,
@@ -777,15 +792,10 @@ fn typeset_single(
 			p.base
 		};
 		let array_param = pm_type(pmf) & (PM_ARRAY | PM_HASHED) != 0;
-		let r = px(ctx, |ex| {
+		return px_single(ctx, |ex| {
 			crate::bash::vm::zsh::specials::make_local(ex, sp, pname, i)?;
 			params::set_flags(ex, pname, flags, width, base)?;
 			assign(ex, pname, &asg.value, array_param)
-		})?;
-		return Ok(if r.is_some() {
-			Single::Ok
-		} else {
-			Single::Abort
 		});
 	}
 	if ts.posix {
@@ -987,7 +997,7 @@ fn typeset_single(
 		Special::TiedArray(t) if newspecial => Some(t.scalar()),
 		_ => None,
 	});
-	let r = px(ctx, |ex| {
+	px_single(ctx, |ex| {
 		if let Some(partner) = tied_local {
 			let partner = partner.as_bytes();
 			let cur = params::getparam(ex, partner)?;
@@ -1017,11 +1027,6 @@ fn typeset_single(
 			params::set_flags(ex, pname, PmFlags::from_bits(f | readonly_on), w, b)?;
 		}
 		Ok(())
-	})?;
-	Ok(if r.is_some() {
-		Single::Ok
-	} else {
-		Single::Abort
 	})
 }
 
@@ -1182,6 +1187,9 @@ pub fn typeset(
 		return Ok(Outcome { status: 1, control: Control::DiscardAll });
 	}
 	let mut returnval = 0;
+	// An arithmetic error left zsh's `errflag` set ([`Single::Kept`]): the
+	// names after it are still done, and each numeric value they take is 0.
+	let mut kept = false;
 	if ops.isset(b'm') {
 		if !ops.isset(b'p') {
 			if on | roff == 0 {
@@ -1192,7 +1200,11 @@ pub fn typeset(
 			}
 		}
 		for asg in &asgs {
+			let mark = ctx.chunks.len();
 			let Some(pat) = pattern_arg(ctx, &asg.name)? else {
+				if kept {
+					drop_diags(ctx, mark);
+				}
 				returnval = 1;
 				continue;
 			};
@@ -1200,6 +1212,11 @@ pub fn typeset(
 				if let Err(d) = print_params(ctx, Some(&pat), on | roff, 0, printflags)? {
 					return zerr(ctx, d);
 				}
+				continue;
+			}
+			// With `errflag` set `pattry` matches only a pattern that is a
+			// plain string (`patmatch` stops on the error, builtin.c 2989).
+			if kept && !plain_pattern(&asg.name) {
 				continue;
 			}
 			let Some(all) = px(ctx, params::scan)? else {
@@ -1210,14 +1227,24 @@ pub fn typeset(
 				.filter(|p| p.flags.bits() & PM_UNSET == 0 && pat.matches(&p.name))
 			{
 				let pname = p.name.clone();
-				match typeset_single(ctx, &ts, &pname, Some(p), asg, ts.on, ts.off)? {
-					Single::Ok => {},
-					Single::Fail => returnval = 1,
-					Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
+				let same = keeps_type(p.flags.bits(), ts.on);
+				let zeroed = if kept {
+					zeroed_asg(asg, ts.on | p.flags.bits())
+				} else {
+					None
+				};
+				let asg = zeroed.as_ref().unwrap_or(asg);
+				let mark = ctx.chunks.len();
+				let single = typeset_single(ctx, &ts, &pname, Some(p), asg, ts.on, ts.off)?;
+				if kept {
+					drop_diags(ctx, mark);
+				}
+				if let Some(end) = fold_single(single, same, &mut kept, &mut returnval) {
+					return end;
 				}
 			}
 		}
-		return done(returnval);
+		return typeset_end(returnval, kept);
 	}
 	for asg in &asgs {
 		let Some(pm) = px(ctx, |ex| params::getparam(ex, &asg.name))? else {
@@ -1241,13 +1268,88 @@ pub fn typeset(
 			}
 			continue;
 		}
-		match typeset_single(ctx, &ts, &asg.name, pm, asg, ts.on, ts.off)? {
-			Single::Ok => {},
-			Single::Fail => returnval = 1,
-			Single::Abort => return Ok(Outcome { status: 1, control: Control::DiscardAll }),
+		let numeric = pm.as_ref().map_or(0, |p| p.flags.bits());
+		let same = pm
+			.as_ref()
+			.is_some_and(|p| keeps_type(p.flags.bits(), ts.on));
+		let zeroed = if kept {
+			zeroed_asg(asg, ts.on | numeric)
+		} else {
+			None
+		};
+		let asg = zeroed.as_ref().unwrap_or(asg);
+		let mark = ctx.chunks.len();
+		let single = typeset_single(ctx, &ts, &asg.name, pm, asg, ts.on, ts.off)?;
+		if kept {
+			drop_diags(ctx, mark);
+		}
+		if let Some(end) = fold_single(single, same, &mut kept, &mut returnval) {
+			return end;
 		}
 	}
+	typeset_end(returnval, kept)
+}
+
+/// One operand's [`Single`] in `bin_typeset`'s loop. With zsh's `errflag`
+/// set ([`Single::Kept`]) an operand's error only counts: `zerr` prints
+/// nothing and the loop goes on. An existing parameter that keeps its type
+/// (zsh's `usepm` path, `same`) fails while `errflag` is set (builtin.c
+/// 2286). `Some` ends the builtin.
+fn fold_single(single: Single, same: bool, kept: &mut bool, returnval: &mut i32) -> Option<R> {
+	match single {
+		Single::Ok => {},
+		Single::Fail => *returnval = 1,
+		Single::Abort if *kept => *returnval = 1,
+		Single::Abort => return Some(Ok(Outcome { status: 1, control: Control::DiscardAll })),
+		Single::Kept => *kept = true,
+	}
+	if same && *kept {
+		*returnval = 1;
+	}
+	None
+}
+
+/// zsh's `usepm` in `typeset_single`, as far as `errflag` needs it: a set
+/// parameter (`flags`) that keeps its type under `on`.
+const fn keeps_type(flags: u32, on: u32) -> bool {
+	flags & PM_UNSET == 0 && (pm_type(on) == 0 || pm_type(flags) == pm_type(on))
+}
+
+/// A `typeset -m` pattern with no pattern character: zsh compiles it to a
+/// plain string, which `pattry` compares without `patmatch`.
+fn plain_pattern(p: &[u8]) -> bool {
+	!p.iter().any(|c| b"*?[]<>()|\\".contains(c))
+}
+
+/// What `typeset` returns: `returnval`, with the command's error
+/// ([`Single::Kept`]) when an arithmetic error left zsh's `errflag` set.
+fn typeset_end(returnval: i32, kept: bool) -> R {
+	if kept {
+		return Ok(Outcome { status: returnval, control: Control::DiscardAll });
+	}
 	done(returnval)
+}
+
+/// With zsh's `errflag` set ([`Single::Kept`]), `zerr` and `zwarnnam`
+/// print nothing: drop the diagnostics queued since `mark`.
+fn drop_diags(ctx: &mut Ctx<'_, '_>, mark: usize) {
+	let mut i = mark;
+	while i < ctx.chunks.len() {
+		if matches!(ctx.chunks[i], super::Chunk::Diag(_)) {
+			ctx.chunks.remove(i);
+		} else {
+			i += 1;
+		}
+	}
+}
+
+/// `asg` after an arithmetic error in an earlier name ([`Single::Kept`]):
+/// with zsh's `errflag` set, `mathevali` returns 0 at once, so a scalar
+/// value for a name that is or becomes numeric (`flags`) is 0. `None`: the
+/// operand as it is (no value, an array, or a name that is not numeric).
+fn zeroed_asg(asg: &Asg, flags: u32) -> Option<Asg> {
+	(matches!(asg.value, AsgVal::Scalar(_)) && flags & (PM_INTEGER | PM_EFLOAT | PM_FFLOAT) != 0)
+		.then(|| Asg { name: asg.name.clone(), value: AsgVal::Scalar(BString::from("0")) })
 }
 
 /// `typeset -T SCALAR array [sep]` (the tied branch of `bin_typeset`).

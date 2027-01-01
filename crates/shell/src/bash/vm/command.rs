@@ -359,11 +359,21 @@ pub fn exec(
 					// their words write and the `$RANDOM` they draw are the
 					// fork's, and the shell's state and sequence stay as they were
 					// ([`super::redir::apply_in_child`]).
-					let res = if null_forks || forks_for(k, cx, vp) {
+					let forks = null_forks || forks_for(k, cx, vp);
+					// zsh forks an external first, unless it runs it in place of
+					// itself (`last1`: the root's last command, or the last of
+					// code a child exits after), and makes the redirections in
+					// the fork.
+					k.zsh_forked_redirs = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+						&& (null_forks || runs_external(k, cx, vp))
+						&& !super::killed::in_place(k, cx, vp, op)
+						&& !super::killed::zsh_unforked(k, cx, vp, op);
+					let res = if forks {
 						super::redir::apply_in_child(k, vp, cx, unit, list, line, owner)
 					} else {
 						super::redir::apply(k, vp, cx, unit, list, line, owner)
 					};
+					k.zsh_forked_redirs = false;
 					// Where the hidden scope goes back, for `forget_var_fds`.
 					let scoped = hidden.is_some().then_some(at);
 					if let Some(scope) = hidden {
@@ -843,6 +853,8 @@ fn plain_statement(
 		zsh:        None,
 	};
 	state::push_scope(&mut k.root, cx.store, vp, scope);
+	// The builtin's own frame: frames it pushes go above it.
+	let fi = vp.frames.len() - 1;
 	let (res, chunks, log) = {
 		let mut ctx = Ctx::new(k, cx, vp, &[], line, id.into());
 		ctx.arrayref.clone_from(&arrayref);
@@ -876,7 +888,7 @@ fn plain_statement(
 	e.stage = Stage::Dispatch;
 	sc.exec = Some(e);
 	if let Ok(outcome) = res {
-		if let Some(flow) = settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, false) {
+		if let Some(flow) = settle_builtin(k, vp, cx, line, id, fi, sc, outcome, chunks, false) {
 			return Some(flow);
 		}
 		if let Err((done, off, handed)) = written {
@@ -1092,7 +1104,13 @@ fn expand(
 		});
 		if let Err(flow) = res {
 			// A `${ ;}` may have pushed its frame: the state is not on top.
-			return Some(flow);
+			// zsh `execcmd_exec`: an error in the words keeps a non-zero `$?`
+			// (exec.c 3385); a builtin's, an assignment's, a redirection's or
+			// a glob's error is status 1 or the builtin's.
+			return Some(match flow {
+				Flow::Discard(1) if zsh && vp.status != 0 => Flow::Discard(vp.status),
+				flow => flow,
+			});
 		}
 		for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
 			if !elem_globs.is_empty() {
@@ -2166,9 +2184,12 @@ fn forget_var_fds(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, scoped: Optio
 /// function or a builtin (an external, one not found), also behind
 /// `command`. Read only: [`lookup`] still resolves it.
 pub(super) fn forks_for(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
-	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		return false;
-	}
+	vp.mode.dialect() != crate::bash::ids::Dialect::Zsh && runs_external(k, cx, vp)
+}
+
+/// Whether the command's words name what the shell forks for: no builtin
+/// (through `command` too) and no function ([`forks_for`]).
+fn runs_external(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	let mode = exec::mode_of(vp);
 	let posix =
 		state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Posix).unwrap_or(false);
@@ -2207,6 +2228,14 @@ pub(super) fn forks_for(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 				}
 				if argv.get(at).is_none_or(|a| a.starts_with(b"-")) {
 					return false;
+				}
+				// zsh `command NAME` runs an external unless `posixbuiltins`
+				// ([`lookup`]'s `external_only`).
+				if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+					&& !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixbuiltins)
+						.unwrap_or(false)
+				{
+					return true;
 				}
 				via = Via::Command;
 			},
@@ -4462,7 +4491,13 @@ pub fn call_anon(
 		super::zle::comp::complete::wrap_leave(vp);
 		exec::clear_scratch(&mut k.root, cx.store, vp);
 		vp.status = status;
-		if let Some(pending) = exec::zsh_exit_pending(vp) {
+		// zsh `doshfunc`: a pending `exit` returns from the caller in turn,
+		// once any `EXIT` trap running is done (`in_exit_trap`), as for a
+		// named function.
+		if !exec::in_exit_trap(vp)
+			&& let Some(pending) = exec::zsh_exit_pending(vp)
+		{
+			k.zsh_exit_resumes = true;
 			return Flow::Exit(pending, exec::Jump::Other);
 		}
 		if status != 0 {
@@ -4734,6 +4769,7 @@ fn run_builtin(
 	}
 	let mut parts = 0;
 	loop {
+		let fi = vp.frames.len() - 1;
 		let mut sc = exec::take_scratch(vp);
 		// A substitution the builtin started is done: its output joins the
 		// builtin's replay log.
@@ -4744,11 +4780,16 @@ fn run_builtin(
 		let log = std::mem::take(&mut sc.logs[Slot::Builtin as usize]);
 		let (res, log) = {
 			let e = sc.exec.as_ref().expect("exec");
+			let errexit_off =
+				exec::errexit_off(e.prefix, id) && vp.frames.last().is_some_and(exec::errexit_ignored);
 			let mut ctx = Ctx::new(k, cx, vp, sc.probes(), line, name);
+			ctx.errexit_off = errexit_off;
 			ctx.log = log;
 			ctx.compound.clone_from(&e.compound);
 			ctx.arrayref.clone_from(&e.arrayref);
-			ctx.resumed = e.resumed;
+			ctx.resumed = e.resumes();
+			ctx.held_freed = e.held_freed();
+			ctx.carried = (e.status, e.control);
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
@@ -4763,7 +4804,7 @@ fn run_builtin(
 		match res {
 			Ok((outcome, chunks, fatal)) => {
 				sc.logs[Slot::Builtin as usize].clear();
-				return settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, fatal);
+				return settle_builtin(k, vp, cx, line, id, fi, sc, outcome, chunks, fatal);
 			},
 			Err(Need::Probe(p)) => {
 				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
@@ -4811,8 +4852,8 @@ fn run_builtin(
 
 /// The state a builtin that ran to its end leaves: its output queued, its
 /// status and control transfer (`return`, `exit`, a pushed frame, a wait)
-/// on the command's exec state, the scratch placed on the frame it belongs
-/// to. `fatal`: its usage error ends a posix shell.
+/// on the command's exec state, the scratch placed on the builtin's frame
+/// `fi`. `fatal`: its usage error ends a posix shell.
 #[expect(clippy::too_many_arguments, reason = "the parts of one finished builtin run")]
 fn settle_builtin(
 	k: &mut Kernel,
@@ -4820,6 +4861,7 @@ fn settle_builtin(
 	cx: &mut Cx<'_>,
 	line: u32,
 	id: IntrinsicId,
+	fi: usize,
 	mut sc: Box<Scratch>,
 	mut outcome: builtins::Outcome,
 	mut chunks: Vec<Chunk>,
@@ -4955,10 +4997,12 @@ fn settle_builtin(
 			None
 		},
 	};
-	// A pushed frame sits above; the scratch belongs to the frame below
-	// it.
+	// The scratch goes back to the builtin's own frame, below the frames it
+	// pushed: most push one; a zsh `TRAPNAL` function trap `kill` runs is
+	// two (a trap frame, the function's call on top of it), and `kill`
+	// pushes none before it writes its messages.
 	let at = if matches!(flow, Some(Flow::Call)) {
-		vp.frames.len() - 2
+		fi
 	} else {
 		vp.frames.len() - 1
 	};
@@ -5257,11 +5301,18 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 	let mut reaped = false;
 	let status = match waiting {
 		// Back from a frame the builtin pushed: it runs again
-		// (`Control::Resume`).
+		// (`Control::Resume`). What it queued goes out first, as the shells
+		// write a builtin's output as it runs: zsh `kill` writes its messages
+		// before the traps it runs (`builtins::zsh_kill::kill`).
 		Some(Awaited::Frame) if st(vp).resume => {
+			if !st(vp).writes.is_empty()
+				&& let Some(flow) = write_out(k, vp, cx, line)
+			{
+				return Some(flow);
+			}
 			let s = st(vp);
 			s.resume = false;
-			s.resumed += 1;
+			s.count_resume();
 			s.waiting = None;
 			s.stage = Stage::Dispatch;
 			return None;
@@ -5289,11 +5340,16 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				builtins::zsh_mod_example::leave(k, vp, cx);
 				super::zle::comp::complete::wrap_leave(vp);
 			}
-			// zsh `exit` inside the call: its caller leaves in turn.
+			// zsh `exit` inside the call: its caller leaves in turn (zsh
+			// `doshfunc`; `eval` and `.` do not check), once any `EXIT` trap
+			// running is done (`in_exit_trap`).
 			if vp.zsh.is_some()
+				&& matches!(st(vp).target, Some(Target::Function(_)))
+				&& !exec::in_exit_trap(vp)
 				&& let Some(pending) = exec::zsh_exit_pending(vp)
 			{
 				st(vp).control = Some(Transfer::Exit(pending, exec::Jump::Other));
+				k.zsh_exit_resumes = true;
 			}
 			status
 		},
@@ -6089,6 +6145,18 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		e.target,
 		Some(Target::External(_) | Target::Interp(_) | Target::Script(_) | Target::Refused { .. })
 	);
+	// zsh: the `return` a `kill` makes once its trap returned, and a bare
+	// `return` (zsh's `implicit`), which `POSIX_TRAPS` keeps from forcing a
+	// return from a trap ([`Kernel::zsh_plain_return`]).
+	let unforced = match (&control, &e.target) {
+		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Kill))) => Some(true),
+		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Return)))
+			if builtins::flow::zsh_implicit(e.argv.get(1..).unwrap_or_default()) =>
+		{
+			Some(false)
+		},
+		_ => None,
+	};
 	// bash's `return` jumps out before its status reaches `$?` or
 	// `PIPESTATUS` (it sets only `return_catch_value`): the function's or
 	// `.` file's RETURN trap sees them as they were ([`Flow::Return`]).
@@ -6160,7 +6228,16 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	}
 	match control {
 		None => Flow::Next,
-		Some(Transfer::Return(n)) => Flow::Return(n),
+		Some(Transfer::Return(n)) => {
+			if let Some(kill) = unforced
+				&& vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			{
+				// Read by the arm that takes this flow, in this same step.
+				k.zsh_plain_return = kill
+					|| state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixtraps).unwrap_or(false);
+			}
+			Flow::Return(n)
+		},
 		Some(Transfer::Break { n, cont }) => Flow::Break { n, cont },
 		Some(Transfer::Exit(n, jump)) => Flow::Exit(n, jump),
 		Some(Transfer::DiscardAll(n)) => cleanup_discard(k, vp, cx, n),
