@@ -1984,6 +1984,8 @@ export class SelectorController {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
+			// The completed results the abort held go back to their queue here when the rewind did not move.
+			this.ctx.session.releaseHeldResults();
 			if (summarizing) this.ctx.clearWorking("maintenance");
 			removeEscape?.();
 		}

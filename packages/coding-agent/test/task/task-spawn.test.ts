@@ -1,6 +1,7 @@
 // Contracts: task tool spawn routing (rework-contracts.md §3): detached job delivery and the
 // task.maxConcurrency spawn semaphore. Param validation lives in task-schema.test.ts.
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
@@ -9,6 +10,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
+import * as registryHelpers from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
@@ -16,11 +18,18 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
-import { cfgTaskAgentModelOverrides, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskBatch,
+	cfgTaskMaxConcurrency,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
+import * as structuredSubagentModule from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { RpcTimeoutError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const taskAgent: AgentDefinition = {
@@ -136,6 +145,118 @@ function mockProgressRun(initial: Partial<AgentProgress>, settled: Partial<Singl
 	};
 }
 
+/** Runs `body` and returns the rejections nobody handled while it ran, after the microtasks it left settle. */
+async function unhandledRejections(body: () => Promise<void>): Promise<unknown[]> {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		await body();
+		await Bun.sleep(10);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+	return unhandled;
+}
+
+/** A native promise whose `key` getter throws, as one from another realm or behind a proxy can. */
+function withThrowingGetter(key: "constructor" | "then"): Promise<void> {
+	const promise = Promise.resolve();
+	Object.defineProperty(promise, key, {
+		get() {
+			throw new Error(`${key} read failed`);
+		},
+	});
+	return promise;
+}
+
+/** A thrown value that cannot be inspected: a revoked proxy throws on `instanceof` and on every read. */
+function uninspectable(): unknown {
+	const { proxy, revoke } = Proxy.revocable({}, {});
+	revoke();
+	return proxy;
+}
+
+/**
+ * Promise-like values a report or update callback can return, with the error each fails with: the first two throw
+ * when read; the next two fail only through the rejected promise they fulfil with, and the second of them then
+ * answers again, which a promise ignores; the fifth fulfils with itself, a cycle the helper must end. The last is a
+ * control: the longest chain the helper follows (its bound is 32 adoptions after the first value), which settles.
+ */
+const hostileResults = [
+	[
+		"a promise whose constructor getter throws",
+		(): unknown => withThrowingGetter("constructor"),
+		"constructor read failed",
+	],
+	["a promise whose then getter throws", (): unknown => withThrowingGetter("then"), "then read failed"],
+	[
+		"a thenable that fulfils with a rejected promise",
+		(): unknown => ({
+			then: (fulfil: (value: unknown) => void) => {
+				fulfil(Promise.reject(new Error("inner report failed")));
+			},
+		}),
+		"inner report failed",
+	],
+	[
+		"a thenable that answers again after it fulfils with a rejected promise",
+		(): unknown => ({
+			then: (fulfil: (value: unknown) => void, reject: (error: unknown) => void) => {
+				fulfil(Promise.reject(new Error("first answer failed")));
+				fulfil(undefined);
+				reject(new Error("second answer"));
+				throw new Error("late throw");
+			},
+		}),
+		"first answer failed",
+	],
+	[
+		"a thenable that fulfils with itself",
+		(): unknown => {
+			// The test's own valve: past 1,000 calls it fulfils with no thenable, so a helper without a bound ends too.
+			let calls = 0;
+			const cycle: { then(fulfil: (value: unknown) => void): void } = {
+				then: fulfil => {
+					calls++;
+					fulfil(calls < 1_000 ? cycle : undefined);
+				},
+			};
+			return cycle;
+		},
+		"thenables in a row fulfilled with a thenable",
+	],
+	[
+		"a chain of 33 thenables that ends in a plain object",
+		(): unknown => {
+			let link: unknown = { done: true };
+			for (let made = 0; made < 33; made++) {
+				const next = link;
+				link = {
+					then: (fulfil: (value: unknown) => void) => {
+						fulfil(next);
+					},
+				};
+			}
+			return link;
+		},
+		undefined,
+	],
+] as const;
+
+/**
+ * Whether `warn` logged that the optional `step` failed with an error whose text holds `error`; with no `error`,
+ * whether it logged that the step failed at all.
+ */
+function loggedFailure(warn: { mock: { calls: unknown[][] } }, step: string, error = ""): boolean {
+	return warn.mock.calls.some(([message, context]) => {
+		const fields: { readonly error?: unknown } = Object(context);
+		return message === `task: ${step} failed` && String(fields.error).includes(error);
+	});
+}
+
 describe("task spawn routing", () => {
 	const managers: AsyncJobManager[] = [];
 
@@ -205,6 +326,12 @@ describe("task spawn routing", () => {
 		expect(job.status).toBe("completed");
 		expect(job.resultText).toContain("history://Spawnling");
 		expect(runs.spy.mock.calls.map(([options]) => options.modelOverride)).toEqual([["openai/gpt-4.1-mini"]]);
+	});
+
+	it("records on the spawned job the call that launched it, for a move of the conversation to follow", async () => {
+		mockRuns();
+		const { settle } = await setup();
+		expect((await settle("Launched")).toolCallId).toBe("tc-Launched");
 	});
 
 	it("owes the parent no reply once the spawn job of the child it messaged has delivered", async () => {
@@ -495,11 +622,15 @@ describe("task spawn routing", () => {
 		expect(job.id).toBe("Foo-2");
 		await job.promise;
 		expect(job.status).toBe("completed");
-		expect(job.retainedArtifactsCleanup).toBeDefined();
-		expect(manager.getJob("Foo")!.retainedArtifactsCleanup).toBeUndefined();
+		expect(job.retainedArtifacts?.held).toBe(true);
+		expect(manager.getJob("Foo")!.retainedArtifacts).toBeUndefined();
 		const artifactsDir = runSpy.mock.calls[0]![0].artifactsDir!;
 		expect((await fs.stat(artifactsDir)).isDirectory()).toBe(true);
 		placeholderGate.resolve();
+		// The row's own slot removes the directory once, when the manager lets the row go: no step looks it up by id.
+		await manager.dispose({ timeoutMs: 1000 });
+		await pollUntil(() => !existsSync(artifactsDir), 5_000);
+		expect(job.retainedArtifacts).toBeUndefined();
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
 
@@ -636,4 +767,495 @@ describe("task spawn routing", () => {
 		runs.release("Fifth");
 		await Promise.all(jobs.map(job => job.promise));
 	});
+
+	/** Whether `promise` settles within `ms`: a deadline, so a job that never settles fails its row, not the run. */
+	async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+		const late = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => late.resolve(false), ms);
+		try {
+			const settled = promise.then(
+				() => true,
+				() => true,
+			);
+			return await Promise.race([settled, late.promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	it.each([
+		["answers", true],
+		["never answers", false],
+	] as const)(
+		"delivers a job's result when the follow-up hint's transcript lookup %s",
+		async (_, answers) => {
+			mockRuns();
+			const lookup = vi.spyOn(registryHelpers, "hasResolvableTranscript").mockImplementation(() => {
+				return answers ? Promise.resolve(false) : Promise.withResolvers<boolean>().promise;
+			});
+			const { spawn } = await setup();
+			const job = await spawn("Hintless");
+			// The hint waits at most 5 s for its lookups; without that bound the job waits on this one for good.
+			expect(await settlesWithin(job.promise, 8_000)).toBe(true);
+			expect(lookup).toHaveBeenCalled();
+			expect(job.status).toBe("completed");
+			expect(job.resultText).toContain("All done.");
+			if (answers) expect(job.resultText).toContain("Hintless stopped and cannot be messaged");
+			else expect(job.resultText).not.toContain("Hintless stopped");
+		},
+		15_000,
+	);
+
+	it("fails a job whose run could not get a subagent slot with that fault, not as aborted before it ran", async () => {
+		const runs = mockRuns();
+		const slot = Promise.withResolvers<void>();
+		vi.spyOn(Semaphore.prototype, "acquire").mockImplementationOnce(() => {
+			return slot.promise;
+		});
+		const registry = AgentRegistry.global();
+		const lookup = registry.get.bind(registry);
+		let armed = false;
+		let looked = 0;
+		// The failure's hint looks the agent up; on a worker that is a call to main, which can fail too.
+		vi.spyOn(registry, "get").mockImplementation(id => {
+			if (!armed || id !== "Slotless") return lookup(id);
+			looked++;
+			throw new Error("agent lookup timed out");
+		});
+		const { spawn } = await setup();
+		const job = await spawn("Slotless");
+		armed = true;
+		slot.reject(new Error("slot table corrupt"));
+		await job.promise;
+		armed = false;
+		expect(job.status).toBe("failed");
+		expect(job.errorText).toContain("slot table corrupt");
+		expect(job.errorText).not.toContain("Aborted before execution");
+		expect(job.errorText).not.toContain("agent lookup timed out");
+		expect(looked).toBeGreaterThan(0);
+		expect(getJobProgress(job)?.status).toBe("failed");
+		expect(runs).not.toHaveBeenCalled();
+	});
+
+	it("settles a job cancelled while its run waits for a slot as aborted before execution (control)", async () => {
+		const runs = mockGatedRuns();
+		const waitsForPermit = trackPermits();
+		const { manager, spawn } = await setup({ "task.maxConcurrency": 1 });
+		const first = await spawn("First");
+		await pollUntil(() => runs.started.length === 1);
+		const second = await spawn("Second");
+		expect(await waitsForPermit(2)).toBe(true);
+		expect(manager.cancel(second.id)).toBe(true);
+		await second.promise;
+		expect(second.status).toBe("cancelled");
+		expect(second.errorText).toBe("Aborted before execution");
+		expect(getJobProgress(second)?.status).toBe("aborted");
+		runs.release("First");
+		await first.promise;
+		expect(runs.started).toEqual(["First"]);
+	});
+
+	it("settles a job with its run's result while its progress reports never answer", async () => {
+		mockRuns();
+		const { manager, spawn } = await setup();
+		const register = manager.register.bind(manager);
+		let reports = 0;
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+			return register(
+				type,
+				label,
+				context => {
+					// On a worker a report is a call to main, which has no deadline: these never answer.
+					const reportProgress: typeof context.reportProgress = (text, details) => {
+						reports++;
+						void context.reportProgress(text, details);
+						return Promise.withResolvers<void>().promise;
+					};
+					return run({ ...context, reportProgress });
+				},
+				options,
+			);
+		});
+		const job = await spawn("Unheard");
+		expect(await settlesWithin(job.promise, 5_000)).toBe(true);
+		expect(reports).toBeGreaterThan(0);
+		expect(job.status).toBe("completed");
+		expect(job.resultText).toContain("All done.");
+		expect(job.progressText).toBe("Background task Unheard complete.");
+	});
+
+	it("frees a run's slot, and keeps its job's result, when the settings read before the release throws", async () => {
+		const runs = mockGatedRuns();
+		const waitsForPermit = trackPermits();
+		const release = vi.spyOn(Semaphore.prototype, "release");
+		const { spawn } = await setup({ "task.maxConcurrency": 1 });
+		const first = await spawn("First");
+		await pollUntil(() => runs.started.length === 1);
+		const second = await spawn("Second");
+		expect(await waitsForPermit(2)).toBe(true);
+		const read = cfgTaskMaxConcurrency.get.bind(cfgTaskMaxConcurrency);
+		let armed = true;
+		let thrown = 0;
+		// The release resizes the slots from the settings first; that read fails once.
+		vi.spyOn(cfgTaskMaxConcurrency, "get").mockImplementation(settings => {
+			if (!armed) return read(settings);
+			armed = false;
+			thrown++;
+			throw new Error("settings read failed");
+		});
+		runs.release("First");
+		await first.promise;
+		expect(thrown).toBe(1);
+		await pollUntil(() => runs.started.length === 2);
+		expect(release).toHaveBeenCalledTimes(1);
+		expect(first.status).toBe("completed");
+		expect(first.resultText).toContain("All done.");
+		runs.release("Second");
+		await second.promise;
+		expect(second.status).toBe("completed");
+	});
+
+	it("fails a run with its error payload, not a rejection, when the settings read in its body throws", async () => {
+		const runs = mockGatedRuns();
+		const acquire = Semaphore.prototype.acquire;
+		let grants = 0;
+		let armed = false;
+		// The second run's body starts once the first run frees its slot: arm the settings read for that body alone.
+		vi.spyOn(Semaphore.prototype, "acquire").mockImplementation(async function (this: Semaphore, signal) {
+			await acquire.call(this, signal);
+			grants++;
+			if (grants === 2) armed = true;
+		});
+		const read = cfgTaskBatch.get.bind(cfgTaskBatch);
+		let thrown = 0;
+		vi.spyOn(cfgTaskBatch, "get").mockImplementation(settings => {
+			if (!armed) return read(settings);
+			armed = false;
+			thrown++;
+			throw new Error("settings read failed");
+		});
+		const { spawn } = await setup({ "task.maxConcurrency": 1 });
+		const first = await spawn("First");
+		await pollUntil(() => runs.started.length === 1);
+		const second = await spawn("Second");
+		runs.release("First");
+		await first.promise;
+		await second.promise;
+
+		expect(thrown).toBe(1);
+		expect(first.status).toBe("completed");
+		expect(second.status).toBe("failed");
+		// The run's own failure text: a rejected body would give the bare error instead.
+		expect(second.errorText).toStartWith("Task execution failed: Error: settings read failed");
+		expect(runs.started).toEqual(["First"]);
+	});
+
+	it.each([
+		["a value that cannot be inspected", (): unknown => uninspectable(), "Task execution failed: ", 0],
+		[
+			"its own failure whose cause cannot be inspected",
+			(): unknown => {
+				const message = "Subagent execution failed: boom";
+				return new structuredSubagentModule.StructuredSubagentError("execution", message, {
+					cause: uninspectable(),
+					result: makeResult("Thrower", { exitCode: 1, tokens: 4242 }),
+				});
+			},
+			"Task execution failed: Subagent execution failed: boom",
+			4242,
+		],
+	] as const)(
+		"fails a run with its error payload, not a rejection, when the run throws %s",
+		async (_, thrown, text, tokens) => {
+			vi.spyOn(structuredSubagentModule, "runStructuredSubagent").mockImplementation(async () => {
+				throw thrown();
+			});
+			const { settle } = await setup();
+			const job = await settle("Thrower");
+
+			expect(job.status).toBe("failed");
+			// The run's own failure text: a check that threw on the value would reject the body with its TypeError.
+			expect(job.errorText).toStartWith(text);
+			// The child's salvaged result, when it had one, reaches the job's progress row.
+			expect(getJobProgress(job)?.tokens).toBe(tokens);
+		},
+	);
+
+	it("answers with the preflight failure when a preflight throws a value that cannot be inspected", async () => {
+		vi.spyOn(structuredSubagentModule, "resolveEffectiveSubagentPolicy").mockImplementation(async () => {
+			throw uninspectable();
+		});
+		const { tool } = await setup();
+		const reply = await tool.execute("tc-checked", { agent: "task", name: "Checked", task: "Work." });
+
+		expect(reply.isError).toBe(true);
+		// task.batch is on by default, so the reply names the item that failed its preflight.
+		const text = reply.content.find(part => part.type === "text")?.text ?? "";
+		expect(text).toStartWith("Task Checked failed preflight: ");
+	});
+
+	it("reports the error of a stopped run whose body began, when its failure cannot be read", async () => {
+		const entered = Promise.withResolvers<void>();
+		vi.spyOn(structuredSubagentModule, "runStructuredSubagent").mockImplementation(async request => {
+			const stopped = Promise.withResolvers<void>();
+			if (request.signal?.aborted) stopped.resolve();
+			request.signal?.addEventListener("abort", () => stopped.resolve(), { once: true });
+			entered.resolve();
+			await stopped.promise;
+			// A failure whose salvaged result throws when read: the run's catch fails, and its body rejects.
+			const failure = new structuredSubagentModule.StructuredSubagentError("execution", "Subagent stopped");
+			Object.defineProperty(failure, "result", {
+				get() {
+					throw new Error("result read failed");
+				},
+			});
+			throw failure;
+		});
+		const { manager, spawn } = await setup();
+		const job = await spawn("Stopped");
+		await entered.promise;
+		expect(manager.cancel(job.id)).toBe(true);
+		await job.promise;
+
+		// The body began, so the job names the failure; "not started" would hide a run that did work.
+		expect(job.errorText).toContain("result read failed");
+		expect(job.errorText).not.toContain("Aborted before execution");
+	});
+
+	it("stops a job's run when the job settles without ever running its body", async () => {
+		const started = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const gate = Promise.withResolvers<void>();
+			const stop = () => {
+				aborted.resolve();
+				gate.resolve();
+			};
+			options.signal?.addEventListener("abort", stop, { once: true });
+			started.resolve();
+			await gate.promise;
+			return makeResult(options.id ?? "?");
+		});
+		const { manager, spawn } = await setup();
+		const register = manager.register.bind(manager);
+		// On a worker main runs the body; a main that fails first (a lost link) settles the row without it.
+		vi.spyOn(manager, "register").mockImplementation((type, label, _run, options) => {
+			return register(
+				type,
+				label,
+				async () => {
+					await started.promise;
+					return "settled without the body";
+				},
+				options,
+			);
+		});
+		const job = await spawn("Bodiless");
+		await job.promise;
+		expect(job.resultText).toBe("settled without the body");
+		expect(await settlesWithin(aborted.promise, 5_000)).toBe(true);
+	});
+
+	it("discards a run whose registration reply was lost, and main's admitted row never runs it", async () => {
+		const runs = mockRuns();
+		const { manager, tool } = await setup();
+		const register = manager.register.bind(manager);
+		// The stated limit: on a worker the reply to `register` can time out after main admitted the row.
+		vi.spyOn(manager, "register").mockImplementationOnce((type, label, run, options) => {
+			register(type, label, run, options);
+			throw new RpcTimeoutError("Sync RPC register on main got no reply within 120000ms");
+		});
+		const reply = await tool.execute("tc-lost", { agent: "task", name: "Lost", task: "Work." });
+		const text = "Failed to start background task job: Lost: Sync RPC register on main got no reply within 120000ms";
+		// A fresh run waits for its job before its body: the caller learns it never started.
+		expect(reply.content[0]).toMatchObject({ text: `${text} (run not started)` });
+		const admitted = manager.getJob("Lost");
+		expect(admitted).toBeDefined();
+		await admitted!.promise;
+		expect(admitted!.status).toBe("failed");
+		expect(admitted!.errorText).toBe("Aborted before execution");
+		expect(runs).not.toHaveBeenCalled();
+	});
+
+	it("stops a job's run when its body never ran and each lookup of the job after registration throws", async () => {
+		const started = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const gate = Promise.withResolvers<void>();
+			options.signal?.addEventListener(
+				"abort",
+				() => {
+					aborted.resolve();
+					gate.resolve();
+				},
+				{ once: true },
+			);
+			started.resolve();
+			await gate.promise;
+			return makeResult(options.id ?? "?");
+		});
+		const { manager, tool } = await setup();
+		const register = manager.register.bind(manager);
+		const lookup = manager.getJob.bind(manager);
+		let armed = false;
+		vi.spyOn(manager, "register").mockImplementation((type, label, _run, options) => {
+			// Main settles the row without the body, as a main that fails before calling it does.
+			const jobId = register(
+				type,
+				label,
+				async () => {
+					await started.promise;
+					return "settled without the body";
+				},
+				options,
+			);
+			armed = true;
+			return jobId;
+		});
+		// From the registration on, every lookup of the job fails, as a call to main that times out does on a worker.
+		vi.spyOn(manager, "getJob").mockImplementation(id => {
+			if (armed) throw new Error("job lookup timed out");
+			return lookup(id);
+		});
+		// Held for the agent, which never registers: the job's settling must drop it, or a later agent of the id gets it.
+		IrcBus.global().park({ from: "Main", to: "Lookless", body: "Are you there?" });
+		const reply = await tool.execute("tc-lookless", { agent: "task", name: "Lookless", task: "Work." });
+		armed = false;
+		const job = lookup("Lookless");
+
+		expect(reply.isError).not.toBe(true);
+		await job?.promise;
+		expect(job?.resultText).toBe("settled without the body");
+		expect(await settlesWithin(aborted.promise, 5_000)).toBe(true);
+		expect(IrcBus.global().take("Lookless")).toBeUndefined();
+	});
+
+	it("keeps at most one progress report in flight, and sends the job's last report at once", async () => {
+		const run = mockProgressRun({});
+		const { manager, spawn } = await setup();
+		const register = manager.register.bind(manager);
+		const sent: string[] = [];
+		vi.spyOn(manager, "register").mockImplementation((type, label, body, options) => {
+			return register(
+				type,
+				label,
+				context => {
+					// On a worker a report is a call to main; on a stalled link none answers.
+					const reportProgress: typeof context.reportProgress = (text, details) => {
+						sent.push(text);
+						void context.reportProgress(text, details);
+						return Promise.withResolvers<void>().promise;
+					};
+					return body({ ...context, reportProgress });
+				},
+				options,
+			);
+		});
+		const job = await spawn("Chatty");
+		await run.ready();
+		await pollUntil(() => sent.length > 0);
+		for (let count = 1; count <= 5; count++) run.publish({ toolCount: count });
+		run.release();
+
+		expect(await settlesWithin(job.promise, 5_000)).toBe(true);
+		// The first report never answers: the updates behind it wait as one, and only the job's last report goes past.
+		expect(sent).toHaveLength(2);
+		expect(sent[1]).toBe("Background task Chatty complete.");
+		expect(job.progressText).toBe("Background task Chatty complete.");
+		expect(job.resultText).toContain("All done.");
+	});
+
+	it.each(hostileResults)(
+		"settles a job with its run's result when its last report returns %s",
+		async (_, hostileResult, failure) => {
+			mockRuns();
+			const { manager, spawn } = await setup();
+			const warn = vi.spyOn(logger, "warn");
+			const register = manager.register.bind(manager);
+			let hostile = 0;
+			vi.spyOn(manager, "register").mockImplementation((type, label, body, options) => {
+				return register(
+					type,
+					label,
+					context => {
+						const reportProgress: typeof context.reportProgress = (text, details) => {
+							const sent = context.reportProgress(text, details);
+							if (text !== "Background task Hostile complete.") return sent;
+							hostile++;
+							// Not a well-formed promise, whatever the callback's type says.
+							return hostileResult() as Promise<void>;
+						};
+						return body({ ...context, reportProgress });
+					},
+					options,
+				);
+			});
+			let job: AsyncJob | undefined;
+			const unhandled = await unhandledRejections(async () => {
+				job = await spawn("Hostile");
+				expect(await settlesWithin(job.promise, 5_000)).toBe(true);
+			});
+
+			expect(hostile).toBe(1);
+			expect(unhandled).toEqual([]);
+			expect(job?.status).toBe("completed");
+			expect(job?.resultText).toContain("All done.");
+			expect(job?.errorText).toBeUndefined();
+			expect(loggedFailure(warn, "a background task's progress report", failure)).toBe(failure !== undefined);
+		},
+	);
+
+	it("logs a progress update its caller's callback rejects, and names the job it started", async () => {
+		mockRuns();
+		const { manager, tool } = await setup();
+		let updates = 0;
+		const unhandled = await unhandledRejections(async () => {
+			const reply = await tool.execute(
+				"tc-refusing",
+				{ agent: "task", name: "Refusing", task: "Work." },
+				undefined,
+				() => {
+					updates++;
+					return Promise.reject(new Error("update refused"));
+				},
+			);
+			expect(reply.isError).not.toBe(true);
+			expect(reply.content[0]).toMatchObject({ text: expect.stringContaining("Refusing") });
+			await manager.getJob("Refusing")?.promise;
+		});
+
+		expect(updates).toBeGreaterThan(0);
+		expect(unhandled).toEqual([]);
+		expect(manager.getJob("Refusing")?.resultText).toContain("All done.");
+	});
+
+	it.each(hostileResults)(
+		"handles a progress update whose callback returns %s, and names the job it started",
+		async (_, hostileResult, failure) => {
+			mockRuns();
+			const { manager, tool } = await setup();
+			const warn = vi.spyOn(logger, "warn");
+			let updates = 0;
+			const unhandled = await unhandledRejections(async () => {
+				const reply = await tool.execute(
+					"tc-hostile",
+					{ agent: "task", name: "Hostile", task: "Work." },
+					undefined,
+					() => {
+						updates++;
+						// Not a well-formed promise, whatever the callback's type says.
+						return hostileResult() as Promise<void>;
+					},
+				);
+				expect(reply.isError).not.toBe(true);
+				expect(reply.content[0]).toMatchObject({ text: expect.stringContaining("Hostile") });
+				await manager.getJob("Hostile")?.promise;
+			});
+
+			expect(updates).toBeGreaterThan(0);
+			expect(unhandled).toEqual([]);
+			expect(manager.getJob("Hostile")?.resultText).toContain("All done.");
+			expect(loggedFailure(warn, "a task call's progress update", failure)).toBe(failure !== undefined);
+		},
+	);
 });
