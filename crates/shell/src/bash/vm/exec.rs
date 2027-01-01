@@ -9097,7 +9097,7 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 		Vec::new()
 	};
 	pop_frame(&mut k.root, cx.store, vp);
-	if !ties.is_empty() {
+	if false {
 		end_tie_locals(k, vp, cx, &ties);
 	}
 	match exit {
