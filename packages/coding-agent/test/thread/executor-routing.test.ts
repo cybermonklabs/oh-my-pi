@@ -34,6 +34,7 @@ import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
+import type { MeterReply, MeterRequest } from "../fixtures/subagent-meter-hook";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
 import { holdStallableWorker, observeNativeClose } from "./retirement-test-helpers";
@@ -70,6 +71,12 @@ function isChatMessage(value: unknown): value is ChatMessage {
 	return typeof value === "object" && value !== null && typeof Reflect.get(value, "role") === "string";
 }
 
+/** Name of a tool in a chat request's `tools` list (`{ type: "function", function: { name } }`). */
+function toolName(tool: unknown): unknown {
+	const fn: unknown = typeof tool === "object" && tool !== null ? Reflect.get(tool, "function") : undefined;
+	return typeof fn === "object" && fn !== null ? Reflect.get(fn, "name") : undefined;
+}
+
 type Reply = { text: string } | { tool: string; args: Record<string, unknown> };
 
 function chunks(reply: Reply): string {
@@ -100,8 +107,9 @@ function chunks(reply: Reply): string {
  * Scripted model. Only the routed agent's own turns (their system prompt carries
  * {@link AGENT_MARKER}) are scripted, by their last user message: containing
  * {@link BG_JOB_TASK} → an async `bash` call; containing {@link HANG_TASK} → no answer until
- * the request is aborted. A tool result is answered with `tool said: …`; everything else
- * (the job's completion notice, side requests) → `pong`.
+ * the request is aborted. A structured run's turn (its tools include `yield`) yields `pong`.
+ * A tool result is answered with `tool said: …`; everything else (the job's completion
+ * notice, side requests) → `pong`.
  */
 class FakeModelServer {
 	readonly #server: Bun.Server<undefined>;
@@ -156,9 +164,12 @@ class FakeModelServer {
 		}
 		if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
 		const body: unknown = await request.json();
-		const rawMessages: unknown =
-			typeof body === "object" && body !== null ? Reflect.get(body, "messages") : undefined;
+		const field = (name: string): unknown =>
+			typeof body === "object" && body !== null ? Reflect.get(body, name) : undefined;
+		const rawMessages = field("messages");
 		const messages = Array.isArray(rawMessages) ? rawMessages.filter(isChatMessage) : [];
+		const rawTools = field("tools");
+		const yields = Array.isArray(rawTools) && rawTools.some(tool => toolName(tool) === "yield");
 		const last = messages.at(-1);
 		const lastUser = messages.findLast(message => message.role === "user");
 		const userText = lastUser ? messageText(lastUser.content) : "";
@@ -170,6 +181,8 @@ class FakeModelServer {
 		let reply: Reply = { text: "pong" };
 		if (runTurn && last?.role === "tool") {
 			reply = { text: `tool said: ${messageText(last.content)}` };
+		} else if (runTurn && yields) {
+			reply = { tool: "yield", args: { type: "result", data: "pong" } };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
@@ -712,4 +725,160 @@ describe("subagent runs routed into pooled workers", () => {
 			}
 		},
 	);
+});
+
+/** Channel the pooled worker's meter answers on (`test/fixtures/subagent-meter-hook.ts`). */
+const METER_CHANNEL = "omp-test-subagent-meter";
+
+/** How long main's event loop is held while it serves one call of the worker's. */
+const HOLD_MS = 2_000;
+
+/** A worker whose event loop stopped for at least this long inside a hold waited for main. */
+const WAITED_MS = HOLD_MS / 2;
+
+/** The registry methods a row holds main in. */
+type HeldMethod = "get" | "setHistory" | "releaseLaunch" | "markResultAccepted";
+
+/** Main's clock at the start and the end of a hold. */
+interface HoldWindow {
+	from: number;
+	to: number;
+}
+
+/** A hold of main's loop inside one registry method; see {@link holdMain}. */
+interface MainHold {
+	/** Calls that matched since the hold was set, the held one included. */
+	calls: number;
+	/** Settles once main served the held call, with the hold's window. */
+	readonly done: Promise<HoldWindow>;
+}
+
+/**
+ * Hold main's event loop for {@link HOLD_MS} inside `method` of main's agent registry, in its first call whose args
+ * `matches`, as a long synchronous task on main does. A worker's call reaches the method while main serves it.
+ */
+function holdMain(method: HeldMethod, matches: (args: unknown[]) => boolean): MainHold {
+	const original: unknown = Reflect.get(AgentRegistry.prototype, method);
+	if (typeof original !== "function") throw new Error(`AgentRegistry has no ${method}`);
+	const done = Promise.withResolvers<HoldWindow>();
+	const hold: MainHold = { calls: 0, done: done.promise };
+	Reflect.set(AgentRegistry.prototype, method, function (this: AgentRegistry, ...args: unknown[]): unknown {
+		if (matches(args) && hold.calls++ === 0) {
+			const from = Date.now();
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HOLD_MS);
+			done.resolve({ from, to: Date.now() });
+		}
+		return Reflect.apply(original, this, args);
+	});
+	cleanups.push(() => Reflect.set(AgentRegistry.prototype, method, original));
+	return hold;
+}
+
+function isMeterReply(value: unknown): value is MeterReply {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		typeof Reflect.get(value, "nonce") === "string" &&
+		typeof Reflect.get(value, "value") === "number"
+	);
+}
+
+/** Send `request` to the pooled worker's meter; its answer. */
+async function askMeter(request: MeterRequest): Promise<number> {
+	const channel = new BroadcastChannel(METER_CHANNEL);
+	try {
+		const answered = Promise.withResolvers<number>();
+		channel.onmessage = event => {
+			const reply: unknown = event.data;
+			if (isMeterReply(reply) && reply.nonce === request.nonce) answered.resolve(reply.value);
+		};
+		channel.postMessage(request);
+		return await withTimeout(answered.promise, 10_000, "The worker's meter did not answer");
+	} finally {
+		channel.close();
+	}
+}
+
+/** The longest stretch inside `window` in which the worker's event loop did not run, in ms. */
+function workerStoppedMs(window: HoldWindow): Promise<number> {
+	return askMeter({ kind: "measure", nonce: Bun.randomUUIDv7(), from: window.from, to: window.to });
+}
+
+/** Whether a `setHistory` call's args write a run's output path; a run's other history writes name other fields. */
+function writesOutputPath(args: unknown[]): boolean {
+	const history = args[1];
+	return typeof history === "object" && history !== null && "outputPath" in history;
+}
+
+/** Agent id of each run-end row's run. */
+const RUN_END_IDS = { setHistory: "EndHistory", releaseLaunch: "EndRelease", markResultAccepted: "EndAccept" } as const;
+
+/**
+ * The end of a subagent run homed on a worker writes its output path, its accepted result and its launch release to
+ * main's registry. Main's event loop can be busy then (a long synchronous task, a blocked loop), and a blocking call to
+ * main holds the whole worker, with every subagent on it, until main is free. Each row holds main while it serves one
+ * such call of a real run, and asks the worker's own meter how long its event loop stopped during the hold. The first
+ * row is the control: a blocking call from the same worker waits out the hold.
+ */
+describe("a worker-homed run's end while main's event loop is held", () => {
+	beforeEach(() => {
+		const replaced = pool;
+		cleanups.push(() => replaced.dispose());
+		pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000, entry: new URL("../fixtures/subagent-meter-worker.ts", import.meta.url) },
+		});
+		setSubagentWorkerPoolForTests(pool);
+	});
+
+	it("control: a blocking call from the worker waits out the hold", async () => {
+		const result = await runSubprocess(runOptions("MeterControl", "ping"));
+		expect(result.output).toBe("pong");
+		const id = `held-${SCRIPT_ID}`;
+		const hold = holdMain("get", args => args[0] === id);
+		await askMeter({ kind: "block", nonce: Bun.randomUUIDv7(), id });
+		expect(hold.calls).toBe(1);
+		expect(await workerStoppedMs(await hold.done)).toBeGreaterThanOrEqual(WAITED_MS);
+	});
+
+	it.each(["setHistory", "releaseLaunch", "markResultAccepted"] as const)(
+		"runs on while main serves the run's %s",
+		async method => {
+			const id = RUN_END_IDS[method];
+			const hold = holdMain(method, args => args[0] === id && (method !== "setHistory" || writesOutputPath(args)));
+			const result = await runSubprocess(runOptions(id, "ping"));
+			expect(result.output).toBe("pong");
+			const window = await withTimeout(hold.done, 20_000, `Main never served the run's ${method}`);
+			expect(await workerStoppedMs(window)).toBeLessThan(WAITED_MS);
+		},
+	);
+
+	it("runs on while main serves a follow-up turn's markResultAccepted", async () => {
+		const id = "FollowUpEnd";
+		const first = await runSubprocess(runOptions(id, "ping"));
+		expect(first.output).toBe("pong");
+		const hold = holdMain("markResultAccepted", args => args[0] === id);
+		const turn = await runSubagentFollowUpTurn({ id, agent: AGENT, message: "again" });
+		expect(turn.output).toBe("pong");
+		const window = await withTimeout(hold.done, 20_000, "Main never served the turn's markResultAccepted");
+		expect(await workerStoppedMs(window)).toBeLessThan(WAITED_MS);
+	});
+
+	it("runs on while main serves a wake turn's markResultAccepted", async () => {
+		const id = "WakeEnd";
+		// A structured run: its agent has `yield`, and a wake turn's accepted yield is the agent's new result.
+		const first = await runSubprocess(runOptions(id, "ping", { outputSchema: {} }));
+		expect(first.error).toBeUndefined();
+		expect(first.exitCode).toBe(0);
+		const mirror = mirrorOf(AgentRegistry.global().get(id)?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+		const hold = holdMain("markResultAccepted", args => args[0] === id);
+		await IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: "again" });
+		const window = await withTimeout(hold.done, 20_000, "Main never served the wake turn's markResultAccepted");
+		expect(await workerStoppedMs(window)).toBeLessThan(WAITED_MS);
+		// Let the wake turn settle before teardown.
+		await waitFor(() => !mirror.isStreaming && !mirror.ircWakesPending);
+	});
 });

@@ -182,6 +182,16 @@ export type AsyncJobManagerProtocol = {
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
 		Pick<AsyncJob, "id" | "generation">
 	>;
+	/** `register` unless main's manager is at capacity: one step on main, so no job lands between check and register. */
+	registerUnlessAtCapacity: RpcMethod<
+		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
+		Pick<AsyncJob, "id" | "generation"> | undefined
+	>;
+	/** A job's `resultTail` (when given) and `endTime`, set together on the row `generation` names. */
+	recordJobEnd: RpcMethod<
+		[id: string, generation: number, end: { resultTail?: JobResultTail; endTime: number | undefined }],
+		void
+	>;
 	publishCompleted: RpcMethod<
 		[
 			type: AsyncJobType,

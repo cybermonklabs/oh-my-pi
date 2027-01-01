@@ -231,6 +231,25 @@ export class YieldQueue {
 		return thunks;
 	}
 
+	/**
+	 * Removes and returns the queued entries of `kind` that `select` picks, in queue order, without building or
+	 * settling them: the caller may enqueue them again. An entry queued with a receipt is never picked.
+	 */
+	withdraw<P, Q extends P>(kind: string, select: (entry: P) => entry is Q): Q[] {
+		const entries = this.#entries.get(kind);
+		if (!entries) return [];
+		const taken: Q[] = [];
+		const kept: StoredEntry[] = [];
+		for (const entry of entries) {
+			const value = entry.value as P;
+			if (!entry.resolve && !entry.reject && select(value)) taken.push(value);
+			else kept.push(entry);
+		}
+		if (kept.length > 0) this.#entries.set(kind, kept);
+		else this.#entries.delete(kind);
+		return taken;
+	}
+
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving
 	 *  any pending idle-flush for other kinds intact); otherwise drop everything. */
 	clear(kind?: string): void {
