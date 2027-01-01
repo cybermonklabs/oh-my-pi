@@ -28,7 +28,7 @@ use crate::bash::{
 	ids::{IntrinsicId, Platform},
 	vm::{
 		fsprobe::{FsAns, FsErr, FsReq, FsResult},
-		probe::absolute,
+		probe::{self, absolute},
 		proc::{PendingWrite, Probe, ProbeResult},
 		state,
 	},
@@ -175,32 +175,30 @@ pub(super) fn nice(cs: Charset, s: &[u8]) -> String {
 }
 
 /// A user's argument as the file system sees it (relative to the vproc's
-/// directory, `.` components and repeated slashes dropped as the kernel
-/// would; `..` kept, it may cross a symbolic link). An empty name stays
-/// empty and names nothing.
+/// directory, with repeated slashes and every `.` component but the last
+/// dropped as the kernel would; a last `.` stays, as `rmdir d/.` is
+/// `EINVAL` and `mv d/. e` `EBUSY`; `..` kept, it may cross a symbolic
+/// link). An empty name stays empty and names nothing.
 pub(super) fn host_path(ctx: &Ctx<'_, '_>, name: &[u8]) -> BString {
 	if name.is_empty() {
 		return BString::default();
 	}
-	let abs = absolute(&ctx.vp.cwd, name);
+	let abs = absolute(ctx.k, &ctx.vp.cwd, name);
 	if crate::bash::fs::url_root_len(&abs).is_some() {
 		return abs;
 	}
-	normalize_on(
-		&abs,
-		if cfg!(windows) {
-			Platform::Windows
-		} else {
-			Platform::Linux
-		},
-	)
+	normalize_on(&abs, probe::platform(ctx.k))
 }
 
 /// [`host_path`]'s cleanup of an absolute name for `platform`. The root is
 /// `/`, or on Windows a drive (`C:/`) or UNC (`//`) root; either slash
-/// separates there.
+/// separates there. A Windows verbatim name (`\\?\`) stays as it is:
+/// Windows takes it as spelled.
 fn normalize_on(abs: &[u8], platform: Platform) -> BString {
 	let windows = platform == Platform::Windows;
+	if windows && abs.starts_with(br"\\?\") {
+		return abs.into();
+	}
 	let is_sep = |c: &u8| *c == b'/' || (windows && *c == b'\\');
 	let (mut out, rest) = match abs {
 		[drive, b':', sep, rest @ ..] if windows && drive.is_ascii_alphabetic() && is_sep(sep) => {
@@ -209,8 +207,9 @@ fn normalize_on(abs: &[u8], platform: Platform) -> BString {
 		[a, b, rest @ ..] if windows && is_sep(a) && is_sep(b) => (BString::from("//"), rest),
 		_ => (BString::from("/"), abs),
 	};
-	for part in rest.split(is_sep) {
-		if part.is_empty() || part == b"." {
+	let parts: Vec<&[u8]> = rest.split(is_sep).filter(|p| !p.is_empty()).collect();
+	for (i, part) in parts.iter().enumerate() {
+		if *part == b"." && i + 1 < parts.len() {
 			continue;
 		}
 		if !out.ends_with(b"/") {
@@ -309,8 +308,10 @@ fn mkdir(
 		}
 	}
 	let mut err = 0;
+	let windows = probe::platform(ctx.k) == Platform::Windows;
 	for arg in args {
-		let (path, root) = trim_to_root(arg, cfg!(windows));
+		let sep = separates(arg, windows);
+		let (path, root) = trim_to_root(arg, windows);
 		if ops.isset(b'p') {
 			// A Windows root (`C:/`, `//server/share/`) cannot be made even when
 			// it exists, so a bare root that is a directory is done; a missing
@@ -324,10 +325,10 @@ fn mkdir(
 			}
 			let mut i = root;
 			loop {
-				while path.get(i) == Some(&b'/') {
+				while path.get(i).is_some_and(|&c| sep(c)) {
 					i += 1;
 				}
-				while i < path.len() && path[i] != b'/' {
+				while i < path.len() && !sep(path[i]) {
 					i += 1;
 				}
 				if i >= path.len() {
@@ -346,12 +347,22 @@ fn mkdir(
 	Ok(err)
 }
 
-/// `arg` with its trailing slashes gone (a root stays whole), and the length
-/// of that root: `/`, or on Windows `C:/` or `//server/share/`.
+/// Whether a byte separates components of the user's path `arg`: `/`,
+/// and on a Windows engine (`windows`) `\` too, which alone separates in
+/// a verbatim path (`\\?\`).
+fn separates(arg: &[u8], windows: bool) -> impl Fn(u8) -> bool {
+	let verbatim = windows && arg.starts_with(br"\\?\");
+	move |c| (c == b'/' && !verbatim) || (windows && c == b'\\')
+}
+
+/// `arg` with its trailing separators gone (a root stays whole), and the
+/// length of that root: `/`, or on Windows `C:/`, `//server/share/` or a
+/// verbatim prefix ([`root_len`]; [`separates`]).
 fn trim_to_root(arg: &[u8], windows: bool) -> (&[u8], usize) {
 	let root = root_len(arg, windows);
+	let sep = separates(arg, windows);
 	let mut end = arg.len();
-	while end > root && arg[end - 1] == b'/' {
+	while end > root && sep(arg[end - 1]) {
 		end -= 1;
 	}
 	(&arg[..end], root)
@@ -1060,6 +1071,8 @@ mod tests {
 		assert_eq!(win("C:\\Users\\me\\a"), "C:/Users/me/a");
 		assert_eq!(win("//srv/share/./x"), "//srv/share/x");
 		assert_eq!(win("/tmp//x"), "/tmp/x");
+		// Windows takes a verbatim name as spelled.
+		assert_eq!(win(r"\\?\UNC\srv\share\a\.\b//c"), r"\\?\UNC\srv\share\a\.\b//c");
 		assert_eq!(normalize_on(b"/tmp/./a//b/", Platform::Linux), "/tmp/a/b/");
 	}
 
@@ -1070,5 +1083,9 @@ mod tests {
 		assert_eq!(trim_to_root(b"//srv/share/", true), (b"//srv/share/".as_slice(), 12));
 		assert_eq!(trim_to_root(b"//", false), (b"/".as_slice(), 1));
 		assert_eq!(trim_to_root(b"x/y/", false), (b"x/y".as_slice(), 0));
+		// A verbatim root is its whole prefix, and only `\` separates after it.
+		let unc = br"\\?\UNC\srv\share\new\";
+		assert_eq!(trim_to_root(unc, true), (&unc[..21], 18));
+		assert_eq!(trim_to_root(br"\\?\C:\x/", true), (br"\\?\C:\x/".as_slice(), 7));
 	}
 }

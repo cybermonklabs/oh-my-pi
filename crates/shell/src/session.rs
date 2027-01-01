@@ -2091,6 +2091,40 @@ mod tests {
 		);
 	}
 
+	/// zsh `zselect` on a traced output (a wrapper that tags what is
+	/// written) asks the OS through the wrapper, as for the plain handle: a
+	/// pipe with room is writable, a full one is not, and its write end is
+	/// not readable while the read end is open (zsh 5.9's answers).
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_traced_output_answers_select_as_the_os_does() {
+		use std::{io::Write as _, os::fd::AsRawFd as _, task::Poll};
+
+		use crate::bash::{CmdTag, FdRef, Host, RunId, StdFd, Vpid};
+		let mut host = PiHost::new(Box::new(StdFs::default()), tokio::runtime::Handle::current());
+		host.set_event_sink(Some(Arc::new(crate::bash::trace::RunTrace::new(""))));
+		let (_reader, writer) = io::pipe().unwrap();
+		let mut filler = writer.try_clone().unwrap();
+		host.streams().install(
+			[None, Some(std::fs::File::from(std::os::fd::OwnedFd::from(writer))), None],
+			false,
+		);
+		let base = FdRef::from_file(Host::stdio(&mut host, StdFd::Stdout).unwrap());
+		// An observed output is what `with_tag` wraps.
+		assert!(base.observes_output());
+		let tagged = base.with_tag(CmdTag { run: RunId(1), vpid: Vpid(1), seq: 1 });
+		assert_eq!(tagged.poll_select(None, true), Some(Poll::Ready(())), "room");
+		assert_eq!(tagged.poll_select(None, false), Some(Poll::Pending), "a reader");
+		// Fill the pipe to its last byte without waiting (the flag is the
+		// open file description's, shared with the stream).
+		let fd = filler.as_raw_fd();
+		// SAFETY: `fd` is open for the calls; `F_GETFL`/`F_SETFL` take an int.
+		unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+		for chunk in [&[0u8; 4096][..], &[0u8; 1][..]] {
+			while filler.write(chunk).is_ok() {}
+		}
+		assert_eq!(tagged.poll_select(None, true), Some(Poll::Pending), "full");
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_visible_output_covers_builtin_native_external_and_loop_iterations() {
 		use crate::bash::trace::history::HistoryData;

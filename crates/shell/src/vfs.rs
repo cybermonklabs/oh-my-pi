@@ -303,6 +303,14 @@ impl File for Tracked {
 		self.file.kind()
 	}
 
+	fn poll_select(
+		&mut self,
+		wait: Option<(&mut Context<'_>, &mut crate::bash::fs::SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		self.file.poll_select(wait, write)
+	}
+
 	fn os_handle(&self) -> Option<OsHandle> {
 		self.file.os_handle()
 	}

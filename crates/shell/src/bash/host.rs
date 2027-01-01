@@ -541,6 +541,12 @@ pub enum OnBusy {
 /// when an entry fails it writes that entry's `diag`, the error's
 /// description (`strerror`) and a newline to its fd 2 and exits with
 /// status 1 ([`ChildRedir::Fail`]: its `text`), and applies none after it.
+/// An exclusive open ([`OpenFlags::EXCL`], only `set -o noclobber` asks
+/// one) is bash 5.3's `noclobber_open`: the process refuses a regular file,
+/// opens a name that leads nowhere exclusively, and opens any other target
+/// without `O_EXCL` or `O_TRUNC` if it is still no regular file once open.
+/// A refusal writes bash's `cannot overwrite existing file` in place of the
+/// description.
 /// When the exec fails it writes `exec_diag`, the description and a newline
 /// and exits with 127 (not found) or 126 (any other error), as bash's child
 /// does. The engine's `ENOEXEC` fallback cannot run after this return; a

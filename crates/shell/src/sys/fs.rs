@@ -837,6 +837,22 @@ impl StdFile {
 		allowed && waits(self.kind)
 	}
 
+	/// Whether `select(2)` never finds this descriptor writable, so that a
+	/// `zselect` write wait on it registers nothing: a pipe's or FIFO's end
+	/// open only for reading where the readiness thread waits in `poll(2)`
+	/// (every Unix but macOS). Linux's `poll` never reports such an end
+	/// writable, but reports it hung up once the last writer goes, which
+	/// would wake that thread at once each round. macOS' `select`, which
+	/// that thread waits in there, finds every end of a FIFO writable while
+	/// the FIFO has room (and readable while it holds a byte), so the wait
+	/// registers and wakes once a full FIFO has room.
+	#[cfg(unix)]
+	fn never_selects_writable(&self) -> bool {
+		cfg!(not(target_os = "macos"))
+			&& self.kind == FileKind::Pipe
+			&& self.access == Some(libc::O_RDONLY)
+	}
+
 	/// `Ready` when `events` are ready now; else registers `cx`'s waker.
 	#[cfg(unix)]
 	fn ready(&mut self, cx: &Context<'_>, events: i16) -> Poll<io::Result<()>> {
@@ -1383,6 +1399,39 @@ impl File for StdFile {
 		!self.gated(false) || ready::now(fd, ready::READ).unwrap_or(true)
 	}
 
+	/// The OS's answer through [`ready::selects_now`](crate::sys::ready::selects_now).
+	/// Asked with a wait and not ready, it registers the context's waker in
+	/// that [`SelectWait`](crate::bash::fs::SelectWait) (unless
+	/// [`Self::never_selects_writable`]); asked
+	/// without one, it registers and drops nothing. A failed check or
+	/// registration is ready: the I/O reports it.
+	#[cfg(unix)]
+	fn poll_select(
+		&mut self,
+		wait: Option<(&mut Context<'_>, &mut crate::bash::fs::SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		use std::os::fd::AsRawFd;
+
+		use crate::sys::ready;
+		let fd = self.file.as_raw_fd();
+		let now = || ready::selects_now(fd, write).unwrap_or(true);
+		if now() {
+			return Some(Poll::Ready(()));
+		}
+		let Some((cx, wait)) = wait else {
+			return Some(Poll::Pending);
+		};
+		if write && self.never_selects_writable() {
+			return Some(Poll::Pending);
+		}
+		let events = if write { ready::WRITE } else { ready::READ };
+		if ready::rewatch(&mut wait.watch, fd, events, cx.waker()).is_err() || now() {
+			return Some(Poll::Ready(()));
+		}
+		Some(Poll::Pending)
+	}
+
 	fn os_handle(&self) -> Option<OsHandle> {
 		self.hand_out();
 		#[cfg(unix)]
@@ -1738,14 +1787,20 @@ mod fifo {
 			return Ok(None);
 		}
 		let host = host_path(path)?;
+		let creates = flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::EXCL);
 		let meta = match fs::metadata(&host) {
 			Ok(metadata) if metadata.file_type().is_fifo() => metadata,
 			Ok(_) => return Ok(None),
 			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+			// `stat` says `ENOTDIR`: an open that creates gets Linux's error
+			// for the name ([`create_error`]); it is given here, with no open.
+			Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) && creates => {
+				let excl = flags.contains(OpenFlags::EXCL);
+				return Err(create_error(&host, excl, flags.contains(OpenFlags::NOFOLLOW)));
+			},
 			Err(error) => return Err(error),
 		};
 		let nofollow = flags.contains(OpenFlags::NOFOLLOW);
-		let creates = flags.contains(OpenFlags::CREATE) || flags.contains(OpenFlags::EXCL);
 		// A write open leaves `O_TRUNC` to the helper; it asks the write
 		// permission `O_TRUNC` asks anyway. A read-only open keeps it.
 		let truncates = flags.contains(OpenFlags::TRUNC) && write;
@@ -1790,6 +1845,46 @@ mod fifo {
 			FifoOpen::start_reading(&host, &meta, nofollow, creates, open, Ok)
 		};
 		Ok(Some(Box::new(Pending(open))))
+	}
+
+	/// Linux's error for an open that creates `host`, whose `stat` failed with
+	/// `ENOTDIR` (fs/namei.c). A name with a `/` after it is `EISDIR` once the
+	/// directories before it resolve (`open_last_lookups` refuses a trailing
+	/// `/` on the create side). A last symbolic link is `EEXIST` for
+	/// `O_EXCL` and `ELOOP` for `O_NOFOLLOW`, which do not follow it; any other
+	/// open follows it, from the link's directory. Anything else is
+	/// `ENOTDIR`: a name before the last is no directory.
+	fn create_error(host: &std::path::Path, excl: bool, nofollow: bool) -> io::Error {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::Path};
+
+		let mut path = host.to_path_buf();
+		// The kernel follows at most `MAXSYMLINKS` (40) links: the name the
+		// 40th leads to is still looked at, a 41st link is `ELOOP`.
+		for follows in 0..=40 {
+			let bytes = path.as_os_str().as_bytes();
+			let end = bytes.iter().rposition(|&c| c != b'/').map_or(0, |i| i + 1);
+			let name = Path::new(OsStr::from_bytes(&bytes[..end]));
+			let Ok(meta) = fs::symlink_metadata(name) else {
+				break;
+			};
+			let errno = if end < bytes.len() {
+				libc::EISDIR
+			} else if !meta.file_type().is_symlink() {
+				break;
+			} else if excl {
+				libc::EEXIST
+			} else if nofollow || follows == 40 {
+				libc::ELOOP
+			} else {
+				let Ok(target) = fs::read_link(name) else {
+					break;
+				};
+				path = name.parent().unwrap_or_else(|| Path::new("/")).join(target);
+				continue;
+			};
+			return io::Error::from_raw_os_error(errno);
+		}
+		io::Error::from_raw_os_error(libc::ENOTDIR)
 	}
 
 	/// Test record of the way each FIFO helper opened its FIFO, by the path
@@ -3177,6 +3272,34 @@ mod tests {
 			}
 		}
 
+		/// Whether this process runs the test `test` (its full path:
+		/// `module_path!()` and its name) alone. If not, this runs it alone in
+		/// a child process of this test binary (`--exact`, one thread),
+		/// checks that it passed there, and says no. For a test that checks
+		/// what a FIFO's last close does: a test beside it that forks gives
+		/// the child a copy of every open descriptor until the child's exec,
+		/// so the end this test closes can stay open in that child.
+		fn alone(test: &str) -> bool {
+			const ALONE: &str = "PI_SHELL_TEST_ALONE";
+			let name = test.split_once("::").map_or(test, |(_, rest)| rest);
+			if std::env::var_os(ALONE).is_some_and(|v| v == name) {
+				return true;
+			}
+			let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+				.args([name, "--exact", "--nocapture", "--test-threads=1"])
+				.env(ALONE, name)
+				.output()
+				.expect("run the test in a child process");
+			let stdout = String::from_utf8_lossy(&out.stdout);
+			assert!(
+				out.status.success() && stdout.contains("1 passed"),
+				"the child run of {name} failed ({}):\n{stdout}\n{}",
+				out.status,
+				String::from_utf8_lossy(&out.stderr)
+			);
+			false
+		}
+
 		fn fifo() -> BString {
 			let node =
 				ready(StdFs::default().mkfifo_or_temp(TempPurpose::ProcSub { output: false })).unwrap();
@@ -3342,6 +3465,77 @@ mod tests {
 				};
 				assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
 			}
+		}
+
+		/// `file` a regular file, so `stat` of each name below fails with
+		/// `ENOTDIR`, and no ordinary open follows either. An open that
+		/// creates gets Linux's error: `file/` is `EISDIR` (bash 5.3.0: `echo x >
+		/// f/` is `Is a directory`), also through a link whose target ends in
+		/// `/` (`leaf`, and `chain` to it), which `O_EXCL` does not follow
+		/// (`EEXIST`); a name before the last that is no directory is `ENOTDIR`
+		/// (`file/x/`, `deep` to `file/x`, but `deep/` is `EISDIR`); 40 links
+		/// (`l40`) are followed. An open that
+		/// does not create gets `ENOTDIR`. Control: the kernel's own open gives
+		/// the same (not checked under gVisor, whose answers are its own), and
+		/// the file keeps its contents.
+		#[test]
+		fn a_fifo_probe_gives_linuxs_error_for_a_file_named_with_a_trailing_slash() {
+			use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+			let dir = tempfile::tempdir().unwrap();
+			let file = dir.path().join("file");
+			fs::write(&file, b"F").unwrap();
+			std::os::unix::fs::symlink("file/", dir.path().join("leaf")).unwrap();
+			std::os::unix::fs::symlink("leaf", dir.path().join("chain")).unwrap();
+			std::os::unix::fs::symlink("file/x", dir.path().join("deep")).unwrap();
+			// `l40` is 40 links from `file/`, as many as the kernel follows.
+			std::os::unix::fs::symlink("file/", dir.path().join("l1")).unwrap();
+			for n in 2..=40 {
+				let (to, link) = (format!("l{}", n - 1), dir.path().join(format!("l{n}")));
+				std::os::unix::fs::symlink(to, link).unwrap();
+			}
+			let at = |name: &str| [dir.path().as_os_str().as_bytes(), b"/", name.as_bytes()].concat();
+			let create = OpenFlags::WRITE
+				.with(OpenFlags::CREATE)
+				.with(OpenFlags::TRUNC);
+			let excl = create.with(OpenFlags::EXCL);
+			let gvisor = std::env::var("PI_VFS_TEST_KERNEL").is_ok_and(|k| k == "gvisor");
+			for (name, flags, want) in [
+				("file/", create, libc::EISDIR),
+				("file/", excl, libc::EISDIR),
+				("file/", OpenFlags::WRITE, libc::ENOTDIR),
+				("file/", OpenFlags::READ, libc::ENOTDIR),
+				("file/x/", create, libc::ENOTDIR),
+				("leaf", create, libc::EISDIR),
+				("leaf", excl, libc::EEXIST),
+				("leaf", OpenFlags::WRITE, libc::ENOTDIR),
+				("chain", create, libc::EISDIR),
+				("deep", create, libc::ENOTDIR),
+				("deep/", create, libc::EISDIR),
+				("l40", create, libc::EISDIR),
+			] {
+				let path = at(name);
+				let shown = BStr::new(&path);
+				if !gvisor {
+					let kernel = fs::OpenOptions::new()
+						.read(flags.contains(OpenFlags::READ))
+						.write(flags.contains(OpenFlags::WRITE))
+						.create(flags.contains(OpenFlags::CREATE))
+						.custom_flags(if flags.contains(OpenFlags::EXCL) {
+							libc::O_EXCL
+						} else {
+							0
+						})
+						.open(OsStr::from_bytes(&path))
+						.unwrap_err();
+					assert_eq!(kernel.raw_os_error(), Some(want), "the kernel's open of {shown}");
+				}
+				let Err(error) = super::super::fifo::pending(shown, flags, 0o644, None) else {
+					panic!("{shown}: a failed metadata probe chose an ordinary open")
+				};
+				assert_eq!(error.raw_os_error(), Some(want), "{shown} {flags:?}");
+			}
+			assert_eq!(fs::read(&file).unwrap(), b"F", "no open truncated or wrote the file");
 		}
 
 		#[test]
@@ -4623,7 +4817,9 @@ mod tests {
 
 		/// A pty's master side is a terminal too, whose device is `/dev/ptmx`:
 		/// opening it again makes a new pty. A key read of it must take what
-		/// its terminal side wrote, on the master the shell holds.
+		/// its terminal side wrote, on the master the shell holds. The line
+		/// discipline can pass "out" and the "\r\n" it makes of "\n" (ONLCR)
+		/// to the master as two parts, so the row reads until the line ends.
 		#[cfg(target_os = "linux")]
 		#[test]
 		fn a_pty_masters_key_read_takes_what_its_terminal_side_wrote() {
@@ -4635,10 +4831,18 @@ mod tests {
 			let flag = Arc::new(Flag::default());
 			let waker = Waker::from(Arc::clone(&flag));
 			let mut cx = Context::from_waker(&waker);
-			let mut buf = [0u8; 64];
-			let n = read_ready(&mut cx, &flag, |cx| master.poll_read_key(cx, &mut buf))
-				.expect("the master never read what its terminal side wrote within 10 s");
-			assert_eq!(&buf[..n.unwrap()], b"out\r\n");
+			let want = b"out\r\n";
+			let mut got = Vec::new();
+			// Each read takes a byte or more, or fails the row after 10 s.
+			while got.len() < want.len() && !got.ends_with(b"\n") {
+				let mut buf = [0u8; 64];
+				let n = read_ready(&mut cx, &flag, |cx| master.poll_read_key(cx, &mut buf))
+					.unwrap_or_else(|| panic!("the master read {got:?}, then nothing for 10 s"))
+					.unwrap();
+				assert_ne!(n, 0, "the master's key read ended after {got:?}");
+				got.extend_from_slice(&buf[..n]);
+			}
+			assert_eq!(got, want);
 		}
 
 		/// A terminal read other than a key read returns what a blocking
@@ -5170,6 +5374,187 @@ mod tests {
 			fs::remove_file(host_path(&path).unwrap()).unwrap();
 			let node = ready(StdFs::default().mkfifo_or_temp(TempPurpose::HereDoc)).unwrap();
 			assert!(ready(StdFs::default().open(node.path.as_bstr(), OpenFlags::READ, 0)).is_ok());
+			fs::remove_file(host_path(&node.path).unwrap()).unwrap();
+		}
+
+		/// `zselect` asks the OS which way an open file is ready
+		/// ([`File::poll_select`]). A read end with nothing to read waits, and
+		/// the wake it registered in its [`SelectWait`] comes once a byte is
+		/// written (and not before). That wait is the waiting operation's
+		/// own: a check without a wait (another job's `zselect -t 0` on the
+		/// same open file) and another wait that ends leave it in place, and
+		/// only dropping it cancels its wake. A regular file open for reading
+		/// is ready for writing too (the default poll mask), as zsh 5.9
+		/// finds. Whether a FIFO's read end is writable is the platform's
+		/// answer, one row each. It runs alone in a process ([`alone`]): it
+		/// checks that its read end is hung up once it closes the last
+		/// writer.
+		#[test]
+		fn the_os_says_which_way_an_open_file_is_ready() {
+			use std::sync::atomic::{AtomicBool, Ordering};
+
+			use crate::bash::fs::SelectWait;
+
+			struct Flag(AtomicBool, thread::Thread);
+			impl Wake for Flag {
+				fn wake(self: Arc<Self>) {
+					self.0.store(true, Ordering::SeqCst);
+					self.1.unpark();
+				}
+			}
+			if !alone(concat!(module_path!(), "::the_os_says_which_way_an_open_file_is_ready")) {
+				return;
+			}
+			let flag = || Arc::new(Flag(AtomicBool::new(false), thread::current()));
+			let woke = |f: &Arc<Flag>| f.0.load(Ordering::SeqCst);
+			let wait_for = |f: &Arc<Flag>, what: &str| {
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while !woke(f) {
+					assert!(Instant::now() < deadline, "DEADLINE: no wake within 10 s: {what}");
+					thread::park_timeout(Duration::from_millis(50));
+				}
+			};
+			let path = fifo();
+			let host = host_path(&path).unwrap().to_path_buf();
+			let both = OpenFlags::READ.with(OpenFlags::WRITE);
+			let mut writer = ready(StdFs::default().open(path.as_bstr(), both, 0)).unwrap();
+			let mut reader = match StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0) {
+				FsPoll::Ready(r) => r.unwrap(),
+				FsPoll::Pending(mut p) => finish(&mut p),
+			};
+			assert_eq!(
+				writer.poll_select(None, true),
+				Some(Poll::Ready(())),
+				"the open-both end has room"
+			);
+			let write_byte = || {
+				fs::OpenOptions::new()
+					.write(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&host)
+					.unwrap()
+					.write_all(b"x")
+					.unwrap();
+			};
+			let noop = &mut Context::from_waker(Waker::noop());
+			let mut byte = [0u8; 1];
+
+			// A wait, woken by the byte and not before.
+			let first = flag();
+			let waker = Waker::from(Arc::clone(&first));
+			let mut wait = SelectWait::default();
+			let armed = reader.poll_select(Some((&mut Context::from_waker(&waker), &mut wait)), false);
+			assert_eq!(armed, Some(Poll::Pending), "nothing to read yet");
+			thread::park_timeout(Duration::from_millis(50));
+			assert!(!woke(&first), "woken with nothing to read");
+			write_byte();
+			wait_for(&first, "the byte");
+			assert_eq!(reader.poll_select(None, false), Some(Poll::Ready(())), "a byte to read");
+			assert!(matches!(reader.poll_read(noop, &mut byte), Poll::Ready(Ok(1))), "read it");
+			drop(wait);
+
+			// Another operation's check and another wait that ends leave it.
+			let kept = flag();
+			let waker = Waker::from(Arc::clone(&kept));
+			let mut wait = SelectWait::default();
+			let armed = reader.poll_select(Some((&mut Context::from_waker(&waker), &mut wait)), false);
+			assert_eq!(armed, Some(Poll::Pending), "nothing to read again");
+			assert_eq!(reader.poll_select(None, false), Some(Poll::Pending), "a check meanwhile");
+			let other = flag();
+			let other_waker = Waker::from(Arc::clone(&other));
+			let mut other_wait = SelectWait::default();
+			let other_cx = &mut Context::from_waker(&other_waker);
+			let armed = reader.poll_select(Some((other_cx, &mut other_wait)), false);
+			assert_eq!(armed, Some(Poll::Pending), "the other wait");
+			drop(other_wait);
+			write_byte();
+			wait_for(&kept, "the byte, after a check and another wait that ended");
+			assert!(matches!(reader.poll_read(noop, &mut byte), Poll::Ready(Ok(1))), "read it");
+			drop(wait);
+
+			// A dropped wait is not woken. The wait beside it, which the same
+			// byte wakes, shows the readiness thread saw that byte, and it
+			// wakes ready waits in the order they began.
+			let dropped = flag();
+			let waker = Waker::from(Arc::clone(&dropped));
+			let mut wait = SelectWait::default();
+			let armed = reader.poll_select(Some((&mut Context::from_waker(&waker), &mut wait)), false);
+			assert_eq!(armed, Some(Poll::Pending), "the wait to drop");
+			let control = flag();
+			let control_waker = Waker::from(Arc::clone(&control));
+			let mut control_wait = SelectWait::default();
+			let control_cx = &mut Context::from_waker(&control_waker);
+			let armed = reader.poll_select(Some((control_cx, &mut control_wait)), false);
+			assert_eq!(armed, Some(Poll::Pending), "the control wait");
+			drop(wait);
+			write_byte();
+			wait_for(&control, "the byte, for the control wait");
+			assert!(!woke(&dropped), "a dropped wait woke");
+			assert_eq!(reader.poll_select(None, false), Some(Poll::Ready(())), "the new byte");
+			assert!(matches!(reader.poll_read(noop, &mut byte), Poll::Ready(Ok(1))), "read it");
+			drop(control_wait);
+
+			// Linux: a FIFO's read end is never writable, and a write wait on
+			// it registers nothing, also once the last writer has gone and
+			// `poll(2)` reports it hung up.
+			#[cfg(target_os = "linux")]
+			{
+				assert_eq!(
+					reader.poll_select(None, true),
+					Some(Poll::Pending),
+					"a read end is not writable"
+				);
+				drop(writer);
+				assert_eq!(reader.poll_select(None, false), Some(Poll::Ready(())), "hung up");
+				let waker = Waker::from(flag());
+				let mut wait = SelectWait::default();
+				let armed =
+					reader.poll_select(Some((&mut Context::from_waker(&waker), &mut wait)), true);
+				assert_eq!(armed, Some(Poll::Pending), "a hung-up read end is not writable");
+				assert!(wait.watch.is_none(), "a read end registered a write wait");
+			}
+			// macOS: `select(2)` finds a FIFO's read end writable while the
+			// FIFO has room, so a write wait there registers, and wakes once
+			// a full FIFO has room again.
+			#[cfg(target_os = "macos")]
+			{
+				assert_eq!(
+					reader.poll_select(None, true),
+					Some(Poll::Ready(())),
+					"a read end with room is writable"
+				);
+				let mut filler = fs::OpenOptions::new()
+					.write(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&host)
+					.unwrap();
+				for chunk in [&[0u8; 4096][..], b"x"] {
+					while filler.write(chunk).is_ok() {}
+				}
+				assert_eq!(reader.poll_select(None, true), Some(Poll::Pending), "full");
+				let room = flag();
+				let waker = Waker::from(Arc::clone(&room));
+				let mut wait = SelectWait::default();
+				let armed =
+					reader.poll_select(Some((&mut Context::from_waker(&waker), &mut wait)), true);
+				assert_eq!(armed, Some(Poll::Pending), "still full");
+				assert!(wait.watch.is_some(), "no write wait registered");
+				let mut buf = [0u8; 4096];
+				while let Poll::Ready(Ok(n)) = reader.poll_read(noop, &mut buf) {
+					assert!(n > 0, "end of file with the filler open");
+				}
+				wait_for(&room, "room after the drain");
+				assert_eq!(reader.poll_select(None, true), Some(Poll::Ready(())), "room");
+				drop((filler, writer));
+			}
+			drop(reader);
+			fs::remove_file(&host).unwrap();
+			let node = ready(StdFs::default().mkfifo_or_temp(TempPurpose::HereDoc)).unwrap();
+			let mut file =
+				ready(StdFs::default().open(node.path.as_bstr(), OpenFlags::READ, 0)).unwrap();
+			let both_ways = (file.poll_select(None, true), file.poll_select(None, false));
+			assert_eq!(both_ways, (Some(Poll::Ready(())), Some(Poll::Ready(()))));
+			drop(file);
 			fs::remove_file(host_path(&node.path).unwrap()).unwrap();
 		}
 	}

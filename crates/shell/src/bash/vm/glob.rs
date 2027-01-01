@@ -22,11 +22,12 @@ use hashbrown::HashMap;
 use super::{
 	Cx,
 	exec::{self, Flow},
-	probe::absolute,
+	probe::absolute_on,
 	proc::{Live, Probe, ProbeResult, Scratch, Vproc},
 	state,
 };
 use crate::bash::{
+	Platform,
 	diag::Diag,
 	event::WaitKey,
 	fs::{FsOp, FsPoll, Stat, StatKind},
@@ -202,18 +203,19 @@ impl Walk {
 	}
 
 	/// Advance; `Ok(paths)` (in `GLOBSORT` order; empty: no match) when
-	/// done, `Err(key)` while an fs call is pending.
+	/// done, `Err(key)` while an fs call is pending. Names are made
+	/// absolute against `cwd` by `platform`'s rules ([`answer`]).
 	pub fn poll(
 		&mut self,
 		tcx: &mut Context<'_>,
 		cx: &mut Cx<'_>,
 		sc: &mut Scratch,
-		cwd: &[u8],
+		(cwd, platform): (&[u8], Platform),
 		opts: GlobOpts,
 	) -> Result<Vec<BString>, WaitKey> {
 		loop {
 			while let Some(ask) = self.asking.front() {
-				let fact = answer(ask, &mut self.names, tcx, cx, sc, cwd)?;
+				let fact = answer(ask, &mut self.names, tcx, cx, sc, (cwd, platform))?;
 				let ask = self.asking.pop_front().expect("asked");
 				self.facts.insert(ask, fact);
 			}
@@ -229,18 +231,21 @@ impl Walk {
 }
 
 /// Ask the file system `ask`; `Err` while the call is pending (its future or
-/// listing waits in `sc.live`, the names read so far in `names`).
+/// listing waits in `sc.live`, the names read so far in `names`). A name is
+/// made absolute against `cwd` by the engine's `platform`
+/// ([`absolute_on`]): on a Windows engine a drive name (`C:/x`) is absolute
+/// on any host.
 pub(super) fn answer(
 	ask: &Ask,
 	names: &mut Vec<BString>,
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
 	sc: &mut Scratch,
-	cwd: &[u8],
+	(cwd, platform): (&[u8], Platform),
 ) -> Result<Fact, WaitKey> {
 	match ask {
 		Ask::Stat { path, follow } => {
-			let abs = absolute(cwd, path);
+			let abs = absolute_on(cwd, path, platform);
 			let polled = match &mut sc.live {
 				Live::Stat(f) => f.poll(tcx),
 				_ => match cx.host.fs().stat(BStr::new(&abs), *follow) {
@@ -262,12 +267,12 @@ pub(super) fn answer(
 		},
 		Ask::List(dir) => {
 			// An empty directory part is the working directory (bash's
-			// `GX_NULLDIR` `.`, zsh's `opendir(".")`); `absolute` keeps an
+			// `GX_NULLDIR` `.`, zsh's `opendir(".")`); `absolute_on` keeps an
 			// empty name empty, naming no file.
 			let abs = if dir.is_empty() {
 				BString::from(cwd)
 			} else {
-				absolute(cwd, dir)
+				absolute_on(cwd, dir, platform)
 			};
 			let pending = || WaitKey::Fs { op: FsOp::ReadDir, path: abs.clone() };
 			loop {

@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::bash::{
-	fs::{File, FileKind, Mark},
+	fs::{File, FileKind, Mark, SelectWait},
 	host::{OsHandle, StdFd},
 	mem::{Hosts, MemFile},
 };
@@ -645,6 +645,21 @@ impl FdRef {
 		self.0.state.lock().file().is_none_or(File::read_ready)
 	}
 
+	/// [`File::poll_select`] of the object; `None` when closed, lost, or
+	/// read ahead by a host ([`Self::read_ahead`]), whose bytes the OS does
+	/// not see: the caller asks the object itself then.
+	pub(crate) fn poll_select(
+		&self,
+		wait: Option<(&mut Context<'_>, &mut SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		let mut state = self.0.state.lock();
+		if !write && !state.hosts().is_empty() {
+			return None;
+		}
+		state.file().and_then(|f| f.poll_select(wait, write))
+	}
+
 	/// `fstat(2)` of the underlying object ([`File::stat`]); `None` when
 	/// closed, lost or an engine-memory object.
 	pub fn stat(&self) -> Option<io::Result<crate::bash::fs::Stat>> {
@@ -799,6 +814,14 @@ impl File for TaggedOutput {
 
 	fn kind(&self) -> FileKind {
 		self.base.kind().unwrap_or(FileKind::Device)
+	}
+
+	fn poll_select(
+		&mut self,
+		wait: Option<(&mut Context<'_>, &mut SelectWait)>,
+		write: bool,
+	) -> Option<Poll<()>> {
+		self.base.poll_select(wait, write)
 	}
 
 	fn os_handle(&self) -> Option<OsHandle> {
