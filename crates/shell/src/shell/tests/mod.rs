@@ -17,12 +17,16 @@ mod direnv;
 mod env_cwd;
 mod output_completeness;
 mod output_drain;
+mod per_char_read_metadata;
 mod process_control;
 mod redirections;
 mod run_deadline;
 mod session;
 mod stopped_reader;
 mod urlmap;
+
+mod read_runaway_kit;
+mod read_runaway_rest;
 
 /// The standard streams of a command a test runs on a session directly;
 /// `None` is the null device.

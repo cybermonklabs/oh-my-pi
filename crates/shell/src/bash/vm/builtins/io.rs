@@ -196,31 +196,68 @@ pub fn bind_lhs(ctx: &mut Ctx<'_, '_>, lhs: Lhs<'_>, value: AssignValue) -> bool
 	}
 }
 
-/// One character of `read`'s input: where its bytes start in
-/// [`Line::bytes`], and whether a backslash escaped it (escaped characters
-/// never delimit fields).
-#[derive(Clone, Copy, Debug)]
-struct Ch {
-	at:      usize,
-	escaped: bool,
+/// Input of `read` after backslash processing, cut into the locale's
+/// characters. Beside the bytes it keeps 4 bytes for each escaped
+/// character, and 4 for each character once one is multibyte; all of it
+/// counts against `limit` ([`Line::held`]).
+struct Line {
+	bytes:   Vec<u8>,
+	/// Where each character starts in `bytes`, once a character is
+	/// multibyte (`wide`); until then character `k` is byte `k`.
+	starts:  Vec<u32>,
+	wide:    bool,
+	/// The characters a backslash escaped (escaped characters never
+	/// delimit fields), ascending.
+	escaped: Vec<u32>,
+	/// The most [`Line::held`] may be: the engine's input limit.
+	limit:   usize,
+	/// A push would have passed `limit`: the line is refused, and nothing
+	/// more is kept.
+	over:    bool,
 }
 
-/// Input of `read` after backslash processing, cut into the locale's
-/// characters.
-#[derive(Default)]
-struct Line {
-	bytes: Vec<u8>,
-	/// One entry per character once a character is multibyte or escaped;
-	/// until then (`!wide`) character `k` is byte `k`, unescaped.
-	chars: Vec<Ch>,
-	wide:  bool,
+impl Default for Line {
+	fn default() -> Self {
+		Self::bounded(usize::MAX)
+	}
 }
 
 impl Line {
+	/// An empty line that holds at most `limit` bytes, metadata included.
+	const fn bounded(limit: usize) -> Self {
+		Self {
+			bytes: Vec::new(),
+			starts: Vec::new(),
+			wide: false,
+			escaped: Vec::new(),
+			limit,
+			over: false,
+		}
+	}
+
+	/// What the line holds: its bytes and 4 for each start and escape.
+	const fn held(&self) -> usize {
+		self.bytes.len() + 4 * (self.starts.len() + self.escaped.len())
+	}
+
+	/// Whether `bytes` more bytes and `entries` more starts and escapes
+	/// fit under the limit (and every offset in a `u32`); if not, the line
+	/// is refused ([`Line::over`]).
+	fn fits(&mut self, bytes: usize, entries: usize) -> bool {
+		let fits = !self.over
+			&& u32::try_from(self.bytes.len() + bytes).is_ok()
+			&& bytes
+				.checked_add(entries.saturating_mul(4))
+				.and_then(|more| more.checked_add(self.held()))
+				.is_some_and(|held| held <= self.limit);
+		self.over |= !fits;
+		fits
+	}
+
 	/// Number of characters.
 	const fn len(&self) -> usize {
 		if self.wide {
-			self.chars.len()
+			self.starts.len()
 		} else {
 			self.bytes.len()
 		}
@@ -229,7 +266,10 @@ impl Line {
 	/// Byte offset of character `k` (the end for `k == len`).
 	fn at(&self, k: usize) -> usize {
 		if self.wide {
-			self.chars.get(k).map_or(self.bytes.len(), |c| c.at)
+			self
+				.starts
+				.get(k)
+				.map_or(self.bytes.len(), |&at| at as usize)
 		} else {
 			k.min(self.bytes.len())
 		}
@@ -237,7 +277,7 @@ impl Line {
 
 	/// Whether a backslash escaped character `k`.
 	fn escaped(&self, k: usize) -> bool {
-		self.wide && self.chars[k].escaped
+		u32::try_from(k).is_ok_and(|k| self.escaped.binary_search(&k).is_ok())
 	}
 
 	/// The bytes of character `k`.
@@ -255,26 +295,44 @@ impl Line {
 		BString::from(self.bytes.as_slice())
 	}
 
+	/// One character of `bytes`, escaped or not; nothing once refused.
 	fn push(&mut self, bytes: &[u8], escaped: bool) {
-		if !self.wide && (bytes.len() != 1 || escaped) {
-			self.chars = (0..self.bytes.len())
-				.map(|at| Ch { at, escaped: false })
-				.collect();
+		let widen = !self.wide && bytes.len() != 1;
+		let starts = if widen {
+			self.bytes.len() + 1
+		} else {
+			usize::from(self.wide)
+		};
+		if !self.fits(bytes.len(), starts + usize::from(escaped)) {
+			return;
+		}
+		if widen {
+			// Every offset fits a `u32` ([`Line::fits`]). Room for this
+			// character's start too: a push into a full vector would double it.
+			let mut all = Vec::with_capacity(self.bytes.len() + 1);
+			all.extend(0..self.bytes.len() as u32);
+			self.starts = all;
 			self.wide = true;
 		}
+		let k = self.len() as u32;
 		if self.wide {
-			self.chars.push(Ch { at: self.bytes.len(), escaped });
+			self.starts.push(self.bytes.len() as u32);
+		}
+		if escaped {
+			self.escaped.push(k);
 		}
 		self.bytes.extend_from_slice(bytes);
 	}
 
-	/// Characters of one unescaped byte each.
+	/// Characters of one unescaped byte each; nothing once refused.
 	fn push_bytes(&mut self, run: &[u8]) {
+		let starts = if self.wide { run.len() } else { 0 };
+		if !self.fits(run.len(), starts) {
+			return;
+		}
 		if self.wide {
-			let at = self.bytes.len();
-			self
-				.chars
-				.extend((at..at + run.len()).map(|at| Ch { at, escaped: false }));
+			let at = self.bytes.len() as u32;
+			self.starts.extend(at..at + run.len() as u32);
 		}
 		self.bytes.extend_from_slice(run);
 	}
@@ -315,9 +373,24 @@ struct LineState {
 }
 
 impl LineState {
+	/// A line that holds at most `limit` bytes, metadata included
+	/// ([`Line::held`]).
+	fn bounded(limit: usize) -> Self {
+		Self { line: Line::bounded(limit), ..Self::default() }
+	}
+
+	/// Whether the line passed its limit ([`Line::over`]).
+	const fn over(&self) -> bool {
+		self.line.over
+	}
+
 	/// Feed `data`; `true` when an unescaped delimiter ended the line.
+	/// Feeding stops once the line passed its limit ([`LineState::over`]).
 	fn feed(&mut self, mut data: &[u8], raw: bool, delim: Option<u8>, cs: Charset) -> bool {
 		while let Some((&c, after)) = data.split_first() {
+			if self.line.over {
+				return false;
+			}
 			if self.mb.is_empty() && !self.pass_next {
 				let run = plain_len(data, raw, delim, cs);
 				if run > 0 {
@@ -561,11 +634,12 @@ fn read_line(
 	prompt: Option<&[u8]>,
 ) -> Result<(Line, Ended), Need> {
 	let LineSpec { fd, delim, nchars, raw, cs, timeout_ns } = spec;
-	let mut st = LineState::default();
+	let limit = ctx.k.engine.config().input_limit;
+	let mut st = LineState::bounded(limit);
 	let mut part = 0;
 	loop {
 		if nchars.is_some_and(|n| st.full(n)) {
-			return Ok((st.finish(), Ended::Complete));
+			return Ok(finish_line(ctx, st, limit, Ended::Complete));
 		}
 		let want = nchars.map(|n| st.want(n));
 		let probe = Probe::Input {
@@ -599,20 +673,33 @@ fn read_line(
 				ctx.err(Diag::Usage { msg: msg.to_string().into() });
 				return Ok((LineState::default().finish(), Ended::Eof));
 			},
-			_ => return Ok((st.finish(), Ended::Eof)),
+			_ => return Ok(finish_line(ctx, st, limit, Ended::Eof)),
 		};
 		let ended = st.feed(&data, raw, delim, cs);
 		if timed_out {
-			return Ok((st.finish(), Ended::TimedOut));
+			return Ok(finish_line(ctx, st, limit, Ended::TimedOut));
 		}
 		if ended {
-			return Ok((st.finish(), Ended::Complete));
+			return Ok(finish_line(ctx, st, limit, Ended::Complete));
 		}
-		if eof {
-			return Ok((st.finish(), Ended::Eof));
+		if eof || st.over() {
+			return Ok(finish_line(ctx, st, limit, Ended::Eof));
 		}
 		part += 1;
 	}
+}
+
+/// The line `st` holds once [`read_line`] stops. A line that passed the
+/// input limit with its metadata, its last unfinished character included
+/// ([`LineState::finish`]), is refused as input past the limit is: the
+/// limit's message, and nothing kept (status 1).
+fn finish_line(ctx: &mut Ctx<'_, '_>, st: LineState, limit: usize, ended: Ended) -> (Line, Ended) {
+	let line = st.finish();
+	if line.over {
+		ctx.err(Diag::Usage { msg: probe::limit_message(limit).to_string().into() });
+		return (Line::default(), Ended::Eof);
+	}
+	(line, ended)
 }
 
 /// A `read -t` / `TMOUT` value in seconds (decimal fraction allowed) as ns;
@@ -1195,6 +1282,53 @@ mod tests {
 		assert!(!st.feed(b"a\\;", false, Some(b';'), Charset::Utf8));
 		assert!(st.feed(b"b;", false, Some(b';'), Charset::Utf8));
 		assert_eq!(st.finish().all(), "a;b");
+	}
+
+	// An escape keeps 4 bytes of metadata for itself, not an entry for every
+	// character: an escaped space and 1000 plain bytes hold 1001 bytes and
+	// one escape, and the field keeps the escaped space.
+	#[test]
+	fn an_escape_keeps_metadata_for_itself_only() {
+		let mut text = b"\\ ".to_vec();
+		text.extend(std::iter::repeat_n(b'x', 1000));
+		text.push(b'\n');
+		let mut st = LineState::default();
+		assert!(st.feed(&text, false, Some(b'\n'), Charset::Utf8));
+		assert_eq!(st.line.held(), 1001 + 4, "the bytes and one escape");
+		assert!(!st.line.wide, "an escape alone does not make the line wide");
+		let line = st.finish();
+		assert!(line.escaped(0) && !line.escaped(1));
+		let fields = split_all(&Ifs::new(b" \t\n", Charset::Utf8), &line);
+		assert_eq!(fields, [format!(" {}", "x".repeat(1000))]);
+	}
+
+	// The metadata counts against the limit: 10 escaped characters hold 10
+	// bytes and 40 of metadata, past a limit of 49 and within one of 50.
+	#[test]
+	fn a_line_whose_metadata_passes_the_limit_is_refused() {
+		let mut text = b"\\a".repeat(10);
+		text.push(b'\n');
+		let mut st = LineState::bounded(49);
+		assert!(!st.feed(&text, false, Some(b'\n'), Charset::Utf8));
+		assert!(st.over(), "50 bytes held past a limit of 49");
+		assert!(st.line.held() <= 49, "nothing past the limit is kept");
+		let mut st = LineState::bounded(50);
+		assert!(st.feed(&text, false, Some(b'\n'), Charset::Utf8));
+		assert!(!st.over());
+		assert_eq!(st.finish().all(), "a".repeat(10));
+	}
+
+	// A line that turns wide makes the starts of its characters at once,
+	// with room for the new one's: its push does not double the vector, so
+	// the starts take what the limit counts for them.
+	#[test]
+	fn a_line_turning_wide_keeps_no_spare_starts() {
+		let mut st = LineState::default();
+		st.feed(&b"x".repeat(1000), false, Some(b'\n'), Charset::Utf8);
+		st.feed("é".as_bytes(), false, Some(b'\n'), Charset::Utf8);
+		assert!(st.line.wide);
+		assert_eq!(st.line.starts.len(), 1001);
+		assert_eq!(st.line.starts.capacity(), 1001, "no room past the new start");
 	}
 
 	// Golden: bash 5.3.20 `select x in $(seq 30)` with COLUMNS unset.
