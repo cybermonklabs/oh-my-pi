@@ -6894,7 +6894,7 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 
 		// The list and the names taken from it are input held: past the limit
 		// the read fails as any read of the list does.
-		let limit = settings.input_limit;
+		let limit = usize::MAX;
 		// sort errors with "cannot open: [...]" instead of "cannot read: [...]" here
 		let (list, kept) = if files0_arg == OsStr::new(STDIN_FILE) {
 			files0_names(&mut host.stdin, &files0_arg, &files0_from, limit)?
