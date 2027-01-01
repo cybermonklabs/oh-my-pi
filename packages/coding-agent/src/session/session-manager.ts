@@ -89,7 +89,7 @@ import {
 	streamedKeptStart,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
-import { ColdEntryStore } from "./cold-entry-store";
+import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction";
 import type { Journal } from "./compaction-summary-entry";
 import { EntryChanges } from "./entry-changes";
@@ -1724,11 +1724,10 @@ export interface ColdStoreStats {
 	materializations: number;
 	/** Cold entries made whole again. */
 	hydrations: number;
-	/**
-	 * Whether the store keeps new records compressed in memory: no store file
-	 * could be made under `os.tmpdir()`, or a write to it failed.
-	 */
+	/** Whether new records go into compressed memory. */
 	storeInMemory: boolean;
+	/** Where new records go, or `null` before any entries need a store. */
+	storeBacking: ColdStoreBacking | null;
 	/** Bytes of the compressed blocks of records the store keeps in memory. */
 	compressedBytes: number;
 }
@@ -2207,6 +2206,8 @@ export interface SessionArchiveRestoreNotice {
 }
 
 export type SessionStorageNotice = SessionPersistenceNotice | SessionArchiveRestoreNotice;
+type SessionStorageWarning = SessionStorageNotice | ColdStoreNotice;
+type SessionStorageWarningOptions = { includeArchive?: boolean; includeColdStore?: boolean };
 
 /**
  * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
@@ -2444,6 +2445,9 @@ export class SessionManager {
 	#coldStore: ColdEntryStore | undefined;
 	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
 	#coldStoreBytesChecked = 0;
+	#unsubscribeColdStoreNotice: (() => void) | undefined;
+	readonly #deliveredColdStoreNotices = new WeakSet<ColdStoreNotice>();
+	readonly #coldStoreNoticeListener = (notice: ColdStoreNotice) => this.#notifyColdStoreNotice(notice);
 	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
 	#coldCutModel: Model | undefined;
 	/**
@@ -2726,7 +2730,7 @@ export class SessionManager {
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
-	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
+	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageWarning) => void, SessionStorageWarningOptions>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
 	#persistenceNotices: SessionStorageNotice[] = [];
 	/**
@@ -3228,8 +3232,16 @@ export class SessionManager {
 			`Archived artifacts remain unrestored: ${notice.unrestoredArtifacts.join(", ")}. Retry with \`${notice.restoreCommand}\`.`,
 			{ path: notice.archiveFile, notRestored: notice.notRestored },
 		);
-		for (const [observer, includeArchive] of this.#persistenceNoticeCallbacks) {
-			if (includeArchive) this.#invokePersistenceObserver(observer, notice);
+		for (const [observer, options] of this.#persistenceNoticeCallbacks) {
+			if (options.includeArchive) this.#invokePersistenceObserver(observer, notice);
+		}
+	}
+
+	#notifyColdStoreNotice(notice: ColdStoreNotice): void {
+		if (this.#deliveredColdStoreNotices.has(notice)) return;
+		this.#deliveredColdStoreNotices.add(notice);
+		for (const [observer, options] of this.#persistenceNoticeCallbacks) {
+			if (options.includeColdStore) this.#invokePersistenceObserver(observer, notice);
 		}
 	}
 
@@ -6351,6 +6363,7 @@ export class SessionManager {
 	/** Make `store` the one new cold entries go to, holding it in place of the previous one. */
 	#adoptColdStore(store: ColdEntryStore | undefined): void {
 		if (store === this.#coldStore) return;
+		this.#unsubscribeColdStoreNotice?.();
 		if (this.#coldStore) {
 			// The entries the left store and the re-cool name belong to the list this manager is leaving; another
 			// manager's that share the store stay for it.
@@ -6365,6 +6378,10 @@ export class SessionManager {
 		this.#coldStoreBytesChecked = 0;
 		// Entries cold in the previous store note their hydrations there, out of reach of the next re-cool.
 		this.#recooled = undefined;
+		this.#unsubscribeColdStoreNotice = store?.onNotice(this.#coldStoreNoticeListener);
+		if (store) {
+			for (const notice of store.notices) this.#notifyColdStoreNotice(notice);
+		}
 	}
 
 	/**
@@ -6388,6 +6405,10 @@ export class SessionManager {
 		compacted.retain();
 		this.#coldStore = compacted;
 		this.#coldStoreBytesChecked = compacted.bytes;
+		// New records go to the new store, whose warnings this manager reports from now on.
+		this.#unsubscribeColdStoreNotice?.();
+		this.#unsubscribeColdStoreNotice = compacted.onNotice(this.#coldStoreNoticeListener);
+		for (const notice of compacted.notices) this.#notifyColdStoreNotice(notice);
 		store.release(false);
 		// An entry whose slots could not move stays cold in the old store and notes its hydration there, out of
 		// reach of the next re-cool, which therefore decides every entry.
@@ -10529,6 +10550,8 @@ export class SessionManager {
 
 	/** Drop this manager's hold, closing the cold store once its last manager releases it. */
 	#releaseColdStore(): void {
+		this.#unsubscribeColdStoreNotice?.();
+		this.#unsubscribeColdStoreNotice = undefined;
 		this.#coldStore?.release(true);
 		this.#coldStore = undefined;
 		this.#closeLeftColdStore = false;
@@ -11247,22 +11270,35 @@ export class SessionManager {
 	 * archive-recovery notice. It is replayed once to late subscribers, not
 	 * delivered again for an identical retry, and cleared by successful
 	 * recovery or a successful session switch.
+	 * Pass `{ includeColdStore: true }` to receive a warning when older
+	 * entries need a replacement file or compressed memory. Late subscribers
+	 * receive the current store's warnings in order.
 	 */
 	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void;
-	onPersistenceNotice(cb: (notice: SessionStorageNotice) => void, options: { includeArchive: true }): () => void;
+	onPersistenceNotice(
+		cb: (notice: SessionStorageWarning) => void,
+		options: SessionStorageWarningOptions & { includeColdStore: true },
+	): () => void;
+	onPersistenceNotice(
+		cb: (notice: SessionStorageNotice) => void,
+		options: { includeArchive: true; includeColdStore?: false },
+	): () => void;
 	onPersistenceNotice(
 		cb: (notice: SessionPersistenceNotice) => void,
-		options?: { includeArchive?: boolean },
+		{ includeArchive, includeColdStore }: SessionStorageWarningOptions = {},
 	): () => void {
 		// The opt-in overload requires the wider callback; default subscribers
 		// receive only move notices, preserving their existing typed contract.
-		const observer = cb as (notice: SessionStorageNotice) => void;
+		const observer = cb as (notice: SessionStorageWarning) => void;
 		for (const notice of this.#persistenceNotices) {
-			if (notice.reason !== "archive-recovery" || options?.includeArchive) {
+			if (notice.reason !== "archive-recovery" || includeArchive) {
 				this.#invokePersistenceObserver(observer, notice);
 			}
 		}
-		this.#persistenceNoticeCallbacks.set(observer, options?.includeArchive === true);
+		if (includeColdStore && this.#coldStore) {
+			for (const notice of this.#coldStore.notices) this.#invokePersistenceObserver(observer, notice);
+		}
+		this.#persistenceNoticeCallbacks.set(observer, { includeArchive, includeColdStore });
 		return () => {
 			this.#persistenceNoticeCallbacks.delete(observer);
 		};
@@ -12558,6 +12594,11 @@ export class SessionManager {
 		return [...this.#entries];
 	}
 
+	/** Recoveries of the active cold store, in the order they occurred. */
+	coldStoreNotices(): readonly ColdStoreNotice[] {
+		return this.#coldStore?.notices ?? [];
+	}
+
 	/** How much of the session lives in its cold entry store; for diagnostics and tests. */
 	coldStoreStats(): ColdStoreStats {
 		let coldEntries = 0;
@@ -12569,6 +12610,7 @@ export class SessionManager {
 			materializations: store?.materializations ?? 0,
 			hydrations: store?.hydrations ?? 0,
 			storeInMemory: store?.inMemory ?? false,
+			storeBacking: store?.backing ?? null,
 			compressedBytes: store?.compressedBytes ?? 0,
 		};
 	}

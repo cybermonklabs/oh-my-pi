@@ -1628,9 +1628,9 @@ export class UiHelpers {
 		);
 	}
 
-	showWarning(warningMessage: string, options?: { hideWithToolActivity?: boolean }): void {
+	showWarning(warningMessage: string, options?: { hideWithToolActivity?: boolean }): TranscriptBlock {
 		const line = () => jsx(NoticeLine, { tone: "warning", message: warningMessage });
-		this.#presentNotice(
+		return this.#presentNotice(
 			options?.hideWithToolActivity
 				? () => jsx(ToolActivity, { visible: () => this.ctx.toolActivity !== "hidden", children: line() })
 				: line,
