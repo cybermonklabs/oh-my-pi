@@ -263,7 +263,7 @@ impl DrainHold {
 
 impl Drop for DrainHold {
 	fn drop(&mut self) {
-		if !self.finished && !self.imaged {
+		if !self.finished {
 			match &mut self.regular {
 				Some(f) => {
 					use std::io::Seek as _;
