@@ -14,6 +14,7 @@
  * "Access denied".
  */
 import * as path from "node:path";
+import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -103,9 +104,12 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-/** A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. */
-function leaseClient(dsn: string, durable = false): SqlClient {
-	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
+/**
+ * A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. `max` is
+ * its pool's width, Bun's default when not given.
+ */
+function leaseClient(dsn: string, durable = false, max?: number): SqlClient {
+	const client = durable ? new SQL(dsn, max === undefined ? {} : { max }) : openTestSqlClient(dsn, { max });
 	liveClients.add(client);
 	return client;
 }
@@ -139,18 +143,29 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
-	 * `leaseTable` names the fixture's lease table another way (its spelling).
+	 * `leaseTable` names the fixture's lease table another way (its spelling),
+	 * or, as `table` does the session table's, another table, which the
+	 * fixture's own reads (`row`, `paths`, `leases`) do not read.
 	 * A store loads no row when it opens; the store this gives has loaded
 	 * every row (`refresh()`), as the cases read and write paths
 	 * synchronously, unless `load` is false.
 	 */
 	open(
 		options?: Partial<
-			Pick<SqlSessionStorageOptions, "claims" | "lease" | "createTable" | "leaseTable" | "maxBlobBytes">
+			Pick<SqlSessionStorageOptions, "claims" | "lease" | "createTable" | "table" | "leaseTable" | "maxBlobBytes">
 		> & {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			load?: boolean;
+			/**
+			 * How many connections the store's client may open. Defaults to the deployed
+			 * {@link SESSION_SQL_POOL_MAX}, not Bun's default pool: a lease case run on a wider pool cannot see a
+			 * defect that only appears at the cap, such as a heartbeat's wait queueing behind the deployed two
+			 * connections. A case whose subject is not the store's own pool, and whose harness holds a
+			 * connection of that pool for its own purpose (a gated append, a recording proxy), widens it and says
+			 * why; such a case is not evidence about behaviour at the deployed width.
+			 */
+			poolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -224,8 +239,8 @@ export async function openLeaseDb(
 		isolation,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn, durable);
+			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const client = leaseClient(storeDsn ?? dsn, durable, poolMax ?? SESSION_SQL_POOL_MAX);
 			let storage: SqlSessionStorage;
 			try {
 				const configured = mysqlTestClient(client, isolation);
