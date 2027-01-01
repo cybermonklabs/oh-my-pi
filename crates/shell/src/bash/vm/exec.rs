@@ -9312,13 +9312,10 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 				// In an always-list: it ends there, and the `break` joins what
 				// the try-list left pending ([`merge_end`]).
 				Some(true) => {
-					if let Some(LoopRec { kind: LoopKind::Try { pending, .. }, .. }) = f.loops.last_mut()
-					{
-						*pending = merge_end(*pending, Some(TryEnd::Break { n: remaining, cont }));
-					}
+					// MUTANT: a break in an always-list leaves it and goes on breaking.
+					f.loops.pop();
 					truncate(vp, depth);
-					top_frame(vp).pc = next.saturating_sub(1);
-					return;
+					continue;
 				},
 				None if remaining > 1 => {
 					f.loops.pop();
