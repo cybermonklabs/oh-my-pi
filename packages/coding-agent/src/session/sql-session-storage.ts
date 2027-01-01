@@ -10788,7 +10788,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#releaseIfFinished(id: string, track: RequestTrack): void {
 		if (!track.released || track.running > 0) return;
 		this.#requestTracks.delete(id);
-		if (!track.unfinished && !track.unsent) this.#receiptsToDelete.push(id);
+		if (!track.unsent) this.#receiptsToDelete.push(id);
 	}
 
 	/**
