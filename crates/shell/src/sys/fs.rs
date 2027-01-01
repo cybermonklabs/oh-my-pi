@@ -418,7 +418,9 @@ impl LateWriters {
 	/// How many chunks writer threads have written late since the guard was
 	/// made: none means no write took the writer-thread route.
 	pub(crate) fn writes(&self) -> u64 {
-		WRITER_LAG_HITS.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(self.from)
+		WRITER_LAG_HITS
+			.load(std::sync::atomic::Ordering::SeqCst)
+			.saturating_sub(self.from)
 	}
 }
 
