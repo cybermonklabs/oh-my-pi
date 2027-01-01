@@ -246,10 +246,15 @@ impl Speech {
 /// environment `env`, working directory `cwd`, descriptors `stdio` and
 /// `extra_fds` and the shell's file-creation mask `umask`, on the filesystem
 /// and with the reported-error flag of `config`. Not cancellable and without
-/// a command runner yet.
+/// a command runner yet. `names_program`: the shell put the command word in
+/// `env` as `_`, for the program the extra stands for; a word without a
+/// separator becomes the file `PATH` has for it, as a shell that runs that
+/// program sets `_` ([`crate::tools::path_file`]). A word no file on `PATH`
+/// has stays as written.
 pub(crate) fn invocation(
 	argv: &[BString],
 	env: &EnvView,
+	names_program: bool,
 	cwd: &BStr,
 	stdio: &[FdRef; 3],
 	extra_fds: &[(i32, FdRef)],
@@ -267,6 +272,17 @@ pub(crate) fn invocation(
 		.iter()
 		.map(|(name, value)| (name.to_str_lossy().into_owned(), value.to_str_lossy().into_owned()))
 		.collect();
+	if names_program
+		&& let Some(word) = invocation.env.get("_")
+		&& let Some(file) = crate::tools::path_file(
+			invocation.env.get("PATH").map(String::as_str),
+			std::ffi::OsStr::new(word),
+			&invocation.cwd,
+		) {
+		invocation
+			.env
+			.insert("_".to_owned(), file.to_string_lossy().into_owned());
+	}
 	let [stdin, stdout, stderr] = stdio;
 	invocation.stdio = [open_fd(stdin, false), open_fd(stdout, true), open_fd(stderr, true)];
 	invocation.fds = extra_fds

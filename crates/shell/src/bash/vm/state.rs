@@ -23,7 +23,7 @@ pub use crate::bash::store::Var;
 use crate::bash::{
 	Image,
 	host::Rlimit,
-	ids::{JobId, Vpid},
+	ids::{Dialect, JobId, Vpid},
 	store::{
 		Attrs, Change, Elem, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table,
 		VarValue, ZshScope,
@@ -402,6 +402,12 @@ pub struct Root {
 	/// scopes from the store (and every scope from [`SCOPE_BITS`] up): a
 	/// function that declared nothing costs no read per variable.
 	locals:            u64,
+	/// Root scopes whose bindings moved, added or took out an entry of the
+	/// environment's order ([`MiscKey::EnvOrder`]): bit `d` for scope `d`,
+	/// the last bit for every scope from it up. The end of such a scope
+	/// ([`end_scope`]) puts the names it bound back in order; another ends
+	/// without a read. All set after a rescan.
+	env_scopes:        u64,
 	/// Root scopes below [`SCOPE_BITS`] that belong to a function (exact).
 	funcs:             u64,
 	/// Root scopes below [`SCOPE_BITS`] that hold positional parameters
@@ -502,6 +508,16 @@ const fn top_bit(mask: u64, depth: u32) -> Option<u32> {
 	(mask & below(depth)).checked_ilog2()
 }
 
+/// The [`Root::env_scopes`] bit of root scope `depth`.
+const fn env_bit(depth: u32) -> u64 {
+	1_u64
+		<< if depth < SCOPE_BITS - 1 {
+			depth
+		} else {
+			SCOPE_BITS - 1
+		}
+}
+
 /// Set or clear `bit` of `mask`.
 const fn set_bit(mask: &mut u64, bit: u64, on: bool) {
 	if on {
@@ -596,6 +612,7 @@ impl Root {
 		store.scan(Table::Var, &mut |_, rec| namerefs |= is_nameref(rec))?;
 		self.depth = depth;
 		self.locals = locals;
+		self.env_scopes = u64::MAX;
 		self.funcs = funcs;
 		self.params = params;
 		self.namerefs = namerefs;
@@ -1766,15 +1783,18 @@ const fn seen_edit<'e>(edit: &VarEdit<'e>, seen: Seen) -> Option<Fast<'e>> {
 }
 
 /// Apply `edit` to the variable stored at `key` ([`Key::Var`] or
-/// [`Key::Local`]); `false` when none is bound there. With `seen`, a
-/// change [`seen_edit`] can choose is written without reading the variable.
+/// [`Key::Local`]); `None` when none is bound there, else whether the edit
+/// gave the variable an environment entry or took its entry
+/// ([`env_entry`]; only a rewrite of the whole variable can). With `seen`,
+/// a change [`seen_edit`] can choose is written without reading the
+/// variable.
 fn store_edit(
 	root: &mut Root,
 	store: &mut dyn StateStore,
 	key: Key<'_>,
 	edit: VarEdit<'_>,
 	seen: Option<Seen>,
-) -> Result<bool, StoreError> {
+) -> Result<Option<bool>, StoreError> {
 	let known = seen.and_then(|s| seen_edit(&edit, s));
 	let plan = match known {
 		Some(fast) => Ok(fast),
@@ -1783,10 +1803,11 @@ fn store_edit(
 				Some(fast) => Ok(fast),
 				None => Err(cur.clone()),
 			},
-			Some(Record::Unset) | None => return Ok(false),
+			Some(Record::Unset) | None => return Ok(None),
 			Some(_) => return Err(StoreError::Shape { table: key.table() }),
 		},
 	};
+	let mut entry_changed = false;
 	match plan {
 		Ok(Fast::Scalar(v, false)) => root.write(store, Change::SetScalar(key, BStr::new(v))),
 		Ok(Fast::Scalar(v, true)) => root.write(store, Change::AppendScalar(key, BStr::new(v))),
@@ -1807,11 +1828,13 @@ fn store_edit(
 		},
 		Ok(Fast::Nothing) => {},
 		Err(mut var) => {
+			let before = env_entry(&var);
 			edit.apply(&mut var);
+			entry_changed = before != env_entry(&var);
 			root.write(store, Change::Put(key, Record::Var(var)));
 		},
 	}
-	Ok(true)
+	Ok(Some(entry_changed))
 }
 
 /// Change the variable [`store_var`] at `level` would replace, in place:
@@ -1848,40 +1871,57 @@ pub fn edit_seen(
 	edit: VarEdit<'_>,
 	seen: Option<Seen>,
 ) -> Result<bool, StoreError> {
-	match level_at(root, store, vp, name, level)? {
-		Some(In::Vec(i)) => {
-			return Ok(match vp.scopes[i].vars.var_mut(name) {
-				Some(var) => {
-					edit.apply(var);
-					true
-				},
-				None => false,
-			});
-		},
+	// Whether the edit gave the variable an environment entry or took its
+	// entry (`None`: nothing is bound there).
+	let (changed, depth) = match level_at(root, store, vp, name, level)? {
+		Some(In::Vec(i)) => (
+			vp.scopes[i]
+				.vars
+				.var_mut(name)
+				.map(|var| edit_entry(edit, var)),
+			None,
+		),
 		Some(In::Store(depth)) => {
-			return store_edit(root, store, local_key(depth, name), edit, seen);
+			(store_edit(root, store, local_key(depth, name), edit, seen)?, Some(depth))
 		},
-		None => {},
+		None => {
+			if vp.image.is_some() && is_locale_name(name) {
+				vp.locale_gen = None;
+			}
+			if let Some(image) = vp.image.as_mut() {
+				match image.var_mut(name) {
+					Some(Record::Var(var)) => (Some(edit_entry(edit, var)), None),
+					_ => (None, None),
+				}
+			} else {
+				if is_locale_name(name) {
+					root.locale_gen += 1;
+				}
+				(store_edit(root, store, var_key(name), edit, seen)?, None)
+			}
+		},
+	};
+	if changed == Some(true) {
+		sync_env_name(root, store, vp, name, false, depth);
 	}
-	if vp.image.is_some() && is_locale_name(name) {
-		vp.locale_gen = None;
-	}
-	if let Some(image) = vp.image.as_mut() {
-		return Ok(match image.var_mut(name) {
-			Some(Record::Var(var)) => {
-				edit.apply(var);
-				true
-			},
-			_ => false,
-		});
-	}
-	if is_locale_name(name) {
-		root.locale_gen += 1;
-	}
-	store_edit(root, store, var_key(name), edit, seen)
+	Ok(changed.is_some())
+}
+
+/// Apply `edit` to `var` in memory; whether it gave the variable an
+/// environment entry or took its entry ([`env_entry`]).
+fn edit_entry(edit: VarEdit<'_>, var: &mut Var) -> bool {
+	let before = env_entry(var);
+	edit.apply(var);
+	before != env_entry(var)
 }
 
 /// Write `var` (or a declared-but-unset binding, `None`) into scope `at`.
+/// A new binding there that gives `name` an entry takes its place in zsh's
+/// environment (`createparam` of a local: `delenv`, then `addenv`), but
+/// for `in_place`: a command's prefix assignment, which moves an entry
+/// only once the command is known to be a builtin or function
+/// ([`move_temp_last`]); an external's goes in its child (`addvars`
+/// there: `addenv` puts it in place).
 fn put_scope(
 	root: &mut Root,
 	store: &mut dyn StateStore,
@@ -1889,14 +1929,40 @@ fn put_scope(
 	at: In,
 	name: &[u8],
 	var: Option<Var>,
+	in_place: bool,
 ) {
-	match at {
+	let entry = var.as_ref().is_some_and(env_entry);
+	// An entry already in the order stays where it is, but for a new zsh
+	// binding (`moves`).
+	let (sync, moves) = match env_order_pos(store, vp, name) {
+		Ok(pos) => match (entry, pos) {
+			(true, Some(_)) => (vp.mode.dialect() == Dialect::Zsh && !in_place, true),
+			(false, None) => (false, false),
+			_ => (true, false),
+		},
+		Err(err) => {
+			root.fail(err);
+			(false, false)
+		},
+	};
+	let fresh = sync
+		&& entry
+		&& match at {
+			In::Vec(i) => !vp.scopes[i].vars.contains_key(name),
+			In::Store(depth) => matches!(store.get(local_key(depth, name)), Ok(None)),
+		};
+	let depth = match at {
 		In::Vec(i) => {
 			vp.scopes[i].vars.insert(BString::from(name), var);
+			None
 		},
 		In::Store(depth) => {
 			root.write(store, Change::Put(local_key(depth, name), binding_record(var)));
+			Some(depth)
 		},
+	};
+	if sync && (fresh || !moves) {
+		sync_env_name(root, store, vp, name, fresh, depth);
 	}
 }
 
@@ -1909,6 +1975,7 @@ fn put_outer(
 	name: &[u8],
 	var: Option<Var>,
 ) {
+	let entry = var.as_ref().is_some_and(env_entry);
 	match &mut vp.image {
 		Some(image) => {
 			image.set_var(name, var);
@@ -1917,6 +1984,11 @@ fn put_outer(
 			}
 		},
 		None => root.set_var(store, name, var),
+	}
+	match env_order_pos(store, vp, name) {
+		Ok(pos) if entry != pos.is_some() => sync_env_name(root, store, vp, name, false, None),
+		Ok(_) => {},
+		Err(err) => root.fail(err),
 	}
 }
 
@@ -1947,7 +2019,7 @@ pub fn store_var_below(
 			.map(In::Vec)
 	};
 	match found {
-		Some(at) => put_scope(root, store, vp, at, name, var),
+		Some(at) => put_scope(root, store, vp, at, name, var, false),
 		None => put_outer(root, store, vp, name, var),
 	}
 }
@@ -1985,7 +2057,7 @@ pub fn unset_var(
 				};
 				Var { attrs: v.attrs.with(Attrs::INVISIBLE), value }
 			});
-			put_scope(root, store, vp, at, name, kept);
+			put_scope(root, store, vp, at, name, kept, false);
 		},
 		Ok(Unbind::Remove { at, call }) => {
 			for at in std::iter::once(at).chain(call) {
@@ -1996,6 +2068,7 @@ pub fn unset_var(
 					In::Store(depth) => root.write(store, Change::Del(local_key(depth, name))),
 				}
 			}
+			sync_env_name(root, store, vp, name, false, None);
 		},
 		Ok(Unbind::Outer) => put_outer(root, store, vp, name, None),
 		Err(err) => root.fail(err),
@@ -2073,7 +2146,7 @@ pub fn store_var(
 	level: Level,
 ) {
 	match level_at(root, store, vp, name, level) {
-		Ok(Some(at)) => put_scope(root, store, vp, at, name, var),
+		Ok(Some(at)) => put_scope(root, store, vp, at, name, var, false),
 		Ok(None) => put_outer(root, store, vp, name, var),
 		Err(err) => root.fail(err),
 	}
@@ -2517,20 +2590,22 @@ fn root_locals(store: &mut dyn StateStore) -> Result<Vec<(u32, BString, Option<V
 	Ok(locals)
 }
 
-/// Push `(name, scalar value)` of every exported variable `vp` sees to
-/// `out`, in no particular order: what [`scan`] of [`Table::Var`] gives
-/// filtered to [`Attrs::EXPORT`] with a scalar view, without building and
-/// sorting the whole table (the environment of every external command).
-/// Like [`scan`], a declared-but-unset local does not hide an exported
-/// outer variable.
+/// Push `(level, name, scalar value)` of every exported variable `vp`
+/// sees to `out`, in no particular order: what [`scan`] of [`Table::Var`]
+/// gives filtered to [`Attrs::EXPORT`] with a scalar view, without
+/// building and sorting the whole table (the environment of every
+/// external command). Like [`scan`], a declared-but-unset local does not
+/// hide an exported outer variable. The level is 0 for the innermost
+/// scope, counting outwards by scope, [`u32::MAX`] for a global variable
+/// (bash lists each level's table in turn).
 ///
 /// # Errors
 /// [`StoreError`] when the store cannot be scanned.
-pub fn exported(
+pub fn exported_levels(
 	root: &Root,
 	store: &mut dyn StateStore,
 	vp: &Vproc,
-	out: &mut Vec<(BString, BString)>,
+	out: &mut Vec<(u32, BString, BString)>,
 ) -> Result<(), StoreError> {
 	let locals = if vp.image.is_none() && root.depth > 0 {
 		root_locals(store)?
@@ -2539,19 +2614,29 @@ pub fn exported(
 	};
 	// Names decided already: by an inner level, or unset there.
 	let mut seen: hashbrown::HashSet<&[u8]> = hashbrown::HashSet::new();
-	for (_, name, entry) in locals.iter().rev() {
-		exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+	let mut level = 0_u32;
+	let mut at = None;
+	for (depth, name, entry) in locals.iter().rev() {
+		if at.is_some_and(|d| d != *depth) {
+			level += 1;
+		}
+		at = Some(*depth);
+		exported_level(&mut seen, out, level, name.as_slice(), entry.as_ref());
+	}
+	if at.is_some() {
+		level += 1;
 	}
 	for scope in vp.scopes.iter().rev() {
 		for (name, entry) in &scope.vars {
-			exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+			exported_level(&mut seen, out, level, name.as_slice(), entry.as_ref());
 		}
+		level += 1;
 	}
 	scan_globals(store, vp, Table::Var, &mut |key, rec| {
 		if let (Key::Var(name), Record::Var(v)) = (key, rec) {
 			let name: &[u8] = name;
 			if !seen.contains(name) {
-				push_exported(out, name, v);
+				push_exported(out, u32::MAX, name, v);
 			}
 		}
 	})
@@ -2581,27 +2666,36 @@ fn scan_globals(
 	}
 }
 
-/// Push `name` with `var`'s value when it is an exported, set scalar
-/// (an exported array keeps the attribute but stays out of the
-/// environment, in bash and zsh alike). A zsh float goes out as zsh shows
-/// it, not as stored.
-fn push_exported(out: &mut Vec<(BString, BString)>, name: &[u8], var: &Var) {
-	if var.attrs.contains(Attrs::EXPORT)
+/// Whether `var` gives the environment an entry of its own: exported and
+/// set, a scalar (an exported array keeps the attribute but stays out of
+/// the environment, in bash and zsh alike), and not a zsh export without
+/// an entry ([`Attrs::ZSH_NO_ENV`]).
+pub const fn env_entry(var: &Var) -> bool {
+	var.attrs.contains(Attrs::EXPORT)
 		&& !var.attrs.contains(Attrs::INVISIBLE)
+		&& !var.attrs.contains(Attrs::ZSH_NO_ENV)
+		&& matches!(var.value, VarValue::Str(_))
+}
+
+/// Push `name` with `var`'s value at `level` when it has an entry
+/// ([`env_entry`]). A zsh float goes out as zsh shows it, not as stored.
+fn push_exported(out: &mut Vec<(u32, BString, BString)>, level: u32, name: &[u8], var: &Var) {
+	if env_entry(var)
 		&& let VarValue::Str(s) = &var.value
 	{
 		let value =
 			super::zsh::params::stored_float_display(var.attrs, s).unwrap_or_else(|| s.clone());
-		out.push((BString::from(name), value));
+		out.push((level, BString::from(name), value));
 	}
 }
 
-/// One scope level of [`exported`]: an inner binding decides the name
-/// (an unset one hides the outer levels), a declared-but-unset local does
-/// not (bash still exports the outer variable).
+/// One scope level of [`exported_levels`]: an inner binding decides the
+/// name (an unset one hides the outer levels), a declared-but-unset local
+/// does not (bash still exports the outer variable).
 fn exported_level<'n>(
 	seen: &mut hashbrown::HashSet<&'n [u8]>,
-	out: &mut Vec<(BString, BString)>,
+	out: &mut Vec<(u32, BString, BString)>,
+	level: u32,
 	name: &'n [u8],
 	entry: Option<&Var>,
 ) {
@@ -2609,13 +2703,205 @@ fn exported_level<'n>(
 		Some(v) if v.attrs.contains(Attrs::INVISIBLE) => {},
 		Some(v) => {
 			if seen.insert(name) {
-				push_exported(out, name, v);
+				push_exported(out, level, name, v);
 			}
 		},
 		None => {
 			seen.insert(name);
 		},
 	}
+}
+
+/// The environment's order ([`MiscKey::EnvOrder`]) as `vp` sees it.
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn env_order<'a>(
+	store: &'a mut dyn StateStore,
+	vp: &'a Vproc,
+) -> Result<&'a [BString], StoreError> {
+	Ok(match record(store, vp, Key::Misc(MiscKey::EnvOrder))? {
+		Some(Record::Words(words)) => words,
+		_ => &[],
+	})
+}
+
+/// Whether `vp` stands for a program a utility runs: its environment is
+/// the utility's as it passed it ([`MiscKey::EnvPassed`]).
+///
+/// # Errors
+/// [`StoreError`] when the store fails.
+pub fn env_passed(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreError> {
+	Ok(record(store, vp, Key::Misc(MiscKey::EnvPassed))?.is_some())
+}
+
+/// Where `name` stands in the environment's order.
+fn env_order_pos(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<Option<usize>, StoreError> {
+	Ok(env_order(store, vp)?
+		.iter()
+		.position(|n| n.as_slice() == name))
+}
+
+/// Whether `name` has an entry in `vp`'s environment: the binding
+/// [`exported_levels`] reads for it gives one.
+fn env_visible(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<bool, StoreError> {
+	if vp.image.is_none() && root.depth > 0 && store.may_have_local(name) {
+		for depth in (0..root.depth).rev() {
+			match store.get(local_key(depth, name))? {
+				Some(Record::Var(v)) if v.attrs.contains(Attrs::INVISIBLE) => {},
+				Some(Record::Var(v)) => return Ok(env_entry(v)),
+				Some(_) => return Ok(false),
+				None => {},
+			}
+		}
+	}
+	for scope in vp.scopes.iter().rev() {
+		match scope.vars.get(name) {
+			Some(Some(v)) if v.attrs.contains(Attrs::INVISIBLE) => {},
+			Some(Some(v)) => return Ok(env_entry(v)),
+			Some(None) => return Ok(false),
+			None => {},
+		}
+	}
+	global_entry(store, vp, name)
+}
+
+/// Whether global variable `name` of `vp` gives an environment entry.
+fn global_entry(store: &mut dyn StateStore, vp: &Vproc, name: &[u8]) -> Result<bool, StoreError> {
+	Ok(match &vp.image {
+		Some(image) => image.var(name).is_some_and(env_entry),
+		None => global(store, name)?.is_some_and(env_entry),
+	})
+}
+
+/// Whether the environment holds an entry for `name` the shell passes on
+/// as it came ([`MiscKey::ForeignEnv`]).
+fn foreign_entry(store: &mut dyn StateStore, vp: &Vproc, name: &[u8]) -> Result<bool, StoreError> {
+	Ok(match record(store, vp, Key::Misc(MiscKey::ForeignEnv))? {
+		Some(Record::Words(words)) => words
+			.iter()
+			.any(|e| e.split(|&c| c == b'=').next() == Some(name)),
+		_ => false,
+	})
+}
+
+/// Bring `name`'s place in the environment's order ([`MiscKey::EnvOrder`])
+/// up to date after a change of its bindings. An entry without a place
+/// goes last (zsh `addenv`), and so does a `fresh` one in zsh: a new binding
+/// took the name's place (`delenv`, then `addenv`). A place without an
+/// entry goes (`delenv`), except for an entry the shell passes on as it came
+/// and, in bash, a name whose global variable has an entry (a local hides
+/// it): bash's table lists the variable where it was created. In the
+/// environment a utility passed ([`env_passed`]), as `setenv` and
+/// `unsetenv` keep it: an entry without a place goes last, one with a place
+/// keeps it, and a place without an entry goes. `depth`: the root scope
+/// whose binding changed, marked for [`end_scope`].
+pub fn sync_env_name(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	name: &[u8],
+	fresh: bool,
+	depth: Option<u32>,
+) {
+	match env_order_edit(root, store, vp, name, fresh) {
+		Ok(None) => {},
+		Ok(Some(words)) => {
+			if let Some(depth) = depth {
+				root.env_scopes |= env_bit(depth);
+			}
+			let rec = (!words.is_empty()).then_some(Record::Words(words));
+			store_record(root, store, vp, KeyBuf::Misc(MiscKey::EnvOrder), rec);
+		},
+		Err(err) => root.fail(err),
+	}
+}
+
+/// The environment's order with `name` in its place ([`sync_env_name`]);
+/// `None`: it is there already.
+fn env_order_edit(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+	fresh: bool,
+) -> Result<Option<Vec<BString>>, StoreError> {
+	let passed = env_passed(store, vp)?;
+	let zsh = vp.mode.dialect() == Dialect::Zsh;
+	let visible = env_visible(root, store, vp, name)?;
+	let pos = env_order_pos(store, vp, name)?;
+	let order = |store: &mut dyn StateStore| -> Result<Vec<BString>, StoreError> {
+		Ok(env_order(store, vp)?.to_vec())
+	};
+	Ok(match (visible, pos) {
+		(true, None) => {
+			let mut words = order(store)?;
+			words.push(BString::from(name));
+			Some(words)
+		},
+		(true, Some(i)) if zsh && fresh && !passed => {
+			let mut words = order(store)?;
+			if i + 1 == words.len() {
+				return Ok(None);
+			}
+			let word = words.remove(i);
+			words.push(word);
+			Some(words)
+		},
+		(false, Some(i)) => {
+			if foreign_entry(store, vp, name)? || (!zsh && !passed && global_entry(store, vp, name)?) {
+				return Ok(None);
+			}
+			let mut words = order(store)?;
+			words.remove(i);
+			Some(words)
+		},
+		_ => None,
+	})
+}
+
+/// The environment's order a new shell starts with ([`MiscKey::EnvOrder`]),
+/// for the names `entries` holds (those with an entry once it imported
+/// `env`, which lists the environment in its own order): the names as
+/// `env` lists them (zsh's `environ`; the order bash's import created its
+/// variables in), then the names the shell exports itself, as it does
+/// (zsh `createparamtable`: `HOME`, `LOGNAME`, `SHLVL`, then `PWD` and
+/// `OLDPWD`; bash `set_pwd`, then `adjust_shell_level`). Any other name
+/// follows in name order.
+pub fn starting_env_order(
+	env: &[(BString, BString)],
+	zsh: bool,
+	entries: &hashbrown::HashSet<BString>,
+) -> Vec<BString> {
+	const ZSH_CREATED: [&[u8]; 5] = [b"HOME", b"LOGNAME", b"SHLVL", b"PWD", b"OLDPWD"];
+	const BASH_CREATED: [&[u8]; 2] = [b"PWD", b"SHLVL"];
+	let mut order: Vec<BString> = Vec::with_capacity(entries.len());
+	let mut listed: hashbrown::HashSet<&[u8]> = hashbrown::HashSet::new();
+	let mut rest: Vec<&BString> = entries.iter().collect();
+	rest.sort();
+	let created: &[&[u8]] = if zsh { &ZSH_CREATED } else { &BASH_CREATED };
+	let names = env
+		.iter()
+		.map(|(name, _)| name.as_slice())
+		.chain(created.iter().copied())
+		.chain(rest.into_iter().map(|name| name.as_slice()));
+	for name in names {
+		if let Some(name) = entries.get(name)
+			&& listed.insert(name.as_slice())
+		{
+			order.push(name.clone());
+		}
+	}
+	order
 }
 
 /// Push `(name, source)` of every exported function `vp` sees to `out`, in
@@ -3003,11 +3289,59 @@ pub fn scope_set(
 	name: &[u8],
 	var: Option<Var>,
 ) {
+	scope_put(root, store, vp, i, name, var, false);
+}
+
+/// [`scope_set`] of a command's prefix assignment in its temporary scope
+/// `i`: an entry the name has keeps its place ([`put_scope`]'s `in_place`).
+pub fn scope_set_in_place(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	i: usize,
+	name: &[u8],
+	var: Option<Var>,
+) {
+	scope_put(root, store, vp, i, name, var, true);
+}
+
+fn scope_put(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	i: usize,
+	name: &[u8],
+	var: Option<Var>,
+	in_place: bool,
+) {
 	let at = scope_in(vp, i);
 	if matches!(at, In::Store(depth) if depth >= root.depth) {
 		root.materialize(store);
 	}
-	put_scope(root, store, vp, at, name, var);
+	put_scope(root, store, vp, at, name, var, in_place);
+}
+
+/// zsh: the names a builtin's or function's prefix assignments bound in
+/// its temporary scope `i` take their places last, in that order, as
+/// `addvars` in the shell makes each parameter (`createparam`: `delenv`,
+/// then `addenv`). Taking them last again changes nothing.
+pub fn move_temp_last(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	i: usize,
+	names: &[BString],
+) {
+	if vp.mode.dialect() != Dialect::Zsh {
+		return;
+	}
+	let depth = match scope_in(vp, i) {
+		In::Store(depth) => Some(depth),
+		In::Vec(_) => None,
+	};
+	for name in names {
+		sync_env_name(root, store, vp, name, true, depth);
+	}
 }
 
 /// Remove the binding of `name` from scope `i` of `vp` (it is no longer
@@ -3027,6 +3361,7 @@ pub fn scope_unbind(
 		},
 		In::Store(depth) => root.write(store, Change::Del(local_key(depth, name))),
 	}
+	sync_env_name(root, store, vp, name, false, None);
 }
 
 /// Whether the scope an assignment to `name` at `level` lands in binds it,
@@ -3063,8 +3398,12 @@ pub fn unbind_at(
 			if let Some(s) = vp.scopes.get_mut(i) {
 				s.vars.remove(name);
 			}
+			sync_env_name(root, store, vp, name, false, None);
 		},
-		Ok(Some(In::Store(depth))) => root.write(store, Change::Del(local_key(depth, name))),
+		Ok(Some(In::Store(depth))) => {
+			root.write(store, Change::Del(local_key(depth, name)));
+			sync_env_name(root, store, vp, name, false, None);
+		},
 		Ok(None) => put_outer(root, store, vp, name, None),
 		Err(err) => root.fail(err),
 	}
@@ -3072,20 +3411,30 @@ pub fn unbind_at(
 
 /// Remove every binding of scope `i` of `vp`.
 pub fn scope_clear(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, i: usize) {
-	match scope_in(vp, i) {
-		In::Vec(i) => {
-			if let Some(s) = vp.scopes.get_mut(i) {
+	let names: Vec<BString> = match scope_in(vp, i) {
+		In::Vec(i) => match vp.scopes.get_mut(i) {
+			Some(s) => {
+				let names = s.vars.keys().cloned().collect();
 				s.vars.clear();
-			}
+				names
+			},
+			None => Vec::new(),
 		},
 		In::Store(depth) => match scope_vars(store, vp, i) {
 			Ok(vars) => {
-				for (name, _) in vars {
-					root.write(store, Change::Del(local_key(depth, &name)));
+				for (name, _) in &vars {
+					root.write(store, Change::Del(local_key(depth, name)));
 				}
+				vars.into_iter().map(|(name, _)| name).collect()
 			},
-			Err(err) => root.fail(err),
+			Err(err) => {
+				root.fail(err);
+				Vec::new()
+			},
 		},
+	};
+	for name in names {
+		sync_env_name(root, store, vp, &name, false, None);
 	}
 }
 
@@ -3140,26 +3489,42 @@ pub fn set_scope_positional(
 
 /// Push a function or temporary-environment scope on `vp`.
 pub fn push_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, scope: Scope) {
-	if vp.image.is_some() {
+	// Names it gives an entry get a place in the environment's order, where
+	// they have none (in name order).
+	let mut entries: Vec<BString> = scope
+		.vars
+		.iter()
+		.filter(|(_, var)| var.as_ref().is_some_and(env_entry))
+		.map(|(name, _)| name.clone())
+		.collect();
+	entries.sort_unstable();
+	let depth = if vp.image.is_some() {
 		vp.scopes.push(scope);
-		return;
-	}
-	if scope.func.is_none()
+		None
+	} else if scope.func.is_none()
 		&& scope.positional.is_none()
 		&& scope.vars.is_empty()
 		&& scope.zsh.is_none()
 	{
 		root.lazy += 1;
 		return;
-	}
-	root.materialize(store);
-	let depth = root.depth;
-	let rec =
-		Record::Scope { func: scope.func, positional: scope.positional, zsh: scope.zsh };
-	root.write(store, Change::Put(Key::Scope(depth), rec));
-	root.depth += 1;
-	for (name, var) in scope.vars {
-		root.write(store, Change::Put(local_key(depth, &name), binding_record(var)));
+	} else {
+		root.materialize(store);
+		let depth = root.depth;
+		let rec = Record::Scope {
+			func:       scope.func,
+			positional: scope.positional,
+			zsh:        scope.zsh,
+		};
+		root.write(store, Change::Put(Key::Scope(depth), rec));
+		root.depth += 1;
+		for (name, var) in scope.vars {
+			root.write(store, Change::Put(local_key(depth, &name), binding_record(var)));
+		}
+		Some(depth)
+	};
+	for name in entries {
+		sync_env_name(root, store, vp, &name, false, depth);
 	}
 }
 
@@ -3179,6 +3544,87 @@ pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -
 	root.write(store, Change::Del(Key::Scope(depth)));
 	root.depth = depth;
 	true
+}
+
+/// [`drop_scope`] of a scope that ends: a function returns, a command's
+/// temporary environment goes. Each name the scope bound then takes the
+/// place the binding now seen gives it in the environment's order
+/// ([`sync_env_name`]): zsh passes the outer parameter's entry last
+/// (`endparamscope`: `delenv`, then `addenv`, in its parameter table's
+/// order). [`drop_scope`] and [`pop_scope`] alone hide a scope for a while
+/// (a redirection list's words do not see a temporary environment) and
+/// leave the order as it is.
+pub fn end_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
+	end_scope_with(root, store, vp, true)
+}
+
+/// [`end_scope`] of the temporary scope of a command zsh runs in a child
+/// of its own (an external, a name it does not find): its prefix
+/// assignments were that child's, so each entry the shell has keeps its
+/// place and one the assignments added goes.
+pub fn end_scope_in_place(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
+	end_scope_with(root, store, vp, false)
+}
+
+fn end_scope_with(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	fresh: bool,
+) -> bool {
+	let names = ending_names(root, store, vp);
+	let ended = drop_scope(root, store, vp);
+	for name in &names {
+		sync_env_name(root, store, vp, name, fresh, None);
+	}
+	ended
+}
+
+/// The names [`end_scope`]'s scope binds, in zsh's parameter table order
+/// (its `hasher`, 151 buckets: `scanhashtable`), when the environment's
+/// order may need them: a root scope whose bindings changed it
+/// ([`Root::env_scopes`]), any scope of a forked vproc.
+fn ending_names(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) -> Vec<BString> {
+	let mut names: Vec<BString> = if vp.image.is_some() {
+		match vp.scopes.last() {
+			Some(scope) if !scope.vars.is_empty() => scope.vars.keys().cloned().collect(),
+			_ => return Vec::new(),
+		}
+	} else {
+		if root.lazy > 0 {
+			return Vec::new();
+		}
+		let Some(depth) = root.depth.checked_sub(1) else {
+			return Vec::new();
+		};
+		let bit = env_bit(depth);
+		if root.env_scopes & bit == 0 {
+			return Vec::new();
+		}
+		if depth < SCOPE_BITS - 1 {
+			root.env_scopes &= !bit;
+		}
+		let mut names = Vec::new();
+		if let Err(err) = store.scan(Table::Local, &mut |key, _| {
+			if let Key::Local { depth: d, name } = key
+				&& d == depth
+			{
+				names.push(BString::from(name));
+			}
+		}) {
+			root.fail(err);
+		}
+		names
+	};
+	names.sort_by_cached_key(|name| (zsh_param_hash(name) % 151, name.clone()));
+	names
+}
+
+/// zsh's `hasher`, by which its parameter table buckets names.
+fn zsh_param_hash(name: &[u8]) -> u32 {
+	name
+		.iter()
+		.fold(0_u32, |h, &c| h.wrapping_add(h << 5).wrapping_add(u32::from(c)))
 }
 
 /// Pop `vp`'s innermost scope and return it.
@@ -3650,6 +4096,18 @@ mod tests {
 
 	fn keys(ks: &[&str]) -> Vec<String> {
 		ks.iter().map(|k| (*k).to_owned()).collect()
+	}
+
+	/// [`exported_levels`] without the levels.
+	fn exported(
+		root: &Root,
+		store: &mut dyn StateStore,
+		vp: &Vproc,
+		out: &mut Vec<(BString, BString)>,
+	) {
+		let mut levels = Vec::new();
+		exported_levels(root, store, vp, &mut levels).unwrap();
+		out.extend(levels.into_iter().map(|(_, name, value)| (name, value)));
 	}
 
 	// Goldens: bash 5.3.20 `declare -A a; a[k]=…; echo "${!a[@]}"`.
@@ -4127,7 +4585,7 @@ mod tests {
 				})
 				.collect();
 			let mut got = Vec::new();
-			exported(&root, &mut store, who, &mut got).unwrap();
+			exported(&root, &mut store, who, &mut got);
 			want.sort();
 			got.sort();
 			assert_eq!(got, want);
@@ -4153,11 +4611,11 @@ mod tests {
 				.collect()
 		};
 		let mut got = Vec::new();
-		exported(&root, &mut store, &sub, &mut got).unwrap();
+		exported(&root, &mut store, &sub, &mut got);
 		got.sort();
 		assert_eq!(got, pairs(&[("lx", "l"), ("plain", "p2"), ("stored", "s")]));
 		let mut got = Vec::new();
-		exported(&root, &mut store, &vp, &mut got).unwrap();
+		exported(&root, &mut store, &vp, &mut got);
 		got.sort();
 		assert_eq!(got, pairs(&[("cached", "new"), ("gone", "g"), ("rl", "r"), ("stored", "s")]));
 	}

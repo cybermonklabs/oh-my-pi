@@ -55,6 +55,7 @@ use bstr::{BStr, BString, ByteSlice};
 /// (`xargs`) ended (see `extra::finished_watch`).
 #[cfg(test)]
 pub(crate) use extra::finished_watch;
+pub(crate) use extra::path_file;
 use parking_lot::Mutex;
 /// The environment variable with which a test fires the deadline of this
 /// session's `timeout` calls itself (see `timeout::Timeout::gate`).

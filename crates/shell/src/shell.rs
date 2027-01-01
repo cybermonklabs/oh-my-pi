@@ -1444,10 +1444,13 @@ async fn create_session_as(
 	);
 	let vars = session_vars(config);
 	let has_env_var = vars.contains_key("env");
-	let env = vars
+	// A map has no order of its own: the shell starts with its environment
+	// in name order (zsh passes it on in that order).
+	let mut env: Vec<(BString, BString)> = vars
 		.into_iter()
 		.map(|(key, value)| (BString::from(key), BString::from(value)))
 		.collect();
+	env.sort();
 	let cwd = config.seed.as_ref().map_or_else(initial_cwd, Image::cwd);
 	// The pi utilities (and their `PI_DISABLE_*` gates), the process
 	// builtins, `nohup`, `timeout` and the `git` layers are the session's
@@ -1674,13 +1677,17 @@ fn should_skip_env_var(key: &str) -> bool {
 /// The per-command environment: exported to this command only, each name
 /// back to its previous value afterwards.
 fn command_env(env: Option<&HashMap<String, String>>) -> Vec<(BString, BString)> {
-	env.into_iter()
+	let mut vars: Vec<(BString, BString)> = env
+		.into_iter()
 		.flatten()
 		.filter_map(|(key, value)| {
 			let key = normalize_env_key(key);
 			(!should_skip_env_var(key)).then(|| (BString::from(key), BString::from(value.as_str())))
 		})
-		.collect()
+		.collect();
+	// In name order: the names new to the environment take their places so.
+	vars.sort();
+	vars
 }
 
 #[derive(Clone, Copy)]

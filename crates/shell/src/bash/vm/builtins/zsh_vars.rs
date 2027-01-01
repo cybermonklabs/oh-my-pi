@@ -401,7 +401,7 @@ pub fn optind_enter(
 	store: &mut dyn StateStore,
 	vp: &mut Vproc,
 ) -> Result<Option<Box<GetoptsState>>, StoreError> {
-	let text = state::lookup(root, store, vp, b"OPTIND")?
+	let text = state::lookup_declared(root, store, vp, b"OPTIND")?
 		.and_then(state::Var::as_scalar)
 		.map(BString::from);
 	let fresh = text.as_ref().is_some_and(|t| t.as_slice() == b"1");
@@ -464,13 +464,16 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	} else {
 		ctx.positional()?
 	};
-	let optind_text = zx(ctx, |ex| params::getsparam(ex, b"OPTIND"))?
-		.ok()
-		.flatten();
-	let mut zoptind: i64 = optind_text
-		.as_ref()
-		.and_then(|v| v.to_str().ok().and_then(|s| s.trim().parse().ok()))
-		.unwrap_or(0);
+	// zsh reads `zoptind`, the C variable behind `OPTIND`, which an `unset`
+	// leaves as it was.
+	let optind_text = zx(ctx, |ex| {
+		Ok(state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, b"OPTIND")?
+			.and_then(state::Var::as_scalar)
+			.map(BString::from))
+	})?
+	.ok()
+	.flatten();
+	let mut zoptind: i64 = optind_text.as_deref().map_or(0, |v| params::parse_int(v));
 	// zsh's `optcind`: kept while `OPTIND` is what the last call left.
 	let state = ctx.vp.getopts();
 	let mut optcind: usize = if zoptind < 1 {
@@ -575,13 +578,18 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 		0
 	};
-	let ind_text = BString::from(zoptind.to_string());
-	let state = &mut ctx.vp.rare_mut().getopts;
-	state.optind = Some(ind_text.clone());
-	state.next =
+	let next =
 		Some((u32::try_from(zoptind).unwrap_or(u32::MAX), u32::try_from(optcind).unwrap_or(0)));
 	let r = zx(ctx, |ex| {
-		params::assignsparam(ex, b"OPTIND", &ind_text, 0)?;
+		// zsh sets `zoptind` itself: `OPTIND` takes the number in its base,
+		// read-only, unset or exported as it is.
+		params::store_integer_special(ex, b"OPTIND", zoptind)?;
+		let text = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, b"OPTIND")?
+			.and_then(state::Var::as_scalar)
+			.map(BString::from);
+		let state = &mut ex.vp.rare_mut().getopts;
+		state.optind = text;
+		state.next = next;
 		if let Some((val, optarg)) = result {
 			params::assignsparam(ex, &var, &val, 0)?;
 			if let Some(a) = optarg {

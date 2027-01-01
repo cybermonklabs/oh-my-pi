@@ -66,7 +66,7 @@ fn term_size(zw: &mut Zw<'_, '_>) -> (i64, i64) {
 }
 
 fn zw_int(v: &[u8]) -> i64 {
-	crate::bash::vm::zsh::params::parse_int(v)
+	crate::bash::vm::zsh::params::parse_scalar_int(v)
 }
 
 /// zsh `ZMB_nicewidth`: the columns `s` takes as `nicezputs` prints it.
