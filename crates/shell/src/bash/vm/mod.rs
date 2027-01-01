@@ -5918,6 +5918,12 @@ impl Vproc {
 			let z = vp.zsh.get_or_insert_with(Box::default);
 			z.site = Some(site);
 			z.context = zsh::specials::eval_context(self);
+			// The fork copies zsh's try state (`try_tryflag`, `try_errflag`,
+			// `try_interrupt`).
+			exec::zsh_fork_try_state(self, z);
+			// And `intrap`: a fork of a trap action runs no DEBUG, ZERR or
+			// EXIT trap.
+			z.in_trap = exec::zsh_in_trap(self);
 			if let Some(parent) = self.zsh.as_deref() {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);

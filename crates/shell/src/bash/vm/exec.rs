@@ -656,46 +656,57 @@ fn zsh_return_flow(
 	status: i32,
 	ignore_errexit: bool,
 ) {
+	// The `return` builtin at a trap action's own level forces the return
+	// on past the action. One an always-list resumes (not for an `exit`)
+	// ends a trap action no `return` of its own forced, as zsh restores
+	// `retflag` after it ([`zsh_return_target`]).
+	let resumed = op.code == Opcode::AlwaysEnd;
+	if !resumed {
+		force_trap_return(vp, status);
+	}
+	let exiting = vp.zsh.as_ref().is_some_and(|z| z.exit_pending.is_some());
+	let target = zsh_return_target(vp, resumed && !exiting);
+	let status = forced_status(vp, target, status);
 	vp.status = status;
-	// `${ ;}` ends like a function.
-	let target = vp.frames.iter().rposition(|f| {
-		matches!(
-			f.kind,
-			FrameKind::Function { .. }
-				| FrameKind::NoFork
-				| FrameKind::Script { what: ScriptKind::Source, .. }
-		)
-	});
+	// `return` with a bad argument (zsh `bin_break` after `mathevali`'s
+	// error), or one an always-list resumes with the error or an interrupt
+	// set ([`always_end`]): `retflag` and the error both. An always-list in
+	// the function runs with `TRY_BLOCK_ERROR` 1 and resumes the return;
+	// with no always-list, or the error left set, the error abandons
+	// everything up to its catcher, past which the return goes on
+	// ([`zsh_abandon`]).
+	if let Some(z) = vp.zsh.as_mut()
+		&& (z.return_error || z.errflag != 0)
+	{
+		let bits = ErrFlags::from_bits(std::mem::take(&mut z.errflag));
+		let flags = ErrFlags {
+			error:     std::mem::take(&mut z.return_error) || bits.error,
+			interrupt: bits.interrupt,
+		};
+		zsh_abandon(k, vp, cx, status, flags, Some(RetTo(target)));
+		return;
+	}
+	if target.is_some_and(|i| is_trap_frame(&vp.frames[i])) {
+		zsh_return_on(k, vp, cx, status, target);
+		return;
+	}
 	// The interactive shell's own input, where `return` outside a function
 	// or `.` file ends the command line (below).
 	let input = if target.is_some() {
 		None
 	} else {
-		vp.frames
-			.iter()
-			.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }))
-			.filter(|&i| super::zle::reader::input_frame(cx, vp, i))
+		input_line_frame(cx, vp)
 	};
 	// zsh `bin_break`: anywhere else such a `return` leaves a
 	// non-interactive shell at once (`zexit`): no always-list runs, nor
-	// `execlist`'s `errexit` handling (no `ZERR` trap).
+	// `execlist`'s `errexit` handling (no `ZERR` trap). A return an
+	// always-list resumes there came from a trap's forced return, which
+	// did not: the always-lists outside run first ([`zsh_return_on`]).
 	if target.is_none() && input.is_none() {
-		exit_shell(k, vp, cx, status, Jump::Other);
-		return;
-	}
-	// `return` with a bad argument (zsh `bin_break` after `mathevali`'s
-	// error): `retflag` and the error both. An always-list in the function
-	// runs with `TRY_BLOCK_ERROR` 1 and resumes the return; with no
-	// always-list, or the error left set, the error abandons everything up
-	// to its catcher.
-	if vp
-		.zsh
-		.as_mut()
-		.is_some_and(|z| std::mem::take(&mut z.return_error))
-	{
-		let leaves = target.is_some();
-		if !run_always(k, vp, cx, target.unwrap_or(0), Some(TryEnd::Return(status)), true, leaves) {
-			zsh_discard(k, vp, cx, status);
+		if op.code == Opcode::AlwaysEnd {
+			zsh_return_on(k, vp, cx, status, None);
+		} else {
+			exit_shell(k, vp, cx, status, Jump::Other);
 		}
 		return;
 	}
@@ -714,7 +725,7 @@ fn zsh_return_flow(
 		cx,
 		target.unwrap_or(0),
 		Some(TryEnd::Return(status)),
-		false,
+		ErrFlags::NONE,
 		target.is_some(),
 	) {
 		// The always-list runs first; it resumes the return.
@@ -722,23 +733,36 @@ fn zsh_return_flow(
 		mark_trap_return(vp, i);
 		zsh_leave(k, vp, cx, i);
 	} else if let Some(i) = input {
-		// zsh `bin_break`: under `INTERACTIVE` and `SHINSTDIN` it sets
-		// `retflag`, which `loop` clears: the rest of the command line (and
-		// a list trap that ran it, p10k's `return 130` on ^C) is dropped and
-		// the shell reads its next one.
-		unwind(&mut k.root, cx.store, vp, i + 1);
-		clear_scratch(&mut k.root, cx.store, vp);
-		truncate(vp, Depths::default());
-		let f = top_frame(vp);
-		f.unit = None;
-		f.loops.clear();
-		vp.status = status;
-		// A trap that ran while the line editor waited for a key: zsh's
-		// `getbyte` sees `retflag` and ends the line, as on an untrapped ^C.
-		if let Some(ed) = vp.zle.as_deref_mut().and_then(|z| z.ed.as_deref_mut()) {
-			ed.aborted = true;
-			ed.interrupted = true;
-		}
+		end_input_line(k, vp, cx, i, status);
+	}
+}
+
+/// The interactive shell's own input frame, where `return` outside a
+/// function or `.` file ends the command line ([`end_input_line`]).
+fn input_line_frame(cx: &mut Cx<'_>, vp: &Vproc) -> Option<usize> {
+	vp.frames
+		.iter()
+		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }))
+		.filter(|&i| super::zle::reader::input_frame(cx, vp, i))
+}
+
+/// zsh `bin_break` in the interactive shell's own input (frame `input`):
+/// under `INTERACTIVE` and `SHINSTDIN` it sets `retflag`, which `loop`
+/// clears: the rest of the command line (and a list trap that ran it,
+/// p10k's `return 130` on ^C) is dropped and the shell reads its next one.
+fn end_input_line(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, input: usize, status: i32) {
+	unwind(&mut k.root, cx.store, vp, input + 1);
+	clear_scratch(&mut k.root, cx.store, vp);
+	truncate(vp, Depths::default());
+	let f = top_frame(vp);
+	f.unit = None;
+	f.loops.clear();
+	vp.status = status;
+	// A trap that ran while the line editor waited for a key: zsh's
+	// `getbyte` sees `retflag` and ends the line, as on an untrapped ^C.
+	if let Some(ed) = vp.zle.as_deref_mut().and_then(|z| z.ed.as_deref_mut()) {
+		ed.aborted = true;
+		ed.interrupted = true;
 	}
 }
 
@@ -1827,6 +1851,17 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				what: ScriptKind::Trap { key: TrapKey::Signal(crate::bash::signal::Signal::Int), .. },
 				..
 			});
+		// zsh `dotrapargs`: a forced return from `TRAPINT` or `TRAPQUIT`
+		// sets the interrupt, not the error.
+		let interrupt_trap = matches!(frame.kind, FrameKind::Script {
+			what: ScriptKind::Trap {
+				key: TrapKey::Signal(
+					crate::bash::signal::Signal::Int | crate::bash::signal::Signal::Quit
+				),
+				..
+			},
+			..
+		});
 		// A zsh function trap (`TRAPZERR`, …) runs above a trap frame
 		// without text.
 		let func_trap = status.is_some() && empty_src;
@@ -1874,10 +1909,11 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			exit_shell(k, vp, cx, status, Jump::Errexit);
 		} else if func_trap && returned && trap_status != 0 && vp.mode.dialect() == Dialect::Zsh {
 			// zsh `dotrapargs`: a function trap that `return`s non-zero
-			// forces a return from the interrupted code, with the error flag
-			// set; one that falls off its end with a non-zero status does
+			// forces a return from the interrupted code (`retflag`), with
+			// the error flag set, or the interrupt flag for `INT` and
+			// `QUIT`; one that falls off its end with a non-zero status does
 			// not (`trapreturn` is set only by `return`).
-			zsh_discard(k, vp, cx, trap_status);
+			zsh_trap_return(k, vp, cx, trap_status, interrupt_trap);
 		} else if let Some(status) = status {
 			vp.status = status;
 			if let Some((target, returns)) = return_target {
@@ -2014,7 +2050,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		));
 	} else if let Some(a) = aux {
 		a.pending = None;
-		if a.parse.is_none() && !a.no_line {
+		if a.parse.is_none() && !a.no_line && a.trap_return.is_none() {
 			*aux = None;
 		}
 	}
@@ -8305,7 +8341,7 @@ pub const fn mode_of(vp: &Vproc) -> ModeId {
 /// the list is skipped, [`zsh_debug_done`]); before the list
 /// `$ZSH_DEBUG_CMD` holds its text. Whether the trap started.
 fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, op: Op) -> bool {
-	if vp.trap_frames != 0 || !pseudo_trap_maybe(k, cx, TrapKey::Debug) {
+	if zsh_in_trap(vp) || !pseudo_trap_maybe(k, cx, TrapKey::Debug) {
 		return false;
 	}
 	let opt = |k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, o| {
@@ -8383,6 +8419,17 @@ pub fn start_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey)
 	// A DEBUG trap action's command substitution runs none, nor a host
 	// callout's subshell, which stands for an external program.
 	if key == TrapKey::Debug && runs_no_debug_trap(vp) {
+		return false;
+	}
+	// zsh `dotrap`: no DEBUG or ZERR trap runs inside a trap action, nor
+	// in a fork of one (`intrap`), nor an EXIT trap there until `exit`
+	// (`zexit`) clears `intrap`.
+	if vp.mode.dialect() == Dialect::Zsh
+		&& match key {
+			TrapKey::Debug | TrapKey::Err => zsh_in_trap(vp),
+			TrapKey::Exit => vp.zsh.as_ref().is_some_and(|z| z.in_trap),
+			_ => false,
+		} {
 		return false;
 	}
 	// bash's `breaking`: while a `break` from `${ }` waits for its loop, a
@@ -8663,6 +8710,12 @@ fn spawn_debug_done(debug_pc: Option<u32>) -> usize {
 	}
 }
 
+/// zsh's `intrap`: `vp` runs a trap action, or a fork of one copied it
+/// ([`super::proc::VprocZsh::in_trap`]).
+pub fn zsh_in_trap(vp: &Vproc) -> bool {
+	vp.trap_frames != 0 || vp.zsh.as_ref().is_some_and(|z| z.in_trap)
+}
+
 /// `vp` runs no DEBUG trap ([`super::proc::FrameFlags::no_debug_trap`] of its
 /// base frame).
 fn runs_no_debug_trap(vp: &Vproc) -> bool {
@@ -8672,8 +8725,10 @@ fn runs_no_debug_trap(vp: &Vproc) -> bool {
 /// A command or process substitution (bash's or zsh's) a DEBUG trap action
 /// starts runs no DEBUG trap and keeps `BASH_COMMAND`, as bash's and zsh's
 /// do (they run no trap inside a trap), so a trap that substitutes does not
-/// run itself again; nor does one a vproc that runs none starts. A subshell
-/// the action starts runs the trap again, in bash too.
+/// run itself again; nor does one a vproc that runs none starts. In bash a
+/// subshell the action starts runs the trap again only under `functrace`
+/// (and then without end, as bash's does); in zsh it runs none
+/// ([`zsh_in_trap`]).
 fn sub_runs_no_debug_trap(vp: &Vproc, child: &mut Vproc) {
 	if (runs_no_debug_trap(vp) || in_trap_action(vp, TrapKey::Debug))
 		&& let Some(base) = child.frames.first_mut()
@@ -8984,7 +9039,7 @@ fn try_enter(vp: &mut Vproc, op: Op) -> Flow {
 	let f = top_frame(vp);
 	let depth = depths(f);
 	f.loops.push(LoopRec {
-		kind: LoopKind::Try { always: false, pending: None, error: 0 },
+		kind: LoopKind::Try { always: false, pending: None, error: 0, interrupt: 0 },
 		status: 0,
 		iterations: 0,
 		exit: op.a,
@@ -8995,16 +9050,17 @@ fn try_enter(vp: &mut Vproc, op: Op) -> Flow {
 }
 
 /// zsh `exectry` reaches the always-list: the try-list's status is kept
-/// for after it (`endval`: 1 for an error that left it 0).
+/// for after it (`endval`: `errflag` when that left it 0, 1 for an error
+/// and 2 for an interrupt).
 #[inline(never)]
 fn always_enter(vp: &mut Vproc) -> Flow {
 	let status = vp.status;
 	if let Some(rec) = top_frame(vp).loops.last_mut()
-		&& let LoopKind::Try { always, error, .. } = &mut rec.kind
+		&& let LoopKind::Try { always, error, interrupt, .. } = &mut rec.kind
 	{
 		*always = true;
-		rec.status = if status == 0 && *error != 0 {
-			1
+		rec.status = if status == 0 {
+			ErrFlags { error: *error != 0, interrupt: *interrupt != 0 }.bits()
 		} else {
 			status
 		};
@@ -9015,8 +9071,9 @@ fn always_enter(vp: &mut Vproc) -> Flow {
 /// zsh `exectry` after the always-list: pop the try record, `$?` is the
 /// try-list's status (`endval`, also after a `return` in the always-list),
 /// and what ended the try-list early resumes. The error is set again
-/// unless `TRY_BLOCK_ERROR` is 0 now; `retflag`, `breaks` and a pending
-/// `exit` resume beside it.
+/// unless `TRY_BLOCK_ERROR` is 0 now, the interrupt unless
+/// `TRY_BLOCK_INTERRUPT` is; `retflag`, `breaks` and a pending `exit`
+/// resume beside them.
 #[inline(never)]
 fn always_end(vp: &mut Vproc) -> Flow {
 	let f = top_frame(vp);
@@ -9027,15 +9084,16 @@ fn always_end(vp: &mut Vproc) -> Flow {
 		return Flow::Next;
 	};
 	vp.status = rec.status;
-	let LoopKind::Try { pending, error, .. } = rec.kind else {
+	let LoopKind::Try { pending, error, interrupt, .. } = rec.kind else {
 		return Flow::Next;
 	};
-	if error != 0 {
+	let flags = ErrFlags { error: error != 0, interrupt: interrupt != 0 };
+	if error != 0 || interrupt != 0 {
 		return match pending {
-			// The function returns with the error set: its caller's command
-			// line is abandoned ([`zsh_return_flow`]).
+			// The function returns with the error or the interrupt set: its
+			// caller's command line is abandoned ([`zsh_return_flow`]).
 			Some(TryEnd::Return(_)) => {
-				vp.zsh_state().return_error = true;
+				vp.zsh_state().errflag = flags.bits_u8();
 				Flow::Return(rec.status)
 			},
 			// The functions return for the `exit` with the error set: their
@@ -9044,8 +9102,12 @@ fn always_end(vp: &mut Vproc) -> Flow {
 				vp.zsh_state().exit_error = true;
 				Flow::Exit(n, Jump::Other)
 			},
-			// The error abandons the loops with the rest.
-			Some(TryEnd::Break { .. }) | None => Flow::Discard(rec.status),
+			// The error abandons the loops with the rest, the interrupt
+			// everything ([`zsh_discard`]).
+			Some(TryEnd::Break { .. }) | None => {
+				vp.zsh_state().errflag = flags.bits_u8();
+				Flow::Discard(rec.status)
+			},
 		};
 	}
 	match pending {
@@ -9096,17 +9158,54 @@ const fn merge_end(pending: Option<TryEnd>, new: Option<TryEnd>) -> Option<TryEn
 	}
 }
 
+/// zsh's `errflag` bits that leave code early: `ERRFLAG_ERROR`, which the
+/// innermost `eval`, `.` file or trap action clears, and `ERRFLAG_INT`, an
+/// interrupt (a `TRAPINT` or `TRAPQUIT` function that `return`ed
+/// non-zero), which none does.
+#[derive(Clone, Copy)]
+struct ErrFlags {
+	error:     bool,
+	interrupt: bool,
+}
+
+impl ErrFlags {
+	const ERROR: Self = Self { error: true, interrupt: false };
+	const INTERRUPT: Self = Self { error: false, interrupt: true };
+	const NONE: Self = Self { error: false, interrupt: false };
+
+	/// zsh's `errflag` value: 1 for the error, 2 for the interrupt.
+	const fn bits(self) -> i32 {
+		self.error as i32 | ((self.interrupt as i32) << 1)
+	}
+
+	/// [`Self::bits`] as kept in [`super::proc::VprocZsh::errflag`].
+	const fn bits_u8(self) -> u8 {
+		self.error as u8 | ((self.interrupt as u8) << 1)
+	}
+
+	/// The flags of zsh's `errflag` value `bits` ([`Self::bits`]).
+	const fn from_bits(bits: u8) -> Self {
+		Self { error: bits & 1 != 0, interrupt: bits & 2 != 0 }
+	}
+}
+
+/// zsh's `retflag` beside an error or an interrupt ([`zsh_abandon`]): the
+/// return ends at this frame (a function, `${ ;}`, `.` file or trap
+/// action), or at the top level for `None`.
+#[derive(Clone, Copy)]
+struct RetTo(Option<usize>);
+
 /// zsh `exectry`: control is leaving the frames from the top down to
-/// frame `floor` (inclusive) because of `end` and, when `error`, an error.
-/// The innermost try construct it leaves decides. A try-list (a try record
-/// whose always-list has not started) runs its always-list first: the
-/// frames above are popped, the try record keeps `end` and the error to
-/// resume, and its frame jumps to the always-list. With `through_always`,
-/// an always-list being left ends there as if it had run out ([`always_end`]
-/// resumes): its own error is dropped, as zsh sets `errflag` to
-/// `try_errflag` after it, and its end joins the pending one
-/// ([`merge_end`]); without, it is abandoned. `false` when no try
-/// construct is in the way.
+/// frame `floor` (inclusive) because of `end` and the `errflag` bits
+/// `flags`. The innermost try construct it leaves decides. A try-list (a
+/// try record whose always-list has not started) runs its always-list
+/// first: the frames above are popped, the try record keeps `end` and the
+/// flags to resume, and its frame jumps to the always-list. With
+/// `through_always`, an always-list being left ends there as if it had run
+/// out ([`always_end`] resumes): its own error and interrupt are dropped,
+/// as zsh sets `errflag` to `try_errflag` and `try_interrupt` after it,
+/// and its end joins the pending one ([`merge_end`]); without, it is
+/// abandoned. `false` when no try construct is in the way.
 #[inline(never)]
 fn run_always(
 	k: &mut Kernel,
@@ -9114,7 +9213,7 @@ fn run_always(
 	cx: &mut Cx<'_>,
 	floor: usize,
 	end: Option<TryEnd>,
-	error: bool,
+	flags: ErrFlags,
 	through_always: bool,
 ) -> bool {
 	let found = vp
@@ -9144,14 +9243,15 @@ fn run_always(
 		return false;
 	};
 	let mut pc = rec.exit;
-	if let LoopKind::Try { always, pending, error: e } = &mut rec.kind {
+	if let LoopKind::Try { always, pending, error, interrupt } = &mut rec.kind {
 		if *always {
 			*pending = merge_end(*pending, end);
 			// The always-list's `AlwaysEnd`, just before the construct's end.
 			pc = rec.cont.saturating_sub(1);
 		} else {
 			*pending = end;
-			*e = i64::from(error);
+			*error = i64::from(flags.error);
+			*interrupt = i64::from(flags.interrupt);
 		}
 	}
 	let depth = rec.depth;
@@ -9162,28 +9262,28 @@ fn run_always(
 
 /// zsh `ERR_RETURN` (`execlist`'s `retflag` after a failed command): leave
 /// the innermost function, `${ ;}` or `.` file, running the always-lists in
-/// the way; outside any, leave the shell (`zexit`). An explicit `return`
-/// goes through [`zsh_return_flow`]; this one does not mark a trap frame
-/// below ([`mark_trap_return`]): in zsh only an explicit `return N` from a
+/// the way; outside any, leave the shell (`zexit`). In a trap action no
+/// `return` of its own forced, it ends the action, which sets `retflag`
+/// back ([`zsh_return_target`]). An explicit `return` goes through
+/// [`zsh_return_flow`]; this one does not mark a trap frame below
+/// ([`mark_trap_return`]): in zsh only an explicit `return N` from a
 /// `TRAPNAL` function ends the code the trap interrupted.
 #[inline(never)]
 pub fn zsh_return(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
+	let target = zsh_return_target(vp, true);
+	let status = forced_status(vp, target, status);
 	vp.status = status;
-	let target = vp.frames.iter().rposition(|f| {
-		matches!(
-			f.kind,
-			FrameKind::Function { .. }
-				| FrameKind::NoFork
-				| FrameKind::Script { what: ScriptKind::Source, .. }
-		)
-	});
+	if target.is_some_and(|i| is_trap_frame(&vp.frames[i])) {
+		zsh_return_on(k, vp, cx, status, target);
+		return;
+	}
 	if run_always(
 		k,
 		vp,
 		cx,
 		target.unwrap_or(0),
 		Some(TryEnd::Return(status)),
-		false,
+		ErrFlags::NONE,
 		target.is_some(),
 	) {
 		return;
@@ -9387,6 +9487,9 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			if z.exit_pending.take().is_some() {
 				z.exit_from_function = true;
 			}
+			// `zexit` clears `intrap`: a fork of a trap action runs its EXIT
+			// trap on `exit`.
+			z.in_trap = false;
 			// zsh `zexit` clears the error: the shell's own EXIT trap runs.
 			z.exit_error = false;
 		}
@@ -9409,7 +9512,8 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		.iter()
 		.rposition(|f| matches!(f.kind, FrameKind::Function { .. }))
 		.unwrap_or(0);
-	if run_always(k, vp, cx, target, Some(TryEnd::Exit(status)), error, true) {
+	let flags = ErrFlags { error, interrupt: false };
+	if run_always(k, vp, cx, target, Some(TryEnd::Exit(status)), flags, true) {
 		// The always-list runs with the error cleared (zsh `exectry`); the
 		// try record keeps it.
 		if let Some(z) = vp.zsh.as_mut() {
@@ -9439,21 +9543,54 @@ pub fn zsh_exit_pending(vp: &Vproc) -> Option<i32> {
 /// `.` file or trap action (which clear it), or the whole script or
 /// subshell, running the always-lists in the way (`TRY_BLOCK_ERROR` is 1
 /// there). A `.` file the error ends returns 126 (zsh `bin_dot`'s
-/// `128 - SOURCE_ERROR`); under `errexit` the shell exits first.
+/// `128 - SOURCE_ERROR`); under `errexit` the shell exits first. An
+/// always-list that left the interrupt set ([`always_end`]) passes that
+/// on instead, which nothing catches.
 #[inline(never)]
 fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
+	let bits = vp
+		.zsh
+		.as_mut()
+		.map_or(0, |z| std::mem::take(&mut z.errflag));
+	let flags = if bits == 0 {
+		ErrFlags::ERROR
+	} else {
+		ErrFlags::from_bits(bits)
+	};
+	zsh_abandon(k, vp, cx, status, flags, None);
+}
+
+/// [`zsh_discard`] for the `errflag` bits `flags`, and with `ret` zsh's
+/// `retflag` beside them. The always-lists in the way of both run first
+/// and resume both. The error stops at its catcher; the interrupt goes on
+/// past every `eval`, `.` file and trap action, which set `$?` as it
+/// leaves them; the return stops at its frame, past which the error or the
+/// interrupt goes on alone. An `eval` clears only the error: past it the
+/// return goes on ([`zsh_return_on`]).
+#[inline(never)]
+fn zsh_abandon(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	status: i32,
+	flags: ErrFlags,
+	ret: Option<RetTo>,
+) {
 	vp.status = status;
-	let catcher = vp.frames.iter().rposition(|f| {
-		matches!(f.kind, FrameKind::Script {
-			what: ScriptKind::Eval
-				| ScriptKind::Source
-				| ScriptKind::Trap { .. }
-				| ScriptKind::Code(_)
+	let catcher = vp.frames.iter().rposition(|f| match f.kind {
+		FrameKind::Script {
+			what: ScriptKind::Eval | ScriptKind::Source | ScriptKind::Trap { .. },
+			..
+		} => true,
+		FrameKind::Script {
+			what:
+				ScriptKind::Code(_)
 				// The line editor's widget or hook call: the editor goes on
 				// (zsh `execzlefunc`/`callhookfunc` after `doshfunc`).
 				| ScriptKind::Hook,
 			..
-		})
+		} => !flags.interrupt,
+		_ => false,
 	});
 	// zsh `execlist` in a `.` file under `errexit`: a failed command's own
 	// list exits the shell (`realexit`) while the error is set, so no
@@ -9464,6 +9601,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 	// 126 with the error cleared. Not where `errexit` is off for the
 	// command (a condition, or the `.` file runs in one).
 	if status != 0
+		&& !flags.interrupt
 		&& catcher.is_some_and(|i| {
 			matches!(vp.frames[i].kind, FrameKind::Script { what: ScriptKind::Source, .. })
 		})
@@ -9475,7 +9613,15 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		exit_shell(k, vp, cx, status, Jump::Other);
 		return;
 	}
-	if run_always(k, vp, cx, catcher.unwrap_or(0), None, true, true) {
+	let floor = ret.map_or(catcher, |RetTo(target)| catcher.max(target));
+	let end = ret.map(|_| TryEnd::Return(status));
+	if run_always(k, vp, cx, floor.unwrap_or(0), end, flags, true) {
+		return;
+	}
+	// The return ends inside the reach of the error or the interrupt,
+	// which goes on alone.
+	if ret.is_some_and(|RetTo(target)| target > catcher) {
+		zsh_abandon(k, vp, cx, status, flags, None);
 		return;
 	}
 	// zsh `loop`: under `continueonerror` a script goes on with its next
@@ -9486,13 +9632,20 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		.iter()
 		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }));
 	if let Some(i) = catcher {
+		let what = match &vp.frames[i].kind {
+			FrameKind::Script { what, .. } => Some(what),
+			_ => None,
+		};
 		// Code a builtin runs (`ScriptKind::Code`): the builtin learns of
 		// the error (zsh's `errflag` after `execode`) when it runs again.
-		let (code, source) = match vp.frames[i].kind {
-			FrameKind::Script { what: ScriptKind::Code(_), .. } => (true, false),
-			FrameKind::Script { what: ScriptKind::Source, .. } => (false, true),
-			_ => (false, false),
+		let code = matches!(what, Some(ScriptKind::Code(_)));
+		let source = matches!(what, Some(ScriptKind::Source));
+		let eval = matches!(what, Some(ScriptKind::Eval));
+		let trap = match what {
+			Some(ScriptKind::Trap { key, .. }) => Some(*key),
+			_ => None,
 		};
+		let forced = trap_forced(&vp.frames[i]);
 		unwind(&mut k.root, cx.store, vp, i);
 		if code {
 			state::store_record(
@@ -9503,7 +9656,61 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 				Some(Record::Misc(BString::from("1"))),
 			);
 		}
-		vp.status = if source { 126 } else { status };
+		// A `.` file ends with 126 (`bin_dot`), unless the interrupt is
+		// still set, when zsh keeps no builtin's status.
+		vp.status = if source && !flags.interrupt {
+			126
+		} else if eval && status == 0 {
+			// zsh `bin_eval`: `lastval = errflag` when that left it 0.
+			flags.bits()
+		} else {
+			status
+		};
+		// The return goes on past an `eval`, which clears the error bit
+		// alone, and past a trap action whose own `return` forced it (zsh
+		// `dotrapargs`'s `TRAP_STATE_FORCE_RETURN`, which ignores the
+		// error, with `$?` the return's); it ends at its own frame.
+		let ret = ret.filter(|&RetTo(target)| target < Some(i));
+		if ret.is_some()
+			&& let Some(n) = forced
+		{
+			vp.status = n;
+		}
+		let sets_status = |key: TrapKey| !matches!(key, TrapKey::Debug | TrapKey::Exit);
+		if flags.interrupt {
+			// zsh clears only `ERRFLAG_ERROR` there: the interrupt goes on.
+			// A trap action it ends leaves `$?` 1 and in a try-list sets the
+			// error again beside it (`traperr`, as below).
+			let mut error = false;
+			if let Some(key) = trap
+				&& ret.is_none()
+			{
+				if sets_status(key) {
+					vp.status = 1;
+				}
+				error = in_try_list(vp);
+			}
+			let status = vp.status;
+			zsh_abandon(k, vp, cx, status, ErrFlags { error, interrupt: true }, ret);
+		} else if (eval || trap.is_some())
+			&& let Some(RetTo(target)) = ret
+		{
+			let status = vp.status;
+			zsh_return_on(k, vp, cx, status, target);
+		} else if let Some(key) = trap {
+			// zsh `dotrapargs` after an action that ended with the error
+			// set (`traperr`): `$?` is 1 (a DEBUG trap keeps the one from
+			// before it, an `EXIT` trap the shell's or function's), and in
+			// a try-list (`try_tryflag`) the error is set again, in the
+			// code the trap interrupted.
+			if sets_status(key) {
+				vp.status = 1;
+			}
+			if in_try_list(vp) {
+				let status = vp.status;
+				zsh_abandon(k, vp, cx, status, ErrFlags::ERROR, None);
+			}
+		}
 	} else if let Some(i) = run
 		&& ((!runs_c(cx, vp)
 			&& !super::nested::in_subshell(cx.store, vp)
@@ -9530,6 +9737,158 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		}
 		exit_shell(k, vp, cx, status, Jump::Other);
 	}
+}
+
+/// zsh's `try_tryflag`: code in a try-list runs, of this shell or of the
+/// one that forked it ([`zsh_fork_try_state`]).
+fn in_try_list(vp: &Vproc) -> bool {
+	vp.zsh.as_ref().is_some_and(|z| z.try_fork)
+		|| vp
+			.frames
+			.iter()
+			.flat_map(|f| f.loops.iter())
+			.any(|r| matches!(r.kind, LoopKind::Try { always: false, .. }))
+}
+
+/// zsh's try state that a fork copies (`try_tryflag`, `try_errflag`,
+/// `try_interrupt`): the child runs in the parent's try-list, and outside
+/// any always-list of its own reads the parent's `TRY_BLOCK_ERROR` and
+/// `TRY_BLOCK_INTERRUPT`. Called for a zsh child of `parent`
+/// (`Vproc::child_running`).
+pub fn zsh_fork_try_state(parent: &Vproc, child: &mut super::proc::VprocZsh) {
+	child.try_fork = in_try_list(parent);
+	let error = try_block_error(parent);
+	child.try_errflag = (error != -1).then_some(error);
+	let interrupt = try_block_interrupt(parent);
+	child.try_interrupt = (interrupt != -1).then_some(interrupt);
+}
+
+/// A trap action's frame.
+const fn is_trap_frame(f: &Frame) -> bool {
+	matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
+}
+
+/// zsh's `trap_return` of a trap action a `return` of its own forced
+/// ([`super::proc::ScriptAux::trap_return`]).
+fn trap_forced(f: &Frame) -> Option<i32> {
+	match &f.kind {
+		FrameKind::Script { what: ScriptKind::Trap { .. }, aux, .. } => {
+			aux.as_ref().and_then(|a| a.trap_return)
+		},
+		_ => None,
+	}
+}
+
+/// zsh `bin_break`: the first `return` run at a trap action's own level
+/// (`trap_return` -2, no function, `${ ;}` or `.` file of its own) sets
+/// `TRAP_STATE_FORCE_RETURN` with its status; a later one keeps it.
+fn force_trap_return(vp: &mut Vproc, status: i32) {
+	let level = vp.frames.iter().rposition(|f| {
+		matches!(
+			f.kind,
+			FrameKind::Function { .. }
+				| FrameKind::NoFork
+				| FrameKind::Script { what: ScriptKind::Source | ScriptKind::Trap { .. }, .. }
+		)
+	});
+	if let Some(i) = level
+		&& let FrameKind::Script { what: ScriptKind::Trap { .. }, aux, .. } = &mut vp.frames[i].kind
+	{
+		aux.get_or_insert_with(Box::default)
+			.trap_return
+			.get_or_insert(status);
+	}
+}
+
+/// The frame where a zsh return ends: the innermost function, `${ ;}` or
+/// `.` file; with `traps`, also a trap action no `return` of its own
+/// forced (zsh `dotrapargs` restores `retflag` after such an action, and
+/// a forced one sets it again).
+fn zsh_return_target(vp: &Vproc, traps: bool) -> Option<usize> {
+	vp.frames.iter().rposition(|f| match f.kind {
+		FrameKind::Function { .. }
+		| FrameKind::NoFork
+		| FrameKind::Script { what: ScriptKind::Source, .. } => true,
+		FrameKind::Script { what: ScriptKind::Trap { .. }, .. } => traps && trap_forced(f).is_none(),
+		_ => false,
+	})
+}
+
+/// The status a return to frame `target` leaves: past a forced trap
+/// action, the outermost one's `trap_return` (zsh `dotrapargs` sets
+/// `lastval` to it), else `status`.
+fn forced_status(vp: &Vproc, target: Option<usize>, status: i32) -> i32 {
+	vp.frames
+		.iter()
+		.skip(target.map_or(0, |t| t + 1))
+		.find_map(trap_forced)
+		.unwrap_or(status)
+}
+
+/// zsh's `retflag` alone, once an `eval` cleared the error beside it
+/// ([`zsh_abandon`]): the always-lists up to frame `target` run and resume
+/// it. Then a function, `${ ;}` or `.` file returns ([`zsh_leave`]); a trap
+/// action ends there as if it ran out (zsh `dotrapargs` restores
+/// `retflag`); at the top level the shell exits, or the interactive shell
+/// drops the command line.
+#[inline(never)]
+fn zsh_return_on(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	status: i32,
+	target: Option<usize>,
+) {
+	let status = forced_status(vp, target, status);
+	vp.status = status;
+	let end = Some(TryEnd::Return(status));
+	if run_always(k, vp, cx, target.unwrap_or(0), end, ErrFlags::NONE, true) {
+		return;
+	}
+	match target {
+		Some(i)
+			if matches!(vp.frames[i].kind, FrameKind::Script {
+				what: ScriptKind::Trap { .. },
+				..
+			}) =>
+		{
+			unwind(&mut k.root, cx.store, vp, i + 1);
+			clear_scratch(&mut k.root, cx.store, vp);
+			truncate(vp, Depths::default());
+			let f = top_frame(vp);
+			f.unit = None;
+			f.loops.clear();
+			if let FrameKind::Script { src, pos, aux, .. } = &mut f.kind {
+				*pos = (src.len() as u32, pos.1);
+				if let Some(a) = aux {
+					a.pending = None;
+				}
+			}
+		},
+		Some(i) => zsh_leave(k, vp, cx, i),
+		None => {
+			if let Some(i) = input_line_frame(cx, vp) {
+				end_input_line(k, vp, cx, i, status);
+			} else {
+				exit_shell(k, vp, cx, status, Jump::Other);
+			}
+		},
+	}
+}
+
+/// zsh `dotrapargs` after a `TRAPNAL` function that `return`ed non-zero
+/// (a forced return): `retflag` ends the code the trap interrupted up to
+/// its innermost function, `${ ;}`, `.` file or trap action, with the
+/// error set, or the interrupt for `interrupt` ([`zsh_abandon`]).
+#[inline(never)]
+fn zsh_trap_return(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, interrupt: bool) {
+	let target = zsh_return_target(vp, true);
+	let flags = if interrupt {
+		ErrFlags::INTERRUPT
+	} else {
+		ErrFlags::ERROR
+	};
+	zsh_abandon(k, vp, cx, status, flags, Some(RetTo(target)));
 }
 
 /// zsh `ERR_RETURN` applies (`execlist`): set, and in a function or `.`
@@ -9575,15 +9934,19 @@ pub fn try_block_error(vp: &Vproc) -> i64 {
 		.unwrap_or_else(|| vp.zsh.as_ref().and_then(|z| z.try_errflag).unwrap_or(-1))
 }
 
-/// zsh `TRY_BLOCK_INTERRUPT`: 0 in an always-list (no interrupt ended a
-/// try-list here), -1 outside any.
+/// zsh `TRY_BLOCK_INTERRUPT` (`try_interrupt`): in an always-list 1 after
+/// an interrupt ended its try-list, else 0, or what was assigned there;
+/// outside any, -1 or what was assigned there.
 pub fn try_block_interrupt(vp: &Vproc) -> i64 {
-	let inside = vp
-		.frames
+	vp.frames
 		.iter()
-		.flat_map(|f| f.loops.iter())
-		.any(|r| matches!(r.kind, LoopKind::Try { always: true, .. }));
-	if inside { 0 } else { -1 }
+		.rev()
+		.flat_map(|f| f.loops.iter().rev())
+		.find_map(|r| match r.kind {
+			LoopKind::Try { always: true, interrupt, .. } => Some(interrupt),
+			_ => None,
+		})
+		.unwrap_or_else(|| vp.zsh.as_ref().and_then(|z| z.try_interrupt).unwrap_or(-1))
 }
 
 /// Assign zsh `TRY_BLOCK_ERROR`: in the innermost running always-list, 0
@@ -9601,6 +9964,24 @@ pub fn set_try_block_error(vp: &mut Vproc, value: i64) {
 		return;
 	}
 	vp.zsh_state().try_errflag = (value != -1).then_some(value);
+}
+
+/// Assign zsh `TRY_BLOCK_INTERRUPT`: in the innermost running always-list,
+/// 0 forgets the try-list's interrupt and another value makes one (it
+/// abandons everything after the always-list); outside any, the value is
+/// only kept.
+pub fn set_try_block_interrupt(vp: &mut Vproc, value: i64) {
+	if let Some(LoopRec { kind: LoopKind::Try { interrupt, .. }, .. }) = vp
+		.frames
+		.iter_mut()
+		.rev()
+		.flat_map(|f| f.loops.iter_mut().rev())
+		.find(|r| matches!(r.kind, LoopKind::Try { always: true, .. }))
+	{
+		*interrupt = value;
+		return;
+	}
+	vp.zsh_state().try_interrupt = (value != -1).then_some(value);
 }
 
 /// Start zsh's function trap for `key` (`TRAPINT`, `TRAPZERR`, `TRAPEXIT`,

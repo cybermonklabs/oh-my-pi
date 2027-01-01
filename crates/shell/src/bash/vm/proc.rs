@@ -564,6 +564,26 @@ pub struct VprocZsh {
 	/// (`None`) until assigned there.
 	#[serde(default)]
 	pub try_errflag:        Option<i64>,
+	/// zsh's `errflag` bits (1 the error, 2 the interrupt) that an
+	/// always-list leaves set as it ends ([`LoopKind::Try`]'s `error` and
+	/// `interrupt`), for [`super::exec::zsh_discard`] or, beside a pending
+	/// return, [`super::exec::zsh_return_flow`] to take. 0: none waits.
+	#[serde(default)]
+	pub errflag:            u8,
+	/// zsh's `try_interrupt` outside any always-list (`TRY_BLOCK_INTERRUPT`):
+	/// -1 (`None`) until assigned there.
+	#[serde(default)]
+	pub try_interrupt:      Option<i64>,
+	/// zsh's `try_tryflag` copied by a fork: the forking shell ran its
+	/// command in a try-list, so an error in a trap action here sets the
+	/// error again ([`super::exec::zsh_fork_try_state`]).
+	#[serde(default)]
+	pub try_fork:           bool,
+	/// zsh's `intrap` copied by a fork: the forking shell ran a trap
+	/// action, so no DEBUG, ZERR or EXIT trap runs here until an `exit`
+	/// (`zexit`) clears it ([`super::exec::zsh_in_trap`]).
+	#[serde(default)]
+	pub in_trap:            bool,
 	/// zsh's `lastmathval`: the value of the last arithmetic evaluation,
 	/// which a user math function returns (zsh `callmathfunc`).
 	#[serde(default)]
@@ -631,6 +651,10 @@ impl VprocZsh {
 			&& !self.exit_error
 			&& !self.return_error
 			&& self.try_errflag.is_none()
+			&& self.errflag == 0
+			&& self.try_interrupt.is_none()
+			&& !self.try_fork
+			&& !self.in_trap
 			&& self.last_math.is_none()
 			&& self.glob_hook.is_none()
 			&& !self.in_place
@@ -2219,15 +2243,21 @@ pub enum FrameKind {
 pub struct ScriptAux {
 	/// Unread alias text left after the last command (read before `pos`),
 	/// and the alias names still barred from re-expansion.
-	pub pending: Option<(BString, Vec<BString>)>,
+	pub pending:     Option<(BString, Vec<BString>)>,
 	/// zsh `parse_string` (`eval`, traps, `-c`, substitutions): the whole
 	/// text is parsed before any of it runs, so every command parses with
 	/// the features and aliases of the first.
-	pub parse:   Option<ParseSnapshot>,
+	pub parse:       Option<ParseSnapshot>,
 	/// The text is a command a builtin built (`jobs -x`), which bash runs
 	/// with `execute_command`: no line of it is read as input, and none
 	/// reports a job ([`super::killed::line_read`]).
-	pub no_line: bool,
+	pub no_line:     bool,
+	/// zsh's `trap_return` under `TRAP_STATE_FORCE_RETURN`: the status of
+	/// the first `return` run at this trap action's own level (no function,
+	/// `${ ;}` or `.` file of its own). Any return then goes on past the
+	/// action, with this status ([`super::exec::zsh_return_target`]).
+	#[serde(default)]
+	pub trap_return: Option<i32>,
 }
 
 /// The parse context a zsh string keeps for all its commands
@@ -2631,15 +2661,22 @@ pub enum LoopKind {
 	/// `endval`: 1 for an error that left it 0).
 	Try {
 		/// The always-list is running.
-		always:  bool,
+		always:    bool,
 		/// What else ended the try-list early (`retflag`, `breaks`, a
 		/// pending `exit`): resumed after the always-list.
-		pending: Option<TryEnd>,
+		pending:   Option<TryEnd>,
 		/// zsh's `try_errflag` (`TRY_BLOCK_ERROR` in the always-list): 1
 		/// when an error (`errflag`) ended the try-list, else 0. The
 		/// always-list runs with the error cleared; after it the error is
 		/// set again unless this is 0, apart from `pending`.
-		error:   i64,
+		error:     i64,
+		/// zsh's `try_interrupt` (`TRY_BLOCK_INTERRUPT` in the always-list):
+		/// 1 when an interrupt (`errflag`'s `ERRFLAG_INT`: a `TRAPINT` or
+		/// `TRAPQUIT` function that `return`ed non-zero) ended the try-list,
+		/// else 0. As with `error`, the always-list runs with it cleared, and
+		/// after it the interrupt goes on unless this is 0.
+		#[serde(default)]
+		interrupt: i64,
 	},
 }
 
