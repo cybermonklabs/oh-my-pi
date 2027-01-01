@@ -2075,7 +2075,7 @@ mod read {
 							// own (`0 `, `0"`): that byte can start the next
 							// value, so it counts for that one.
 							let last = end.saturating_sub(1).max(start);
-							let own = self.scan.cost(&buf[start..last]);
+							let own = self.scan.cost(&buf[start..]);
 							let after = self.scan.cost(&buf[last..end]);
 							if let Err(e) = self.reader.charge(own) {
 								return Some(Err(e));
