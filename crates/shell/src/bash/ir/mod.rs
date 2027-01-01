@@ -359,6 +359,32 @@ impl Unit {
 			.and_then(|op| self.strs.get(op.a as usize))
 	}
 
+	/// Whether pathname expansion may apply to word `w`: to a field of it
+	/// ([`Word::noglob`] unset) or, for a compound value `(…)`, to a field
+	/// of an unkeyed element (a keyed one is never globbed). A bash op that
+	/// expands words before the walks of their globs, and again when it
+	/// runs again because a walk gave the turn back or waits for an answer,
+	/// keeps a replay log of the expansion when this holds: `$((i++))`,
+	/// `$RANDOM` and `$(…)` beside the glob then run once.
+	pub(crate) fn may_glob(&self, w: u32) -> bool {
+		let Some(word) = self.words.get(w as usize) else {
+			return false;
+		};
+		let mut compound = false;
+		for part in &word.parts {
+			if let Part::Compound(elems) = part {
+				compound = true;
+				if elems
+					.iter()
+					.any(|e| e.key.is_none() && self.may_glob(e.value))
+				{
+					return true;
+				}
+			}
+		}
+		!compound && !word.noglob
+	}
+
 	/// An empty unit for `mode`/`features` over `source`.
 	pub(crate) fn empty(source: &[u8], mode: ModeId, features: u32) -> Self {
 		Self {

@@ -81,6 +81,7 @@ mod executor;
 mod exits_taken_in;
 mod expand;
 mod getopts;
+mod glob_replay;
 mod host_hooks;
 mod input_limit;
 mod interactive_builtins;
