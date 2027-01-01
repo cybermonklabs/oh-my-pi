@@ -8789,9 +8789,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const steps = (inner: (transaction: SqlSessionStorageTransaction) => Promise<void>) =>
 			journal
 				? async (transaction: SqlSessionStorageTransaction) => {
+						await inner(transaction);
 						await journal.gate(transaction);
 						await this.#deleteReleased(transaction, journal.released);
-						await inner(transaction);
 						await journal.finish(transaction);
 					}
 				: inner;
@@ -9049,10 +9049,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const text = lease.fenceText?.(fence.claim !== undefined, fence.sessionId, this.#holder);
 			if (!text) return this.#fencedTransaction("append", fences, work, undefined, packet, journal);
 			after = [
-				...gate,
 				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
 				...text,
 				"SET LOCAL lock_timeout TO DEFAULT",
+				...gate,
 			];
 		}
 		// The bound of the attempt that ran last, whether its fence answered and its write was sent, and whether it
