@@ -222,11 +222,20 @@ pub fn scalar_assigned(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> 
 
 /// zsh `getnameddir`: the directory `~name` stands for: a named
 /// directory, a scalar parameter holding an absolute path, or a user's
-/// home directory.
+/// home directory. Looked up once across replays
+/// ([`read_once`](super::specials::read_once)): an interactive shell
+/// names the directory it found, and a replay that found the name would
+/// skip the user database answer the first pass logged.
 ///
 /// # Errors
-/// A store failure.
+/// The user database lookup to make first; a store failure.
 pub fn getnameddir(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<BString>> {
+	let dir = super::specials::read_once(ex, |ex| Ok(lookup(ex, name)?.into_iter().collect()))?;
+	Ok(dir.into_iter().next())
+}
+
+/// [`getnameddir`]'s lookup, which names what it finds.
+fn lookup(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<BString>> {
 	if let Some(e) = load(ex)?.get(name) {
 		return Ok(Some(BString::from(e.dir)));
 	}

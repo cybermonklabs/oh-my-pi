@@ -1255,15 +1255,27 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			))))
 		},
 		Special::Nameddirs | Special::Userdirs => {
+			// Read once across replays ([`read_once`]): `$userdirs` fills
+			// the table from a user database answer, and a `~name` later
+			// in the first pass can name a directory.
 			let users = sp == Special::Userdirs;
-			if users {
-				super::nameddir::fill(ex)?;
-			}
-			let t = super::nameddir::load(ex)?;
-			Ok(Some(PValue::Hash(
-				t.entries()
+			let pairs = read_once(ex, |ex| {
+				if users {
+					super::nameddir::fill(ex)?;
+				}
+				let t = super::nameddir::load(ex)?;
+				Ok(t
+					.entries()
 					.filter(|e| (e.flags & super::nameddir::ND_USERNAME != 0) == users)
-					.map(|e| (BString::from(e.name), BString::from(e.dir)))
+					.flat_map(|e| [BString::from(e.name), BString::from(e.dir)])
+					.collect())
+			})?;
+			Ok(Some(PValue::Hash(
+				pairs
+					.as_chunks::<2>()
+					.0
+					.iter()
+					.map(|p| (p[0].clone(), p[1].clone()))
 					.collect(),
 			)))
 		},

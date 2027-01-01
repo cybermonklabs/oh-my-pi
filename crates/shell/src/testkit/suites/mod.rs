@@ -137,6 +137,7 @@ mod zsh_mod_zprof;
 mod zsh_mod_zpty;
 mod zsh_mod_zselect;
 mod zsh_mod_zutil;
+mod zsh_nameddir_replay;
 mod zsh_parity;
 mod zsh_prompt_names;
 mod zsh_zcompile;
