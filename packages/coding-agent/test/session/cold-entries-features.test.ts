@@ -47,7 +47,8 @@ const CASE_TIMEOUT_MS = 60_000;
  * The message fields that readers walking the whole branch read of every
  * message on a turn (the persistence check of each new message, the prompt
  * cache scan, the to-do restore, the retry checks, the prune passes,
- * extensions), so a cold message keeps them in memory.
+ * extensions), so a cold message keeps them in memory. A reply's `usage` lies
+ * in the store: the prompt cache scan reads its two counters from a mark.
  */
 const MESSAGE_FIELDS_READ_EVERY_TURN = [
 	"role",
@@ -59,7 +60,6 @@ const MESSAGE_FIELDS_READ_EVERY_TURN = [
 	"provider",
 	"model",
 	"api",
-	"usage",
 	"responseId",
 	"customType",
 	"display",
