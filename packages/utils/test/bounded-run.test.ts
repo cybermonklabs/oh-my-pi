@@ -934,9 +934,10 @@ describe.skipIf(!linux)("bounded runs on Linux", () => {
 	);
 
 	// Planted faults, each alone: (a) the cap check removed from the collector; (b) the host's stop request dropped;
-	// (c) the supervisor holds 200 MiB; (d) the host holds 64 MiB. The writer cannot exit on its own, so only the stop
-	// ends it. The memory is read at each kept chunk as well as every 10 ms: a chunk is kept before the host sends the
-	// stop, so the supervisor is alive at that read however short the run.
+	// (c) the supervisor holds 200 MiB; (d) the host holds 64 MiB; (e) the collector never calls onHeldBytes. The writer
+	// cannot exit on its own, so only the stop ends it. The memory is read at each kept chunk as well as every 10 ms: a
+	// chunk is kept before the host sends the stop, so the supervisor is alive at that read however short the run, and
+	// cat's bytes come only after sh wrote the pid file.
 	test.each(["stdout", "stderr"] as const)(
 		"A5: the output cap keeps at most 1 MiB of %s and stops a writer that never exits on its own",
 		async stream => {
@@ -976,7 +977,7 @@ describe.skipIf(!linux)("bounded runs on Linux", () => {
 					status: "fulfilled",
 					value: { stopped: "output", [`${stream}Truncated`]: true },
 				});
-				expect(held[stream]).toBeLessThanOrEqual(MiB);
+				expect(held[stream]).toBe(MiB);
 				expect(outcome.status === "fulfilled" && outcome.value[stream].length).toBe(MiB);
 				expect(markedPids(mark)).toEqual([]);
 				expectAudited(log);
