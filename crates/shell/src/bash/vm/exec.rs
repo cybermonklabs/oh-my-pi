@@ -2054,7 +2054,8 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				zsh_discard(k, vp, cx, trap_status);
 			}
 		} else if let Some(status) = status {
-			vp.status = exit_val.unwrap_or(status);
+			vp.status = status;
+			let _ = exit_val;
 			if let Some((target, returns)) = return_target {
 				vp.status = returns;
 				unwind(&mut k.root, cx.store, vp, target as usize);
