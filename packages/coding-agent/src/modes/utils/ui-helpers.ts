@@ -1677,7 +1677,7 @@ export class UiHelpers {
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
 		});
-		this.ctx.composer.addToHistory(text, richText);
+		this.ctx.composer.addToHistory(text, richText, images);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(

@@ -2398,7 +2398,7 @@ export class InputController {
 			if (result !== false) {
 				this.#recordSlashCommandUsage(text);
 				if (result === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
+					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 					return;
 				}
 				// A residual prompt (a command that expands to one) steers the focused agent.
@@ -2762,7 +2762,7 @@ export class InputController {
 			}
 		};
 
-		if (preserveDraft) this.ctx.composer.addToHistory(text, richText);
+		if (preserveDraft) this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 		else this.#clearDraft(text, richText);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
@@ -3124,7 +3124,7 @@ export class InputController {
 		};
 
 		if (this.ctx.session.isStreaming) {
-			this.ctx.composer.addToHistory(text, richText);
+			this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 			try {
 				await this.ctx.withLocalSubmission(
 					text,
@@ -3148,7 +3148,7 @@ export class InputController {
 		}
 
 		// Not streaming — just submit normally
-		this.ctx.composer.addToHistory(text, richText);
+		this.ctx.composer.addToHistory(text, richText, images, imageLinks);
 		try {
 			await this.ctx.withLocalSubmission(
 				text,

@@ -1834,9 +1834,15 @@ export class Composer {
 
 	/**
 	 * Remember a prompt for Up/Down recall (and in the history store). The text of the last
-	 * submission the app received recalls as that draft, chips and attachments included.
+	 * submission the app received recalls as that draft, chips and attachments included; other
+	 * rich text recalls with the `images` (and their `links`) its chips stand for.
 	 */
-	addToHistory(text: string, richText?: RichText): void {
+	addToHistory(
+		text: string,
+		richText?: RichText,
+		images: readonly DraftImage[] = [],
+		links?: readonly (string | undefined)[],
+	): void {
 		const trimmed = text.trim();
 		const submitted = this.#submitted;
 		if (submitted && submitted.sent.trim() === trimmed) {
@@ -1850,7 +1856,8 @@ export class Composer {
 			const safe = richTextToPlainCopy(richText).trim();
 			if (safe) this.#persistHistory?.(safe);
 			const document = AtomDocument.fromRichText(richText, this.#symbols);
-			if (document.text.trim()) this.#remember({ text: document.text, state: { document, images: [], links: [] } });
+			const state = { document, images: [...images], links: images.map((_, i) => links?.[i]) };
+			if (document.text.trim()) this.#remember({ text: document.text, state });
 			return;
 		}
 		if (!trimmed) return;
