@@ -2827,9 +2827,10 @@ fn zmodload_features(
 			if o(b'e') {
 				// zsh `linknodebystring`: each name against the argument's
 				// text as a plain string, also under `-m` (never a pattern).
-				for fe in &fes {
+				for (fe, a) in fes.iter().zip(args) {
 					let sense = fe.s.first() != Some(&b'-');
-					if autos.iter().any(|x| tok::metafy(x) == fe.bare()) != sense {
+					let f: &[u8] = if a.first().is_some_and(|c| *c == b'+' || *c == b'-') { &a[1..] } else { &a[..] };
+					if autos.iter().any(|x| x.as_slice() == f) != sense {
 						return Ok(1);
 					}
 				}
