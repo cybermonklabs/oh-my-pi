@@ -2005,7 +2005,7 @@ mod read {
 			let mut parts = self.parts.borrow_mut();
 			parts.push(Part { of, cost });
 			self.cost.set(self.cost.get().saturating_add(cost));
-			let grown = parts.len() >= 2 * self.left.get().max(64);
+			let grown = false;
 			drop(parts);
 			if grown {
 				self.prune();
