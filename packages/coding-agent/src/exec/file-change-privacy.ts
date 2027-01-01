@@ -31,7 +31,7 @@ export function getFileChangePrivacy(context: FileChangePrivacyContext = {}): Fi
  */
 export async function getFileChangePrivacyAsync(context: FileChangePrivacyContext = {}): Promise<FileChangePrivacy> {
 	const options = context.localProtocolOptions ?? context.session?.localProtocolOptions;
-	const artifactsDir = options?.readArtifactsDir ? await options.readArtifactsDir() : options?.getArtifactsDir?.();
+	const artifactsDir = options?.getArtifactsDir?.();
 	return fileChangePrivacy(context, artifactsDir);
 }
 
