@@ -131,11 +131,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		/**
 		 * The manager's lost replies of the deleted content-replay rows (r6 section 13, 08:48Z): on a store that claims
 		 * none, the commit of the session's next write lands and its reply is lost, and the settle at once answers
-		 * replayed (r6 section 4). After another writer's line, that write is the first write of the sibling the pinned
-		 * refusal moved the session to (r6 section 7).
+		 * replayed (r6 section 4). After another writer's line, the pinned refusal is read back; the read proves the other
+		 * writer only appended to the bytes and title the pin held, so the write goes again in place, after that line
+		 * (the pin-proof member; before it, the refusal moved the session to a sibling, r6 section 7).
 		 */
 		for (const before of ["no other writer", "another writer first"] as const) {
-			it(`Manager lost reply (r6 section 13, 08:48Z), ${before}: the flush resolves, every turn is stored once in all the files, ${before === "another writer first" ? "the other writer's line stays in the file the session left, " : ""}and the next turn lands once`, async () => {
+			it(`Manager lost reply (r6 section 13, 08:48Z), ${before}: the flush resolves, every turn is stored once in all the files, ${before === "another writer first" ? "the other writer's line stays in the file, which the session goes on in, " : ""}and the next turn lands once`, async () => {
 				await using db = await openLeaseDb(adapter, url!);
 				const { store, fault } = await faulted(db, adapter, "");
 				const owner = SessionManager.create(db.dir.path(), db.dir.join("owner"), store, OPTIONS);
@@ -189,7 +190,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expect(result).toEqual({
 					lost: 1,
 					flushed: "ok",
-					movedOff: before === "another writer first",
+					movedOff: false,
 					stored: 1,
 					next: "ok",
 					nextStored: 1,
