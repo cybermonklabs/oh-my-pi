@@ -1723,6 +1723,48 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
+	it("tells extensions nothing of an older turn that settles after an Esc ended the newer one", async () => {
+		const told: string[] = [];
+		const { session, mock } = await createHarness(undefined, undefined, pi => {
+			pi.on("agent_end", event => {
+				told.push(event.willContinue ? "goes on" : "end");
+			});
+		});
+		const settling = Promise.withResolvers<void>();
+		const releaseSettling = Promise.withResolvers<void>();
+		const settlingSpy = spyOn(TurnRecovery.prototype, "handleEmptyAssistantStop").mockImplementationOnce(async () => {
+			settling.resolve();
+			await releaseSettling.promise;
+			return undefined;
+		});
+		const newerStreams = Promise.withResolvers<void>();
+		const releaseNewer = Promise.withResolvers<void>();
+		mock.push({ content: ["The older turn."] });
+		mock.push(async () => {
+			newerStreams.resolve();
+			await releaseNewer.promise;
+			return { content: ["Interrupted."] };
+		});
+		try {
+			const older = session.prompt("OLDER_TURN");
+			await settling.promise;
+			const newer = session.agent.prompt({ role: "user", content: "NEWER_TURN", timestamp: Date.now() });
+			await newerStreams.promise;
+			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+			releaseNewer.resolve();
+			await newer;
+			while (told.length === 0) await setImmediate();
+			releaseSettling.resolve();
+			await aborted;
+			await older;
+			await settle(session);
+		} finally {
+			releaseSettling.resolve();
+			settlingSpy.mockRestore();
+		}
+		expect(told).toEqual(["end"]);
+	});
+
 	it("has nothing pending at the end of a run an Esc stopped when what waited in it gets no turn", async () => {
 		const ends: Array<{ goesOn: boolean; pending: boolean }> = [];
 		const live: { session?: AgentSession } = {};
