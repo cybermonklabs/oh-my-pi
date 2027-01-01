@@ -445,7 +445,7 @@ const RECORD_BYTES: usize = usize::MAX;
 /// ([`Host::input_limit`]): on every platform, also where the format is not
 /// modelled.
 fn read_records(host: &Host, path: &Path) -> Result<Vec<Record>, crate::held::TooLong> {
-	let bytes = read_login_file(host.fs(), path, host.input_limit())?;
+	let bytes = read_login_file(host.fs(), path, usize::MAX)?;
 	Ok(parse_records(&bytes))
 }
 
