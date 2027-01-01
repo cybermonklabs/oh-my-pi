@@ -404,8 +404,9 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const findFirst = await createRegistry("find-first");
 		const foundBeforeAll = findFirst.find("anthropic", "claude-sonnet-4-5");
 		const availableBeforeAll = findFirst.getAvailable();
+		// getAvailable composes the full catalog once and then returns the same array while nothing changes.
 		const availableAgain = findFirst.getAvailable();
-		expect(availableAgain).not.toBe(availableBeforeAll);
+		expect(availableAgain).toBe(availableBeforeAll);
 		availableAgain.forEach((model, index) => expect(model).toBe(availableBeforeAll[index]));
 		expect(availableAgain).toHaveLength(availableBeforeAll.length);
 		const allAfterSelective = findFirst.getAll();

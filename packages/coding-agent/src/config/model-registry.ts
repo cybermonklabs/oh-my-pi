@@ -428,9 +428,27 @@ interface CredentialScopedCacheDiscovery {
 /** What answers for a provider's roster (`ModelRegistry#discoveryOwner`). */
 interface DiscoveryOwner {
 	/** The extension's own runtime model manager, when one lists the provider. */
-	manager: unknown;
+	manager: { readonly sourceId: string } | undefined;
 	/** The redirected endpoint and key whose list is the roster (`#endpointRosterIdentity`). */
 	endpoint: string | undefined;
+	/** Where the provider's stored list is kept at its configured address (`#configuredCacheNamespace`). */
+	namespace: string | undefined;
+}
+
+/**
+ * The name of the roster `owner` describes, the same in an owner registry and in its mirrors: the extension source
+ * whose fetcher lists the provider, else the redirected endpoint or the vendor's catalog with the namespace its stored
+ * list is kept under at a configured address. A mirror in another thread reads that back ({@link scopedNamespace}).
+ */
+function rosterScope(owner: DiscoveryOwner): string {
+	if (owner.manager) return `extension:${owner.manager.sourceId}`;
+	const kind = owner.endpoint === undefined ? "vendor" : "endpoint";
+	return owner.namespace === undefined ? kind : `${kind}:${owner.namespace}`;
+}
+
+/** The stored-list namespace a roster scope names ({@link rosterScope}), if it names one. */
+function scopedNamespace(scope: string | undefined): string | undefined {
+	return scope === undefined ? undefined : /^(?:vendor|endpoint):(.+)$/s.exec(scope)?.[1];
 }
 
 /** The manager namespace covers the credential and route; no fetch closure or bearer is retained. */
@@ -763,6 +781,16 @@ interface FullCatalog extends Array<Model<Api>> {
 }
 
 /**
+ * Whether `models` still holds exactly `members`, in order: nobody mutated a shared {@link ModelRegistry.getAvailable}
+ * array.
+ */
+function sameModels(models: readonly Model<Api>[], members: readonly Model<Api>[]): boolean {
+	if (models.length !== members.length) return false;
+	for (let i = 0; i < models.length; i++) if (models[i] !== members[i]) return false;
+	return true;
+}
+
+/**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
@@ -786,7 +814,9 @@ export class ModelRegistry {
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
-	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
+	// Providers whose cache-backed rows a discovery pass replaced since the last static reload and since the provider's
+	// roster owner last moved (`#dropDiscoveredRoster`). A mirror holds the owner's marks for the rosters it reads
+	// (`#applyMirroredDiscovery`).
 	#replacedCacheProviders: Set<string> = new Set();
 	#catalogMetrics = new CatalogMetricsIndex();
 	// The scored rows `#catalogMetrics` was built from, in order, so a mirror rebuilds the same index.
@@ -807,6 +837,54 @@ export class ModelRegistry {
 	};
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
+	/**
+	 * {@link getAvailable}'s last array per kind for the full snapshot's available rows (`revision`, the
+	 * {@link availableCatalogRevision} they were filtered at), with a private copy of their members so a caller that
+	 * mutates the shared array cannot poison it, and the stamp they were last checked at: the
+	 * {@link compositionEpoch} and the process-wide {@link cascadeRulesRevision}. A new epoch can change which rows
+	 * the filter keeps without replacing the catalog array or any provider's availability: a provider that registers
+	 * its own fetcher stops taking its roster from its endpoint ({@link followsEndpointList}), and the rows that roster
+	 * hid are offered again. So a new stamp filters again, and keeps the array when the rows are the same ones in the
+	 * same order, with the new stamp, so the next call does not filter again. The rules part is redundant with the rule
+	 * follow: a runtime `endpoint-hosts` rule can make a gateway the provider's own endpoint, but every read runs
+	 * {@link #followCatalogRules} (from {@link #ensureFullSnapshot}) before it checks this stamp, and a new revision
+	 * there drops the composed catalog, so the stamp only ever meets a catalog composed under the current rules. Keyed
+	 * on the catalog array itself, not on that public revision, which a reader may keep (the judgment gate does): a
+	 * replaced catalog takes these arrays with it.
+	 */
+	#availableSnapshots = new WeakMap<
+		readonly Model<Api>[],
+		{
+			revision: object;
+			byKind: Partial<
+				Record<
+					ModelKind | "all",
+					{ models: Model<Api>[]; members: readonly Model<Api>[]; epoch: number; rules: number }
+				>
+			>;
+		}
+	>();
+	/** Advances on every static load and runtime registration change ({@link compositionEpoch}). */
+	#compositionEpoch = 0;
+	/**
+	 * The process-wide catalog rules revision ({@link cascadeRulesRevision}) this registry's loaded and composed state
+	 * follows ({@link #followCatalogRules}), and the roster owner ({@link #discoveryOwner}) each endpoint-roster
+	 * provider has had since ({@link #supersedeMovedDiscovery} keeps it current).
+	 */
+	#catalogRulesRevision = cascadeRulesRevision();
+	#rosterOwners = new Map<string, DiscoveryOwner>();
+	/**
+	 * A mirror in another thread only: the roster its owner read for each provider when it published its last discovery
+	 * layer. That thread's catalog rules are its own copy, which a rule changed only in the owner's thread never
+	 * reaches, so the mirror reads the roster and stored list its owner reads ({@link #atRedirectedEndpoint},
+	 * {@link #configuredCacheNamespace}).
+	 */
+	#ownerRosters: ReadonlyMap<string, string> | undefined;
+	/**
+	 * Whether the Vertex project and location were set when this registry last followed them
+	 * ({@link #followCompositionInputs}).
+	 */
+	#vertexAddressable = vertexUrlTemplateValues() !== undefined;
 	#customProviderApiKeys: Map<string, string> = new Map();
 	// Every command-backed (`!cmd`) config value a provider carries — apiKey plus
 	// provider/model-override header values — keyed by provider. The 401 auth
@@ -943,6 +1021,13 @@ export class ModelRegistry {
 	// definitions, so without re-applying the projection every static reload
 	// would silently revert the provider to its unprojected catalog.
 	#runtimeModelModifiers: Map<string, ModifyModelsHook> = new Map();
+	/**
+	 * The OAuth credential each of {@link #runtimeModelModifiers} last ran with ({@link #applyRuntimeModelModifiers}).
+	 * A composed catalog and a provider's memoized rows outlive the call that composed them, so every lookup checks
+	 * these against the live credentials first ({@link #followModifierCredentials}): a login, logout or rotation
+	 * nobody told the registry of (an SDK host calling `authStorage.oauth.login()`) recomposes.
+	 */
+	#modifierCredentials = new Map<string, unknown>();
 	#lastModelModifierWarnings: Map<string, string> = new Map();
 	/** Extension web searches by provider ({@link ProviderConfigInput.webSearch}). */
 	#runtimeWebSearches = new Map<string, NonNullable<ProviderConfigInput["webSearch"]>>();
@@ -969,8 +1054,9 @@ export class ModelRegistry {
 	#mirrorSeq = 0;
 	// Nesting depth of runtime-change entry points; only the outermost records a change.
 	#mirrorChangeDepth = 0;
-	// Shared baseline for deltas: last sent by the owner, or last received by a mirror.
-	// Keep it separate from layers a mirror's replayed reload/registration may reset.
+	// Shared baseline for deltas: last sent by the owner, or last received by a mirror, as sent: a mirror applies to
+	// itself only the part for the rosters it reads (`#applyMirroredDiscovery`). Keep it separate from layers a
+	// mirror's replayed reload/registration may reset.
 	#mirroredDiscovery: ModelRegistryDiscoverySnapshot | undefined;
 
 	#captureCatalogMetrics(models: readonly Model<Api>[], replace: boolean): void {
@@ -1275,6 +1361,9 @@ export class ModelRegistry {
 		snapshot: ModelRegistryMirrorBatch;
 		unsubscribe: () => void;
 	} {
+		// A mirror that subscribes after a rule change this registry has not followed yet starts from the followed
+		// state, not from rosters the rule moved.
+		this.#followCatalogRules();
 		// Mirrors share one last-sent layer, which row deltas are relative to:
 		// bring the subscribed ones up to date so this snapshot starts from that layer.
 		if (this.#mirrorListeners.size > 0) this.#flushMirror();
@@ -1334,15 +1423,19 @@ export class ModelRegistry {
 	#applyMirrorChange(change: ModelRegistryMirrorChange): void {
 		switch (change.kind) {
 			case "register":
+				this.#compositionEpoch++;
 				this.#registerProvider(change.name, change.config, change.sourceId);
 				return;
 			case "unregister":
+				this.#compositionEpoch++;
 				this.#unregisterProvider(change.name);
 				return;
 			case "clearSources":
+				this.#compositionEpoch++;
 				this.#clearSourceRegistrations(change.sourceIds);
 				return;
 			case "syncSources":
+				this.#compositionEpoch++;
 				this.#syncExtensionSources(change.activeSourceIds);
 				return;
 			case "reload":
@@ -1373,6 +1466,7 @@ export class ModelRegistry {
 	 */
 	#runtimeChange(change: ModelRegistryMirrorChangeInput, apply: () => void): void {
 		const outermost = this.#mirrorChangeDepth === 0;
+		this.#compositionEpoch++;
 		this.#mirrorChangeDepth++;
 		try {
 			apply();
@@ -1424,6 +1518,9 @@ export class ModelRegistry {
 	#discoveryLayer(): ModelRegistryDiscoverySnapshot {
 		return {
 			states: [...this.#providerDiscoveryStates.values()],
+			// The rosters this registry last followed change only where it drops the provider's discovered rows,
+			// authority and mark, so they name the roster those landed from, not one the live rules name now.
+			rosters: [...this.#rosterOwners].map(([provider, owner]) => [provider, rosterScope(owner)] as const),
 			catalog: {
 				models: this.#runtimeDiscoveredModels,
 				authoritativeProviders: [...this.#runtimeAuthoritativeProviders],
@@ -1439,27 +1536,74 @@ export class ModelRegistry {
 		const snapshot = layer && "catalog" in layer ? layer : applyDiscoveryDelta(previous, layer);
 		this.#mirroredDiscovery = snapshot;
 		this.#startupCatalog = undefined;
-		this.#providerDiscoveryStates = new Map(snapshot.states.map(state => [state.provider, state]));
-		const catalog = snapshot.catalog;
-		if (!restore && catalog === previous?.catalog) return;
-		if (catalog.replacedCacheProviders.length > 0) {
-			const replaced = new Set(catalog.replacedCacheProviders);
-			for (const provider of replaced) {
-				this.#cachedStandardModelsByProvider.delete(provider);
-				this.#pendingStandardCacheProviders.delete(provider);
-				this.#cachedAuthoritativeProviders.delete(provider);
-			}
-			this.#cachedDiscoverableModels = this.#cachedDiscoverableModels.filter(model => !replaced.has(model.provider));
+		const rostersChanged = snapshot.rosters !== previous?.rosters;
+		let moved = false;
+		if (!this.#sharesOwnerRules() && (restore || rostersChanged)) {
+			// A mirror in another thread reads the rosters its owner reads (`#atRedirectedEndpoint`), so it moves with
+			// them as a rule change moves a registry; one in its owner's thread follows the rules themselves.
+			this.#ownerRosters = new Map(snapshot.rosters);
+			moved = this.#followRosterOwners();
 		}
-		this.#replacedCacheProviders = new Set(catalog.replacedCacheProviders);
-		this.#runtimeDiscoveredModels = catalog.models;
-		this.#runtimeAuthoritativeProviders = new Set(catalog.authoritativeProviders);
+		const catalog = snapshot.catalog;
+		const changed = restore || moved || rostersChanged || catalog !== previous?.catalog;
+		this.#applyMirroredDiscovery(changed);
+		if (!changed) return;
 		if (this.#catalogMetricRows !== catalog.metricRows) {
 			this.#catalogMetrics = new CatalogMetricsIndex(catalog.metricRows);
 			this.#catalogMetricRows = catalog.metricRows;
 		}
-		this.#deferMirrorComposition();
 		this.#queueCatalogLanded();
+	}
+
+	/**
+	 * Mirror only: installs the owner's discovery layer as it applies to the rosters this registry reads. Each
+	 * provider's state, rows, authority and replacement mark belong to the roster the owner had followed when it
+	 * published them (`rosters`), and apply only while this registry reads the same roster. A batch the owner sent
+	 * before it followed a rule change that this mirror has followed carries the old roster's rows, authority and mark:
+	 * they must neither drop the new roster's stored list nor prune its catalog, and the provider keeps the state its
+	 * own stored list gave it. A mark that applies is current state, so after a reload it drops the stored list again.
+	 * `#mirroredDiscovery` stays as the owner sent it: later deltas apply to it. With `catalogChanged` false only the
+	 * states are installed again.
+	 */
+	#applyMirroredDiscovery(catalogChanged: boolean): void {
+		const layer = this.#mirroredDiscovery;
+		if (!layer) return;
+		const published = new Map(layer.rosters);
+		const verdicts = new Map<string, boolean>();
+		const applies = (provider: string): boolean => {
+			let verdict = verdicts.get(provider);
+			if (verdict === undefined) {
+				const roster = published.get(provider);
+				const reading = this.#rosterOwners.get(provider);
+				verdict = roster === undefined || reading === undefined || roster === rosterScope(reading);
+				verdicts.set(provider, verdict);
+			}
+			return verdict;
+		};
+		const states = new Map<string, ProviderDiscoveryState>(
+			layer.states.filter(state => applies(state.provider)).map(state => [state.provider, state]),
+		);
+		for (const [provider, state] of this.#providerDiscoveryStates) {
+			if (!applies(provider)) states.set(provider, state);
+		}
+		this.#providerDiscoveryStates = states;
+		if (!catalogChanged) return;
+		const { models, authoritativeProviders, replacedCacheProviders } = layer.catalog;
+		const replaced = new Set(replacedCacheProviders.filter(applies));
+		for (const provider of replaced) {
+			this.#cachedStandardModelsByProvider.delete(provider);
+			this.#pendingStandardCacheProviders.delete(provider);
+			this.#cachedAuthoritativeProviders.delete(provider);
+		}
+		if (replaced.size > 0) {
+			this.#cachedDiscoverableModels = this.#cachedDiscoverableModels.filter(model => !replaced.has(model.provider));
+		}
+		this.#replacedCacheProviders = replaced;
+		this.#runtimeDiscoveredModels = models.every(model => applies(model.provider))
+			? models
+			: models.filter(model => applies(model.provider));
+		this.#runtimeAuthoritativeProviders = new Set(authoritativeProviders.filter(applies));
+		this.#deferMirrorComposition();
 	}
 
 	/**
@@ -1494,8 +1638,85 @@ export class ModelRegistry {
 	}
 
 	#fullSnapshotForRead(): Model<Api>[] | undefined {
+		this.#followCompositionInputs();
+		this.#followModifierCredentials();
 		if (this.#mirrorFullSnapshotPending) return this.#ensureFullSnapshot();
 		return this.#hasFullSnapshot ? this.#models : undefined;
+	}
+
+	/**
+	 * Follows the process-wide inputs a composition reads that nobody reports to this registry: the catalog rules
+	 * ({@link #followCatalogRules}), and whether the Vertex project and location are set, which decides whether a
+	 * templated Vertex row is offered ({@link #dropUnaddressableModels}; an SDK host can set them after the registry
+	 * was built). After a change the catalog is composed again at the next read, as a registry built now composes it.
+	 */
+	#followCompositionInputs(): void {
+		this.#followCatalogRules();
+		const addressable = vertexUrlTemplateValues() !== undefined;
+		if (addressable === this.#vertexAddressable) return;
+		this.#vertexAddressable = addressable;
+		this.#deferMirrorComposition();
+	}
+
+	/**
+	 * Composes the catalog again when a whole-catalog modifier's OAuth credential is another than the one it last
+	 * ran with ({@link #modifierCredentials}): a login, logout or rotation nobody told the registry of (an SDK host
+	 * calling `authStorage.oauth.login()`). Every lookup reads the composed catalog or a provider's memoized rows, so
+	 * each one checks this first and answers what a registry built now answers. Mirrors drop their composed catalog
+	 * too.
+	 */
+	#followModifierCredentials(): void {
+		if (this.#runtimeModelModifiers.size === 0 || !this.#modifierCredentialChanged()) return;
+		this.#deferMirrorComposition();
+		this.#recordMirrorChange({ kind: "invalidateProjections" });
+	}
+
+	/**
+	 * Follows a change of the process-wide catalog rules made outside this registry (another registry's registration,
+	 * a provider trial). The rules decide how every row builds and whether a provider takes its roster from a
+	 * redirected endpoint: an `endpoint-hosts` rule can make the gateway the provider's own endpoint. A registry built
+	 * now composes under the new rules and reads no roster that its provider's old owner listed, so this one does the
+	 * same. A provider whose roster owner moved forgets that roster and reads its new owner's stored list, as a static
+	 * load that moves it does ({@link #supersedeMovedOwners}), and the catalog is composed again at the next read.
+	 * Subscribed mirrors take the discovered rosters from this registry's change batches, so a dropped roster is
+	 * published to them. A mirror holds only the stored part of a roster itself, as its own static load reads it, so it
+	 * forgets that part and reads its new owner's stored list, installs its owner's discovery layer for the rosters it
+	 * now reads ({@link #applyMirroredDiscovery}), and composes again.
+	 */
+	#followCatalogRules(): void {
+		const revision = cascadeRulesRevision();
+		if (revision === this.#catalogRulesRevision) return;
+		this.#catalogRulesRevision = revision;
+		if (this.#followRosterOwners()) {
+			if (this.#owner) {
+				this.#applyMirroredDiscovery(true);
+			} else {
+				// A provider the rules moved onto a redirected endpoint takes its roster from it, refreshed as at startup.
+				this.#resumeEndpointRosterRefresh();
+				// A read is no runtime change, so no batch would carry the dropped rosters to the mirrors.
+				this.#scheduleMirrorFlush();
+			}
+		}
+		this.#deferMirrorComposition();
+	}
+
+	/**
+	 * Moves each provider whose roster owner is no longer the one this registry followed ({@link #discoveryOwner}) to
+	 * its new owner ({@link #moveRoster}). A rule can also keep the endpoint and move its stored list to another
+	 * namespace: at an address with a port, which is never the vendor's, the rule still decides whether the host is the
+	 * catalog's. That moves the roster too. Returns whether one moved.
+	 */
+	#followRosterOwners(): boolean {
+		let moved = false;
+		for (const [providerId, before] of this.#rosterOwners) {
+			// An extension's own fetcher answers for the roster whatever the rules make of its endpoint: a registry
+			// built now with the same fetcher offers what it listed, so its roster and a pass it runs stay.
+			if (before.manager !== undefined && before.manager === this.#runtimeModelManagers.get(providerId)) continue;
+			if (!this.#supersedeMovedDiscovery(providerId, before, true)) continue;
+			moved = true;
+			this.#moveRoster(providerId);
+		}
+		return moved;
 	}
 
 	/**
@@ -2165,6 +2386,7 @@ export class ModelRegistry {
 		}
 		// Inside a runtime-change entry point the mirror replays the reload with the change itself.
 		if (this.#mirrorChangeDepth === 0) this.#recordMirrorChange({ kind: "reload" });
+		this.#followCatalogRules();
 		// A reload can move a provider to another endpoint or key reference (`#supersedeMovedOwners`).
 		const owners = new Map<string, DiscoveryOwner>(
 			Object.keys(ENDPOINT_ROSTER_PROVIDER_IDS).map(providerId => [providerId, this.#discoveryOwner(providerId)]),
@@ -2315,6 +2537,7 @@ export class ModelRegistry {
 	}
 
 	#loadModels() {
+		this.#compositionEpoch++;
 		this.#resetStaticComposition();
 		// Load custom config first (to know which providers to override).
 		const {
@@ -2354,6 +2577,9 @@ export class ModelRegistry {
 		this.#loadDetectedEndpointTypes();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#syncLiteLLMUsage();
+		for (const providerId of Object.keys(ENDPOINT_ROSTER_PROVIDER_IDS)) {
+			this.#rosterOwners.set(providerId, this.#discoveryOwner(providerId));
+		}
 	}
 
 	/**
@@ -2457,6 +2683,22 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Whether a modifier's live OAuth credential is another than the one it last ran with
+	 * ({@link #modifierCredentials}). A credential object the store rebuilt with the same contents counts as the same
+	 * one.
+	 */
+	#modifierCredentialChanged(): boolean {
+		for (const providerName of this.#runtimeModelModifiers.keys()) {
+			const live = this.authStorage.credentials.getOAuth(providerName);
+			const seen = this.#modifierCredentials.get(providerName);
+			if (live === seen) continue;
+			if (live === undefined || seen === undefined || JSON.stringify(live) !== JSON.stringify(seen)) return true;
+			this.#modifierCredentials.set(providerName, live);
+		}
+		return false;
+	}
+
+	/**
 	 * Re-apply the credential-aware projections registered by extension providers.
 	 *
 	 * Runtime overlays hold the pre-projection definitions, so the registry keeps
@@ -2475,8 +2717,10 @@ export class ModelRegistry {
 	#applyRuntimeModelModifiers(models: Model<Api>[]): Model<Api>[] {
 		if (this.#runtimeModelModifiers.size === 0) return models;
 		let projected = models;
+		this.#modifierCredentials = new Map();
 		for (const [providerName, modifyModels] of this.#runtimeModelModifiers) {
 			const credential = this.authStorage.credentials.getOAuth(providerName);
+			this.#modifierCredentials.set(providerName, credential);
 			if (!credential) continue;
 			try {
 				// Clone mutable catalog data, retaining resolver functions as opaque
@@ -2844,6 +3088,7 @@ export class ModelRegistry {
 	}
 
 	#ensureFullSnapshot(prewarmedStandard?: Model<Api>[]): Model<Api>[] {
+		this.#followCompositionInputs();
 		this.#mirrorFullSnapshotPending = false;
 		if (!this.#hasFullSnapshot) {
 			this.#baseModels = this.#composeBaseModels(undefined, prewarmedStandard);
@@ -3001,10 +3246,25 @@ export class ModelRegistry {
 		if (runtimeCacheProviderId) return runtimeCacheProviderId;
 		const gateway = this.#piNativeGateway(providerId);
 		if (gateway) return resolvePiNativeModelCacheProviderId(providerId, gateway);
+		return (
+			this.#configuredCacheNamespace(providerId) ??
+			resolveModelCacheProviderId(providerId, {
+				baseUrl: this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined,
+			})
+		);
+	}
+
+	/**
+	 * Where the built-in manager keeps `providerId`'s stored list at its configured address, if one is configured.
+	 * The rules decide whether that address is the vendor's, which scopes the namespace. A mirror in another thread
+	 * has its own copy of the rules, so it takes the namespace its owner published (`#ownerRosters`).
+	 */
+	#configuredCacheNamespace(providerId: string): string | undefined {
 		const baseUrl =
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl;
+		if (baseUrl === undefined) return undefined;
+		const published = scopedNamespace(this.#ownerRosters?.get(providerId));
+		if (published !== undefined) return published;
 		const namespace = resolveModelCacheProviderId(providerId, { baseUrl });
 		return this.#takesRosterFromEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, namespace)
@@ -3036,6 +3296,10 @@ export class ModelRegistry {
 		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
+		// What the rules make of the endpoint, as the owner in another thread read them (`#ownerRosters`).
+		const roster = this.#ownerRosters?.get(providerId)?.split(":", 1)[0];
+		if (roster === "vendor") return false;
+		if (roster === "endpoint") return true;
 		return isVendorEndpoint(providerId, baseUrl) === false;
 	}
 
@@ -4079,6 +4343,9 @@ export class ModelRegistry {
 			provider =>
 				(!providerFilter || providerFilter.has(provider.provider)) && !disabledProviders.has(provider.provider),
 		);
+		// A pass lands only for the roster owners of the generations it starts in: follow a rule change first, so a
+		// read during the pass does not move the owner under it.
+		this.#followCatalogRules();
 		const generations = new Map(this.#endpointGenerations);
 		// Offline passes only read the cache, so nothing in them is worth landing early.
 		using partial =
@@ -4287,7 +4554,8 @@ export class ModelRegistry {
 	 * touch and recomposes the catalog, in one synchronous step. `metrics` are the
 	 * rows to read catalog metrics from; a full pass replaces the known ones. The
 	 * pass may have waited for its preparation or an earlier landing since it read
-	 * `generations`: a provider whose discovery moved meanwhile lands nothing.
+	 * `generations`: a provider whose discovery moved meanwhile lands nothing, a move
+	 * by a rule change nobody has followed yet included.
 	 */
 	#landRuntimeDiscoveries(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
@@ -4297,6 +4565,7 @@ export class ModelRegistry {
 		references: PreparedDiscoveryReferences,
 		startup: StartupModelCachePass | undefined,
 	): void {
+		this.#followCatalogRules();
 		const builtInDiscovery = this.#withoutSupersededProviders(passBuiltInDiscovery, generations);
 		this.#captureCatalogMetrics(metrics.rows, metrics.replace);
 		const { discovered, replacedConfiguredProviders, touchedProviders } = this.#runtimeDiscoveryLanding(
@@ -6169,6 +6438,7 @@ export class ModelRegistry {
 	 * Pass `"all"` to retrieve the complete catalog.
 	 */
 	getAll(kind: ModelKind | "all" = "chat"): Model<Api>[] {
+		this.#followModifierCredentials();
 		const models = this.#ensureFullSnapshot();
 		if (kind === "all") return models;
 		let snapshots = this.#fullKindSnapshots.get(models);
@@ -6501,13 +6771,63 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Advances on every static load and every runtime registration change (a provider registered, unregistered or
+	 * dropped with its extension source), a discovery-only provider with no model included. A caller caching what it
+	 * derived from the catalog's providers keys on it together with {@link getAvailable}'s array: {@link hasProvider}
+	 * answers for a discovery-only provider that adds no available model.
+	 */
+	get compositionEpoch(): number {
+		return this.#compositionEpoch;
+	}
+
+	/**
 	 * Get available models of one catalog kind.
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
+	 *
+	 * The first call composes the full catalog, as {@link getAll} does, unless it is composed already: a lazy
+	 * composition answers the same models in the same order, but builds them again on every call, and sessions call
+	 * this on every model resolution. The exception is a registry with whole-catalog modifiers (an extension's
+	 * `oauth.modifyModels`) that is not composed yet: its lazy composition reruns the modifiers with the live
+	 * credentials on every call. Once composed, a modifier's OAuth credential that changed since the modifiers ran (a
+	 * login nobody refreshed the registry for) recomposes the catalog first. While the catalog array stays the same,
+	 * the same array comes back until its available rows change ({@link availableCatalogRevision}: the catalog array,
+	 * the known providers, and each one's credentials, keyless markers and `disabledProviders`). A runtime registration
+	 * that keeps the catalog array (a new composition epoch) can change what the roster filter keeps, so after one the
+	 * rows are filtered again, and the same array comes back, with the new stamp, if they are the same rows in the
+	 * same order. A catalog composed again (after a static load, or a change to the process-wide catalog rules, a
+	 * modifier's OAuth credential or the Vertex project and location) is a new catalog array, and its first call
+	 * returns a new array. Model
+	 * resolution caches its indexes on this array, so a stable array is what keeps a resolve from refiltering the
+	 * catalog and rebuilding those indexes. Treat the result as read-only: a mutated array is detected and
+	 * recomputed, but other holders of it see the change.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
-		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		if (!this.#hasFullSnapshot && !this.#mirrorFullSnapshotPending && this.#runtimeModelModifiers.size > 0) {
+			return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		}
+		this.#followModifierCredentials();
+		this.#ensureFullSnapshot();
+		const revision = this.availableCatalogRevision;
+		if (revision === undefined) return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		let entry = this.#availableSnapshots.get(this.#models);
+		if (entry?.revision !== revision) {
+			entry = { revision, byKind: {} };
+			this.#availableSnapshots.set(this.#models, entry);
+		}
+		const epoch = this.#compositionEpoch;
+		const rules = cascadeRulesRevision();
+		const cached = entry.byKind[kind];
+		const intact = cached !== undefined && sameModels(cached.models, cached.members);
+		if (intact && cached.epoch === epoch && cached.rules === rules) return cached.models;
+		const models = this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		if (intact && sameModels(models, cached.members)) {
+			cached.epoch = epoch;
+			cached.rules = rules;
+			return cached.models;
+		}
+		entry.byKind[kind] = { models, members: models.slice(), epoch, rules };
+		return models;
 	}
 
 	/**
@@ -6913,11 +7233,12 @@ export class ModelRegistry {
 		}
 		this.#invalidateProviderModelCache(providerName);
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
-		// Hooks and rules are per-thread module state: a mirror drops its own copies too.
+		// Hooks and rules are per-thread module state: a mirror drops its own copies too. A mirror in its owner's
+		// thread leaves the rules alone: a replay that reaches it late would drop a rule its owner set since.
 		setProviderHooks(providerName, undefined);
 		this.#runtimeWebSearches.delete(providerName);
 		this.#runtimeDiscoveries.delete(providerName);
-		setRuntimeProviderRule(providerName, undefined);
+		if (!this.#sharesOwnerRules()) setRuntimeProviderRule(providerName, undefined);
 		// A pass still running for the removed endpoint or extension fetcher lands nothing.
 		this.#supersedeMovedDiscovery(providerName, owner);
 		this.#abortMovedConfiguredPasses();
@@ -7036,7 +7357,16 @@ export class ModelRegistry {
 		return true;
 	}
 
+	/**
+	 * Whether this is a mirror in its owner's thread. The catalog rules are per-thread module state, so such a mirror
+	 * reads the rules its owner sets, and replaying the owner's rule changes would overwrite newer ones.
+	 */
+	#sharesOwnerRules(): boolean {
+		return this.#owner instanceof ModelRegistry;
+	}
+
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
+		this.#followCompositionInputs();
 		const endpoint = this.#endpointRosterIdentity(providerName);
 		const owner = this.#discoveryOwner(providerName);
 		const previousSource = this.#runtimeModelManagers.get(providerName)?.sourceId;
@@ -7059,7 +7389,7 @@ export class ModelRegistry {
 				this.#runtimeModelManagers.has(providerName) &&
 				previousSource !== this.#runtimeModelManagers.get(providerName)?.sourceId);
 		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced) return;
-		this.#dropDiscoveredRoster(providerName);
+		this.#moveRoster(providerName);
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);
 			this.#baseModels = this.#mergeResolvedModels(
@@ -7087,6 +7417,7 @@ export class ModelRegistry {
 		return {
 			manager: this.#runtimeModelManagers.get(providerId),
 			endpoint: this.#endpointRosterIdentity(providerId),
+			namespace: this.#configuredCacheNamespace(providerId),
 		};
 	}
 
@@ -7094,11 +7425,20 @@ export class ModelRegistry {
 	 * Moves `providerId` to a new discovery generation when what answers for its roster is no longer
 	 * `before`: a pass still running for the old owner (the built-in manager, an earlier fetcher, an
 	 * endpoint now left) asks, writes and lands nothing. Its requests still in flight and its cache
-	 * writes still queued are aborted (`#ownerSignal`). Returns whether it moved.
+	 * writes still queued are aborted (`#ownerSignal`). With `namespaceMoves`, a new namespace for the
+	 * stored list at the same endpoint is a move too, as a rule can give one ({@link #followRosterOwners}).
+	 * Returns whether it moved.
 	 */
-	#supersedeMovedDiscovery(providerId: string, before: DiscoveryOwner): boolean {
+	#supersedeMovedDiscovery(providerId: string, before: DiscoveryOwner, namespaceMoves = false): boolean {
 		const after = this.#discoveryOwner(providerId);
-		if (after.manager === before.manager && after.endpoint === before.endpoint) return false;
+		this.#rosterOwners.set(providerId, after);
+		if (
+			after.manager === before.manager &&
+			after.endpoint === before.endpoint &&
+			(!namespaceMoves || after.namespace === before.namespace)
+		) {
+			return false;
+		}
 		const generation = (this.#endpointGenerations.get(providerId) ?? 0) + 1;
 		this.#endpointGenerations.set(providerId, generation);
 		this.#ownerAborts.get(providerId)?.abort(new DOMException("the provider's roster owner moved", "AbortError"));
@@ -7141,18 +7481,56 @@ export class ModelRegistry {
 		return Object.assign(send, { preconnect: fetchImpl.preconnect });
 	}
 
-	/** Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. */
+	/**
+	 * Reconciles a provider whose roster owner moved ({@link #supersedeMovedDiscovery}) outside a static load: a rule
+	 * change ({@link #followRosterOwners}), and a registration and its replay. It forgets the old roster and marks the
+	 * provider's stored list under its new owner to be read, as `#loadModels` marks it, so the provider offers what a
+	 * registry built now offers. A static load, and the removal of an extension's provider that forces one, need none:
+	 * `#resetStaticComposition` drops every stored list and mark and `#loadModels` marks each eligible list again. A
+	 * mirror forgets only the stored part and the old roster's state: its owner's layer gives it the new roster's rows,
+	 * authority and state once they apply ({@link #applyMirroredDiscovery}).
+	 */
+	#moveRoster(providerId: string): void {
+		if (this.#owner) {
+			this.#forgetStoredRoster(providerId);
+			this.#providerDiscoveryStates.delete(providerId);
+		} else {
+			this.#dropDiscoveredRoster(providerId);
+		}
+		if (
+			STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerId) &&
+			!this.#activeConfiguredDiscoveries().some(entry => entry.provider === providerId) &&
+			!this.#listNamedByCredential(providerId)
+		) {
+			this.#pendingStandardCacheProviders.add(providerId);
+		}
+	}
+
+	/**
+	 * Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. Its
+	 * replacement mark goes too: no pass has replaced the stored list of the roster the provider reads next. A mirror
+	 * takes the cleared mark from the next batch.
+	 */
 	#dropDiscoveredRoster(providerName: string): void {
+		this.#forgetStoredRoster(providerName);
+		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
+		this.#runtimeAuthoritativeProviders.delete(providerName);
+		this.#providerDiscoveryStates.delete(providerName);
+		this.#replacedCacheProviders.delete(providerName);
+	}
+
+	/**
+	 * The part of {@link #dropDiscoveredRoster} read from the provider's stored lists, which a mirror reads itself; the
+	 * rest is its owner's discovery layer, which reaches a mirror through change batches.
+	 */
+	#forgetStoredRoster(providerName: string): void {
 		if (this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol)) {
 			this.#cachedDiscoverableModels = this.#cachedDiscoverableModels.filter(
 				model => model.provider !== providerName,
 			);
 		}
-		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
-		this.#runtimeAuthoritativeProviders.delete(providerName);
 		this.#cachedStandardModelsByProvider.delete(providerName);
 		this.#cachedAuthoritativeProviders.delete(providerName);
-		this.#providerDiscoveryStates.delete(providerName);
 	}
 
 	#applyProviderRegistration(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
@@ -7220,8 +7598,9 @@ export class ModelRegistry {
 		}
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
-		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		if (rules) setRuntimeProviderRule(providerName, rules);
+		// Rules change how every model of the provider builds; the rebuild below re-resolves them. A mirror in its
+		// owner's thread reads the rules its owner set, which a late replay must not overwrite.
+		if (rules && !this.#sharesOwnerRules()) setRuntimeProviderRule(providerName, rules);
 		if (sourceHandoff || rules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
@@ -7695,12 +8074,17 @@ type ModelRegistryRegisterChange = Extract<ModelRegistryMirrorChange, { kind: "r
 /** An owner registry's full discovery baseline, sent only on subscription. */
 interface ModelRegistryDiscoverySnapshot {
 	readonly states: readonly ProviderDiscoveryState[];
+	/**
+	 * The roster the owner had followed for each provider whose roster owner it tracks (`rosterScope`): the provider's
+	 * states, rows, authority and replacement mark apply to a mirror only while it reads the same roster.
+	 */
+	readonly rosters: readonly (readonly [provider: string, scope: string])[];
 	readonly catalog: {
 		/** Runtime-discovered models, merged and policy-applied. */
 		readonly models: Model<Api>[];
 		/** Providers whose discovered catalog replaces their cached and bundled chat models. */
 		readonly authoritativeProviders: readonly string[];
-		/** Providers whose cache-backed rows discovery replaced since the last static reload. */
+		/** Providers whose cache-backed rows discovery replaced since the last static reload and roster owner move. */
 		readonly replacedCacheProviders: readonly string[];
 		/** Scored rows the catalog metrics index was built from, in order. */
 		readonly metricRows: Model<Api>[];
@@ -7721,6 +8105,8 @@ interface ModelRegistryDiscoveryDelta {
 	readonly metricRows?: MirrorRowsDelta;
 	readonly authoritativeProviders?: readonly string[];
 	readonly replacedCacheProviders?: readonly string[];
+	/** The owner's followed rosters, when one changed ({@link ModelRegistryDiscoverySnapshot.rosters}). */
+	readonly rosters?: ModelRegistryDiscoverySnapshot["rosters"];
 }
 
 export type ModelRegistryDiscoveryLayer = ModelRegistryDiscoverySnapshot | ModelRegistryDiscoveryDelta;
@@ -7838,8 +8224,9 @@ function diffDiscovery(
 	const replacedCacheProviders = sameItems(before.replacedCacheProviders, after.replacedCacheProviders)
 		? undefined
 		: after.replacedCacheProviders;
-	return models || metricRows || states || authoritativeProviders || replacedCacheProviders
-		? { models, metricRows, states, authoritativeProviders, replacedCacheProviders }
+	const rosters = sameItems(previous.rosters, current.rosters) ? undefined : current.rosters;
+	return models || metricRows || states || authoritativeProviders || replacedCacheProviders || rosters
+		? { models, metricRows, states, authoritativeProviders, replacedCacheProviders, rosters }
 		: undefined;
 }
 
@@ -7852,6 +8239,7 @@ function applyDiscoveryDelta(
 	const before = previous.catalog;
 	return {
 		states: delta.states ?? previous.states,
+		rosters: delta.rosters ?? previous.rosters,
 		catalog:
 			delta.models || delta.metricRows || delta.authoritativeProviders || delta.replacedCacheProviders
 				? {
