@@ -788,6 +788,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					Array.isArray(rows) ? rows.map(row => (row as { session_id?: unknown }).session_id) : [];
 				const renewsBoth = (round: Round) => round.renewed.has(ID) && round.renewed.has(OTHER_ID);
 				const rounds: Round[] = [];
+				/** PLANT: this case's early write. */
+				let plantEarlyProbe: Probe | undefined;
+				/** PLANT: whether the early write's first connection was asked for late. */
+				let plantPaced = false;
+				/** PLANT: the early write's confirmation update has run: when it was asked for. */
+				const plantConfirmRan = Promise.withResolvers<number>();
+				/** PLANT: whether this case's first beat after the row's writes answered late. */
+				let plantSticky = false;
 				/** When each beat began, its attempts that failed included. */
 				const beatStarts: number[] = [];
 				let onBeat: ((at: number) => void) | undefined;
@@ -899,6 +907,17 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							if (round) round.skipped = ids(answers.at(-2)).filter(id => !renewed.has(id)).length;
 							if (answers.at(-1)?.command === "ROLLBACK") carried.failed = true;
 						}
+						// PLANT: the first beat after the row's writes answers validity - heartbeat + 100 ms late.
+						if (round && !plantSticky && round.startedAt >= seekingFrom) {
+							plantSticky = true;
+							await Bun.sleep(validityMs - lease.heartbeatMs + 100);
+						}
+						// PLANT: the early write's confirmation is answered 823 ms after its update ran.
+						if (probe && probe === plantEarlyProbe && plantPaced && heartbeat.test(query) && !/\bCOMMIT\b/.test(query)) {
+							plantEarlyProbe = undefined;
+							plantConfirmRan.resolve(calledAt);
+							await Bun.sleep(823);
+						}
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
 							if (firstHeld === undefined) {
@@ -939,6 +958,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							...(reserve && {
 								async reserve() {
 									enter();
+									// PLANT: the early write's first connection, its confirmation's, is asked for 400 ms before the
+									// first held beat's answer goes back.
+									const plantProbe = probes.getStore();
+									if (plantProbe && plantProbe === plantEarlyProbe && !plantPaced) {
+										plantPaced = true;
+										const held = await Promise.race([heldFirst.promise, Bun.sleep(lease.expiryMs)]);
+										if (held) await sleepUntil(held.startedAt + validityMs - 400);
+									}
 									const reservedAt = performance.now();
 									if (++reserved >= slotsOf && performance.now() >= seekingFrom) poolFilled = true;
 									const connection = await reserve().catch((err: unknown) => {
@@ -1021,6 +1048,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					// A poll before the reference's validity ends, a write goes out at once.
 					await sleepUntil(ref.startedAt + validityMs - pollMs);
 					const early = probe();
+					plantEarlyProbe = early;
 					const earlyDone = start(early, () => storage.writeText(first, transcript(ID, "early")));
 					// A poll after it, well before the expiry from the same send, a write waits its bound.
 					await sleepUntil(ref.startedAt + validityMs + pollMs);
@@ -1038,6 +1066,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					let thirdDone: Promise<unknown> = Promise.resolve();
 					if (heldRound) {
 						await sleepUntil(heldRound.startedAt + validityMs);
+						// PLANT: the held answer goes back once the early write's confirmation update has run and a lapse
+						// poll has passed since it was sent, or an expiry later.
+						const plantSent = await Promise.race([plantConfirmRan.promise, Bun.sleep(lease.expiryMs).then(() => undefined)]);
+						if (plantSent !== undefined) await sleepUntil(plantSent + pollMs);
 						releasedAt = performance.now();
 						releaseFirst.resolve();
 						// The store has taken the answer once that beat's transaction ended cleanly and its next beat began.
