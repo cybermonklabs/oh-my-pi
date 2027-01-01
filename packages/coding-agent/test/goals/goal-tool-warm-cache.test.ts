@@ -33,7 +33,9 @@ describe("goal tool activation while the prompt cache is warm", () => {
 		initTheme();
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("pi-goal-warm-cache-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
+		// Git integration is not under test: the status line would run `git status` in the runner's own checkout, and
+		// a read still running when the file ends outlives it.
+		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "git.enabled": false } });
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime(PROVIDER, "test-key");
 		const model = getBundledModel(PROVIDER, MODEL_ID);

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, onTestFinished, vi } from "bun:test";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -23,7 +23,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { initTheme } from "../src/ui/theme/service";
@@ -108,6 +108,16 @@ describe("outer startup collaboration gate", () => {
 		const originalIsTTY = process.stdin.isTTY;
 		resetSettingsForTest();
 		await initTheme();
+		const project = TempDir.createSync("omp-outer-gate-");
+		// Runs when the row ends, also when its setup throws before the try below: back to the original project
+		// dir first, since Windows cannot delete the process cwd, then the temp tree.
+		onTestFinished(() => {
+			setProjectDir(originalProject);
+			project.removeSync();
+		});
+		// Set before the session exists: its in-memory session manager takes the project dir as its cwd, and the
+		// mode's mention cache reads that repository's git status, which in the runner's checkout can outlive the file.
+		setProjectDir(project.path());
 		const testSession = await createTestSession({
 			inMemory: true,
 			settingsOverrides: {
@@ -116,8 +126,7 @@ describe("outer startup collaboration gate", () => {
 				"collab.webUrl": "https://collab.example",
 			},
 		});
-		setProjectDir(testSession.tempDir);
-		const activeSettings = await Settings.init({ inMemory: true, cwd: testSession.tempDir });
+		const activeSettings = await Settings.init({ inMemory: true, cwd: project.path() });
 		for (const flag of [cfgStartupCheckUpdate, cfgStartupSetupWizard, cfgStartupShowSplash])
 			flag.override(activeSettings, false);
 		cfgStartupChangelogMode.override(activeSettings, "hidden");
@@ -278,8 +287,6 @@ describe("outer startup collaboration gate", () => {
 			vi.restoreAllMocks();
 			uninstallInMemoryRelay();
 			authStorage.close();
-			// setProjectDir chdir'd into tempDir; Windows cannot delete the process cwd.
-			setProjectDir(originalProject);
 			await testSession.cleanup();
 			resetSettingsForTest();
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
@@ -294,11 +301,19 @@ describe("startup prepaint frame", () => {
 	let exit: Mock<(code: number) => void>;
 	let cleanup: (() => Promise<void>) | undefined;
 	let mode: InteractiveMode | undefined;
+	let project: TempDir;
+	let originalProject: string;
 
 	beforeEach(async () => {
 		resetSettingsForTest();
 		initTheme();
-		settings = await Settings.init({ inMemory: true });
+		// A project of the test's own: the session, its composer's git mentions and the status line read the project
+		// directory, which is otherwise the runner's checkout, where a `git status` still running at the file's end
+		// outlives it.
+		originalProject = getProjectDir();
+		project = TempDir.createSync("omp-prepaint-");
+		setProjectDir(project.path());
+		settings = await Settings.init({ inMemory: true, cwd: project.path() });
 		config = {
 			quiet: cfgStartupQuiet.get(settings),
 			composerShape: cfgComposerShape.get(settings),
@@ -311,15 +326,21 @@ describe("startup prepaint frame", () => {
 	});
 
 	afterEach(async () => {
-		stopPendingStartupComposer();
-		mode?.stop();
-		await mode?.shell.stop();
-		mode = undefined;
-		await cleanup?.();
-		cleanup = undefined;
-		vi.restoreAllMocks();
-		term?.dispose();
-		resetSettingsForTest();
+		try {
+			stopPendingStartupComposer();
+			mode?.stop();
+			await mode?.shell.stop();
+			mode = undefined;
+			await cleanup?.();
+			cleanup = undefined;
+			vi.restoreAllMocks();
+			term?.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the project; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			project.removeSync();
+		}
 	});
 
 	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
