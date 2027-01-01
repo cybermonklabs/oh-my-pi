@@ -3857,6 +3857,17 @@ export class IndexedSessionStorage implements SessionStorage {
 			const answer = await this.#answerRetry(entry);
 			return { outcome: answer.outcome, result: answer.result };
 		}
+		for (const pending of this.#ambiguous.values()) {
+			for (const old of pending) {
+				const aged = ((old as { aged?: number }).aged ?? 0) + 1;
+				(old as { aged?: number }).aged = aged;
+				if (aged <= 16 || !old.unknown) continue;
+				this.#leaveAmbiguous(old);
+				old.state = "refused";
+				old.error = old.unknown;
+				old.terminal.reject(old.unknown);
+			}
+		}
 		const path = entry.paths[0]!;
 		const owner = entry.owner;
 		try {
