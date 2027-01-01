@@ -1,0 +1,62 @@
+{
+ "recorded": "2027-01-01T22:37:36Z",
+ "build": "/mnt/scratch/sami/pcre2fix.L5eR93/build/arm-exp-1050/fuzzdrv",
+ "version": "10.50",
+ "modes": "JIV",
+ "corpus_sha256": {
+  "esmoke": "4a09edb9062d7cc1cb9cd6caa6775bd3985baf459487af02fbf8aa67585ccb53",
+  "faulttab": "e31be439ce29f9c9ebd21ed01a41adb3f579def87d0d581fc4a9f7629f56c55a",
+  "invalid": "e979fb41e4ef86441f048977363401bad148c14841e2ccaa6d31c49d4d2aa864",
+  "smoke": "d950da508caa39592b05dd59b172d9caa1c82a7c17c5e4992880819ebfe7bea5",
+  "valid": "43a95000ed525f28df9adf6e432575b16f59a2334bc2cfb0578a21cbd4d6988f",
+  "xrep": "365c349d3dec04e6cdb99b725a0931832ad0adc232f7c7b9b5367fcf69661f62",
+  "xvalid": "6c1ffb5edb571278514c7e8feda2af034558bda99fd7797466dbd6e5b4072cf6"
+ },
+ "cases": {
+  "esmoke": 45,
+  "faulttab": 22,
+  "invalid": 50022,
+  "smoke": 14,
+  "valid": 100064,
+  "xrep": 200720,
+  "xvalid": 100028
+ },
+ "totals": {
+  "J": {
+   "cases": 201479,
+   "ran": 199697,
+   "results": 2908692,
+   "faults": 0,
+   "wild": 0,
+   "lost": 0,
+   "errors": 0,
+   "diffs": {},
+   "seconds": 78.8,
+   "fault_signals": {}
+  },
+  "I": {
+   "cases": 201479,
+   "ran": 199697,
+   "results": 1454346,
+   "faults": 0,
+   "wild": 0,
+   "lost": 0,
+   "errors": 0,
+   "diffs": {},
+   "seconds": 81.9,
+   "fault_signals": {}
+  },
+  "V": {
+   "cases": 249436,
+   "ran": 244375,
+   "results": 3151289,
+   "faults": 0,
+   "wild": 0,
+   "lost": 0,
+   "errors": 0,
+   "diffs": {},
+   "seconds": 71.9,
+   "fault_signals": {}
+  }
+ }
+}

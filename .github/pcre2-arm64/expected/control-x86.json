@@ -1,0 +1,13 @@
+{
+ "what": "run.py control on x86 (gcc 13.3, build.sh -O2) with the vendored 10.46 control",
+ "recorded": "2027-01-01T22:41:35Z",
+ "version": "10.46",
+ "cases": 249436,
+ "ran": 236958,
+ "faults": 8942,
+ "fault_signals": {
+  "signal 11": 8942
+ },
+ "wild": 0,
+ "note": "plain x86 without guard pages gave FAULT 6,742 and WILD 91 on the full sets"
+}

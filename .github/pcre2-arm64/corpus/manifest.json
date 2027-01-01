@@ -1,0 +1,238 @@
+{
+ "rule": "xrep, faulttab, smoke, esmoke: all cases; valid, xvalid, invalid: the 8 files concatenated, every N-th line from line 0",
+ "strides": {
+  "xrep": 1,
+  "faulttab": 1,
+  "smoke": 1,
+  "esmoke": 1,
+  "valid": 2,
+  "xvalid": 2,
+  "invalid": 4
+ },
+ "sets": {
+  "xrep": {
+   "cases": 200720,
+   "from": 200720,
+   "stride": 1,
+   "sources": [
+    {
+     "file": "fuzz/xrep/cases/xrep-01.txt",
+     "sha256": "6743bc7bfe780c9e846226774e794d3264596850e1639e0941357b97a75cb629",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-02.txt",
+     "sha256": "8ec4fc65a964a516ff78f13eab1a5decf8e3353f10c92985940dee389ccc2f67",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-03.txt",
+     "sha256": "87e9611edfe4a177c8f4556ac3e2ee9039704ce89a6cf01840984b638546c5ed",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-04.txt",
+     "sha256": "3f300ee82a85037d32307de81c8bb423433601293b1c7ff0d6d85566b222de42",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-05.txt",
+     "sha256": "92e21651d59ec22652c4adbb4b2d07204b92b68e2effc1b04b0e33ba9e698ab8",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-06.txt",
+     "sha256": "054f2168fb93a83a4214aec23f3566462cf59e54edda2e3cf8f8a72a992ded7a",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-07.txt",
+     "sha256": "91246754987af37f15b8eb93104335d42061b3bad4897b3116baf5d36e534d85",
+     "lines": 25090
+    },
+    {
+     "file": "fuzz/xrep/cases/xrep-08.txt",
+     "sha256": "5e43bcdbcc062ea95fc772e26b3c43967dc223376511e2a022a2479ef9551934",
+     "lines": 25090
+    }
+   ]
+  },
+  "faulttab": {
+   "cases": 22,
+   "from": 22,
+   "stride": 1,
+   "sources": [
+    {
+     "file": "fuzz/faulttab/cases.txt",
+     "sha256": "e31be439ce29f9c9ebd21ed01a41adb3f579def87d0d581fc4a9f7629f56c55a",
+     "lines": 22
+    }
+   ]
+  },
+  "smoke": {
+   "cases": 14,
+   "from": 14,
+   "stride": 1,
+   "sources": [
+    {
+     "file": "fuzz/route/smoke-cases.txt",
+     "sha256": "d950da508caa39592b05dd59b172d9caa1c82a7c17c5e4992880819ebfe7bea5",
+     "lines": 14
+    }
+   ]
+  },
+  "esmoke": {
+   "cases": 45,
+   "from": 45,
+   "stride": 1,
+   "sources": [
+    {
+     "file": "fuzz/e-smoke/cases.txt",
+     "sha256": "4a09edb9062d7cc1cb9cd6caa6775bd3985baf459487af02fbf8aa67585ccb53",
+     "lines": 45
+    }
+   ]
+  },
+  "valid": {
+   "cases": 100064,
+   "from": 200128,
+   "stride": 2,
+   "sources": [
+    {
+     "file": "fuzz/cases-e/valid-01.txt",
+     "sha256": "2a8e0c4d8242905107b33fce1a1e486d6f9eb3a2ec5f8dc3c9316ef83e2a8c6a",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-02.txt",
+     "sha256": "d6ca5129f12f686c931e13c3552c70d64b1b7c39575228afca30adb211021635",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-03.txt",
+     "sha256": "29afa349de19370c560499e676548c82642839d645a03dd12c0edc29e0415978",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-04.txt",
+     "sha256": "c707c98a01b9e557d3a28da9bd183e83ea9dd66ed98673347be67d37ed0a9a0e",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-05.txt",
+     "sha256": "3b7b36f339495fa8be6e8b261511234b8b15c53e42be0e120d630da822e1910d",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-06.txt",
+     "sha256": "df7a9d3aa3bd4da67fada746f9f97ddf79e9c28ed58568db4d27954840023a4d",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-07.txt",
+     "sha256": "f74f2d7f20f505b0d6aada019f646ca1d1a99bfb556ffce9f1cf905dcd86d724",
+     "lines": 25016
+    },
+    {
+     "file": "fuzz/cases-e/valid-08.txt",
+     "sha256": "e72838b7421e5cd218ba3be39488be0fdeca6e2e9e51a24587a8809365dd1ad1",
+     "lines": 25016
+    }
+   ]
+  },
+  "xvalid": {
+   "cases": 100028,
+   "from": 200056,
+   "stride": 2,
+   "sources": [
+    {
+     "file": "fuzz/cases-e/xvalid-01.txt",
+     "sha256": "faee6857b3b9eeae9795b067b2d05050dbe22edc347c6e475824ed5c189c8c06",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-02.txt",
+     "sha256": "8b241183d777993b53ebbf7d01731684f142422a4057a81d628a10d00f742d7c",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-03.txt",
+     "sha256": "3c5c357c4ff445a61b3f8f300e2cec51b373ab00773f6d8dbe54e26924d127ce",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-04.txt",
+     "sha256": "9a99cfda29a37b0c98daaed7eecfa1088c1576cea51a383e99e734e5b9d04fc2",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-05.txt",
+     "sha256": "c02d2ca813881b8ca5ee5574b87302af23396d4e40aef31b469eaa0428a38ed4",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-06.txt",
+     "sha256": "26e86c5d7da1a7110bc8426ea2fe11cdf9eccd2c283876172382a71b247d6c3f",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-07.txt",
+     "sha256": "07b972ade73d9b9cb6a13fe1f2c025d046d43626b1fa2da46f5c73e9174aab61",
+     "lines": 25007
+    },
+    {
+     "file": "fuzz/cases-e/xvalid-08.txt",
+     "sha256": "cce777379e4aa091195338d92bcc38a0f289ffb062d3ca12449381fd9ad9fa4e",
+     "lines": 25007
+    }
+   ]
+  },
+  "invalid": {
+   "cases": 50022,
+   "from": 200088,
+   "stride": 4,
+   "sources": [
+    {
+     "file": "fuzz/cases-e/invalid-01.txt",
+     "sha256": "b39a845ba75769a33a6b403e32a2b1976ab7645428961e8bb6bd0f180d6e7ffe",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-02.txt",
+     "sha256": "e72244a0c868ad3574b4c4bce5be3233f00943b2adc5cd8daed66476bb8d1c55",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-03.txt",
+     "sha256": "f7fe1d1433192aa4d51cb014e03de73e591e507e8cba115439065776360db3a6",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-04.txt",
+     "sha256": "dd4a5d08b9656d3b7ff06e7e542148ca898635abd700104a9089f0b054cbeb46",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-05.txt",
+     "sha256": "7b53a1d0ea1580283ae9649b07b29f671b27eca6d888337c8d6868b0c39080a1",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-06.txt",
+     "sha256": "7352e35d095e112134ad85636df47f2faaa39e933146d5a392eda1c3a14e61cf",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-07.txt",
+     "sha256": "339af6fca0da94fd68cb42726ecdfe496c1bae3049549322c948abd1bbf296dc",
+     "lines": 25011
+    },
+    {
+     "file": "fuzz/cases-e/invalid-08.txt",
+     "sha256": "9d429359d168b249215ed02860ef7da8ca3dbc5d0ebf1b3bf52e847fa25957be",
+     "lines": 25011
+    }
+   ]
+  }
+ }
+}

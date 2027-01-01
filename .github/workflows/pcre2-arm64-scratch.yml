@@ -1,0 +1,73 @@
+# Copy to .github/workflows/pcre2-arm64-scratch.yml; this directory goes to
+# .github/pcre2-arm64/. Runs PCRE2 10.50 (crates/vendor/pcre2-sys/upstream) under
+# omp's routing on arm64 and compares the results with the x86 results in
+# .github/pcre2-arm64/expected/. No secrets; nothing is fetched after checkout.
+name: pcre2-arm64-scratch
+
+on:
+  push:
+    branches:
+      - scratch/pcre2-arm64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pcre2-arm64-scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    name: pcre2 arm64 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    env:
+      D: .github/pcre2-arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Machine (must be arm64)
+        run: |
+          uname -a
+          echo "cores: $(getconf _NPROCESSORS_ONLN)"
+          cc --version | head -n 1
+          python3 --version
+          case "$(uname -m)" in
+            arm64|aarch64) echo "arm64: yes" ;;
+            *) echo "not an arm64 runner: $(uname -m)"; exit 1 ;;
+          esac
+
+      - name: Build PCRE2 10.50 from crates/vendor/pcre2-sys/upstream
+        timeout-minutes: 10
+        run: |
+          bash "$D/build.sh" crates/vendor/pcre2-sys/upstream "$RUNNER_TEMP/b1050"
+          v=$(cat "$RUNNER_TEMP/b1050/version.txt")
+          if [ "$v" != "10.50" ]; then
+            echo "crates/vendor/pcre2-sys/upstream is PCRE2 $v; expected/ holds 10.50 results"
+            exit 1
+          fi
+
+      - name: Build the PCRE2 10.46 control (vendored copy of the signed tarball)
+        timeout-minutes: 10
+        run: |
+          bash "$D/build.sh" "$D/control/pcre2-10.46" "$RUNNER_TEMP/b1046"
+
+      - name: 10.50 under routing (J, I, V) against the x86 results
+        timeout-minutes: 60
+        run: |
+          python3 "$D/run.py" check "$RUNNER_TEMP/b1050" --jobs "$(getconf _NPROCESSORS_ONLN)"
+
+      - name: Control - V on 10.46 must fault
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: |
+          python3 "$D/run.py" control "$RUNNER_TEMP/b1046" --jobs "$(getconf _NPROCESSORS_ONLN)"
