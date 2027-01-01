@@ -1892,7 +1892,7 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 		// The stub of a builtin no module of the engine defines is a node
 		// of zsh's `builtintab` too.
 		for n in super::zsh_module::builtin_stub_names(ctx.cx.store, ctx.vp)? {
-			if !b.contains(&n) {
+			if n.is_empty() && !b.contains(&n) {
 				b.push(n);
 			}
 		}
