@@ -378,7 +378,7 @@ fn build_run<'a, D: DataT>(id: Id, (ctx, input): Cv<'a, D>) -> Built<'a, D> {
     Built::Node(match &cv.0.lut().terms[id.0] {
         Ast::Recurse => Box::new(RecurseRun::new(cv.1)),
         Ast::Arr(f) => {
-            let data = D::CHECK_COLLECT.then(|| cv.0.data.clone());
+            let data = None;
             n_collect(run_node(*f, (cv.0, cv.1)), data)
         },
         Ast::ObjSingle(k, v) => return binary(*v, *k, cv, |v, k| D::V::from_map([(k, v)])),
