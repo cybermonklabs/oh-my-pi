@@ -39,6 +39,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { branchReferences, entryBranchReferences } from "@oh-my-pi/pi-coding-agent/atoms/branch-references";
 import {
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	MEMORY_RECALL_ENTRY_TYPE,
@@ -56,6 +57,7 @@ import {
 	COLD_ENTRY_MARKS,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,
+	coldBranchReferencesMark,
 	coldLiveVoiceScopeMark,
 	customMessageOpensUserTurn,
 	isColdMessage,
@@ -146,6 +148,15 @@ const MARK_READERS: Readonly<Record<string, readonly MarkReader[]>> = {
 	"omp.coldToolStartName": TOOL_START_READERS,
 	"omp.coldToolStartDetail": TOOL_START_READERS,
 	"omp.coldOpensUserTurn": [{ name: "customMessageOpensUserTurn", read: customMessageOpensUserTurn }],
+	"omp.coldBranchReferences": [
+		{
+			name: "branchReferences",
+			read: entry => {
+				const mark = coldBranchReferencesMark(entry);
+				return mark === undefined ? entryBranchReferences(entry) : mark;
+			},
+		},
+	],
 };
 
 /**
@@ -250,6 +261,7 @@ const coverage = {
 	checks: 0,
 	steps: {} as Record<string, number>,
 	marks: {} as Record<string, number>,
+	branchReferences: { absent: 0, present: 0 },
 	writes: {} as Record<string, number>,
 	edits: {} as Record<string, number>,
 	patches: {} as Record<string, number>,
@@ -675,7 +687,12 @@ async function writeEarlierProcess(run: Run): Promise<void> {
 		const image = data ? [{ type: "image", data, mimeType: "image/png" }] : [];
 		add(`r${n}u`, {
 			type: "message",
-			message: { role: "user", content: [{ type: "text", text: `raw ${n} ${BODY}` }, ...image], timestamp: T0 + n },
+			message: {
+				role: "user",
+				content: [{ type: "text", text: `raw ${n} ${BODY}` }, ...image],
+				timestamp: T0 + n,
+				...(n === 1 ? { richText: [{ type: "image", n: 1, ref: 7 }] } : {}),
+			},
 		});
 		add(`r${n}a`, {
 			type: "message",
@@ -820,7 +837,11 @@ function compareMarks(run: Run, entry: SessionEntry, stored: SessionEntry): void
 			);
 			continue;
 		}
-		if (Reflect.get(holder, symbol) === undefined) continue;
+		const value: unknown = Reflect.get(holder, symbol);
+		if (value === undefined) continue;
+		if (name === "omp.coldBranchReferences") {
+			coverage.branchReferences[value === null ? "absent" : "present"]++;
+		}
 		count(coverage.marks, name);
 		for (const reader of readers) {
 			run.compare(
@@ -1389,6 +1410,16 @@ function program(rng: Random): StepKind[] {
 async function runSeed(run: Run): Promise<void> {
 	await writeEarlierProcess(run);
 	run.live = await openLive(run);
+	const withReference = run.manager.getEntry("r1u");
+	const withoutReference = run.manager.getEntry("r2u");
+	if (!withReference || !withoutReference) throw new Error("Expected both reference fixtures");
+	expect(isColdEntry(withReference)).toBe(true);
+	expect(isColdEntry(withoutReference)).toBe(true);
+	expect(coldBranchReferencesMark(withReference)?.atomRefs.image).toBe(7);
+	expect(coldBranchReferencesMark(withoutReference)).toBeNull();
+	const materializations = run.manager.coldStoreStats().materializations;
+	expect(branchReferences(run.manager).atomRefs.image).toBe(7);
+	expect(run.manager.coldStoreStats().materializations).toBe(materializations);
 	await check(run);
 	const steps = program(run.rng);
 	for (let index = 0; index < steps.length; index++) {
@@ -1715,6 +1746,8 @@ describe("facts kept in memory for cold entries against a fresh reading of the s
 		);
 		for (const mark of COLD_ENTRY_MARKS)
 			expect(coverage.marks[mark.description ?? String(mark)] ?? 0).toBeGreaterThan(0);
+		expect(coverage.branchReferences.absent).toBeGreaterThan(0);
+		expect(coverage.branchReferences.present).toBeGreaterThan(0);
 		const coldWrites = (field: string) =>
 			Object.entries(coverage.writes)
 				.filter(([key]) => key.endsWith(`.${field} (cold)`))
