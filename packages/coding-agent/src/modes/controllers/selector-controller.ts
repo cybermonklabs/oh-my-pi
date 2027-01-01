@@ -1735,18 +1735,34 @@ export class SelectorController {
 	 * Esc on a turn with no assistant output yet (see `InteractiveMode.restoreUnstartedTurn`):
 	 * take its prompt back the way Edit does on an aborted turn. Moving the leaf past the prompt
 	 * withdraws it from the branch and hands its draft to the editor; the abort that settles the
-	 * run is `#rewindTo`'s own, and it waited for idle before the move.
+	 * run is `#rewindTo`'s own, and it waited for idle before the move. Something that arrives as
+	 * the run stops (a message that abort records or that is queued, an aside, a job's result) would
+	 * be left behind by the move: the turn then stays, stopped as Esc stops an answered one, and the
+	 * next request carries the prompt and the arrival.
 	 */
 	async restoreUnstartedTurn(): Promise<void> {
-		const prompt = this.ctx.sessionManager
-			.getBranch()
-			.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
+		const session = this.ctx.session;
+		const branch = this.ctx.sessionManager.getBranch();
+		// What stands now is the turn's own, with the inputs its request carries after the prompt.
+		const stood = new Set(branch.map(entry => entry.id));
+		const keepTurn = (): boolean =>
+			session.hasWorkBesideTurn() ||
+			session.agent.hasQueuedMessages() ||
+			this.ctx.sessionManager
+				.getBranch()
+				.some(
+					entry =>
+						!stood.has(entry.id) &&
+						isTranscriptEntry(entry) &&
+						!(entry.type === "message" && entry.message.role === "assistant"),
+				);
+		const prompt = branch.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
 		if (prompt) {
-			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
+			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true, keepTurn });
 			return;
 		}
 		// The prompt has not reached the branch yet: still stop the unstarted turn.
-		await this.ctx.session.abortForRewind();
+		if (await session.abortForRewind({ keepTurn })) return;
 		await this.#rebuildEditedTranscript();
 	}
 
@@ -1774,8 +1790,10 @@ export class SelectorController {
 			part?: number;
 			/** No unsaved-preset warning: the move is the feedback (an Esc restore). */
 			silent?: boolean;
-			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
+			/** Keep what the user typed since Enter behind the restored prompt; with none restored, leave the editor alone. */
 			mergeDraft?: boolean;
+			/** Asked once the abort has settled and again before the move: true leaves the branch, the editor and the queues as they are. */
+			keepTurn?: () => boolean;
 		},
 	): Promise<void> {
 		const { reopen, turn } = options;
@@ -1786,11 +1804,6 @@ export class SelectorController {
 			options.done?.();
 		};
 		const composer = this.ctx.composer;
-		const draft = {
-			richText: composer.richText(),
-			images: composer.pendingImages.slice(),
-			links: composer.pendingImageLinks.slice(),
-		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		try {
@@ -1802,7 +1815,10 @@ export class SelectorController {
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
-				await this.ctx.session.abortForRewind();
+				if (await this.ctx.session.abortForRewind({ keepTurn: options.keepTurn })) {
+					done();
+					return;
+				}
 			}
 			// Before the first token the bubble exists, but the session may only record
 			// its user entry as the abort unwinds. Never substitute another turn by text.
@@ -1891,6 +1907,7 @@ export class SelectorController {
 				allowAskReopen: true,
 				requireIdle: true,
 				keepPart: options.part,
+				keepIf: options.keepTurn,
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
@@ -1933,9 +1950,15 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
-				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
-				if (later && restoredRich) {
+				// Read at the write: what was typed or attached since Enter, the abort and the move included.
+				const later = options.mergeDraft
+					? {
+							richText: composer.richText(),
+							images: composer.pendingImages.slice(),
+							links: composer.pendingImageLinks.slice(),
+						}
+					: undefined;
+				if (later && (later.richText.length > 0 || later.images.length > 0) && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
 					composer.setRichText(
 						later.richText.length > 0
@@ -1945,7 +1968,7 @@ export class SelectorController {
 						[...restoredImages.map(() => undefined), ...later.links],
 					);
 				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
-				else composer.setDraft(result.editorText ?? "", result.editorImages);
+				else if (!later) composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}
 			done();
