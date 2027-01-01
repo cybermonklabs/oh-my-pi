@@ -22,16 +22,16 @@ use grep_matcher::{Captures, Match, Matcher};
 use parking_lot::Mutex;
 use pcre2_sys::{
 	PCRE2_AUTO_CALLOUT, PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_CALLOUT,
-	PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD, PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_NAMECOUNT,
-	PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE, PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF,
-	PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET, PCRE2_USE_OFFSET_LIMIT,
-	PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8, pcre2_compile_context_8,
-	pcre2_compile_context_create_8, pcre2_compile_context_free_8, pcre2_config_8,
-	pcre2_get_error_message_8, pcre2_get_ovector_count_8, pcre2_get_ovector_pointer_8,
-	pcre2_jit_compile_8, pcre2_match_8, pcre2_match_context_8, pcre2_match_context_create_8,
-	pcre2_match_context_free_8, pcre2_match_data_8, pcre2_match_data_create_from_pattern_8,
-	pcre2_match_data_free_8, pcre2_pattern_info_8, pcre2_set_compile_extra_options_8,
-	pcre2_set_newline_8, pcre2_set_offset_limit_8,
+	PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD, PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_JITSIZE,
+	PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE, PCRE2_JIT_COMPLETE,
+	PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET,
+	PCRE2_USE_OFFSET_LIMIT, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8,
+	pcre2_compile_context_8, pcre2_compile_context_create_8, pcre2_compile_context_free_8,
+	pcre2_config_8, pcre2_get_error_message_8, pcre2_get_ovector_count_8,
+	pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8, pcre2_match_context_8,
+	pcre2_match_context_create_8, pcre2_match_context_free_8, pcre2_match_data_8,
+	pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8, pcre2_pattern_info_8,
+	pcre2_set_compile_extra_options_8, pcre2_set_newline_8, pcre2_set_offset_limit_8,
 };
 
 // pcre2-sys binds the match context but omits this setter. The callback's
@@ -234,6 +234,9 @@ struct Code {
 	/// The context that compiled it, kept alive so any tables it owns stay
 	/// valid for the lifetime of `code`.
 	_ctx:     CompileContext,
+	/// A search with a stop runs in windows of start positions (JIT code
+	/// whose pattern allows it); otherwise the code carries callouts,
+	/// through which the stop ends a match.
 	windowed: bool,
 	utf:      bool,
 }
@@ -255,11 +258,17 @@ impl Drop for Code {
 
 impl Code {
 	/// Compiles `pattern` with `options` and `ctx`, or reports a compile
-	/// error.
-	fn new(pattern: &str, options: u32, ctx: CompileContext) -> Result<Self, Error> {
+	/// error. With `windows`, a search with a stop is cut into windows of
+	/// start positions where the pattern allows it ([`Self::windowed`]);
+	/// otherwise it stops through callouts. Only code the JIT compiles
+	/// takes windows: the interpreter checks the subject's UTF from the
+	/// start offset to its end, and looks for a first code unit up to the
+	/// end, on every call, so a call per window would cost the square of
+	/// the subject.
+	fn new(pattern: &str, options: u32, ctx: CompileContext, windows: bool) -> Result<Self, Error> {
 		// Start-offset changes affect \G. Backtracking verbs can make later
 		// starts unreachable, which restarting a search would undo.
-		let windowed = !pattern.contains(r"\G") && !pattern.contains("(*");
+		let windowed = windows && !pattern.contains(r"\G") && !pattern.contains("(*");
 		let utf = options & PCRE2_UTF != 0;
 		let options = options
 			| if windowed {
@@ -292,6 +301,21 @@ impl Code {
 		// SAFETY: `self.code` is a valid compiled pattern.
 		let rc = unsafe { pcre2_jit_compile_8(self.code, PCRE2_JIT_COMPLETE) };
 		if rc == 0 { Ok(()) } else { Err(Error::jit(rc)) }
+	}
+
+	/// The size of the JIT-compiled code, 0 when the pattern has none.
+	fn jit_size(&self) -> Result<usize, Error> {
+		let mut size: usize = 0;
+		// SAFETY: `self.code` is valid and `size` is a live out-pointer of
+		// the `size_t` this item reports.
+		let rc = unsafe {
+			pcre2_pattern_info_8(self.code, PCRE2_INFO_JITSIZE, (&raw mut size).cast::<c_void>())
+		};
+		if rc != 0 {
+			Err(Error::info(rc))
+		} else {
+			Ok(size)
+		}
 	}
 
 	/// The capture group names in order, `None` for unnamed groups.
@@ -474,6 +498,8 @@ impl MatchContext {
 			// `stop` stays live until PCRE2 returns, then the callback is cleared.
 			return unsafe {
 				pcre2_set_callout_8(self.0, Some(check_stop), ptr::from_ref(&stop).cast_mut().cast());
+				#[cfg(test)]
+				tests::MATCH_CALLS.set(tests::MATCH_CALLS.get() + 1);
 				let rc =
 					pcre2_match_8(code.code, subject.as_ptr(), subject.len(), start, 0, data, self.0);
 				pcre2_set_callout_8(self.0, None, ptr::null_mut());
@@ -491,6 +517,8 @@ impl MatchContext {
 			if subject.get(next - 1..=next) == Some(b"\r\n") {
 				next += 1;
 			}
+			#[cfg(test)]
+			tests::MATCH_CALLS.set(tests::MATCH_CALLS.get() + 1);
 			// SAFETY: The context and match data are exclusively held and the
 			// full subject stays live. Only the last permitted start changes.
 			let rc = unsafe {
@@ -845,20 +873,27 @@ impl RegexMatcherBuilder {
 			options |= PCRE2_UTF;
 		}
 
-		let mut ctx = CompileContext::new();
-		if self.crlf {
-			ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
-				.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
-		}
-		if self.ascii_bsd && *LINKED_HAS_ASCII_BSD {
-			ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
-				.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
-		}
+		let context = || {
+			let mut ctx = CompileContext::new();
+			if self.crlf {
+				ctx.set_newline(PCRE2_NEWLINE_ANYCRLF)
+					.expect("PCRE2_NEWLINE_ANYCRLF is a legal value");
+			}
+			if self.ascii_bsd && *LINKED_HAS_ASCII_BSD {
+				ctx.set_extra_options(PCRE2_EXTRA_ASCII_BSD)
+					.expect("PCRE2_EXTRA_ASCII_BSD is a legal value");
+			}
+			ctx
+		};
 
-		let mut code = Code::new(&singlepat, options, ctx)?;
+		let mut code = Code::new(&singlepat, options, context(), self.jit)?;
 		if self.jit {
-			// JIT is best-effort: on failure, fall back to non-JIT matching.
-			let _ = code.jit_compile();
+			// JIT is best-effort: on failure, fall back to non-JIT matching,
+			// whose code needs its callouts to stop.
+			let jitted = code.jit_compile().is_ok() && code.jit_size()? > 0;
+			if code.windowed && !jitted {
+				code = Code::new(&singlepat, options, context(), false)?;
+			}
 		}
 
 		let capture_names = code.capture_names()?;
@@ -956,7 +991,164 @@ impl RegexMatcherBuilder {
 
 #[cfg(test)]
 mod tests {
+	use std::{
+		cell::Cell,
+		sync::atomic::{AtomicBool, Ordering},
+		time::{Duration, Instant},
+	};
+
 	use super::*;
+
+	thread_local! {
+		/// The `pcre2_match` calls of this thread's searches with a stop.
+		pub(super) static MATCH_CALLS: Cell<usize> = const { Cell::new(0) };
+	}
+
+	/// A matcher for `pattern` with JIT on or off, under UTF and UCP as the
+	/// native grep builds it, with a stop that never fires.
+	fn with_stop(pattern: &str, jit: bool) -> RegexMatcher {
+		RegexMatcherBuilder::new()
+			.ucp(true)
+			.multi_line(true)
+			.jit_if_available(jit)
+			.build(pattern)
+			.unwrap()
+			.with_stop(|| false)
+	}
+
+	/// Without JIT, a search with a stop runs PCRE2 once over the subject
+	/// and stops through callouts. Each call of the interpreter checks the
+	/// subject's UTF from the start offset to its end and looks for a first
+	/// code unit up to the end, so a call per window of start positions, 128
+	/// over 1 MiB, cost the square of the subject.
+	#[test]
+	fn an_interpreted_search_with_a_stop_runs_pcre2_once() {
+		let subject = "x".repeat(1 << 20);
+		let matcher = with_stop("needle", false);
+		MATCH_CALLS.set(0);
+		assert_eq!(matcher.find_at(subject.as_bytes(), 0).unwrap(), None);
+		assert_eq!(MATCH_CALLS.get(), 1, "pcre2_match calls over 1 MiB");
+	}
+
+	/// Without JIT, a search with a stop over 4 MiB takes about 4 times one
+	/// over 1 MiB (the fastest of five each). With a call per window it took
+	/// 12 times as long (31 ms against 384 ms).
+	#[test]
+	fn an_interpreted_search_with_a_stop_takes_time_in_proportion_to_its_subject() {
+		let matcher = with_stop("needle", false);
+		let took = |len: usize| {
+			let subject = "x".repeat(len);
+			(0..5)
+				.map(|_| {
+					let started = Instant::now();
+					assert_eq!(matcher.find_at(subject.as_bytes(), 0).unwrap(), None);
+					started.elapsed()
+				})
+				.min()
+				.unwrap()
+		};
+		let (small, large) = (took(1 << 20), took(4 << 20));
+		let ratio = large.as_secs_f64() / small.as_secs_f64();
+		eprintln!("1 MiB: {small:?}; 4 MiB: {large:?}; ratio {ratio:.1}");
+		assert!(
+			ratio < 8.0,
+			"4 MiB took {ratio:.1} times as long as 1 MiB ({small:?} against {large:?})"
+		);
+	}
+
+	/// The matches of the patterns of the tests above are the same with JIT
+	/// and without, with a stop and without, with UTF and UCP and without,
+	/// over a subject of several windows with CRLF, `é`, `٣` and invalid
+	/// UTF-8.
+	#[test]
+	fn matches_are_equal_with_and_without_jit_and_a_stop() {
+		let unit = "a bird flew ABC foo-42 ab..cd hit\r\n \r\nx éx\r\n٣ 7 ";
+		let mut subject = unit.repeat(3 * SEARCH_WINDOW / unit.len() + 1).into_bytes();
+		subject.extend_from_slice(b"\xff\xfe zzz hit");
+		let patterns = [
+			r"b.rd",
+			r"zzz",
+			r"abc",
+			r"(\w+)-(\d+)",
+			r"(?<=é)(?<letter>x)(?=\r?$)",
+			r"\s(?<=\s\s)[a-z]",
+			r"\n(?<=\s\s)[a-z]",
+			r"ab.*cd(*SKIP)(*FAIL)|hit",
+			r"\Ghit",
+			r".",
+			r"\d",
+		];
+		for pattern in patterns {
+			let mut matched = false;
+			for (crlf, ucp) in [(false, false), (false, true), (true, false), (true, true)] {
+				let all = |jit: bool, stop: bool| {
+					let matcher = RegexMatcherBuilder::new()
+						.ucp(ucp)
+						.multi_line(true)
+						.crlf(crlf)
+						.caseless(pattern == "abc")
+						.jit_if_available(jit)
+						.build(pattern)
+						.unwrap();
+					let matcher = if stop {
+						matcher.with_stop(|| false)
+					} else {
+						matcher
+					};
+					let mut found = Vec::new();
+					let mut at = 0;
+					while let Some(m) = matcher.find_at(&subject, at).unwrap() {
+						found.push((m.start(), m.end()));
+						at = m.end().max(m.start() + 1);
+						if at > subject.len() {
+							break;
+						}
+					}
+					found
+				};
+				let plain = all(false, false);
+				matched |= !plain.is_empty();
+				for (jit, stop) in [(false, true), (true, false), (true, true)] {
+					assert_eq!(
+						all(jit, stop),
+						plain,
+						"{pattern}: JIT {jit}, stop {stop}, CRLF {crlf}, UCP {ucp}"
+					);
+				}
+			}
+			assert!(matched || pattern == r"\Ghit", "{pattern}: no match in any mode");
+		}
+	}
+
+	/// Without JIT, a stop ends a search through its callouts: every start
+	/// of `[a-z]{64}[0-9]` over 16 MiB of `a` reads 64 bytes, seconds in
+	/// all, and the search ends soon after a stop 200 ms in.
+	#[test]
+	fn a_stop_ends_an_interpreted_search() {
+		let subject = "a".repeat(16 << 20);
+		let flag = Arc::new(AtomicBool::new(false));
+		let seen = Arc::clone(&flag);
+		let matcher = RegexMatcherBuilder::new()
+			.ucp(true)
+			.jit_if_available(false)
+			.build(r"[a-z]{64}[0-9]")
+			.unwrap()
+			.with_stop(move || seen.load(Ordering::Relaxed));
+		let stopper = std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_millis(200));
+			let at = Instant::now();
+			flag.store(true, Ordering::Relaxed);
+			at
+		});
+		let result = matcher.find_at(subject.as_bytes(), 0);
+		let ended = Instant::now();
+		let stopped = stopper.join().unwrap();
+		assert!(ended > stopped, "the search ended before the stop: {result:?}");
+		assert!(result.is_err(), "a stop ends a search with an error: {result:?}");
+		let after = ended - stopped;
+		eprintln!("from the stop to the end of the search: {after:?}");
+		assert!(after < Duration::from_secs(1), "the search ended {after:?} after the stop");
+	}
 
 	#[test]
 	fn matches_offsets() {
