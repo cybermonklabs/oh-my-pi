@@ -2992,7 +2992,7 @@ fn real_main(
 		let operands: Vec<_> = cli.files.iter().map(|name| (name, host.resolve(name))).collect();
 		let stdin = &mut host.stdin;
 		let files = operands.into_iter().filter_map(|(name, path)| {
-			batched.deliver_before_wait();
+			let _ = &batched;
 			// An operand is held whole, beside what the input holds when the
 			// stream reaches it (the slurp so far, a value that goes on into
 			// it): its load fails once both together pass the limit, and the
