@@ -88,6 +88,36 @@ pub struct ProcessOptions {
 	pub extras:   Option<ExtrasOrder>,
 }
 
+/// Test only (`test-support`): the variable in which a test gives obash
+/// the most one read keeps ([`TEST_INPUT_LIMIT`]), a byte count. obash reads
+/// it and takes it out of its environment before the shell starts, so its
+/// shell does not inherit it. A build without the feature (the product
+/// obash) neither reads it nor takes it out: there it is a variable like any
+/// other.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const INPUT_LIMIT_ENV: &str = "PI_SHELL_INPUT_LIMIT";
+
+/// Test only (`test-support`): the most one read keeps in the shell [`main`]
+/// runs, in place of [`EngineConfig::input_limit`]'s default (0 keeps it).
+/// A row that passes the limit then moves a few hundred KiB, not hundreds
+/// of MiB. It mirrors `session::TEST_INPUT_LIMIT` (`cfg(test)`) for obash.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub static TEST_INPUT_LIMIT: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
+
+/// The most one read keeps in the shell [`main`] runs:
+/// [`EngineConfig::input_limit`]'s default, or with `test-support`
+/// [`TEST_INPUT_LIMIT`] when a test set it.
+fn input_limit() -> usize {
+	#[cfg(feature = "test-support")]
+	if let limit @ 1.. = TEST_INPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
+		return limit;
+	}
+	EngineConfig::default().input_limit
+}
+
 /// What to run, and as whom.
 pub struct Input {
 	/// The script text (empty for [`Origin::Stdin`]: the engine reads it).
@@ -532,7 +562,7 @@ fn run(args: &ShellArgs, env: Vec<(BString, BString)>, input: Input, opts: Proce
 	if let Some(order) = opts.extras {
 		host.offer_extras(&env, order);
 	}
-	let cfg = EngineConfig::default();
+	let cfg = EngineConfig { input_limit: input_limit(), ..EngineConfig::default() };
 	let engine = Engine::new(cfg);
 	let mut store = MemStore::new();
 	let Input { source, origin, argv0, args: params } = input;

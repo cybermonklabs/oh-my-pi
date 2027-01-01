@@ -2929,14 +2929,20 @@ pub struct ScratchIo {
 	/// these counts instead of counting the input again. Not imaged: a
 	/// restored op counts its input once.
 	pub counts:    Option<InputCounts>,
+	/// The rest of a refused line being read and dropped
+	/// ([`super::probe::drain`]), with its hold on the stream. Boxed: few
+	/// ops have one.
+	pub drain:     Option<Box<DrainState>>,
 }
 
 /// What an input probe has counted in its input so far
 /// ([`ScratchIo::counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputCounts {
-	/// The delimiters (that no `\` escapes).
-	pub delims:     usize,
+	/// The delimiters (that no `\` escapes). They stop at [`Probe::Input`]
+	/// `lines`, a `u32`: as wide, they leave [`ScratchIo`] room for
+	/// [`ScratchIo::drain`] within its size guard.
+	pub delims:     u32,
 	/// The bytes kept that are no characters ([`Probe::Input`] `nchars`):
 	/// NULs it drops, each escaping `\`, and the escaped bytes that vanish.
 	pub uncounted:  usize,
@@ -2964,6 +2970,7 @@ impl ScratchIo {
 			child,
 			gave_turn,
 			counts,
+			drain,
 		} = self;
 		*redir = RedirProgress::default();
 		saved.clear();
@@ -2980,12 +2987,126 @@ impl ScratchIo {
 		*child = None;
 		*gave_turn = false;
 		*counts = None;
+		*drain = None;
 	}
 
 	/// The op's zsh I/O progress, created on first use.
 	pub fn zsh(&mut self) -> &mut ScratchZsh {
 		self.zsh.get_or_insert_with(Box::default)
 	}
+}
+
+/// A drain in progress ([`ScratchIo::drain`]): what ends it, and its hold
+/// on the stream ([`crate::bash::fd::DrainHold`]).
+pub struct DrainState {
+	/// Imaged: a restored op goes on dropping the line.
+	pub drain: Drain,
+	/// Not imaged: the restore takes it again before any vproc runs.
+	pub hold:  Option<crate::bash::fd::DrainHold>,
+}
+
+/// The rest of a line the shell refused for passing
+/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit),
+/// being read and dropped ([`super::probe::drain`]): what ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drain {
+	/// What ends the line.
+	pub end:       LineEnd,
+	/// A backslash that escapes `end` continues the line
+	/// ([`OnLimit::DrainContinued`]).
+	pub continued: bool,
+	/// The last byte dropped is a backslash that escapes the next byte.
+	pub escaped:   bool,
+	/// How many bytes of a multibyte `end` the last bytes dropped are, the
+	/// first of them not escaped: `end` read across two reads, or begun
+	/// before the limit, ends the line where its last byte comes.
+	pub matched:   u8,
+}
+
+impl Drain {
+	/// Drop `bytes`: the index just past the `end` that ends the line, when
+	/// it is among them (nothing after it is the line's). A byte equal to the
+	/// last of a multibyte `end` ends nothing alone.
+	pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+		let end = self.end.bytes();
+		for (i, &c) in bytes.iter().enumerate() {
+			let escaped = self.continued && self.escaped;
+			let next = usize::from(self.matched);
+			self.matched = if end.get(next) == Some(&c) && (next > 0 || !escaped) {
+				self.matched.saturating_add(1)
+			} else {
+				u8::from(end[0] == c && !escaped)
+			};
+			if usize::from(self.matched) >= end.len() {
+				return Some(i + 1);
+			}
+			self.escaped = self.continued && c == b'\\' && !escaped;
+		}
+		None
+	}
+}
+
+/// What ends a line a drain drops ([`Drain`], [`OnLimit::DrainTo`]): one
+/// byte, or the two to four bytes of one multibyte character (zsh's `read
+/// -d é`). Four bytes, those past the end NUL: no byte of a multibyte
+/// character is NUL, so the end is the first NUL past the first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineEnd([u8; 4]);
+
+impl LineEnd {
+	/// The line ends at byte `b`.
+	pub const fn byte(b: u8) -> Self {
+		Self([b, 0, 0, 0])
+	}
+
+	/// The line ends at the character `bytes`: one byte, or two to four of
+	/// which none is NUL. `None` for anything else.
+	pub fn char(bytes: &[u8]) -> Option<Self> {
+		match *bytes {
+			[b] => Some(Self::byte(b)),
+			_ if (2..=4).contains(&bytes.len()) && !bytes.contains(&0) => {
+				let mut all = [0; 4];
+				all[..bytes.len()].copy_from_slice(bytes);
+				Some(Self(all))
+			},
+			_ => None,
+		}
+	}
+
+	/// The bytes that end the line.
+	pub fn bytes(&self) -> &[u8] {
+		let len = 1 + self.0[1..].iter().take_while(|&&b| b != 0).count();
+		&self.0[..len]
+	}
+}
+
+/// What a [`Probe::Input`] does with the rest of a line that passed
+/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnLimit {
+	/// Read the rest of the line up to its delimiter and drop it, then answer
+	/// the refusal: the next reader of the input, in the shell or not, starts
+	/// at the next line, where it would start had the shell read the line.
+	#[default]
+	Drain,
+	/// As `Drain`, and a backslash that escapes the delimiter continues the
+	/// line (bash's and zsh's `read` without `-r`): the continuation lines are
+	/// the refused line's too.
+	DrainContinued,
+	/// As `Drain`, the line ending at this end rather than at the read's
+	/// delimiter: a read with no delimiter of its own (to the end of the
+	/// input, as `mapfile` without a count reads), or one whose delimiter is
+	/// the last byte of a multibyte character (zsh's `read -d é`), which ends
+	/// the line only whole.
+	DrainTo(LineEnd),
+	/// Leave the rest where it is and refuse at once: the shell's own script
+	/// and prompt readers, whose refusal ends their input; their end does not
+	/// wait on a line that may never end. The stream is cut inside the line
+	/// ([`crate::bash::fd::DrainHold::cut`]).
+	Leave,
+	/// As `DrainTo`, and a backslash that escapes the end continues the line
+	/// (zsh's `read -d é` without `-r`).
+	DrainContinuedTo(LineEnd),
 }
 
 /// The I/O progress only zsh code keeps ([`ScratchIo::zsh`]).
@@ -3130,7 +3251,9 @@ pub enum Probe {
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
 	/// ([`super::jobctl::open_key_terminal`]). Input past
 	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
-	/// bytes answers `Bytes(Err(_))`.
+	/// bytes answers `Bytes(Err(_))`, as `on_limit` says: after the rest of
+	/// the refused line is read and dropped ([`super::probe::drain`]), or at
+	/// once ([`OnLimit::Leave`]).
 	Input {
 		fd:          i32,
 		delim:       Option<u8>,
@@ -3141,6 +3264,7 @@ pub enum Probe {
 		squeeze_nul: bool,
 		escapes:     Option<u8>,
 		span_parts:  bool,
+		on_limit:    OnLimit,
 	},
 	/// Whether fd has input available, without reading it (`read -t 0`).
 	Ready { fd: i32 },
