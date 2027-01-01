@@ -115,6 +115,8 @@ describe("IRC", () => {
 	}
 
 	const send = (from: string, to: string, body: string) => bus.send({ from, to, body });
+	/** The address of the agent that holds `id` now: a delivery binds a message to it, so it reads as that agent. */
+	const readerOf = (id: string) => registry.get(id)?.address;
 
 	describe("IrcBus", () => {
 		it("send delivers to a live recipient and reports the session outcome", async () => {
@@ -131,7 +133,7 @@ describe("IRC", () => {
 			expect(sub.delivered.map(msg => msg.body)).toEqual(["ping", "ping again"]);
 			expect(sub.delivered[0]?.from).toBe("0-Main");
 			expect(sub.delivered[0]?.id).toBeTruthy();
-			expect(bus.take("0-Sub")).toBeUndefined();
+			expect(bus.take("0-Sub", undefined, readerOf("0-Sub"))).toBeUndefined();
 		});
 
 		it("relays only subagent-to-subagent traffic to the main UI", async () => {
@@ -186,7 +188,7 @@ describe("IRC", () => {
 			sub.setError(new Error("boom"));
 			const receipt = await send("0-Main", "0-Sub", "ping");
 			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom" });
-			expect((await bus.wait("0-Sub", {}, 5))?.body).toBe("ping");
+			expect((await bus.wait("0-Sub", {}, 5, undefined, { reader: readerOf("0-Sub") }))?.body).toBe("ping");
 		});
 
 		it("send revives a parked recipient through the lifecycle manager", async () => {
@@ -287,7 +289,7 @@ describe("IRC", () => {
 					await Promise.resolve();
 					expect(delivered).toBe(false);
 					expect(revive).not.toHaveBeenCalled();
-					expect(bus.take(id)).toBeUndefined();
+					expect(bus.take(id, undefined, readerOf(id))).toBeUndefined();
 				}
 			} finally {
 				dispose.resolve();
@@ -303,19 +305,19 @@ describe("IRC", () => {
 			expect(disposeLive).toHaveBeenCalledTimes(afterDetach ? 1 : 0);
 			expect(revive).toHaveBeenCalledTimes(afterDetach ? 1 : 0);
 			expect(registry.get(id)?.session).toBe(recipient.session);
-			expect(bus.take(id)).toBeUndefined();
+			expect(bus.take(id, undefined, readerOf(id))).toBeUndefined();
 		});
 
 		it("wait intercepts only matching sends, without leaving an inbox copy", async () => {
 			const main = registerFake("0-Main", "main");
 			registerFake("0-A");
 			registerFake("0-B");
-			const waiting = bus.wait("0-Main", { from: "0-B" }, 1_000);
+			const waiting = bus.wait("0-Main", { from: "0-B" }, 1_000, undefined, { reader: readerOf("0-Main") });
 			await send("0-A", "0-Main", "for the session");
 			expect(await send("0-B", "0-Main", "for the waiter")).toMatchObject({ outcome: "injected" });
 			expect(await waiting).toMatchObject({ from: "0-B", body: "for the waiter" });
 			expect(main.delivered.map(msg => msg.body)).toEqual(["for the session"]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("wait drains an already-pending mailbox message first", async () => {
@@ -327,9 +329,9 @@ describe("IRC", () => {
 			expect(receipt.outcome).toBe("failed");
 
 			// Resolves from the mailbox synchronously; the timeout never fires.
-			const msg = await bus.wait("0-Main", { from: "0-Sub" }, 5);
+			const msg = await bus.wait("0-Main", { from: "0-Sub" }, 5, undefined, { reader: readerOf("0-Main") });
 			expect(msg?.body).toBe("earlier");
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("wait does not leak the waiter after timeout or abort", async () => {
@@ -337,28 +339,28 @@ describe("IRC", () => {
 			registerFake("0-Sub");
 
 			// Timed-out waiter is removed: a later send goes to normal delivery.
-			expect(await bus.wait("0-Main", {}, 5)).toBeNull();
+			expect(await bus.wait("0-Main", {}, 5, undefined, { reader: readerOf("0-Main") })).toBeNull();
 			const afterTimeout = await send("0-Sub", "0-Main", "after timeout");
 			expect(afterTimeout.outcome).toBe("injected");
 			expect(main.delivered.map(msg => msg.body)).toEqual(["after timeout"]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 
 			// Aborted waiter is removed too: the dead waiter never consumes mail.
 			const controller = new AbortController();
-			const waiting = bus.wait("0-Main", {}, 1000, controller.signal);
+			const waiting = bus.wait("0-Main", {}, 1000, controller.signal, { reader: readerOf("0-Main") });
 			controller.abort(new Error("cancelled"));
 			await expect(waiting).rejects.toThrow("cancelled");
 			await send("0-Sub", "0-Main", "after abort");
 			expect(main.delivered.map(msg => msg.body)).toEqual(["after timeout", "after abort"]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("resolves waiters in FIFO order", async () => {
 			const main = registerFake("0-Main", "main");
 			registerFake("0-Sub");
 
-			const first = bus.wait("0-Main", {}, 1000);
-			const second = bus.wait("0-Main", {}, 1000);
+			const first = bus.wait("0-Main", {}, 1000, undefined, { reader: readerOf("0-Main") });
+			const second = bus.wait("0-Main", {}, 1000, undefined, { reader: readerOf("0-Main") });
 			await send("0-Sub", "0-Main", "one");
 			await send("0-Sub", "0-Main", "two");
 
@@ -366,7 +368,7 @@ describe("IRC", () => {
 			expect((await second)?.body).toBe("two");
 			// Both messages were consumed by waiters, none reached the session.
 			expect(main.delivered).toEqual([]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("mailbox drops the oldest message beyond the 100-message cap", async () => {
@@ -378,10 +380,10 @@ describe("IRC", () => {
 				await send("0-Sub", "0-Main", `msg-${i}`);
 			}
 
-			expect(bus.take("0-Main")?.body).toBe("msg-1");
-			for (let i = 2; i < 100; i++) bus.take("0-Main");
-			expect(bus.take("0-Main")?.body).toBe("msg-100");
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))?.body).toBe("msg-1");
+			for (let i = 2; i < 100; i++) bus.take("0-Main", undefined, readerOf("0-Main"));
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))?.body).toBe("msg-100");
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("send surfaces the reviver's error message when revival fails", async () => {
@@ -396,7 +398,7 @@ describe("IRC", () => {
 			const receipt = await send("0-Main", "0-Parked", "wake up");
 			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
-			expect(bus.take("0-Parked")).toBeUndefined();
+			expect(bus.take("0-Parked", undefined, readerOf("0-Parked"))).toBeUndefined();
 		});
 	});
 
@@ -409,13 +411,15 @@ describe("IRC", () => {
 		 */
 		function registerIdleSubagent(
 			id: string,
-			opts: { parentId?: string; yields?: boolean; jobManager?: AsyncJobManager } = {},
+			/** `hold`: a delivery's wake turn waits for `runHeld()`. */
+			opts: { parentId?: string; yields?: boolean; jobManager?: AsyncJobManager; hold?: boolean } = {},
 		) {
 			let observer: IrcWakeObserver | undefined;
 			const listeners: ((event: AgentSessionEvent) => void)[] = [];
 			const turns: Promise<void>[] = [];
 			const relays: Promise<void>[] = [];
-			const wake = (records: AgentMessage[]): void => {
+			const held: AgentMessage[][] = [];
+			const run = (records: AgentMessage[]): void => {
 				const finish = observer?.(records);
 				if (opts.yields) {
 					const event = {
@@ -431,6 +435,10 @@ describe("IRC", () => {
 					for (const listener of listeners) listener(event);
 				}
 				turns.push(Promise.resolve(finish?.()));
+			};
+			const wake = (records: AgentMessage[]): void => {
+				if (opts.hold) held.push(records);
+				else run(records);
 			};
 			const bridge = new IrcBridge({
 				isDisposed: () => false,
@@ -467,6 +475,9 @@ describe("IRC", () => {
 			attachIrcWakeTurnMonitor(session, { id, agent: wakeAgent });
 			return {
 				wake,
+				runHeld: () => {
+					for (const records of held.splice(0)) run(records);
+				},
 				settled: async () => {
 					await Promise.all(turns);
 					await Promise.all(relays);
@@ -542,6 +553,29 @@ describe("IRC", () => {
 			peer.wake([incoming("p-1", "0-C", { progress: true })]);
 			await peer.settled();
 			expect(sender.delivered).toEqual([]);
+		});
+
+		it("answers a turn a bus message woke to the sender of that message, by the address the bus gave it, not to another agent that took its id since", async () => {
+			const asker = registerFake("0-C", "sub", "idle");
+			const peer = registerIdleSubagent("0-A", { hold: true });
+			const turn = async () => {
+				// A turn that starts in the millisecond of the last answer counts that answer as already sent in it.
+				await Bun.sleep(2);
+				peer.runHeld();
+				await peer.settled();
+			};
+			// The sender holds its id when each turn ends: each answer reaches it.
+			await bus.send({ from: "0-C", to: "0-A", body: "status?" });
+			await turn();
+			await bus.send({ from: "0-C", to: "0-A", body: "status again?" });
+			await turn();
+			expect(asker.delivered.map(msg => msg.body)).toEqual(["Not for me.", "Not for me."]);
+
+			await bus.send({ from: "0-C", to: "0-A", body: "and now?" });
+			registry.unregister("0-C");
+			const other = registerFake("0-C", "sub", "idle");
+			await turn();
+			expect({ asker: asker.delivered.length, other: other.delivered }).toEqual({ asker: 2, other: [] });
 		});
 	});
 

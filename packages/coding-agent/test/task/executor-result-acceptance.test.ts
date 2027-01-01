@@ -40,6 +40,11 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
 const AGENT_ID = "accepted-result";
+
+/** The address of the agent that holds `id` now: a delivery binds a message to it, so a wait reads as that agent. */
+function readerOf(id: string): number | undefined {
+	return AgentRegistry.global().get(id)?.address;
+}
 const ACCEPTED = '{"report":"accepted verdict"}';
 /** The output schema a structured (yield-returning) agent such as a workpool worker carries; ACCEPTED satisfies it. */
 const REPORT_SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
@@ -600,7 +605,9 @@ describe("runSubprocess result acceptance", () => {
 
 			const finish = observer([ircRecord("Parent", "report your findings")]);
 			if (alreadyMessaged) {
-				const reply = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000);
+				const reply = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+					reader: readerOf("Parent"),
+				});
 				const receipt = await IrcBus.global().send({ from: AGENT_ID, to: "Parent", body: "Found the cause." });
 				expect(receipt.outcome).not.toBe("failed");
 				expect((await reply)?.body).toBe("Found the cause.");
@@ -654,7 +661,9 @@ describe("runSubprocess result acceptance", () => {
 		});
 		const harness = createHarness();
 		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
-		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000);
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("Parent"),
+		});
 		harness.emitReadResult();
 		harness.emitAgentEnd();
 		await finish?.(undefined);
@@ -679,7 +688,7 @@ describe("runSubprocess result acceptance", () => {
 			resultText: "mask path fixed too",
 		});
 		// The job carries the answer; a relay message would deliver it twice.
-		expect(IrcBus.global().take("Parent")).toBeUndefined();
+		expect(IrcBus.global().take("Parent", undefined, readerOf("Parent"))).toBeUndefined();
 	});
 
 	it.each(["Parent", "OtherAgent"])(
@@ -699,7 +708,11 @@ describe("runSubprocess result acceptance", () => {
 			const observer = idleChild(harness, artifactsDir, { outputSchema: REPORT_SCHEMA, eventBus });
 			await writeAccepted(artifactsDir);
 			const relay =
-				waker === "OtherAgent" ? IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000) : undefined;
+				waker === "OtherAgent"
+					? IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000, undefined, {
+							reader: readerOf("OtherAgent"),
+						})
+					: undefined;
 
 			const finish = observer([ircRecord(waker, "which finding matters most?")]);
 			// A conversational answer: nothing asked this undriven turn for a new structured result.
@@ -772,7 +785,9 @@ describe("runSubprocess result acceptance", () => {
 			status: "running",
 		});
 		const finish = idleChild(harness)([ircRecord("OtherAgent", "is line 42 fine?")]);
-		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000, undefined, {
+			reader: readerOf("OtherAgent"),
+		});
 		turn(harness);
 		harness.emitAgentEnd();
 		await finish?.(undefined);

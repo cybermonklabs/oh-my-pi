@@ -7,13 +7,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import {
-	ensurePersistedAgentsNamed,
-	ensurePersistedRoster,
-	shadowedMessage,
-} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import { ensurePersistedAgentsNamed, ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -255,6 +256,123 @@ async function send(
 	});
 	const result = await new WriteTool(session).execute("send", { path: `agent://${to}`, content: "hi" });
 	return { text: result.content[0], woken };
+}
+
+/** Part of the refusal of a message whose name another session's agent holds. */
+const HELD_BY_ANOTHER = "cannot take messages while that agent holds the id";
+
+/** `id` as a message names it through `route`: an `agent://` URL writes the slash of a qualified id as %2F. */
+function qualified(id: string, route: Route): string {
+	return route === "agent://" ? encodeURIComponent(id) : id;
+}
+
+/** A live session that records who sent each message it gets, as `<name>:<sender>`. */
+function recording(received: string[], name: string): AgentSession {
+	return {
+		deliverIrcMessage: async (message: { from?: string }) => {
+			received.push(`${name}:${message.from}`);
+			return "injected";
+		},
+	} as unknown as AgentSession;
+}
+
+/** `store`, whose batched head reads that include `file` wait, once they reach it, until `held` resolves. */
+function holdingHeadsOf(store: SessionStorage, file: string) {
+	const held = Promise.withResolvers<void>();
+	const reached = Promise.withResolvers<void>();
+	const storage = new Proxy(store, {
+		get(target, property) {
+			if (property === "readStoredHeads") {
+				return async (paths: readonly string[], prefixBytes: number) => {
+					if (paths.includes(file)) {
+						reached.resolve();
+						await held.promise;
+					}
+					return target.readStoredHeads!(paths, prefixBytes);
+				};
+			}
+			const value: unknown = Reflect.get(target, property, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { storage, held, reached };
+}
+
+/** What a revive delivered: the sender, and the transcript and task the parked ref held when the revive began. */
+interface Delivered {
+	from?: string;
+	file: string | null;
+	task?: string;
+}
+
+/** How a test message is sent: an `agent://` write, or `executeSend` alone, the send that write ends in. */
+type Route = "agent://" | "executeSend";
+
+/**
+ * Two main sessions in this process's global registry: `Main` on `here`, `Other` on `there`, each in its store. A
+ * revive records each message it delivers. `sendAs` sends from a registered agent with its transcript, through
+ * `route`, and gives the result's text or the error a refusal threw.
+ */
+function twoSessions(here: { tree: Tree; store: SessionStorage }, there: { tree: Tree; store: SessionStorage }) {
+	const registry = AgentRegistry.global();
+	const live = { deliverIrcMessage: async () => "injected" } as unknown as AgentSession;
+	for (const [id, side] of [
+		["Main", here],
+		["Other", there],
+	] as const) {
+		registry.register({
+			id,
+			displayName: id,
+			kind: "main",
+			sessionFile: side.tree.root,
+			sessionStorage: side.store,
+			session: live,
+		});
+	}
+	const delivered: Delivered[] = [];
+	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+		async ref => {
+			// A revive attaches the session to the ref: keep what it held before.
+			const { sessionFile: file, activity: task } = ref;
+			// The revived session reads its transcript through the store that holds it.
+			const storage = agentTranscriptStorage(ref);
+			return async () =>
+				({
+					sessionManager: { getStorage: () => storage },
+					deliverIrcMessage: async (message: { from?: string }) => {
+						delivered.push({ from: message.from, file, task });
+						return "woken";
+					},
+					dispose: async () => {},
+				}) as unknown as AgentSession;
+		},
+		() => 0,
+	);
+	const sendAs = async (from: { id: string; file: string }, to: string, route: Route = "agent://") => {
+		try {
+			const result =
+				route === "agent://"
+					? await new WriteTool(
+							toolSession("/tmp", {
+								getSessionSpawns: () => "*",
+								getAgentId: () => from.id,
+								agentRegistry: registry,
+								getSessionFile: () => from.file,
+							}),
+						).execute("send", { path: `agent://${to}`, content: "hi" })
+					: await executeSend({ registry, senderId: from.id, sessionFileHint: from.file }, { to, message: "hi" });
+			return JSON.stringify(result.content[0]);
+		} catch (error) {
+			return (error as Error).message;
+		}
+	};
+	return {
+		registry,
+		delivered,
+		sendAs,
+		main: { id: "Main", file: here.tree.root },
+		other: { id: "Other", file: there.tree.root },
+	};
 }
 
 beforeEach(() => {
@@ -704,105 +822,6 @@ describe("a lookup of the agents a message names", () => {
 			120_000,
 		);
 
-		for (const route of ["agent://", "irc"] as const) {
-			it.skipIf(!url)(
-				`refuses a message whose name another session's tree took while this tree's lookup read, through ${route}, on ${adapter}`,
-				async () => {
-					await using db = await openLeaseDb(adapter, url!);
-					const seeder = await db.open({ claims: false });
-					const here = await seedTree(seeder, db, "here", 2);
-					const there = await seedTree(seeder, db, "there", 2);
-					for (const tree of [here, there]) {
-						await seeder.writeText(tree.file("Shared"), subagentTranscript("Shared", PROMPT));
-					}
-					await seeder.drain();
-					const store = await db.open({ claims: false, load: false });
-					// This tree's lookup is held after it lists its transcripts, until the other tree's message is done.
-					const held = Promise.withResolvers<void>();
-					const reached = Promise.withResolvers<void>();
-					const holdsHere = new Proxy(store, {
-						get(target, property) {
-							if (property === "readStoredHeads") {
-								return async (paths: readonly string[], prefixBytes: number) => {
-									if (paths.includes(here.file("Shared"))) {
-										reached.resolve();
-										await held.promise;
-									}
-									return target.readStoredHeads(paths, prefixBytes);
-								};
-							}
-							const value: unknown = Reflect.get(target, property, target);
-							return typeof value === "function" ? value.bind(target) : value;
-						},
-					});
-					const registry = AgentRegistry.global();
-					const live = { deliverIrcMessage: async () => "injected" } as unknown as AgentSession;
-					for (const [id, tree] of [
-						["Main", here],
-						["Other", there],
-					] as const) {
-						registry.register({
-							id,
-							displayName: id,
-							kind: "main",
-							sessionFile: tree.root,
-							sessionStorage: holdsHere,
-							session: live,
-						});
-					}
-					const delivered: string[] = [];
-					AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-						async ref => async () =>
-							({
-								deliverIrcMessage: async (message: { from?: string }) => {
-									delivered.push(`${message.from} -> ${ref.sessionFile}`);
-									return "woken";
-								},
-								dispose: async () => {},
-							}) as unknown as AgentSession,
-						() => 0,
-					);
-					const fromOther = toolSession("/tmp", {
-						getSessionSpawns: () => "*",
-						getAgentId: () => "Other",
-						agentRegistry: registry,
-						getSessionFile: () => there.root,
-					});
-					const fromMain = toolSession("/tmp", {
-						getSessionSpawns: () => "*",
-						getAgentId: () => "Main",
-						agentRegistry: registry,
-						getSessionFile: () => here.root,
-					});
-					const sendFromMain = async (): Promise<string> => {
-						try {
-							const result =
-								route === "agent://"
-									? await new WriteTool(fromMain).execute("send", { path: "agent://Shared", content: "hi" })
-									: await executeSend(
-											{ registry, senderId: "Main", sessionFileHint: here.root },
-											{ to: "Shared", message: "hi" },
-										);
-							return JSON.stringify(result.content[0]);
-						} catch (error) {
-							return (error as Error).message;
-						}
-					};
-					const mainSend = sendFromMain();
-					try {
-						await reached.promise;
-						await new WriteTool(fromOther).execute("send", { path: "agent://Shared", content: "hi" });
-					} finally {
-						held.resolve();
-					}
-
-					expect(await mainSend).toContain(shadowedMessage("Shared"));
-					expect(delivered).toEqual([`Other -> ${there.file("Shared")}`]);
-				},
-				120_000,
-			);
-		}
-
 		it.skipIf(!url)(
 			`does not wait for a whole-tree scan in flight, on ${adapter}`,
 			async () => {
@@ -868,6 +887,639 @@ describe("a lookup of the agents a message names", () => {
 				expect(text).toMatchObject({ text: "Queued for Agent0000 (was parked; revived)." });
 				expect(woken).toEqual([`Agent0000:${tree.file("Agent0000")}`]);
 				expect([...statements.read].sort()).toEqual([tree.root, tree.file("Agent0000")].sort());
+			},
+			120_000,
+		);
+	}
+});
+
+describe("a message whose name an agent of another session in this process also has", () => {
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		for (const route of ["agent://", "executeSend"] as const) {
+			for (const other of ["another root", "the same keys in another store"] as const) {
+				it.skipIf(!url)(
+					`is refused when another session's agent took the name while this tree's lookup read, with ${other}, through ${route}, on ${adapter}`,
+					async () => {
+						await using db = await openLeaseDb(adapter, url!);
+						await using otherDb = await openLeaseDb(adapter, url!);
+						const seeder = await db.open({ claims: false });
+						const here = await seedTree(seeder, db, "here", 2);
+						await seeder.writeText(here.file("Shared"), subagentTranscript("Shared", PROMPT));
+						await seeder.drain();
+						// This tree's lookup is held after it lists its transcripts, until the other session's message is done.
+						const hold = holdingHeadsOf(await db.open({ claims: false, load: false }), here.file("Shared"));
+						// The other tree: another root in this store, or this tree's very keys in another database. Its
+						// `Shared` has another task, which tells its agent from this tree's.
+						const otherTask = "the other tree's task";
+						let there: Tree;
+						let otherStore: SessionStorage;
+						if (other === "another root") {
+							there = await seedTree(seeder, db, "there", 2);
+							await seeder.writeText(there.file("Shared"), subagentTranscript("Shared", PROMPT, otherTask));
+							await seeder.drain();
+							otherStore = hold.storage;
+						} else {
+							const otherSeeder = await otherDb.open({ claims: false });
+							there = await seedTree(otherSeeder, db, "here", 2);
+							await otherSeeder.writeText(there.file("Shared"), subagentTranscript("Shared", PROMPT, otherTask));
+							await otherSeeder.drain();
+							otherStore = await otherDb.open({ claims: false, load: false });
+						}
+						const {
+							delivered,
+							sendAs,
+							main,
+							other: otherMain,
+						} = twoSessions({ tree: here, store: hold.storage }, { tree: there, store: otherStore });
+						const mainSend = sendAs(main, "Shared", route);
+						try {
+							await hold.reached.promise;
+							await sendAs(otherMain, "Shared");
+						} finally {
+							hold.held.resolve();
+						}
+
+						expect(await mainSend).toContain(HELD_BY_ANOTHER);
+						expect(delivered).toEqual([{ from: "Other", file: there.file("Shared"), task: otherTask }]);
+					},
+					120_000,
+				);
+			}
+
+			it.skipIf(!url)(
+				`reaches this tree's agent whose name differs only in case from another session's agent, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("shared"), subagentTranscript("shared", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					const otherTask = "the other tree's task";
+					await seeder.writeText(there.file("Shared"), subagentTranscript("Shared", PROMPT, otherTask));
+					await seeder.drain();
+					const hold = holdingHeadsOf(await db.open({ claims: false, load: false }), here.file("shared"));
+					const { delivered, sendAs, main, other } = twoSessions(
+						{ tree: here, store: hold.storage },
+						{ tree: there, store: hold.storage },
+					);
+					const mainSend = sendAs(main, "Shared", route);
+					try {
+						await hold.reached.promise;
+						await sendAs(other, "Shared");
+					} finally {
+						hold.held.resolve();
+					}
+
+					expect(await mainSend).toContain("Queued for shared (was parked; revived).");
+					expect(delivered).toEqual([
+						{ from: "Other", file: there.file("Shared"), task: otherTask },
+						{ from: "Main", file: here.file("shared"), task: "task of shared" },
+					]);
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`reaches this tree's own agent that another handle to the same store registered while the lookup read, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("Shared"), subagentTranscript("Shared", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.drain();
+					const hold = holdingHeadsOf(await db.open({ claims: false, load: false }), here.file("Shared"));
+					const secondHandle = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs, main } = twoSessions(
+						{ tree: here, store: hold.storage },
+						{ tree: there, store: hold.storage },
+					);
+					const received: Array<string | undefined> = [];
+					const mainSend = sendAs(main, "Shared", route);
+					try {
+						await hold.reached.promise;
+						// This tree's Shared starts running through another handle to the same database and table.
+						registry.register({
+							id: "Shared",
+							displayName: "Shared",
+							kind: "sub",
+							parentId: "Main",
+							status: "running",
+							sessionFile: here.file("Shared"),
+							sessionStorage: secondHandle,
+							session: {
+								deliverIrcMessage: async (message: { from?: string }) => {
+									received.push(message.from);
+									return "injected";
+								},
+							} as unknown as AgentSession,
+						});
+					} finally {
+						hold.held.resolve();
+					}
+
+					expect(await mainSend).toContain("Delivered to Shared.");
+					expect({ received, delivered }).toEqual({ received: ["Main"], delivered: [] });
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`is refused when another session's killed agent holds the name, and leaves that agent to its own session, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("Shared"), subagentTranscript("Shared", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.writeText(
+						there.file("Shared"),
+						subagentTranscript("Shared", PROMPT, "the other tree's task"),
+					);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs, main, other } = twoSessions(
+						{ tree: here, store },
+						{ tree: there, store },
+					);
+					registry.register({
+						id: "Shared",
+						displayName: "Shared",
+						kind: "sub",
+						parentId: "Other",
+						status: "aborted",
+						sessionFile: there.file("Shared"),
+						sessionStorage: store,
+						session: null,
+					});
+
+					expect(await sendAs(main, "Shared", route)).toContain(HELD_BY_ANOTHER);
+					expect({ delivered, status: registry.get("Shared")?.status }).toEqual({
+						delivered: [],
+						status: "aborted",
+					});
+					// Its own session's message revives it from its transcript: a new generation of the same agent.
+					expect(await sendAs(other, "Shared", route)).toContain("Queued for Shared (was parked; revived).");
+					expect(delivered).toEqual([{ from: "Other", file: there.file("Shared") }]);
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`is refused when this tree's lookup fails, not taken by another session's agent of the name, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("Shared"), subagentTranscript("Shared", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					const otherTask = "the other tree's task";
+					await seeder.writeText(there.file("Shared"), subagentTranscript("Shared", PROMPT, otherTask));
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					// The first load of this tree's keys fails, as a store that drops its connection does.
+					let failures = 1;
+					const failing = new Proxy(store, {
+						get(target, property) {
+							if (property === "load") {
+								return async (scope: Parameters<NonNullable<SessionStorage["load"]>>[0]) => {
+									if (failures-- > 0) throw new Error("connection reset");
+									return target.load(scope);
+								};
+							}
+							const value: unknown = Reflect.get(target, property, target);
+							return typeof value === "function" ? value.bind(target) : value;
+						},
+					});
+					const { registry, delivered, sendAs, main } = twoSessions(
+						{ tree: here, store: failing },
+						{ tree: there, store },
+					);
+					registry.register({
+						id: "Shared",
+						displayName: "Shared",
+						kind: "sub",
+						parentId: "Other",
+						status: "parked",
+						sessionFile: there.file("Shared"),
+						sessionStorage: store,
+						session: null,
+						activity: otherTask,
+					});
+
+					expect(await sendAs(main, "Shared", route)).toContain(
+						"Could not read this session's agents to find Shared",
+					);
+					expect({ failures, delivered }).toEqual({ failures: 0, delivered: [] });
+					// The next message reads the tree, and its own Shared takes the name from the other tree's parked one.
+					expect(await sendAs(main, "Shared", route)).toContain("Queued for Shared (was parked; revived).");
+					expect(delivered).toEqual([{ from: "Main", file: here.file("Shared"), task: "task of Shared" }]);
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`to \`parent\` reaches the sender's parent, not another session's agent named \`parent\`, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					// `Child` is nested under `Agent0000`.
+					const here = await seedTree(seeder, db, "here", 2);
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.writeText(
+						`${there.root.slice(0, -".jsonl".length)}/parent.jsonl`,
+						subagentTranscript("parent", PROMPT),
+					);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs } = twoSessions({ tree: here, store }, { tree: there, store });
+					const received: Array<string | undefined> = [];
+					registry.register({
+						id: "parent",
+						displayName: "parent",
+						kind: "sub",
+						parentId: "Other",
+						status: "running",
+						sessionFile: `${there.root.slice(0, -".jsonl".length)}/parent.jsonl`,
+						sessionStorage: store,
+						session: {
+							deliverIrcMessage: async (message: { from?: string }) => {
+								received.push(message.from);
+								return "injected";
+							},
+						} as unknown as AgentSession,
+					});
+					registry.register({
+						id: "Child",
+						displayName: "Child",
+						kind: "sub",
+						parentId: "Agent0000",
+						status: "running",
+						sessionFile: here.file("Child"),
+						sessionStorage: store,
+						session: { deliverIrcMessage: async () => "injected" } as unknown as AgentSession,
+					});
+
+					expect(await sendAs({ id: "Child", file: here.file("Child") }, "parent", route)).toContain(
+						"Queued for Agent0000 (was parked; revived).",
+					);
+					expect({ received, delivered }).toEqual({
+						received: [],
+						delivered: [{ from: "Child", file: here.file("Agent0000"), task: "task of Agent0000" }],
+					});
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`to \`parent\` reaches this tree's parked agent named \`parent\` before the sender's live parent, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					// `Child` is nested under `Agent0000`.
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("parent"), subagentTranscript("parent", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs } = twoSessions({ tree: here, store }, { tree: there, store });
+					const received: string[] = [];
+					for (const [id, parentId] of [
+						["Agent0000", "Main"],
+						["Child", "Agent0000"],
+					] as const) {
+						registry.register({
+							id,
+							displayName: id,
+							kind: "sub",
+							parentId,
+							status: "running",
+							sessionFile: here.file(id),
+							sessionStorage: store,
+							session: recording(received, id),
+						});
+					}
+
+					expect(await sendAs({ id: "Child", file: here.file("Child") }, "parent", route)).toContain(
+						"Queued for parent (was parked; revived).",
+					);
+					expect({ received, delivered }).toEqual({
+						received: [],
+						delivered: [{ from: "Child", file: here.file("parent"), task: "task of parent" }],
+					});
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`reaches this tree's agent once a transcript written above the caller's root makes it the tree's, not another session's agent of the name, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const outer = db.dir.join("Outer.jsonl");
+					const inner: Tree = {
+						root: db.dir.join("Outer", "Inner.jsonl"),
+						file: name => db.dir.join("Outer", "Inner", `${name}.jsonl`),
+					};
+					await seeder.writeText(inner.root, lines([{ type: "session", version: 3, id: "inner", timestamp: TS }]));
+					await seeder.writeText(inner.file("Sender"), subagentTranscript("Sender", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs } = twoSessions({ tree: inner, store }, { tree: there, store });
+					const received: string[] = [];
+					const sender = { id: "Sender", file: inner.file("Sender") };
+					registry.register({
+						id: "Sender",
+						displayName: "Sender",
+						kind: "sub",
+						parentId: "Main",
+						status: "running",
+						sessionFile: sender.file,
+						sessionStorage: store,
+						session: recording(received, "Sender"),
+					});
+					registry.register({
+						id: "Work",
+						displayName: "Work",
+						kind: "sub",
+						parentId: "Other",
+						status: "running",
+						sessionFile: there.file("Work"),
+						sessionStorage: store,
+						session: recording(received, "Work"),
+					});
+					// This store reads then that no transcript is above the caller's root.
+					expect(await sendAs(sender, "Main", route)).toContain("Delivered to Main.");
+					// Another process writes a session above it, with a `work` of its own.
+					await seeder.writeText(outer, lines([{ type: "session", version: 3, id: "outer", timestamp: TS }]));
+					await seeder.writeText(db.dir.join("Outer", "work.jsonl"), subagentTranscript("work", PROMPT));
+					await seeder.drain();
+
+					expect(await sendAs(sender, "Work", route)).toContain("Queued for work (was parked; revived).");
+					expect({ received, delivered }).toEqual({
+						received: [],
+						delivered: [{ from: "Sender", file: db.dir.join("Outer", "work.jsonl"), task: "task of work" }],
+					});
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`is refused when only another session's agent has the name, and reaches an agent no transcript places, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.writeText(there.file("Solo"), subagentTranscript("Solo", PROMPT));
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs, main } = twoSessions({ tree: here, store }, { tree: there, store });
+					const received: string[] = [];
+					registry.register({
+						id: "Solo",
+						displayName: "Solo",
+						kind: "sub",
+						parentId: "Other",
+						status: "running",
+						sessionFile: there.file("Solo"),
+						sessionStorage: store,
+						session: recording(received, "Solo"),
+					});
+					registry.register({
+						id: "Loose",
+						displayName: "Loose",
+						kind: "sub",
+						status: "running",
+						session: recording(received, "Loose"),
+					});
+
+					expect(await sendAs(main, "Solo", route)).toContain(
+						`Solo is an agent of another session in this process (child of Other, transcript ${there.file("Solo")}); this session has no agent named Solo.`,
+					);
+					expect(await sendAs(main, "Nobody", route)).toContain("No agent of this session is named Nobody");
+					expect(await sendAs(main, "Loose", route)).toContain("Delivered to Loose.");
+					expect({ received, delivered }).toEqual({ received: ["Loose:Main"], delivered: [] });
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`to \`all\` from the main session reaches the live agents of its tree and those no transcript places, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, sendAs, main } = twoSessions({ tree: here, store }, { tree: there, store });
+					const received: string[] = [];
+					for (const [id, parentId, sessionFile] of [
+						["Near", "Main", here.file("Near")],
+						["Far", "Other", there.file("Far")],
+						["Loose", undefined, null],
+					] as const) {
+						registry.register({
+							id,
+							displayName: id,
+							kind: "sub",
+							parentId,
+							status: "running",
+							sessionFile,
+							sessionStorage: store,
+							session: recording(received, id),
+						});
+					}
+
+					expect(await sendAs(main, "all", route)).toContain("Broadcast delivered to 2 of 2 peer(s).");
+					expect(received.sort()).toEqual(["Loose:Main", "Near:Main"]);
+				},
+				120_000,
+			);
+			it.skipIf(!url)(
+				`to a qualified id is refused when this tree's lookup fails, not taken by another session's agent of that id, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("OwnerB/Work"), subagentTranscript("Work", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.writeText(
+						there.file("OwnerB/Work"),
+						subagentTranscript("Work", PROMPT, "the other tree's task"),
+					);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					// The first load of this tree's keys fails, as a store that drops its connection does.
+					let failures = 1;
+					const failing = new Proxy(store, {
+						get(target, property) {
+							if (property === "load") {
+								return async (scope: Parameters<NonNullable<SessionStorage["load"]>>[0]) => {
+									if (failures-- > 0) throw new Error("connection reset");
+									return target.load(scope);
+								};
+							}
+							const value: unknown = Reflect.get(target, property, target);
+							return typeof value === "function" ? value.bind(target) : value;
+						},
+					});
+					const { registry, delivered, sendAs, main } = twoSessions(
+						{ tree: here, store: failing },
+						{ tree: there, store },
+					);
+					const received: string[] = [];
+					registry.register({
+						id: "OwnerB/Work",
+						displayName: "Work",
+						kind: "sub",
+						parentId: "OwnerB",
+						status: "running",
+						sessionFile: there.file("OwnerB/Work"),
+						sessionStorage: store,
+						session: recording(received, "OwnerB/Work"),
+					});
+
+					expect(await sendAs(main, qualified("OwnerB/Work", route), route)).toContain(
+						"Could not read this session's agents to find OwnerB/Work",
+					);
+					expect({ failures, received, delivered }).toEqual({ failures: 0, received: [], delivered: [] });
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`to a qualified id reaches only the agent of that whole id, and a refusal points at no other agent of its last segment, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("OwnerA/Work"), subagentTranscript("Work", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.writeText(
+						there.file("OwnerB/Work"),
+						subagentTranscript("Work", PROMPT, "the other tree's task"),
+					);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs, main } = twoSessions({ tree: here, store }, { tree: there, store });
+					const received: string[] = [];
+					registry.register({
+						id: "OwnerA/Work",
+						displayName: "Work",
+						kind: "sub",
+						parentId: "OwnerA",
+						status: "parked",
+						sessionFile: here.file("OwnerA/Work"),
+						sessionStorage: store,
+						session: null,
+					});
+					registry.register({
+						id: "OwnerB/Work",
+						displayName: "Work",
+						kind: "sub",
+						parentId: "OwnerB",
+						status: "running",
+						sessionFile: there.file("OwnerB/Work"),
+						sessionStorage: store,
+						session: recording(received, "OwnerB/Work"),
+					});
+
+					const refusal = await sendAs(main, qualified("OwnerB/Work", route), route);
+					expect(refusal).toContain("OwnerB/Work is an agent of another session in this process");
+					expect(refusal).not.toContain("OwnerA/Work");
+					expect(await sendAs(main, qualified("OwnerA/Work", route), route)).toContain(
+						"Queued for OwnerA/Work (was parked; revived).",
+					);
+					expect({ received, delivered }).toEqual({
+						received: [],
+						delivered: [{ from: "Main", file: here.file("OwnerA/Work") }],
+					});
+				},
+				120_000,
+			);
+
+			it.skipIf(!url)(
+				`is refused while another session's live agent holds the name, naming that agent and delivering to neither, and reaches this tree's agent once it leaves, through ${route}, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const seeder = await db.open({ claims: false });
+					const here = await seedTree(seeder, db, "here", 2);
+					await seeder.writeText(here.file("Shared"), subagentTranscript("Shared", PROMPT));
+					const there = await seedTree(seeder, db, "there", 2);
+					await seeder.writeText(
+						there.file("Shared"),
+						subagentTranscript("Shared", PROMPT, "the other tree's task"),
+					);
+					await seeder.drain();
+					const store = await db.open({ claims: false, load: false });
+					const { registry, delivered, sendAs, main } = twoSessions({ tree: here, store }, { tree: there, store });
+					const received: string[] = [];
+					const holder = registry.register({
+						id: "Shared",
+						displayName: "Shared",
+						kind: "sub",
+						parentId: "Other",
+						status: "running",
+						sessionFile: there.file("Shared"),
+						sessionStorage: store,
+						session: recording(received, "Shared"),
+					});
+
+					expect(await sendAs(main, "Shared", route)).toContain(
+						`Shared is an agent of another session in this process (child of Other, transcript ${there.file("Shared")}); this session's own Shared ${HELD_BY_ANOTHER}.`,
+					);
+					expect({ received, delivered }).toEqual({ received: [], delivered: [] });
+					// The holder leaves: its session releases it.
+					registry.unregister("Shared", holder);
+					expect(await sendAs(main, "Shared", route)).toContain("Queued for Shared (was parked; revived).");
+					expect({ received, delivered }).toEqual({
+						received: [],
+						delivered: [{ from: "Main", file: here.file("Shared"), task: "task of Shared" }],
+					});
+				},
+				120_000,
+			);
+		}
+
+		it.skipIf(!url)(
+			`refuses an agent:// message to a qualified id written with a bare slash, pointing at the encoded form, and resolves no agent, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url!);
+				const seeder = await db.open({ claims: false });
+				const here = await seedTree(seeder, db, "here", 2);
+				await seeder.writeText(here.file("OwnerB"), subagentTranscript("OwnerB", PROMPT));
+				const there = await seedTree(seeder, db, "there", 2);
+				await seeder.writeText(
+					there.file("OwnerB/Work"),
+					subagentTranscript("Work", PROMPT, "the other tree's task"),
+				);
+				await seeder.drain();
+				const store = await db.open({ claims: false, load: false });
+				const { registry, delivered, sendAs, main } = twoSessions({ tree: here, store }, { tree: there, store });
+				const received: string[] = [];
+				for (const [id, parentId, sessionFile] of [
+					["OwnerB", "Main", here.file("OwnerB")],
+					["OwnerB/Work", "OwnerB", there.file("OwnerB/Work")],
+				] as const) {
+					registry.register({
+						id,
+						displayName: id,
+						kind: "sub",
+						parentId,
+						status: "running",
+						sessionFile,
+						sessionStorage: store,
+						session: recording(received, id),
+					});
+				}
+
+				expect(await sendAs(main, "OwnerB/Work", "agent://")).toBe(
+					"agent:// message target cannot have a JSON-path suffix. To message a qualified id such as `owner/name`, write its slash as %2F: agent://owner%2Fname.",
+				);
+				expect({ received, delivered }).toEqual({ received: [], delivered: [] });
 			},
 			120_000,
 		);

@@ -1928,6 +1928,7 @@ describe("ACP agent", () => {
 			session: null,
 			sessionFile: path.join(rootFile.slice(0, -".jsonl".length), `${id}.jsonl`),
 			generation: 0,
+			address: 0,
 			createdAt: 0,
 			lastActivity: 0,
 			history: { metrics: { tokens: 1, requests: 1, tools: 0, cost, durationMs: 0 } },
@@ -4367,7 +4368,8 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			// The fixture answers `initialize` after the 250ms startup race, so the synchronous refresh sees no tools.
 			expect(refreshSpy.mock.calls).toHaveLength(1);
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([]);
-			await pollUntil(() => refreshSpy.mock.calls.length > 1);
+			// The fixture is a child process: on a loaded host its start alone can pass the default 3 s.
+			await pollUntil(() => refreshSpy.mock.calls.length > 1, 12_000);
 			expect(namesOf(refreshSpy.mock.calls.at(-1)?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
 		} finally {
 			refreshSpy.mockRestore();

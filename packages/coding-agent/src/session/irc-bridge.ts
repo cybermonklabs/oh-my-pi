@@ -326,6 +326,8 @@ export class IrcBridge {
 			details: {
 				id: msg.id,
 				from: msg.from,
+				// This process's address of the sender: an automatic answer goes to that agent alone.
+				...(msg.fromAddress !== undefined ? { fromAddress: msg.fromAddress } : {}),
 				...(msg.fromLabel ? { fromLabel: msg.fromLabel } : {}),
 				message: msg.body,
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),

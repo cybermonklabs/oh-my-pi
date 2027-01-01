@@ -916,7 +916,7 @@ function advisorIdName(name: string): string {
  * id of a task of that name: no message or model control names an advisor itself. It lists the tree and reads no
  * transcript.
  */
-async function transcriptsNaming(
+export async function transcriptsNaming(
 	dir: string,
 	names: readonly string[],
 	storage: SessionStorage | undefined,

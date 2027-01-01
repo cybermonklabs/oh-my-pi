@@ -9,18 +9,26 @@
  * boundary (see AgentSession.deliverIrcMessage).
  */
 
-import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
+import { type IrcDeliveryReceipt, type IrcMessage, isAddressedTo } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
 
 interface IrcWaiter {
 	filter: IrcWaitFilter;
+	/** The address of the agent that waits: it takes only the messages bound to none or to it. */
+	reader: number | undefined;
 	resolve: (msg: IrcMessage) => void;
 	cancel: () => void;
+}
+
+/** A receiver, and the address of the agent it took messages for when it attached. */
+interface AttachedReceiver {
+	receive: IrcReceiver;
+	reader: number | undefined;
 }
 
 /** Which messages a bus {@link IrcBusApi.wait} consumes. */
@@ -55,6 +63,21 @@ interface SendMark {
 	excerpt: string;
 }
 
+/** Why a message to `to` failed when the agent that would take it is not the one it was addressed to. */
+function notAddressedError(to: string): string {
+	return `${to} now names another agent than the one this message was addressed to; it was not delivered.`;
+}
+
+/**
+ * `message` as the session of `ref`, the agent that takes it, gets it: undefined when `message` is bound to another
+ * agent; else bound to `ref`'s transcript, which that session checks it still writes (see
+ * `AgentSession.deliverIrcMessage`). Every hand-off to a session goes through it.
+ */
+export function boundForSession(message: IrcMessage, ref: AgentRef): IrcMessage | undefined {
+	if (!isAddressedTo(message, ref.address)) return undefined;
+	return ref.sessionFile === null ? message : { ...message, toSessionFile: ref.sessionFile };
+}
+
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 /** Longest message excerpt the bus keeps per sender → recipient pair. */
@@ -80,8 +103,12 @@ export interface UnansweredSend {
 	promise?: string;
 }
 
-/** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+/**
+ * A message awaiting delivery; local-only sends never fall through to a peer tunnel. With `toAddress` (the address
+ * of the agent the sender resolved `to` to), only that agent takes it; without it, the bus binds it to the agent that
+ * holds `to` when the delivery starts.
+ */
+export type IrcSend = Omit<IrcMessage, "id" | "ts" | "toSessionFile"> & { localOnly?: boolean };
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
@@ -93,18 +120,28 @@ export interface IrcBusApi {
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** When `from` last sent `to` a message that ends a wait of `to`'s (not broadcast, not progress); undefined if never. */
 	lastMessageAt(from: string, to: string): number | undefined;
-	/** Block until a message for `agentId` that `filter` accepts arrives; null on timeout. */
+	/**
+	 * Block until a message for `agentId` that `filter` accepts arrives; null on timeout. `reader` is the address of the
+	 * agent that waits: the wait takes only the messages bound to none or to it. Every reader names it, as a delivery
+	 * binds the message to the agent that held `agentId` then; `undefined` takes only messages bound to none.
+	 */
 	wait(
 		agentId: string,
 		filter: IrcWaitFilter,
 		timeoutMs: number,
-		signal?: AbortSignal,
-		options?: { drainPending?: boolean },
+		signal: AbortSignal | undefined,
+		options: { drainPending?: boolean; reader: number | undefined },
 	): Promise<IrcMessage | null>;
-	/** Consume the oldest pending message for `agentId` (optionally from `from`). */
-	take(agentId: string, from?: string): IrcMessage | undefined;
-	/** Hold a direct message for a spawned agent that has not started yet; its run takes it on start. */
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage;
+	/**
+	 * Consume the oldest pending message for `agentId` (from `from` when given) that the agent whose address is
+	 * `reader`, the one that gets it, may take: one bound to none or to it. `undefined` takes only messages bound to none.
+	 */
+	take(agentId: string, from: string | undefined, reader: number | undefined): IrcMessage | undefined;
+	/**
+	 * Hold a direct message for a spawned agent that has not started yet; its run takes it on start. It is bound to the
+	 * launch's address, so only that launch takes it.
+	 */
+	park(msg: Omit<IrcMessage, "id" | "ts" | "toAddress" | "toSessionFile"> & { toAddress: number }): IrcMessage;
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number;
 	/** Count a settled job of agent `from` owned by `to` as `from`'s reply to `to`. */
@@ -179,7 +216,7 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
-	readonly #receivers = new Map<string, IrcReceiver>();
+	readonly #receivers = new Map<string, AttachedReceiver>();
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
 		this.#registry = registry;
@@ -202,6 +239,8 @@ export class IrcBus implements IrcBusApi {
 	 */
 	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+		// An automatic answer to this message goes to the agent that sent it, not to another that takes its id.
+		message.fromAddress ??= this.#registry.get(message.from)?.address;
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
@@ -220,11 +259,13 @@ export class IrcBus implements IrcBusApi {
 		return receipt;
 	}
 
+	/** The receiver takes the messages bound to the agent that holds `agentId` as it attaches. */
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
 		if (this.#receivers.has(agentId)) throw new Error(`Agent "${agentId}" already has a message receiver.`);
-		this.#receivers.set(agentId, receive);
+		const attached: AttachedReceiver = { receive, reader: this.#registry.get(agentId)?.address };
+		this.#receivers.set(agentId, attached);
 		return () => {
-			if (this.#receivers.get(agentId) === receive) this.#receivers.delete(agentId);
+			if (this.#receivers.get(agentId) === attached) this.#receivers.delete(agentId);
 		};
 	}
 
@@ -233,13 +274,17 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	async handToReceiver(agentId: string, message: Pick<IrcMessage, "from" | "body">): Promise<void> {
-		const receive = this.#receivers.get(agentId);
-		if (!receive) throw new Error(`Agent "${agentId}" has no message receiver.`);
-		await receive({ ...message, to: agentId, id: Snowflake.next(), ts: Date.now() });
+		const attached = this.#receivers.get(agentId);
+		if (!attached) throw new Error(`Agent "${agentId}" has no message receiver.`);
+		// The receiver of an agent that no longer holds the id is not the one the operator sees under it.
+		const holder = this.#registry.get(agentId);
+		if (!holder || holder.address !== attached.reader) throw new Error(notAddressedError(agentId));
+		await attached.receive({ ...message, to: agentId, id: Snowflake.next(), ts: Date.now() });
 	}
 
-	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
+	park(msg: Omit<IrcMessage, "id" | "ts" | "toAddress" | "toSessionFile"> & { toAddress: number }): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+		message.fromAddress ??= this.#registry.get(message.from)?.address;
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		this.#enqueue(message);
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
@@ -315,22 +360,29 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
-		const ref = this.#registry.get(message.to);
+	async #deliver(sent: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+		const ref = this.#registry.get(sent.to);
+		if (sent.toAddress !== undefined && (!ref || !isAddressedTo(sent, ref.address))) {
+			return { to: sent.to, outcome: "failed", error: notAddressedError(sent.to) };
+		}
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
-		const peer = mesh && parsePeerAddress(message.to);
+		const peer = mesh && parsePeerAddress(sent.to);
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
-			return mesh.send(peer, message.from, message.body, message.progress);
+			return mesh.send(peer, sent.from, sent.body, sent.progress);
 		}
 		if (!ref) {
 			return {
-				to: message.to,
+				to: sent.to,
 				outcome: "failed",
-				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
+				error: `Unknown agent "${sent.to}" — check the subagent roster or read history:// for known peers.`,
 			};
 		}
+		// Bound to the agent that holds the id now, when the sender did not bind it: an agent that takes the id while
+		// this delivery waits on the lifecycle is not the one it went to. Every point below that hands it to an agent
+		// asks `isAddressedTo` of the agent that takes it.
+		const message: IrcMessage = sent.toAddress === undefined ? { ...sent, toAddress: ref.address } : sent;
 		// Advisor refs are observability-only transcripts, never messageable peers.
 		if (ref.kind === "advisor") {
 			return {
@@ -341,10 +393,13 @@ export class IrcBus implements IrcBusApi {
 		}
 
 		// An agent without a local session (an extension runs it elsewhere) takes messages through its receiver.
-		const receive = this.#receivers.get(message.to);
-		if (receive) {
+		const attached = this.#receivers.get(message.to);
+		if (attached) {
+			if (!isAddressedTo(message, attached.reader)) {
+				return { to: message.to, outcome: "failed", error: notAddressedError(message.to) };
+			}
 			try {
-				await receive(message);
+				await attached.receive(message);
 			} catch (error) {
 				return { to: message.to, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
 			}
@@ -386,9 +441,16 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
-		// A pending bus wait from the recipient consumes the message directly
-		// and never hits the inbox; the `wait` tool hands it to its own session,
-		// which injects it as a user turn.
+		const current = this.#registry.get(message.to);
+		// Bound for the session of the agent that holds the id now, when the message is addressed to that agent.
+		const bound = current && boundForSession(message, current);
+		if (!current || !bound) {
+			return { to: message.to, outcome: "failed", error: notAddressedError(message.to) };
+		}
+
+		// A pending bus wait of the agent this message is bound to consumes it
+		// directly and never hits the inbox; the `wait` tool hands it to its own
+		// session, which injects it as a user turn.
 		const waiter = this.#takeMatchingWaiter(message);
 		if (waiter) {
 			waiter.resolve(message);
@@ -396,20 +458,21 @@ export class IrcBus implements IrcBusApi {
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
-		const session = this.#registry.get(message.to)?.session;
+		const session = current.session;
 		if (!session) {
 			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
 		}
 
 		try {
-			const delivery = await session.deliverIrcMessage(message);
+			// Bound above for `current`, with no wait since.
+			const delivery = await session.deliverIrcMessage(bound);
 			this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : delivery };
 		} catch (error) {
-			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
-			// the message so a later `wait`/`inbox` from the recipient can still
-			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
+			// Live hand-off failed (e.g. recipient disposed mid-shutdown, or it moved
+			// to another transcript): buffer the message, bound to the agent it went
+			// to, so a later `wait`/`inbox` of that agent can still pick it up. The
+			// receipt stays "failed" — the recipient has not seen it.
 			this.#enqueue(message);
 			return {
 				to: message.to,
@@ -420,8 +483,8 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	/**
-	 * Block until a message for `agentId` that `filter` accepts arrives;
-	 * consume + return it. Null on timeout (`timeoutMs <= 0` waits
+	 * Block until a message for `agentId` that `filter` accepts, and that the agent whose address is `options.reader`
+	 * may take, arrives; consume + return it. Null on timeout (`timeoutMs <= 0` waits
 	 * forever). Rejects when `signal` aborts. By default, already-buffered
 	 * mail satisfies the wait before parking a future waiter; callers that
 	 * need a strictly future reply can disable that drain.
@@ -430,16 +493,17 @@ export class IrcBus implements IrcBusApi {
 		agentId: string,
 		filter: IrcWaitFilter,
 		timeoutMs: number,
-		signal?: AbortSignal,
-		options?: { drainPending?: boolean },
+		signal: AbortSignal | undefined,
+		options: { drainPending?: boolean; reader: number | undefined },
 	): Promise<IrcMessage | null> {
 		if (signal?.aborted) {
 			throw signal.reason instanceof Error ? signal.reason : new Error("IRC wait aborted");
 		}
+		const reader = options.reader;
 
-		if (options?.drainPending !== false) {
+		if (options.drainPending !== false) {
 			// Already-pending mail satisfies the wait without parking a waiter.
-			const pending = this.#takeFromMailbox(agentId, msg => ircWaitAccepts(filter, msg));
+			const pending = this.#takeFromMailbox(agentId, reader, msg => ircWaitAccepts(filter, msg));
 			if (pending) return pending;
 		}
 
@@ -468,6 +532,7 @@ export class IrcBus implements IrcBusApi {
 
 		const waiter: IrcWaiter = {
 			filter,
+			reader,
 			resolve: msg => settle({ kind: "message", msg }),
 			cancel: () => cleanup(),
 		};
@@ -497,12 +562,13 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * Consume the OLDEST pending message for `agentId` (optionally restricted
-	 * to `from`), leaving the rest of the mailbox intact. This is the exact
-	 * atomic step `wait` performs on entry, exposed for callers that must not
-	 * block without draining the entire backlog.
+	 * to `from`) that the agent whose address is `reader` may take, leaving the
+	 * rest of the mailbox intact. This is the exact atomic step `wait` performs
+	 * on entry, exposed for callers that must not block without draining the
+	 * entire backlog.
 	 */
-	take(agentId: string, from?: string): IrcMessage | undefined {
-		return this.#takeFromMailbox(agentId, msg => from === undefined || msg.from === from);
+	take(agentId: string, from: string | undefined, reader: number | undefined): IrcMessage | undefined {
+		return this.#takeFromMailbox(agentId, reader, msg => from === undefined || msg.from === from);
 	}
 
 	/** Unread count for the local Agent Hub overlay. */
@@ -510,6 +576,7 @@ export class IrcBus implements IrcBusApi {
 		return this.#mailboxes.get(agentId)?.length ?? 0;
 	}
 
+	/** Buffer `message` for the agent it is bound to to take later (see {@link #takeFromMailbox}). */
 	#enqueue(message: IrcMessage): void {
 		let mailbox = this.#mailboxes.get(message.to);
 		if (!mailbox) {
@@ -527,11 +594,13 @@ export class IrcBus implements IrcBusApi {
 		}
 	}
 
-	/** Resolve the OLDEST waiter for the recipient whose filter accepts `message`. */
+	/** Resolve the OLDEST waiter of the agent `message` is bound to whose filter accepts it. */
 	#takeMatchingWaiter(message: IrcMessage): IrcWaiter | undefined {
 		const waiters = this.#waiters.get(message.to);
 		if (!waiters) return undefined;
-		const index = waiters.findIndex(waiter => ircWaitAccepts(waiter.filter, message));
+		const index = waiters.findIndex(
+			waiter => isAddressedTo(message, waiter.reader) && ircWaitAccepts(waiter.filter, message),
+		);
 		if (index === -1) return undefined;
 		const [waiter] = waiters.splice(index, 1);
 		if (waiters.length === 0) this.#waiters.delete(message.to);
@@ -546,10 +615,15 @@ export class IrcBus implements IrcBusApi {
 		if (waiters.length === 0) this.#waiters.delete(agentId);
 	}
 
-	#takeFromMailbox(agentId: string, accepts: (msg: IrcMessage) => boolean): IrcMessage | undefined {
+	#takeFromMailbox(
+		agentId: string,
+		reader: number | undefined,
+		accepts: (msg: IrcMessage) => boolean,
+	): IrcMessage | undefined {
 		const mailbox = this.#mailboxes.get(agentId);
 		if (!mailbox) return undefined;
-		const index = mailbox.findIndex(accepts);
+		// Mail bound to another agent of this id stays for that agent.
+		const index = mailbox.findIndex(msg => isAddressedTo(msg, reader) && accepts(msg));
 		if (index === -1) return undefined;
 		const [message] = mailbox.splice(index, 1);
 		if (mailbox.length === 0) this.#mailboxes.delete(agentId);

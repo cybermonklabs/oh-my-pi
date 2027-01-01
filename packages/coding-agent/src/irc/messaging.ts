@@ -4,7 +4,8 @@ import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import { type AgentRegistryApi, agentTranscriptStorage } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
-import { ensurePersistedAgentsNamed, shadowedByAnotherTree, shadowedMessage } from "../registry/persisted-agents";
+import { broadcastAudience, resolveMessageRecipient } from "../registry/message-recipient";
+import type { SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 
 import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
@@ -35,13 +36,25 @@ export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession,
 	return isIrcEnabled(session.settings, session.taskDepth ?? 0, isSubagentToolSession(session));
 }
 
-/** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
+/**
+ * Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. With
+ * `sessionFileHint`, the sender's own transcript (in `sessionStorage`, else the sender's store), `to` is a name the
+ * sender's session tree resolves (see {@link resolveMessageRecipient}). With `toAddress`, the caller resolved it
+ * already: the message goes to the agent of that address or fails. A broadcast goes to the agents of the sender's tree
+ * (see {@link broadcastAudience}), each bound to its address.
+ */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
+	deps: {
+		registry: AgentRegistryApi;
+		senderId: string;
+		sessionFileHint?: string | null;
+		sessionStorage?: SessionStorage;
+		toAddress?: number;
+	},
 	params: { to: string; message: string; progress?: boolean; remote?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
-	const to = params.to.trim();
+	let to = params.to.trim();
 	const message = params.message;
 	if (!to) return coordinationErrorResult("A recipient is required.", { op: "send", from: senderId });
 	if (!message.trim())
@@ -56,32 +69,40 @@ export async function executeSend(
 			"Only the main agent can broadcast. Message the one agent that can answer via `agent://<id>`.",
 			{ op: "send", from: senderId, to },
 		);
-	// Restore parked recipients only when needed; never delay delivery to a live peer.
-	if (!isBroadcast && sessionFileHint && !params.remote) {
-		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") {
-			const sender = registry.get(senderId);
-			const lookup = await ensurePersistedAgentsNamed(
-				registry,
-				sessionFileHint,
-				sender && agentTranscriptStorage(sender),
-				[to],
-			);
-			if (shadowedByAnotherTree(registry, to, lookup)) {
-				return coordinationErrorResult(shadowedMessage(to), { op: "send", from: senderId, to });
-			}
+	const sender = registry.get(senderId);
+	const caller = {
+		registry,
+		senderId,
+		callerFile: sessionFileHint,
+		callerStorage: deps.sessionStorage ?? (sender && agentTranscriptStorage(sender)),
+	};
+	let toAddress = deps.toAddress;
+	if (!isBroadcast && sessionFileHint && !params.remote && toAddress === undefined) {
+		const recipient = await resolveMessageRecipient({ ...caller, named: to });
+		if (recipient.kind === "refused") {
+			return coordinationErrorResult(recipient.reason, { op: "send", from: senderId, to });
 		}
+		to = recipient.id;
+		if (recipient.kind !== "name") toAddress = recipient.address;
+		if (to === senderId)
+			return coordinationErrorResult("Cannot send a message to yourself.", { op: "send", from: senderId, to });
 	}
 
-	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
+	let targets: { id: string; address?: number }[] = [{ id: to, address: toAddress }];
+	if (isBroadcast) {
+		const audience = await broadcastAudience(caller, registry.listVisibleTo(senderId));
+		if ("reason" in audience) return coordinationErrorResult(audience.reason, { op: "send", from: senderId, to });
+		targets = audience.refs.map(ref => ({ id: ref.id, address: ref.address }));
+	}
 	const bus = IrcBus.global();
 	const receipts = await Promise.all(
 		targets.map(target =>
 			bus.send({
 				from: senderId,
-				to: target,
+				to: target.id,
 				body: message,
 				localOnly: !params.remote,
+				...(target.address === undefined ? {} : { toAddress: target.address }),
 				...(isBroadcast ? { broadcast: true } : {}),
 				...(params.progress ? { progress: true } : {}),
 			}),

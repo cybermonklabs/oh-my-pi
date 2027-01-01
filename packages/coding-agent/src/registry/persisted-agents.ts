@@ -38,10 +38,14 @@ export interface PersistedScanOptions {
 	onOnly?: (transcripts: ReadonlySet<string>) => void;
 }
 
-/** What {@link ensurePersistedAgentsNamed} looked in: the caller's root transcript, and the ones of its tree it read. */
+/**
+ * What {@link ensurePersistedAgentsNamed} looked in: the transcripts of the tree that have one of the names, as resolved
+ * paths. `failed` when the lookup did not finish: the registry can lack agents those transcripts hold, and the list can
+ * be short or empty.
+ */
 export interface NamedAgentsLookup {
-	root: string;
 	transcripts: ReadonlySet<string>;
+	failed: boolean;
 }
 
 /**
@@ -122,6 +126,7 @@ async function resolveRootSessionFile(
 	registry: AgentRegistryApi,
 	hint?: string | null,
 	storage?: SessionStorage,
+	fresh = false,
 ): Promise<string | undefined> {
 	// The main session is asked for only without a usable hint: on a subagent worker the lookup crosses to
 	// the main thread.
@@ -138,10 +143,26 @@ async function resolveRootSessionFile(
 	// top-level siblings invisible to deep children.
 	for (;;) {
 		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
-			return current;
+		if (parentFile === current) return current;
+		// A key-indexed store answers `exists` from the keys it loaded, and another process can have written the
+		// parent since.
+		if (fresh) await storage?.refresh?.({ paths: [parentFile] });
+		if (!(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists()))) return current;
 		current = parentFile;
 	}
+}
+
+/**
+ * The root transcript of the tree a caller whose own transcript is `hint` works in, as {@link resolveRootSessionFile}
+ * finds it, asking the store afresh for each parent transcript: a root found earlier is not kept, since a transcript
+ * written above it since makes it a subagent's. Without a hint it asks the main session.
+ */
+export async function callerTreeRoot(
+	registry: AgentRegistryApi,
+	hint: string | null | undefined,
+	storage: SessionStorage | undefined,
+): Promise<string | undefined> {
+	return resolveRootSessionFile(registry, hint, customSessionStorage(storage), true);
 }
 
 /**
@@ -377,63 +398,32 @@ export async function ensurePersistedRoster(
 }
 
 /**
- * {@link ensurePersistedRoster} for a message or model control that names `names`: restores the parked agents of the
- * caller's tree whose transcripts have one of these names (ignoring case), as the scan of the whole tree restores
- * them, and reads only their transcripts and those of the agents they nest under. It waits for no other lookup and no
- * roster scan, so a first message to a parked agent does not grow with the rest of the tree. A name with a path
- * separator can be a qualified id (`owner/name`) that no transcript name gives: it scans the whole tree instead, and
- * gives undefined, as it does when it cannot tell the caller's tree.
+ * Restores the parked agents of the tree of `root` whose transcripts have one of `names` (ignoring case), as the scan
+ * of the whole tree restores them, and reads only their transcripts and those of the agents they nest under. It waits
+ * for no other lookup and no roster scan, so a first message to a parked agent does not grow with the rest of the
+ * tree. A name is a transcript's name: a qualified id (`owner/name`) looks up its last segment.
  */
 export async function ensurePersistedAgentsNamed(
 	registry: AgentRegistryApi,
-	sessionFileHint: string | null | undefined,
+	root: string,
 	storage: SessionStorage | undefined,
 	names: readonly string[],
-): Promise<NamedAgentsLookup | undefined> {
-	if (names.some(name => name === "" || name.includes("/") || name.includes("\\"))) {
-		await ensurePersistedRoster(registry, sessionFileHint, storage);
-		return undefined;
-	}
-	storage = customSessionStorage(storage);
+): Promise<NamedAgentsLookup> {
+	let transcripts: ReadonlySet<string> = new Set();
 	try {
-		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
-		if (!root) return undefined;
-		let transcripts: ReadonlySet<string> = new Set();
 		await registerPersistedSubagents(registry, root, {
 			hydrateHistory: false,
-			storage,
-			only: names,
+			storage: customSessionStorage(storage),
+			only: names.map(name => name.slice(Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\")) + 1)),
 			onOnly: read => {
 				transcripts = read;
 			},
 		});
-		return { root, transcripts };
+		return { transcripts, failed: false };
 	} catch (error) {
-		logger.warn("Persisted agent lookup failed; using in-memory peers", { names, error: rosterScanError(error) });
-		return undefined;
+		logger.warn("Persisted agent lookup failed", { names, error: rosterScanError(error) });
+		return { transcripts, failed: true };
 	}
-}
-
-/**
- * Whether `id`, as a message resolved it after `lookup`, is the agent of another session's tree while the caller's
- * tree holds a transcript of that name: the registry keeps one agent per id, so a live agent of another tree that took
- * the id while the lookup read keeps the caller's own agent of that name from being restored under it.
- */
-export function shadowedByAnotherTree(
-	registry: AgentRegistryApi,
-	id: string,
-	lookup: NamedAgentsLookup | undefined,
-): boolean {
-	const ref = registry.get(id);
-	if (!lookup || !ref?.sessionFile || isSessionTreeRef(ref, lookup.root)) return false;
-	const name = `${id.slice(id.lastIndexOf("/") + 1)}.jsonl`.toLowerCase();
-	for (const file of lookup.transcripts) if (path.basename(file).toLowerCase() === name) return true;
-	return false;
-}
-
-/** Why a message to `id` is refused when {@link shadowedByAnotherTree}. */
-export function shadowedMessage(id: string): string {
-	return `${id} is now an agent of another session in this process; this session's own ${id} cannot take messages while that agent holds the id.`;
 }
 
 /**

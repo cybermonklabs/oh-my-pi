@@ -83,6 +83,7 @@ export class RemoteAgentRegistry
 		reopen: "callSync",
 		reserveLaunch: "callSync",
 		releaseLaunch: "callSync",
+		mintAddress: "callSync",
 		setHistory: "callSync",
 		adoptProjectPaths: "callSync",
 		setStatus: "callSync",

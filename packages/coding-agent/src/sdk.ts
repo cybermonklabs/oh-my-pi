@@ -1168,6 +1168,11 @@ export interface CreateAgentSessionOptions {
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
+	/**
+	 * The address (`AgentRef.address`) a fresh spawn (`expectedAgentRef: null`) registers with: the one its launch
+	 * minted, so messages held for the launch before it registered are this agent's.
+	 */
+	agentAddress?: number;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
 	agentDisplayName?: string;
 	/**
@@ -5522,6 +5527,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? customSessionStorage(sessionManager.getStorage())
 				: undefined,
 			status: "running" as const,
+			...(options.expectedAgentRef === null && options.agentAddress !== undefined
+				? { address: options.agentAddress }
+				: {}),
 		};
 		registeredAgentRef =
 			options.expectedAgentRef === undefined

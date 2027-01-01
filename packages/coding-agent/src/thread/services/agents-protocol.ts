@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
-import type { IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type { IrcReceiver, IrcSend, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
 import type {
@@ -37,6 +37,7 @@ export type AgentRegistryProtocol = {
 	reopen: RpcMethod<[id: string, expected: AgentRef], AgentRef | undefined>;
 	reserveLaunch: RpcMethod<[id: string, token?: string], string | undefined>;
 	releaseLaunch: RpcMethod<[id: string, token: string], void>;
+	mintAddress: RpcMethod<[], number>;
 	setHistory: RpcMethod<[id: string, history: AgentHistorySummary, expectedSessionFile?: string], boolean>;
 	adoptProjectPaths: RpcMethod<[token: string, paths: readonly ProjectPathMove[]], void>;
 	setStatus: RpcMethod<[id: string, status: AgentStatus, expected?: AgentRefExpectation], boolean>;
@@ -78,7 +79,7 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;
@@ -87,13 +88,16 @@ export type IrcBusProtocol = {
 			agentId: string,
 			filter: IrcWaitFilter,
 			timeoutMs: number,
-			signal?: AbortSignal,
-			options?: { drainPending?: boolean },
+			signal: AbortSignal | undefined,
+			options: { drainPending?: boolean; reader: number | undefined },
 		],
 		IrcMessage | null
 	>;
-	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
-	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
+	take: RpcMethod<[agentId: string, from: string | undefined, reader: number | undefined], IrcMessage | undefined>;
+	park: RpcMethod<
+		[msg: Omit<IrcMessage, "id" | "ts" | "toAddress" | "toSessionFile"> & { toAddress: number }],
+		IrcMessage
+	>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;
 	attachReceiver: RpcMethod<[agentId: string, receive: IrcReceiver], () => void>;

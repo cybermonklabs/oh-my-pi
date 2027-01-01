@@ -575,7 +575,7 @@ describe("ExtensionContext.startAgent", () => {
 		});
 		expect(JSON.stringify(reply)).toContain("has finished");
 		expect(JSON.stringify(reply)).not.toContain("not started yet");
-		expect(IrcBus.global().take(id)).toBeUndefined();
+		expect(IrcBus.global().take(id, undefined, registry.get(id)?.address)).toBeUndefined();
 		expect(received).toEqual([]);
 		flushGate.resolve();
 		await untilStatus(id, "parked");

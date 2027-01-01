@@ -77,7 +77,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { IrcBus } from "../irc/bus";
+import { boundForSession, IrcBus } from "../irc/bus";
 import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
@@ -553,6 +553,11 @@ export interface ExecutorOptions {
 	 * to the caller.
 	 */
 	launchReservation?: string;
+	/**
+	 * The address (`AgentRef.address`) the launch minted before anything could message it: the agent registers with
+	 * it, so a message held for the launch while it waited for a slot is its mail.
+	 */
+	agentAddress?: number;
 	parentToolCallId?: string;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
@@ -4076,9 +4081,10 @@ export interface IrcWakeTurnMonitorOptions {
 	onWakeJob?: (update: WakeJobUpdate) => void;
 }
 
-/** Sender + message id of one `irc:incoming` record that woke a turn. */
+/** Sender, its address when it sent (see `IrcMessage.fromAddress`) and message id of one `irc:incoming` record that woke a turn. */
 interface WakeSource {
 	from: string;
+	fromAddress?: number;
 	messageId?: string;
 }
 
@@ -4102,7 +4108,12 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		)
 			continue;
 		const messageId = details ? Reflect.get(details, "id") : undefined;
-		sources.push({ from, messageId: typeof messageId === "string" ? messageId : undefined });
+		const fromAddress = details ? Reflect.get(details, "fromAddress") : undefined;
+		sources.push({
+			from,
+			messageId: typeof messageId === "string" ? messageId : undefined,
+			...(typeof fromAddress === "number" ? { fromAddress } : {}),
+		});
 	}
 	return sources;
 }
@@ -4161,6 +4172,8 @@ async function relayWakeTurnOutput(args: {
 			body,
 			replyTo: source.messageId,
 			wakeRelay: true,
+			// The agent that asked, not another that took its id since.
+			...(source.fromAddress !== undefined ? { toAddress: source.fromAddress } : {}),
 		});
 		if (receipt.outcome === "failed") {
 			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
@@ -6459,6 +6472,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
 					agentId: id,
+					agentAddress: options.agentAddress,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
 					enableLsp: lspEnabled,
@@ -6594,9 +6608,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
 			registry.syncSessionStatus(id, session);
 			if (options.rootSessionId !== undefined) registry.setHistory(id, { rootSessionId: options.rootSessionId });
-			// Messages parked while this agent waited for a spawn slot or was starting.
+			// Messages held while this agent waited for a spawn slot or was starting: those bound to this agent, which
+			// registered with the address its launch minted (`agentAddress`).
 			const bus = IrcBus.existing();
-			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
+			const own = registry.get(id);
+			if (bus && own) {
+				for (
+					let parked = bus.take(id, undefined, own.address);
+					parked;
+					parked = bus.take(id, undefined, own.address)
+				) {
+					const bound = boundForSession(parked, own);
+					if (bound) await session.deliverIrcMessage(bound);
+				}
+			}
 			const runRef = registry.get(id);
 			if (runRef) {
 				// Agent Hub kills bypass this run's caller signal: lifecycle.release()

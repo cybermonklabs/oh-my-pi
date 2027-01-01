@@ -4,9 +4,13 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 
 describe("IrcBus receivers", () => {
 	function busWithRemoteAgent(): IrcBus {
+		return new IrcBus(registryWithRemoteAgent());
+	}
+
+	function registryWithRemoteAgent(): AgentRegistry {
 		const registry = new AgentRegistry();
 		registry.register({ id: "Remote", displayName: "Remote", kind: "sub", session: null, status: "running" });
-		return new IrcBus(registry);
+		return registry;
 	}
 
 	it("allows one receiver per agent, and a stale detach leaves its successor attached", async () => {
@@ -28,7 +32,8 @@ describe("IrcBus receivers", () => {
 	});
 
 	it("hands an operator message to the receiver without mail, send marks or relay", async () => {
-		const bus = busWithRemoteAgent();
+		const registry = registryWithRemoteAgent();
+		const bus = new IrcBus(registry);
 		const taken: { from: string; to: string; body: string }[] = [];
 		bus.attachReceiver("Remote", message => {
 			if (message.body === "no") throw new Error("refused");
@@ -40,7 +45,7 @@ describe("IrcBus receivers", () => {
 		await expect(bus.handToReceiver("Nobody", { from: "@user", body: "x" })).rejects.toThrow("no message receiver");
 
 		expect(taken).toEqual([{ from: "@user", to: "Remote", body: "hello" }]);
-		expect(bus.take("Remote")).toBeUndefined();
+		expect(bus.take("Remote", undefined, registry.get("Remote")?.address)).toBeUndefined();
 		expect(bus.lastMessageAt("@user", "Remote")).toBeUndefined();
 	});
 

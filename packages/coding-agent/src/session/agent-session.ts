@@ -21594,8 +21594,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
-	/** Delivers an IRC message into this recipient session. */
+	/**
+	 * Delivers an IRC message into this recipient session. A hand-off checked the message against the transcript this
+	 * session wrote then (`toSessionFile`): once it writes another (a switch, `/new`, `/move`), the message was meant
+	 * for the session it left, and this one refuses it.
+	 */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+		if (
+			msg.toSessionFile !== undefined &&
+			msg.toSessionFile !== (this.sessionManager.getSessionFile() ?? undefined)
+		) {
+			return Promise.reject(
+				new Error(
+					`${msg.to} moved to another session; the message addressed to the one it left was not delivered.`,
+				),
+			);
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
 	}

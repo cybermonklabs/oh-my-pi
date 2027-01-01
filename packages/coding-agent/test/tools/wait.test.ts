@@ -1197,6 +1197,44 @@ describe("wait", () => {
 		});
 	});
 
+	describe("the hand-off of mail to a waiting caller", () => {
+		test("hands the caller the mail a failed hand-off buffered for it as soon as it waits", async () => {
+			const { child } = registerParentAndChild({ subagent: true });
+			// Broadcast legs the caller's session could not take: the bus keeps them, bound to the caller.
+			vi.spyOn(child, "deliverIrcMessage")
+				.mockRejectedValueOnce(new Error("session closing"))
+				.mockRejectedValueOnce(new Error("session closing"));
+			for (const body of ["everyone: status", "everyone: stop"]) {
+				expect((await send("Main", "Child", body, { broadcast: true })).outcome).toBe("failed");
+			}
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(false);
+			await waiting;
+			expect(child.delivered.map(msg => msg.body)).toEqual(["everyone: status", "everyone: stop"]);
+		});
+
+		test("does not hand a message that ended the wait to another agent that took the caller's id before the hand-off", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
+			const other = new LiveSession();
+			const bus = IrcBus.global();
+			const wait = bus.wait.bind(bus);
+			// The bus leg takes the message for `Child`; another agent takes the id before the wait hands it over.
+			vi.spyOn(bus, "wait").mockImplementation(async (agentId, filter, timeoutMs, signal, options) => {
+				const message = await wait(agentId, filter, timeoutMs, signal, options);
+				if (message) {
+					registry.unregister("Child");
+					registry.register({ id: "Child", displayName: "Child", kind: "sub", session: other.session });
+				}
+				return message;
+			});
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(true);
+			await answer();
+			await waiting;
+			expect({ child: child.delivered, other: other.delivered }).toEqual({ child: [], other: [] });
+		});
+	});
+
 	describe("a reply wait", () => {
 		interface Parties {
 			registry: AgentRegistryApi;

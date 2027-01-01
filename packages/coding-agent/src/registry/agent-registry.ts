@@ -79,13 +79,30 @@ export interface AgentHistorySummary {
 /** The grants of every record whose MCP view had none: one frozen array, not one per record. */
 const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
 
+/** Last {@link AgentRef.generation} minted, by any registry of this process. */
+let lastGeneration = 0;
+/** Last {@link AgentRef.address} minted, by any registry of this process. */
+let lastAddress = 0;
+
 // Keep backend instances off the wire: thread bridges serialize refs.
 const kTranscriptStorage = Symbol("agent-registry.transcript-storage");
 
 export interface AgentRef {
 	id: string;
-	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
+	/**
+	 * Unique per ref object in this process, whichever registry minted it; `register`/`reopen` mint a new one. A number
+	 * taken from one registry so never matches a ref of another.
+	 */
 	readonly generation: number;
+	/**
+	 * The recipient a message to this agent is bound to. The ref mints it, or takes the one its launch minted
+	 * ({@link AgentRegistryApi.mintAddress}), so mail held for a launch that has not registered yet is its mail. It stays
+	 * while the agent is the same one on the same transcript: the revive of a parked agent, the reopen of a killed one.
+	 * A live agent that moves to another transcript (a session switch, `/new`, `/move`) gets a new one: a message bound
+	 * to the old one was meant for the session it left. Unique in the process, so one registry's never matches
+	 * another's.
+	 */
+	address: number;
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
@@ -184,6 +201,8 @@ export interface RegisterInput {
 	lifecycle?: AgentRunLifecycle;
 	/** See {@link AgentRef.runsElsewhere}. */
 	runsElsewhere?: true;
+	/** The launch's {@link AgentRef.address}, when the launch minted one before it registered; else a new one. */
+	address?: number;
 }
 
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
@@ -206,6 +225,11 @@ export interface AgentRegistryApi {
 	reserveLaunch(id: string, token?: string): string | undefined;
 	/** Release the launch reservation of `id` when `token` holds it. */
 	releaseLaunch(id: string, token: string): void;
+	/**
+	 * A new {@link AgentRef.address} for a launch that can take messages before it registers: the launch registers with
+	 * it, and the messages held for it meanwhile are bound to it.
+	 */
+	mintAddress(): number;
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
 	adoptProjectPaths(token: string, paths: readonly ProjectPathMove[]): void;
@@ -268,8 +292,6 @@ export class AgentRegistry implements AgentRegistryApi {
 	/** {@link list}'s snapshot until a ref is added or removed. */
 	#snapshot: readonly AgentRef[] | undefined;
 	readonly #listeners = new Set<RegistryListener>();
-	/** Last generation minted for a ref object of this registry. */
-	#generation = 0;
 	/** Launch reservations: the token of the launch holding each reserved id. */
 	readonly #launches = new Map<string, string>();
 	/** Which of these agents are blocked until others finish. */
@@ -288,7 +310,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		const now = Date.now();
 		const ref: AgentRef = {
 			id: input.id,
-			generation: ++this.#generation,
+			generation: ++lastGeneration,
+			address: input.address ?? ++lastAddress,
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
@@ -340,6 +363,10 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (this.#launches.get(id) === token) this.#launches.delete(id);
 	}
 
+	mintAddress(): number {
+		return ++lastAddress;
+	}
+
 	/**
 	 * Start a fresh `parked` generation for a killed (`aborted`, detached) ref so
 	 * {@link AgentLifecycleManager.ensureLive} can rebuild it from its transcript.
@@ -362,6 +389,8 @@ export class AgentRegistry implements AgentRegistryApi {
 			status: "parked",
 			createdAt: current.createdAt,
 			history: current.history,
+			// The same agent on the same transcript: mail bound to the killed one is its mail.
+			address: current.address,
 		});
 	}
 
@@ -539,6 +568,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// closes the race between a parked reviver claiming the ref and finishing
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		const live = ref.session !== null;
 		ref.session = session;
 		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {
@@ -549,6 +579,9 @@ export class AgentRegistry implements AgentRegistryApi {
 			) {
 				ref.history = { ...ref.history, directCost: undefined, directAiu: undefined };
 			}
+			// A live agent moving to another transcript is another recipient: mail bound to the session it left stays
+			// that session's. A first attach, and a revive, keep the address the launch or the parked agent had.
+			if (live && ref.sessionFile !== null && ref.sessionFile !== sessionFile) ref.address = ++lastAddress;
 			ref.sessionFile = sessionFile;
 		}
 		ref.lastActivity = Date.now();
