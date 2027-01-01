@@ -8740,9 +8740,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const steps = (inner: (transaction: SqlSessionStorageTransaction) => Promise<void>) =>
 			journal
 				? async (transaction: SqlSessionStorageTransaction) => {
+						await inner(transaction);
 						await journal.gate(transaction);
 						await this.#deleteReleased(transaction, journal.released);
-						await inner(transaction);
 						await journal.finish(transaction);
 					}
 				: inner;
@@ -8998,10 +8998,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const text = lease.fenceText?.(fence.claim !== undefined, fence.sessionId, this.#holder);
 			if (!text) return this.#fencedTransaction("append", fences, work, undefined, packet, journal);
 			after = [
-				...gate,
 				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
 				...text,
 				"SET LOCAL lock_timeout TO DEFAULT",
+				...gate,
 			];
 		}
 		// The bound of the attempt that ran last, whether its fence answered and its write was sent, and whether it
@@ -9032,13 +9032,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						async (transaction, answers) => {
 							fenced = true;
 							if (journal) {
-								const found = storedReceipt((answers[1] ?? []) as unknown as ReceiptRow[]);
+								const found = storedReceipt(
+									(answers[fence ? after.length - gate.length + 1 : 1] ?? []) as unknown as ReceiptRow[],
+								);
 								if (found) throw new ReceiptFound(found);
 							}
 							if (fence) {
 								attemptBound?.answered();
 								// The fence's last statement, before the bound goes back: a held row, or another holder's.
-								const found = (answers.at(-2) ?? []).length > 0;
+								const found = (answers.at(-2 - gate.length) ?? []).length > 0;
 								if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
 								this.#refuseLapsed([fence]);
 							}
