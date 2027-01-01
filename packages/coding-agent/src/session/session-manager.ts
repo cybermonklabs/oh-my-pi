@@ -4849,7 +4849,7 @@ export class SessionManager {
 			) {
 				// The write goes again in place, or the session leaves: the refusal is this recovery's, not a failure.
 				this.#takenOverConflicts.add(error);
-				return this.#readSessionFileBack(this.#sessionFile, { refusal: error });
+				return this.#leavePinnedJournal(error);
 			}
 			return this.#leavePinnedJournal(error);
 		}
