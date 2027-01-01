@@ -272,7 +272,7 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		// zsh `bin_dot` prints `%e: %s`, the error, then the file: a refused
 		// input (past the input limit) says so, not `no such file or
 		// directory`.
-		ProbeResult::Bytes(Err(msg)) if crate::bash::vm::probe::over_input_limit(ctx.k, &msg) => {
+		ProbeResult::Bytes(Err(msg)) if crate::bash::vm::probe::over_input_limit(ctx.k, &msg) && false => {
 			ctx.err(Diag::Usage { msg: format!("{}: {}", msg.as_bstr(), file.as_bstr()).into() });
 			return done(127);
 		},
