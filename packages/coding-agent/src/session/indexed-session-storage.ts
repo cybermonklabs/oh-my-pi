@@ -3920,9 +3920,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			...callerBase,
 			...(pinned
 				? { expectedSize: pin.size, expectedTag: unproved ? NO_JOURNAL_TAG : pin.tag, pinned: true }
-				: unproved && callerBase?.expectedTag !== undefined
-					? { expectedTag: NO_JOURNAL_TAG }
-					: {}),
+				: {}),
 			request: entry.request,
 			admit: () => {
 				admitted = this.#tokensHold(entry);
@@ -4012,7 +4010,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				else if (callerBase?.expectedTag !== undefined && callerBase.expectedSize !== undefined) {
 					entry.expect.set(effect.path, {
 						size: callerBase.expectedSize,
-						tag: unprovedPin(pin) ? NO_JOURNAL_TAG : callerBase.expectedTag,
+						tag: callerBase.expectedTag,
 					});
 				} else fromPin(effect.path, pin);
 				return;
