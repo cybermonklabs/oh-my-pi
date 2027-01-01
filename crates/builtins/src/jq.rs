@@ -3190,7 +3190,6 @@ fn real_main(
 			// values; `read::Position::total`, the record pruned first): its
 			// load fails once they together pass the limit, and the read then
 			// fails as for input past the limit in it.
-			session.input.kept.prune();
 			let beside = session.input.total();
 			let (name, loaded) = if name.as_os_str() == "-" {
 				(String::from("<stdin>"), read::read_beside(stdin, beside, limit))
