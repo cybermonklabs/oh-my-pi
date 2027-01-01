@@ -3322,7 +3322,7 @@ fn binds(
 				let resolved = host.resolve(Path::new(path));
 				let room = limit.saturating_sub(held);
 				let loaded = if raw {
-					read::raw_file(fs, &resolved, room)
+					read::raw_file(fs, &resolved, usize::MAX)
 				} else {
 					read::json_array(fs, &resolved, room)
 				};
