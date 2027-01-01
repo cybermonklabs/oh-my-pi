@@ -163,7 +163,14 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
         }
     }
 
-    pub(crate) fn run(mut self) -> Result<(), S::Error> {
+    pub(crate) fn run(self) -> Result<(), S::Error> {
+        // The matcher and the sink see slices of `slice` only: record it so
+        // that a matcher can inspect it once (see `crate::region`).
+        let slice = self.slice;
+        crate::region::record(slice, || self.run_recorded())
+    }
+
+    fn run_recorded(mut self) -> Result<(), S::Error> {
         if self.core.begin()? {
             let binary_upto =
                 std::cmp::min(self.slice.len(), DEFAULT_BUFFER_CAPACITY);

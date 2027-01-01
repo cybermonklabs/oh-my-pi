@@ -145,6 +145,7 @@ rust_library(
         "//crates/vendor/jaq-json",
         "//crates/vendor/jaq-std",
         "//crates/vendor/grep-searcher",
+        "//crates/vendor/pcre2-sys",
     ],
 )
 
@@ -183,6 +184,7 @@ rust_test(
     deps = all_crate_deps(normal_dev = True) + [
         "//crates/shell",
         "//crates/vendor/grep-searcher",
+        "//crates/vendor/pcre2-sys",
     ],
 )
 

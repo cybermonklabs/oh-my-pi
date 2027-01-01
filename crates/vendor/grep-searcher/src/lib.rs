@@ -100,6 +100,7 @@ mod macros;
 
 mod line_buffer;
 mod lines;
+pub mod region;
 mod searcher;
 mod sink;
 #[cfg(test)]

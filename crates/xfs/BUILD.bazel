@@ -17,6 +17,7 @@ rust_library(
     deps = all_crate_deps(normal = True) + [
         "//crates/vfs",
         "//crates/vendor/grep-searcher",
+        "//crates/vendor/pcre2-sys",
     ],
 )
 
@@ -25,7 +26,10 @@ rust_test(
     crate = ":xfs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + ["//crates/vendor/grep-searcher"],
+    deps = all_crate_deps(normal_dev = True) + [
+        "//crates/vendor/grep-searcher",
+        "//crates/vendor/pcre2-sys",
+    ],
 )
 
 rust_doc_test(

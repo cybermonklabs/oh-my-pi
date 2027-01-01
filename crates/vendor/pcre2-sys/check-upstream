@@ -1,0 +1,55 @@
+#!/bin/bash
+
+# Checks this directory against its sources, in a new temporary directory, and
+# stops with an error at the first difference:
+#
+# 1. The pcre2-sys 0.2.10 release from crates.io, against the checksum that
+#    the registry gave for it.
+# 2. upstream/ against the signed PCRE2 10.50 release: update-pcre2 here lays
+#    the tarball out again, the tarball must have the SHA-256 of the signed
+#    file, and upstream/ must be that layout byte for byte.
+# 3. The rest of the release against this directory: only the files that
+#    README.md lists as changed, added or dropped may differ.
+#
+# Needs curl, sha256sum, tar and diff, and network access.
+
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+version="0.2.10"
+crate_sha256="18b9073c1a2549bd409bf4a32c94d903bb1a09bf845bc306ae148897fa0760a4"
+pcre2_version="10.50"
+# pcre2-10.50.tar.gz, signed by the PCRE2 release key
+# A9553620 4A3BB489 71523128 2A98E77E B6F24CA8.
+tarball_sha256="6b82c13aec938cc8187e31d067277160ebd2262524c3ecd2dbf392511d623e4d"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+echo "1. pcre2-sys $version from crates.io"
+curl -sSfL "https://static.crates.io/crates/pcre2-sys/pcre2-sys-$version.crate" \
+  -o "$work/crate.tar.gz"
+echo "$crate_sha256  $work/crate.tar.gz" | sha256sum --check --quiet
+tar xzf "$work/crate.tar.gz" -C "$work"
+release="$work/pcre2-sys-$version"
+
+echo "2. upstream/ against the signed PCRE2 $pcre2_version release"
+mkdir "$work/relaid"
+cp "$here/update-pcre2" "$work/relaid/"
+bash "$work/relaid/update-pcre2" > "$work/update.log" 2>&1 \
+  || { cat "$work/update.log"; exit 1; }
+echo "$tarball_sha256  $work/relaid/tmp/updates/pcre2-$pcre2_version/pcre2-$pcre2_version.tar.gz" \
+  | sha256sum --check --quiet
+diff -r "$work/relaid/upstream" "$here/upstream"
+
+echo "3. the rest of the release against this directory"
+diff -r \
+  -x upstream -x README.md -x Cargo.toml -x build.rs \
+  -x update-pcre2 -x BUILD.bazel -x rustfmt.toml -x check-upstream \
+  -x Cargo.lock -x Cargo.toml.orig -x .cargo_vcs_info.json -x .gitignore \
+  "$release" "$here"
+diff "$release/Cargo.toml" "$here/Cargo.toml" || true
+diff "$release/build.rs" "$here/build.rs" || true
+diff "$release/update-pcre2" "$here/update-pcre2" || true
+
+echo "Matches its sources; the lines above are the local edits to Cargo.toml, build.rs and update-pcre2."
