@@ -2,6 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
+import {
+	type JournalRevision,
+	type JournalTag,
+	type JournalWriteBase,
+	NO_JOURNAL_TAG,
+	sameRevision,
+} from "./journal-revision";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
 	artifactsKeyPrefix,
@@ -14,7 +21,10 @@ import {
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	type SessionDeleteBase,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
+	type SessionWriteOwner,
 	sessionTextLines,
 	type SessionLine,
 	type SessionStorage,
@@ -24,6 +34,7 @@ import {
 	type SessionStorageWriteOptions,
 	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
+	withinReadBackDeadline,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
@@ -94,6 +105,8 @@ export interface SessionStorageFullRead {
 	text: string;
 	title: SessionStorageReadTitle;
 	mtimeMs?: number;
+	/** SQL storage ({@link SessionStorageBackend.comparesTags}): the revision of the row this read's statement read. */
+	journalRevision?: JournalRevision;
 }
 
 /** {@link SessionStorageBackend.readFrom}: stored bytes as they are, the session's stored size, and its title metadata. */
@@ -115,6 +128,8 @@ export interface SessionStorageStoredWindow {
  */
 export interface SessionStorageChunksStart {
 	readonly title: SessionStorageReadTitle;
+	/** SQL storage: the revision of the row the read's first statement read. */
+	readonly journalRevision?: JournalRevision;
 }
 
 /** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
@@ -231,8 +246,17 @@ export interface SessionStorageBackend {
 	 */
 	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
+	 * SQL storage: reads return a {@link JournalRevision}, and every write takes a trailing
+	 * {@link JournalWriteBase}, whose `expectedTag` is compared beside the size on the row the write locks. Other
+	 * backends leave it unset and ignore the base.
+	 */
+	readonly comparesTags?: boolean;
+	/** The revision `path`'s row holds now, from one statement. Only with {@link comparesTags}. */
+	readStoredRevision?(path: string): Promise<JournalRevision>;
+	/**
 	 * Replace content, atomically rejecting when the shared backend's current
-	 * UTF-8 byte length differs from `expectedSize`.
+	 * UTF-8 byte length differs from `expectedSize`, and, with `base` carrying a
+	 * tag ({@link comparesTags}), when the row's size or tag differs from it.
 	 */
 	writeFull(
 		path: string,
@@ -240,6 +264,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		base?: JournalWriteBase,
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -266,15 +291,25 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
+		base?: JournalWriteBase,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
 	 * `path` before the append, which a backend that guards appends (SQL
 	 * storage that claims sessions) checks the shared backend's size against,
 	 * rejecting with `SessionWriteConflictError` when another writer changed
-	 * the file since; others ignore it.
+	 * the file since; others ignore it. A backend that leaves out lines an
+	 * append whose answer was lost already stored resolves with the bytes of
+	 * those that end at or before `expectedSize`: the index counted them
+	 * twice, and takes them back. Others resolve with nothing (zero).
 	 */
-	append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void>;
+	append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		base?: JournalWriteBase,
+	): Promise<void | number>;
 	/**
 	 * Append `lines`, in order, as one write that stores all of them or none.
 	 * `expectedSize` is the size this store's index held for `path` before the
@@ -284,15 +319,22 @@ export interface SessionStorageBackend {
 	 * back before COMMIT): the storage then appends them again, one
 	 * {@link append} each, each line taking its own outcome. Any other error
 	 * fails every line, and none is appended again. Optional: without it the
-	 * storage appends a path's queued lines one {@link append} each.
+	 * storage appends a path's queued lines one {@link append} each. Resolves
+	 * as {@link append} does.
 	 */
-	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void>;
+	appendBatch?(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expectedSize?: number,
+		base?: JournalWriteBase,
+	): Promise<void | number>;
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
 	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
 	 */
-	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
-	truncate(path: string, mtimeMs: number): Promise<void>;
+	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number, base?: JournalWriteBase): Promise<void>;
+	truncate(path: string, mtimeMs: number, base?: JournalWriteBase): Promise<void>;
 	/**
 	 * Remove each of `paths` with its time and title metadata. With `dir` (a
 	 * key prefix ending in `/`), SQL backends and Redis with a done path index
@@ -300,14 +342,14 @@ export interface SessionStorageBackend {
 	 * without a done index removes only `paths`. A later row is kept whole,
 	 * with its parts, id row and references.
 	 */
-	remove(paths: string[], dir?: string): Promise<void>;
+	remove(paths: string[], dir?: string, base?: JournalWriteBase): Promise<void>;
 	/**
 	 * Move `src`'s bytes, time and title metadata to `dst`, replacing what
 	 * `dst` held. With `noReplace` a `dst` the shared store holds, including
 	 * one another client commits while the move runs, makes it reject with
 	 * `EEXIST` naming `dst` and change neither path.
 	 */
-	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean, base?: JournalWriteBase): Promise<void>;
 	/** See {@link SessionStorage.idLookupFallback}. */
 	readonly idLookupFallback?: SessionStorage["idLookupFallback"];
 	/**
@@ -399,6 +441,10 @@ interface IndexAppend {
 	previous: IndexEntry | undefined;
 	/** Set when the queued op removes the path (unlink, delete, rename source). */
 	removal?: true;
+	/** Set when the op's entry keeps the size of the entry before it, grown or not (an append, a title update). */
+	relative?: true;
+	/** A rename source's frame: the destination and its frame, whose entry is this path's entry moved. */
+	movedTo?: { readonly path: string; readonly frame: IndexAppend };
 }
 
 /**
@@ -417,6 +463,8 @@ interface QueuedLine {
 	readonly frame: IndexAppend;
 	readonly getError: (() => Error | undefined) | undefined;
 	readonly settled: PromiseWithResolvers<void>;
+	/** The writer's owner ({@link SessionWriteOwner}): the line's write sends that owner's pin of the path. */
+	readonly pinOwner: object | undefined;
 }
 
 /**
@@ -430,11 +478,59 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 	let size: number | undefined;
 	for (const queued of lines) {
 		if (queued.getError?.()) return false;
+		// One write sends one base: lines of two owners (pins) go alone.
+		if (queued.pinOwner !== lines[0].pinOwner) return false;
 		const expected = queued.frame.previous?.size ?? 0;
 		if (size !== undefined && expected !== size) return false;
 		size = expected + queued.bytes;
 	}
 	return true;
+}
+
+/**
+ * A write failure that is known to have written nothing: a size or tag refusal, a batch that rolled back, a lost
+ * lease, or a missing or taken path. Any other failure leaves the write's outcome unknown.
+ */
+function isKnownRefusal(err: unknown): boolean {
+	if (
+		err instanceof SessionWriteConflictError ||
+		err instanceof SessionAppendBatchRolledBackError ||
+		err instanceof SessionLeaseLostError
+	) {
+		return true;
+	}
+	const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
+	return code === "ENOENT" || code === "EEXIST";
+}
+
+/**
+ * An owner's pin of a path ({@link SessionStorage.pinRevision}): the revision the owner's next backend write of the
+ * path is compared against. After a write of the owner whose outcome is unknown, its tag is {@link NO_JOURNAL_TAG},
+ * so no write is sent with it, and `unknown` holds the revision it had: the row that write left untouched, if it
+ * landed nothing. The owner's next write reads the row first ({@link IndexedSessionStorage}'s `#settleUnknown`).
+ */
+type Pin = {
+	readonly size: number;
+	readonly tag: JournalTag;
+	readonly unknown?: { readonly size: number; readonly tag: JournalTag };
+};
+
+/** The pin a write of `pin`'s owner whose outcome is unknown leaves in place of `pin`: it matches nothing until read. */
+function unknownOutcome(pin: Pin): Pin {
+	const unknown = pin.unknown ?? { size: pin.size, tag: pin.tag };
+	return { size: pin.size, tag: NO_JOURNAL_TAG, unknown };
+}
+
+/** The caller's base of a write from its options: only a tag makes one. */
+function callerBase(options: SessionStorageWriteOptions | undefined): JournalWriteBase | undefined {
+	if (!options || options.expectedTag === undefined) return undefined;
+	return { expectedSize: options.expectedSize, expectedTag: options.expectedTag };
+}
+
+/** A delete's base from its options: a size alone is a base too (the held drop's). */
+function deleteBase(options: SessionDeleteBase | undefined): JournalWriteBase | undefined {
+	if (!options || (options.expectedSize === undefined && options.expectedTag === undefined)) return undefined;
+	return { expectedSize: options.expectedSize, expectedTag: options.expectedTag };
 }
 
 const RESOLVED = Promise.resolve();
@@ -1031,6 +1127,18 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * caller tracking a durable byte size must wait for {@link drain}.
 	 */
 	readonly defersSyncPublish = true;
+	/** Set when the backend compares tags ({@link SessionStorageBackend.comparesTags}), with the calls below. */
+	readonly comparesTags?: boolean;
+	readStoredRevision?: (path: string) => Promise<JournalRevision>;
+	pinRevision?: (path: string, revision: { size: number; tag: JournalTag }, owner: object) => void;
+	unpinRevision?: (path: string, owner: object) => void;
+	holdsPin?: (path: string, owner: object) => boolean;
+	dropRecoveredRefusal?: (refusal: SessionWriteConflictError) => void;
+	/**
+	 * Each path's pins ({@link SessionStorage.pinRevision}), by the owner that set each: the base the owner's next
+	 * backend write of the path sends. A write sends its own owner's pin and no other.
+	 */
+	readonly #pins = new Map<string, Map<object, Pin>>();
 	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
@@ -1131,8 +1239,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	#cancelExitWait: (() => void) | undefined;
 	/** The files this store's exit wait has named as not stored, so each is named once. */
 	readonly #namedAtExit = new Set<string>();
-	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
+	#assertExpectedSize(
+		path: string,
+		expectedSize: number | null | undefined,
+		options?: { expectedTag?: JournalTag; pinOwner?: object },
+	): void {
 		if (expectedSize === undefined) return;
+		// A write the database compares by a tag: the caller's own (an explicit base, which may come from a read newer
+		// than the listing) or its owner's pin (the listing can be older than the read the pin came from).
+		if (this.comparesTags && options?.expectedTag !== undefined) return;
+		if (this.#pinOf(path, options?.pinOwner)) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
 		if (actualSize !== expectedSize) {
 			throw new SessionWriteConflictError(path, expectedSize, actualSize);
@@ -1144,6 +1260,30 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#loadedAll = backend.scopeReads === undefined;
 		// A failed publish's read-back compares the stored bytes as they are, without the title.
 		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
+		if (backend.comparesTags && backend.readStoredRevision) {
+			const readStoredRevision = backend.readStoredRevision.bind(backend);
+			this.comparesTags = true;
+			this.readStoredRevision = async path => {
+				if (this.#deferredOpen) await this.pendingOpen();
+				return readStoredRevision(path);
+			};
+			this.pinRevision = (path, revision, owner) => {
+				let pins = this.#pins.get(path);
+				if (!pins) this.#pins.set(path, (pins = new Map()));
+				pins.set(owner, { size: revision.size, tag: revision.tag });
+			};
+			this.unpinRevision = (path, owner) => {
+				const pins = this.#pins.get(path);
+				if (!pins?.delete(owner)) return;
+				if (pins.size === 0) this.#pins.delete(path);
+			};
+			this.holdsPin = (path, owner) => this.#pins.get(path)?.has(owner) ?? false;
+			// The refusal leaves what drain reports; any other failure, and a refusal nobody recovered, stays there.
+			this.dropRecoveredRefusal = refusal => {
+				if (!refusal.pinned) return;
+				for (const [path, error] of this.#drainErrors) if (error === refusal) this.#drainErrors.delete(path);
+			};
+		}
 		if (backend.readChunks) {
 			this.readChunks = chunkReads(
 				(path, fromByte) => this.#readChunks(path, fromByte),
@@ -1681,8 +1821,14 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
-		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#assertExpectedSize(path, options?.expectedSize, options);
+		this.#queueFullWrite(
+			path,
+			this.#bodies.text(path, content),
+			options?.expectedSize,
+			callerBase(options),
+			options?.pinOwner,
+		);
 	}
 
 	/**
@@ -1703,17 +1849,41 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.writeTextSync(path, joinSessionLines(lines), options);
 			return;
 		}
-		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, sessionTextLines(lines)), options?.expectedSize);
+		this.#assertExpectedSize(path, options?.expectedSize, options);
+		this.#queueFullWrite(
+			path,
+			this.#bodies.linesSync(path, sessionTextLines(lines)),
+			options?.expectedSize,
+			callerBase(options),
+			options?.pinOwner,
+		);
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	#queueFullWrite(
+		path: string,
+		body: FullBody,
+		expectedSize: number | null | undefined,
+		writeBase: JournalWriteBase | undefined,
+		pinOwner: object | undefined,
+	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		const write = this.#enqueuePath(
+			path,
+			// The publish's answer decides the pin alone; the queue hears `void`, as before.
+			() =>
+				this.#withBase(
+					path,
+					writeBase,
+					pinOwner,
+					base => body.publish(mtimeMs, expectedSize, undefined, base),
+					published => published,
+				).then(() => undefined),
+			{ trackDrain: true },
+		);
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -1722,7 +1892,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Set `path`'s title in the backend's metadata. The index takes only the
 	 * update's time: readers read the title with the bytes, from the backend.
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(path: string, title: SessionTitleUpdate, options?: SessionWriteOwner): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
@@ -1730,10 +1900,15 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (!previous) throw enoent(path);
 			const mtimeMs = this.#allocMtimeMs();
 			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-				trackDrain: false,
-			});
+			this.#pushFrame(path, { mtimeMs, previous, relative: true });
+			const pending = this.#enqueuePath(
+				path,
+				() =>
+					this.#withBase(path, undefined, options?.pinOwner, base =>
+						this.#backend.updateSessionTitle(path, title, mtimeMs, base),
+					),
+				{ trackDrain: false },
+			);
 			this.#trackFrame(path, mtimeMs, pending);
 			try {
 				await pending;
@@ -2296,9 +2471,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 			const { mtimeMs, title } = this.#indexWrite(path, content);
-			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
-				trackDrain: false,
-			});
+			const pending = this.#enqueuePath(
+				path,
+				() =>
+					this.#withBase(path, undefined, undefined, base =>
+						this.#backend.writeFull(path, content, mtimeMs, title, undefined, base),
+					),
+				{ trackDrain: false },
+			);
 			this.#trackFrame(path, mtimeMs, pending);
 			await pending;
 		});
@@ -2354,7 +2534,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			// body was prepared or the earlier writes settled, and bumped the epoch.
 			// Re-check before touching the index or enqueueing the backend publish.
 			if (commitGuard && !commitGuard()) return;
-			this.#assertExpectedSize(path, options?.expectedSize);
+			this.#assertExpectedSize(path, options?.expectedSize, options);
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
 			this.#setIndex(path, ready.byteLength, mtimeMs);
@@ -2374,7 +2554,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						await this.#withBase(
+							path,
+							callerBase(options),
+							options?.pinOwner,
+							base => ready.publish(mtimeMs, options?.expectedSize, mayPublish, base),
+							published => published,
+						);
 						if (refused) return false;
 					},
 					{ trackDrain: false },
@@ -2382,13 +2568,27 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
-				try {
-					if (await ready.isStored()) {
-						this.#dropFrame(path, mtimeMs);
-						return;
+				// A write that carried a tag was refused by the database: a known refusal, never read back as landed.
+				if (err instanceof SessionWriteConflictError && err.tagged) {
+					this.#failFrame(path, mtimeMs);
+					throw error;
+				}
+				// A write whose outcome the store could not settle is not read back: the read could see the state from
+				// before a COMMIT that still lands (see SessionWriteOutcomeUnknownError).
+				if (!(error instanceof SessionWriteOutcomeUnknownError)) {
+					try {
+						// Within the store's deadline for the read-back, past which the outcome is unknown.
+						if (await withinReadBackDeadline(path, err, () => ready.isStored())) {
+							this.#dropFrame(path, mtimeMs);
+							return;
+						}
+					} catch (readError) {
+						if (readError instanceof SessionWriteOutcomeUnknownError) {
+							this.#failFrame(path, mtimeMs);
+							throw readError;
+						}
+						// Preserve the original write failure; verification was unavailable.
 					}
-				} catch {
-					// Preserve the original write failure; verification was unavailable.
 				}
 				this.#failFrame(path, mtimeMs);
 				throw error;
@@ -2399,8 +2599,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	rename(src: string, dst: string): Promise<void> {
-		return this.#rename(src, dst, false);
+	rename(src: string, dst: string, options?: SessionWriteOwner): Promise<void> {
+		return this.#rename(src, dst, false, options?.pinOwner);
 	}
 
 	/**
@@ -2408,11 +2608,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * another client committed to the shared store, makes it reject with
 	 * `EEXIST` naming `dst`, and neither path changes.
 	 */
-	renameNoReplace(src: string, dst: string): Promise<void> {
-		return this.#rename(src, dst, true);
+	renameNoReplace(src: string, dst: string, options?: SessionWriteOwner): Promise<void> {
+		return this.#rename(src, dst, true, options?.pinOwner);
 	}
 
-	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
+	async #rename(src: string, dst: string, noReplace: boolean, pinOwner: object | undefined): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
@@ -2421,19 +2621,42 @@ export class IndexedSessionStorage implements SessionStorage {
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
 			if (src === dst) {
-				await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
+				await this.#enqueuePath(
+					src,
+					// A rename onto itself changes no row: the owner's pin stays.
+					() =>
+						this.#withBase(
+							src,
+							undefined,
+							pinOwner,
+							base => this.#backend.move(src, dst, entry.mtimeMs, false, base),
+							() => false,
+						),
+					{ trackDrain: false },
+				);
 				return;
 			}
 			const dstPrevious = this.#index.get(dst);
 			if (noReplace && dstPrevious) throw eexist(dst);
 			this.#index.delete(src);
 			this.#index.set(dst, { ...entry });
-			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			const dstFrame: IndexAppend = { mtimeMs: entry.mtimeMs, previous: dstPrevious };
+			this.#pushFrame(src, {
+				mtimeMs: entry.mtimeMs,
+				previous: entry,
+				removal: true,
+				movedTo: { path: dst, frame: dstFrame },
+			});
+			this.#pushFrame(dst, dstFrame);
 			try {
-				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
-					trackDrain: false,
-				});
+				await this.#enqueuePaths(
+					[src, dst],
+					() =>
+						this.#withBase(src, undefined, pinOwner, base =>
+							this.#backend.move(src, dst, entry.mtimeMs, noReplace, base),
+						),
+					{ trackDrain: false },
+				);
 				this.#dropFrame(src, entry.mtimeMs);
 				this.#dropFrame(dst, entry.mtimeMs);
 			} catch (err) {
@@ -2457,7 +2680,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#index.delete(path);
 			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
 			try {
-				await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
+				await this.#enqueuePath(
+					path,
+					() => this.#withBase(path, undefined, undefined, base => this.#backend.remove([path], undefined, base)),
+					{ trackDrain: false },
+				);
 				this.#dropFrame(path, previous.mtimeMs);
 			} catch (err) {
 				this.#failFrame(path, previous.mtimeMs);
@@ -2470,7 +2697,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string } & SessionDeleteBase,
 	): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
@@ -2515,7 +2742,14 @@ export class IndexedSessionStorage implements SessionStorage {
 
 			let removeError: Error | undefined;
 			try {
-				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+				await this.#enqueuePaths(
+					paths,
+					() =>
+						this.#withBase(sessionPath, deleteBase(options), options?.pinOwner, base =>
+							this.#backend.remove(paths, prefix, base),
+						),
+					{ trackDrain: false },
+				);
 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 			} catch (err) {
 				// Restore the index even if removal reached the backend before its
@@ -2564,7 +2798,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	openWriter(
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; pinOwner?: object },
+	): SessionStorageWriter {
 		this.#requireLoaded(path);
 		const writer = new IndexedSessionStorageWriter(this, path, options);
 		this.#writers.add(writer);
@@ -2583,13 +2820,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		return mtimeMs;
 	}
 
-	_queueTruncate(path: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+	_queueTruncate(path: string, mtimeMs: number, getError?: () => Error | undefined, pinOwner?: object): Promise<void> {
 		const tracked = this.#enqueuePath(
 			path,
 			async () => {
 				const error = getError?.();
 				if (error) throw error;
-				await this.#backend.truncate(path, mtimeMs);
+				await this.#withBase(path, undefined, pinOwner, base => this.#backend.truncate(path, mtimeMs, base));
 			},
 			{ trackDrain: true },
 		);
@@ -2602,7 +2839,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
 		this.#setIndex(path, size, mtimeMs, previous);
-		return { mtimeMs, previous };
+		return { mtimeMs, previous, relative: true };
 	}
 
 	/**
@@ -2612,11 +2849,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * line's own outcome; its index frame and its bytes of this store's
 	 * queued appends ({@link AppendAdmission}) settle with it.
 	 */
-	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
+	_queueAppend(
+		path: string,
+		line: string,
+		append: IndexAppend,
+		getError?: () => Error | undefined,
+		pinOwner?: object,
+	): Promise<void> {
 		const { mtimeMs } = append;
 		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
-		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers() };
+		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers(), pinOwner };
 		const gathering = this.#gathering.get(path);
 		if (gathering) gathering.push(queued);
 		else this.#queueBatch(path, [queued]);
@@ -2674,17 +2917,22 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * bytes leave the store's queued appends then, so a later write of the
 	 * batch that stalls keeps only the lines they still count. A batch that
 	 * fails otherwise fails every line: whether it stored them is unknown, so
-	 * none is appended again.
+	 * none is appended again. Bytes a write resolves with, which the store held
+	 * already and the index counted again, leave the index ({@link #uncount}).
 	 */
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
 			try {
-				await this.#backend.appendBatch(
-					path,
-					lines.map(queued => queued.line),
-					lines[lines.length - 1].frame.mtimeMs,
-					lines[0].frame.previous?.size ?? 0,
+				const counted = await this.#withBase(path, undefined, lines[0].pinOwner, base =>
+					this.#backend.appendBatch!(
+						path,
+						lines.map(queued => queued.line),
+						lines[lines.length - 1].frame.mtimeMs,
+						lines[0].frame.previous?.size ?? 0,
+						base,
+					),
 				);
+				if (counted) this.#uncount(path, lines[0].frame, counted);
 				for (const queued of lines) queued.settled.resolve();
 				return;
 			} catch (err) {
@@ -2694,9 +2942,119 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			const counted = await this.#withBase(path, undefined, queued.pinOwner, base =>
+				this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0, base),
+			);
+			if (counted) this.#uncount(path, queued.frame, counted);
 			queued.line = "";
 			queued.settled.resolve();
+		}
+	}
+
+	/** `owner`'s pin of `path` ({@link SessionStorage.pinRevision}); none for a write without an owner. */
+	#pinOf(path: string, owner: object | undefined): Pin | undefined {
+		return owner === undefined ? undefined : this.#pins.get(path)?.get(owner);
+	}
+
+	/** Set `owner`'s pin of `path` to `next`, or drop it, when it is still `pin` (a later pin of the owner stays). */
+	#settlePin(path: string, owner: object, pin: Pin, next: Pin | undefined): void {
+		const pins = this.#pins.get(path);
+		if (pins?.get(owner) !== pin) return;
+		if (next) {
+			pins.set(owner, next);
+			return;
+		}
+		pins.delete(owner);
+		if (pins.size === 0) this.#pins.delete(path);
+	}
+
+	/**
+	 * Run the backend write `write` of `path`, which `owner` makes, with its base: the caller's when it carries a
+	 * tag, else `owner`'s pin of the path when it set one (its size in place of the caller's), else the caller's. A
+	 * pin another caller set is never sent. Every backend write of this storage takes its base here, when it starts,
+	 * not when it is queued: a write queued behind the one that commits the pin carries none. Its outcome settles the
+	 * pin it found: a write that changed the row by its own answer (`wrote` of its result; a publish its commit guard
+	 * cancelled and a rename onto itself answer false) releases it, and only that owner's; one that changed nothing
+	 * and a refusal keep it, and a refusal of the pin itself is marked `pinned`. Any other failure leaves its outcome
+	 * unknown: the pin matches nothing until the owner's next write reads the row ({@link #settleUnknown}).
+	 */
+	async #withBase<T>(
+		path: string,
+		callerBase: JournalWriteBase | undefined,
+		owner: object | undefined,
+		write: (base: JournalWriteBase | undefined) => Promise<T>,
+		wrote: (result: T) => boolean = () => true,
+	): Promise<T> {
+		let pin = this.#pinOf(path, owner);
+		if (pin?.unknown && owner !== undefined && callerBase?.expectedTag === undefined) {
+			pin = await this.#settleUnknown(path, owner, pin);
+		}
+		const base: JournalWriteBase | undefined =
+			pin && callerBase?.expectedTag === undefined
+				? { ...callerBase, expectedSize: pin.size, expectedTag: pin.tag, pinned: true }
+				: callerBase;
+		let result: T;
+		try {
+			result = await write(base);
+		} catch (err) {
+			if (err instanceof SessionWriteConflictError && base?.pinned) err.pinned = true;
+			if (pin && owner !== undefined && !isKnownRefusal(err)) {
+				this.#settlePin(path, owner, pin, unknownOutcome(pin));
+			}
+			throw err;
+		}
+		if (pin && owner !== undefined && wrote(result)) this.#settlePin(path, owner, pin, undefined);
+		return result;
+	}
+
+	/**
+	 * Settle `owner`'s pin of `path` after a write of the owner whose outcome is unknown ({@link Pin}'s `unknown`),
+	 * before the owner's next write sends a base: read the revision the row holds now. The row the pin names is the
+	 * row that write left untouched, and the pin holds again. Any other row is not the one the owner read: the pin
+	 * matches nothing, so the write is refused as a pinned refusal. A read that fails rejects the write with its
+	 * error and leaves the pin as it was.
+	 */
+	async #settleUnknown(path: string, owner: object, pin: Pin): Promise<Pin | undefined> {
+		const found = await this.readStoredRevision!(path);
+		const untouched = pin.unknown !== undefined && sameRevision(pin.unknown, found);
+		this.#settlePin(path, owner, pin, untouched ? pin.unknown : { size: pin.size, tag: NO_JOURNAL_TAG });
+		return this.#pinOf(path, owner);
+	}
+
+	/**
+	 * Take `bytes` out of what the index counted on `path` after `frame`'s write, which found them stored already: the
+	 * entry each frame queued after it restores on failure, through the frames whose entry keeps the size of the one
+	 * before it, then the path's entry. A frame that sets the size outright (a full write, a truncation, a removal)
+	 * has its restored entry lowered, and the index past it stays; a rename's source frame hands on to the
+	 * destination: the frames queued there after the rename's, then its entry, the same way.
+	 */
+	#uncount(path: string, frame: IndexAppend, bytes: number): void {
+		const lower = (entry: IndexEntry | undefined): IndexEntry | undefined =>
+			entry && { ...entry, size: Math.max(0, entry.size - bytes) };
+		let at = path;
+		let after: IndexAppend = frame;
+		for (;;) {
+			const frames = this.#pendingFrames.get(at) ?? [];
+			const start = frames.indexOf(after);
+			let next: { path: string; frame: IndexAppend } | undefined;
+			let stopped = false;
+			for (const later of start < 0 ? [] : frames.slice(start + 1)) {
+				later.previous = lower(later.previous);
+				if (later.relative) continue;
+				if (later.movedTo) next = later.movedTo;
+				stopped = true;
+				break;
+			}
+			if (next) {
+				at = next.path;
+				after = next.frame;
+				continue;
+			}
+			if (!stopped) {
+				const entry = this.#index.get(at);
+				if (entry) this.#index.set(at, lower(entry) ?? entry);
+			}
+			return;
 		}
 	}
 
@@ -3019,18 +3377,21 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
+	/** Whose pin this writer's writes send ({@link SessionWriteOwner}). */
+	readonly #pinOwner: object | undefined;
 
 	constructor(
 		storage: IndexedSessionStorage,
 		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; pinOwner?: object },
 	) {
 		this.#storage = storage;
 		this.#path = path;
 		this.#onError = options?.onError;
+		this.#pinOwner = options?.pinOwner;
 		if ((options?.flags ?? "a") === "w") {
 			const mtimeMs = storage._truncateForWriter(path);
-			this.#trackPromise(storage._queueTruncate(path, mtimeMs, () => this.#error));
+			this.#trackPromise(storage._queueTruncate(path, mtimeMs, () => this.#error, this.#pinOwner));
 		}
 	}
 
@@ -3065,14 +3426,14 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		// Local index is updated immediately; remote publish stays ordered on the
 		// path queue. Callers that need remote durability still await append()/flush().
 		const append = this.#storage._appendForWriter(this.#path, line);
-		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error, this.#pinOwner));
 	}
 
 	async append(line: string): Promise<void> {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		const append = this.#storage._appendForWriter(this.#path, line);
-		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
+		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error, this.#pinOwner));
 	}
 
 	async flush(): Promise<void> {

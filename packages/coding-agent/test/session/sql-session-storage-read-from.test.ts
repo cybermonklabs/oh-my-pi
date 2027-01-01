@@ -537,12 +537,16 @@ for (const { adapter, url } of BACKENDS) {
 	});
 }
 
-/** Wrap a SQLite client so the column bytes every statement returns are counted. */
+/**
+ * Wrap a SQLite client so the column bytes every statement returns are counted: the session's bytes and the other
+ * values each row returns, but not the path each row says, which names the file and is none of its bytes.
+ */
 function countReturnedBytes(client: SqlClient): { client: SqlSessionStorageClient; bytes: () => number } {
 	let total = 0;
 	const count = (rows: SqlSessionStorageResult): SqlSessionStorageResult => {
 		for (const row of rows as Array<Record<string, unknown>>) {
-			for (const value of Object.values(row)) {
+			for (const [column, value] of Object.entries(row)) {
+				if (column === "path") continue;
 				if (value instanceof Uint8Array) total += value.byteLength;
 				else if (typeof value === "string") total += Buffer.byteLength(value);
 			}

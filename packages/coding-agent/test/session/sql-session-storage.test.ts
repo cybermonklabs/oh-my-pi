@@ -23,7 +23,7 @@ const MiB = 1024 * 1024;
 
 /** The SQLite schema docs/session.md gives `createTable: false` consumers. */
 const SQLITE_SCHEMA = [
-	`CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len INTEGER)`,
+	`CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len INTEGER, write_id TEXT)`,
 	`CREATE TABLE omp_session_files_parts (path TEXT NOT NULL, start_offset INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))`,
 	`CREATE TABLE omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, byte_len INTEGER NOT NULL, mime_type TEXT, created_ms INTEGER NOT NULL)`,
 	`CREATE TABLE omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
@@ -85,6 +85,11 @@ interface FakeServer {
 	resetVal?: string;
 	/** MySQL's packet ceiling, including the statement's headroom. */
 	maxPacket?: number;
+	/**
+	 * MySQL: a path's size, as the store reads it under the row lock after an append grew the row, and where its
+	 * stored bytes end then (the append's own bytes included); no row for a path this leaves out.
+	 */
+	sizes?: Readonly<Record<string, number>>;
 }
 
 const READ_ONLY_READ = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
@@ -154,8 +159,9 @@ function capturingClient(
 				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 					return [{ setting: server.setting, reset_val: server.resetVal }];
 				}
-				if (sql === "SELECT @@max_allowed_packet AS max_packet") {
-					return [{ max_packet: server.maxPacket ?? 64 * 1024 * 1024 }];
+				if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet")) {
+					const packet = server.maxPacket ?? 64 * 1024 * 1024;
+					return [{ max_packet: packet, session_packet: packet }];
 				}
 				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
 				// as docs/session.md gives them.
@@ -168,6 +174,10 @@ function capturingClient(
 					return [{ column_name: "path" }, { column_name: "session_id" }];
 				}
 				if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
+				const size = server.sizes?.[String(values?.[0])];
+				const locksSize = /^SELECT byte_len FROM \S*omp_session_files WHERE path = \? FOR UPDATE$/.test(sql);
+				if (size !== undefined && locksSize) return [{ byte_len: size }];
+				if (size !== undefined && sql.endsWith(" AS stored_end")) return [{ stored_end: size }];
 				// A PostgreSQL title update answers the row it updated: the path it was bound.
 				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
 					return [{ path: values?.at(-1) }];
@@ -526,7 +536,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let paged = 0;
 		let pages = 0;
 		const { client } = capturingClient("sqlite", raw, {}, (query, rows) => {
-			if (!query.startsWith("SELECT start_offset, content FROM")) return;
+			if (!query.startsWith("SELECT start_offset, content, path FROM")) return;
 			pages++;
 			for (const row of rows as Array<{ content: string }>) paged += Buffer.byteLength(row.content);
 		});
@@ -592,6 +602,10 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		for (let n = 0; n < 6; n++) await writer.append(`${n}:${"😀".repeat(30_000 + n * 7)}\n`);
 		await writer.close();
 		const expected = Buffer.from(await storage.readText(path));
+		// The start record carries the row's revision: its size and the tag of the write that left it.
+		const [{ write_id: writeId }] = (await raw.unsafe(`SELECT write_id FROM omp_session_files WHERE path = ?`, [
+			path,
+		])) as Array<{ write_id: string }>;
 		const size = expected.length;
 		const rowEnd = Buffer.byteLength(legacy);
 		const starts = (
@@ -632,7 +646,13 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 				equal: bytes.equals(expected.subarray(fromByte, fromByte + limit)),
 				withinLimit: reach <= Math.min(size, fromByte + limit),
 			});
-			wanted.push({ fromByte, limit, start: { title: undefined }, equal: true, withinLimit: true });
+			wanted.push({
+				fromByte,
+				limit,
+				start: { title: undefined, journalRevision: { size, tag: `w:${writeId}` } },
+				equal: true,
+				withinLimit: true,
+			});
 		}
 		expect(results).toEqual(wanted);
 		await raw.end();
@@ -652,7 +672,9 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let fetched = 0;
 		const { client } = capturingClient("sqlite", raw, {}, (_query, rows) => {
 			for (const row of rows as Array<Record<string, unknown>>) {
-				for (const value of Object.values(row)) {
+				for (const [column, value] of Object.entries(row)) {
+					// The path a row says it is stored under is no byte of the session.
+					if (column === "path") continue;
 					if (typeof value === "string") fetched += Buffer.byteLength(value);
 					else if (value instanceof Uint8Array) fetched += value.byteLength;
 				}
@@ -663,6 +685,10 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await writer.append("tail\n");
 		await writer.close();
 		const expected = Buffer.from(`${legacy}tail\n`);
+		// The read's first statement also fetches the row's tag, its `write_id`.
+		const [{ write_id: writeId }] = (await raw.unsafe(`SELECT write_id FROM omp_session_files WHERE path = ?`, [
+			path,
+		])) as Array<{ write_id: string }>;
 
 		for (const offset of [0, 1, 100_000, Buffer.byteLength(legacy) - 1]) {
 			fetched = 0;
@@ -670,7 +696,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			expect({ offset, equal: read.equals(expected.subarray(offset)), fetched }).toEqual({
 				offset,
 				equal: true,
-				fetched: expected.length - offset,
+				fetched: expected.length - offset + Buffer.byteLength(writeId),
 			});
 		}
 		await raw.end();
@@ -1342,7 +1368,8 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	}
 
 	it("MySQL binds one value per `?` and no `VALUES(col)` in upserts", async () => {
-		const { client, queries } = capturingClient("mysql");
+		// The append grows a new row to the line's 6 bytes, which end where the stored bytes do.
+		const { client, queries } = capturingClient("mysql", undefined, { sizes: { "/s/m.jsonl": 6 } });
 		const storage = await createLoaded({ client });
 		await storage.writeText("/s/replace.jsonl", "body\n");
 		const writer = storage.openWriter("/s/m.jsonl");
@@ -1372,6 +1399,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		expect(upserts).toHaveLength(2);
 		expect(upserts.every(query => !/VALUES\(\w+\)/i.test(query.sql))).toBe(true);
 		const replace = upserts.find(q => q.sql.includes("title_updated_at"));
+		// The insert and the update each bind the write's fresh `write_id` (22 base64url characters), the same id.
 		expect(replace?.values).toEqual([
 			"/s/replace.jsonl",
 			expect.any(Number),
@@ -1379,11 +1407,13 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			null,
 			null,
 			5,
+			expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
 			expect.any(Number),
 			null,
 			null,
 			null,
 			5,
+			replace?.values?.[6],
 		]);
 
 		const parts = queries.filter(q => q.sql.startsWith("INSERT INTO omp_session_files_parts"));

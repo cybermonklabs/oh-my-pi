@@ -31,6 +31,7 @@ import {
 	updateSessionOwner,
 } from "./lease-client";
 import type { SessionTitleSlotEntry } from "./session-entries";
+import type { JournalRevision, JournalTag } from "./journal-revision";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
@@ -340,6 +341,38 @@ export interface SessionStorageWriteOptions {
 	expectedIdentity?: string;
 	/** Told which file the write put at the target, before another cooperating writer can replace it. */
 	onPublished?: (identity: string | undefined) => void;
+	/**
+	 * SQL storage ({@link SessionStorage.comparesTags}): the row's tag the write expects beside `expectedSize`; the
+	 * write is refused when either differs. Ignored by a storage that compares no tag.
+	 */
+	expectedTag?: JournalTag;
+	/** The caller whose pin of the path, if it set one, the write sends as its base ({@link SessionWriteOwner}). */
+	pinOwner?: object;
+}
+
+/**
+ * Who makes a write, for {@link SessionStorage.pinRevision}: the write sends `pinOwner`'s pin of its path as its base,
+ * and no other caller's. A write without `pinOwner` sends no pin.
+ */
+export interface SessionWriteOwner {
+	/** The caller that set the pin (the manager that adopted the read). */
+	pinOwner?: object;
+}
+
+/** {@link SessionStorage.deleteSessionWithArtifacts}' base: the session row the delete expects, on SQL storage. */
+export interface SessionDeleteBase extends SessionWriteOwner {
+	/** The session row's `byte_len` the delete expects; the delete is refused, deleting nothing, when it differs. */
+	expectedSize?: number;
+	/** The row's tag beside `expectedSize` ({@link SessionStorageWriteOptions.expectedTag}). */
+	expectedTag?: JournalTag;
+}
+
+/** What a tagged refusal adds to {@link SessionWriteConflictError}. */
+export interface SessionWriteConflictRevision {
+	/** The revision of the row the refused write locked. */
+	foundRevision?: JournalRevision;
+	/** The refused write carried a tag (SQL storage). */
+	tagged?: boolean;
 }
 
 /**
@@ -350,8 +383,19 @@ export class SessionWriteConflictError extends Error {
 	readonly path: string;
 	readonly expectedSize: number | null;
 	readonly actualSize: number | null;
+	/** The revision of the row the refused write locked, when the write carried a tag. */
+	readonly foundRevision: JournalRevision | undefined;
+	/** The refused write carried a tag: a known refusal, never read back as landed. */
+	readonly tagged: boolean;
+	/** The refused write carried the storage's pin (see {@link SessionStorage.pinRevision}); set by the storage. */
+	pinned = false;
 
-	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+	constructor(
+		path: string,
+		expectedSize: number | null,
+		actualSize: number | null,
+		revision: SessionWriteConflictRevision = {},
+	) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
 		const actual =
 			actualSize === null
@@ -362,6 +406,8 @@ export class SessionWriteConflictError extends Error {
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+		this.foundRevision = revision.foundRevision;
+		this.tagged = revision.tagged === true;
 	}
 }
 
@@ -492,6 +538,81 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	}
 }
 
+/**
+ * A write to `path` that may have committed, and whose outcome nothing settled in time: the store lost the write's
+ * connection after its transaction began (its `COMMIT` may have been sent), and either its bounded wait for the
+ * database to end that transaction did not see it end (the transaction still held its lock at the bound, or the
+ * wait itself failed), or the read-back after that wait did not answer by the same deadline (see
+ * {@link withinReadBackDeadline}). While that transaction is open, a read of `path` sees the state from before it, and
+ * the write can still commit after that read. So nothing reads `path` back to decide the write's outcome:
+ * `SessionManager` reports its persistence as indeterminate, and never takes the write's entries in as another
+ * writer's when they appear. `cause` is the write's own failure, so the write is still the refusal it was (an
+ * outage, say; see {@link isSessionStoreOutage}). The message says the outcome is unknown before it names the path:
+ * a notice cuts the message to one line, and a session path can fill that line.
+ */
+export class SessionWriteOutcomeUnknownError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: unknown) {
+		super(
+			`The outcome of a write to the session store is unknown: the write to ${path} lost its connection, and neither the store's wait for its transaction to end nor a read of it back settled it in time.`,
+			{ cause },
+		);
+		this.name = "SessionWriteOutcomeUnknownError";
+		this.path = path;
+	}
+}
+
+/** The deadline (a `performance.now()` time) by which the read-back of a failed write must end, by its error. */
+const readBackDeadlines = new WeakMap<object, number>();
+
+/**
+ * Give the read-back of the write that failed with `error` the store's `deadline`, a `performance.now()` time: a store
+ * that waited for a lost write's transaction (see {@link SessionWriteOutcomeUnknownError}) bounds that wait and the
+ * read-back after it with one deadline.
+ */
+export function setReadBackDeadline(error: unknown, deadline: number): void {
+	if (typeof error === "object" && error !== null) readBackDeadlines.set(error, deadline);
+}
+
+/**
+ * Run `read`, a read-back of `path` after the write that failed with `error`, within the deadline the store gave it
+ * (see {@link setReadBackDeadline}). At that deadline the caller stops waiting, and the write's outcome is unknown:
+ * {@link SessionWriteOutcomeUnknownError}, with `error` as its cause, is thrown. The clock when the read's answer
+ * arrives decides, not which of the answer and the timer runs first: an answer that arrives at or past the deadline
+ * is as late, and a read that rejects at or past the deadline is as late as a value that arrives then. The timer is
+ * armed once `read` returned its promise, for the time left then: the synchronous work `read` does before its first
+ * wait (hashing the body it compares, say) does not move the deadline. Past the deadline the read-back says nothing
+ * about the write: a refusal of the read is not a refusal of the write, so it cannot make a committed batch a
+ * definite loss, and no repair runs on it. A write with no deadline reads as before.
+ */
+export async function withinReadBackDeadline<T>(path: string, error: unknown, read: () => Promise<T>): Promise<T> {
+	const deadline = typeof error === "object" && error !== null ? readBackDeadlines.get(error) : undefined;
+	if (deadline === undefined) return read();
+	if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+	const work = read().then(
+		value => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			return value;
+		},
+		(err: unknown) => {
+			if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+			throw err;
+		},
+	);
+	work.catch(() => undefined);
+	const left = deadline - performance.now();
+	if (left <= 0) throw new SessionWriteOutcomeUnknownError(path, error);
+	const late = Promise.withResolvers<never>();
+	const timer = setTimeout(() => late.reject(new SessionWriteOutcomeUnknownError(path, error)), left);
+	timer.unref?.();
+	try {
+		return await Promise.race([work, late.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /** The process that holds a session's claim, as a waiting claimant is told. */
 export interface SessionClaimHolder {
 	host: string;
@@ -596,14 +717,23 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only
  * when someone changes the permission, which no write of another session shows: the session starts, and
  * only its own writes try again.
+ *
+ * A read-only SQL server follows one rule on MySQL and PostgreSQL alike. A read-only state that one
+ * connection can keep while the store's other connections write (a read-only transaction: MySQL's 1792,
+ * PostgreSQL's 25006) is a permission refusal: another session's landed write does not show that the
+ * connection can write now, so it sends nothing again. A server that is read-only as a whole (MySQL's
+ * `read_only`, `super_read_only` and `innodb_read_only`: 1290 and 1836) is an outage: the first write that
+ * lands after it ends sends the refused sessions again.
  */
 type StoreRefusal = "outage" | "permission";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
- * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a lease check that timed out
- * with ownership unconfirmed ({@link SessionLeaseFenceTimeoutError}).
+ * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL or MySQL connection
+ * refused, closed or not answered; a SQLite database that is full, or read-only; and a lease check that
+ * timed out with ownership unconfirmed ({@link SessionLeaseFenceTimeoutError}). A busy SQLite database
+ * (`SQLITE_BUSY`) is none: another connection holds the write lock, which is contention between writers,
+ * not a store that is down.
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -614,20 +744,47 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
 	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	ERR_MYSQL_CONNECTION_REFUSED: "outage",
+	ERR_MYSQL_CONNECTION_CLOSED: "outage",
+	ERR_MYSQL_CONNECTION_TIMEOUT: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_LEASE_FENCE_TIMEOUT_CODE]: "outage",
 };
 
 /**
+ * MySQL server errors, by number, of a server that refuses every write for now (see {@link refusalOf}), as
+ * PostgreSQL's SQLSTATEs below are, each as MySQL's error reference names it: a server shutting down (1053,
+ * `ER_SERVER_SHUTDOWN`) and a connection the server ended for inactivity past `wait_timeout` (4031,
+ * `ER_CLIENT_INTERACTION_TIMEOUT`, MySQL 8.0.24 and later); too many connections (1040, `ER_CON_COUNT_ERROR`; 1203,
+ * `ER_TOO_MANY_USER_CONNECTIONS`); a read-only server (1290, `ER_OPTION_PREVENTS_STATEMENT`, which `read_only` and
+ * `super_read_only` give for the statements the store sends: every other option that gives it governs statements
+ * the store does not send, as `secure_file_priv` governs `LOAD DATA`; 1836, `ER_READ_ONLY_MODE`, which
+ * `innodb_read_only` gives); and a full disk or tablespace (1021, `ER_DISK_FULL`, MySQL 5.7 and MariaDB; 1114,
+ * `ER_RECORD_FILE_FULL`), as `ENOSPC` is for a file store. Each holds for every connection of the server, so while it
+ * lasts no other session's write lands to start a resend, and the first one that lands after it ends does. Bun's
+ * client gives each as `ERR_MYSQL_SERVER_ERROR` with the number as `errno`. MySQL 5.7 and MariaDB end the
+ * connection without a message at a shutdown and an idle timeout, and the client gives
+ * `ERR_MYSQL_CONNECTION_CLOSED`.
+ */
+const STORE_REFUSED_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1053, 4031, 1040, 1203, 1290, 1836, 1021, 1114]);
+
+/**
+ * MySQL server errors, by number, of a refusal that only a change of a setting ends, which no other session's
+ * landed write shows (a permission refusal, see {@link StoreRefusal}): a read-only transaction (1792,
+ * `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION`). A connection takes `transaction_read_only` from the server's global
+ * value when it opens and keeps it, so one connection can refuse every write while the others land theirs: a
+ * resend on each landed write would run and be refused again for as long as that connection lives.
+ */
+const STORE_PERMISSION_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1792]);
+
+/**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
- * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
- * (25P03), a full disk (53100), too many connections (53300), and a server that ends or refuses
- * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
- * server's SQLSTATE, except 57P03, for which they wait.
+ * transaction ended for idleness (25P03), a full disk (53100), too many connections (53300), and a server
+ * that ends or refuses connections (57P01-57P03). PgBouncer forwards a server's login error to its clients
+ * with the server's SQLSTATE, except 57P03, for which they wait.
  */
 const STORE_REFUSED_SQLSTATES: Record<string, true> = {
-	"25006": true,
 	"25P03": true,
 	"53100": true,
 	"53300": true,
@@ -635,6 +792,17 @@ const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 	"57P02": true,
 	"57P03": true,
 };
+/**
+ * PostgreSQL SQLSTATEs of a permission refusal (see {@link StoreRefusal}): a read-only transaction (25006,
+ * `read_only_sql_transaction`). Every write of the SQL store opens with `BEGIN ... READ WRITE`, which a
+ * read-only default does not override. On a hot standby that opening fails with 0A000 ("cannot set
+ * transaction read-write mode during recovery"), not 25006, and once the standby is promoted the same
+ * connection's next write lands: a failover never reaches the store as 25006. So 25006 comes from a
+ * backend that keeps a read-only state no transaction sets back (`cloudsql_session_read_only = locked`),
+ * which the store closes, but which a pooler can hand to the store again on its next connection while the
+ * pooler's other backends take the other sessions' writes.
+ */
+const STORE_PERMISSION_SQLSTATES: Record<string, true> = { "25006": true };
 /**
  * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
  * sends for a malformed message. These texts mean it cannot reach the server, has no room for the
@@ -729,7 +897,8 @@ function sqlStoreErrorIn(error: unknown, depth: number): boolean {
 /**
  * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
  * busy or read-only for now), so a later write that lands on the same store is the time to try again.
- * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
+ * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`, a read-only transaction: PostgreSQL's
+ * 25006, MySQL's 1792) is a refusal but not an outage.
  */
 export function isSessionStoreOutage(error: unknown): boolean {
 	return refusalOf(error, 0) === "outage";
@@ -747,15 +916,25 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	const { code } = error as { code?: unknown };
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
-	return code === "ERR_POSTGRES_SERVER_ERROR" && pgSqlStateRefusal(error) ? "outage" : undefined;
+	if (code === "ERR_POSTGRES_SERVER_ERROR") return pgSqlStateRefusal(error);
+	return code === "ERR_MYSQL_SERVER_ERROR" ? mysqlErrnoRefusal(error) : undefined;
 }
 
-/** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
-function pgSqlStateRefusal(error: Error): boolean {
+/** The kind of refusal a PostgreSQL server error is, as Bun's client gives it (its SQLSTATE is `errno`), if it is one. */
+function pgSqlStateRefusal(error: Error): StoreRefusal | undefined {
 	const { errno } = error as { errno?: unknown };
-	if (typeof errno !== "string") return false;
-	if (errno === "08P01") return isPgBouncerRefusal(error.message);
-	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
+	if (typeof errno !== "string") return undefined;
+	if (errno === "08P01") return isPgBouncerRefusal(error.message) ? "outage" : undefined;
+	if (Object.hasOwn(STORE_REFUSED_SQLSTATES, errno)) return "outage";
+	return Object.hasOwn(STORE_PERMISSION_SQLSTATES, errno) ? "permission" : undefined;
+}
+
+/** The kind of refusal a MySQL server error is, as Bun's client gives it (its number is `errno`), if it is one. */
+function mysqlErrnoRefusal(error: Error): StoreRefusal | undefined {
+	const { errno } = error as { errno?: unknown };
+	if (typeof errno !== "number") return undefined;
+	if (STORE_REFUSED_MYSQL_ERRNOS.has(errno)) return "outage";
+	return STORE_PERMISSION_MYSQL_ERRNOS.has(errno) ? "permission" : undefined;
 }
 
 /**
@@ -900,7 +1079,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionWriteOwner): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -1171,24 +1350,55 @@ export interface SessionStorage {
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<SessionLine>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	rename(path: string, nextPath: string, options?: SessionWriteOwner): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?(path: string, nextPath: string): Promise<void>;
+	renameNoReplace?(path: string, nextPath: string, options?: SessionWriteOwner): Promise<void>;
 	unlink(path: string): Promise<void>;
 	/**
 	 * Delete a session transcript and its artifacts, then purge the session's
 	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
-	 * `recapJournalPath` when the session journals its recaps there.
+	 * `recapJournalPath` when the session journals its recaps there. With
+	 * `expectedSize` or `expectedTag` (SQL storage), the delete is refused,
+	 * deleting nothing, unless the session row is that base.
 	 */
 	deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string } & SessionDeleteBase,
 	): Promise<void>;
+	/**
+	 * SQL storage: reads return a {@link JournalRevision} and writes compare a tag beside the size. Unset on file,
+	 * memory and Redis storage, which ignore every option that carries a tag.
+	 */
+	readonly comparesTags?: boolean;
+	/** The revision `path`'s row holds now, from one statement: `absent` when it has none. Only with {@link comparesTags}. */
+	readStoredRevision?(path: string): Promise<JournalRevision>;
+	/**
+	 * Pin `path` to `revision` for `owner`: the next backend write of `path` through this storage that `owner` makes
+	 * (`pinOwner: owner`), whatever its kind, is compared against it, unless it gives a tagged base of its own. A
+	 * write of another caller sends only its own pin, or none. Released when such a write changes the row by its own
+	 * answer; kept when one is refused or changes nothing (a publish its commit guard cancels, a rename onto itself);
+	 * made to match nothing when one's outcome is unknown. One pin per path and owner. Only with {@link comparesTags}.
+	 */
+	pinRevision?(path: string, revision: { size: number; tag: JournalTag }, owner: object): void;
+	/** Drop `owner`'s pin of `path`; another owner's pin of it stays. */
+	unpinRevision?(path: string, owner: object): void;
+	/**
+	 * Whether `owner` holds a pin of `path` ({@link pinRevision}): one set and not yet released, so no write of
+	 * `owner` has changed the row since. Only with {@link comparesTags}.
+	 */
+	holdsPin?(path: string, owner: object): boolean;
+	/**
+	 * Forget `refusal`, a write this storage refused for its pin ({@link SessionWriteConflictError.pinned}), once the
+	 * pin's owner recovered from it: the owner left the path for a sibling that carries the refused entries, so no
+	 * later {@link drain} reports it again. A pinned refusal its owner did not recover, and every other failure, stays
+	 * to be reported. Only with {@link comparesTags}.
+	 */
+	dropRecoveredRefusal?(refusal: SessionWriteConflictError): void;
 	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
@@ -1371,6 +1581,8 @@ interface SessionWriterOptions {
 	 * throws {@link SessionWriteConflictError}; without it, the writer goes on in the file that is there.
 	 */
 	expectedIdentity?: string;
+	/** Whose pin of the path the writer's writes send ({@link SessionWriteOwner}). */
+	pinOwner?: object;
 }
 
 const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
