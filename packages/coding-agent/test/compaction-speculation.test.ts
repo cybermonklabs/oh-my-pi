@@ -104,6 +104,7 @@ describe("async speculative compaction", () => {
 			| "generateHandoffDocument"
 			| "extensionRunner"
 			| "nonMessageTokenSource"
+			| "shake"
 		>
 	>;
 
@@ -761,6 +762,56 @@ describe("async speculative compaction", () => {
 		expect(compactions()).toHaveLength(0);
 	});
 
+	/** An assistant turn whose reported usage puts the context at `tokens`. */
+	function boundaryAt(tokens: number): AssistantMessage {
+		const boundary = assistantMessage("tool boundary", model);
+		boundary.usage = { ...boundary.usage, input: tokens, output: 0, totalTokens: tokens };
+		return boundary;
+	}
+
+	/** A shake that frees a little, as a long session's does between requests: never enough to get under the ceiling. */
+	const shakeFreeingALittle = () =>
+		vi.fn(async () => ({ mode: "elide" as const, toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 500 }));
+
+	/** A session whose every summary grows the context and whose shake frees too little: a dead end. */
+	function deadEndSession(overrides: Partial<Pick<SessionMaintenanceHost, "shake">> & { barrier?: () => void } = {}) {
+		const first = boundaryAt(THRESHOLD + 1_000);
+		appendShortConversation(first);
+		maintenance = createMaintenance({
+			asyncEnabled: false,
+			methodOrder: ["soft", "shake"],
+			persistTurnMessagesForMidRunCompaction: async () => {
+				overrides.barrier?.();
+				return true;
+			},
+			shake: overrides.shake ?? shakeFreeingALittle(),
+		});
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		const activeMessages = agent.state.messages;
+		const compactSpy = stubCompact(() => ({ summary: "expanding summary ".repeat(20_000) }));
+		const midRun = (message: AssistantMessage) =>
+			maintenance.maintainContextMidRun(activeMessages, undefined, { message, toolResults: [], willContinue: true });
+		const turnAt = (tokens: number) => {
+			const next = boundaryAt(tokens);
+			sessionManager.appendMessage(next);
+			activeMessages.push(next);
+			return midRun(next);
+		};
+		return { first: () => midRun(first), turnAt, compactSpy };
+	}
+
+	it("tries every method again once the context has grown well past a failed pass", async () => {
+		const session = deadEndSession();
+		await session.first();
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		// Some growth is not enough: the same methods would fail the same way.
+		await session.turnAt(THRESHOLD + 5_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+		// A quarter of the ceiling past the failed pass, the summary gets another try.
+		await session.turnAt(THRESHOLD + 1_000 + THRESHOLD / 4 + 1_000);
+		expect(session.compactSpy).toHaveBeenCalledTimes(2);
+	});
+
 	/** A short conversation ending in a tool call whose result has not arrived. */
 	function appendPendingToolCall(): AssistantMessage {
 		return appendShortConversation({
@@ -1262,6 +1313,26 @@ describe("async speculative compaction", () => {
 			await runThreshold(THRESHOLD + 2_000);
 			expect(lastCompaction()?.method).toBe("handoff");
 			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
+		});
+
+		it("sends a handoff that failed for good again once the context grew well past the failure", async () => {
+			generateHandoffDocument.mockRejectedValueOnce(
+				new Error("Handoff generation failed: model output ended incomplete (stopReason: length)"),
+			);
+			const shake = shakeFreeingALittle();
+			maintenance = createMaintenance({ methodOrder: ["handoff", "shake"], generateHandoffDocument, shake });
+
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			// Close to the failure, the threshold pass skips the handoff for shake, which frees nothing.
+			await runThreshold(THRESHOLD + 2_000);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(shake).toHaveBeenCalled();
+			// A quarter of the ceiling past the failure, the handoff gets another try and commits.
+			await runThreshold(THRESHOLD + 1_000 + THRESHOLD / 4 + 1_000);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()?.method).toBe("handoff");
 		});
 	});
 
