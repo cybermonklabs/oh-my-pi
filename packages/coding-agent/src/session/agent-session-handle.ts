@@ -10,6 +10,7 @@
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -163,6 +164,11 @@ export interface AgentSessionHandle {
 	 * job, live service or running subagent of its own that is not waiting on it).
 	 */
 	readonly hasPendingWake: boolean;
+	/**
+	 * The job manager holding the agent's background jobs, as this thread reaches it: the lifecycle reads there what
+	 * the agent still owns before it parks it. Main's handle of a session homed on another thread reaches main's.
+	 */
+	readonly asyncJobManager?: AsyncJobManagerApi;
 	/** Full message list, including custom message types. */
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */

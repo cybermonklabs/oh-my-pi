@@ -26,6 +26,7 @@ import * as fs from "node:fs/promises";
 import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
+import { computeOwnerWake } from "../session/owner-wake";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
 	type AgentRef,
@@ -143,7 +144,7 @@ interface AdoptedAgent {
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
-	/** Observes the live session while owed IRC turns hold back its park (see `#watchWakes`). */
+	/** Observes the live session while owed IRC turns, a turn or owned work hold back its park (`#watchWakes`). */
 	wakeWatch?: { session: AgentSessionHandle; stop: () => void };
 }
 
@@ -518,8 +519,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/**
 	 * Dispose the live session, detach it from the registry, and mark the
 	 * agent `parked`. No-op unless the id is adopted and live. A session that
-	 * still owes turns to IRC messages is kept, since parking would drop them:
-	 * the TTL timer is re-armed, and the idle cap runs again once its wakes end.
+	 * still owes turns to IRC messages, or owns work whose result it is to
+	 * receive ({@link #ownsWork}), is kept, since parking would drop them or end
+	 * that work: the TTL timer is re-armed, and once its wakes and work end the
+	 * TTL starts anew and the idle cap runs again.
 	 * A session with a turn in flight, or no longer idle, is kept too.
 	 *
 	 * The session is detached (and status flipped to `parked`) *before*
@@ -592,7 +595,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					if (cancelled) return;
 					if (this.#registry.get(id) !== ref || ref.session !== session || this.#adopted.get(id) !== owner) return;
 				}
-				if (wakesPending || session.ircWakesPending) {
+				if (wakesPending || session.ircWakesPending || this.#ownsWork(id, session)) {
 					if (ref.status === "idle") this.#armTimer(id, owner);
 					this.#watchWakes(id, owner, session);
 					return;
@@ -624,8 +627,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 
 				// Commit: detach + parked *before* dispose so callers never see a
-				// dying session via ref.session / idle status.
+				// dying session via ref.session / idle status. A watch whose end was
+				// never heard goes too, or the adoption would hold the session until release.
 				park.detached = true;
+				stopWakeWatch(owner);
 				this.#registry.detachSession(id, ref);
 				this.#registry.setStatus(id, "parked", ref);
 
@@ -1177,7 +1182,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * owing IRC turns (parking would drop them) or with a turn in flight
 	 * neither count nor get parked; such an agent is observed, and the cap
 	 * runs again once its wakes and turn end; it also runs again when an agent
-	 * whose park was cancelled or gave way to a turn is kept.
+	 * whose park was cancelled or gave way to a turn is kept. An agent that owns
+	 * work whose result it is to receive ({@link #ownsWork}) counts but is not
+	 * parked: it is observed, and the next longest-idle agent is parked in its place.
 	 */
 	#enforceIdleCap(): void {
 		const cap = this.#maxIdleAgents;
@@ -1195,16 +1202,46 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 			idle.push(entry);
 		}
-		const excess = idle.length - cap;
+		let excess = idle.length - cap;
 		if (excess <= 0) return;
 		idle.sort((a, b) => a[1].idleSince - b[1].idleSince);
-		for (let i = 0; i < excess; i++) void this.park(idle[i][0]);
+		for (const [id, adopted] of idle) {
+			if (excess === 0) return;
+			const session = adopted.ref.session;
+			if (session && this.#ownsWork(id, session)) {
+				this.#watchWakes(id, adopted, session);
+				continue;
+			}
+			void this.park(id);
+			excess--;
+		}
 	}
 
 	/**
-	 * Observe `session`, whose owed IRC turns or turn in flight held back its park, until it has neither. A wake or a
-	 * prompt that ends without a turn (it failed before dispatch) changes no status, so no idle transition would run
-	 * the idle cap again or re-arm a timer for it.
+	 * Whether the agent `id` still owns work whose result it is to receive, which parking it would end: a job of its own
+	 * that holds its run (a subagent's run, a background command) and still runs or has its result on the way, a
+	 * running subagent of its own, or an idle one that owns such work itself. A job that does not hold its run (an
+	 * observe-only watcher without an end, a `/tan`) and a service, which is no job, do not keep the agent.
+	 */
+	#ownsWork(id: string, session: AgentSessionHandle): boolean {
+		const wake = computeOwnerWake(session.asyncJobManager, this.#registry, id);
+		if (wake.jobs.length > 0 || wake.agents.length > 0) return true;
+		return this.#registry
+			.list()
+			.some(
+				child =>
+					child.parentId === id &&
+					child.kind === "sub" &&
+					child.status === "idle" &&
+					child.session !== null &&
+					this.#ownsWork(child.id, child.session),
+			);
+	}
+
+	/**
+	 * Observe `session`, whose owed IRC turns, turn in flight or owned work held back its park, until it has none of
+	 * them; the TTL then starts anew and the idle cap runs again. A wake, a prompt or work that ends without a turn (it
+	 * failed before dispatch, a result was folded in) changes no status, so no idle transition would do either.
 	 */
 	#watchWakes(id: string, adopted: AdoptedAgent, session: AgentSessionHandle): void {
 		if (adopted.wakeWatch?.session === session) return;
@@ -1212,13 +1249,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const watch = {
 			session,
 			stop: session.subscribeWakeState(() => {
-				if (session.ircWakesPending || session.turnInFlight) return;
+				if (session.ircWakesPending || session.turnInFlight || this.#ownsWork(id, session)) return;
 				if (adopted.wakeWatch === watch) stopWakeWatch(adopted);
 				else watch.stop();
 				const ref = adopted.ref;
 				if (this.#adopted.get(id) !== adopted || ref.session !== session || ref.status !== "idle") return;
 				if (this.#parks.has(id)) return;
-				if (!adopted.timer) this.#armTimer(id, adopted);
+				this.#armTimer(id, adopted);
 				this.#enforceIdleCap();
 			}),
 		};
