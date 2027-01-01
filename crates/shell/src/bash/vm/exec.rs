@@ -9561,7 +9561,7 @@ fn zsh_exit_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 			take_exit_trap(vp);
 			let below = u32::try_from(function_depth(&vp.frames[..at])).unwrap_or(u32::MAX);
 			let deeper = i32::try_from(origin.level.saturating_sub(below)).unwrap_or(i32::MAX);
-			end_kill_trap(k, vp, cx, at, origin.ret.unwrap_or((-2i32).saturating_sub(deeper)));
+			end_kill_trap(k, vp, cx, at, (-2i32).saturating_sub(deeper));
 			return;
 		}
 	}
