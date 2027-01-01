@@ -1097,47 +1097,112 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 
 	it("sends the next first pass on time while a wait still queues for the pool: an unlocked lease never ages out", async () => {
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
-		// Both connections of the deployed pool are taken for 980 ms just after each first pass, longer than the
-		// 700 ms interval, so the beat's one wait still queues for a connection when the next beat is due. That
-		// beat's first pass, the only renewal of the free row, must go out as soon as a connection does (about
-		// 980 ms after the last). A beat that waited for the queued wait would send it on the tick after, at
-		// 1,400 ms, past the free row's 1,260 ms expiry.
+		// At a first pass with no hold of the row's in flight, the row takes both connections of the deployed pool: one
+		// for 1,240 ms, 20 ms short of the free row's 1,260 ms expiry, and the other for 200 ms longer. The beat's one
+		// wait queues for the first of them, and the next tick's first pass queues behind that wait. That first pass,
+		// the only renewal of the free row, must go out as soon as the wait is answered: on an idle host about 1,248 ms
+		// after the last. A beat that waited for the queued wait would send it on the tick after, 1,400 ms after the
+		// last. A beat 20 ms slower in each statement would send it about 1,288 ms after the last: two statements, the
+		// wait and the first pass, lie between the two renewals. Both are past the expiry.
 		const paced = { expiryMs: 1260, heartbeatMs: 700 };
+		const holdMs = paced.expiryMs - 20;
 		const heldIds = ["01a2a555-9191-7000-8000-000000000800"];
 		const freeId = "01a2a555-9191-7000-8000-000000000899";
-		const seen: Array<{ at: number; boundMs: number }> = [];
-		const passes: number[] = [];
+		let pool: SqlSessionStorageClient | undefined;
 		let armed = false;
+		let holding = 0;
+		let cycles = 0;
+		// First passes answered since the latest held cycle began, its own included.
+		let answered = 0;
+		// When the latest first pass went out, and the waits that went out an interval or more after it: each of
+		// those was still queued for the pool when the next tick came.
+		let lastPassAt = 0;
+		let queuedWaits = 0;
+		const holds: Array<Promise<void>> = [];
+		// A reservation, as each statement of the beat takes one, so that the wait queues behind it in order.
+		const hold = async (ms: number): Promise<void> => {
+			const connection = await pool?.reserve?.();
+			if (!connection) throw new Error("the store's client has no reserve()");
+			try {
+				await connection.unsafe(`SELECT pg_sleep(${ms / 1000})`);
+			} finally {
+				connection.release();
+			}
+		};
+		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				const pass = query.includes("SKIP LOCKED");
+				if (pass) lastPassAt = performance.now();
+				if (armed && holding === 0 && pass) {
+					// Both reserved before this first pass answers, so before its wait: the first takes the free
+					// connection at once, the second takes this pass's connection when the pass gives it back.
+					holding = 2;
+					cycles++;
+					answered = 0;
+					for (const ms of [holdMs, holdMs + 200]) holds.push(hold(ms).finally(() => holding--));
+				}
+				const waiting = /SET LOCAL lock_timeout = \d+; UPDATE .*heartbeat_at <= /.test(query);
+				if (armed && waiting && performance.now() - lastPassAt >= paced.heartbeatMs) queuedWaits++;
+				const answer = await connection.unsafe(query, values);
+				if (pass) answered++;
+				return answer;
+			},
+		});
 		const storage = await db.open({
 			lease: paced,
-			wrap: base => competingClient(base, { afterMs: 0, holdMs: 980, count: 2, armed: () => armed }, seen, passes),
+			wrap: base => {
+				pool = base;
+				return {
+					options: base.options,
+					unsafe: (query, values) => base.unsafe(query, values),
+					transaction: callback => base.transaction(callback),
+					end: () => base.end?.() ?? Promise.resolve(),
+					...reserveWrapped(base, wrap),
+				};
+			},
 		});
 		const releases = await claimRows(db, storage, [...heldIds, freeId]);
 		const unlocks: Array<() => Promise<void>> = [];
 		for (const id of heldIds) unlocks.push(await db.lockLeaseRow(id));
-		let oldestFree = 0;
+		// The free row's renewals: each heartbeat a first pass wrote, on the database clock. The gap between two is the
+		// age the row reached just before the later one landed, whenever the polls ran; a renewal no poll saw only
+		// joins two gaps into one longer one.
+		const renewals: number[] = [];
+		let openMs = Number.POSITIVE_INFINITY;
 		const control = schedulingControl(db, paced.heartbeatMs);
 		armed = true;
 		try {
-			// Real time: the free row's age is the database clock's, and the pool is held by server sleeps, which
-			// no fake timer moves.
-			const deadline = performance.now() + paced.expiryMs * 4;
-			while (performance.now() < deadline) {
-				oldestFree = Math.max(oldestFree, (await db.leases(freeId))[0]?.ageMs ?? Number.POSITIVE_INFINITY);
+			// Real time: the free row's age is the database clock's, and the pool is held by server sleeps, which no
+			// fake timer moves. Three held cycles, each until the first pass after its own has answered (EVENT_WAIT_MS
+			// at most), so the row judges renewals it saw.
+			const startedAt = performance.now();
+			for (;;) {
+				// Taken before the read, so the read sees the renewal of the answer that settled it.
+				const settled = cycles >= 3 && answered >= 2;
+				const at = await heartbeatAt(db, freeId);
+				if (at === undefined) break;
+				if (at !== renewals.at(-1)) renewals.push(at);
+				if (settled || performance.now() - startedAt >= EVENT_WAIT_MS) break;
 				await Bun.sleep(30);
 			}
+			// The age since the last renewal, which no later renewal ends inside the window.
+			openMs = (await db.leases(freeId))[0]?.ageMs ?? Number.POSITIVE_INFINITY;
 		} finally {
 			armed = false;
 			for (const unlock of unlocks) await unlock();
+			await Promise.all(holds);
 		}
 		const lagMs = await control.stop();
-		console.log(JSON.stringify({ row: "next first pass", lagMs }));
+		const gaps = renewals.slice(1).map((at, index) => at - (renewals[index] ?? at));
+		const peakMs = Math.max(openMs, ...gaps);
+		console.log(JSON.stringify({ row: "next first pass", lagMs, peakMs, gaps, cycles, queuedWaits }));
 		expect({
-			waited: seen.length > 0,
+			cycles: cycles >= 3,
+			waitsQueued: queuedWaits >= 3,
 			// The expiry, widened by the lag the same run measured (schedulingControl).
-			freeNeverExpired: oldestFree < paced.expiryMs + lagMs,
+			freeNeverExpired: peakMs < paced.expiryMs + lagMs,
 			freeLost: storage.sessionClaimLost?.(freeId),
-		}).toEqual({ waited: true, freeNeverExpired: true, freeLost: false });
+		}).toEqual({ cycles: true, waitsQueued: true, freeNeverExpired: true, freeLost: false });
 		for (const release of releases) release?.();
 		await storage.drain();
 	}, 120_000);
