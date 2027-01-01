@@ -788,6 +788,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					Array.isArray(rows) ? rows.map(row => (row as { session_id?: unknown }).session_id) : [];
 				const renewsBoth = (round: Round) => round.renewed.has(ID) && round.renewed.has(OTHER_ID);
 				const rounds: Round[] = [];
+				/** PLANT: whether this case's first beat after the row's writes answered late. */
+				let plantSticky = false;
 				/** When each beat began, its attempts that failed included. */
 				const beatStarts: number[] = [];
 				let onBeat: ((at: number) => void) | undefined;
@@ -898,6 +900,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							const renewed = new Set(ids(answers.at(-3)));
 							if (round) round.skipped = ids(answers.at(-2)).filter(id => !renewed.has(id)).length;
 							if (answers.at(-1)?.command === "ROLLBACK") carried.failed = true;
+						}
+						// PLANT: the first beat after the row's writes answers validity - heartbeat + 100 ms late.
+						if (round && !plantSticky && round.startedAt >= seekingFrom) {
+							plantSticky = true;
+							await Bun.sleep(validityMs - lease.heartbeatMs + 100);
 						}
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
