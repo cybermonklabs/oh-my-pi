@@ -26,7 +26,8 @@ export function createExtensionModelQuery(
 	getRouter: () => ModelRouter,
 ): ExtensionModelQuery {
 	return {
-		list: () => modelRegistry.getAvailable(),
+		// A copy: the registry hands every reader the same array, and an extension may sort or empty its own.
+		list: () => modelRegistry.getAvailable().slice(),
 		current: () => getModel(),
 		// resolveModelRoleValue expands a role alias (`@slow`) to its full configured
 		// priority list and tries each pattern — the same path core selection uses — so a
