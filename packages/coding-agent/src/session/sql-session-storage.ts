@@ -8833,7 +8833,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!reserved) attempt.start();
 				// The lock bound moves with the reply bound: a transaction run again has a whole bound for its fence.
 				await this.#runFences(transaction, lease, fences, attempt.lockDeadline, attempt);
-				attempt.answered();
 				sent = true;
 				await work(transaction);
 			};
@@ -8861,7 +8860,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				// A give-up can only come before the fence answered, and the COMMIT goes after it; were it ever to come
 				// after the hand-off, the outcome is the request's, which its settle decides, never a lease timeout.
-				if (handedOver && err instanceof LeaseReplyTimeout) throw new CommitAnswerLost(err);
 				if (attempt.abandoned && !sent && !resent && this.#fencesProven(fences)) {
 					// The bound gave up before the lease check answered, so the attempt sent no write and committed
 					// nothing: the write is sent once more, from its opening, on a new connection whose own fence checks
@@ -9087,7 +9085,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								if (found) throw new ReceiptFound(found);
 							}
 							if (fence) {
-								attemptBound?.answered();
 								// The fence's last statement, before the bound goes back: a held row, or another holder's.
 								const found = (answers.at(-2) ?? []).length > 0;
 								if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
@@ -9108,7 +9105,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await (attemptBound ? attemptBound.run(attempt) : attempt);
 				} catch (err) {
 					// After the hand-off only the request's settle decides (see #fencedTransaction).
-					if (last.handedOver && err instanceof LeaseReplyTimeout) throw new CommitAnswerLost(err);
 					if (fence && err instanceof LeaseReplyTimeout) throw this.#fenceTimeout(fence, err, err.reason);
 					// In the first round trip only the fence waits for a lock.
 					if (!fence || fenced || !isLockTimeoutError(err)) throw err;
