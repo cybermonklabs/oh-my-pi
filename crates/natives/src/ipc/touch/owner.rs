@@ -392,6 +392,7 @@ mod tests {
 		let (outbound, mut events) = mpsc::channel(MAX_COMMANDS);
 		let shared =
 			Arc::new(Shared { book: Mutex::default(), stop: CancellationToken::new(), outbound });
+		#[allow(clippy::collection_is_never_read, reason = "it holds the route guards to the end")]
 		let mut routes = Vec::new();
 		// If an assertion unwinds, unblock the snapshot before the route guards
 		// flush.

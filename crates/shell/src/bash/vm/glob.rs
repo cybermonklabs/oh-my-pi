@@ -6,13 +6,15 @@
 //! table of answers. A question it has no answer for is noted and treated
 //! as a failure, and the run's result is discarded; the walk then asks the
 //! file system every noted question (each may answer `Pending`, parking the
-//! op) and runs the port again. Every question is asked once per walk, and
+//! op, and the walk gives the turn back after [`ANSWERS_PER_TURN`] answers)
+//! and runs the port again. Every question is asked once per walk, and
 //! the number of runs is bounded by the directory depth the pattern
 //! reaches. Fs calls here only read, so after a restore the walk simply
 //! starts over.
 
 use std::{
 	collections::VecDeque,
+	hash::Hash,
 	task::{Context, Poll},
 };
 
@@ -21,7 +23,7 @@ use hashbrown::HashMap;
 
 use super::{
 	Cx,
-	exec::Flow,
+	exec::{self, Flow},
 	probe::absolute,
 	proc::{Live, Probe, ProbeResult, Scratch, Vproc},
 	state,
@@ -183,49 +185,130 @@ pub(super) enum Fact {
 /// The in-flight state of a walk (transient; restarts after a restore).
 pub struct Walk {
 	pattern: BString,
+	/// The working directory the walk started in: a trap may run and `cd`
+	/// while the walk has given the turn back, and the walk ends where it
+	/// started, as bash's glob ends before the trap runs.
+	cwd:     BString,
 	facts:   HashMap<Ask, Fact>,
 	/// Questions still to ask, the first one in flight.
 	asking:  VecDeque<Ask>,
 	/// Names read so far for an in-flight [`Ask::List`].
 	names:   Vec<BString>,
+	/// The last poll gave the turn back ([`give_turn`]) rather than wait for
+	/// an answer: the op is runnable and waits for nothing.
+	turned:  bool,
 }
 
 impl Walk {
-	/// A walk over `pattern` (quoted characters backslash-escaped).
-	pub fn new(pattern: &[u8]) -> Self {
+	/// A walk over `pattern` (quoted characters backslash-escaped) in
+	/// working directory `cwd`.
+	pub fn new(pattern: &[u8], cwd: &[u8]) -> Self {
 		Self {
 			pattern: pattern.into(),
+			cwd:     cwd.into(),
 			facts:   HashMap::new(),
 			asking:  VecDeque::new(),
 			names:   Vec::new(),
+			turned:  false,
 		}
 	}
 
+	/// Whether the walk's last poll gave the turn back: its op waits for
+	/// nothing, so a reader of a background job's `$!` goes on waiting for
+	/// the job to decide its pid (`Shell::decide_waited_bangs`), as it would
+	/// for an expansion that never gave the turn back.
+	pub const fn gave_turn(&self) -> bool {
+		self.turned
+	}
+
 	/// Advance; `Ok(paths)` (in `GLOBSORT` order; empty: no match) when
-	/// done, `Err(key)` while an fs call is pending.
+	/// done, `Err(key)` while an fs call is pending or after
+	/// [`ANSWERS_PER_TURN`] answers, when the walk gives the turn back.
 	pub fn poll(
 		&mut self,
 		tcx: &mut Context<'_>,
 		cx: &mut Cx<'_>,
 		sc: &mut Scratch,
-		cwd: &[u8],
 		opts: GlobOpts,
 	) -> Result<Vec<BString>, WaitKey> {
+		let mut answered = 0;
+		self.turned = false;
 		loop {
 			while let Some(ask) = self.asking.front() {
-				let fact = answer(ask, &mut self.names, tcx, cx, sc, cwd)?;
+				if answered == ANSWERS_PER_TURN {
+					self.turned = true;
+					return Err(give_turn(ask, tcx, &self.cwd));
+				}
+				let fact = answer(ask, &mut self.names, tcx, cx, sc, &self.cwd)?;
+				answered += 1;
 				let ask = self.asking.pop_front().expect("asked");
 				self.facts.insert(ask, fact);
 			}
-			let mut run = Run { facts: &self.facts, missing: Vec::new(), opts };
+			let mut run = Run { facts: &self.facts, missing: HashMap::new(), opts };
 			let found = run.filename(&self.pattern, if opts.globstar { GLOBSTAR } else { 0 });
 			let paths = found.map(|paths| run.sort(paths));
 			if run.missing.is_empty() {
 				return Ok(paths.unwrap_or_default());
 			}
-			self.asking.extend(run.missing);
+			self.asking.extend(in_first_order(run.missing));
 		}
 	}
+}
+
+/// The answers one poll of a walk takes before it gives the turn back
+/// ([`give_turn`]). A walk over millions of names asks millions of
+/// questions, and an `Fs` that answers at once (the host's) would answer
+/// them all in one step of the engine, which looks at a cancel, a kill and
+/// the run's timeout only between ops. Each turn the op runs its
+/// expansion again from its cached answers, so a turn is not too short.
+pub(super) const ANSWERS_PER_TURN: u32 = 4096;
+
+/// Give the turn back before asking `ask`: the engine waker fires first,
+/// so the op is runnable again at once and goes on with the walk where it
+/// stopped (its answers stay in the op's scratch). The key names the
+/// question next in line.
+fn give_turn(ask: &Ask, tcx: &Context<'_>, cwd: &[u8]) -> WaitKey {
+	#[cfg(test)]
+	tally::TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	tcx.waker().wake_by_ref();
+	match ask {
+		Ask::List(dir) if dir.is_empty() => WaitKey::Fs { op: FsOp::ReadDir, path: cwd.into() },
+		Ask::List(dir) => WaitKey::Fs { op: FsOp::ReadDir, path: absolute(cwd, dir) },
+		Ask::Stat { path, .. } => WaitKey::Fs { op: FsOp::Stat, path: absolute(cwd, path) },
+	}
+}
+
+/// Test only: the times a walk gave the turn back ([`give_turn`]), and the
+/// paths an op copied out of its cache of pattern answers
+/// ([`expand_globs`]). A test reads them in a process of its own.
+#[cfg(test)]
+pub(crate) mod tally {
+	use std::sync::atomic::AtomicUsize;
+
+	/// The times a walk gave the turn back.
+	pub static TURNS: AtomicUsize = AtomicUsize::new(0);
+	/// The paths copied out of an op's cache of pattern answers.
+	pub static COPIED: AtomicUsize = AtomicUsize::new(0);
+}
+
+/// The keys of `first`, each noted with the order it first came in, in
+/// that order.
+fn in_first_order<T>(first: HashMap<T, usize>) -> Vec<T> {
+	let mut ordered: Vec<(T, usize)> = first.into_iter().collect();
+	ordered.sort_unstable_by_key(|&(_, order)| order);
+	ordered.into_iter().map(|(item, _)| item).collect()
+}
+
+/// `items` without repeats, each where it first came. A table finds a
+/// repeat, not a search of the items so far: a walk over millions of names
+/// notes millions of questions, and that search made it quadratic.
+pub(super) fn first_of_each<T: Eq + Hash>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+	let mut first = HashMap::new();
+	for item in items {
+		let order = first.len();
+		first.entry(item).or_insert(order);
+	}
+	in_first_order(first)
 }
 
 /// Ask the file system `ask`; `Err` while the call is pending (its future or
@@ -261,7 +344,14 @@ pub(super) fn answer(
 			Ok(Fact::Stat(r.ok()))
 		},
 		Ask::List(dir) => {
-			let abs = absolute(cwd, dir);
+			// An empty directory part is the working directory (bash's
+			// `GX_NULLDIR` `.`, zsh's `opendir(".")`); `absolute` keeps an
+			// empty name empty, naming no file.
+			let abs = if dir.is_empty() {
+				BString::from(cwd)
+			} else {
+				absolute(cwd, dir)
+			};
 			let pending = || WaitKey::Fs { op: FsOp::ReadDir, path: abs.clone() };
 			loop {
 				match &mut sc.live {
@@ -328,8 +418,10 @@ enum DirTest {
 /// One run of the port over the answers known so far.
 struct Run<'a> {
 	facts:   &'a HashMap<Ask, Fact>,
-	/// Questions the run needed but had no answer for.
-	missing: Vec<Ask>,
+	/// Questions the run needed but had no answer for, each with the order
+	/// the run first met it in, the order the walk asks them in. A table,
+	/// so a question met again is found without a search of the others.
+	missing: HashMap<Ask, usize>,
 	opts:    GlobOpts,
 }
 
@@ -380,8 +472,9 @@ const fn starstar_at(d: &[u8]) -> bool {
 impl<'a> Run<'a> {
 	fn ask(&mut self, ask: Ask) -> Option<&'a Fact> {
 		let fact = self.facts.get(&ask);
-		if fact.is_none() && !self.missing.contains(&ask) {
-			self.missing.push(ask);
+		if fact.is_none() {
+			let order = self.missing.len();
+			self.missing.entry(ask).or_insert(order);
 		}
 		fact
 	}
@@ -394,7 +487,7 @@ impl<'a> Run<'a> {
 	}
 
 	fn stat(&mut self, path: &[u8], follow: bool) -> Option<Stat> {
-		// `stat("")` fails (ENOENT); the cwd-relative path would not.
+		// `stat("")` fails (ENOENT): no need to ask.
 		if path.is_empty() {
 			return None;
 		}
@@ -851,21 +944,42 @@ fn expand_globs_with<T>(
 		.last_mut()
 		.and_then(|f| f.scratch.take())
 		.unwrap_or_default();
-	let mut results = Vec::with_capacity(globs.len());
+	// Every pattern's answer before any cached one is copied: a later
+	// pattern's walk gives the turn back once per [`ANSWERS_PER_TURN`]
+	// answers and the op runs again each turn, so a copy here of an earlier
+	// pattern's matches would cost them again on every turn.
+	let mut performed = Vec::with_capacity(globs.len());
 	for (_, pattern) in globs {
 		let probe = Probe::Glob { pattern: pattern.clone(), opts };
-		let answer = match super::probe::cached(&sc, &probe) {
-			Some(r) => r.clone(),
-			None => match super::probe::perform(k, cx, vp, &mut sc, &probe) {
-				Ok(r) => r,
-				Err(key) => {
-					vp.frames.last_mut().expect("frame").scratch = Some(sc);
-					return Err(Flow::Block(key));
-				},
+		if super::probe::cached(&sc, &probe).is_some() {
+			performed.push(None);
+			continue;
+		}
+		match super::probe::perform(k, cx, vp, &mut sc, &probe) {
+			Ok(r) => performed.push(Some(r)),
+			Err(key) => {
+				vp.frames.last_mut().expect("frame").scratch = Some(sc);
+				return Err(Flow::Block(key));
 			},
-		};
-		results.push(answer);
+		}
 	}
+	let results: Vec<ProbeResult> = globs
+		.iter()
+		.zip(performed)
+		.map(|((_, pattern), r)| {
+			r.unwrap_or_else(|| {
+				let probe = Probe::Glob { pattern: pattern.clone(), opts };
+				let answer = super::probe::cached(&sc, &probe)
+					.expect("answered above")
+					.clone();
+				#[cfg(test)]
+				if let ProbeResult::Paths(paths) = &answer {
+					tally::COPIED.fetch_add(paths.len(), std::sync::atomic::Ordering::Relaxed);
+				}
+				answer
+			})
+		})
+		.collect();
 	vp.frames.last_mut().expect("frame").scratch = Some(sc);
 	let mut found = Vec::with_capacity(results.len());
 	for ((i, _), answer) in globs.iter().zip(results) {
@@ -880,8 +994,17 @@ fn expand_globs_with<T>(
 			&& failglob
 			&& let Some(item) = items.get(i)
 		{
-			k.diag(cx, vp, line, Diag::NoMatch { pattern: BString::from(word(item)) });
-			return Err(Flow::Discard(1));
+			let d = Diag::NoMatch { pattern: BString::from(word(item)) };
+			// Under `set -e` bash's `report_error` exits the shell itself.
+			if exec::report_error_exits(k, cx, vp, &d) {
+				let status = exec::report_error_status(vp, &d);
+				k.diag(cx, vp, line, d);
+				return Err(Flow::Exit(status, exec::Jump::Direct));
+			}
+			k.diag(cx, vp, line, d);
+			let flow = Flow::Discard(1);
+			exec::jump_out(k, cx, vp, false, &flow);
+			return Err(flow);
 		}
 		found.push((i, paths));
 	}

@@ -69,18 +69,22 @@ afterEach(() => {
 });
 
 describe("LoopWatchdog", () => {
-	test("logs the post-deadline portion of a completed phase on the rising edge only", () => {
+	test("logs every late tick with the post-deadline portion of its completed phase", () => {
 		const h = harness();
 		h.wd.start();
 		h.tick(250);
 		h.span("render", 470, 810);
 		h.tick(810);
-		h.span("deduped", 1060, 1370);
+		h.span("again", 1060, 1370);
 		h.tick(1370);
 		h.span("recovery", 1620, 1670);
 		h.tick(1670);
 		h.tick(2230);
-		expect(h.warn.mock.calls).toEqual([warning(310, "render", { phaseMs: 310 }), warning(310)]);
+		expect(h.warn.mock.calls).toEqual([
+			warning(310, "render", { phaseMs: 310 }),
+			warning(310, "again", { phaseMs: 310 }),
+			warning(310),
+		]);
 	});
 
 	test.each([
@@ -149,22 +153,41 @@ describe("LoopWatchdog", () => {
 		expect(h.wd.isStalled()).toBe(false);
 	});
 
-	// #5372: duration alone cannot distinguish CPU work, even throttled, from suspension.
-	test.each([82000, 8200, 3])("classifies an 82-second gap consuming %s CPU ms", cpuMs => {
+	// #5372: duration cannot tell CPU work, even throttled, from a wait. Neither can CPU time: a
+	// wait that uses no CPU blocks the loop as surely as a busy loop, so no late tick is dropped.
+	test.each([
+		["a wait in uninterruptible sleep", 65_000, 3],
+		["a synchronous child process", 65_000, 617],
+		["a busy loop", 65_000, 64_873],
+		["a throttled busy loop", 82_391, 8_200],
+		["a short wait in uninterruptible sleep", 3_000, 4],
+	] as const)("logs %s that blocked the loop for %s ms with %s CPU ms", (_kind, blockedMs, cpuMs) => {
 		const h = harness();
 		h.wd.start();
-		h.setNow(82_641, cpuMs);
-		const stalled = cpuMs > 3;
-		expect(h.wd.isStalled()).toBe(stalled);
-		h.tick(82_641);
-		expect(h.wd.isStalled()).toBe(stalled);
-		expect(h.warn.mock.calls).toEqual(stalled ? [warning(82_391, "unknown", { cpuMs })] : []);
+		h.setNow(250 + blockedMs, cpuMs);
+		expect(h.wd.isStalled()).toBe(true);
+		h.tick(250 + blockedMs);
+		expect(h.wd.isStalled()).toBe(true);
+		expect(h.warn.mock.calls).toEqual([warning(blockedMs, "unknown", { cpuMs })]);
+	});
+
+	test("logs a long wait without CPU that directly follows another late tick", () => {
+		const h = harness();
+		h.wd.start();
+		h.setNow(600, 340);
+		h.tick(600);
+		h.setNow(65_850, 343);
+		h.tick(65_850);
+		expect(h.warn.mock.calls).toEqual([
+			warning(350, "unknown", { cpuMs: 340 }),
+			warning(65_000, "unknown", { cpuMs: 3 }),
+		]);
 	});
 
 	test("bounds healthy CPU reads per second and excludes prior windows from stall accounting", () => {
 		let cpu = 0;
 		const cpuNow = vi.fn(() => cpu);
-		const h = harness({ intervalMs: 100, thresholdMs: 100, sleepMs: 10_000, cpuNow });
+		const h = harness({ intervalMs: 100, thresholdMs: 100, cpuNow });
 		h.wd.start();
 		const seconds = 3;
 		for (let time = 100; time <= seconds * 1000; time += 100) {
@@ -179,8 +202,14 @@ describe("LoopWatchdog", () => {
 		expect(cpuNow).not.toHaveBeenCalled();
 		h.tick(3500);
 		expect(h.warn.mock.calls).toEqual([warning(400, "unknown", { cpuMs: 300 })]);
+		// A later gap without CPU is logged, and its cpuMs counts none of the earlier window's CPU.
 		h.setNow(20_000);
-		expect(h.wd.isStalled()).toBe(false);
+		expect(h.wd.isStalled()).toBe(true);
+		h.tick(20_000);
+		expect(h.warn.mock.calls).toEqual([
+			warning(400, "unknown", { cpuMs: 300 }),
+			warning(16_400, "unknown", { cpuMs: 0 }),
+		]);
 	});
 });
 
@@ -199,7 +228,7 @@ function sampled() {
 	const pending: LoopSample[] = [];
 	const drain = () => pending.splice(0);
 	const sampler: LoopSampler = { start() {}, stop() {}, discard: drain, drain };
-	return { ...harness({ sampler, sleepMs: 5_000 }), enqueue: (...samples: LoopSample[]) => pending.push(...samples) };
+	return { ...harness({ sampler }), enqueue: (...samples: LoopSample[]) => pending.push(...samples) };
 }
 
 const MAIN = frame("main", "/work/pi/packages/coding-agent/src/main.ts", 5);
@@ -223,20 +252,19 @@ test("attributes a late tick only to samples in the blocked window", () => {
 });
 
 test.each([
-	["healthy", [250], 810, 310],
-	["suspended", [10_250], 10_810, 310],
-	["deduped then recovered", [600, 1200, 1450], 2010, 310],
-] as const)("drains samples on %s ticks without logging another warning", (kind, ticks, next, blocked) => {
+	["a healthy tick", [250], 0, 810],
+	["a long tick without CPU", [10_250], 1, 10_810],
+	["two late ticks and a healthy one", [600, 1200, 1450], 2, 2010],
+] as const)("drains samples on %s so the next warning carries none of them", (_kind, ticks, before, next) => {
 	const h = sampled();
 	h.wd.start();
 	for (const time of ticks) {
 		h.enqueue({ atMs: time, frames: [RENDER, MAIN] });
 		h.tick(time);
 	}
-	const before = kind === "deduped then recovered" ? 1 : 0;
 	expect(h.warn).toHaveBeenCalledTimes(before);
 	h.tick(next);
-	expect(h.warn.mock.calls.slice(before)).toEqual([warning(blocked)]);
+	expect(h.warn.mock.calls.slice(before)).toEqual([warning(310)]);
 });
 
 test("PI_LOOP_SAMPLER=0 disables the JSC sampler", () => {

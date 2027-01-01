@@ -85,8 +85,8 @@ function targetMethod(frame: { m: string; a: unknown[] }): string | undefined {
 
 /**
  * Main's side of the worker's link. It counts the worker's calls on main's objects and functions by method (see
- * {@link calledMethod}), holds main's loop while it serves a chosen one, and runs a chosen step right after main served
- * one (its reply goes out a microtask later).
+ * {@link calledMethod}), holds main's loop while it serves a chosen one, answers a chosen one late with its loop free,
+ * and runs a chosen step right after main served one (its reply goes out a microtask later).
  */
 export class MainGate {
 	/** Methods of the worker's calls main served, in order. */
@@ -100,6 +100,7 @@ export class MainGate {
 	readonly #holds = new Map<string, number>();
 	readonly #holdsEvery = new Set<string>();
 	readonly #after = new Map<string, () => void>();
+	readonly #defers = new Map<string, number>();
 
 	/** Hold main while it serves the worker's `nth` call of `method` from now. */
 	hold(method: string, nth = 1): void {
@@ -109,6 +110,14 @@ export class MainGate {
 	/** Hold main while it serves each call of `method` the worker makes from now. */
 	holdEvery(method: string): void {
 		this.#holdsEvery.add(method);
+	}
+
+	/**
+	 * Answer the worker's next call of `method` `ms` after main received it, with main's loop free meanwhile: main
+	 * serves the worker's later calls first, as it answers a call whose answer comes late.
+	 */
+	deferNext(method: string, ms: number): void {
+		this.#defers.set(method, ms);
 	}
 
 	/** How many calls of `method` main served for the worker. */
@@ -131,10 +140,20 @@ export class MainGate {
 		}
 		this.served.push(method);
 		if (frame.t === "sync") this.blocking.push(method);
+		const deferMs = this.#defers.get(method);
+		if (deferMs !== undefined) {
+			this.#defers.delete(method);
+			setTimeout(() => this.#serve(method, frame, handler), deferMs);
+			return;
+		}
 		if (this.#holds.get(method) === this.#count(method)) {
 			this.#holds.delete(method);
 			blockMain(HOLD_MS);
 		} else if (this.#holdsEvery.has(method)) blockMain(HOLD_MS);
+		this.#serve(method, frame, handler);
+	}
+
+	#serve(method: string, frame: RpcFrame, handler: (frame: RpcFrame) => void): void {
 		this.serving = method;
 		try {
 			handler(frame);
@@ -210,6 +229,8 @@ async function mainSession(cleanups: Array<() => unknown>, id: string): Promise<
 export interface StartOptions {
 	interactive?: boolean;
 	maxRunningJobs?: number;
+	/** Where the worker session keeps its session file; in memory without it. */
+	sessionDir?: string;
 	/** Set main's holds for the worker's session open, right before it; the open is then measured (`openGapMs`). */
 	atOpen?: (gate: MainGate) => void;
 }
@@ -262,7 +283,7 @@ async function startWorker(cleanups: Array<() => unknown>, options: StartOptions
 	if (!registered) throw new Error("fixture did not register its probe");
 	const inner = registered;
 	const probe: Probe = (...args) => Promise.race([inner(...args), crashed.promise]);
-	const open = (): Promise<unknown> => probe("open", manager, options.interactive === true);
+	const open = (): Promise<unknown> => probe("open", manager, options.interactive === true, options.sessionDir);
 	if (!options.atOpen) {
 		await open();
 		return { probe, gate, manager };
@@ -306,12 +327,13 @@ export async function queuedCount(probe: Probe, kind: string, id: string): Promi
 
 /**
  * A job of main owned by the worker's agent, running until the returned `finish` is called or it is cancelled. The
- * options give its delivery group, its id (a fresh id by default) and its output streams.
+ * options give its delivery group, its id (a fresh id by default), its output streams and the tool call that
+ * launched it.
  */
 export function ownedJob(
 	manager: AsyncJobManager,
 	label: string,
-	options: Pick<AsyncJobRegisterOptions, "deliveryGroup" | "id" | "outputs"> = {},
+	options: Pick<AsyncJobRegisterOptions, "deliveryGroup" | "id" | "outputs" | "toolCallId"> = {},
 ) {
 	const done = Promise.withResolvers<string>();
 	const run = ({ signal }: AsyncJobRunContext): Promise<string> => {

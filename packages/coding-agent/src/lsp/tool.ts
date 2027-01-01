@@ -120,6 +120,7 @@ import {
 	formatMatchingDocumentSymbols,
 	formatSymbolInformation,
 	formatWorkspaceEdit,
+	LspOutcomeError,
 	mergeCodeActions,
 	parseSymbolSpec,
 	resolveDiagnosticTargets,
@@ -361,25 +362,37 @@ const RUSTUP_PROXY_PROBE_MS = 5_000;
 
 /**
  * A rustup proxy (`$CARGO_HOME/bin/rust-analyzer`) resolves on PATH even when the
- * active toolchain lacks the component, and then exits at startup. Run it once
- * and return its error, or undefined when it works or is not a rustup proxy.
+ * toolchain of `cwd` (which a `rust-toolchain.toml` there can pin) lacks the
+ * component, and then exits at startup. Run it once in `cwd`, without letting it
+ * install a missing toolchain, and return the state `lsp status` shows for it:
+ * `unusable: <its error>`, or that it did not answer in time. Undefined when it
+ * works or is not a rustup proxy.
  */
-async function probeRustupProxy(command: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+async function probeRustupProxy(
+	command: string,
+	cwd: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
 	const cargoBin = path.join(process.env.CARGO_HOME ?? path.join(os.homedir(), ".cargo"), "bin");
 	if (path.dirname(command) !== cargoBin) return undefined;
 	const timeout = AbortSignal.timeout(RUSTUP_PROXY_PROBE_MS);
+	const probe = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	try {
 		const result = await ptree.exec([command, "--version"], {
+			cwd,
+			env: { ...Bun.env, RUSTUP_AUTO_INSTALL: "0" },
 			stderr: "full",
 			allowNonZero: true,
-			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+			signal: probe,
 		});
 		if (result.ok) return undefined;
-		return (
-			(result.stderr || result.stdout).trim().split("\n").slice(0, 2).join(" ") || `exit code ${result.exitCode}`
-		);
+		const error =
+			(result.stderr || result.stdout).trim().split("\n").slice(0, 2).join(" ") || `exit code ${result.exitCode}`;
+		return `unusable: ${error}`;
 	} catch {
-		return undefined;
+		// The probe's own deadline, not the caller's cancel, ended it: `probe` keeps the reason of whichever came first.
+		if (!timeout.aborted || probe.reason !== timeout.reason) return undefined;
+		return `configured, not started; its rustup proxy did not answer --version within ${RUSTUP_PROXY_PROBE_MS / 1_000} s`;
 	}
 }
 
@@ -455,18 +468,26 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		/**
 		 * Rethrow an abort; return for any other error. A caller cancel stays a
 		 * ToolAbortError, while the call's own deadline becomes a ToolError naming the
-		 * budget and server instead of an opaque "Operation aborted".
+		 * budget and server instead of an opaque "Operation aborted". Either keeps the
+		 * detail of an {@link LspOutcomeError} the signal caused: changes made that stay, or
+		 * edits the server may still apply. Then the deadline error asks for the files to
+		 * be read before any retry, which could apply the change twice, instead of
+		 * suggesting one. Any other LspOutcomeError is the call's own failure, even when
+		 * the signal fired meanwhile, and is reported as such.
 		 */
 		const rethrowAbort = (err: unknown, serverName?: string): void => {
+			if (err instanceof LspOutcomeError && !err.stopped) return;
 			if (!(err instanceof ToolAbortError) && !signal?.aborted) return;
+			const detail = err instanceof LspOutcomeError ? ` ${err.detail}` : "";
 			if (timeoutSignal.aborted && !callerSignal?.aborted) {
 				if (err instanceof ToolError) throw err;
 				const server = serverName ? ` on ${serverName}` : "";
-				throw new ToolError(
-					`LSP ${action} timed out after ${timeoutSec}s${server}. The server may still be indexing; try again or pass timeout=<larger>.`,
-				);
+				const next = detail
+					? " Read the files it names, or that the server may still change, before any retry: a retry can apply the change twice."
+					: " The server may still be indexing; try again or pass timeout=<larger>.";
+				throw new ToolError(`LSP ${action} timed out after ${timeoutSec}s${server}.${detail}${next}`);
 			}
-			throw new ToolAbortError();
+			throw detail ? new ToolAbortError(`${ToolAbortError.MESSAGE}.${detail}`) : new ToolAbortError();
 		};
 
 		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
@@ -518,8 +539,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						}
 						const serverConfig = config.servers[name]!;
 						const command = serverConfig.resolvedCommand ?? serverConfig.command;
-						const proxyError = await probeRustupProxy(command, signal);
-						return proxyError ? `${name} (unusable: ${proxyError})` : `${name} (configured, not started)`;
+						const proxyState = await probeRustupProxy(command, this.session.cwd, signal);
+						return `${name} (${proxyState ?? "configured, not started"})`;
 					}),
 				);
 				lines.push(`Language servers: ${labelled.join(", ")}`);
@@ -550,7 +571,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					};
 				}
 				// `*` => run workspace diagnostics across all configured servers
-				const result = await runWorkspaceDiagnostics(this.session.cwd, signal).catch(err => {
+				const result = await runWorkspaceDiagnostics(this.session.cwd, signal, timeoutSec * 1000).catch(err => {
 					rethrowAbort(err);
 					throw err;
 				});
@@ -1970,20 +1991,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							applyWorkspaceEdit: edit => {
 								answer = edit;
 								return applyWorkspaceEditWithLsp(edit, this.session.cwd, {
-									signal,
 									recordFileChange: this.session.recordFileChange,
 								});
 							},
-							executeCommand: async commandItem => {
+							executeCommand: async (commandItem, serverEdits) => {
 								await executeCommand(
 									client,
 									{
 										command: commandItem.command,
 										arguments: commandItem.arguments ?? [],
 									},
-									{ signal, recordFileChange: this.session.recordFileChange },
+									{ signal, recordFileChange: this.session.recordFileChange, applied: serverEdits },
 								);
 							},
+							signal,
 						});
 
 						if (!appliedAction) {
@@ -2095,7 +2116,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						const shouldApply = apply !== false;
 						if (shouldApply) {
 							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
-								signal,
 								recordFileChange: this.session.recordFileChange,
 							});
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
@@ -2149,9 +2169,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		} catch (err) {
 			if (err instanceof ToolError) throw err;
 			rethrowAbort(err, serverName);
-			// An applied code action also sends resolve/executeCommand, whose method-not-found is not the action's.
+			// An applied code action also sends resolve/executeCommand, whose method-not-found is not the action's;
+			// nor is a workspace edit's failure, whatever its message says.
 			const provider = action === "code_actions" && apply === true ? undefined : ACTION_PROVIDERS[action];
-			if (provider && isMethodNotFoundError(err)) {
+			if (provider && !(err instanceof LspOutcomeError) && isMethodNotFoundError(err)) {
 				const ext = path.extname(resolvedFile!) || path.basename(resolvedFile!);
 				const notes = [...unsupportedNotes, `${serverName}: does not implement ${provider.method}`];
 				const uniqueNotes = [...new Set(notes)].map(note => `  ${note}`).join("\n");

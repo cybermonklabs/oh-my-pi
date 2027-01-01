@@ -33,7 +33,14 @@ class ForwardedListeners<A extends unknown[]> {
 
 	add(listener: (...args: A) => void): () => void {
 		this.#listeners.add(listener);
-		this.#close ??= this.#open((...args) => this.#emit(args));
+		try {
+			this.#close ??= this.#open((...args) => this.#emit(args));
+		} catch (error) {
+			// A failed add returns no unsubscribe, so nothing else could remove the listener: it would stay for the
+			// thread's life and hear every event once a later add opens the subscription.
+			this.#listeners.delete(listener);
+			throw error;
+		}
 		return () => {
 			if (!this.#listeners.delete(listener) || this.#listeners.size > 0) return;
 			const close = this.#close;
@@ -154,6 +161,8 @@ export class RemoteAgentLifecycle
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
+		isReleasing: "callSync",
+		whenReleased: "call",
 		park: "call",
 		ensureLive: "call",
 		release: "call",
@@ -186,6 +195,7 @@ export class RemoteAgentLifecycle
 export class RemoteIrcBus
 	extends remoteClass<IrcBusProtocol>()({
 		send: "call",
+		sendNotice: "call",
 		sentSince: "callSync",
 		sentSinceAsync: ["call", "sentSince"],
 		unansweredSends: "callSync",

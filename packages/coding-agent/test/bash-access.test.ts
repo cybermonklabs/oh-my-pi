@@ -7,6 +7,7 @@ import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/u
 import { BashRunAccess } from "@oh-my-pi/pi-coding-agent/tools/bash-access";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { FileChanges } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
 import { trackedFilesPrefix } from "./helpers/tracked-files";
 
@@ -66,6 +67,8 @@ afterEach(async () => {
 });
 
 it("keeps an exported BUN_OPTIONS for later calls, and still reports what their programs write", async () => {
+	// Without syscall tracking the program's preload reports over the daemon's touch channel.
+	await using _daemon = await IsolatedDaemon.create();
 	const root = await tempDir(trackedFilesPrefix("omp-bash-access-env-"));
 	await initRepo(root);
 	const script = `require("node:fs").writeFileSync("child.txt", process.env.BUN_OPTIONS)`;

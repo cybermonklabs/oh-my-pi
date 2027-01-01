@@ -8,7 +8,7 @@
 mod conpty;
 mod env;
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 
 use std::{
 	collections::HashMap,
@@ -99,6 +99,10 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cols:        Option<u16>,
 	/// PTY row count.
 	pub rows:        Option<u16>,
+	/// Linux: give the executable the nice value of tool processes right after
+	/// its exec, with what it started since (from a shell's rc files); this
+	/// process's threads keep theirs. Ignored elsewhere.
+	pub tool_nice:   Option<bool>,
 }
 
 /// Result of a PTY command run.
@@ -120,21 +124,25 @@ enum PtyCommand {
 
 /// A program to start on a fresh PTY.
 struct Spawn<'a> {
-	program: &'a str,
-	args:    &'a [String],
+	program:   &'a str,
+	args:      &'a [String],
 	/// Its working directory; none, or one that is not a directory, falls
 	/// back to the home directory.
-	cwd:     Option<&'a Path>,
-	env:     &'a env::Env,
+	cwd:       Option<&'a Path>,
+	env:       &'a env::Env,
+	/// Start it at the nice value of tool processes ([`PtyArgvStartOptions`]).
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux sets it"))]
+	tool_nice: bool,
 }
 
 #[derive(Clone)]
 struct PtyRunConfig {
-	command: PtyCommand,
-	cwd:     Option<String>,
-	env:     Option<HashMap<String, String>>,
-	cols:    u16,
-	rows:    u16,
+	command:   PtyCommand,
+	cwd:       Option<String>,
+	env:       Option<HashMap<String, String>>,
+	cols:      u16,
+	rows:      u16,
+	tool_nice: bool,
 }
 
 enum ReaderEvent {
@@ -321,11 +329,12 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Shell { command: options.command, shell: options.shell },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Shell { command: options.command, shell: options.shell },
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: false,
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -347,11 +356,15 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Argv { application: options.application, args: options.args },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Argv {
+				application: options.application,
+				args:        options.args,
+			},
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: options.tool_nice.unwrap_or(false),
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -1116,10 +1129,11 @@ fn run_pty_sync(
 		env.set(key, value);
 	}
 	let spawn = Spawn {
-		program: &program,
-		args:    &args,
-		cwd:     config.cwd.as_deref().map(Path::new),
-		env:     &env,
+		program:   &program,
+		args:      &args,
+		cwd:       config.cwd.as_deref().map(Path::new),
+		env:       &env,
+		tool_nice: config.tool_nice,
 	};
 	if ct.heartbeat().is_err() {
 		return Ok(aborted_before_spawn(&ct));
@@ -1779,14 +1793,15 @@ mod input_wait_tests {
 		let handles = Arc::new(Mutex::new(PtyHandles::default()));
 		let (tx, rx) = flume::unbounded();
 		let config = PtyRunConfig {
-			command: PtyCommand::Argv {
+			command:   PtyCommand::Argv {
 				application: "/bin/sh".to_string(),
 				args:        vec!["-c".to_string(), script.to_string()],
 			},
-			cwd:     None,
-			env:     None,
-			cols:    80,
-			rows:    24,
+			cwd:       None,
+			env:       None,
+			cols:      80,
+			rows:      24,
+			tool_nice: false,
 		};
 		let run = {
 			let handles = Arc::clone(&handles);
@@ -1857,6 +1872,72 @@ mod input_wait_tests {
 			None
 		};
 		assert_eq!(samples.last(), Some(&expected));
+	}
+}
+
+#[cfg(all(test, unix))]
+mod exec_failure_tests {
+	//! A program the kernel cannot start (an executable script whose `#!`
+	//! interpreter is missing) fails its PTY spawn with the exec error, as a
+	//! plain `std::process::Command` spawn does. It is not reported as a child
+	//! that ran: the forked child must not abort (`fatal runtime error`, a
+	//! SIGABRT and, where cores go to a handler, a dump of a process this size
+	//! before its exit is seen) because the descriptor std reports the exec
+	//! error on was closed before the exec.
+
+	use std::os::unix::fs::PermissionsExt;
+
+	use super::*;
+
+	#[test]
+	fn a_program_that_cannot_exec_fails_its_spawn_with_the_exec_error() {
+		let dir = std::env::temp_dir().join(format!("pi-natives-pty-exec-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).expect("temp dir");
+		let script = dir.join("shell");
+		std::fs::write(&script, "#!/nonexistent/interpreter\n").expect("script");
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+		let expected = std::process::Command::new(&script)
+			.spawn()
+			.expect_err("std spawned a program whose interpreter is missing")
+			.to_string();
+
+		// `run_pty_sync` spawns its pump and cancel forwarder on the ambient
+		// Tokio runtime.
+		let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+		let _runtime = runtime.enter();
+		let (tx, rx) = flume::unbounded();
+		let config = PtyRunConfig {
+			command:   PtyCommand::Argv {
+				application: script.to_string_lossy().into_owned(),
+				args:        vec!["-c".to_string(), "true".to_string()],
+			},
+			cwd:       None,
+			env:       None,
+			cols:      80,
+			rows:      24,
+			tool_nice: false,
+		};
+		let outcome = run_pty_sync(
+			config,
+			None,
+			None,
+			tx,
+			rx,
+			task::CancelToken::new(Some(30_000), None),
+			&Mutex::default(),
+		);
+		let _ = std::fs::remove_dir_all(&dir);
+		match outcome {
+			Ok(result) => panic!(
+				"a program that cannot exec ran: exit {:?}, cancelled {}, timed out {}",
+				result.exit_code, result.cancelled, result.timed_out
+			),
+			Err(err) => assert!(
+				err.reason.contains(&expected),
+				"the spawn failed with {:?}, not the exec error {expected:?}",
+				err.reason
+			),
+		}
 	}
 }
 
@@ -1954,14 +2035,15 @@ mod zombie_repro_tests {
 			let (tx, rx) = flume::unbounded();
 			let ct = task::CancelToken::new(Some(1), None);
 			let config = PtyRunConfig {
-				command: PtyCommand::Argv {
+				command:   PtyCommand::Argv {
 					application: STORM_CHILD_COMM.to_string(),
 					args:        vec!["5".to_string()],
 				},
-				cwd:     None,
-				env:     None,
-				cols:    80,
-				rows:    24,
+				cwd:       None,
+				env:       None,
+				cols:      80,
+				rows:      24,
+				tool_nice: false,
 			};
 			// A cancellation before spawn reports `exit_code: None`, so a code
 			// means this iteration reached the post-spawn cancellation path.
@@ -1983,7 +2065,7 @@ mod zombie_repro_tests {
 	}
 
 	#[test]
-	#[ignore]
+	#[ignore = "saturates every core to provoke scheduler races; run it alone"]
 	fn cancelled_pty_sessions_do_not_leak_zombies() {
 		const ITERATIONS: usize = 60;
 		let StormOutcome { leaked, spawned } = run_cancel_storm(ITERATIONS);

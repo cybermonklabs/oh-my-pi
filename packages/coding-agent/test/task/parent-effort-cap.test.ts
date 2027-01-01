@@ -60,7 +60,7 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 	const available = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [model, ...available(kind)]);
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
-	const settings = quietWorkerSettings({ modelRoles: { default: "mock/mock-model" } });
+	const settings = quietWorkerSettings({ modelRoles: { default: "mock/mock-model" }, "task.capEffortAtParent": true });
 	const result = await runSubprocess({
 		cwd,
 		artifactsDir: workspace.join("artifacts"),

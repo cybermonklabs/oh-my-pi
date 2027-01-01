@@ -1,13 +1,22 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { computeNonMessageTokens, estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
+import {
+	createExtensionSession,
+	createTestSession,
+	disposeTestSessions,
+	harnessDir,
+	onDispose,
+	sonnet,
+} from "./helpers/t-agent-session-7";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -105,13 +114,15 @@ describe("AgentSession session stats", () => {
 
 	it("preserves authoritative provider occupancy above the local transcript estimate", () => {
 		const { session } = createTestSession({
-			messages: [{ role: "user", content: "Hello", timestamp: 1 }, reply("ok", { usage: usage(120_000, 2) })],
+			messages: [{ role: "user", content: "Hello", timestamp: 1 }, reply("All good.", { usage: usage(120_000, 2) })],
 		});
 		const contextWindow = sonnet().contextWindow!;
+		// The provider's prompt and the reply at its reported output.
+		const tokens = 120_000 + 2;
 
 		const directUsage = session.getContextUsage();
 
-		expect(directUsage).toEqual({ tokens: 120_000, contextWindow, percent: (120_000 / contextWindow) * 100 });
+		expect(directUsage).toEqual({ tokens, contextWindow, percent: (tokens / contextWindow) * 100 });
 		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
 	});
 
@@ -341,9 +352,10 @@ describe("AgentSession session stats", () => {
 		for (const message of messages) sessionManager.appendMessage(message);
 		agent.replaceMessages(messages);
 
-		// Same o200k encoding: the provider count still measures this history.
+		// Same o200k encoding: the provider count still measures this history. No output was reported, so the
+		// reply counts at its local count.
 		agent.setModel(getBundledModel("openai", "gpt-5-mini")!);
-		expect(session.getContextUsage()?.tokens).toBe(promptTokens);
+		expect(session.getContextUsage()?.tokens).toBe(promptTokens + agent.tokenizer.countLatestTurn(messages[1]));
 
 		// Claude's encoding counts the same history in other units: the meter recounts it locally.
 		agent.setModel(getBundledModel("anthropic", "claude-opus-5-5")!);
@@ -373,5 +385,162 @@ describe("AgentSession session stats", () => {
 
 		const model = getBundledModel("cursor", "gemini-4-neon")!;
 		expect(createTestSession({ model, sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
+	});
+
+	describe("context figure after a reply settles", () => {
+		const prompt: Message = { role: "user", content: "Run the four checks.", timestamp: 1 };
+		/** A reply whose provider reported 8,459 prompt tokens and 4 output tokens, below its local count. */
+		const answer = (extra: Partial<AssistantMessage> = {}): AssistantMessage =>
+			reply("All four checks pass on every target.", { timestamp: 2, usage: usage(8_459, 4), ...extra });
+
+		it("counts the reply in the figure as soon as it is saved, not after the next request", () => {
+			const { session } = createTestSession({ sessionManager: seeded([prompt, answer()]) });
+
+			expect(session.getContextUsage()?.tokens).toBe(8_459 + 4);
+		});
+
+		it.each(["aborted", "error"] as const)("keeps the reply before an %s turn in the figure", stopReason => {
+			const next: Message = { role: "user", content: "Now run the fifth.", timestamp: 3 };
+			const cut = reply("Partial fifth check", { timestamp: 4, stopReason, usage: usage(9_000, 50) });
+			const { session, agent } = createTestSession({ sessionManager: seeded([prompt, answer(), next, cut]) });
+			// The cut turn reports no prompt the figure can take: the figure stays on the reply before it, with
+			// that reply's answer, and counts what follows it locally.
+			const after = agent.tokenizer.countMessages(agent.state.messages.slice(2));
+
+			expect(session.getContextUsage()?.tokens).toBe(8_459 + 4 + after);
+		});
+
+		it("counts a tool-call reply once at its reported output, and the tool result after it", () => {
+			const call = answer({
+				content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "checks.md" } }],
+				stopReason: "toolUse",
+			});
+			const result = toolResult("read-1", "check passed\n".repeat(50));
+			const { session, agent } = createTestSession({ sessionManager: seeded([prompt, call, result]) });
+
+			expect(session.getContextUsage()?.tokens).toBe(8_459 + 4 + agent.tokenizer.countMessage(result));
+		});
+
+		it("adds no answer from before a compaction, and counts the first reply after it", () => {
+			const sessionManager = seeded([prompt, answer()]);
+			sessionManager.appendCompaction("Summary", undefined, sessionManager.getLeafId()!, 50_000);
+			const { session, agent, settings } = createTestSession({ sessionManager });
+			const local =
+				computeNonMessageTokens(session, agent.tokenizer, settings.revision) +
+				agent.tokenizer.countMessages(agent.state.messages);
+
+			// No reply reported a prompt since the compaction: the figure is the local count.
+			expect(session.getContextUsage()?.tokens).toBe(local);
+
+			sessionManager.appendMessage({ role: "user", content: "Continue.", timestamp: 3 });
+			sessionManager.appendMessage(
+				reply("Continuing with the fifth check, then the sixth and the seventh.", {
+					timestamp: 4,
+					usage: usage(3_000, 7),
+				}),
+			);
+			agent.replaceMessages(sessionManager.buildSessionContext().messages);
+
+			expect(session.getContextUsage()?.tokens).toBe(3_000 + 7);
+		});
+
+		it.each<[string, Usage]>([
+			["a provider-reported context occupancy", usage(8_000, 4, { contextTokens: 8_463 })],
+			["the total when the provider reported no prompt tokens", usage(0, 4, { totalTokens: 8_463 })],
+		])("takes %s as holding the answer", (_name, reported) => {
+			const { session } = createTestSession({ sessionManager: seeded([prompt, answer({ usage: reported })]) });
+
+			expect(session.getContextUsage()?.tokens).toBe(8_463);
+		});
+
+		it("follows the reply when a prune or shake rewrites it in place", () => {
+			const long = reply("The importer reads each record and writes the normalized row. ".repeat(200), {
+				timestamp: 2,
+				usage: usage(8_459, 50_000),
+			});
+			const { session, agent } = createTestSession({ sessionManager: seeded([prompt, long]) });
+			const before = session.getContextUsage()?.tokens ?? 0;
+			const transcriptReply = agent.state.messages[1] as AssistantMessage;
+
+			transcriptReply.content = [{ type: "text", text: "Short." }];
+			invalidateMessageCache(transcriptReply);
+			const after = session.getContextUsage()?.tokens ?? 0;
+
+			expect(after).toBe(8_459 + agent.tokenizer.countLatestTurn(transcriptReply));
+			expect(before - after).toBeGreaterThan(1_000);
+		});
+
+		it("adds nothing for a thinking-only turn cut off by length, which the replay drops", () => {
+			const cut = answer({
+				content: [{ type: "thinking", thinking: "Checking the fifth target first. ".repeat(20) }],
+				stopReason: "length",
+				usage: usage(8_459, 40),
+			});
+			const { session } = createTestSession({ sessionManager: seeded([prompt, cut]) });
+
+			expect(session.getContextUsage()?.tokens).toBe(8_459);
+		});
+
+		it("reads the settled figure inside the reply's message_end, not the reply counted twice", async () => {
+			const model = sonnet();
+			const earlier = reply("All four checks pass. ".repeat(80), { timestamp: 2, usage: usage(7_000, 300) });
+			const sessionManager = seeded([prompt, earlier]);
+			const streaming: number[] = [];
+			const atEnd: number[] = [];
+			const extensionAtEnd: Array<number | undefined> = [];
+			let savedAtEnd: boolean | undefined;
+			const { session, agent } = await createExtensionSession(
+				pi => {
+					pi.on("message_end", (event, ctx) => {
+						if (event.message.role === "assistant") extensionAtEnd.push(ctx.getContextUsage()?.tokens);
+					});
+				},
+				{
+					model,
+					sessionManager,
+					mock: { provider: model.provider, id: model.id },
+					// Several hundred tokens of reply, reported at a lower output than its local count.
+					responses: [
+						{ content: ["The fifth check passes on every target. ".repeat(100)], usage: usage(7_924, 545) },
+					],
+				},
+			);
+			const errors: string[] = [];
+			await initializeExtensions(session, {
+				reportSendError: (_action, error) => errors.push(error.message),
+				reportRuntimeError: error => errors.push(error.error),
+			});
+			const figure = () => session.getContextUsage()?.tokens ?? Number.NaN;
+			session.subscribe(event => {
+				if (event.type === "message_update" && event.message.role === "assistant") streaming.push(figure());
+				if (event.type === "message_end" && event.message.role === "assistant") {
+					atEnd.push(figure());
+					const { timestamp } = event.message;
+					savedAtEnd = sessionManager
+						.getBranchView()
+						.some(entry => entry.type === "message" && entry.message.timestamp === timestamp);
+				}
+			});
+
+			await session.prompt("Run the fifth check.");
+			await session.waitForIdle();
+			const settled = figure();
+			const replyEstimate = agent.tokenizer.countLatestTurn(agent.state.messages.at(-1)!);
+
+			expect(errors).toEqual([]);
+			// The reply's local count is above its reported output, so counting it twice would show.
+			expect(replyEstimate).toBeGreaterThan(545);
+			// The window under test: the reply is in the agent's context and not yet on the session branch.
+			expect(savedAtEnd).toBe(false);
+			// Inside message_end, for a subscriber and for an extension, the figure is the settled one: the prompt the
+			// provider reported and the reply at its reported output.
+			expect({ atEnd, extensionAtEnd, settled }).toEqual({
+				atEnd: [7_924 + 545],
+				extensionAtEnd: [7_924 + 545],
+				settled: 7_924 + 545,
+			});
+			expect(streaming.length).toBeGreaterThan(0);
+			for (const reading of streaming) expect(reading).toBeLessThanOrEqual(settled);
+		});
 	});
 });

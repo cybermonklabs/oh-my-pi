@@ -6,6 +6,7 @@ import {
 	AsyncJobManager,
 	type AsyncJobManagerOptions,
 } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { RetainedArtifactsSlot } from "@oh-my-pi/pi-coding-agent/async/retained-artifacts";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -56,12 +57,14 @@ async function settle(manager: AsyncJobManager): Promise<void> {
 	await manager.drainDeliveries({ timeoutMs: 2_000 });
 }
 
-/** Installs a retained-artifacts cleanup on the job and returns the ids it ran for. */
+/** Binds a retained-artifacts slot holding one cleanup to the job and returns the ids it ran for. */
 function trackCleanup(manager: AsyncJobManager, jobId: string): string[] {
 	const calls: string[] = [];
-	manager.getJob(jobId)!.retainedArtifactsCleanup = async () => {
+	const slot = new RetainedArtifactsSlot();
+	slot.deposit(async () => {
 		calls.push(jobId);
-	};
+	});
+	manager.getJob(jobId)!.retainedArtifacts = slot;
 	return calls;
 }
 
@@ -453,6 +456,27 @@ describe("AsyncJobManager", () => {
 		release.resolve();
 		await manager.waitForAll();
 		expect(manager.getJob(queuedJobId)?.status).toBe("completed");
+	});
+
+	test.each([
+		{ cap: 0, runs: 101 },
+		{ cap: -1, runs: 101 },
+		{ cap: 0.5, runs: 1 },
+		{ cap: 101, runs: 101 },
+	])("a cap of $cap lets $runs jobs run at once", async ({ cap, runs }) => {
+		const manager = new AsyncJobManager({ maxRunningJobs: () => cap, onJobComplete: async () => {} });
+		const release = Promise.withResolvers<void>();
+		const start = () => manager.register("bash", "held", () => release.promise.then(() => "done"));
+		try {
+			for (let i = 0; i < runs; i++) start();
+			expect(manager.getRunningJobs()).toHaveLength(runs);
+			expect(manager.atCapacity).toBe(cap > 0);
+			if (cap > 0) expect(start).toThrow(`Background job limit reached (${runs})`);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
+		}
 	});
 
 	test("names who holds the running slots when the job limit refuses a job", async () => {

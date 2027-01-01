@@ -138,6 +138,21 @@ export function serviceTierForModel(
 	return resolveModelServiceTier(tiers, model);
 }
 
+/** The thinking state a failed session switch brings back. */
+export interface ThinkingSnapshot {
+	readonly level: ThinkingLevel | undefined;
+	readonly auto: boolean;
+	readonly resolved: Effort | undefined;
+	readonly kept: KeptAutoLevel | undefined;
+}
+
+/** The level the newest classified turn on `auto` was sent at. */
+interface KeptAutoLevel {
+	readonly level: Effort;
+	/** A cut (a compaction, `/clear`) dropped the conversation cached at `level`: the next user turn classifies again. */
+	readonly released: boolean;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface ModelControlsHost {
 	agent: Agent;
@@ -172,6 +187,12 @@ export class ModelControls {
 	readonly #thinkingLevelCeiling: ThinkingLevelCeiling | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
+	/**
+	 * Where a change of level rewrites the cached prefix, later turns on `auto` go out at this level unclassified until
+	 * a cut releases it; on any model a failed classification falls back to it. An `ultrathink` turn leaves it as it
+	 * is; choosing a level or a model drops it.
+	 */
+	#keptAutoLevel: KeptAutoLevel | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -251,6 +272,7 @@ export class ModelControls {
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoResolvedLevel = undefined;
+		this.#keptAutoLevel = undefined;
 		this.#thinkingLevel =
 			level === AUTO_THINKING
 				? clampThinkingLevelToCeiling(
@@ -262,12 +284,23 @@ export class ModelControls {
 		this.#host.applyThinkingLevel(this.#thinkingLevel);
 	}
 
+	/** Captures the thinking state before a session switch, for {@link restoreThinkingSnapshot}. */
+	captureThinkingSnapshot(): ThinkingSnapshot {
+		return {
+			level: this.#thinkingLevel,
+			auto: this.#autoThinking,
+			resolved: this.#autoResolvedLevel,
+			kept: this.#keptAutoLevel,
+		};
+	}
+
 	/** Restores an exact thinking snapshot after a failed session switch. */
-	restoreThinkingSnapshot(level: ThinkingLevel | undefined, auto: boolean, resolved: Effort | undefined): void {
-		this.#thinkingLevel = level;
-		this.#autoThinking = auto;
-		this.#autoResolvedLevel = resolved;
-		this.#host.applyThinkingLevel(level);
+	restoreThinkingSnapshot(snapshot: ThinkingSnapshot): void {
+		this.#thinkingLevel = snapshot.level;
+		this.#autoThinking = snapshot.auto;
+		this.#autoResolvedLevel = snapshot.resolved;
+		this.#keptAutoLevel = snapshot.kept;
+		this.#host.applyThinkingLevel(snapshot.level);
 	}
 
 	/** Restores service tiers without persisting a duplicate transcript entry. */
@@ -666,6 +699,7 @@ export class ModelControls {
 			if (!wasAuto) this.#host.notePromptShapeChanging();
 			this.#autoThinking = true;
 			this.#autoResolvedLevel = undefined;
+			this.#keptAutoLevel = undefined;
 			this.#thinkingLevel = provisional;
 			this.#host.applyThinkingLevel(provisional);
 			if (persist) {
@@ -683,6 +717,7 @@ export class ModelControls {
 		if (wasAuto) this.#host.notePromptShapeChanging();
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
+		this.#keptAutoLevel = undefined;
 		const model = this.#model;
 		const ceiling = applyCeiling ? this.thinkingLevelCeilingFor(model) : undefined;
 		const resolved = resolveThinkingLevelForModel(model, clampThinkingLevelToCeiling(model, level, ceiling));
@@ -758,30 +793,38 @@ export class ModelControls {
 	 * Classify the current user turn and set the effective thinking level for it.
 	 * `solutionSpace` is a delegator's open-endedness description (task-spawned turns
 	 * only); when non-blank it is classified instead of `promptText`.
+	 * Where a change of level rewrites the cached prefix (every model but those of
+	 * {@link takesPerMessageEffort}), the turn is not classified while a level is kept
+	 * ({@link commitAutoThinkingLevel}): it goes out at that level.
 	 * Bounded by a timeout and by `signal` (the turn's setup's), which also drops a result that comes after it aborts;
-	 * on failure it preserves the last classified level, or uses the provisional concrete level before the first
-	 * resolution.
+	 * on failure it uses the kept level, or the provisional concrete level where none is kept.
 	 * Never throws into the turn, and never clears `#autoThinking`.
+	 * @returns The level the classifier chose, for {@link commitAutoThinkingLevel} once the turn is sent; undefined
+	 * where it chose none (a kept level, `ultrathink`, a failure).
 	 */
 	async applyAutoThinkingLevel(
 		promptText: string,
 		generation: number,
 		solutionSpace?: string,
 		signal?: AbortSignal,
-	): Promise<void> {
+	): Promise<Effort | undefined> {
 		const model = this.#model;
-		if (!model?.reasoning) return;
+		if (!model?.reasoning) return undefined;
 		// Models with reasoning but no controllable effort surface (devin-agent
 		// Cascade routes effort via sibling model ids, not a wire param) have
 		// nothing to pick — skip classification rather than discard its result.
-		if (minimumSupportedEffort(model) === undefined) return;
+		if (minimumSupportedEffort(model) === undefined) return undefined;
 
+		const kept = this.#keptAutoLevel;
 		let resolved: Effort | undefined;
+		let classified: Effort | undefined;
 		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
+		} else if (kept && !kept.released && !takesPerMessageEffort(model)) {
+			resolved = kept.level;
 		} else {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
@@ -790,7 +833,7 @@ export class ModelControls {
 				parentId: this.#host.sessionManager.getLeafId(),
 			};
 			try {
-				resolved = await classifyDifficulty(
+				classified = await classifyDifficulty(
 					{ request: promptText, solutionSpace },
 					{
 						settings: this.#host.settings,
@@ -823,16 +866,29 @@ export class ModelControls {
 			!this.#autoThinking ||
 			!modelsAreEqual(this.#model, model)
 		) {
-			return;
+			return undefined;
 		}
 
 		const effort = clampThinkingLevelToCeiling(
 			model,
-			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
+			resolved ?? classified ?? this.#keptAutoLevel?.level ?? resolveProvisionalAutoLevel(model),
 			this.thinkingLevelCeilingFor(model),
 		);
-		if (effort === undefined) return;
+		if (effort === undefined) return undefined;
 		this.#resolveAutoThinkingLevel(effort);
+		return classified === undefined ? undefined : effort;
+	}
+
+	/** The turn {@link applyAutoThinkingLevel} classified at `level` is being sent: the turns after it keep that level. */
+	commitAutoThinkingLevel(level: Effort): void {
+		// A level or model chosen since the classification replaced it.
+		if (this.#autoResolvedLevel !== level) return;
+		this.#keptAutoLevel = { level, released: false };
+	}
+
+	/** A cut dropped the cached conversation: the next user turn on `auto` classifies its level again. */
+	releaseAutoThinkingLevel(): void {
+		if (this.#keptAutoLevel) this.#keptAutoLevel = { level: this.#keptAutoLevel.level, released: true };
 	}
 
 	/**

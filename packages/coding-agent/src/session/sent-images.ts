@@ -132,8 +132,13 @@ export class SentImages {
 	/** The evictions on the current branch since the prompt last started over, per model. */
 	#recorded(): Map<string, Set<string>> {
 		const evictions = new Map<string, Set<string>>();
-		for (const entry of this.options.branch?.getBranchView() ?? []) {
-			if (entry.type === "compaction" || entry.type === "reset_boundary") evictions.clear();
+		const branch = this.options.branch?.getBranchView() ?? [];
+		let start = branch.length;
+		while (start > 0 && branch[start - 1]!.type !== "compaction" && branch[start - 1]!.type !== "reset_boundary") {
+			start--;
+		}
+		for (let index = start; index < branch.length; index++) {
+			const entry = branch[index]!;
 			if (entry.type !== "custom" || entry.customType !== IMAGE_EVICTIONS_CUSTOM_TYPE) continue;
 			if (!isRecord(entry.data) || typeof entry.data.model !== "string" || !Array.isArray(entry.data.evicted))
 				continue;

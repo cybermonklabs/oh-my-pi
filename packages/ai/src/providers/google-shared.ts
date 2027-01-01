@@ -1478,7 +1478,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 		(_model, _context, attemptOptions) => streamGoogleGenAIOnce({ ...args, options: attemptOptions }),
 		{
 			retryEmptyCompletion: false,
-			retryProviderErrors: true,
+			retryProviderErrors: args.options?.maxHttpAttempts === undefined,
 			maxProviderErrorRetries: GOOGLE_PROVIDER_ERROR_RETRIES,
 		},
 	);

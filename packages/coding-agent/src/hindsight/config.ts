@@ -23,19 +23,25 @@ import {
 	cfgHindsightMentalModelsEnabled,
 	cfgHindsightRecallBudget,
 	cfgHindsightRecallContextTurns,
+	cfgHindsightRecallCooldownMs,
 	cfgHindsightRecallMaxQueryChars,
 	cfgHindsightRecallMaxTokens,
+	cfgHindsightRecallReferenceKeys,
 	cfgHindsightRecallTimeoutMs,
 	cfgHindsightRecallTypes,
 	cfgHindsightReflectTimeoutMs,
 	cfgHindsightRequestTimeoutMs,
 	cfgHindsightRetainContext,
 	cfgHindsightRetainEveryNTurns,
+	cfgHindsightRetainEntityKeys,
+	cfgHindsightRetainExcludePatterns,
+	cfgHindsightRetainMetadata,
 	cfgHindsightRetainMission,
 	cfgHindsightRetainMode,
 	cfgHindsightRetainOverlapTurns,
 	cfgHindsightRetainTimeoutMs,
 	cfgHindsightScoping,
+	cfgOperatorHindsightRetainMetadata,
 } from "./settings";
 
 export type HindsightScoping = "global" | "per-project" | "per-project-tagged";
@@ -55,18 +61,33 @@ export interface HindsightConfig {
 	autoRecall: boolean;
 	autoRetain: boolean;
 
-	retainMode: "full-session" | "last-turn";
+	retainMode: "full-session" | "last-turn" | "append";
 	retainEveryNTurns: number;
 	retainOverlapTurns: number;
 	retainContext: string;
 	conversationTags: string[];
+	// The append-mode and reference fields are optional so that a config built field by field
+	// (an embedder, a test) need not name them; `loadHindsightConfig` always sets them.
+	/** Append mode: metadata key to source (`env:<NAME>` only from operator layers, `repository` or `commit`). */
+	retainMetadata?: Readonly<Record<string, string>>;
+	/** Append mode: metadata keys whose values are also sent as entities. */
+	retainEntityKeys?: string[];
+	/** Append mode: regular-expression sources whose matches are cut from every text sent. */
+	retainExcludePatterns?: string[];
 
 	recallBudget: "low" | "mid" | "high";
 	recallMaxTokens: number;
 	recallTypes: string[];
+	/** Metadata keys whose values the recall output shows after each memory; none when unset or empty. */
+	recallReferenceKeys?: string[];
 	recallContextTurns: number;
 	recallMaxQueryChars: number;
 	recallPromptPreamble: string;
+	/**
+	 * First pause (ms) after a failed automatic recall. Each further failure doubles it, up to
+	 * 30 minutes, or up to this value when it is larger. `0` or less turns it off.
+	 */
+	recallCooldownMs: number;
 
 	debug: boolean;
 
@@ -120,13 +141,18 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		retainOverlapTurns: cfgHindsightRetainOverlapTurns.get(settings),
 		retainContext: cfgHindsightRetainContext.get(settings),
 		conversationTags,
+		retainMetadata: retainMetadataSources(settings),
+		retainEntityKeys: strings(cfgHindsightRetainEntityKeys.get(settings)),
+		retainExcludePatterns: strings(cfgHindsightRetainExcludePatterns.get(settings)),
 
 		recallBudget: cfgHindsightRecallBudget.get(settings),
 		recallMaxTokens: cfgHindsightRecallMaxTokens.get(settings),
 		recallTypes: [...cfgHindsightRecallTypes.get(settings)],
+		recallReferenceKeys: strings(cfgHindsightRecallReferenceKeys.get(settings)),
 		recallContextTurns: cfgHindsightRecallContextTurns.get(settings),
 		recallMaxQueryChars: cfgHindsightRecallMaxQueryChars.get(settings),
 		recallPromptPreamble: DEFAULT_PREAMBLE,
+		recallCooldownMs: cfgHindsightRecallCooldownMs.get(settings),
 
 		debug: cfgHindsightDebug.get(settings),
 
@@ -142,6 +168,36 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 	};
 
 	return config;
+}
+
+/** The string entries of a configured list; a hand-edited file can hold any JSON value. */
+function strings(values: readonly unknown[]): string[] {
+	return values.filter((value): value is string => typeof value === "string");
+}
+
+/** The string-valued entries of a configured record. */
+function stringValues(record: Readonly<Record<string, unknown>>): Readonly<Record<string, string>> {
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(record)) {
+		if (typeof value === "string") out[key] = value;
+	}
+	return out;
+}
+
+/**
+ * `hindsight.retainMetadata` from every layer, except that an `env:<NAME>` source counts only as
+ * the operator set it: a project layer's `env:` source for a key gives way to the operator's
+ * source for that key, or to none.
+ */
+function retainMetadataSources(settings: Settings): Readonly<Record<string, string>> {
+	const operator = stringValues(cfgOperatorHindsightRetainMetadata.get(settings));
+	const sources: Record<string, string> = {};
+	for (const [key, source] of Object.entries(stringValues(cfgHindsightRetainMetadata.get(settings)))) {
+		const operatorSource = Object.hasOwn(operator, key) ? operator[key] : undefined;
+		const chosen = source.startsWith("env:") && source !== operatorSource ? operatorSource : source;
+		if (chosen !== undefined) sources[key] = chosen;
+	}
+	return sources;
 }
 
 /** Whether the caller has enough config to talk to a Hindsight server. */

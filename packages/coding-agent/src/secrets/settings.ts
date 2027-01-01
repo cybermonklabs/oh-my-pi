@@ -46,7 +46,7 @@ export const cfgSecretsMaskSessionStore = register({
 		group: "Privacy",
 		label: "Mask Secrets in Stored Sessions",
 		description:
-			"Replace known secret values (secret-named environment variables, files named by *_FILE variables, secrets.yml) with a marker before this session writes them to the session store, history.db, the /btw history or a subagent's output file",
+			"Replace known secret values (secret-named environment variables, files named by *_FILE variables, secrets.yml) with a marker before this session writes them to the session store, history.db, the /btw history or a subagent's output file, and in the transcripts Hindsight memory retains",
 	},
 });
 // No effect: each session's writers read the setting from that session's settings

@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::context::{Context, atomic_write};
+use crate::fs_publication::rename_no_replace;
 
 const SNAPSHOT_VERSION: u32 = 1;
 const BUNDLE_PREFIX: &str = "dev.omp.oauth-callback.";
@@ -303,32 +304,19 @@ fn visible_bundle_files_are_ours(context: &Context, app_path: &Path) -> Result<b
 }
 
 fn move_staging_application(context: &Context, destination: &Path) -> Result<()> {
-	use std::{ffi::CString, os::unix::ffi::OsStrExt};
-
 	let parent = destination
 		.parent()
 		.context("macOS callback application has no parent directory")?;
 	fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-	let source = staging_app_path(context);
-	let source_c = CString::new(source.as_os_str().as_bytes())
-		.context("macOS callback staging path contains a NUL byte")?;
-	let destination_c = CString::new(destination.as_os_str().as_bytes())
-		.context("macOS callback application path contains a NUL byte")?;
 	// RENAME_EXCL makes publishing the prepared directory one atomic,
 	// no-clobber operation. A cross-volume layout fails instead of falling
 	// back to a visible partial copy.
-	// SAFETY: both pointers are live, NUL-terminated path strings; flags contain
-	// only the documented macOS no-replace operation.
-	if unsafe { libc::renamex_np(source_c.as_ptr(), destination_c.as_ptr(), libc::RENAME_EXCL) } != 0
-	{
-		return Err(std::io::Error::last_os_error()).with_context(|| {
-			format!(
-				"failed to atomically publish macOS callback application at {}",
-				destination.display()
-			)
-		});
-	}
-	Ok(())
+	rename_no_replace(&staging_app_path(context), destination).with_context(|| {
+		format!(
+			"failed to atomically publish macOS callback application at {}",
+			destination.display()
+		)
+	})
 }
 
 fn parse_application_state(output: &str, operation: &str) -> Result<ApplicationState> {

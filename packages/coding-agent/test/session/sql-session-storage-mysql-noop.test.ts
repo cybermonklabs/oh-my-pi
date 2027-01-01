@@ -390,3 +390,89 @@ describe("SqlSessionStorage (MySQL streamed rewrites)", () => {
 		]);
 	});
 });
+
+/**
+ * `fake`'s client, answering for the id table and for the lease of a session this store holds, which the fake does not
+ * model, and recording in `trips` what each round trip carries: MySQL takes one statement in each, and one for each end
+ * of a transaction.
+ */
+function claimingClient(fake: SqlSessionStorageClient, trips: string[]): SqlSessionStorageClient {
+	const executor: Pick<SqlSessionStorageClient, "unsafe"> = {
+		async unsafe(sql, values = []) {
+			trips.push(sql);
+			if (sql.startsWith("SELECT VERSION()")) return mysqlResult(0, [{ version: "8.4.0" }]);
+			if (sql.startsWith("SELECT column_name")) {
+				const columns = ["byte_len", "title", "title_source", "title_updated_at", "path", "session_id"];
+				return mysqlResult(
+					0,
+					columns.map(column_name => ({ column_name })),
+				);
+			}
+			if (sql.includes("KEY_COLUMN_USAGE") && String(values[0]).endsWith("_ids")) {
+				return mysqlResult(0, [{ name: "path" }]);
+			}
+			if (sql.includes("information_schema.STATISTICS")) return mysqlResult(0, [{ name: "omp_session_files_sid" }]);
+			if (/ FROM omp_session_leases .* FOR SHARE NOWAIT$/.test(sql))
+				return mysqlResult(0, [{ holder: "this store" }]);
+			if (/\bomp_session_(files_ids|leases)\b/.test(sql)) return mysqlResult(1);
+			return fake.unsafe(sql, values);
+		},
+	};
+	return {
+		options: fake.options,
+		unsafe: executor.unsafe,
+		async transaction(callback) {
+			trips.push("BEGIN");
+			const result = await callback(executor);
+			trips.push("COMMIT");
+			return result;
+		},
+	};
+}
+
+describe("SqlSessionStorage (MySQL append)", () => {
+	// If this regresses, each line a session writes waits for more answers of a distant server, or two statements share
+	// one text, which MySQL refuses from a client that did not turn multi-statements on.
+	for (const claims of [true, false]) {
+		it(`sends one statement in each round trip of an append, and ${claims ? "six" : "five"} round trips in all, ${claims ? "with" : "without"} a claim`, async () => {
+			const fake = mysqlFake();
+			const trips: string[] = [];
+			const storage = await SqlSessionStorage.create({ client: claimingClient(fake.client, trips), claims });
+			const id = "01a1f600-0000-7000-8000-000000000001";
+			const file = `/s/2026-12-05T00-00-00-000Z_${id}.jsonl`;
+			const release = claims ? await storage.acquireSessionClaim?.(id, file) : undefined;
+			if (claims) expect(release).toBeFunction();
+			const entry = (data: string) => `${JSON.stringify({ type: "custom", id: "c1", parentId: null, data })}\n`;
+			// Past the first 64 KiB no append can complete the header line, as in every session but a new one.
+			const body = `${JSON.stringify({ type: "session", version: 3, id, cwd: "/p" })}\n${entry("x".repeat(70_000))}`;
+			await storage.writeText(file, body);
+			const writer = storage.openWriter(file);
+			trips.length = 0;
+
+			await writer.append(entry("appended"));
+
+			expect(trips.filter(sql => sql.includes(";"))).toEqual([]);
+			expect(trips.map(sql => sql.replace(/^(\w+) .*?\b(omp_session_\w+)\b.*$/s, "$1 $2"))).toEqual(
+				claims
+					? [
+							"BEGIN",
+							"SELECT omp_session_leases",
+							"SELECT omp_session_files",
+							"INSERT omp_session_files",
+							"INSERT omp_session_files_parts",
+							"COMMIT",
+						]
+					: [
+							"BEGIN",
+							"INSERT omp_session_files",
+							"INSERT omp_session_files_parts",
+							"SELECT omp_session_files",
+							"COMMIT",
+						],
+			);
+			expect(fake.stored(file)).toBe(body + entry("appended"));
+			await writer.close();
+			release?.();
+		});
+	}
+});

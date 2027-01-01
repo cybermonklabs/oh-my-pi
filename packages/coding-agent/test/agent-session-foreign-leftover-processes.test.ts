@@ -67,6 +67,8 @@ await Bun.sleep(300_000);
 		);
 		worker = Bun.spawn([process.execPath, path.join(dir, "worker.ts")], {
 			cwd: dir,
+			// A test child like the others: its bash step then opens no touch route to the user's daemon.
+			env: { ...process.env, PI_TEST_RUNTIME: "1" },
 			stdio: ["ignore", "ignore", "inherit"],
 		});
 

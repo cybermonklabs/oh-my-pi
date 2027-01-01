@@ -1,12 +1,11 @@
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
-import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
-import { daemonDir, daemonEndpoint } from "../daemon/paths";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
+import { daemonDir, daemonEndpoint, testRunnerWithoutDaemonDir } from "../daemon/paths";
+import { DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
@@ -294,8 +293,8 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
 	// before then would fail (and fence offline enrollment) on a connection that is already gone.
 	existing?.close();
-	// The test runner must never reach the user's daemon, only one a test isolated via the env.
-	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
+	// A test process must never reach the user's daemon, only one a test isolated via the env.
+	if (!tcp && testRunnerWithoutDaemonDir()) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
 	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);

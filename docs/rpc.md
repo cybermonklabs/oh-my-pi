@@ -1039,7 +1039,7 @@ Extension runner errors are emitted separately as:
 
 `message_start`, `message_update`, and `message_end` carry a `messageId` string assigned by RPC mode. One message keeps the same id from its start through every update to its end; ids are unique within the process. Records injected mid-stream (advisor cards, IRC messages) get their own id and do not disturb the id of the reply streaming around them.
 
-`set_event_filter` restricts which session event frames are written: pass the event `type` strings to forward, or `null` to forward everything (the default). The response echoes the active selection as `{ events, messageUpdates }`. The filter applies to all events emitted through the session subscription, not just the common types listed above; every other outbound category (responses, `prompt_result`, `session_settled`, extension UI and host tool/URI requests, `extension_error`, `available_commands_update`, subagent frames, side-question frames, builtin slash-command side channels, and session-persistence and `btw-history` `notice` frames) is unaffected by this filter. Hosts that fail closed on unknown event kinds can pin the set they understand here instead of breaking when OMP adds an event.
+`set_event_filter` restricts which session event frames are written. Pass the event `type` strings to forward, or `null` to forward everything (the default). The response echoes the active selection as `{ events, messageUpdates }`. The filter applies to all events emitted through the session subscription, including types outside the list above. It leaves other outbound categories alone, including responses, `prompt_result`, `session_settled`, extension UI and host tool/URI requests, `extension_error`, `available_commands_update`, subagent frames, side-question frames, builtin slash-command side channels, and `notice` frames for session moves, persistence errors, archive recovery, cold-store recovery and `btw-history`. Hosts that fail closed on unknown event kinds can pin the set they understand here.
 
 The optional `messageUpdates: "delta"` projects only `message_update` frames to `{ type: "message_update", messageId, message: { role }, assistantMessageEvent }`: `assistantMessageEvent.partial` is omitted, while all other event fields (including subtype, `delta`, and `contentIndex`) are preserved, and enough is added to rebuild the message client-side. `text_start`, `thinking_start`, and `toolcall_start` carry `block`: the shell of the content block at `contentIndex`, with its streamed content emptied (`text` and `thinking` are `""`, a tool call's `arguments` are `{}`; its `id`, `name`, and other metadata are kept), so the deltas that follow always apply from empty. The server snapshots a block when it handles the event, not when the model emitted it, so a start's snapshot can already hold text that a later delta delivers; hence the emptying. `text_end` and `thinking_end` keep `content` and add `block`: the same block without its text, so its signature and other metadata (`textSignature`, `thinkingSignature`, ...) are available; rebuild the block as `{ ...block, text: content }` or `{ ...block, thinking: content }`. `image_end` carries the whole image as `content` and `toolcall_end` the whole tool call as `toolCall`; each is the block at `contentIndex`. A `start` (a restart of the streaming message within a turn) carries `message`: the whole message to restart from; that snapshot can likewise be ahead of the deltas that follow, so treat each block's `*_end` as authoritative for its final content. `text_delta` and `thinking_delta` carry the text to append to the block at `contentIndex`; `toolcall_delta` carries a fragment of the tool call's arguments JSON, and the arguments are complete only in `toolcall_end`'s `toolCall`. Rebuilding covers the message's `content`: `usage`, `responseId`, `stopReason`, and the other message fields arrive only in `message_end`. `message_start`, `message_end`, and all other frames are unchanged; `message_end` still carries the full message and is authoritative: it can differ from the rebuilt content, for example when inline-edit recovery lifts edit payload text out of a text block and synthesizes an `edit` tool call just before it. Block kinds with no start event also arrive only in full there. Hosts must still accept chunked protocol-v2 frames for large blocks and full messages. Switching modes mid-message does not change its `messageId`. The projection applies to the session's own frames only: `subagent_event` payloads forwarded under `set_subagent_subscription` level `"events"` keep their full `message_update` snapshots.
 
@@ -1682,8 +1682,8 @@ session runs per RPC server.
 
 ### Commands
 
-- `{ id?, type: "live_start", voice?: string, instructions?: string }` → `data: { voice: string }`
-- `{ id?, type: "live_connect", sdpOffer: string, voice?: string, instructions?: string }` → `data: { voice: string, sdpAnswer: string }`
+- `{ id?, type: "live_start", voice?: string, instructions?: string }` → `data: { voice?: string }`
+- `{ id?, type: "live_connect", sdpOffer: string, voice?: string, instructions?: string }` → `data: { voice?: string, sdpAnswer: string }`
 - `{ id?, type: "live_stop" }`
 - `{ id?, type: "live_mute", muted?: boolean }` → `data: { muted: boolean }`
 
@@ -1715,6 +1715,21 @@ these sessions, because the server cannot hear the peer's playback.
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is
 omitted, and fails when no session is active.
 
+The same session answers to a typed `/live`, sent as a `prompt` or relayed by an
+extension with `pi.sendUserInput`, so a chat bridge can start and end a call. It
+runs at once, also during a turn, never reaches the model, and answers in one
+`command_output` line:
+
+- `/live on` starts a call and says that it is open, or why it did not start. It
+  makes the checks of `live_start` and says so when a call is already open. As a
+  `prompt` it connects in the background: `/live off` and `abort` end the connect.
+- `/live off` ends the call, connecting or open.
+- `/live status`, or `/live` alone, reports the state, start time, service, voice
+  and microphone.
+
+ACP, print mode and subagents run no call: they do not list `/live` and answer it
+as not available.
+
 ```json
 { "id": "l1", "type": "live_start", "instructions": "You are Carly. Greet {{firstName}}." }
 { "id": "l1", "type": "response", "command": "live_start", "success": true, "data": { "voice": "sol" } }
@@ -1732,19 +1747,53 @@ Live frames are not session events: `set_event_filter` never drops them.
 Closing stdin, or `pi.shutdown()`, stops an active live session before the
 process exits.
 
+### OpenAI's API
+
+With `live.provider: openai` (or `OMP_LIVE_PROVIDER=openai`) every live session
+runs GPT-Live (`gpt-live-1.1`) on OpenAI's API, billed to the key of the `openai`
+provider: the key and `baseUrl` that omp uses for any OpenAI model, so a gateway in
+`models.yml` that serves GPT-Live gets the calls. Without a `baseUrl` they go to
+`https://api.openai.com/v1`. `live.endpoint`, `live.apiKey`, `live.model` and
+`live.voice` do not apply, and no voice is reported.
+
+1. `POST {base}/live/sessions` with `Authorization: Bearer <key>` and
+   `{ "session": { "model", "instructions", "delegation": { "type": "client" }, "input" }, "transport": { "type": "webrtc", "sdp" } }`,
+   where `input` holds the session's recent conversation when there is one;
+   answered by `201 { "session": { "id" }, "transport": { "sdp" } }`. No redirect
+   is followed.
+2. A WebSocket at `{base as ws(s)}/live/sessions/{id}/attach` with the same bearer
+   carries the call's events and omp's messages.
+
+The key goes nowhere else, and error and log lines show `[key]` where the
+server's text repeats it.
+
+OpenAI's delegation names no task, only its place on the call's timeline, and can
+come before the transcript of the words that led to it. omp hands it over once the
+user's transcript has passed that place, or no more words came for 1 second, or
+after 3 seconds. The request is the user's last turn before that place; what both
+speakers said since the previous request comes with it. A delegation without any
+words still becomes a turn, which asks the user to say it again.
+
+The agent's progress goes to the voice as silent context, its answer as speech.
+The answer of a run that no spoken request started or joined, such as one that
+another agent's message started, is not spoken. An `error` event ends the call only
+when it refuses an answer; every other one is logged. A call on this machine's
+audio ends after 15 quiet minutes unless `live.idleStopMinutes` is set.
+
 ### Custom live endpoint
 
 Live sessions run on the service `live.provider` picks: Codex with the session's
-ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
+ChatGPT (Codex) sign-in, Stencil Cloud with the Stencil account, billed to the
 omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
-Stencil Cloud). `live.model` picks the voice model on Stencil Cloud; with
+Stencil Cloud), or [OpenAI's API](#openais-api) with the `openai` provider's key.
+`live.model` picks the voice model on Stencil Cloud; with
 `xai/grok-voice-3.0` only `/live` and `live_start` on this machine's own
 microphone work, since that model has no WebRTC for a peer or a remote viewer
 to connect with. Set `live.endpoint` to a server's base URL (for example
 `http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
 `live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
 sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
-`live.provider`. The server speaks the public
+`live.provider`; `live.provider: openai` ignores it. The server speaks the public
 OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body
@@ -1905,6 +1954,7 @@ Failures are `success: false` with string `error`.
 - Normal termination occurs on stdin close or extension-triggered shutdown. Output/spool failures and unrecovered session-persistence failures are fatal.
 - A startup resume whose saved model cannot be restored is fatal before `ready`; its `notice` frame has `source: "session-model-restore"` (see [Startup](#startup)).
 - Session-persistence errors emit an unfiltered `{ type: "notice", level: "error", message, source: "session-persistence" }` frame and a stderr mirror. A recovered failure can still shut down normally; a failure still latched during disposal exits with code `1` after draining stdout.
+- The older-entry store emits an unfiltered `{ type: "notice", level: "warning", message, source: "session-cold-store" }` frame and a stderr mirror when it opens in a fresh directory, replaces a file after a failed write, or falls back to compressed memory after an error. The message gives the reason and where new records will go. See [Older entry bodies](./session.md#older-entry-bodies-the-cold-store).
 
 ## Compact Command Flows
 

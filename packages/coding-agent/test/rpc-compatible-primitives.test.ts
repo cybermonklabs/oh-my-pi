@@ -122,6 +122,9 @@ interface RpcServer {
  */
 async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise<RpcServer> {
 	const temp = await TempDir.create("rpc-compatible-primitives-");
+	// The mesh is not under test: joining it would start the per-user daemon, which outlives a quit by
+	// 3 to 18 s, past the file's end.
+	await Bun.write(temp.join("agent", "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 	const child = Bun.spawn(
 		[
 			process.execPath,

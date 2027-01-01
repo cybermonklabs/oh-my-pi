@@ -1111,7 +1111,7 @@ describe("frame data budget", () => {
 		const framesFor = (target: ShapeTarget, variant?: ShapeVariantName) =>
 			maxFramesForDataBudget(resolveShape(target, variant), budget);
 		expect(framesFor({ api: "anthropic-messages", id: "claude-opus-4-8" })).toBe(highResFrames);
-		expect(framesFor(codex)).toBe(26);
+		expect(framesFor(codex)).toBe(38);
 		expect(framesFor({ api: "anthropic-messages", id: "claude-sonnet-4-5" })).toBe(26);
 		// Frames larger than 1932px, and inkier 1568px variants, keep the 1932px charge.
 		expect(framesFor({ api: "google-generative-ai", id: "gemini-3.5-flash" })).toBe(highResFrames);
@@ -1129,15 +1129,22 @@ describe("frame data budget", () => {
 		expect(frameDataBytesBudget(throughProxy(sol))).toBe(budget);
 		expect(frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
 		expect(frameDataBytesBudget(undefined)).toBe(budget);
-		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
+		// Opus's 1932px frames: 17 under the default, 184 under Anthropic's share.
 		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
-		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
+		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(184);
+	});
+
+	it("plans the full 80 Codex frames, and its share holds 80 of the heaviest pages measured", () => {
+		const share = frameDataBytesBudget(sol);
+		expect(maxFramesForDataBudget(resolveShape(sol), share)).toBeGreaterThanOrEqual(MAX_FRAMES_DEFAULT);
+		// The heaviest 1568px `8on22-bw` page measured, of coding-session transcript text.
+		expect(MAX_FRAMES_DEFAULT * 140_572).toBeLessThanOrEqual(share);
 	});
 
 	it.each([
 		["ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: "https://anthropic-proxy.example/v1" }],
 		["FOUNDRY_BASE_URL", { CLAUDE_CODE_USE_FOUNDRY: "1", FOUNDRY_BASE_URL: "https://foundry-proxy.example" }],
-	] as const)("a %s reroute gives official Anthropic models the proxy's 3 MB budget and 90 images", (_, reroute) => {
+	] as const)("a %s reroute gives official Anthropic models the default budget and 90 images", (_, reroute) => {
 		const official = {
 			ANTHROPIC_BASE_URL: undefined,
 			CLAUDE_CODE_USE_FOUNDRY: undefined,

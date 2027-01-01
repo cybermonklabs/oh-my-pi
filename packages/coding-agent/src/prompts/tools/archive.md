@@ -34,6 +34,7 @@ The `archive` object exists in JavaScript and Python Eval; it is not a standalon
 - Recaps are short summaries written when an interactive session goes idle; many sessions have none.
 - Older work? You SHOULD `search` instead of paging through `sessions`.
 - A `search` listing ending in "Transcript index is still catching up" may miss messages of recent sessions; search again shortly.
+- With `session.storage: sql`, `search` matches titles and recaps, not messages.
 </instruction>
 
 <examples>

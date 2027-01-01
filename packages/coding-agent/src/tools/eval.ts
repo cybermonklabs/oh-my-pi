@@ -57,6 +57,7 @@ import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
 import {
+	isProgrammaticCall,
 	resolveArtifactSpillThreshold,
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -359,7 +360,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		// A program parses the result: Spotlight's markers and cut lines would corrupt it.
-		if (!this.session || ctx?.programmatic) return result;
+		if (!this.session || isProgrammaticCall(ctx, toolCallId)) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,

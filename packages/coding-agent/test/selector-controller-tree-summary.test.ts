@@ -104,6 +104,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			navigateTree,
 			isBusyForSnapshot: false,
 			abortBranchSummary: vi.fn(),
+			releaseHeldResults: () => {},
 		},
 	} as unknown as InteractiveModeContext;
 	const controller = new SelectorController(ctx);

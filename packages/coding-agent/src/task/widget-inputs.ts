@@ -5,7 +5,7 @@
  * `<jobId>:<sourceId>`, and a brief read live from the job's progress.
  */
 import type { AgentProgress } from "./task-details";
-import type { AsyncJobManagerApi } from "../async/job-manager";
+import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import type { TextTap } from "../job-widgets/text-tap";
 import {
 	type JobTextChunk,
@@ -67,18 +67,35 @@ export function createTaskWidgetInputs(options: TaskWidgetInputsOptions): JobWid
 	// Re-exposed sources keep their identity across calls while the child job
 	// still offers the same source object, so readers see one stable source.
 	const children = new Map<string, ChildJobSource>();
+	// On a worker the job list is a call to main. A read takes the last list and starts at most one refresh, so no
+	// read (the job's last widget delta, sent as its body settles, included) waits on main or fails with it.
+	let listed: readonly AsyncJob[] = [];
+	let listing = false;
+	const childJobs = (): readonly AsyncJob[] => {
+		if (!(manager instanceof RemoteAsyncJobManager)) return manager.getAllJobs({ ownerId: agentId });
+		// Only jobs registered on this worker carry widget inputs: with none, skip main's job list.
+		if (!manager.hasLocalWidgetInputs()) return [];
+		if (!listing) {
+			listing = true;
+			Promise.try(() => manager.getAllJobsAsync({ ownerId: agentId })).then(
+				jobs => {
+					listed = jobs;
+					listing = false;
+				},
+				() => {
+					listing = false;
+				},
+			);
+		}
+		return listed;
+	};
 	return {
 		sources: () => {
 			const sources: JobTextSource[] = [];
 			const tools = options.tools();
 			if (tools) sources.push(tools);
 			const live = new Set<string>();
-			// On a worker, only jobs registered there carry widget inputs: with none, skip main's job list.
-			const jobs =
-				manager instanceof RemoteAsyncJobManager && !manager.hasLocalWidgetInputs()
-					? []
-					: manager.getAllJobs({ ownerId: agentId });
-			for (const job of jobs) {
+			for (const job of childJobs()) {
 				const inputs = job.widgetInputs;
 				if (!inputs) continue;
 				for (const source of inputs.sources()) {

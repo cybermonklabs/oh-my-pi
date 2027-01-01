@@ -396,7 +396,6 @@ describe("linter client leases", () => {
 				}),
 				stderr: "",
 				exitCode: 1,
-				ok: false,
 			};
 		});
 		const disposed = vi.spyOn(BiomeClient.prototype, "dispose");

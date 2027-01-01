@@ -13,8 +13,9 @@
 //! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
 //! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
 //! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination via tokio. Reads also run no fsmonitor hook, signature checker
-//! or remote transport the repository's config names.
+//! termination on both the async and sync runners (git releases its lock files
+//! from its SIGTERM handler only). Reads also run no fsmonitor hook, signature
+//! checker or remote transport the repository's config names.
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as AsRawPipe;
@@ -457,7 +458,7 @@ pub(crate) fn run_sync_write(
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Write);
-	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input))
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), false)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -470,7 +471,7 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None)
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, false)
 }
 
 /// [`run_sync_capped`] for `git status`, under the `overrides` of its
@@ -483,17 +484,38 @@ pub(crate) fn run_status(
 	limit: usize,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Status(overrides));
-	run_sync_impl(cwd, &argv, timeout, limit, None)
+	run_sync_impl(cwd, &argv, timeout, limit, None, false)
 }
 
-/// Shared synchronous runner for a hardened `argv`: read-only when `write` is
-/// `None`.
+/// Write-capable runner with an explicit retention cap.
+///
+/// This keeps the repository's fsmonitor and untracked-cache configuration,
+/// just as the user's own git command would. Pinning either off while an index
+/// write is allowed would drop its extension from the rewritten index. Callers
+/// use this only after a lock-free read has established that the index stat
+/// cache needs a refresh.
+pub(crate) fn run_sync_writable_capped(
+	cwd: &Path,
+	args: &[String],
+	timeout: Duration,
+	limit: usize,
+) -> Result<CliOutput> {
+	run_sync_impl(cwd, args, timeout, limit, None, true)
+}
+
+/// Shared synchronous runner behind [`run_sync_capped`], [`run_sync_write`],
+/// [`run_status`] and [`run_sync_writable_capped`], for a hardened `argv`:
+/// read-only when `write` is `None` and `allow_index_write` is false.
+/// `allow_index_write` takes the caller's argv unhardened and removes the
+/// `GIT_OPTIONAL_LOCKS=0` read policy, letting a command that modifies the
+/// index report a lock conflict through its exit status.
 fn run_sync_impl(
 	cwd: &Path,
 	argv: &[String],
 	timeout: Duration,
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
+	allow_index_write: bool,
 ) -> Result<CliOutput> {
 	let mut cmd = std::process::Command::new("git");
 	cmd.args(argv)
@@ -513,6 +535,11 @@ fn run_sync_impl(
 		}
 	} else {
 		deny_lazy_fetch(&mut cmd);
+	}
+	if allow_index_write {
+		// `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` are the same switch;
+		// pinning the environment variable would re-disable the writer.
+		cmd.env_remove("GIT_OPTIONAL_LOCKS");
 	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
 	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
@@ -557,8 +584,7 @@ fn wait_sync(
 		match child.try_wait()? {
 			Some(status) => break Some(status),
 			None if std::time::Instant::now() >= deadline => {
-				let _ = child.kill();
-				let _ = child.wait();
+				terminate_sync(&mut child, TERMINATE_GRACE);
 				break None;
 			},
 			None => std::thread::sleep(Duration::from_millis(10)),
@@ -595,6 +621,35 @@ fn wait_sync(
 struct SyncReader {
 	thread: std::thread::JoinHandle<()>,
 	output: Arc<Mutex<OutputCapture>>,
+}
+
+/// SIGTERM, grace period, then SIGKILL — the synchronous twin of [`terminate`].
+///
+/// git unlinks its lock files (`index.lock`, ref locks) from its SIGTERM
+/// handler and cannot on SIGKILL. A deadline that only SIGKILLs leaves a stale
+/// lock behind, and every later write in that worktree fails until someone
+/// deletes it by hand.
+fn terminate_sync(child: &mut std::process::Child, grace: Duration) {
+	#[cfg(unix)]
+	{
+		// SAFETY: plain kill(2) on a pid we own; no memory is touched.
+		unsafe {
+			libc::kill(child.id() as i32, libc::SIGTERM);
+		}
+		let deadline = std::time::Instant::now() + grace;
+		while std::time::Instant::now() < deadline {
+			if matches!(child.try_wait(), Ok(Some(_))) {
+				return;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+	// Off unix there is no SIGTERM to give `grace` to: the kill below is the
+	// only signal.
+	#[cfg(not(unix))]
+	let _ = grace;
+	let _ = child.kill();
+	let _ = child.wait();
 }
 
 /// Drain a child stream on a helper thread, mirroring [`read_capped`].
@@ -791,7 +846,8 @@ impl GitRepo {
 	}
 }
 
-/// Clone `url` into `target_dir`, removing the partial clone on any failure.
+/// Clone `url` into `target_dir`. On a failure it removes only what it made:
+/// a target that was there before the call is the caller's and stays.
 ///
 /// Shallow (`--depth 1 --single-branch`) unless a specific SHA is pinned:
 /// a shallow clone only fetches the tip, so checking out a non-tip commit
@@ -819,7 +875,26 @@ pub async fn clone(
 	let parent = absolute
 		.parent()
 		.map_or_else(|| absolute.clone(), Path::to_owned);
+	// git is given the target as text. A name that is not Unicode text would
+	// reach git as another name: git would clone there, and the clean-up below
+	// would then work on the caller's path.
+	if absolute.to_str().is_none() {
+		return Err(Error::backend(
+			"git clone",
+			format!("target {} is not Unicode text, so git cannot be given it", absolute.display()),
+		));
+	}
 	tokio::fs::create_dir_all(&parent).await?;
+	// The target is made here, so the call knows which directory is its own:
+	// git clones into an empty directory that is there as into one it makes
+	// itself. Anything that was already at the path (a directory, empty or
+	// not, a file or a link) is the caller's.
+	let made = match tokio::fs::create_dir(&absolute).await {
+		Ok(()) => true,
+		Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+		Err(err) => return Err(err.into()),
+	};
+	let was_empty = !made && is_empty_dir(&absolute);
 
 	let shallow = options.sha.is_none();
 	let mut args = vec!["clone".to_owned()];
@@ -834,6 +909,8 @@ pub async fn clone(
 	} else if shallow {
 		args.push("--single-branch".to_owned());
 	}
+	// A url that starts with `-` is the source, not an option.
+	args.push("--".to_owned());
 	args.push(url.to_owned());
 	args.push(absolute.to_string_lossy().into_owned());
 
@@ -844,18 +921,60 @@ pub async fn clone(
 	};
 	let outcome = run_checked(&parent, &args, &run_options).await;
 	if let Err(err) = outcome {
-		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		// git refused a target that held anything, and whatever is in a
+		// target that was there may be another writer's by now: only a
+		// target this call made goes. A failing hook or a kill can leave the
+		// clone's files in an empty directory that was there.
+		if made {
+			let _ = tokio::fs::remove_dir_all(&absolute).await;
+		}
 		return Err(err);
 	}
 
 	if let Some(sha) = &options.sha
 		&& let Err(err) = checkout_pinned(&absolute, sha, cancel).await
 	{
-		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		discard_clone(&absolute, made, was_empty).await;
 		return Err(Error::backend(
 			"git clone",
 			format!("failed to checkout SHA {sha} in cloned repository {url}: {err}"),
 		));
+	}
+	Ok(())
+}
+
+/// Remove what a clone whose pinned checkout failed left at `target`: all of
+/// it where the call made the directory, and what it holds where an empty
+/// directory (not a link) was there, which git checked was empty before it
+/// cloned into it. Any other target is the caller's and stays as it is.
+async fn discard_clone(target: &Path, made: bool, was_empty: bool) {
+	let _ = if made {
+		tokio::fs::remove_dir_all(target).await
+	} else if was_empty {
+		remove_contents(target).await
+	} else {
+		Ok(())
+	};
+}
+
+/// Whether `dir` is a directory that holds nothing, read without following a
+/// link at its last component (a trailing separator is dropped first, so it
+/// cannot make the read follow one).
+fn is_empty_dir(dir: &Path) -> bool {
+	let dir: std::path::PathBuf = dir.components().collect();
+	std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+		&& std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Remove everything in the directory `dir`, keeping the directory.
+async fn remove_contents(dir: &Path) -> std::io::Result<()> {
+	let mut entries = tokio::fs::read_dir(dir).await?;
+	while let Some(entry) = entries.next_entry().await? {
+		if entry.file_type().await?.is_dir() {
+			tokio::fs::remove_dir_all(entry.path()).await?;
+		} else {
+			tokio::fs::remove_file(entry.path()).await?;
+		}
 	}
 	Ok(())
 }
@@ -966,6 +1085,234 @@ mod tests {
 			assert!(err.to_string().contains("full 40- or 64-character"), "{err}");
 			assert!(!target.exists(), "rejected pin was cloned");
 		}
+	}
+
+	/// A repository with one commit at `dir/source`, and the URL a clone
+	/// reads it by.
+	async fn a_source_repository(dir: &Path) -> String {
+		let source = dir.join("source");
+		std::fs::create_dir(&source).expect("create source");
+		git(&source, &["init", "-q", "-b", "main"]).await;
+		git(&source, &["commit", "-q", "--allow-empty", "-m", "base"]).await;
+		source
+			.to_str()
+			.expect("the temporary directory is Unicode text")
+			.replace('\\', "/")
+	}
+
+	/// git refuses a clone into a directory that holds anything, or into a
+	/// file. What was at the target is the caller's, so the refusal must
+	/// leave it and what it holds. The control: a clone into a target that
+	/// is not there succeeds.
+	#[tokio::test]
+	async fn a_refused_clone_leaves_the_destination_that_was_there() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let fresh = temp.path().join("fresh");
+		clone(&url, &fresh, &CloneOptions::default(), None)
+			.await
+			.expect("control: a clone into a target that is not there");
+		assert!(fresh.join(".git").is_dir(), "control: the clone left no checkout");
+
+		let occupied = temp.path().join("occupied");
+		std::fs::create_dir(&occupied).unwrap();
+		std::fs::write(occupied.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		let refused = clone(&url, &occupied, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned into a directory that holds a file")
+			.to_string();
+		assert!(refused.contains("already exists"), "git refused for another reason: {refused}");
+		assert_eq!(
+			std::fs::read(occupied.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the refused clone removed what the caller had in the destination"
+		);
+
+		let file = temp.path().join("a-file");
+		std::fs::write(&file, b"the caller's file").unwrap();
+		let refused = clone(&url, &file, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned over a file")
+			.to_string();
+		assert!(refused.contains("already exists"), "git refused for another reason: {refused}");
+		assert_eq!(
+			std::fs::read(&file).ok().as_deref(),
+			Some(&b"the caller's file"[..]),
+			"the refused clone removed the caller's file"
+		);
+	}
+
+	/// A link at the target to a directory that holds anything is refused
+	/// as that directory is, and the link is the caller's: it must stay.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_refused_clone_leaves_a_link_that_was_there() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let full = temp.path().join("full");
+		std::fs::create_dir(&full).unwrap();
+		std::fs::write(full.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		let link = temp.path().join("link");
+		std::os::unix::fs::symlink(&full, &link).unwrap();
+
+		clone(&url, &link, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned into a link to a directory that holds a file");
+		assert!(
+			std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+			"the refused clone removed the caller's link"
+		);
+		assert_eq!(
+			std::fs::read(full.join("caller-owned.txt")).ok().as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"control: the directory behind the link keeps its file"
+		);
+	}
+
+	/// A clone that fails removes what it made and nothing else. Where the
+	/// target was not there, it goes (the control: the cleanup runs); where
+	/// an empty directory was there, it stays, empty. Two failures: git
+	/// cannot read the source, and the pinned commit is not in the clone.
+	#[tokio::test]
+	async fn a_failed_clone_removes_only_the_directory_it_made() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let missing = temp
+			.path()
+			.join("no-such-source")
+			.to_str()
+			.expect("the temporary directory is Unicode text")
+			.replace('\\', "/");
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		for (case, source, options) in [
+			("unreadable-source", missing.as_str(), CloneOptions::default()),
+			("missing-commit", url.as_str(), pinned),
+		] {
+			let made = temp.path().join(format!("made-{case}"));
+			clone(source, &made, &options, None)
+				.await
+				.expect_err(&format!("{case}: the clone succeeded"));
+			assert!(
+				std::fs::symlink_metadata(&made).is_err(),
+				"control, {case}: the failed clone left the directory it made"
+			);
+
+			let kept = temp.path().join(format!("kept-{case}"));
+			std::fs::create_dir(&kept).unwrap();
+			clone(source, &kept, &options, None)
+				.await
+				.expect_err(&format!("{case}: the clone succeeded"));
+			assert_eq!(
+				std::fs::read_dir(&kept).map(Iterator::count).ok(),
+				Some(0),
+				"{case}: the failed clone removed the directory that was there, or left something in \
+				 it"
+			);
+		}
+	}
+
+	/// A link at the target to an empty directory is the caller's: git clones
+	/// through it, and when the pinned checkout then fails, the link and the
+	/// directory behind it stay. The control: the clone went through the link.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_failed_pinned_clone_through_a_link_to_an_empty_directory_keeps_the_link() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let dir = temp.path().join("empty");
+		std::fs::create_dir(&dir).unwrap();
+		let link = temp.path().join("link");
+		std::os::unix::fs::symlink(&dir, &link).unwrap();
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		let err = clone(&url, &link, &pinned, None)
+			.await
+			.expect_err("a pinned clone of a commit the source lacks succeeded")
+			.to_string();
+		assert!(err.contains("failed to checkout"), "control: the clone itself failed: {err}");
+		assert!(
+			std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+			"the failed clone removed the caller's link"
+		);
+		assert!(dir.is_dir(), "the failed clone removed the directory behind the link");
+	}
+
+	/// A url git reads as an option must reach git as the source it is.
+	/// Read as `--bare`, `git clone` took the caller's checkout at the target
+	/// as its source and cloned it beside the target; the pinned checkout
+	/// then failed in the caller's checkout, and the clean-up removed it.
+	/// The control: the caller's checkout is a repository git reads.
+	#[tokio::test]
+	async fn a_failed_pinned_clone_whose_url_reads_as_an_option_leaves_the_caller_checkout() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let checkout = temp.path().join("checkout");
+		std::fs::create_dir(&checkout).unwrap();
+		git(&checkout, &["init", "-q", "-b", "main"]).await;
+		std::fs::write(checkout.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		git(&checkout, &["add", "caller-owned.txt"]).await;
+		git(&checkout, &["commit", "-q", "-m", "caller"]).await;
+		assert_eq!(
+			git(&checkout, &["rev-parse", "--is-inside-work-tree"]).await,
+			"true",
+			"control: the caller's checkout"
+		);
+
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		clone("--bare", &checkout, &pinned, None)
+			.await
+			.expect_err("a pinned clone of the source --bare succeeded");
+		assert_eq!(
+			std::fs::read(checkout.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the failed clone removed the caller's checkout"
+		);
+		assert!(checkout.join(".git").is_dir(), "the failed clone removed the caller's .git");
+	}
+
+	/// git is given the target as text. A target whose name is not UTF-8
+	/// reached git as another name (U+FFFD for the byte), git cloned there,
+	/// the pinned checkout then failed in the caller's directory, and the
+	/// clean-up removed it. The control: the caller's directory holds its
+	/// file before the call.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_failed_pinned_clone_into_a_name_that_is_not_utf8_leaves_the_caller_directory() {
+		use std::os::unix::ffi::OsStrExt;
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let caller = temp
+			.path()
+			.join(std::ffi::OsStr::from_bytes(b"caller-\xff"));
+		std::fs::create_dir(&caller).unwrap();
+		std::fs::write(caller.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		assert!(caller.join("caller-owned.txt").is_file(), "control: the caller's file");
+
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		clone(&url, &caller, &pinned, None)
+			.await
+			.expect_err("a pinned clone of a commit the source lacks succeeded");
+		assert_eq!(
+			std::fs::read(caller.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the failed clone removed what the caller had in a directory whose name is not UTF-8"
+		);
 	}
 
 	#[cfg(unix)]
@@ -1208,5 +1555,68 @@ mod tests {
 			String::from_utf8_lossy(&child.stdout),
 			String::from_utf8_lossy(&child.stderr)
 		);
+	}
+
+	/// A deadline-killed git must receive SIGTERM before SIGKILL. git unlinks
+	/// its lock files (`index.lock`, ref locks) from its SIGTERM handler and
+	/// cannot on SIGKILL, so a SIGKILL-only deadline leaves a stale lock that
+	/// fails every later write in that worktree until a human deletes it.
+	///
+	/// A `!` alias stands in for git holding `index.lock`: git runs the alias
+	/// shell with `clean_on_exit`, forwarding the SIGTERM it receives to the
+	/// shell and waiting for it — the same handler that unlinks its own locks.
+	#[cfg(unix)]
+	#[test]
+	fn run_sync_deadline_lets_git_release_its_locks()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let dir = tempfile::tempdir()?;
+		let lock = dir.path().join("index.lock");
+		let script = dir.path().join("hold-lock.sh");
+		const HOLD_LOCK: &str = "#!/bin/sh
+trap 'rm -f \"$1\"; kill $sleeper; exit 143' TERM
+touch \"$1\"
+sleep 60 & sleeper=$!
+wait $sleeper
+";
+		// A child writes the script (`testprog`), so no fork by another
+		// test's thread can keep it busy when git runs it.
+		crate::testprog::write(&script, HOLD_LOCK);
+		let args = [
+			"-c".to_owned(),
+			format!("alias.hold-lock=!{}", script.display()),
+			"hold-lock".to_owned(),
+			lock.display().to_string(),
+		];
+		let started = std::time::Instant::now();
+		let err = run_sync(dir.path(), &args, Duration::from_millis(300)).unwrap_err();
+		assert!(matches!(err, Error::CliTimeout { .. }), "{err:?}");
+		assert!(
+			!lock.exists(),
+			"git never got to run its SIGTERM handler: the lock it held survived the deadline"
+		);
+		assert!(
+			started.elapsed() < TERMINATE_GRACE,
+			"child honoured SIGTERM but the runner still waited out the grace period"
+		);
+		Ok(())
+	}
+
+	/// A child that ignores SIGTERM is still killed once the grace period
+	/// elapses; the deadline stays a bound, not a request.
+	#[cfg(unix)]
+	#[test]
+	fn terminate_sync_kills_a_child_that_ignores_sigterm()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let mut child = std::process::Command::new("sh")
+			.args(["-c", "trap '' TERM; sleep 60"])
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()?;
+		let started = std::time::Instant::now();
+		terminate_sync(&mut child, Duration::from_millis(200));
+		assert!(child.try_wait()?.is_some(), "child outlived the grace period");
+		assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+		Ok(())
 	}
 }

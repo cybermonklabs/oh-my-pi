@@ -6,6 +6,7 @@ import * as zlib from "node:zlib";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ConnectionLostBeforeResponseError } from "../error";
 import type { FetchImpl } from "../types";
+import { connectTimeoutError, fetchConnectingWithin } from "../utils/connect-timeout";
 
 /** `host/path` for logging; query strings can carry keys. */
 function logTarget(input: string | URL | Request): string {
@@ -39,6 +40,8 @@ type CoworkTlsOptions = {
 type CoworkRequestInit = RequestInit & {
 	proxy?: string;
 	tls?: CoworkTlsOptions;
+	/** See `StreamOptions.connectTimeoutMs`. */
+	connectTimeoutMs?: number;
 };
 
 type RequestBody = string | Uint8Array;
@@ -46,7 +49,10 @@ type RequestBody = string | Uint8Array;
 const directAgent = new https.Agent({ keepAlive: true });
 
 /** Resolved at call time, so a proxy wrapper installed after this module loads is honored. */
-const fallbackFetch: FetchImpl = (input, init) => globalThis.fetch(input, init as RequestInit);
+const fallbackFetch = (input: string | URL | Request, init: CoworkRequestInit | undefined): Promise<Response> =>
+	init?.connectTimeoutMs === undefined
+		? globalThis.fetch(input, init)
+		: fetchConnectingWithin(init.connectTimeoutMs, globalThis.fetch, input, init);
 
 function isHeaderRecord(headers: RequestInit["headers"]): headers is Record<string, string> {
 	return headers !== undefined && !(headers instanceof Headers) && !Array.isArray(headers);
@@ -228,7 +234,9 @@ async function sendCoworkRequest(
 	const startedAt = performance.now();
 	let connected = false;
 	let bodySent = false;
+	let connectTimer: NodeJS.Timeout | undefined;
 	const release = (): void => {
+		clearTimeout(connectTimer);
 		signal?.removeEventListener("abort", abort);
 	};
 	const abort = (): void => {
@@ -276,10 +284,18 @@ async function sendCoworkRequest(
 	// request that was never created emits neither the 'close' nor the 'error' that runs `release()`. Nothing can abort
 	// between the two statements: they are synchronous.
 	signal?.addEventListener("abort", abort, { once: true });
+	const onConnected = (): void => {
+		connected = true;
+		clearTimeout(connectTimer);
+	};
+	if (init.connectTimeoutMs !== undefined) {
+		const { connectTimeoutMs } = init;
+		connectTimer = setTimeout(() => request.destroy(connectTimeoutError(url, connectTimeoutMs)), connectTimeoutMs);
+	}
 	request.once("socket", socket => {
 		// A pooled keep-alive socket is already connected; a fresh one counts once TLS is up.
-		if (socket.connecting) socket.once("secureConnect", () => (connected = true));
-		else connected = true;
+		if (socket.connecting) socket.once("secureConnect", onConnected);
+		else onConnected();
 	});
 	request.once("finish", () => (bodySent = true));
 	request.once("error", error => {

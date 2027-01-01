@@ -28,6 +28,7 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -419,6 +420,33 @@ describe("openai-codex streaming", () => {
 		expect(fetchMock.requests[0]?.body).toMatchObject({ input, prompt_cache_key: "replacement-cache-key" });
 	});
 
+	// A normal turn builds its body without `buildTransformedCodexRequestBody`, so the request it
+	// sends must also compact stored native history carried on a user message (#22900).
+	it("sends stored native history with oversized function call arguments compacted", async () => {
+		const fetchMock = captureFetch();
+		const call = {
+			type: "function_call",
+			call_id: "call_stored",
+			name: "read",
+			arguments: `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`,
+		};
+		const result = { type: "function_call_output", call_id: "call_stored", output: "file contents" };
+		const context = createCodexTestContext();
+		context.messages.unshift({
+			role: "user",
+			content: "Stored history",
+			timestamp: 0,
+			providerPayload: createOpenAIResponsesHistoryPayload("openai-codex", [call, result]),
+		});
+
+		await runCodex(createSseTestModel(), context, { fetch: fetchMock });
+
+		const input = fetchMock.requests[0]?.body.input as Json[] | undefined;
+		const sent = input?.find(item => item.type === "function_call" && item.call_id === "call_stored");
+		expect(sent?.arguments).toBe('{"path":"notes.txt","limit":1.50}');
+		expect(input?.find(item => item.type === "function_call_output")?.output).toBe("file contents");
+	});
+
 	it.each([
 		["forwards textVerbosity", undefined, { textVerbosity: "low" }, { verbosity: "low" }, undefined],
 		["omits optional controls by default", undefined, { reasoning: Effort.Medium }, undefined, { effort: "medium" }],
@@ -666,30 +694,38 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
-	it("promotes a completed computer call on max-output truncation to tool use", async () => {
-		const computerItem = {
-			type: "computer_call",
-			id: "item_computer",
-			call_id: "call_computer",
-			actions: [{ type: "screenshot" }],
-			pending_safety_checks: [],
-			status: "completed",
-		};
-		const { result } = await runCodexSseEvents([
-			itemAdded(computerItem, 0),
-			itemDone(computerItem, 0),
-			{
-				type: "response.incomplete",
-				response: {
-					id: "resp_1",
-					status: "incomplete",
-					incomplete_details: { reason: "max_output_tokens" },
-					usage: DEFAULT_USAGE,
+	it.each([
+		["completed", undefined, "toolUse"],
+		["incomplete", undefined, "length"],
+		["completed", "incomplete", "length"],
+	] as const)(
+		"ends a max-output truncation whose computer call ended %s and is listed %s at %s",
+		async (status, listed, stopReason) => {
+			const computerItem = {
+				type: "computer_call",
+				id: "item_computer",
+				call_id: "call_computer",
+				actions: [{ type: "screenshot" }],
+				pending_safety_checks: [],
+				status,
+			};
+			const { result } = await runCodexSseEvents([
+				itemAdded(computerItem, 0),
+				itemDone(computerItem, 0),
+				{
+					type: "response.incomplete",
+					response: {
+						id: "resp_1",
+						status: "incomplete",
+						incomplete_details: { reason: "max_output_tokens" },
+						usage: DEFAULT_USAGE,
+						...(listed ? { output: [{ ...computerItem, status: listed }] } : {}),
+					},
 				},
-			},
-		]);
-		expect(result.stopReason).toBe("toolUse");
-	});
+			]);
+			expect(result.stopReason).toBe(stopReason);
+		},
+	);
 
 	it.each([
 		[
@@ -958,6 +994,28 @@ describe("openai-codex streaming", () => {
 				{ id: "call_b", arguments: { path: "b.txt" } },
 			]);
 			expect(result.stopReason).toBe("length");
+		});
+
+		it("binds an item whose ids name no call, without an output index, to no call", async () => {
+			const item = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(item),
+				argsDelta("fc_a", a),
+				itemDone(functionCall({ id: "fc_stranger", call_id: "call_stranger", name: "read_file", arguments: b })),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([{ id: "call_a", arguments: { path: "a.txt" } }]);
+			expect(result.stopReason).toBe("length");
+		});
+
+		it("control: an item whose ids name no call binds without an output index to a call that owns no id", async () => {
+			const { result } = await runCodexSseEvents([
+				itemAdded(functionCall({ call_id: "", name: "read_file" })),
+				itemDone(functionCall({ id: "fc_late", call_id: "call_late", name: "read_file", arguments: a })),
+				completed(),
+			]);
+			expect(calls(result).map(call => call.arguments)).toEqual([{ path: "a.txt" }]);
+			expect(result.stopReason).toBe("toolUse");
 		});
 
 		it("control: an item whose ids name no call binds by output index to a call that owns no id", async () => {

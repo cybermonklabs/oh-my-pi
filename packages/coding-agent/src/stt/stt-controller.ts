@@ -1,4 +1,6 @@
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
@@ -8,6 +10,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
+import { pauseHeldFetch } from "../tools/pause-held-fetch";
 import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
@@ -412,12 +415,13 @@ export class STTController {
 		await this.#settleTranscript(
 			options,
 			"cloud",
-			() => {
+			async () => {
+				if (agentPauseGate.userPauseHolds) await agentPauseGate.waitOutUserPause(abort.signal);
 				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
 					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
 				}
 				const language = cfgSttLanguage.get(this.#settings);
-				return transcribeAudio(
+				const { text } = await transcribeAudio(
 					model,
 					{
 						audio: encodePcm16Wav(this.#cloudAudio),
@@ -428,9 +432,11 @@ export class STTController {
 					},
 					{
 						apiKey: registry.resolver(model, this.#getSessionId?.()),
+						fetch: pauseHeldFetch(defaultRequestFetch(model), model),
 						signal: abort.signal,
 					},
-				).then(result => result.text);
+				);
+				return text;
 			},
 			() => this.#cleanupCloud(),
 		);

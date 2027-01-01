@@ -23,12 +23,14 @@ export interface RelayNativeHostOptions {
 }
 
 /**
- * Variables that relocate omp's config root, agent dir, natives and stores. Chrome starts the launcher with the
- * desktop session's environment, not the user's shell profile, so the launcher pins the installing omp's values:
- * otherwise the host unpacks a second addon and runs panel sessions against another agent dir.
+ * Variables that relocate omp's config root, downloads, agent dir, natives and stores. Chrome starts the launcher
+ * with the desktop session's environment, not the user's shell profile, so the launcher pins the installing omp's
+ * values: otherwise the host unpacks a second addon and runs panel sessions against another agent dir.
  */
 const LAUNCHER_ENV = [
 	"PI_CONFIG_DIR",
+	"OMP_CONFIG_ROOT",
+	"OMP_DOWNLOAD_ROOT",
 	"PI_NATIVES_DIR",
 	"XDG_CONFIG_HOME",
 	"XDG_DATA_HOME",

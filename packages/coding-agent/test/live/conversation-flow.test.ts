@@ -548,6 +548,37 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		expect(call.closes).toEqual([true]);
 	});
 
+	test("a call on OpenAI's API ends after 15 quiet minutes, or after the minutes that are set", async () => {
+		vi.useFakeTimers();
+		const unset = await startCall([], { route: "host", settings: { "live.provider": "openai" } });
+		vi.advanceTimersByTime(15 * MINUTE - 1);
+		expect(unset.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(unset.controller.endedIdleAfterMinutes).toBe(15);
+
+		const settings = { "live.provider": "openai", "live.idleStopMinutes": 2 };
+		const set = await startCall([], { route: "host", settings });
+		vi.advanceTimersByTime(2 * MINUTE);
+		expect(set.controller.endedIdleAfterMinutes).toBe(2);
+	});
+
+	test("agent work that outlasts the 15 minutes on OpenAI's API is not quiet: they count from its answer", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.provider": "openai" } });
+		call.delegate("d1", "Run the full test suite");
+		call.setBusy(true);
+		vi.advanceTimersByTime(40 * MINUTE);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		const answer = assistant("All tests pass.");
+		call.answer(answer);
+		call.setBusy(false);
+		call.emit({ type: "agent_end", messages: [answer] });
+		vi.advanceTimersByTime(15 * MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(15);
+	});
+
 	test("a muted call still hangs up, one period after the mute", async () => {
 		vi.useFakeTimers();
 		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 2 } });

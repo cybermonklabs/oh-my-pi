@@ -82,6 +82,7 @@ import {
 	zSessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
+import { coldDirIn } from "./helpers/account-id";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
@@ -191,8 +192,10 @@ class FakeAgentSession {
 	promptCalls: string[] = [];
 	steerCalls: QueuedText[] = [];
 	followUpCalls: QueuedText[] = [];
-	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
-	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
+	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp"; tag?: string }> = [];
+	promptTags: Array<string | undefined> = [];
+	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown; tag?: string }> =
+		[];
 	customMessageOptions: Array<
 		| {
 				streamingBehavior?: "steer" | "followUp";
@@ -275,9 +278,10 @@ class FakeAgentSession {
 		return () => this.#listeners.delete(listener);
 	}
 
-	async prompt(text: string, options?: { origin?: string; throwOnDrop?: boolean }): Promise<boolean> {
+	async prompt(text: string, options?: { origin?: string; throwOnDrop?: boolean; tag?: string }): Promise<boolean> {
 		this.promptCalls.push(text);
 		this.promptOptions.push(options);
+		this.promptTags.push(options?.tag);
 		this.isStreaming = true;
 		this.sessionManager.appendMessage(userMessage(text));
 		this.finishTurn();
@@ -286,7 +290,7 @@ class FakeAgentSession {
 	}
 
 	async promptCustomMessage(
-		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
+		message: { customType: string; content: CustomMessage["content"]; details?: unknown; tag?: string },
 		options?: {
 			streamingBehavior?: "steer" | "followUp";
 			queueChipText?: string;
@@ -313,10 +317,10 @@ class FakeAgentSession {
 	async joinActiveTurn(
 		text: string,
 		images?: unknown[],
-		options?: { queue?: "steering" | "followUp" },
+		options?: { queue?: "steering" | "followUp"; tag?: string },
 	): Promise<boolean> {
 		const queue = options?.queue ?? "steering";
-		this.joinActiveTurnCalls.push({ text, images: images ?? [], queue });
+		this.joinActiveTurnCalls.push({ text, images: images ?? [], queue, tag: options?.tag });
 		if (!this.isStreaming) return false;
 		await (queue === "followUp" ? this.followUp(text, images) : this.steer(text, images));
 		return true;
@@ -364,6 +368,8 @@ class FakeAgentSession {
 	async abort(_options?: { reason?: string }): Promise<void> {
 		this.isStreaming = false;
 	}
+
+	holdWaitingInput(): void {}
 
 	async refreshMCPTools(_tools: unknown[]): Promise<void> {}
 
@@ -556,7 +562,7 @@ interface AgentHarness {
 	abortController: AbortController;
 	sessions: FakeAgentSession[];
 	setToolUIContextSpies: SetToolUIContextSpy[];
-	sessionFactoryOptions: Array<{ interactivePrompts?: boolean } | undefined>;
+	sessionFactoryOptions: Array<{ interactivePrompts?: boolean; agentTurns?: boolean } | undefined>;
 	cwdA: string;
 	cwdB: string;
 	findSession(sessionId: string): FakeAgentSession | undefined;
@@ -850,18 +856,20 @@ describe("ACP agent without session persistence (--no-session)", () => {
 		await harness.agent.dispose();
 	});
 
-	it("advertises session/list, load, resume and fork only when sessions persist", async () => {
+	it("advertises session/list, load, resume, fork and kept message IDs only when sessions persist", async () => {
 		const without = await createHarness({ agentOptions: { persistSessions: false }, inMemorySessions: true });
 		const off = await without.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
 		expect(off.agentCapabilities?.loadSession).toBe(false);
 		expect(off.agentCapabilities?.sessionCapabilities).toEqual({ close: {} });
+		expect(off._meta).toEqual({ steering: { supported: true } });
 		await without.agent.dispose();
 
-		// Control: a run that keeps its sessions advertises all four.
+		// Control: a run that keeps its sessions advertises them all.
 		const withPersistence = await createHarness();
 		const on = await withPersistence.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
 		expect(on.agentCapabilities?.loadSession).toBe(true);
 		expect(on.agentCapabilities?.sessionCapabilities).toEqual({ list: {}, fork: {}, resume: {}, close: {} });
+		expect(on._meta).toEqual({ steering: { supported: true }, "dev.theorem.legion/messageId": true });
 		await withPersistence.agent.dispose();
 	});
 
@@ -1697,6 +1705,21 @@ describe("ACP agent", () => {
 		expect(session.steerCalls).toEqual([queued]);
 	});
 
+	it("gives the session the client's ID of a message, for a prompt and for a steered one", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const key = "dev.theorem.legion/messageId";
+		const text = (words: string) => [{ type: "text" as const, text: words }];
+		await harness.agent.prompt({ sessionId, prompt: text("first"), _meta: { [key]: "m-1" } });
+		await harness.agent.prompt({ sessionId, prompt: text("second") });
+		await harness.agent.prompt({ sessionId, prompt: text("third"), _meta: { [key]: 3 } });
+		expect(session.promptTags).toEqual(["m-1", undefined, undefined]);
+
+		session.isStreaming = true;
+		await steer(harness, { sessionId, prompt: text("fourth"), _meta: { [key]: "m-4" } });
+		await steer(harness, { sessionId, prompt: text("fifth") });
+		expect(session.joinActiveTurnCalls.map(call => call.tag)).toEqual(["m-4", undefined]);
+	});
+
 	it("steers a turn whose prompt is still dispatching instead of queueing a second prompt", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const dispatchHeld = Promise.withResolvers<void>();
@@ -1877,6 +1900,47 @@ describe("ACP agent", () => {
 		expect(await Bun.file(archive).exists()).toBe(false);
 		expect(warnings()).toHaveLength(1);
 	});
+
+	it.skipIf(process.getuid === undefined)(
+		"shows one deferred warning when a loaded session uses a private fallback store for older entries",
+		async () => {
+			const harness = await createHarness();
+			const { sessionId, sessionManager } = await storeSession(harness, [
+				userMessage("older body ".repeat(4096)),
+				makeAssistantMessage("older reply"),
+			]);
+			const kept = sessionManager.appendMessage(userMessage("kept prompt"));
+			sessionManager.appendCompaction("compacted history", undefined, kept, 1024);
+			await sessionManager.close();
+
+			const tmp = path.join(harness.cwdB, "tmp");
+			const usualDir = coldDirIn(tmp);
+			await fs.promises.mkdir(usualDir, { recursive: true });
+			await fs.promises.chmod(usualDir, 0o755);
+			const tmpdir = spyOn(os, "tmpdir").mockReturnValue(tmp);
+			try {
+				vi.useFakeTimers();
+				await loadSession(harness, sessionId);
+				const loaded = harness.sessions.at(-1)!;
+				expect(loaded.sessionManager.coldStoreStats().storeBacking).toBe("fallback");
+
+				const warnings = () =>
+					chunkTexts(harness, sessionId).filter(text =>
+						text.includes("Older session entries will use a file in a fresh private temporary directory"),
+					);
+				expect(warnings()).toHaveLength(0);
+				await advanceBootstrapGuard();
+				expect(warnings()).toHaveLength(1);
+
+				await loadSession(harness, sessionId);
+				await advanceBootstrapGuard();
+				expect(warnings()).toHaveLength(1);
+				expectAcpNotifications(harness.updates);
+			} finally {
+				tmpdir.mockRestore();
+			}
+		},
+	);
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
@@ -2447,6 +2511,13 @@ describe("ACP agent", () => {
 			origin: "outside",
 			throwOnDrop: true,
 		});
+
+		await harness.agent.prompt({
+			sessionId,
+			prompt: [{ type: "text", text: "/skill:sample again" }],
+			_meta: { "dev.theorem.legion/messageId": "m-skill" },
+		});
+		expect(session.customMessages.map(message => message.tag)).toEqual([undefined, "m-skill"]);
 	});
 
 	it("fails a skill command's session/prompt request when the session drops its message", async () => {
@@ -3825,7 +3896,7 @@ describe("ACP agent", () => {
 		async ({ clientCapabilities, interactivePrompts }) => {
 			const { harness, sessionId } = await openSession({ clientCapabilities });
 			await promptText(harness, sessionId, "ping");
-			expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts }]);
+			expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts, agentTurns: false }]);
 			const [spy] = harness.setToolUIContextSpies;
 			if (interactivePrompts) {
 				expect(spy).toHaveBeenCalledTimes(1);

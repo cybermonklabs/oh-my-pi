@@ -9,7 +9,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { cfgDisplayPinnedAgents } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayPinnedAgents, cfgSpellingAutocomplete } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
@@ -131,27 +131,39 @@ describe("InteractiveMode tray", () => {
 		trayFeature.set(true);
 		jobsFeature.set(false);
 		tempDir = TempDir.createSync("pi-tray-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
+		// Git integration is not under test: the status line would run `git status` in the runner's own checkout, and
+		// a read still running when the file ends outlives it.
+		await Settings.init({
+			inMemory: true,
+			cwd: tempDir.path(),
+			overrides: { "startup.quiet": true, "git.enabled": false },
+		});
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		eventBus = new EventBus();
 		manager = new AsyncJobManager({});
 	});
 
 	afterEach(async () => {
-		// Unregistering a viewed subagent starts the way back to the main view, which nothing awaits.
-		await mode.unfocusSession();
-		for (const release of pending.splice(0)) release();
-		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
-			AgentRegistry.global().unregister(id);
-		for (const child of sessions.splice(0)) await child.dispose();
-		vi.restoreAllMocks();
-		mode.stop();
-		await mode.shell.stop();
-		term.dispose();
-		await manager.dispose();
-		await session.dispose();
-		authStorage.close();
-		tempDir.removeSync();
+		try {
+			// Unregistering a viewed subagent starts the way back to the main view, which nothing awaits.
+			await mode.unfocusSession();
+			for (const release of pending.splice(0)) release();
+			for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
+				AgentRegistry.global().unregister(id);
+			for (const child of sessions.splice(0)) await child.dispose();
+			vi.restoreAllMocks();
+			mode.stop();
+			await mode.shell.stop();
+			term.dispose();
+			await manager.dispose();
+			await session.dispose();
+			authStorage.close();
+			tempDir.removeSync();
+		} finally {
+			// The global Settings keep this file's overrides (git off among them) until the next reset, which would
+			// otherwise be another file's.
+			resetSettingsForTest();
+		}
 	});
 
 	const model = (models: ModelRegistry, id = "claude-sonnet-4-5") => {
@@ -201,6 +213,9 @@ describe("InteractiveMode tray", () => {
 			name => (name === "tray" && trayFeature()) || (name === "jobs" && jobsFeature()),
 		);
 		vi.spyOn(term.frame.shell, "native").mockImplementation(() => native());
+		// Word completion is not under test: composer text would ask the per-user daemon's predictor, which outlives
+		// the file's end.
+		cfgSpellingAutocomplete.override(session.settings, "off");
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		return mode;
@@ -577,6 +592,8 @@ describe("InteractiveMode tray", () => {
 			features: ["tray"],
 			start: driver => term.frame.start({ resizeScrollback: "rebuild", native: true, driver }),
 		});
+		// Word completion is not under test, as in `open`.
+		cfgSpellingAutocomplete.override(session.settings, "off");
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		const turns = [session.prompt("main work"), agent.prompt("agent work")];

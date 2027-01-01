@@ -26,7 +26,7 @@
  * on `term.wait`.
  */
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, structural } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatCount, sanitizeText } from "@oh-my-pi/pi-utils";
 import { jobDisplayLabel } from "../../async/job-label";
@@ -173,28 +173,61 @@ function jobRun(job: JobSnapshot, fleet: FleetView | undefined): JobRun {
 	);
 }
 
-/** A job's output (or the stream it writes, under its name), with command and status only when opened from a tile. */
+/** Whether two runs of a job show the same. */
+function sameRun(a: JobRun, b: JobRun): boolean {
+	return (
+		a.status === b.status &&
+		a.step === b.step &&
+		a.output === b.output &&
+		a.source === b.source &&
+		a.exitCode === b.exitCode &&
+		a.durationMs === b.durationMs
+	);
+}
+
+/**
+ * A job's output (or the stream it writes, under its name), with command and status only when opened from a tile.
+ *
+ * The fleet ticks on every job's change: only the console's own nodes read `run`, so a tick never builds the card's
+ * view again, which reads the wait's result (an older one parsed back from the session's entry store on each read).
+ */
 function JobConsole(props: {
 	readonly job: JobSnapshot;
-	readonly run: JobRun;
+	readonly run: () => JobRun;
 	readonly live: boolean;
 	readonly outputOnly?: boolean;
 }): JSXNode {
-	const { job, run, live, outputOnly } = props;
-	const state = !live && run.status === "running" ? "cancelled" : RUN_STATE[run.status];
-	const output = run.output.trimEnd();
+	const { job, live, outputOnly } = props;
+	const run = structural(props.run, { equals: sameRun });
+	const state = computed(() => {
+		const status = run().status;
+		return !live && status === "running" ? "cancelled" : RUN_STATE[status];
+	});
 	return (
-		<RunBox nodeKey={`console:${job.id}`} tone={state === "failed" ? "error" : undefined}>
-			{!outputOnly && run.step && (
-				<code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />
-			)}
-			{run.source && <RunSource label={runSourceLabel(run.source)} role="omp.wait.source" />}
-			{output ? (
-				<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
-			) : (
-				<NoteText text={run.status === "running" ? "No output yet" : "(no output)"} />
-			)}
-			{!outputOnly && <RunFoot state={state} exitCode={run.exitCode} elapsedMs={run.durationMs} facts={[job.id]} />}
+		<RunBox nodeKey={`console:${job.id}`} tone={computed(() => (state() === "failed" ? "error" : undefined))}>
+			{() => {
+				const current = run();
+				const output = current.output.trimEnd();
+				return [
+					!outputOnly && current.step && (
+						<code key="input" role="omp.wait.command" text={plainText(current.step)} lang="bash" wrap />
+					),
+					current.source && <RunSource label={runSourceLabel(current.source)} role="omp.wait.source" />,
+					output ? (
+						<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
+					) : (
+						<NoteText text={current.status === "running" ? "No output yet" : "(no output)"} />
+					),
+					!outputOnly && (
+						<RunFoot
+							state={state()}
+							exitCode={current.exitCode}
+							elapsedMs={current.durationMs}
+							facts={[job.id]}
+						/>
+					),
+				];
+			}}
 		</RunBox>
 	);
 }
@@ -324,7 +357,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 			preview: "none",
 			...(live ? { folded: true } : {}),
 			inline: false,
-			body: <JobConsole job={single} run={jobRun(single, context.fleet)} live={live} outputOnly />,
+			body: <JobConsole job={single} run={() => jobRun(single, context.fleet)} live={live} outputOnly />,
 			term,
 		};
 	}
@@ -356,7 +389,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 					open={open?.id}
 				/>
 			) : undefined,
-			open ? <JobConsole job={open} run={jobRun(open, context.fleet)} live={live} /> : undefined,
+			open ? <JobConsole job={open} run={() => jobRun(open, context.fleet)} live={live} /> : undefined,
 			rest > 0 ? (
 				<text
 					role="omp.wait.more"

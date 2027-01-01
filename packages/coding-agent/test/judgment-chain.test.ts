@@ -13,6 +13,7 @@ import type {
 	ScoreQuestion,
 } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { type AuthCredential, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -35,6 +36,7 @@ import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 
 const JEV_PREVIEW = {
 	id: "jev-preview",
@@ -1410,5 +1412,41 @@ describe("ChainJudge", () => {
 			["judgment", cost],
 			["judgment", cost],
 		]);
+	});
+
+	it.each<[string, AuthCredential, string]>([
+		[
+			"a subscription login",
+			{ type: "oauth", access: "sk-ant-oat01-judge", refresh: "refresh-1", expires: Date.now() + 3_600_000 },
+			"subscription_oauth",
+		],
+		[
+			"a Console login from the broker",
+			{
+				type: "oauth",
+				access: "console-access",
+				refresh: REMOTE_REFRESH_SENTINEL,
+				expires: Date.now() + 3_600_000,
+				loginProvider: "anthropic-console",
+			},
+			"console_oauth",
+		],
+		["a stored API key", { type: "api_key", key: "sk-ant-api-judge" }, "api_key"],
+	])("records the credential kind a chat-backed judgment used: %s", async (_label, credential, expected) => {
+		const { registry, judge } = setup([ONLINE], [ONLINE], {});
+		await registry.authStorage.credentials.set("anthropic", [credential]);
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
+			if (ai.isApiKeyResolver(options?.apiKey)) await options.apiKey({ lastChance: false, error: undefined });
+			return reply(model, "level: high");
+		});
+		const exporter = new InMemorySpanExporter();
+		const tracer = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] }).getTracer("judge");
+		const spans: ReadableSpan[] = [];
+
+		await judge({
+			telemetry: { tracer, onChatUsage: event => void spans.push(event.span as unknown as ReadableSpan) },
+		}).judge(LEVEL_REQUEST);
+
+		expect(spans.map(span => span.attributes["omp.gen_ai.auth.kind"])).toEqual([expected]);
 	});
 });

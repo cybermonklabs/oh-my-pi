@@ -11,7 +11,7 @@ import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
-import type { AgentSessionEvent } from "../../session/agent-session";
+import { type AgentSessionEvent, RESULT_LEFT_OUT_NOTICE_SOURCE } from "../../session/agent-session";
 import { type AgentViewSession, hasOpenRun, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
@@ -85,9 +85,11 @@ import {
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
+import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
+import type { ShownByRebuild } from "./session-focus-controller";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
@@ -154,6 +156,24 @@ function customMessageSignature(message: CustomMessage | HookMessage): string {
 		return `${role}:${customType}:${timestamp}:${JSON.stringify([details?.from, details?.to])}:${hash}`;
 	}
 	return `${role}:${customType}:${timestamp}`;
+}
+
+/**
+ * A hash of what a custom message's stored copy and its event both hold: its text, and of an image only its MIME
+ * type. A stored copy can hold an image's data as a blob reference that its blob store has not restored.
+ */
+function sharedContentHash(content: unknown): string {
+	if (!Array.isArray(content)) return String(Bun.hash(typeof content === "string" ? content : ""));
+	const parts = content.map(part => {
+		if (!isRecord(part)) return null;
+		return part.type === "text" ? part.text : [part.type, part.mimeType];
+	});
+	return String(Bun.hash(JSON.stringify(parts)));
+}
+
+/** What a replay notes of a custom message it drew: its signature and the hash of its content. */
+function replayedMessageKey(message: CustomMessage | HookMessage, signature = customMessageSignature(message)): string {
+	return `${signature}#${sharedContentHash(message.content)}`;
 }
 
 const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
@@ -410,6 +430,8 @@ export class EventController {
 	// retracted card below the rewind's fresh blocks (#6879).
 	#retractedToolCallIds = new Set<string>();
 	#executionStartedCallIds = new Set<string>();
+	/** Calls whose `tool_execution_start` waits behind a rebuild. */
+	#heldExecutionStarts = new Set<string>();
 	// Settled tool cards from the turn that just ended, keyed by call id. A
 	// repeated toolCallId in the next run can only be a tool-replay retry
 	// (AgentSession.retry re-executing a stripped failed batch);
@@ -501,6 +523,13 @@ export class EventController {
 	#mainRunning = false;
 	/** The main session runs an auto-compaction. */
 	#mainCompacting = false;
+	/** The send of the input queued during compaction that still delivers, with its session: a later send there waits for it. */
+	#compactionSend: { readonly sessionId: string; readonly sending: Promise<void> } | undefined;
+	/**
+	 * Main's compaction ends whose queued input is not sent yet (the input typed while main
+	 * compacted), each with where main's conversation stood at the end.
+	 */
+	readonly #mainCompactionEnds = new Map<AgentSessionEvent, ConversationPosition>();
 	/**
 	 * A focused session other than main has an open run, as its view events report
 	 * it; reseeded on every focus change ({@link retargetView}). False while main is viewed.
@@ -571,6 +600,15 @@ export class EventController {
 	#dispatchGeneration = 0;
 	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
 	#pendingReply: AssistantView | undefined;
+	/** Events of the viewed session, numbered as they arrive: a rebuild reads the count to tell which its reads show. */
+	#viewArrivals = 0;
+	/** A rebuild holds the chain, until its restore runs: each `message_update` waits in its own link. */
+	#viewHeld = false;
+	/** Which held events a committed replay shows, until the last of them ran. */
+	#shownByRebuild: ShownByRebuild | undefined;
+	#collectCommit: ((context: { messages: readonly AgentMessage[] }) => void) | undefined;
+	/** Events that arrived during the hold and have not run yet. */
+	#heldLeft = 0;
 	#unwatchRequests: (() => void) | undefined;
 	// Deltas already fed to speech at arrival by the coalescer. `#handleMessageUpdate`
 	// also vocalizes so the direct `handleEvent` path (tests, session focus replay)
@@ -818,6 +856,18 @@ export class EventController {
 		this.#closedReadGroups.clear();
 		this.#finalizeAbandonedPostToolSegments();
 	}
+
+	/**
+	 * Before a held `agent_start` seals: a call whose card a replay drew counts as started while it
+	 * runs (its held start is still to come, or it reports progress), so the seal keeps that card.
+	 */
+	#keepReplayedExecutions(): void {
+		const running = this.ctx.viewSession.activeToolExecutionUpdates?.().map(update => update.toolCallId) ?? [];
+		for (const toolCallId of [...this.#heldExecutionStarts, ...running]) {
+			if (this.ctx.pendingTools.has(toolCallId)) this.#executionStartedCallIds.add(toolCallId);
+		}
+	}
+
 	/**
 	 * Seal live tool cards no result can reach any more, as a new assistant message opens: a card
 	 * no call id routes to, and, when the message is new rather than restored (`fresh`), a streamed
@@ -1391,6 +1441,35 @@ export class EventController {
 				if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
 					this.#compactionWorkingSpecs.delete(this.ctx.session);
 				}
+				this.#mainCompactionEnds.set(event, conversationPosition(this.ctx.sessionManager));
+				// Queued once every listener has run, so behind this event's own link in main's view,
+				// which sends the input there; this one sends it when another view is open.
+				queueMicrotask(
+					() =>
+						void this.#runSerialized(async () => {
+							// A pending update that fails to draw must not keep the input from going.
+							await this.#flushPendingMessageUpdate().catch((error: unknown) => {
+								logger.warn("Message update flush rejected", {
+									error: error instanceof Error ? error.message : String(error),
+								});
+							});
+							const position = this.#mainCompactionEnds.get(event);
+							if (!position) return;
+							if (continuesConversation(this.ctx.sessionManager, position)) {
+								this.#sendCompactionQueue(event);
+								return;
+							}
+							// A switch, `/new` or tree move came first: the input was typed in the conversation left.
+							this.#mainCompactionEnds.delete(event);
+							this.ctx.restoreCompactionQueueToEditor();
+						})
+							.catch((error: unknown) => {
+								logger.warn("Send of the input queued during compaction failed", {
+									error: error instanceof Error ? error.message : String(error),
+								});
+							})
+							.finally(() => this.#mainCompactionEnds.delete(event)),
+				);
 				return;
 			case "agent_end": {
 				this.#mainRunEnds++;
@@ -1643,6 +1722,127 @@ export class EventController {
 		this.#presentPendingReply(live);
 	}
 
+	/**
+	 * A replay discards the blocks it staged when it starts again or gives way to a newer one,
+	 * and a reply that began while it built had its view and its cards drawn there: forget those,
+	 * then mount that reply again, from the session's stream, or the request in flight. A view
+	 * still shown stays as it is, and so do the cards the replay drew. The stream is read as the
+	 * restore is queued: every event queued before it runs first, and every later one after it.
+	 */
+	restoreDroppedReply(session: AgentViewSession): Promise<void> {
+		const live = session.agent.state.streamMessage;
+		return this.runSerialized(async () => {
+			if (this.ctx.viewSession !== session) return;
+			this.#forgetDroppedBlocks();
+			const view = this.ctx.streaming;
+			if (view?.block.node.disposed) this.ctx.streaming = undefined;
+			else if (view || this.#pendingReply) return;
+			if (live?.role === "assistant") {
+				await this.handleEvent({ type: "message_start", message: live });
+				await this.syncAssistantMessage(live);
+			} else this.restorePendingReply(session);
+		});
+	}
+
+	/**
+	 * Drop every reference to a block a replay discarded. A call still routed to a dropped card
+	 * updates it unseen, and the reply's remount draws no card, read group or text for a call that
+	 * has one here. A call that finished in the meantime keeps its result for the card drawn again.
+	 */
+	#forgetDroppedBlocks(): void {
+		const dropped = (view: { readonly block: TranscriptBlock } | undefined) => view?.block.node.disposed === true;
+		const forgotten = new Set<string>();
+		for (const [toolCallId, tool] of this.#toolTimelineComponents) {
+			if (!dropped(tool)) continue;
+			this.#toolTimelineComponents.delete(toolCallId);
+			forgotten.add(toolCallId);
+		}
+		for (const [toolCallId, segment] of this.#postToolAssistantComponents) {
+			if (dropped(segment)) this.#postToolAssistantComponents.delete(toolCallId);
+		}
+		for (const [toolCallId, view] of this.#readToolCallAssistantComponents) {
+			if (dropped(view)) this.#readToolCallAssistantComponents.delete(toolCallId);
+		}
+		for (const block of this.#streamBlocks) if (block.node.disposed) this.#streamBlocks.delete(block);
+		for (const group of this.#closedReadGroups) if (dropped(group)) this.#closedReadGroups.delete(group);
+		if (dropped(this.#lastReadGroup)) this.#lastReadGroup = undefined;
+		if (dropped(this.#displaceablePollComponent)) this.#displaceablePollComponent = undefined;
+		if (dropped(this.#displaceableTodo?.tool)) this.#displaceableTodo = undefined;
+		if (dropped(this.#lastAssistantComponent)) this.#lastAssistantComponent = undefined;
+		if (dropped(this.#pendingReply)) this.#pendingReply = undefined;
+		if (forgotten.size > 0) this.#seedHeldCompletionsFromPendingResults(forgotten);
+	}
+
+	/** How many events of the viewed session arrived so far (see `dispatchSessionEvent`). */
+	get viewArrivals(): number {
+		return this.#viewArrivals;
+	}
+
+	/**
+	 * Run `build`, a rebuild of the view, as one link of the dispatch chain. The view's events wait
+	 * behind it in arrival order, a `message_update` in its own link too, until {@link endRebuild},
+	 * which runs here unless `build` resolves true: it queued the restore that ends the hold.
+	 */
+	async rebuildView(build: () => Promise<boolean>): Promise<void> {
+		this.#viewHeld = true;
+		let restoring = false;
+		try {
+			await this.runSerialized(async () => {
+				restoring = await build();
+			});
+		} finally {
+			if (!restoring) this.endRebuild();
+		}
+	}
+
+	/** Held events drop what `shown` says; `collect` adds each later replay's commit to what it counts. */
+	holdShown(shown: ShownByRebuild, collect: (context: { messages: readonly AgentMessage[] }) => void): void {
+		this.#shownByRebuild = shown;
+		this.#collectCommit = collect;
+	}
+
+	/** A replay other than the held rebuild's own committed `context`. */
+	replayCommitted(context: { messages: readonly AgentMessage[] }): void {
+		this.#collectCommit?.(context);
+	}
+
+	/** The hold ends: later events draw as they come; the held ones still drop what a replay showed. */
+	endRebuild(): void {
+		this.#viewHeld = false;
+		if (this.#heldLeft === 0) this.#shownByRebuild = this.#collectCommit = undefined;
+	}
+
+	/** Open the view of `message`, a reply whose start this view has not drawn, or bring the open one up to it. */
+	async restoreReply(message: AssistantMessage, current: () => boolean): Promise<void> {
+		if (!current()) return;
+		if (this.ctx.streaming?.block.node.disposed) this.ctx.streaming = undefined;
+		if (!this.ctx.streaming) {
+			await this.handleEvent({ type: "message_start", message });
+			if (!current()) return;
+		}
+		await this.syncAssistantMessage(message);
+		if (current()) this.restorePendingToolResults();
+	}
+
+	/**
+	 * With no reply view open, open the one `event` continues, whose start the held rebuild's reads
+	 * showed. `streamMessage`: the stream as `event` arrived. Undefined when there is nothing to open.
+	 */
+	#openReply(
+		event: AgentSessionEvent,
+		streamMessage: AgentMessage | null | undefined,
+		current: () => boolean,
+	): Promise<void> | undefined {
+		if (!this.#shownByRebuild || (this.ctx.streaming && !this.ctx.streaming.block.node.disposed)) return undefined;
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			return this.restoreReply(event.message, current);
+		}
+		if (event.type === "tool_execution_start" && streamMessage?.role === "assistant") {
+			return this.restoreReply(streamMessage, current);
+		}
+		return undefined;
+	}
+
 	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
 	#repositionPendingReply(): void {
 		const trace = this.#pendingReply?.request.peek();
@@ -1664,14 +1864,35 @@ export class EventController {
 	 * snapshot first so ordering is preserved.
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
+		const arrival = ++this.#viewArrivals;
+		const held = this.#viewHeld;
 		if (event.type === "message_update") {
-			this.#enqueueMessageUpdate(event);
-			return;
+			if (!held) {
+				this.#enqueueMessageUpdate(event);
+				return;
+			}
+			// Spoken at arrival, as the coalescer does, though the rebuild may show it already.
+			this.#vocalizeDelta(event);
+			this.#vocalizedMessageUpdates.add(event);
 		}
-		await this.runSerialized(async () => {
-			if (subscription && !subscription.live) return;
-			await this.handleEvent(event);
-		});
+		if (held) this.#heldLeft++;
+		const heldStart = held && event.type === "tool_execution_start" ? event.toolCallId : undefined;
+		if (heldStart) this.#heldExecutionStarts.add(heldStart);
+		const streamMessage =
+			event.type === "tool_execution_start" ? this.ctx.viewSession.agent.state.streamMessage : undefined;
+		const current = () => !subscription || subscription.live;
+		try {
+			await this.runSerialized(async () => {
+				if (!current() || (held && this.#shownByRebuild?.(event, arrival))) return;
+				if (held && event.type === "agent_start") this.#keepReplayedExecutions();
+				const opening = held ? this.#openReply(event, streamMessage, current) : undefined;
+				if (opening) await opening;
+				if (current()) await this.handleEvent(event);
+			});
+		} finally {
+			if (heldStart) this.#heldExecutionStarts.delete(heldStart);
+			if (held && --this.#heldLeft === 0 && !this.#viewHeld) this.#shownByRebuild = this.#collectCommit = undefined;
+		}
 	}
 
 	/**
@@ -1844,10 +2065,11 @@ export class EventController {
 		this.#seedHeldCompletionsFromPendingResults();
 	}
 
-	/** Restore display state without replaying completion notifications or persistence. */
-	#seedHeldCompletionsFromPendingResults(): void {
+	/** Restore display state without replaying completion notifications or persistence; `only` limits it to those calls. */
+	#seedHeldCompletionsFromPendingResults(only?: ReadonlySet<string>): void {
 		const pending = this.ctx.viewSession.agent.getPendingToolResults();
 		for (const result of pending) {
+			if (only && !only.has(result.toolCallId)) continue;
 			this.#uncommittedToolResults.add(result.toolCallId);
 			if (this.#toolTimelineComponents.has(result.toolCallId) && !this.ctx.pendingTools.has(result.toolCallId)) {
 				continue;
@@ -2031,12 +2253,12 @@ export class EventController {
 				// started reads it from session entries, and one in progress sees the entry count
 				// change and restarts. Painting live too would duplicate it, since
 				// renderInitialMessages({ preserveExistingChat: true }) re-appends existing chat
-				// children. Mirrors ExtensionUiController.#applyCustomMessageDisplay's gate.
+				// children.
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
 			const signature = customMessageSignature(event.message);
-			if (this.#renderedCustomMessages.has(signature)) {
+			if (this.#drawnAlready(event.message, signature)) {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
@@ -2170,10 +2392,26 @@ export class EventController {
 		}
 	}
 
+	/**
+	 * Notes a message that a replay drew from the session, whose own event can still wait behind that replay. The
+	 * note holds its content's hash, so it stops only that event, not a later message of the same type and time.
+	 */
+	noteReplayedMessage(message: CustomMessage | HookMessage): void {
+		this.#renderedCustomMessages.add(replayedMessageKey(message));
+	}
+
+	/** Whether the view drew `message` already: live under `signature`, or in a replay. */
+	#drawnAlready(message: CustomMessage | HookMessage, signature: string): boolean {
+		return (
+			this.#renderedCustomMessages.has(signature) ||
+			this.#renderedCustomMessages.has(replayedMessageKey(message, signature))
+		);
+	}
+
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = customMessageSignature(event.message);
-		if (this.#renderedCustomMessages.has(signature)) return;
+		if (this.#drawnAlready(event.message, signature)) return;
 		this.#renderedCustomMessages.add(signature);
 		this.#resetReadGroup();
 		this.#closeOpenWait();
@@ -2487,7 +2725,10 @@ export class EventController {
 		if (event.level === "error") {
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {
-			this.ctx.showWarning(message);
+			// A session change redraws the transcript, which would clear the warning of a result that missed it.
+			if (event.source === RESULT_LEFT_OUT_NOTICE_SOURCE && this.ctx.showWarningAfterTransition) {
+				this.ctx.showWarningAfterTransition(message);
+			} else this.ctx.showWarning(message);
 		} else {
 			this.ctx.showStatus(message, noticeFeedback(event.source));
 		}
@@ -3721,8 +3962,36 @@ export class EventController {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
-		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		// Stale links of a view drop at a focus change, so in main's view this end is main's own.
+		if (this.ctx.viewSession === this.ctx.session) this.#sendCompactionQueue(event);
 		this.#ensureWorkingLoaderWhileStreaming();
+	}
+
+	/**
+	 * Start sending the input queued while main compacted, at main's compaction end `event`, without
+	 * waiting for it: a queued command that leaves a focused view queues the rebuild of the main view
+	 * behind the link that runs this. It starts at once, so it takes the queued batch before any later
+	 * input, unless an older send of the same session still delivers: then it starts when that one
+	 * ends, and newer input never goes first. If main compacts again by then, the end of that
+	 * compaction sends the input.
+	 */
+	#sendCompactionQueue(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): void {
+		this.#mainCompactionEnds.delete(event);
+		const send = () =>
+			this.ctx.flushCompactionQueue({ willRetry: event.willRetry }).catch((error: unknown) => {
+				this.ctx.showError(
+					`Failed to send queued messages: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+		const sessionId = this.ctx.session.sessionId;
+		const held = this.#compactionSend;
+		const older = held && held.sessionId === sessionId ? held.sending : undefined;
+		const sending = older ? older.then(() => (this.ctx.session.isCompacting ? undefined : send())) : send();
+		const current = { sessionId, sending };
+		this.#compactionSend = current;
+		void sending.finally(() => {
+			if (this.#compactionSend === current) this.#compactionSend = undefined;
+		});
 	}
 
 	async #handleAutoRetryStart(event: Extract<AgentSessionEvent, { type: "auto_retry_start" }>): Promise<void> {

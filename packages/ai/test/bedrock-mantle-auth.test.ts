@@ -3,6 +3,7 @@ import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentia
 import type { BedrockMantleOptions } from "@oh-my-pi/pi-ai/providers/bedrock-mantle";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { withEnv } from "./helpers";
 import { captureRequests, testModel, userMessage } from "./helpers/uai7";
@@ -155,4 +156,34 @@ test("pi-native transport wins over local Mantle authentication", async () => {
 		streamSimple(gatewayModel, context, { apiKey: "gateway-token", fetch, maxTokens: 16 }).result(),
 	).rejects.toThrow("auth-gateway 418");
 	expect(requests[0]?.url).toBe("http://gateway.internal/v1/pi/stream");
+});
+
+test.each([
+	["a gateway", "https://gateway.example/bedrock/v1", "https://gateway.example/bedrock/v1/models"],
+	[
+		"the catalog's region template",
+		"https://bedrock-mantle.{region}.api.aws/openai/v1",
+		"https://bedrock-mantle.eu-west-2.api.aws/v1/models",
+	],
+	["no address", undefined, "https://bedrock-mantle.eu-west-2.api.aws/v1/models"],
+	[
+		"an AWS name with a trailing dot",
+		"https://bedrock-mantle.us-east-1.api.aws./openai/v1",
+		"https://bedrock-mantle.eu-west-2.api.aws/v1/models",
+	],
+	[
+		"a PrivateLink name",
+		"https://vpce-0a1b2c3d-x1y2z3.bedrock-mantle.us-east-1.vpce.amazonaws.com/openai/v1",
+		"https://bedrock-mantle.eu-west-2.api.aws/v1/models",
+	],
+] as const)("account discovery at %s sends its key there, and in no URL", async (_name, baseUrl, listUrl) => {
+	const apiKey = "key-at-the-configured-address";
+	const { fetch, requests } = captureRequests(() => Response.json({ data: [] }));
+	await withAws({ AWS_REGION: "eu-west-2" }, async () => {
+		const config = getProviderDefinition(provider)?.prepareModelDiscovery?.({ apiKey, baseUrl, fetch });
+		const descriptor = PROVIDER_DESCRIPTORS.find(entry => entry.providerId === provider)!;
+		await descriptor.createModelManagerOptions(config ?? {}).fetchDynamicModels?.();
+	});
+	expect(requests.map(request => request.url)).toEqual([listUrl]);
+	expect(requests[0]?.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
 });

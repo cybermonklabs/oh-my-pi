@@ -3,9 +3,9 @@
 //!
 //! - `std_command`: `std::process::Command` spawn + wait, the baseline.
 //! - `posix_spawn`: `NativeSpawner`, umask equal to the process's, nothing
-//!   ignored: the `posix_spawn` path.
-//! - `fork_exec`: the same with a different umask, which `posix_spawn` cannot
-//!   set: `clone_exec` on Linux, fork + `pre_exec` elsewhere.
+//!   ignored: the `posix_spawn` path on macOS, the vfork path on Linux.
+//! - `fork_exec`: the same with a different umask: fork + `pre_exec` on macOS
+//!   and other Unix systems, vfork on Linux.
 //! - `posix_spawn_pumped`: `posix_spawn` with stdout pumped into an engine file
 //!   (pump thread + completion on drain).
 //!
@@ -112,6 +112,7 @@ mod unix {
 			lineage: omp_shell::bash::Lineage::default(),
 			redirs: None,
 			ctty: None,
+			on_busy: omp_shell::bash::OnBusy::Retry,
 		}
 	}
 

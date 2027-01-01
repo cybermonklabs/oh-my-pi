@@ -17,9 +17,7 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
-rust_library(
-    name = "shell",
-    lint_config = "//bazel/lints:workspace_lints",
+_SHELL_LIBRARY = dict(
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/bin/**"],
@@ -29,7 +27,8 @@ rust_library(
         "src/minimizer/filters/fixtures/**",
         # The zsh help texts `bash/invocation.rs` `include_bytes!`s.
         "src/bash/*.txt",
-        # The Windows console's terminfo entry (`terminfo_db.rs` `include_bytes!`).
+        # The terminfo entries the shell carries where the host has no
+        # database (`terminfo_db.rs` `include_bytes!`).
         "src/bash/vm/zsh/terminfo/*",
         # The warm Python spare's bootstrap (`warm.rs` `include_str!`).
         "src/sys/spawn/unix/warm/boot.py",
@@ -51,6 +50,41 @@ rust_library(
         "//crates/vcs",
         "//crates/vfs",
     ],
+)
+
+rust_library(
+    name = "shell",
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = _SHELL_LIBRARY["srcs"],
+    aliases = _SHELL_LIBRARY["aliases"],
+    compile_data = _SHELL_LIBRARY["compile_data"],
+    crate_name = _SHELL_LIBRARY["crate_name"],
+    edition = _SHELL_LIBRARY["edition"],
+    proc_macro_deps = _SHELL_LIBRARY["proc_macro_deps"],
+    rustc_flags = _SHELL_LIBRARY["rustc_flags"],
+    version = _SHELL_LIBRARY["version"],
+    deps = _SHELL_LIBRARY["deps"],
+)
+
+# Downstream process API tests must inject failures into the same omp_shell
+# instance that performs the scan, and zle_pty_test's ctrl_c test observes
+# the shells' timed waits through it. Never use this variant in a product
+# build.
+rust_library(
+    name = "shell_test_support",
+    testonly = True,
+    visibility = ["//crates/natives:__pkg__"],
+    crate_features = ["test-support"],
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = _SHELL_LIBRARY["srcs"],
+    aliases = _SHELL_LIBRARY["aliases"],
+    compile_data = _SHELL_LIBRARY["compile_data"],
+    crate_name = _SHELL_LIBRARY["crate_name"],
+    edition = _SHELL_LIBRARY["edition"],
+    proc_macro_deps = _SHELL_LIBRARY["proc_macro_deps"],
+    rustc_flags = _SHELL_LIBRARY["rustc_flags"],
+    version = _SHELL_LIBRARY["version"],
+    deps = _SHELL_LIBRARY["deps"],
 )
 
 # obash: the engine as a standalone shell, for differential tests and
@@ -75,11 +109,50 @@ rust_binary(
     deps = all_crate_deps(normal = True) + [":shell"],
 )
 
+# obash with omp-shell's test-support feature: it publishes its engine's work
+# counts (PI_SHELL_WORK), which :obash, the product build, does not. Only
+# zle_pty_test's ctrl_c test runs it.
+rust_binary(
+    name = "obash_test_support",
+    testonly = True,
+    crate_features = ["test-support"],
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = glob(["src/bin/obash/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "obash",
+    crate_root = "src/bin/obash/main.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = select({
+        "@platforms//os:linux": ["-Clink-arg=-no-pie"],
+        "@platforms//os:macos": ["-Clink-arg=-Wl,-dead_strip_dylibs"],
+        "//conditions:default": [],
+    }),
+    version = "18.15.0",
+    deps = all_crate_deps(normal = True) + [":shell_test_support"],
+)
+
 # Unit tests, including the engine, host and pi-host suites under
 # `src/**/suites`, which read their data at compile time (syntax goldens,
 # zsh glob tables) and at run time (testkit fixtures).
+# The gate's libtest-bound.py reports a test by name after its 240 s
+# no-progress bound. Bazel must leave that bound after a correct run and
+# allow twice that run: max(2L, L + 240) for the longest correct run L.
+# LIBTEST_BOUND_RUN_BUDGET also bounds a whole target slowdown when tests
+# keep reporting: 1.4 times L.
+# L comes from sami checks' rust_test runs from 2026-12-30 to 2027-01-01,
+# 99 runs of about 3,500 tests. 79 reported every test; the longest took
+# 396.6 s (53052339822). The former 400 s budget stopped 18 more while
+# their tests still reported, so a run that finished took under 400 s by
+# construction. Each stopped run's length is projected at the pace it had:
+# its time times the tests planned over the tests reported. The longest
+# projection is 569.6 s (53034710064: 2,466 of 3,500 tests at 401.3 s),
+# then 527.7 s (53047462234) and 526.9 s (53035004328). So L = 569.6 s:
+# the budget is 1.4 x 569.6 = 797.4, 798 s, and max(2 x 569.6, 569.6 +
+# 240) = 1,139.2 s needs "eternal" (3,600 s), past "long" (900 s).
 rust_test(
     name = "shell_test",
+    timeout = "eternal",
     compile_data = glob([
         "src/bash/syntax/suites/data/**",
         "src/bash/pattern/zsh/testdata/**",
@@ -89,6 +162,7 @@ rust_test(
     crate = ":shell",
     data = glob(["src/testkit/fixtures/**"]),
     edition = "2024",
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "798"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     rustc_flags = select({
         # Cargo.toml `[profile.dev.package.omp-shell]`: the bash engine's
@@ -128,11 +202,15 @@ rust_test(
     deps = all_crate_deps(normal_dev = True) + [":shell"],
 )
 
+# The other integration tests: one rust_test per tests/*.rs, as cargo builds
+# them, each with every module under a directory of tests/ (cargo makes a
+# test target of a tests/*.rs file or a tests/<dir>/main.rs, and omp-shell has
+# no such main.rs), such as tests/*_support and tests/zsh_oracle. Many start
+# obash: Cargo and these targets name its runtime path in CARGO_BIN_EXE_obash
+# (test `env`, not `rustc_env`: the shared executable helper reads it when the
+# test runs and makes the runfiles-relative path absolute).
 # The integration suite and its long-running targets pass the same attributes
-# by name: Bazel does not permit **kwargs in BUILD files. Many start obash:
-# Cargo and these targets name its runtime path in CARGO_BIN_EXE_obash (test
-# `env`, not `rustc_env`: tests/obash_support/executable.rs reads it when the
-# test runs).
+# by name: Bazel does not permit **kwargs in BUILD files.
 _INTEGRATION_SHARED_SRCS = glob(
     ["tests/*/**/*.rs"],
     exclude = ["tests/fixtures/**"],
@@ -158,16 +236,19 @@ _INTEGRATION_DEPS = all_crate_deps(normal = True) + all_crate_deps(normal_dev = 
     "//crates/vfs",
 ]
 
-# Each of these tests needs more than a medium target's 300 seconds.
-# With the gate's 240-second per-test bound, the target needs at least
-# max(2L, L + 240) seconds after its longest correct run L:
+# Each of these tests runs as a long target (900 seconds). With the gate's
+# 240-second per-test bound, the target needs at least max(2L, L + 240)
+# seconds after its longest correct run L, from the same 98 runs as the
+# run budgets below. zle_hist_pty needs less than a medium target's 300
+# seconds by that rule, but its 300 s run budget must stay below the
+# target's timeout:
 #
 #   tests/<file>.rs   correct runs   L (its run)             max(2L, L + 240)
-#   zsh_comp_y03      7              284.9 s (45762775961)   569.8 s
-#   zsh_comp_y02      8              211.2 s (45821320132)   451.2 s
-#   zle_widgets_pty   8              107.7 s (45722788663)   347.7 s
-#   zsh_comp_y01      8               99.3 s (45762775961)   339.3 s
-#   zle_hist_pty      8               76.9 s (45722811150)   316.9 s
+#   zsh_comp_y03      98             364.1 s (53051701821)   728.2 s
+#   zsh_comp_y02      98             239.7 s (53051701821)   479.7 s
+#   zle_widgets_pty   98              84.6 s (53089198092)   324.6 s
+#   zsh_comp_y01      98             112.6 s (53048955659)   352.6 s
+#   zle_hist_pty      98              47.1 s (52899520886)   287.1 s
 #
 # zle_vi_pty is not listed: the tree has no tests/zle_vi_pty.rs.
 _LONG_INTEGRATION_TESTS = [
@@ -178,6 +259,24 @@ _LONG_INTEGRATION_TESTS = [
     "zle_hist_pty",
 ]
 
+# Their run budgets (LIBTEST_BOUND_RUN_BUDGET, as for shell_test above):
+# 1.4 times the longest correct run, and no less than the 300 s each had as
+# a medium test. In 98 rust_test runs from 2026-12-30 to 2027-01-01, every
+# one correct, the longest were: zsh_comp_y03 364.1 s (53051701821), so
+# 510 s; zsh_comp_y02 239.7 s (53051701821), so 336 s; zsh_comp_y01
+# 112.6 s (53048955659), zle_widgets_pty 84.6 s (53089198092) and
+# zle_hist_pty 47.1 s (52899520886), each under 300 s when multiplied by
+# 1.4, so 300 s. zsh_comp_y03 had no budget after two of its runs in
+# 2026-11 were stopped at 300 s while still reporting (45762751760,
+# 45821320132). zle_vi_pty has no target: upstream deleted its file.
+_RUN_BUDGETS = {
+    "zsh_comp_y03": "510",
+    "zsh_comp_y02": "336",
+    "zle_widgets_pty": "300",
+    "zsh_comp_y01": "300",
+    "zle_hist_pty": "300",
+}
+
 rust_test_suite(
     name = "shell_integration_tests",
     srcs = glob(
@@ -186,7 +285,9 @@ rust_test_suite(
             "tests/minimizer_fixtures.rs",
             "tests/session_commands.rs",
             "tests/vfs.rs",
-            # Its own target below.
+            # Their own targets below.
+            "tests/vfork_child.rs",
+            "tests/zle_pty.rs",
             "tests/zsh_computil_args_pty.rs",
         ] + ["tests/" + f + ".rs" for f in _LONG_INTEGRATION_TESTS],
     ),
@@ -200,12 +301,13 @@ rust_test_suite(
     deps = _INTEGRATION_DEPS,
 )
 
-# The suite's label and crate name are retained for the dedicated target.
-# Its longest of eight correct gate runs took 480.5 seconds (45762775961);
-# max(2 x 480.5, 480.5 + 240) = 961 seconds exceeds timeout "long".
+# The 900-second "long" cap is an exception to max(2L, L + 240):
+# the longest of eight correct runs was 480.5 s (45762775961), so 2L = 961 s.
+# A late hang may reach Bazel's kill before the bounded libtest runner can
+# name it at its per-test bound.
 rust_test(
     name = "shell_integration_tests_tests/zsh_computil_args_pty_test",
-    timeout = "eternal",
+    timeout = "long",
     srcs = ["tests/zsh_computil_args_pty.rs"] + _INTEGRATION_SHARED_SRCS,
     aliases = aliases(),
     crate_name = "shell_integration_tests_tests_zsh_computil_args_pty_test",
@@ -218,6 +320,48 @@ rust_test(
     deps = _INTEGRATION_DEPS,
 )
 
+# zle_pty.rs's ctrl_c test needs omp-shell's test-support feature: the library through
+# :shell_test_support, the test crate's own feature for its check that the
+# feature is on, and obash through :obash_test_support (the counts it reads
+# exist only there), which only that test runs, from its own variable. The
+# file's other tests run :obash, the product build, as the suite's do.
+rust_test(
+    name = "shell_integration_tests_tests/zle_pty_test",
+    srcs = ["tests/zle_pty.rs"] + _INTEGRATION_SHARED_SRCS,
+    aliases = aliases(),
+    crate_features = ["test-support"],
+    crate_name = "shell_integration_tests_tests_zle_pty_test",
+    crate_root = "tests/zle_pty.rs",
+    data = _INTEGRATION_DATA + [":obash_test_support"],
+    edition = "2024",
+    env = _INTEGRATION_ENV | {"CARGO_BIN_EXE_obash_test_support": "$(rootpath :obash_test_support)"},
+    proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    rustc_flags = _INTEGRATION_RUSTC_FLAGS,
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [
+        ":shell_test_support",
+        "//crates/vfs",
+    ],
+)
+
+# The allocator-lock test compiles the real vfork module directly, so both
+# source files and the module's builtins dependency must be sandbox inputs.
+rust_test(
+    name = "shell_integration_tests_tests/vfork_child_test",
+    srcs = [
+        "src/sys/spawn/unix/vfork.rs",
+        "tests/vfork_child.rs",
+    ] + _INTEGRATION_SHARED_SRCS,
+    aliases = aliases(),
+    crate_name = "shell_integration_tests_tests_vfork_child_test",
+    crate_root = "tests/vfork_child.rs",
+    data = _INTEGRATION_DATA,
+    edition = "2024",
+    env = _INTEGRATION_ENV,
+    proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    rustc_flags = _INTEGRATION_RUSTC_FLAGS,
+    deps = _INTEGRATION_DEPS + ["//crates/builtins"],
+)
+
 [
     rust_test(
         name = "shell_integration_tests_tests/" + f + "_test",
@@ -228,7 +372,7 @@ rust_test(
         crate_root = "tests/" + f + ".rs",
         data = _INTEGRATION_DATA,
         edition = "2024",
-        env = _INTEGRATION_ENV,
+        env = _INTEGRATION_ENV | ({"LIBTEST_BOUND_RUN_BUDGET": _RUN_BUDGETS[f]} if f in _RUN_BUDGETS else {}),
         proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
         rustc_flags = _INTEGRATION_RUSTC_FLAGS,
         deps = _INTEGRATION_DEPS,
@@ -236,6 +380,7 @@ rust_test(
     for f in _LONG_INTEGRATION_TESTS
 ]
 
+# obash's own unit tests (src/bin/obash), which cargo runs as the bin target.
 rust_test(
     name = "obash_test",
     crate = ":obash",

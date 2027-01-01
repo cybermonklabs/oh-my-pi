@@ -941,6 +941,55 @@ describe("leaked thinking healing through stream()", () => {
 		]);
 	});
 
+	// The provider streams no event for redacted reasoning or for a fallback's mark. Anthropic refuses the next
+	// request without the first; the second tells which model's signed reasoning to replay, and stays off a
+	// gateway's wire.
+	const toolUse: AnthropicBlock = {
+		start: { type: "tool_use", id: "toolu_read", name: "read", input: {} },
+		deltas: [{ type: "input_json_delta", partial_json: '{"path":"a.txt"}' }],
+	};
+	const redacted: AnthropicBlock = { start: { type: "redacted_thinking", data: "opaque" } };
+	const handoff = { type: "fallback", from: { model: "claude-fable-5" }, to: { model: "claude-opus-4-8" } };
+	const thought = { type: "thinking", signature: "sig-1" };
+	it.each<[string, AnthropicBlock[], object[], object[]]>([
+		[
+			"redacted reasoning",
+			[thinkingBlock("Plan.", "sig-1"), redacted, toolUse],
+			[{ type: "thinking" }, { type: "redactedThinking", data: "opaque" }, { type: "toolCall" }],
+			[thought, redacted.start, { type: "tool_use" }],
+		],
+		[
+			"the mark of a server-side fallback",
+			[textBlock("Let me look."), { start: handoff }, thinkingBlock("Read it.", "sig-1"), toolUse],
+			[{ type: "text" }, handoff, { type: "thinking" }, { type: "toolCall" }],
+			[{ type: "text" }, thought, { type: "tool_use" }],
+		],
+		[
+			"ordinary blocks",
+			[thinkingBlock("Plan.", "sig-1"), textBlock("Let me look."), toolUse],
+			[{ type: "thinking" }, { type: "text" }, { type: "toolCall" }],
+			[thought, { type: "text" }, { type: "tool_use" }],
+		],
+	])("keeps %s behind a gateway where the model wrote them", async (_name, reply, stored, replayed) => {
+		const { fetch, requests } = sseFetch(anthropicSse(reply, "tool_use"), anthropicSse([textBlock("DONE")]));
+		const gateway = anthropicModel({ id: "claude-fable-5", baseUrl: "https://model-gateway.example.test" });
+
+		const turn = await stream(gateway, context, { apiKey: "test", fetch }).result();
+		expect(turn.content).toMatchObject(stored);
+
+		const result = {
+			role: "toolResult" as const,
+			toolCallId: "toolu_read",
+			toolName: "read",
+			content: [{ type: "text" as const, text: "notes" }],
+			isError: false,
+			timestamp: 2,
+		};
+		await stream(gateway, { messages: [...context.messages, turn, result] }, { apiKey: "test", fetch }).result();
+		const sent = requests[1]?.messages as { role: string; content: object[] }[];
+		expect(sent.find(message => message.role === "assistant")?.content).toMatchObject(replayed);
+	});
+
 	it("replays a chunked Gemini reply with its trailing signature and its own summary as a thought", async () => {
 		// Gemini signs a reply with an empty part after its last text chunk; that frame is held until the
 		// reply's last delta has left the wrapper, so the reply is projected before the signature exists.

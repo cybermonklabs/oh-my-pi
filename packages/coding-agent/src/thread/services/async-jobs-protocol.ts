@@ -85,18 +85,25 @@ export interface AsyncJobWire {
 	readonly hasWidgetInputs: boolean;
 }
 
-/** New text of one widget source since the previous delta. */
+/** Text of one widget source from offset `from`: what main has not acknowledged yet. */
 export interface JobFeedSource {
 	readonly id: string;
 	readonly label: string;
 	readonly text: string;
 	readonly open: boolean;
+	/**
+	 * Where `text` starts in the source (the worker always sets it). Main keeps only what goes past the text it holds,
+	 * so a resend adds nothing; without it main appends all of `text`.
+	 */
+	readonly from?: number;
 	/** The worker's source object for this id changed: drop the text kept so far. */
 	readonly reset?: boolean;
 }
 
-/** What changed in a worker-registered job's process and widget inputs. */
+/** What changed in a worker-registered job's process and widget inputs since the last delta main acknowledged. */
 export interface JobFeedDelta {
+	/** Numbers a pulled delta; main's next pull acknowledges it with this number. A pushed delta has none. */
+	readonly seq?: number;
 	readonly pids?: readonly number[];
 	readonly brief?: JobWidgetBrief;
 	readonly sources?: readonly JobFeedSource[];
@@ -109,8 +116,11 @@ export interface WireJobFeed {
 	readonly process?: { readonly command: string; readonly cwd: string; readonly adoptablePid?: number };
 	/** Present when the job offers widget inputs; their brief at registration. */
 	readonly brief?: JobWidgetBrief;
-	/** Reads the delta since the previous pull or push (a worker function). */
-	readonly pull: () => JobFeedDelta | Promise<JobFeedDelta>;
+	/**
+	 * Reads the delta since the last one main acknowledged (a worker function). `ack` is the `seq` of the last pulled
+	 * delta main applied: a reply that never reached main is not acknowledged, so its text comes again.
+	 */
+	readonly pull: (ack?: number) => JobFeedDelta | Promise<JobFeedDelta>;
 }
 
 export interface WireOutputSet {
@@ -137,9 +147,15 @@ export interface WireRegisterOptions {
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
+	readonly noDeadline?: boolean;
 	readonly intent?: string;
 	readonly toolCallId?: string;
 	readonly feed?: WireJobFeed;
+	/**
+	 * Releases the job's retained artifacts, which stay in the worker's slot: main binds it to the row it inserts
+	 * and calls it once, on eviction or disposal.
+	 */
+	readonly releaseRetainedArtifacts?: () => Promise<void>;
 }
 
 /** The run context main hands a worker job body. */
@@ -256,7 +272,8 @@ export type AsyncJobManagerProtocol = {
 	whenSettled: RpcMethod<[jobId: string, generation: number], void>;
 	/** The job's abort signal in wire form, or undefined for unknown ids. */
 	signal: RpcMethod<[jobId: string, generation: number], AbortSignal | undefined>;
-	setRetainedArtifactsCleanup: RpcMethod<[jobId: string, cleanup: (() => Promise<void>) | undefined], void>;
+	/** The worker job's artifacts slot holds some (see {@link WireRegisterOptions.releaseRetainedArtifacts}). */
+	retainedArtifactsHeld: RpcMethod<[jobId: string, generation: number], void>;
 	widgetView: RpcMethod<[jobId: string], JobWidgetView | undefined>;
 	widgetCaption: RpcMethod<[jobId: string], string | undefined>;
 	widgetRequestCaption: RpcMethod<[jobId: string], void>;

@@ -6,6 +6,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { piNativeTunnelUrl } from "../providers/pi-native-client";
+import { reportRequestHeld } from "./idle-iterator";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -18,7 +19,8 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 	const fn = await loadCoworkFetch();
 	return fn(input, init);
 };
-import type { Api, FetchImpl, Model } from "../types";
+import type { Api, FetchImpl, Model, WireRequestObserver } from "../types";
+import { fetchConnectingWithin } from "./connect-timeout";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled, type RequestDebugSession } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
@@ -81,11 +83,14 @@ async function fetchNamingLostConnection(
 
 /**
  * Stamped on a fetch already built by {@link transportFetch}: builds the same
- * transport with one more `beforeDispatch`, run after the build's own.
+ * transport with one more `beforeDispatch`, run after the build's own, and one
+ * more wire observer; it returns the fetch itself when it adds neither.
  */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
-type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: (beforeDispatch: () => void) => TransportFetch };
+type TransportFetch = FetchImpl & {
+	[TRANSPORT_FETCH]?: (beforeDispatch?: () => void, onWireRequest?: WireRequestObserver) => TransportFetch;
+};
 
 /** The provider slot a request holds while it sends: a held attempt gives it up and takes it again before it is sent. */
 export interface HeldDispatchSlot {
@@ -119,16 +124,25 @@ export function bindHeldDispatchSlot(
 }
 
 /**
- * Awaits `hold` for one attempt; a held attempt waits without the provider slot its request holds. It is refused when
- * a guard holds `model` by then: a model can start to cool while the attempt waits.
+ * Awaits `hold` for one attempt; a held attempt waits without the provider slot its request holds, and off the clock of
+ * a pre-response timeout behind `signal`. It is refused when a guard holds `model` by then: a model can start to cool
+ * while the attempt waits.
  */
-async function awaitHold(model: Model<Api>, hold: (() => void | Promise<void>) | undefined): Promise<void> {
+export async function awaitDispatchHold(
+	model: Model<Api>,
+	hold: (() => void | Promise<void>) | undefined,
+	signal: AbortSignal | null | undefined,
+): Promise<void> {
 	const held = hold?.();
 	if (!held) return;
 	const entry = hold ? heldDispatchSlots.get(hold) : undefined;
 	const takeAgain = entry?.requests === 1 ? entry.slot?.yield() : undefined;
-	await held;
-	await takeAgain?.();
+	const wait = (async (): Promise<void> => {
+		await held;
+		await takeAgain?.();
+	})();
+	reportRequestHeld(signal, wait);
+	await wait;
 	assertModelCallAllowed(model);
 }
 
@@ -167,6 +181,14 @@ async function awaitHold(model: Model<Api>, hold: (() => void | Promise<void>) |
  * request). A later pass that adds a `beforeDispatch` gets the same transport
  * (one dump, the same tunnel) with it run after the build's own, right before
  * the send.
+ *
+ * `onWireRequest` sees each POST once `fetchImpl` took it, with the headers and
+ * body it was given; a `fetchImpl` that throws before it returns sent nothing,
+ * and the observer does not hear of it. A throwing observer is ignored. A later
+ * pass adds an observer the fetch already has no second time.
+ *
+ * `connectTimeoutMs` bounds the time the default fetch takes to get a connection
+ * (`StreamOptions.connectTimeoutMs`); a `fetchImpl` connects as it likes.
  */
 export function transportFetch(
 	model: Model<Api>,
@@ -174,14 +196,25 @@ export function transportFetch(
 	beforeDispatch?: () => void,
 	deltaTunnel?: { sessionId?: string },
 	hold?: () => void | Promise<void>,
+	onWireRequest?: WireRequestObserver,
+	connectTimeoutMs?: number,
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
 	const extend = given?.[TRANSPORT_FETCH];
-	if (given && extend) return beforeDispatch ? extend(beforeDispatch) : given;
+	if (given && extend) return beforeDispatch || onWireRequest ? extend(beforeDispatch, onWireRequest) : given;
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
-	const http: FetchImpl = given ?? ((input, init) => fetchNamingLostConnection(direct, input, init));
+	const connecting: FetchImpl =
+		connectTimeoutMs === undefined
+			? direct
+			: direct === lazyCoworkFetch
+				? (input, init) => {
+						const limited: RequestInit & { connectTimeoutMs: number } = { ...init, connectTimeoutMs };
+						return direct(input, limited);
+					}
+				: (input, init) => fetchConnectingWithin(connectTimeoutMs, direct, input, init);
+	const http: FetchImpl = given ?? ((input, init) => fetchNamingLostConnection(connecting, input, init));
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
@@ -201,7 +234,7 @@ export function transportFetch(
 	if (direct === lazyCoworkFetch) loads.push(loadCoworkFetch);
 	if (tunnel) loads.push(loadTunnelFetch);
 
-	const build = (checks: readonly (() => void)[]): TransportFetch => {
+	const build = (checks: readonly (() => void)[], observers: readonly WireRequestObserver[]): TransportFetch => {
 		const runChecks = (): void => {
 			for (const check of checks) check();
 		};
@@ -221,7 +254,7 @@ export function transportFetch(
 			// when the caller aborts; a fetch that ignores the signal would send anyway.
 			const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 			signal?.throwIfAborted();
-			await awaitHold(model, hold);
+			await awaitDispatchHold(model, hold, signal);
 			signal?.throwIfAborted();
 			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
 			init = withInferenceUserAgent(input, init);
@@ -239,14 +272,28 @@ export function transportFetch(
 			}
 			runChecks();
 			if (post) recordDispatchOrigin(model, input);
-			if (!session) return base(input, init);
-			return session.wrapResponse(await base(input, init));
+			const sent = base(input, init);
+			if (post) {
+				for (const observe of observers) {
+					try {
+						observe("http", model, input, init?.headers, init?.body);
+					} catch {
+						// An observer must neither refuse the request nor log a raw request.
+					}
+				}
+			}
+			if (!session) return sent;
+			return session.wrapResponse(await sent);
 		};
 		if (direct.preconnect) fetch.preconnect = direct.preconnect;
-		fetch[TRANSPORT_FETCH] = check => build([...checks, check]);
+		fetch[TRANSPORT_FETCH] = (check, observer) => {
+			const added = observer && !observers.includes(observer) ? [...observers, observer] : observers;
+			if (!check && added === observers) return fetch;
+			return build(check ? [...checks, check] : checks, added);
+		};
 		return fetch;
 	};
-	return build(beforeDispatch ? [beforeDispatch] : []);
+	return build(beforeDispatch ? [beforeDispatch] : [], onWireRequest ? [onWireRequest] : []);
 }
 
 const dispatchOrigins = new Map<string, string>();
@@ -287,7 +334,9 @@ export function resetDispatchOriginsForTesting(): void {
  * Options-bag form of {@link transportFetch}, with `beforeHttpAttempt` as its `beforeDispatch` and the request's
  * `beforeDispatch` as its `hold`, so a provider's own retries wait on it too; returns `options` untouched when its
  * fetch is already built and it adds no check. The returned options carry the check in their built fetch only, so a
- * later pass over them (a provider entry point re-entering another) adds it no second time.
+ * later pass over them (a provider entry point re-entering another) adds it no second time. They keep
+ * `onWireRequest`, which a WebSocket transport reads too: the built fetch already has it, so a later pass adds it no
+ * second time either.
  */
 export function withTransportFetch<
 	T extends {
@@ -296,6 +345,8 @@ export function withTransportFetch<
 		sessionId?: string;
 		beforeDispatch?: () => void | Promise<void>;
 		beforeHttpAttempt?: () => void;
+		onWireRequest?: WireRequestObserver;
+		connectTimeoutMs?: number;
 	},
 >(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(
@@ -304,6 +355,8 @@ export function withTransportFetch<
 		options.beforeHttpAttempt,
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
 		options.beforeDispatch,
+		options.onWireRequest,
+		options.connectTimeoutMs,
 	);
 	if (fetch === options.fetch) return options;
 	return { ...options, fetch, beforeHttpAttempt: undefined };

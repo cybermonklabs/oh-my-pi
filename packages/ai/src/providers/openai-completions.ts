@@ -71,6 +71,7 @@ import {
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -1001,8 +1002,12 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 
 	const parsed = AIError.OpenAIHttpError.parseEnvelope(chunk, undefined);
 	const detail = parsed.detail ?? "Provider returned an in-band OpenAI completions stream error";
+	// The chunk's machine code, nested or flat (`{ code, message }`). It rides as the error's `code`, where the shared
+	// classifiers read it: a `cyber_policy` refusal stays one whatever its sentence says.
+	const flatCode = Reflect.get(chunk, "code");
+	const code = parsed.code ?? (typeof flatCode === "string" && flatCode.trim() ? flatCode.trim() : undefined);
 	if (!structuredError) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
 
 	const typeValue = Reflect.get(error, "type");
@@ -1012,7 +1017,7 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 		parseOpenAICompletionsErrorStatus(codeValue) ??
 		(type ? OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE[type.toUpperCase()] : undefined);
 	if (status === undefined) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
 	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
 }
@@ -1143,11 +1148,10 @@ const streamOpenAICompletionsOnce = (
 					headers: requestHeaders,
 					body: params,
 				};
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -1184,13 +1188,13 @@ const streamOpenAICompletionsOnce = (
 					responseHeaders = response.headers;
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
 					// Headers arrived (or the request failed); from here the
 					// first-event deadline is enforced by `iterateWithIdleTimeout`.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			};
 			// Wraps every send, so the reasoning-effort and strict-tools fallbacks below recover too.

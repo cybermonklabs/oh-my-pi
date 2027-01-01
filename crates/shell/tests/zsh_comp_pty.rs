@@ -5,12 +5,20 @@
 //! Each case sources an rc file (fixture directory `~/fx`, fixture commands
 //! in `~/bin`, and for compsys cases `compinit -u -D` from zsh 5.9's
 //! installed completion functions), clears the screen, then types its
-//! steps; after each step it waits for the output to settle and for the
-//! step's own screen ([`wait_drawn`]), and records the screen (rows without
+//! steps; after each step it waits until the line editor has handled the
+//! keys and waits for the next one ([`Pty::zle_sync`]) and for the step's
+//! own screen ([`wait_drawn`]), and records the screen (rows without
 //! trailing blanks) and the cursor, and for colour
 //! cases the text and SGR sequences the step wrote
 //! (`comp_support::sgr_transcript`). The record must equal the snapshot in
 //! `tests/fixtures/zsh_comp_pty/<case>.txt`.
+//!
+//! The characters are UTF-8 (`LANG` from [`pty_support::utf8_locale`]) and the
+//! collation is the `C` locale's (`LC_COLLATE=C`): byte order, the same in
+//! every C library. A named locale's collation is the machine's locale data
+//! (glibc's `en_US.UTF-8` ignores punctuation, so `-a` sorts before `--color`;
+//! macOS's ignores case), so a snapshot recorded under one did not hold on
+//! the other.
 //!
 //! `PI_COMP_ORACLE=1` runs `/bin/zsh` against the snapshots;
 //! `PI_COMP_ORACLE=1 PI_COMP_BLESS=1` rewrites them from `/bin/zsh`.
@@ -19,27 +27,30 @@
 
 mod comp_support;
 mod pty_support;
+mod zsh_oracle;
 
 use std::{
 	fmt::Write as _,
 	fs, io,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	thread,
 	time::{Duration, Instant},
 };
 
-use comp_support::{bless, compsys_fpath, fpath_words, oracle, quiet, sgr_transcript, shell};
-use pty_support::{Pty, Screen, Spawn, TIMEOUT};
+use comp_support::{bless, compsys_fpath, fpath_words, oracle, sgr_transcript, shell};
+use pty_support::{Pty, Screen, Spawn, TIMEOUT, ZLE_SYNC_SCRIPT};
 
-/// The pause between keys.
-const KEY: Duration = Duration::from_millis(60);
 /// Bound of the startup and the rc file (obash's `compinit`).
 const STARTUP: Duration = Duration::from_secs(60);
-/// Bound of one step's output settling.
+/// Bound of one step (completion functions print nothing while they work).
 const STEP: Duration = Duration::from_secs(30);
 
-/// The fixture every case starts from (after `fpath`).
-const FIXTURE: &str = "PS1='%# '
+/// The fixture every case starts from (after `fpath`). The prompt and the
+/// mark of a line left without its newline are a literal `%`, not `%#`,
+/// which is `#` for root (`PROMPT_EOL_MARK`'s default is `%B%S%#%s%b`): the
+/// snapshots hold for the user the tests run as.
+const FIXTURE: &str = "PS1='%% '
+PROMPT_EOL_MARK='%B%S%%%s%b'
 mkdir -p ~/fx/dir1 ~/fx/dir2 ~/bin
 : >~/fx/file1 >~/fx/file2 >~/fx/foo.c >~/fx/foo.h
 for c in fxcmd-one fxcmd-two fxtool; do print '#!/bin/sh' >~/bin/$c; chmod +x ~/bin/$c; done
@@ -65,14 +76,29 @@ enum Record {
 	Colours,
 }
 
+/// Cargo runs from the crate root; Bazel stages the snapshots as `data`
+/// under the workspace runfiles root.
 fn snapshot_path(name: &str) -> PathBuf {
-	PathBuf::from(format!("tests/fixtures/zsh_comp_pty/{name}.txt"))
+	let fixtures = Path::new("tests/fixtures/zsh_comp_pty");
+	let root = if fixtures.is_dir() {
+		fixtures
+	} else {
+		Path::new("crates/shell/tests/fixtures/zsh_comp_pty")
+	};
+	root.join(format!("{name}.txt"))
 }
 
-/// Type `keys` and wait for the output to settle.
+/// Type `keys`, a line at a time ([`Pty::type_lines`]), and wait until the
+/// line editor has handled them and drawn everything it draws before it
+/// waits for the next key. One answer of the [`Pty::zle_sync`] handler
+/// comes after the work the keys started; the second comes after what the
+/// editor drew once that handler returned, which in zsh is nothing unless
+/// the handler invalidated the display. A redraw there (obash once redrew
+/// after every handler) is then on every screen read, not only on the ones
+/// it reached first.
 fn step(pty: &mut Pty, keys: &str) -> io::Result<()> {
-	pty.type_keys(keys, KEY)?;
-	pty.settle(quiet(), STEP)
+	pty.type_lines(keys, STEP)?;
+	pty.zle_sync(STEP)
 }
 
 /// Run the case on the shell under test; the record of its steps, and the
@@ -92,19 +118,19 @@ fn record(
 		rcfile.push_str("autoload -U compinit; compinit -u -D\n");
 	}
 	rcfile.push_str(rc);
-	rcfile.push_str("\nprint -r -- RE''ADY\n");
+	let _ = write!(rcfile, "\n. ~/{ZLE_SYNC_SCRIPT}\nprint -r -- RE''ADY\n");
 	let mut pty = shell()
 		.args(["-f", "-i"])
-		.env("PS1", "%# ")
-		.env("LC_ALL", "en_US.UTF-8")
+		.env("PS1", "%% ")
+		.env("LC_COLLATE", "C")
 		.rc_file(".zshrc", rcfile)
+		.zle_sync()
 		.size(24, 80)
 		.spawn()?;
-	pty.read_until("%", STARTUP)?;
-	pty.settle(quiet(), STARTUP)?;
-	pty.type_keys(". ~/.zshrc\r", Duration::from_millis(20))?;
+	pty.wait_raw(STARTUP)?;
+	pty.write(". ~/.zshrc\r")?;
 	pty.read_until("READY", STARTUP)?;
-	pty.settle(quiet(), STARTUP)?;
+	pty.zle_sync(STARTUP)?;
 	// A clean screen for the case itself.
 	step(&mut pty, "\x0c")?;
 	let mut text = String::new();
@@ -128,13 +154,23 @@ fn record(
 			missed = Some((i, miss));
 		}
 	}
+	// A screen that changes after the last step was recorded, with no key
+	// typed, is the case's too: wait 2 s and compare. A step's own wait ends
+	// as soon as its screen holds, so it cannot see a change that comes
+	// later.
+	if missed.is_none() && !steps.is_empty() {
+		let last = pty.screen().contents();
+		thread::sleep(Duration::from_secs(2));
+		if pty.screen().contents() != last {
+			missed = Some((steps.len() - 1, Miss::Changed));
+		}
+	}
 	Ok((text, missed))
 }
 
 /// Record the case and compare it with (or, blessing, write) its snapshot.
 fn check(name: &str, setup: Setup, rc: &str, steps: &[&str], what: Record) {
 	let Some(fpath) = compsys_fpath() else {
-		eprintln!("skipped: zsh 5.9 completion functions are not installed");
 		return;
 	};
 	let path = snapshot_path(name);
@@ -762,8 +798,9 @@ fn listmax_asks_before_listing() {
 }
 
 /// `/bin/sh` on a pty for the tests of [`wait_drawn`]: it shows `one`, and a
-/// key typed once its output has settled runs `script` (no echo, no line
-/// editing, so `dd` reads a terminal answer).
+/// key typed once it has turned off echo and canonical mode
+/// ([`Pty::wait_raw`]) runs `script` (no echo, no line editing, so `dd`
+/// reads a terminal answer).
 fn scripted(script: &str) -> io::Result<Pty> {
 	let script = format!(
 		"stty -echo -icanon min 1 time 0; printf one; dd bs=1 count=1 of=/dev/null 2>/dev/null; \
@@ -771,7 +808,7 @@ fn scripted(script: &str) -> io::Result<Pty> {
 	);
 	let mut pty = Spawn::new("/bin/sh").args(["-c", &script]).spawn()?;
 	pty.wait_screen_contains("one", TIMEOUT)?;
-	pty.settle(quiet(), TIMEOUT)?;
+	pty.wait_raw(TIMEOUT)?;
 	pty.write("k")?;
 	Ok(pty)
 }
@@ -857,4 +894,49 @@ fn wait_drawn_records_the_screen_at_the_bound() -> io::Result<()> {
 	assert_eq!((miss, recorded(&mut pty, miss).contents()), (Some(Miss::Late), "one".to_owned()));
 	assert!(waited < DRAWN, "a step with a 200 ms bound missed after {waited:?}");
 	Ok(())
+}
+
+/// A listing step draws without a stall: the line editor answers
+/// [`Pty::zle_sync`] (once it has drawn the list and the line again and waits
+/// for a key) within `LIST_BOUND` of the key, for a list of three words that
+/// costs a shell no measurable work, with the plain listing and with
+/// zsh/complist's. A snapshot case cannot tell: its step waits up to
+/// [`STEP`] for the output to settle and up to [`DRAWN`] for the snapshot's
+/// screen.
+#[test]
+fn a_listing_step_draws_without_a_stall() {
+	const LIST_BOUND: Duration = Duration::from_millis(750);
+	for complist in [false, true] {
+		let rc = format!(
+			"{}_l() {{ compadd alpha alpine altitude }}\nzle -C l complete-word _l\nbindkey '^T' \
+			 l\n. ~/{}\nprint -r -- RE''ADY\n",
+			if complist {
+				"zmodload zsh/complist\n"
+			} else {
+				""
+			},
+			pty_support::ZLE_SYNC_SCRIPT,
+		);
+		let mut pty = shell()
+			.args(["-f", "-i"])
+			.env("PS1", "%% ")
+			.rc_file(".zshrc", rc)
+			.zle_sync()
+			.size(24, 80)
+			.spawn()
+			.expect("spawn");
+		pty.wait_raw(STARTUP).expect("the first prompt");
+		pty.write(". ~/.zshrc\r").expect("write");
+		pty.read_until("READY", STARTUP).expect("the rc file");
+		pty.zle_sync(STARTUP).expect("sync");
+		pty.write(": al").expect("write");
+		pty.zle_sync(STEP).expect("sync");
+		let start = Instant::now();
+		pty.write("\x14").expect("write");
+		pty.zle_sync(STEP).expect("sync");
+		let took = start.elapsed();
+		let screen = pty.screen().contents();
+		assert!(screen.contains("alpine"), "complist={complist}: no list:\n{screen}");
+		assert!(took < LIST_BOUND, "complist={complist}: the listing step took {took:?}");
+	}
 }

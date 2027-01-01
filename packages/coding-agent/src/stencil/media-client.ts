@@ -4,7 +4,9 @@
  */
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
+import { agentPauseGate, type DispatchHold } from "@oh-my-pi/pi-agent-core";
 import type { ApiKeyResolver, FetchImpl } from "@oh-my-pi/pi-ai";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
@@ -138,6 +140,8 @@ interface MediaRequest {
 	headers?: Record<string, string>;
 	signal?: AbortSignal;
 	timeoutMs?: number;
+	/** Asked in the step the request goes out; see `StreamOptions.beforeDispatch`. */
+	hold?: DispatchHold;
 }
 
 /** What a {@link MediaClient} needs of the session it runs in. */
@@ -221,11 +225,15 @@ export class MediaClient {
 	/**
 	 * Submit a job. Takes no abort signal: an answer lost to an abort would leave a billed job nobody can
 	 * cancel, so the caller lets this finish and cancels the job it names. A failed attempt whose outcome
-	 * is unknown is sent again under the same idempotency key.
+	 * is unknown is sent again under the same idempotency key. `/pause` holds a submission; `unsent` ends
+	 * that wait before the first attempt, when no job exists yet.
 	 */
-	async submit(model: string, input: Record<string, unknown>): Promise<MediaJob> {
+	async submit(model: string, input: Record<string, unknown>, unsent?: AbortSignal): Promise<MediaJob> {
 		const idempotencyKey = crypto.randomUUID();
 		for (let attempt = 1; ; attempt++) {
+			const owner = attempt === 1 ? unsent : undefined;
+			await agentPauseGate.waitOutUserPause(owner);
+			owner?.throwIfAborted();
 			try {
 				return parseJob(
 					await this.#request("/v1/media/jobs", {
@@ -233,9 +241,11 @@ export class MediaClient {
 						body: { model, input },
 						headers: { "Idempotency-Key": idempotencyKey },
 						timeoutMs: SUBMIT_TIMEOUT_MS,
+						hold: agentPauseGate.userPauseHold(owner),
 					}),
 				);
 			} catch (error) {
+				if (owner?.aborted && error === owner.reason) throw error;
 				const unknownOutcome =
 					error instanceof MediaRefusal
 						? error.code === "idempotency_conflict" || (error.code === undefined && error.status >= 500)
@@ -335,20 +345,22 @@ export class MediaClient {
 	}
 
 	#send(path: `/v1/${string}`, request: MediaRequest, bearer: string, signal: AbortSignal): Promise<Response> {
-		return this.fetch(stencilCloudUrl(path), {
-			method: request.method ?? "GET",
-			headers: {
-				Accept: "application/json",
-				Authorization: `Bearer ${bearer}`,
-				"User-Agent": USER_AGENT,
-				[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
-				...(this.#sessionId && { [STENCIL_SESSION_HEADER]: this.#sessionId }),
-				...(request.body !== undefined && { "Content-Type": "application/json" }),
-				...request.headers,
-			},
-			...(request.body !== undefined && { body: JSON.stringify(request.body) }),
-			signal,
-		});
+		return dispatchWhenOpen(request.hold, signal, () =>
+			this.fetch(stencilCloudUrl(path), {
+				method: request.method ?? "GET",
+				headers: {
+					Accept: "application/json",
+					Authorization: `Bearer ${bearer}`,
+					"User-Agent": USER_AGENT,
+					[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
+					...(this.#sessionId && { [STENCIL_SESSION_HEADER]: this.#sessionId }),
+					...(request.body !== undefined && { "Content-Type": "application/json" }),
+					...request.headers,
+				},
+				...(request.body !== undefined && { body: JSON.stringify(request.body) }),
+				signal,
+			}),
+		);
 	}
 
 	/** The session's Stencil bearer; after a 401 (`rejected`), the same login's refreshed one. */

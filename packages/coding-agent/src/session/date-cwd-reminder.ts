@@ -17,7 +17,13 @@ import type { Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
+import type { BranchFacts } from "./cold-entry-policy";
 import type { SessionEntry } from "./session-entries";
+import {
+	registerSessionEntryIndex,
+	type SessionEntryIndexHooks,
+	type SessionEntryIndexKind,
+} from "./session-entry-indexes";
 
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
@@ -83,6 +89,39 @@ function firstTurnDigest(message: UserMessage): string {
 	return Bun.hash(JSON.stringify([message.attribution ?? "", message.content])).toString(16);
 }
 
+/**
+ * The reminder records of a session's entries ({@link DATE_CWD_REMINDER_CUSTOM_TYPE}), as the session manager keeps them
+ * current ({@link SessionEntryIndexHooks}): a journal that starts reads them, not every entry. Kept whatever their
+ * branch; the reader places them on its own.
+ */
+export class DateCwdReminderRecords implements SessionEntryIndexHooks {
+	readonly #records = new Set<SessionEntry>();
+
+	note(entry: SessionEntry): void {
+		if (isReminderRecord(entry)) this.#records.add(entry);
+	}
+
+	changed(entry: SessionEntry): void {
+		if (isReminderRecord(entry)) this.#records.add(entry);
+		else this.#records.delete(entry);
+	}
+
+	records(): ReadonlySet<SessionEntry> {
+		return this.#records;
+	}
+}
+
+function isReminderRecord(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType === DATE_CWD_REMINDER_CUSTOM_TYPE;
+}
+
+/** The kind each session manager keeps a {@link DateCwdReminderRecords} of. */
+export const dateCwdReminderRecords: SessionEntryIndexKind<DateCwdReminderRecords> = {
+	id: "core.date-cwd-reminder-records",
+	create: () => new DateCwdReminderRecords(),
+};
+registerSessionEntryIndex(dateCwdReminderRecords);
+
 /** A journal kept as custom entries on the session's branch: fork, branch switch and resume read the right set. */
 export function createSessionDateCwdReminderJournal(sessionManager: {
 	getBranchView(): readonly SessionEntry[];
@@ -90,6 +129,9 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 	getSessionId(): string;
 	getLeafId(): string | null;
 	getEntry(id: string): SessionEntry | undefined;
+	/** With both, a load reads the reminder records the manager keeps, not the whole branch. */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	getBranchFacts?(): BranchFacts;
 }): DateCwdReminderJournal {
 	let session: string | undefined;
 	let leaf: string | null = null;
@@ -115,8 +157,22 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 		load: () => {
 			// The model's history starts after the latest `/clear`; earlier placements belong to a history it no longer sees.
 			const branch = sessionManager.getBranchView();
-			const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-			return branch.slice(start).flatMap(entry => placementOfEntry(entry) ?? []);
+			const records = sessionManager.entryIndex?.(dateCwdReminderRecords).records();
+			const facts = records && sessionManager.getBranchFacts?.();
+			if (!records || !facts) {
+				const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+				return branch.slice(start).flatMap(entry => placementOfEntry(entry) ?? []);
+			}
+			// The records on the branch after its newest reset, in branch order: a record is on it when the entry at its
+			// branch position is that record itself.
+			const placed: { at: number; placement: DateCwdReminderPlacement }[] = [];
+			for (const entry of records) {
+				const at = facts.positions.get(entry.id);
+				if (at === undefined || at <= facts.newestReset || branch[at] !== entry) continue;
+				const placement = placementOfEntry(entry);
+				if (placement) placed.push({ at, placement });
+			}
+			return placed.sort((left, right) => left.at - right.at).map(({ placement }) => placement);
 		},
 		record: placement => {
 			written.add(sessionManager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, placement));
@@ -176,6 +232,22 @@ function perCallReminderControl(control: Message): Message {
 /** Trailing `#n` that tells apart turns of one request that would otherwise share a key. */
 const ORDINAL_SUFFIX = /#(\d+)$/;
 
+/** A turn key's key before ordinals, and its ordinal ({@link ORDINAL_SUFFIX}). */
+function splitTurnKey(key: string): { base: string; ordinal: number } {
+	const match = ORDINAL_SUFFIX.exec(key);
+	return match ? { base: key.slice(0, match.index), ordinal: Number(match[1]) } : { base: key, ordinal: 0 };
+}
+
+/**
+ * A turn of the history a request was built from, for a request on a model that
+ * is not sent every turn some model is sent ({@link DateCwdReminderInjector.transform}).
+ */
+export interface HeldTurn {
+	message: Message;
+	/** False for a turn the request leaves out, one only other models are sent (an interrupted-thinking note). */
+	sent: boolean;
+}
+
 /** A reminder already sent with one user turn, and the copy carrying it. */
 interface Injection {
 	reminder: string;
@@ -210,6 +282,14 @@ interface RootState {
 const MAX_ROOTS = 8;
 
 /**
+ * Start of the key a conversation whose first turn a compaction cut is kept under
+ * ({@link DateCwdReminderInjector.retainTurns}). Every turn key starts with its
+ * role, so no turn has such a key and no request continues the conversation as
+ * its own; it can only be the one a request with a new first turn continues.
+ */
+const CUT_ROOT_PREFIX = "\u0000cut#";
+
+/**
  * Keeps volatile date/cwd reminders append-only across provider requests.
  *
  * The first value is attached to the first user turn. A changed value attaches
@@ -233,6 +313,17 @@ const MAX_ROOTS = 8;
  * has an injector of its own: two advisors can start their histories with turns
  * that share a key, so a root key alone cannot tell them apart.
  *
+ * A compaction tells the injector which turns its history still holds
+ * ({@link DateCwdReminderInjector.retainTurns}): no request sends a turn the
+ * compaction cut again, so no conversation keeps state for one.
+ *
+ * A request on a model that is not sent some turn (an interrupted-thinking note
+ * reaches only a model that reads it) leaves that turn out, and a later request
+ * on a model that is sent it sends it again. The caller then names the turns the
+ * history holds (`heldTurns` of {@link DateCwdReminderInjector.transform}), so
+ * such a turn keeps the reminders placed on it while a request leaves it out, and
+ * the turns that share its key keep theirs.
+ *
  * With a journal, every placement is recorded, and a conversation this injector
  * has not served starts from the placements an earlier injector recorded for it
  * (a resumed session, a revived subagent, a switched-in transcript).
@@ -241,14 +332,25 @@ export class DateCwdReminderInjector {
 	#states = new Map<string, RootState>();
 	readonly #journal: DateCwdReminderJournal | undefined;
 	#scope: string | undefined;
+	/** Conversations whose first turn a compaction cut, for their keys ({@link CUT_ROOT_PREFIX}). */
+	#cutRoots = 0;
 
 	constructor(journal?: DateCwdReminderJournal) {
 		this.#journal = journal;
 		this.#scope = journal?.scope?.();
 	}
 
-	/** Apply the current reminder while preserving all earlier injected bytes. */
-	transform(context: Context, date: string, cwd: string): Context {
+	/**
+	 * Apply the current reminder while preserving all earlier injected bytes.
+	 *
+	 * `heldTurns`, for a request on a model that is not sent every turn some model
+	 * is sent, gives every such turn of the history, marked with whether this
+	 * request is sent it. A turn the request leaves out keeps its reminders, and
+	 * the request's turns are numbered as the history numbers them: a later request
+	 * on another model sends that turn again, and it finds its reminders and those
+	 * of the turns that share its key where they were.
+	 */
+	transform(context: Context, date: string, cwd: string, heldTurns?: () => readonly HeldTurn[]): Context {
 		if (!context.systemPrompt || context.systemPrompt.length === 0 || context.messages.length === 0) return context;
 		const scope = this.#journal?.scope?.();
 		if (scope !== this.#scope) {
@@ -256,8 +358,35 @@ export class DateCwdReminderInjector {
 			this.#scope = scope;
 		}
 		const reminder = renderDateCwdReminder(date, cwd);
-		const messages = this.#inject(context.messages, reminder);
+		const messages = this.#inject(context.messages, reminder, heldTurns);
 		return messages === context.messages ? context : { ...context, messages };
+	}
+
+	/**
+	 * Keep state only for the turns of `messages`, the history a compaction left:
+	 * no request after it sends a turn the compaction cut again, so the injector
+	 * keeps nothing for one. Each conversation keeps the reminders of the turns
+	 * that remain, under the ordinals they hold now, as the next request would
+	 * find them, so that request continues it as before ({@link #predecessorOf}).
+	 * A conversation whose first turn was cut waits for it under a key no turn
+	 * has; one left with no turn is forgotten, and a request that comes back to
+	 * it starts from the journal like any conversation this injector no longer holds.
+	 */
+	retainTurns(messages: Message[]): void {
+		const { keys, counts } = this.#keysOf(messages);
+		const present = new Set(keys);
+		const states = new Map<string, RootState>();
+		for (const [root, state] of this.#states) {
+			this.#keepTurns(state, counts, present);
+			// Every turn a conversation keeps state for was sent, so a conversation with no sent turn left keeps none.
+			if (state.seen.size === 0) continue;
+			if (present.has(root)) {
+				states.set(root, state);
+				continue;
+			}
+			states.set(`${CUT_ROOT_PREFIX}${this.#cutRoots++}`, state);
+		}
+		this.#states = states;
 	}
 
 	/**
@@ -265,7 +394,7 @@ export class DateCwdReminderInjector {
 	 * and developer turns, attribution (the identity session persistence uses),
 	 * plus an ordinal for the second and later turns that would otherwise share a key.
 	 */
-	#keysOf(messages: Message[]): { keys: string[]; counts: Map<string, number> } {
+	#keysOf(messages: readonly Message[]): { keys: string[]; counts: Map<string, number> } {
 		const counts = new Map<string, number>();
 		const keys = messages.map(message => {
 			const key =
@@ -324,19 +453,98 @@ export class DateCwdReminderInjector {
 	}
 
 	/**
+	 * Fit a conversation's state to a history that lost its start: its turns move
+	 * to the ordinals they hold among `counts`, and the state of every turn not in
+	 * `present` is dropped.
+	 */
+	#keepTurns(state: RootState, counts: Map<string, number>, present: ReadonlySet<string>): void {
+		this.#followOrdinals(state, counts, true);
+		for (const key of state.injections.keys()) {
+			if (!present.has(key)) state.injections.delete(key);
+		}
+		for (const key of state.seen) {
+			if (!present.has(key)) state.seen.delete(key);
+		}
+		state.controls = state.controls.filter(control => present.has(control.anchor));
+	}
+
+	/**
+	 * The keys of a request's turns as `held`, the history it was built from,
+	 * numbers them, when the request leaves out some of its turns (`sent` false):
+	 * a turn left out that shares a key with turns sent would otherwise move their
+	 * ordinals, and their reminders would follow the wrong turn. Each sent turn
+	 * of such a key takes the key of the history's turn in its place; a per-call
+	 * message, and a turn past the history's, numbers on after them, so it never
+	 * takes a saved turn's reminders. `present` holds the request's keys and those
+	 * of the turns it leaves out, whose state the conversation keeps for a later
+	 * request that sends them. `counts` counts, for such a key, the history's turns
+	 * only: a turn past them (a per-call message, a side request's own turn) is not
+	 * one of them, and counted, it would read as a turn the history lost from its
+	 * start once a later request (a compaction's first) does not repeat it.
+	 */
+	#heldKeys(
+		messages: Message[],
+		keys: string[],
+		held: readonly HeldTurn[],
+	): { keys: string[]; counts: Map<string, number>; present: Set<string> } {
+		const history = this.#keysOf(held.map(turn => turn.message));
+		const sentKeys = new Map<string, string[]>();
+		const leftOut: string[] = [];
+		for (const [index, turn] of held.entries()) {
+			const key = history.keys[index]!;
+			if (!turn.sent) {
+				leftOut.push(key);
+				continue;
+			}
+			const { base } = splitTurnKey(key);
+			const sent = sentKeys.get(base);
+			if (sent) sent.push(key);
+			else sentKeys.set(base, [key]);
+		}
+		const renumbered = new Set(leftOut.map(key => splitTurnKey(key).base));
+		const counted = [...leftOut];
+		const taken = new Map<string, number>();
+		const past = new Map<string, number>();
+		const numbered = keys.map((key, index) => {
+			const { base } = splitTurnKey(key);
+			if (!renumbered.has(base)) {
+				counted.push(key);
+				return key;
+			}
+			const sent = sentKeys.get(base) ?? [];
+			const next = taken.get(base) ?? 0;
+			if (!isPerCallContextMessage(messages[index]) && next < sent.length) {
+				taken.set(base, next + 1);
+				counted.push(sent[next]!);
+				return sent[next]!;
+			}
+			const after = past.get(base) ?? 0;
+			past.set(base, after + 1);
+			return `${base}#${(history.counts.get(base) ?? 0) + after}`;
+		});
+		const counts = new Map<string, number>();
+		for (const key of counted) {
+			const { base, ordinal } = splitTurnKey(key);
+			counts.set(base, Math.max(counts.get(base) ?? 0, ordinal + 1));
+		}
+		return { keys: numbered, counts, present: new Set([...numbered, ...leftOut]) };
+	}
+
+	/**
 	 * The conversation a request with an unserved first turn continues: the one
-	 * that sent the most of this request's turns, the most recent on a tie. A
+	 * that sent the most of this request's turns (`present`, which holds those it
+	 * leaves out that another model is sent), the most recent on a tie. A
 	 * compaction keeps the end of the history it summarises, so its state is the one
 	 * to inherit, and it is not always the last conversation served: forks share
 	 * the turns before their branch point, so the fork used last can share some of
 	 * a compaction's retained turns with it while the compacted fork shares them all.
 	 */
-	#predecessorOf(keys: string[]): { root: string; state: RootState } | undefined {
+	#predecessorOf(present: ReadonlySet<string>): { root: string; state: RootState } | undefined {
 		let best: { root: string; state: RootState } | undefined;
 		let bestShared = 0;
 		for (const [root, state] of this.#states) {
 			let shared = 0;
-			for (const key of keys) {
+			for (const key of present) {
 				if (state.seen.has(key) || state.injections.has(key)) shared++;
 			}
 			// `>=`: the map runs oldest to newest, so a tie goes to the most recent.
@@ -353,8 +561,9 @@ export class DateCwdReminderInjector {
 	 * summary, another conversation, or the first request of all. Turns the
 	 * conversation it continues shares with this one keep the reminders they were
 	 * sent with, or their bytes change under signed thinking; its other turns are
-	 * left out. That conversation keeps its own state, because a later request can
-	 * return to it: a branch switch can go back to the history before a compaction.
+	 * left out, but for those in `present` the request leaves out that another
+	 * model is sent. That conversation keeps its own state, because a later request
+	 * can return to it: a branch switch can go back to the history before a compaction.
 	 *
 	 * A first turn equal to the one the conversation it continues started with is
 	 * that turn again under a new timestamp: a context hook that inserts its own
@@ -369,6 +578,7 @@ export class DateCwdReminderInjector {
 	#newRootState(
 		keys: string[],
 		counts: Map<string, number>,
+		present: ReadonlySet<string>,
 		root: string,
 		firstUser: UserMessage,
 		reminder: string,
@@ -389,15 +599,7 @@ export class DateCwdReminderInjector {
 			seen: new Set(previous?.seen),
 			counts: previous ? previous.counts : new Map(),
 		};
-		this.#followOrdinals(state, counts, true);
-		const present = new Set(keys);
-		for (const key of state.injections.keys()) {
-			if (!present.has(key)) state.injections.delete(key);
-		}
-		for (const key of state.seen) {
-			if (!present.has(key)) state.seen.delete(key);
-		}
-		state.controls = state.controls.filter(control => present.has(control.anchor));
+		this.#keepTurns(state, counts, present);
 		if (recreated) {
 			state.injections.set(root, {
 				reminder: previousFirst.reminder,
@@ -443,6 +645,7 @@ export class DateCwdReminderInjector {
 		messages: Message[],
 		keys: string[],
 		counts: Map<string, number>,
+		present: ReadonlySet<string>,
 		root: string,
 		firstUser: UserMessage,
 	): RootState | undefined {
@@ -496,8 +699,11 @@ export class DateCwdReminderInjector {
 				injected: injectReminder(source, placement.reminder),
 			});
 		}
-		state.controls = state.controls.filter(control => indexOf.has(control.anchor));
+		// A control stays on a turn this request leaves out that the history still holds (a turn another model is sent).
+		state.controls = state.controls.filter(control => present.has(control.anchor));
 		for (let index = 0; index <= lastSent; index++) state.seen.add(keys[index]!);
+		// Such a turn was sent with its reminder: a compaction that keeps it alone keeps the conversation.
+		for (const { anchor } of state.controls) if (!indexOf.has(anchor)) state.seen.add(anchor);
 		state.reminder = this.#carriedReminder(state, keys);
 		return state;
 	}
@@ -564,7 +770,7 @@ export class DateCwdReminderInjector {
 		if (moved) state.reminder = this.#carriedReminder(state, keys) ?? state.reminder;
 	}
 
-	#inject(messages: Message[], reminder: string): Message[] {
+	#inject(messages: Message[], reminder: string, heldTurns: (() => readonly HeldTurn[]) | undefined): Message[] {
 		// The root is the first persistent user turn: a per-call one (a context hook's bootstrap) need
 		// not come back, and the turn after it would then take a second first reminder. A request of
 		// per-call turns only (a side question on an empty history) still gets the reminder.
@@ -572,7 +778,12 @@ export class DateCwdReminderInjector {
 		if (firstIndex === -1) firstIndex = messages.findIndex(message => message.role === "user");
 		if (firstIndex === -1) return messages;
 		const firstUser = messages[firstIndex] as UserMessage;
-		const { keys, counts } = this.#keysOf(messages);
+		const own = this.#keysOf(messages);
+		// A request that leaves out turns of the history (`heldTurns`) numbers its turns as the history does, and
+		// the turns it leaves out keep their state: a later request on another model sends them.
+		const { keys, counts, present } = heldTurns
+			? this.#heldKeys(messages, own.keys, heldTurns())
+			: { ...own, present: new Set(own.keys) };
 		const root = keys[firstIndex]!;
 		let state = this.#states.get(root);
 		if (state) {
@@ -582,9 +793,11 @@ export class DateCwdReminderInjector {
 			// A conversation this injector serves already shares turns with this one (a compaction, a
 			// re-created first turn): continue it in memory. Only a conversation it has never seen
 			// reads the journal.
-			const predecessor = this.#predecessorOf(keys);
-			const restored = predecessor ? undefined : this.#restoredRootState(messages, keys, counts, root, firstUser);
-			state = restored ?? this.#newRootState(keys, counts, root, firstUser, reminder, predecessor);
+			const predecessor = this.#predecessorOf(present);
+			const restored = predecessor
+				? undefined
+				: this.#restoredRootState(messages, keys, counts, present, root, firstUser);
+			state = restored ?? this.#newRootState(keys, counts, present, root, firstUser, reminder, predecessor);
 			if (restored) this.#moveLegacyControls(restored, messages, keys, root);
 		}
 		this.#activate(root, state);

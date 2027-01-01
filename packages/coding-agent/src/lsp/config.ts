@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	$which,
+	isNativeExecutableSync,
 	isRecord,
 	logger,
 	pathIsWithin,
@@ -347,23 +348,38 @@ export function resolveCommand(command: string, cwd: string, options?: ResolveCo
 // TypeScript Server Selection
 // =============================================================================
 
+/** `tscPath` with its links resolved, or `tscPath` itself when it does not resolve. */
+function realTscPath(tscPath: string): string {
+	try {
+		return fs.realpathSync(tscPath);
+	} catch {
+		return tscPath;
+	}
+}
+
 /**
  * Directory of the package that owns a resolved `tsc`/`tsgo` launcher, or null
  * when the layout is not a recognizable npm install.
  */
 function typescriptPackageDir(tscPath: string): string | null {
-	let realPath = tscPath;
-	try {
-		realPath = fs.realpathSync(tscPath);
-	} catch {}
+	const realPath = realTscPath(tscPath);
 	const binDir = path.dirname(tscPath);
+	let linked = false;
+	try {
+		linked = fs.lstatSync(tscPath).isSymbolicLink();
+	} catch {}
 	const candidates = [
 		// <pkg>/bin/tsc: symlinked node_modules/.bin and global installs
 		...(path.basename(path.dirname(realPath)) === "bin" ? [path.dirname(path.dirname(realPath))] : []),
-		// node_modules/.bin/tsc.cmd on Windows
-		path.join(binDir, "..", "typescript"),
-		// npm global prefix on Windows
-		path.join(binDir, "node_modules", "typescript"),
+		// A launcher file stands for the package beside it; a link names its own compiler, which the line above reads.
+		...(linked
+			? []
+			: [
+					// node_modules/.bin/tsc.cmd on Windows
+					path.join(binDir, "..", "typescript"),
+					// npm global prefix on Windows
+					path.join(binDir, "node_modules", "typescript"),
+				]),
 	];
 	for (const dir of candidates) {
 		if (fs.existsSync(path.join(dir, "package.json"))) return dir;
@@ -371,23 +387,122 @@ function typescriptPackageDir(tscPath: string): string | null {
 	return null;
 }
 
+/** The file name of a `tsc` compiler, as opposed to a shim named for its version manager. */
+const TSC_FILE_NAME = /^tsc(?:\.exe)?$/i;
+
+/** The Nix store directory as Nix reads it, resolved like the real `tsc` path it is compared with. */
+function nixStoreDir(): string {
+	const dir = process.env.NIX_STORE_DIR || process.env.NIX_STORE || "/nix/store";
+	try {
+		return fs.realpathSync(dir);
+	} catch {
+		return path.resolve(dir);
+	}
+}
+
+/**
+ * The TypeScript major version that the install holding the real `tsc` at `realPath` records on disk, or undefined
+ * when it records none. Reading it runs nothing, so a busy machine or a cold disk cannot change the answer:
+ * - Nix names each path in its store for the package and version (`/nix/store/<hash>-typescript-7.0.2/bin/tsc`),
+ *   and nixpkgs' TypeScript 7 ships no package.json.
+ * - TypeScript 7's platform package keeps its native `lib/tsc` beside a package.json that names it for the one `os`
+ *   and `cpu` it lists (`@typescript/typescript-linux-x64` lists `linux` and `x64`).
+ */
+function recordedTypescriptMajor(realPath: string): number | undefined {
+	if (!TSC_FILE_NAME.test(path.basename(realPath))) return undefined;
+	const dir = path.dirname(realPath);
+	const prefix = path.dirname(dir);
+	if (path.basename(dir) === "bin") {
+		if (path.dirname(prefix) !== nixStoreDir()) return undefined;
+		const storePath = /^[0-9a-df-np-sv-z]{32}-typescript-(\d+)\.\d+\.\d+$/.exec(path.basename(prefix));
+		return storePath ? Number(storePath[1]) : undefined;
+	}
+	if (path.basename(dir) !== "lib" || !isNativeExecutableSync(realPath)) return undefined;
+	let pkg: unknown;
+	try {
+		// Opened without waiting: a named pipe in its place is refused instead of holding config loading.
+		const fd = fs.openSync(path.join(prefix, "package.json"), fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+		try {
+			if (!fs.fstatSync(fd).isFile()) return undefined;
+			pkg = JSON.parse(fs.readFileSync(fd, "utf8"));
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return undefined;
+	}
+	if (!isRecord(pkg) || typeof pkg.name !== "string") return undefined;
+	const platform = /^@typescript\/typescript-([a-z0-9]+)-([a-z0-9]+)$/.exec(pkg.name);
+	const listed = platform && JSON.stringify([pkg.os, pkg.cpu]) === JSON.stringify([[platform[1]], [platform[2]]]);
+	return listed ? fullVersionMajor(pkg.version) : undefined;
+}
+
+/** The major version of a semantic version (`7.0.2`, `7.1.0-dev.20260101`), or undefined for anything else. */
+function fullVersionMajor(version: unknown): number | undefined {
+	if (typeof version !== "string") return undefined;
+	// The regular expression semver.org gives for a valid version.
+	const major =
+		/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/.exec(
+			version,
+		)?.[1];
+	return major === undefined ? undefined : Number(major);
+}
+
+/** How long the `tsc --version` probe may run before it is killed and {@link typescriptSpeaksLsp} judges `tsc` by its file. */
+const TSC_VERSION_PROBE_MS = 3_000;
+
+/**
+ * The major version `tsc --version` reports, run in `cwd` so version-manager shims resolve the project's pinned
+ * TypeScript. A `tsc` still running after {@link TSC_VERSION_PROBE_MS} is killed with SIGKILL, which a shim cannot
+ * ignore, and a version it printed before then counts. Undefined when it cannot start or exits without a full
+ * version, "no answer" when it was killed before printing one.
+ */
+function probeTscMajor(tscPath: string, cwd: string): number | undefined | "no answer" {
+	try {
+		const result = Bun.spawnSync([tscPath, "--version"], {
+			cwd,
+			stderr: "ignore",
+			timeout: TSC_VERSION_PROBE_MS,
+			killSignal: "SIGKILL",
+		});
+		const major = fullVersionMajor(/^Version (\S+)/.exec(result.stdout.toString())?.[1]);
+		if (major !== undefined) return major;
+		return result.exitedDueToTimeout ? "no answer" : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Whether the `tsc` at `tscPath` speaks LSP itself. TypeScript 7 dropped the JS
  * `lib/tsserver.js` that typescript-language-server wraps and exposes
  * `tsc --lsp --stdio` instead; older releases reject the flag with TS5023.
- * Outside an npm layout (e.g. nixpkgs) ask the compiler for its version, run in
- * `cwd` so version-manager shims resolve the project's pinned TypeScript.
+ *
+ * The install answers where it can: an npm package by its `lib/tsserver.js` (a
+ * `tsc` that is a link stands for the compiler it names, never for an npm package
+ * beside the link), a Nix store path or TypeScript 7's platform package by the
+ * semantic version it records. Any other `tsc` (a version manager's shim, say) is
+ * asked for its version; one that exits without a semantic version is judged
+ * older. Only one still running without a version when the probe kills it is
+ * judged by its file, and that choice is logged: every pre-7 `tsc` is a Node
+ * script, and TypeScript 7's is a native executable named `tsc`.
  */
 function typescriptSpeaksLsp(tscPath: string, cwd: string): boolean {
 	const packageDir = typescriptPackageDir(tscPath);
 	if (packageDir !== null) return !fs.existsSync(path.join(packageDir, "lib", "tsserver.js"));
-	try {
-		const { stdout } = Bun.spawnSync([tscPath, "--version"], { cwd, stderr: "ignore", timeout: 3_000 });
-		const major = /^Version (\d+)\./.exec(stdout.toString())?.[1];
-		return major !== undefined && Number(major) >= 7;
-	} catch {
-		return false;
-	}
+	const realPath = realTscPath(tscPath);
+	const recorded = recordedTypescriptMajor(realPath);
+	if (recorded !== undefined) return recorded >= 7;
+	const probed = probeTscMajor(tscPath, cwd);
+	if (probed !== "no answer") return probed !== undefined && probed >= 7;
+	const native = TSC_FILE_NAME.test(path.basename(realPath)) && isNativeExecutableSync(realPath);
+	logger.warn("LSP: tsc did not report its version in time; chose the TypeScript server by its file.", {
+		tsc: tscPath,
+		cwd,
+		timeoutMs: TSC_VERSION_PROBE_MS,
+		server: native ? "typescript-native" : "typescript-language-server",
+	});
+	return native;
 }
 
 /**

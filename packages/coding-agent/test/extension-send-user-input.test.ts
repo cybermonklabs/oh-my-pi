@@ -9,16 +9,19 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionAPI,
+	ExtensionContext,
 	InputEvent,
 	InputEventResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -29,7 +32,11 @@ import type { RpcCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -48,6 +55,26 @@ interface Harness {
 	reports: string[];
 	/** Each turn-ownership task `initializeExtensions` reported for a `sendUserInput` call, in order. */
 	invoking: Promise<unknown>[];
+	/** The model, whose `calls` hold each request's context. */
+	mock: MockModel;
+}
+
+type WithdrawalMembers = Pick<ExtensionContext, "withdrawQueued" | "withdrawsQueuedCards">;
+
+function contextCommand(onContext: (context: string, ctx: WithdrawalMembers) => void): LoadedCustomCommand {
+	return {
+		path: "read-context.ts",
+		resolvedPath: path.resolve("read-context.ts"),
+		source: "user",
+		command: {
+			name: "read-context",
+			description: "Read the command's context",
+			execute: (_args, ctx) => {
+				onContext("custom command", ctx);
+				return undefined;
+			},
+		},
+	};
 }
 
 function messageText(message: AgentMessage): string {
@@ -86,11 +113,13 @@ describe("pi.sendUserInput", () => {
 		promptTemplates?: PromptTemplate[];
 		/**
 		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
-		 * the interactive TUI's controller, or a host that leaves `sendUserInput` out.
+		 * the interactive TUI's controller, a host that leaves `sendUserInput` out, or a session without extensions.
 		 */
-		host?: "runtime-init" | "interactive" | "unwired";
+		host?: "runtime-init" | "interactive" | "unwired" | "no-runner";
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined;
+		/** Sees the context of each `before_agent_start` event, `/read-extension-context` and `/read-context` run. */
+		onContext?: (context: string, ctx: WithdrawalMembers) => void;
 		/** The model's scripted replies, one per turn. */
 		responses?: MockResponse[];
 	}): Promise<Harness> {
@@ -113,6 +142,16 @@ describe("pi.sendUserInput", () => {
 				pi.on("message_start", event => {
 					started.push(event.message);
 				});
+				const onContext = options?.onContext;
+				if (onContext) {
+					pi.on("before_agent_start", (_event, ctx) => {
+						onContext("handler", ctx);
+						return undefined;
+					});
+					pi.registerCommand("read-extension-context", {
+						handler: async (_args, ctx) => onContext("extension command", ctx),
+					});
+				}
 				const onInput = options?.onInput;
 				if (onInput) pi.on("input", event => onInput(event));
 			},
@@ -123,15 +162,16 @@ describe("pi.sendUserInput", () => {
 		);
 		if (!api) throw new Error("extension factory did not run");
 
+		const mock = createMockModel({
+			responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
+		});
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			convertToLlm,
-			streamFn: createMockModel({
-				responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
-			}).stream,
+			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
 		const created = new AgentSession({
@@ -144,7 +184,8 @@ describe("pi.sendUserInput", () => {
 				"title.icons": "boring",
 			}),
 			modelRegistry,
-			extensionRunner: runner,
+			extensionRunner: options?.host === "no-runner" ? undefined : runner,
+			customCommands: options?.onContext && [contextCommand(options.onContext)],
 			skills: options?.skills,
 			skillsSettings: { enableSkillCommands: true },
 			promptTemplates: options?.promptTemplates,
@@ -197,7 +238,7 @@ describe("pi.sendUserInput", () => {
 				syncExtensionLinks: () => {},
 			} as unknown as InteractiveModeContext;
 			await new ExtensionUiController(ctx).initHooksAndCustomTools();
-		} else {
+		} else if (options?.host !== "no-runner") {
 			await initializeExtensions(created, {
 				reportSendError: (_action, error) => {
 					throw error;
@@ -210,7 +251,7 @@ describe("pi.sendUserInput", () => {
 				},
 			});
 		}
-		return { api, session: created, manager, started, deployRuns, statuses, reports, invoking };
+		return { api, session: created, manager, started, deployRuns, statuses, reports, invoking, mock };
 	}
 
 	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
@@ -279,11 +320,11 @@ describe("pi.sendUserInput", () => {
 			],
 		});
 
-		expect(await api.sendUserInput("/greet Sami", { tag: "msg-3" })).toEqual({ handled: "prompt" });
+		expect(await api.sendUserInput("/greet Alex", { tag: "msg-3" })).toEqual({ handled: "prompt" });
 		await session.waitForIdle();
 
 		const [turn] = userTurns(started);
-		expect(messageText(turn!)).toBe("Say hello to Sami");
+		expect(messageText(turn!)).toBe("Say hello to Alex");
 		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-3");
 	});
 
@@ -462,6 +503,119 @@ describe("pi.sendUserInput", () => {
 		expect(await api.sendUserInput("hello there")).toEqual({ handled: "unavailable" });
 		expect(userTurns(started)).toHaveLength(0);
 	});
+
+	it.each([
+		{ host: "runtime-init", cards: true },
+		{ host: "interactive", cards: true },
+		{ host: "no-runner", cards: true },
+		{ host: "unwired", cards: undefined },
+	] as const)(
+		"every context of a $host session has withdrawsQueuedCards exactly where it has withdrawQueued",
+		async ({ host, cards }) => {
+			const seen: { context: string; withdrawsInput: boolean; withdrawsCards: true | undefined }[] = [];
+			const { session } = await start({
+				host,
+				onContext: (context, ctx) => {
+					const withdrawsInput = typeof ctx.withdrawQueued === "function";
+					seen.push({ context, withdrawsInput, withdrawsCards: ctx.withdrawsQueuedCards });
+				},
+			});
+			await session.prompt("/read-context");
+			if (host !== "no-runner") {
+				await session.prompt("/read-extension-context");
+				await session.prompt("hello there");
+			}
+			const contexts =
+				host === "no-runner" ? ["custom command"] : ["custom command", "extension command", "handler"];
+			expect(seen).toEqual(
+				contexts.map(context => ({ context, withdrawsInput: cards === true, withdrawsCards: cards })),
+			);
+		},
+	);
+
+	it("a retained context loses withdrawsQueuedCards when its session is bound again without withdrawQueued", async () => {
+		const retained: { context: string; ctx: WithdrawalMembers }[] = [];
+		const { session } = await start({ onContext: (context, ctx) => retained.push({ context, ctx }) });
+		await session.prompt("/read-context");
+		await session.prompt("/read-extension-context");
+		await session.prompt("hello there");
+		const runner = session.extensionRunner!;
+		const initialize = runner.initialize.bind(runner);
+		const rebind = spyOn(runner, "initialize").mockImplementation((actions, context, ...rest) =>
+			initialize(actions, { ...context, withdrawQueued: undefined }, ...rest),
+		);
+		try {
+			await initializeExtensions(session, {
+				reportSendError: (_action, error) => {
+					throw error;
+				},
+				reportRuntimeError: error => {
+					throw new Error(error.error);
+				},
+			});
+		} finally {
+			rebind.mockRestore();
+		}
+		expect(retained.map(({ context, ctx }) => [context, ctx.withdrawQueued, ctx.withdrawsQueuedCards])).toEqual(
+			["custom command", "extension command", "handler"].map(context => [context, undefined, undefined]),
+		);
+	});
+
+	it.each(["runtime-init", "interactive"] as const)(
+		"C16: a card a Stop withdraws while a plugin reload holds it is never sent, and the cards beside it are sent once (%s)",
+		async host => {
+			const { api, session, manager, started, mock } = await start({ host });
+			const holding = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			api.on("resources_discover", async () => {
+				holding.resolve();
+				await release.promise;
+				return undefined;
+			});
+			const reload = session.reloadSources();
+			try {
+				await holding.promise;
+				for (const [content, tag] of [
+					["target card", "card-1"],
+					["other card", "card-2"],
+					["untagged card", undefined],
+				] as const) {
+					await api.sendMessage(
+						{ customType: "bridge-card", content, display: true, tag },
+						{ deliverAs: "aside", triggerTurn: true },
+					);
+				}
+				const result = session.withdrawQueued(["card-1"], { forInterrupt: true });
+				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				release.resolve();
+				await reload;
+				await session.extensionRunner!.sends.drain();
+				do {
+					await session.waitForIdle();
+					await setImmediate();
+				} while (session.isStreaming);
+
+				expect(result).toEqual({
+					withdrawn: [{ tag: "card-1", queue: "aside", state: "admitting", companions: [] }],
+					taken: [],
+				});
+				const requests = mock.calls.map(call => JSON.stringify(call.context.messages));
+				expect(requests.filter(request => request.includes("target card"))).toEqual([]);
+				for (const text of ["other card", "untagged card"]) {
+					expect((requests.at(-1) ?? "").split(text)).toHaveLength(2);
+				}
+				const rows = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
+				expect(rows.map(row => [row.content, row.tag])).toEqual([
+					["other card", "card-2"],
+					["untagged card", undefined],
+				]);
+				expect(started.map(messageText)).not.toContain("target card");
+			} finally {
+				release.resolve();
+				await reload;
+			}
+		},
+	);
 });
 
 /** Sends RPC commands in response order, collecting bridge results alongside the client's frames. */

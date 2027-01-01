@@ -427,6 +427,27 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 }
 
 /**
+ * Whether what lies beside a subagent's transcript in `storage` (its output, its patches) is a local file: for a
+ * transcript that is a local file (no custom store), and for one a key-indexed store (SQL, Redis) holds, since such a
+ * store holds transcripts alone and the task runner writes the rest beside the transcript's key on disk. Any other
+ * store keeps its own, and a local file at the path of one of its transcripts belongs to another transcript.
+ */
+function hasLocalSidecars(storage: SessionStorage | undefined): boolean {
+	return storage === undefined || storage.isLoaded !== undefined;
+}
+
+/** The entries of the local directory `dir`, for the files beside a transcript a store holds; none where it is absent. */
+async function localDirEntries(dir: string): Promise<readonly fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
+}
+
+/**
  * Read only the small session prefix needed by the Hub. A subagent's first
  * `session_init` is written before its conversation, so this never walks a
  * multi-megabyte historical transcript just to populate one roster row.
@@ -454,9 +475,9 @@ async function readPersistedAgentMetadata(
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
 	const patchPath = `${artifactBase}.patch`;
-	const artifactFiles = storage
-		? [false, false]
-		: Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
+	const artifactFiles = hasLocalSidecars(storage)
+		? Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()])
+		: [false, false];
 	let createdAt: number | undefined;
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
@@ -893,6 +914,14 @@ async function registerPersistedSubagentsFromDir(
 	for (const entry of entries) {
 		if (typeof entry !== "string" && entry.isDirectory()) childDirectories.add(entry.name);
 	}
+	// The files beside the transcripts: a store lists transcripts alone, so a key-indexed one's are read from disk.
+	let localEntries: Promise<readonly fs.Dirent[]> | undefined;
+	const sidecarEntries = async (): Promise<readonly fs.Dirent[]> => {
+		if (!storage) return entries as readonly fs.Dirent[];
+		if (!hasLocalSidecars(storage)) return [];
+		localEntries ??= localDirEntries(dir);
+		return await localEntries;
+	};
 	const resolvedDir = storage ? path.resolve(dir) : dir;
 	const ownerId = parentId ?? MAIN_AGENT_ID;
 	const agentIdFor = scoped ? scopedPersistedAgentId : rosterPersistedAgentId;
@@ -1031,12 +1060,8 @@ async function registerPersistedSubagentsFromDir(
 		} else {
 			const expected = existing ?? null;
 			const [metadata, rootId] = await Promise.all([
-				retryRacedRead(() =>
-					readPersistedAgentMetadata(
-						sessionFile,
-						storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
-						storage,
-					),
+				retryRacedRead(async () =>
+					readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
 				),
 				rootSessionId(),
 			]);

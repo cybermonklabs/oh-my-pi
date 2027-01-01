@@ -349,7 +349,7 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 		}
 	}
 	return {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		messages: convertMessages(model, context),
 		...(tools ? { tools } : {}),
 		...(think !== undefined ? { think } : {}),
@@ -618,6 +618,7 @@ const streamOllamaOnce = (
 					},
 					body: JSON.stringify(body),
 					signal: watchdog.signal,
+					maxAttempts: options.maxHttpAttempts,
 					defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 					shouldRetryResponse: shouldRetryOllamaResponse,
 					fetch: options.fetch,

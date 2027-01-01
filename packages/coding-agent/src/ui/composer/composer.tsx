@@ -587,6 +587,11 @@ export class Composer {
 	readonly #border = signal<string | undefined>(undefined);
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
+	/** The draft text of an Enter the start held ({@link setDisableSubmit} `holdEnter`); sent by {@link sendHeldEnter}. */
+	readonly #heldEnter = signal<string | undefined>(undefined);
+	#holdEnter = false;
+	/** The person typed or pasted into this draft; a draft only code set (a restored one) is never held. */
+	#typed = false;
 	readonly #caret: Signal<"drawn" | "terminal">;
 	readonly #caretFocus = signal<UiNode | undefined>(undefined);
 	readonly #slots = signal<ComposerSlots>({});
@@ -685,6 +690,7 @@ export class Composer {
 		links?: readonly (string | undefined)[],
 	): void {
 		this.#recalledState = false;
+		this.#typed = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
@@ -1366,9 +1372,10 @@ export class Composer {
 		return { document, cursor };
 	}
 
-	/** Insert `text` literally at the caret (no paste collapse). */
-	insertText(text: string): void {
+	/** Insert `text` literally at the caret (no paste collapse); `typed` when the person put it there (a paste). */
+	insertText(text: string, typed = false): void {
 		this.#closeCompletion();
+		if (typed) this.#typed = true;
 		this.#insert(text);
 	}
 
@@ -1512,7 +1519,8 @@ export class Composer {
 		} else if (this.#historyIndex === -1 && !older) return;
 		const from = this.#historyIndex;
 		const to = older ? Math.min(from + count, this.#entries.length - 1) : Math.max(from - count, -1);
-		if (to === from) return;
+		// At a full history's limit, the entry shown may have left the list: k has nothing older to go to.
+		if (older ? to <= from : to === from) return;
 		this.#recall(to, older ? "up" : "down");
 		if (to === -1) this.#vimBrowse = null;
 		else {
@@ -1811,6 +1819,8 @@ export class Composer {
 	 */
 	#onPaste(paste: PasteEvent): boolean {
 		this.#jump = undefined;
+		this.#heldEnter.set(undefined);
+		this.#typed = true;
 		for (const handler of this.#pasteHandlers) if (handler(paste, this)) return true;
 		const text = paste.text.replace(/\r\n?/g, "\n");
 		if (!collapsesPaste(text)) return false;
@@ -1834,9 +1844,15 @@ export class Composer {
 
 	/**
 	 * Remember a prompt for Up/Down recall (and in the history store). The text of the last
-	 * submission the app received recalls as that draft, chips and attachments included.
+	 * submission the app received recalls as that draft, chips and attachments included; other
+	 * rich text recalls with the `images` (and their `links`) its chips stand for.
 	 */
-	addToHistory(text: string, richText?: RichText): void {
+	addToHistory(
+		text: string,
+		richText?: RichText,
+		images: readonly DraftImage[] = [],
+		links?: readonly (string | undefined)[],
+	): void {
 		const trimmed = text.trim();
 		const submitted = this.#submitted;
 		if (submitted && submitted.sent.trim() === trimmed) {
@@ -1849,8 +1865,7 @@ export class Composer {
 		if (richText !== undefined) {
 			const safe = richTextToPlainCopy(richText).trim();
 			if (safe) this.#persistHistory?.(safe);
-			const document = AtomDocument.fromRichText(richText, this.#symbols);
-			if (document.text.trim()) this.#remember({ text: document.text, state: { document, images: [], links: [] } });
+			this.keepInHistory(richText, images, links);
 			return;
 		}
 		if (!trimmed) return;
@@ -1859,8 +1874,29 @@ export class Composer {
 		this.#remember({ text });
 	}
 
+	/** Put `richText` and the `images` (and `links`) of its chips first in the input history, unsaved; false without text. */
+	keepInHistory(
+		richText: RichText,
+		images: readonly DraftImage[] = [],
+		links?: readonly (string | undefined)[],
+	): boolean {
+		const document = AtomDocument.fromRichText(richText, this.#symbols, images);
+		const state = { document, images: [...images], links: images.map((_, i) => links?.[i]) };
+		const kept = document.text.trim() !== "";
+		if (kept) this.#remember({ text: document.text, state });
+		return kept;
+	}
+
 	#remember(entry: HistoryEntry): void {
 		this.#entries.unshift(entry);
+		// Up and Down, or Vim's k and j, when they are browsing, stay on the entry they show, with its edits.
+		// An entry the limit pushed out stays one past the oldest, however many more arrive.
+		if (this.#historyIndex > -1) this.#historyIndex = Math.min(this.#historyIndex + 1, HISTORY_LIMIT);
+		if (this.#vimBrowse) this.#vimBrowse.at = Math.min(this.#vimBrowse.at + 1, HISTORY_LIMIT);
+		const edits = [...this.#vimEdits];
+		this.#vimEdits.clear();
+		// An edit of the entry the limit pushes out goes with it.
+		for (const [at, state] of edits) if (at + 1 < HISTORY_LIMIT) this.#vimEdits.set(at + 1, state);
 		if (this.#entries.length > HISTORY_LIMIT) this.#entries.pop();
 	}
 
@@ -2268,10 +2304,9 @@ export class Composer {
 				show(null);
 			}
 		} finally {
-			if (this.#completionRequest === controller) {
-				this.#completionRequest = undefined;
-				if (!this.#completion.peek()) this.#forceFiles = false;
-			}
+			// The request stays current after its final answer: a late step (the Models part's discovery retry)
+			// answers as one more partial until the next request or the closing aborts it.
+			if (this.#completionRequest === controller && !this.#completion.peek()) this.#forceFiles = false;
 		}
 	}
 
@@ -2514,6 +2549,7 @@ export class Composer {
 			this.#vim?.edited(before);
 			return true;
 		}
+		this.#typed = true;
 		// Backspace right after a scope with nothing typed drops the scope, not a character.
 		const open = this.#completion.peek();
 		if (
@@ -2594,6 +2630,10 @@ export class Composer {
 
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
+		// Any key but Enter (an edit, Escape, Ctrl+C) cancels a held Enter and leaves the draft.
+		if (this.#heldEnter.peek() !== undefined && !getKeybindings().matches(key, "tui.input.submit")) {
+			this.#heldEnter.set(undefined);
+		}
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
 		this.#holdTyped = undefined;
 		const hold = this.#spaceHold.peek();
@@ -2845,7 +2885,11 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit()) {
+			if (this.#holdEnter && this.#typed && this.#text().trim() !== "") this.#heldEnter.set(this.expandedText());
+			return;
+		}
+		this.#heldEnter.set(undefined);
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2984,8 +3028,26 @@ export class Composer {
 		this.#imeSafeCursor.set(enabled);
 	}
 
-	setDisableSubmit(disabled: boolean): void {
+	/** Gate submission. With `holdEnter`, an Enter on a typed draft waits for {@link sendHeldEnter} instead. */
+	setDisableSubmit(disabled: boolean, options?: { holdEnter?: boolean }): void {
 		this.#disableSubmit.set(disabled);
+		this.#holdEnter = disabled && options?.holdEnter === true;
+		if (disabled && !this.#holdEnter) this.#heldEnter.set(undefined);
+	}
+
+	/** Whether an Enter now waits for {@link sendHeldEnter}: the start's submit gate is closed. */
+	holdsEnter(): boolean {
+		return this.#holdEnter;
+	}
+
+	/** Send the Enter the start held, once, if the draft is unchanged since; `drop` forgets it. Returns whether it sent. */
+	sendHeldEnter(drop = false): boolean {
+		const held = this.#heldEnter.peek();
+		if (held === undefined || this.#disableSubmit.peek()) return false;
+		this.#heldEnter.set(undefined);
+		if (drop || this.expandedText() !== held) return false;
+		this.submit();
+		return true;
 	}
 
 	/** The app's status facts in the native composer. */
@@ -3169,7 +3231,7 @@ export class Composer {
 			...(this.#border() ? { border: this.#border() } : {}),
 			...(this.#borderFaint() ? { borderFaint: true } : {}),
 			...(this.#imeSafeCursor() && this.#caret() === "terminal" ? { imeSafeCursor: true } : {}),
-			...(this.#faint() ? { faint: true } : {}),
+			...(this.#faint() || this.#heldEnter() !== undefined ? { faint: true } : {}),
 		}));
 
 		const modeChip = (): JSXNode => {

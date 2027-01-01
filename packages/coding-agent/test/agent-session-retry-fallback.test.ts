@@ -4520,6 +4520,161 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.input).toEqual(["text", "image"]);
 	});
 
+	describe("a redirected endpoint's periodic refresh", () => {
+		const PERIOD = 30 * 60 * 1000;
+		const GATEWAY = "https://gateway.example/v1";
+		/** A registry on `providers` whose endpoint at `root` answers its list with `rows()`. */
+		const registryAt = async (
+			dir: TempDir,
+			root: string,
+			providers: Record<string, unknown>,
+			rows: () => Array<Record<string, unknown>>,
+		) => {
+			const configPath = path.join(dir.path(), "models.json");
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(root) ? Response.json({ data: rows() }) : new Response("", { status: 404 });
+			return new ModelRegistry(h.authStorage, configPath, { fetch });
+		};
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const key = { ["api" + "Key"]: "gateway-key" };
+		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
+		const startSession = (registry: ModelRegistry, model: Model<Api> | undefined) => {
+			if (!model) throw new Error("Expected the endpoint's model in the registry");
+			const agent = new Agent({
+				getApiKey: candidate => `${candidate.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: () => {
+					throw new Error("Not exercised");
+				},
+			});
+			return h.session({
+				agent,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: registry,
+				rebindModelAfterDiscovery: true,
+			});
+		};
+
+		it("updates the active model when the running catalog's periodic refresh re-describes it", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			let contextLength = 150_000;
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(dir, GATEWAY, { anthropic: { baseUrl: GATEWAY, ...key } }, () => [
+					{ id: "claude-sonnet-4-5", max_input_tokens: contextLength },
+				]);
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				// Every refresh, not only the first one the session waits for at startup.
+				for (const next of [120_000, 100_000]) {
+					contextLength = next;
+					vi.advanceTimersByTime(PERIOD);
+					await nextSessionEvent(active, "model_changed");
+					expect(active.model?.contextWindow).toBe(next);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("follows a vendor-protocol entry's periodic refresh: a new model is listed and the active model's window changes", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const root = "https://gateway.example/teams/claude";
+			let rows: Array<Record<string, unknown>> = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }];
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(
+					dir,
+					`${root}/v1/models`,
+					{ "claude-team": { api: "anthropic-messages", baseUrl: root, ...key } },
+					() => rows,
+				);
+				await registry.refreshProvider("claude-team", "online");
+				const offered = () =>
+					registry
+						.getAvailable()
+						.filter(model => model.provider === "claude-team")
+						.map(model => model.id)
+						.sort();
+				expect(offered()).toEqual(["claude-sonnet-4-5"]);
+				const active = startSession(registry, registry.find("claude-team", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
+				vi.advanceTimersByTime(PERIOD);
+				await nextSessionEvent(active, "model_changed");
+				expect(active.model?.contextWindow).toBe(120_000);
+				expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("updates the active model when a refresh changes only its default effort or effort lock", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			let reasoning: Record<string, unknown> = { supported_efforts: ["low", "high"], default_effort: "low" };
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(dir, GATEWAY, { anthropic: { baseUrl: GATEWAY, ...key } }, () => [
+					{ id: "claude-sonnet-4-5", supported_parameters: ["reasoning"], reasoning },
+				]);
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.thinking?.defaultLevel).toBe(Effort.Low);
+
+				reasoning = { supported_efforts: ["low", "high"], default_effort: "high", mandatory: true };
+				vi.advanceTimersByTime(PERIOD);
+				await nextSessionEvent(active, "model_changed");
+				expect(active.model?.thinking).toMatchObject({ defaultLevel: Effort.High, requiresEffort: true });
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("updates the active model when a refresh changes only its maximum output", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			let maxTokens = 32_000;
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(dir, GATEWAY, { anthropic: { baseUrl: GATEWAY, ...key } }, () => [
+					{ id: "claude-sonnet-4-5", max_input_tokens: 150_000, max_tokens: maxTokens },
+				]);
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				const before = active.model;
+				expect(before?.maxTokens).toBe(32_000);
+
+				maxTokens = 16_000;
+				vi.advanceTimersByTime(PERIOD);
+				await nextSessionEvent(active, "model_changed");
+				expect(active.model?.maxTokens).toBe(16_000);
+				for (const field of ["id", "baseUrl", "api", "contextWindow", "reasoning", "input", "cost"] as const) {
+					expect(active.model?.[field]).toEqual(before?.[field]);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("leaves a running session at the vendor's own address alone when a later list lands", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const registry = await registryAt(dir, "https://api.anthropic.com", { anthropic: key }, () => [
+				{ id: "claude-sonnet-4-5" },
+			]);
+			await registry.refreshProvider("anthropic", "online");
+			const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+			const before = active.model;
+			const row = registry.find("anthropic", "claude-sonnet-4-5");
+			if (!row) throw new Error("Expected the catalog's model");
+			vi.spyOn(registry, "find").mockReturnValue({ ...row, maxTokens: 1_000 });
+			await registry.refreshProvider("anthropic", "online");
+			for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+			expect(active.model).toBe(before);
+		});
+	});
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({

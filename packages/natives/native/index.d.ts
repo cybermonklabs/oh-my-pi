@@ -368,7 +368,11 @@ export declare class EditSession {
   /**
    * Stage and apply the finished edit through `writer`. Never rejects for
    * engine failures: those come back as `isError` outcomes carrying the
-   * model-facing message.
+   * model-facing message. Once `request.signal` fires, no further write is
+   * handed to `writer`, and a call stopped that way ends as `cancelled`,
+   * naming what the call's earlier writes changed. `apply` does not
+   * interrupt a write already handed over (see `EditApplyRequest.signal` for
+   * how it ends the call, and for what a writer must check itself).
    */
   apply(request: EditApplyRequest, writer: (error: Error | null, request: EditWriteRequest) => Promise<EditWriteResponse>): Promise<EditApplyOutcome>
   /** Stop the preview pump and release buffers. */
@@ -378,6 +382,11 @@ export declare class EditSession {
 /** Session-scoped snapshots, clipboard registers, and the no-op loop guard. */
 export declare class EditStore {
   constructor()
+  /**
+   * Bytes every live store made in this process retains, each as
+   * `retainedBytes` counts it, whatever thread made it.
+   */
+  static processRetainedBytes(): number
   /**
    * Record `text` (any line endings) as the current snapshot of
    * `absolutePath` and return its 4-hex tag.
@@ -389,6 +398,14 @@ export declare class EditStore {
    * only the tag is returned: no snapshot is retained.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
+  /**
+   * [`Self::record_snapshot_file`] that also returns the file as the read
+   * left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
+   * where the platform reports no file identity). Null when the file is
+   * unreadable or larger than 64 MiB, or the store is closed; past 4 MiB
+   * only the tag is recorded.
+   */
+  recordSnapshotFileWithStamp(absolutePath: string): RecordedFile | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
   recordSeenLines(absolutePath: string, tag: string, lines: Array<number>): void
   /**
@@ -410,6 +427,12 @@ export declare class EditStore {
   invalidate(absolutePath: string): void
   relocate(from: string, to: string): void
   clear(): void
+  /**
+   * Estimated bytes the store's snapshots retain, with the displayed lines
+   * recorded on them: the figure its byte ceiling bounds. The displayed-line
+   * ranges kept for evicted snapshots are outside it. Zero once closed.
+   */
+  retainedBytes(): number
   /** Empty the store and drop every later write: its owner released it. */
   close(): void
 }
@@ -458,19 +481,25 @@ export declare class FdStream {
  */
 export declare class FileLock {
   /** Try to acquire `path` without blocking. */
-  static tryAcquire(path: string): FileLock
+  static tryAcquire(path: string, options?: FileLockOptions | undefined | null): FileLock
   /**
    * Whether any handle, in any process including this one, holds `path`.
    *
    * Observes without taking the lock: an `F_OFD_GETLK` query plus a
    * `connect(2)` probe of the older abstract-socket name on Linux, an
    * `F_GETLK` query on other Unix platforms, a `\BaseNamedObjects` directory
-   * listing on Windows. A concurrent `tryAcquire()` never meets it.
+   * listing on Windows. A concurrent `tryAcquire()` never meets it. Pass the
+   * options the lease was taken with: with `removeOnRelease`, a Windows probe
+   * also looks for the folded name such a lease takes.
    */
-  static isHeld(path: string): boolean
+  static isHeld(path: string, options?: FileLockOptions | undefined | null): boolean
   /** Whether this handle owns the requested lock. */
   get acquired(): boolean
-  /** Release this handle's ownership without affecting a successor. */
+  /**
+   * Release this handle's ownership without affecting a successor. A
+   * `removeOnRelease` lock whose file could not be removed is released
+   * still, and then throws an error that names the file and the errno.
+   */
   release(): void
 }
 
@@ -575,10 +604,13 @@ export declare class IpcServer {
    * Bind and listen.
    *
    * Unix: creates the parent dir (0700) if missing; under an exclusive flock
-   * on `<path>.bind.lock`, rejects EADDRINUSE when a live server answers,
-   * otherwise replaces the stale socket file; the socket is chmod 0600 before
-   * `listen()`. Windows: first pipe instance (exists → EADDRINUSE), remote
-   * clients rejected, DACL granting only the current user.
+   * on `<path>.bind.lock`, which the bind tries once to remove before it
+   * resolves (a failed unlink leaves it; `ipcRemoveBindLock` removes it),
+   * rejects EADDRINUSE when a live server answers, otherwise replaces the
+   * stale socket file; the socket is chmod 0600 before `listen()`. Rejects
+   * EAGAIN, leaving the path as it is, when that file was renamed or removed
+   * during the bind. Windows: first pipe instance (exists → EADDRINUSE),
+   * remote clients rejected, DACL granting only the current user.
    * `onConnection` receives each accepted, peer-verified connection (not yet
    * started).
    */
@@ -757,6 +789,8 @@ export type MacosFrontApp = MacOSFrontApp
  */
 export declare class MessageCounter {
   constructor(options: MessageCounterOptions)
+  /** Bytes of UTF-16 text retained in this counter's fragment cache. */
+  get cachedTextBytes(): number
   /**
    * Tokens a request carrying `message` is charged for it.
    *
@@ -773,10 +807,13 @@ export declare class MessageCounter {
    * - `fileMention` (`@file`): each file's path, content and image.
    * - any other role, or content of the wrong shape: 0.
    *
+   * Set `cacheText` to false when the caller memoizes the message's estimate.
+   * It defaults to true for callers that count the message again.
+   *
    * Errors: a missing `plan` on an assistant message, or a throwing getter
    * or hook.
    */
-  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null): number
+  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null, cacheText?: boolean): number
 }
 
 /** A transactional, process-owned native OAuth callback receiver. */
@@ -872,7 +909,12 @@ export declare class PowerAssertion {
 
 /** Stable process reference. */
 export declare class Process {
-  /** Open a stable process reference from a PID. */
+  /**
+   * Open a stable process reference from a PID: `null` when the process is
+   * gone, or cannot be read to pin it (no descriptor left). Where
+   * `pidfd_open` is unavailable (`ENOSYS`, or `EPERM` from a seccomp or LSM
+   * filter), the process is pinned by its start time instead.
+   */
   static fromPid(pid: number): Process | null
   /** Open stable process references whose executable path matches exactly. */
   static fromPath(path: string): Array<Process>
@@ -880,6 +922,17 @@ export declare class Process {
   get pid(): number
   /** Parent process id for this process, when available. */
   get ppid(): number | null
+  /**
+   * The kernel's start mark of this process, read when it was pinned: on
+   * Linux the boot id and the start in clock ticks since that boot
+   * (`/proc/<pid>/stat` field 22); on macOS and Windows the start time the
+   * kernel recorded. A pid recorded with its mark names that process
+   * alone (one that reused the pid has another mark), whatever the wall
+   * clock did since. `null` when the boot id cannot be read (no descriptor
+   * left, a sandbox that hides it): no mark is known, which proves nothing
+   * about the process.
+   */
+  get startMark(): string | null
   /** Launch arguments for this process. */
   args(): Array<string>
   /**
@@ -909,6 +962,21 @@ export declare class Process {
    *
    * By default this waits 1000ms after polite termination before
    * hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
+   *
+   * The call can take longer than `graceful_ms` and `timeout_ms` together:
+   * before each signal it walks the process tree, and the hard signal also
+   * walks the tree of each process the polite signal reached that has left
+   * it; a walk can wait for processes to stop, up to about 5 s for each
+   * level of the tree, and on Linux with a grace period the polite signal's
+   * walk steps each process it stopped itself that blocks the signal, one
+   * after another, up to about 5 s of steps for each, then one more wait of
+   * up to about 5 s for it to stop (about 10 s in all). Each wait can also
+   * end past its bound by one check, plus its first check when that alone
+   * outlasts the bound, plus any delay of the scheduler. Resolves `false`
+   * when the hard wait's last look did not see the tree, and with `group`
+   * the process group, ended: a process still ran, or the group could not
+   * be read. `true` can come past the bound, when a look that ran late
+   * finds them ended.
    */
   terminate(options?: ProcessTerminateOptions | undefined | null): Promise<boolean>
   /**
@@ -1112,6 +1180,15 @@ export declare class Shell {
    * Returns `Ok(())` even when no commands are running.
    */
   abort(): Promise<void>
+  /**
+   * End this shell's session now, as collecting the last reference to the
+   * shell does: its background jobs end (processes are killed, in-engine
+   * work such as `while :; do :; done &` stops), and a later `run` starts
+   * a fresh session. The processes of jobs a run observed (`observeJobs`)
+   * stay with the host that observes them, as at a collection. Waits for a
+   * command in flight to finish first.
+   */
+  close(): Promise<void>
   /**
    * Count live background jobs (`&`/`nohup` children still running) on this
    * session. Completed jobs are reaped first. The host uses this to retain a
@@ -1362,6 +1439,15 @@ export declare class VcsGitRepo {
   worktreeRemove(path: string, force: boolean, signal?: unknown | undefined | null): Promise<boolean>
   /** Prune worktrees. */
   worktreePrune(signal?: unknown | undefined | null): Promise<undefined>
+  /**
+   * Remove the registration an interrupted worktree add of `path` left,
+   * and empty the tree it made, so `path` can be added again; returns a
+   * note for each removal. Refuses a registration of `path` it cannot
+   * prove abandoned, one whose HEAD moved or has a reflog or that holds
+   * refs of its own, or one whose tree holds a repository (a `.git` entry
+   * or a bare repository its commit does not track) or a mount point.
+   */
+  worktreeReclaimAbandoned(path: string, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Recent subjects. */
   logSubjects(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Recent one-line commits. */
@@ -1544,31 +1630,71 @@ export declare class VcsRepo {
 }
 
 /**
- * Install the bounded Tokio runtime napi-rs adopts for async exports and the
- * bounded Rayon global pool used by native parallel iterators.
+ * Take the records queued now and close the log: the process's last flush.
+ *
+ * The drain the threadsafe function asks for runs on an event loop turn that
+ * an exiting process never reaches, so every record logged from now on is
+ * written to stderr at once, as a line that says it was logged after the log
+ * closed.
+ */
+export declare function __ompCloseNativeLog(): Array<NativeLogRecord>
+
+/**
+ * Give stderr the exit's bounded time to take the lines the addon holds.
+ *
+ * The process exits: wait at most [`EXIT_WAIT`] in all (one deadline shared
+ * by every exit path) for stderr to take them. Returns what stderr did not
+ * take whole since the process started, as this call or an earlier exit path
+ * counted it: the figure never falls, so a line lost after an earlier counted
+ * line drained still adds to it. For omp's logger, after its last flush.
+ */
+export declare function __ompFinishNativeLogStderr(): NativeLogStderrLoss
+
+/**
+ * Install the bounded Rayon global pool used by native parallel iterators,
+ * and on Windows the bounded Tokio runtime napi-rs adopts for async exports.
  *
  * The JS loader calls this exactly once, synchronously, right *after* `dlopen`
- * returns and *before* any async native or parallel iterator runs — never from
- * `#[module_init]`. Building a multi-thread runtime eagerly spawns worker
- * threads, and doing that during module init (while the dynamic-loader lock is
- * held) deadlocks on some hosts: a fresh worker blocks acquiring the loader
- * lock that the init thread still owns. napi-rs only materializes its runtime
- * on the first async call (`RT` is a `LazyLock`) and
- * `create_custom_tokio_runtime` merely records the runtime in a `OnceLock`, so
- * installing it post-load is still honored.
+ * returns and *before* any parallel iterator runs — never from
+ * `#[module_init]`. Building a pool eagerly spawns worker threads, and doing
+ * that during module init (while the dynamic-loader lock is held) deadlocks
+ * on some hosts: a fresh worker blocks acquiring the loader lock that the init
+ * thread still owns.
  *
  * Without the Tokio override napi builds its own default (one worker per CPU,
- * spawned eagerly), which aborts the process (`os error 1455`) on a
- * memory-constrained Windows host before any JS error can surface;
- * [`create_windows_napi_tokio_runtime`] pre-flights the spawn instead. Rayon
- * has the same one-thread-per-core lazy default, so [`configure_rayon_pool`]
+ * spawned eagerly). On a memory-constrained Windows host that aborts the
+ * process (`os error 1455`) before any JS error can surface, so
+ * [`create_windows_napi_tokio_runtime`] pre-flights the spawn. Rayon has the
+ * same one-thread-per-core lazy default. On Windows [`configure_rayon_pool`]
  * installs a probed global pool before `count_tokens` or vendored `sort` can
- * trigger it across a N-API nounwind boundary. If no worker thread is
- * spawnable, patched Rayon callsites stay sequential rather than registering a
- * current-thread-only global pool that cannot steal work from later native
- * calls. Idempotent.
+ * trigger it across a N-API nounwind boundary; if no worker thread is
+ * spawnable, patched Rayon callsites stay sequential rather than registering
+ * a current-thread-only global pool that cannot steal work from later native
+ * calls. Elsewhere a capped pool is installed the same way. Idempotent.
  */
 export declare function __ompInstallTokioRuntime(): void
+
+/**
+ * Write the records still queued to stderr when no logger is registered to
+ * take them: the process, or the worker thread that loaded the addon, exits.
+ *
+ * The addon's JS loader calls this on the `exit` event. With a logger
+ * registered it does nothing: the logger's own exit flush takes the queue and
+ * calls [`finish_native_log_stderr`]. When `main_thread` is set the process
+ * exits, so no drain runs again: records logged from then on go to stderr at
+ * once, stderr gets a bounded time to take the lines it holds, and the result
+ * says what stderr never took whole (all zero otherwise).
+ */
+export declare function __ompNativeLogAtExit(mainThread: boolean): NativeLogStderrLoss
+
+/**
+ * Write `line` and a newline to stderr without waiting for stderr.
+ *
+ * The line joins the addon's bounded stderr queue, whose writer thread waits
+ * for stderr instead. For omp's logger, whose stderr lines must not hold the
+ * JavaScript thread on a full stderr pipe.
+ */
+export declare function __ompNativeLogWriteStderr(line: string): void
 
 /**
  * Points the addon at the directory holding downloaded wasm grammars
@@ -1576,6 +1702,30 @@ export declare function __ompInstallTokioRuntime(): void
  * with `<natives dir>/grammars`; grammars then load lazily from it.
  */
 export declare function __ompSetGrammarDir(dir: string): void
+
+/**
+ * Deliver the `log` and `tracing` records of every crate in the addon to
+ * `callback`.
+ *
+ * The records arrive on the JavaScript thread, in batches. `level` is the
+ * most verbose level forwarded: `error`, `warn` or `info`. Records logged
+ * before this call (up to the queue's capacity) are delivered first. A later
+ * call replaces the callback.
+ *
+ * # Errors
+ * Returns an error for an unknown `level`, or when the threadsafe function
+ * cannot be created.
+ */
+export declare function __ompSetNativeLogSink(callback: (records: NativeLogRecord[]) => void, level: "error" | "warn" | "info"): void
+
+/**
+ * Take the records queued now, without waiting for a drain.
+ *
+ * For omp's logger when it flushes: a reader of the log file then finds the
+ * records logged before the flush. Drops come as count records in their
+ * place, as in a drain.
+ */
+export declare function __ompTakeNativeLogRecords(): Array<NativeLogRecord>
 
 /**
  * Release version stamped into this `.node` after linking.
@@ -2979,6 +3129,19 @@ export interface EditApplyOutcome {
 export interface EditApplyRequest {
   lspBatchId?: string
   lspFlush: boolean
+  /**
+   * Abort signal of the tool call. Once it fires, `apply` hands no further
+   * write to the host writer, and a call stopped that way ends as
+   * `cancelled`, naming what the call's earlier writes changed. `apply` does
+   * not interrupt a write the host has already begun, and the call ends as
+   * that write's result: if the host fails it, `write_failed` with the
+   * host's error, naming no earlier file; if it succeeds, it is named by the
+   * cancel at the next write, or, as the call's last write, the call
+   * succeeds. A write handed over just before the abort can still reach the
+   * writer after it: a writer that must start nothing after the abort checks
+   * its own signal first and returns `cancelled: true`.
+   */
+  signal?: unknown
 }
 
 /**
@@ -3151,6 +3314,11 @@ export interface EditWriteResponse {
   written: string
   /** `FileDiagnosticsResult` serialized by the host; opaque here. */
   diagnosticsJson?: string
+  /**
+   * The host did not begin this write because the call was cancelled, and
+   * touched nothing; `apply` then reports the call as cancelled.
+   */
+  cancelled?: boolean
 }
 
 /** Ellipsis strategy for [`truncate_to_width`]. */
@@ -3323,6 +3491,31 @@ export interface FileChangePrivacy {
   privatePaths: Array<string>
 }
 
+/**
+ * How a [`FileLock`] taken by `tryAcquire()` ends, and which lease
+ * `isHeld()` looks for. Without options a lock is the one older builds take.
+ */
+export interface FileLockOptions {
+  /**
+   * Remove the lock file as the lock is let go, while it is still held, so a
+   * released lock leaves no file (Unix; a Windows lock has no file). A
+   * release that cannot remove the file lets go of the lock still, leaves
+   * the file, which reads as not held, and then throws an error naming the
+   * file and the errno. A lock that ends with its process leaves its file,
+   * and the next holder removes it. Use it only for a path that no older
+   * build locks: an older build can keep a lock on the removed file while
+   * the next holder locks the new file at that path.
+   *
+   * Such a lock differs in two more ways. On Unix an attempt keeps its lock
+   * only while the path still names the file it locked, and otherwise opens
+   * the path again. On Windows it also takes the name of the path's
+   * canonical form folded to one case, so every spelling of one file names
+   * one lock. Every holder and every `isHeld()` probe of such a path passes
+   * this option.
+   */
+  removeOnRelease?: boolean
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -3414,6 +3607,14 @@ export interface GlobMatch {
   mtime?: number
   /** File size in bytes for regular files. */
   size?: number
+  /**
+   * `true` when the listing shows a symbolic link at `path`, reported as
+   * `Symlink` or, under a `File` or `Dir` filter, as its target (absent
+   * otherwise). Pass it as `readFileBeneath`'s `followSymlink` to read
+   * what the walk listed; the link is then followed wherever its chain
+   * points at read time.
+   */
+  symlink?: boolean
 }
 
 /** Input options for `glob`, including traversal, filtering, and cancellation. */
@@ -3509,6 +3710,11 @@ export interface GrepMatch {
   column?: number
   /** Per-file match count (count mode only). */
   matchCount?: number
+  /**
+   * The file the match was read from, as the search opened it:
+   * `dev:ino:size:mtimeNs:ctimeNs` ([`file_version_stamp`]).
+   */
+  stamp?: string
 }
 
 /** Options for searching files on disk. */
@@ -3822,6 +4028,27 @@ export interface IpcListenOptions {
   maxFrameBytes?: number
 }
 
+/**
+ * Remove a `<endpoint>.bind.lock` that a listener of a Unix `endpoint` left.
+ *
+ * Older builds kept that file after a bind; a listener now tries once to
+ * remove it before its bind resolves, and a failed unlink leaves it. This
+ * takes the steps a bind takes: lock the file, check that the path still
+ * names the locked file, and remove it while it holds the lock; it never
+ * makes the file, and never waits for its lock. A rename between that check
+ * and the unlink can still swap in another file, which is then removed: no
+ * call unlinks by inode. Resolves true when it removed the file and false
+ * when there was none; always false on Windows, which has no such file.
+ * Rejects with EBUSY, leaving the file, while another process holds its lock
+ * or when the path came to name another file while this held the lock; with
+ * the unlink's error when the file stays; like `IpcServer.listen` when the
+ * endpoint is in the shared relocation directory, by any spelling of its
+ * path, a bare name in it as the working directory included, and that is not
+ * a directory this user owns (EACCES), or when the file is a symbolic link
+ * (ELOOP) or cannot be opened.
+ */
+export declare function ipcRemoveBindLock(endpoint: string): Promise<boolean>
+
 /** Shared credential basename policy for host change tracking and jfind. */
 export declare function isCredentialFileName(name: string): boolean
 
@@ -4006,16 +4233,19 @@ export declare function listAudioDevices(): AudioDevices
  * Live processes (never the caller) whose environment sets `name` to a
  * value starting with `prefix`, each with that value.
  *
- * Reads the environment each process was exec'd with: only
- * the caller's user's processes are readable, others are skipped. macOS
- * also withholds the environment of Apple platform binaries (`/bin/sh`,
- * `/bin/sleep`, …) even from the same user, so those never match there.
- * Empty on platforms without a readable process environment (Windows).
+ * Reads the environment each process was exec'd with: only the caller's
+ * user's processes are readable (every process for root), others are
+ * skipped. macOS also withholds the environment of Apple platform binaries
+ * (`/bin/sh`, `/bin/sleep`, …) even from the same user, so those never match
+ * there. Empty on platforms without a readable process environment
+ * (Windows).
  *
- * The scan reads files of every process on the host, and on Linux a read can
- * wait on the kernel for a long time (on a host with thousands of workqueue
- * threads, for one). Prefer [`list_processes_with_env_prefix_async`] unless
- * the caller cannot wait: this one blocks the JS thread.
+ * On Linux the scan opens no file of a process whose environment it cannot
+ * read (another user's, or for root a kernel thread), and reads the rest of
+ * a record only for a match; it still walks every entry of `/proc`, tens of
+ * milliseconds on a host with thousands of kernel threads. macOS reads the
+ * whole process table. Prefer [`list_processes_with_env_prefix_async`]
+ * unless the caller cannot wait: this one blocks the JS thread.
  */
 export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
 
@@ -4556,6 +4786,41 @@ export declare function mmrRerankIndices(contents: Array<string>, scores: Float6
  */
 export declare function msysTmpAlias(path: string): string | null
 
+/** One record a Rust crate logged through `log` or `tracing`. */
+export interface NativeLogRecord {
+  /** `error`, `warn` or `info`. */
+  level: string
+  /** The logging crate's target, e.g. `fontdb`. */
+  target: string
+  /**
+   * The formatted message; a `tracing` event's other fields follow it as
+   * `name=value`.
+   */
+  message: string
+  /** When the record was logged, in milliseconds since the Unix epoch. */
+  timestampMs: number
+  /**
+   * Zero on every record but a count: how many records were logged at this
+   * point and dropped because the queue was full. A count record says so in
+   * its message.
+   */
+  dropped: number
+}
+
+/**
+ * What stderr never took whole of the lines the addon's stderr path was
+ * handed since the process started.
+ */
+export interface NativeLogStderrLoss {
+  /**
+   * Lines stderr did not take whole: still held when the exit stopped
+   * waiting, dropped from the full queue, or refused by a closed stderr.
+   */
+  lines: number
+  /** Those lines' bytes, newlines included. */
+  bytes: number
+}
+
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {
   /** Custom URL scheme to register. */
@@ -4891,17 +5156,20 @@ export interface PredictedWord {
 }
 
 /**
- * The record of each of `pids` that is alive (zombies and unknown pids
- * skipped), from one process-table scan. Empty on Windows.
+ * The record of each of `pids` that is alive, whichever user it runs as.
  *
- * Prefer [`process_info_async`] unless the caller cannot wait: the scan blocks
- * the JS thread.
+ * Zombies, unknown pids and threads that lead no thread group are skipped.
+ * Linux reads only those pids; macOS reads the whole process table. Empty
+ * on Windows.
+ *
+ * Prefer [`process_info_async`] unless the caller cannot wait: the reads
+ * block the JS thread.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
 
 /**
- * Same result as [`process_info`], but the scan runs on the native blocking
- * pool, so it never stalls the JavaScript event loop.
+ * Same result as [`process_info`], but the reads run on the native blocking
+ * pool, so they never stall the JavaScript event loop.
  */
 export declare function processInfoAsync(pids: Array<number>): Promise<Array<TaggedProcess>>
 
@@ -4938,10 +5206,18 @@ export interface ProcessTerminateOptions {
   /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
-   * graceful phase and hard-kill immediately.
+   * graceful phase and hard-kill immediately. The wait keeps this bound by
+   * the clock, and can end past it by one check (in group mode, a scan of
+   * the process table), plus its first check when that alone outlasts the
+   * bound, plus any delay of the scheduler.
    */
   gracefulMs?: number
-  /** Milliseconds to wait after hard-kill for the process tree to exit. */
+  /**
+   * Milliseconds to wait after hard-kill for the process tree to exit. The
+   * wait keeps this bound by the clock, and can end past it by one check
+   * (in group mode, a scan of the process table), plus its first check when
+   * that alone outlasts the bound, plus any delay of the scheduler.
+   */
   timeoutMs?: number
   /** Abort signal for cancelling termination while waiting. */
   signal?: unknown
@@ -4973,6 +5249,12 @@ export interface PtyArgvStartOptions {
   cols?: number
   /** PTY row count. */
   rows?: number
+  /**
+   * Linux: give the executable the nice value of tool processes right after
+   * its exec, with what it started since (from a shell's rc files); this
+   * process's threads keep theirs. Ignored elsewhere.
+   */
+  toolNice?: boolean
 }
 
 /** Effective terminal dimensions shared by PTY sessions and screen emulators. */
@@ -5201,6 +5483,81 @@ export interface ReaderStep {
 }
 
 /**
+ * Read a file a `glob` listed, below the root the glob walked, without
+ * following a symlink the walk did not follow.
+ *
+ * Opens `root` by path as the walk opened it, then the file below that
+ * handle: no symlink on the way is followed (a directory swapped for a
+ * symlink since the listing is refused), and a symlink at the final name
+ * is followed only with `followSymlink`, then wherever its chain points at
+ * read time (not confined below `root`). One open serves the whole read:
+ * the size check against `maxBytes`, the binary probe, then the rest of the
+ * bytes, each byte read once. The read stops at the size the file had when
+ * it was opened (growth after the open is not read); a file that reports
+ * size 0, such as a pseudo file, is read to its end or to `maxBytes`,
+ * without the binary probe.
+ *
+ * # Errors
+ * Rejects when `root` is not a directory, `path` is not walk-relative, a
+ * symlink is refused (`ELOOP` or `ENOTDIR` on Unix,
+ * `ERROR_STOPPED_ON_SYMLINK` on Windows), the file is a directory or a
+ * special file, the file's size is one the allocator refuses (beyond the
+ * address space, or above memory where overcommit is limited) and no
+ * `maxBytes` skips it first (`out of memory`), or the open or a read fails.
+ */
+export declare function readFileBeneath(options: ReadFileBeneathOptions): Promise<ReadFileBeneathResult>
+
+/** Input options for `readFileBeneath`. */
+export interface ReadFileBeneathOptions {
+  /**
+   * Directory the file is below: the `path` a `glob` walked. It is
+   * resolved as the walk resolves it, so a symlink there is followed.
+   */
+  root: string
+  /**
+   * The file's walk-relative path below `root` (`GlobMatch.path`):
+   * `/`-separated, no part empty, `.`, or `..`.
+   */
+  path: string
+  /**
+   * Follow a symlink at the final name, as the walk listed it (pass
+   * `GlobMatch.symlink`): the link, and any link its target names, is
+   * followed wherever it points when the file is opened, inside `root` or
+   * out of it. A symlink on the way to the final name is always refused;
+   * without this, one at the final name is refused too.
+   */
+  followSymlink?: boolean
+  /**
+   * Leave a file larger than this many bytes unread (`skip: "large"`); a
+   * file that reports size 0, such as a pseudo file, is read up to this
+   * many bytes instead. 0 or absent: no limit.
+   */
+  maxBytes?: number
+  /**
+   * Leave a file unread (`skip: "binary"`) when a NUL byte is in its
+   * first this many bytes; a file that reports size 0 is not probed. 0 or
+   * absent: no probe.
+   */
+  binaryProbeBytes?: number
+  /**
+   * Read only the file's first this many bytes (the probe looks no
+   * further); a file larger than `maxBytes` is still left unread. 0 or
+   * absent: the whole file.
+   */
+  prefixBytes?: number
+}
+
+/** Result of `readFileBeneath`. */
+export interface ReadFileBeneathResult {
+  /** Size of the opened file in bytes. */
+  size: number
+  /** Why the file was left unread; absent when `content` holds it. */
+  skip?: ReadSkip
+  /** The file's bytes; absent when `skip` is set. */
+  content?: Uint8Array
+}
+
+/**
  * Read a clipboard picture as PNG by default. A missing picture resolves
  * empty; a failed transfer or undecodable bitmap rejects the promise.
  */
@@ -5212,11 +5569,77 @@ export declare function readImageFromClipboard(options?: ClipboardImageOptions |
  */
 export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
 
+/** Why `readFileBeneath` left a file unread. */
+export declare enum ReadSkip {
+  /** The file is larger than `maxBytes`. */
+  Large = 'large',
+  /** The first `binaryProbeBytes` bytes hold a NUL byte. */
+  Binary = 'binary',
+}
+
 /** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
 
 /** waitpid for a direct child (also one inherited across execReplace). */
 export declare function reapChild(pid: number): Promise<RawExit>
+
+/** A file snapshot recorded from disk, and the file as its read left it. */
+export interface RecordedFile {
+  /** 4-hex tag of the recorded text. */
+  tag: string
+  /**
+   * `dev:ino:size:mtimeNs:ctimeNs` after the read; null where the platform
+   * reports no file identity.
+   */
+  stamp?: string
+}
+
+/**
+ * Move `source` to `destination` in one rename that never replaces an
+ * existing entry.
+ *
+ * Resolves `moved` when `source` now lives at `destination`, and `occupied`
+ * when anything already occupied `destination`: a file, a directory (empty or
+ * not) or a symlink (dangling or not). Resolves `unsupported`, naming the
+ * filesystem, when Linux answers `ENOSYS` (kernel before 3.15) or `EINVAL`
+ * (a filesystem without `RENAME_NOREPLACE`; the observed 9p mount answers so
+ * for free and occupied names alike). `EINVAL` also refuses a directory moved
+ * into its own subtree, which an ordinary rename refuses the same way.
+ * `source` is then left where it was. Every other failure rejects with the
+ * operating system's error, including a move to another filesystem and a
+ * permission failure; it never copies and never falls back to a replacing
+ * rename.
+ *
+ * Linux uses `renameat2` with `RENAME_NOREPLACE` (kernel 3.15 or later),
+ * macOS `renamex_np` with `RENAME_EXCL`, and Windows `MoveFileExW` without
+ * `MOVEFILE_REPLACE_EXISTING` or `MOVEFILE_COPY_ALLOWED`. Other operating
+ * systems reject as unsupported. Runs on the libuv thread pool.
+ */
+export declare function renameNoReplace(source: string, destination: string): Promise<RenameNoReplaceResult>
+
+/** What `renameNoReplace` did. */
+export declare enum RenameNoReplaceOutcome {
+  /** `source` now lives at `destination`. */
+  Moved = 'moved',
+  /** Something already occupied `destination`; nothing moved. */
+  Occupied = 'occupied',
+  /**
+   * Linux answered `ENOSYS` or `EINVAL`: this kernel or filesystem cannot
+   * refuse an occupied name in a rename. Nothing moved.
+   */
+  Unsupported = 'unsupported',
+}
+
+/** What `renameNoReplace` resolves to. */
+export interface RenameNoReplaceResult {
+  outcome: RenameNoReplaceOutcome
+  /**
+   * For `unsupported` only: the type of the filesystem holding
+   * `destination`'s directory, from the mount table or else as its `statfs`
+   * magic number, when it can be read.
+   */
+  filesystem?: string
+}
 
 /** Render HTML as Markdown or plain text on a worker thread. */
 export declare function renderHtml(html: string, options?: RenderHtmlOptions | undefined | null): Promise<string>
@@ -5318,10 +5741,15 @@ export declare function restoreConsoleInputMode(mode: number): boolean
  * `argv[0]` naming it (`zsh`, `bash` or `sh` pick the dialect), as a real
  * shell gets it. Synchronous: blocks the calling thread until the shell
  * exits and returns the status the process should exit with (0–255; 101
- * after a panic). The shell uses the process's own stdin, stdout, stderr,
- * terminal and inherited descriptors (duplicated, never taken over); the
- * job-control and termination signals the runtime handles are reset to
- * their defaults for the run and restored after it.
+ * after a panic). A shell that died of a signal (an `INT` it acts on,
+ * `kill -TERM $$`) does not return: the process dies of the same signal,
+ * as the real shell's does, once the runtime has its dispositions back.
+ * Only this entry ends its process so: the in-process shell (`Shell`,
+ * `executeShell`) ends the run with 128 + the signal's number. The shell
+ * uses the process's own stdin, stdout, stderr, terminal and inherited
+ * descriptors (duplicated, never taken over); the job-control and
+ * termination signals the runtime handles are reset to their defaults for
+ * the run and restored after it.
  */
 export declare function runShellMain(argv: Array<string>): number
 
@@ -5958,10 +6386,11 @@ export interface ShellRunResult {
    */
   errexit: boolean
   /**
-   * The output callback stopped receiving output before the command's
-   * output ended: a forward stalled past the per-chunk deadline or the
-   * callback failed, and later output was discarded so the child could not
-   * wedge. The exit status is still the command's own.
+   * Output may be missing: a reader failed with an I/O error, a sink
+   * disconnected, a reader was cancelled before EOF without draining,
+   * a reader exceeded its shutdown deadline, a forward stalled past the
+   * per-chunk deadline, or the callback failed. The exit status is still
+   * the command's own.
    *
    * With `runStreams`, also set when a stream was cut off before its end:
    * by a read error, a cancel or timeout, or because a background job still
@@ -5973,6 +6402,13 @@ export interface ShellRunResult {
    * otherwise.
    */
   jobs: Array<ShellJobInfo>
+  /**
+   * True when output the command wrote was dropped: the command ended
+   * within its timeout, but past the timeout the output consumer took
+   * nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
+   * The exit code is still the command's. Absent otherwise.
+   */
+  outputDropped?: boolean
 }
 
 /** The application's speech synthesizer, injected into a shell run. */
@@ -6904,12 +7340,20 @@ export interface VcsWorktreeAddOptions {
    * (target must be the source `HEAD`).
    */
   keepChanges?: boolean
+  /**
+   * Lock the new worktree with this reason, written as
+   * `git worktree add --lock --reason <reason>` writes it. Absent leaves
+   * it unlocked.
+   */
+  lock?: string
 }
 
 /** Worktree creation outcome. */
 export interface VcsWorktreeAddResult {
   clonedWith?: IsoBackendKind
   cloneError?: string
+  /** What the add did besides the checkout, for the caller to show. */
+  notes: Array<string>
 }
 
 /**

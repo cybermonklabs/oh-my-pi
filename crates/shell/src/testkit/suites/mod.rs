@@ -49,16 +49,39 @@ fn fixtures(sub: &str) -> PathBuf {
 	Path::new("crates/shell/src/testkit/fixtures").join(sub)
 }
 
+/// The C library's `strsignal` text for `sig`, which bash prints for a job
+/// a signal ended (`j_strsignal`): glibc's `Killed`, Darwin's `Killed: 9`.
+/// Copied out under a lock, as the next call may overwrite it (Darwin
+/// formats into a buffer). Windows has no `strsignal`.
+#[cfg(unix)]
+fn strsignal(sig: libc::c_int) -> String {
+	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	let _held = LOCK
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	// SAFETY: strsignal returns null or a NUL-terminated string, which the
+	// next call may overwrite: it is copied out under the lock.
+	let text = unsafe { libc::strsignal(sig) };
+	assert!(!text.is_null(), "strsignal({sig}) returned null");
+	// SAFETY: a NUL-terminated string, read before the lock is released.
+	unsafe { std::ffi::CStr::from_ptr(text) }
+		.to_string_lossy()
+		.into_owned()
+}
+
 mod bang_pid;
 mod cancel_latency;
 mod cancel_traps;
 mod control;
 mod coproc_jobs;
+mod empty_name;
 mod errexit;
 mod events;
 mod executor;
+mod exits_taken_in;
 mod expand;
 mod getopts;
+mod glob_replay;
 mod host_hooks;
 mod input_limit;
 mod interactive_builtins;
@@ -69,7 +92,9 @@ mod mem_fds;
 mod modes;
 mod nested_shell;
 mod orphan_jobs;
+mod pid_signal_subshell;
 mod procsub;
+mod prompt_status;
 mod read_timeout;
 mod restore_fidelity;
 mod skeleton;
@@ -80,8 +105,10 @@ mod tool_profile;
 mod trace;
 mod trap;
 mod vars;
+mod vpid_ceiling;
 mod windows_platform;
 mod zsh_builtins;
+mod zsh_commands_replay;
 mod zsh_compctl;
 mod zsh_cond;
 mod zsh_history;

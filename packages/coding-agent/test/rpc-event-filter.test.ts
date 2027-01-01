@@ -36,6 +36,9 @@ describe("set_event_filter over RPC", () => {
 			join(home, ".omp/agent/models.yml"),
 			`providers:\n  anthropic:\n    baseUrl: http://127.0.0.1:${server.port}\n    apiKey: test-dummy-key\n`,
 		);
+		// The mesh is not under test: joining it would start the per-user daemon, which outlives a quit by
+		// 3 to 18 s, past the file's end.
+		await Bun.write(join(home, ".omp/agent/config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 		const flags = "--mode rpc --no-ui --no-extensions --no-skills --no-rules --provider anthropic --model";
 		const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...flags.split(" "), model], {
 			cwd: home,

@@ -43,7 +43,7 @@ pub use session::{
 	ApplyOutcome, ApplyRequest, EditWriter, FileOutcome, PreviewBatch, Session, WriteRequest,
 	WriteResponse,
 };
-pub use store::EditStore;
+pub use store::{EditStore, WeakEditStore};
 pub use stream_json::{ArgSnapshot, ArgStream, EditEntry};
 
 /// Prompt text for a mode (the tool description).

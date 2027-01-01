@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { dlopen, FFIType } from "bun:ffi";
 import * as crypto from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
@@ -125,6 +126,20 @@ function auxEndpoint(dir: string, label: string): string {
 
 /** A real PID whose process has already exited. */
 const freshDeadPid = () => Bun.spawnSync([process.execPath, "-e", ""]).pid;
+
+/** flock(2) from the C library, so a case can hold a bind lock the way a binder does. */
+function libcFlock(): (fd: number, operation: number) => number {
+	for (const name of ["libc.so.6", "libc.so", "/usr/lib/libSystem.B.dylib"]) {
+		try {
+			const libc = dlopen(name, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+			return (fd, operation) => libc.symbols.flock(fd, operation);
+		} catch {
+			// Not this platform's C library; try the next name.
+		}
+	}
+	throw new Error("no C library with flock(2) could be opened");
+}
+const LOCK_EX = 2;
 
 const realConnect = IpcConnection.connect.bind(IpcConnection);
 
@@ -520,6 +535,114 @@ describe("collab registry", () => {
 			await expect(fs.stat(pub.endpoint)).rejects.toMatchObject({ code: "ENOENT" });
 			await expect(fs.stat(`${pub.endpoint}.bind.lock`)).rejects.toMatchObject({ code: "ENOENT" });
 			expect(await listCollabHosts({ dir })).toEqual([]);
+		},
+	);
+
+	// A listener of an older build kept `<socket>.bind.lock` after its bind. When the host dies, the listing that
+	// prunes its entry is the last chance to remove that file: endpoint names are not reused.
+	describe.skipIf(process.platform === "win32")(
+		"pruning a dead entry removes the bind lock an older build left",
+		() => {
+			/**
+			 * A dead host's metadata, named as a publication names it, its stale socket (bound by a process that exited
+			 * without removing it), and the lock file an older build left.
+			 */
+			async function deadHostWithLock(
+				dir: string,
+				pid: number,
+			): Promise<{ meta: string; lock: string; socket: string }> {
+				const entryId = hex(8);
+				const endpoint = ipcEndpoint(dir, entryId);
+				await writeMetadata(dir, `${entryId}.json`, { pid, endpoint });
+				// The listener makes the socket's directory; a relocated endpoint's may not exist yet.
+				await fs.mkdir(path.dirname(endpoint), { recursive: true, mode: 0o700 });
+				cleanupDirs.push(endpoint);
+				// bind(2) makes the socket file, and nothing removes it when the process exits.
+				const bound = Bun.spawnSync([
+					"python3",
+					"-c",
+					"import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])",
+					endpoint,
+				]);
+				expect({ exit: bound.exitCode, stderr: bound.stderr.toString() }).toEqual({ exit: 0, stderr: "" });
+				expect(nodeFs.lstatSync(endpoint).isSocket()).toBe(true);
+				const lock = `${endpoint}.bind.lock`;
+				await fs.writeFile(lock, "", { mode: 0o600 });
+				cleanupDirs.push(lock);
+				return { meta: path.join(dir, `${entryId}.json`), lock, socket: endpoint };
+			}
+
+			/** Which of the entry's three files are still there. */
+			const present = (files: { meta: string; lock: string; socket: string }) => ({
+				meta: nodeFs.existsSync(files.meta),
+				lock: nodeFs.lstatSync(files.lock, { throwIfNoEntry: false }) !== undefined,
+				socket: nodeFs.lstatSync(files.socket, { throwIfNoEntry: false }) !== undefined,
+			});
+
+			it("beside the endpoint, when the host's process is gone", async () => {
+				const dir = await tempDir();
+				const files = await deadHostWithLock(dir, freshDeadPid());
+				expect(files.lock.startsWith(dir + path.sep)).toBe(true);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect(present(files)).toEqual({ meta: false, lock: false, socket: false });
+			});
+
+			it("in /tmp/omp-<euid>, when the endpoint was relocated there", async () => {
+				const dir = path.join(await tempDir(), "n".repeat(60), "m".repeat(60), "collab-hosts");
+				await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+				const files = await deadHostWithLock(dir, freshDeadPid());
+				expect(files.lock.startsWith(`/tmp/omp-${process.geteuid?.()}/`)).toBe(true);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect(present(files)).toEqual({ meta: false, lock: false, socket: false });
+			});
+
+			it("when the process lives on but its endpoint is dead", async () => {
+				const dir = await tempDir();
+				const files = await deadHostWithLock(dir, process.pid);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect(present(files)).toEqual({ meta: false, lock: false, socket: false });
+			});
+
+			it("but never follows or removes a symbolic link at the lock path, nor the socket beside it", async () => {
+				const dir = await tempDir();
+				const files = await deadHostWithLock(dir, freshDeadPid());
+				const target = path.join(await tempDir(), "bystander.lock");
+				await fs.writeFile(target, "kept");
+				await fs.rm(files.lock);
+				await fs.symlink(target, files.lock);
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect(present(files)).toEqual({ meta: false, lock: true, socket: true });
+				expect(nodeFs.lstatSync(files.lock).isSymbolicLink()).toBe(true);
+				expect(await fs.readFile(target, "utf8")).toBe("kept");
+			});
+
+			it("leaves the entry for a later listing while another holder has its lock locked, and does not wait", async () => {
+				const dir = await tempDir();
+				const files = await deadHostWithLock(dir, freshDeadPid());
+				// The lock a bind in progress holds: flock(2) on another open file description, which conflicts with the
+				// native lock as another process's would.
+				const held = nodeFs.openSync(files.lock, nodeFs.constants.O_RDWR);
+				let listed: Promise<unknown> | undefined;
+				try {
+					expect(libcFlock()(held, LOCK_EX)).toBe(0);
+					listed = listCollabHosts({ dir, timeoutMs: 30 });
+					// A bound, not a wait: the race ends as soon as the listing returns. A listing that waits for the lock
+					// (which this case keeps until it closes the descriptor below) is still waiting at the bound.
+					const state = await Promise.race([
+						listed.then(() => "returned"),
+						Bun.sleep(2_000).then(() => "still waiting for the lock"),
+					]);
+					expect(state).toBe("returned");
+					// The socket of a bind in progress stays too.
+					expect(present(files)).toEqual({ meta: true, lock: true, socket: true });
+				} finally {
+					nodeFs.closeSync(held);
+					if (listed) await listed;
+				}
+				// Released: the next listing prunes the entry.
+				expect(await listCollabHosts({ dir, timeoutMs: 250 })).toEqual([]);
+				expect(present(files)).toEqual({ meta: false, lock: false, socket: false });
+			});
 		},
 	);
 });

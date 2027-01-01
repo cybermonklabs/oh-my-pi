@@ -253,6 +253,21 @@ describe("Hindsight auto-retain triggers", () => {
 		expect(h.client.calls[1].transcript).toContain("question 3");
 	});
 
+	it("keeps the retain position a conversation reset set while an auto-retain was sent", async () => {
+		const h = makeHarness();
+		h.client.blocking = true;
+		h.addTurn();
+		h.emit(yieldedPause);
+		await settle();
+		expect(h.client.calls).toHaveLength(1);
+		h.state.resetConversationTracking();
+		h.client.blocking = false;
+		h.client.release();
+		await settle();
+		// The reset conversation is retained from its start, not after the old transcript's turn count.
+		expect(h.state.lastRetainedTurn).toBe(0);
+	});
+
 	it("serializes /memory enqueue behind an in-flight auto-retain and resends the full transcript", async () => {
 		const h = makeHarness();
 		h.client.blocking = true;

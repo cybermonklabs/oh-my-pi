@@ -122,12 +122,35 @@ export interface SlashCommandRuntime {
 	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
+	/** The host's live voice call; absent where the host runs none (ACP, print mode, subagents). */
+	live?: SlashCommandLiveHost;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
 export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };
+/** The host's live voice call as `/live status` reports it. */
+export type LiveCallStatus =
+	| { state: "off" }
+	| {
+			state: "starting" | "open";
+			/** The service that runs the call; unset until the start resolves it, and on a custom endpoint. */
+			provider?: string;
+			/** The voice asked for; unset for the service's own. */
+			voice?: string;
+			/** When the call was asked for. */
+			since: Date;
+			muted: boolean;
+	  };
+/** At most one live voice call at a time, on the host's microphone and speaker. */
+export interface SlashCommandLiveHost {
+	/** Starts a call and resolves once it records, or as `off` when a stop ended the start. Rejects with the reason it failed. */
+	open(): Promise<LiveCallStatus>;
+	/** Ends the call, connecting or open; resolves once it has ended. */
+	stop(): Promise<void>;
+	status(): LiveCallStatus;
+}
 
 /**
  * Host hooks shared by typed built-ins and extension `sendUserInput`. Request-scoped
@@ -146,6 +169,7 @@ export type SlashCommandHost = Pick<
 	| "notifyConfigChanged"
 	| "mcpManager"
 	| "reconnectMcpServer"
+	| "live"
 >;
 
 /**
@@ -192,7 +216,7 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 }
 
 /** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
-export type SlashCommandHostFeature = "plan" | "loop" | "goal";
+export type SlashCommandHostFeature = "plan" | "loop" | "goal" | "live";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

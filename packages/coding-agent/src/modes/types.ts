@@ -427,6 +427,7 @@ export interface RenderSessionContextOptions {
 }
 
 export interface RenderInitialMessagesOptions {
+	/** The start replay: one link of the event dispatch chain, so never awaited from inside it. */
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
@@ -442,6 +443,8 @@ export interface RenderInitialMessagesOptions {
 	 * replay. Both paths restore any current live reply.
 	 */
 	focus?: boolean;
+	/** Set by the start replay's rebuild for its own replay, which the view's events wait behind. */
+	inRebuild?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
@@ -661,11 +664,10 @@ export interface InteractiveModeContext {
 	 * `true` once `renderInitialMessages` has rendered the session transcript
 	 * into `shell.transcript` at least once.
 	 *
-	 * Extension chat-rebuilds (`ExtensionUiController.#applyCustomMessageDisplay`)
-	 * are gated on this: rebuilding before the initial render would plant a
-	 * session-derived component into the chat that `renderInitialMessages` then
-	 * both re-renders from session entries AND re-appends via
-	 * `preserveExistingChat`, duplicating the message (issue #1955).
+	 * An idle session's custom message is drawn from its event only once this is
+	 * `true`: drawn before, `renderInitialMessages` would both render it from its
+	 * session entry AND re-append it via `preserveExistingChat`, duplicating the
+	 * message (issue #1955).
 	 */
 	initialChatRendered: boolean;
 	isBashMode: boolean;
@@ -937,12 +939,18 @@ export interface InteractiveModeContext {
 	cancelPendingSubmission(): boolean;
 	/**
 	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
-	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
-	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
-	 * the turn already produced output or no user prompt started it; the caller then stops it the ordinary way.
+	 * hand its prompt back to the editor, as a cancelled submission would, when nothing else goes on
+	 * in the session; what arrives as the turn stops keeps it instead. `beforeAbort` runs first so the
+	 * caller can drain the queues the interrupt would otherwise drop. False when the turn already
+	 * produced output, no user prompt started it, or the session holds other work; the caller then
+	 * stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
-	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
+	/**
+	 * Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty
+	 * editor of the main view; otherwise say that it was not sent and where Up brings it back from the input history,
+	 * where one nobody typed goes for this session only.
+	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
 	finishPendingSubmission(input: SubmittedUserInput): void;
@@ -1015,6 +1023,8 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	/** Resolves once no replay is queued or building. */
+	replaysSettled(): Promise<void>;
 	/**
 	 * Before a focus change leaves the main session's shown view: take it (blocks, live tool maps,
 	 * controller anchors) for the next focus replay to park (see
@@ -1135,6 +1145,10 @@ export interface InteractiveModeContext {
 	showSessionSelector(source?: ForeignSessionSource): void;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
+	/** Delay cold-store warnings, and those of {@link showWarningAfterTransition}, until the session transition and its transcript replays finish. */
+	deferColdStoreWarnings?(): Disposable;
+	/** Show a warning once no session transition holds the view ({@link deferColdStoreWarnings}); at once when none does. */
+	showWarningAfterTransition?(message: string): void;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
 	handleSessionDeleteCommand(): Promise<void>;
 	showOAuthSelector(mode: "login" | "logout", providerId?: string): Promise<void>;

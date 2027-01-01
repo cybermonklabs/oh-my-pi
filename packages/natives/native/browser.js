@@ -209,6 +209,7 @@ export const heldFileKind = (...args) => callWasmExport("heldFileKind", args);
 export const highlightCode = (...args) => callWasmExport("highlightCode", args);
 export const installSqliteLockShim = (...args) => callWasmExport("installSqliteLockShim", args);
 export const ipcEndpoint = (...args) => callWasmExport("ipcEndpoint", args);
+export const ipcRemoveBindLock = (...args) => callWasmExport("ipcRemoveBindLock", args);
 export const isCredentialFileName = (...args) => callWasmExport("isCredentialFileName", args);
 export const isoBackend = (...args) => callWasmExport("isoBackend", args);
 export const isoDiff = (...args) => callWasmExport("isoDiff", args);
@@ -245,10 +246,12 @@ export const processInfo = (...args) => callWasmExport("processInfo", args);
 export const processInfoAsync = (...args) => callWasmExport("processInfoAsync", args);
 export const processOutputFiles = (...args) => callWasmExport("processOutputFiles", args);
 export const rasterizeSvg = (...args) => callWasmExport("rasterizeSvg", args);
+export const readFileBeneath = (...args) => callWasmExport("readFileBeneath", args);
 export const readImageFromClipboard = (...args) => callWasmExport("readImageFromClipboard", args);
 export const readMacFileUrlsFromClipboard = (...args) => callWasmExport("readMacFileUrlsFromClipboard", args);
 export const readTextFromClipboard = (...args) => callWasmExport("readTextFromClipboard", args);
 export const reapChild = (...args) => callWasmExport("reapChild", args);
+export const renameNoReplace = (...args) => callWasmExport("renameNoReplace", args);
 export const renderHtml = (...args) => callWasmExport("renderHtml", args);
 export const renderMermaidAscii = (...args) => callWasmExport("renderMermaidAscii", args);
 export const renderPdfPage = (...args) => callWasmExport("renderPdfPage", args);
@@ -386,6 +389,15 @@ export const MacOSAppearance = {
 export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
+};
+export const ReadSkip = {
+	Large: "large",
+	Binary: "binary",
+};
+export const RenameNoReplaceOutcome = {
+	Moved: "moved",
+	Occupied: "occupied",
+	Unsupported: "unsupported",
 };
 export const ShellAccess = {
 	Read: "read",

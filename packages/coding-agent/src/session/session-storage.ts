@@ -12,6 +12,7 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { ConcatSink } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
 import type { SessionBlobTier } from "./blob-store";
@@ -471,7 +472,9 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
  * write changed nothing and the claim stands. It is a temporary store refusal
  * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
  * its pending changes, and sends them again until {@link retryUntil}, each
- * time under a new lease check.
+ * time under a new lease check. A SQL directory delete that found a session
+ * under a new lease at each of its attempts refuses with it too, `message`
+ * saying so: `path` and `sessionId` name the last such session.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
@@ -480,9 +483,10 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
 	readonly retryUntil: number | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number) {
+	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, message?: string) {
 		super(
-			`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+			message ??
+				`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
@@ -951,6 +955,12 @@ export interface SessionStorage {
 	 */
 	refresh?(scope?: SessionStorageScope): Promise<void>;
 	/**
+	 * {@link refresh} of every path, reading again only what changed since this storage last read every path. The first
+	 * call, and every call on a backend that cannot tell what changed, reads every path. Key-indexed storage implements
+	 * it.
+	 */
+	refreshChanged?(): Promise<void>;
+	/**
 	 * {@link refresh} of only what `scope` names that the synchronous view has
 	 * not loaded yet: a caller that needs a path or directory loaded, and not
 	 * read again, before a synchronous call on it. File and memory backends
@@ -1031,6 +1041,12 @@ export interface SessionStorage {
 	 * not name a file an older build wrote. Only SQL storage implements it.
 	 */
 	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * The stored files whose title can hold each of `words`, folded runs of letters and digits ({@link WordQuery.tokens}),
+	 * and that title: every file the words match, and others, so the caller matches each title by its own rule. Only SQL
+	 * storage implements it.
+	 */
+	findTitles?(words: readonly string[]): Promise<Array<{ path: string; title: string }> | undefined>;
 	/**
 	 * {@link findPathsById} for the files whose header id starts with `prefix`,
 	 * read by a range of the id table's `session_id` index. That range holds
@@ -1279,7 +1295,7 @@ export interface SessionStorage {
 	 * starts a new session instead of resuming one a running process writes.
 	 * Optional for the same reason as `claimSession`.
 	 */
-	isSessionOwnedElsewhere?(sessionPath: string): boolean;
+	isSessionOwnedElsewhere?(sessionPath: string, sessionId?: string): boolean;
 	/**
 	 * Point this process's writer claim for `sessionId` at the file it appends
 	 * to now, after a move carried the journal to a new path. The claim is kept
@@ -1309,12 +1325,12 @@ export interface SessionStorage {
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
-	 * `writeTextSync` publish is still on the wire. Rejects with a failure of
-	 * such a publish not reported before: one to `path`, or one to another
-	 * path while no write has landed on the store since it (it may be the
-	 * store refusing every write); with `path` omitted, the first to any path.
-	 * Once a later write lands, another session's failed write is never
-	 * reported to `path`'s drain.
+	 * `writeTextSync` publish is still on the wire. A drain of `path` never
+	 * waits for a write to another path: every in-process session shares the
+	 * store, so one session's flush would otherwise wait for all of them.
+	 * Rejects with a failure of such a publish not reported before: one to
+	 * `path`; with `path` omitted, the first to any path. Another session's
+	 * failed write is never reported to `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
 	/**
@@ -1329,6 +1345,17 @@ export interface SessionStorage {
 	 * every failure of any session and logs the first.
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
+	/**
+	 * {@link drain} of `path` for the writes queued on it when this is called:
+	 * a write queued after the call is not waited for, and its failure stays
+	 * for the next drain of `path`. Rejects as `drain(path)` does. For a
+	 * session that waits for its own writes while it keeps writing (a flush):
+	 * `drain(path)` waits until nothing is queued on `path`, which such a
+	 * session can put off for as long as it writes. A close, move, switch or
+	 * claim release, which must not miss a later write, uses `drain(path)`.
+	 * A store whose writes are complete when the call returns omits it.
+	 */
+	drainQueued?(path: string): Promise<void>;
 	/**
 	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
 	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.
@@ -2518,6 +2545,8 @@ async function writeLinesToFile(target: string, lines: Iterable<SessionLine>): P
 /** Most bytes one positioned read of {@link readFileWindow} reads: one chunk of a file read with a limit. */
 const FILE_WINDOW_READ_BYTES = 1024 * 1024;
 
+export const SCAN_LINES_READ_BYTES = 64 * 1024;
+
 /**
  * At most `limit` bytes of the file at `path` from byte `fromByte` (its whole
  * part; a negative offset reads from byte 0), as chunks of at most
@@ -2807,13 +2836,27 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
-		const fileHandle = await fsp.open(path, "r");
+		const handle = await fsp.open(path, "r");
 		try {
-			for await (const line of fileHandle.readLines()) {
-				if (visit(line)) return;
+			const lines = new ConcatSink();
+			const rest = new TextDecoder("utf-8", { ignoreBOM: true });
+			let decoder = new TextDecoder();
+			const decode = (line: Uint8Array): string => {
+				const text = decoder.decode(line.at(-1) === 0x0d ? line.subarray(0, -1) : line);
+				decoder = rest;
+				return text;
+			};
+			for (let at = 0; ; at += SCAN_LINES_READ_BYTES) {
+				const bytes = await readFileRange(handle, at, at + SCAN_LINES_READ_BYTES);
+				for (const line of lines.appendAndFlushLines(bytes)) {
+					if (visit(decode(line))) return;
+				}
+				if (bytes.byteLength < SCAN_LINES_READ_BYTES) break;
 			}
+			const tail = lines.flush();
+			if (tail?.byteLength) visit(decode(tail));
 		} finally {
-			await fileHandle.close();
+			await handle.close();
 		}
 	}
 
@@ -3162,8 +3205,8 @@ export class FileSessionStorage implements SessionStorage {
 	 * passes over an owned session, and would go on in an older conversation without a word. The first write still
 	 * claims the session ({@link claimSession}) and moves this process to a sibling if another one holds its lock.
 	 */
-	isSessionOwnedElsewhere(sessionPath: string): boolean {
-		const sessionId = readSessionHeaderIdSync(sessionPath);
+	isSessionOwnedElsewhere(sessionPath: string, knownId?: string): boolean {
+		const sessionId = knownId ?? readSessionHeaderIdSync(sessionPath);
 		const profile = this.profile ?? getSessionsDir();
 		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
 		if (localLeaseHeld(profile, `session:${sessionId}`)) return false;

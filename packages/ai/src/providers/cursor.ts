@@ -1132,6 +1132,9 @@ function streamCursorWithWireMode(
 
 			// Before connecting: the RunSSE fallback for a failed connect does not push its own start.
 			if (!retryContext) stream.push({ type: "start", partial: output });
+			// Each run asks again: a retry or a fallback to another transport is a request of its own.
+			const held = options?.beforeDispatch?.();
+			if (held) await stream.trackLocalWork(held);
 			if (transportMode === "http2") {
 				const proxyUrl = getProxyForUrl(model.provider, new URL(baseUrl));
 				let client: http2.ClientHttp2Session;
@@ -1691,10 +1694,14 @@ function streamCursorWithWireMode(
 					: Bun.hash(toBinary(proto.ConversationStateStructureSchema, retryCheckpoint)).toString(36);
 			const repeatedCheckpoint = checkpointHash !== undefined && checkpointHash === retryContext?.checkpointHash;
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
+			const maxRetries =
+				hasFreshCheckpoint || options?.maxHttpAttempts === undefined
+					? CURSOR_MAX_STREAM_RETRIES
+					: options.maxHttpAttempts - 1;
 			const checkpointRetry =
 				(hasFreshCheckpoint || !sawProgressOrSideEffect) &&
 				!options?.signal?.aborted &&
-				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&
+				retryAttempt < maxRetries &&
 				noProgressResumes <= 2 &&
 				(AIError.isProviderRetryableError(error) ||
 					(error instanceof AIError.ProviderResponseError && error.kind === "incomplete-stream")) &&
@@ -1718,7 +1725,7 @@ function streamCursorWithWireMode(
 				logger.debug("cursor stream retrying", { attempt: retryAttempt + 1, checkpoint: checkpointHash, delayMs });
 				notifyProviderRetry(options, model, {
 					attempt: retryAttempt + 1,
-					maxAttempts: CURSOR_MAX_STREAM_RETRIES + 1,
+					maxAttempts: maxRetries + 1,
 					reason: error instanceof Error ? error.message : String(error),
 					delayMs,
 				});

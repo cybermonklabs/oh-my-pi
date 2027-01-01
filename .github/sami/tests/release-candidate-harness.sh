@@ -32,7 +32,12 @@ if [ "$1" = attestation ] && [ "$2" = verify ]; then
   case " ${STUB_MUTATE:-} " in *" $b "*) printf 'changed after verification\n' >> "$f";; esac
   exit 0
 fi
-if [ "$1" = api ]; then cat "$STUB_RUNS"; exit 0; fi
+# The run search: its arguments go to the log, and STUB_API_FAIL fails it.
+if [ "$1" = api ]; then
+  printf '%s\n' "$*" >> "$STUB_LOG"
+  if [ -n "${STUB_API_FAIL:-}" ]; then echo "gh: HTTP 502 (stub)" >&2; exit 1; fi
+  cat "$STUB_RUNS"; exit 0
+fi
 echo "stub gh: unexpected $*" >&2; exit 3
 GH
 chmod +x "$W/bin/gh"
@@ -60,7 +65,7 @@ git commit -q --allow-empty -m prev && git tag v18.18.6-sami.20261123-024918 && 
 git commit -q --allow-empty -m cand && SHA=$(git rev-parse HEAD)
 TAG=v18.18.7-sami.20261123-090000
 setup() { # fresh candidate dir
-  unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3 STUB_MUTATE STUB_SWAP STUB_SWAP_WHEN; rm -f "$STUB_SWAP_DONE"
+  unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3 STUB_MUTATE STUB_SWAP STUB_SWAP_WHEN STUB_API_FAIL; rm -f "$STUB_SWAP_DONE"
   export RUNNER_TEMP="$W/rt"; rm -rf "$RUNNER_TEMP"; mkdir -p "$RUNNER_TEMP/candidate/release-notes"
   for t in linux-x64 darwin-arm64; do d="$RUNNER_TEMP/candidate/mise-$t"; mkdir -p "$d"; a="omp-$TAG-$t.tar.gz"
     head -c 4096 /dev/urandom > "$d/$a"; (cd "$d" && sha256sum "$a" > "$a.sha256"); done
@@ -168,4 +173,56 @@ fcase F3-wrong-branch 1 'no green sami-build run' "{\"total_count\":1,\"workflow
 fcase F4-dispatch 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 "$SHA" workflow_dispatch release-candidate success)]}"
 fcase F5-red 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 "$SHA" push release-candidate failure)]}"
 fcase F6-other-sha 1 'no green sami-build run' "{\"total_count\":1,\"workflow_runs\":[$(run 7 0000000000000000000000000000000000000000 push release-candidate success)]}"
+# A red run with a higher id beside the green one: find takes the green one,
+# and asks the search for green runs only.
+: > "$STUB_LOG"; fcase F7-green-beside-a-later-red 0 '^run_id=7$' "{\"total_count\":2,\"workflow_runs\":[$(run 9 "$SHA" push release-candidate failure),$(run 7 "$SHA" push release-candidate success)]}"
+if [ "$(cat "$STUB_LOG")" = "api repos/$GITHUB_REPOSITORY/actions/workflows/sami-build.yml/runs?branch=$CANDIDATE_BRANCH&event=push&head_sha=$SHA&status=success&per_page=100" ]; then
+  echo "PASS F8-query-asks-for-green-runs-only"
+else
+  echo "FAIL F8-query-asks-for-green-runs-only"; failn=$((failn+1)); sed 's/^/    | /' "$STUB_LOG"
+fi
+STUB_API_FAIL=1 fcase F9-query-fails 1 "^::error title=Release candidate::the query for green sami-build runs of $CANDIDATE_BRANCH at $SHA failed" '{}'
+# exists: candidate's question, whether release-candidate has a sami-build run
+# of a push at the commit, of any status. ecase <name> <want exit> <want
+# exists: true, false, or none for no output> <message regex> <json>: the
+# message is looked for in what the script printed, its output and its step
+# summary. Each case also holds the query to exactly the run search with no
+# status filter (a red, cancelled or running candidate would be missing from
+# a status=success answer, and the push would end green), and the notice to
+# exactly its text, once, when exists is false and to nothing otherwise.
+ecase() {
+  local name="$1" want="$2" ex="$3" msg="$4" out rc ok=1 got why="" n
+  local note="::notice::no candidate at $SHA: nothing to publish"
+  local query="api repos/$GITHUB_REPOSITORY/actions/workflows/sami-build.yml/runs?branch=$CANDIDATE_BRANCH&event=push&head_sha=$SHA&per_page=100"
+  printf '%s' "$5" > "$W/runs.json"; export STUB_RUNS="$W/runs.json"; : > "$W/fout"; : > "$W/esum"; : > "$STUB_LOG"
+  out="$(cd "$W/repo" && GITHUB_OUTPUT="$W/fout" GITHUB_STEP_SUMMARY="$W/esum" bash "$RC" exists 2>&1)"; rc=$?
+  if [ "$want" = 0 ] && [ "$rc" != 0 ]; then ok=0; why+=" exit"; fi; if [ "$want" != 0 ] && [ "$rc" = 0 ]; then ok=0; why+=" exit"; fi
+  got="$(sed -n 's/^exists=//p' "$W/fout" | paste -sd ' ' -)"
+  [ "$got" = "${ex/none/}" ] || { ok=0; why+=" exists"; }
+  n="$(printf '%s\n' "$out" | grep -c 'no candidate')"
+  if [ "$ex" = false ]; then
+    { [ "$n" = 1 ] && printf '%s\n' "$out" | grep -qxF -- "$note"; } || { ok=0; why+=" notice"; }
+    grep -qF "No candidate at $SHA: " "$W/esum" || { ok=0; why+=" summary"; }
+  elif [ "$n" != 0 ]; then ok=0; why+=" notice"; fi
+  [ "$(cat "$STUB_LOG")" = "$query" ] || { ok=0; why+=" query"; }
+  if [ -n "$msg" ] && ! { printf '%s\n' "$out"; cat "$W/fout" "$W/esum"; } | grep -Eq -- "$msg"; then ok=0; why+=" message"; fi
+  if [ "$ok" = 1 ]; then pass=$((pass+1)); echo "PASS $name rc=$rc exists=${got:-none}"; else failn=$((failn+1)); echo "FAIL $name rc=$rc exists=${got:-none}, wrong:$why"; printf '%s\n' "$out" | head -4 | sed 's/^/    | /'; sed 's/^/    | query: /' "$STUB_LOG"; fi
+}
+# erun <id> <sha> <event> <branch> <status> <conclusion, or null> [<path>]; page <total_count> <run>...
+erun() { local c=null; [ "$6" = null ] || c="\"$6\""; printf '{"id":%s,"head_sha":"%s","event":"%s","head_branch":"%s","status":"%s","conclusion":%s,"path":"%s","html_url":"u%s"}' "$1" "$2" "$3" "$4" "$5" "$c" "${7:-.github/workflows/sami-build.yml}" "$1"; }
+page() { local n="$1" IFS=,; shift; printf '{"total_count":%s,"workflow_runs":[%s]}' "$n" "$*"; }
+ZERO=0000000000000000000000000000000000000000
+ecase E0-no-run-nothing-to-publish 0 false "^::notice::no candidate at $SHA: nothing to publish\$" "$(page 0)"
+ecase E1-red-run 0 true '^  u7: completed, failure$' "$(page 1 "$(erun 7 "$SHA" push release-candidate completed failure)")"
+ecase E2-cancelled-run 0 true '^  u7: completed, cancelled$' "$(page 1 "$(erun 7 "$SHA" push release-candidate completed cancelled)")"
+ecase E3-in-progress-run 0 true '^  u7: in_progress, no conclusion yet$' "$(page 1 "$(erun 7 "$SHA" push release-candidate in_progress null)")"
+ecase E4-queued-run 0 true '^  u7: queued, no conclusion yet$' "$(page 1 "$(erun 7 "$SHA" push release-candidate queued null)")"
+ecase E5-green-run 0 true '^- \[7\]\(u7\): completed, success$' "$(page 1 "$(erun 7 "$SHA" push release-candidate completed success)")"
+ecase E6-runs-only-on-another-branch 0 false '' "$(page 2 "$(erun 7 "$SHA" push sami completed success)" "$(erun 8 "$SHA" push main in_progress null)")"
+ecase E7-only-a-dispatch 0 false '' "$(page 1 "$(erun 7 "$SHA" workflow_dispatch release-candidate completed success)")"
+ecase E8-only-another-commit 0 false '' "$(page 1 "$(erun 7 "$ZERO" push release-candidate completed failure)")"
+ecase E9-only-another-workflow 0 false '' "$(page 1 "$(erun 7 "$SHA" push release-candidate completed failure .github/workflows/sami-checks.yml)")"
+ecase E10-red-run-beside-runs-elsewhere 0 true 'at [0-9a-f]{40}: 1; publish takes only a green one$' "$(page 3 "$(erun 6 "$SHA" push sami completed success)" "$(erun 7 "$SHA" push release-candidate completed failure)" "$(erun 8 "$SHA" workflow_dispatch release-candidate completed success)")"
+ecase E11-page-short 1 none "^::error title=Release candidate::UNKNOWN: the query for sami-build runs of $CANDIDATE_BRANCH at $SHA returned 1 of 3 runs" "$(page 3 "$(erun 7 "$SHA" push release-candidate completed failure)")"
+STUB_API_FAIL=1 ecase E12-query-fails 1 none "^::error title=Release candidate::the query for sami-build runs of $CANDIDATE_BRANCH at $SHA failed" '{}'
 echo "release-candidate.sh harness: $pass passed, $failn failed"

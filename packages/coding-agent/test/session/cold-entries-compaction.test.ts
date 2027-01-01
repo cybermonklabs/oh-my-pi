@@ -349,12 +349,14 @@ describe.skipIf(!HAS_PROC_FD || process.getuid === undefined)("rewriting the sto
 		const named = namedBytes(manager.getEntries());
 		const files = openFilesUnder(tmp);
 		console.log(JSON.stringify({ test: "floor", end, named, files }));
+		// The new store's file, which the floor left empty, and the one new file its failed write is retried in are both
+		// closed, so no descriptor stays open for a file that holds nothing.
 		expect({
 			inMemory: end.storeInMemory,
 			withinOneAndAHalf: end.storeBytes <= 1.5 * named,
 			openFiles: files.length,
 			bytesOnDisk: files.reduce((sum, file) => sum + file.size, 0),
 			wrong: wrongReplies(manager.getEntries(), body, true),
-		}).toEqual({ inMemory: true, withinOneAndAHalf: true, openFiles: 1, bytesOnDisk: 0, wrong: [] });
+		}).toEqual({ inMemory: true, withinOneAndAHalf: true, openFiles: 0, bytesOnDisk: 0, wrong: [] });
 	});
 });

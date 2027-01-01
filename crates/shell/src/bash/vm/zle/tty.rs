@@ -7,14 +7,19 @@
 //! interactive startup: ZLE borrows them. A `zpty` command edits on its
 //! pty's slave instead, with modes of its own.
 
-use std::task::{Context, Poll};
+use std::{
+	collections::VecDeque,
+	task::{Context, Poll},
+};
+
+use bstr::BString;
 
 use super::zle_mut;
 use crate::bash::{
 	event::WaitKey,
 	fd::FdRef,
 	term::{CtlChar, SetWhen, TermFlag, Termios},
-	vm::{Cx, Kernel, Vproc, jobctl},
+	vm::{Cx, Kernel, Vproc, jobctl, proc::PendingWrite},
 };
 
 /// The descriptor number that stands for the editing terminal: in a
@@ -32,6 +37,8 @@ pub struct Tty {
 	home:        Home,
 	/// Display bytes not written yet (zsh's buffered `shout`).
 	pub out:     Vec<u8>,
+	/// The last chunk handed to the terminal's writer thread.
+	mark:        Option<crate::bash::Mark>,
 	/// zsh `eofchar`: the terminal's EOF character while editing.
 	pub eofchar: Option<u8>,
 	/// zsh `zsetterm` is in effect (the terminal is in ZLE's modes).
@@ -54,6 +61,7 @@ impl Clone for Tty {
 			file:    self.file.clone(),
 			home:    self.home.clone(),
 			out:     Vec::new(),
+			mark:    None,
 			eofchar: self.eofchar,
 			raw:     self.raw,
 			fetch:   self.fetch,
@@ -99,16 +107,23 @@ impl Tty {
 			},
 			None => (jobctl::shtty_file(k)?, Home::Shell),
 		};
-		Some(Self {
+		Some(Self { home, ..Self::on(file) })
+	}
+
+	/// The editing terminal on `file`, in no mode of the editor's yet: the
+	/// shell's terminal, whose normal modes job control keeps.
+	pub(super) const fn on(file: FdRef) -> Self {
+		Self {
 			file,
-			home,
+			home: Home::Shell,
 			out: Vec::new(),
+			mark: None,
 			eofchar: None,
 			raw: false,
 			fetch: false,
 			size: (80, 24),
 			caps: None,
-		})
+		}
 	}
 
 	/// zsh `zsetterm`: the shell's normal modes, sanitized (canonical
@@ -205,21 +220,53 @@ impl Tty {
 		Some((usize::from(info.cols), usize::from(info.rows)))
 	}
 
+	/// Display bytes are not out yet: queued, or taken by the terminal's
+	/// writer thread and not settled ([`Self::flush`]).
+	pub const fn pending(&self) -> bool {
+		!self.out.is_empty() || self.mark.is_some()
+	}
+
 	/// Queue display bytes.
 	pub fn put(&mut self, bytes: &[u8]) {
 		self.out.extend_from_slice(bytes);
 	}
 
-	/// Write what is queued; the wait key while the terminal will not
-	/// take more. A write error drops the bytes (zsh ignores them too).
+	/// Write and settle queued display bytes before the editor proceeds.
+	/// A write error drops the bytes, as zsh does.
 	pub fn flush(&mut self, k: &Kernel) -> Option<WaitKey> {
 		let mut tcx = Context::from_waker(&k.waker);
 		let mut off = 0;
-		while off < self.out.len() {
-			match self.file.poll_write(&mut tcx, &self.out[off..]) {
-				Poll::Ready(Ok(n)) if n > 0 => off += n,
+		loop {
+			if let Some(mark) = &self.mark {
+				let Poll::Ready(settled) = self
+					.file
+					.poll_settle_marked(&mut tcx, std::slice::from_ref(mark))
+				else {
+					self.out.drain(..off);
+					return Some(WaitKey::Write { fd: FD });
+				};
+				self.mark = None;
+				if settled.is_err() {
+					self.out.clear();
+					return None;
+				}
+			}
+			if off == self.out.len() {
+				self.out.clear();
+				return self
+					.file
+					.poll_settle(&mut tcx)
+					.is_pending()
+					.then_some(WaitKey::Write { fd: FD });
+			}
+			match self.file.poll_write_marked(&mut tcx, &self.out[off..]) {
+				Poll::Ready(Ok((n, mark))) if n > 0 => {
+					off += n;
+					self.mark = mark;
+				},
 				Poll::Ready(_) => {
-					off = self.out.len();
+					self.out.clear();
+					return None;
 				},
 				Poll::Pending => {
 					self.out.drain(..off);
@@ -227,17 +274,26 @@ impl Tty {
 				},
 			}
 		}
-		self.out.clear();
-		None
+	}
+
+	/// Flush where shell code runs next. Bytes still going out hold the
+	/// next op, as zsh's blocking `fflush(shout)` does; an external writes
+	/// to the terminal itself and must not overtake the display.
+	pub fn flush_or_hold(&mut self, k: &Kernel, out: &mut VecDeque<PendingWrite>) {
+		if self.flush(k).is_some() {
+			hold(out);
+		}
 	}
 
 	/// One byte typed, if one is there (`Ok(None)`: nothing yet, the
 	/// engine's waker is registered); `Err` at end of file
-	/// (`UnexpectedEof`) or on a read error.
+	/// (`UnexpectedEof`) or on a read error. A key read
+	/// ([`crate::bash::File::poll_read_key`]): it does not wait in the kernel
+	/// for a key the terminal dropped for a `^C` since it was seen.
 	pub fn read_byte(&self, k: &Kernel) -> std::io::Result<Option<u8>> {
 		let mut tcx = Context::from_waker(&k.waker);
 		let mut b = [0u8; 1];
-		match self.file.poll_read(&mut tcx, &mut b) {
+		match self.file.poll_read_key(&mut tcx, &mut b) {
 			Poll::Ready(Ok(1)) => Ok(Some(b[0])),
 			Poll::Ready(Ok(_)) => Err(std::io::ErrorKind::UnexpectedEof.into()),
 			Poll::Ready(Err(e)) => Err(e),
@@ -247,10 +303,82 @@ impl Tty {
 
 	/// zsh `noquery(0)` for `$PENDING`: input waiting on the terminal.
 	/// The engine can tell only whether some is there, not how much: 1
-	/// when there is, else 0.
+	/// when there is, else 0. The editor may be waiting for a key on the
+	/// terminal meanwhile: a Unix terminal's probe leaves its wake as it is,
+	/// while the Windows console's still replaces it (its read wait keeps one
+	/// waker and it does not override `File::read_ready`).
 	pub fn pending_input(&self) -> usize {
-		let waker = std::task::Waker::noop();
-		let mut tcx = Context::from_waker(waker);
-		usize::from(self.file.poll_read(&mut tcx, &mut []).is_ready())
+		usize::from(self.file.read_ready())
+	}
+}
+
+/// Hold the next op until terminal output is out. Queued output runs
+/// before that op; an empty terminal entry makes an empty queue wait too.
+pub fn hold(out: &mut VecDeque<PendingWrite>) {
+	if out.is_empty() {
+		out.push_back(PendingWrite::new(FD, BString::default()));
+	}
+}
+
+/// Whether the queue has real output rather than only a terminal hold.
+pub fn has_output(out: &VecDeque<PendingWrite>) -> bool {
+	out.iter().any(|w| w.fd != FD || !w.bytes.is_empty())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{
+		io::Write,
+		os::fd::OwnedFd,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+		task::{Wake, Waker},
+		time::Duration,
+	};
+
+	use super::*;
+	use crate::sys::StdFile;
+
+	#[derive(Default)]
+	struct Flag(AtomicBool);
+
+	impl Wake for Flag {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	/// `$PENDING` probes the terminal while the editor waits for a key on
+	/// it: the probe must leave the editor's wake in place, or the key typed
+	/// next wakes nobody. A wake that never comes hangs the test until the
+	/// runner's bound fails it.
+	#[test]
+	fn pending_input_keeps_the_editors_wait() {
+		let (r, mut w) = std::io::pipe().unwrap();
+		let file = std::fs::File::from(OwnedFd::from(r));
+		let tty = Tty {
+			file:    FdRef::from_file(Box::new(StdFile::new(file))),
+			home:    Home::Shell,
+			out:     Vec::new(),
+			mark:    None,
+			eofchar: None,
+			raw:     false,
+			fetch:   false,
+			size:    (80, 24),
+			caps:    None,
+		};
+		let editor = Arc::new(Flag::default());
+		let waker = Waker::from(Arc::clone(&editor));
+		let mut cx = Context::from_waker(&waker);
+		let mut b = [0u8; 1];
+		assert!(tty.file.poll_read(&mut cx, &mut b).is_pending(), "the editor waits");
+		assert_eq!(tty.pending_input(), 0, "nothing typed");
+		w.write_all(b"k").unwrap();
+		while !editor.0.load(Ordering::SeqCst) {
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		assert_eq!(tty.pending_input(), 1, "a key typed");
 	}
 }

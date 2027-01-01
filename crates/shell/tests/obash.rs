@@ -3,7 +3,11 @@
 
 mod obash_support;
 
-use std::{fmt::Write as _, fs, path::PathBuf};
+use std::{
+	fmt::Write as _,
+	fs,
+	path::{Path, PathBuf},
+};
 #[cfg(unix)]
 use std::{os::unix::process::CommandExt, time::UNIX_EPOCH};
 
@@ -13,8 +17,16 @@ use crate::obash_support::{command, obash, output};
 
 const LOOP: &str = "for i in 1 2; do echo $i; done";
 
+/// Cargo runs from the crate root; Bazel stages the event fixtures as `data`
+/// under the workspace runfiles root.
 fn events_fixture(name: &str) -> PathBuf {
-	PathBuf::from("src/testkit/fixtures/events").join(name)
+	let fixtures = Path::new("src/testkit/fixtures/events");
+	let root = if fixtures.is_dir() {
+		fixtures
+	} else {
+		Path::new("crates/shell/src/testkit/fixtures/events")
+	};
+	root.join(name)
 }
 
 #[test]
@@ -90,18 +102,22 @@ wait; echo "status $?""#;
 }
 
 /// `OBASH_BLESS=1` rewrites the golden from the actual stream (review the
-/// diff).
+/// diff). Standard output is a regular file, which takes each write at once
+/// on every platform: on macOS and Windows a pipe's writes go to the
+/// descriptor's writer thread, and the shell parks until the thread has
+/// written them or not (`Blocked` and `Unblocked` on `Write { fd: 1 }`), as
+/// the thread's timing falls.
 #[test]
 fn events_golden() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("events.jsonl");
-	let out = output(obash().args([
-		"--events=jsonl",
-		&format!("--events-out={}", path.display()),
-		"-c",
-		LOOP,
-	]));
-	assert_eq!(out.stdout, b"1\n2\n");
+	let stdout = dir.path().join("stdout");
+	output(
+		obash()
+			.args(["--events=jsonl", &format!("--events-out={}", path.display()), "-c", LOOP])
+			.stdout(fs::File::create(&stdout).unwrap()),
+	);
+	assert_eq!(fs::read(&stdout).unwrap(), b"1\n2\n");
 	let actual =
 		golden::normalize(&golden::parse_jsonl(&fs::read_to_string(&path).unwrap()).unwrap());
 	let golden_path = events_fixture("for-loop.jsonl");
@@ -194,20 +210,34 @@ show "$1"
 /// descriptor afterwards (a group's stdin, `<&3`) starts right after the
 /// lines `read` consumed, and a `read` after the external goes on from where
 /// the external stopped.
+///
+/// The externals are obash itself (`$2`), the one program every platform
+/// this runs on has at a path the test knows: `/usr/bin/true`, `/usr/bin/wc`
+/// and `/usr/bin/tr` are Unix's. Each count is still the first stage of a
+/// pipeline, so the descriptor goes to an external pipeline stage, not only
+/// to a lone external.
 #[test]
 fn externals_start_where_read_stopped() {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("lines");
-	let text: String = (1..=5000).map(|i| format!("line {i}\n")).collect();
+	let text = (1..=5000).fold(String::new(), |mut text, i| {
+		writeln!(text, "line {i}").unwrap();
+		text
+	});
 	fs::write(&file, text).unwrap();
-	let script = r#"{ read -r a; /usr/bin/true; read -r b; /usr/bin/wc -l | /usr/bin/tr -d ' '; } < "$1"
+	let script = r#"{ read -r a; "$2" -c ':'; read -r b; "$2" -c 'wc -l' | "$2" -c "tr -d ' '"; } < "$1"
 exec 3< "$1"
 read -r -u3 x
-/usr/bin/wc -l <&3 | /usr/bin/tr -d ' '
+"$2" -c 'wc -l' <&3 | "$2" -c "tr -d ' '"
 read -r -u3 y || echo eof
 echo "$a|$b|$x"
 "#;
-	let out = output(obash().args(["-c", script, "sh"]).arg(&file));
+	let out = output(
+		obash()
+			.args(["-c", script, "sh"])
+			.arg(&file)
+			.arg(obash_support::obash_path()),
+	);
 	assert_eq!(String::from_utf8_lossy(&out.stdout), "4998\n4999\neof\nline 1|line 2|line 1\n");
 }
 
@@ -267,6 +297,20 @@ fn background_fifo_reader_is_the_writers_only_peer() {
 			.chain(*b"end\n")
 			.collect::<Vec<_>>()
 	);
+}
+
+/// Two externals that wait in one process substitution both get its end. On
+/// macOS its FIFO gives the end to one of them, and the other hung.
+#[cfg(unix)]
+#[test]
+fn externals_that_share_a_process_substitution_both_end() {
+	let out = output(obash().args([
+		"-c",
+		r#"f() { /bin/cat "$1" & /bin/cat "$1" & wait; }
+for i in 1 2 3 4 5; do f <(echo x; /bin/sleep 0.2); done; echo end"#,
+	]));
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "x\nx\nx\nx\nx\nend\n");
+	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Host.paintAhead(node)` (and `TermBackend.paintAhead`) paints a main block before it is shown, at the width the next frame paints main blocks at, so that frame finds it painted.
+
 ### Fixed
 
 - One update that reaches more than 100,000 parts of a long transcript no longer ends with "reactive flush did not settle"; only updates that keep waking each other do.

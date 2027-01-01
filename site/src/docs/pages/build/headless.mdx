@@ -179,7 +179,7 @@ See [Tool approvals](/docs/approvals) for the modes and per-tool policies.
 | `--max-cost <usd>` | Stops sending model requests once the session has spent this many US dollars. The run exits `3`. |
 | `--warn-cost <usd>` | Prints one warning to stderr when spend reaches this amount. |
 
-If the run starts background jobs or subagents, omp waits for them before it exits and gives each result back to the model. Set `async.printWake` to `false` to exit after the last prompt instead; `--wait-async` forces the wait for one run. With `--max-time`, the wait ends at the deadline and running jobs are cancelled.
+By default (`async.printWake: false`), the run exits after the last prompt. Set `async.printWake` to `true`, or pass `--wait-async` for one run, to make omp wait for background jobs and subagents before it exits and give each result back to the model. With `--max-time`, the wait ends at the deadline and running jobs are cancelled.
 
 ## Continue or discard the session
 

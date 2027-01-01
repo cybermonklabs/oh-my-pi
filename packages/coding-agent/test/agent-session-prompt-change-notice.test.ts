@@ -5,7 +5,7 @@
  * whole current prompt, also after a restart, and is told once: a later request carries the earlier notice from its
  * history and no second copy.
  */
-import { type AgentMessage, AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,6 +13,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as loggerModule from "@oh-my-pi/pi-utils/logger";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -559,20 +560,41 @@ describe("notices of a changed system prompt", () => {
 		expectToldOnce(stored, resumed, 2);
 	}, 60_000);
 
-	it("tells the next turn a held prompt change that a turn which never started took", async () => {
-		const { stored, resumed } = await restartWithNewRules(async session => {
-			vi.spyOn(session.agent, "prompt").mockImplementationOnce(async () => {
-				throw new AgentBusyError();
+	it("tells a held prompt change once when another run takes the agent from the turn that took it", async () => {
+		const { resumed } = await restartWithNewRules(async session => {
+			const prepared = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const streaming = Promise.withResolvers<void>();
+			const answering = Promise.withResolvers<void>();
+			vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+				prepared.resolve();
+				await release.promise;
+				return false;
+			});
+			const removeHook = session.agent.addBeforeModelCallHook(async () => {
+				streaming.resolve();
+				await answering.promise;
 			});
 			const woken = session.sendCustomMessage(
 				{ customType: "extension-message", content: "second", display: true, attribution: "agent" },
 				{ triggerTurn: true },
 			);
-			await expect(woken).resolves.toBe(false);
+			await prepared.promise;
+			const other = session.agent.prompt({ role: "user", content: "other run", timestamp: Date.now() });
+			await streaming.promise;
+			release.resolve();
+			expect(await woken).toBe(false);
+			removeHook();
+			answering.resolve();
+			await other;
 			await session.waitForIdle();
 			await session.prompt("third");
 		});
-		expectToldOnce(stored, resumed, 1);
+		const counts = resumed.map(request => promptChangeNotices(request).length);
+		expect(counts.at(-1), `notices per request: ${counts.join(", ")}`).toBe(1);
+		const told = counts.indexOf(1);
+		expect(counts).toEqual([...Array(told).fill(0), ...Array(counts.length - told).fill(1)]);
+		expect(promptChangeNotices(resumed.at(-1)!)[0]).toContain("Build with ninja.");
 	}, 60_000);
 
 	it("tells the next prompt a held prompt change that a prompt which never claimed its run took", async () => {

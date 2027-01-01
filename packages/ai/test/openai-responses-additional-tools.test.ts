@@ -11,6 +11,7 @@ import {
 	type ResponsesWebSocketExchange,
 } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import type { AssistantMessage, Context, Message, ProviderSessionState, Tool } from "@oh-my-pi/pi-ai/types";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { sse, textEvents } from "./fixtures/openai-responses-server";
 import { assistantMessage, responsesModel, scriptedFetch } from "./helpers/tai4";
 
@@ -66,7 +67,7 @@ describe("OpenAI Responses append-only tool declaration (additional_tools)", () 
 		expect(second.built.responsesToolControls).toEqual({
 			messageIndex: 3,
 			declared: ["read", "bash"],
-			added: ["grep"],
+			added: [{ ...grep, parameters: toolWireSchema(grep) }],
 		});
 
 		// The next request replays the item where it was first sent: its input extends the previous one.
@@ -104,6 +105,34 @@ describe("OpenAI Responses append-only tool declaration (additional_tools)", () 
 
 		expect(third.additional).toEqual(second.additional);
 		expect(JSON.stringify(third.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
+	});
+
+	it("replays an added tool's item as sent after a resume that lacks the tool or defines it anew", () => {
+		const first = request([user("one")], [read, bash]);
+		const history: Message[] = [user("one"), first.reply, user("two")];
+		const second = request(history, [read, bash, grep]);
+		// A resumed session reads its transcript back from the session file.
+		const resumed = JSON.parse(JSON.stringify([...history, second.reply, user("three")])) as Message[];
+		const reloaded: Tool = { ...grep, description: "grep tool, reloaded" };
+		const without = request(resumed, [read, bash]);
+		expect(JSON.stringify(without.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
+		expect(without.additional.map(entry => entry.names)).toEqual([["grep"]]);
+
+		const anew = request(resumed, [read, bash, reloaded]);
+		expect(JSON.stringify(anew.input.slice(0, second.input.length))).toBe(JSON.stringify(second.input));
+		expect(anew.additional.map(entry => entry.names)).toEqual([["grep"], ["grep"]]);
+		expect(JSON.stringify(anew.input.at(-1))).toContain("grep tool, reloaded");
+	});
+
+	it("replays a record that holds only the added tool's name with the context's definition", () => {
+		const first = request([user("one")], [read, bash]);
+		const history: Message[] = [user("one"), first.reply, user("two")];
+		const second = request(history, [read, bash, grep]);
+		const controls = second.reply.responsesToolControls!;
+		const named: AssistantMessage = { ...second.reply, responsesToolControls: { ...controls, added: ["grep"] } };
+		const fromNames = request([...history, named, user("three")], [read, bash, grep]);
+		const fromDefinitions = request([...history, second.reply, user("three")], [read, bash, grep]);
+		expect(fromNames.built.params).toEqual(fromDefinitions.built.params);
 	});
 
 	it("moves a changed top-level tool in the declaration, as the API ignores an item redefining it", () => {

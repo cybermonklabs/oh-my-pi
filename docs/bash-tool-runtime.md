@@ -10,7 +10,7 @@ There are two different bash execution surfaces in coding-agent:
 
 1. **Tool-call surface** (`toolName: "bash"`): used when the model calls the bash tool.
    - Entry point: `BashTool.execute()`.
-   - Parameters include `command`, optional `timeout`, `cwd`, `pty` and `notify`. With `launch.enabled`, `name` and `ready` select supervised service execution. There is no model-facing `env` parameter.
+   - Parameters include `command`, optional `timeout`, `cwd`, `pty`, `async` and `notify`. With `launch.enabled`, `name` and `ready` select supervised service execution. There is no model-facing `env` parameter.
 2. **User bang-command surface** (`!cmd` from interactive input or RPC `bash` command): session-level helper path.
    - Entry point: `AgentSession.executeBash()`.
 
@@ -26,6 +26,7 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 
 - trims service names and normalizes empty readiness fields,
 - extracts a leading single-line `cd <path> && ...` into `cwd` when `cwd` was not supplied, unless the path needs shell expansion,
+- `async: true` backgrounds a finite command at once; it is ignored with a notice for a named service, and makes `pty` ignored with a notice,
 - a nonblank `notify` subscribes to matching lines once backgrounded; it does not change execution mode,
 - rejects a `notify` regex that does not compile, or a session that cannot take its notices, before running anything,
 - passes `notify` with a service name to the launch broker, which reports the service's matching output,
@@ -218,7 +219,7 @@ A waiting interpreter serves a command for the same interpreter binary, options 
 - CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims) or a program that starts another interpreter (mise shims);
 - interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
 - a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
-- `ulimit` limits, and Linux while file-change tracking is on;
+- `ulimit` limits, and Linux while seccomp file-change tracking is on;
 - `PI_DISABLE_WARM_PYTHON=1` in the command's environment.
 
 At most two interpreters wait at a time; one unused for 10 minutes exits.
@@ -255,7 +256,9 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
 
-Without seccomp file tracking (macOS, Windows), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
+Without seccomp file tracking (macOS, Windows, or Linux with `bash.seccompTracking: false`), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
+
+Seccomp file tracking installs a filter on each program the shell launches, and the filter sets `no_new_privs` for that program and every process it starts: a set-user-ID program in that tree (a `sudo` that Python, `make` or `mise` starts) runs without its privileges. With `bash.seccompTracking: false`, or `PI_DISABLE_SECCOMP_TRACKING` on in omp's own environment, each command's environment gets `PI_DISABLE_SECCOMP_TRACKING=1` and the preload hook, and the shell installs no filter on a launch that carries both. An inline or exported `PI_DISABLE_SECCOMP_TRACKING=1` under `bash.seccompTracking: true`, or a launch after `unset PI_TOUCH_HOOK`, keeps the filter, so its writes stay recorded. The cost of turning the filter off: only the shell's own builtins and redirections and the Python, Node and Bun it launches report their writes; writes by every other program (git, compilers, formatters, `make` recipes, Go and other static binaries, C code inside Python) are no longer recorded in the run's changes or the change journal, and commit drafts never preselect them.
 
 ## Streaming and cancellation
 
@@ -331,7 +334,7 @@ For non-PTY foreground execution, `BashTool` passes an `onPreview` callback to `
 
 For PTY execution, live rendering is handled by custom UI overlay, not by `onUpdate` text chunks.
 
-An ordinary command stays inline for up to 60 s (or until 1 s before its deadline). With a free slot, a command that outlasts the window returns a running job ID and later its result. A steer or an approval prompt may background it early. Print/JSON without async wake keeps ordinary commands inline. A foreground PTY stays attached.
+An ordinary command stays inline for up to 60 s (or until 1 s before its deadline). With a free slot, a command that outlasts the window returns a running job ID and later its result. `async: true` returns that job at once; at the job limit it fails instead of running inline. A steer or an approval prompt may background a command early. Print/JSON without async wake keeps ordinary commands inline. A foreground PTY stays attached.
 
 In the embedded shell, `a & b & echo started` returns the launcher’s output and status, plus one `proc://` ID per still-live child. Pipelines and compound commands are jobs, not one row per stage. An in-command `wait` that finishes leaves no new job. `disown` and `nohup` do not hide children. `wait` observes the jobs owned by the caller; `write proc://<id>/kill` cancels only that tree. A timer-promoted command publishes its children before its own completion. At the job limit the shell refuses the extra launch instead of losing track of it. Eval `sh()` uses the same child publication while continuing to wait for the root command.
 

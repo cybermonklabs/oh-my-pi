@@ -59,6 +59,7 @@ import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
+import { withOpenAIVendorBaseUrl } from "./providers/openai-vendor-model";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
@@ -598,6 +599,7 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	model = withOpenAIVendorBaseUrl(model);
 	return (
 		heldModelCall(model, options) ??
 		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts))
@@ -964,6 +966,7 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	model = withOpenAIVendorBaseUrl(model);
 	return (
 		heldModelCall(model, options) ??
 		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
@@ -1779,6 +1782,7 @@ function mapOptionsForApi<TApi extends Api>(
 		routeChosen: options?.routeChosen,
 		onPayload: options?.onPayload,
 		onSend: options?.onSend,
+		onWireRequest: options?.onWireRequest,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
@@ -1800,6 +1804,7 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		toolFreeTurn: options?.toolFreeTurn,
 		...simpleProviderOptions,
 	};
 

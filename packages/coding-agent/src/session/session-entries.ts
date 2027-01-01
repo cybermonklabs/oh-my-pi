@@ -690,7 +690,7 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	readonly excludeFromContext?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
-	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	/** Caller correlation id of the input this message came from (the `tag` of an extension's `sendUserInput` or `sendMessage`). */
 	tag?: string;
 	/**
 	 * A run took this message as its input. Absent on a message recorded without a turn, and on every entry written
@@ -804,11 +804,19 @@ export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
 	return todoResultPhases(entry);
 }
 
+/** Entries by id, as a session's entry index answers: the newest entry inserted under each id. */
+export interface SessionEntryLookup {
+	get(id: string): SessionEntry | undefined;
+	has(id: string): boolean;
+	/** How many distinct ids it holds. */
+	readonly size: number;
+}
+
 /**
  * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
  * parent cycles; the walk stops at the first repeat, so it is bounded.
  */
-export function branchPath(leaf: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
+export function branchPath(leaf: SessionEntry, byId: Pick<SessionEntryLookup, "get">): SessionEntry[] {
 	const path: SessionEntry[] = [];
 	const seen = new Set<string>();
 	let current: SessionEntry | undefined = leaf;

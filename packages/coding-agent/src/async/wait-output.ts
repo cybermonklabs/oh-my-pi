@@ -253,6 +253,10 @@ export function unseenTerminalOutput(
 		.slice(Math.max(0, consumed + 1 - tail.from))
 		.map(line => escapeXmlText(truncateToWidth(line, TAIL_LIMITS.columns)));
 	if (tail.fragment) lines.push(escapeXmlText(truncateToWidth(tail.fragment, TAIL_LIMITS.columns)));
-	lines.push(`Output: ${escapeXmlText(tail.uri)}`);
+	if (tail.live) {
+		// The stream was still open when the result was built: what is above may be cut.
+		if (tail.uri !== tail.live) lines.push(`Output so far: ${escapeXmlText(tail.uri)}`);
+		lines.push(`More output may still come; read the job again: ${escapeXmlText(tail.live)}`);
+	} else lines.push(`Output: ${escapeXmlText(tail.uri)}`);
 	return lines.join("\n");
 }

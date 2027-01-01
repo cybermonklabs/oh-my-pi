@@ -3,8 +3,9 @@
  * lines through cannot be used: `os.tmpdir()` read-only, a spool write that
  * fails as a full disk does, or a spool directory that another account could
  * enter. The rewrite then streams the lines to the store's staged write
- * straight from the lines, never joined, and the store warns once, not on
- * every rewrite; it records the title a rewrite through the spool records,
+ * straight from the lines, never joined; past a refused spool directory it
+ * spools through a fresh private directory instead. Either way the store warns
+ * once, not on every rewrite; it records the title a rewrite through the spool records,
  * also from a first line as long as the head the title is read from. When
  * that streamed write fails too, the rewrite fails where its caller sees it,
  * logs an error naming the session, the path and the cause, and leaves the

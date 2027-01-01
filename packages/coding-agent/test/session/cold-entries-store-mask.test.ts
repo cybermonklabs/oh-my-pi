@@ -27,7 +27,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, getConfigRootDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -351,11 +351,13 @@ for (const backend of backends) {
 		/** {@link IMAGE} in the blob store a session reads image data from. */
 		let image: { hash: string; ref: string };
 		const cleanups: Array<() => Promise<void>> = [];
+		const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 		beforeEach(async () => {
 			tmp = TempDir.createSync("@omp-cold-entries-store-mask-");
 			agentDir = tmp.join("agent");
 			await fs.mkdir(agentDir, { recursive: true });
+			setAgentDir(tmp.join("process-agent"));
 			// Only the agent dir the test binds holds the value, never this machine's environment:
 			// a manager that lost its binding masks by another agent dir's sources, which hold none.
 			const held = new storeMask.SessionStoreMasker({ env: () => ({ SERVICE_API_KEY: ENV_VALUE }), agentDir });
@@ -370,6 +372,12 @@ for (const backend of backends) {
 			for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 			await store.close();
 			vi.restoreAllMocks();
+			if (originalAgentDir) {
+				setAgentDir(originalAgentDir);
+			} else {
+				setAgentDir(path.join(getConfigRootDir(), "agent"));
+				delete process.env.PI_CODING_AGENT_DIR;
+			}
 			await tmp.remove();
 		});
 

@@ -12,13 +12,14 @@
  * - `abortController` is a local controller aborted with main's reason;
  * - `process` and `widgetInputs` are the original live objects for jobs this
  *   worker registered, and a pids snapshot otherwise;
- * - assigning `retainedArtifactsCleanup` forwards the closure to main's row.
+ * - `retainedArtifacts` is bound at registration and stays in this thread (main releases it through the worker).
  *
  * A job registered here keeps its body in this thread: main calls the `run`
  * function across the link and aborts it through the run context's signal.
  * Its `process` / `widgetInputs` stay here too; main reads them through a
  * {@link WireJobFeed} whose pulls and final push this module answers.
  */
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type {
 	AsyncJob,
@@ -27,18 +28,21 @@ import type {
 	AsyncJobFilter,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
+	AsyncJobReceipt,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
+	AsyncJobRunResult,
 	AsyncJobType,
 	JobNotify,
 } from "../../async/job-manager";
 import type { JobOutputSet, JobResultTail } from "../../async/job-output";
+import type { RetainedArtifacts } from "../../async/retained-artifacts";
 import { TailCursorStore } from "../../async/wait-output";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import type { HandedOffJob } from "../../session/agent-session-types";
 import type { OwnerWake } from "../../session/owner-wake";
-import { type RemoteObject, remoteClass } from "../rpc";
+import { type RemoteObject, RpcClosedError, RpcTimeoutError, remoteClass } from "../rpc";
 import {
 	type AsyncJobManagerProtocol,
 	type AsyncJobWire,
@@ -63,13 +67,53 @@ interface LocalInputs {
 interface WiredRegistration {
 	readonly run: WireJobRun;
 	readonly options: WireRegisterOptions;
-	readonly landed: (row: Pick<AsyncJob, "id" | "generation">) => string;
+	readonly landed: (row: AsyncJobReceipt) => string;
 }
 
-/** Reads a worker job's live inputs as {@link JobFeedDelta}s: each source's text since the last read. */
+/** Where a worker job's feed last read one source: the source object, its end, and whether it was open. */
+interface FeedOffset {
+	readonly source: JobTextSource;
+	readonly end: number;
+	readonly open: boolean;
+}
+
+/** One delta as read: the offsets main holds once it applies it, and the sources it drops. */
+interface FeedRead {
+	readonly offsets: ReadonlyMap<string, FeedOffset>;
+	readonly gone: readonly string[];
+}
+
+/** The read of a feed with no widget inputs: nothing for main to acknowledge. */
+const NO_FEED_READ: FeedRead = { offsets: new Map(), gone: [] };
+
+/**
+ * What main's `whenSettled` answer says of one row: it settled; the link closed, so main can no longer call the
+ * row's body; or the request failed with the link still up, which says nothing of the row.
+ */
+type SettleOutcome = { readonly kind: "settled" | "closed" } | { readonly kind: "failed"; readonly error: unknown };
+
+/** `error instanceof type`, and false where the check itself throws (a revoked proxy as the thrown value). */
+function isErrorOf(error: unknown, type: new (message: string) => Error): boolean {
+	try {
+		return error instanceof type;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Reads a worker job's live inputs as {@link JobFeedDelta}s: each source's text since the last delta main
+ * acknowledged. A pulled delta counts only once main's next pull acknowledges its `seq`, so a reply lost on the way,
+ * or a read that fails part way, moves no offset and its text comes again; main keeps only what goes past the text
+ * it holds (`from`).
+ */
 class WorkerJobFeed {
 	readonly #inputs: LocalInputs;
-	readonly #offsets = new Map<string, { source: JobTextSource; end: number; open: boolean }>();
+	/** Where main's copy of each source ends: the offsets of the last delta main acknowledged. */
+	readonly #acked = new Map<string, FeedOffset>();
+	/** The last pulled delta, until main acknowledges it. */
+	#sent: { readonly seq: number; readonly read: FeedRead } | undefined;
+	#seq = 0;
 
 	constructor(inputs: LocalInputs) {
 		this.#inputs = inputs;
@@ -82,47 +126,77 @@ class WorkerJobFeed {
 				? { command: process.command, cwd: process.cwd, adoptablePid: process.adoptablePid }
 				: undefined,
 			brief: widgetInputs?.brief(),
-			pull: () => this.delta(),
+			pull: ack => this.delta(ack),
 		};
 	}
 
-	delta(): JobFeedDelta {
+	/** The delta since the last one main acknowledged; `ack` acknowledges the previous pulled one. */
+	delta(ack?: number): JobFeedDelta {
+		const sent = this.#sent;
+		if (sent && ack === sent.seq) {
+			this.#sent = undefined;
+			for (const [id, offset] of sent.read.offsets) this.#acked.set(id, offset);
+			for (const id of sent.read.gone) this.#acked.delete(id);
+		}
+		const { delta, read } = this.#snapshot();
+		const seq = ++this.#seq;
+		this.#sent = { seq, read };
+		return { ...delta, seq };
+	}
+
+	/**
+	 * Send the job's last delta through `push`: everything since the last delta main acknowledged, so text of a pulled
+	 * delta that never reached main comes again. Main may also hold that pulled delta (no later pull says whether it
+	 * landed), so a source it carried and that is gone or replaced now is dropped or reset all the same. Never throws:
+	 * the job's reply must not depend on it.
+	 */
+	pushFinal(push: (delta: JobFeedDelta) => unknown): void {
+		try {
+			ignoreSettle(push(this.#snapshot(this.#sent?.read).delta));
+		} catch (error) {
+			logger.warn("Worker job's last widget delta was not sent", { error: errorText(error) });
+		}
+	}
+
+	/** The delta since the acknowledged offsets; `unacked` is a pulled delta main may hold, unacknowledged. */
+	#snapshot(unacked?: FeedRead): { delta: JobFeedDelta; read: FeedRead } {
 		const { process, widgetInputs } = this.#inputs;
-		if (!widgetInputs) return { pids: process ? [...process.pids()] : undefined };
+		if (!widgetInputs) return { delta: { pids: process ? [...process.pids()] : undefined }, read: NO_FEED_READ };
 		const sources: JobFeedSource[] = [];
+		const offsets = new Map<string, FeedOffset>();
 		const offered = widgetInputs.sources();
 		for (const source of offered) {
-			const known = this.#offsets.get(source.id);
-			const reset = known !== undefined && known.source !== source;
-			const from = known && !reset ? known.end : 0;
-			const chunk = source.read(from);
-			this.#offsets.set(source.id, { source, end: chunk.end, open: chunk.open });
+			const known = this.#acked.get(source.id);
+			const pulled = unacked?.offsets.get(source.id);
+			// Another source under the id: main's copy (acknowledged, or pulled and maybe applied) is not this one's.
+			const reset =
+				(known !== undefined && known.source !== source) || (pulled !== undefined && pulled.source !== source);
+			const chunk = source.read(known && !reset ? known.end : 0);
+			offsets.set(source.id, { source, end: chunk.end, open: chunk.open });
 			if (chunk.text.length === 0 && known && !reset && known.open === chunk.open) continue;
 			sources.push({
 				id: source.id,
 				label: source.label,
 				text: chunk.text,
 				open: chunk.open,
+				from: chunk.start,
 				...(reset ? { reset: true } : {}),
 			});
 		}
-		// A source no longer offered never comes back (a child job the root evicted): forget it here, where
-		// its entry holds the source and all of its text, and tell main to drop its copy.
-		let gone: string[] | undefined;
-		if (this.#offsets.size > offered.length) {
-			const ids = new Set(offered.map(source => source.id));
-			for (const id of this.#offsets.keys()) {
-				if (ids.has(id)) continue;
-				this.#offsets.delete(id);
-				(gone ??= []).push(id);
-			}
+		// A source no longer offered never comes back (a child job the root evicted): once main acknowledges this,
+		// forget it here, where its entry holds the source and all of its text, and tell main to drop its copy.
+		const gone: string[] = [];
+		const held = new Set([...this.#acked.keys(), ...(unacked?.offsets.keys() ?? [])]);
+		for (const id of held) {
+			if (!offsets.has(id)) gone.push(id);
 		}
-		return {
+		const delta: JobFeedDelta = {
 			pids: process ? [...process.pids()] : undefined,
 			brief: widgetInputs.brief(),
 			sources,
-			...(gone ? { gone } : {}),
+			...(gone.length > 0 ? { gone } : {}),
 		};
+		return { delta, read: { offsets, gone } };
 	}
 }
 
@@ -159,7 +233,6 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
-	#cleanup: (() => Promise<void>) | undefined;
 	#foregroundWindowSpent: boolean | undefined;
 	#controller: AbortController | undefined;
 
@@ -250,16 +323,6 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.#manager.setForegroundWindowSpent(this.id, this.generation, spent);
 		this.#foregroundWindowSpent = spent;
 	}
-
-	get retainedArtifactsCleanup(): (() => Promise<void>) | undefined {
-		return this.#cleanup;
-	}
-
-	/** Hands the cleanup to main's row, which runs it on eviction. */
-	set retainedArtifactsCleanup(cleanup: (() => Promise<void>) | undefined) {
-		this.#cleanup = cleanup;
-		this.#manager.setRetainedArtifactsCleanup(this.id, cleanup);
-	}
 }
 
 /** Worker-side {@link JobWidgetRegistry} over the root's main-thread widgets. */
@@ -343,8 +406,6 @@ export class RemoteAsyncJobManager
 		isDeliverySuppressed: "callSync",
 		isDeliveryPending: "callSync",
 		isDeliverySuperseded: "callSync",
-		/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
-		setRetainedArtifactsCleanup: "notify",
 		// The same protocol methods in `call` mode: a bash call or a run's end awaits main's answer instead of holding
 		// the worker while main's event loop is busy.
 		availableSlotsAsync: ["call", "availableSlots"],
@@ -377,7 +438,7 @@ export class RemoteAsyncJobManager
 	readonly tailCursors = new TailCursorStore(id => this.getJobAsync(id));
 	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<number, LocalInputs>();
-	readonly #settled = new Map<number, Promise<void>>();
+	readonly #settled = new Map<number, Promise<SettleOutcome>>();
 	readonly #controllers = new Map<number, AbortController>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
@@ -424,7 +485,22 @@ export class RemoteAsyncJobManager
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
 		const wire = this.#wireRegistration(run, options);
-		return wire.landed(this.#remote.callSync("register", type, label, wire.run, wire.options));
+		let row: AsyncJobReceipt;
+		try {
+			row = this.#remote.callSync("register", type, label, wire.run, wire.options);
+		} catch (error) {
+			// Main may have inserted the row before the reply was lost: it then calls this job's body all the same.
+			if (isErrorOf(error, RpcTimeoutError)) {
+				logger.warn("Worker job registration timed out; main may have started the job", {
+					type,
+					label,
+					id: options?.id,
+					agentId: options?.agentId,
+				});
+			}
+			throw error;
+		}
+		return wire.landed(row);
 	}
 
 	async registerAsync(
@@ -456,19 +532,40 @@ export class RemoteAsyncJobManager
 				: undefined;
 		const feed = local && (local.process || local.widgetInputs) ? new WorkerJobFeed(local) : undefined;
 		let generation: number | undefined;
+		const retained = options?.retainedArtifacts;
+		/** Main's row, once `register` returns; main calls the body only after that. */
+		let receipt: AsyncJobReceipt | undefined;
 		const wired: WireJobRun = async ctx => {
+			let settled: { value: string | AsyncJobRunResult } | { error: unknown };
 			try {
-				return await run({
-					jobId: ctx.jobId,
-					signal: fromWireSignal(ctx.signal),
-					reportProgress: ctx.reportProgress,
-					markRunning: () => ignoreSettle(ctx.markRunning()),
-				});
-			} finally {
-				// Sent ahead of the result, so main's final widget read sees the job's last output.
-				if (feed && ctx.pushFeed) ignoreSettle(ctx.pushFeed(feed.delta()));
+				settled = {
+					value: await run({
+						jobId: ctx.jobId,
+						signal: fromWireSignal(ctx.signal),
+						// Best effort, as on main: a request that fails (a snapshot the link cannot encode, a closed link)
+						// must not fail the job while its work runs on.
+						reportProgress: async (text, details) => {
+							try {
+								await ctx.reportProgress(text, details);
+							} catch (error) {
+								logger.warn("Worker job progress report failed", { jobId: ctx.jobId, error: errorText(error) });
+							}
+						},
+						markRunning: () => ignoreSettle(ctx.markRunning()),
+					}),
+				};
+			} catch (error) {
+				settled = { error };
 			}
+			// Sent ahead of the reply, so main's final widget read sees the job's last output; it never changes the reply.
+			if (feed && ctx.pushFeed) feed.pushFinal(ctx.pushFeed);
+			// Main may have missed the first notice of the job's artifacts; this one reaches it before the reply does,
+			// so main does not release them as if there were none. Main ignores a repeat. Never throws.
+			if (receipt && retained) this.#noticeIfHeld(receipt, retained);
+			if ("error" in settled) throw settled.error;
+			return settled.value;
 		};
+		const watchSettled = options?.onSettled;
 		const wireOptions: WireRegisterOptions = {
 			parentJob: options?.parentJob,
 			id: options?.id,
@@ -479,6 +576,7 @@ export class RemoteAsyncJobManager
 			queued: options?.queued,
 			foreground: options?.foreground,
 			deliveryGroup: options?.deliveryGroup,
+			noDeadline: options?.noDeadline,
 			intent: options?.intent,
 			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),
@@ -498,16 +596,76 @@ export class RemoteAsyncJobManager
 				list: () => options.outputs!.list(),
 				readLines: (stream, request) => options.outputs!.readLines(stream, request),
 			},
+			releaseRetainedArtifacts: retained ? () => retained.release() : undefined,
 		};
 		return {
 			run: wired,
 			options: wireOptions,
 			landed: row => {
+				receipt = row;
 				generation = row.generation;
 				if (local) this.#local.set(row.generation, local);
+				// Main's row exists from here: nothing below may throw, or the caller would take an admitted job for a
+				// refused one. Main keeps the release; it learns here when there is something to release.
+				try {
+					retained?.watchHeld?.(() => this.#noticeHeld(row));
+				} catch (error) {
+					// The notice after the body still tells main, before the reply.
+					logger.warn("Worker job could not watch its retained artifacts", {
+						jobId: row.id,
+						error: errorText(error),
+					});
+				}
+				if (watchSettled) this.#watchSettled(row, watchSettled);
 				return row.id;
 			},
 		};
+	}
+
+	/** Tell main that a job's artifacts slot holds artifacts. Never throws; main ignores a repeat. */
+	#noticeHeld(row: AsyncJobReceipt): void {
+		try {
+			this.#remote.notify("retainedArtifactsHeld", row.id, row.generation);
+		} catch (error) {
+			logger.warn("Worker job's retained-artifacts notice failed", { jobId: row.id, error: errorText(error) });
+		}
+	}
+
+	/** Tell main again that the job's artifacts slot holds artifacts, if it does. Never throws, though the slot may. */
+	#noticeIfHeld(row: AsyncJobReceipt, retained: RetainedArtifacts): void {
+		try {
+			if (retained.held) this.#noticeHeld(row);
+		} catch (error) {
+			logger.warn("Worker job's retained-artifacts notice failed", { jobId: row.id, error: errorText(error) });
+		}
+	}
+
+	/**
+	 * Call `hook` once main's row settles, or once the link to main closes (main can no longer call the body then).
+	 * A request that fails with the link still up says nothing of the row, whose body may still be on its way: the
+	 * hook does not run, and the failure is logged. Bound to the receipt: no lookup by id. A hook that throws is
+	 * logged.
+	 */
+	#watchSettled(row: AsyncJobReceipt, hook: () => void): void {
+		const settle = (outcome: SettleOutcome): void => {
+			if (outcome.kind === "failed") {
+				logger.warn("Worker job could not learn that its row settled; its settle hook does not run", {
+					jobId: row.id,
+					error: errorText(outcome.error),
+				});
+				return;
+			}
+			try {
+				hook();
+			} catch (error) {
+				logger.warn("Worker job settled hook failed", { jobId: row.id, error: errorText(error) });
+			}
+		};
+		try {
+			void this.#settleOutcome(row.id, row.generation).then(settle);
+		} catch (error) {
+			settle(isErrorOf(error, RpcClosedError) ? { kind: "closed" } : { kind: "failed", error });
+		}
 	}
 
 	getJob(id: string): AsyncJob | undefined {
@@ -603,16 +761,25 @@ export class RemoteAsyncJobManager
 		);
 	}
 
-	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
+	/**
+	 * One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle, on link loss, and
+	 * on a request that failed; {@link #watchSettled} tells these apart.
+	 */
 	whenSettled(jobId: string, generation: number): Promise<void> {
+		return this.#settleOutcome(jobId, generation).then(() => {});
+	}
+
+	#settleOutcome(jobId: string, generation: number): Promise<SettleOutcome> {
 		let settled = this.#settled.get(generation);
 		if (!settled) {
 			settled = this.#remote.call("whenSettled", jobId, generation).then(
-				() => {
+				(): SettleOutcome => {
 					this.#settled.delete(generation);
+					return { kind: "settled" };
 				},
-				() => {
+				(error: unknown): SettleOutcome => {
 					this.#settled.delete(generation);
+					return isErrorOf(error, RpcClosedError) ? { kind: "closed" } : { kind: "failed", error };
 				},
 			);
 			this.#settled.set(generation, settled);

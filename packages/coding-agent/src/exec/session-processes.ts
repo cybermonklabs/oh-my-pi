@@ -16,9 +16,11 @@
  * ({@link withoutBashSession}).
  *
  * Every process-table read here goes through the native `*Async` exports, which run on the
- * native blocking pool: a scan reads files of every process on the host, and one read can wait
- * on the kernel for seconds (on a host with thousands of workqueue threads), which on the JS
- * thread would hold the whole UI.
+ * native blocking pool. On Linux the environment scan walks every entry of `/proc` but opens
+ * files only of the processes whose environment it can read, `processInfoAsync` reads only the
+ * asked pids, and a family kill reads the whole table; one read can wait on the kernel for
+ * seconds (on a host with thousands of workqueue threads), which on the JS thread would hold
+ * the whole UI.
  */
 import {
 	type HeldProcess,

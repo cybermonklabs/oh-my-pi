@@ -27,6 +27,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import {
@@ -36,6 +37,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { resolveOpenAIVendorBaseUrl, vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -124,7 +126,7 @@ export function getCompactionV2Endpoint(model: Model): string | undefined {
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
 		return resolveOpenAiCodexResponsesEndpoint(model.baseUrl);
 	}
-	return resolveOpenAiResponsesEndpoint(model.baseUrl, model.provider);
+	return resolveOpenAiResponsesEndpoint(resolveOpenAIVendorBaseUrl(model.provider, model.baseUrl));
 }
 
 /** Check whether a model can use streaming V2 compaction. */
@@ -195,9 +197,8 @@ function shouldUseOpenAIResponsesWebSocketTransport(model: Model): model is Mode
 	);
 }
 
-function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined, provider?: string): string {
-	const envBase = provider === "openai" ? $env.OPENAI_BASE_URL?.trim() : undefined;
-	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : envBase || "https://api.openai.com/v1";
+function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined): string {
+	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : "https://api.openai.com/v1";
 	const normalizedBase = rawBase.replace(/\/+$/, "");
 	if (normalizedBase.endsWith("/responses")) return normalizedBase;
 	return `${normalizedBase}/responses`;
@@ -341,6 +342,8 @@ export async function requestCompactionV2Streaming(
 		fetch?: FetchImpl;
 		/** Awaited before each attempt, on either transport; see `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: () => void | Promise<void>;
+		/** See `SummaryOptions.onRemoteAnswer`. */
+		onAnswer?: (part: "headers" | "content") => void;
 		timeoutMs?: number;
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
@@ -350,8 +353,9 @@ export async function requestCompactionV2Streaming(
 		isolateCompactionTransport?: boolean;
 	},
 ): Promise<CompactionV2Response> {
+	model = withOpenAIVendorBaseUrl(model);
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
@@ -397,6 +401,7 @@ export async function requestCompactionV2Streaming(
 				isolateCompactionTransport: options?.isolateCompactionTransport === true,
 				callerSignal: signal,
 				timeoutMs: options?.timeoutMs,
+				onAnswer: options?.onAnswer,
 			});
 		} catch (err) {
 			const error = toError(err);
@@ -437,6 +442,7 @@ async function attemptCompactionV2Streaming(
 		isolateCompactionTransport: boolean;
 		callerSignal: AbortSignal | undefined;
 		timeoutMs: number | undefined;
+		onAnswer: ((part: "headers" | "content") => void) | undefined;
 	},
 ): Promise<CompactionV2Response> {
 	assertModelCallAllowed(model);
@@ -469,7 +475,8 @@ async function attemptCompactionV2Streaming(
 				implementation: "responses_compaction_v2",
 			}),
 		});
-		return collectCompactionV2Events(eventStream, request);
+		options.onAnswer?.("headers");
+		return collectCompactionV2Events(eventStream, request, options.onAnswer);
 	}
 
 	const { headers, endpoint: resolvedEndpoint } = buildCompactionV2Transport(
@@ -491,8 +498,9 @@ async function attemptCompactionV2Streaming(
 			timeoutMs: options.timeoutMs,
 		});
 		if (eventStream) {
+			options.onAnswer?.("headers");
 			try {
-				return await collectCompactionV2Events(eventStream, request);
+				return await collectCompactionV2Events(eventStream, request, options.onAnswer);
 			} catch (error) {
 				if (
 					error instanceof ResponsesWebSocketTransportError &&
@@ -540,7 +548,8 @@ async function attemptCompactionV2Streaming(
 		);
 	}
 
-	return collectCompactionV2Output(response, request);
+	options.onAnswer?.("headers");
+	return collectCompactionV2Output(response, request, options.onAnswer);
 }
 
 function buildCompactionV2Transport(
@@ -595,7 +604,7 @@ function buildCompactionV2Transport(
 			!hasExplicitEndpointOverride &&
 			setup.baseUrl
 		) {
-			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl, model.provider);
+			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl);
 		}
 	}
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
@@ -631,9 +640,11 @@ function createCompactionV2CollectionState(): CompactionV2CollectionState {
 async function collectCompactionV2Events(
 	events: AsyncIterable<Record<string, unknown>>,
 	request: CompactionV2Request,
+	onAnswer: ((part: "headers" | "content") => void) | undefined,
 ): Promise<CompactionV2Response> {
 	const state = createCompactionV2CollectionState();
 	for await (const event of events) {
+		onAnswer?.("content");
 		handleCompactionV2Event(event, undefined, state);
 	}
 	return finishCompactionV2Collection(state, request);
@@ -642,6 +653,7 @@ async function collectCompactionV2Events(
 async function collectCompactionV2Output(
 	response: Response,
 	request: CompactionV2Request,
+	onAnswer: ((part: "headers" | "content") => void) | undefined,
 ): Promise<CompactionV2Response> {
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -660,6 +672,7 @@ async function collectCompactionV2Output(
 				eventName = undefined;
 				return;
 			}
+			onAnswer?.("content");
 			handleCompactionV2SseEvent(dataLines.join("\n"), eventName, state);
 			eventName = undefined;
 			dataLines = [];

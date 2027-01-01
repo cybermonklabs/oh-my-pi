@@ -5,7 +5,9 @@
 //! - **Unix**: our end is non-blocking (it is ours alone: close-on-exec and
 //!   never handed to a child, so `O_NONBLOCK` on its open file description
 //!   affects nobody else). I/O that would wait registers the task's waker with
-//!   the process-wide readiness poller ([`ready::rewatch`]). The timer is a
+//!   the process-wide readiness poller ([`ready::rewatch`]). On Linux a pipe
+//!   write that would wait is made by its end's own thread ([`Room`]): a pipe
+//!   polling writable need not have room for that atomic write. The timer is a
 //!   `timerfd` (Linux) or a kqueue timer (BSD, macOS), watched the same way.
 //! - **Windows**: anonymous pipes cannot do overlapped I/O, so a pump pipe is a
 //!   private named-pipe instance: our server end is overlapped, the child's
@@ -20,6 +22,7 @@
 //!   the task polling it.
 //!
 //! [`ready::rewatch`]: crate::sys::ready::rewatch
+//! [`Room`]: crate::sys::room::Room
 
 use std::{
 	fs, io,
@@ -29,6 +32,8 @@ use std::{
 
 #[cfg(windows)]
 pub use self::imp::PIPE_PREFIX;
+#[cfg(all(test, target_os = "macos"))]
+pub use self::imp::kicks;
 #[cfg(unix)]
 pub use self::imp::socket_pair;
 pub use self::imp::{Channel, OsPipe, Timer};
@@ -37,6 +42,25 @@ pub use self::imp::{Channel, OsPipe, Timer};
 /// = the child reads).
 pub fn pipe(child_reads: bool) -> io::Result<(OsPipe, fs::File)> {
 	imp::pipe(child_reads)
+}
+
+/// The process is about to end: settle its macOS FIFO feeds.
+///
+/// Wait, at most a quarter of a second, for the repeats of the end of
+/// file that the closes of its macOS FIFO feeds still make for children
+/// asleep in them ([`Channel::close`]), then remove those FIFOs. The
+/// bound is for that wait alone, not for a close
+/// still in hand (its read of the FIFO waits out a child's read in hand)
+/// nor for the removals after it. The repeats end with the process, and a
+/// child that holds such a FIFO without reading it keeps them going until
+/// then. Nothing elsewhere.
+#[cfg_attr(
+	not(target_os = "macos"),
+	allow(clippy::missing_const_for_fn, reason = "only macOS repeats the end of a FIFO")
+)]
+pub fn settle_kicks() {
+	#[cfg(target_os = "macos")]
+	imp::kicks::settle();
 }
 
 /// A named pipe the child opens by path (a process substitution's
@@ -58,6 +82,19 @@ impl OsPipe {
 		self.0.poll_write(cx, buf)
 	}
 
+	/// Tests: hold writes as if the room's thread had them in hand.
+	#[cfg(all(test, unix))]
+	pub fn hold_writes(&mut self, hold: bool) {
+		self.0.hold_writes(hold);
+	}
+
+	/// Linux: whether the end's room thread has a write in hand, whose bytes
+	/// reach the pipe after what it holds.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub fn write_in_hand(&self) -> bool {
+		self.0.write_in_hand()
+	}
+
 	/// Ready once every byte accepted by [`OsPipe::poll_write`] is in the
 	/// pipe (Windows completes writes in the background; Unix writes are
 	/// immediate).
@@ -69,17 +106,20 @@ impl OsPipe {
 		self.0.poll_flush(cx)
 	}
 
-	/// Bytes waiting to be read: in the pipe, plus (Windows) those a
-	/// finished read holds for the next [`OsPipe::poll_read`].
+	/// Ready with the bytes a read takes without waiting for more to be
+	/// written: those in the pipe, plus (Windows) those of a finished read
+	/// held for the next [`OsPipe::poll_read`] and those of the read in
+	/// flight, which it ends to count them. A Windows named pipe that has
+	/// not chosen its instance yet counts none.
 	#[cfg_attr(
 		unix,
-		allow(clippy::needless_pass_by_ref_mut, reason = "Windows collects a finished read")
+		allow(clippy::needless_pass_by_ref_mut, reason = "Windows ends its read in flight")
 	)]
-	pub fn available(&mut self) -> io::Result<usize> {
-		self.0.available()
+	pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+		self.0.poll_available(cx)
 	}
 
-	/// Our end of a [`named_pipe`] the child reads, before there is data
+	/// Our end of a `named_pipe` the child reads, before there is data
 	/// for it: keep it listening (spares, and instances whose client left),
 	/// so the child's opens find an instance however slow the producer is.
 	#[cfg_attr(
@@ -98,7 +138,7 @@ impl OsPipe {
 		let _ = cx;
 	}
 
-	/// Our end of a [`named_pipe`] no client holds: the child never opened
+	/// Our end of a `named_pipe` no client holds: the child never opened
 	/// it, or left without writing (no end of file comes from it).
 	#[cfg_attr(
 		unix,
@@ -138,21 +178,27 @@ impl Timer {
 #[cfg(unix)]
 mod imp {
 	use std::{
-		ffi::CString,
+		ffi::{CStr, CString, OsString},
 		fs,
 		io::{self, Read, Write},
+		mem::MaybeUninit,
 		os::{
 			fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-			unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+			unix::{
+				ffi::{OsStrExt, OsStringExt},
+				fs::{MetadataExt, OpenOptionsExt},
+			},
 		},
 		path::{Path, PathBuf},
 		ptr,
-		sync::atomic::{AtomicU32, Ordering},
+		sync::atomic::{AtomicBool, Ordering},
 		task::{Context, Poll, Waker},
 		time::{Duration, Instant},
 	};
 
 	use crate::sys::ready;
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	use crate::sys::room::Room;
 
 	/// Our non-blocking end of a pump pipe or socket pair.
 	pub struct OsPipe(pub(super) UnixEnd);
@@ -166,7 +212,26 @@ mod imp {
 		/// before the descriptor closes.
 		read_watch:  Option<ready::Watch>,
 		write_watch: Option<ready::Watch>,
+		/// Linux: made at the first pipe write that would wait.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		room:        RoomSlot,
+		/// The end's sole writer's wait.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		room_key:    crate::sys::WaitKey,
 		file:        fs::File,
+		#[cfg(test)]
+		held:        bool,
+		#[cfg(test)]
+		held_waker:  Option<std::task::Waker>,
+	}
+
+	/// A pipe write end's room, made only if needed.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	enum RoomSlot {
+		Unmade,
+		Made(Room),
+		/// A socket, unavailable room, or feed whose pipe cannot be drained.
+		None,
 	}
 
 	pub fn pipe(child_reads: bool) -> io::Result<(OsPipe, fs::File)> {
@@ -212,7 +277,19 @@ mod imp {
 			if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
 				return Err(io::Error::last_os_error());
 			}
-			Ok(Self { read_watch: None, write_watch: None, file: fs::File::from(fd) })
+			Ok(Self {
+				read_watch: None,
+				write_watch: None,
+				#[cfg(any(target_os = "linux", target_os = "android"))]
+				room: RoomSlot::Unmade,
+				#[cfg(any(target_os = "linux", target_os = "android"))]
+				room_key: crate::sys::WaitKey::default(),
+				file: fs::File::from(fd),
+				#[cfg(test)]
+				held: false,
+				#[cfg(test)]
+				held_waker: None,
+			})
 		}
 
 		pub fn poll_read(&mut self, cx: &Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -221,10 +298,96 @@ mod imp {
 			poll_io(cx, fd, ready::READ, read_watch, || (&*file).read(buf))
 		}
 
+		/// See [`super::OsPipe::hold_writes`].
+		#[cfg(test)]
+		pub fn hold_writes(&mut self, hold: bool) {
+			self.held = hold;
+			if !hold && let Some(waker) = self.held_waker.take() {
+				waker.wake();
+			}
+		}
+
 		pub fn poll_write(&mut self, cx: &Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+			#[cfg(test)]
+			if self.held {
+				self.held_waker = Some(cx.waker().clone());
+				return Poll::Pending;
+			}
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			if let Some(r) = self.poll_write_pipe(cx, buf) {
+				return r;
+			}
 			let Self { write_watch, file, .. } = self;
 			let fd = file.as_raw_fd();
 			poll_io(cx, fd, ready::WRITE, write_watch, || (&*file).write(buf))
+		}
+
+		/// A pipe write that would wait goes to its room thread, since gVisor
+		/// may report `POLLOUT` before the complete atomic write fits.
+		/// If no room thread can be made, fall back to readiness polling.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		fn poll_write_pipe(
+			&mut self,
+			cx: &Context<'_>,
+			buf: &[u8],
+		) -> Option<Poll<io::Result<usize>>> {
+			if matches!(self.room, RoomSlot::Unmade) {
+				loop {
+					match (&self.file).write(buf) {
+						Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+						Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+						r => return Some(Poll::Ready(r)),
+					}
+				}
+				self.room = Room::new(self.file.as_raw_fd()).map_or(RoomSlot::None, RoomSlot::Made);
+			}
+			let RoomSlot::Made(room) = &self.room else {
+				return None;
+			};
+			let file = &self.file;
+			room.poll_write(cx, buf, &mut self.room_key, |b| (&*file).write(b))
+		}
+
+		/// Linux: this end's writes wait for readiness, not in a room's thread,
+		/// as nothing of ours can read the pipe to end one ([`Self::settle`]).
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		fn no_room(&mut self) {
+			self.room = RoomSlot::None;
+		}
+
+		/// Whether the room's thread has a write of this end in hand
+		/// ([`Room::in_hand`]): its bytes reach the pipe after what it holds.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		pub fn write_in_hand(&self) -> bool {
+			matches!(&self.room, RoomSlot::Made(room) if room.in_hand())
+		}
+
+		/// Finish a write of `held` the room's thread has in hand, or has made
+		/// and not reported, reading the pipe through `reader` into `back`
+		/// meanwhile so it can complete. How many bytes of `held` it wrote. It
+		/// starts no write: bytes it put in the pipe while it reads it could
+		/// go to a child ahead of what it took back.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		fn settle(&mut self, held: &[u8], reader: &fs::File, back: &mut Vec<u8>) -> usize {
+			let Self { room, room_key, .. } = self;
+			let RoomSlot::Made(room) = &*room else {
+				return 0;
+			};
+			if held.is_empty() {
+				return 0;
+			}
+			let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+			let cx = Context::from_waker(&waker);
+			loop {
+				match room.poll_finish(&cx, held, room_key) {
+					Some(Poll::Ready(r)) => return r.map_or(0, |n| n.min(held.len())),
+					Some(Poll::Pending) => {},
+					None => return 0,
+				}
+				if empty(reader, back) == 0 {
+					std::thread::park_timeout(Duration::from_millis(10));
+				}
+			}
 		}
 
 		#[allow(
@@ -236,8 +399,8 @@ mod imp {
 			Poll::Ready(Ok(()))
 		}
 
-		pub fn available(&self) -> io::Result<usize> {
-			waiting(&self.file)
+		pub fn poll_available(&self, _cx: &Context<'_>) -> Poll<io::Result<usize>> {
+			Poll::Ready(waiting(&self.file))
 		}
 	}
 
@@ -252,20 +415,61 @@ mod imp {
 		Ok(usize::try_from(n).unwrap_or(0))
 	}
 
+	/// Move all the pipe holds through `reader`, our own, to the end of `back`;
+	/// how much that was. Does not wait.
+	fn empty(mut reader: &fs::File, back: &mut Vec<u8>) -> usize {
+		let had = back.len();
+		while let Ok(n @ 1..) = waiting(reader) {
+			// In one read, or a child could take bytes from the middle.
+			let start = back.len();
+			back.resize(start + n, 0);
+			let got = reader.read(&mut back[start..]);
+			back.truncate(start + got.as_ref().map_or(0, |n| *n));
+			match got {
+				Ok(1..) => {},
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+				// A child was faster.
+				_ => break,
+			}
+		}
+		back.len() - had
+	}
+
+	/// Linux: a waker that unparks its creating thread.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	struct Unpark(std::thread::Thread);
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	impl std::task::Wake for Unpark {
+		fn wake(self: std::sync::Arc<Self>) {
+			self.0.unpark();
+		}
+	}
+
 	/// The children's side of a feed's pipe, and the way back out of it.
 	///
 	/// Children hold duplicates of `read` and wait in it, so it cannot be made
 	/// non-blocking itself. The shell reads through an open file description of
 	/// its own, which takes a path to the pipe: Linux has `/proc/self/fd/N`;
 	/// elsewhere (`/dev/fd/N` only duplicates the descriptor) the pipe is a
-	/// FIFO.
+	/// FIFO ([`Fifo`]).
 	pub struct Channel {
-		read:   fs::File,
-		/// Our own reader, once needed.
-		reader: Option<fs::File>,
-		path:   PathBuf,
-		/// `path` is a FIFO of ours, to remove.
-		fifo:   bool,
+		/// Linux: the wait of a read of `reader` ([`Self::poll_read_head`]).
+		/// Declared first: forgotten by the readiness thread before the
+		/// descriptor closes.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		read_watch: Option<ready::Watch>,
+		/// The children's end; none once the feed lets it go (macOS, at the
+		/// close: `Self::kick_after_close`).
+		read:       Option<fs::File>,
+		/// Our own reader, once needed. Linux: from the start, as only it can end
+		/// a write the pipe's end has in hand ([`UnixEnd::settle`]).
+		reader:     Option<fs::File>,
+		/// Linux: the path of `read` (`/proc/self/fd/N`); empty with a FIFO,
+		/// and where there is no path to the pipe.
+		path:       PathBuf,
+		/// The FIFO that is the pipe, where it is one.
+		fifo:       Option<Fifo>,
 	}
 
 	impl Channel {
@@ -274,79 +478,156 @@ mod imp {
 			if Path::new("/proc/self/fd").is_dir() {
 				let (pipe, read) = pipe(true)?;
 				let path = format!("/proc/self/fd/{}", read.as_raw_fd()).into();
-				return Ok((pipe, Self { read, reader: None, path, fifo: false }));
+				return Ok(Self::over(pipe, read, path, None));
 			}
 			Self::fifo(&std::env::temp_dir()).or_else(|_| {
 				// Nowhere to put one: the children keep what is in the pipe.
 				let (pipe, read) = pipe(true)?;
-				Ok((pipe, Self { read, reader: None, path: PathBuf::new(), fifo: false }))
+				Ok(Self::over(pipe, read, PathBuf::new(), None))
 			})
 		}
 
-		/// A channel over a new FIFO in `dir`.
-		pub(in crate::sys::pump) fn fifo(dir: &Path) -> io::Result<(OsPipe, Self)> {
-			static SEQ: AtomicU32 = AtomicU32::new(0);
-			let path = loop {
-				let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-				let path = dir.join(format!("omp-feed-{}-{seq}", std::process::id()));
-				let name = CString::new(path.as_os_str().as_bytes())?;
-				// SAFETY: `name` is NUL-terminated.
-				if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0 {
-					break path;
-				}
-				let e = io::Error::last_os_error();
-				// Else left by a killed process that had our id.
-				if e.kind() != io::ErrorKind::AlreadyExists {
-					return Err(e);
-				}
+		#[cfg_attr(
+			not(any(target_os = "linux", target_os = "android")),
+			allow(unused_mut, reason = "only a Linux end writes from a thread")
+		)]
+		fn over(
+			mut pipe: OsPipe,
+			read: fs::File,
+			path: PathBuf,
+			fifo: Option<Fifo>,
+		) -> (OsPipe, Self) {
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			let reader = match &fifo {
+				Some(fifo) => fifo.open(libc::O_RDONLY).ok(),
+				None => open_reader(&path),
 			};
-			let opened = open(&path, fs::OpenOptions::new().read(true)).and_then(|read| {
-				// Opened without waiting for a writer, but children wait in it.
-				// SAFETY: clears the status flags of our open descriptor.
-				if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
-					return Err(io::Error::last_os_error());
-				}
-				Ok((open_writer(&path)?, read))
-			});
-			match opened {
-				Ok((pipe, read)) => Ok((pipe, Self { read, reader: None, path, fifo: true })),
-				Err(e) => {
-					let _ = fs::remove_file(&path);
-					Err(e)
-				},
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			if reader.is_none() {
+				pipe.0.no_room();
 			}
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
+			let reader = None;
+			(pipe, Self {
+				#[cfg(any(target_os = "linux", target_os = "android"))]
+				read_watch: None,
+				read: Some(read),
+				reader,
+				path,
+				fifo,
+			})
 		}
 
-		/// A duplicate of the children's end.
+		/// A channel over a new FIFO under `dir` ([`Fifo::make`]).
+		pub(in crate::sys::pump) fn fifo(dir: &Path) -> io::Result<(OsPipe, Self)> {
+			let fifo = Fifo::make(dir)?;
+			// The read end first: a FIFO's non-blocking read open needs no
+			// writer, and the write open after it finds a reader (one with none
+			// fails with `ENXIO`). On a failure the FIFO goes with `fifo`.
+			let read = fifo.open(libc::O_RDONLY)?;
+			// Opened without waiting for a writer, but children wait in it.
+			// SAFETY: clears the status flags of our open descriptor.
+			if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			let pipe = OsPipe(UnixEnd::new(OwnedFd::from(fifo.open(libc::O_WRONLY)?))?);
+			Ok(Self::over(pipe, read, PathBuf::new(), Some(fifo)))
+		}
+
+		/// Tests (macOS): the directory of the channel's FIFO, while it has one.
+		#[cfg(all(test, target_os = "macos"))]
+		pub fn fifo_dir(&self) -> Option<&Path> {
+			self.fifo.as_ref().map(Fifo::dir)
+		}
+
+		/// A duplicate of the children's end; `BrokenPipe` once the feed let
+		/// it go (`Self::kick_after_close`).
 		pub fn child_end(&self) -> io::Result<fs::File> {
-			self.read.try_clone()
+			self
+				.read
+				.as_ref()
+				.ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+				.try_clone()
 		}
 
 		/// Take back all that no child has read from the pipe; nothing where
-		/// the shell cannot have a reader of its own. Never pending: our reads
-		/// do not wait.
-		pub fn recall(&mut self, _pipe: Option<&OsPipe>, _waker: &Waker) -> Poll<Vec<u8>> {
+		/// the shell cannot have a reader of its own, or, for a FIFO, where
+		/// `pipe`, an open write end, is `None`. Of `held`, the bytes the pump
+		/// has not written, some may be in the pipe too, as a write of them was
+		/// in hand: also returns how many. Never pending: our reads do not
+		/// wait.
+		pub fn recall(
+			&mut self,
+			pipe: Option<&mut OsPipe>,
+			held: &[u8],
+			_waker: &Waker,
+		) -> Poll<(Vec<u8>, usize)> {
+			Poll::Ready(self.take(pipe, held))
+		}
+
+		/// Read the head of the stream from the pipe, as a child does: at most
+		/// `buf.len()` bytes, through our own reader, in one read the pipe
+		/// orders with the children's. Pending while the pipe is empty; `cx`
+		/// is woken once it holds bytes. `None` without a reader of our own.
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		pub fn poll_read_head(
+			&mut self,
+			cx: &Context<'_>,
+			buf: &mut [u8],
+		) -> Option<Poll<io::Result<usize>>> {
+			let Self { read_watch, reader, .. } = self;
+			let reader = reader.as_ref()?;
+			Some(poll_io(cx, reader.as_raw_fd(), ready::READ, read_watch, || (&*reader).read(buf)))
+		}
+
+		#[cfg_attr(
+			not(any(target_os = "linux", target_os = "android")),
+			allow(unused_variables, reason = "only a Linux end has a write in hand")
+		)]
+		fn take(&mut self, pipe: Option<&mut OsPipe>, held: &[u8]) -> (Vec<u8>, usize) {
 			let mut back = Vec::new();
-			while let Ok(n @ 1..) = waiting(&self.read) {
-				if self.reader.is_none() {
-					self.reader = open(&self.path, fs::OpenOptions::new().read(true)).ok();
-				}
-				let Some(mut reader) = self.reader.as_ref() else {
-					break;
-				};
-				// In one read, or a child could take bytes from the middle.
-				let start = back.len();
-				back.resize(start + n, 0);
-				let got = reader.read(&mut back[start..]);
-				back.truncate(start + got.as_ref().map_or(0, |n| *n));
-				match got {
-					Ok(1..) => {},
-					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-					// A child was faster.
-					_ => break,
-				}
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			let made = match (pipe, &self.reader) {
+				(Some(pipe), Some(reader)) => pipe.0.settle(held, reader, &mut back),
+				_ => 0,
+			};
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
+			let made = 0;
+			// A FIFO is read only while a write end is open, where a read of it
+			// empty says `WouldBlock`. With none, a read that a child got ahead
+			// of returns the end of file, and on macOS takes it away from the
+			// children: XNU's `fifo_read` clears `SS_CANTRCVMORE` after a read
+			// that returned nothing (`bsd/miscfs/fifofs/fifo_vnops.c` 359-366 in
+			// xnu-12377.121.6), so a child asleep in the FIFO sleeps on. The
+			// children keep its bytes then. (Linux keeps a pipe's end of file for
+			// every read.)
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
+			if self.fifo.is_some() && pipe.is_none() {
+				return (back, made);
 			}
-			Poll::Ready(back)
+			if self.reader.is_none()
+				&& self
+					.read
+					.as_ref()
+					.is_some_and(|read| waiting(read).is_ok_and(|n| n > 0))
+			{
+				// A FIFO's is checked to be ours ([`Fifo::open`]): the bytes of
+				// another one put at its name are not ours to take.
+				self.reader = match &self.fifo {
+					Some(fifo) => fifo.open(libc::O_RDONLY).ok(),
+					None => open_reader(&self.path),
+				};
+			}
+			if let Some(reader) = &self.reader {
+				empty(reader, &mut back);
+			}
+			(back, made)
+		}
+
+		/// Tests: how many bytes the pipe holds.
+		#[cfg(test)]
+		pub fn holds(&self) -> usize {
+			waiting(self.read.as_ref().expect("the children's end")).unwrap()
 		}
 
 		/// Never: a recall is never pending.
@@ -375,27 +656,515 @@ mod imp {
 			Vec::new()
 		}
 
-		/// A new write end, once the pipe's own is closed.
+		/// A new write end, once the pipe's own is closed; none where the pipe
+		/// is not open by its name or path now (a FIFO's is checked to be
+		/// ours: [`Fifo::open`]): a writer of another pipe would leave ours
+		/// without one, and a read of ours could take a child's end of file
+		/// ([`Self::take`]).
 		pub fn writer(&self) -> Option<OsPipe> {
-			open_writer(&self.path).ok()
+			let file = if let Some(fifo) = &self.fifo {
+				fifo.open(libc::O_WRONLY).ok()?
+			} else {
+				let file = open(&self.path, fs::OpenOptions::new().write(true)).ok()?;
+				let id = |f: &fs::File| f.metadata().ok().map(|m| (m.dev(), m.ino()));
+				let ours = self.read.as_ref().and_then(id);
+				if ours.is_none() || id(&file) != ours {
+					return None;
+				}
+				file
+			};
+			UnixEnd::new(OwnedFd::from(file)).ok().map(OsPipe)
+		}
+
+		/// Bring end of file once more to the children asleep in the pipe,
+		/// whose write end closed; `false` where that close reached them all.
+		///
+		/// The close of a FIFO's last writer does not on macOS (XNU's
+		/// `fifo_vnops.c` and `soreceive`): it wakes every reader, but the
+		/// first to return takes the end of file away from the others, and it
+		/// misses a reader that is just about to sleep. A writer that comes and
+		/// goes can end one more read, unless a read that comes just then takes
+		/// the end first.
+		pub fn end_again(&self) -> bool {
+			let Some(fifo) = self.fifo.as_ref().filter(|_| cfg!(target_os = "macos")) else {
+				return false;
+			};
+			// One that cannot be opened now may be at the next repeat.
+			drop(fifo.open(libc::O_WRONLY));
+			true
 		}
 
 		/// Close the write end `pipe`, the only one, and return what no child
-		/// read.
+		/// read, then what the pump had not written of `held`.
 		#[allow(clippy::needless_pass_by_ref_mut, reason = "same shape as the Windows channel")]
-		pub fn close(&mut self, pipe: Option<OsPipe>) -> Vec<u8> {
+		pub fn close(&mut self, pipe: Option<OsPipe>, held: &[u8]) -> Vec<u8> {
+			// Not to the end of file, which may not come yet: a process another
+			// thread forked holds a copy of the write end until its exec.
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			if self.reader.is_some() {
+				let mut pipe = pipe;
+				let (mut back, made) = self.take(pipe.as_mut(), held);
+				back.extend_from_slice(&held[made..]);
+				return back;
+			}
+			// A FIFO is read only while a write end is open ([`Self::take`]),
+			// and only while it holds bytes ([`empty`]); the write end closes
+			// after. Read to its end of file, the shell took the end from the
+			// `cat` the close had woken in obash's `child | cat`, and once obash
+			// had ended of a signal it caught nothing brought it again: the
+			// `cat` waited for ever. On macOS the close is not the end of the
+			// pipe for every child either ([`Self::end_again`]): the end is
+			// brought again after it ([`kicks`]).
+			if self.fifo.is_some() {
+				let mut writer = pipe.or_else(|| self.writer());
+				let (mut back, made) = self.take(writer.as_mut(), held);
+				drop(writer);
+				#[cfg(target_os = "macos")]
+				self.kick_after_close();
+				back.extend_from_slice(&held[made..]);
+				return back;
+			}
 			drop(pipe);
 			let mut back = Vec::new();
 			// Ends at end of file: there is no writer left.
-			let _ = (&self.read).read_to_end(&mut back);
+			if let Some(mut read) = self.read.as_ref() {
+				let _ = read.read_to_end(&mut back);
+			}
+			back.extend_from_slice(held);
 			back
+		}
+
+		/// macOS, a FIFO whose last write end closed: let our own read
+		/// descriptions go, as the repeats of the end last until no process
+		/// holds the FIFO open for reading, and hand the FIFO to them
+		/// ([`kicks::after_close`]), which remove it at their end. No child
+		/// gets the children's end from now on ([`Self::child_end`]): a feed
+		/// that has ended serves none (`Feed::child_end`).
+		#[cfg(target_os = "macos")]
+		fn kick_after_close(&mut self) {
+			self.reader = None;
+			self.read = None;
+			if let Some(fifo) = self.fifo.take() {
+				kicks::after_close(fifo);
+			}
 		}
 	}
 
-	impl Drop for Channel {
+	/// A FIFO in a directory of its own under a temporary directory, which no
+	/// one else can enter (pi-shell's `fifo_pair`). Each open of it goes
+	/// through the directory, without following a symbolic link, and is
+	/// checked to be the FIFO made (device and inode) twice: by its name
+	/// before the open, as an open of a device or of another FIFO has effects
+	/// of its own, and by the open descriptor after it, which decides, as the
+	/// name can change between the look and the open. [`Self::remove`] (and
+	/// the drop) removes the FIFO, unless another file took its name, and
+	/// then the directory. A process that dies before leaves the FIFO in its
+	/// directory.
+	pub struct Fifo {
+		/// The directory, held open.
+		dir:      OwnedFd,
+		/// Its path, for its removal.
+		dir_path: PathBuf,
+		/// The FIFO made there.
+		made:     libc::stat,
+		/// A removal ran to its end.
+		removed:  AtomicBool,
+	}
+
+	/// The FIFO's name in its directory.
+	const FIFO_NAME: &CStr = c"pipe";
+
+	impl Fifo {
+		/// A new FIFO in a new directory under `tmp` (mode 0700, checked to be
+		/// ours and no one else's). On a failure nothing stays behind.
+		fn make(tmp: &Path) -> io::Result<Self> {
+			let template = CString::new(tmp.join("omp-feed.XXXXXX").into_os_string().into_vec())?;
+			let mut name = template.into_bytes_with_nul();
+			// SAFETY: `name` is a NUL-terminated template that `mkdtemp` fills
+			// in place.
+			if unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null() {
+				return Err(io::Error::last_os_error());
+			}
+			name.pop();
+			let dir_path = PathBuf::from(OsString::from_vec(name));
+			let dir = match private_dir(&dir_path) {
+				Ok(dir) => dir,
+				Err(e) => {
+					let _ = fs::remove_dir(&dir_path);
+					return Err(e);
+				},
+			};
+			let made = CString::new(dir_path.join("pipe").into_os_string().into_vec())
+				.map_err(io::Error::from)
+				.and_then(|fifo| {
+					// SAFETY: a NUL-terminated path.
+					if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } < 0 {
+						return Err(io::Error::last_os_error());
+					}
+					stat_at(&dir)
+				});
+			match made {
+				Ok(made) if made.st_mode & libc::S_IFMT == libc::S_IFIFO => {
+					Ok(Self { dir, dir_path, made, removed: AtomicBool::new(false) })
+				},
+				made => {
+					// SAFETY: a descriptor we own and a NUL-terminated name.
+					unsafe { libc::unlinkat(dir.as_raw_fd(), FIFO_NAME.as_ptr(), 0) };
+					let _ = fs::remove_dir(&dir_path);
+					Err(made.err().unwrap_or_else(refused))
+				},
+			}
+		}
+
+		/// The FIFO, opened non-blocking with `access` (`O_RDONLY` or
+		/// `O_WRONLY`), close-on-exec.
+		///
+		/// # Errors
+		///
+		/// When it cannot be opened (`ENXIO`: for writing, with no reader), or
+		/// what has its name, or opens, is not the FIFO made
+		/// (`PermissionDenied`).
+		fn open(&self, access: libc::c_int) -> io::Result<fs::File> {
+			if !self.is(&stat_at(&self.dir)?) {
+				return Err(refused());
+			}
+			let flags = access | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+			// SAFETY: a descriptor we own and a NUL-terminated name; the new
+			// descriptor is owned below.
+			let fd = unsafe { libc::openat(self.dir.as_raw_fd(), FIFO_NAME.as_ptr(), flags) };
+			if fd < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			// SAFETY: `openat` returned a new descriptor that nothing else owns.
+			let file = unsafe { fs::File::from_raw_fd(fd) };
+			if !self.is(&fstat(file.as_raw_fd())?) {
+				return Err(refused());
+			}
+			Ok(file)
+		}
+
+		/// Whether `st` is of the FIFO made.
+		const fn is(&self, st: &libc::stat) -> bool {
+			st.st_mode & libc::S_IFMT == libc::S_IFIFO
+				&& st.st_dev == self.made.st_dev
+				&& st.st_ino == self.made.st_ino
+		}
+
+		/// Remove the FIFO, unless another file took its name, then its
+		/// directory. Once one has run to its end, nothing; two at once both
+		/// run, harmlessly (the second's unlink or `rmdir` finds nothing), so
+		/// each returns with the removal made.
+		fn remove(&self) {
+			if self.removed.load(Ordering::Acquire) {
+				return;
+			}
+			if stat_at(&self.dir).is_ok_and(|st| self.is(&st)) {
+				// SAFETY: a descriptor we own and a NUL-terminated name.
+				unsafe { libc::unlinkat(self.dir.as_raw_fd(), FIFO_NAME.as_ptr(), 0) };
+			}
+			// Stays where another file took the FIFO's name.
+			let _ = fs::remove_dir(&self.dir_path);
+			self.removed.store(true, Ordering::Release);
+		}
+
+		/// Tests (macOS): the FIFO's directory.
+		#[cfg(all(test, target_os = "macos"))]
+		pub fn dir(&self) -> &Path {
+			&self.dir_path
+		}
+	}
+
+	impl Drop for Fifo {
 		fn drop(&mut self) {
-			if self.fifo {
-				let _ = fs::remove_file(&self.path);
+			self.remove();
+		}
+	}
+
+	/// What [`Fifo::open`] says of a file that is not the FIFO made.
+	fn refused() -> io::Error {
+		io::Error::new(io::ErrorKind::PermissionDenied, "not the FIFO made for the feed")
+	}
+
+	/// The directory at `path`, opened without following a symbolic link and
+	/// checked to be a directory of ours that no one else can enter.
+	fn private_dir(path: &Path) -> io::Result<OwnedFd> {
+		let c = CString::new(path.as_os_str().as_bytes())?;
+		// SAFETY: a NUL-terminated path; the new descriptor is owned below.
+		let fd = unsafe {
+			libc::open(
+				c.as_ptr(),
+				libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+			)
+		};
+		if fd < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: `open` returned a new descriptor that nothing else owns.
+		let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+		let st = fstat(dir.as_raw_fd())?;
+		// SAFETY: geteuid cannot fail.
+		let me = unsafe { libc::geteuid() };
+		if st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_uid != me || st.st_mode & 0o077 != 0 {
+			return Err(io::Error::new(
+				io::ErrorKind::PermissionDenied,
+				format!("{}: not a private directory of ours", path.display()),
+			));
+		}
+		Ok(dir)
+	}
+
+	/// The status of the FIFO's name in `dir`, not following a symbolic link.
+	fn stat_at(dir: &OwnedFd) -> io::Result<libc::stat> {
+		let mut st = MaybeUninit::<libc::stat>::uninit();
+		// SAFETY: fstatat fills `st` for a name in a directory we hold open.
+		if unsafe {
+			libc::fstatat(
+				dir.as_raw_fd(),
+				FIFO_NAME.as_ptr(),
+				st.as_mut_ptr(),
+				libc::AT_SYMLINK_NOFOLLOW,
+			)
+		} < 0
+		{
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: filled by the successful call.
+		Ok(unsafe { st.assume_init() })
+	}
+
+	/// The status of the open descriptor `fd`.
+	fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+		let mut st = MaybeUninit::<libc::stat>::uninit();
+		// SAFETY: fstat fills `st` for an open descriptor.
+		if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: filled by the successful call.
+		Ok(unsafe { st.assume_init() })
+	}
+
+	/// macOS: the end of file of a FIFO feed's pipe, brought again after
+	/// its close, until no process holds the FIFO open for reading.
+	///
+	/// The close of a FIFO's last writer may end only some of the children
+	/// asleep in it ([`Channel::end_again`]). The feed repeats the end for as
+	/// long as it has holders; a child that outlives them, such as a reader
+	/// of a pipeline whose shell ended of a signal it caught, has these
+	/// repeats. Each opens the FIFO for writing and closes it: 1 ms apart for
+	/// the first [`BURST`], then twice as long each time up to
+	/// [`MOST_APART`], for at most [`SPAN`] after the close. The close of each
+	/// wakes the reads asleep in the FIFO, and the first of them to return
+	/// gets the end. One may serve none: a read can come between its open
+	/// and its close, a woken read can run only after the next open took the
+	/// end away again (`fifo_open`), and a read that does not wait (one with
+	/// `O_NONBLOCK`) says `EAGAIN` while it is open. They end early once the
+	/// open says `ENXIO`: no process holds the FIFO open for reading (the
+	/// children inherit one open file description of it, whose last close
+	/// that is: the feed let its own go), or once what has the FIFO's name is
+	/// not the FIFO made ([`Fifo::open`]); then the FIFO is removed. A read
+	/// that starts after the close gets the end at once (`fifo_read` returns
+	/// it when the FIFO has no writer and holds nothing), so only the reads
+	/// asleep at a close need one. One thread makes them, for every FIFO of
+	/// the process. It opens, closes and removes the FIFOs outside the lock
+	/// on their list, so a slow file system never holds that lock, which a
+	/// feed's close and [`settle`] take; the removals that [`settle`] makes
+	/// after its wait are outside its bound.
+	#[cfg(target_os = "macos")]
+	pub mod kicks {
+		use std::{
+			io,
+			sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+			time::{Duration, Instant},
+		};
+
+		use super::Fifo;
+
+		/// Repeats 1 ms apart, before they spread out.
+		const BURST: u32 = 32;
+		/// The longest time between two repeats.
+		const MOST_APART: Duration = Duration::from_millis(64);
+		/// The repeats of one close end this long after it.
+		const SPAN: Duration = Duration::from_secs(2);
+		/// How long the end of the process waits for them ([`settle`]).
+		const SETTLE: Duration = Duration::from_millis(250);
+
+		/// The repeats still due for one FIFO. The thread removes the FIFO
+		/// before the entry leaves the list, or [`settle`] removes it once it
+		/// took the list ([`Fifo::remove`]): the drops find it removed.
+		struct Kick {
+			fifo:  Arc<Fifo>,
+			next:  Instant,
+			made:  u32,
+			gap:   Duration,
+			until: Instant,
+			/// The thread makes its repeat now, outside the lock.
+			busy:  bool,
+		}
+
+		/// The FIFOs whose ends are repeated; the thread waits on `CHANGED`,
+		/// and so does [`settle`].
+		static KICKS: Mutex<Vec<Kick>> = Mutex::new(Vec::new());
+		static CHANGED: Condvar = Condvar::new();
+		/// Whether the thread runs.
+		static THREAD: OnceLock<bool> = OnceLock::new();
+
+		fn list() -> MutexGuard<'static, Vec<Kick>> {
+			KICKS.lock().unwrap_or_else(PoisonError::into_inner)
+		}
+
+		/// Repeat the end of `fifo`, whose last write end just closed, and
+		/// remove it at the end. Where no thread can be started, it is only
+		/// removed.
+		pub fn after_close(fifo: Fifo) {
+			let runs = *THREAD.get_or_init(|| {
+				std::thread::Builder::new()
+					.name("omp-fifo-ends".into())
+					.spawn(run)
+					.is_ok()
+			});
+			if !runs {
+				return;
+			}
+			let now = Instant::now();
+			let gap = Duration::from_millis(1);
+			let kick = Kick {
+				fifo: Arc::new(fifo),
+				next: now + gap,
+				made: 0,
+				gap,
+				until: now + SPAN,
+				busy: false,
+			};
+			list().push(kick);
+			CHANGED.notify_all();
+		}
+
+		/// [`super::super::settle_kicks`]. Then it removes the FIFOs left
+		/// itself, outside the lock, also one whose repeat the thread makes
+		/// just then, so that none stays once it returns; those removals are
+		/// not in its bound.
+		pub fn settle() {
+			let deadline = Instant::now() + SETTLE;
+			let mut kicks = list();
+			while !kicks.is_empty() {
+				let left = deadline.saturating_duration_since(Instant::now());
+				if left.is_zero() {
+					break;
+				}
+				kicks = CHANGED
+					.wait_timeout(kicks, left)
+					.unwrap_or_else(PoisonError::into_inner)
+					.0;
+			}
+			let left = std::mem::take(&mut *kicks);
+			drop(kicks);
+			for kick in &left {
+				kick.fifo.remove();
+			}
+		}
+
+		/// Tests: whether the FIFO in directory `dir` has repeats still due.
+		#[cfg(test)]
+		pub fn due(dir: &std::path::Path) -> bool {
+			list().iter().any(|kick| kick.fifo.dir() == dir)
+		}
+
+		/// The thread: each repeat when it is due. A FIFO whose repeats are
+		/// over is removed before its entry leaves the list, so [`settle`],
+		/// which returns early once the list is empty, never returns before
+		/// that removal.
+		fn run() {
+			loop {
+				let made: Vec<_> = take_due()
+					.into_iter()
+					.map(|(fifo, over)| {
+						let more = !over && again(&fifo);
+						if !more {
+							fifo.remove();
+						}
+						(fifo, more)
+					})
+					.collect();
+				record(&made);
+			}
+		}
+
+		/// Wait until repeats are due, and mark them made now: their FIFOs,
+		/// each with whether its repeats are over.
+		fn take_due() -> Vec<(Arc<Fifo>, bool)> {
+			let mut kicks = list();
+			loop {
+				let now = Instant::now();
+				let due: Vec<_> = kicks
+					.iter_mut()
+					.filter(|kick| !kick.busy && kick.next <= now)
+					.map(|kick| {
+						kick.busy = true;
+						(Arc::clone(&kick.fifo), now >= kick.until)
+					})
+					.collect();
+				if !due.is_empty() {
+					return due;
+				}
+				let next = kicks
+					.iter()
+					.filter(|kick| !kick.busy)
+					.map(|kick| kick.next)
+					.min();
+				kicks = match next {
+					None => CHANGED.wait(kicks).unwrap_or_else(PoisonError::into_inner),
+					Some(next) => {
+						CHANGED
+							.wait_timeout(kicks, next.saturating_duration_since(now))
+							.unwrap_or_else(PoisonError::into_inner)
+							.0
+					},
+				};
+			}
+		}
+
+		/// Record the repeats `made`, each FIFO's with whether more are due:
+		/// when its next is, or its end (its FIFO removed already).
+		fn record(made: &[(Arc<Fifo>, bool)]) {
+			let mut kicks = list();
+			let now = Instant::now();
+			let mut ended = false;
+			for (fifo, more) in made {
+				// Not there: `settle` took it.
+				let Some(at) = kicks.iter().position(|kick| Arc::ptr_eq(&kick.fifo, fifo)) else {
+					continue;
+				};
+				if *more {
+					let kick = &mut kicks[at];
+					kick.busy = false;
+					kick.made += 1;
+					if kick.made >= BURST {
+						kick.gap = (kick.gap * 2).min(MOST_APART);
+					}
+					kick.next = now + kick.gap;
+				} else {
+					drop(kicks.swap_remove(at));
+					ended = true;
+				}
+			}
+			if ended {
+				CHANGED.notify_all();
+			}
+		}
+
+		/// Open `fifo` for writing and close it: the end once more for a read
+		/// asleep in it. `false` once no process holds it open for reading
+		/// (`ENXIO`), or what has its name is gone or another file.
+		fn again(fifo: &Fifo) -> bool {
+			match fifo.open(libc::O_WRONLY) {
+				Ok(writer) => {
+					drop(writer);
+					true
+				},
+				Err(e) => {
+					e.raw_os_error() != Some(libc::ENXIO)
+						&& !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+				},
 			}
 		}
 	}
@@ -405,9 +1174,8 @@ mod imp {
 		options.custom_flags(libc::O_NONBLOCK).open(path)
 	}
 
-	fn open_writer(path: &Path) -> io::Result<OsPipe> {
-		let file = open(path, fs::OpenOptions::new().write(true))?;
-		UnixEnd::new(OwnedFd::from(file)).map(OsPipe)
+	fn open_reader(path: &Path) -> Option<fs::File> {
+		open(path, fs::OpenOptions::new().read(true)).ok()
 	}
 
 	/// Run `op` on the non-blocking `fd`; on `WouldBlock` register the
@@ -585,9 +1353,9 @@ mod imp {
 	use parking_lot::Mutex;
 	use windows_sys::Win32::{
 		Foundation::{
-			ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-			ERROR_PIPE_NOT_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
-			INVALID_HANDLE_VALUE, STATUS_PENDING,
+			ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+			ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE,
+			HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING,
 		},
 		Storage::FileSystem::{
 			CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
@@ -794,10 +1562,13 @@ mod imp {
 			}
 		}
 
-		pub fn available(&mut self) -> io::Result<usize> {
+		pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 			match self {
-				Self::End(e) => e.available(),
-				Self::Bridge(b) => b.chosen.as_mut().map_or(Ok(0), WinEnd::available),
+				Self::End(e) => e.poll_available(cx),
+				Self::Bridge(b) => b
+					.chosen
+					.as_mut()
+					.map_or(Poll::Ready(Ok(0)), |e| e.poll_available(cx)),
 			}
 		}
 
@@ -1029,8 +1800,14 @@ mod imp {
 		/// child got to it first and waits for more; `waker` is woken once the
 		/// shell's turn came. Ready only with no read under way and the pipe
 		/// empty, so what it returns is the head of the stream, whatever was
-		/// written meanwhile.
-		pub fn recall(&mut self, pipe: Option<&OsPipe>, waker: &Waker) -> Poll<Vec<u8>> {
+		/// written meanwhile. Nothing of `_held`, which the pump has not
+		/// written, is ever among it.
+		pub fn recall(
+			&mut self,
+			pipe: Option<&mut OsPipe>,
+			_held: &[u8],
+			waker: &Waker,
+		) -> Poll<(Vec<u8>, usize)> {
 			if self.is_reading(Duration::ZERO) {
 				return Poll::Pending;
 			}
@@ -1042,7 +1819,7 @@ mod imp {
 			{
 				return Poll::Pending;
 			}
-			Poll::Ready(self.returned())
+			Poll::Ready((self.returned(), 0))
 		}
 
 		fn start_read(&mut self, waker: Waker) -> io::Result<()> {
@@ -1107,10 +1884,23 @@ mod imp {
 			None
 		}
 
+		/// Never needed: a closed pipe ends every read.
+		#[allow(clippy::unused_self, reason = "same shape as the Unix channel")]
+		pub const fn end_again(&self) -> bool {
+			false
+		}
+
 		/// Close the write end `pipe`, the only one, and return what no child
-		/// read.
-		pub fn close(&mut self, pipe: Option<OsPipe>) -> Vec<u8> {
-			if let Poll::Ready(back) = self.recall(pipe.as_ref(), Waker::noop()) {
+		/// read, then `held`, which the pump had not written.
+		pub fn close(&mut self, mut pipe: Option<OsPipe>, held: &[u8]) -> Vec<u8> {
+			let mut back = self.unread(&mut pipe);
+			back.extend_from_slice(held);
+			back
+		}
+
+		/// [`Self::close`] without what the pump holds.
+		fn unread(&mut self, pipe: &mut Option<OsPipe>) -> Vec<u8> {
+			if let Poll::Ready((back, _)) = self.recall(pipe.as_mut(), &[], Waker::noop()) {
 				return back;
 			}
 			// Closing discards a write still in flight, so the read, or a child
@@ -1119,7 +1909,7 @@ mod imp {
 				std::thread::yield_now();
 			}
 			// Ends every read that waits.
-			drop(pipe);
+			*pipe = None;
 			while self.is_reading(TURN) {}
 			self.returned()
 		}
@@ -1353,6 +2143,9 @@ mod imp {
 					self.eof = true;
 					Ok(())
 				},
+				// A read we ended ([`Self::poll_available`]) before the pipe
+				// handed it anything: not the end of the stream either.
+				Err(e) if is_os(&e, ERROR_OPERATION_ABORTED) => Ok(()),
 				Err(e) => Err(e),
 			}
 		}
@@ -1469,17 +2262,20 @@ mod imp {
 			self.poll_settle(cx)
 		}
 
-		pub fn available(&mut self) -> io::Result<usize> {
+		/// [`OsPipe::poll_available`]. A read in flight is ended first
+		/// (`CancelIoEx`) and taken with the bytes it read before its end:
+		/// the pipe hands a chunk to the read in flight as it is written, and
+		/// the read's status shows it only once its completion comes (a
+		/// completion port updates it as it hands the completion out), so no
+		/// peek sees that chunk before.
+		pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 			if self.inflight == Inflight::Reading {
-				let done = self.op.state.lock().done.take();
-				if let Some((code, moved)) = done {
-					self.inflight = Inflight::Idle;
-					let r = if code == 0 {
-						Ok(moved)
-					} else {
-						Err(io::Error::from_raw_os_error(code as i32))
-					};
-					self.took(r)?;
+				// SAFETY: the operation in flight on our open handle; once it
+				// finished, the cancel finds nothing to end.
+				unsafe { CancelIoEx(self.raw(), self.op.ov.get()) };
+				let r = std::task::ready!(self.poll_op(cx));
+				if let Err(e) = self.took(r) {
+					return Poll::Ready(Err(e));
 				}
 			}
 			let mut waiting = 0u32;
@@ -1498,11 +2294,11 @@ mod imp {
 			if ok == 0 {
 				let e = io::Error::last_os_error();
 				if !hung_up(&e) {
-					return Err(e);
+					return Poll::Ready(Err(e));
 				}
 				waiting = 0;
 			}
-			Ok(self.end - self.start + waiting as usize)
+			Poll::Ready(Ok(self.end - self.start + waiting as usize))
 		}
 
 		/// Whether a write is in flight, by the status the kernel keeps: the
@@ -1672,5 +2468,251 @@ mod imp {
 				st.owner_gone = true;
 			}
 		}
+	}
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod write_wait_tests {
+	use std::{
+		io::Read,
+		os::fd::AsRawFd,
+		sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		},
+		task::{Context, Poll, Wake, Waker},
+		time::{Duration, Instant},
+	};
+
+	use super::{Channel, pipe};
+
+	/// A waker that counts its wakes.
+	#[derive(Default)]
+	struct Count(AtomicUsize);
+
+	impl Wake for Count {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, Ordering::SeqCst);
+		}
+	}
+
+	// Failure mode: a pump write of at most `PIPE_BUF` bytes (atomic: all of
+	// it or `EAGAIN`) into a pipe with less room than that was woken as soon
+	// as the pipe polled writable. gVisor polls a pipe writable whenever any
+	// byte fits, so the pump retried, got `EAGAIN` and waited again at once,
+	// spinning a CPU for as long as the reader left less room than the write
+	// needed. The write must be made, and its task woken, only once it fits.
+	// The Linux kernel polls a pipe writable only when a page is free, so
+	// there the old wait did not wake early either.
+	#[test]
+	fn a_pump_write_that_does_not_fit_is_woken_only_once_its_room_comes() {
+		let (mut ours, mut theirs) = pipe(true).expect("a pump pipe the child reads");
+		// SAFETY: F_GETPIPE_SZ and sysconf only read.
+		let (size, page) = unsafe {
+			(libc::fcntl(theirs.as_raw_fd(), libc::F_GETPIPE_SZ), libc::sysconf(libc::_SC_PAGESIZE))
+		};
+		let (size, page) = (usize::try_from(size).unwrap(), usize::try_from(page).unwrap());
+		let count = Arc::new(Count::default());
+		let waker = Waker::from(Arc::clone(&count));
+		let cx = Context::from_waker(&waker);
+		// Every page in use, the last one 100 bytes full.
+		for _ in 1..size / page {
+			assert!(matches!(ours.poll_write(&cx, &vec![1u8; page]), Poll::Ready(Ok(n)) if n == page));
+		}
+		assert!(matches!(ours.poll_write(&cx, &[2u8; 100]), Poll::Ready(Ok(100))));
+		// A page-sized write does not fit, and waits.
+		let line = vec![3u8; page];
+		assert!(ours.poll_write(&cx, &line).is_pending(), "a page does not fit");
+		// The reader takes 50 bytes: room for page - 50 bytes, still not
+		// the page. Nothing may wake the write for this.
+		let mut some = [0u8; 50];
+		theirs.read_exact(&mut some).unwrap();
+		std::thread::sleep(Duration::from_millis(300));
+		assert_eq!(count.0.load(Ordering::SeqCst), 0, "woken before the room for the page came");
+		// The reader takes the rest of the first page: now it fits.
+		let mut rest = vec![0u8; page - 50];
+		theirs.read_exact(&mut rest).unwrap();
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while count.0.load(Ordering::SeqCst) == 0 {
+			assert!(Instant::now() < deadline, "not woken within 30 s of the room coming");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(matches!(ours.poll_write(&cx, &line), Poll::Ready(Ok(n)) if n == page));
+	}
+
+	// Failure mode: a feed given back while the end's room thread has a write
+	// of its held bytes in hand gives those bytes back twice: the thread makes
+	// them into the pipe as the give-back drains it, and they come back again
+	// as bytes the pipe never took.
+	#[test]
+	fn a_feed_given_back_with_a_write_in_hand_gives_each_byte_back_once() {
+		let (mut ours, mut channel) = Channel::new().expect("a feed's pipe");
+		let count = Arc::new(Count::default());
+		let waker = Waker::from(Arc::clone(&count));
+		let cx = Context::from_waker(&waker);
+		// Whole pages until one does not fit: that one is in the thread's
+		// hand, and the pump holds it.
+		let mut expected = Vec::new();
+		let mut held = None;
+		for i in 0..1024u32 {
+			let page = vec![u8::try_from(i % 250).unwrap() + 1; 4096];
+			match ours.poll_write(&cx, &page) {
+				Poll::Ready(Ok(4096)) => expected.extend_from_slice(&page),
+				Poll::Pending => {
+					held = Some(page);
+					break;
+				},
+				other => panic!("a page write: {other:?}"),
+			}
+		}
+		let held = held.expect("the pipe filled");
+		std::thread::sleep(Duration::from_millis(100));
+		assert_eq!(count.0.load(Ordering::SeqCst), 0, "the page was made with the pipe full");
+		let back = channel.close(Some(ours), &held);
+		expected.extend_from_slice(&held);
+		assert_eq!(back.len(), expected.len(), "each byte once");
+		assert!(back == expected, "in order");
+	}
+
+	// Failure mode: a feed given back while the pump holds bytes and the
+	// end's room thread has no write in hand handed those bytes to the
+	// thread, which put them in the pipe while the give-back read it: a
+	// child reading then could take them ahead of the bytes given back,
+	// which the pump writes again first. The give-back must only finish a
+	// write under way, and put no new bytes in the pipe.
+	#[test]
+	fn a_feed_given_back_with_no_write_in_hand_puts_no_held_byte_in_the_pipe() {
+		let (mut ours, mut channel) = Channel::new().expect("a feed's pipe");
+		let mut child = channel.child_end().expect("the children's end");
+		let count = Arc::new(Count::default());
+		let waker = Waker::from(Arc::clone(&count));
+		let cx = Context::from_waker(&waker);
+		// Whole pages until one does not fit and the thread has it in hand.
+		let mut expected = Vec::new();
+		let mut page = None;
+		for i in 0..1024u32 {
+			let next = vec![u8::try_from(i % 250).unwrap() + 1; 4096];
+			match ours.poll_write(&cx, &next) {
+				Poll::Ready(Ok(4096)) => expected.extend_from_slice(&next),
+				Poll::Pending => {
+					page = Some(next);
+					break;
+				},
+				other => panic!("a page write: {other:?}"),
+			}
+		}
+		let page = page.expect("the pipe filled");
+		// A child takes the first page: the thread makes the one in hand.
+		let mut first = vec![0u8; 4096];
+		child.read_exact(&mut first).unwrap();
+		assert!(first == expected[..4096], "the child read the head");
+		expected.drain(..4096);
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while count.0.load(Ordering::SeqCst) == 0 {
+			assert!(Instant::now() < deadline, "the page in hand was not made within 30 s");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(matches!(ours.poll_write(&cx, &page), Poll::Ready(Ok(4096))));
+		expected.extend_from_slice(&page);
+		// Nothing in hand now, and the pump holds bytes it has not written.
+		let Poll::Ready((back, made)) = channel.recall(Some(&mut ours), b"HELD", &waker) else {
+			panic!("a recall is never pending");
+		};
+		assert_eq!(made, 0, "the give-back wrote held bytes");
+		assert_eq!(back.len(), expected.len(), "only the bytes the pipe held");
+		assert!(back == expected, "in order");
+		std::thread::sleep(Duration::from_millis(100));
+		assert_eq!(channel.holds(), 0, "held bytes reached the pipe after the give-back");
+	}
+
+	// Failure mode: the give-back reads the pipe to end of file, which a
+	// process another thread forked holds off until its exec (or its end):
+	// the dropping thread waits that long, the shell's own thread when the
+	// last holder's `ExtProc` is dropped there. It must take what the pipe
+	// holds and return while such a copy of the write end lives.
+	#[test]
+	fn a_feed_given_back_while_a_forked_copy_of_its_write_end_lives_returns_with_every_byte() {
+		let (mut ours, mut channel) = Channel::new().expect("a feed's pipe");
+		let cx = Context::from_waker(Waker::noop());
+		assert!(matches!(ours.poll_write(&cx, b"held line\n"), Poll::Ready(Ok(10))));
+		// A process forked now holds a copy of every descriptor, our write end
+		// among them, until it reads a byte from `hold` (or `hold` closes).
+		let (hold_r, mut hold_w) = std::io::pipe().unwrap();
+		// SAFETY: the child only reads one byte and exits, both
+		// async-signal-safe.
+		let pid = unsafe { libc::fork() };
+		if pid == 0 {
+			let mut byte = 0u8;
+			// SAFETY: reads one byte into a local from a descriptor it holds.
+			unsafe {
+				libc::read(hold_r.as_raw_fd(), (&raw mut byte).cast(), 1);
+				libc::_exit(0);
+			}
+		}
+		assert!(pid > 0, "fork: {}", std::io::Error::last_os_error());
+		drop(hold_r);
+		let (tx, done) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let _ = tx.send(channel.close(Some(ours), b""));
+		});
+		// The wait only names a hang: the give-back returns at once or never.
+		let back = done.recv_timeout(Duration::from_secs(30));
+		let mut status = 0;
+		// SAFETY: a non-blocking wait for our own child.
+		let gone = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+		std::io::Write::write_all(&mut hold_w, b"x").unwrap();
+		drop(hold_w);
+		// SAFETY: as above, now waiting for it to end.
+		unsafe { libc::waitpid(pid, &raw mut status, 0) };
+		assert_eq!(gone, 0, "the forked copy was still open when the give-back returned");
+		assert_eq!(
+			back.as_deref(),
+			Ok(&b"held line\n"[..]),
+			"every byte, without waiting for the copy"
+		);
+	}
+
+	// Failure mode: where no room thread can be made (`pthread_create` at
+	// the thread limit) a pump write that would wait fails, where the base
+	// waited. It must wait for the pipe to poll writable instead, and be made
+	// once, by the end itself.
+	#[test]
+	fn a_pump_write_waits_for_pollout_where_no_thread_can_be_made() {
+		let (mut ours, mut theirs) = pipe(true).expect("a pump pipe the child reads");
+		let count = Arc::new(Count::default());
+		let waker = Waker::from(Arc::clone(&count));
+		let cx = Context::from_waker(&waker);
+		crate::sys::room::no_thread_on_this_thread(true);
+		let page = [5u8; 4096];
+		let mut put = 0;
+		loop {
+			match ours.poll_write(&cx, &page) {
+				Poll::Ready(Ok(n)) => put += n,
+				Poll::Ready(Err(e)) => panic!("a pump write that waits fails: {e}"),
+				Poll::Pending => break,
+			}
+			assert!(put < 16 << 20, "the pipe never filled");
+		}
+		let mut got = vec![0u8; put];
+		theirs
+			.read_exact(&mut got)
+			.expect("read what the pipe holds");
+		let deadline = Instant::now() + Duration::from_secs(30);
+		let n = loop {
+			match ours.poll_write(&cx, &page) {
+				Poll::Ready(Ok(n)) => break n,
+				Poll::Ready(Err(e)) => panic!("the write that waited: {e}"),
+				Poll::Pending => {
+					assert!(Instant::now() < deadline, "not written within 30 s");
+					std::thread::sleep(Duration::from_millis(1));
+				},
+			}
+		};
+		crate::sys::room::no_thread_on_this_thread(false);
+		assert_eq!(n, page.len());
+		drop(ours);
+		let mut last = Vec::new();
+		theirs.read_to_end(&mut last).expect("read the rest");
+		assert_eq!(last, page, "written by the end itself, once");
 	}
 }
