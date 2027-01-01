@@ -676,7 +676,7 @@ fn single_index<'a, D: DataT>(
     let key = match &cv.0.lut().terms[i.0] {
         Ast::Math(l, op, r) if D::CHECK_MATH => {
             let (data, op) = (cv.0.data.clone(), *op);
-            binary(*l, *r, cv.clone(), move |x, y| D::math(&data, op, x, y))
+            binary(*l, *r, cv.clone(), move |x, y| { let _ = &data; op.run(x, y) })
         },
         Ast::Math(l, op, r) => binary(*l, *r, cv.clone(), move |x, y| op.run(x, y)),
         Ast::Cmp(l, op, r) => binary(*l, *r, cv.clone(), move |x, y| x.cmp_op(*op, &y).map(D::V::from)),
