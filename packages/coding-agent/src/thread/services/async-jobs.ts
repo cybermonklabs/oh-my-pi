@@ -17,6 +17,7 @@
  *
  * Worker side: see `./async-jobs-remote`.
  */
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 import {
 	type AsyncJob,
 	AsyncJobError,
@@ -24,6 +25,7 @@ import {
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
 } from "../../async/job-manager";
+import type { RetainedArtifacts } from "../../async/retained-artifacts";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
 import { computeOwnerWake } from "../../session/owner-wake";
@@ -74,9 +76,16 @@ class JobFeedMirror implements JobWidgetInputs {
 	pids: readonly number[] = [];
 	#brief: JobWidgetBrief | undefined;
 	readonly #sources = new Map<string, MirroredSource>();
+	/** Per source, the worker's offset where the text kept here ends; a resend before it adds nothing. */
+	readonly #held = new Map<string, number>();
 	readonly #pull: WireJobFeed["pull"];
+	/** The `seq` of the last pulled delta applied; the next pull acknowledges it. */
+	#applied: number | undefined;
 	#pulling = false;
-	#done = false;
+	/** A pull failed (a closed link): no more pulls, but the job's final delta still lands. */
+	#pullsStopped = false;
+	/** The job ended: the data kept is final, and nothing changes it. */
+	#sealed = false;
 
 	constructor(feed: WireJobFeed) {
 		this.#pull = feed.pull;
@@ -87,41 +96,65 @@ class JobFeedMirror implements JobWidgetInputs {
 		this.widgetInputs = feed.brief ? this : undefined;
 	}
 
-	/** Start one background pull unless one is in flight or the job settled. */
+	/** Start one background pull unless one is in flight, pulls stopped, or the job ended. */
 	refresh(): void {
-		if (this.#pulling || this.#done) return;
+		if (this.#pulling || this.#pullsStopped || this.#sealed) return;
 		this.#pulling = true;
-		Promise.resolve(this.#pull()).then(
+		// A pull that fails to start or to apply ends the pulls: the widget keeps its last data until the final delta.
+		Promise.try(() => this.#pull(this.#applied)).then(
 			delta => {
 				this.#pulling = false;
-				if (!this.#done) this.apply(delta);
+				try {
+					this.apply(delta);
+				} catch (error) {
+					this.#pullsStopped = true;
+					logger.warn("Worker job feed delta could not be applied", { error: errorText(error) });
+				}
 			},
 			() => {
 				// Closed link or dead worker: keep the last data, stop pulling.
-				this.#done = true;
+				this.#pulling = false;
+				this.#pullsStopped = true;
 			},
 		);
 	}
 
-	/** Adopt a delta; `final` is the settled body's last one, after which no pulls run. */
+	/** Adopt a delta; `final` is the settled body's last one, after which nothing changes the data. */
 	apply(delta: JobFeedDelta, final = false): void {
+		if (this.#sealed) return;
 		if (delta.pids) this.pids = delta.pids;
 		if (delta.brief) this.#brief = delta.brief;
-		for (const id of delta.gone ?? []) this.#sources.delete(id);
+		for (const id of delta.gone ?? []) {
+			this.#sources.delete(id);
+			this.#held.delete(id);
+		}
 		for (const source of delta.sources ?? []) {
 			let mirror = this.#sources.get(source.id);
 			if (!mirror || source.reset) {
 				mirror = new MirroredSource(source.id, source.label);
 				this.#sources.set(source.id, mirror);
+				this.#held.delete(source.id);
 			}
-			mirror.append(source.text);
+			const held = this.#held.get(source.id);
+			const { from } = source;
+			// A resend starts at or before the end of the text kept here: keep only what goes past it.
+			const overlap = held !== undefined && from !== undefined ? Math.max(0, held - from) : 0;
+			mirror.append(source.text.slice(overlap));
+			if (from !== undefined) this.#held.set(source.id, Math.max(held ?? 0, from + source.text.length));
 			if (!source.open) mirror.close();
 		}
-		if (final) {
-			this.#done = true;
-			this.pids = [];
-			for (const mirror of this.#sources.values()) mirror.close();
-		}
+		if (delta.seq !== undefined) this.#applied = delta.seq;
+		if (final) this.seal();
+	}
+
+	/**
+	 * Freeze the data kept so far: the job ended, with or without its final delta. A pull still in flight lands on
+	 * a sealed mirror and changes nothing.
+	 */
+	seal(): void {
+		this.#sealed = true;
+		this.pids = [];
+		for (const mirror of this.#sources.values()) mirror.close();
 	}
 
 	sources(): readonly JobTextSource[] {
@@ -134,6 +167,86 @@ class JobFeedMirror implements JobWidgetInputs {
 		if (!this.#brief) throw new Error("Job has no widget brief");
 		return this.#brief;
 	}
+}
+
+/**
+ * Longest wait for a worker's release of a job's retained artifacts. Past it main stops holding the worker for them
+ * and logs that the release did not answer, so a disposal on the worker that never settles cannot keep the worker
+ * alive. This bounds main's wait; it does not keep the worker alive. Stated limit: no release is promised a minimum
+ * time. A worker main no longer holds retires after the pool's idle delay with no load (`DEFAULT_IDLE_MS`, 60 s,
+ * thread/subagent-worker.ts:60 and :592-596), and retirement exits the thread at once
+ * (thread/subagent-worker-entry.ts:100): a cleanup still running stops there, and its directory stays on disk. When
+ * main holds the worker for the files as the release starts, the default delay gives that cleanup about this deadline
+ * plus 60 s. A release that starts without that hold (main never heard that the worker holds files; see `markHeld`)
+ * does not restart the worker's idle timer, a pool built with a shorter `idleMs` (thread/subagent-worker.ts:395)
+ * gives less, and shutting down all subagent workers at process exit (thread/subagent-worker.ts:533-536, registered
+ * at :650) ends every cleanup at once.
+ */
+export const workerArtifactRelease = { deadlineMs: 30_000 };
+
+/**
+ * Main's side of a worker job's retained artifacts. The worker's job keeps them in its own slot, bound to this row at
+ * registration; the worker says when the slot first holds some, and main releases them through the worker. While
+ * they are held, main holds the worker alive so the release can reach it: until the release answers, its deadline
+ * passes ({@link workerArtifactRelease}), or the worker exits.
+ */
+class MirroredRetainedArtifacts implements RetainedArtifacts {
+	readonly #release: () => Promise<void>;
+	readonly #holdWorker: () => (() => void) | undefined;
+	readonly #onReleased: () => void;
+	#held = false;
+	#released = false;
+	#workerHold: (() => void) | undefined;
+
+	constructor(release: () => Promise<void>, holdWorker: () => (() => void) | undefined, onReleased: () => void) {
+		this.#release = release;
+		this.#holdWorker = holdWorker;
+		this.#onReleased = onReleased;
+	}
+
+	get held(): boolean {
+		return this.#held;
+	}
+
+	/** The worker's slot holds artifacts now. */
+	markHeld(): void {
+		if (this.#held || this.#released) return;
+		this.#held = true;
+		this.#workerHold = this.#holdWorker();
+	}
+
+	async release(): Promise<void> {
+		this.#released = true;
+		const { promise: late, resolve } = Promise.withResolvers<"late">();
+		const timer = setTimeout(() => resolve("late"), workerArtifactRelease.deadlineMs);
+		timer.unref();
+		try {
+			this.#onReleased();
+			const answer = await Promise.race([Promise.try(this.#release).then(() => "done" as const), late]);
+			if (answer === "late") {
+				logger.warn("Worker did not answer the release of a job's retained artifacts; main lets it go", {
+					deadlineMs: workerArtifactRelease.deadlineMs,
+				});
+			}
+		} finally {
+			clearTimeout(timer);
+			const hold = this.#workerHold;
+			this.#workerHold = undefined;
+			hold?.();
+		}
+	}
+}
+
+/** A worker job's artifacts mirror as its registration left it: the row's id and the mirror. */
+interface RetainedMirrorEntry {
+	readonly id: string;
+	readonly mirror: MirroredRetainedArtifacts;
+}
+
+/** A worker job's row as its registration left it: the row's id and a promise that resolves once the row settles. */
+interface RowSettleEntry {
+	readonly id: string;
+	readonly settled: Promise<void>;
 }
 
 /** Cloneable projection of a main job row. */
@@ -228,6 +341,10 @@ function serveManager(
 	subscriptions: PeerCleanups,
 ): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	const { threadId } = peer;
+	/** Each worker job's artifacts mirror by row generation, kept from its registration until its release. */
+	const retainedMirrors = new WeakMap<AsyncJobManager, Map<number, RetainedMirrorEntry>>();
+	/** Each worker job's settle by row generation, kept from its registration until the row goes. */
+	const rowSettles = new WeakMap<AsyncJobManager, Map<number, RowSettleEntry>>();
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -285,23 +402,69 @@ function serveManager(
 					}
 				};
 			}
+			const releaseRetained = options?.releaseRetainedArtifacts;
+			let mirrors = retainedMirrors.get(manager);
+			if (!mirrors) {
+				mirrors = new Map();
+				retainedMirrors.set(manager, mirrors);
+			}
+			const byGeneration = mirrors;
+			let generation: number | undefined;
+			let settles = rowSettles.get(manager);
+			if (!settles) {
+				settles = new Map();
+				rowSettles.set(manager, settles);
+			}
+			const settlesByGeneration = settles;
+			const rowSettled = Promise.withResolvers<void>();
+			// The manager calls it once the row settles: main answers the worker's `whenSettled` with no lookup.
+			opts.onSettled = () => {
+				rowSettled.resolve();
+			};
+			// Kept until the row goes, so a wait that reaches main after the settle needs no lookup either.
+			const retire = opts.onRetire;
+			opts.onRetire = () => {
+				if (generation !== undefined) settlesByGeneration.delete(generation);
+				return retire?.();
+			};
+			const retained = releaseRetained
+				? new MirroredRetainedArtifacts(
+						releaseRetained,
+						() => {
+							const hold = peer.retain?.();
+							return hold && subscriptions.track(threadId, hold);
+						},
+						() => {
+							if (generation !== undefined) byGeneration.delete(generation);
+						},
+					)
+				: undefined;
+			if (retained) opts.retainedArtifacts = retained;
 			try {
-				const id = manager.register(
+				// The receipt comes from the row `admit` inserted: no lookup after the insert can fail the registration.
+				const receipt = manager.admit(
 					type,
 					label,
-					ctx => {
-						const wire: WireRunContext = {
-							jobId: ctx.jobId,
-							signal: toWireSignal(ctx.signal),
-							reportProgress: ctx.reportProgress,
-							markRunning: ctx.markRunning,
-							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-						};
-						return run(wire);
+					async ctx => {
+						try {
+							return await run({
+								jobId: ctx.jobId,
+								signal: toWireSignal(ctx.signal),
+								reportProgress: ctx.reportProgress,
+								markRunning: ctx.markRunning,
+								pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
+							} satisfies WireRunContext);
+						} finally {
+							// The job ended, with or without its final delta: keep the widget's last data as it is.
+							feed?.seal();
+						}
 					},
 					opts,
 				);
-				return { id, generation: manager.getJob(id)!.generation };
+				generation = receipt.generation;
+				settlesByGeneration.set(receipt.generation, { id: receipt.id, settled: rowSettled.promise });
+				if (retained) byGeneration.set(receipt.generation, { id: receipt.id, mirror: retained });
+				return receipt;
 			} catch (error) {
 				stop?.();
 				throw error;
@@ -354,6 +517,9 @@ function serveManager(
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
 		whenSettled: async (manager, jobId, generation) => {
+			// A row this worker registered and the manager still holds: the settle its registration bound, no lookup.
+			const entry = rowSettles.get(manager)?.get(generation);
+			if (entry?.id === jobId) return await entry.settled;
 			const job = manager.getJob(jobId);
 			if (job?.generation === generation) await job.promise;
 		},
@@ -361,9 +527,10 @@ function serveManager(
 			const job = manager.getJob(jobId);
 			return job?.generation === generation ? toWireSignal(job.abortController.signal) : undefined;
 		},
-		setRetainedArtifactsCleanup: (manager, jobId, cleanup) => {
-			const job = manager.getJob(jobId);
-			if (job) job.retainedArtifactsCleanup = cleanup;
+		retainedArtifactsHeld: (manager, jobId, generation) => {
+			// Kept from the registration: no lookup of the row, which an evicted row or a reused id would defeat.
+			const entry = retainedMirrors.get(manager)?.get(generation);
+			if (entry?.id === jobId) entry.mirror.markHeld();
 		},
 		widgetView: (manager, jobId) => {
 			const job = manager.getJob(jobId);
