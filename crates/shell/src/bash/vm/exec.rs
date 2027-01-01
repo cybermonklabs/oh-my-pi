@@ -8659,7 +8659,7 @@ fn start_trap_in(
 	};
 	let started = push_trap(k, vp, cx, key, &action, trap_mode);
 	if started {
-		set_trap_parse(vp, parse.as_ref());
+		let _ = parse;
 	}
 	if started && key == TrapKey::Exit && vp.parent.is_none() && !vp.runs.is_empty() {
 		// A root run is a shell invocation: consume its EXIT trap when it
