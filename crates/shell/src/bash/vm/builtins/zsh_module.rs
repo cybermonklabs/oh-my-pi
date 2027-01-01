@@ -2809,7 +2809,10 @@ fn zmodload_features(
 			continue;
 		}
 		let n = usize::from(matches!(a.first(), Some(b'+' | b'-')));
-		let (kept, pat) = ZPat::compile_quiet(ctx, &a[n..])?;
+		let Some(p) = super::zsh_args::pattern_arg(ctx, &a[n..])? else {
+			return Ok(1);
+		};
+		let (kept, pat) = (tok::metafy(&a[n..]), Some(p));
 		let mut s = BString::from(&a[..n]);
 		s.extend_from_slice(&kept);
 		fes.push(Fe { s, pat });
