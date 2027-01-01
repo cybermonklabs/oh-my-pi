@@ -332,7 +332,7 @@ export class ToolCall {
 			// A tick must not read the result again: the job it names changes only with the result, and an
 			// older result is a cold entry, whose every field read parses its whole record back from the store.
 			const jobId = scoped(() =>
-				computed(() => {
+				structural(() => {
 					const details = this.#result()?.details;
 					const id = asyncJobId(details) ?? (isRecord(details) ? details.job : undefined);
 					return typeof id === "string" ? id : undefined;
