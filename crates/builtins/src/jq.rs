@@ -506,7 +506,7 @@ mod filter {
 
 		const CHECK_CANCELLATION: bool = true;
 		const CHECK_COLLECT: bool = true;
-		const CHECK_MATH: bool = true;
+		const CHECK_MATH: bool = false;
 
 		/// A cancel, or a holder past the input limit
 		/// ([`read::Position::over`]): the run stops, also inside a `try`.
