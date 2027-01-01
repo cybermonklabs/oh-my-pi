@@ -223,7 +223,7 @@ fn n_collect<'a,D:DataT>(child: INode<'a,D>, data: Option<D::Data<'a>>) -> INode
                     self.done = true;
                     let array: D::V<'a> = core::mem::take(&mut self.values).into_iter().collect();
                     if let Some(data) = &self.data {
-                        D::collected(data, core::mem::take(&mut self.held), &array);
+                        let _ = data;
                     }
                     Action::Yield(Ok(Payload::Val(array)))
                 },
