@@ -2,6 +2,7 @@ import { expect,it } from 'bun:test';
 import * as path from 'node:path';
 import * as Loader from '@oh-my-pi/pi-coding-agent/session/session-loader';
 import { AcpAgent } from '@oh-my-pi/pi-coding-agent/modes/acp/acp-agent';
+import { SESSION_TITLE_SLOT_BYTES } from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import { SessionManager } from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import { probeSessionFile } from '@oh-my-pi/pi-coding-agent/session/session-loader';
 import { listSessions,listAllSessions,listAllSessionsForPicker,listRecentSessions,getRecentSessions,findSessionContinuation,findRecentSessionContinuation } from '@oh-my-pi/pi-coding-agent/session/session-listing';
@@ -23,6 +24,13 @@ function shape(name:string,cwd:string){
  if(name==='invalid-first')return title+turn('first entry is not a header')+header(Y,cwd)+turn('later turn');
  throw Error(name);
 }
+it('keeps the adopted header exactly after the title slot with short and long workspace paths', () => {
+ for (const cwd of ['/', `/${'répertoire/'.repeat(12)}`]) {
+  const bytes=Buffer.from(hidden(cwd));
+  const [adopted]=bytes.subarray(SESSION_TITLE_SLOT_BYTES).toString('utf8').split('\n');
+  expect(JSON.parse(adopted)).toMatchObject({ id:X, cwd });
+ }
+});
 for(const [kind,url]of configs){
  for(const name of ['hidden','split-slot','past-1MiB','BOM-before-slot','BOM-after-slot','damaged-first','pretty-boundary','invalid-first','streamed-BOM-before-slot','streamed-BOM-after-slot','streamed-past-1MiB','streamed-damaged-first']){
   it.skipIf(!url)(`SOL9 LIST ${kind} ${name}: every listing names the session the load adopts`,async()=>{
