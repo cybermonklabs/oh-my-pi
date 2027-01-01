@@ -265,7 +265,6 @@ fn obash() -> i32 {
 			return 2;
 		}
 	}
-	#[cfg(feature = "test-support")]
 	if let Some(limit) = std::env::var_os(omp_shell::process::INPUT_LIMIT_ENV) {
 		// SAFETY: obash has started no thread yet.
 		unsafe { std::env::remove_var(omp_shell::process::INPUT_LIMIT_ENV) };
