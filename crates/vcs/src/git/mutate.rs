@@ -6504,8 +6504,8 @@ mod tests {
 		assert_eq!(fs::read_to_string(temp.path().join("a")).unwrap(), "main\r\n");
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "");
 
-		let linked = temp.path().join("../linked-autocrlf");
-		let _ = fs::remove_dir_all(&linked);
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("linked-autocrlf");
 		repo
 			.worktree_add(&linked, "main", WorktreeAddOptions {
 				detach:       true,
@@ -6943,8 +6943,8 @@ mod tests {
 		fs::create_dir_all(temp.path().join("build")).unwrap();
 		fs::write(temp.path().join("build/out.txt"), "ignored\n").unwrap();
 
-		let linked = temp.path().join("../linked-clone-first");
-		let _ = fs::remove_dir_all(&linked);
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("linked-clone-first");
 		let result = repo
 			.worktree_add(&linked, "target", WorktreeAddOptions {
 				detach:       false,
@@ -7224,8 +7224,8 @@ mod tests {
 	fn clone_first_worktree_at_source_head_needs_no_checkout() {
 		let (temp, repo) = fixture();
 		git(temp.path(), &["branch", "same-as-head"]);
-		let linked = temp.path().join("../linked-clone-noop");
-		let _ = fs::remove_dir_all(&linked);
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("linked-clone-noop");
 		let clone_works = clone_works_on(temp.path());
 		let result = repo
 			.worktree_add(&linked, "same-as-head", WorktreeAddOptions {
@@ -7350,8 +7350,8 @@ mod tests {
 			fs::write(temp.path().join("build/out.txt"), "ignored\n").unwrap();
 			git(temp.path(), &["branch", "kept"]);
 
-			let linked = temp.path().join(format!("../linked-keep-{clone:?}"));
-			let _ = fs::remove_dir_all(&linked);
+			let out = tempfile::tempdir().unwrap();
+			let linked = out.path().join("linked-keep");
 			let result = repo
 				.worktree_add(&linked, "kept", WorktreeAddOptions {
 					detach: false,
@@ -7383,7 +7383,7 @@ mod tests {
 			assert_eq!(fs::read_to_string(temp.path().join("a")).unwrap(), "staged then edited\n");
 
 			let rejected = repo.worktree_add(
-				&temp.path().join("../linked-keep-rejected"),
+				&out.path().join("linked-keep-rejected"),
 				"HEAD~1",
 				WorktreeAddOptions { detach: true, clone, keep_changes: true, lock: None },
 			);
@@ -7411,8 +7411,8 @@ mod tests {
 			assert_eq!(source_status, "M  a\nA  added\nD  b");
 			git(temp.path(), &["branch", "kept-staged"]);
 
-			let linked = temp.path().join(format!("../linked-keep-staged-{clone:?}"));
-			let _ = fs::remove_dir_all(&linked);
+			let out = tempfile::tempdir().unwrap();
+			let linked = out.path().join("linked-keep-staged");
 			let result = repo
 				.worktree_add(&linked, "kept-staged", WorktreeAddOptions {
 					detach: false,
@@ -7440,8 +7440,8 @@ mod tests {
 	#[test]
 	fn mutate_worktree_and_detach() {
 		let (temp, repo) = fixture();
-		let linked = temp.path().join("../linked-mut");
-		let _ = fs::remove_dir_all(&linked);
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("linked-mut");
 		repo
 			.worktree_add(&linked, "main", WorktreeAddOptions {
 				detach:       true,
@@ -7456,8 +7456,7 @@ mod tests {
 		);
 		assert!(repo.worktree_remove(&linked, true).unwrap());
 
-		let linked = temp.path().join("../linked-detach");
-		let _ = fs::remove_dir_all(&linked);
+		let linked = out.path().join("linked-detach");
 		repo
 			.worktree_add(&linked, "main", WorktreeAddOptions {
 				detach:       true,
