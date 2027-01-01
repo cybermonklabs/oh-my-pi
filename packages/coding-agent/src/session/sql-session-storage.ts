@@ -5690,6 +5690,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						)
 					: undefined;
 			if (text) {
+				// PLANT (scratch, not for push): the first pass goes out 700 ms after its tick, past one 600 ms interval.
+				await Bun.sleep(700);
 				const answers = await this.#postgres<readonly SqlSessionStorageResult[]>(
 					"heartbeat",
 					"write",
