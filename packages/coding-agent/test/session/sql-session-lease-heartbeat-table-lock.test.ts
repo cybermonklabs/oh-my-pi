@@ -24,6 +24,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { openLeaseDb, reserveWrapped, until } from "./sql-session-lease-fixture";
+import { type BeatEvent, dbControl, probedClient, tenth } from "./sql-session-lease-probe";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const A = "01a2a555-4043-7000-8000-0000000009a0";
@@ -55,6 +56,10 @@ async function holdLock(client: SQL, statement: string): Promise<() => Promise<v
 
 async function waitBehindTableLock() {
 	await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+	// PROBE (measurement only): per-beat pool and separate-connection round trips, a steady separate-connection
+	// sampler, the loop timer and this case's phases, from the moment it arms (sql-session-lease-probe.ts).
+	await using dbc = await dbControl(db, "SELECT 1", { tag: "table-lock", timeoutMs: 45_000 });
+	const beatTrace: BeatEvent[] = [];
 	const a = path.join(db.dir.path(), "sessions", `${A}.jsonl`);
 	const b = path.join(db.dir.path(), "sessions", `${B}.jsonl`);
 	// One client per lock, each connected before the beat, so no connection opens inside the beat's budget.
@@ -101,13 +106,20 @@ async function waitBehindTableLock() {
 	});
 	const storage = await db.open({
 		lease: { expiryMs: 30_000, heartbeatMs: 10_000 },
-		wrap: (base: SqlSessionStorageClient): SqlSessionStorageClient => ({
-			options: base.options,
-			unsafe: (query, values) => base.unsafe(query, values),
-			transaction: work => base.transaction(work),
-			end: () => base.end?.() ?? Promise.resolve(),
-			...reserveWrapped(base, wrap),
-		}),
+		wrap: (base: SqlSessionStorageClient): SqlSessionStorageClient => {
+			dbc.pool = base;
+			return probedClient(
+				{
+					options: base.options,
+					unsafe: (query, values) => base.unsafe(query, values),
+					transaction: work => base.transaction(work),
+					end: () => base.end?.() ?? Promise.resolve(),
+					...reserveWrapped(base, wrap),
+				},
+				dbc,
+				beatTrace,
+			);
+		},
 	});
 	const releaseA = await storage.acquireSessionClaim?.(A, a);
 	const releaseB = await storage.acquireSessionClaim?.(B, b);
@@ -121,21 +133,29 @@ async function waitBehindTableLock() {
 			);
 		const before = await heartbeatB();
 		expect(Number.isFinite(before)).toBe(true);
+		dbc.every(50, { pool: false });
 		arm = true;
 		const sentAt = await Promise.race([firstPass.promise, Bun.sleep(15_000).then(() => undefined)]);
+		dbc.mark("firstPassAnswered");
 		if (sentAt === undefined || !unlockA || !unlockB || !unlockT)
 			throw new Error("UNKNOWN: the locked first pass did not answer");
 		// Real time sets this window against the server's own timeouts, which fake timers cannot drive.
 		await Bun.sleep(Math.max(0, sentAt + OPENS_AT_MS - performance.now()));
+		dbc.mark("openSleepWoke");
 		await unlockB();
+		dbc.mark("bUnlocked");
 		unlockB = undefined;
 		const opened = Math.round(performance.now() - sentAt);
 		await Bun.sleep(Math.max(0, sentAt + TABLE_CLEARS_AT_MS - performance.now()));
+		dbc.mark("tableSleepWoke");
 		await unlockT();
+		dbc.mark("tableUnlocked");
 		unlockT = undefined;
 		const tableCleared = Math.round(performance.now() - sentAt);
 		await Bun.sleep(Math.max(0, sentAt + CLOSES_AT_MS - performance.now()));
+		dbc.mark("closeSleepWoke");
 		unlockB = await holdLock(lockerB, rowLock(B));
+		dbc.mark("bRelocked");
 		const closed = Math.round(performance.now() - sentAt);
 		await Bun.sleep(Math.max(0, sentAt + 2500 - performance.now()));
 		const after = await heartbeatB();
@@ -146,6 +166,9 @@ async function waitBehindTableLock() {
 			bound: wait.bound,
 		}));
 		console.log(JSON.stringify({ opened, tableCleared, closed, before, after, waits: trace }));
+		console.log(
+			JSON.stringify({ probe: "table-lock", firstPassAt: tenth(dbc.since(sentAt)), db: await dbc.stop(), beats: beatTrace }),
+		);
 		// Seen nothing is not a pass: A was waited for first, behind the table lock, B's lock opened before the
 		// table lock cleared, and the window closed on time.
 		expect(trace.map(wait => wait.id).slice(0, 2)).toEqual(["A", "B"]);
