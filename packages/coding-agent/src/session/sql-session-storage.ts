@@ -5776,7 +5776,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			//   left; one that queued for a connection until past the budget's end still sends its statement, with
 			//   a bound of 1 ms, so it renews its row only if no other transaction holds it. A row the budget does
 			//   not reach is left to the next beat, still owned.
-			left.sort((one, other) => other.waitStarved - one.waitStarved || one.validUntil - other.validUntil);
+			// PLANT: the review's partly unfair order, starvation counted in blocks of five.
+			left.sort(
+				(one, other) =>
+					Math.floor(other.waitStarved / 5) - Math.floor(one.waitStarved / 5) || one.validUntil - other.validUntil,
+			);
 			let waited = 0;
 			let unreached = 0;
 			const budgetEndsAt = sentAt + leaseWaitBudgetMs(this.#heartbeatMs);
