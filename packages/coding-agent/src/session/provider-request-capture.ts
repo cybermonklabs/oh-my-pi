@@ -47,11 +47,71 @@ interface CaptureMetadata {
 	headers: Record<string, string>;
 }
 
+/** The longest the screen of a request body holds the event loop before it gives other work a turn. */
+const SCREEN_SLICE_MS = 25;
+/** A string of a parsed body this long gets turns between its patterns too, as the whole body does. */
+const LONG_STRING_CHARS = 1 << 16;
+
+/**
+ * When the screen of one request last gave the event loop a turn. Its steps share it, so the work between two of them
+ * (the mask test, the parse) counts against the same slice.
+ */
+interface ScreenTurns {
+	sliceStart: number;
+}
+
+/** A clock for the screen of one request, started now. */
+function screenTurns(): ScreenTurns {
+	return { sliceStart: performance.now() };
+}
+
 /** Identify a credential without returning or storing the match itself. */
 export function requestCaptureSecretKind(text: string, credentials: readonly string[] = []): string | undefined {
+	return runToEnd(secretKindSteps(text, credentials));
+}
+
+/**
+ * {@link requestCaptureSecretKind}, with turns for the event loop between two patterns and between two escape depths.
+ * Each pattern still reads the whole text.
+ */
+export function requestCaptureSecretKindAsync(
+	text: string,
+	credentials: readonly string[] = [],
+	turns: ScreenTurns = screenTurns(),
+): Promise<string | undefined> {
+	return runInTurns(secretKindSteps(text, credentials), turns);
+}
+
+/** Runs `steps` to their end at once. */
+function runToEnd<T>(steps: Generator<void, T>): T {
+	for (;;) {
+		const step = steps.next();
+		if (step.done) return step.value;
+	}
+}
+
+/** Runs `steps`, and at a step gives the event loop a turn once {@link SCREEN_SLICE_MS} have passed since the last. */
+async function runInTurns<T>(steps: Generator<void, T>, turns: ScreenTurns): Promise<T> {
+	for (;;) {
+		const step = steps.next();
+		if (step.done) return step.value;
+		if (performance.now() - turns.sliceStart < SCREEN_SLICE_MS) continue;
+		// An immediate, not `Bun.sleep(0)`: measured, back-to-back zero timers ran two slices without an immediate between.
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+		turns.sliceStart = performance.now();
+	}
+}
+
+/** The checks of {@link requestCaptureSecretKind} in their order. Each `yield` is a point where the screen may pause. */
+function* secretKindSteps(text: string, credentials: readonly string[]): Generator<void, string | undefined> {
 	for (let depth = 0; depth <= rules.maxEscapeDepth; depth++) {
 		const folded = text.replace(/[ſKİı]/g, character => folds[character]!);
-		for (const { kind, pattern } of secretPatterns) if (pattern.test(folded)) return kind;
+		for (const { kind, pattern } of secretPatterns) {
+			yield;
+			if (pattern.test(folded)) return kind;
+		}
 		if (credentials.some(value => value && text.includes(value))) return "request-credential";
 		const next = text.replace(
 			/\\(?:u([\da-fA-F]{4})|x([\da-fA-F]{2})|(["\\/])|([tnrfb]))|(?:%[\da-fA-F]{2})+/g,
@@ -76,6 +136,7 @@ export function requestCaptureSecretKind(text: string, credentials: readonly str
 		);
 		if (next === text) return undefined;
 		text = next;
+		yield;
 	}
 	return "nested-string-escape";
 }
@@ -89,12 +150,34 @@ export function decodedCaptureRefusal(
 	credentials: readonly string[],
 	masked?: (value: string) => boolean,
 ): string | undefined {
+	return runToEnd(captureRefusalSteps(value, credentials, masked));
+}
+
+/** {@link decodedCaptureRefusal}, with turns for the event loop between two values, and in a long string as in a body. */
+export function decodedCaptureRefusalAsync(
+	value: unknown,
+	credentials: readonly string[],
+	masked?: (value: string) => boolean,
+	turns: ScreenTurns = screenTurns(),
+): Promise<string | undefined> {
+	return runInTurns(captureRefusalSteps(value, credentials, masked), turns);
+}
+
+/** The checks of {@link decodedCaptureRefusal} in their order. Each `yield` is a point where the screen may pause. */
+function* captureRefusalSteps(
+	value: unknown,
+	credentials: readonly string[],
+	masked?: (value: string) => boolean,
+): Generator<void, string | undefined> {
 	const pending = [value];
 	let opaque = false;
 	while (pending.length > 0) {
 		const item = pending.pop();
 		if (typeof item === "string") {
-			const kind = requestCaptureSecretKind(item, credentials);
+			const kind =
+				item.length < LONG_STRING_CHARS
+					? requestCaptureSecretKind(item, credentials)
+					: yield* secretKindSteps(item, credentials);
 			if (kind) return `secret:${kind}`;
 			if (masked?.(item)) return "secret:session-store-mask";
 			if (/^data:(?!text\/)[^,]*;base64,/i.test(item)) opaque = true;
@@ -126,6 +209,7 @@ export function decodedCaptureRefusal(
 				pending.push(child);
 			}
 		}
+		yield;
 	}
 	return opaque ? "opaque attachment" : undefined;
 }
@@ -190,7 +274,10 @@ async function screenRequest(
 	}
 	const url = input instanceof URL ? input : URL.parse(input instanceof Request ? input.url : input);
 	const credentials = requestCredentials(wire, url ?? undefined);
-	const rawSecret = requestCaptureSecretKind(text, credentials);
+	// The body gets turns for the event loop, on one clock for both of its walks; the route and headers below are short
+	// and are read at once.
+	const turns = screenTurns();
+	const rawSecret = await requestCaptureSecretKindAsync(text, credentials, turns);
 	if (rawSecret) return { reason: `secret:${rawSecret}` };
 	// A value the session store masks (`secrets.maskSessionStore`) stays out of a capture too: no mask rewrites a capture.
 	let masked: ((value: string) => boolean) | undefined;
@@ -213,7 +300,7 @@ async function screenRequest(
 	}
 	let refusal: string | undefined;
 	try {
-		refusal = decodedCaptureRefusal(parsed, credentials, masked);
+		refusal = await decodedCaptureRefusalAsync(parsed, credentials, masked, turns);
 	} catch {
 		return { reason: "session-store-mask-unavailable" };
 	}
