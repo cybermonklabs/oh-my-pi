@@ -30,7 +30,8 @@ import {
 	muxServerKey,
 } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
 import { Process } from "@oh-my-pi/pi-natives";
-import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 setDefaultTimeout(60_000);
 
@@ -125,6 +126,10 @@ class LspSession {
 	close(): void {
 		this.#tunnel.close();
 	}
+
+	get unitId(): string {
+		return this.#tunnel.unit.id;
+	}
 }
 
 beforeEach(async () => {
@@ -168,12 +173,13 @@ async function acquireIdle(client: DaemonClient, server: LspServerParams): Promi
 async function connect(
 	client: DaemonClient,
 	server: LspServerParams,
-	options: { reservation?: LspAcquireResult; spawnEnv?: Record<string, string> } = {},
+	options: { reservation?: LspAcquireResult; spawnEnv?: Record<string, string>; policy?: Partial<UnitPolicy> } = {},
 ): Promise<LspSession> {
 	const reservation = options.reservation ?? (await acquire(client, server));
 	const spawnEnv = options.spawnEnv ?? { ...BASE_ENV, ...server.env };
 	const { scope, key } = reservation;
-	const opened = await client.open({ kind: LSP_MODULE_KIND, scope, key, params: { ...server, spawnEnv } });
+	const params = { ...server, spawnEnv };
+	const opened = await client.open({ kind: LSP_MODULE_KIND, scope, key, params, policy: options.policy });
 	const session = new LspSession(await client.attach(opened.unit.id, reservation.token));
 	sessions.push(session);
 	return session;
@@ -300,62 +306,47 @@ describe("a released server's linger", () => {
 	const LEASE_GRACE_MS = 200;
 	/** Past both graces: a daemon or server that only they kept is gone by then. */
 	const PAST_GRACES_MS = IDLE_EXIT_GRACE_MS + LEASE_GRACE_MS + 500;
-	/** `SERVER_LINGER_MS` of the `lsp` module. */
+	/** The 5 minutes the docs and the setting's description state; a literal, so a new `SERVER_LINGER_MS` fails here until they change too. */
 	const SERVER_LINGER_MS = 5 * 60 * 1_000;
-	const savedEnv = new Map<string, string | undefined>();
-
-	beforeEach(() => {
-		// Read by the daemon that the test's first `daemon()` call starts.
-		for (const [name, ms] of [
-			[DAEMON_IDLE_EXIT_GRACE_ENV, IDLE_EXIT_GRACE_MS],
-			[DAEMON_RESUME_LEASE_GRACE_ENV, LEASE_GRACE_MS],
-		] as const) {
-			savedEnv.set(name, process.env[name]);
-			process.env[name] = String(ms);
-		}
-	});
-
-	afterEach(() => {
-		for (const [name, value] of savedEnv) {
-			if (value === undefined) delete process.env[name];
-			else process.env[name] = value;
-		}
-		savedEnv.clear();
-	});
 
 	/**
 	 * Start an initialized server for one client, then leave as an exiting omp process does:
 	 * its tunnel and its control connection close, and no other client is connected.
 	 */
 	async function startThenLeave(policy?: Partial<UnitPolicy>) {
-		const client = await daemon();
-		const server = serverParams();
-		const { scope, key, token } = await acquire(client, server);
-		const params = { ...server, spawnEnv: BASE_ENV };
-		const opened = await client.open({ kind: LSP_MODULE_KIND, scope, key, params, policy });
-		const session = new LspSession(await client.attach(opened.unit.id, token));
-		sessions.push(session);
+		// The daemon reads both graces when it starts.
+		const graces = {
+			[DAEMON_IDLE_EXIT_GRACE_ENV]: String(IDLE_EXIT_GRACE_MS),
+			[DAEMON_RESUME_LEASE_GRACE_ENV]: String(LEASE_GRACE_MS),
+		};
+		const client = await withEnv(graces, daemon);
+		const session = await connect(client, serverParams(), { policy });
 		await session.initialize();
 		const { pid } = await session.state();
 		const leftAt = Date.now();
 		session.close();
 		await closeDaemonClient();
-		return { unitId: opened.unit.id, serverPid: pid, daemonPid: client.welcome.daemon.pid, leftAt };
+		return { unitId: session.unitId, serverPid: pid, leftAt };
 	}
 
 	test("a server released by the last client stays warm for 5 minutes and keeps the daemon running with no client connected", async () => {
-		const { unitId, serverPid, daemonPid, leftAt } = await startThenLeave();
+		const { unitId, serverPid, leftAt } = await startThenLeave();
 		// Nothing may stop the daemon or the server here, and that has no event: the daemon's timers run in its own
 		// process, so fake timers cannot drive them and only a real wait past the graces shows what they did.
 		await Bun.sleep(PAST_GRACES_MS);
-		expect(isAlive(daemonPid)).toBe(true);
+		// The lock, not the pid: an exited daemon nobody reaped yet still answers `kill(pid, 0)`.
+		expect(daemonLockHeld()).toBe(true);
 		expect(isAlive(serverPid)).toBe(true);
 
 		// `probeDaemon` never starts a daemon, so it reaches only the one that stayed.
 		const probe = await probeDaemon();
 		if (!probe) throw new Error("The daemon stopped answering");
 		try {
-			const { unit } = await probe.request({ op: "describe", unit: unitId });
+			// A unit that still looked busy when its lease dropped arms its idle timer on a later check.
+			const unit = await waitFor(async () => {
+				const { unit } = await probe.request({ op: "describe", unit: unitId });
+				return unit.idleAt !== undefined && unit;
+			}, "the released unit's idle deadline");
 			expect(unit).toMatchObject({ state: "ready", leases: 0, pids: [serverPid] });
 			expect(unit.idleAt).toBeGreaterThanOrEqual(leftAt + SERVER_LINGER_MS);
 			expect(unit.idleAt).toBeLessThanOrEqual(Date.now() + SERVER_LINGER_MS);
@@ -364,16 +355,12 @@ describe("a released server's linger", () => {
 		}
 	});
 
-	test("when the linger ends the daemon stops the server, then exits, with no client connected in between", async () => {
+	test("when the linger ends the server stops and the daemon exits, with no client connected in between", async () => {
 		// The open request's policy override shortens the linger; the rest of the policy is the module's own.
 		const lingerMs = 3_000;
-		const { serverPid, daemonPid, leftAt } = await startThenLeave({ idleMs: lingerMs });
-		// As above: a real wait past the graces, still inside the linger.
-		await Bun.sleep(PAST_GRACES_MS);
-		expect(isAlive(daemonPid)).toBe(true);
-		expect(isAlive(serverPid)).toBe(true);
-
-		await waitFor(() => !isAlive(daemonPid), "the idle daemon to exit", lingerMs + 10_000);
+		const { serverPid, leftAt } = await startThenLeave({ idleMs: lingerMs });
+		await waitFor(() => !daemonLockHeld(), "the idle daemon to exit", lingerMs + 10_000);
+		// The graces alone would have let it exit within a second.
 		expect(Date.now() - leftAt).toBeGreaterThanOrEqual(lingerMs);
 		expect(isAlive(serverPid)).toBe(false);
 	});
