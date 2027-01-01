@@ -5209,6 +5209,18 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 	}
 }
 
+/// The status of the `wait` builtin on top of `p` that a trapped signal
+/// ended ([`interrupt_wait`]): 128 + the signal's number. `None` when the
+/// command on top is no such `wait`.
+pub fn interrupted_wait(p: &Vproc) -> Option<i32> {
+	let e = p.frames.last()?.scratch.as_ref()?.exec.as_ref()?;
+	(e.target == Some(proc::Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+		&& e.stage == proc::Stage::Await
+		&& e.waiting == Some(proc::Awaited::Jobs { force: true })
+		&& e.wait_for.is_empty())
+	.then_some(e.status)
+}
+
 /// A signal reaches vproc `p`, whose trap for it has an action (bash
 /// `trap_handler`): the trap is due, at once unless `p` waits for its
 /// foreground command (bash runs it once the command has ended), and a

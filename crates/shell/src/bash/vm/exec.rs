@@ -2801,13 +2801,16 @@ fn truncate(vp: &mut Vproc, d: Depths) {
 
 /// Whether a bash `break`/`continue` reaches through a frame of `kind` to
 /// the loops below it in the same vproc: `eval`, `${ ;}`, a `lastpipe`
-/// stage and `$(< file)` run inside their caller's loops. Any other frame
-/// stops it (a function call: bash zeroes `loop_level` there), as does a
-/// vproc's first frame, below which come the forking shell's loops.
+/// stage and `$(< file)` run inside their caller's loops, and a trap
+/// action inside the loops of the code it interrupted (bash's
+/// `_run_trap_internal` leaves `loop_level` as it is; [`leave_trap`]). Any
+/// other frame stops it (a function call: bash zeroes `loop_level` there),
+/// as does a vproc's first frame, below which come the forking shell's
+/// loops.
 const fn bash_loop_frame(kind: &FrameKind) -> bool {
 	matches!(
 		kind,
-		FrameKind::Script { what: ScriptKind::Eval, .. }
+		FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Trap { .. }, .. }
 			| FrameKind::NoFork
 			| FrameKind::Stage
 			| FrameKind::Cat { .. }
@@ -2952,6 +2955,99 @@ fn leave_outer_loop(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, zsh: bool) 
 	}
 }
 
+/// Whether `f` runs a trap action ([`ScriptKind::Trap`]).
+const fn is_trap_frame(f: &Frame) -> bool {
+	matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
+}
+
+/// A `break` or `continue` in a trap action that leaves it for the loops
+/// of the code it interrupted (zsh `dotrapargs` keeps `loops` and adds the
+/// trap's `breaks` to the caller's; bash's trap leaves `breaking` set):
+/// the trap on top ends as it ends at the end of its text, so `$?` is the
+/// one from before it ran (zsh `lastval = olastval`, bash's saved
+/// `last_command_exit_value`), and the command it interrupted is left with
+/// the loop. `false` when the trap's end does not give the control back:
+/// a cancel finishes the run, and bash's `set -e` after an `ERR` trap
+/// exits.
+fn leave_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
+	let f = top_frame(vp);
+	let FrameKind::Script { what: ScriptKind::Trap { key, status, cancel, exit, .. }, .. } = f.kind
+	else {
+		return true;
+	};
+	let frozen_int = f.flags.frozen() && key == TrapKey::Signal(crate::bash::signal::Signal::Int);
+	pop_frame(&mut k.root, cx.store, vp);
+	if frozen_int {
+		super::killed::cleanup_dead_jobs(vp);
+	}
+	if key == TrapKey::Debug && !vp.frames.is_empty() {
+		zsh_debug_done(k, vp, cx);
+		if vp.mode.dialect() == Dialect::Bash {
+			let node = vp
+				.frames
+				.last()
+				.and_then(|f| f.unit.as_ref()?.ops.get(f.pc as usize).map(|o| o.node));
+			let line = node.map_or(0, |node| line_of(vp, node));
+			super::killed::line_read(k, cx, vp, line);
+		}
+	}
+	if let Some(cancel) = cancel {
+		finish_cancel(&mut k.root, cx.store, vp, cancel);
+		return false;
+	}
+	if exit {
+		report_jump(k, vp, cx, 0, Jump::Errexit);
+		exit_shell(k, vp, cx, status, Jump::Errexit);
+		return false;
+	}
+	vp.status = status;
+	clear_scratch(&mut k.root, cx.store, vp);
+	true
+}
+
+/// Whether frame `f`'s pc stands in the test of its loop `rec`: `Some`
+/// for a `while` (`false`) or `until` (`true`) whose test runs from
+/// `rec.cont` to the branch that ends it. That branch counts too: a trap
+/// that a test's last command sets off runs before it.
+fn loop_test(f: &Frame, rec: &LoopRec) -> Option<bool> {
+	if !matches!(rec.kind, LoopKind::While) || f.pc < rec.cont {
+		return None;
+	}
+	let unit = f.unit.as_deref()?;
+	let node = unit.ops.get(rec.exit as usize)?.node;
+	let until = match unit.nodes.get(node as usize)?.kind {
+		NodeKind::While => false,
+		NodeKind::Until => true,
+		_ => return None,
+	};
+	let test = unit.ops.get(rec.cont as usize..rec.exit as usize)?;
+	let end = test.iter().position(|op| {
+		op.node == node && matches!(op.code, Opcode::BrFail | Opcode::BrOk) && op.a == rec.exit
+	})?;
+	(f.pc <= rec.cont + end as u32).then_some(until)
+}
+
+/// Whether a `break` or `continue` in the test of loop `rec` ([`loop_test`])
+/// ends the loop there (bash `execute_while_or_until`, zsh `execwhile`):
+/// the test ends with `status`, and a `while` test that fails or an
+/// `until` test that passes ends the loop with its last body's status,
+/// whether the count goes on out or not. Otherwise the body runs as
+/// nothing, with `status`, and the count is taken there.
+fn test_ends(f: &Frame, rec: &LoopRec, status: i32) -> bool {
+	loop_test(f, rec).is_some_and(|until| (status == 0) == until)
+}
+
+/// The status loop `rec` of frame `f` ends with as a `break` or
+/// `continue` leaves it for a loop further out, with `status` in it: the
+/// last body's for a test that ends it ([`test_ends`]), else `status`.
+fn left_loop_status(f: &Frame, rec: &LoopRec, status: i32) -> i32 {
+	if test_ends(f, rec, status) {
+		rec.status
+	} else {
+		status
+	}
+}
+
 /// bash `break N` / `continue N`: leave N - 1 loops, at most as many as
 /// [`bash_loop_count`] reaches (bash caps N at `loop_level`), then break
 /// or continue the next; an `eval`, `lastpipe` stage or `$(< file)` in the
@@ -2975,6 +3071,7 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 		.and_then(|f| f.unit.as_deref().and_then(|u| u.ops.get(f.pc as usize)))
 		.map_or(0, |op| line_of(vp, op.node));
 	loop {
+		let mut status = vp.status;
 		let f = top_frame(vp);
 		let loops = f.loops.len();
 		if remaining as usize <= loops {
@@ -2988,20 +3085,29 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 			} else {
 				false
 			};
-			f.loops.truncate(keep + 1);
-			let LoopRec { depth, exit, cont: next, .. } = f.loops[keep];
-			end_left_commands(k, vp, cx, depth, end, line);
 			// The status is the builtin's: 0, or 1 for `break 0` (which
 			// leaves every loop); for a `break` that waited in a `${ }`,
-			// the status of the command that held it.
+			// the status of the command that held it; after a trap action,
+			// the status from before it. Each loop left passes on its own.
+			for rec in f.loops[keep + 1..].iter().rev() {
+				status = left_loop_status(f, rec, status);
+			}
+			let ends = test_ends(f, &f.loops[keep], status);
+			f.loops.truncate(keep + 1);
+			let LoopRec { depth, exit, cont: next, .. } = f.loops[keep];
+			vp.status = status;
+			end_left_commands(k, vp, cx, depth, end, line);
 			let status = vp.status;
 			let f = top_frame(vp);
 			// `continue` ends the body with its status too: the loop's
-			// status if no other body command runs.
-			if let Some(r) = f.loops.last_mut() {
+			// status if no other body command runs. In a test that ends
+			// the loop, the loop keeps its last body's.
+			if let Some(r) = f.loops.last_mut()
+				&& !ends
+			{
 				r.status = status;
 			}
-			f.pc = if cont { next } else { exit };
+			f.pc = if cont && !ends { next } else { exit };
 			if reap {
 				super::killed::cleanup_dead_jobs(vp);
 			}
@@ -3015,9 +3121,13 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 			false
 		};
 		remaining -= loops as u32;
+		for rec in f.loops.iter().rev() {
+			status = left_loop_status(f, rec, status);
+		}
 		let no_fork = f.kind == FrameKind::NoFork;
 		let passes = bash_loop_frame(&f.kind);
 		let stage = matches!(f.kind, FrameKind::Stage);
+		vp.status = status;
 		end_left_commands(k, vp, cx, Depths::default(), end, line);
 		if no_fork {
 			// bash's `break` only sets `breaking`: the body of `${ }` or
@@ -3046,6 +3156,12 @@ fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bo
 		if passes && vp.frames.len() > 1 {
 			if stage {
 				lastpipe_stage_left(k, vp);
+			}
+			if is_trap_frame(top_frame(vp)) {
+				if !leave_trap(k, vp, cx) {
+					return;
+				}
+				continue;
 			}
 			pop_frame(&mut k.root, cx.store, vp);
 			// The caller's op (`eval`) is abandoned with the loop.
@@ -8473,6 +8589,15 @@ fn push_trap(
 		Some(Var::scalar(number.format_into(&mut NumBuffer::new()), attrs)),
 	);
 	state::push_scope(&mut k.root, cx.store, vp, scope);
+	// bash's `wait` that a trapped signal ends returns 128 + the signal's
+	// number before the trap runs (`wait_builtin`'s `wait_intr_buf`): the
+	// trap's `$?`, and the status it gives back, is that one.
+	if matches!(key, TrapKey::Signal(_))
+		&& vp.mode.dialect() == Dialect::Bash
+		&& let Some(ended) = super::interrupted_wait(vp)
+	{
+		vp.status = ended;
+	}
 	let status = vp.status;
 	// bash's `trap_saved_exit_value`: every trap that starts saves `$?`
 	// there (`run_exit_trap`, `run_pending_traps`, `_run_trap_internal`),
@@ -9101,8 +9226,9 @@ fn restore_local_specials(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 }
 
 /// The loops a zsh `break`/`continue` may leave (zsh's `loops`): every
-/// loop running in this vproc, across function calls and `eval`, up to the
-/// `.` file, trap action or script that runs them (which start at zero),
+/// loop running in this vproc, across function calls, `eval` and trap
+/// actions (zsh's `dotrapargs` keeps `loops`; [`leave_trap`]), up to the
+/// `.` file or script that runs them (which start at zero, zsh `source`),
 /// and, when that reaches the vproc's first frame, its forking shell's
 /// ([`Vproc::outer_loops`]: a zsh fork keeps `loops`).
 pub fn zsh_loop_count(vp: &Vproc) -> u32 {
@@ -9122,7 +9248,7 @@ pub fn zsh_loop_count(vp: &Vproc) -> u32 {
 			FrameKind::Function { .. }
 				| FrameKind::NoFork
 				| FrameKind::Stage
-				| FrameKind::Script { what: ScriptKind::Eval, .. }
+				| FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Trap { .. }, .. }
 		) {
 			break;
 		}
@@ -9139,9 +9265,14 @@ pub fn zsh_loop_count(vp: &Vproc) -> u32 {
 fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool) {
 	let mut remaining = n.min(zsh_loop_count(vp)).max(1);
 	loop {
+		let status = vp.status;
 		let f = top_frame(vp);
 		if let Some(rec) = f.loops.last() {
 			let (depth, exit, next) = (rec.depth, rec.exit, rec.cont);
+			// zsh `execwhile`: a test the count stands in may end its loop
+			// ([`test_ends`]).
+			let ends = test_ends(f, rec, status);
+			let left = if ends { rec.status } else { status };
 			let try_always = match rec.kind {
 				LoopKind::Try { always, .. } => Some(always),
 				_ => None,
@@ -9163,6 +9294,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 				},
 				None if remaining > 1 => {
 					f.loops.pop();
+					vp.status = left;
 					truncate(vp, depth);
 					remaining -= 1;
 					continue;
@@ -9172,23 +9304,34 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 					let status = vp.status;
 					let f = top_frame(vp);
 					// `continue` ends the body with its status too: the loop's
-					// status if no other body command runs.
-					if let Some(r) = f.loops.last_mut() {
+					// status if no other body command runs. In a test that ends
+					// the loop, the loop keeps its last body's.
+					if let Some(r) = f.loops.last_mut()
+						&& !ends
+					{
 						r.status = status;
 					}
-					f.pc = if cont { next } else { exit };
+					f.pc = if cont && !ends { next } else { exit };
 					return;
 				},
 			}
 		}
 		let function = matches!(f.kind, FrameKind::Function { .. });
+		let trap = is_trap_frame(f);
 		let crossable = function
+			|| trap
 			|| matches!(
 				f.kind,
 				FrameKind::Script { what: ScriptKind::Eval, .. } | FrameKind::NoFork | FrameKind::Stage
 			);
 		if !crossable || vp.frames.len() < 2 {
 			break;
+		}
+		if trap {
+			if !leave_trap(k, vp, cx) {
+				return;
+			}
+			continue;
 		}
 		pop_frame(&mut k.root, cx.store, vp);
 		// zsh `doshfunc`: with `localloops` (as restored on return) the
@@ -9297,6 +9440,15 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		// Code a builtin runs (`ScriptKind::Code`): the builtin learns of
 		// the error (zsh's `errflag` after `execode`) when it runs again.
 		let code = matches!(vp.frames[i].kind, FrameKind::Script { what: ScriptKind::Code(_), .. });
+		// A DEBUG trap's error ends it as its end does: `$?` is the one
+		// from before it (zsh `execlist`'s `lastval = ret`, which undoes
+		// the 1 of `dotrapargs`) and `ERR_EXIT` comes back.
+		let debug = match vp.frames[i].kind {
+			FrameKind::Script {
+				what: ScriptKind::Trap { key: TrapKey::Debug, status, .. }, ..
+			} => Some(status),
+			_ => None,
+		};
 		unwind(&mut k.root, cx.store, vp, i);
 		if code {
 			state::store_record(
@@ -9308,6 +9460,12 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			);
 		}
 		vp.status = status;
+		if let Some(before) = debug
+			&& !vp.frames.is_empty()
+		{
+			vp.status = before;
+			zsh_debug_done(k, vp, cx);
+		}
 	} else if let Some(i) = run
 		&& (state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Continueonerror).unwrap_or(false)
 			|| super::zle::reader::input_frame(cx, vp, i))
