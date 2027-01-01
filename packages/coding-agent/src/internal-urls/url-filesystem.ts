@@ -970,6 +970,11 @@ export class InternalUrlFilesystem {
 		const read: HistoryRead = { resource: this.#router.resolve(url, this.#context) };
 		const settle = () => {
 			read.settled = performance.now();
+			// The text leaves with its window, so a run that reads many transcripts holds only those of the last second.
+			const timer = setTimeout(() => {
+				if (this.#historyReads.get(url) === read) this.#historyReads.delete(url);
+			}, HISTORY_REUSE_MS);
+			timer.unref?.();
 		};
 		read.resource.then(settle, settle);
 		this.#historyReads.set(url, read);

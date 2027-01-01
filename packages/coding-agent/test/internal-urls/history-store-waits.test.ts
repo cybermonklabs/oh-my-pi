@@ -528,6 +528,36 @@ describe("history:// reads while the session store has writes queued", () => {
 		expect(resolves).toHaveBeenCalledTimes(2);
 	});
 
+	it("lets a history:// read of a run go once its second has passed, while the run goes on", async () => {
+		const t = await tree();
+		registerParked(t);
+		// What the router hands the filesystem, by a plain wrapper: a spy keeps every result in its call records.
+		const resolve = InternalUrlRouter.prototype.resolve;
+		let read: WeakRef<object> | undefined;
+		InternalUrlRouter.prototype.resolve = async function (
+			this: InternalUrlRouter,
+			...args: Parameters<InternalUrlRouter["resolve"]>
+		) {
+			const resource = await resolve.apply(this, args);
+			if (args[0].startsWith("history://")) read = new WeakRef(resource);
+			return resource;
+		};
+		cleanups.push(() => {
+			InternalUrlRouter.prototype.resolve = resolve;
+		});
+		vi.useFakeTimers();
+		const run = [new InternalUrlFilesystem({ context: t.context, tier: "read" })];
+		await run[0].stat("history://Child");
+		vi.advanceTimersByTime(1_000);
+		for (let pass = 0; pass < 3; pass++) {
+			Bun.gc(true);
+			await ioTurns(t);
+		}
+		expect(read).toBeDefined();
+		expect(read?.deref()).toBeUndefined();
+		expect(run).toHaveLength(1);
+	});
+
 	it("reads another scheme's file anew at each request of a command, so the command sees its own write", async () => {
 		const t = await tree();
 		let text = "old text";
