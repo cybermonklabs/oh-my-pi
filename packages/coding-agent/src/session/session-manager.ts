@@ -803,6 +803,13 @@ export function lastModelChangeRole(
 	return undefined;
 }
 
+/** A session's mode and whether it records a model, as its model context reads them. */
+export interface SessionModeFacts {
+	readonly mode: string;
+	readonly modeData: Record<string, unknown> | undefined;
+	readonly hasModel: boolean;
+}
+
 /** The model changes of one branch view, as far as it was read. */
 interface ModelChangeScan {
 	/** {@link SessionManager.changeCount} at the last read. */
@@ -12341,6 +12348,22 @@ export class SessionManager {
 	/** What a build of this session's context passes to keep the prompts beside its archive between builds. */
 	get retainedPrompts(): NonNullable<BuildSessionContextOptions["retainedPrompts"]> {
 		return { slot: this.#retainedPromptsSlot, changeCount: this.changeCount };
+	}
+
+	/**
+	 * The mode, its data and whether a model is recorded, as {@link buildSessionContext} reads them, from the branch's
+	 * entries: the newest mode change, and any model change that names a model or assistant reply with a real model.
+	 */
+	modeFacts(): SessionModeFacts {
+		const branch = this.#index.branchView();
+		const last = branch.findLast((entry): entry is ModeChangeEntry => entry.type === "mode_change");
+		const hasModel = branch.some(
+			entry =>
+				(entry.type === "model_change" && !!entry.model) ||
+				(entry.type === "message" && entry.message.role === "assistant" && entry.message.model !== "<synthetic>"),
+		);
+		// A recorded plan pause already restored the normal tools and model.
+		return { mode: !last || last.mode === "plan_paused" ? "none" : last.mode, modeData: last?.data, hasModel };
 	}
 
 	/**
