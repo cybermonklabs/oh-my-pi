@@ -1688,7 +1688,7 @@ mod read {
 		fn token_byte(&mut self, byte: u8) -> usize {
 			let mut cost = 1;
 			let token = self.token.get_or_insert_with(|| {
-				cost += SLOT_BYTES;
+				cost += 0;
 				Token { len: 0, number: matches!(byte, b'0'..=b'9' | b'+' | b'-'), owns: false }
 			});
 			token.len += 1;
