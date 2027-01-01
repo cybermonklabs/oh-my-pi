@@ -17,8 +17,8 @@ use super::{
 	proc::{
 		AssignValue, Atom, Bang, BangStage, CommandName, Coproc, DebugSkip, Depths, Frame, FrameKind,
 		InlineStage, JobProc, JobProcs, LastBg, LoopKind, LoopRec, ParseLevel, ParseSnapshot,
-		PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run, Saved, Saves,
-		Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
+		PendingBreak, PendingSub, PendingWrite, Prefix, Probe, ProbeResult, Run, Saved, SavedTrap,
+		Saves, Scratch, ScriptKind, Slot, Target, TryEnd, Vproc,
 	},
 	redir,
 	state::{self, Level, Root, Scope, Var, VarMap},
@@ -277,6 +277,12 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			frame.pc += 1;
 			continue;
 		}
+		// bash samples `was_error_trap` as the command starts, before its
+		// DEBUG trap: the visit after that trap (the op runs again once the
+		// trap ends) keeps what the first one saw, whatever the trap did.
+		let debug_ran = vp.frames[fi].debug_pc.is_some_and(|p| {
+			p == vp.frames[fi].pc || (op.code == Opcode::Spawn && spawn_debug_done(Some(p)) != 0)
+		});
 		// bash runs the DEBUG trap of a background simple command, and of
 		// each simple stage of a pipeline (also a background one), in the
 		// shell before it forks: every stage's trap first, then the fork
@@ -308,9 +314,11 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			if let Some((i, entry)) = next {
 				vp.frames[fi].debug_pc = Some(SPAWN_DEBUG - u32::try_from(i + 1).unwrap_or(MAX_STAGES));
 				// The stage's `Exec`, past its words' substitution bodies.
-				let stage_op = unit.ops[skip_blocks(unit, entry) as usize];
+				let stage_pc = skip_blocks(unit, entry);
+				let stage_op = unit.ops[stage_pc as usize];
 				note_command(vp, unit, stage_op);
-				let line = line_of(vp, stage_op.node);
+				// bash runs the trap on the stage's adjusted line.
+				let line = op_line(k, cx, vp, unit, stage_op, stage_pc);
 				if start_trap(k, vp, cx, TrapKey::Debug) {
 					set_trap_line(vp, line);
 				}
@@ -325,6 +333,17 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			if vp.trap_frames != 0 && unit.mode.dialect() == Dialect::Zsh {
 				super::trap_goes_on(vp);
 			}
+		}
+		// bash `was_error_trap`: whether the ERR trap is set as a simple
+		// command, `[[ ]]`, `(( ))`, function definition, pipeline, subshell
+		// or redirected compound command starts. Its failure runs the trap
+		// only then.
+		if fresh
+			&& !debug_ran
+			&& (starts || matches!(op.code, Opcode::Spawn | Opcode::Redir | Opcode::FuncDef))
+			&& unit.mode.dialect() == Dialect::Bash
+		{
+			vp.frames[fi].err_trapped = err_trap_set(k, cx, vp);
 		}
 		// bash's DEBUG trap: before a simple command, `[[ ]]`, `(( ))`, each
 		// arith-for expression, a `case` or `select` command and each `for`
@@ -346,7 +365,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		if debug_point && vp.frames[fi].debug_pc != Some(vp.frames[fi].pc) {
 			vp.frames[fi].debug_pc = Some(vp.frames[fi].pc);
 			if pseudo_trap_maybe(k, cx, TrapKey::Debug) {
-				let line = line_of(vp, op.node);
+				let line = op_line(k, cx, vp, unit, op, vp.frames[fi].pc);
 				if start_trap(k, vp, cx, TrapKey::Debug) {
 					set_trap_line(vp, line);
 					continue;
@@ -374,7 +393,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		// frame.
 		let bash = unit.mode.dialect() == Dialect::Bash;
 		let flow = if bash && op.code == Opcode::Exec {
-			command::exec(k, vp, cx, unit, op, line_of(vp, op.node))
+			let line = op_line(k, cx, vp, unit, op, vp.frames[fi].pc);
+			command::exec(k, vp, cx, unit, op, line)
 		} else if bash
 			&& op.code == Opcode::Arith
 			&& let Some(flow) = plain_arith(k, vp, cx, unit, op)
@@ -411,10 +431,17 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let ignore_errexit =
 			op.flags & Op::COND != 0 || vp.frames.get(fi).is_some_and(|frame| frame.ignore_errexit);
 		if matches!(flow, Flow::Call) && ignore_errexit {
-			// Frames the op pushed (function, `eval`, `source`, `${ ;}`)
-			// run in its context.
+			// Frames the op pushed (function, `${ ;}`) run in its context;
+			// a bash `eval` or `.` frame only as `text_frame_ignores`.
+			let text = unit.mode.dialect() != Dialect::Bash || text_frame_ignores(vp, fi);
 			for frame in vp.frames.iter_mut().skip(fi + 1) {
-				frame.ignore_errexit = true;
+				if text
+					|| !matches!(frame.kind, FrameKind::Script {
+						what: ScriptKind::Eval | ScriptKind::Source,
+						..
+					}) {
+					frame.ignore_errexit = true;
+				}
 			}
 		}
 		// An `exit N` in the cancel trap is `exit_shell`'s (the EXIT trap, then
@@ -426,6 +453,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			);
 		let failing = !ignore_errexit && vp.status != 0 && matches!(flow, Flow::Next | Flow::Jump(_));
 		let failed_command = failing
+			&& (unit.mode.dialect() != Dialect::Bash
+				|| vp.frames.get(fi).is_some_and(|frame| frame.err_trapped))
 			&& match op.code {
 				Opcode::Spawn => true,
 				// zsh: a call whose body already ran the ZERR trap does not
@@ -439,15 +468,20 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				Opcode::Leave | Opcode::Arith | Opcode::CondTest => {
 					!vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
 				},
+				// bash's `cm_function_def` (a readonly function's
+				// definition fails) as `cm_arith` and `cm_cond`.
+				Opcode::FuncDef => unit.mode.dialect() == Dialect::Bash,
 				_ => false,
 			};
 		// `set -e` exits on a failed simple command, subshell, pipeline,
-		// compound redirection, `[[ ]]` or `(( ))`; not on other compound
-		// commands, whose status comes from a command already judged.
+		// compound redirection, `[[ ]]`, `(( ))` or bash function
+		// definition; not on other compound commands, whose status comes from
+		// a command already judged.
 		let zsh_unit = unit.mode.dialect() == Dialect::Zsh;
 		let judged = (failing || (zsh_unit && vp.status != 0))
 			&& match op.code {
 				Opcode::Exec | Opcode::Spawn | Opcode::CallAnon => true,
+				Opcode::FuncDef => !zsh_unit,
 				Opcode::Redir => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave => unit
 					.nodes
@@ -510,9 +544,27 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				// An interactive shell's own input goes on: the command is
 				// dropped and the next one read (zsh `loop`, bash
 				// `reader_loop`).
+				let trap = unit.mode.dialect() == Dialect::Bash
+					&& matches!(
+						vp.frames.get(i).map(|f| &f.kind),
+						Some(FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
+					);
 				unwind(&mut k.root, cx.store, vp, i + 1);
 				if super::zle::reader::applies(cx, vp) {
 					top_frame(vp).unit = None;
+				} else if trap {
+					// bash's `parse_and_execute` of a trap action stops at the
+					// error, and the action ends as at the end of its text:
+					// the trap's own ending puts back the status it found.
+					let f = top_frame(vp);
+					f.unit = None;
+					f.loops.clear();
+					if let FrameKind::Script { src, pos, aux, .. } = &mut f.kind {
+						*pos = (src.len() as u32, pos.1);
+						if let Some(a) = aux {
+							a.pending = None;
+						}
+					}
 				} else {
 					unwind(&mut k.root, cx.store, vp, i);
 				}
@@ -535,7 +587,13 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					)
 				});
 				if let Some(i) = target {
-					if vp.frames[i].kind == FrameKind::NoFork || !return_trap(k, vp, cx, i, status) {
+					// The action's `$LINENO` is the `return` command's line, as
+					// bash adjusted it.
+					let pc = vp.frames.last().map_or(0, |f| f.pc);
+					let at = op_line(k, cx, vp, unit, op, pc);
+					if vp.frames[i].kind == FrameKind::NoFork
+						|| !return_trap(k, vp, cx, i, status, Some(at))
+					{
 						vp.status = status;
 						unwind(&mut k.root, cx.store, vp, i);
 					}
@@ -1541,10 +1599,66 @@ pub(super) fn features(
 	Ok(f)
 }
 
+/// bash's `open_shell_script`, after the startup files: under
+/// `bash_source_fullpath` the script's `BASH_SOURCE` entry (`push_source`)
+/// is its physical full path, taken before its first command
+/// ([`MiscKey::Argv0`], what a nested shell's script records too); `$0`
+/// stays as given ([`MiscKey::Dollar0`]). `Some` is the probe's wait key.
+fn main_fullpath(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitKey> {
+	let first = vp.frames.len() == 1
+		&& matches!(
+			vp.frames[0].kind,
+			FrameKind::Script { what: ScriptKind::Run, pos, stdin: false, .. } if pos.0 == 0
+		);
+	if !first
+		|| vp.mode.dialect() != Dialect::Bash
+		|| !(vp.parent.is_none() || vp.image.is_some())
+		|| !super::callstack::has_main(cx.store, vp).unwrap_or(false)
+		|| !state::option(&mut k.root, cx.store, vp, OptId::BashSourceFullpath).unwrap_or(false)
+	{
+		return None;
+	}
+	let name = match state::record(cx.store, vp, Key::Misc(MiscKey::Argv0)) {
+		Ok(Some(Record::Misc(name))) => name.clone(),
+		_ => k.argv0.clone(),
+	};
+	let mut sc = top_frame(vp).scratch.take().unwrap_or_default();
+	let probe = Probe::RealPath { path: probe::absolute(&vp.cwd, &name) };
+	let answer = match probe::perform(k, cx, vp, &mut sc, &probe) {
+		Ok(answer) => answer,
+		Err(key) => {
+			top_frame(vp).scratch = Some(sc);
+			return Some(key);
+		},
+	};
+	drop_scratch(&mut k.root, cx.store, vp, sc);
+	let ProbeResult::Path(Some(full)) = answer else {
+		return None;
+	};
+	if full == name {
+		return None;
+	}
+	if matches!(state::record(cx.store, vp, Key::Misc(MiscKey::Dollar0)), Ok(None)) {
+		match state::dollar0(cx.store, vp, &k.argv0) {
+			Ok(dollar0) => {
+				let rec = Some(Record::Misc(dollar0));
+				state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::Dollar0), rec);
+			},
+			Err(err) => k.fail(err),
+		}
+	}
+	let rec = Some(Record::Misc(full));
+	state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::Argv0), rec);
+	None
+}
+
 /// Parse and compile the next command of the top script frame; pop the
 /// frame at end of input. A script read from stdin first reads lines until
 /// the command is complete; `Some` is the wait key while fd 0 has none.
 fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitKey> {
+	if let Some(key) = main_fullpath(k, vp, cx) {
+		return Some(key);
+	}
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
 	let depth = vp.frames.len();
 	if observed {
@@ -1657,6 +1771,17 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	} else {
 		None
 	};
+	// bash parses a posix `$( )`'s text without aliases, and after each of
+	// its commands goes back to that unless the command changed
+	// `expand_aliases` (`parse_and_execute`): the option read off ends it.
+	if let Some(FrameKind::Script { aux: Some(a), .. }) = vp.frames.last().map(|f| &f.kind)
+		&& a.no_aliases
+		&& !state::option(&mut k.root, cx.store, vp, OptId::ExpandAliases).unwrap_or(true)
+		&& let Some(FrameKind::Script { aux: Some(a), .. }) =
+			vp.frames.last_mut().map(|f| &mut f.kind)
+	{
+		a.no_aliases = false;
+	}
 	let frame = top_frame(vp);
 	let FrameKind::Script { src, pos, aux, stdin, .. } = &mut frame.kind else {
 		// Function and subshell frames never run out of code.
@@ -1672,6 +1797,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		Some(p) => (Features::from_bits(p.features), p.aliases.as_ref()),
 		None => (feat, aliases.as_ref()),
 	};
+	let aliases = aliases.filter(|_| !aux.as_deref().is_some_and(|a| a.no_aliases));
 	let pending = aux.as_deref().and_then(|a| a.pending.as_ref());
 	// Text read to its end has no command left: no parser needed (each
 	// `eval` would otherwise build one just to see the end).
@@ -1778,11 +1904,17 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		let func_trap = status.is_some() && empty_src;
 		let trap_status = vp.status;
 		let top = vp.frames.len() - 1;
-		// The text of a zsh command substitution (`child_text`) ends its
-		// child: the child's own EXIT trap runs.
-		let sub_end = eval && top == 0 && vp.parent.is_some() && mode.dialect() == Dialect::Zsh;
+		// The text of a command substitution (`child_text`) ends its child:
+		// the child's own EXIT trap runs. bash's re-parsed `$( )` keeps the
+		// level its fork kept, as a compiled one does at its `SubExit`; its
+		// `command_not_found_handle` child ends with no EXIT trap.
+		let sub_end = eval
+			&& top == 0
+			&& vp.parent.is_some()
+			&& (mode.dialect() == Dialect::Zsh || vp.jobs.comsub == super::proc::Comsub::Own);
+		let kept = kept_level(vp);
 		let returns = vp.status;
-		if source && return_trap(k, vp, cx, top, returns) {
+		if source && return_trap(k, vp, cx, top, returns, None) {
 			return None;
 		}
 		pop_frame(&mut k.root, cx.store, vp);
@@ -1806,7 +1938,11 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			vp.status = 0;
 		}
 		if sub_end {
-			start_exit_trap_once(k, vp, cx);
+			if mode.dialect() == Dialect::Zsh {
+				start_exit_trap_once(k, vp, cx);
+			} else {
+				exit_trap_keeps_level(k, vp, cx, kept);
+			}
 			return None;
 		}
 		if let Some(cancel) = cancel {
@@ -1885,6 +2021,9 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	let from_stdin = *stdin;
 	// A command came, so a parser read it.
 	let resume = parser.as_ref().expect("a command was parsed").resume();
+	// A command bash's parser failed on leaves `function_bstart` where the
+	// `{` it read before the error put it.
+	let fn_brace = parser.as_ref().and_then(Parser::fn_brace);
 	let next = resume.pos;
 	let read = (history && !zhist).then(|| input_lines(src, pos.0 as usize, next.offset as usize));
 	// zsh `hend`: the event joins the history; `:p` and `histverify` keep
@@ -1948,28 +2087,36 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			return super::zle::reader::before_run(k, vp, cx, at, [hist, jobtext, permtext]);
 		}
 	}
+	// bash's `function_bstart` as the parser starts on the command.
+	let start = vp.bstart();
 	let frame = top_frame(vp);
 	let FrameKind::Script { src, pos, aux, .. } = &mut frame.kind else {
 		return None;
 	};
 	*pos = (next.offset, next.line);
+	// This command parsed with `$0` as it is now: an earlier `BASH_ARGV0`
+	// assignment no longer changes what its functions record.
 	if !resume.pending.is_empty() {
-		aux.get_or_insert_with(Box::default).pending = Some((
+		let a = aux.get_or_insert_with(Box::default);
+		a.argv0 = None;
+		a.pending = Some((
 			BString::from(resume.pending),
 			resume.active.into_iter().map(BString::from).collect(),
 		));
 	} else if let Some(a) = aux {
 		a.pending = None;
-		if a.parse.is_none() && !a.no_line {
+		a.argv0 = None;
+		if a.parse.is_none() && !a.no_line && !a.no_aliases {
 			*aux = None;
 		}
 	}
+	let fn_brace = fn_brace.filter(|_| res.is_err());
 	let (unit, line) = match res {
 		Ok(_) if noexec || !run => return None,
 		Ok(cc) => {
 			let line = cc.line;
 			let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
-			let (unit, tree) = k.engine.compile(cc, src, mode, feat, observed);
+			let (unit, tree) = k.engine.compile(cc, src, mode, feat, observed, start);
 			if let Some(tree) = tree {
 				k.keep_spare_tree(tree);
 			}
@@ -1992,6 +2139,11 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	frame.unit = Some(Arc::clone(&unit));
 	frame.pc = 0;
 	let top_level = matches!(frame.kind, FrameKind::Script { what: ScriptKind::Run, .. });
+	// The parser read the command: it leaves `function_bstart` where the
+	// command's last function `{` put it, also in a command it failed on.
+	if let Some(line) = unit.last_brace.or(fn_brace) {
+		vp.set_bstart(line);
+	}
 	if top_level && vp.parent.is_none() {
 		super::jobctl::command_read(k);
 	}
@@ -2450,7 +2602,7 @@ fn end_unit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 		FrameKind::Function { .. } => {
 			let target = vp.frames.len() - 1;
 			let returns = vp.status;
-			if !return_trap(k, vp, cx, target, returns) {
+			if !return_trap(k, vp, cx, target, returns, None) {
 				pop_frame(&mut k.root, cx.store, vp);
 			}
 		},
@@ -2501,6 +2653,16 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 		restore(vp, saves.fds);
 	}
 	let keep = vp.frames.len();
+	// The traps the frame cleared as it started (bash's unwind-protects of
+	// `execute_function`, `source_builtin` and `execute_builtin`).
+	if vp
+		.rare
+		.as_deref()
+		.and_then(|r| r.saved_traps.last())
+		.is_some_and(|s| s.depth as usize >= keep)
+	{
+		restore_traps(root, store, vp, keep);
+	}
 	close_procsubs(vp, keep);
 	super::callstack::truncate(root, store, vp, keep);
 	if f.kind == FrameKind::NoFork {
@@ -2728,6 +2890,95 @@ pub(super) fn line_in(vp: &Vproc, fi: usize, node: u32) -> u32 {
 		}
 	}
 	(u.line + u.nodes.get(node as usize).map_or(0, |n| n.line)).saturating_sub(f.line_shift)
+}
+
+/// bash's `ADJUST_LINE_NUMBER` (execute_cmd.c 312) of script line `line`:
+/// an interactive shell (`interactive_shell`) running a function or `${ }`
+/// (`variable_context`) outside any `.` file (`sourcelevel == 0`) counts
+/// the line from the function's body line (`function_line_number`,
+/// [`super::callstack::function_line`]; 0 when no function runs), the
+/// body's line being 1, and no line below 1. Other shells, and zsh, keep
+/// `line`. [`op_line`] says which commands bash adjusts.
+pub(super) fn adjust_line(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, line: u32) -> u32 {
+	use super::callstack::{self, CallKind};
+	if vp.mode.dialect() != Dialect::Bash
+		|| (vp.calls.is_empty()
+			&& vp.parent.is_none()
+			&& !vp.frames.iter().any(|f| f.kind == FrameKind::NoFork))
+		|| vp
+			.calls
+			.iter()
+			.any(|c| matches!(c.kind, CallKind::Source { .. }))
+	{
+		return line;
+	}
+	let body = callstack::function_line(vp);
+	if body.is_none()
+		&& !vp.frames.iter().any(|f| f.kind == FrameKind::NoFork)
+		&& !in_function_scope(k, cx, vp)
+	{
+		return line;
+	}
+	if !k.interactivity(cx.store, vp).0 {
+		return line;
+	}
+	let adjusted = i64::from(line) - (i64::from(body.unwrap_or(0)) - 1);
+	u32::try_from(adjusted.max(1)).unwrap_or(line)
+}
+
+/// Whether bash adjusts the line of op `op` at `pc` of `unit`
+/// ([`adjust_line`]): a simple command's (not the read of a `$(< file)`,
+/// [`Op::CAT`]), a `(( ))`'s, a `[[ ]]`'s, and an arith `for`'s first
+/// expression's; its test and step, and every other command, keep their
+/// line.
+fn adjusts(unit: &Unit, op: Op, pc: u32) -> bool {
+	match unit.nodes.get(op.node as usize).map(|n| n.kind) {
+		Some(NodeKind::Simple) => op.flags & Op::CAT == 0,
+		Some(NodeKind::Arith | NodeKind::Cond) => true,
+		Some(NodeKind::ArithFor) => {
+			op.code == Opcode::Arith
+				&& unit
+					.ops
+					.get(pc as usize + 1)
+					.is_some_and(|next| next.code == Opcode::LoopEnter && next.node == op.node)
+		},
+		_ => false,
+	}
+}
+
+/// The line bash runs op `op` at `pc` of `unit`, the top frame's, on: its
+/// script line ([`line_of`]), adjusted where bash adjusts it ([`adjusts`]).
+/// `$LINENO`, `BASH_LINENO` and the DEBUG trap read it.
+pub(super) fn op_line(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	unit: &Unit,
+	op: Op,
+	pc: u32,
+) -> u32 {
+	let line = line_of(vp, op.node);
+	if adjusts(unit, op, pc) {
+		adjust_line(k, cx, vp, line)
+	} else {
+		line
+	}
+}
+
+/// [`op_line`] of the op at the top frame's pc: `$LINENO` read outside an
+/// expansion that carries its line (arithmetic, a dynamic variable's value).
+pub fn lineno_now(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> u32 {
+	let Some((unit, pc)) = vp
+		.frames
+		.last()
+		.and_then(|f| Some((Arc::clone(f.unit.as_ref()?), f.pc)))
+	else {
+		return 0;
+	};
+	match unit.ops.get(pc as usize) {
+		Some(&op) => op_line(k, cx, vp, &unit, op, pc),
+		None => 0,
+	}
 }
 
 /// Whether `f` is the call of a zsh function whose body is a lone command
@@ -3794,6 +4045,42 @@ pub struct Sub {
 	pub line:  u32,
 }
 
+/// Whether frame `i` of `vp` is the printed text of a bash `$( )` that the
+/// substitution's process parses again ([`start_sub`]): bash's
+/// `command_substitute` runs it with `parse_and_execute`, whose input is
+/// named `command substitution` (not `eval`).
+pub fn comsub_text(vp: &Vproc, i: usize) -> bool {
+	i == 0
+		&& vp.parent.is_some()
+		&& vp.jobs.comsub == super::proc::Comsub::Own
+		&& vp.mode.dialect() == Dialect::Bash
+		&& matches!(
+			vp.frames.first().map(|f| &f.kind),
+			Some(FrameKind::Script { what: ScriptKind::Eval, .. })
+		)
+}
+
+/// The newlines between the opening backquote of a `` `…` `` text and its
+/// first command at byte `lo` of `source`: only blanks, newlines and
+/// comments come before that command, and a backquote of the text itself
+/// is escaped. 0 when no opening backquote is found.
+fn lines_after_backquote(source: &[u8], lo: u32) -> u32 {
+	let before = source.get(..lo as usize).unwrap_or_default();
+	let opening = (0..before.len()).rev().find(|&i| {
+		before[i] == b'`'
+			&& before[..i]
+				.iter()
+				.rev()
+				.take_while(|&&c| c == b'\\')
+				.count()
+				% 2
+				== 0
+	});
+	opening.map_or(0, |i| {
+		u32::try_from(before[i..].iter().filter(|&&c| c == b'\n').count()).unwrap_or(u32::MAX)
+	})
+}
+
 /// Start a command substitution for the op whose scratch is `sc`.
 pub fn start_sub(
 	k: &mut Kernel,
@@ -3809,15 +4096,64 @@ pub fn start_sub(
 		sc.sub = Some(PendingSub::NoFork { capture: Capture::default(), value: false });
 		return Flow::Call;
 	}
+	// What the shell queued before this substitution (a `set -x` line of an
+	// earlier word or assignment, a warning about an earlier substitution's
+	// output) is out before the substitution's commands write anything: bash
+	// writes it at once. A job holding signals `kill` sent it writes nothing
+	// before it takes them (below).
+	if (k.bangs.is_empty() || !k.holds(vp.vpid))
+		&& let Some(fd) = flush_out(k, vp)
+	{
+		return Flow::Block(WaitKey::Write { fd });
+	}
 	let Sub { unit, entry, form, text, line } = sub;
-	let first = unit
+	// bash parses the text of a `$( )` again as it expands it, to find where
+	// it ends (`xparse_dolparen`), numbering it from the line after the one
+	// the shell is at: a function `{` in it moves `function_bstart`. In a
+	// word of redirections bash makes in a child, the child moves it.
+	if form == ComsubForm::Fork
+		&& !k.redirs_in_child
+		&& let Some(at) = text
+			.and_then(|i| unit.strs.get(i as usize))
+			.and_then(|src| ir::text_last_brace(src, unit.mode, unit.features))
+	{
+		let now = lineno_now(k, cx, vp);
+		vp.set_bstart(now + at);
+	}
+	// The lines of the body's commands (the jump before the body goes past
+	// it; a jump or exit of the lowering has no node of its own).
+	let end = entry
+		.checked_sub(1)
+		.and_then(|i| unit.ops.get(i as usize))
+		.map_or(entry, |jmp| jmp.a);
+	let mut nodes = unit
 		.ops
-		.get(entry as usize)
-		.and_then(|op| unit.nodes.get(op.node as usize))
-		.map_or(line, |n| unit.line + n.line);
+		.get(entry as usize..end as usize)
+		.unwrap_or_default()
+		.iter()
+		.filter(|op| op.node != 0)
+		.filter_map(|op| unit.nodes.get(op.node as usize));
+	let body = nodes.next().copied();
+	let body_line = body.map(|n| n.line);
+	let one_line = nodes.all(|n| Some(n.line) == body_line);
+	let first = body_line.map_or(line, |l| unit.line + l);
+	// bash numbers the text from the line the shell is at, or from 1 when
+	// it reads at the prompt outside a `.` file (`command_substitute` and
+	// `function_substitute` pass `SEVAL_RESETLINE` then).
+	let base = if vp.mode.dialect() == Dialect::Bash && k.interactivity(cx.store, vp).1 {
+		1
+	} else {
+		line
+	};
+	// A backquoted text is not kept to parse again: its lines before the
+	// first command (blank or comment lines after the backquote) count.
+	let lead = match (form, text, body) {
+		(ComsubForm::Fork, None, Some(n)) => lines_after_backquote(&unit.source, n.lo),
+		_ => 0,
+	};
 	// `line` is already shifted by this frame, so the difference is the
 	// child's whole shift.
-	let shift = first.saturating_sub(line);
+	let shift = first.saturating_sub(base + lead);
 	let capture = Capture::default();
 	let out = FdRef::mem(capture.clone());
 	// A command substitution runs without `set -e` unless `inherit_errexit`
@@ -3857,20 +4193,32 @@ pub fn start_sub(
 			}
 			let mut fds = vp.fds.clone();
 			fds.set(1, Some(out));
-			// Outside posix mode bash parses `$( )` without aliases and
-			// re-parses its text with the aliases in effect when it runs,
-			// numbering its lines from the line the shell is at: at top
-			// level, where the whole command ends.
-			let base = top_level_end_line(vp).unwrap_or(line);
-			let reparse = text.and_then(|i| unit.strs.get(i as usize)).filter(|_| {
-				!posix && (base != line || matches!(builtins::alias_table(k, cx, vp), Ok(Some(_))))
-			});
+			// bash parses the printed text of `$( )` again when it runs
+			// (`command_substitute`), numbering its lines from `base`:
+			// outside posix mode with the aliases in effect then (the first
+			// parse expanded none), in posix mode with none (the first parse
+			// expanded them). The compiled body serves a text of one line and
+			// a body of one line, which it numbers alike, when that body is
+			// not on a line before `base` (a `[[ ]]` or `(( ))` whose line is
+			// where it ends): its line shift only lowers lines.
+			let aliases = !posix && matches!(builtins::alias_table(k, cx, vp), Ok(Some(_)));
+			let reparse = text
+				.and_then(|i| unit.strs.get(i as usize))
+				.filter(|src| aliases || src.contains(&b'\n') || !one_line || first < base);
 			// A `$( )` in a word of redirections bash makes in a child forks
 			// from that child, so it sees what the word wrote before it
 			// ([`redir::enter_child`]).
 			let shell = k.redirs_in_child.then(|| redir::enter_child(k, vp, cx, sc));
 			let mut child = if let Some(src) = reparse {
-				vp.child_text(k, cx.store, src, base, fds)
+				let mut child = vp.child_text(k, cx.store, src, base, fds);
+				if posix
+					&& state::option(&mut k.root, cx.store, vp, OptId::ExpandAliases).unwrap_or(false)
+					&& let Some(FrameKind::Script { aux, .. }) =
+						child.frames.first_mut().map(|f| &mut f.kind)
+				{
+					aux.get_or_insert_with(Box::default).no_aliases = true;
+				}
+				child
 			} else {
 				let mut child = vp.child(k, cx.store, Arc::clone(&unit), entry, fds);
 				if let Some(f) = child.frames.last_mut() {
@@ -3964,11 +4312,17 @@ pub fn start_sub(
 			} else {
 				text.and_then(|i| {
 					let t = unit.strs.get(i as usize)?;
-					nofork_unit(k, cx, vp, (unit.id, i), t, line)
+					nofork_unit(k, cx, vp, (unit.id, i), t, base)
 				})
 			};
 			let (unit, entry, shift) = match reparse {
-				Some(u) => (u, 0, 0),
+				Some(u) => {
+					// Each run parses the text again: `function_bstart` moves.
+					if let Some(line) = u.last_brace {
+						vp.set_bstart(line);
+					}
+					(u, 0, 0)
+				},
 				None => (unit, entry, shift),
 			};
 			let mut frame = Frame::new(Some(unit), entry, FrameKind::NoFork);
@@ -4098,7 +4452,9 @@ pub fn start_zsh_procsub(
 /// `${ ;}` bodies re-parsed while no alias is defined, by the unit and
 /// `strs` index of their text, first line, features and mode: without
 /// aliases the same text always re-parses to the same unit, so a loop
-/// running one substitution parses and compiles it once. Bounded; not
+/// running one substitution parses and compiles it once; a unit whose
+/// definitions took `function_bstart` from before the text
+/// ([`Unit::bstart`]) only while that value is the same. Bounded; not
 /// imaged.
 pub type NoforkUnits = HashMap<(UnitId, u32, u32, Features, ModeId), Arc<Unit>>;
 
@@ -4125,8 +4481,10 @@ fn nofork_unit(
 			},
 		};
 	let key = (at.0, at.1, line, feat, mode_of(vp));
+	let start = vp.bstart();
 	if aliases.is_none()
 		&& let Some(unit) = k.nofork_units.get(&key)
+		&& unit.bstart.is_none_or(|b| b == start)
 	{
 		return Some(Arc::clone(unit));
 	}
@@ -4152,7 +4510,7 @@ fn nofork_unit(
 	}?
 	.ok()?;
 	let observed = k.mask.contains(crate::bash::event::EventKind::UnitCompiled);
-	let (unit, _) = k.engine.compile(cc, &src, key.4, feat, observed);
+	let (unit, _) = k.engine.compile(cc, &src, key.4, feat, observed, start);
 	announce(k, cx, vp.vpid, vp.runs.front(), &unit, line);
 	if aliases.is_none() {
 		if k.nofork_units.len() >= NOFORK_UNITS {
@@ -4161,32 +4519,6 @@ fn nofork_unit(
 		k.nofork_units.insert(key, Arc::clone(&unit));
 	}
 	Some(unit)
-}
-
-/// The last line of the command the top frame runs, when that frame is the
-/// shell's script (bash's `line_number` there is where the reader is).
-fn top_level_end_line(vp: &Vproc) -> Option<u32> {
-	let f = vp.frames.last()?;
-	if !matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }) {
-		return None;
-	}
-	let unit = f.unit.as_ref()?;
-	// A here-document's body is read after its line: bash's line is not
-	// the command's end then.
-	let heredoc = unit
-		.redirs
-		.iter()
-		.flatten()
-		.any(|r| matches!(r.target, ir::RedirTargetIr::HereDoc { .. }));
-	if heredoc {
-		return None;
-	}
-	// Compound commands set the line themselves (`for`, `case`, …).
-	let op = unit
-		.ops
-		.get(f.pc as usize)
-		.filter(|op| op.code == Opcode::Exec)?;
-	Some((unit.line + end_line(unit, op.node)).saturating_sub(f.line_shift))
 }
 
 /// Start the process substitution `<(…)` (`output`: `>(…)`) whose body is
@@ -4431,8 +4763,8 @@ fn control_flow(
 			Some(Flow::Next)
 		},
 		Opcode::Enter if !k.mask.any_op(op.ev) => {
-			// `[[ ]]` and `(( ))` start a command: `BASH_COMMAND` and the
-			// DEBUG trap point.
+			// `[[ ]]` and `(( ))` start a command: `BASH_COMMAND`, the DEBUG
+			// trap point and bash's `was_error_trap` ([`Frame::err_trapped`]).
 			let starts = starts_command(unit, op);
 			if starts && pseudo_trap_maybe(k, cx, TrapKey::Debug) {
 				return None;
@@ -4440,9 +4772,11 @@ fn control_flow(
 			if starts {
 				note_command(vp, unit, op);
 			}
+			let trapped = starts && err_trap_set(k, cx, vp);
 			let f = top_frame(vp);
 			if starts {
 				f.err_reported = false;
+				f.err_trapped = trapped;
 			}
 			f.enters.push((op.node, 0));
 			Some(Flow::Next)
@@ -4622,7 +4956,8 @@ fn reap_after_arith_test(vp: &mut Vproc, unit: &Unit, op: Op) {
 
 /// Execute one op.
 fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: Op) -> Flow {
-	let line = line_of(vp, op.node);
+	let pc = vp.frames.last().map_or(0, |f| f.pc);
+	let line = op_line(k, cx, vp, unit, op, pc);
 	match op.code {
 		Opcode::Nop => Flow::Next,
 		Opcode::Exec => command::exec(k, vp, cx, unit, op, line),
@@ -5017,7 +5352,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			let in_eval = matches!(
 				vp.frames.last().map(|f| &f.kind),
 				Some(FrameKind::Script { what: ScriptKind::Eval, .. })
-			);
+			) && !comsub_text(vp, vp.frames.len() - 1);
 			let wrap = |d: Diag| {
 				if in_eval && op.flags & Op::SYNTAX != 0 {
 					Diag::Eval { diag: Box::new(d) }
@@ -5026,7 +5361,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				}
 			};
 			k.diag(cx, vp, op.b, wrap(diag));
-			if op.flags & Op::CONTEXT != 0 {
+			if parser_error_exits(k, cx, vp, unit, op) {
+				return Flow::Exit(2, Jump::Direct);
+			}
+			if echoes_offending_line(k, cx, vp, unit, op) {
 				// A recovered syntax error: the offending line follows.
 				let text = unit
 					.strs
@@ -5047,7 +5385,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			let in_eval = matches!(
 				vp.frames.last().map(|f| &f.kind),
 				Some(FrameKind::Script { what: ScriptKind::Eval, .. })
-			);
+			) && !comsub_text(vp, vp.frames.len() - 1);
 			let wrap = |d: Diag| {
 				if in_eval {
 					Diag::Eval { diag: Box::new(d) }
@@ -5056,7 +5394,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				}
 			};
 			k.diag(cx, vp, op.node, wrap(diag));
-			if op.flags & Op::CONTEXT != 0 {
+			if parser_error_exits(k, cx, vp, unit, op) {
+				return Flow::Exit(2, Jump::Direct);
+			}
+			if echoes_offending_line(k, cx, vp, unit, op) {
 				let text = unit
 					.strs
 					.get(op.a as usize + 1)
@@ -5073,6 +5414,23 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 		Opcode::AlwaysEnd => always_end(vp),
 		Opcode::CallAnon => command::call_anon(k, vp, cx, unit, op, line),
 	}
+}
+
+/// bash's `parser_error` exits the shell with status 2 under
+/// `exit_immediately_on_error` ([`error_exits`]), as soon as it has printed
+/// its message: before the offending line, the next message and the ERR
+/// trap, and also for an error bash recovers from and for one in a trap
+/// action, whose own ending would put `$?` back.
+fn parser_error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, op: Op) -> bool {
+	op.flags & Op::SYNTAX != 0 && unit.mode.dialect() == Dialect::Bash && error_exits(k, cx, vp)
+}
+
+/// Whether the offending line follows a syntax error's message: bash's
+/// `report_syntax_error` prints it only away from the interactive prompt
+/// (`interactive == 0`: [`Kernel::interactivity`]).
+fn echoes_offending_line(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, op: Op) -> bool {
+	op.flags & Op::CONTEXT != 0
+		&& (unit.mode.dialect() != Dialect::Bash || !k.interactivity(cx.store, vp).1)
 }
 
 /// zsh `execfuncdef` of a definition whose names expand (`function f$$ {
@@ -5500,31 +5858,31 @@ const fn reports_error(d: &Diag) -> bool {
 
 /// Whether bash's `report_error` exits the shell for `d` ([`reports_error`],
 /// error.c:182): under `set -e` it calls `exit_shell` itself, with no jump,
-/// so no `time` reports ([`Jump::Direct`]). bash turns the flag off only
-/// inside an `eval`, `.` or builtin run through `command` that a condition
-/// runs (`execute_cmd.c`, line 5000), not for the condition's own commands:
-/// a frame such a builtin pushed here (the builtin's own command, on the
-/// frame below, says how it was run: [`errexit_off`]), the builtin itself
-/// in `settle_builtin`.
+/// so no `time` reports ([`Jump::Direct`]); see [`error_exits`].
 pub(super) fn report_error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, d: &Diag) -> bool {
-	reports_error(d)
-		&& vp.mode.dialect() != Dialect::Zsh
-		&& !vp.frames.iter().enumerate().any(|(i, f)| {
-			f.ignore_errexit
-				&& matches!(f.kind, FrameKind::Script {
-					what: ScriptKind::Eval | ScriptKind::Source,
-					..
+	reports_error(d) && vp.mode.dialect() != Dialect::Zsh && error_exits(k, cx, vp)
+}
+
+/// bash's `exit_immediately_on_error`, on which `report_error` and
+/// `parser_error` exit the shell: `set -e` is on. bash turns the flag off
+/// only inside an `eval`, `.` or builtin run through `command` that a
+/// condition runs (`execute_cmd.c`, line 5000), not for the condition's own
+/// commands: a frame such a builtin pushed here (the builtin's own command,
+/// on the frame below, says how it was run: [`errexit_off`]), the builtin
+/// itself in `settle_builtin`.
+fn error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
+	!vp.frames.iter().enumerate().any(|(i, f)| {
+		f.ignore_errexit
+			&& matches!(f.kind, FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Source, .. })
+			&& i
+				.checked_sub(1)
+				.and_then(|below| vp.frames[below].scratch.as_ref())
+				.and_then(|sc| sc.exec.as_ref())
+				.is_none_or(|e| match e.target {
+					Some(Target::Intrinsic(id)) => errexit_off(e.prefix, id),
+					_ => true,
 				})
-				&& i
-					.checked_sub(1)
-					.and_then(|below| vp.frames[below].scratch.as_ref())
-					.and_then(|sc| sc.exec.as_ref())
-					.is_none_or(|e| match e.target {
-						Some(Target::Intrinsic(id)) => errexit_off(e.prefix, id),
-						_ => true,
-					})
-		})
-		&& errexit_on(k, cx, vp)
+	}) && errexit_on(k, cx, vp)
 }
 
 /// Whether bash's `execute_builtin` turns `set -e` off for builtin `id` run
@@ -6658,6 +7016,39 @@ fn async_element_subshell(unit: &Unit, at: u32) -> bool {
 		})
 }
 
+/// Whether the background job whose stage starts at `entry` runs a
+/// compound command (a `( … )` among them) as its whole body: bash's
+/// `execute_in_subshell` with `asynchronous` set ([`async_subshell`]); a
+/// simple command or a pipeline runs otherwise.
+fn async_compound(unit: &Unit, entry: u32) -> bool {
+	unit
+		.ops
+		.get(stage_command(unit, entry) as usize)
+		.is_some_and(|op| op.code != Opcode::Exec)
+		&& !job_pipeline(unit, entry)
+}
+
+/// bash's `execute_in_subshell` of an asynchronous command (execute_cmd.c
+/// 1621-1636): a compound command or `( … )` run in the background, a
+/// compound element of a background pipeline, or a coproc runs as no
+/// interactive shell (`interactive_shell = 0`: no line adjustment in
+/// functions, line numbers in messages), and an interactive shell's such
+/// child stops expanding aliases. An asynchronous simple command, forked
+/// by `execute_simple_command`, keeps both.
+fn async_subshell(k: &mut Kernel, cx: &mut Cx<'_>, parent: &Vproc, child: &mut Vproc) {
+	let interactive = matches!(
+		state::record(cx.store, parent, Key::Misc(MiscKey::Interactive)),
+		Ok(Some(Record::Misc(v))) if v.as_slice() == b"1"
+	);
+	if child.mode.dialect() != Dialect::Bash || !interactive {
+		return;
+	}
+	let value = Some(Record::Misc(BString::from(crate::bash::store::ASYNC_SUBSHELL)));
+	state::store_record(&mut k.root, cx.store, child, KeyBuf::Misc(MiscKey::Interactive), value);
+	let off = Some(Record::Opt(false));
+	state::store_record(&mut k.root, cx.store, child, KeyBuf::Opt(OptId::ExpandAliases), off);
+}
+
 /// Whether the `( … )` whose `Spawn` is at `pc` is the last stage of a
 /// pipeline that is a background job's whole command ([`job_pipeline`]):
 /// its stage starts there, past a redirection and the `Enter`
@@ -7163,6 +7554,9 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					&& super::killed::in_place(k, cx, vp, op);
 				let mut child = vp.child(k, cx.store, Arc::clone(unit), info.stages[0].entry, fds);
 				child.exit_trap_due = info.stages[0].exit_trap;
+				if info.kind == SpawnKind::Background && async_compound(unit, info.stages[0].entry) {
+					async_subshell(k, cx, vp, &mut child);
+				}
 				let keeps =
 					info.kind == SpawnKind::Background && bash_job_keeps(unit, info.stages[0].entry);
 				child.outer_loops = fork_loops(vp, keeps);
@@ -7473,6 +7867,9 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						.get(skip_blocks(unit, stage.entry) as usize)
 						.is_some_and(|op| op.code == Opcode::Exec);
 					child.outer_loops = fork_loops(vp, simple);
+					if async_elements && !simple {
+						async_subshell(k, cx, vp, &mut child);
+					}
 					forked_for(&mut child, vp, unit, stage.entry);
 					let level = if async_elements {
 						0
@@ -8054,6 +8451,7 @@ fn start_coproc(
 	fds.set(1, Some(FdRef::mem(out_w)));
 	let mut child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
 	child.exit_trap_due = unit.spawns[op.a as usize].stages[0].exit_trap;
+	async_subshell(k, cx, vp, &mut child);
 	child.outer_loops = fork_loops(vp, false);
 	zsh_subshell_traps(k, cx, &mut child, false);
 	if !job_control(k, cx, vp) {
@@ -8346,46 +8744,23 @@ pub fn start_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, key: TrapKey)
 	if !pseudo_trap_maybe(k, cx, key) {
 		return false;
 	}
-	// zsh has no `errtrace`/`functrace`: its ZERR and DEBUG traps run in
-	// every function (`localtraps` scopes them instead).
-	if matches!(key, TrapKey::Debug | TrapKey::Err | TrapKey::Return)
-		&& vp.mode.dialect() == Dialect::Bash
-	{
-		// The innermost function (for DEBUG also `.` file) decides: a trap
-		// it set itself runs, an inherited one only under `functrace` /
-		// `errtrace` (or the function's trace attribute, set as local).
-		let local = vp.frames.iter().rev().find_map(|frame| match frame.kind {
-			FrameKind::Function { .. } => Some(match key {
-				TrapKey::Debug => frame.debug_trap_local,
-				TrapKey::Err => frame.err_trap_local,
-				TrapKey::Return => frame.return_trap_local,
-				_ => unreachable!(),
-			}),
-			FrameKind::Script { what: ScriptKind::Source, .. } if key == TrapKey::Debug => {
-				Some(frame.debug_trap_local)
-			},
-			_ => None,
-		});
-		let child_inherited = vp.parent.is_some() && !vp.own_traps.has(key);
-		if (local == Some(false) || child_inherited) && !local.unwrap_or(false) {
-			let opt = if key == TrapKey::Err {
-				OptId::Errtrace
-			} else {
-				OptId::Functrace
-			};
-			match state::option(&mut k.root, cx.store, vp, opt) {
-				Ok(true) => {},
-				Ok(false) => return false,
-				Err(err) => {
-					k.fail(err);
-					return false;
-				},
-			}
-		}
+	// A function or `.` file that does not inherit the DEBUG, ERR or RETURN
+	// trap started without it ([`save_call_traps`]); a bash subshell holds
+	// the ones it inherited only as it started ([`holds_trap`]). zsh has no
+	// `errtrace`/`functrace`: its ZERR and DEBUG traps run in every function
+	// (`localtraps` scopes them instead).
+	if !holds_trap(vp, key) {
+		return false;
 	}
-	// No trap runs inside its own action; a function called from the
-	// DEBUG trap loses the RETURN trap (bash's `execute_function`).
-	if in_trap_action(vp, key) || (key == TrapKey::Return && in_trap_action(vp, TrapKey::Debug)) {
+	// No trap runs inside its own action. A bash function called from the
+	// DEBUG trap starts without the RETURN trap ([`save_call_traps`], bash's
+	// `execute_function`); a `.` file it sources keeps it
+	// (`source_builtin`), so its end runs it.
+	if in_trap_action(vp, key)
+		|| (key == TrapKey::Return
+			&& vp.mode.dialect() != Dialect::Bash
+			&& in_trap_action(vp, TrapKey::Debug))
+	{
 		return false;
 	}
 	let (action, trap_mode) = match state::record(cx.store, vp, Key::Trap(key)) {
@@ -8420,6 +8795,237 @@ fn in_trap_action(vp: &Vproc, key: TrapKey) -> bool {
 			matches!(f.kind,
 				FrameKind::Script { what: ScriptKind::Trap { key: active, .. }, .. } if active == key)
 		})
+}
+
+/// bash: a subshell lists the DEBUG, ERR and RETURN traps it inherited but
+/// holds them (runs them; a call clears and saves them) only when
+/// `functrace` / `errtrace` (the ERR trap) was on as it forked
+/// ([`super::proc::OwnTraps::held`]), or once it sets them itself. True for
+/// every other trap, vproc and dialect.
+pub(super) fn holds_trap(vp: &Vproc, key: TrapKey) -> bool {
+	!matches!(key, TrapKey::Debug | TrapKey::Err | TrapKey::Return)
+		|| vp.mode.dialect() != Dialect::Bash
+		|| vp.parent.is_none()
+		|| vp.own_traps.has(key)
+		|| vp.own_traps.held(key)
+}
+
+/// [`super::proc::OwnTraps`] of a fork of `parent` that starts from
+/// `own`: bash's `reset_signal_handlers` (trap.c 1466-1472) keeps the
+/// DEBUG and RETURN traps the parent holds held only under `functrace`,
+/// the ERR trap only under `errtrace`.
+pub(super) fn fork_held_traps(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	parent: &Vproc,
+	own: super::proc::OwnTraps,
+) -> super::proc::OwnTraps {
+	let mut own = own;
+	for (key, opt) in [
+		(TrapKey::Debug, OptId::Functrace),
+		(TrapKey::Return, OptId::Functrace),
+		(TrapKey::Err, OptId::Errtrace),
+	] {
+		let on = holds_trap(parent, key)
+			&& state::option(root, store, parent, opt).unwrap_or_else(|err| {
+				root.fail(err);
+				false
+			});
+		own = own.with_held(key, on);
+	}
+	own
+}
+
+/// bash `CMD_IGNORE_RETURN` for the op the top frame is at: the op is a
+/// condition ([`Op::COND`]: an `if`/`while`/`until` condition, a `&&`/`||`
+/// list but its last command, a `!` pipeline, anything inside one), or
+/// its frame is a function frame that such an op called, directly or
+/// through more of them (bash's `execute_function` gives the body the
+/// flag). bash parses the text of an `eval`, a `.` file, a `${ }` or a
+/// trap afresh, without the flag (where bash's `execute_builtin` turned
+/// them off for the `eval` or `.`, `text_frame_ignores`, its ERR trap and
+/// `set -e` are off instead); a subshell's first frame has it when the
+/// command that forked it did ([`Frame::ignore_errexit`]).
+pub fn ignores_return(vp: &Vproc) -> bool {
+	for (i, f) in vp.frames.iter().enumerate().rev() {
+		if f
+			.unit
+			.as_ref()
+			.and_then(|u| u.ops.get(f.pc as usize))
+			.is_some_and(|op| op.flags & Op::COND != 0)
+		{
+			return true;
+		}
+		match f.kind {
+			FrameKind::Function { .. } => {},
+			_ if i == 0 && vp.parent.is_some() => return f.ignore_errexit,
+			_ => return false,
+		}
+	}
+	false
+}
+
+/// Whether the top frame's op is a forked pipeline element's or background
+/// command's own simple command (bash's
+/// `execute_subshell_builtin_or_function`, whose builtin runs with
+/// `subshell` set).
+pub fn forked_element_command(vp: &Vproc) -> bool {
+	vp.frames.len() == 1 && forked_element_at(vp, 0)
+}
+
+/// [`forked_element_command`] for the op frame `fi` is at, with frames
+/// the op pushed above it.
+fn forked_element_at(vp: &Vproc, fi: usize) -> bool {
+	fi == 0
+		&& vp.parent.is_some()
+		&& vp.frames.first().is_some_and(|f| {
+			f.unit.as_deref().is_some_and(|u| {
+				simple_stage(u, f.pc).is_some_and(|si| {
+					matches!(u.spawns[si].kind, SpawnKind::Pipeline | SpawnKind::Background)
+				})
+			})
+		})
+}
+
+/// Whether the `eval` or `.` frame an op at frame `fi` pushed runs with
+/// `set -e` ignored, as the op does: only where bash's `execute_builtin`
+/// turned `set -e` and the ERR trap off for it ([`errexit_off`], not in a
+/// forked element, execute_cmd.c 5000). Its text is parsed afresh without
+/// `CMD_IGNORE_RETURN`, so through `builtin`, from another builtin
+/// (`mapfile -C`) or as a forked element its commands fail as anywhere.
+fn text_frame_ignores(vp: &Vproc, fi: usize) -> bool {
+	let Some(e) = vp
+		.frames
+		.get(fi)
+		.and_then(|f| f.scratch.as_ref())
+		.and_then(|sc| sc.exec.as_ref())
+	else {
+		return true;
+	};
+	match e.target {
+		Some(Target::Intrinsic(id)) => errexit_off(e.prefix, id) && !forked_element_at(vp, fi),
+		_ => true,
+	}
+}
+
+/// Whether option `opt` is on for `vp` (a store failure reads as off and
+/// is kept).
+fn option_on(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, opt: OptId) -> bool {
+	state::option(&mut k.root, cx.store, vp, opt).unwrap_or_else(|err| {
+		k.fail(err);
+		false
+	})
+}
+
+/// Whether the ERR trap is set and not ignored (bash `was_error_trap`:
+/// `signal_is_trapped (ERROR_TRAP) && signal_is_ignored (ERROR_TRAP) ==
+/// 0`).
+fn err_trap_set(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
+	pseudo_trap_maybe(k, cx, TrapKey::Err)
+		&& match state::record(cx.store, vp, Key::Trap(TrapKey::Err)) {
+			Ok(Some(Record::Trap { action, .. })) => !action.is_empty(),
+			Ok(_) => false,
+			Err(err) => {
+				k.fail(err);
+				false
+			},
+		}
+}
+
+/// Clear trap `key` for the frame at index `depth` (about to be pushed, or
+/// the op's own frame for a builtin that pushes none) and keep its record
+/// to put back as that frame goes ([`SavedTrap`], [`restore_traps`]): only
+/// a trap set and not ignored (bash `TRAP_STRING`). `always`: put back
+/// whatever the trap is by then.
+pub fn save_trap(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	depth: usize,
+	key: TrapKey,
+	always: bool,
+) {
+	if !pseudo_trap_maybe(k, cx, key) || !holds_trap(vp, key) {
+		return;
+	}
+	let record = match state::record(cx.store, vp, Key::Trap(key)) {
+		Ok(Some(r)) if matches!(r, Record::Trap { action, .. } if !action.is_empty()) => r.clone(),
+		Ok(_) => return,
+		Err(err) => {
+			k.fail(err);
+			return;
+		},
+	};
+	let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+	vp.rare_mut()
+		.saved_traps
+		.push(SavedTrap { depth, key, record, always });
+	state::store_record(&mut k.root, cx.store, vp, KeyBuf::Trap(key), None);
+}
+
+/// bash `execute_function` (execute_cmd.c 5259-5304) as a bash function's
+/// frame is pushed at index `depth`: the DEBUG and RETURN traps, which a
+/// function inherits only under `functrace` or its trace attribute
+/// (`traced`), and the ERR trap, only under `errtrace`, are cleared for
+/// the call, and its return puts each back unless the function set it
+/// ([`restore_traps`]). The RETURN trap is cleared also while a DEBUG trap
+/// runs. With `traced` false and no `.` file, bash's `source_builtin`
+/// (source.def 211-218) for the DEBUG trap alone.
+pub fn save_call_traps(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	depth: usize,
+	traced: bool,
+	source: bool,
+) {
+	if pseudo_trap_maybe(k, cx, TrapKey::Debug)
+		|| (!source && pseudo_trap_maybe(k, cx, TrapKey::Return))
+	{
+		let inherits = traced || option_on(k, cx, vp, OptId::Functrace);
+		if !inherits {
+			save_trap(k, vp, cx, depth, TrapKey::Debug, false);
+		}
+		if !source && (!inherits || in_trap_action(vp, TrapKey::Debug)) {
+			save_trap(k, vp, cx, depth, TrapKey::Return, false);
+		}
+	}
+	if !source && pseudo_trap_maybe(k, cx, TrapKey::Err) && !option_on(k, cx, vp, OptId::Errtrace) {
+		save_trap(k, vp, cx, depth, TrapKey::Err, false);
+	}
+}
+
+/// The end of the frames at index `keep` and above: the traps they cleared
+/// as they started ([`save_trap`]) come back, innermost first, unless the
+/// frame set the trap (or ignored it) meanwhile (bash
+/// `trap_if_untrapped`); a save marked `always` comes back whatever the
+/// trap is (bash `set_error_trap`).
+pub fn restore_traps(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, keep: usize) {
+	let Some(rare) = vp.rare.as_deref_mut() else {
+		return;
+	};
+	// Saves go on in frame order: the ended frames' are the last ones.
+	let at = rare
+		.saved_traps
+		.iter()
+		.rposition(|s| (s.depth as usize) < keep)
+		.map_or(0, |i| i + 1);
+	if at == rare.saved_traps.len() {
+		return;
+	}
+	let ended = rare.saved_traps.split_off(at);
+	for saved in ended.into_iter().rev() {
+		let unset = match state::record(store, vp, Key::Trap(saved.key)) {
+			Ok(r) => r.is_none(),
+			Err(err) => {
+				root.fail(err);
+				continue;
+			},
+		};
+		if saved.always || unset {
+			state::store_record(root, store, vp, KeyBuf::Trap(saved.key), Some(saved.record));
+		}
+	}
 }
 
 /// Push the frame of trap `key` running `action` set in `trap_mode`
@@ -8679,20 +9285,24 @@ fn skips_whole_pipeline(unit: &Unit, entry: u32, skip: &[u32]) -> bool {
 /// Start the RETURN trap of function or `.` frame `target`, the frames
 /// above it to unwind when it ends, when `returns` is the status that
 /// returns. The action runs with `$?` as it was before the return, and
-/// leaves `returns` ([`ScriptKind::Trap::return_target`]). Its `$LINENO`
-/// is the function body's line, or the line of the `.` command, whose level
-/// of the call-stack arrays has already ended (bash runs it after
-/// `_evalfile`). `false` when no trap runs.
+/// leaves `returns` ([`ScriptKind::Trap::return_target`]). In a function
+/// its `$LINENO` is `at`, the line of the `return` that ends it (bash's
+/// `return` jumps past where the line of its simple command is restored),
+/// or the function body's line when it ends at its end. After a `.` file it
+/// is the line of the `.` command, whose level of the call-stack arrays has
+/// already ended (bash runs it after `_evalfile`). `false` when no trap
+/// runs.
 fn return_trap(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	target: usize,
 	returns: i32,
+	at: Option<u32>,
 ) -> bool {
 	let body = match &vp.frames[target] {
 		Frame { kind: FrameKind::Function { .. }, unit: Some(unit), .. } => {
-			Some(super::callstack::body_line(unit))
+			Some(at.unwrap_or_else(|| super::callstack::body_line(unit)))
 		},
 		_ => None,
 	};

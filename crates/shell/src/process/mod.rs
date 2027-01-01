@@ -676,6 +676,9 @@ pub fn shell_init(
 	ShellInit {
 		mode: args.mode,
 		argv0,
+		invoked_as: args.named.then(|| args.shell_name.clone()),
+		shell_name: matches!(args.input, crate::bash::invocation::Input::Script(_))
+			.then(|| args.shell_name.clone()),
 		args: params,
 		env,
 		cwd,

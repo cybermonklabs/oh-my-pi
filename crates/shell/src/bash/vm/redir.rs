@@ -1039,7 +1039,7 @@ fn install(
 			if matches!(r.fd, RedirFdIr::Var(_))
 				&& limit.is_some_and(|lim| u64::try_from(fd).is_ok_and(|fd| fd >= lim))
 			{
-				let mut msg = k.argv0.to_vec();
+				let mut msg: Vec<u8> = k.diag_name(cx.store, vp).into();
 				msg.extend_from_slice(b": redirection error: cannot duplicate fd: Invalid argument\n");
 				vp.out
 					.push_back(super::proc::PendingWrite::new(2, msg.into()));
