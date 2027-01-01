@@ -260,7 +260,7 @@ impl Process {
 }
 
 impl Process {
-	const fn from_inner(inner: core_process::Process) -> Self {
+	pub(crate) const fn from_inner(inner: core_process::Process) -> Self {
 		Self { inner }
 	}
 }
