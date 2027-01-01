@@ -860,10 +860,18 @@ interface LeaseQueries {
 	/**
 	 * Refresh `@holder`'s leases of the `count` sessions `@sid0` … this store
 	 * still holds a live claim on, and no other row of its: a row whose
-	 * release gave up is left to expire. Returns their `session_id` (MySQL
-	 * reads them back with `heldBy`).
+	 * release gave up is left to expire. The store reads the rows back with
+	 * `heldBy`. PostgreSQL's returns the `session_id` of each row it
+	 * refreshed; with `skipLocked` it locks only the rows no other transaction
+	 * locks (`FOR NO KEY UPDATE SKIP LOCKED`), so it never waits for a write's
+	 * held fence, and a row that `heldBy` finds and it did not refresh was
+	 * locked. `heartbeatText` is PostgreSQL's `heartbeat` and `heldBy` with the
+	 * holder and the session ids written in as {@link fenceText} writes them,
+	 * for a heartbeat's one simple query; `undefined` when one is not of its
+	 * form.
 	 */
-	heartbeat(count: number): Statement;
+	heartbeat(count: number, skipLocked?: boolean): Statement;
+	heartbeatText: ((holder: string, sids: readonly string[], skipLocked: boolean) => string[] | undefined) | undefined;
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
@@ -1335,11 +1343,16 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
- * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
- * A heartbeat gives up promptly behind a conflicting claim, release or
- * sweep, and cannot keep a row locked if it stalls before COMMIT.
+ * The PostgreSQL heartbeat's local lock wait bound: a heartbeat gives up
+ * promptly behind a conflicting claim, release or sweep. A heartbeat whose
+ * holder or session ids cannot be written into its one simple query sends
+ * its statements one by one, and takes the bound for idleness too, so it
+ * cannot keep a row locked if it stalls before COMMIT.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
+interface SessionIdRow {
+	session_id: string;
+}
 /** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
@@ -1793,6 +1806,10 @@ function isPgReadOnlyRefusal(error: unknown): boolean {
  * and `refused` when it ended there with the read-only check's refusal.
  */
 type PgTransactionState = "unopened" | "open" | "over" | "ended" | "refused";
+interface PgFirstTrip {
+	readonly statements: readonly string[];
+	readonly commits?: boolean;
+}
 /**
  * Where an error in answer to an append's first round trip (see `#postgres`)
  * leaves its transaction. The read-only check's refusal is read first: it is
@@ -3229,6 +3246,13 @@ function buildLeaseQueries(
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	const heldFence = `${heldRow} FOR SHARE`;
+	const heldOf = (holder: string, sids: string): string =>
+		`SELECT session_id FROM ${leases} WHERE holder = ${holder} AND session_id IN (${sids})`;
+	const beatOf = (holder: string, sids: string, skipLocked: boolean): string =>
+		skipLocked
+			? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (` +
+				`${heldOf(holder, sids)} FOR NO KEY UPDATE SKIP LOCKED) RETURNING session_id`
+			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (${sids}) RETURNING session_id`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3268,13 +3292,21 @@ function buildLeaseQueries(
 			`UPDATE ${leases} SET acquired_at = CASE WHEN holder = @holder THEN acquired_at ELSE ${now} END, ` +
 				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now} WHERE session_id = @sid`,
 		),
-		heartbeat: count =>
+		heartbeat: (count, skipLocked = false) =>
 			sql(
-				`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})` +
-					(mysql ? "" : " RETURNING session_id"),
+				mysql
+					? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})`
+					: beatOf("@holder", sessions(count), skipLocked),
 			),
-		heldBy: count =>
-			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
+		heartbeatText: mysql
+			? undefined
+			: (holder, sids, skipLocked) => {
+					if (!HOLDER_RE.test(holder) || sids.length === 0) return undefined;
+					if (!sids.every(sid => CANONICAL_SESSION_ID_RE.test(sid))) return undefined;
+					const list = sids.map(sid => `'${sid}'`).join(", ");
+					return [beatOf(`'${holder}'`, list, skipLocked), heldOf(`'${holder}'`, list)];
+				},
+		heldBy: count => sql(heldOf("@holder", sessions(count))),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
@@ -5215,13 +5247,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link release}) is left to expire instead of staying held while the
 	 * store lives. On PostgreSQL a heartbeat is a write of {@link #postgres}
 	 * from its first try, so the read-only check refuses it as it refuses every
-	 * write; then one message sets its lock and idle-in-transaction bounds with
-	 * `SET LOCAL` (see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), so no
-	 * session setting crosses a transaction-mode pool, and the update binds
-	 * the holder token and the session ids. Its row locks can last through the
-	 * runner's COMMIT round trip and conflict with a held fence's
-	 * `FOR SHARE`. A heartbeat the server ended for idleness (SQLSTATE 25P03,
-	 * the client stalled between its statements) runs once more within the
+	 * write. Its opening, that check, its lock bound (`SET LOCAL lock_timeout`,
+	 * see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), the update with the
+	 * holder token and the session ids written in
+	 * ({@link LeaseQueries.heartbeatText}) and its `COMMIT` go in one simple
+	 * query: a client that stalls between two answers leaves no transaction
+	 * idle, and the update's row locks last only while the server runs it. The
+	 * update skips a row another transaction locks, such as this store's own
+	 * write behind its held fence, so that write cannot hold up the other
+	 * claims. The claims whose rows it skipped get one more update, in a
+	 * transaction of their own that waits for their rows within the bound: a
+	 * row whose write ends within it is refreshed as the write ends, and a
+	 * claim whose row stays locked keeps its validity as it is, neither
+	 * refreshed nor lost, for a later beat to settle. A session id that
+	 * cannot be written in sends the bounds and the update, its values bound,
+	 * as statements of their own, under the same bound for idleness. A
+	 * heartbeat whose one query ended its connection with no answer, or that
+	 * the server ended for idleness (SQLSTATE 25P03), runs once more within the
 	 * same beat, on a new connection, from its opening (see {@link #postgres});
 	 * its claims' validity still counts from the first attempt's send.
 	 * A heartbeat whose transaction or COMMIT answer is lost otherwise is a
@@ -5239,23 +5281,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			const values: Record<string, string> = { holder: this.#holder };
 			for (const [index, claim] of live.entries()) values[`sid${index}`] = claim.sessionId;
-			let refreshed: Array<{ session_id: string }> = [];
+			let refreshed: SessionIdRow[] = [];
+			let held: SessionIdRow[] = [];
 			if (this.#adapter === "postgres") {
-				refreshed = await this.#postgres("heartbeat", "write", async transaction => {
-					await transaction.unsafe(
-						`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
-							`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
-					);
-					return (await run(transaction, lease.heartbeat(live.length), values)) as Array<{ session_id: string }>;
-				});
+				[refreshed, held] = await this.#pgBeat(
+					lease,
+					live.map(claim => claim.sessionId),
+					true,
+				);
+				const done = new Set(refreshed.map(row => row.session_id));
+				const locked = held.map(row => row.session_id).filter(id => !done.has(id));
+				if (locked.length > 0) {
+					try {
+						const [late] = await this.#pgBeat(lease, locked, false);
+						refreshed = [...refreshed, ...late];
+					} catch (err) {
+						logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+					}
+				}
 			} else {
 				// Two statements on their own, in no transaction: a lock wait timeout of the update (with
 				// `innodb_rollback_on_timeout` ON or OFF) fails this heartbeat alone, and leaves no transaction
 				// for the read after it to run outside. The read takes no lock.
 				await run(this.#client, lease.heartbeat(live.length), values);
-				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as Array<{ session_id: string }>;
+				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as SessionIdRow[];
+				held = refreshed;
 			}
-			const alive = new Set(refreshed.map(row => row.session_id));
+			const beaten = new Set(refreshed.map(row => row.session_id));
+			const alive = new Set([...beaten, ...held.map(row => row.session_id)]);
 			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
@@ -5263,6 +5316,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					this.#markLost(claim);
 					continue;
 				}
+				if (!beaten.has(claim.sessionId)) continue;
 				claim.lapsed ||= performance.now() > claim.validUntil;
 				claim.validUntil = Math.max(claim.validUntil, validUntil);
 			}
@@ -5287,6 +5341,38 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} finally {
 			this.#beating = false;
 		}
+	}
+
+	async #pgBeat(
+		lease: LeaseQueries,
+		ids: readonly string[],
+		skipLocked: boolean,
+	): Promise<[SessionIdRow[], SessionIdRow[]]> {
+		const texts = lease.heartbeatText?.(this.#holder, ids, skipLocked);
+		if (texts) {
+			return this.#postgres(
+				"heartbeat",
+				"write",
+				async (_transaction, answers) =>
+					[answers.at(-3) ?? [], answers.at(-2) ?? []] as [SessionIdRow[], SessionIdRow[]],
+				{
+					statements: [`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`, ...texts],
+					commits: true,
+				},
+			);
+		}
+		const values: Record<string, string> = { holder: this.#holder };
+		for (const [index, id] of ids.entries()) values[`sid${index}`] = id;
+		return this.#postgres("heartbeat", "write", async transaction => {
+			await transaction.unsafe(
+				`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
+					`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
+			);
+			const beat = (await run(transaction, lease.heartbeat(ids.length, skipLocked), values)) as SessionIdRow[];
+			if (beat.length === ids.length) return [beat, beat] as [SessionIdRow[], SessionIdRow[]];
+			const rows = (await run(transaction, lease.heldBy(ids.length), values)) as SessionIdRow[];
+			return [beat, rows] as [SessionIdRow[], SessionIdRow[]];
+		});
 	}
 
 	/**
@@ -5690,7 +5776,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						}
 						await work(transaction);
 					},
-					after,
+					{ statements: after },
 					() => {
 						fenced = false;
 					},
@@ -6012,9 +6098,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *    with an error naming `operation`.
 	 *
 	 * With `after`, a write (an append, see {@link #appendTransaction}) sends
-	 * step 2, step 3 as {@link PG_READ_ONLY_CHECK} and the statements of
-	 * `after` in one simple query, its first round trip, and hands `work` the
-	 * results of `after`, one per statement. The check fails on a default the
+	 * step 2, step 3 as {@link PG_READ_ONLY_CHECK} and `after.statements` in
+	 * one simple query, its first round trip, and hands `work` their results,
+	 * one per statement. With `after.commits` (a heartbeat, see {@link #beat})
+	 * that query ends with `COMMIT`, whose answer is the transaction's: `work`
+	 * reads the results and sends nothing, so no statement of the transaction
+	 * waits for the client. The check fails on a default the
 	 * store honours, before any statement of `after` runs: the transaction
 	 * fails with {@link READ_ONLY_REFUSAL} as in step 3. An error in that
 	 * query's answer is a failed opening only when it answered `BEGIN`
@@ -6022,7 +6111,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * a statement of `after`) the transaction is ended and the error thrown,
 	 * once. A connection that ended in that query (any `FATAL`, a `COMMIT`
 	 * after its error that cannot run, or no answer at all) left nothing
-	 * behind, since the query commits nothing: the store runs the attempt
+	 * behind, since the query commits nothing, unless it ends with `COMMIT`,
+	 * which only statements that can run twice do: the store runs the attempt
 	 * once more on a new connection, whose fence is read again. Which one it
 	 * was, {@link pgFirstRoundTripEnd} tells.
 	 *
@@ -6076,7 +6166,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		operation: PgOperation,
 		mode: "read" | "write" | "start-up",
 		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
-		after?: readonly string[],
+		after?: PgFirstTrip,
 		onAttempt?: () => void,
 		lane: PgLane = pgTransactionLane(operation, mode),
 	): Promise<T> {
@@ -6099,9 +6189,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
+					const sent = after.commits ? [...after.statements, "COMMIT"] : after.statements;
 					let first: SqlSessionStorageResult;
 					try {
-						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...after].join("; "));
+						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...sent].join("; "));
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
@@ -6112,12 +6203,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					state = "open";
 					// A simple query of several statements answers one result each.
 					const results = first as unknown as SqlSessionStorageResult[];
-					answers = results.slice(results.length - after.length);
+					answers = results.slice(results.length - sent.length);
 				}
 				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 				result = await work(reserved, answers);
-				committed = await reserved.unsafe("COMMIT");
+				committed = after?.commits ? (answers.at(-1) ?? []) : await reserved.unsafe("COMMIT");
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
 				// 25P03 proves nothing committed, even at COMMIT; a second must not use another retry's budget.
