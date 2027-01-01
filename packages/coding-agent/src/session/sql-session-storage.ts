@@ -5583,7 +5583,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * header's id), so the file's id row names that lease.
 	 */
 	#unnamedSessionFiles(files: readonly string[]): string[] {
-		if (this.#gate !== "row" || !this.#ids) return [];
+		if (this.#gate === "row" || !this.#ids) return [];
 		return [...new Set(files)].filter(
 			file => file.endsWith(".jsonl") && !this.#leasedPaths.has(file) && sessionLeaseId(file) === undefined,
 		);
