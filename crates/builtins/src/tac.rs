@@ -226,7 +226,7 @@ fn reverse_lines(
 	mut read_before: impl FnMut(usize, &mut [u8]) -> Result<(), TacError>,
 ) -> Result<(), TacError> {
 	let max_held = host.input_limit();
-	let max_window = max_held.saturating_add(separator.len());
+	let max_window = max_held.saturating_add(1);
 	let too_long = || TacError::TooLong(name.to_owned(), held::TooLong { limit: max_held }.into());
 	let finder = memmem::FinderRev::new(separator);
 	let mut out = BufWriter::with_capacity(OUTPUT_BUFFER, &mut host.stdout);
