@@ -65,17 +65,22 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected claude-sonnet-4-5 in the registry");
 	const sessionManager = options.sessionManager?.(dir) ?? SessionManager.create(dir, dir);
-	const session = new AgentSession({
+	const sessionConfig = {
 		agent: new Agent({
 			...options.agent,
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		}),
 		sessionManager,
-		// As in createTestSession: the word predictor is not under test, and it runs in the per-user daemon, which a
-		// typed word starts and which outlives the test file.
-		settings: Settings.isolated({ "spelling.autocomplete": "off" }),
+		settings: Settings.isolated(),
 		modelRegistry,
 		...options.session?.({ dir, modelRegistry, sessionManager }),
+	};
+	const session = new AgentSession({
+		...sessionConfig,
+		// As in createTestSession, also over settings a test passes in: the word predictor is not under test, and it
+		// runs in the per-user daemon, which a typed word starts and which outlives the test file. The session gets a
+		// view of those settings, so the object the test holds is not written.
+		settings: sessionConfig.settings.overlay({ "spelling.autocomplete": "off" }),
 	});
 	const term = createModeTerminal(options.terminal);
 	if (options.startTerminal) await term.start();
