@@ -3016,29 +3016,54 @@ pub struct DrainState {
 	/// A restore ended the drain: the op ends it without a read
 	/// ([`crate::bash::fd::DrainHold::restored`]).
 	pub left:  bool,
+	/// A terminal's deadline for this phase of its drain
+	/// ([`super::probe::TERMINAL_DRAIN_NS`], then
+	/// [`super::probe::TERMINAL_AFTER_FLUSH_NS`]). Not imaged: a restored
+	/// drain of a terminal does not go on
+	/// ([`crate::bash::fd::DrainHold::restored`]).
+	pub at:    Option<crate::bash::host::Deadline>,
+	/// The timer of `at`. Not imaged: made again from `at`.
+	pub bound: Option<Box<dyn crate::bash::host::Timer>>,
+	/// The refusal made this drain and it has not run yet: a terminal read
+	/// with no line end flushes the terminal as it starts. Not imaged: a
+	/// restored drain started before its image.
+	pub fresh: bool,
 }
 
 impl DrainState {
-	/// A drain that starts in this op.
-	pub const fn new(drain: Drain) -> Self {
-		Self { drain, hold: None, from: None, left: false }
+	/// The drain of a line just refused.
+	pub fn new(drain: Drain) -> Self {
+		Self { drain, hold: None, from: None, left: false, at: None, bound: None, fresh: true }
 	}
 
 	/// A drain restored from an image, which kept `from` of its stream.
-	pub const fn restored(drain: Drain, from: crate::bash::fd::DrainFrom) -> Self {
-		Self { drain, hold: None, from: Some(from), left: false }
+	pub fn restored(drain: Drain, from: crate::bash::fd::DrainFrom) -> Self {
+		Self { drain, hold: None, from: Some(from), left: false, at: None, bound: None, fresh: false }
+	}
+
+	/// A restored drain of a terminal the restore has not resolved yet
+	/// ([`crate::bash::fd::DrainFrom::Terminal`]).
+	pub const fn of_terminal(&self) -> bool {
+		matches!(self.from, Some(crate::bash::fd::DrainFrom::Terminal { .. }))
 	}
 
 	/// Resolve a restored drain, with `fd` the stream it reads now (`None`
 	/// for the shell's terminal): it goes on with a new hold, or it ends
-	/// without a read ([`crate::bash::fd::DrainHold::restored`]).
+	/// without a read, and then what the restore flushed of a terminal is
+	/// kept for the refusal to name ([`crate::bash::fd::DrainHold::restored`]).
 	pub fn resolve(&mut self, fd: Option<&crate::bash::fd::FdRef>) {
+		use crate::bash::fd::{DrainHold, Restored};
 		let Some(from) = self.from.take() else {
 			return;
 		};
-		match fd.and_then(|fd| crate::bash::fd::DrainHold::restored(fd, from)) {
-			Some(hold) => self.hold = Some(hold),
-			None => self.left = true,
+		match fd.map(|fd| DrainHold::restored(fd, from)) {
+			Some(Restored::Hold(hold)) => self.hold = Some(hold),
+			Some(Restored::Flushed(done)) => {
+				self.left = true;
+				self.drain.flushed = true;
+				self.drain.flush_failed |= !done;
+			},
+			Some(Restored::Ended) | None => self.left = true,
 		}
 	}
 
@@ -3059,16 +3084,22 @@ impl DrainState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
 	/// What ends the line.
-	pub end:       LineEnd,
+	pub end:          LineEnd,
 	/// A backslash that escapes `end` continues the line
 	/// ([`OnLimit::DrainContinued`]).
-	pub continued: bool,
+	pub continued:    bool,
 	/// The last byte dropped is a backslash that escapes the next byte.
-	pub escaped:   bool,
+	pub escaped:      bool,
 	/// How many bytes of a multibyte `end` the last bytes dropped are, the
 	/// first of them not escaped: `end` read across two reads, or begun
 	/// before the limit, ends the line where its last byte comes.
-	pub matched:   u8,
+	pub matched:      u8,
+	/// A terminal's drain flushed the terminal: what it held unread is
+	/// discarded, and the refusal says so ([`super::probe::drain`]).
+	pub flushed:      bool,
+	/// A flush of the terminal failed: what it held is still there, and the
+	/// refusal says so.
+	pub flush_failed: bool,
 }
 
 impl Drain {
