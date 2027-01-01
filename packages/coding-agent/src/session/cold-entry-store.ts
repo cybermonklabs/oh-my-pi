@@ -6,13 +6,16 @@
  */
 import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
-import { logger, toError } from "@oh-my-pi/pi-utils";
+import { beginLoopDelegate, endLoopDelegate, logger, toError } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { openFreshPrivateTempFile, openPrivateTempFile, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
 import { resolveBlobRefsInEntriesSync } from "./session-loader";
+
+/** A read's parse blocks for whoever read the field: `ui.loop-blocked` names that caller too. */
+const loopDelegate = beginLoopDelegate();
 
 /** Materialized records kept for the next field read of the same entries. */
 const CACHE_ENTRIES = 8;
@@ -718,3 +721,5 @@ export class ColdEntryStore {
 		throw new Error("A cold session entry's record is missing from its store.");
 	}
 }
+
+endLoopDelegate(loopDelegate);

@@ -27,7 +27,7 @@
  * through a symbol-keyed property, so a cold entry costs no closure.
  */
 import { isProxy } from "node:util/types";
-import { isBunTestRuntime, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { beginLoopDelegate, endLoopDelegate, isBunTestRuntime, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import { TOOL_COMMAND_TRANSPORT_TOOLS } from "../tools/tool-commands";
 import { isBlobRef } from "./blob-store";
 import { semanticToolResult } from "./checkpoint-entries";
@@ -78,6 +78,9 @@ import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "./session-c
 import type { FileEntry, SessionEntry } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
+
+/** A field read loads its record here for whoever read it: `ui.loop-blocked` names that caller too. */
+const loopDelegate = beginLoopDelegate();
 
 /**
  * A string value of a cold entry stays in memory up to this many UTF-16 units:
@@ -1214,3 +1217,5 @@ export function wholeTargetsOf(byId: EntryPatchTargets, hydrated?: SessionEntry[
 		},
 	};
 }
+
+endLoopDelegate(loopDelegate);

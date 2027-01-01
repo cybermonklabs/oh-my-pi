@@ -172,6 +172,7 @@ export class LoopWatchdog {
 			phase: phase?.label ?? "unknown",
 			...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
 			...(block ? { cause: block.cause, causeShare: Math.round(block.share * 100) / 100, top: block.top } : {}),
+			...(block?.askedBy ? { askedBy: block.askedBy } : {}),
 		});
 		this.#armTick(cpuSample);
 	}

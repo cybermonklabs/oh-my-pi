@@ -92,3 +92,31 @@ export function takeLoopPhaseAttribution(end?: number): LoopPhaseAttribution | u
 	resetLoopPhaseWindow();
 	return result;
 }
+
+/** Source lines of modules that run for their caller (a store loading the record a field read asks for). */
+const delegates: { url: string; from: number; to: number }[] = [];
+
+/** Url and line of the caller in `stack`, made in a function its caller called (so `stack` line 2). */
+function callerOf(stack: string | undefined): { url: string; line: number } | undefined {
+	const match = stack?.split("\n")[2]?.match(/((?:file:\/\/)?(?:\/|[A-Za-z]:)[^\s()]*):(\d+):\d+\)?$/);
+	return match ? { url: match[1]!.replace(/^file:\/\//, ""), line: Number(match[2]) } : undefined;
+}
+
+/** Called by a delegate module's first statement; its last statement passes the result to {@link endLoopDelegate}. */
+export function beginLoopDelegate(): { url: string; line: number } | undefined {
+	// The stack is read here, not in a helper this returns the call of: a tail call would drop this frame.
+	const stack = new Error().stack;
+	return callerOf(stack);
+}
+
+/** Marks the lines from `start` to here (in a bundle, one module of the chunk) as a delegate for `ui.loop-blocked`. */
+export function endLoopDelegate(start: { url: string; line: number } | undefined): void {
+	const end = callerOf(new Error().stack);
+	if (start && end?.url === start.url) delegates.push({ url: start.url, from: start.line, to: end.line });
+}
+
+/** Whether a sampled frame lies in a delegate module, so the blocked window names who asked it. */
+export function isLoopDelegateFrame(url: string, line: number): boolean {
+	const path = url.replace(/^file:\/\//, "");
+	return delegates.some(span => span.url === path && line >= span.from && line <= span.to);
+}

@@ -15,6 +15,7 @@ import {
 	resetLoopPhaseWindow,
 	takeLoopPhaseAttribution,
 } from "@oh-my-pi/pi-utils";
+import { loadRecordInDelegateProbe } from "./fixtures/loop-delegate";
 
 function harness(options: LoopWatchdogOptions = {}) {
 	let now = 0;
@@ -288,6 +289,10 @@ function blockLoopInSamplerProbe(ms: number): number {
 	return acc;
 }
 
+function askDelegateInSamplerProbe(ms: number): number {
+	return loadRecordInDelegateProbe(ms) + 1;
+}
+
 describe("LoopWatchdog with the JSC sampler", () => {
 	test("keeps the sampling interval when the last watchdog pauses the profiler", async () => {
 		const samplerModule = Bun.resolveSync("@oh-my-pi/pi-tui/diag/loop-sampler", import.meta.dir);
@@ -334,6 +339,31 @@ describe("LoopWatchdog with the JSC sampler", () => {
 		const ctx = warnSpy.mock.calls[0]![1] as { cause?: string; top?: string[] };
 		const named = [ctx.cause ?? "", ...(ctx.top ?? [])].join("\n");
 		expect(named).toContain("blockLoopInSamplerProbe");
+	});
+
+	test.skipIf(createJscLoopSampler() === null)("names the code that asked a delegate module for what blocked", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let scheduled: (() => void) | undefined;
+		const wd = new LoopWatchdog({
+			intervalMs: 50,
+			thresholdMs: 50,
+			schedule: cb => {
+				scheduled = cb;
+				return {};
+			},
+		});
+		try {
+			wd.start();
+			askDelegateInSamplerProbe(400);
+			scheduled?.();
+		} finally {
+			wd.stop();
+		}
+
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		const ctx = warnSpy.mock.calls[0]![1] as { cause?: string; askedBy?: string };
+		expect(ctx.cause).toContain("loadRecordInDelegateProbe");
+		expect(ctx.askedBy).toMatch(/^askDelegateInSamplerProbe \(tui\/test\/diag\/loop-watchdog\.test\.ts:\d+\) \d+%$/);
 	});
 
 	test.skipIf(createJscLoopSampler() === null)(
