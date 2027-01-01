@@ -330,27 +330,166 @@ describe.skipIf(!URL_ENV)("the lease heartbeat behind another writer's lock on o
 		// at production width, which the wide pool it used to run on hid. A beat that only skips a locked row
 		// never reaches it; a beat that waits does.
 		const state = stalls(HEARTBEAT_SQL, 120);
-		const storage = await db.open({ wrap: client => lockingClient(client, db, ID, state), lease: SHORT });
+		// The budget counts from the beat's start, and the wait's lock bound is what is left of it when the wait takes
+		// its connection. The row is locked again, for `state.ms`, just before the wait leaves, so the wait outlasts
+		// that lock only if the beat took its bound less than `budgetMs - state.ms` after its start. The row judges
+		// that time on each beat, as the store counted it (the budget less the bound the wait set, or all of the
+		// budget when the beat sent no wait), less the time it measures that is not the store's: its own lock of the
+		// row before the first pass leaves, and the database's time for the first pass. That pass takes its rows FOR
+		// NO KEY UPDATE SKIP LOCKED, so it waits for no row lock, and its lock_timeout bounds only relation locks, of
+		// which this row takes none. A database that holds a first pass past the budget so leaves that beat with no
+		// wait, as the store should, and the row waits for later beats' renewals instead of failing.
+		const budgetMs = SHORT.heartbeatMs / 2;
+		// Each locked beat: when the row's lock was asked for right before its first pass left, when that pass left
+		// and was answered, and the lock bound its wait set. Each wait: when it left, when the last statement on its
+		// connection (its COMMIT or ROLLBACK) was answered, and the row's heartbeat read right after its answer.
+		type LockedBeat = { lockedAt: number; sentAt: number; answeredAt?: number; boundMs?: number };
+		type BeatWait = { sentAt: number; doneAt: number; at?: number };
+		const beats: LockedBeat[] = [];
+		const waits: BeatWait[] = [];
+		let reads: Promise<void> = Promise.resolve();
+		// When the fixture's lock of the row was asked for: lockingClient asks just before the statement it locks for
+		// leaves, so the next statement to leave takes it.
+		let lockAskedAt: number | undefined;
+		const timedDb: LeaseDb = {
+			...db,
+			async lockLeaseRow(sessionId, withinMs) {
+				const askedAt = performance.now();
+				const unlock = await db.lockLeaseRow(sessionId, withinMs);
+				lockAskedAt = askedAt;
+				return unlock;
+			},
+		};
+		const record = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
+			// The wait this connection carries: each later statement on it is part of that wait.
+			let carries: BeatWait | undefined;
+			return {
+				async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+					const sentAt = performance.now();
+					const lockedAt = lockAskedAt;
+					lockAskedAt = undefined;
+					let beat: LockedBeat | undefined;
+					if (state.armed && query.includes("FOR NO KEY UPDATE SKIP LOCKED")) {
+						beat = { lockedAt: lockedAt ?? sentAt, sentAt };
+						beats.push(beat);
+					}
+					const waitBound = /SET LOCAL lock_timeout = (\d+); UPDATE .*heartbeat_at <= /.exec(query)?.[1];
+					const opens = waitBound !== undefined;
+					if (opens) {
+						carries = { sentAt, doneAt: Number.POSITIVE_INFINITY };
+						waits.push(carries);
+						const owner = beats.findLast(one => one.answeredAt !== undefined && one.boundMs === undefined);
+						if (owner) owner.boundMs = Number(waitBound);
+					}
+					let answered = false;
+					try {
+						const answer = await connection.unsafe(query, values);
+						answered = true;
+						return answer;
+					} finally {
+						const answeredAt = performance.now();
+						if (beat) beat.answeredAt = answeredAt;
+						if (carries) carries.doneAt = answeredAt;
+						const wait = carries;
+						if (opens && answered && state.armed && wait) {
+							reads = reads.then(async () => {
+								wait.at = await heartbeatAt(db, ID);
+							});
+						}
+					}
+				},
+			};
+		};
+		const storage = await db.open({
+			wrap: client =>
+				lockingClient(
+					{
+						options: client.options,
+						unsafe: (query, values) => client.unsafe(query, values),
+						transaction: callback => client.transaction(callback),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, record),
+					},
+					timedDb,
+					ID,
+					state,
+				),
+			lease: SHORT,
+		});
 		const file = sessionFile(db, ID);
 		const release = await storage.acquireSessionClaim?.(ID, file);
 		await storage.writeText(file, transcript(ID, "one"));
 		await storage.drain();
 		const before = await heartbeatAt(db, ID);
+		// The waits that renewed the row: each one's heartbeat, read after its answer, later than the last renewal.
+		const renewals = (): number => {
+			let last = before ?? 0;
+			let count = 0;
+			for (const wait of waits) {
+				if (wait.at !== undefined && wait.at > last) {
+					count++;
+					last = wait.at;
+				}
+			}
+			return count;
+		};
 		const control = schedulingControl(db, SHORT.heartbeatMs);
 		state.armed = true;
-		await until(() => state.fired >= 4, EVENT_WAIT_MS, { what: "four locked beats" });
+		// Three renewals by the beats' waits (EVENT_WAIT_MS at most).
+		const renewedThrice = await until(() => renewals() >= 3, EVENT_WAIT_MS, { what: "three renewals" }).then(
+			() => true,
+			() => false,
+		);
 		const after = await heartbeatAt(db, ID);
 		const ageMs = (await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY;
 		state.armed = false;
+		await reads;
 		const lagMs = await control.stop();
-		console.log(JSON.stringify({ row: "locked beats", lagMs }));
+		// The beats judged: each one whose first pass was answered and that has its wait or a later beat, and that no
+		// earlier wait was still in flight for when its first pass left (the store waits for no row then). Each one's
+		// time as the store counted it (the budget less the bound its wait set, all of it when it sent none), less the
+		// row's own lock and the database's time for the first pass.
+		const judged = beats.flatMap((beat, index) =>
+			beat.answeredAt !== undefined &&
+			(beat.boundMs !== undefined || index < beats.length - 1) &&
+			!waits.some(wait => wait.sentAt < beat.sentAt && wait.doneAt >= beat.sentAt)
+				? [
+						{
+							storeMs: budgetMs - (beat.boundMs ?? 0) - (beat.answeredAt - beat.lockedAt),
+							boundMs: beat.boundMs,
+							lockMs: beat.sentAt - beat.lockedAt,
+							passMs: beat.answeredAt - beat.sentAt,
+						},
+					]
+				: [],
+		);
+		const storeMs = Math.max(...judged.map(beat => beat.storeMs));
+		const round = (ms: number): number => Math.round(ms * 10) / 10;
+		console.log(
+			JSON.stringify({
+				row: "skipped row",
+				lagMs,
+				storeMs: round(storeMs),
+				renewals: renewals(),
+				excused: beats.length - judged.length,
+				beats: judged.map(beat => [
+					round(beat.storeMs),
+					beat.boundMs ?? null,
+					round(beat.lockMs),
+					round(beat.passMs),
+				]),
+			}),
+		);
 		expect({
 			beats: state.fired >= 4,
-			renewed: (after ?? 0) > (before ?? 0),
+			judged: judged.length >= 3,
+			renewed: renewedThrice && (after ?? 0) > (before ?? 0),
+			// The bound the row's lock leaves the store, widened by the lag the same run measured (schedulingControl).
+			waitInTime: storeMs < budgetMs - state.ms + lagMs,
 			// The expiry, widened by the lag the same run measured (schedulingControl).
 			insideExpiry: ageMs < SHORT.expiryMs + lagMs,
 			lost: storage.sessionClaimLost?.(ID),
-		}).toEqual({ beats: true, renewed: true, insideExpiry: true, lost: false });
+		}).toEqual({ beats: true, judged: true, renewed: true, waitInTime: true, insideExpiry: true, lost: false });
 		release?.();
 		await storage.drain();
 	}, 60_000);
