@@ -1954,7 +1954,7 @@ mod read {
 				self.current = None;
 				if let Some((name, opened)) = self.files.next() {
 					self.pos.enter(name);
-					let (read, beside) = opened.map_err(|too_long| self.over(too_long))?;
+					let (read, beside) = opened.map_err(|too_long| self.pos.too_long(too_long))?;
 					// An operand is loaded within the room the input held
 					// before it leaves, not within the whole limit.
 					crate::held::keep_within(
