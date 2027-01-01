@@ -176,7 +176,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 						z.chld_own = z.chld_jobs.pop_front();
 					}
 				}
-				let again = bash && sig != crate::bash::signal::Signal::Chld;
+				let again = false;
 				let started = start_trap_in(k, vp, cx, TrapKey::Signal(sig), again);
 				// The mark is the trap run's (it took it if it started).
 				if sig == crate::bash::signal::Signal::Int {
