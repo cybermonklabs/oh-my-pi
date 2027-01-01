@@ -23,12 +23,21 @@ import type {
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { type LeaseDb, openLeaseDb, rejection, reserveWrapped, transcript, until } from "./sql-session-lease-fixture";
+import {
+	cliDatabase,
+	DB_NOW,
+	type LeaseDb,
+	openLeaseDb,
+	rejection,
+	reserveWrapped,
+	transcript,
+	until,
+} from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "01a2a555-9191-7000-8000-000000000001";
 const OTHER_ID = "01a2a555-9191-7000-8000-000000000002";
-/** A lease id no string literal may hold, so the beat binds its values instead. */
+/** A lease id no plain string literal may hold, so the beat writes it as its UTF-8 bytes in hex. */
 const QUOTED_ID = "01a2a555-9191-7000-8000-00000000'0003";
 /**
  * Short timings: a beat every 500 ms, and a write opening whose
@@ -826,19 +835,48 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			const unlocks: Array<() => Promise<void>> = [];
 			for (const id of heldIds) unlocks.push(await db.lockLeaseRow(id));
 			let oldestFreeAge = 0;
+			// The polls double as this row's lag probe, at a 30 ms grain where the control probes once an interval: how
+			// late each 30 ms sleep woke (this process's stalls), and how long each poll took. Under load (several test
+			// runs at once) this process has stalled for up to a second, and the beat's first pass has taken over a
+			// second to answer, between two of the control's ticks, which then read 1 ms. A first pass still in flight
+			// at the next tick also makes the beat skip that tick, so the free row ages past the expiry for no fault of
+			// the store's. Each poll takes a transaction id (`txid_current()`), as the beat's writes do, but its time is
+			// no measure of the first pass's: a delay that only the first pass meets is not covered.
+			let sleepLateMs = 0;
+			let pollMs = 0;
 			const control = schedulingControl(db, paced.heartbeatMs);
 			try {
 				const deadline = performance.now() + paced.expiryMs * 4;
 				while (performance.now() < deadline) {
-					oldestFreeAge = Math.max(oldestFreeAge, (await db.leases(freeId))[0]?.ageMs ?? 0);
+					const sentAt = performance.now();
+					const [row] = await db.sql(
+						`SELECT pg_catalog.txid_current() AS xid, (SELECT ${DB_NOW.postgres} - heartbeat_at ` +
+							`FROM ${db.leaseTable} WHERE session_id = @1) AS age`,
+						[freeId],
+					);
+					const answeredAt = performance.now();
+					pollMs = Math.max(pollMs, answeredAt - sentAt);
+					oldestFreeAge = Math.max(oldestFreeAge, Number(row?.age ?? 0));
 					await Bun.sleep(30);
+					sleepLateMs = Math.max(sleepLateMs, performance.now() - answeredAt - 30);
 				}
 			} finally {
 				for (const unlock of unlocks) await unlock();
 			}
-			const lagMs = await control.stop();
-			console.log(JSON.stringify({ row: "finding 1", lagMs }));
-			// The expiry, widened by the lag the same run measured (schedulingControl).
+			const controlMs = await control.stop();
+			const lagMs = Math.max(controlMs, Math.ceil(sleepLateMs + pollMs));
+			console.log(
+				JSON.stringify({
+					row: "finding 1",
+					lagMs,
+					controlMs,
+					sleepLateMs: Math.round(sleepLateMs),
+					pollMs: Math.round(pollMs),
+					oldestFreeAge,
+				}),
+			);
+			// The expiry, widened by the lag the same run measured: the control's (schedulingControl) or the polls',
+			// whichever is longer.
 			expect({
 				neverExpired: oldestFreeAge < paced.expiryMs + lagMs,
 				lost: storage.sessionClaimLost?.(freeId),
@@ -1148,8 +1186,8 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 	}, 60_000);
 });
 
-describe.skipIf(!URL_ENV)("a lease id no statement may hold as a literal", () => {
-	it("is refreshed through the bound values, beside a canonical one, and sets no bound of its own", async () => {
+describe.skipIf(!URL_ENV)("a lease id no plain literal may hold", () => {
+	it("is refreshed beside a canonical one in the beat's one message, and sets no bound of its own", async () => {
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
 		const state = stalls(HEARTBEAT_SQL, STALL_MS);
 		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: SHORT });
@@ -1181,4 +1219,105 @@ describe.skipIf(!URL_ENV)("a lease id no statement may hold as a literal", () =>
 		releaseQuoted?.();
 		await storage.drain();
 	}, 60_000);
+
+	it("is refreshed in one message, so a thread late after the update's answer leaves the server nothing to end", async () => {
+		// The write opening's idle-in-transaction cap is 200 ms at these timings (`postgresWriteIdleCapMs`), and the
+		// thread gets no CPU for 900 ms after each heartbeat update answers. A beat that bound this id's values in
+		// statements of their own sent its read after that, and the server ended its transaction (SQLSTATE 25P03)
+		// on its first try and on its one try again, so the row was not renewed. One message leaves no such moment.
+		const capped = { expiryMs: 8200, heartbeatMs: 4000 };
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const state = stalls(HEARTBEAT_SQL, 900);
+		const storage = await db.open({ wrap: client => stallingClient(client, state), lease: capped });
+		const quoted = path.join(db.dir.path(), "sessions", "quoted-capped.jsonl");
+		const release = await storage.acquireSessionClaim?.(QUOTED_ID, quoted);
+		try {
+			await storage.writeText(quoted, transcript(QUOTED_ID, "quoted"));
+			await storage.drain();
+			state.armed = true;
+			await until(() => state.fired >= 2, capped.heartbeatMs * 4, { what: "two late beats" });
+			state.armed = false;
+			const ageMs = (await db.leases(QUOTED_ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY;
+			expect({
+				idleEnds: state.idleEnds,
+				renewed: ageMs < capped.heartbeatMs,
+				lost: storage.sessionClaimLost?.(QUOTED_ID),
+			}).toEqual({ idleEnds: 0, renewed: true, lost: false });
+		} finally {
+			state.armed = false;
+			release?.();
+			await storage.drain();
+		}
+	}, 60_000);
+});
+
+/**
+ * The idle bound each class of the store's PostgreSQL transactions gets from the server's default, at the default
+ * lease timings. The deployed server's default was read on 2026-12-29: `idle_in_transaction_session_timeout` is
+ * 300000 ms from its configuration file, with no database or role override, behind a pooler that refuses startup
+ * options. A write's opening sets the least of that default and its lease-based cap (expiry less two intervals,
+ * 10 s here); a beat sends its whole transaction in one message, `COMMIT` included, so no bound can end it idle.
+ */
+describe.skipIf(!URL_ENV)("the idle bound each class of transaction gets from the server's default", () => {
+	const WRITE_BEGIN = /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE/;
+	for (const { serverDefault, write } of [
+		{ serverDefault: "5min", write: "10s" },
+		{ serverDefault: "700ms", write: "700ms" },
+	]) {
+		it(`under a database default of ${serverDefault}: a write's opening gets ${write}, a beat has no idle moment`, async () => {
+			await using server = await cliDatabase("postgres", URL_ENV ?? "");
+			const name = new URL(server.dsn).pathname.slice(1);
+			if (!/^omp_cli_\w+$/.test(name)) throw new Error(`UNKNOWN: not the fixture's own database: ${name}`);
+			await server.sql.unsafe(`ALTER DATABASE ${name} SET idle_in_transaction_session_timeout = '${serverDefault}'`);
+			await using db = await openLeaseDb("postgres", server.dsn);
+			let armed = false;
+			/** `SHOW idle_in_transaction_session_timeout` right after each write's first round trip that left it open. */
+			const writes: string[] = [];
+			/** Each beat's first message. */
+			const beats: string[] = [];
+			const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+					const answer = await connection.unsafe(query, values);
+					if (armed && query.includes("SKIP LOCKED")) beats.push(query);
+					else if (armed && WRITE_BEGIN.test(query) && !query.trimEnd().endsWith("COMMIT")) {
+						const [shown] = (await connection.unsafe(
+							"SHOW idle_in_transaction_session_timeout",
+						)) as unknown as Array<Record<string, unknown>>;
+						writes.push(String(shown?.idle_in_transaction_session_timeout));
+					}
+					return answer;
+				},
+			});
+			const storage = await db.open({
+				wrap: base => ({
+					options: base.options,
+					unsafe: (query, values) => base.unsafe(query, values),
+					transaction: callback => base.transaction(callback),
+					end: () => base.end?.() ?? Promise.resolve(),
+					...reserveWrapped(base, wrap),
+				}),
+			});
+			const file = sessionFile(db, ID);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			try {
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				armed = true;
+				await storage.writeText(file, transcript(ID, "after"));
+				await storage.drain();
+				await until(() => beats.length > 0, 25_000, { what: "a beat at the default timings" });
+				armed = false;
+				console.log(JSON.stringify({ case: "idle bounds", serverDefault, writes, beats: beats.length }));
+				expect({
+					writesSeen: writes.length > 0,
+					writes: [...new Set(writes)],
+					beatInOneMessage: beats.every(query => WRITE_BEGIN.test(query) && query.trimEnd().endsWith("COMMIT")),
+				}).toEqual({ writesSeen: true, writes: [write], beatInOneMessage: true });
+			} finally {
+				armed = false;
+				release?.();
+				await storage.drain();
+			}
+		}, 60_000);
+	}
 });
