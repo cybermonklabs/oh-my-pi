@@ -94,7 +94,6 @@ pub struct ProcessOptions {
 /// shell does not inherit it. A build without the feature (the product
 /// obash) neither reads it nor takes it out: there it is a variable like any
 /// other.
-#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub const INPUT_LIMIT_ENV: &str = "PI_SHELL_INPUT_LIMIT";
 
@@ -102,7 +101,6 @@ pub const INPUT_LIMIT_ENV: &str = "PI_SHELL_INPUT_LIMIT";
 /// runs, in place of [`EngineConfig::input_limit`]'s default (0 keeps it).
 /// A row that passes the limit then moves a few hundred KiB, not hundreds
 /// of MiB. It mirrors `session::TEST_INPUT_LIMIT` (`cfg(test)`) for obash.
-#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub static TEST_INPUT_LIMIT: std::sync::atomic::AtomicUsize =
 	std::sync::atomic::AtomicUsize::new(0);
@@ -111,7 +109,6 @@ pub static TEST_INPUT_LIMIT: std::sync::atomic::AtomicUsize =
 /// [`EngineConfig::input_limit`]'s default, or with `test-support`
 /// [`TEST_INPUT_LIMIT`] when a test set it.
 fn input_limit() -> usize {
-	#[cfg(feature = "test-support")]
 	if let limit @ 1.. = TEST_INPUT_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
 		return limit;
 	}
