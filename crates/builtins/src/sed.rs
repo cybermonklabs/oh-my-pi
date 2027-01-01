@@ -9276,7 +9276,7 @@ fn transliterate(
 	}
 	let mut result = Vec::new();
 	let fits = |result: &mut Vec<u8>, pattern: &IOChunk, context: &ProcessingContext| {
-		let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+		let room = usize::MAX;
 		grow_within(result, len, room)
 	};
 	if !fits(&mut result, pattern, context)
