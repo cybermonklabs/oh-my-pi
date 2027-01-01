@@ -58,32 +58,68 @@ fn v_tests_array_elements() {
 	assert_eq!(out, "0\n");
 }
 
-/// `[[ ]]` primaries whose arithmetic operand reads `$commands`, with
-/// what zsh 5.9 prints, run after `PATH=/bin1:/bin2`. With an empty
-/// command table the read fills it first and waits for a listing of each
-/// `$PATH` directory; `: ${#commands}` fills the table before.
-const PARKS: [(&str, &str, &str); 3] = [
-	("top", "[[ 0 -eq commands[nosuch] ]] && echo yes; echo end", "yes\nend\n"),
+/// What a `[[ ]]` primary reports for the unsupported form, on line 2 of
+/// the script.
+const UNSUPPORTED: &str = "zsh:2: a command substitution in a `[[ ]]` operand's arithmetic or \
+                           subscript: not supported by this engine yet\n";
+
+/// A row of [`WAITS`]: its name, its code, the status, output and error
+/// output the run ends with, and the runs of its command substitution.
+type Wait = (&'static str, &'static str, (i32, &'static str, &'static str), usize);
+
+/// `[[ ]]` primaries whose operand waits, run after `PATH=/bin1:/bin2`,
+/// with the status, output and error output and the runs of their command
+/// substitution. A read of `$commands` with an empty command table fills
+/// the table first and waits for a listing of each `$PATH` directory
+/// (`: ${#commands}` fills the table before): the result is zsh 5.9's. A
+/// command substitution in the text that an operand's value gives the
+/// primary (arithmetic, a subscript) is reported and ends the line without
+/// running; zsh 5.9 runs it once.
+const WAITS: [Wait; 6] = [
+	("top", "[[ 0 -eq commands[nosuch] ]] && echo yes; echo end", (0, "yes\nend\n", ""), 0),
 	(
 		"func",
 		"f() { [[ 0 -eq commands[nosuch] ]] && echo yes; echo end }; f; echo after",
-		"yes\nend\nafter\n",
+		(0, "yes\nend\nafter\n", ""),
+		0,
 	),
 	(
 		"sub",
 		"[[ commands[nosuch] -lt 1 && $(echo x >> /runs/sub; echo 2) -eq 2 ]] && echo both; echo end",
-		"both\nend\n",
+		(0, "both\nend\n", ""),
+		1,
+	),
+	(
+		"subst in arithmetic",
+		"a=(5 6); [[ 'a[$(echo x >> /runs/sub; echo 1)]' -eq 5 ]] && echo yes; echo end",
+		(1, "", UNSUPPORTED),
+		0,
+	),
+	(
+		"subst in subscript",
+		r#"k='$(echo x >> /runs/sub)'; typeset -A h; [[ -v "h[$k]" ]]; echo $?"#,
+		(1, "", UNSUPPORTED),
+		0,
+	),
+	(
+		"subst in a value",
+		"a=(5 6); x='a[$(echo x >> /runs/sub; echo 1)]'; [[ $x -eq 5 ]] && echo yes; echo end",
+		(1, "", UNSUPPORTED),
+		0,
 	),
 ];
 
-/// A `[[ ]]` primary whose arithmetic operand waits for the file system
-/// gives its result and the code goes on, with an empty command table
+/// A `[[ ]]` primary whose operand waits ends, with an empty command table
 /// and a filled one, every file-system answer at once and every answer
-/// pending first. Before, the empty table ended the shell with status 1
-/// and no message. The ops count across the steps, so a run that does
-/// not end fails after the same work on every machine.
+/// pending first: a wait for the file system gives zsh's result and the
+/// code goes on; a command substitution in the text an operand's value
+/// gives the primary is reported and does not run. Before, the wait for
+/// the file system with the empty table ended the shell with status 1 and
+/// no message, and after the first repair of that the substitution ran
+/// again and again. The ops count across the steps, so a run that does not
+/// end fails after the same work on every machine.
 #[test]
-fn an_operand_that_waits_for_the_file_system_ends_no_shell() {
+fn an_operand_that_waits_ends_no_shell() {
 	use crate::{
 		bash::{Budget, ModeId, Script, ShellInit},
 		testkit::{
@@ -119,7 +155,7 @@ fn an_operand_that_waits_for_the_file_system_ends_no_shell() {
 	let mut got = Vec::new();
 	let mut want = Vec::new();
 	for p_pending in [0.0, 1.0] {
-		for (row, code, out) in PARKS {
+		for (row, code, (status, out, err), runs) in WAITS {
 			for (table, pre) in [("empty", ""), ("filled", ": ${#commands}; ")] {
 				let fs = MemFs::with_latency(11, p_pending, 0);
 				for (path, mode) in [("/bin1/ls", 0o755), ("/bin2/tr", 0o755)] {
@@ -129,8 +165,13 @@ fn an_operand_that_waits_for_the_file_system_ends_no_shell() {
 				let ran = run(&fs, &format!("PATH=/bin1:/bin2\n{pre}{code}"));
 				let subs = fs.read("/runs/sub").map_or(0, |t| t.len() / 2);
 				got.push((p_pending, row, table, ran, subs));
-				let ran_once = usize::from(row == "sub");
-				want.push((p_pending, row, table, Some((0, out.to_owned(), String::new())), ran_once));
+				want.push((
+					p_pending,
+					row,
+					table,
+					Some((status, out.to_owned(), err.to_owned())),
+					runs,
+				));
 			}
 		}
 	}

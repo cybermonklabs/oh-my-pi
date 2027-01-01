@@ -850,27 +850,33 @@ fn eval_primary(
 				park(vp, sc);
 				return Flow::Block(key);
 			},
-			// An arithmetic operand's math function, autoload hook or
-			// file-system answer (a `$commands` read that fills the command
-			// table): it runs, or is asked for, as for a builtin, then the
-			// primary replays.
-			Err(Need::Sub(
-				stop @ (Stop::ZshSub { .. } | Stop::MathCall(_) | Stop::Probe(_) | Stop::Wait(_)),
-			)) => {
+			// An arithmetic operand's math function, file-system answer (a
+			// `$commands` read that fills the command table) or wait: it runs,
+			// or is asked for, as for a builtin, then the primary replays.
+			Err(Need::Sub(stop @ (Stop::MathCall(_) | Stop::Probe(_) | Stop::Wait(_)))) => {
 				if let Some(flow) =
 					crate::bash::vm::command::builtin_zsh_stop(k, vp, cx, sc, line, stop)
 				{
 					return flow;
 				}
 			},
-			// The operands are expanded: no command substitution is left.
-			// Should one be, it is reported, never a silent end of the shell.
-			Err(Need::Sub(_)) => {
+			// A command substitution in the text an operand's value gives the
+			// primary (arithmetic, a subscript), or a hook function call
+			// (`zsh_directory_name`), is not started: the operands' expansion,
+			// which runs first again on each replay, would take its output as
+			// its own. It is reported, never a silent end of the shell.
+			Err(Need::Sub(Stop::Sub { .. } | Stop::ZshSub { .. })) => {
 				report(k, cx, vp, line, chunks);
 				park(vp, sc);
-				let what = "a command substitution left in a `[[ ]]` primary".into();
+				let what =
+					"a command substitution in a `[[ ]]` operand's arithmetic or subscript".into();
 				k.diag(cx, vp, line, Diag::Unsupported { what });
 				return Flow::Discard(1);
+			},
+			Err(Need::Sub(stop)) => {
+				report(k, cx, vp, line, chunks);
+				park(vp, sc);
+				return exec::stop_flow(k, vp, cx, line, stop);
 			},
 		}
 	}

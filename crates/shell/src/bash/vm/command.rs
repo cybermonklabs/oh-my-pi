@@ -5015,12 +5015,13 @@ fn settle_builtin(
 	flow
 }
 
-/// A builtin's expansion (zsh code), or a zsh `[[ ]]` primary's arithmetic
-/// operand, needs a zsh command substitution, a math function's call, an
-/// expansion probe (`=cmd`, a `$commands` read that fills the command
-/// table) or a wait first: start it, or answer the probe and log it for the
-/// replay (`None`: it runs again). The scratch goes back to the frame on
-/// top. Out of line, off the bash builtin path.
+/// A builtin's expansion (zsh code) needs a zsh command substitution, a
+/// math function's call, an expansion probe (`=cmd`, a `$commands` read
+/// that fills the command table) or a wait first, or a zsh `[[ ]]`
+/// primary's arithmetic operand needs one of the last three: start it, or
+/// answer the probe and log it for the replay (`None`: it runs again). The
+/// scratch goes back to the frame on top. Out of line, off the bash builtin
+/// path.
 #[inline(never)]
 pub(super) fn builtin_zsh_stop(
 	k: &mut Kernel,
