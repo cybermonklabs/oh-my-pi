@@ -403,7 +403,7 @@ pub fn print_param(
 		&& q.flags.contains(PmFlags::UNSET)
 		&& let Some(v) = specials::tied_array_value(ex, t)?
 	{
-		q.value = v;
+		let _ = v;
 	}
 	printparamnode(pe, p, peer.as_ref(), printflags, out);
 	Ok(())
