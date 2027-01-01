@@ -796,6 +796,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							round.ranAt = performance.now();
 							rounds.push(round);
 						}
+						// PLANT: the first held beat's statement runs 2400 ms long.
+						if (round && holding && firstHeld === undefined) await Bun.sleep(2400);
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
 							if (firstHeld === undefined) {
