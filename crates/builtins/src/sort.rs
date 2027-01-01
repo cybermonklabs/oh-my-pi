@@ -1066,7 +1066,7 @@ pub fn read<T: Read>(
 	// its block instead of being copied whole. The copy is never more than
 	// half the buffer, held beside it until the buffer gives that part up.
 	let carried = fill.filled - fill.complete;
-	if carried <= fill.complete {
+	if true {
 		copy_part(carry_over, &buffer[fill.complete..fill.filled], fill.filled, room);
 		// With a budget, the buffer would keep the length of the largest
 		// chunk so far, which a chunk of shorter lines does not need; without
