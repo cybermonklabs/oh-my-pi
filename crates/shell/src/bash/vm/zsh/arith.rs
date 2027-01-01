@@ -109,11 +109,19 @@ struct ShellEnv<'x, 'e, 'c> {
 	/// unset). [`Self::finish`] puts them back when the evaluation parks
 	/// for an answer.
 	undo:     Vec<(BString, Option<PValue>)>,
+	/// This evaluation holds the warnings of its assignments
+	/// ([`Expander::held_warnings`]); `false` in an evaluation inside
+	/// another, whose warnings the outer one holds.
+	holds:    bool,
 }
 
 impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 	fn new(ex: &'x mut Expander<'e, 'c>) -> X<Self> {
 		let opts = math_options(ex)?;
+		let holds = ex.held_warnings.is_none();
+		if holds {
+			ex.held_warnings = Some(Vec::new());
+		}
 		Ok(Self {
 			ex,
 			opts,
@@ -121,6 +129,7 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 			held: None,
 			assigned: false,
 			undo: Vec::new(),
+			holds,
 		})
 	}
 
@@ -134,10 +143,13 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 	/// `$commands` read that fills the table) or a background job's pid,
 	/// what its assignments replaced is put back first, so the next pass
 	/// starts from the state this one started from and `n++` counts once.
-	/// Nothing runs between the passes that could see those values. A
+	/// A trap that runs while the expansion waits for such an answer sees
+	/// that state, the state before the expression, as in zsh. A
 	/// park that runs shell code (a user math function) puts nothing back:
 	/// that code must see the assignments, and [`Self::call_user`] refuses
-	/// such a call after an assignment.
+	/// such a call after an assignment. The warnings the assignments gave
+	/// are given as the evaluation ends, and dropped with the assignments
+	/// they were about when those are put back.
 	fn finish<T>(&mut self, r: X<T>) -> X<T> {
 		if r.is_ok() {
 			self.keep_last();
@@ -146,8 +158,17 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 			Some(e) => Err(e),
 			None => r,
 		};
+		let warnings = if self.holds {
+			self.ex.held_warnings.take()
+		} else {
+			None
+		};
 		if matches!(r, Err(Stop::Probe(_) | Stop::Wait(_))) {
 			self.put_back()?;
+		} else {
+			for d in warnings.into_iter().flatten() {
+				self.ex.k.diag(self.ex.cx, self.ex.vp, self.ex.line, d);
+			}
 		}
 		r
 	}

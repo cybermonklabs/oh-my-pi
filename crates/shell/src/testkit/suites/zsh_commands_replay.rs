@@ -257,3 +257,97 @@ fn a_commands_read_beside_a_parked_word_replays_in_order() {
 		"(p_pending, row, table, Some((stdout, stderr)) or None if not done, runs)"
 	);
 }
+
+/// Rows whose arithmetic parks after an assignment (the `$commands` read
+/// fills the empty command table), with what zsh 5.9 prints on stdout and
+/// stderr: a warning the assignment gives is printed once, in order with
+/// an error and with what a math function prints before it (`2>&1`), and
+/// a trap that comes while the fill waits, the window where the assignment
+/// is put back, sees the state before the expression, as in zsh. Only an
+/// empty table parks there; with a filled one the trap runs after the
+/// command. A math function called after an assignment is refused, so it
+/// cannot print between two warnings.
+const SEEN: [(&str, &str, &str, &str); 9] = [
+	(
+		"warnmath",
+		"setopt warncreateglobal; f() { (( nv = 1, y = commands[nosuch] )) }; f; echo nv=$nv",
+		"nv=1\n",
+		"f: numeric parameter nv created globally in function f\nf: numeric parameter y created \
+		 globally in function f\n",
+	),
+	(
+		"warncount",
+		"setopt warncreateglobal; f() { (( nv++, y = commands[nosuch] )) }; f; echo nv=$nv",
+		"nv=1\n",
+		"f: numeric parameter nv created globally in function f\nf: numeric parameter y created \
+		 globally in function f\n",
+	),
+	(
+		"warnerror",
+		"setopt warncreateglobal; f() { (( nv = 1, y = commands[nosuch], 1/0 )) }; f 2>&1; echo \
+		 nv=$nv y=$y",
+		"f: numeric parameter nv created globally in function f\nf: numeric parameter y created \
+		 globally in function f\nf: division by zero\nnv=1 y=0\n",
+		"",
+	),
+	(
+		"warnmathfunc",
+		"mp() { echo mp }; functions -M mp 0 0; setopt warncreateglobal; f() { (( mp(), nv = 1, y = \
+		 commands[nosuch] )) }; f 2>&1; echo nv=$nv",
+		"mp\nf: numeric parameter nv created globally in function f\nf: numeric parameter y created \
+		 globally in function f\nnv=1\n",
+		"",
+	),
+	(
+		"warnplain",
+		"setopt warncreateglobal; f() { (( nv = 1 )) }; f; echo nv=$nv",
+		"nv=1\n",
+		"f: numeric parameter nv created globally in function f\n",
+	),
+	(
+		"warnsub",
+		"setopt warncreateglobal; f() { (( nv = $(echo x >> /runs/warnsub; echo 1) )) }; f; echo \
+		 nv=$nv",
+		"nv=1\n",
+		"f: numeric parameter nv created globally in function f\n",
+	),
+	(
+		"warnredo",
+		"setopt warncreateglobal; f() { : ${nv::=1} $(echo x >> /runs/warnredo) }; f; echo nv=$nv",
+		"nv=1\n",
+		"f: scalar parameter nv created globally in function f\n",
+	),
+	(
+		"trapsub",
+		"trap 'echo trap n=$n' USR1; n=0; (( n++, y = commands[nosuch] + $(echo x >> /runs/trapsub; \
+		 kill -USR1 $$; echo 0) )); echo end n=$n",
+		"trap n=0\nend n=1\n",
+		"",
+	),
+	(
+		"trapjob",
+		"trap 'echo trap n=$n' USR1; { kill -USR1 $$ } & n=0; (( n++, y = commands[nosuch] + $(echo \
+		 x >> /runs/trapjob; echo 0) )); echo end n=$n; wait",
+		"trap n=0\nend n=1\n",
+		"",
+	),
+];
+
+/// Every row of [`SEEN`] ends, prints what zsh prints on both streams and
+/// runs its substitution once, with every file-system answer at once and
+/// with every answer pending first.
+#[test]
+fn what_a_parked_assignment_shows_is_shown_once() {
+	let mut got = Vec::new();
+	let mut want = Vec::new();
+	for p_pending in [0.0, 1.0] {
+		for (row, code, out, err) in SEEN {
+			let fs = world(p_pending);
+			let ran = run_bounded(&fs, &format!("PATH=/bin1:/bin2\n{code}"), false);
+			let subs = usize::from(code.contains("/runs/"));
+			got.push((p_pending, row, ran, runs(&fs, row)));
+			want.push((p_pending, row, Some((out.to_owned(), err.to_owned())), subs));
+		}
+	}
+	assert_eq!(got, want, "(p_pending, row, Some((stdout, stderr)) or None if not done, runs)");
+}

@@ -177,52 +177,56 @@ struct TildeAt {
 
 /// Expansion context of one op in one vproc.
 pub struct Expander<'e, 'c> {
-	pub k:           &'e mut Kernel,
-	pub cx:          &'e mut Cx<'c>,
-	pub vp:          &'e mut Vproc,
-	pub log:         &'e mut Vec<Atom>,
-	pub cursor:      usize,
+	pub k:             &'e mut Kernel,
+	pub cx:            &'e mut Cx<'c>,
+	pub vp:            &'e mut Vproc,
+	pub log:           &'e mut Vec<Atom>,
+	pub cursor:        usize,
 	/// Record atoms (the expansion may park).
-	pub record:      bool,
+	pub record:        bool,
 	/// Script line, for `$LINENO` and diagnostics.
-	pub line:        u32,
+	pub line:          u32,
 	/// Status of the last command substitution (`$?` of `x=$(…)`).
-	pub sub_status:  Option<i32>,
+	pub sub_status:    Option<i32>,
 	/// The command evaluating arithmetic here (`((` for `(( ))` and the
 	/// arith-`for` header): it prefixes non-fatal arithmetic warnings.
-	pub arith_cmd:   Option<&'static str>,
+	pub arith_cmd:     Option<&'static str>,
 	/// How many times a read of a missing element warns `name: bad array
 	/// subscript` ([`Self::var_value`]): bash's `@a` and `@A` look the
 	/// element up twice (`parameter_brace_transform`), every other
 	/// expansion once.
-	sub_looks:       u8,
+	sub_looks:         u8,
 	/// The operator of the parameter expansion being read, for the
 	/// lookups a read of a special variable makes ([`dynvars::Site`]).
-	dyn_op:          dynvars::Op,
-	ifs:             IfsCache,
+	dyn_op:            dynvars::Op,
+	ifs:               IfsCache,
 	/// `set -f` and `shopt extglob`, looked up once per expansion.
-	glob_opts:       Option<GlobOpts>,
+	glob_opts:         Option<GlobOpts>,
 	/// Spare field buffers (the previous command's words): a field takes
 	/// one, cleared, before it allocates, and an unused one goes back.
-	pub pool:        Vec<BString>,
+	pub pool:          Vec<BString>,
 	/// The word being expanded is the value of an associative array's
 	/// keyed element (bash expands it as a string of its own): a `bad
 	/// substitution` in it names only the value.
-	assoc_value:     bool,
+	assoc_value:       bool,
 	/// The `${…}` being expanded is in an assignment's value (bash's
 	/// `PF_ASSIGNRHS`): its unquoted `-`/`:-`/`+`/`:+` word is an assignment
 	/// value too, a tilde-prefix also after each `:` (`x=${v:-a:~u}` expands
 	/// `~u`, an ordinary word's `${v:-a:~u}` does not). Never in posix mode,
 	/// where that word lacks `W_TILDEEXP`.
-	assign_operand:  bool,
+	assign_operand:    bool,
 	/// The word being expanded is an assignment's value beyond what its kind
 	/// says (bash's `W_ASSIGNRHS`): a here-string, the word of a `${v:-w}`
 	/// in an assignment's value, or of an unquoted `${v:=w}`.
-	rhs_word:        bool,
+	rhs_word:          bool,
 	/// The word being expanded is an indexed array's compound element,
 	/// which bash does not expand as an assignment's value
 	/// (`a=([0]=${v:-a:~u})` keeps `~u`).
-	indexed_element: bool,
+	indexed_element:   bool,
+	/// zsh arithmetic running here holds the warnings its assignments give
+	/// (`WARN_CREATE_GLOBAL`) until the evaluation ends, and drops them
+	/// when it puts the assignments back to wait for an answer.
+	pub held_warnings: Option<Vec<Diag>>,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -316,6 +320,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			assign_operand: false,
 			rhs_word: false,
 			indexed_element: false,
+			held_warnings: None,
 		}
 	}
 

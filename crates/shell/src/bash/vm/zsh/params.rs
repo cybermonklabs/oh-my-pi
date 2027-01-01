@@ -2526,7 +2526,12 @@ fn check_warn_pm(
 	created: bool,
 	may_warn_nested: bool,
 ) -> X<()> {
-	if !may_warn_nested && !created {
+	// A pass that replays the expansion makes again an assignment the
+	// first pass made and warned about (`${name::=…}` assigns on every
+	// pass). Arithmetic holds its warnings instead
+	// ([`Expander::held_warnings`]): it drops them when it puts its assignments
+	// back, so the pass that keeps them gives them.
+	if (!may_warn_nested && !created) || (ex.held_warnings.is_none() && ex.cursor < ex.log.len()) {
 		return Ok(());
 	}
 	let created = if created && opt(ex, ZshOpt::Warncreateglobal)? {
@@ -2563,8 +2568,11 @@ fn check_warn_pm(
 	} else {
 		format!("{pmtype} parameter {name} set in enclosing scope in function {func}")
 	};
-	ex.k
-		.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg: msg.into() });
+	let d = Diag::Warning { msg: msg.into() };
+	match &mut ex.held_warnings {
+		Some(held) => held.push(d),
+		None => ex.k.diag(ex.cx, ex.vp, ex.line, d),
+	}
 	Ok(())
 }
 
