@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -36,6 +37,30 @@ function snapshot(dir: string): string[] | "absent" {
 		});
 }
 
+/** The environment of a child whose HOME, `home`, stands in for the developer's, with its temp dir `tmp`. */
+function developerEnv(
+	home: string,
+	tmp: string,
+	extra: Record<string, string> = {},
+): Record<string, string | undefined> {
+	return {
+		...process.env,
+		HOME: home,
+		USERPROFILE: home,
+		TMPDIR: tmp,
+		TMP: tmp,
+		TEMP: tmp,
+		XDG_DATA_HOME: undefined,
+		PI_CONFIG_DIR: undefined,
+		PI_CODING_AGENT_DIR: undefined,
+		OMP_CODING_AGENT_DIR: undefined,
+		OMP_PROFILE: undefined,
+		PI_PROFILE: undefined,
+		PI_TEST_RUNTIME: undefined,
+		...extra,
+	};
+}
+
 interface ChildResult {
 	onRealAgentDir: boolean;
 	historyDbPath: string;
@@ -71,7 +96,7 @@ test.each([
 			path.join(root, "default-open.test.ts"),
 			`import { test } from "bun:test";
 import { HistoryStorage } from ${JSON.stringify(storageUrl)};
-import { getHistoryDbPath, isTestOnRealAgentDir } from ${JSON.stringify(utilsUrl)};
+import { getHistoryDbPath, isTestRunnerOnRealAgentDir } from ${JSON.stringify(utilsUrl)};
 
 const prompts = (storage: HistoryStorage) => storage.getRecent(10).map(entry => entry.prompt);
 
@@ -85,28 +110,14 @@ test("opens the input history", async () => {
 	HistoryStorage.close();
 	const named = prompts(HistoryStorage.open(${JSON.stringify(namedDbPath)}));
 	HistoryStorage.close();
-	const result = { onRealAgentDir: isTestOnRealAgentDir(), historyDbPath: getHistoryDbPath(), seen, kept, named };
+	const result = { onRealAgentDir: isTestRunnerOnRealAgentDir(), historyDbPath: getHistoryDbPath(), seen, kept, named };
 	console.log("RESULT " + JSON.stringify(result));
 });
 `,
 		);
 		const run = await $`${process.execPath} test ./default-open.test.ts`
 			.cwd(root)
-			.env({
-				...process.env,
-				HOME: home,
-				USERPROFILE: home,
-				TMPDIR: tmp,
-				TMP: tmp,
-				TEMP: tmp,
-				XDG_DATA_HOME: undefined,
-				PI_CONFIG_DIR: undefined,
-				PI_CODING_AGENT_DIR: undefined,
-				OMP_CODING_AGENT_DIR: undefined,
-				OMP_PROFILE: undefined,
-				PI_PROFILE: undefined,
-				PI_TEST_RUNTIME: undefined,
-			})
+			.env(developerEnv(home, tmp))
 			.quiet()
 			.nothrow();
 		const output = run.stdout.toString() + run.stderr.toString();
@@ -125,3 +136,68 @@ test("opens the input history", async () => {
 	},
 	30_000,
 );
+
+// A test that chose an agent dir of its own keeps its input history in a file there, as before.
+test("keeps the input history in a file of the agent dir a test chose", async () => {
+	const home = path.join(root, "home");
+	const tmp = path.join(root, "tmp");
+	const chosen = path.join(root, "agent");
+	fs.mkdirSync(tmp, { recursive: true });
+	fs.writeFileSync(
+		path.join(root, "chosen-dir.test.ts"),
+		`import { test } from "bun:test";
+import { HistoryStorage } from ${JSON.stringify(storageUrl)};
+import { isTestRunnerOnRealAgentDir, setAgentDir } from ${JSON.stringify(utilsUrl)};
+
+test("opens the input history", async () => {
+	setAgentDir(${JSON.stringify(chosen)});
+	await HistoryStorage.open().add("a prompt in a chosen agent dir", "/project", "session");
+	HistoryStorage.close();
+	console.log("RESULT " + JSON.stringify({ onRealAgentDir: isTestRunnerOnRealAgentDir() }));
+});
+`,
+	);
+	const run = await $`${process.execPath} test ./chosen-dir.test.ts`
+		.cwd(root)
+		.env(developerEnv(home, tmp))
+		.quiet()
+		.nothrow();
+	const output = run.stdout.toString() + run.stderr.toString();
+	const line = output.split("\n").find(entry => entry.startsWith("RESULT "));
+	if (run.exitCode !== 0 || !line) throw new Error(output);
+
+	expect(JSON.parse(line.slice("RESULT ".length))).toEqual({ onRealAgentDir: false });
+	using db = new Database(path.join(chosen, "history.db"), { readonly: true });
+	expect(db.query("SELECT prompt FROM history").all()).toEqual([{ prompt: "a prompt in a chosen agent dir" }]);
+	expect(snapshot(path.join(home, ".omp", "agent"))).toBe("absent");
+}, 30_000);
+
+// A program a person runs is not a test, whatever its environment says. `PI_TEST_RUNTIME=1` marks
+// a child a test spawns; alone, it must not keep the person's prompts out of their input history.
+test("saves the input history of a program outside the test runner that has PI_TEST_RUNTIME=1", async () => {
+	const home = path.join(root, "home");
+	const tmp = path.join(root, "tmp");
+	const historyDbPath = path.join(home, ".omp", "agent", "history.db");
+	fs.mkdirSync(tmp, { recursive: true });
+	const script = `import { HistoryStorage } from ${JSON.stringify(storageUrl)};
+import { getHistoryDbPath, isTestOnRealAgentDir } from ${JSON.stringify(utilsUrl)};
+await HistoryStorage.open().add("a prompt a person typed", "/project", "session");
+HistoryStorage.close();
+console.log("RESULT " + JSON.stringify({ marked: isTestOnRealAgentDir(), historyDbPath: getHistoryDbPath() }));
+`;
+	const run = await $`${process.execPath} -e ${script}`
+		.cwd(root)
+		.env(developerEnv(home, tmp, { PI_TEST_RUNTIME: "1" }))
+		.quiet()
+		.nothrow();
+	const output = run.stdout.toString() + run.stderr.toString();
+	const line = output.split("\n").find(entry => entry.startsWith("RESULT "));
+	if (run.exitCode !== 0 || !line) throw new Error(output);
+	const result: { marked: boolean; historyDbPath: string } = JSON.parse(line.slice("RESULT ".length));
+
+	// The variable alone marks the program as a test's child, and its store is the file checked here.
+	expect(result.marked).toBe(true);
+	expect(result.historyDbPath).toBe(historyDbPath);
+	using db = new Database(historyDbPath, { readonly: true });
+	expect(db.query("SELECT prompt FROM history").all()).toEqual([{ prompt: "a prompt a person typed" }]);
+}, 30_000);
