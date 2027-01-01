@@ -3788,13 +3788,16 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Esc on a turn whose model has not answered yet — no text, reasoning, or tool call:
-	 * withdraw it like a cancelled submission so its prompt returns to the editor. False once
-	 * any output exists, or when no user prompt started the turn (plan approval, a continue
-	 * shortcut), leaving the press to stop the turn the ordinary way.
+	 * withdraw it like a cancelled submission so its prompt returns to the editor, when nothing
+	 * else goes on in the session (see `SelectorController.restoreUnstartedTurn`). False once any
+	 * output exists, when no user prompt started the turn (plan approval, a continue shortcut), or
+	 * when the session holds other work (`AgentSession.hasWorkBesideTurn`), leaving the press to stop
+	 * the turn the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean {
 		if (this.focusedAgentId || this.collabGuest) return false;
 		if (!this.session.isStreaming || !this.#awaitingFirstOutput()) return false;
+		if (this.session.hasWorkBesideTurn()) return false;
 		beforeAbort?.();
 		void this.#selectorController.restoreUnstartedTurn();
 		return true;

@@ -1369,7 +1369,9 @@ export class InputController {
 				// A turn the model has not answered yet — not even its first reasoning token — is
 				// withdrawn rather than left as an empty reply: its prompt returns to the editor,
 				// as a cancelled submission would. Queued input comes back ahead of the abort, so
-				// the rewind's queue clear cannot drop it.
+				// the rewind's queue clear cannot drop it. While anything else goes on (a message
+				// an extension or another agent sent, an aside, a background job or its result),
+				// Esc stops the turn the ordinary way below.
 				if (this.ctx.restoreUnstartedTurn(() => this.#withdrawQueuedMessages({ forInterrupt: true }))) return;
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			});

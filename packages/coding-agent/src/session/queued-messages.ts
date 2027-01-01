@@ -102,6 +102,11 @@ export function isRestorableQueuedMessage(message: AgentMessage): boolean {
 	return isUserAuthoredQueuedMessage(message) && queuedInputTag(message) === undefined;
 }
 
+/** Whether an interrupt records a queued message in the transcript instead of handing it back to the editor. */
+export function isRecordedOnInterrupt(message: AgentMessage): boolean {
+	return message.role !== "developer" && isDisplayableQueuedMessage(message) && !isRestorableQueuedMessage(message);
+}
+
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
 const MAGIC_KEYWORD_NOTICE_TYPES: ReadonlySet<string> = new Set(MAGIC_KEYWORDS.map(keyword => `${keyword.id}-notice`));
 
