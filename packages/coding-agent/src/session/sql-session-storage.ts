@@ -3625,7 +3625,9 @@ function buildLeaseQueries(
 	// a row this store's own write holds `FOR KEY SHARE` is no such row: the beat renews it. The holder is checked
 	// again on the locked row, as the sweep checks its age again there.
 	const heartbeatSkippingUpdate = (ids: string, token: string): string =>
-		`UPDATE ${leases} SET heartbeat_at = ${now} WHERE session_id IN (SELECT session_id FROM ${leases} ` +
+		// MUTANT (scratch, not for push): the first pass writes each row's heartbeat back unchanged, and still
+		// answers every row it took, so the store counts them renewed.
+		`UPDATE ${leases} SET heartbeat_at = heartbeat_at WHERE session_id IN (SELECT session_id FROM ${leases} ` +
 		`WHERE holder = ${token} AND session_id IN (${ids}) FOR NO KEY UPDATE SKIP LOCKED) ` +
 		`AND holder = ${token} RETURNING session_id`;
 	// The rows the skip left behind that can no longer afford to wait for another beat: a row of this holder whose
