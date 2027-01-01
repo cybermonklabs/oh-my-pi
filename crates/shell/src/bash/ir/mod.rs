@@ -36,7 +36,7 @@
 //! | `BrOk` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` = 0; emits `Branch` |
 //! | `BrFail` | target | [`Construct`](crate::bash::event::Construct) | jump when `$?` ≠ 0; emits `Branch` |
 //! | `Not` | – | – | `$?` = (`$?` = 0 ? 1 : 0) |
-//! | `SetStatus` | status | – | `$?` = a |
+//! | `SetStatus` | status | [`Op::EMPTY_BODY`] or 0 | `$?` = a |
 //! | `Enter` | – | – | compound command starts: `CmdStart` |
 //! | `Leave` | – | – | compound command ends: `CmdEnd` |
 //! | `LoopEnter` | exit pc | continue pc | push a `while`/`until`/arith-`for` loop record |
@@ -97,7 +97,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 32;
 
 /// Opcodes.
 #[derive(
@@ -215,6 +215,9 @@ impl Op {
 	/// Flag on a background `Spawn`: zsh `&!`/`&|`, the job is disowned at
 	/// once (not in the job table).
 	pub const DISOWN: u8 = 1 << 7;
+	/// `SetStatus` operand `b` in a zsh unit: the empty body of a branch of
+	/// the `if` that is `node` ([`ExitItem`]).
+	pub const EMPTY_BODY: u32 = 1;
 	/// `Nop` operand `b` in a zsh unit: the end of a list (the DEBUG trap
 	/// point after it).
 	pub const LIST_END: u32 = 2;
@@ -310,6 +313,58 @@ pub struct Unit {
 	/// which the run decides.
 	#[serde(default)]
 	pub tails:               Vec<u32>,
+	/// zsh: the items of the lists that the list of a shell's own code passes
+	/// `exiting` into, and the pipelines it runs with `last1`, sorted by
+	/// [`ExitItem::item`] (`lower::zsh_exits`).
+	#[serde(default)]
+	pub exits:               Vec<ExitItem>,
+}
+
+/// An item of a zsh list run with `exiting` (`execlist`).
+///
+/// It is in the body of a compound command that ends a list run so, and
+/// that gets zsh's `last1` (a `{ }`, a branch of an `if`, a `case` arm
+/// ended with `;;`, a `try`'s always-list, a `for` body on the loop's last
+/// word). The lists run so first are a `-c` string's, a command or process
+/// substitution's text, a `( … )` body, a pipeline stage and a background
+/// job's and-or list. As such a list ends, zsh runs the shell's EXIT trap
+/// with the `lineno` the list began with: the compound command's line. An
+/// `if` with an empty branch is an item of its own (`item` = `compound`),
+/// taken where such a branch runs ([`Op::EMPTY_BODY`]). So is a pipeline of
+/// more than one stage that such a chain reaches (`item` = `compound` = the
+/// pipeline): zsh runs it with `last1` (`execpline`), and under sh
+/// emulation its last stage then in the shell, not in a fork
+/// (`execcmd_exec`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitItem {
+	/// The item's and-or list: the `node` of its list markers.
+	pub item:     u32,
+	/// The compound command whose body holds the item.
+	pub compound: u32,
+	/// Where the chain of such bodies starts.
+	pub from:     ExitFrom,
+}
+
+/// The first list of an [`ExitItem`]'s chain, run with `exiting`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExitFrom {
+	/// The unit's own list: a `-c` string's, or a command or process
+	/// substitution's text.
+	Own,
+	/// A `( … )` body.
+	Subshell,
+	/// A pipeline stage before the last, or a background job's and-or list,
+	/// in the process forked for it.
+	Fork,
+	/// The last stage of a pipeline of more than one stage, in the process
+	/// zsh forks for it under sh emulation when the pipeline runs without
+	/// `last1` (`execcmd_exec`: `last1 == 2 && input`); `last1` is 1 in
+	/// that process.
+	Last,
+	/// Both [`Self::Own`] and [`Self::Last`]: the last stage of a pipeline
+	/// that ends the unit's own list runs in the shell when that list runs
+	/// with `exiting`, else (under sh emulation) in a fork.
+	OwnLast,
 }
 
 impl Unit {
@@ -385,6 +440,7 @@ impl Unit {
 			conds: Vec::new(),
 			funcs: Vec::new(),
 			tails: Vec::new(),
+			exits: Vec::new(),
 		}
 	}
 
