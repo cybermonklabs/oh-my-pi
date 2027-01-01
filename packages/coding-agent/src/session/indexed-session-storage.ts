@@ -4540,7 +4540,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#settledPath(path: string): Promise<void> {
 		// A line queued after this goes in a batch of its own, as for {@link #awaitPath}.
 		this.#gathering.delete(path);
-		return this.#pathTails.get(path) ?? RESOLVED;
+		return this.#pathPending.get(path) ?? RESOLVED;
 	}
 
 	/**
