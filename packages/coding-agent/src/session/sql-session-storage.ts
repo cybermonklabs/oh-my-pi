@@ -88,7 +88,11 @@ export interface SqlSessionStorageTransaction {
  * On MySQL the store runs on it a chunked read's snapshot transaction, which
  * it opens and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
  * `START TRANSACTION`, the statements that read the title and the bytes, then
- * `COMMIT`; the check at the read's end runs after that, on the client.
+ * `COMMIT`; the check at the read's end runs after that, on the client. A
+ * store that claims sessions runs on one, the same way, a write whose lease
+ * check covers a session it holds no claim on: the level, `START
+ * TRANSACTION`, the write's statements, then `COMMIT`, or `ROLLBACK` after an
+ * error.
  * So a wrapper's `reserve()` must hand back one real server connection that
  * sends each message of the store to that connection, and nothing else:
  * `SET LOCAL`, the transaction, its level, its snapshot and its locks hold
@@ -103,14 +107,17 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
 
 /**
  * Bun.SQL-compatible client. MySQL writes run in `transaction()` so a session
- * row and its parts change together; on SQLite the store issues
+ * row and its parts change together (a claiming store's write that checks
+ * another store's lease runs on `reserve()` instead, see `reserve`); on SQLite
+ * the store issues
  * `BEGIN IMMEDIATE` / `COMMIT` through `unsafe()` itself and runs one call at a
  * time per client, because Bun's SQLite adapter has a single connection.
  * On PostgreSQL the store sends nothing through the client's own `unsafe()`
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
  * a PostgreSQL client must provide `reserve()`. On MySQL the store calls it
- * only for a chunked read's snapshot (see `reserve`); SQLite never calls it.
+ * only for a chunked read's snapshot and for a claiming store's write that
+ * checks another store's lease (see `reserve`); SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
@@ -119,9 +126,12 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 * {@link SqlSessionStorageReservedConnection}); `Bun.SQL` provides it. On
 	 * PostgreSQL the store runs every transaction on one. On MySQL a chunked
 	 * read from inside the title slot runs its snapshot transaction on one, at
-	 * REPEATABLE READ whatever the server's default level is; without
-	 * `reserve()` that transaction runs in `transaction()`, at the server's
-	 * default level. SQLite never calls it.
+	 * REPEATABLE READ whatever the server's default level is, and so does a
+	 * claiming store's write whose lease check covers a session it holds no
+	 * claim on, so that check's lock of a missing lease row's gap holds until
+	 * the write ends; without `reserve()` each of those transactions runs in
+	 * `transaction()`, at the server's default level, and at READ COMMITTED
+	 * that check locks no gap. SQLite never calls it.
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
@@ -2158,10 +2168,13 @@ function run(
 
 /**
  * The level of a MySQL chunked read's snapshot transaction (see
- * `SqlSessionStorageBackend.#inReadSnapshot`), sent on its reserved connection
- * right before `START TRANSACTION`. Without `SESSION` or `GLOBAL` it applies
- * to the next transaction on that connection alone; MySQL and MariaDB refuse
- * it inside a transaction, so no transaction `transaction()` opens can set it.
+ * `SqlSessionStorageBackend.#inReadSnapshot`) and of a write whose fence
+ * checks a session the store holds no claim on (see
+ * `SqlSessionStorageBackend.#repeatableReadTransaction`), sent on its
+ * reserved connection right before `START TRANSACTION`. Without `SESSION` or
+ * `GLOBAL` it applies to the next transaction on that connection alone; MySQL
+ * and MariaDB refuse it inside a transaction, so no transaction
+ * `transaction()` opens can set it.
  */
 const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
 
@@ -5883,7 +5896,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * already rolled back (see {@link retryLockRefusals}); past the bound it
 	 * refuses the write: another process holds the session. A SQLite claim has
 	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
-	 * and its OS lock keeps every other claimant. With `unnamed` (see
+	 * and its OS lock keeps every other claimant. On MySQL and MariaDB a
+	 * write with a fence of a session this store holds no claim on runs at
+	 * REPEATABLE READ for that transaction alone
+	 * ({@link #repeatableReadTransaction}), so the fence's lock of a missing
+	 * lease row's gap holds until the write ends on a server or a login whose
+	 * default is READ COMMITTED too.
+	 * With `unnamed` (see
 	 * {@link #writeFences}) the fences are followed by the check of
 	 * {@link #checkUnnamed}: a session an id row names that no fence checked
 	 * throws the transaction away, and the write runs again with that
@@ -5915,6 +5934,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						await work(transaction, guard);
 					},
 					lane,
+					checked.some(({ claim }) => !claim),
 				);
 				return;
 			} catch (err) {
@@ -6672,17 +6692,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * write of {@link #postgres}. On PostgreSQL and MySQL a transaction the
 	 * database aborts as a deadlock victim, or on MariaDB as a write conflict,
 	 * runs again; each one recomputes everything under its own locks. A
-	 * refused read-only default is no conflict and does not run again.
+	 * refused read-only default is no conflict and does not run again. With
+	 * `repeatableRead`, a MySQL transaction runs at REPEATABLE READ whatever
+	 * the connection's own level ({@link #repeatableReadTransaction}).
 	 */
 	#transaction(
 		operation: PgOperation,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 		lane?: PgLane,
+		repeatableRead = false,
 	): Promise<void> {
 		if (this.#adapter === "postgres") {
 			return this.#retryConflicts(() => this.#postgres(operation, "write", work, undefined, undefined, lane));
 		}
-		if (this.#adapter === "mysql") return this.#retryConflicts(() => this.#client.transaction(work));
+		if (this.#adapter === "mysql") {
+			return this.#retryConflicts(() =>
+				repeatableRead ? this.#repeatableReadTransaction(work) : this.#client.transaction(work),
+			);
+		}
 		return this.#exclusive(async () => {
 			await this.#client.unsafe("BEGIN IMMEDIATE");
 			try {
@@ -6708,6 +6735,50 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			}
 		});
+	}
+
+	/**
+	 * MySQL: run `work` in one transaction at REPEATABLE READ, on a connection
+	 * `reserve()` gives it, with the level set for that transaction alone
+	 * ({@link MYSQL_SNAPSHOT_LEVEL}, then `START TRANSACTION`), so the
+	 * connection goes back to the pool at its own level. A write whose fence
+	 * checks a session this store holds no claim on runs so (see
+	 * {@link #fencedTransaction}): at READ COMMITTED a locking read locks no
+	 * gap, so the fence's read of a missing lease row would not keep another
+	 * store's insert of that row, a claim, out until the write ends. The
+	 * transaction ends with `COMMIT`, or `ROLLBACK` after an error of `work`;
+	 * a connection on which the opening, the `COMMIT` or the `ROLLBACK` fails
+	 * is closed instead, so no caller gets it with that level pending or a
+	 * transaction open. A client without `reserve()` runs `work` in
+	 * `transaction()`, at the connection's own level: there a server or a
+	 * login whose default is READ COMMITTED keeps that gap open.
+	 */
+	async #repeatableReadTransaction(work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) return this.#client.transaction(work);
+		const connection = await reserving;
+		let reusable = false;
+		try {
+			await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
+			await connection.unsafe("START TRANSACTION");
+			try {
+				await work(connection);
+			} catch (err) {
+				// The write's own error is the one thrown, whatever its ROLLBACK gives.
+				await connection.unsafe("ROLLBACK").then(
+					() => {
+						reusable = true;
+					},
+					() => undefined,
+				);
+				throw err;
+			}
+			await connection.unsafe("COMMIT");
+			reusable = true;
+		} finally {
+			if (reusable) await connection.release();
+			else await connection.close();
+		}
 	}
 
 	async #retryConflicts(write: () => Promise<unknown>): Promise<void> {
