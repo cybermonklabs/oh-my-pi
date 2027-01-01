@@ -14625,6 +14625,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * {@link isBusyForSnapshot}, less a prompt that is admitted or still being prepared and has not started its run: a
+	 * bump of {@link #promptGeneration} drops that one before it runs.
+	 */
+	#busyPastUnstartedPrompts(): boolean {
+		return (
+			this.agent.state.isStreaming ||
+			this.isBashRunning ||
+			this.isEvalRunning ||
+			this.isCompacting ||
+			this.isBackgroundCompacting ||
+			this.isRetrying
+		);
+	}
+
 	#assertIdleForSnapshot(action: string): void {
 		if (this.isBusyForSnapshot) throw new SessionBusyError(action);
 	}
@@ -25269,12 +25284,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// After the checks above: the results this keeps here move the leaf. They are stored before the branch.
 				sorted = await this.#sortQueuedResults(this.sessionManager.getBranch(leafId));
 				await this.sessionManager.flush();
-				// The sort and the flush await: a prompt admitted meanwhile refuses the branch, as the checks above do.
-				// The leaf is not compared again: the results the sort kept moved it.
+				// The sort and the flush await. A prompt admitted meanwhile that has not started its run is dropped below, as
+				// one admitted during the awaits above is; a run that started meanwhile refuses the branch. The leaf is not
+				// compared again: the results the sort kept moved it.
 				if (this.sessionManager.getSessionId() !== sessionId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
-				this.#assertIdleForSnapshot("branch /btw");
+				if (this.#busyPastUnstartedPrompts()) throw new SessionBusyError("branch /btw");
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
