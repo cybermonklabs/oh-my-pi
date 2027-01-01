@@ -943,7 +943,10 @@ export interface InteractiveModeContext {
 	 * stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
-	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
+	/**
+	 * Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty
+	 * editor of the main view; otherwise say that it was not sent and, for a typed one, where Up brings it back.
+	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
 	finishPendingSubmission(input: SubmittedUserInput): void;

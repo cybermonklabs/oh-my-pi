@@ -3836,7 +3836,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
-	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
+	/**
+	 * Hand a prompt the session dropped before dispatch (never persisted) back to an empty editor of
+	 * the main view. The drop arrives asynchronously: a draft typed meanwhile, or a worker's, stays as
+	 * it is, and a status line says that the prompt was not sent and, for one typed in the editor,
+	 * where Up brings it back from the input history.
+	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
 		this.#clearSubmissionRow();
@@ -3845,8 +3850,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!this.composer.text().trim()) {
+		// Only a prompt typed in the editor comes with its document (scheduled and extension prompts do not),
+		// and only that one is in the input history.
+		const recall = prompt.richText !== undefined;
+		if (this.focusedAgentId) {
+			this.showStatus(`Main prompt not sent.${recall ? " In the main view, empty the editor and press Up." : ""}`);
+		} else if (this.composer.text().trim()) {
+			this.showStatus(
+				`Prompt not sent.${recall ? " It is in the input history: empty the editor and press Up." : ""}`,
+			);
+		} else {
 			const restored = recoveredPrompt(prompt);
 			this.composer.setRichText(restored.richText, restored.images, restored.links);
 		}

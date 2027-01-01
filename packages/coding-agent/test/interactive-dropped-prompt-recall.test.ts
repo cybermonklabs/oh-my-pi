@@ -1,17 +1,27 @@
 /**
- * A prompt sent with the follow-up key comes back with Up with the images its chips stand for, as a
- * prompt sent with Enter does: also one queued during compaction and a skill.
+ * A prompt the session drops before dispatch (Esc while its key lookup waits, a refused preflight)
+ * comes back into an empty editor of the main view. Over a draft typed meanwhile, or in a worker's
+ * view, the editor is left alone and a status line says that it was not sent and, for a typed prompt,
+ * where Up brings it back from the input history, which keeps a prompt sent with the follow-up key
+ * with its images.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { pressKey } from "./helpers/mode-terminal";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AttachmentLoad } from "@oh-my-pi/pi-coding-agent/ui/composer/attachments";
+import { pressKey, transcriptText } from "./helpers/mode-terminal";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
 const PROMPT = "explain the build";
 const IMAGE = { type: "image", mimeType: "image/png", data: "AAAA" } as const;
+const MAIN_STATUS = "Prompt not sent. It is in the input history: empty the editor and press Up.";
+const WORKER_STATUS = "Main prompt not sent. In the main view, empty the editor and press Up.";
 
 async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
@@ -62,6 +72,36 @@ function lastUser(model: MockModel): { text: string; images: string[] } {
 		text: content.map(part => (part.type === "text" ? part.text : "")).join(""),
 		images: content.flatMap(part => (part.type === "image" ? [part.data] : [])),
 	};
+}
+
+/**
+ * Send {@link PROMPT} with an image by Enter, hold its key lookup, press Esc, run `meanwhile`,
+ * then let the lookup go on; returns once the session dropped the prompt.
+ */
+async function dropAfterEsc(h: ModeHarness, meanwhile: () => unknown | Promise<unknown>): Promise<void> {
+	const lookup = Promise.withResolvers<void>();
+	const getApiKey = h.modelRegistry.getApiKey.bind(h.modelRegistry);
+	const held = vi.spyOn(h.modelRegistry, "getApiKey").mockImplementation(async (...args) => {
+		await lookup.promise;
+		return getApiKey(...args);
+	});
+	const dropped = vi.spyOn(h.mode, "restoreDroppedPrompt");
+	try {
+		h.mode.composer.setText(PROMPT);
+		h.mode.composer.attachImage(IMAGE);
+		h.mode.composer.submit();
+		await until(() => held.mock.calls.length > 0);
+		pressKey(h.mode.shell, "escape");
+		await meanwhile();
+		lookup.resolve();
+		await until(() => dropped.mock.calls.length > 0);
+		await h.session.waitForIdle();
+		await h.term.settle();
+	} finally {
+		lookup.resolve();
+		held.mockRestore();
+		dropped.mockRestore();
+	}
 }
 
 /** Send the editor with Enter and wait for the answer. */
@@ -149,5 +189,152 @@ describe("a prompt sent with the follow-up key comes back with Up with its image
 
 		pressKey(h.mode.shell, "up");
 		expect(editor(h)).toEqual({ text: expect.stringContaining("/skill:probe look"), images: [IMAGE.data] });
+	});
+});
+
+describe("a prompt the session drops before sending it", () => {
+	it("returns to an empty editor of the main view, as before", async () => {
+		const { h } = await openMode();
+		await dropAfterEsc(h, () => {});
+
+		expect(editor(h)).toEqual({ text: expect.stringContaining(PROMPT), images: [IMAGE.data] });
+		expect(transcriptText(h.mode.shell)).not.toContain("not sent");
+	});
+
+	it("leaves text typed meanwhile alone, says so, and Up brings the prompt back with its image", async () => {
+		const turn = await openMode();
+		const { h, model } = turn;
+		await dropAfterEsc(h, () => h.mode.composer.insertText("new text"));
+
+		expect(editor(h)).toEqual({ text: "new text", images: [] });
+		expect(transcriptText(h.mode.shell)).toContain(MAIN_STATUS);
+		await enter(turn);
+		expect(lastUser(model)).toEqual({ text: "new text", images: [] });
+		pressKey(h.mode.shell, "up");
+		pressKey(h.mode.shell, "up");
+		expect(editor(h)).toEqual({ text: expect.stringContaining(PROMPT), images: [IMAGE.data] });
+	});
+
+	it("keeps the reason it was refused readable beside the status line", async () => {
+		const { h } = await openMode();
+		h.mode.composer.setText("new text");
+		h.mode.restoreDroppedPrompt({ text: PROMPT, richText: [PROMPT], reason: "Session cost cap reached" });
+		await h.term.settle();
+
+		expect(editor(h)).toEqual({ text: "new text", images: [] });
+		const transcript = transcriptText(h.mode.shell);
+		expect(transcript).toContain("Session cost cap reached");
+		expect(transcript).toContain(MAIN_STATUS);
+	});
+
+	describe("while a worker is in view", () => {
+		async function withWorker(draft: string): Promise<{ turn: Turn; worker: MockModel }> {
+			const turn = await openMode();
+			const { h } = turn;
+			const worker = createMockModel({ responses: [{ content: ["worker answered"] }] });
+			const child = new AgentSession({
+				agent: new Agent({
+					initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] },
+					getApiKey: () => "test-key",
+					convertToLlm,
+					streamFn: worker.stream,
+				}),
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated(),
+				modelRegistry: h.modelRegistry,
+			});
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: "Worker",
+				displayName: "Worker",
+				kind: "sub",
+				parentId: "Main",
+				session: child,
+				status: "running",
+			});
+			const dispose = h.dispose.bind(h);
+			h.dispose = async () => {
+				if (h.mode.focusedAgentId) await h.mode.unfocusSession();
+				registry.unregister("Worker");
+				await child.dispose();
+				await dispose();
+			};
+			await dropAfterEsc(h, async () => {
+				await h.mode.focusAgentSession("Worker");
+				if (draft) h.mode.composer.setText(draft);
+			});
+			expect(h.mode.focusedAgentId).toBe("Worker");
+			return { turn, worker };
+		}
+
+		it("keeps the main prompt out of the worker's empty draft and says where Up brings it back", async () => {
+			const { turn } = await withWorker("");
+
+			expect(editor(turn.h)).toEqual({ text: "", images: [] });
+			expect(transcriptText(turn.h.mode.shell)).toContain(WORKER_STATUS);
+		});
+
+		it("leaves the worker's draft alone, says where Up brings the prompt back, and the worker gets its draft only", async () => {
+			const { turn, worker } = await withWorker("worker draft");
+
+			expect(editor(turn.h)).toEqual({ text: "worker draft", images: [] });
+			expect(transcriptText(turn.h.mode.shell)).toContain(WORKER_STATUS);
+			turn.h.mode.composer.submit();
+			await until(() => worker.calls.length === 1);
+			expect(lastUser(worker)).toEqual({ text: "worker draft", images: [] });
+		});
+	});
+
+	it("says only that a scheduled prompt was not sent, since it is not in the input history", async () => {
+		const { h } = await openMode();
+		vi.spyOn(h.modelRegistry, "getApiKey").mockResolvedValue(undefined);
+		const dropped = vi.spyOn(h.mode, "restoreDroppedPrompt");
+		h.mode.composer.setText("new text");
+		h.session.scheduledPrompts.add("scheduled check", Date.now());
+		h.session.scheduledPrompts.start();
+		await until(() => dropped.mock.calls.some(([prompt]) => prompt.text === "scheduled check"));
+		await h.term.settle();
+
+		expect(editor(h)).toEqual({ text: "new text", images: [] });
+		const transcript = transcriptText(h.mode.shell);
+		expect(transcript).toContain("Prompt not sent.");
+		expect(transcript).not.toContain("input history");
+	});
+
+	it("still hands back a follow-up whose key lookup fails once, in front of text typed meanwhile", async () => {
+		const { h } = await openMode();
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(h.modelRegistry, "getApiKey").mockImplementation(async () => {
+			reached.resolve();
+			await release.promise;
+			return undefined;
+		});
+		h.mode.composer.setText("old draft");
+		pressKey(h.mode.shell, "ctrl+q");
+		await reached.promise;
+		h.mode.composer.setText("new draft");
+		release.resolve();
+		await until(() => h.mode.composer.text().includes("old draft"));
+		await h.session.waitForIdle();
+
+		expect(h.mode.composer.text().match(/old draft/g)).toHaveLength(1);
+		expect(h.mode.composer.text()).toContain("new draft");
+	});
+
+	it("still sends an Enter held for an image that loads after the drop", async () => {
+		const turn = await openMode();
+		const { h, model } = turn;
+		let loading: AttachmentLoad | undefined;
+		await dropAfterEsc(h, () => {
+			h.mode.composer.setText("new draft ");
+			loading = h.mode.composer.beginAttachment("image");
+			h.mode.composer.submit();
+		});
+		loading!.land(IMAGE, { w: 1, h: 1 }, undefined);
+		await until(() => model.calls.length === 1);
+		await h.session.waitForIdle();
+
+		expect(lastUser(model)).toEqual({ text: expect.stringContaining("new draft"), images: [IMAGE.data] });
 	});
 });
