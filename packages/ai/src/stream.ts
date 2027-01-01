@@ -1754,6 +1754,7 @@ function mapOptionsForApi<TApi extends Api>(
 				: (options?.maxTokens ?? model.maxTokens ?? undefined),
 		signal: options?.signal,
 		maxHttpAttempts: options?.maxHttpAttempts,
+		connectTimeoutMs: options?.connectTimeoutMs,
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,

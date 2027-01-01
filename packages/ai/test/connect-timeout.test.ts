@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as http2 from "node:http2";
 import * as net from "node:net";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { coworkFetch } from "@oh-my-pi/pi-ai/providers/cowork-fetch";
+import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { fetchConnectingWithin } from "@oh-my-pi/pi-ai/utils/connect-timeout";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { withEnv } from "./helpers";
 import { testModel } from "./helpers/uai2";
+import { cursorTextFrame, cursorTurnEndedFrame } from "./helpers/uai7";
 
 const LIMIT_MS = 10_000;
 const URL_TEXT = "http://gateway.test:81/v1/messages";
@@ -186,14 +190,58 @@ describe("the connect limit", () => {
 		});
 	});
 
-	it("gives up an Anthropic connection whose TLS handshake gets no reply", async () => {
-		// Takes the connection and never speaks, so TLS does not come up.
-		const server = net.createServer(() => {});
+	/** A server on loopback, as the address its clients use. */
+	async function listen(server: net.Server): Promise<string> {
 		servers.push(server);
 		const listening = Promise.withResolvers<void>();
 		server.listen(0, "127.0.0.1", listening.resolve);
 		await listening.promise;
-		const { port } = server.address() as net.AddressInfo;
+		return `127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+	}
+
+	const cursorModel = (baseUrl: string) => testModel("cursor-agent", "cursor", "cursor-fixture", { baseUrl });
+	const hello = { messages: [{ role: "user" as const, content: "Say hello", timestamp: 1 }] };
+	const cursorOptions = {
+		apiKey: "test-token",
+		connectTimeoutMs: 50,
+		maxHttpAttempts: 1,
+		streamFirstEventTimeoutMs: 3_000,
+	};
+	const cursorReply = (baseUrl: string, transport: "http2" | "http1") =>
+		streamCursor(cursorModel(baseUrl), hello, { ...cursorOptions, transport }).result();
+
+	it("gives up a Cursor connection whose TLS handshake gets no reply", async () => {
+		const host = await listen(net.createServer(() => {}));
+		// As a session sends it: through the options that every API shares.
+		const reply = await streamSimple(cursorModel(`https://${host}`), hello, cursorOptions).result();
+		expect(reply.errorMessage).toContain(`no connection to ${host} within 0.05s`);
+	});
+
+	it("gives up a Cursor request over HTTP/1 whose packets vanish", async () => {
+		stubConnections();
+		const { fetch } = pendingFetch();
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetch as typeof globalThis.fetch);
+		const reply = await cursorReply("http://gateway.test:81", "http1");
+		expect(reply.errorMessage).toContain("no connection to gateway.test:81 within 0.05s");
+	});
+
+	it("leaves a slow answer of Cursor alone", async () => {
+		const server = http2.createServer();
+		server.on("stream", (stream: http2.ServerHttp2Stream) => {
+			stream.on("data", () => {});
+			setTimeout(() => {
+				stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
+				stream.write(cursorTextFrame("late"));
+				stream.end(cursorTurnEndedFrame());
+			}, 250);
+		});
+		const reply = await cursorReply(`http://${await listen(server)}`, "http2");
+		expect(reply).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "late" }] });
+	});
+
+	it("gives up an Anthropic connection whose TLS handshake gets no reply", async () => {
+		// Takes the connection and never speaks, so TLS does not come up.
+		const host = await listen(net.createServer(() => {}));
 		const init: RequestInit & { connectTimeoutMs: number; tls: { serverName: string } } = {
 			method: "POST",
 			headers: { accept: "text/event-stream" },
@@ -202,7 +250,7 @@ describe("the connect limit", () => {
 			// TLS takes no IP address for a server name.
 			tls: { serverName: "gateway.test" },
 		};
-		const error = await coworkFetch(`https://127.0.0.1:${port}/v1/messages`, init).catch((reason: unknown) => reason);
-		expect(String(error)).toContain(`no connection to 127.0.0.1:${port} within 0.05s`);
+		const error = await coworkFetch(`https://${host}/v1/messages`, init).catch((reason: unknown) => reason);
+		expect(String(error)).toContain(`no connection to ${host} within 0.05s`);
 	});
 });

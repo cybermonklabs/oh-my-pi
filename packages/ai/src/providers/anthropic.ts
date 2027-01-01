@@ -3346,6 +3346,8 @@ const streamAnthropicOnce = (
 									status: httpStatus,
 									reason: `slow mode: ${streamFailureMessage}`,
 									delayMs: slowRetry.delayMs,
+									// The low-priority lane has no capacity yet: a wait on the provider's terms.
+									requested: true,
 								});
 								await waitForRetry(options?.providerRetryWait, slowRetry.delayMs, options?.signal);
 							}
@@ -3412,6 +3414,7 @@ const streamAnthropicOnce = (
 						status: AIError.status(streamFailure),
 						reason: streamFailureMessage,
 						delayMs,
+						requested: headerDelayMs !== undefined && headerDelayMs >= backoffDelayMs,
 					});
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
 					resetStreamOutputState("transient");

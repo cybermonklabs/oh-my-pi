@@ -82,6 +82,7 @@ import {
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
+import { connectTimeoutError, fetchConnectingWithin } from "../utils/connect-timeout";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
@@ -588,6 +589,8 @@ interface CursorHttp1RunTransportOptions {
 	headers: Record<string, string>;
 	requestId: string;
 	signal?: AbortSignal;
+	/** See `StreamOptions.connectTimeoutMs`. */
+	connectTimeoutMs?: number;
 }
 
 interface CursorPendingAppend {
@@ -613,7 +616,13 @@ function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
 	const abortController = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
-	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
+	const { connectTimeoutMs } = options;
+	const fetchImpl = wrapFetchForProxy(
+		connectTimeoutMs === undefined
+			? globalThis.fetch
+			: (input, init) => fetchConnectingWithin(connectTimeoutMs, globalThis.fetch, input, init),
+		"cursor",
+	);
 	const requestId = create(proto.BidiRequestIdSchema, { requestId: options.requestId });
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
@@ -1137,11 +1146,12 @@ function streamCursorWithWireMode(
 			if (held) await stream.trackLocalWork(held);
 			if (transportMode === "http2") {
 				const proxyUrl = getProxyForUrl(model.provider, new URL(baseUrl));
+				const connectTimeoutMs = options?.connectTimeoutMs;
 				let client: http2.ClientHttp2Session;
 				if (proxyUrl) {
 					const tlsSocket = await connectProxiedSocket(proxyUrl, baseUrl, {
 						signal: options?.signal,
-						timeoutMs: CURSOR_PROXY_TUNNEL_TIMEOUT_MS,
+						timeoutMs: connectTimeoutMs ?? CURSOR_PROXY_TUNNEL_TIMEOUT_MS,
 					});
 					client = http2.connect(baseUrl, {
 						createConnection: () => tlsSocket,
@@ -1150,6 +1160,14 @@ function streamCursorWithWireMode(
 					client = http2.connect(baseUrl);
 				}
 				h2Client = client;
+				if (connectTimeoutMs !== undefined) {
+					const connectTimer = setTimeout(
+						() => client.destroy(connectTimeoutError(new URL(baseUrl), connectTimeoutMs)),
+						connectTimeoutMs,
+					);
+					client.once("connect", () => clearTimeout(connectTimer));
+					client.once("close", () => clearTimeout(connectTimer));
+				}
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));
 				runTransport = wrapHttp2RunTransport(client.request(requestHeaders));
 			} else {
@@ -1158,6 +1176,7 @@ function streamCursorWithWireMode(
 					headers: requestHeaders,
 					requestId,
 					signal: options?.signal,
+					connectTimeoutMs: options?.connectTimeoutMs,
 				});
 			}
 

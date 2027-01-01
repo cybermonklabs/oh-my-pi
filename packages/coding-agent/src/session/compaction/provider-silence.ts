@@ -8,6 +8,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	getOpenAIStreamFirstEventTimeoutMs,
 	getStreamFirstEventTimeoutMs,
@@ -16,6 +17,7 @@ import {
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import { cfgProvidersStreamFirstEventTimeoutSeconds, cfgProvidersStreamIdleTimeoutSeconds } from "../settings";
+import { CONNECT_TIMEOUT_MS } from "../settings-stream-fn";
 
 /** What is left for the next model to begin its answer after one request kept silent for as long as it may. */
 const NEXT_MODEL_MS = 60_000;
@@ -23,8 +25,6 @@ const NEXT_MODEL_MS = 60_000;
 const DEFAULT_REQUEST_SILENCE_MS = 300_000;
 /** A request that timed out sooner was not silent: something answered for the model. */
 const MIN_SILENCE_MS = 60_000;
-/** Packets that vanish hold a connection for about two minutes on the system's own limit. */
-const CONNECT_TIMEOUT_MS = 10_000;
 /** `setTimeout` fires at once past this. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -56,13 +56,24 @@ export interface RemoteRequest {
 /** What a request or a pause does now; `"ended"` is final, since a transport that was aborted can still report. */
 type RequestState = "idle" | "waiting" | "answering" | "ended";
 
+/** One request as {@link ProviderSilence} follows it. */
+interface FollowedRequest {
+	/** The request's options, with the hooks that report to the count. */
+	options: SimpleStreamOptions;
+	onEvent: (event: AssistantMessageEvent) => void;
+	/** Ends the request with its reply or the error it threw; only the first call counts. */
+	end: (outcome: { reply: AssistantMessage } | { error: unknown }) => void;
+}
+
 /**
- * The time an automatic compaction may go without an answer from any model provider: one limit over each request, each
- * pause before a request is sent again, and each method of the pass. An answer that begins starts the time again.
- * The time an answer takes, a wait the provider asked for, a wait for a request slot and a process pause do not count.
+ * The time that may pass without an answer from any model provider: one limit over each request and each pause before a
+ * request is sent again, of an automatic compaction through all its methods, or of a turn. An answer that begins starts
+ * the time again. The time an answer takes, a wait the provider asked for, a wait for a request slot and a process
+ * pause do not count.
  *
- * The limit is the silence one request is allowed, and a minute for the next model. A model that reads a million
- * tokens is as silent as a dead one, so a shorter limit would end answers that were about to come.
+ * A turn names its limit ({@link stream}). A compaction's is the silence one request is allowed, and a minute for the
+ * next model: a model that reads a million tokens is as silent as a dead one, so a shorter limit would end answers that
+ * were about to come.
  *
  * One count runs for all requests, since two summaries can be asked for at once. It goes on after the headers of an
  * answer, which a silent model's gateway can send too, but the limit ends nothing while an answer is under way: what
@@ -81,6 +92,7 @@ export class ProviderSilence {
 	#answering = 0;
 	#stopListening: (() => void) | undefined;
 	#providerRetried = false;
+	#lastFailure: string | undefined;
 	/** The replies and errors of failed requests that the provider itself had sent again. */
 	readonly #repeatedByProvider = new WeakSet<object>();
 	/** By `provider/id`, the timeout of each model that let a whole request pass in silence. */
@@ -93,6 +105,16 @@ export class ProviderSilence {
 	/** Whether the limit passed: each request from here on fails without being sent. */
 	get over(): boolean {
 		return this.#ended.signal.aborted;
+	}
+
+	/** The error the limit ended with; undefined until it passed. */
+	get endedBy(): Error | undefined {
+		return this.#ended.signal.reason;
+	}
+
+	/** Why the request that failed last did, the limit's own end aside. */
+	get lastFailure(): string | undefined {
+		return this.#lastFailure;
 	}
 
 	/** Whether the provider itself had sent the request again that failed last. */
@@ -112,7 +134,8 @@ export class ProviderSilence {
 
 	/**
 	 * Runs `work`, which asks providers, under `signal` and this limit; what the limit ends fails with its error. `work`
-	 * reports a request that does not go through {@link complete} to the {@link RemoteRequest} it is given.
+	 * reports a request that goes through neither {@link complete} nor {@link stream}, or a pause that counts, to the
+	 * {@link RemoteRequest} it is given.
 	 */
 	async bound<T>(signal: AbortSignal, work: (signal: AbortSignal, request: RemoteRequest) => Promise<T>): Promise<T> {
 		const limit = this.#ended.signal;
@@ -157,77 +180,193 @@ export class ProviderSilence {
 		const silenceMs = requestSilenceMs(model, this.#settings);
 		this.#limitMs = Math.max(this.#limitMs, silenceMs + NEXT_MODEL_MS);
 
-		const enter = this.#track();
 		const gaveUp = new AbortController();
-		let begun = false;
-		let repeated = false;
-		let askedAt: number | undefined;
-		let gotHeaders = false;
-		const dispatched = () => {
-			askedAt = performance.now();
-			gotHeaders = false;
-			enter("waiting");
-		};
-		const noteSilence = (status: number | undefined, failure: string | undefined) => {
-			if (begun || askedAt === undefined || status !== undefined) return;
-			if (!AIError.is(AIError.classify(failure), AIError.Flag.Timeout)) return;
-			// A gateway that gives up on a server behind it was not silent: it says so sooner than the request's own
-			// watchdog, which starts a moment before the request is sent, and the next attempt may go well.
-			if (performance.now() - askedAt < (gotHeaders ? 0.9 * silenceMs : MIN_SILENCE_MS)) return;
-			const timeout = new AIError.StreamTimeoutError(failure);
-			this.#silentModels.set(key, timeout);
-			gaveUp.abort(timeout);
-		};
+		const request = this.#follow(options, {
+			cutAnswerCounts: true,
+			onUnanswered: (failure, waitedMs, gotHeaders) => {
+				if (!AIError.is(AIError.classify(failure), AIError.Flag.Timeout)) return;
+				// A gateway that gives up on a server behind it was not silent: it says so sooner than the request's own
+				// watchdog, which starts a moment before the request is sent, and the next attempt may go well.
+				if (waitedMs < (gotHeaders ? 0.9 * silenceMs : MIN_SILENCE_MS)) return;
+				const timeout = new AIError.StreamTimeoutError(failure);
+				this.#silentModels.set(key, timeout);
+				gaveUp.abort(timeout);
+			},
+		});
 		try {
-			const message = await send(
+			const reply = await send(
 				{
-					...options,
+					...request.options,
 					signal: options.signal ? AbortSignal.any([options.signal, gaveUp.signal]) : gaveUp.signal,
 					connectTimeoutMs: CONNECT_TIMEOUT_MS,
-					beforeDispatch: () => {
-						const held = options.beforeDispatch?.();
-						return held ? held.then(dispatched) : dispatched();
-					},
-					onProviderRetry: (retry, retried) => {
-						repeated = true;
-						noteSilence(retry.status, retry.reason);
-						// The provider answered this attempt, and its report does not tell a wait it asked for from any other.
-						enter(retry.status === undefined ? "waiting" : "idle");
-						options.onProviderRetry?.(retry, retried);
-					},
-					onResponse: (response, responder, signal) => {
-						if (response.status < 400) {
-							gotHeaders = true;
-							enter("answering");
-						}
-						return options.onResponse?.(response, responder, signal);
-					},
 				},
-				event => {
-					// Providers open a stream with `start` before they connect.
-					if (event.type === "start" || event.type === "error") return;
-					begun = true;
-					enter("answering");
-					this.#restart();
-				},
+				request.onEvent,
 			);
-			if (message.stopReason === "aborted") {
+			if (reply.stopReason === "aborted") {
 				if (!options.signal?.aborted) gaveUp.signal.throwIfAborted();
 				else if (options.signal.reason === this.#ended.signal.reason) throw options.signal.reason;
 			}
-			if (message.stopReason === "error") {
-				noteSilence(message.errorStatus, message.errorMessage);
-				this.#noteFailure(message, repeated);
-			} else if (message.stopReason !== "aborted") {
-				this.#restart();
-			}
-			return message;
+			request.end({ reply });
+			return reply;
 		} catch (error) {
-			this.#noteFailure(error, repeated);
+			request.end({ error });
 			throw error;
-		} finally {
-			enter("ended");
 		}
+	}
+
+	/**
+	 * Sends one request of a turn with `send`, under a limit of `limitMs` over all the turn's requests. What the limit
+	 * ends is a failed request with the limit's error, and no aborted one. Unlike {@link complete} it asks a silent model
+	 * again, as a turn does.
+	 */
+	stream(
+		options: SimpleStreamOptions,
+		limitMs: number,
+		send: (options: SimpleStreamOptions) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
+	): AssistantMessageEventStream | Promise<AssistantMessageEventStream> {
+		this.#limitMs = limitMs;
+		const limit = this.#ended.signal;
+		const endedByLimit = (): boolean => limit.aborted && !options.signal?.aborted;
+		// A cut answer can have run tools of ours before it fell silent (Cursor), and that time is no provider's.
+		const request = this.#follow(options, { cutAnswerCounts: false });
+		/** The reply as the turn gets it: in place of one the limit ended, a failed one that says so. */
+		const settled = (reply: AssistantMessage): AssistantMessage => {
+			if (!endedByLimit() || (reply.stopReason !== "aborted" && reply.stopReason !== "error")) {
+				request.end({ reply });
+				return reply;
+			}
+			request.end({ error: limit.reason });
+			return {
+				...reply,
+				stopReason: "error",
+				errorMessage: limit.reason.message,
+				errorId: AIError.classify(limit.reason),
+			};
+		};
+		const relay = (inner: AssistantMessageEventStream): AssistantMessageEventStream => {
+			const out = new AssistantMessageEventStream();
+			out.forwardLocalWorkFrom(inner);
+			void (async () => {
+				try {
+					for await (const event of inner) {
+						if (event.type === "done") {
+							out.push({ ...event, message: settled(event.message) });
+							return;
+						}
+						if (event.type === "error") {
+							const error = settled(event.error);
+							out.push({ type: "error", reason: error.stopReason === "aborted" ? "aborted" : "error", error });
+							return;
+						}
+						request.onEvent(event);
+						out.push(event);
+					}
+					out.end(settled(await inner.result()));
+				} catch (error) {
+					request.end({ error });
+					out.fail(endedByLimit() ? limit.reason : error);
+				} finally {
+					out.forwardLocalWorkFrom(undefined);
+				}
+			})();
+			return out;
+		};
+		const failed = (error: unknown): never => {
+			request.end({ error });
+			throw error;
+		};
+		try {
+			const inner = send({
+				...request.options,
+				signal: options.signal ? AbortSignal.any([options.signal, limit]) : limit,
+			});
+			return inner instanceof Promise ? inner.then(relay, failed) : relay(inner);
+		} catch (error) {
+			return failed(error);
+		}
+	}
+
+	/** Follows one request from its first send to its end, through the attempts its provider makes. */
+	#follow(
+		options: SimpleStreamOptions,
+		policy: {
+			/** Whether the silence after a part of an answer counts when the attempt then fails. */
+			cutAnswerCounts: boolean;
+			/** Hears of an attempt that failed `waitedMs` after it was sent, without a status or a part of an answer. */
+			onUnanswered?: (failure: string | undefined, waitedMs: number, gotHeaders: boolean) => void;
+		},
+	): FollowedRequest {
+		const enter = this.#track();
+		let begun = false;
+		let repeated = false;
+		let ended = false;
+		let askedAt: number | undefined;
+		let gotHeaders = false;
+		/** Whether the attempt that runs has answered a part. */
+		let answered = false;
+		const dispatched = () => {
+			askedAt = performance.now();
+			gotHeaders = false;
+			answered = false;
+			enter("waiting");
+		};
+		const attemptFailed = (status: number | undefined, failure: string | undefined) => {
+			this.#lastFailure = failure ?? this.#lastFailure;
+			if (answered && !policy.cutAnswerCounts) this.#restart();
+			if (begun || askedAt === undefined || status !== undefined) return;
+			policy.onUnanswered?.(failure, performance.now() - askedAt, gotHeaders);
+		};
+		return {
+			options: {
+				...options,
+				beforeDispatch: () => {
+					const held = options.beforeDispatch?.();
+					if (!held) return dispatched();
+					// What holds an attempt can take its slot too, and it then waits for another: it counts from the send.
+					enter("idle");
+					return held;
+				},
+				beforeHttpAttempt: () => {
+					options.beforeHttpAttempt?.();
+					dispatched();
+				},
+				onProviderRetry: (retry, retried, requested) => {
+					repeated = true;
+					attemptFailed(retry.status, retry.reason);
+					enter(requested ? "idle" : "waiting");
+					options.onProviderRetry?.(retry, retried, requested);
+				},
+				onResponse: (response, responder, signal) => {
+					if (response.status < 400) {
+						gotHeaders = true;
+						enter("answering");
+					}
+					return options.onResponse?.(response, responder, signal);
+				},
+			},
+			onEvent: event => {
+				// Providers open a stream with `start` before they connect.
+				if (event.type === "start" || event.type === "error") return;
+				begun = true;
+				answered = true;
+				enter("answering");
+				this.#restart();
+			},
+			end: outcome => {
+				if (ended) return;
+				ended = true;
+				if ("error" in outcome) {
+					this.#noteFailure(outcome.error, repeated);
+				} else if (outcome.reply.stopReason === "error") {
+					attemptFailed(outcome.reply.errorStatus, outcome.reply.errorMessage);
+					this.#noteFailure(outcome.reply, repeated);
+				} else if (outcome.reply.stopReason !== "aborted" || (answered && !policy.cutAnswerCounts)) {
+					// A request cancelled while it was silent had no answer.
+					this.#restart();
+				}
+				enter("ended");
+			},
+		};
 	}
 
 	/** Counts a pause of `delayMs` before a request is sent again. Not for a wait that the provider asked for. */
@@ -275,6 +414,7 @@ export class ProviderSilence {
 
 	/** An answer came: the time without one starts again. */
 	#restart(): void {
+		this.#lastFailure = undefined;
 		this.#spentMs = 0;
 		if (this.#countingSince !== undefined) this.#countingSince = performance.now();
 	}

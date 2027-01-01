@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { compact, type CompactionPreparation, DEFAULT_COMPACTION_SETTINGS } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ProviderSilence } from "@oh-my-pi/pi-coding-agent/session/compaction/provider-silence";
@@ -224,5 +225,31 @@ describe("the time without an answer", () => {
 		await pass(6 * MINUTE + 10 * SECOND);
 		expect(silence.over).toBe(true);
 		expect(await silent).toContain("No model provider answered for 6m");
+	});
+
+	it.each([
+		["counts on when a turn's silent request is cancelled", false],
+		["counts anew when a turn's request is cancelled after its answer began", true],
+	])("%s", async (_name, answers) => {
+		/** A request of a turn with a limit of 2 minutes, which ends when its signal does. */
+		const ask = async (cancel: AbortSignal, begins: boolean) =>
+			silence.stream({ signal: cancel }, 2 * MINUTE, options => {
+				const stream = new AssistantMessageEventStream();
+				const reply = assistantMessage("", { stopReason: "aborted", errorMessage: "Request was aborted" });
+				void options.beforeDispatch?.();
+				if (begins) stream.push({ type: "text_delta", contentIndex: 0, delta: "word", partial: reply });
+				options.signal?.addEventListener("abort", () => {
+					stream.push({ type: "error", reason: "aborted", error: reply });
+				});
+				return stream;
+			});
+		const cancel = new AbortController();
+		const cancelled = await ask(cancel.signal, answers);
+		await pass(90 * SECOND);
+		cancel.abort();
+		expect((await cancelled.result()).stopReason).toBe("aborted");
+		await ask(new AbortController().signal, false);
+		await pass(40 * SECOND);
+		expect(silence.over).toBe(!answers);
 	});
 });
