@@ -227,7 +227,8 @@ fn find_valid_repetition(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Escapes `{` and `}` that open no repetition and no braced escape
-/// (`\p{…}`, `\x{…}`, `\u{…}`): `${platform}` becomes `$\{platform\}`.
+/// (`\p{…}`, `\x{…}`, `\u{…}`, and PCRE2's `\g{…}`, `\k{…}`, `\o{…}`,
+/// `\N{…}`): `${platform}` becomes `$\{platform\}`.
 fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 	let bytes = pattern.as_bytes();
 	if !bytes.iter().any(|&b| b == b'{' || b == b'}') {
@@ -243,7 +244,9 @@ fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 				out.push('\\');
 				out.push(ch);
 				i += 1 + ch.len_utf8();
-				if matches!(ch, 'p' | 'P' | 'x' | 'u') && bytes.get(i) == Some(&b'{') {
+				if matches!(ch, 'p' | 'P' | 'x' | 'u' | 'g' | 'k' | 'o' | 'N')
+					&& bytes.get(i) == Some(&b'{')
+				{
 					let end = memchr::memchr(b'}', &bytes[i..]).map_or(bytes.len(), |off| i + off + 1);
 					out.push_str(&pattern[i..end]);
 					i = end;
@@ -326,6 +329,26 @@ mod tests {
 		assert_eq!(sanitize_braces(r"\p{Greek}"), r"\p{Greek}");
 		assert_eq!(sanitize_braces(r"\x{41}"), r"\x{41}");
 		assert_eq!(sanitize_braces(r"\p{Greek"), r"\p{Greek");
+	}
+
+	#[test]
+	fn braced_backreferences_and_code_points_stay_regex() {
+		// `\g{-1}`, `\k{n}`, `\o{ 141 }` and `\N{U+61}` are PCRE2 syntax. With
+		// escaped braces the first three fail, so the search took the whole
+		// pattern as text, and `\N\{U+61\}` is any character, then `{U+61}`.
+		for (pattern, hit, miss) in [
+			(r"(a)\g{-1}", &b"aa"[..], &b"ab"[..]),
+			(r"(?<n>a)\k{n}", b"aa", b"ab"),
+			(r"\o{ 141 }", b"a", b"b"),
+			(r"\N{U+61}", b"a", b"b"),
+		] {
+			assert_eq!(sanitize_braces(pattern), pattern);
+			let (engine, reason) =
+				Engine::compile_with_fallback(pattern, false, false).expect("PCRE2 pattern");
+			assert_eq!(reason, None, "{pattern}");
+			assert!(engine.is_match(hit).unwrap(), "{pattern}");
+			assert!(!engine.is_match(miss).unwrap(), "{pattern}");
+		}
 	}
 
 	#[test]
