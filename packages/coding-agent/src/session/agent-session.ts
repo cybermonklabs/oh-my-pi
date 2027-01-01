@@ -792,6 +792,12 @@ import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import {
+	sharedTranscriptReads,
+	type TranscriptPass,
+	type TranscriptReadState,
+	transcriptViewKey,
+} from "./shared-transcript-reads";
+import {
 	countServerOccupancyTail,
 	isAuthoritativeServerAnchor,
 	SessionStatsTracker,
@@ -1843,6 +1849,12 @@ interface CutRun {
  * before the reads ran in slices, so a session whose entries change all the time still gets its text.
  */
 const TRANSCRIPT_READ_RESTARTS = 3;
+
+/** A {@link TranscriptReadState} of an {@link AgentSession}'s own manager. */
+type SessionTranscriptReadState = TranscriptReadState & {
+	readonly manager: SessionManager;
+	readonly entries: readonly SessionEntry[];
+};
 
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
@@ -12247,6 +12259,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(() => this.dispose(options));
 		if (!this.#disposeCall) {
+			// Kept history texts would hold this session's manager and entries past its end.
+			sharedTranscriptReads.forget(this);
 			// A dispose that fails before its abort point (a disposer throws) still ends each turn setup begun before it
 			// ended. A session reused after its dispose ended (print mode's later runs) prepares turns as before.
 			this.#disposeCall = this.#doDispose(options).finally(() => {
@@ -14149,20 +14163,56 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * main thread for seconds. The text is of the moment the read starts: entries appended later are left out, and a
 	 * read starts over when an entry on the branch it walks changes in place, when the session's entries are replaced
 	 * (a switch, a close) or when a slice fails. After {@link TRANSCRIPT_READ_RESTARTS} starts it reads in one pass.
-	 * `signal` stops the read at its next pause and rejects with the signal's reason.
+	 * Reads of one state with the same options share one pass, and its text serves the reads of that state that follow
+	 * for a while (`shared-transcript-reads.ts`). `signal` makes this reader leave at once with the signal's reason; the
+	 * pass stops at its next pause when no reader waits for it.
 	 */
 	async renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string> {
+		await this.settleInFlightMessagePersistence();
+		signal?.throwIfAborted();
+		const state = this.#transcriptReadState();
+		return sharedTranscriptReads.read(
+			this,
+			transcriptViewKey(options),
+			state,
+			(passSignal, moved) => this.#readTranscript(options, state, passSignal, moved),
+			signal,
+		);
+	}
+
+	/** What a history read of this session starts from now ({@link TranscriptReadState}). */
+	#transcriptReadState(): SessionTranscriptReadState {
+		const manager = this.sessionManager;
+		const branch = manager.getBranchView();
+		const runCalls = this.agent.state.isStreaming ? [...this.#runToolCallIds].join("\n") : "";
+		return {
+			manager,
+			entries: manager.getEntriesView(),
+			length: branch.length,
+			leaf: branch[branch.length - 1],
+			changes: manager.changeCount,
+			live: `${cfgCompactionV2RetainedMessageBudget.get(this.settings)}\n${runCalls}`,
+		};
+	}
+
+	/** One pass of {@link renderTranscript}, from `first`; `moved` hears each state it starts over at. */
+	async #readTranscript(
+		options: TranscriptViewOptions,
+		first: SessionTranscriptReadState,
+		signal: AbortSignal,
+		moved: (state: TranscriptReadState) => void,
+	): Promise<TranscriptPass> {
+		let state = first;
 		for (let restarts = 0; restarts < TRANSCRIPT_READ_RESTARTS; restarts++) {
-			await this.settleInFlightMessagePersistence();
-			signal?.throwIfAborted();
-			const manager = this.sessionManager;
-			const entries = manager.getEntriesView();
-			const branch = manager.getBranchView();
-			const length = branch.length;
-			const leaf = branch[length - 1];
-			const changes = manager.changeCount;
+			if (restarts > 0) {
+				await this.settleInFlightMessagePersistence();
+				signal.throwIfAborted();
+				state = this.#transcriptReadState();
+				moved(state);
+			}
+			const { manager, entries, length, leaf, changes } = state;
 			const holds = () =>
-				signal?.aborted !== true &&
+				!signal.aborted &&
 				this.sessionManager === manager &&
 				manager.getEntriesView() === entries &&
 				(manager.changeCount === changes ||
@@ -14178,18 +14228,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A read can fail between its slices only by what happened in between (its store closed with the
 				// session); the next start, or the last one-pass read, answers as a read of that moment does.
 			}
-			signal?.throwIfAborted();
+			signal.throwIfAborted();
 		}
 		await this.settleInFlightMessagePersistence();
-		signal?.throwIfAborted();
+		signal.throwIfAborted();
+		moved(this.#transcriptReadState());
 		return drainWork(this.#transcriptTextWork(options));
 	}
 
-	/** The work of {@link renderTranscript}: the display transcript built, then rendered. */
-	*#transcriptTextWork(options: TranscriptViewOptions): Generator<void, string> {
+	/**
+	 * The work of {@link renderTranscript}: the display transcript built, then rendered. A text of the agent's
+	 * messages, for a branch whose transcript is empty, serves no later read: those messages are not in its state.
+	 */
+	*#transcriptTextWork(options: TranscriptViewOptions): Generator<void, TranscriptPass> {
 		const context = yield* this.#providerBoundary.transcriptSessionContextWork({ keepInFlightToolCalls: true });
 		const transcript = context.messages;
-		return (yield* renderTranscriptMessagesWork(transcript.length > 0 ? transcript : this.messages, options)).text;
+		const keep = transcript.length > 0;
+		return { text: (yield* renderTranscriptMessagesWork(keep ? transcript : this.messages, options)).text, keep };
 	}
 
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {

@@ -5,6 +5,8 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
@@ -17,7 +19,11 @@ import {
 	renderTranscriptMessages,
 	type TranscriptViewOptions,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-view";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { readText } from "../helpers/ucodingagen8";
 
 /** Larger than any value a cold entry keeps in memory. */
 const BODY = "x".repeat(4096);
@@ -246,6 +252,13 @@ function onePassOutcome(session: AgentSession, options = BARE): ReadOutcome {
 	} catch (error) {
 		return { error: String(error) };
 	}
+}
+
+/** One event-loop turn through the immediate queue. */
+function nextTurn(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
 }
 
 /** Runs `onTurn` once per event-loop turn through the immediate queue until the returned stop is called. */
@@ -481,5 +494,142 @@ describe("a history read of a long session", () => {
 			{ ...BARE, turns: 0 },
 		];
 		for (const view of views) expect(await session.renderTranscript(view)).toBe(onePassText(session, view));
+	});
+
+	describe("read by several readers", () => {
+		/** One pass of a read: the display transcript built once. */
+		const countPasses = () => vi.spyOn(SessionManager.prototype, "transcriptContextWork");
+		const settled = (read: Promise<string>): Promise<ReadOutcome> =>
+			read.then(
+				text => ({ text }),
+				(error: unknown) => ({ error: String(error) }),
+			);
+
+		it("gives four reads of one session state at once one pass", async () => {
+			const { session } = await start(longSession());
+			const expected = onePassText(session);
+			const passes = countPasses();
+			const texts = await Promise.all([1, 2, 3, 4].map(() => session.renderTranscript(BARE)));
+			expect(texts).toEqual([expected, expected, expected, expected]);
+			expect(passes).toHaveBeenCalledTimes(1);
+		});
+
+		it("gives reads with other options at once each its own text", async () => {
+			const { session } = await start(longSession());
+			const brief: TranscriptViewOptions = { ...BARE, detail: "brief" };
+			const passes = countPasses();
+			const [bare, short] = await Promise.all([session.renderTranscript(BARE), session.renderTranscript(brief)]);
+			expect(bare).toBe(onePassText(session));
+			expect(short).toBe(onePassText(session, brief));
+			expect(short).not.toBe(bare);
+			expect(passes).toHaveBeenCalledTimes(2);
+		});
+
+		it("serves a later read of the same state from the first read's text, and renders again after an append, a change in place or a rewind", async () => {
+			const { session, manager } = await start(longSession());
+			const passes = countPasses();
+			const first = await session.renderTranscript(BARE);
+			expect(await session.renderTranscript(BARE)).toBe(first);
+			expect(passes).toHaveBeenCalledTimes(1);
+			manager.appendMessage({ role: "user", content: "appended after the first read", timestamp: Date.now() });
+			const after = await session.renderTranscript(BARE);
+			expect(after).toContain("appended after the first read");
+			expect(after).toBe(onePassText(session));
+			expect(passes).toHaveBeenCalledTimes(2);
+
+			manager.updateEntryBody("u2", entry => {
+				if (entry.type === "message" && entry.message.role === "user") entry.message.content = "changed in place";
+			});
+			const changed = await session.renderTranscript(BARE);
+			expect(changed).toContain("changed in place");
+			expect(changed).toBe(onePassText(session));
+			expect(passes).toHaveBeenCalledTimes(3);
+
+			manager.branch(`r${TURNS - 5}`);
+			const rewound = await session.renderTranscript(BARE);
+			expect(rewound).not.toContain("appended after the first read");
+			expect(rewound).toBe(onePassText(session));
+			expect(passes).toHaveBeenCalledTimes(4);
+		});
+
+		it("goes on for one reader when the other aborts", async () => {
+			const { session } = await start(longSession());
+			const expected = onePassText(session);
+			const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
+			const started = parses.mock.calls.length;
+			const passes = countPasses();
+			const leaving = new AbortController();
+			const stop = everyTurn(() => {
+				if (!leaving.signal.aborted && parses.mock.calls.length > started)
+					leaving.abort(new Error("reader stopped"));
+			});
+			const [left, stayed] = await Promise.all([
+				settled(session.renderTranscript(BARE, leaving.signal)),
+				settled(session.renderTranscript(BARE)),
+			]);
+			stop();
+			expect(left).toEqual({ error: "Error: reader stopped" });
+			expect(stayed).toEqual({ text: expected });
+			expect(passes).toHaveBeenCalledTimes(1);
+		});
+
+		it("stops its work at the next slice when every reader has aborted", async () => {
+			const { session } = await start(longSession());
+			const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
+			const started = parses.mock.calls.length;
+			const readers = [new AbortController(), new AbortController()];
+			let atAbort = -1;
+			const stop = everyTurn(() => {
+				if (atAbort >= 0 || parses.mock.calls.length === started) return;
+				atAbort = parses.mock.calls.length;
+				readers.forEach((reader, index) => reader.abort(new Error(`reader ${index} stopped`)));
+			});
+			const outcomes = await Promise.all(
+				readers.map(reader => settled(session.renderTranscript(BARE, reader.signal))),
+			);
+			// Turns for the pass to take a slice, if it still took one.
+			for (let turn = 0; turn < 5; turn++) await nextTurn();
+			stop();
+			expect(outcomes).toEqual([{ error: "Error: reader 0 stopped" }, { error: "Error: reader 1 stopped" }]);
+			expect(atAbort).toBeGreaterThan(started);
+			expect(parses.mock.calls.length).toBe(atAbort);
+		});
+
+		it("serves pages and a grep of history://<id> of one state from one pass", async () => {
+			const { session, dir } = await start(longSession());
+			AgentRegistry.global().register({
+				id: "Reader",
+				displayName: "task",
+				kind: "sub",
+				session,
+				status: "running",
+			});
+			cleanups.push(() => {
+				AgentRegistry.resetGlobalForTests();
+				InternalUrlRouter.resetForTests();
+			});
+			const tools: ToolSession = {
+				cwd: dir,
+				hasUI: false,
+				getSessionFile: () => path.join(dir, "caller.jsonl"),
+				getSessionSpawns: () => "*",
+				getArtifactsDir: () => path.join(dir, "artifacts"),
+				allocateOutputArtifact: async () => ({
+					id: "history-read",
+					path: path.join(dir, "artifacts", "history-read.log"),
+				}),
+				settings: Settings.isolated(),
+			};
+			const passes = countPasses();
+			const first = readText(await new ReadTool(tools).execute("page-first", { path: "history://Reader:1-3" }));
+			const last = readText(await new ReadTool(tools).execute("page-last", { path: "history://Reader:-3" }));
+			const hits = readText(
+				await new GrepTool(tools).execute("grep", { pattern: `question ${TURNS + 1} `, path: "history://Reader" }),
+			);
+			expect(first).toContain("# Reader (running)");
+			expect(last).not.toBe(first);
+			expect(hits).toContain(`question ${TURNS + 1} `);
+			expect(passes).toHaveBeenCalledTimes(1);
+		});
 	});
 });
