@@ -8816,6 +8816,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// nothing: the write is sent once more, from its opening, on a new connection whose own fence checks
 					// each claim again. A second attempt the bound gives up on fails the write.
 					resent = true;
+					if (journal) {
+						const fresh = "e".repeat(32);
+						journal = { ...journal, id: fresh, gate: t => this.#receiptGate(t, fresh) };
+					}
 					deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
 					bound = new LeaseReplyBound(deadline, "session lease check");
 					continue;
@@ -9071,6 +9075,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// The bound gave up before the fence answered: the write is sent once more, as #fencedTransaction sends
 			// one, a second attempt of the same request whose receipt gate runs first again; a second give-up fails it.
 			if (!last.bound?.abandoned || last.sent || !this.#fencesProven(fences)) throw err;
+			if (journal) after = after.map(text => text.replaceAll(journal.id, "e".repeat(32)));
 			await send();
 		}
 	}
