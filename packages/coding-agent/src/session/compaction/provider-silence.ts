@@ -218,7 +218,7 @@ export class ProviderSilence {
 			if (message.stopReason === "error") {
 				noteSilence(message.errorStatus, message.errorMessage);
 				this.#noteFailure(message, repeated);
-			} else {
+			} else if (message.stopReason !== "aborted") {
 				this.#restart();
 			}
 			return message;
