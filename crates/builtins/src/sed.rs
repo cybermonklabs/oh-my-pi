@@ -5957,7 +5957,8 @@ impl<'a> LineReader<'a> {
 		// file that reports no size, as a file in /proc does, is read here up
 		// to its first byte only: with none it is empty, else it streams.
 		#[cfg(unix)]
-		let line_reader_slice_input = line_reader_unread;
+		let line_reader_slice_input =
+			|file: omp_vfs::File, separator: u8| line_reader_slice_input(file, separator, limit);
 		// Regular host files are read whole, never memory-mapped: sed runs in
 		// the host process, where truncating a mapped file under it raises
 		// SIGBUS and kills the host. Provider files and non-regular host files
