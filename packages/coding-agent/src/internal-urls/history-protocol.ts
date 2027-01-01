@@ -597,9 +597,10 @@ async function renderLiveTranscript(
 		}
 	}
 	if (sessionFile) {
+		// The live read may have used the time too, so the error does not blame the store.
 		const waitedFor = closing
-			? `history://${agentId}: ${agentId}'s session is closing, and the session store has not finished writing its transcript`
-			: transcriptWait(agentId);
+			? `history://${agentId}: ${agentId}'s session is closing, and the read of its transcript had not finished`
+			: `history://${agentId}: the read of ${agentId}'s transcript had not finished`;
 		const persisted = await wait.within(loadSessionTranscriptReadOnly(sessionFile, storage), waitedFor);
 		if (persisted.length > 0) {
 			return {

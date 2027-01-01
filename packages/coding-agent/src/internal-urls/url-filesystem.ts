@@ -55,6 +55,8 @@ import type {
 const URL_PATH_RE = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/is;
 /** Symlink hops before ELOOP (Linux MAXSYMLINKS). */
 const MAX_SYMLINK_HOPS = 40;
+/** How long a settled `history://` resolve of a run answers the same URL again. */
+const HISTORY_REUSE_MS = 1_000;
 const VIRTUAL_FILE_MODE = 0o444;
 const VIRTUAL_DIR_MODE = 0o555;
 const SINK_FILE_MODE = 0o222;
@@ -335,6 +337,12 @@ export interface InternalUrlFilesystemOptions {
 	toolCallId?: string;
 }
 
+/** A `history://` resolve of one run, and when it settled. */
+interface HistoryRead {
+	resource: Promise<InternalResource<string | Buffer>>;
+	settled?: number;
+}
+
 /**
  * Session-bound filesystem for URL paths in one embedded-shell run. Construct one
  * per run with that run's own abort signal; handles opened through it live until
@@ -354,6 +362,14 @@ export class InternalUrlFilesystem {
 	readonly #sandboxRoots = new Set<string>();
 	/** Enumerated leaf URLs → content, per enumerable scheme. */
 	readonly #leaves = new Map<string, Promise<Map<string, string>>>();
+	/**
+	 * `history://` resolves of this run by URL, with the time each settled. The requests a command makes for one
+	 * file (cp's stats and its read) take one resolve, its text or its error: one read of the transcript, and one
+	 * wait for the session store. A request later than {@link HISTORY_REUSE_MS} after it settled, as in a loop that
+	 * polls an agent or tries again, reads again. Other schemes resolve at each request: their text can change
+	 * under the command, by its own writes too.
+	 */
+	readonly #historyReads = new Map<string, HistoryRead>();
 	/** Same session and policy without the run's signal, for cleanup the shell performs after a cancel. */
 	#cleanupFs: InternalUrlFilesystem | undefined;
 
@@ -916,7 +932,9 @@ export class InternalUrlFilesystem {
 		}
 		let resource: InternalResource<string | Buffer>;
 		try {
-			resource = await this.#router.resolve(url, this.#context);
+			resource = await (target.scheme === "history"
+				? this.#historyRead(url)
+				: this.#router.resolve(url, this.#context));
 		} catch (error) {
 			if (handler || this.#context.signal?.aborted) throw error;
 			// Unregistered schemes only exist as MCP resources: no server offering one means no such file.
@@ -941,6 +959,21 @@ export class InternalUrlFilesystem {
 			bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
 			...(resource.absent === true ? { absent: true } : {}),
 		};
+	}
+
+	/** The resolve of `url`, a `history://` URL, that this run made last when it is still current; else a new one. */
+	#historyRead(url: string): Promise<InternalResource<string | Buffer>> {
+		const kept = this.#historyReads.get(url);
+		if (kept && (kept.settled === undefined || performance.now() - kept.settled < HISTORY_REUSE_MS)) {
+			return kept.resource;
+		}
+		const read: HistoryRead = { resource: this.#router.resolve(url, this.#context) };
+		const settle = () => {
+			read.settled = performance.now();
+		};
+		read.resource.then(settle, settle);
+		this.#historyReads.set(url, read);
+		return read.resource;
 	}
 
 	#enumerated(scheme: string): Promise<Map<string, string>> {

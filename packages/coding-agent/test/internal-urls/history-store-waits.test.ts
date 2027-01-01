@@ -13,6 +13,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { HistoryProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
+import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -397,9 +400,34 @@ describe("history:// reads while the session store has writes queued", () => {
 		vi.advanceTimersByTime(STORE_WAIT_MS);
 		await drain();
 		expect(String(read.error())).toContain(
-			"history://Child: the session store has not finished writing Child's transcript, 10 s after the read started.",
+			"history://Child: the read of Child's transcript had not finished, 10 s after the read started.",
 		);
 		expect(held.settled()).toBe(false);
+	});
+
+	it("does not blame the store when the live read used the read's time", async () => {
+		const t = await tree();
+		// The handle answers, with no text, after the read's time; the store is idle.
+		const live = Promise.withResolvers<null>();
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "task",
+			kind: "sub",
+			session: { messages: [], renderTranscript: () => live.promise } as never,
+			sessionFile: CHILD,
+			sessionStorage: t.storage,
+			status: "running",
+		});
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		await drain();
+		vi.advanceTimersByTime(STORE_WAIT_MS + 300);
+		live.resolve(null);
+		await drain();
+		expect(String(read.error())).toContain(
+			"history://Child: the read of Child's transcript had not finished, 10 s after the read started. Nothing was read; a later try may work.",
+		);
+		expect(String(read.error())).not.toContain("session store");
 	});
 
 	/** A live handle whose read fails as a closing session's does between the close of its older entries' store and its end. */
@@ -435,7 +463,7 @@ describe("history:// reads while the session store has writes queued", () => {
 		vi.advanceTimersByTime(STORE_WAIT_MS);
 		await drain();
 		expect(String(read.error())).toContain(
-			"history://Child: Child's session is closing, and the session store has not finished writing its transcript, 10 s after the read started. Nothing was read; a later try may work.",
+			"history://Child: Child's session is closing, and the read of its transcript had not finished, 10 s after the read started. Nothing was read; a later try may work.",
 		);
 		expect(held.settled()).toBe(false);
 	});
@@ -447,6 +475,80 @@ describe("history:// reads while the session store has writes queued", () => {
 			"An older session entry was read after its session closed.",
 		);
 	});
+
+	it("fails `timeout 15 cp history://<id>` of a closed agent 10 s after it started, with the read's error", async () => {
+		const t = await tree();
+		registerParked(t);
+		// The caller lists its agents while the store is idle.
+		expect((await InternalUrlRouter.instance().resolve("history://Child", t.context)).content).toContain(
+			"Child: second answer",
+		);
+		const held = watch(holdWrite(t, CHILD));
+		const resolves = vi.spyOn(HistoryProtocolHandler.prototype, "resolve");
+		vi.useFakeTimers();
+		const copy = bash(t, "timeout 15 cp history://Child out.txt; echo exit=$?");
+		const copied = watch(copy);
+		for (let turn = 0; turn < 100 && resolves.mock.calls.length === 0; turn++) await ioTurns(t);
+		expect(resolves).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(STORE_WAIT_MS);
+		// cp asks for the file's metadata again after a failure; each further read would wait 10 s more.
+		for (let turn = 0; turn < 100 && !copied.settled(); turn++) await ioTurns(t);
+		expect(copied.settled()).toBe(true);
+		const out = await copy;
+		expect(out).toContain(
+			"cp: cannot stat 'history://Child': history://Child: the session store has not finished writing Child's transcript, 10 s after the read started.",
+		);
+		expect(out).toContain("exit=1");
+		expect(resolves).toHaveBeenCalledTimes(1);
+		expect(held.settled()).toBe(false);
+	}, 30_000);
+
+	it("reads a closed agent's transcript once for all the requests of one `cp`", async () => {
+		const t = await tree();
+		registerParked(t);
+		const resolves = vi.spyOn(HistoryProtocolHandler.prototype, "resolve");
+		expect(await bash(t, "cp history://Child out.txt; echo exit=$?")).toContain("exit=0");
+		expect(await fs.readFile(path.join(t.dir.path(), "out.txt"), "utf8")).toContain("Child: second answer");
+		expect(resolves).toHaveBeenCalledTimes(1);
+	}, 30_000);
+
+	it("reads a history:// file again in the same run once its last read settled a second before", async () => {
+		const t = await tree();
+		registerParked(t);
+		const resolves = vi.spyOn(HistoryProtocolHandler.prototype, "resolve");
+		let now = 5_000;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const files = new InternalUrlFilesystem({ context: t.context, tier: "read" });
+		await files.stat("history://Child");
+		now += 999;
+		await files.stat("history://Child");
+		expect(resolves).toHaveBeenCalledTimes(1);
+		now += 1;
+		await files.stat("history://Child");
+		expect(resolves).toHaveBeenCalledTimes(2);
+	});
+
+	it("reads another scheme's file anew at each request of a command, so the command sees its own write", async () => {
+		const t = await tree();
+		let text = "old text";
+		const note: ProtocolHandler = {
+			scheme: "note",
+			spec: {
+				backing: "virtual",
+				selectors: "lines",
+				immutable: false,
+				write: { via: "handler", payload: "text", scope: "workspace", tier: () => "read" },
+			},
+			resolve: async url => ({ url: url.href, content: text, contentType: "text/plain" }),
+			write: async (_url, next) => {
+				text = next;
+			},
+		};
+		InternalUrlRouter.instance().register(note);
+		const out = await bash(t, "cat note://x; echo; printf 'new text' > note://x; cat note://x");
+		expect(out).toContain("old text");
+		expect(out).toContain("new text");
+	}, 30_000);
 
 	it("fails a closed agent's read with an error when the store holds only the header of its transcript", async () => {
 		const t = await tree({ headerOnly: true });
