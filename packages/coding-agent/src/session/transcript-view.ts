@@ -254,6 +254,50 @@ export function* renderTranscriptMessagesWork(
 	options: TranscriptViewOptions,
 ): Generator<void, TranscriptView> {
 	const builder = new TurnBuilder();
+	yield* feedMessagesWork(builder, messages, options);
+	return yield* renderTurnsWork(builder.turns, options);
+}
+
+/** What the rendering of a transcript's tail needs of the turns before it. */
+export interface TranscriptTail {
+	/** User turns in the whole transcript. */
+	prompts: number;
+	/** User turns before the tail: at least 1, so the tail leaves the first user turn out. */
+	before: number;
+}
+
+/**
+ * The turns of a transcript's tail rendered per `options`, as {@link renderTranscriptMessagesWork} renders them in
+ * the whole transcript: `messages` are the whole transcript's from where the user turn after `tail.before` opens to
+ * its end. A result in them whose call is not among them joins the last call of its id before them when no result
+ * answered that call yet; `openCalls` gives, of the ids it is given, those whose last call before the tail is open so.
+ */
+export function* renderTranscriptTailWork(
+	messages: readonly AgentMessage[],
+	options: TranscriptViewOptions,
+	tail: TranscriptTail,
+	openCalls: (ids: ReadonlySet<string>) => Generator<void, ReadonlySet<string>>,
+): Generator<void, TranscriptView> {
+	if (!(tail.before >= 1)) throw new Error("A transcript's tail must leave out its first user turn");
+	let builder = new TurnBuilder(tail.before);
+	yield* feedMessagesWork(builder, messages, options);
+	if (builder.unmatched.size > 0) {
+		const open = yield* openCalls(builder.unmatched);
+		if (open.size > 0) {
+			builder = new TurnBuilder(tail.before, open);
+			yield* feedMessagesWork(builder, messages, options);
+		}
+	}
+	// The first user turn is left out, so no selection of the tail's turns is every turn of the transcript.
+	return yield* renderTurnsWork(builder.turns, options, tail.prompts, builder.turns.length + tail.before);
+}
+
+/** `messages` fed to `builder` in order, as the rendering reads them. */
+function* feedMessagesWork(
+	builder: TurnBuilder,
+	messages: readonly AgentMessage[],
+	options: TranscriptViewOptions,
+): Generator<void, void> {
 	const omitThinking =
 		options.detail === "omit" || (typeof options.detail === "object" && options.detail.thinking === "omit");
 	let steps = 0;
@@ -318,7 +362,6 @@ export function* renderTranscriptMessagesWork(
 			}
 		}
 	}
-	return yield* renderTurnsWork(builder.turns, options);
 }
 
 /** Call arguments from the scanner's JSON; unparseable JSON or a non-object reads as none. */
@@ -334,8 +377,19 @@ export function parseCallArgs(json: string): Record<string, unknown> {
 /** Groups records into turns as a source feeds them, pairing each call with its result. */
 class TurnBuilder {
 	readonly turns: Turn[] = [];
+	/** Call ids of results fed with no call of their id before them: each stood alone. */
+	readonly unmatched = new Set<string>();
 	#calls = new Map<string, CallItem>();
-	#prompts = 0;
+	#prompts: number;
+
+	/**
+	 * Feeding starts after `prompts` user turns, and after calls of the ids in `open` that no result answered yet: a
+	 * result of one of them joins that call, which no turn fed here holds.
+	 */
+	constructor(prompts = 0, open: Iterable<string> = []) {
+		this.#prompts = prompts;
+		for (const id of open) this.#calls.set(id, { kind: "call", at: 0, tool: "", args: undefined, result: undefined });
+	}
 
 	/** A user message, opening the next turn. */
 	prompt(at: number, text: string): void {
@@ -362,7 +416,10 @@ class TurnBuilder {
 		const result = { at, text, isError };
 		const item = callId ? this.#calls.get(callId) : undefined;
 		if (item && !item.result) item.result = result;
-		else this.#add({ kind: "call", at, tool: tool ?? "tool", args: undefined, result });
+		else {
+			if (callId && !item) this.unmatched.add(callId);
+			this.#add({ kind: "call", at, tool: tool ?? "tool", args: undefined, result });
+		}
 	}
 
 	#add(item: Item): void {
@@ -375,9 +432,16 @@ class TurnBuilder {
 	}
 }
 
-/** `all` rendered per `options`: the most detailed rung that fits, else the tersest with blocks dropped. */
-function* renderTurnsWork(all: readonly Turn[], options: TranscriptViewOptions): Generator<void, TranscriptView> {
-	const prompts = all.at(-1)?.number ?? 0;
+/**
+ * `all` rendered per `options`: the most detailed rung that fits, else the tersest with blocks dropped. `prompts` and
+ * `total` are the user turns and the turns of the whole transcript, which `all` may end: a tail passes them.
+ */
+function* renderTurnsWork(
+	all: readonly Turn[],
+	options: TranscriptViewOptions,
+	prompts = all.at(-1)?.number ?? 0,
+	total = all.length,
+): Generator<void, TranscriptView> {
 	const turns = selectTurns(all, prompts, options);
 	const ladder = ladderOf(options.detail);
 	let records = 0;
@@ -387,16 +451,13 @@ function* renderTurnsWork(all: readonly Turn[], options: TranscriptViewOptions):
 	}
 	const view: TranscriptView = { turns: prompts, records, omitted: 0, detail: ladder[0], text: "" };
 	if (turns.length === 0) {
-		view.text =
-			all.length === 0
-				? `${options.title}: no messages.`
-				: `${options.title}: no turn selected of ${formatCount("turn", prompts)}.`;
+		view.text = all.length === 0 ? `${options.title}: no messages.` : noTurnSelected(options.title, prompts);
 		return view;
 	}
 
 	const span = spanOf(turns);
 	const clock = clockOf(span);
-	const heading = headingOf(options.title, turns, all.length, prompts, records, span);
+	const heading = headingOf(options.title, turns, total, prompts, records, span);
 	const markerChars = gapMarker(records, prompts, prompts + 1).length + 1;
 	for (const [index, detail] of ladder.entries()) {
 		// Room left after the heading and the longest caption this rung can print.
@@ -413,13 +474,21 @@ function* renderTurnsWork(all: readonly Turn[], options: TranscriptViewOptions):
 	return view;
 }
 
-/** The turns `options.turns` names, of those active in `options.window`. */
-function selectTurns(turns: readonly Turn[], prompts: number, options: TranscriptViewOptions): Turn[] {
-	const pick = options.turns;
+/** The text of a selection of none of a transcript's `prompts` user turns. */
+export function noTurnSelected(title: string, prompts: number): string {
+	return `${title}: no turn selected of ${formatCount("turn", prompts)}.`;
+}
+
+/** The first and last turn `pick` names in a transcript of `prompts` user turns; negative turns count back from the last. */
+export function turnRange(pick: TranscriptViewOptions["turns"], prompts: number): [first: number, last: number] {
 	const [from, to] = pick === undefined ? [0, prompts] : typeof pick === "number" ? [pick, pick] : pick;
 	const resolve = (turn: number) => (turn < 0 ? prompts + 1 + turn : turn);
-	const first = resolve(from);
-	const last = resolve(to);
+	return [resolve(from), resolve(to)];
+}
+
+/** The turns `options.turns` names, of those active in `options.window`. */
+function selectTurns(turns: readonly Turn[], prompts: number, options: TranscriptViewOptions): Turn[] {
+	const [first, last] = turnRange(options.turns, prompts);
 	return turns.filter(turn => {
 		if (turn.number < first || turn.number > last) return false;
 		if (!options.window) return true;

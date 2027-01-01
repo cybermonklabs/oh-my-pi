@@ -14246,11 +14246,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The work of {@link renderTranscript}: the display transcript built, then rendered. A text of the agent's
-	 * messages, for a branch whose transcript is empty, serves no later read: those messages are not in its state.
+	 * The work of {@link renderTranscript}: the display transcript built, then rendered. A range of turns is built back
+	 * from the branch's leaf where that gives the same text (`transcript-tail.ts`), so the turns before it are not read;
+	 * such a text comes from a transcript that holds a user turn. A text of the agent's messages, for a branch whose
+	 * transcript is empty, serves no later read: those messages are not in its state.
 	 */
 	*#transcriptTextWork(options: TranscriptViewOptions): Generator<void, TranscriptPass> {
-		const context = yield* this.#providerBoundary.transcriptSessionContextWork({ keepInFlightToolCalls: true });
+		const live = { keepInFlightToolCalls: true };
+		if (options.turns !== undefined) {
+			const text = yield* this.#providerBoundary.transcriptTailWork(live, options);
+			if (text !== undefined) return { text, keep: true };
+		}
+		const context = yield* this.#providerBoundary.transcriptSessionContextWork(live);
 		const transcript = context.messages;
 		const keep = transcript.length > 0;
 		return { text: (yield* renderTranscriptMessagesWork(keep ? transcript : this.messages, options)).text, keep };

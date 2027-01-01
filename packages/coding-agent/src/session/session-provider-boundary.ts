@@ -33,6 +33,7 @@ import {
 	type TranscriptSessionContextOptions,
 } from "./session-context";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import type { TranscriptViewOptions } from "./transcript-view";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -193,15 +194,32 @@ export class SessionProviderBoundary {
 	 * later entries do.
 	 */
 	transcriptSessionContextWork(options?: TranscriptSessionContextOptions): Generator<void, SessionContext> {
+		return this.#host.sessionManager.transcriptContextWork(this.#transcriptWorkOptions(options));
+	}
+
+	/**
+	 * A read of the display transcript's turns `view.turns` built back from the branch's leaf, as work run in slices
+	 * (`SessionManager.transcriptTailWork`), with the options of {@link transcriptSessionContextWork}: its text, or
+	 * `undefined` where only the whole build gives it.
+	 */
+	transcriptTailWork(
+		options: TranscriptSessionContextOptions | undefined,
+		view: TranscriptViewOptions,
+	): Generator<void, string | undefined> {
+		return this.#host.sessionManager.transcriptTailWork(this.#transcriptWorkOptions(options), view);
+	}
+
+	/** The build options of a sliced display transcript; the run's tool calls are copied now. */
+	#transcriptWorkOptions(options: TranscriptSessionContextOptions | undefined) {
 		const keepLive = options?.keepInFlightToolCalls === true && this.#host.agent.state.isStreaming;
-		return this.#host.sessionManager.transcriptContextWork({
+		return {
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			transcriptHistoryMessages: options?.transcriptHistoryMessages,
 			transcriptRunningJobs: options?.transcriptRunningJobs,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? new Set(this.#host.runToolCallIds()) : undefined,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
-		});
+		};
 	}
 
 	/** Obfuscates optional plaintext before a provider request. */

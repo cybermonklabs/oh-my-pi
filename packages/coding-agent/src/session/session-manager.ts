@@ -127,6 +127,8 @@ import {
 	SHAKE_DELTA_TYPE,
 	type ShakeDelta,
 } from "./shake-delta";
+import { transcriptTailWork } from "./transcript-tail";
+import type { TranscriptViewOptions } from "./transcript-view";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
@@ -12608,14 +12610,32 @@ export class SessionManager {
 	 */
 	*transcriptContextWork(options?: Omit<SessionContextBuildOptions, "transcript">): Generator<void, SessionContext> {
 		const transcriptOptions: SessionContextBuildOptions = { ...options, transcript: true };
-		const stale = this.#staleColdBoundary(transcriptOptions);
-		if (stale) {
-			this.#applyColdBoundary(stale.boundary, "hydrate");
-			this.#coldStore?.takeHydrated(this.#owns);
-			this.#markColdCutApplied(stale);
-		}
+		this.#takeStaleTranscriptCut(transcriptOptions);
 		const buildOptions = this.#contextBuildOptions(transcriptOptions);
 		return yield* buildBranchContextWork(this.getBranch(), buildOptions);
+	}
+
+	/**
+	 * A read of the display transcript's turns `view.turns`, built back from the branch's leaf (`transcript-tail.ts`)
+	 * as work run in slices, with what {@link transcriptContextWork} would read of the whole transcript before it: its
+	 * text, or `undefined` where only that whole build gives it. The stale cut is applied first, as there.
+	 */
+	*transcriptTailWork(
+		options: Omit<SessionContextBuildOptions, "transcript"> | undefined,
+		view: TranscriptViewOptions,
+	): Generator<void, string | undefined> {
+		const transcriptOptions: SessionContextBuildOptions = { ...options, transcript: true };
+		this.#takeStaleTranscriptCut(transcriptOptions);
+		return yield* transcriptTailWork(this.getBranch(), this.#contextBuildOptions(transcriptOptions), view);
+	}
+
+	/** Apply a stale cut in full before a display transcript's sliced work starts, so no build between its slices does. */
+	#takeStaleTranscriptCut(options: SessionContextBuildOptions): void {
+		const stale = this.#staleColdBoundary(options);
+		if (!stale) return;
+		this.#applyColdBoundary(stale.boundary, "hydrate");
+		this.#coldStore?.takeHydrated(this.#owns);
+		this.#markColdCutApplied(stale);
 	}
 
 	#contextBuildOptions(options: SessionContextBuildOptions | undefined) {

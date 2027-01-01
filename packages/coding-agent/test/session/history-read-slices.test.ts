@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -10,8 +10,13 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SESSION_AGENT_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
+import {
+	IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+	IMAGE_ATTACHMENT_TYPE,
+	SESSION_AGENT_NOTICE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -237,6 +242,138 @@ function everyKindSession(): SessionFile {
 	return file;
 }
 
+/** A tool result message body. */
+function toolResult(id: string, tool: string, text: string): Record<string, unknown> {
+	return { role: "toolResult", toolCallId: id, toolName: tool, content: [{ type: "text", text }], isError: false };
+}
+
+/** User turns of {@link rangeShapesSession}. */
+const RANGE_SHAPES_PROMPTS = 13;
+
+/**
+ * A session whose turns hold what a range of turns built back from the leaf must read as the whole build does: a
+ * result after the next prompt, a result five turns after its call, a second result of an answered call, a result of
+ * no call, a call whose id only an earlier result answers, an interrupted turn, companion notices that pair and that
+ * do not, a blank and an image-only prompt, compactions superseded and active, an idle marker, and a new day.
+ */
+function rangeShapesSession(): SessionFile {
+	const file = new SessionFile();
+	file.turn(1);
+	file.message("u2", { role: "user", content: `second ${BODY}` });
+	file.message(
+		"a2",
+		assistant(
+			[
+				{ type: "text", text: `three calls ${BODY}` },
+				{ type: "toolCall", id: "late", name: "bash", arguments: { command: "sleep 1" } },
+				{ type: "toolCall", id: "twice", name: "read", arguments: { path: "src/a.ts" } },
+				{ type: "toolCall", id: "far", name: "grep", arguments: { pattern: "far" } },
+			],
+			"toolUse",
+			0,
+		),
+	);
+	file.message("r-twice", toolResult("twice", "read", `first answer ${BODY}`));
+	file.message("r-dup-old", toolResult("dup", "bash", `an early result of an id used again ${BODY}`));
+	file.message("u3", { role: "user", content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] });
+	file.message("r-late", toolResult("late", "bash", `late result ${BODY}`));
+	file.message("u-blank", { role: "user", content: "   " });
+	file.message("a3", assistant([{ type: "text", text: `after a blank prompt ${BODY}` }], "stop", 0));
+	file.message("u4", { role: "user", content: `fourth ${BODY}` });
+	file.message(
+		"a4",
+		assistant(
+			[
+				{ type: "text", text: `cut off ${BODY}` },
+				{ type: "toolCall", id: "cut", name: "bash", arguments: { command: "sleep 99" } },
+			],
+			"aborted",
+			0,
+		),
+	);
+	file.add({ type: "compaction", id: "c-old", summary: `old ${BODY}`, firstKeptEntryId: "u4", tokensBefore: 10 });
+	// A run of two companion notices around a hidden note: the first notice opens turn 5, and both render in it.
+	file.add({
+		type: "custom_message",
+		id: "n5a",
+		customType: IMAGE_ATTACHMENT_TYPE,
+		content: `attachment five ${BODY}`,
+		display: false,
+		attribution: "user",
+	});
+	file.add({ type: "custom_message", id: "h5", customType: "hidden-note", content: BODY, display: false });
+	file.add({
+		type: "custom_message",
+		id: "n5b",
+		customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+		content: `description five ${BODY}`,
+		display: false,
+		attribution: "user",
+	});
+	file.message("u5", { role: "user", content: `fifth ${BODY}` });
+	file.message(
+		"a5",
+		assistant([{ type: "toolCall", id: "dup", name: "bash", arguments: { command: "echo dup" } }], "toolUse", 0),
+	);
+	file.message("u6", { role: "user", content: `sixth ${BODY}` });
+	file.add({ type: "compaction", id: "c-mid", summary: `mid ${BODY}`, firstKeptEntryId: "u6", tokensBefore: 30 });
+	file.add({
+		type: "custom_message",
+		id: "idle6",
+		customType: IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+		content: "idle compaction",
+		display: true,
+		details: { method: "soft", trigger: "idle-timer", tokensBefore: 30 },
+	});
+	file.message("d6", { role: "developer", content: `developer ${BODY}` });
+	file.add({ type: "branch_summary", id: "bs6", fromId: "u6", summary: `branch summary ${BODY}` });
+	file.message("u7", { role: "user", content: `seventh ${BODY}`, timestamp: Date.parse("2026-01-03T09:00:00.000Z") });
+	file.message("r-far", toolResult("far", "grep", `far result ${BODY}`));
+	file.message("r-twice-2", toolResult("twice", "read", `second answer ${BODY}`));
+	file.message("r-none", toolResult("nocall", "bash", `result of no call ${BODY}`));
+	file.add({
+		type: "custom_message",
+		id: "n8",
+		customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+		content: `notice eight ${BODY}`,
+		display: false,
+		attribution: "user",
+	});
+	file.add({
+		type: "custom_message",
+		id: "s8",
+		customType: "irc:incoming",
+		content: `shown between ${BODY}`,
+		display: true,
+		details: { from: "Peer" },
+	});
+	file.message("u8", { role: "user", content: `eighth ${BODY}` });
+	for (let n = 9; n <= RANGE_SHAPES_PROMPTS - 1; n++) file.turn(n);
+	file.add({
+		type: "compaction",
+		id: "c-last",
+		summary: `last ${BODY}`,
+		firstKeptEntryId: `u${RANGE_SHAPES_PROMPTS - 1}`,
+		tokensBefore: 40,
+	});
+	file.turn(RANGE_SHAPES_PROMPTS);
+	return file;
+}
+
+/** The option sets a read renders with, ranges of turns aside. */
+const VIEWS: readonly TranscriptViewOptions[] = [
+	BARE,
+	{ ...BARE, detail: "full" },
+	{ ...BARE, detail: { thinking: "full", user: "full", assistant: "full", call: "full", result: "full" } },
+	{ ...BARE, detail: "brief" },
+	{ ...BARE, detail: "normal" },
+	{ ...BARE, detail: "omit" },
+	{ ...BARE, detail: { thinking: "omit", result: "omit" }, budget: 2000 },
+	{ ...BARE, detail: "auto", budget: 500 },
+	{ ...BARE, detail: "auto", budget: 12_000 },
+	{ ...BARE, detail: "full", budget: 240_000 },
+];
+
 /** The text a one-pass read gives now: the transcript built and rendered without a pause. */
 function onePassText(session: AgentSession, options = BARE): string {
 	const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
@@ -319,6 +456,7 @@ describe("a history read of a long session", () => {
 		session: AgentSession,
 		interrupt: () => unknown,
 		everySlice = false,
+		view = BARE,
 	): Promise<{ outcome: ReadOutcome; interruptions: number }> {
 		const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
 		const started = parses.mock.calls.length;
@@ -329,7 +467,7 @@ describe("a history read of a long session", () => {
 			interruptions++;
 			void interrupt();
 		});
-		const outcome = await session.renderTranscript(BARE).then(
+		const outcome = await session.renderTranscript(view).then(
 			text => ({ text }),
 			(error: unknown) => ({ error: String(error) }),
 		);
@@ -563,6 +701,175 @@ describe("a history read of a long session", () => {
 			{ ...BARE, turns: 0 },
 		];
 		for (const view of views) expect(await session.renderTranscript(view)).toBe(onePassText(session, view));
+	});
+
+	describe("a range of turns", () => {
+		/** Every single turn from before the first to after the last, and ranges that start, end or lie outside. */
+		function ranges(prompts: number): TranscriptViewOptions["turns"][] {
+			const picks: TranscriptViewOptions["turns"][] = [];
+			for (let turn = -prompts - 1; turn <= prompts + 1; turn++) picks.push(turn);
+			picks.push([-3, -1], [-2, -1], [2, 4], [3, -1], [-1, -3], [5, prompts + 3], [-prompts, -1]);
+			picks.push([-prompts - 2, -1], [prompts - 1, prompts - 1], [prompts - 4, -6], [2, prompts], [prompts + 2, -1]);
+			return picks;
+		}
+
+		/** The first turn a range names, counted from the start. */
+		const firstTurn = (pick: TranscriptViewOptions["turns"], prompts: number): number => {
+			const from = typeof pick === "number" ? pick : pick![0];
+			return from < 0 ? prompts + 1 + from : from;
+		};
+
+		for (const [name, session, prompts] of [
+			["range shapes", rangeShapesSession, RANGE_SHAPES_PROMPTS],
+			["every kind", everyKindSession, 9],
+		] as const) {
+			it(`renders each range of the ${name} session as the whole build does, for every option, without the whole build`, async () => {
+				const { session: reader } = await start(session());
+				const whole = reader.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+				expect(whole.filter(message => message.role === "user" && message.content !== "   ").length).toBe(prompts);
+				if (name === "range shapes") {
+					// The fixture holds what it names: an idle marker folded into its summary, and companion notices whose
+					// lines render, so the turn they go to shows.
+					expect(whole.some(message => message.role === "compactionSummary" && message.idle)).toBe(true);
+					const text = onePassText(reader);
+					for (const note of ["attachment five", "description five", "notice eight"]) expect(text).toContain(note);
+				}
+				const builds = vi.spyOn(SessionManager.prototype, "transcriptContextWork");
+				for (const view of VIEWS) {
+					for (const turns of ranges(prompts)) {
+						const ranged = { ...view, turns };
+						builds.mockClear();
+						const text = await reader.renderTranscript(ranged);
+						expect({ turns, view, text }).toEqual({ turns, view, text: onePassText(reader, ranged) });
+						const first = firstTurn(turns, prompts);
+						if (first >= 2) expect({ turns, builds: builds.mock.calls.length }).toEqual({ turns, builds: 0 });
+					}
+				}
+			});
+		}
+
+		it("renders each range of a running session as the whole build does, with the call the run still executes", async () => {
+			const { session: reader } = await start(rangeShapesSession());
+			const prompts = RANGE_SHAPES_PROMPTS + 1;
+			// The run's prompt and its reply with two calls, one answered and one that still runs; the call "cut" an
+			// earlier run left open stays out.
+			const prompt = { role: "user", content: `fourteenth ${BODY}`, timestamp: Date.now() } satisfies UserMessage;
+			const reply = assistant(
+				[
+					{ type: "text", text: `a running turn ${BODY}` },
+					{ type: "toolCall", id: "done14", name: "read", arguments: { path: "src/done.ts" } },
+					{ type: "toolCall", id: "running14", name: "bash", arguments: { command: "sleep 7 # still running" } },
+				],
+				"toolUse",
+				Date.now(),
+			);
+			const answer = {
+				role: "toolResult",
+				toolCallId: "done14",
+				toolName: "read",
+				content: [{ type: "text", text: `done ${BODY}` }],
+				isError: false,
+				timestamp: Date.now(),
+			} satisfies ToolResultMessage;
+			reader.agent.state.isStreaming = true;
+			try {
+				for (const message of [prompt, reply, answer])
+					reader.agent.emitExternalEvent({ type: "message_end", message });
+				await reader.settleInFlightMessagePersistence();
+				const full = onePassText(reader, { ...BARE, detail: "full" });
+				expect(full).toContain("fourteenth");
+				expect(full).toContain("still running");
+				expect(full).not.toContain("sleep 99");
+				const builds = vi.spyOn(SessionManager.prototype, "transcriptContextWork");
+				for (const view of VIEWS) {
+					for (const turns of ranges(prompts)) {
+						const ranged = { ...view, turns };
+						builds.mockClear();
+						const text = await reader.renderTranscript(ranged);
+						expect({ turns, view, text }).toEqual({ turns, view, text: onePassText(reader, ranged) });
+						if (firstTurn(turns, prompts) >= 2)
+							expect({ turns, builds: builds.mock.calls.length }).toEqual({ turns, builds: 0 });
+					}
+				}
+			} finally {
+				reader.agent.state.isStreaming = false;
+			}
+		});
+
+		it("parses the user messages and the records of the last turns only for a range of the last turns", async () => {
+			const { session } = await start(longSession());
+			const view: TranscriptViewOptions = { ...BARE, turns: [-2, -1] };
+			const expected = onePassText(session, view);
+			const parses = vi.spyOn(ColdEntryStore.prototype, "parse");
+			const text = await session.renderTranscript(view);
+			const ranged = parses.mock.calls.length;
+			parses.mockClear();
+			await session.renderTranscript(BARE);
+			const whole = parses.mock.calls.length;
+
+			expect(text).toBe(expected);
+			expect(whole).toBeGreaterThan(2 * TURNS);
+			// One record for each cold user message, to count the turns, and a few of the last two turns.
+			expect(ranged).toBeLessThanOrEqual(TURNS + 10);
+		});
+
+		/** Turns of a session whose ranged read, which parses one record per user message, takes many slices. */
+		const RANGE_TURNS = 2000;
+
+		it("gives the text of the moment it started when a message is appended at the tail", async () => {
+			const { session, manager } = await start(longSession(RANGE_TURNS));
+			const view: TranscriptViewOptions = { ...BARE, turns: [-2, -1] };
+			const before = onePassText(session, view);
+			const { outcome, interruptions } = await readWith(
+				session,
+				() =>
+					manager.appendMessage({ role: "user", content: "appended while the read waits", timestamp: Date.now() }),
+				false,
+				view,
+			);
+			expect(interruptions).toBe(1);
+			expect(onePassText(session, view)).not.toBe(before);
+			expect(outcome).toEqual({ text: before });
+		});
+
+		it("starts over and gives the new text when a user message before the range goes blank in place", async () => {
+			const { session, manager } = await start(longSession(RANGE_TURNS));
+			const view: TranscriptViewOptions = { ...BARE, turns: [-2, -1] };
+			const before = onePassText(session, view);
+			const { outcome, interruptions } = await readWith(
+				session,
+				() =>
+					manager.updateEntryBody("u2", entry => {
+						if (entry.type === "message" && entry.message.role === "user") entry.message.content = "  ";
+					}),
+				false,
+				view,
+			);
+			const after = onePassText(session, view);
+			expect(interruptions).toBe(1);
+			// One user turn fewer: the heading counts one less and the last turns take lower numbers.
+			expect(after).not.toBe(before);
+			expect(outcome).toEqual({ text: after });
+		});
+
+		it("starts over and gives the new text when an entry in the range changes in place", async () => {
+			const { session, manager } = await start(longSession(RANGE_TURNS));
+			const view: TranscriptViewOptions = { ...BARE, turns: [-2, -1] };
+			const { outcome, interruptions } = await readWith(
+				session,
+				() =>
+					manager.updateEntryBody(`u${RANGE_TURNS}`, entry => {
+						if (entry.type === "message" && entry.message.role === "user")
+							entry.message.content = "changed in place";
+					}),
+				false,
+				view,
+			);
+			const after = onePassText(session, view);
+			expect(interruptions).toBe(1);
+			expect(after).toContain("changed in place");
+			expect(outcome).toEqual({ text: after });
+		});
 	});
 
 	describe("read by several readers", () => {
