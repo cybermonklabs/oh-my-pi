@@ -104,3 +104,13 @@ describe("estimate cache invalidation seams", () => {
 		expect(second.countMessage(result)).toBeGreaterThan(before);
 	});
 });
+
+test("memoized messages leave native text reuse available for the stream", () => {
+	const result = Bun.spawnSync(
+		[process.execPath, "--no-env-file", `${import.meta.dir}/helpers/tokenizer-text-cache.ts`],
+		{
+			env: { ...Bun.env, NODE_ENV: "production" },
+		},
+	);
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
