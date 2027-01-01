@@ -156,7 +156,7 @@ async function apply(control: MoveControl): Promise<void> {
 	if (realm.committed && !realm.adopted) throw new Error("Committed paths were not adopted; writers remain frozen");
 	// Every journal is read again while every writer is still parked, and none thaws unless all of them pass.
 	const rollback = !realm.committed;
-	await Promise.all(Array.from(realm.journals, journal => journal.verifyProjectJournal([], rollback)));
+	await Promise.all(Array.from(realm.journals, journal => journal.verifyProjectJournal([], rollback, false)));
 	for (const journal of realm.journals) journal.thawProjectJournal();
 	for (const artifacts of realm.artifacts) artifacts.projectMoveWriter.thaw();
 	for (const settings of realm.settings) settings.thawProjectWrites();

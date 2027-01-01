@@ -3143,6 +3143,7 @@ export class SessionManager {
 	async verifyProjectJournal(
 		paths: readonly ProjectPathMove[],
 		rollback = false,
+		compareRevision = true,
 	): Promise<JournalRevision | undefined> {
 		if (rollback && this.#moveRollbackDirs?.some(dir => !fs.existsSync(dir))) {
 			throw new Error(`Cannot thaw session ${this.#sessionId}: its original directory was not restored`);
@@ -3172,6 +3173,8 @@ export class SessionManager {
 		if (id !== this.#sessionId) throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
 		if (revision === undefined || revision === "absent") return revision;
 		if (
+			// Mutant: the thaw does not compare the revision.
+			compareRevision &&
 			this.#storage.pinMatches?.(file, this, revision) === false &&
 			(!(await this.#provenSameBytes(revision.size)) || this.#storage.pinMatches(file, this, revision) !== true)
 		) {
