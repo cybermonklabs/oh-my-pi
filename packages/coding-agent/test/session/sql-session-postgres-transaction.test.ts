@@ -131,7 +131,8 @@ const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_
 /** The session rows added up by the hour of their time, and the rows of the hours that differ from the index. */
 const INDEX_HOURS =
 	/^SELECT hour, count\(\*\) AS files, .* FROM "public"\.omp_session_files OFFSET 0\) AS f GROUP BY hour$/;
-const HOURS_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files WHERE mtime_ms \/ 3600000 > /;
+const HOURS_LOAD =
+	/^SELECT path, mtime_ms, byte_len, .* AS path_mark FROM "public"\.omp_session_files WHERE mtime_ms \/ 3600000 > /;
 const TITLES_LIKE = /^SELECT path, title FROM "public"\.omp_session_files WHERE title IS NOT NULL /;
 /** A whole read: the session row's content, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
@@ -455,7 +456,7 @@ function answer(
 
 	// The index load: each session's path, time and size.
 	if (INDEX_LOAD.test(sql) || HOURS_LOAD.test(sql)) {
-		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })));
+		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size, path_mark: 0 })));
 	}
 	if (INDEX_HOURS.test(sql)) {
 		const sizes = [...server.sessions.values()];
