@@ -4502,7 +4502,7 @@ export class SessionManager {
 						},
 					},
 				);
-				return adds && title === undefined && !foreignConflict;
+				return adds && title === undefined;
 			},
 			keeps: title => {
 				if (ownJournal !== true || malformedRecords > 0 || heldChanged || foreignConflict) return false;
