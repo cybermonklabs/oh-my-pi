@@ -388,10 +388,17 @@ describe("pr://.../diff family", () => {
 		{ name: "src/two.ts", adds: 2, dels: 0, mode: "added" },
 	]);
 
-	let currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
+	// One answer serves both reads of the revision probe: the pull request's commits and its merge base.
+	const revisionOf = () => ({
+		baseRefName: "main",
+		baseRefOid: "base-a",
+		headRefOid: "head-a",
+		merge_base_commit: { sha: "merge-base-a" },
+	});
+	let currentRevision = revisionOf();
 
 	beforeEach(() => {
-		currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
+		currentRevision = revisionOf();
 		vi.spyOn(github, "json").mockImplementation(async () => ({ ...currentRevision }) as never);
 	});
 
@@ -452,7 +459,7 @@ describe("pr://.../diff family", () => {
 		expect(stored).not.toBeNull();
 		const fetchedAt = stored!.fetchedAt;
 		pinDiff(stored!.rendered, fetchedAt, authKey);
-		currentRevision.baseRefOid = "base-b";
+		currentRevision.merge_base_commit = { sha: "merge-base-b" };
 		textSpy.mockResolvedValue(diffText);
 		expect((await router.resolve("pr://owner/example/77/diff/1")).content).toContain("src/one.ts");
 

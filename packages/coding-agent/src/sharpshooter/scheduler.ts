@@ -14,6 +14,8 @@ const SCHEDULER_TICK_MS = 60_000;
 interface SchedulerEntry {
 	timer: NodeJS.Timeout;
 	refCount: number;
+	/** Aborted with the last disposal, so a pass held for `/pause` is not sent for sessions that are gone. */
+	stopped: AbortController;
 }
 
 const schedulers = new Map<string, SchedulerEntry>();
@@ -35,6 +37,7 @@ export function startSharpshooterScheduler(options: {
 		return createDisposer(bankDir, existing);
 	}
 
+	const stopped = new AbortController();
 	const tick = async (): Promise<void> => {
 		try {
 			const [depth, state] = await Promise.all([
@@ -44,7 +47,7 @@ export function startSharpshooterScheduler(options: {
 			const intervalMinutes = cfgSharpshooterIntervalMinutes.get(options.settings);
 			const due = Date.now() >= sharpshooterNextConsolidationAt(state, intervalMinutes);
 			if (depth === 0 && !due) return;
-			await runSharpshooterConsolidation(options);
+			await runSharpshooterConsolidation({ ...options, signal: stopped.signal });
 		} catch (error) {
 			logger.debug("sharpshooter scheduler tick failed", {
 				error: error instanceof Error ? error.message : String(error),
@@ -53,7 +56,7 @@ export function startSharpshooterScheduler(options: {
 	};
 	const timer = setInterval(() => void tick(), SCHEDULER_TICK_MS);
 	timer.unref();
-	const entry: SchedulerEntry = { timer, refCount: 1 };
+	const entry: SchedulerEntry = { timer, refCount: 1, stopped };
 	schedulers.set(bankDir, entry);
 	void tick();
 	return createDisposer(bankDir, entry);
@@ -69,6 +72,7 @@ function createDisposer(bankDir: string, entry: SchedulerEntry): () => void {
 		current.refCount -= 1;
 		if (current.refCount > 0) return;
 		clearInterval(current.timer);
+		current.stopped.abort(new Error("Sharpshooter scheduler stopped"));
 		schedulers.delete(bankDir);
 	};
 }

@@ -153,6 +153,7 @@ export const sharpshooterBackend: MemoryBackend = {
 			getSessionProvider: () => session.model?.provider,
 			force: true,
 			usageLedger: session.sessionManager,
+			signal: session.disposalSignal,
 		});
 	},
 

@@ -43,4 +43,16 @@ describe("TurnUsageTally turn clock", () => {
 		expect(summary?.elapsedMs).toBeUndefined();
 		expect(summary?.input).toBe(10);
 	});
+
+	it("gives no summary to a run whose start it did not see, then counts the next run whole", () => {
+		const tally = new TurnUsageTally();
+		tally.markStartUnseen();
+		expect(tally.add(reply(AT + 1_000, { input: 10, output: 1 }))).toBeUndefined();
+		expect(tally.add(reply(AT + 2_000, { input: 20, output: 2 }))?.input).toBe(20);
+
+		// A catch-up or the live run that goes on from a clipped replay keeps the mark until a turn starts.
+		tally.markStartUnseen();
+		tally.observe({ role: "user", content: "go", timestamp: AT + 3_000 } as AgentMessage);
+		expect(tally.add(reply(AT + 4_000, { input: 5, output: 1 }))).toMatchObject({ elapsedMs: 1_000, input: 5 });
+	});
 });

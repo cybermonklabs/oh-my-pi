@@ -10,7 +10,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 
 import { makeAssistantMessage } from "./helpers";
 
-const frameData = (index: number) => Buffer.alloc(300_000, index + 1).toString("base64");
+const frameData = (index: number) => Buffer.alloc(600_000, index + 1).toString("base64");
 
 function makeArchive(legacy: boolean, count: number): snapcompact.Archive {
 	return {

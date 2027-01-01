@@ -273,9 +273,11 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
 			identifiers.find(identifier => identifier.startsWith("account:")) ??
 			identifiers.find(identifier => identifier.startsWith("project:"));
 		const orgIdentifier = identifiers.find(identifier => identifier.startsWith("org:"));
-		if (base) return orgIdentifier ? `${base}|${orgIdentifier}` : base;
+		const workspaceIdentifier = orgIdentifier && identifiers.find(identifier => identifier.startsWith("workspace:"));
+		const scope = workspaceIdentifier ? `${orgIdentifier}|${workspaceIdentifier}` : orgIdentifier;
+		if (base) return scope ? `${base}|${scope}` : base;
 		// No base identity at all: the org alone still distinguishes the row.
-		return orgIdentifier ?? null;
+		return scope ?? null;
 	}
 	const accountIdentifier = identifiers.find(identifier => identifier.startsWith("account:"));
 	if (accountIdentifier) return accountIdentifier;
@@ -300,7 +302,9 @@ export function resolveCredentialIdentityKey(provider: string, credential: AuthC
 		const email = normalizeStoredEmail(credential.email);
 		if (email) {
 			const org = normalizeStoredAccountId(credential.orgId);
-			return org ? `email:${email}|org:${org}` : `email:${email}`;
+			if (!org) return `email:${email}`;
+			const workspace = normalizeStoredAccountId(credential.workspaceId);
+			return workspace ? `email:${email}|org:${org}|workspace:${workspace}` : `email:${email}|org:${org}`;
 		}
 	} else {
 		const account = normalizeStoredAccountId(credential.accountId);
@@ -400,15 +404,18 @@ export function matchesReplacementCredential(
 }
 
 /**
- * Whether two OAuth credentials belong to the same account of the same organization,
+ * Whether two OAuth credentials belong to the same account of the same organization and workspace,
  * whichever identity key each is stored under. The email decides when both carry one;
  * otherwise a matching account id does, unless it is the organization's own id (a
  * ChatGPT workspace id shared by every member). Project ids are shared between users
- * and never count.
+ * and never count. A workspace-scoped grant (an Anthropic Console login) is a grant of
+ * its own beside the organization's subscription login of the same account, as its
+ * identity key keeps it.
  */
 export function isSameOAuthAccount(a: OAuthCredential, b: OAuthCredential): boolean {
 	const orgId = normalizeStoredAccountId(a.orgId);
 	if (orgId !== normalizeStoredAccountId(b.orgId)) return false;
+	if (normalizeStoredAccountId(a.workspaceId) !== normalizeStoredAccountId(b.workspaceId)) return false;
 	const emailA = normalizeStoredEmail(a.email);
 	const emailB = normalizeStoredEmail(b.email);
 	if (emailA !== null && emailB !== null) return emailA === emailB;
@@ -426,6 +433,8 @@ function extractOAuthCredentialIdentifiers(credential: OAuthCredential): string[
 	if (projectId) identifiers.add(`project:${projectId}`);
 	const orgId = normalizeStoredAccountId(credential.orgId);
 	if (orgId) identifiers.add(`org:${orgId}`);
+	const workspaceId = normalizeStoredAccountId(credential.workspaceId);
+	if (workspaceId) identifiers.add(`workspace:${workspaceId}`);
 	const accessIdentifiers = extractOAuthTokenIdentifiers(credential.access) ?? [];
 	for (const identifier of accessIdentifiers) {
 		identifiers.add(identifier);

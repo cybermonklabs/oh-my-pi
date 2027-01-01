@@ -239,7 +239,10 @@ const MCP_HINTS: Record<Exclude<MCPConnectionHealth, "connected">, string> = {
 };
 
 function mcpListHint(snapshot: MCPRuntimeSnapshot): string {
-	if (snapshot.dormant) return `${plural(snapshot.tools.length, "tool")} · starts on first use`;
+	if (snapshot.dormant) {
+		const count = snapshot.tools.length;
+		return count > 0 ? `${plural(count, "tool")} · starts on first use` : "not started · no tools yet";
+	}
 	if (snapshot.health !== "connected") return MCP_HINTS[snapshot.health];
 	const parts = [plural(snapshot.tools.length, "tool")];
 	if (snapshot.resources.length > 0) parts.push(plural(snapshot.resources.length, "resource"));
@@ -279,7 +282,7 @@ export function rowHint(
 }
 
 export function mcpHealthLabel(health: MCPConnectionHealth, dormant?: boolean): string {
-	if (dormant) return "Starts on first use";
+	if (dormant) return "Not started";
 	return { connected: "Connected", connecting: "Connecting", disconnected: "Not connected", inactive: "Inactive" }[
 		health
 	];

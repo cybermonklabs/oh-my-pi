@@ -23,7 +23,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import { refreshesStoredLogin } from "@oh-my-pi/pi-ai/oauth";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
@@ -150,21 +150,12 @@ function replacesCredential(provider: string, existing: AuthCredential, incoming
 }
 
 /**
- * Whether this omp can refresh `credential` once it is stored under `provider`.
- * A newer omp records, as `loginProvider`, the login that minted a grant it stores
- * under another provider id, such as an Anthropic Console sign-in kept under
- * `anthropic`. This omp refreshes a stored grant through the login of the provider
- * it is stored under, which serves the login aliases it knows; a grant minted by
- * any other login cannot be refreshed here, so it stops working when its access
- * token expires. The import loads no extensions, so a login alias that an extension
- * registers counts as unknown too: such a login is kept out only where it would
- * replace one that refreshes, which then stays.
+ * Whether this omp can refresh `credential` once it is stored under `provider` ({@link refreshesStoredLogin}). The
+ * import loads no extensions, so a login alias that an extension registers counts as unknown too: such a login is
+ * kept out only where it would replace one that refreshes, which then stays.
  */
 function refreshesHere(provider: string, credential: AuthCredential): boolean {
-	if (credential.type !== "oauth") return true;
-	const loginProvider = "loginProvider" in credential ? credential.loginProvider : undefined;
-	if (typeof loginProvider !== "string" || loginProvider === provider) return true;
-	return getOAuthCredentialProvider(loginProvider) === provider;
+	return credential.type !== "oauth" || refreshesStoredLogin(provider, credential);
 }
 
 /**

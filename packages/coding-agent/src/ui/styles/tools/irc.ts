@@ -54,7 +54,8 @@ function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 		?.children()
 		.find(child => child.kind === "elapsed");
 	if (elapsed) {
-		const ms = elapsedAt(elapsed, elapsed.props() as TspElapsedProps, cx.now());
+		// The age label changes once a minute at most: the minute clock, not the animation tick, repaints it.
+		const ms = elapsedAt(elapsed, elapsed.props() as TspElapsedProps, cx.minute());
 		meta.push(formatAge(Math.max(1, Math.round(ms / 1000))));
 	}
 	const title = props.term?.message ? ircTitle(props.term.message, theme) : (head[0]?.t ?? "");

@@ -243,7 +243,7 @@ describe("runSubprocess soft request budget", () => {
 			options: { deliverAs: "steer", attribution: "agent" },
 		});
 		expect(spawned?.sessionManager?.getHeader()?.parentSession).toBe(parentSessionFile);
-		expect(result).toMatchObject({ aborted: false, exitCode: 0 });
+		expect(result).toMatchObject({ aborted: false, exitCode: 0, crossedBudget: 2 });
 		expect(result.abortReason).toBeUndefined();
 		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
 		expectAdoptedIdle(id, fake);

@@ -1,7 +1,47 @@
 import { expect, it } from "bun:test";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import "@oh-my-pi/pi-coding-agent/config/all-settings";
-import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { type AnySetting, lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
+import { cfgComposerPredictions } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { cfgCodexResetsExpirySalvage, cfgProvidersWebKeyless } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTaskCapEffortAtParent, cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgAsyncPrintWake, cfgGrepContextAfter, cfgGrepContextBefore } from "@oh-my-pi/pi-coding-agent/tools/settings";
+
+/** The value omp reads for `setting` with no config file, no runtime override and its variable unset. */
+function appDefault(setting: AnySetting): unknown {
+	const name = setting.envName;
+	const saved = name === undefined ? undefined : Bun.env[name];
+	if (name !== undefined) delete Bun.env[name];
+	try {
+		return setting.get(Settings.isolated());
+	} finally {
+		if (name !== undefined && saved !== undefined) Bun.env[name] = saved;
+	}
+}
+
+/** The defaults of the deployed line, against v19.9.0's own. */
+const KEPT_SETTINGS: ReadonlyArray<readonly [AnySetting, unknown]> = [
+	[cfgComposerPredictions, false],
+	[cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "shake", "soft"]],
+	[cfgTaskMaxRecursionDepth, 2],
+	[cfgEvalToolsEnabled, true],
+	[cfgGrepContextBefore, 1],
+	[cfgGrepContextAfter, 3],
+	[cfgAsyncPrintWake, false],
+	[cfgCodexResetsExpirySalvage, true],
+	[cfgProvidersWebKeyless, true],
+	[cfgTaskCapEffortAtParent, false],
+];
+
+it.each(KEPT_SETTINGS.map(([setting, value]) => [setting.id, setting, value] as const))(
+	"keeps the default of %s",
+	(_id, setting, value) => {
+		expect(appDefault(setting)).toEqual(value);
+	},
+);
 
 /** An upstream release can change these defaults again without a merge conflict, and this test shows it. */
 it("registers the defaults that the fork keeps", () => {

@@ -26,11 +26,16 @@ function sessionFile(db: LeaseDb): string {
 function stallOneHeartbeat(db: LeaseDb) {
 	const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .* RETURNING session_id$`);
 	let armed = false;
+	let update: Promise<unknown> | undefined;
 	const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		unsafe(query, values) {
 			if (!armed || !heartbeat.test(query)) return connection.unsafe(query, values);
 			armed = false;
-			return connection.unsafe(`${query}, pg_catalog.pg_sleep(${STALL_MS / 1000})`, values);
+			const running = Promise.resolve(
+				connection.unsafe(`${query}, pg_catalog.pg_sleep(${STALL_MS / 1000})`, values),
+			);
+			update = running.catch(() => undefined);
+			return running;
 		},
 	});
 	const stalled = async (): Promise<boolean> =>
@@ -53,7 +58,10 @@ function stallOneHeartbeat(db: LeaseDb) {
 			armed = true;
 			await until(stalled, 10_000, { what: "a heartbeat's update stalled on the server", pollMs: 10 });
 		},
-		end: () => until(async () => !(await stalled()), 10_000, { what: "the stalled update ended", pollMs: 25 }),
+		/** Resolves once the stalled update has answered: the server's activity view can miss a sleep that still runs. */
+		end: async () => {
+			await update;
+		},
 	};
 }
 

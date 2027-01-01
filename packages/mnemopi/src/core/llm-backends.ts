@@ -1,4 +1,4 @@
-import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, StreamOptions } from "@oh-my-pi/pi-ai";
 
 export interface CompleteOptions {
 	maxTokens?: number;
@@ -7,6 +7,8 @@ export interface CompleteOptions {
 	provider?: string | null;
 	model?: string | null;
 	fetch?: FetchImpl;
+	/** The calling instance's hold, for a backend that sends its own request. */
+	beforeDispatch?: StreamOptions["beforeDispatch"];
 }
 
 export interface LlmBackend {

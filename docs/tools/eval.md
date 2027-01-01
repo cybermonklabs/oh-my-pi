@@ -74,7 +74,7 @@ Compaction receives a bounded live-kernel snapshot with environment and successf
 
 Disabled runtimes are removed from the session-scoped wire schema and model prompt. After a definitive failed Python probe, the next schema, description, and prelude also omit `py`; synchronous schema reads never run a probe. A successful explicit availability refresh restores Python, while changes to PATH, active environment, cwd, or the configured interpreter invalidate the advertised snapshot. Cancelled or deadline-limited probes do not establish permanent unavailability. Explicit Python calls retry failed probes, so a repaired interpreter can be picked up without restarting.
 
-A requested unavailable runtime raises `ToolError` with the bounded, sanitized probe reason and a remedy: provide a working Python 3.8+ on PATH or set `python.interpreter`. The tool never substitutes another language. `eval.tools.enabled` (default off) independently controls whether kernel-defined tools and the `tools` subagent fields are advertised and usable.
+A requested unavailable runtime raises `ToolError` with the bounded, sanitized probe reason and a remedy: provide a working Python 3.8+ on PATH or set `python.interpreter`. The tool never substitutes another language. `eval.tools.enabled` (default on) independently controls whether kernel-defined tools and the `tools` subagent fields are advertised and usable.
 
 `eval.autoProvision=true` lets the first `%bun add` create the managed JavaScript package environment; turning it off requires an existing environment or `%environment project`. Package installation pauses the compute watchdog but has its own ten-minute deadline and remains cancellable.
 
@@ -134,7 +134,7 @@ Each rule accepts `tools` (target tool name or `*` wildcard, or all tools when o
 
 By default, an `eval` cell still running after 60 seconds returns a background job ID and keeps running in the same kernel. The foreground window ends one second before the cell's timeout if that comes sooner. A steering message can also move the cell to the background early. If the job limit is reached, the cell stays in the foreground.
 
-Use `wait` to get the job's result before relying on changes it makes. Backgrounding does not extend the cell's timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless the run uses `--wait-async`.
+Use `wait` to get the job's result before relying on changes it makes. Backgrounding does not extend the cell's timeout. In print and JSON modes, timed backgrounding needs `async.printWake` (off by default) or a run with `--wait-async`.
 
 The deadline in the background notice is the active-runtime timeout, not the wall-clock time remaining. Agent and completion handle waits, `judge()`, judgment-batch drains, package installation, `tool.task()`, `tool.wait()`, and browser and computer preludes pause the timeout. Resuming starts a fresh timeout window. Ordinary `tool.*` calls, including MCP calls that report progress, do not pause it.
 
@@ -164,7 +164,7 @@ All enabled runtimes expose equivalent helpers where the language permits:
 - `print(...)` (Python) / `print(...)` and `console.*` (JS)
 - `read(path, offset?, limit?)`, `write(path, content)`, `env(...)`, `output(...)`
 - `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`). In JS eval cells, `tool.<name>(args, { signal })` takes an `AbortSignal`: aborting it cancels just that call on the host (a running `bash` command is killed), while the cell and its other calls carry on. The call rejects with the signal's `reason` at once, even while the host tool is still stopping or ignores the cancel; the run itself still ends only once that tool does. A signal that is already aborted rejects with its `reason` without starting the call. Cells run by the browser tab, in-process browser and computer runtimes honor only that already-aborted check; aborting later does not cancel their host call.
-- `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default off)
+- `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default on)
 - `judge(...)`, `judge_batch(...)` (Python) / `judgeBatch(...)` (JS), `completion(...)`
 - `wait(...)` for agent/completion handles
 - `agent(...)`, `workpool(...)` when spawning is allowed
@@ -257,7 +257,7 @@ Registers one background subagent job and returns an `AgentHandle` immediately:
 
 ### Kernel-defined tools (`@tool` / `tool(fn)`)
 
-With `eval.tools.enabled` on (default off), a cell can turn a function into a tool other agents may call:
+With `eval.tools.enabled` on (the default), a cell can turn a function into a tool other agents may call:
 
 - Python: `@tool` / `@tool(name=..., description=...)`; the JSON Schema is inferred from type hints (`str`, `int`, `float`, `bool`, `list[...]`, `dict[...]`, `Literal`, `Optional`, `Annotated[T, "description"]`) and defaults; positional-only parameters are rejected. Async functions are awaited.
 - JS: `tool(fn, { name?, description?, parameters? })`; `fn` receives one args object.

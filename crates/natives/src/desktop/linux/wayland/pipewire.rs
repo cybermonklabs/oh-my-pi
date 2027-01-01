@@ -725,7 +725,9 @@ mod tests {
 
 		let (reader, mut writer) = UnixStream::pair().unwrap();
 		let fd = reader.as_raw_fd();
-		let expired = Instant::now() - Duration::from_millis(1);
+		let expired = Instant::now()
+			.checked_sub(Duration::from_millis(1))
+			.unwrap();
 		assert_eq!(dma_buf_ready(fd, expired), None);
 
 		let deadline = Instant::now() + Duration::from_millis(20);

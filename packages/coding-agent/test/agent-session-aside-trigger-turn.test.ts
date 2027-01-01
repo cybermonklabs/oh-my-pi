@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -2801,6 +2801,57 @@ describe("AgentSession triggerTurn aside", () => {
 			expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("TO_OTHER_RUN")).toHaveLength(2);
 		},
 	);
+
+	it("gives a person's message its turn when the run that took the agent ends as the message is refused", async () => {
+		const { session, mock } = await createHarness();
+		const check = Promise.withResolvers<void>();
+		const checking = Promise.withResolvers<void>();
+		const streaming = Promise.withResolvers<void>();
+		const answering = Promise.withResolvers<void>();
+		const usage = spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(async () => {
+			checking.resolve();
+			await check.promise;
+			return false;
+		});
+		const removeHook = session.agent.addBeforeModelCallHook(async () => {
+			streaming.resolve();
+			await answering.promise;
+		});
+		const start = session.agent.prompt.bind(session.agent) as (message: AgentMessage) => Promise<void>;
+		let other: Promise<void> | undefined;
+		const prompt = spyOn(session.agent, "prompt").mockImplementation((async (message: AgentMessage) => {
+			try {
+				await start(message);
+			} catch (error) {
+				answering.resolve();
+				await other;
+				throw error;
+			}
+		}) as typeof session.agent.prompt);
+		try {
+			const sending = session.sendCustomMessage(
+				{ ...card("AFTER_OTHER_RUN"), display: true, attribution: "user" },
+				{ triggerTurn: true },
+			);
+			await checking.promise;
+			other = start({ role: "user", content: "other run", timestamp: Date.now() });
+			await streaming.promise;
+			check.resolve();
+			expect(await sending).toBe(false);
+			answering.resolve();
+			await other;
+			removeHook();
+			await settle(session);
+		} finally {
+			usage.mockRestore();
+			prompt.mockRestore();
+		}
+
+		expect(
+			session.agent.state.messages.filter(message => JSON.stringify(message).includes("AFTER_OTHER_RUN")),
+		).toHaveLength(1);
+		expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("AFTER_OTHER_RUN")).toHaveLength(2);
+	});
 
 	it("gives a triggerTurn aside that waits out a history replacement its turn", async () => {
 		const { session, mock, runEvents } = await createHarness();

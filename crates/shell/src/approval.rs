@@ -1483,7 +1483,7 @@ mod tests {
 			let s = quoted_opt_glob.single.expect("single");
 			assert!(s.expansion_free);
 			assert_eq!(s.glob_word_indices, [3]);
-			let nul_cmd = analyze_approval(r#"rm$'\0'x -rf /tmp/victim"#, dialect);
+			let nul_cmd = analyze_approval(r"rm$'\0'x -rf /tmp/victim", dialect);
 			assert!(!nul_cmd.single.expect("single").expansion_free);
 			assert!(
 				nul_cmd

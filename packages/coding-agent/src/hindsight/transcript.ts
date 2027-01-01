@@ -46,20 +46,23 @@ export function retentionStart(entries: readonly SessionEntry[], header?: Sessio
  */
 export function extractMessages(entries: readonly SessionEntry[], start = 0): HindsightMessage[] {
 	const messages: HindsightMessage[] = [];
-
 	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type !== "message") continue;
-		const msg = entry.message;
-		const role = msg.role;
-		if (role !== "user" && role !== "assistant") continue;
-
-		const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
-		if (!hasSubstantiveContent(text)) continue;
-		messages.push({ role, content: text, timestamp: entry.timestamp });
+		const message = conversationMessage(entries[i]!);
+		if (message) messages.push(message);
 	}
-
 	return messages;
+}
+
+/** The message `entry` gives {@link extractMessages}; undefined for an entry it leaves out. */
+function conversationMessage(entry: SessionEntry): HindsightMessage | undefined {
+	if (entry.type !== "message") return undefined;
+	const msg = entry.message;
+	const role = msg.role;
+	if (role !== "user" && role !== "assistant") return undefined;
+
+	const text = role === "user" ? extractUserText(msg) : extractAssistantText(msg as AssistantMessage);
+	if (!hasSubstantiveContent(text)) return undefined;
+	return { role, content: text, timestamp: entry.timestamp };
 }
 
 /**
@@ -71,6 +74,53 @@ export function countUserTurns(entries: readonly SessionEntry[], start = 0): num
 	let count = 0;
 	for (let i = start; i < entries.length; i++) if (isUserTurn(entries[i]!)) count++;
 	return count;
+}
+
+/**
+ * The messages of the last `turns` user turns, as `sliceLastTurnsByUserBoundary(extractMessages(entries), turns)`
+ * gives them: from the `turns`-th user turn from the end, every message when there are fewer, none when `turns` is
+ * 0 or less. They are read from the end, so no body before that turn is read: a long session's older bodies lie in
+ * the cold store.
+ *
+ * `enough` can stop the read sooner. It is asked before any body is read, and again when the count of messages read
+ * reaches 1, 2, 4, 8 and so on, while they hold fewer than `turns` user turns; when it holds of them (oldest first),
+ * they are returned: the newest messages of the turns, not all of them.
+ */
+export function extractLastTurns(
+	entries: readonly SessionEntry[],
+	turns: number,
+	enough?: (tail: HindsightMessage[]) => boolean,
+): HindsightMessage[] {
+	if (turns <= 0 || enough?.([])) return [];
+	const newestFirst: HindsightMessage[] = [];
+	let userTurns = 0;
+	let askAt = 1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const message = conversationMessage(entries[i]!);
+		if (!message) continue;
+		newestFirst.push(message);
+		if (message.role === "user" && ++userTurns >= turns) break;
+		if (enough && newestFirst.length >= askAt) {
+			askAt *= 2;
+			const tail = newestFirst.toReversed();
+			if (enough(tail)) return tail;
+		}
+	}
+	return newestFirst.reverse();
+}
+
+/**
+ * The last user message, as `extractMessages(entries).findLast(m => m.role === "user")` gives it, reading no
+ * assistant body and no user body before it.
+ */
+export function lastUserMessage(entries: readonly SessionEntry[]): HindsightMessage | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const message = conversationMessage(entry);
+		if (message) return message;
+	}
+	return undefined;
 }
 
 /**

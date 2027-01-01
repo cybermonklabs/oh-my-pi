@@ -1,7 +1,7 @@
 import { Database, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentTelemetry, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type AgentTelemetry, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
@@ -120,6 +120,7 @@ export function createSkillDescriptionCompressor(
 			if (!model) throw new Error("No smol or tiny model available");
 			const apiKey = await registry.getApiKey(model, options.sessionId);
 			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
+			await agentPauseGate.waitOutUserPause();
 			const gate = options.getCostGate?.();
 			gate?.admit();
 			// A refusal inside a provider's retry loop aborts the request, so no retry
@@ -132,6 +133,7 @@ export function createSkillDescriptionCompressor(
 				refused.abort(error);
 				throw error;
 			};
+			const signal = AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]);
 			const journal = journalCompletion(options.usageLedger, { purpose: options.purpose ?? "skill-description" });
 			let response: AssistantMessage;
 			try {
@@ -146,8 +148,8 @@ export function createSkillDescriptionCompressor(
 						maxTokens: 1024,
 						disableReasoning: true,
 						temperature: 0,
-						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
-						beforeDispatch: gate ? refuseAttempt : undefined,
+						signal,
+						beforeDispatch: agentPauseGate.dispatchHold(signal, gate ? refuseAttempt : undefined),
 						fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
 						onAttempt: message => {
 							gate?.record(message.usage.cost.total);

@@ -481,19 +481,25 @@ export declare class FdStream {
  */
 export declare class FileLock {
   /** Try to acquire `path` without blocking. */
-  static tryAcquire(path: string): FileLock
+  static tryAcquire(path: string, options?: FileLockOptions | undefined | null): FileLock
   /**
    * Whether any handle, in any process including this one, holds `path`.
    *
    * Observes without taking the lock: an `F_OFD_GETLK` query plus a
    * `connect(2)` probe of the older abstract-socket name on Linux, an
    * `F_GETLK` query on other Unix platforms, a `\BaseNamedObjects` directory
-   * listing on Windows. A concurrent `tryAcquire()` never meets it.
+   * listing on Windows. A concurrent `tryAcquire()` never meets it. Pass the
+   * options the lease was taken with: with `removeOnRelease`, a Windows probe
+   * also looks for the folded name such a lease takes.
    */
-  static isHeld(path: string): boolean
+  static isHeld(path: string, options?: FileLockOptions | undefined | null): boolean
   /** Whether this handle owns the requested lock. */
   get acquired(): boolean
-  /** Release this handle's ownership without affecting a successor. */
+  /**
+   * Release this handle's ownership without affecting a successor. A
+   * `removeOnRelease` lock whose file could not be removed is released
+   * still, and then throws an error that names the file and the errno.
+   */
   release(): void
 }
 
@@ -958,8 +964,11 @@ export declare class Process {
    * after another, up to about 5 s of steps for each, then one more wait of
    * up to about 5 s for it to stop (about 10 s in all). Each wait can also
    * end past its bound by one check, plus its first check when that alone
-   * outlasts the bound. Resolves `false` when the tree was not seen gone by
-   * the end of the hard wait.
+   * outlasts the bound, plus any delay of the scheduler. Resolves `false`
+   * when the hard wait's last look did not see the tree, and with `group`
+   * the process group, ended: a process still ran, or the group could not
+   * be read. `true` can come past the bound, when a look that ran late
+   * finds them ended.
    */
   terminate(options?: ProcessTerminateOptions | undefined | null): Promise<boolean>
   /**
@@ -3398,6 +3407,31 @@ export interface FileChangePrivacy {
   privatePaths: Array<string>
 }
 
+/**
+ * How a [`FileLock`] taken by `tryAcquire()` ends, and which lease
+ * `isHeld()` looks for. Without options a lock is the one older builds take.
+ */
+export interface FileLockOptions {
+  /**
+   * Remove the lock file as the lock is let go, while it is still held, so a
+   * released lock leaves no file (Unix; a Windows lock has no file). A
+   * release that cannot remove the file lets go of the lock still, leaves
+   * the file, which reads as not held, and then throws an error naming the
+   * file and the errno. A lock that ends with its process leaves its file,
+   * and the next holder removes it. Use it only for a path that no older
+   * build locks: an older build can keep a lock on the removed file while
+   * the next holder locks the new file at that path.
+   *
+   * Such a lock differs in two more ways. On Unix an attempt keeps its lock
+   * only while the path still names the file it locked, and otherwise opens
+   * the path again. On Windows it also takes the name of the path's
+   * canonical form folded to one case, so every spelling of one file names
+   * one lock. Every holder and every `isHeld()` probe of such a path passes
+   * this option.
+   */
+  removeOnRelease?: boolean
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -5027,14 +5061,16 @@ export interface ProcessTerminateOptions {
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
    * graceful phase and hard-kill immediately. The wait keeps this bound by
-   * the clock, and can end one check past it (in group mode, a scan of the
-   * process table).
+   * the clock, and can end past it by one check (in group mode, a scan of
+   * the process table), plus its first check when that alone outlasts the
+   * bound, plus any delay of the scheduler.
    */
   gracefulMs?: number
   /**
    * Milliseconds to wait after hard-kill for the process tree to exit. The
-   * wait keeps this bound by the clock, and can end one check past it (in
-   * group mode, a scan of the process table).
+   * wait keeps this bound by the clock, and can end past it by one check
+   * (in group mode, a scan of the process table), plus its first check when
+   * that alone outlasts the bound, plus any delay of the scheduler.
    */
   timeoutMs?: number
   /** Abort signal for cancelling termination while waiting. */

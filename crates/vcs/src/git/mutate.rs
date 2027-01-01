@@ -5663,12 +5663,12 @@ mod tests {
 	}
 
 	#[cfg(unix)]
-	fn session(id: &str) -> Option<CommitHookSession> {
-		Some(CommitHookSession {
+	fn session(id: &str) -> CommitHookSession {
+		CommitHookSession {
 			session_id:   id.into(),
 			session_file: "/tmp/sess.jsonl".into(),
 			tool_call_id: "call".into(),
-		})
+		}
 	}
 
 	/// With a hook session, `prepare-commit-msg` runs after `pre-commit` and
@@ -5699,8 +5699,11 @@ mod tests {
 				log.display()
 			),
 		);
-		let options =
-			CommitOptions { allow_empty: true, hook_session: session("s"), ..Default::default() };
+		let options = CommitOptions {
+			allow_empty: true,
+			hook_session: Some(session("s")),
+			..Default::default()
+		};
 		repo.commit_create("subject\n\n", &options).unwrap();
 		assert_eq!(
 			fs::read_to_string(&log).unwrap(),
@@ -5738,7 +5741,7 @@ mod tests {
 		repo
 			.commit_create("rejected", &CommitOptions {
 				allow_empty: true,
-				hook_session: session("s"),
+				hook_session: Some(session("s")),
 				..Default::default()
 			})
 			.unwrap_err();
@@ -5760,7 +5763,7 @@ mod tests {
 		repo
 			.commit_create("subject\n", &CommitOptions {
 				allow_empty: true,
-				hook_session: session("s"),
+				hook_session: Some(session("s")),
 				..Default::default()
 			})
 			.unwrap();
@@ -5777,7 +5780,7 @@ mod tests {
 		repo
 			.commit_create("subject\n", &CommitOptions {
 				allow_empty: true,
-				hook_session: session("s"),
+				hook_session: Some(session("s")),
 				..Default::default()
 			})
 			.unwrap();
@@ -5801,7 +5804,7 @@ mod tests {
 			let err = repo
 				.commit_create("subject", &CommitOptions {
 					allow_empty: true,
-					hook_session: session("s"),
+					hook_session: Some(session("s")),
 					..Default::default()
 				})
 				.unwrap_err();
@@ -5855,13 +5858,13 @@ mod tests {
 		repo
 			.commit_create("hooked", &CommitOptions {
 				allow_empty: true,
-				hook_session: session("sess"),
+				hook_session: Some(session("sess")),
 				..Default::default()
 			})
 			.unwrap();
 		let expected: String = names
 			.iter()
-			.map(|name| format!("{name} sess : 1 1\n"))
+			.flat_map(|name| [*name, " sess : 1 1\n"])
 			.collect();
 		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 	}

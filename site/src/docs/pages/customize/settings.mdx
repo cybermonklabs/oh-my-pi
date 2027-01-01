@@ -136,7 +136,7 @@ Defaults below are the built-in values. `omp config get <key>` shows what is in 
 | `interruptMode` | `immediate` | Whether a steering message interrupts running tools (`immediate`) or waits (`wait`). |
 | `doubleEscapeAction` | `rewind` | What pressing <Kbd>Escape</Kbd> twice does: `rewind`, `tree`, or `none`. |
 | `tui.vimMode` | `false` | Vim-style editing in the prompt. |
-| `composer.predictions` | `true` | Suggests your next message as ghost text. |
+| `composer.predictions` | `false` | Suggests your next message as ghost text. |
 | `completion.notify` | `on` | Notifies you when a turn finishes or a plan is ready. |
 | `autoResume` | `false` | Reopens the most recent session in the current directory at startup. |
 | `plan.defaultOnStartup` | `false` | Starts every session in plan mode. |
@@ -175,7 +175,7 @@ Defaults below are the built-in values. `omp config get <key>` shows what is in 
 | `web_search.enabled` | `true` | The web search tool. |
 | `github.enabled` | `false` | The GitHub tool. |
 | `computer.enabled` | `false` | Desktop control. See [Desktop control](/docs/computer). |
-| `task.maxRecursionDepth` | `1` | How many generations of subagents may run. `0` turns subagents off. |
+| `task.maxRecursionDepth` | `2` | How many generations of subagents may run. `0` turns subagents off. |
 
 ## Find any other setting
 

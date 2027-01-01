@@ -667,32 +667,37 @@ describe("openai-codex streaming", () => {
 	});
 
 	it.each([
-		["completed", "toolUse"],
-		["incomplete", "length"],
-	] as const)("ends a max-output truncation whose computer call ended %s at %s", async (status, stopReason) => {
-		const computerItem = {
-			type: "computer_call",
-			id: "item_computer",
-			call_id: "call_computer",
-			actions: [{ type: "screenshot" }],
-			pending_safety_checks: [],
-			status,
-		};
-		const { result } = await runCodexSseEvents([
-			itemAdded(computerItem, 0),
-			itemDone(computerItem, 0),
-			{
-				type: "response.incomplete",
-				response: {
-					id: "resp_1",
-					status: "incomplete",
-					incomplete_details: { reason: "max_output_tokens" },
-					usage: DEFAULT_USAGE,
+		["completed", undefined, "toolUse"],
+		["incomplete", undefined, "length"],
+		["completed", "incomplete", "length"],
+	] as const)(
+		"ends a max-output truncation whose computer call ended %s and is listed %s at %s",
+		async (status, listed, stopReason) => {
+			const computerItem = {
+				type: "computer_call",
+				id: "item_computer",
+				call_id: "call_computer",
+				actions: [{ type: "screenshot" }],
+				pending_safety_checks: [],
+				status,
+			};
+			const { result } = await runCodexSseEvents([
+				itemAdded(computerItem, 0),
+				itemDone(computerItem, 0),
+				{
+					type: "response.incomplete",
+					response: {
+						id: "resp_1",
+						status: "incomplete",
+						incomplete_details: { reason: "max_output_tokens" },
+						usage: DEFAULT_USAGE,
+						...(listed ? { output: [{ ...computerItem, status: listed }] } : {}),
+					},
 				},
-			},
-		]);
-		expect(result.stopReason).toBe(stopReason);
-	});
+			]);
+			expect(result.stopReason).toBe(stopReason);
+		},
+	);
 
 	it.each([
 		[
@@ -961,6 +966,28 @@ describe("openai-codex streaming", () => {
 				{ id: "call_b", arguments: { path: "b.txt" } },
 			]);
 			expect(result.stopReason).toBe("length");
+		});
+
+		it("binds an item whose ids name no call, without an output index, to no call", async () => {
+			const item = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(item),
+				argsDelta("fc_a", a),
+				itemDone(functionCall({ id: "fc_stranger", call_id: "call_stranger", name: "read_file", arguments: b })),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([{ id: "call_a", arguments: { path: "a.txt" } }]);
+			expect(result.stopReason).toBe("length");
+		});
+
+		it("control: an item whose ids name no call binds without an output index to a call that owns no id", async () => {
+			const { result } = await runCodexSseEvents([
+				itemAdded(functionCall({ call_id: "", name: "read_file" })),
+				itemDone(functionCall({ id: "fc_late", call_id: "call_late", name: "read_file", arguments: a })),
+				completed(),
+			]);
+			expect(calls(result).map(call => call.arguments)).toEqual([{ path: "a.txt" }]);
+			expect(result.stopReason).toBe("toolUse");
 		});
 
 		it("control: an item whose ids name no call binds by output index to a call that owns no id", async () => {

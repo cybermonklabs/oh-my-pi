@@ -11,6 +11,7 @@ import {
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { markerText } from "../helpers/isolation-marker";
 
 // #6761: `omp worktree clear` (no `--all`) deletes only task-isolation sandboxes whose owner is gone;
 // a live owner's sandbox holds a running subagent's uncaptured work.
@@ -46,7 +47,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const dir = await makeSandbox(name);
 		const proc = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
 		await proc.exited;
-		await Bun.write(path.join(dir, ISOLATION_OWNER_FILE), JSON.stringify({ pid: proc.pid, id: name }));
+		await Bun.write(path.join(dir, ISOLATION_OWNER_FILE), await markerText({ pid: proc.pid, id: name }));
 		return dir;
 	}
 
@@ -72,7 +73,7 @@ describe("worktree clear task-isolation ownership", () => {
 		const recycled = await makeSandbox("trecyc06");
 		await Bun.write(
 			path.join(recycled, ISOLATION_OWNER_FILE),
-			JSON.stringify({ pid: process.pid, id: "recyc06", startToken: "not-the-current-token" }),
+			await markerText({ pid: process.pid, id: "recyc06", startToken: "not-the-current-token" }),
 		);
 
 		await clear();

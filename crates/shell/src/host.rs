@@ -458,7 +458,7 @@ struct RunBinding {
 }
 
 /// The pumps reading one unit's output, and the flush a reap of the unit
-/// awaits ([`PiHost::poll_unit_output`]).
+/// awaits ([`crate::bash::Host::poll_unit_output`]).
 #[derive(Default)]
 struct UnitPumps {
 	pumps:   Vec<Cut>,

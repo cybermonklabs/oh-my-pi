@@ -1940,7 +1940,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
-	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+	const liveBridge = new RpcLiveBridge(session, output, createLiveSession, undefined, () => {
+		if (sessionDictationBridge.active) return "End dictation before starting live voice";
+		if (sessionChangesInProgress > 0 || shutdownState.requested) return "Session is changing or shutting down";
+		return undefined;
+	});
 	let lastDictationError: { message: string } | undefined;
 	const sessionDictationBridge = new RpcDictationBridge(
 		session,
@@ -2219,7 +2223,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output(error(id, command, promptError.message, rpcBusyCode(promptError)));
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
-	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
+	const hostFeatures: Record<SlashCommandHostFeature, boolean> = {
+		plan: !options.headless,
+		loop: true,
+		goal: true,
+		live: true,
+	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
@@ -2245,6 +2254,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommandsUpdate }),
 		// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 		setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
+		live: liveBridge,
 		notifyTitleChanged: async () => {
 			output({
 				type: "session_info_update",
@@ -2988,9 +2998,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim())) {
 					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
 				}
-				if (dictationBridge.active) return error(id, command.type, "End dictation before starting live voice");
-				if (sessionChangesInProgress > 0 || shutdownState.requested)
-					return error(id, command.type, "Session is changing or shutting down");
 				try {
 					return success(
 						id,

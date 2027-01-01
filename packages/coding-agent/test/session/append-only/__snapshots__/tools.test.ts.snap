@@ -383,7 +383,13 @@ exports[`tool-added / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -533,9 +539,6 @@ exports[`tool-added / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -618,9 +621,6 @@ exports[`tool-added / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -724,9 +724,6 @@ exports[`tool-added / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -752,8 +749,28 @@ exports[`tool-added / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -861,7 +878,9 @@ exports[`tool-added / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -1274,7 +1293,13 @@ exports[`tool-added-with-pattern / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -1425,9 +1450,6 @@ exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1510,9 +1532,6 @@ exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1616,9 +1635,6 @@ exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1644,8 +1660,28 @@ exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -1753,7 +1789,9 @@ exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -2181,7 +2219,13 @@ exports[`tool-removed / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -2331,9 +2375,6 @@ exports[`tool-removed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2422,9 +2463,6 @@ exports[`tool-removed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2526,9 +2564,6 @@ exports[`tool-removed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2560,8 +2595,28 @@ exports[`tool-removed / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -2669,7 +2724,9 @@ exports[`tool-removed / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -3258,7 +3315,13 @@ exports[`tool-added-by-settings / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -3478,6 +3541,12 @@ exports[`tool-added-by-settings / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -3682,9 +3751,6 @@ exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3815,9 +3881,6 @@ exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3969,9 +4032,6 @@ exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4045,8 +4105,28 @@ exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -4154,7 +4234,9 @@ exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -4388,6 +4470,12 @@ exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -4897,7 +4985,13 @@ exports[`declaration-changed / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -5028,9 +5122,6 @@ exports[`declaration-changed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5113,9 +5204,6 @@ exports[`declaration-changed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5219,9 +5307,6 @@ exports[`declaration-changed / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5247,8 +5332,28 @@ exports[`declaration-changed / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -5356,7 +5461,9 @@ exports[`declaration-changed / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -5941,7 +6048,13 @@ exports[`strict-fallback / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -6092,9 +6205,6 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6177,115 +6287,6 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
-        "tools": [
-          {
-            "definition": "read",
-            "name": "read",
-            "type": "function",
-          },
-          {
-            "definition": "bash",
-            "name": "bash",
-            "type": "function",
-          },
-        ],
-      },
-      "tools": [
-        "read",
-        "bash",
-      ],
-    },
-    {
-      "input": [
-        "user",
-        "message/assistant",
-        "user",
-        "user",
-        "message/assistant",
-        "user",
-      ],
-      "request": {
-        "include": [
-          "reasoning.encrypted_content",
-        ],
-        "input": [
-          {
-            "content": [
-              {
-                "text": "sha256:f568f253084e57cf (139 chars)",
-                "type": "input_text",
-              },
-              {
-                "text": "First request with strict tools.",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "seen 1",
-                "type": "output_text",
-              },
-            ],
-            "role": "assistant",
-            "type": "message",
-          },
-          {
-            "content": [
-              {
-                "text": "sha256:e2c947b5195f2051 (206 chars)",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "Request with the new tool.",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-          {
-            "content": [
-              {
-                "text": "seen 2",
-                "type": "output_text",
-              },
-            ],
-            "role": "assistant",
-            "type": "message",
-          },
-          {
-            "content": [
-              {
-                "text": "Request rejected for its strict tools.",
-                "type": "input_text",
-              },
-            ],
-            "role": "user",
-          },
-        ],
-        "instructions": "<authored prose 1>",
-        "max_output_tokens": 128000,
-        "model": "gpt-6.1-sol",
-        "prompt_cache_key": "<key>",
-        "reasoning": {
-          "effort": "high",
-          "summary": "auto",
-        },
-        "store": false,
-        "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -6389,9 +6390,109 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "user",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First request with strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:e2c947b5195f2051 (206 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "Request with the new tool.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Request rejected for its strict tools.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
         },
+        "store": false,
+        "stream": true,
         "tools": [
           {
             "definition": "read (2)",
@@ -6516,9 +6617,6 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read (2)",
@@ -6544,8 +6642,28 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -6653,7 +6771,9 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -6667,7 +6787,13 @@ exports[`strict-fallback / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {

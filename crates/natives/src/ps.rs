@@ -29,12 +29,14 @@ pub struct ProcessTerminateOptions<'env> {
 	/// Milliseconds to wait after polite termination before hard-killing.
 	/// Omit to use the default grace period. Pass a negative value to skip the
 	/// graceful phase and hard-kill immediately. The wait keeps this bound by
-	/// the clock, and can end one check past it (in group mode, a scan of the
-	/// process table).
+	/// the clock, and can end past it by one check (in group mode, a scan of
+	/// the process table), plus its first check when that alone outlasts the
+	/// bound, plus any delay of the scheduler.
 	pub graceful_ms:        Option<i32>,
 	/// Milliseconds to wait after hard-kill for the process tree to exit. The
-	/// wait keeps this bound by the clock, and can end one check past it (in
-	/// group mode, a scan of the process table).
+	/// wait keeps this bound by the clock, and can end past it by one check
+	/// (in group mode, a scan of the process table), plus its first check when
+	/// that alone outlasts the bound, plus any delay of the scheduler.
 	pub timeout_ms:         Option<u32>,
 	/// Abort signal for cancelling termination while waiting.
 	pub signal:             Option<Unknown<'env>>,
@@ -176,8 +178,11 @@ impl Process {
 	/// after another, up to about 5 s of steps for each, then one more wait of
 	/// up to about 5 s for it to stop (about 10 s in all). Each wait can also
 	/// end past its bound by one check, plus its first check when that alone
-	/// outlasts the bound. Resolves `false` when the tree was not seen gone by
-	/// the end of the hard wait.
+	/// outlasts the bound, plus any delay of the scheduler. Resolves `false`
+	/// when the hard wait's last look did not see the tree, and with `group`
+	/// the process group, ended: a process still ran, or the group could not
+	/// be read. `true` can come past the bound, when a look that ran late
+	/// finds them ended.
 	#[napi]
 	pub fn terminate<'env>(
 		&self,

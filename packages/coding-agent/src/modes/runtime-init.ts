@@ -10,6 +10,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { createExtensionAgentActions } from "../extensibility/extensions/agents-handler";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import { dispatchSessionMessage } from "../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
@@ -108,7 +109,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			sendMessage: (message, sendOptions) => {
 				const held = runner.sends.holding;
-				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
+				const sendTask = dispatchSessionMessage(session, runner.sends, message, sendOptions, options =>
+					session.sendCustomMessage(message, options),
+				);
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn

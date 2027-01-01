@@ -61,8 +61,8 @@ mod tests;
 
 pub use changes::{
 	ChangeCollector, ChangeGuard, ChangeSink, FileAccess, TouchDisposition, TouchRoute, TouchSplice,
-	canonical_host_path, change_path, decode_touch_path, report_filtered_touch, report_splice,
-	report_touch, report_touch_changes,
+	canonical_host_path, change_path, change_path_by, decode_touch_path, report_filtered_touch,
+	report_splice, report_touch, report_touch_changes,
 };
 pub use dir::{DirEntry, ReadDir};
 pub use dir_handle::DirHandle;

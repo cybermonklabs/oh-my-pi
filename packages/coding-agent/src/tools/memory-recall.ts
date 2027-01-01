@@ -33,7 +33,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
-			const found = await this.#recall(params.query);
+			const found = await this.#recall(params.query, signal);
 			if (!found)
 				return { content: [{ type: "text", text: "No relevant memories found." }], details: {}, useless: true };
 			const text = `Found ${found.count} relevant ${pluralize("memory", found.count)} (as of ${formatCurrentTime()} UTC):\n\n${found.formatted}`;
@@ -42,7 +42,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	}
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
-	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
+	#recall(query: string, signal: AbortSignal | undefined): Promise<{ count: number; formatted: string } | undefined> {
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
@@ -61,6 +61,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,
 				include: recallIncludeOptions(keys),
+				signal,
 			});
 			const results = withRecallReferences(answer, keys).results ?? [];
 			if (results.length === 0) return undefined;

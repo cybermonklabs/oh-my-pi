@@ -17,7 +17,8 @@
  * ```
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { LiveSteering, UserMessage } from "../../types";
+import type { LiveSteering, StreamOptions, UserMessage } from "../../types";
+import { dispatchWhenOpen } from "../../utils/dispatch-hold";
 import type { InputItem } from "./request-transformer";
 
 /** Server acknowledgement of one `response.steer` submission. */
@@ -65,6 +66,7 @@ export class CodexSteerPump {
 	readonly #source: LiveSteering;
 	readonly #socket: CodexSteerSocket;
 	readonly #toInput: (messages: readonly UserMessage[]) => InputItem[] | undefined;
+	readonly #hold: StreamOptions["beforeDispatch"];
 	readonly #stop = new AbortController();
 	readonly #accepted: CodexAcceptedSteer[] = [];
 	#responseId: string | undefined;
@@ -76,10 +78,13 @@ export class CodexSteerPump {
 		source: LiveSteering,
 		socket: CodexSteerSocket,
 		toInput: (messages: readonly UserMessage[]) => InputItem[] | undefined,
+		/** The request's `beforeDispatch`: new input can start a response, so it waits like a request. */
+		hold?: StreamOptions["beforeDispatch"],
 	) {
 		this.#source = source;
 		this.#socket = socket;
 		this.#toInput = toInput;
+		this.#hold = hold;
 	}
 
 	/** The response this pump steers, once started. */
@@ -112,6 +117,8 @@ export class CodexSteerPump {
 			while (!signal.aborted) {
 				await this.#source.wait(signal);
 				if (signal.aborted) return;
+				// Held before the claim, the input stays queued with the caller, for its next request if this one ends.
+				if (!(await this.#whenOpen(signal, () => true))) return;
 				const claimedAt = performance.now();
 				const claim = await this.#source.claim(signal);
 				if (!claim) {
@@ -125,12 +132,13 @@ export class CodexSteerPump {
 					claim.reject();
 					return;
 				}
-				const sentAt = performance.now();
-				let ack: CodexSteerAck | undefined;
-				this.#submitted = true;
-				try {
-					ack = await withTimeout(
-						this.#socket.steer(responseId, input, () => {
+				const preparedAt = performance.now();
+				let sentAt = preparedAt;
+				const submission = await this.#whenOpen(signal, () => {
+					sentAt = performance.now();
+					this.#submitted = true;
+					return {
+						ack: this.#socket.steer(responseId, input, () => {
 							try {
 								claim.markSent?.();
 							} catch {
@@ -138,8 +146,15 @@ export class CodexSteerPump {
 								logger.warn("Codex steering send notification failed", { responseId });
 							}
 						}),
-						STEER_ACK_TIMEOUT_MS,
-					);
+					};
+				});
+				if (!submission) {
+					claim.reject();
+					return;
+				}
+				let ack: CodexSteerAck | undefined;
+				try {
+					ack = await withTimeout(submission.ack, STEER_ACK_TIMEOUT_MS);
 				} catch (error) {
 					logger.debug("Codex steering acknowledgement missing", {
 						responseId,
@@ -161,7 +176,7 @@ export class CodexSteerPump {
 				logger.debug("Codex steering accepted", {
 					responseId,
 					steerId: ack.id,
-					prepareMs: Math.round(sentAt - claimedAt),
+					prepareMs: Math.round(preparedAt - claimedAt),
 					ackMs: Math.round(performance.now() - sentAt),
 				});
 			}
@@ -170,6 +185,16 @@ export class CodexSteerPump {
 				responseId,
 				error: error instanceof Error ? error.message : String(error),
 			});
+		}
+	}
+
+	/** `send` in the step the hold opens; undefined when the response ends or the hold refuses first. */
+	async #whenOpen<T>(signal: AbortSignal, send: () => T): Promise<Awaited<T> | undefined> {
+		try {
+			return await dispatchWhenOpen(this.#hold, signal, send);
+		} catch (error) {
+			if (!signal.aborted) logger.debug("Codex steering was refused before it was sent", { error: String(error) });
+			return undefined;
 		}
 	}
 }

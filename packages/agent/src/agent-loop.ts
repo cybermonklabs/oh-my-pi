@@ -73,6 +73,7 @@ import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } fro
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
 	type AgentTelemetry,
+	classifyTelemetryAuthKind,
 	failChatSpan,
 	finishChatSpan,
 	finishExecuteToolSpan,
@@ -86,6 +87,7 @@ import {
 	startChatSpan,
 	startExecuteToolSpan,
 	startInvokeAgentSpan,
+	trackTelemetryAuthKind,
 } from "./telemetry";
 import { validateAgentToolArguments } from "./tool-arguments";
 import {
@@ -2350,6 +2352,8 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	/** Records this call's per-call messages as the previous main request's, once the provider answers it. */
+	perCallMessagesSent?: () => void;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 	/** The run's route was chosen for this call and no pause held the run since ({@link StreamOptions.routeChosen}). */
@@ -2497,6 +2501,7 @@ async function prepareProviderCall(
 		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
 	};
 	if (wire?.superseded) llmContext.supersededTools = [...wire.superseded];
+	if (context.systemPromptReplacedAt !== undefined) llmContext.systemPromptReplacedAt = context.systemPromptReplacedAt;
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
@@ -2508,6 +2513,9 @@ async function prepareProviderCall(
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
+	// After the transform, which still tells the messages rebuilt for this call by their mark.
+	const perCall = config.repeatedPerCallMessages?.settle(llmContext.messages);
+	if (perCall && perCall.messages !== llmContext.messages) llmContext = { ...llmContext, messages: perCall.messages };
 	laps?.lap("transformProviderContextMs");
 
 	let promptToolWireTools: Context["tools"];
@@ -2544,7 +2552,7 @@ async function prepareProviderCall(
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
-	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, perCallMessagesSent: perCall?.sent, laps };
 }
 
 /**
@@ -2645,7 +2653,10 @@ async function streamAssistantResponse(
 			systemPrompt: llmContext.systemPrompt,
 			messages: llmContext.messages,
 		},
+		authKind: classifyTelemetryAuthKind(resolvedCredential ?? resolvedApiKey),
 	});
+	// The provider may rotate credentials mid-request; record the one it sent last.
+	const telemetryApiKey = trackTelemetryAuthKind(chatSpan, apiKey);
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
@@ -2654,6 +2665,7 @@ async function streamAssistantResponse(
 	const userOnResponse = config.onResponse;
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
+		providerCall.perCallMessagesSent?.();
 		return userOnResponse?.(response, modelInfo);
 	};
 
@@ -2730,7 +2742,7 @@ async function streamAssistantResponse(
 				...config,
 				textToolCalls: config.getTextToolCalls?.(model) ?? config.textToolCalls,
 				textCallLacksIntent,
-				apiKey,
+				apiKey: telemetryApiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
 				reasoning: effectiveReasoning,

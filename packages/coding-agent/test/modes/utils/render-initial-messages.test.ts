@@ -698,8 +698,15 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
 				sendCustomMessage: async payload => {
 					const msg = normalizeCustomMessagePayload(payload);
+					const message = {
+						role: "custom" as const,
+						...msg,
+						attribution: "agent" as const,
+						timestamp: Date.now(),
+					};
 					sessionManager.appendCustomMessageEntry(msg.customType, msg.content, msg.display, undefined, "agent");
-					messages.push({ role: "custom", ...msg, attribution: "agent", timestamp: Date.now() });
+					messages.push(message);
+					await ctx.eventController.dispatchSessionEvent({ type: "message_start", message });
 					return true;
 				},
 			},
@@ -732,7 +739,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 		};
 	}
 
-	/** Lets the `.then(applyCustomMessageDisplay)` chain queued by `actions.sendMessage` run. */
+	/** Lets the send that `actions.sendMessage` started append its message and announce it. */
 	async function drainMicrotasks(): Promise<void> {
 		for (let i = 0; i < 10; i++) await Promise.resolve();
 	}

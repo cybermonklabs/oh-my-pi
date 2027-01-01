@@ -92,7 +92,8 @@ export function shellJobLaunch(
 }
 
 export interface ShellJobAdmission {
-	readonly jobLimit: number;
+	/** Jobs the shell may start; undefined for no limit, since the native side would read `Infinity` as 0. */
+	readonly jobLimit: number | undefined;
 	release(): void;
 }
 
@@ -214,8 +215,9 @@ export class ShellJobController {
 			transport(shell);
 			if (launch.lifecycle === "interactive") this.#launches.set(shell, launch);
 		}
+		const slots = this.manager.availableSlots;
 		return {
-			jobLimit: this.manager.availableSlots,
+			jobLimit: Number.isFinite(slots) ? slots : undefined,
 			release: () => {
 				if (shell && this.#launches.get(shell) === launch) this.#launches.delete(shell);
 			},

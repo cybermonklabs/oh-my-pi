@@ -210,9 +210,9 @@ async function pushedRepo(tokens: readonly string[], cwd: string): Promise<strin
 }
 
 /**
- * After a bash command exits 0, drop live PR metadata/diff rows for every repository a `git push` in it sent to.
- * Over-invalidates (a push behind `|| true` still clears): a spurious clear costs one refetch, a missed one serves
- * the old head until the TTL.
+ * After a bash command exits 0, drop live PR metadata rows for every repository a `git push` in it sent to. Diff
+ * rows stay: their revision probe decides when a diff is fetched again. Over-invalidates (a push behind `|| true`
+ * still clears): a spurious clear costs one refetch, a missed one serves the old metadata until the TTL.
  */
 export async function invalidateGithubCacheForBashResult(
 	command: string,
