@@ -9448,9 +9448,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Maintenance awaits before routing, and a wake, steer or scheduled continuation can
 		// start the next loop meanwhile. Its `agent_start` already told subscribers the run
 		// goes on, so this end folds into the run instead of being announced after it;
-		// extensions, notified per loop, still hear of it.
+		// extensions, notified per loop, still hear of it, unless they know that the run has ended.
 		if (loopEpoch !== this.#runEpoch) {
-			void this.#notifyExtensionsLoopEnd(activeMessages, { awaiting: false });
+			if (this.#runActive && !this.#loopEnd?.endTold) {
+				void this.#notifyExtensionsLoopEnd(activeMessages, { awaiting: false });
+			}
 			return;
 		}
 		const leftRoute = this.#changesRoute();
