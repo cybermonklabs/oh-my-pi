@@ -1722,7 +1722,6 @@ export class IndexedSessionStorage implements SessionStorage {
 					else this.#index.delete(path);
 					return;
 				}
-				if (!this.#admitsRead(path, ticket)) return;
 				if (settled(path)) {
 					if (entry) this.#index.set(path, entry);
 					else this.#index.delete(path);
