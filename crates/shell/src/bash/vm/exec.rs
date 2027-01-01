@@ -9503,7 +9503,9 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 				Some(Record::Misc(BString::from("1"))),
 			);
 		}
-		vp.status = if source { 126 } else { status };
+		// MUTANT: a `.` file an error ends returns the error's status.
+		let _ = source;
+		vp.status = status;
 	} else if let Some(i) = run
 		&& ((!runs_c(cx, vp)
 			&& !super::nested::in_subshell(cx.store, vp)
