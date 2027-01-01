@@ -22,7 +22,8 @@
 //! units also hash their code, since their source spans need not identify them.
 //!
 //! Every [`Op`] is 16 bytes: `code` (u8), `flags` (u8: [`Op::COND`] marks code
-//! whose failure does not trigger `set -e`), `ev` (u16: the [`EventKind`]s,
+//! whose failure does not trigger `set -e`; [`Op::NO_JOB`] marks the ops of
+//! a zsh sublist that runs without a job), `ev` (u16: the [`EventKind`]s,
 //! as [`EventMask`] bits 0–15, the op may emit; the dispatch loop ANDs it
 //! with the shell's mask), operands `a` and `b` (u32 indexes into the unit
 //! tables or jump targets) and `node` (u32 [`AstNodeId`] of the syntax node,
@@ -96,8 +97,11 @@ use crate::bash::{
 };
 
 /// IR version; part of the frames header. Raised with every change to a
-/// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+/// serialized IR type. 34: zsh units mark the ops of a sublist zsh runs
+/// without a job, and the and-or branches before one ([`Op::NO_JOB`]);
+/// zsh simple commands, function definitions and anonymous functions keep
+/// `nocorrect`.
+pub const IR_VERSION: u32 = 34;
 
 /// Opcodes.
 #[derive(
@@ -155,6 +159,23 @@ pub enum Opcode {
 crate::bash::packed_names::packed_names!(Opcode, Display);
 
 impl Opcode {
+	/// The opcodes that carry [`Op::NO_JOB`]: those that expand the words
+	/// of a zsh sublist run without a job (a simple command's, `[[ ]]`'s, a
+	/// `for` loop's, a `case` word and patterns, `repeat`'s count, the names
+	/// of a definition).
+	pub const fn takes_no_job(self) -> bool {
+		matches!(
+			self,
+			Self::Exec
+				| Self::CondTest
+				| Self::ForIn
+				| Self::CaseWord
+				| Self::CaseArm
+				| Self::Repeat
+				| Self::FuncDef
+		)
+	}
+
 	/// Event kinds this opcode may emit, as op `ev` bits.
 	pub const fn ev_bits(self) -> u16 {
 		const fn bit(k: EventKind) -> u16 {
@@ -213,7 +234,8 @@ impl Op {
 	/// Flag on `Abort`: `strs[a + 1]` is the offending source line.
 	pub const CONTEXT: u8 = 1 << 1;
 	/// Flag on a background `Spawn`: zsh `&!`/`&|`, the job is disowned at
-	/// once (not in the job table).
+	/// once (not in the job table). Shares its bit with [`Self::NO_JOB`],
+	/// which no `Spawn` takes.
 	pub const DISOWN: u8 = 1 << 7;
 	/// `Nop` operand `b` in a zsh unit: the end of a list (the DEBUG trap
 	/// point after it).
@@ -233,6 +255,17 @@ impl Op {
 	/// its code leaves out (a background job's status is not inverted);
 	/// a job `extdebug` skips before it forks takes it (status 1).
 	pub const NEGATED: u8 = 1 << 5;
+	/// Flag on the ops that [`Opcode::takes_no_job`] in a zsh unit: the op
+	/// expands words of a sublist zsh runs through `execsimple`, with no job
+	/// (zsh's `thisjob` is -1; see `Src/exec.c` `execsimple` and the
+	/// `cmplx` rule in `Src/parse.c`). A `<(…)`, `>(…)` or `=(…)` there is an
+	/// error (`getproc`, `getoutputfile`). On the `BrFail`/`BrOk` before a
+	/// pipeline of a zsh `&&`/`||` list: that pipeline is such a sublist,
+	/// which sets status 1 when it runs after an error (`execsimple`;
+	/// [`Op::guards_no_job`]). Shares its bit with the
+	/// background-`Spawn`-only [`Self::DISOWN`]: [`Op::no_job`] and
+	/// [`Op::guards_no_job`] read it only on their opcodes.
+	pub const NO_JOB: u8 = 1 << 7;
 	/// `ForIn` operand `a`: iterate over `"$@"`.
 	pub const POSITIONAL: u32 = u32::MAX;
 	/// Flag on `ForIn`: a `select` loop.
@@ -244,6 +277,18 @@ impl Op {
 	/// is defined traced (`PM_TAGGED_LOCAL`). Shares its bit with the
 	/// `ForIn`-only [`Self::MULTI`].
 	pub const TRACED: u8 = 1 << 6;
+
+	/// The op expands the words of a zsh sublist run without a job
+	/// ([`Self::NO_JOB`]).
+	pub const fn no_job(self) -> bool {
+		self.flags & Self::NO_JOB != 0 && self.code.takes_no_job()
+	}
+
+	/// A `BrFail`/`BrOk` of a zsh and-or list whose next pipeline zsh runs
+	/// through `execsimple` ([`Self::NO_JOB`]).
+	pub const fn guards_no_job(self) -> bool {
+		self.flags & Self::NO_JOB != 0 && matches!(self.code, Opcode::BrFail | Opcode::BrOk)
+	}
 }
 
 /// A compiled command.

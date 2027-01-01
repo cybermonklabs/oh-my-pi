@@ -3102,6 +3102,20 @@ pub fn parse_subst_string(s: &[u8]) -> Result<Vec<u8>, Option<Vec<u8>>> {
 	Ok(core::mem::take(&mut cx.lx.buf))
 }
 
+/// zsh's lexer on `s` as one command word (`gettokstr` outside `sub`): as
+/// [`parse_subst_string`], but `<(…)`, `>(…)` and `=(…)` come out as
+/// process substitutions, as in a definition's names (`par_funcdef` keeps
+/// their tokens for `execfuncdef`). `s` holds the one word, untokenized.
+pub fn parse_word_string(s: &[u8]) -> Result<Vec<u8>, Option<Vec<u8>>> {
+	let raw = plain(s);
+	let mut cx = Ctx::new(&raw, 0, 1, Features::ZSH, crate::bash::syntax::NO_ALIASES);
+	let c = cx.hgetc();
+	if cx.gettokstr(c, false) == T::Lexerr || cx.errflag {
+		return Err(cx.msgs.into_iter().next().map(|(_, m)| m));
+	}
+	Ok(core::mem::take(&mut cx.lx.buf))
+}
+
 /// zsh `parse_subscript`: tokenizes the subscript at the start of `s`.
 ///
 /// `s` is metafied, possibly tokenized; tokenizing stops at `endchar`, as

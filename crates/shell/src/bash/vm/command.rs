@@ -304,7 +304,13 @@ pub fn exec(
 				// zsh `execcmd_exec` under `noexec` (set while running): the
 				// words were expanded, reporting errors (assignments and
 				// filename generation do nothing); nothing runs, status 0.
+				// An assignment statement with redirections still makes its
+				// assignments (exec.c:3888), after them.
 				let s = st(vp);
+				if s.argv.is_empty() && zsh_post_redirect(unit, cmd).is_some() {
+					s.stage = Stage::Assign;
+					continue;
+				}
 				s.status = 0;
 				s.stage = Stage::Finish;
 			},
@@ -517,6 +523,19 @@ pub fn exec(
 						},
 					}
 				}
+				if let Some(from) = zsh_post_redirect(unit, cmd) {
+					// zsh: the assignments (and a typeset-family builtin's
+					// words from its first assignment argument on) are
+					// expanded with the redirections in place.
+					let tail = from < unit.lists[cmd.words as usize].len();
+					scratch(vp).logs[Slot::Words as usize].clear();
+					let s = st(vp);
+					if tail {
+						s.expanded = false;
+					}
+					s.stage = Stage::Assign;
+					continue;
+				}
 				if op.flags & ir::Op::CAT != 0 && st(vp).argv.is_empty() {
 					// `$(< file)`: the file is the substitution's output.
 					if let Some(flow) = cat_stdin(k, vp, cx, line) {
@@ -532,20 +551,23 @@ pub fn exec(
 				{
 					return flow;
 				}
-				// The rest of a deferred list ran (or was collected) after the
-				// name resolved: the command dispatches.
-				let resolved = k
-					.deferrals
-					.iter()
-					.any(|d| d.vproc == vp.vpid && d.phase != DeferPhase::Lookup);
-				let s = st(vp);
-				s.stage = if s.argv.is_empty() {
-					Stage::Finish
-				} else if resolved {
-					Stage::Dispatch
-				} else {
-					Stage::Lookup
-				};
+				st(vp).stage = after_redirect(k, vp);
+			},
+			Stage::Assign => {
+				let queued = vp.out.len();
+				if let Some(flow) = assign_stage(k, vp, cx, unit, op, line) {
+					if matches!(flow, Flow::Discard(_) | Flow::Exit(..) | Flow::Abort(_)) {
+						// As for an error in the words ([`Stage::Expand`]).
+						if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+							vp.out.truncate(queued);
+							return Flow::Block(WaitKey::Signal);
+						}
+						// zsh made the redirections first: the message goes
+						// out through them (`x=$((1/0)) 2>&1`).
+						exec::flush_before_undo(k, vp);
+					}
+					return flow;
+				}
 			},
 			Stage::Lookup | Stage::FailedLookup => {
 				if let Some(flow) = lookup(k, vp, cx, op, cmd.typeset) {
@@ -1010,8 +1032,11 @@ fn drop_childs_break(vp: &mut Vproc) {
 	}
 }
 
-/// Expand words, then assignment values. Assignment-only commands assign
-/// each value as it is expanded (later values see earlier ones).
+/// Expand words, then assignment values ([`expand_assigns`]).
+/// Assignment-only commands assign each value as it is expanded (later
+/// values see earlier ones). zsh expands a typeset-family builtin's
+/// assignment arguments, and a redirected command's assignments, after
+/// its redirections ([`zsh_post_redirect`]).
 fn expand(
 	k: &mut Kernel,
 	vp: &mut Vproc,
@@ -1025,7 +1050,8 @@ fn expand(
 		st(vp).expanded = true;
 	}
 	if !st(vp).expanded {
-		let words = &unit.lists[cmd.words as usize];
+		let all = &unit.lists[cmd.words as usize];
+		let words = &all[..zsh_post_redirect(unit, cmd).unwrap_or(all.len())];
 		let record = words.iter().any(|&w| unit.words[w as usize].parks);
 		// Expand into the state's (recycled) vectors; a replay starts over.
 		let s = st(vp);
@@ -1053,65 +1079,37 @@ fn expand(
 		let mut arrayref = std::mem::take(&mut st(vp).arrayref);
 		arrayref.clear();
 		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		// The word being expanded: the one an error stopped.
+		let mut at_word = None;
 		let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
 			keywords.clear();
 			arrayref.clear();
 			ex.pool = std::mem::take(&mut pool);
-			// zsh `KSH_TYPESET`, read at the first argument that needs it.
-			let mut ksh_typeset = None;
-			for &w in words {
-				let word = &unit.words[w as usize];
-				if zsh && zsh_magic_word(ex, unit, word, &mut argv, &mut globs, &mut ksh_typeset)? {
-					continue;
-				}
-				if keyword && word.kind == ir::WordKind::AssignArg {
-					keywords.push(w);
-					continue;
-				}
-				let mut prefix = Vec::new();
-				let mut elems = Vec::new();
-				let mut elem_globs = Vec::new();
-				if ex.decl_compound(unit, word, &argv, &mut prefix, &mut elems, &mut elem_globs)? {
-					let at = argv.len() as u32;
-					argv.push(BString::default());
-					compound.push(at);
-					decls.push(DeclArg { at, prefix, elems, globs: elem_globs });
-					continue;
-				}
-				let before = argv.len();
-				ex.fields_glob(unit, word, &mut argv, &mut globs)?;
-				if argv.len() == before + 1 && is_arrayref(word) {
-					arrayref.push(before as u32);
-				}
-				if !argv.is_empty() && word.parts.iter().any(|p| matches!(p, Part::Compound(_))) {
-					compound.push(argv.len() as u32 - 1);
-				}
-			}
+			expand_words(
+				ex,
+				unit,
+				words,
+				keyword,
+				&mut argv,
+				&mut compound,
+				&mut globs,
+				&mut decls,
+				&mut keywords,
+				&mut arrayref,
+				&mut at_word,
+			)?;
 			pool = std::mem::take(&mut ex.pool);
 			Ok(())
 		});
 		if let Err(flow) = res {
 			// A `${ ;}` may have pushed its frame: the state is not on top.
-			return Some(flow);
+			return Some(match flow {
+				Flow::Discard(_) if zsh => Flow::Discard(zsh_word_error_status(vp, cmd, at_word)),
+				flow => flow,
+			});
 		}
-		for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
-			if !elem_globs.is_empty() {
-				// Directory walks: `CmdExpanded` reads the clock after them.
-				k.clock_stale();
-			}
-			// A park re-runs the expansion (replayed) and the walks (their
-			// answers are cached in the scratch).
-			if !elem_globs.is_empty()
-				&& let Err(flow) = if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-					super::zsh::zglob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
-				} else {
-					super::glob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
-				} {
-				return Some(flow);
-			}
-			let mut text = BString::from(prefix);
-			text.extend_from_slice(&compound_text(&elems));
-			argv[at as usize] = text;
+		if let Err(flow) = decl_texts(k, vp, cx, unit, decls, &mut argv, line) {
+			return Some(flow);
 		}
 		scratch(vp).spare_words = pool;
 		let s = st(vp);
@@ -1152,6 +1150,28 @@ fn expand(
 	if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		zsh_last_arg(k, vp, cx);
 	}
+	if zsh_post_redirect(unit, cmd).is_some() {
+		// The rest after the redirections (`Stage::Assign`).
+		st(vp).stage = Stage::Redirect;
+		return None;
+	}
+	expand_assigns(k, vp, cx, unit, op, line)
+}
+
+/// The command's assignments, expanded (and, for an assignment-only
+/// command, assigned): its prefix ones in its temporary scope, `set -k`
+/// words, then `$?`, the `CmdExpanded` event and the trace; next, its
+/// redirections, or the stage after them when they are in place (zsh's
+/// order: [`zsh_post_redirect`]).
+fn expand_assigns(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Arc<Unit>,
+	op: Op,
+	line: u32,
+) -> Option<Flow> {
+	let cmd = &unit.cmds[op.a as usize];
 	let assign_only = st(vp).argv.is_empty();
 	if !assign_only && !cmd.assigns.is_empty() && !st(vp).scoped {
 		// The command's temporary scope: each prefix assignment enters it
@@ -1443,12 +1463,17 @@ fn expand(
 		s.assigns.push((name, shown));
 		s.values.push((index, value));
 	}
+	let next = if zsh_post_redirect(unit, cmd).is_some() {
+		after_redirect(k, vp)
+	} else {
+		Stage::Redirect
+	};
 	let s = st(vp);
 	if assign_only {
 		// `$?` of `x=$(cmd)` is the status of the last substitution.
 		s.status = s.sub_status.unwrap_or(0);
 	}
-	s.stage = Stage::Redirect;
+	s.stage = next;
 	if assign_only
 		&& k.mask.contains(crate::bash::event::EventKind::CmdExpanded)
 		&& let Some(e) = current_exec(vp)
@@ -1485,6 +1510,242 @@ fn expand(
 		}
 	}
 	None
+}
+
+/// zsh `execcmd_exec` order: a command's words, then its redirections,
+/// then its assignments (exec.c:3888 `addvars` of an assignment
+/// statement, 4007 of the prefix ones; a typeset-family builtin's
+/// assignment arguments at 4027-4145, zsh's `postassigns`: its words from
+/// the first `name=` one on, which `$_` never takes). What they write and
+/// read goes through the redirections (`x=$(cat) <file` reads the file),
+/// an error's message too. The index in the command's word list where the
+/// words expanded after the redirections start (the list's length when
+/// none is). `None` when nothing is expanded after them: for bash, which
+/// expands everything first, and for a zsh command with neither a
+/// `postassigns` part nor assignments and redirections both.
+fn zsh_post_redirect(unit: &Unit, cmd: &ir::Cmd) -> Option<usize> {
+	if unit.mode.dialect() != crate::bash::ids::Dialect::Zsh {
+		return None;
+	}
+	let words = &unit.lists[cmd.words as usize];
+	let tail = cmd
+		.typeset
+		.then(|| {
+			words
+				.iter()
+				.position(|&w| unit.words[w as usize].kind == ir::WordKind::DeclArg)
+		})
+		.flatten();
+	match tail {
+		Some(at) => Some(at),
+		None => (cmd.redirs.is_some() && !cmd.assigns.is_empty()).then_some(words.len()),
+	}
+}
+
+/// The stage once a command's redirections are in place: `Finish` with no
+/// words, else the name lookup, or `Dispatch` when the rest of a deferred
+/// list ran (or was collected) after the name resolved.
+fn after_redirect(k: &Kernel, vp: &mut Vproc) -> Stage {
+	let resolved = k
+		.deferrals
+		.iter()
+		.any(|d| d.vproc == vp.vpid && d.phase != DeferPhase::Lookup);
+	if st(vp).argv.is_empty() {
+		Stage::Finish
+	} else if resolved {
+		Stage::Dispatch
+	} else {
+		Stage::Lookup
+	}
+}
+
+/// `Stage::Assign`: what zsh expands after the redirections
+/// ([`zsh_post_redirect`]), now in place. First the words of a
+/// typeset-family builtin from its first assignment argument on, onto the
+/// command's words, with their file names generated; an error there keeps
+/// `$?` (zsh's `postassigns` loop sets no `lastval`). Then the
+/// assignments ([`expand_assigns`]).
+fn assign_stage(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Arc<Unit>,
+	op: Op,
+	line: u32,
+) -> Option<Flow> {
+	let cmd = &unit.cmds[op.a as usize];
+	if !st(vp).expanded {
+		let all = &unit.lists[cmd.words as usize];
+		let words = &all[zsh_post_redirect(unit, cmd).unwrap_or(all.len())..];
+		let record = words.iter().any(|&w| unit.words[w as usize].parks);
+		let keyword = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Keyword)
+			.unwrap_or(false);
+		// The words expanded before the redirections stay; a replay of
+		// these starts over from them.
+		let s = st(vp);
+		let mut argv = std::mem::take(&mut s.argv);
+		let mut compound = std::mem::take(&mut s.compound);
+		let mut globs = std::mem::take(&mut s.globs);
+		let mut keywords = std::mem::take(&mut s.keywords);
+		let mut arrayref = std::mem::take(&mut s.arrayref);
+		let kept = (argv.len(), compound.len(), globs.len(), keywords.len(), arrayref.len());
+		let mut decls = Vec::new();
+		let mut at_word = None;
+		let depth = vp.frames.len();
+		let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
+			expand_words(
+				ex,
+				unit,
+				words,
+				keyword,
+				&mut argv,
+				&mut compound,
+				&mut globs,
+				&mut decls,
+				&mut keywords,
+				&mut arrayref,
+				&mut at_word,
+			)
+		});
+		let res = res.and_then(|()| decl_texts(k, vp, cx, unit, decls, &mut argv, line));
+		let done = res.is_ok();
+		if !done {
+			argv.truncate(kept.0);
+			compound.truncate(kept.1);
+			globs.truncate(kept.2);
+			keywords.truncate(kept.3);
+			arrayref.truncate(kept.4);
+		}
+		// A `${ ;}` may have pushed its frame: the state is not on top.
+		let s = vp.frames[depth - 1]
+			.scratch
+			.as_mut()
+			.and_then(|sc| sc.exec.as_deref_mut())
+			.expect("Exec state is created first");
+		s.argv = argv;
+		s.compound = compound;
+		s.globs = globs;
+		s.keywords = keywords;
+		s.arrayref = arrayref;
+		s.expanded = done;
+		if let Err(flow) = res {
+			return Some(keep_status(vp, flow));
+		}
+		scratch(vp).logs[Slot::Words as usize].clear();
+	}
+	if !st(vp).globs.is_empty() {
+		// Directory walks: `CmdExpanded` reads the clock after them.
+		k.clock_stale();
+		let globs = std::mem::take(&mut st(vp).globs);
+		let mut argv = std::mem::take(&mut st(vp).argv);
+		let res = if zsh_noglob(&argv) {
+			Ok(())
+		} else {
+			super::zsh::zglob::expand_globs(k, vp, cx, &mut argv, &globs, line)
+		};
+		let s = st(vp);
+		s.argv = argv;
+		if let Err(flow) = res {
+			s.globs = globs;
+			return Some(keep_status(vp, flow));
+		}
+	}
+	expand_assigns(k, vp, cx, unit, op, line)
+}
+
+/// An error in the words zsh expands after a typeset-family builtin's
+/// redirections leaves `$?` as it was.
+fn keep_status(vp: &Vproc, flow: Flow) -> Flow {
+	match flow {
+		Flow::Discard(_) => Flow::Discard(vp.status),
+		flow => flow,
+	}
+}
+
+/// Expand `words`, words of a simple command, onto `argv`: a `set -k`
+/// assignment word (`keyword`) into `keywords`, a compound assignment
+/// argument as a placeholder (its place in `compound`, the rest in
+/// `decls` for [`decl_texts`]), the fields still to generate file names
+/// from into `globs`, the single field of an array reference into
+/// `arrayref`. `at_word`: the kind of the word being expanded, the one an
+/// error stopped.
+#[expect(clippy::too_many_arguments, reason = "the parts of one command's expansion")]
+fn expand_words(
+	ex: &mut super::expand::Expander<'_, '_>,
+	unit: &Arc<Unit>,
+	words: &[u32],
+	keyword: bool,
+	argv: &mut Vec<BString>,
+	compound: &mut Vec<u32>,
+	globs: &mut Vec<(u32, BString)>,
+	decls: &mut Vec<DeclArg>,
+	keywords: &mut Vec<u32>,
+	arrayref: &mut Vec<u32>,
+	at_word: &mut Option<ir::WordKind>,
+) -> super::expand::X<()> {
+	let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	// zsh `KSH_TYPESET`, read at the first argument that needs it.
+	let mut ksh_typeset = None;
+	for &w in words {
+		let word = &unit.words[w as usize];
+		*at_word = Some(word.kind);
+		if zsh && zsh_magic_word(ex, unit, word, argv, globs, &mut ksh_typeset)? {
+			continue;
+		}
+		if keyword && word.kind == ir::WordKind::AssignArg {
+			keywords.push(w);
+			continue;
+		}
+		let mut prefix = Vec::new();
+		let mut elems = Vec::new();
+		let mut elem_globs = Vec::new();
+		if ex.decl_compound(unit, word, argv, &mut prefix, &mut elems, &mut elem_globs)? {
+			let at = argv.len() as u32;
+			argv.push(BString::default());
+			compound.push(at);
+			decls.push(DeclArg { at, prefix, elems, globs: elem_globs });
+			continue;
+		}
+		let before = argv.len();
+		ex.fields_glob(unit, word, argv, globs)?;
+		if argv.len() == before + 1 && is_arrayref(word) {
+			arrayref.push(before as u32);
+		}
+		if !argv.is_empty() && word.parts.iter().any(|p| matches!(p, Part::Compound(_))) {
+			compound.push(argv.len() as u32 - 1);
+		}
+	}
+	Ok(())
+}
+
+/// The compound assignment arguments [`expand_words`] left as placeholders
+/// in `argv`, each written in as `name=(…)` text once its elements' file
+/// names are generated. A park re-runs the expansion (replayed) and the
+/// walks (their answers are cached in the scratch).
+fn decl_texts(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Unit,
+	decls: Vec<DeclArg>,
+	argv: &mut [BString],
+	line: u32,
+) -> Result<(), Flow> {
+	for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
+		if !elem_globs.is_empty() {
+			// Directory walks: `CmdExpanded` reads the clock after them.
+			k.clock_stale();
+			if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+				super::zsh::zglob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)?;
+			} else {
+				super::glob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)?;
+			}
+		}
+		let mut text = BString::from(prefix);
+		text.extend_from_slice(&compound_text(&elems));
+		argv[at as usize] = text;
+	}
+	Ok(())
 }
 
 /// `$(< file)` (bash, in the shell: [`exec::start_sub`]): read fd 0 (the
@@ -1568,6 +1829,21 @@ fn null_command(
 	}
 	k.diag(cx, vp, line, Diag::Usage { msg: "redirection with no command".into() });
 	Some(Flow::Discard(1))
+}
+
+/// zsh `execcmd_exec` after an error expanding the command's words: an
+/// assignment argument of `typeset` and the like keeps the status (zsh
+/// expands it in the builtin's `addvars` pass, where nothing sets
+/// `lastval`); any other word gives the status, or 1 when it is 0 (`if
+/// (!lastval) lastval = 1`).
+fn zsh_word_error_status(vp: &Vproc, cmd: &ir::Cmd, word: Option<ir::WordKind>) -> i32 {
+	if cmd.typeset && word == Some(ir::WordKind::DeclArg) {
+		vp.status
+	} else if vp.status != 0 {
+		vp.status
+	} else {
+		1
+	}
 }
 
 /// zsh `magic_assign`: under `KSH_TYPESET` a `name=value` argument of a
@@ -1889,6 +2165,13 @@ fn trace_zsh(
 	assigns: &[ir::AssignOp],
 	line: u32,
 ) {
+	// Traced after the redirections ([`zsh_post_redirect`]): to the
+	// standard error from before them.
+	let write = if st(vp).stage == Stage::Redirect {
+		xtrace::write
+	} else {
+		xtrace::write_before_redirs
+	};
 	let q = xtrace::ZshQuote::of(k, cx, vp);
 	let mut out = xtrace::ps4(k, cx, vp, line);
 	let s = st(vp);
@@ -1925,7 +2208,7 @@ fn trace_zsh(
 	let prefixed = !s.values.is_empty();
 	if argv.is_empty() {
 		out.push(b'\n');
-		xtrace::write(k, cx, vp, out);
+		write(k, cx, vp, out);
 		return;
 	}
 	// zsh `execcmd`'s precommand modifiers are not shown.
@@ -1941,7 +2224,7 @@ fn trace_zsh(
 	let words = &argv[first..];
 	let Some(name) = words.first() else {
 		out.push(b'\n');
-		xtrace::write(k, cx, vp, out);
+		write(k, cx, vp, out);
 		return;
 	};
 	// Assignment arguments only when the typeset word was the command
@@ -1997,7 +2280,7 @@ fn trace_zsh(
 		}
 	}
 	out.push(b'\n');
-	xtrace::write(k, cx, vp, out);
+	write(k, cx, vp, out);
 }
 
 /// A typeset assignment argument's name: an identifier, with a subscript

@@ -188,6 +188,14 @@ pub fn matches(ex: &mut Expander<'_, '_>, pat: &Pattern, subject: &[u8]) -> X<bo
 	Ok(ok)
 }
 
+/// zsh `pattry` with `errflag` set (the rest of a `[[ ]]` or `case` after an
+/// error): `patmatch` stops at once (`while (scan && !errflag)`), so only a
+/// pattern that matches anything (`PAT_ANY`) or a pure string (`PAT_PURES`,
+/// compared without `patmatch`) can match. No capture variable is set.
+pub fn matches_errflag(pat: &Pattern, subject: &[u8]) -> bool {
+	pat.flags().contains(PatFlags::ANY) || pat.pure() == Some(subject)
+}
+
 /// Set `MATCH MBEGIN MEND` (from `caps.whole`) and `match mbegin mend`
 /// (from `caps.groups`) after a successful match against `subject`
 /// (metafied), as zsh's `patmatch` does at the end of a match; indexes are

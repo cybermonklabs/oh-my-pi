@@ -563,7 +563,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				k.top_level_cleanup = false;
 			},
 			Flow::Discard(status) if unit.mode.dialect() == Dialect::Zsh => {
-				zsh_discard(k, vp, cx, status);
+				zsh_discard(k, vp, cx, status, true);
 			},
 			Flow::Discard(status) => {
 				vp.status = status;
@@ -1405,6 +1405,14 @@ pub fn flush_out(k: &Kernel, vp: &mut Vproc) -> Option<i32> {
 	flush_queued(k, vp)
 }
 
+/// Write what the op queued (an error's message) while its own
+/// redirections are still in place, before they are undone, as a failed
+/// compound redirection does; what cannot go now goes later.
+pub fn flush_before_undo(k: &mut Kernel, vp: &mut Vproc) {
+	super::jobctl::drain_shout(k);
+	let _ = flush_queued(k, vp);
+}
+
 /// Write queued diagnostics without the job-notice gate. A failed compound
 /// redirection uses this before restoring fd 2; a notice must not defer a
 /// write that the redirected descriptor can accept now.
@@ -1823,7 +1831,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// forces a return from the interrupted code, with the error flag
 			// set; one that falls off its end with a non-zero status does
 			// not (`trapreturn` is set only by `return`).
-			zsh_discard(k, vp, cx, trap_status);
+			zsh_discard(k, vp, cx, trap_status, false);
 		} else if let Some(status) = status {
 			vp.status = status;
 			if let Some((target, returns)) = return_target {
@@ -3441,7 +3449,7 @@ pub fn expanding<T>(
 		let mut ex = Expander::new(k, cx, vp, &mut log, record, line);
 		let r = super::zsh::subst::begin_pass(&mut ex).and_then(|()| f(&mut ex));
 		let st = ex.sub_status;
-		r.map(|v| (v, st))
+		r.map(|v| (v, st)).map_err(|e| (e, st))
 	};
 	if let Some(shell) = shell {
 		redir::leave_child(k, vp, cx, &mut sc, shell);
@@ -3460,13 +3468,23 @@ pub fn expanding<T>(
 			top_frame(vp).scratch = Some(sc);
 			Ok(v)
 		},
-		Err(Stop::Sub { unit, entry, form, text }) => {
+		Err((Stop::Sub { unit, entry, form, text }, _)) => {
 			// A no-fork substitution pushes its frame above this op's.
 			let flow = start_sub(k, vp, cx, &mut sc, Sub { unit, entry, form, text, line });
 			vp.frames[fi].scratch = Some(sc);
 			Err(flow)
 		},
-		Err(stop) => Err(stopped(k, vp, cx, sc, slot, line, stop)),
+		Err((stop, sub)) => {
+			// zsh's wait for a command substitution sets `$?` (`lastval`):
+			// an error later in the same words sees that status.
+			if let Some(status) = sub
+				&& matches!(stop, Stop::Fail(_))
+				&& vp.mode.dialect() == Dialect::Zsh
+			{
+				vp.status = status;
+			}
+			Err(stopped(k, vp, cx, sc, slot, line, stop))
+		},
 	}
 }
 
@@ -3555,6 +3573,23 @@ fn exit_trap_status(vp: &Vproc) -> Option<i32> {
 		},
 		_ => None,
 	})?
+}
+
+/// zsh: an expansion error in an op that goes on with `errflag` set (the
+/// rest of a `[[ ]]`, of a `case`): the message, as [`stop_flow`] writes
+/// it. `Some`: the flow that ends the command another way instead (held
+/// signals to take first, a posix shell's exit).
+pub(super) fn zsh_errflag_stop(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	d: Diag,
+) -> Option<Flow> {
+	match stop_flow(k, vp, cx, line, Stop::Fail(d)) {
+		Flow::Discard(_) => None,
+		flow => Some(flow),
+	}
 }
 
 /// The flow for an expansion error (the diagnostic is printed).
@@ -4881,12 +4916,33 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 		},
 		Opcode::CaseWord => {
 			let w = &unit.words[op.a as usize];
-			let subject =
-				match expanding(k, vp, cx, Slot::Words, w.parks, line, |ex| ex.scalar(unit, w)) {
-					Ok(s) => s,
-					Err(flow) => return flow,
-				};
+			let zsh = unit.mode.dialect() == Dialect::Zsh;
+			// zsh `execcase`: an error substituting the word leaves what
+			// `singsub` made of it, and the arms are tested with `errflag`
+			// set.
+			let mut failed = None;
+			let subject = match expanding(k, vp, cx, Slot::Words, w.parks, line, |ex| {
+				failed = None;
+				match ex.scalar(unit, w) {
+					Err(Stop::Fail(d)) if zsh => {
+						failed = Some(d);
+						Ok(BString::default())
+					},
+					res => res,
+				}
+			}) {
+				Ok(s) => s,
+				Err(flow) => return flow,
+			};
 			clear_scratch(&mut k.root, cx.store, vp);
+			if let Some(d) = failed {
+				let subject = match w.parts.as_slice() {
+					[ir::Part::Zsh(t)] => super::zsh::subst::errflag_scalar(t, true),
+					_ => BString::from(word_source(unit, op.a)),
+				};
+				let arm = top_frame(vp).pc as usize + 1;
+				return zsh_case_error(k, vp, cx, unit, line, d, &subject, (arm, 0, false), false);
+			}
 			if super::xtrace::on(k, cx, vp) {
 				let mut body = b"case ".to_vec();
 				body.extend_from_slice(word_source(unit, op.a));
@@ -6385,7 +6441,9 @@ fn case_arm(
 
 /// Whether a zsh `case` arm's patterns match `subject` (zsh `execcase`:
 /// each pattern substituted and tried in turn, up to the first match).
-/// Out of line, off the bash `case` path.
+/// An error substituting or compiling one sets zsh's `errflag`: the rest of
+/// the `case` is tested with it set ([`zsh_case_error`]). Out of line, off
+/// the bash `case` path.
 #[inline(never)]
 fn zsh_case_hit(
 	k: &mut Kernel,
@@ -6397,11 +6455,33 @@ fn zsh_case_hit(
 	record: bool,
 	line: u32,
 ) -> Result<bool, Flow> {
+	// The alternative that failed, whether its substitution did (the
+	// alternative is then tried as `singsub` left it) or its compilation
+	// (it matches nothing), and the message.
+	let mut failed = None;
 	let hit = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
-		for &w in pats {
-			let text = ex.pattern(unit, &unit.words[w as usize])?;
-			let prog =
-				super::zsh::zpattern::compile(ex, &text, crate::bash::pattern::zsh::PatFlags::NONE)?;
+		failed = None;
+		for (j, &w) in pats.iter().enumerate() {
+			let text = match ex.pattern(unit, &unit.words[w as usize]) {
+				Ok(text) => text,
+				Err(Stop::Fail(d)) => {
+					failed = Some((j, true, d));
+					return Ok(false);
+				},
+				Err(stop) => return Err(stop),
+			};
+			let prog = match super::zsh::zpattern::compile(
+				ex,
+				&text,
+				crate::bash::pattern::zsh::PatFlags::NONE,
+			) {
+				Ok(prog) => prog,
+				Err(Stop::Fail(d)) => {
+					failed = Some((j + 1, false, d));
+					return Ok(false);
+				},
+				Err(stop) => return Err(stop),
+			};
 			if super::zsh::zpattern::matches(ex, &prog, subject)? {
 				return Ok(true);
 			}
@@ -6409,7 +6489,128 @@ fn zsh_case_hit(
 		Ok(false)
 	})?;
 	clear_scratch(&mut k.root, cx.store, vp);
+	if let Some((alt, cut, d)) = failed {
+		let f = top_frame(vp);
+		let (arm, matched) = (f.pc as usize, f.cases.last().is_some_and(|c| c.1));
+		return Err(zsh_case_error(k, vp, cx, unit, line, d, subject, (arm, alt, cut), matched));
+	}
 	Ok(hit)
+}
+
+/// zsh `execcase` after an error substituting its word or a pattern
+/// (message `d`): the arms from `from` are tested with `errflag` set
+/// ([`zsh_case_errflag`]), and the command ends with the status the `case`
+/// comes to: as the matching arms left it (`matched`: one had before), 0
+/// when none matched.
+fn zsh_case_error(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	unit: &Arc<Unit>,
+	line: u32,
+	d: crate::bash::diag::Diag,
+	subject: &[u8],
+	from: (usize, usize, bool),
+	matched: bool,
+) -> Flow {
+	if let Some(flow) = zsh_errflag_stop(k, vp, cx, line, d) {
+		return flow;
+	}
+	let status = vp.status;
+	let hit = match expanding(k, vp, cx, Slot::Words, false, line, |ex| {
+		zsh_case_errflag(ex, unit, subject, from, status)
+	}) {
+		Ok(hit) => hit,
+		Err(flow) => return flow,
+	};
+	clear_scratch(&mut k.root, cx.store, vp);
+	Flow::Discard(match hit {
+		Some(status) => status,
+		None if matched => status,
+		None => 0,
+	})
+}
+
+/// zsh `execcase` with `errflag` set: from `(arm, alt, cut)`, the `CaseArm`
+/// at `arm` and its alternative `alt` (`cut`: the one whose substitution
+/// failed, as `singsub` left it), each pattern is tried unsubstituted
+/// ([`super::zsh::subst::errflag_word`]); a malformed one matches nothing
+/// and a match is what [`super::zsh::zpattern::matches_errflag`] allows. A
+/// matching arm's body runs nothing, but an empty one sets status 0
+/// (`execlist` of an empty list); its `;&` falls into the next body and its
+/// `;|` tests the next arm. The status once an arm matched (`status`
+/// before), `None` when none did.
+fn zsh_case_errflag(
+	ex: &mut Expander<'_, '_>,
+	unit: &Unit,
+	subject: &[u8],
+	(mut arm, mut alt, mut cut): (usize, usize, bool),
+	mut status: i32,
+) -> expand::X<Option<i32>> {
+	use super::zsh::{subst::errflag_word, zpattern};
+	let mut hit = false;
+	while let Some(&op) = unit.ops.get(arm)
+		&& op.code == Opcode::CaseArm
+	{
+		let mut patok = false;
+		for (j, &w) in unit.pats[op.a as usize].iter().enumerate().skip(alt) {
+			let text = match unit.words[w as usize].parts.as_slice() {
+				[ir::Part::Zsh(t)] => errflag_word(t, cut && j == alt),
+				_ => word_source(unit, w),
+			};
+			if let Some(p) =
+				zpattern::try_compile(ex, text, crate::bash::pattern::zsh::PatFlags::NONE)?
+				&& zpattern::matches_errflag(&p, subject)
+			{
+				patok = true;
+				break;
+			}
+		}
+		(alt, cut) = (0, false);
+		if !patok {
+			arm = op.b as usize;
+			continue;
+		}
+		hit = true;
+		// Follow the terminators of the bodies, which run nothing.
+		let mut x = arm;
+		loop {
+			let Some(j) = (unit.ops[x].b as usize).checked_sub(1) else {
+				return Ok(Some(status));
+			};
+			// An empty body: nothing, or the `SetStatus 0` an empty zsh list
+			// lowers to.
+			let body = &unit.ops[x + 1..j.max(x + 1)];
+			if body.is_empty()
+				|| matches!(body, [o] if o.code == Opcode::SetStatus && o.a == 0 && o.node == 0)
+			{
+				status = 0;
+			}
+			let Some(jmp) = unit.ops.get(j).filter(|o| o.code == Opcode::Jmp) else {
+				return Ok(Some(status));
+			};
+			let target = jmp.a as usize;
+			if unit
+				.ops
+				.get(target)
+				.is_some_and(|o| o.code == Opcode::CaseArm)
+			{
+				arm = target;
+				break;
+			}
+			if target > 0
+				&& unit
+					.ops
+					.get(target - 1)
+					.is_some_and(|o| o.code == Opcode::CaseArm)
+			{
+				x = target - 1;
+				continue;
+			}
+			return Ok(Some(status));
+		}
+	}
+	Ok(hit.then_some(status))
 }
 
 /// Whether a bash `case` arm's patterns match `subject`.
@@ -9268,10 +9469,14 @@ pub fn zsh_exit_pending(vp: &Vproc) -> Option<i32> {
 /// zsh `errflag`: an error abandons everything up to the innermost `eval`,
 /// `.` file or trap action (which clear it), or the whole script or
 /// subshell, running the always-lists in the way (`TRY_BLOCK_ERROR` is 1
-/// there).
+/// there). `status` is the status of the command the error stopped; with
+/// `settle`, the and-or lists and compound commands around it each take it
+/// first ([`super::zsh::errflag::settle`]), and the catcher gives its own
+/// (`bin_eval`: 1 for 0; `bin_dot`: 126, `128 - SOURCE_ERROR`). Output the
+/// command wrote goes out first, under the redirections it ran with.
 #[inline(never)]
-fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
-	vp.status = status;
+fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, settle: bool) {
+	written_before_the_unwind(k, vp);
 	let catcher = vp.frames.iter().rposition(|f| {
 		matches!(f.kind, FrameKind::Script {
 			what: ScriptKind::Eval
@@ -9284,9 +9489,27 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			..
 		})
 	});
-	if run_always(k, vp, cx, catcher.unwrap_or(0), TryEnd::Error) {
+	let floor = catcher.unwrap_or(0);
+	let status = if settle {
+		super::zsh::errflag::settle(vp, floor, status)
+	} else {
+		status
+	};
+	vp.status = status;
+	if run_always(k, vp, cx, floor, TryEnd::Error) {
 		return;
 	}
+	let status = match catcher.map(|i| (i, &vp.frames[i].kind)) {
+		// The text of a child vproc (`$( )`, a re-parsed `( )`) is no `eval`:
+		// zsh runs it with `execode` and keeps the status.
+		Some((i, FrameKind::Script { what: ScriptKind::Eval, .. }))
+			if settle && status == 0 && !(i == 0 && vp.parent.is_some()) =>
+		{
+			1
+		},
+		Some((_, FrameKind::Script { what: ScriptKind::Source, .. })) if settle => 126,
+		_ => status,
+	};
 	// zsh `loop`: under `continueonerror` the script goes on with its next
 	// command.
 	let run = vp
