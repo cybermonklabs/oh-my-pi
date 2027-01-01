@@ -786,6 +786,8 @@ export type MacosFrontApp = MacOSFrontApp
  */
 export declare class MessageCounter {
   constructor(options: MessageCounterOptions)
+  /** Bytes of UTF-16 text retained in this counter's fragment cache. */
+  get cachedTextBytes(): number
   /**
    * Tokens a request carrying `message` is charged for it.
    *
@@ -802,10 +804,13 @@ export declare class MessageCounter {
    * - `fileMention` (`@file`): each file's path, content and image.
    * - any other role, or content of the wrong shape: 0.
    *
+   * Set `cacheText` to false when the caller memoizes the message's estimate.
+   * It defaults to true for callers that count the message again.
+   *
    * Errors: a missing `plan` on an assistant message, or a throwing getter
    * or hook.
    */
-  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null): number
+  count(message: { readonly role: string }, plan?: ReplayPlan | undefined | null, cacheText?: boolean): number
 }
 
 /** A transactional, process-owned native OAuth callback receiver. */
