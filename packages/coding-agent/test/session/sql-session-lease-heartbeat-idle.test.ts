@@ -820,10 +820,66 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			(_, index) => `01a2a555-9191-7000-8000-0000000003${String(index).padStart(2, "0")}`,
 		);
 		const freeId = "01a2a555-9191-7000-8000-000000000399";
+		// MEASUREMENT: each statement the store sends on a reserved connection while armed, in ms from arming:
+		// [reserve asked, reserve granted, sent, kind, answered, outcome].
+		let armed = false;
+		let armedAt = 0;
+		const rel = (): number => Math.round((performance.now() - armedAt) * 10) / 10;
+		const trace: Array<Array<number | string>> = [];
+		const wrap = (
+			connection: SqlSessionStorageTransaction,
+			asked: number,
+			granted: number,
+		): SqlSessionStorageTransaction => ({
+			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+				const waiting = /SET LOCAL lock_timeout = (\d+); UPDATE .*heartbeat_at <= /.exec(query);
+				const kind = query.includes("FOR NO KEY UPDATE SKIP LOCKED")
+					? "pass"
+					: waiting
+						? `wait ${waiting[1]}`
+						: query.replace(/\s+/g, " ").slice(0, 40);
+				const traced = armed;
+				const sent = rel();
+				let outcome = "ok";
+				try {
+					return await connection.unsafe(query, values);
+				} catch (err) {
+					outcome = String(typeof err === "object" && err !== null && "errno" in err ? err.errno : "error");
+					throw err;
+				} finally {
+					if (traced) trace.push([asked, granted, sent, kind, rel(), outcome]);
+				}
+			},
+		});
 		// The deployed pool size: two connections. The beat's waits must reserve from the same pool the content
 		// writes use, so a bound computed before reserve lets a queued wait run past the budget and delay the
 		// next first pass, which is the only thing that renews the free lease.
-		const storage = await db.open({ lease: paced });
+		const storage = await db.open({
+			lease: paced,
+			wrap: base => {
+				const reserve = base.reserve?.bind(base);
+				return {
+					options: base.options,
+					unsafe: (query, values) => base.unsafe(query, values),
+					transaction: callback => base.transaction(callback),
+					end: () => base.end?.() ?? Promise.resolve(),
+					...(reserve
+						? {
+								async reserve() {
+									const asked = rel();
+									const connection = await reserve();
+									const granted = rel();
+									return {
+										unsafe: wrap(connection, asked, granted).unsafe,
+										release: () => connection.release(),
+										close: () => connection.close(),
+									};
+								},
+							}
+						: {}),
+				};
+			},
+		});
 		const releases: Array<(() => void) | null | undefined> = [];
 		try {
 			for (const id of [...heldIds, freeId]) {
@@ -835,6 +891,9 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			const unlocks: Array<() => Promise<void>> = [];
 			for (const id of heldIds) unlocks.push(await db.lockLeaseRow(id));
 			let oldestFreeAge = 0;
+			// MEASUREMENT: the free row's renewals on the database clock, read by the same polls.
+			const renewals: number[] = [];
+			const polls: Array<Array<number>> = [];
 			// The polls double as this row's lag probe, at a 30 ms grain where the control probes once an interval: how
 			// late each 30 ms sleep woke (this process's stalls), and how long each poll took. Under load (several test
 			// runs at once) this process has stalled for up to a second, and the beat's first pass has taken over a
@@ -845,26 +904,44 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			let sleepLateMs = 0;
 			let pollMs = 0;
 			const control = schedulingControl(db, paced.heartbeatMs);
+			armedAt = performance.now();
+			armed = true;
 			try {
 				const deadline = performance.now() + paced.expiryMs * 4;
 				while (performance.now() < deadline) {
 					const sentAt = performance.now();
 					const [row] = await db.sql(
 						`SELECT pg_catalog.txid_current() AS xid, (SELECT ${DB_NOW.postgres} - heartbeat_at ` +
-							`FROM ${db.leaseTable} WHERE session_id = @1) AS age`,
+							`FROM ${db.leaseTable} WHERE session_id = @1) AS age, (SELECT heartbeat_at ` +
+							`FROM ${db.leaseTable} WHERE session_id = @1) AS at`,
 						[freeId],
 					);
 					const answeredAt = performance.now();
 					pollMs = Math.max(pollMs, answeredAt - sentAt);
 					oldestFreeAge = Math.max(oldestFreeAge, Number(row?.age ?? 0));
+					const at = Number(row?.at ?? 0);
+					if (at !== renewals.at(-1)) renewals.push(at);
+					polls.push([Math.round((sentAt - armedAt) * 10) / 10, Math.round((answeredAt - sentAt) * 10) / 10]);
 					await Bun.sleep(30);
 					sleepLateMs = Math.max(sleepLateMs, performance.now() - answeredAt - 30);
 				}
 			} finally {
+				armed = false;
 				for (const unlock of unlocks) await unlock();
 			}
+			const openMs = (await db.leases(freeId))[0]?.ageMs ?? Number.POSITIVE_INFINITY;
 			const controlMs = await control.stop();
 			const lagMs = Math.max(controlMs, Math.ceil(sleepLateMs + pollMs));
+			const gaps = renewals.slice(1).map((at, index) => at - (renewals[index] ?? at));
+			const passMs = Math.max(
+				0,
+				...trace.filter(event => event[3] === "pass").map(event => Number(event[4]) - Number(event[2])),
+			);
+			const passQueueMs = Math.max(
+				0,
+				...trace.filter(event => event[3] === "pass").map(event => Number(event[1]) - Number(event[0])),
+			);
+			trace.sort((one, other) => Number(one[0]) - Number(other[0]));
 			console.log(
 				JSON.stringify({
 					row: "finding 1",
@@ -873,6 +950,14 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 					sleepLateMs: Math.round(sleepLateMs),
 					pollMs: Math.round(pollMs),
 					oldestFreeAge,
+					measure: "renewals",
+					peakMs: Math.max(openMs, ...gaps),
+					gaps,
+					openMs,
+					passMs: Math.round(passMs * 10) / 10,
+					passQueueMs: Math.round(passQueueMs * 10) / 10,
+					trace,
+					slowPolls: polls.filter(poll => (poll[1] ?? 0) > 20),
 				}),
 			);
 			// The expiry, widened by the lag the same run measured: the control's (schedulingControl) or the polls',
