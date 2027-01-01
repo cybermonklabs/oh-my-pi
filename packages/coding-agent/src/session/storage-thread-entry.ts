@@ -1206,8 +1206,10 @@ function addPeer(ends: StorageServerEnds): void {
 	);
 	link.handle("op", (method, args) => {
 		// The store keys its `refusalPath` answer by the error object, which never reaches the client: the answer goes
-		// with the error ({@link carryRefusalPath}), asked for the path of a drain call.
-		const drained = method === "drain" && typeof args[0] === "string" ? args[0] : undefined;
+		// with the error ({@link carryRefusalPath}), asked for the path of a drain call (`drain` or `drainQueued`, which
+		// rejects as `drain` does).
+		const drains = method === "drain" || method === "drainQueued";
+		const drained = drains && typeof args[0] === "string" ? args[0] : undefined;
 		const carry = (error: unknown): never => {
 			const s = store;
 			throw s ? carryRefusalPath(s, error, drained) : error;
@@ -1229,12 +1231,11 @@ function addPeer(ends: StorageServerEnds): void {
 			carry(error);
 		}
 		if (!(result instanceof Promise)) return result;
-		if (method !== "drain" && method !== "unlink" && method !== "deleteSessionWithArtifacts")
-			return result.catch(carry);
+		if (!drains && method !== "unlink" && method !== "deleteSessionWithArtifacts") return result.catch(carry);
 		const answered = result.catch((error: unknown) => {
 			// The drain took this refusal out of the store's record: once its client closed, the reply reaches no one,
 			// so the exit's outcome reports it. A drain that never ran (its client closed while it waited) took none.
-			if (method === "drain" && peer.closed && !(error instanceof RpcClosedError)) {
+			if (drains && peer.closed && !(error instanceof RpcClosedError)) {
 				noteUnreportedRefusal(error, drained);
 			}
 			return carry(error);
