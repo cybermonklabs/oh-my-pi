@@ -71,7 +71,9 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		}),
 		sessionManager,
-		settings: Settings.isolated(),
+		// As in createTestSession: the word predictor is not under test, and it runs in the per-user daemon, which a
+		// typed word starts and which outlives the test file.
+		settings: Settings.isolated({ "spelling.autocomplete": "off" }),
 		modelRegistry,
 		...options.session?.({ dir, modelRegistry, sessionManager }),
 	});
