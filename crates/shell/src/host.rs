@@ -1276,6 +1276,10 @@ impl crate::bash::Host for PiHost {
 		self.units.identify(token, number, pid, detached);
 	}
 
+	fn unit_deciding(&mut self, token: JobToken, deciding: bool) {
+		self.units.deciding(token, deciding);
+	}
+
 	fn poll_unit_output(&mut self, token: JobToken, cx: &mut Context<'_>) -> Poll<()> {
 		let Some(unit) = self.unit_pumps.get_mut(&token) else {
 			return Poll::Ready(());

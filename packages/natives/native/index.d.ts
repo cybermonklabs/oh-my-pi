@@ -1189,6 +1189,13 @@ export declare class Shell {
    */
   jobExit(token: number): ShellJobExit | null
   /**
+   * How the unit is known by pid now: a unit a run reported before its lone
+   * program's launch ended (its `pid` then absent) has the program's pid
+   * here once the launch does. Null when unknown or released. Sync, never
+   * waits for a running command.
+   */
+  jobPid(token: number): ShellJobPid | null
+  /**
    * TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
    * False when unknown or already settled. Works during another run.
    */
@@ -6089,6 +6096,22 @@ export interface ShellJobInfo {
   detached: boolean
   /** ms since the UNIX epoch. */
   startedAt: number
+}
+
+/** How a tracked unit is known by pid ([`Shell::job_pid`]). */
+export interface ShellJobPid {
+  /**
+   * OS pid of the lone program the unit runs, as `$!` names it; absent
+   * while pending, and for a unit known by its virtual pid (more than one
+   * program, none, or a pipeline).
+   */
+  pid?: number
+  /**
+   * The pid is still to be decided: the unit's lone command may still
+   * start the program that gives it (its launch may wait, as on the URLs
+   * its spawn resolves first).
+   */
+  pending: boolean
 }
 
 /** Options for configuring a persistent shell session. */
