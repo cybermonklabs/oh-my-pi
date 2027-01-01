@@ -864,7 +864,7 @@ def tonumber: tonumber_;
 		let arena = Arena::default();
 		let read = |import: load::Import<PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(&linker, &import, ".jq")?;
-			let code = read::load_text(fs, &path, limit).map_err(|e| e.to_string())?;
+			let code = read::load_text(fs, &path, usize::MAX).map_err(|e| e.to_string())?;
 			Ok(File { code, path })
 		};
 		// The embedded registry replaces jaq-std's hard-coded builtin list.
