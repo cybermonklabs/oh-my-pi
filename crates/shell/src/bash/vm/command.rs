@@ -6928,7 +6928,7 @@ fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 /// restored from its image, whose restore refused the stream).
 fn waits_for_drain(k: &Kernel, vp: &Vproc, extra: &[(i32, FdRef)]) -> Option<WaitKey> {
 	let stdio = [(0, vp.fds.handle(0)), (1, vp.fds.handle(1)), (2, vp.fds.handle(2))];
-	let waits = |h: &FdRef| h.drain_running() && !h.refused();
+	let waits = |h: &FdRef| h.drain_running();
 	let (fd, _) = stdio.iter().chain(extra).find(|(_, h)| waits(h))?;
 	crate::bash::fd::DrainHold::wake_at_end(&k.waker);
 	// The drain may have ended between the check and the registration.
