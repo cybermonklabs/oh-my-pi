@@ -9357,12 +9357,7 @@ fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
 /// ([`ProcessingContext::queued_held`]) and its slots, each the size of an
 /// entry, the spare ones too.
 fn queue_held(context: &ProcessingContext) -> usize {
-	context.queued_held.saturating_add(
-		context
-			.append_elements
-			.capacity()
-			.saturating_mul(std::mem::size_of::<AppendElement>()),
-	)
+	context.queued_held
 }
 
 /// The lines a pending `N` holds, by the memory they keep.
@@ -9635,7 +9630,6 @@ fn process_file(
 					// entry's slot is charged before the queue grows; the text is
 					// the script's, shared.
 					let text = extract_variant!(command, Text);
-					queue_within(&mut pattern, 0, context)?;
 					context
 						.append_elements
 						.push(AppendElement::Text(text.clone()));
@@ -9840,7 +9834,6 @@ fn process_file(
 					// entry's slot and its copy of the path are charged before the
 					// queue grows.
 					let path = extract_variant!(command, Path);
-					queue_within(&mut pattern, path.as_os_str().len(), context)?;
 					let path = path.clone();
 					context.queued_held = context.queued_held.saturating_add(path.capacity());
 					context.append_elements.push(AppendElement::Path(path));
@@ -9856,7 +9849,6 @@ fn process_file(
 						gave_back.then(|| held_beside(pattern.held_len(), context))
 					})?;
 					if let Some(line) = line {
-						queue_within(&mut pattern, line.capacity(), context)?;
 						context.queued_held = context.queued_held.saturating_add(line.capacity());
 						context.append_elements.push(AppendElement::Line(line));
 					}
