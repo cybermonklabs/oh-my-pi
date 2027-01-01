@@ -54,22 +54,29 @@ export interface JournalPin {
 	 */
 	readonly unknown?: JournalPin;
 	/**
-	 * With `unknown`, after an append of unknown outcome, the pin that append told it leaves, read in its own
-	 * transaction before its commit (its own `write_id`, or on PostgreSQL its own transaction's `xmin`): a read that
-	 * finds this revision proves that append committed and nothing changed the row since.
+	 * With `unknown`, the revisions appends of unknown outcome told they leave, read in their own transactions before
+	 * their commits (a `write_id`, or on PostgreSQL the transaction's `xmin`), oldest first, each with the text its
+	 * append sent ({@link LandedRevision}). A read that finds one proves that append committed and nothing changed the
+	 * row since. A resend whose outcome is unknown adds the one it told, and keeps the others: whether it committed is
+	 * not known.
 	 */
-	readonly landed?: JournalPin;
+	readonly landed?: readonly LandedRevision[];
 	/**
-	 * With `landed`, the text that append sent (a batch's lines, joined). Only an append whose text starts with it, the
-	 * owner's resend of those lines, takes `landed` as its base: an owner that took the lines back (a rolled-back
-	 * batch, a restored snapshot) never sends them again, so a row that holds them is no base of its later writes.
-	 */
-	readonly landedText?: string;
-	/**
-	 * On the pin a resend took from `landed`, for that write alone: the text it sends again (`landedText`), which the
-	 * row holds already. The bytes the write leaves are those past it.
+	 * On the base a resend took from `landed`, for that write alone, never in the owner's pin: the text it sends
+	 * again, which the row holds already. The bytes the write leaves are those past it.
 	 */
 	readonly resent?: string;
+}
+
+/**
+ * A revision an append of unknown outcome told it leaves ({@link JournalPin.landed}), and `text`, what it sent (a
+ * batch's lines, joined). Only an append whose text starts with `text`, the owner's resend of those lines, takes it as
+ * its base: an owner that took the lines back (a rolled-back batch, a restored snapshot) never sends them again, so a
+ * row that holds them is no base of its later writes.
+ */
+export interface LandedRevision {
+	readonly pin: JournalPin;
+	readonly text: string;
 }
 
 /** The SHA-256 (hex) of the bytes `stored` holds, leaving `stored` as it is. */
@@ -113,4 +120,10 @@ export interface JournalWriteBase {
 	 * it as it was (an append, a move) tells none.
 	 */
 	readonly onLeaves?: (path: string, revision: JournalRevision, title?: JournalTitle) => void;
+	/**
+	 * Set by the storage on a resend's base ({@link JournalPin.resent}): the text the write starts with, which the row
+	 * the base names holds already. A backend that compares the base's tag under the row lock takes each of its lines
+	 * as held whatever else it recorded of earlier attempts, finds where the row holds it, and sends only the rest.
+	 */
+	readonly resent?: string;
 }

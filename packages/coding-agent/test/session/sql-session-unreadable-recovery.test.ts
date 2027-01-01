@@ -427,7 +427,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await subagent.flush();
 				link.losesNextAnswer = true;
 				subagent.appendMessage(userTurn("stored without an answer"));
-				await settled(subagent.flush());
+				const lost = await settled(subagent.flush());
+				// The fault fired at the commit of that write, the first commit after it was set. It takes the store away, so
+				// the store's check of its own write after the lost answer cannot connect: the flush gives that error.
+				const lostAtFirstFlush = { lost, consumed: !link.losesNextAnswer };
 				link.away = false;
 				// A read-back would take the store away, as in the rows above; the resend of the lost write needs none.
 				onNextReadBack(storage, child, "after", () => {
@@ -443,6 +446,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await storage.drain();
 				const sibling = subagent.getSessionFile() ?? "";
 				expect({
+					lostAtFirstFlush,
+					inChild: sibling === child,
 					flushed,
 					closed,
 					exits: exits(),
@@ -452,6 +457,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					id: session.getSessionId(),
 					session: await storedTurns(db, file),
 				}).toEqual({
+					lostAtFirstFlush: { lost: "Error: Failed to connect", consumed: true },
+					inChild: true,
 					flushed: "stored",
 					closed: "stored",
 					exits: 0,

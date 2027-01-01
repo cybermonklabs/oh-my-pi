@@ -8,6 +8,7 @@ import {
 	type JournalTag,
 	type JournalTitle,
 	type JournalWriteBase,
+	type LandedRevision,
 	NO_JOURNAL_TAG,
 	sameRevision,
 	storedDigest,
@@ -506,27 +507,28 @@ function isKnownRefusal(err: unknown): boolean {
 	return code === "ENOENT" || code === "EEXIST";
 }
 
+/** The most revisions appends of unknown outcome told that a pin keeps ({@link JournalPin.landed}); the oldest go. */
+const MAX_LANDED_REVISIONS = 4;
+
 /**
  * The pin a write of `pin`'s owner whose outcome is unknown leaves in place of `pin`: it matches nothing until read.
- * `landed` is the pin an append of unknown outcome told it leaves, where it told one before its commit, with the text
- * it sent ({@link JournalPin.landed}, {@link JournalPin.landedText}); a write that told none keeps the ones the pin
- * held.
+ * `landed` is the revision an append of unknown outcome told it leaves, where it told one before its commit, with the
+ * text it sent; it joins those `pin` held ({@link JournalPin.landed}). From a pin of unknown outcome itself (a resend
+ * that started on a revision it took from that pin), its `unknown` and its other revisions stay: the resend may have
+ * committed or not.
  */
-function unknownOutcome(pin: Pin, landed: { pin: Pin; text: string } | undefined): Pin {
+function unknownOutcome(pin: Pin, landed: LandedRevision | undefined): Pin {
 	const unknown = pin.unknown ?? {
 		size: pin.size,
 		tag: pin.tag,
 		...(pin.stored ? { stored: pin.stored } : {}),
 		...(pin.title ? { title: pin.title } : {}),
 	};
-	const told =
-		landed ?? (pin.landed && pin.landedText !== undefined ? { pin: pin.landed, text: pin.landedText } : undefined);
-	return {
-		size: pin.size,
-		tag: NO_JOURNAL_TAG,
-		unknown,
-		...(told ? { landed: told.pin, landedText: told.text } : {}),
-	};
+	const held = (pin.landed ?? []).filter(
+		each => !(landed && each.text === landed.text && sameRevision(each.pin, landed.pin)),
+	);
+	const told = (landed ? [...held, landed] : held).slice(-MAX_LANDED_REVISIONS);
+	return { size: pin.size, tag: NO_JOURNAL_TAG, unknown, ...(told.length > 0 ? { landed: told } : {}) };
 }
 
 /** `stored` fed `lines` after the bytes it holds, in a copy: the bytes an append of them leaves. None stays none. */
@@ -3118,19 +3120,34 @@ export class IndexedSessionStorage implements SessionStorage {
 			sends?: string;
 		} = {},
 	): Promise<T> {
-		let pin = this.#pinOf(path, owner);
-		if (pin?.unknown && owner !== undefined && callerBase?.expectedTag === undefined) {
-			pin = await this.#settleUnknown(path, owner, pin, sends);
+		// The owner's pin as the write found it, and the base the write is compared against: the pin itself, or, after a
+		// write of unknown outcome, the one the settle read admits for this write alone (see #settleUnknown).
+		let entry = this.#pinOf(path, owner);
+		let pin = entry;
+		if (entry?.unknown && owner !== undefined && callerBase?.expectedTag === undefined) {
+			({ base: pin, entry } = await this.#settleUnknown(path, owner, entry, sends));
 		}
+		const local = pin !== entry;
 		let base: JournalWriteBase | undefined =
 			pin && callerBase?.expectedTag === undefined && callerBase?.expectedSize !== null
-				? { ...callerBase, expectedSize: pin.size, expectedTag: pin.tag, pinned: true }
+				? {
+						...callerBase,
+						expectedSize: pin.size,
+						expectedTag: pin.tag,
+						pinned: true,
+						...(pin.resent !== undefined ? { resent: pin.resent } : {}),
+					}
 				: callerBase;
 		// Each path the write changes, with the revision it leaves there and the title metadata it sets there (none
-		// told: as it was), as the backend told them before the commit.
-		const told = new Map<string, { revision: JournalRevision; title?: JournalTitle }>();
+		// told: as it was), as the backend told them before the commit, and the owner's pin of it then, which a pin
+		// the owner takes after it (a read it adopts) replaces.
+		const told = new Map<string, { revision: JournalRevision; title?: JournalTitle; was: Pin | undefined }>();
 		if (owner !== undefined && this.comparesTags) {
-			base = { ...base, onLeaves: (at, revision, title) => told.set(at, { revision, title }) };
+			base = {
+				...base,
+				onLeaves: (at, revision, title) =>
+					told.set(at, { revision, title, was: at === path ? entry : this.#pinOf(at, owner) }),
+			};
 		}
 		// The owner's whole proof of the row a landed write left: its revision, its bytes and its title, the title
 		// the write set, or the one the pin knew where it set none (an append, or the row a move carried over).
@@ -3152,27 +3169,32 @@ export class IndexedSessionStorage implements SessionStorage {
 				// The revision an append told before its commit, which the row holds if that commit landed, with the
 				// text it sent.
 				const left = told.get(path);
-				const landed = left && sends !== undefined ? leaves(path, left, undefined) : undefined;
-				this.#settlePin(path, owner, pin, unknownOutcome(pin, landed && { pin: landed, text: sends! }));
+				const leftPin = left && sends !== undefined ? leaves(path, left, undefined) : undefined;
+				const landed = leftPin && { pin: leftPin, text: sends! };
+				// A base the settle read admitted for this write alone leaves the owner's unsettled pin as it was, with
+				// the revision this write told beside the ones it held: whether the write committed is not known.
+				if (!local) this.#settlePin(path, owner, entry, unknownOutcome(pin, landed));
+				else if (landed && entry) this.#settlePin(path, owner, entry, unknownOutcome(entry, landed));
 			}
 			throw err;
 		}
 		if (owner === undefined || !this.comparesTags || !wrote(result)) return result;
 		const left = told.get(path);
 		if (left === undefined) {
-			if (pin) this.#settlePin(path, owner, pin, { size: pin.size, tag: NO_JOURNAL_TAG });
+			if (pin) this.#settlePin(path, owner, entry, { size: pin.size, tag: NO_JOURNAL_TAG });
 		} else if (pin && left.revision !== "absent" && sameRevision(pin, left.revision)) {
-			// The row is as the pin names it (a resend that found its lines stored already wrote nothing): the pin,
-			// its bytes and its title stay; a resend's mark goes.
-			if (pin.resent !== undefined) {
+			// The row is as the base names it (a resend that found its lines stored already wrote nothing): a base the
+			// settle read admitted for this write becomes the pin, with its bytes and its title, without the resend's
+			// mark; the owner's own pin stays as it is.
+			if (local) {
 				const { resent: _, ...kept } = pin;
-				this.#settlePin(path, owner, pin, kept);
+				this.#settlePin(path, owner, entry, kept);
 			}
 		} else {
-			this.#settlePin(path, owner, pin, leaves(path, left, result));
+			this.#settlePin(path, owner, entry, leaves(path, left, result));
 		}
-		for (const [at, left] of told) {
-			if (at !== path) this.#settlePin(at, owner, this.#pinOf(at, owner), leaves(at, left, result));
+		for (const [at, each] of told) {
+			if (at !== path) this.#settlePin(at, owner, each.was, leaves(at, each, result));
 		}
 		return result;
 	}
@@ -3180,33 +3202,31 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Settle `owner`'s pin of `path` after a write of the owner whose outcome is unknown ({@link Pin}'s `unknown`),
 	 * before the owner's next write sends a base: read the revision the row holds now. The row the pin names is the
-	 * row that write left untouched, and the pin holds again. The revision an append of unknown outcome told it leaves
+	 * row that write left untouched, and the pin holds again. A revision an append of unknown outcome told it leaves
 	 * ({@link JournalPin.landed}) is the row its commit left, which nothing changed since: an append that sends that
-	 * append's text again first (`sends` starts with {@link JournalPin.landedText}), the owner's resend of it, takes
-	 * it, marked with that text ({@link JournalPin.resent}). Any other write, and any other row, finds a row the owner
-	 * did not read or does not hold in full: the pin matches nothing, so the write is refused as a pinned refusal. A
-	 * read that fails rejects the write with its error and leaves the pin as it was.
+	 * append's text again first (`sends` starts with its text), the owner's resend of it, takes it as its base for
+	 * that write alone, marked with that text ({@link JournalPin.resent}); the owner's pin stays unsettled until the
+	 * write lands (see #withBase). Any other write, and any other row, finds a row the owner did not read or does not
+	 * hold in full: its base matches nothing, so the write is refused as a pinned refusal, and the pin stays, for a
+	 * resend later. A read that fails rejects the write with its error and leaves the pin as it was. Returns the base
+	 * and the owner's pin after the settle.
 	 */
-	async #settleUnknown(path: string, owner: object, pin: Pin, sends: string | undefined): Promise<Pin | undefined> {
+	async #settleUnknown(
+		path: string,
+		owner: object,
+		pin: Pin,
+		sends: string | undefined,
+	): Promise<{ base: Pin; entry: Pin | undefined }> {
 		const found = await this.readStoredRevision!(path);
-		const untouched = pin.unknown !== undefined && sameRevision(pin.unknown, found);
-		const resends =
-			!untouched &&
-			pin.landed !== undefined &&
-			pin.landedText !== undefined &&
-			sends?.startsWith(pin.landedText) === true &&
-			sameRevision(pin.landed, found);
-		this.#settlePin(
-			path,
-			owner,
-			pin,
-			untouched
-				? pin.unknown
-				: resends
-					? { ...pin.landed!, resent: pin.landedText }
-					: { size: pin.size, tag: NO_JOURNAL_TAG },
-		);
-		return this.#pinOf(path, owner);
+		if (pin.unknown !== undefined && sameRevision(pin.unknown, found)) {
+			this.#settlePin(path, owner, pin, pin.unknown);
+			return { base: pin.unknown, entry: this.#pinOf(path, owner) };
+		}
+		const landed = pin.landed?.find(each => sends?.startsWith(each.text) === true && sameRevision(each.pin, found));
+		return {
+			base: landed ? { ...landed.pin, resent: landed.text } : { size: pin.size, tag: NO_JOURNAL_TAG },
+			entry: pin,
+		};
 	}
 
 	/**

@@ -2420,6 +2420,17 @@ function isTaggedRowBase(value: RowBase): value is TaggedRowBase {
 	return typeof value === "object" && value !== null;
 }
 
+/**
+ * The text an append's `base` names as sent again ({@link JournalWriteBase.resent}), when `text` starts with it and the
+ * base carries a tag, which the write compares under the row lock: the row it names holds that text, so its lines are
+ * held. Else none.
+ */
+function resentPart(base: JournalWriteBase | undefined, text: string): string | undefined {
+	const resent = base?.resent;
+	if (base?.expectedTag === undefined || !resent || !text.startsWith(resent)) return undefined;
+	return resent;
+}
+
 function run(
 	executor: SqlSessionStorageTransaction,
 	query: Statement,
@@ -9870,7 +9881,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// A line appended alone is one part of its own length, which one statement carries. While a landed append may
 		// have stored part of what this one sends, what it does send is checked, once the read-back has left out what
 		// the store holds (see #unsentPart and #refuseSentStatement).
-		const checkSent = this.#startsWithReceipt(line);
+		const resent = resentPart(base, line);
+		const checkSent = resent !== undefined || this.#startsWithReceipt(line);
 		const packet = await this.#refuseOversizedStatement("append", path, Buffer.byteLength(line, "utf8"), !checkSent);
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -9893,7 +9905,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					async transaction => {
 						this.#noteReceipts(path, attempt);
 						attempt = undefined;
-						const unsent = await this.#unsentPart(transaction, path, expectedSize, line, indexSize);
+						const unsent = await this.#unsentPart(transaction, path, expectedSize, line, indexSize, resent);
 						counted = unsent.counted;
 						// A line the store holds already is no write of this attempt (see #tellHeld).
 						if (unsent.text === undefined) {
@@ -10833,7 +10845,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		for (const line of lines) len += Buffer.byteLength(line, "utf8");
 		// Each part goes in a statement of its own, and no part is longer than PART_BYTES (see appendedParts). While a
 		// landed append may have stored part of this batch, what it does send is checked (see append).
-		const checkSent = this.#receipts.size > 0 && this.#startsWithReceipt(lines.join(""));
+		const resent = resentPart(base, lines.join(""));
+		const checkSent = resent !== undefined || (this.#receipts.size > 0 && this.#startsWithReceipt(lines.join("")));
 		const packet = await this.#refuseOversizedStatement("appendBatch", path, Math.min(len, PART_BYTES), !checkSent);
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
@@ -10876,9 +10889,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						let sentPgParts = pgParts;
 						let at = expectedSize;
 						let held: readonly string[] = [];
-						if (this.#receipts.size > 0) {
+						if (this.#receipts.size > 0 || resent !== undefined) {
 							const joined = lines.join("");
-							const unsent = await this.#unsentPart(transaction, path, expectedSize, joined, indexSize);
+							const unsent = await this.#unsentPart(transaction, path, expectedSize, joined, indexSize, resent);
 							counted = unsent.counted;
 							held = unsent.held;
 							// Lines the store holds already are no write of this attempt (as in append).
@@ -10987,11 +11000,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * What of `text`, the whole JSONL lines an append sends to `path` at `expectedSize`, `path` does not hold yet, when an
-	 * earlier append may have landed some of them ({@link #receipts}). The table has no key on an entry's id, so this read
-	 * stands in for one. The held lines are the lines `text` starts with, each an entry line a receipt of any path names,
-	 * byte for byte. Each is looked for in `path`, under the session row's lock ({@link #lockSize}), which waits for a
-	 * commit the server still runs ({@link #heldInFile}): where a receipt of `path` says it lies, else anywhere in the
-	 * file, since another writer may have rewritten or moved the file since. A held line the file holds is not sent
+	 * earlier append may have landed some of them ({@link #receipts}), or when `text` starts with `resent`, the text of
+	 * an append whose outcome was unknown, which the row the write's base names holds ({@link JournalWriteBase.resent}).
+	 * The table has no key on an entry's id, so this read stands in for one. The held lines are the lines `text` starts
+	 * with, each a line of `resent` or an entry line a receipt of any path names, byte for byte: a receipt this store
+	 * let go of since does not make the lines of `resent` new. Each is looked for in `path`, under the session row's lock
+	 * ({@link #lockSize}), which waits for a commit the server still runs ({@link #heldInFile}): where a receipt of
+	 * `path` says it lies, else anywhere in the file, since another writer may have rewritten or moved the file since,
+	 * and an attempt of `resent` may have found some of its lines there. A held line the file holds is not sent
 	 * again; every other line is sent, in order. Returns what is left to send (`text` undefined when the file holds
 	 * every line), the size it lands at (`expectedSize`, past the held lines the file holds, less the bytes of those
 	 * that end at or before `expectedSize`), the bytes of those that end at or before `indexSize` (`counted`), which the
@@ -11007,8 +11023,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		expectedSize: number | undefined,
 		text: string,
 		indexSize: number | undefined = expectedSize,
+		resent?: string,
 	): Promise<{ text?: string; expectedSize: number | undefined; counted: number; held: readonly string[] }> {
-		if (this.#receipts.size === 0 || text.length === 0) return { text, expectedSize, counted: 0, held: [] };
+		const resentChars = resent !== undefined && text.startsWith(resent) ? resent.length : 0;
+		if ((this.#receipts.size === 0 && resentChars === 0) || text.length === 0) {
+			return { text, expectedSize, counted: 0, held: [] };
+		}
 		const holding = new Set<string>();
 		let heldChars = 0;
 		for (;;) {
@@ -11016,7 +11036,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (end === -1) break;
 			const line = text.slice(heldChars, end + 1);
 			// A line `text` holds twice is held once: the second is sent.
-			if (!this.#receipts.has(line) || holding.has(line)) break;
+			if (holding.has(line) || (end + 1 > resentChars && !this.#receipts.has(line))) break;
 			holding.add(line);
 			heldChars = end + 1;
 		}
