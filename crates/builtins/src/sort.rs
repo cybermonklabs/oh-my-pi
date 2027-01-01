@@ -4637,7 +4637,7 @@ fn files0_names(
 			SortError::ReadFailed { path: read_path.to_owned(), error }
 		}
 	};
-	let mut list = BufReader::new(list);
+	let mut list = BufReader::new(std::io::Cursor::new(std::io::read_to_string(list).map_err(&failed)?));
 	let mut names: Vec<OsString> = Vec::new();
 	// The bytes of the names kept; their slots count too.
 	let mut bytes = 0;
