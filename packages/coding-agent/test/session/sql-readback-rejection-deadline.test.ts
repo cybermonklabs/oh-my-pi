@@ -104,9 +104,10 @@ for (const late of [false, true]) {
 			if (!committed || !readRefused) {
 				throw new Error(`UNKNOWN: COMMIT observed=${committed}, verification refusal observed=${readRefused}`);
 			}
-			// The batch fails as indeterminate either way: its repair is refused, or past the deadline never sent.
-			const indeterminate = result instanceof SessionPersistenceIndeterminateError;
-			expect({ repairSent: repairWrites > 0, indeterminate }).toEqual({ repairSent: !late, indeterminate: true });
+			// The batch fails as indeterminate either way: its repair is refused, or past the deadline never sent; the
+			// failure says which (repairAttempted).
+			const reportedRepair = result instanceof SessionPersistenceIndeterminateError ? result.repairAttempted : null;
+			expect({ repairSent: repairWrites > 0, reportedRepair }).toEqual({ repairSent: !late, reportedRepair: !late });
 		} finally {
 			read.mockRestore();
 			write.mockRestore();
@@ -284,6 +285,15 @@ for (const held of [false, true]) {
 					? { first: "SessionPersistenceIndeterminateError", readBack: false }
 					: { first: "Error", readBack: true },
 			);
+			if (held) {
+				// If this regresses, the failure latched at the drain's deadline has lost its batch: a surface wired
+				// later says the batch's entries stay in memory and are retried, while the batch was rolled back.
+				let rolledBack: boolean | undefined;
+				manager.onPersistenceError((_, record) => {
+					rolledBack = record?.rolledBack;
+				})();
+				expect({ lateRecordRolledBack: rolledBack }).toEqual({ lateRecordRolledBack: true });
+			}
 		} finally {
 			drainHeld.resolve();
 			read.mockRestore();

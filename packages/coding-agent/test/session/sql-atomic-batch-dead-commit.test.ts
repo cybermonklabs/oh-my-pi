@@ -1078,7 +1078,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						nextWrite: "resolved",
 						inMemoryAfterNextWrite: "none",
 						storedAfterNextWrite: "none",
-						reported: ["SessionWriteOutcomeUnknownError"],
+						// Observers hear the batch once its rollback took it out of memory: with the failure the batch
+						// ends with, which holds the store's unknown outcome as its operation error.
+						reported: ["SessionPersistenceIndeterminateError"],
 					});
 				},
 				TIMEOUT,
