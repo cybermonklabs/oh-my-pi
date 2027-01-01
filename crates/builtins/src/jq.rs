@@ -2123,7 +2123,6 @@ mod read {
 			if self.current.is_none() || self.at_eof {
 				// The operand read to its end is dropped, and its text with it.
 				self.current = None;
-				self.pos.beside.set(0);
 				if let Some((name, opened)) = self.files.next() {
 					self.pos.enter(name);
 					let (read, beside) = opened.map_err(|too_long| self.over(too_long))?;
