@@ -483,6 +483,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			: hasOwnerWake(computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId), pending);
 	}
 
+	/** Main's job manager, which holds the jobs of the worker's session. */
+	get asyncJobManager(): AsyncJobManagerApi | undefined {
+		return this.#asyncJobs;
+	}
+
 	get messages(): AgentMessage[] {
 		return this.#messages;
 	}
