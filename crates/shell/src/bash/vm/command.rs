@@ -20,7 +20,7 @@ use super::{
 	expand::{CompoundElem, Expander, Stop, compound_text},
 	probe::{self, Search, absolute, candidates},
 	proc::{
-		AssignValue, Awaited, BangStage, BusySpawn, CommandName, DeferPhase, ExecAs, ExecState,
+		AssignValue, Atom, Awaited, BangStage, BusySpawn, CommandName, DeferPhase, ExecAs, ExecState,
 		Frame, FrameKind, JobLookup, JobState, Live, PathSearch, PendingWrite, Prefix, Probe,
 		ProbeResult, Scratch, Slot, Stage, Target, Transfer, Vproc,
 	},
@@ -774,7 +774,8 @@ fn plain_statement(
 		return None;
 	}
 	// A builtin to run here; anything else (a function, an external,
-	// `command`/`builtin`/`exec`) resolves in the stages.
+	// `command`/`builtin`/`exec`, a builtin that runs with the ERR trap
+	// cleared: [`clears_err_trap`]) resolves in the stages.
 	let id = match state::record(cx.store, vp, Key::Func(BStr::new(&name))) {
 		Ok(None) => {
 			let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
@@ -783,7 +784,7 @@ fn plain_statement(
 					if !matches!(
 						id,
 						IntrinsicId::Command | IntrinsicId::Builtin | IntrinsicId::Exec
-					) =>
+					) && !clears_err_trap(vp, super::proc::Prefix::None, id) =>
 				{
 					Some(id)
 				},
@@ -843,6 +844,8 @@ fn plain_statement(
 		zsh:        None,
 	};
 	state::push_scope(&mut k.root, cx.store, vp, scope);
+	// The builtin's own frame: the frames it pushes go above it.
+	let fi = vp.frames.len() - 1;
 	let (res, chunks, log) = {
 		let mut ctx = Ctx::new(k, cx, vp, &[], line, id.into());
 		ctx.arrayref.clone_from(&arrayref);
@@ -876,7 +879,7 @@ fn plain_statement(
 	e.stage = Stage::Dispatch;
 	sc.exec = Some(e);
 	if let Ok(outcome) = res {
-		if let Some(flow) = settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, false) {
+		if let Some(flow) = settle_builtin(k, vp, cx, line, id, fi, sc, outcome, chunks, false) {
 			return Some(flow);
 		}
 		if let Err((done, off, handed)) = written {
@@ -1021,106 +1024,158 @@ fn expand(
 	line: u32,
 ) -> Option<Flow> {
 	let cmd = &unit.cmds[op.a as usize];
+	let bash = unit.mode.dialect() == crate::bash::ids::Dialect::Bash;
 	if !st(vp).expanded && unit.lists[cmd.words as usize].is_empty() {
 		st(vp).expanded = true;
 	}
 	if !st(vp).expanded {
 		let words = &unit.lists[cmd.words as usize];
-		let record = words.iter().any(|&w| unit.words[w as usize].parks);
-		// Expand into the state's (recycled) vectors; a replay starts over.
-		let s = st(vp);
-		let mut argv = std::mem::take(&mut s.argv);
-		let mut compound = std::mem::take(&mut s.compound);
-		let mut globs = std::mem::take(&mut s.globs);
-		// The fields reuse the buffers of earlier words (no allocation per
-		// word in steady state).
-		let mut pool = std::mem::take(&mut scratch(vp).spare_words);
-		pool_words(&mut pool, &mut argv);
-		// One slot per word (a recycled vector has them already): a first
-		// push would reserve four, 72 bytes of slack in every parked
-		// one-word command (idle vproc ≤ 2,048 B back to back). Splitting grows
-		// it.
-		argv.reserve_exact(words.len());
-		compound.clear();
-		globs.clear();
-		let mut decls: Vec<DeclArg> = Vec::new();
-		// `set -k`: assignment-like words anywhere on the line are
-		// assignments, expanded after the prefix ones.
-		let keyword = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Keyword)
-			.unwrap_or(false);
-		let mut keywords = std::mem::take(&mut st(vp).keywords);
-		keywords.clear();
-		let mut arrayref = std::mem::take(&mut st(vp).arrayref);
-		arrayref.clear();
-		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
-		let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
+		let tracing = bash && xtrace::on(k, cx, vp);
+		// bash's `set -x` shows a declaration builtin's `name=(…)` argument
+		// as it assigns it, before the next word expands
+		// (`expand_declaration_argument`): the pass stops after each one it
+		// has not shown, [`trace_decl`] shows it, and the pass runs again,
+		// its log replayed past the argument. That needs the pass logged.
+		let trace_decls = tracing
+			&& words
+				.iter()
+				.any(|&w| is_decl_compound(&unit.words[w as usize]));
+		let record = trace_decls || words.iter().any(|&w| unit.words[w as usize].parks);
+		loop {
+			// Expand into the state's (recycled) vectors; a replay starts over.
+			let s = st(vp);
+			let mut argv = std::mem::take(&mut s.argv);
+			let mut compound = std::mem::take(&mut s.compound);
+			let mut globs = std::mem::take(&mut s.globs);
+			// The fields reuse the buffers of earlier words (no allocation per
+			// word in steady state).
+			let mut pool = std::mem::take(&mut scratch(vp).spare_words);
+			pool_words(&mut pool, &mut argv);
+			// One slot per word (a recycled vector has them already): a first
+			// push would reserve four, 72 bytes of slack in every parked
+			// one-word command (idle vproc ≤ 2,048 B back to back). Splitting
+			// grows it.
+			argv.reserve_exact(words.len());
+			compound.clear();
+			globs.clear();
+			let mut decls: Vec<DeclArg> = Vec::new();
+			// `set -k`: assignment-like words anywhere on the line are
+			// assignments, expanded after the prefix ones.
+			let keyword = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Keyword)
+				.unwrap_or(false);
+			let mut keywords = std::mem::take(&mut st(vp).keywords);
 			keywords.clear();
+			let mut arrayref = std::mem::take(&mut st(vp).arrayref);
 			arrayref.clear();
-			ex.pool = std::mem::take(&mut pool);
-			// zsh `KSH_TYPESET`, read at the first argument that needs it.
-			let mut ksh_typeset = None;
-			for &w in words {
-				let word = &unit.words[w as usize];
-				if zsh && zsh_magic_word(ex, unit, word, &mut argv, &mut globs, &mut ksh_typeset)? {
-					continue;
+			let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+			let mut stop = false;
+			let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
+				keywords.clear();
+				arrayref.clear();
+				ex.pool = std::mem::take(&mut pool);
+				// zsh `KSH_TYPESET`, read at the first argument that needs it.
+				let mut ksh_typeset = None;
+				for &w in words {
+					let word = &unit.words[w as usize];
+					if zsh && zsh_magic_word(ex, unit, word, &mut argv, &mut globs, &mut ksh_typeset)? {
+						continue;
+					}
+					if keyword && word.kind == ir::WordKind::AssignArg {
+						keywords.push(w);
+						continue;
+					}
+					let mut prefix = Vec::new();
+					let mut elems = Vec::new();
+					let mut elem_globs = Vec::new();
+					if ex.decl_compound(unit, word, &argv, &mut prefix, &mut elems, &mut elem_globs)? {
+						let at = argv.len() as u32;
+						argv.push(BString::default());
+						compound.push(at);
+						decls.push(DeclArg { at, prefix, elems, globs: elem_globs });
+						// A pass after [`trace_decl`] showed the argument steps
+						// past the mark it logged, with `set -x` on or not.
+						let shown = bash && ex.replay_branch().is_some();
+						if trace_decls && !shown {
+							stop = true;
+							break;
+						}
+						continue;
+					}
+					let before = argv.len();
+					ex.fields_glob(unit, word, &mut argv, &mut globs)?;
+					if argv.len() == before + 1 && is_arrayref(word) {
+						arrayref.push(before as u32);
+					}
+					if !argv.is_empty() && word.parts.iter().any(|p| matches!(p, Part::Compound(_))) {
+						compound.push(argv.len() as u32 - 1);
+					}
 				}
-				if keyword && word.kind == ir::WordKind::AssignArg {
-					keywords.push(w);
-					continue;
-				}
-				let mut prefix = Vec::new();
-				let mut elems = Vec::new();
-				let mut elem_globs = Vec::new();
-				if ex.decl_compound(unit, word, &argv, &mut prefix, &mut elems, &mut elem_globs)? {
-					let at = argv.len() as u32;
-					argv.push(BString::default());
-					compound.push(at);
-					decls.push(DeclArg { at, prefix, elems, globs: elem_globs });
-					continue;
-				}
-				let before = argv.len();
-				ex.fields_glob(unit, word, &mut argv, &mut globs)?;
-				if argv.len() == before + 1 && is_arrayref(word) {
-					arrayref.push(before as u32);
-				}
-				if !argv.is_empty() && word.parts.iter().any(|p| matches!(p, Part::Compound(_))) {
-					compound.push(argv.len() as u32 - 1);
-				}
-			}
-			pool = std::mem::take(&mut ex.pool);
-			Ok(())
-		});
-		if let Err(flow) = res {
-			// A `${ ;}` may have pushed its frame: the state is not on top.
-			return Some(flow);
-		}
-		for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
-			if !elem_globs.is_empty() {
-				// Directory walks: `CmdExpanded` reads the clock after them.
-				k.clock_stale();
-			}
-			// A park re-runs the expansion (replayed) and the walks (their
-			// answers are cached in the scratch).
-			if !elem_globs.is_empty()
-				&& let Err(flow) = if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-					super::zsh::zglob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
-				} else {
-					super::glob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
-				} {
+				pool = std::mem::take(&mut ex.pool);
+				Ok(())
+			});
+			if let Err(flow) = res {
+				// A `${ ;}` may have pushed its frame: the state is not on top.
 				return Some(flow);
 			}
-			let mut text = BString::from(prefix);
-			text.extend_from_slice(&compound_text(&elems));
-			argv[at as usize] = text;
+			if stop {
+				scratch(vp).spare_words = pool;
+				let s = st(vp);
+				s.argv = argv;
+				s.compound = compound;
+				s.globs = globs;
+				s.keywords = keywords;
+				s.arrayref = arrayref;
+				if let Some(DeclArg { prefix, elems, globs, .. }) = decls.pop()
+					&& let Some(flow) = trace_decl(k, vp, cx, line, prefix, elems, &globs)
+				{
+					return Some(flow);
+				}
+				continue;
+			}
+			// Any other word with a compound value shows as it expanded.
+			let others: Vec<u32> = if tracing {
+				compound
+					.iter()
+					.copied()
+					.filter(|&at| !decls.iter().any(|d| d.at == at))
+					.collect()
+			} else {
+				Vec::new()
+			};
+			for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
+				if !elem_globs.is_empty() {
+					// Directory walks: `CmdExpanded` reads the clock after them.
+					k.clock_stale();
+				}
+				// A park re-runs the expansion (replayed) and the walks (their
+				// answers are cached in the scratch).
+				if !elem_globs.is_empty()
+					&& let Err(flow) = if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+						super::zsh::zglob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
+					} else {
+						super::glob::expand_compound_globs(k, vp, cx, &mut elems, &elem_globs, line)
+					} {
+					return Some(flow);
+				}
+				let mut text = BString::from(prefix);
+				text.extend_from_slice(&compound_text(&elems));
+				argv[at as usize] = text;
+			}
+			for at in others {
+				if let Some(word) = argv.get(at as usize) {
+					xtrace::emit(k, cx, vp, line, word);
+				}
+			}
+			scratch(vp).spare_words = pool;
+			let s = st(vp);
+			s.argv = argv;
+			s.compound = compound;
+			s.globs = globs;
+			s.keywords = keywords;
+			s.arrayref = arrayref;
+			s.expanded = true;
+			break;
 		}
-		scratch(vp).spare_words = pool;
-		let s = st(vp);
-		s.argv = argv;
-		s.compound = compound;
-		s.globs = globs;
-		s.keywords = keywords;
-		s.arrayref = arrayref;
-		s.expanded = true;
 	}
 	if !st(vp).globs.is_empty() {
 		// Directory walks: `CmdExpanded` reads the clock after them.
@@ -1219,6 +1274,20 @@ fn expand(
 				}
 				return Some(Flow::Discard(1));
 			}
+			// bash shows an assignment statement's compound value as the
+			// parser kept it, before it expands (`do_assignment_internal`); a
+			// mark in the log keeps a replay from showing it again.
+			let source_traced = bash && assign_only && matches!(a.value, AssignVal::Array(_));
+			if source_traced
+				&& scratch(vp).sub.is_none()
+				&& scratch(vp).logs[Slot::Assigns as usize].is_empty()
+				&& xtrace::on(k, cx, vp)
+			{
+				trace_compound_source(k, vp, cx, unit, line, a);
+				scratch(vp).logs[Slot::Assigns as usize].push(Atom::Branch(true));
+			}
+			let marked = source_traced
+				&& matches!(scratch(vp).logs[Slot::Assigns as usize].first(), Some(Atom::Branch(true)));
 			// bash's `assign_in_env` looks the name up before it expands the
 			// value: a special `RANDOM` or `SECONDS` (or a reference to one)
 			// with no temporary of the name in scope runs its value function
@@ -1226,6 +1295,9 @@ fn expand(
 			// the expansion.
 			let record = assign_parks(unit, a);
 			let res = expanding(k, vp, cx, Slot::Assigns, record, line, |ex| {
+				if marked {
+					ex.replay_branch();
+				}
 				if !assign_only {
 					ex.look_temp(&a.name)?;
 				}
@@ -1235,6 +1307,14 @@ fn expand(
 				};
 				let value = match &a.value {
 					AssignVal::Scalar(w) => Ok(ex.scalar(unit, &unit.words[*w as usize])?),
+					// bash's `assign_in_env` makes a compound value given to a
+					// command a string, the text in parentheses expanded
+					// (`a=(x y) f` exports `a` as `(x y)`).
+					AssignVal::Array(elems)
+						if !assign_only && unit.mode.dialect() == crate::bash::ids::Dialect::Bash =>
+					{
+						Ok(ex.prefix_compound(unit, elems)?)
+					},
 					AssignVal::Array(elems) => {
 						let mut out = Vec::with_capacity(elems.len());
 						let mut globs = Vec::new();
@@ -1392,14 +1472,23 @@ fn expand(
 			BString::default()
 		};
 		let value = if assign_only {
-			// The statement's value goes to the variable. Only `set -x`
-			// reads it back from the command's values (a scalar; a compound
-			// value is traced from the IR), so it is copied only then.
+			// The statement's value goes to the variable; the command's values
+			// keep a placeholder (their count is the loop's progress).
 			let kept = match &value {
-				AssignValue::Scalar(s) if xtrace::on(k, cx, vp) => AssignValue::Scalar(s.clone()),
 				AssignValue::Scalar(_) => AssignValue::Scalar(BString::default()),
 				AssignValue::Array(_) => AssignValue::Array(Vec::new()),
 			};
+			// bash shows the assignment before it makes it
+			// (`do_assignment_internal`); a compound value showed as written,
+			// before it expanded.
+			let source_traced = cmd
+				.assigns
+				.get(i)
+				.is_some_and(|a| matches!(a.value, AssignVal::Array(_)));
+			if bash && !source_traced && xtrace::on(k, cx, vp) {
+				let index = index.as_ref().map(|i| i.as_slice());
+				trace_assign(k, vp, cx, line, &name, index, append, &value);
+			}
 			if let Err(d) =
 				assign_now(k, vp, cx, &name, index.as_ref().map(|i| i.as_slice()), append, value)
 			{
@@ -1439,6 +1528,11 @@ fn expand(
 			k.fail(err);
 			return Some(Flow::Discard(1));
 		}
+		// bash shows a prefix assignment once the command's environment
+		// has it (`assign_in_env`): the value converted, a `+=` applied.
+		if bash && !assign_only && xtrace::on(k, cx, vp) {
+			trace_assign(k, vp, cx, line, &name, index.as_ref().map(|i| i.as_slice()), false, &value);
+		}
 		let s = st(vp);
 		s.assigns.push((name, shown));
 		s.values.push((index, value));
@@ -1473,7 +1567,7 @@ fn expand(
 		if unit.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			trace_zsh(k, vp, cx, unit, &cmd.assigns, line);
 		} else {
-			trace(k, vp, cx, unit, &cmd.assigns, line);
+			trace(k, vp, cx, line);
 		}
 		// Out before the command's redirections move stderr; a job holding
 		// signals `kill` sent it writes it only once it took them
@@ -1819,59 +1913,138 @@ fn is_arrayref(word: &ir::Word) -> bool {
 	name > 0 && !first[0].is_ascii_digit() && first.get(name) == Some(&b'[') && last.ends_with(b"]")
 }
 
-/// `set -x`: one line per assignment, then the words.
-fn trace(
+/// `set -x` of the command's words. The assignments showed as they were
+/// made ([`trace_assign`], [`trace_compound_source`]), and so did a
+/// declaration builtin's `name=(…)` word, an assignment of its own in bash
+/// ([`trace_decl`]); the command shows that word cut to its name
+/// (`+ a=('x')`, then `+ declare -a a`).
+fn trace(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) {
+	let utf8 = xtrace::utf8(k, cx, vp);
+	let s = st(vp);
+	if s.argv.is_empty() {
+		return;
+	}
+	let mut argv = std::borrow::Cow::Borrowed(s.argv.as_slice());
+	for &at in &s.compound {
+		let Some(word) = s.argv.get(at as usize) else {
+			continue;
+		};
+		let Some(eq) = assignment_end(word) else {
+			continue;
+		};
+		let name = word[..eq].strip_suffix(b"+").unwrap_or(&word[..eq]);
+		argv.to_mut()[at as usize] = BString::from(name);
+	}
+	let mut body = Vec::new();
+	xtrace::push_words(&mut body, &argv, utf8);
+	xtrace::emit(k, cx, vp, line, &body);
+}
+
+/// bash's `set -x` of an assignment as it is made (`xtrace_print_assignment`
+/// in `do_assignment_internal` and `assign_in_env`): `name[index]=value`,
+/// `+=` when `append`.
+#[expect(clippy::too_many_arguments, reason = "the parts of one trace line")]
+fn trace_assign(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	name: &[u8],
+	index: Option<&[u8]>,
+	append: bool,
+	value: &AssignValue,
+) {
+	let utf8 = xtrace::utf8(k, cx, vp);
+	let mut body = Vec::new();
+	xtrace::push_assign(&mut body, name, index, append, value, utf8);
+	xtrace::emit(k, cx, vp, line, &body);
+}
+
+/// bash's `set -x` of an assignment statement's compound value, before it
+/// expands: the assignment as the parser kept it, the subscript and the
+/// elements as written, `$'…'` already single-quoted
+/// (`metas=(\| ' ' '<TAB>')`, `n=($@)`, `a[1]=(x)`).
+fn trace_compound_source(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	unit: &Unit,
-	assigns: &[ir::AssignOp],
 	line: u32,
+	a: &ir::AssignOp,
 ) {
-	let utf8 = xtrace::utf8(k, cx, vp);
-	let mut lines = Vec::new();
-	let s = st(vp);
-	// The prefix assignments, then the `set -k` words.
-	for (i, ((name, _), (index, value))) in s.assigns.iter().zip(&s.values).enumerate() {
-		// A skipped (readonly) prefix assignment.
-		if index.as_ref().is_some_and(|i| i.is_empty()) {
-			continue;
+	let AssignVal::Array(elems) = &a.value else {
+		return;
+	};
+	let mut body = a.name.to_vec();
+	if let Some(w) = a.index {
+		body.push(b'[');
+		body.extend_from_slice(&parsed_source(exec::word_source(unit, w)));
+		body.push(b']');
+	}
+	body.extend_from_slice(if a.append { b"+=(" } else { b"=(" });
+	for (j, e) in elems.iter().enumerate() {
+		if j > 0 {
+			body.push(b' ');
 		}
-		let mut body = Vec::new();
-		let append = assigns.get(i).is_some_and(|a| a.append);
-		// bash traces a compound value as the parser kept it: the
-		// elements as written, `$'…'` already single-quoted
-		// (`metas=(\| ' ' '<TAB>')`, `n=($@)`).
-		if let Some(AssignVal::Array(elems)) = assigns.get(i).map(|a| &a.value) {
-			body.extend_from_slice(name);
-			body.extend_from_slice(if append { b"+=(" } else { b"=(" });
-			for (j, e) in elems.iter().enumerate() {
-				if j > 0 {
-					body.push(b' ');
-				}
-				if let Some(key) = e.key {
-					body.push(b'[');
-					body.extend_from_slice(&parsed_source(exec::word_source(unit, key)));
-					body.extend_from_slice(if e.append { b"]+=" } else { b"]=" });
-				}
-				body.extend_from_slice(&parsed_source(exec::word_source(unit, e.value)));
-			}
-			body.push(b')');
-			lines.push(body);
-			continue;
+		if let Some(key) = e.key {
+			body.push(b'[');
+			body.extend_from_slice(&parsed_source(exec::word_source(unit, key)));
+			body.extend_from_slice(if e.append { b"]+=" } else { b"]=" });
 		}
-		let index = index.as_ref().map(|i| i.as_slice());
-		xtrace::push_assign(&mut body, name, index, append, value, utf8);
-		lines.push(body);
+		body.extend_from_slice(&parsed_source(exec::word_source(unit, e.value)));
 	}
-	if !s.argv.is_empty() {
-		let mut body = Vec::new();
-		xtrace::push_words(&mut body, &s.argv, utf8);
-		lines.push(body);
+	body.push(b')');
+	xtrace::emit(k, cx, vp, line, &body);
+}
+
+/// bash's `set -x` of a declaration builtin's `name=(…)` argument
+/// (`do_word_assignment` in `expand_declaration_argument`): the argument
+/// with its elements expanded, pathname-expanded and quoted for the
+/// builtin, before the next word expands. A mark in the words' replay log
+/// tells a pass again that it showed (an [`Atom::Branch`], which a bash
+/// pass logs nowhere else). `Some` parks for a directory walk.
+fn trace_decl(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	prefix: Vec<u8>,
+	mut elems: Vec<CompoundElem>,
+	globs: &[(u32, BString)],
+) -> Option<Flow> {
+	if !globs.is_empty() {
+		// Directory walks: `CmdExpanded` reads the clock after them.
+		k.clock_stale();
+		if let Err(flow) = super::glob::expand_compound_globs(k, vp, cx, &mut elems, globs, line) {
+			return Some(flow);
+		}
 	}
-	for body in lines {
-		xtrace::emit(k, cx, vp, line, &body);
+	let mut body = prefix;
+	body.extend_from_slice(&compound_text(&elems));
+	xtrace::emit(k, cx, vp, line, &body);
+	scratch(vp).logs[Slot::Words as usize].push(Atom::Branch(true));
+	None
+}
+
+/// A declaration-builtin argument ending in a compound value
+/// ([`Expander::decl_compound`] expands it).
+fn is_decl_compound(word: &ir::Word) -> bool {
+	matches!((word.parts.last(), word.kind), (Some(Part::Compound(_)), ir::WordKind::DeclArg))
+}
+
+/// Where the `=` of assignment word `word` is (bash's `assignment`): after
+/// the name and its subscript, whose brackets may hold one.
+fn assignment_end(word: &[u8]) -> Option<usize> {
+	let mut depth = 0u32;
+	for (i, &c) in word.iter().enumerate() {
+		match c {
+			b'[' => depth += 1,
+			b']' => depth = depth.saturating_sub(1),
+			b'=' if depth == 0 => return Some(i),
+			_ => {},
+		}
 	}
+	None
 }
 
 /// zsh's `set -x` of a simple command (`addvars`, then `execbuiltin`,
@@ -2762,7 +2935,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 	}
 	match target {
 		Target::Function(fname) => call_function(k, vp, cx, op, line, fname),
-		Target::Intrinsic(id) => run_builtin(k, vp, cx, line, id),
+		Target::Intrinsic(id) => run_builtin_saving(k, vp, cx, line, id),
 		Target::NotFound | Target::Search if jobspec => {
 			// A jobspec as a command is `fg jobspec` (bash).
 			run_builtin(k, vp, cx, line, IntrinsicId::Fg)
@@ -3030,7 +3203,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let child_redirs = redirs.is_some();
 			// Known before the spawn: a signal can come while it is in flight.
 			let in_place = super::killed::in_place(k, cx, vp, op);
-			let subshell_exec = super::killed::subshell_exec(k, cx, vp, op);
+			let subshell_exec = super::killed::subshell_exec(cx, vp, op);
 			st(vp).no_fork = super::proc::NoFork::new(in_place, subshell_exec);
 			// bash forks the program (`stop_pipeline` first deletes the
 			// finished jobs reported, `jobs.c:572`, and makes it a job) unless
@@ -3594,6 +3767,32 @@ fn call_function(
 			k.fail(err);
 			return Some(Flow::Discard(1));
 		},
+	};
+	// bash's `push_source` under `bash_source_fullpath`: `BASH_SOURCE` gets
+	// the function's file as its physical full path when that resolves,
+	// read at the call.
+	let fullpath = vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& match state::option(
+			&mut k.root,
+			cx.store,
+			vp,
+			crate::bash::store::OptId::BashSourceFullpath,
+		) {
+			Ok(on) => on,
+			Err(err) => {
+				k.fail(err);
+				return Some(Flow::Discard(1));
+			},
+		};
+	let file = if fullpath {
+		let probe = Probe::RealPath { path: absolute(&vp.cwd, &file) };
+		match command_probe(k, cx, vp, &probe) {
+			Err(key) => return Some(Flow::Block(key)),
+			Ok(ProbeResult::Path(Some(full))) => full,
+			Ok(_) => file,
+		}
+	} else {
+		file
 	};
 	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	let s = st(vp);
@@ -4268,10 +4467,6 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	} else if *vp.getopts() != super::proc::GetoptsState::NONE {
 		frame.getopts = Some(Box::new(vp.getopts().clone()));
 	}
-	// A function with the trace attribute (`declare -ft`) inherits the
-	// DEBUG and RETURN traps.
-	frame.debug_trap_local = traced;
-	frame.return_trap_local = traced;
 	// A zsh body or a mode switch (sticky emulation, another dialect):
 	// what the return restores goes with the scope; before `FuncEnter`,
 	// which reports the callee's mode. A bash function called from bash
@@ -4311,6 +4506,13 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 		k.emit_op_at(cx, vp, node, data, t_ns);
 	}
 	vp.frames.push(frame);
+	// bash `execute_function`: the DEBUG, ERR and RETURN traps the call does
+	// not inherit (a function with the trace attribute, `declare -ft`,
+	// inherits the DEBUG and RETURN traps) are cleared for it.
+	if !zsh_body && vp.mode.dialect() == crate::bash::ids::Dialect::Bash {
+		let depth = vp.frames.len() - 1;
+		exec::save_call_traps(k, vp, cx, depth, traced, false);
+	}
 	// zsh's function wrappers (zsh/zprof, zsh/example): nothing unless their
 	// module is loaded.
 	if zsh_body {
@@ -4322,7 +4524,7 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	// The call-stack level, before the scope: `BASH_ARGV`'s base is the
 	// caller's positional parameters.
 	if let Err(err) =
-		super::callstack::push_function(k, cx.store, vp, name.clone(), file, line, &args)
+		super::callstack::push_function(k, cx.store, vp, name.clone(), file, line, entry_line, &args)
 	{
 		k.fail(err);
 	}
@@ -4681,6 +4883,44 @@ pub fn call_record(
 /// still reaches the engine's safepoint.
 const INPUT_PARTS_PER_STEP: u32 = 16;
 
+/// [`run_builtin`] as bash's `execute_builtin` (execute_cmd.c 5000-5013)
+/// runs it: with the ERR trap cleared when [`clears_err_trap`], which comes
+/// back as it ends whatever it did to the trap. A builtin that parks keeps
+/// the trap cleared until it ends; one that pushes a frame (`eval`, `.`)
+/// gets it back as that frame goes.
+fn run_builtin_saving(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	id: IntrinsicId,
+) -> Option<Flow> {
+	let prefix = st(vp).prefix;
+	if !clears_err_trap(vp, prefix, id) {
+		return run_builtin(k, vp, cx, line, id);
+	}
+	let depth = vp.frames.len();
+	exec::save_trap(k, vp, cx, depth, crate::bash::store::TrapKey::Err, true);
+	let flow = run_builtin(k, vp, cx, line, id);
+	if !matches!(flow, Some(Flow::Call | Flow::Block(_))) {
+		exec::restore_traps(&mut k.root, cx.store, vp, depth);
+	}
+	flow
+}
+
+/// bash's `execute_builtin` (execute_cmd.c 5000-5013): `eval`, `.` and
+/// `source` named directly, or a builtin run through `command`
+/// ([`exec::errexit_off`]), whose status is ignored
+/// ([`exec::ignores_return`]) run with the ERR trap cleared. Not through
+/// `builtin`, nor as a forked pipeline element's own command (bash's
+/// `subshell` argument).
+fn clears_err_trap(vp: &Vproc, prefix: super::proc::Prefix, id: IntrinsicId) -> bool {
+	vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& exec::errexit_off(prefix, id)
+		&& exec::ignores_return(vp)
+		&& !exec::forked_element_command(vp)
+}
+
 /// Run a builtin, answering its probes; queue its output.
 fn run_builtin(
 	k: &mut Kernel,
@@ -4735,6 +4975,7 @@ fn run_builtin(
 	let mut parts = 0;
 	loop {
 		let mut sc = exec::take_scratch(vp);
+		let fi = vp.frames.len() - 1;
 		// A substitution the builtin started is done: its output joins the
 		// builtin's replay log.
 		if let Some(flow) = exec::settle_sub(k, vp, cx, &mut sc, Slot::Builtin) {
@@ -4763,7 +5004,7 @@ fn run_builtin(
 		match res {
 			Ok((outcome, chunks, fatal)) => {
 				sc.logs[Slot::Builtin as usize].clear();
-				return settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, fatal);
+				return settle_builtin(k, vp, cx, line, id, fi, sc, outcome, chunks, fatal);
 			},
 			Err(Need::Probe(p)) => {
 				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
@@ -4820,6 +5061,7 @@ fn settle_builtin(
 	cx: &mut Cx<'_>,
 	line: u32,
 	id: IntrinsicId,
+	fi: usize,
 	mut sc: Box<Scratch>,
 	mut outcome: builtins::Outcome,
 	mut chunks: Vec<Chunk>,
@@ -4955,14 +5197,10 @@ fn settle_builtin(
 			None
 		},
 	};
-	// A pushed frame sits above; the scratch belongs to the frame below
-	// it.
-	let at = if matches!(flow, Some(Flow::Call)) {
-		vp.frames.len() - 2
-	} else {
-		vp.frames.len() - 1
-	};
-	vp.frames[at].scratch = Some(sc);
+	// The scratch belongs to the builtin's frame, below any frames it
+	// pushed (`bash_logout` pushes two: the file, and `builtin logout N`
+	// under it).
+	vp.frames[fi].scratch = Some(sc);
 	flow
 }
 
@@ -6922,14 +7160,20 @@ pub(super) fn exported_functions(
 	Ok(())
 }
 
-/// Encode a function in the two environment spellings programs import.
+/// Encode a function in the two environment spellings programs import,
+/// with the text bash's `export -f` gives (`() {  body\n}`, which sets the
+/// lines a child reports); text that does not read back as a bash function
+/// keeps its `declare -f` body.
 pub(super) fn export_function(name: &[u8], source: &[u8], out: &mut Vec<(BString, BString)>) {
-	let body = source
-		.strip_prefix(name)
-		.and_then(|s| s.strip_prefix(b" () \n"))
-		.unwrap_or(source);
-	let mut value = BString::from("() ");
-	value.extend_from_slice(body);
+	let value = crate::bash::ir::export_text(source).unwrap_or_else(|| {
+		let body = source
+			.strip_prefix(name)
+			.and_then(|s| s.strip_prefix(b" () \n"))
+			.unwrap_or(source);
+		let mut value = BString::from("() ");
+		value.extend_from_slice(body);
+		value
+	});
 	let mut prefix = BString::from("BASH_FUNC_");
 	prefix.extend_from_slice(name);
 	for suffix in [b"%%".as_slice(), b"()".as_slice()] {

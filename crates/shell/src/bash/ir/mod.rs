@@ -86,9 +86,10 @@ use serde::{Deserialize, Serialize};
 
 use self::lower::lower;
 pub(crate) use self::lower::{
-	ANON, abort_unit, ansi_c, ansi_c_with, function_from_parsed, function_from_source,
-	function_from_source_at, lower_compound, lower_deferred, lower_deferred_hashed, lower_text,
-	materialize, replay_hasher, replay_id, syntax_unit,
+	ANON, abort_unit, ansi_c, ansi_c_with, export_text, function_from_parsed, function_from_source,
+	function_from_source_at, function_from_source_numbered, lower_compound, lower_deferred,
+	lower_deferred_hashed, lower_text, materialize, replay_hasher, replay_id, syntax_unit,
+	text_last_brace,
 };
 use crate::bash::{
 	event::{EventKind, EventMask, NodeKind, RedirKind},
@@ -97,7 +98,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 33;
 
 /// Opcodes.
 #[derive(
@@ -310,6 +311,33 @@ pub struct Unit {
 	/// which the run decides.
 	#[serde(default)]
 	pub tails:               Vec<u32>,
+	/// For a function body: bash's `function_line_number` for it, the line
+	/// an interactive shell counts the body's `$LINENO` from and that the
+	/// DEBUG trap at its entry and its RETURN trap after the body report.
+	/// It is the parser's `function_bstart` once the definition was read:
+	/// the line of the last `{` read as the first word after a function's
+	/// header, so a definition in the body, or in a `$( )` of it, moves it
+	/// past the body's own `{`, and a body that is not `{ … }` and holds
+	/// none keeps the value an earlier definition left. `None`: the line of
+	/// the body's first command ([`crate::bash::vm::callstack::body_line`]).
+	#[serde(default)]
+	pub fn_line:             Option<u32>,
+	/// For a function body lowered later from its own syntax (a deferred
+	/// body that is not replayed from source): `function_bstart` as its
+	/// text starts, which a definition in it takes when no function `{`
+	/// comes before the definition's end within the body.
+	#[serde(default)]
+	pub fn_start:            Option<u32>,
+	/// For a top-level command: `function_bstart` as its parse left it,
+	/// when the parse read a function's `{`.
+	#[serde(default)]
+	pub last_brace:          Option<u32>,
+	/// `function_bstart` before the command was parsed, when one of its
+	/// definitions took it (a body that is not `{ … }`, with no function
+	/// `{` before its end): part of the command's parse context, so of its
+	/// id and of its function bodies' ([`Unit::source_hasher`]).
+	#[serde(default)]
+	pub bstart:              Option<u32>,
 }
 
 impl Unit {
@@ -385,6 +413,10 @@ impl Unit {
 			conds: Vec::new(),
 			funcs: Vec::new(),
 			tails: Vec::new(),
+			fn_line: None,
+			fn_start: None,
+			last_brace: None,
+			bstart: None,
 		}
 	}
 
@@ -396,7 +428,7 @@ impl Unit {
 
 	/// Hash the source context shared by a command and its function bodies.
 	pub(crate) fn source_hasher(&self) -> blake3::Hasher {
-		source_hasher(self.mode, self.features, &self.source, &self.aliases, self.line)
+		source_hasher(self.mode, self.features, &self.source, &self.aliases, self.line, self.bstart)
 	}
 
 	/// Seal a source-replayable command from lowering without serializing its
@@ -494,13 +526,15 @@ impl Unit {
 	}
 }
 
-/// The hash of a unit's source context (see [`Unit::source_hasher`]).
+/// The hash of a unit's source context (see [`Unit::source_hasher`]):
+/// `bstart` is [`Unit::bstart`].
 pub(crate) fn source_hasher(
 	mode: ModeId,
 	features: u32,
 	source: &[u8],
 	aliases: &[(BString, BString)],
 	line: u32,
+	bstart: Option<u32>,
 ) -> blake3::Hasher {
 	let mut h = blake3::Hasher::new();
 	h.update(&IR_VERSION.to_le_bytes());
@@ -515,6 +549,10 @@ pub(crate) fn source_hasher(
 		h.update(value);
 	}
 	h.update(&line.to_le_bytes());
+	if let Some(b) = bstart {
+		h.update(b"bstart");
+		h.update(&b.to_le_bytes());
+	}
 	h
 }
 
@@ -1205,7 +1243,7 @@ mod tests {
 		let first = command.list().items().first().unwrap().and_or().first();
 		let expected =
 			crate::bash::syntax::print(first.stages().first().unwrap(), PrintStyle::DeclareF);
-		let unit = lower_deferred(&command, source, ModeId::Bash, Features::NONE).unwrap();
+		let unit = lower_deferred(&command, source, ModeId::Bash, Features::NONE, 0).unwrap();
 		assert_eq!(FuncText::of(&unit.funcs[0]).as_slice(), expected);
 	}
 
@@ -1232,8 +1270,9 @@ mod tests {
 			.unwrap();
 		assert!(plain_cc.source_replay);
 		assert!(!expanded_cc.source_replay);
-		let plain = lower_deferred(&plain_cc, plain, ModeId::Bash, Features::NONE).unwrap();
-		let expanded = lower_deferred(&expanded_cc, expanded, ModeId::Bash, Features::NONE).unwrap();
+		let plain = lower_deferred(&plain_cc, plain, ModeId::Bash, Features::NONE, 0).unwrap();
+		let expanded =
+			lower_deferred(&expanded_cc, expanded, ModeId::Bash, Features::NONE, 0).unwrap();
 		let plain_text = FuncText::of(&plain.funcs[0]);
 		let expanded_text = FuncText::of(&expanded.funcs[0]);
 		let clone = plain_text.clone();
@@ -1272,8 +1311,8 @@ mod tests {
 		let second = parser.next_command().unwrap().unwrap();
 		assert_eq!(first.span, second.span);
 		assert!(!first.source_replay && !second.source_replay);
-		let first = lower_deferred(&first, src, ModeId::Bash, Features::NONE).unwrap();
-		let second = lower_deferred(&second, src, ModeId::Bash, Features::NONE).unwrap();
+		let first = lower_deferred(&first, src, ModeId::Bash, Features::NONE, 0).unwrap();
+		let second = lower_deferred(&second, src, ModeId::Bash, Features::NONE, 0).unwrap();
 		assert_ne!(first.id, second.id);
 	}
 

@@ -627,6 +627,8 @@ fn fresh_shell(
 			MiscKey::LoadedBuiltins,
 			MiscKey::ForeignEnv,
 			MiscKey::HardIgnored,
+			MiscKey::ShellName,
+			MiscKey::ParsedArgv0,
 		]
 		.map(KeyBuf::Misc),
 	);
@@ -644,6 +646,20 @@ fn fresh_shell(
 		(MiscKey::Interactive, BString::from(interactive)),
 	] {
 		image.put(Key::Misc(key), Record::Misc(value));
+	}
+	// bash's `shell_name`: its `argv[0]`, or the name after `-c command`
+	// (`bind_args`), not the script it runs. A script the OS would not
+	// execute keeps the shell's (`shell_execve` runs it in a fork).
+	if args.mode.dialect() != Dialect::Zsh {
+		let name = if new.script_file {
+			super::callstack::shell_name(k, cx.store, vp)?
+		} else {
+			super::callstack::startup_name(match args.input {
+				crate::bash::invocation::Input::Command(_) if args.named => dollar0,
+				_ => args.shell_name.as_slice(),
+			})
+		};
+		image.put(Key::Misc(MiscKey::ShellName), Record::Misc(name));
 	}
 	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone()));
 	// The environment, as `Shell::create` imports it.

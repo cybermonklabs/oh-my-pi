@@ -347,7 +347,7 @@ pub(super) fn process_lines(
 /// command of a substitution's or a coprocess's own code keeps the rule it
 /// had (it ends the code). Decided as the external starts
 /// ([`super::proc::NoFork::subshell_exec`]). bash only.
-pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
+pub(super) fn subshell_exec(cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
 	let [f] = vp.frames.as_slice() else {
 		return false;
 	};
@@ -366,8 +366,7 @@ pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op)
 		_ if vp.jobs.comsub == Comsub::Own => true,
 		Some((s, _)) if s.kind == SpawnKind::Subshell => {
 			s.stages[0].entry == f.pc
-				|| (u.tails.binary_search(&op.node).is_ok()
-					&& !forks_for_traps(k, cx, vp).unwrap_or(true))
+				|| (u.tails.binary_search(&op.node).is_ok() && !forks_for_traps(cx, vp).unwrap_or(true))
 		},
 		Some((s, i)) if matches!(s.kind, SpawnKind::Background | SpawnKind::Pipeline) => {
 			s.stages[i].entry == f.pc
@@ -379,21 +378,23 @@ pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op)
 /// Whether a trap makes bash fork a `( … )`'s last command
 /// (`should_optimize_fork`): a signal trap with an action set in the
 /// subshell (an inherited one is reset there, an ignoring one does not
-/// count), its own EXIT trap, the ERR trap if it set it or `errtrace` is on,
-/// and in a function the RETURN trap if it set it or `functrace` is on.
-fn forks_for_traps(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<bool, StoreError> {
+/// count), its own EXIT trap, the ERR trap it holds, and in a function the
+/// RETURN trap it holds (set it, or inherited while `errtrace` /
+/// `functrace` was on as it forked: bash's `signal_is_trapped`,
+/// [`super::exec::holds_trap`]).
+fn forks_for_traps(cx: &mut Cx<'_>, vp: &Vproc) -> Result<bool, StoreError> {
 	let set = |cx: &mut Cx<'_>, key| -> Result<bool, StoreError> {
 		Ok(matches!(
 			state::record(cx.store, vp, Key::Trap(key))?,
 			Some(Record::Trap { action, .. }) if !action.is_empty()
 		))
 	};
-	let runs = |k: &mut Kernel, cx: &mut Cx<'_>, key, opt| -> Result<bool, StoreError> {
-		Ok(set(cx, key)? && (vp.own_traps.has(key) || state::option(&mut k.root, cx.store, vp, opt)?))
+	let runs = |cx: &mut Cx<'_>, key| -> Result<bool, StoreError> {
+		Ok(set(cx, key)? && super::exec::holds_trap(vp, key))
 	};
 	if (vp.own_traps.has(TrapKey::Exit) && set(cx, TrapKey::Exit)?)
-		|| runs(k, cx, TrapKey::Err, OptId::Errtrace)?
-		|| (!vp.calls.is_empty() && runs(k, cx, TrapKey::Return, OptId::Functrace)?)
+		|| runs(cx, TrapKey::Err)?
+		|| (!vp.calls.is_empty() && runs(cx, TrapKey::Return)?)
 	{
 		return Ok(true);
 	}

@@ -7,13 +7,14 @@ use super::{Control, Ctx, Need, Outcome, R, Wait, done, number, opts};
 use crate::bash::{
 	diag::Diag,
 	event::{EventData, WaitKey},
-	fs::{FileKind, FsPoll, StatKind},
+	fs::{FileKind, FsPoll, PwQuery, StatKind},
 	ids::Vpid,
 	store::{JobOrigin, Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
 		exec::{Jump, push_script},
+		fsprobe::{FsAns, FsReq},
 		locale,
-		probe::{absolute, candidates, dev_fd},
+		probe::{absolute, candidate, dev_fd, path_separator},
 		proc::{Probe, ProbeResult, ScriptKind},
 		quote,
 	},
@@ -58,7 +59,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		&& opt.as_slice() == b"--omp-source-snapshot"
 		&& let Some(snapshot) = ctx.vp.source_snapshot.clone()
 	{
-		return source_text(ctx, file, file, snapshot.path.as_bytes(), &[], &snapshot.bytes);
+		return source_text(ctx, file, snapshot.path.as_bytes(), &[], &snapshot.bytes);
 	}
 	let (search_arg, args) = match args {
 		[p, path, rest @ ..] if p.as_slice() == b"-p" => (Some(path), rest),
@@ -77,35 +78,70 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	};
 	let posix = ctx.option(OptId::Posix)?;
 	let mut path = None;
+	// bash's `find_path_file` names what it found `dir/file` (`./file` for
+	// an empty entry), relative as the entry is.
+	let mut found = None;
 	if !file.contains(&b'/') {
+		// bash's `path_value`: an unset `PATH` searches nothing (the name is
+		// read as given), an empty one the working directory.
+		let sourcepath = ctx.option(OptId::Sourcepath)?;
 		let search = match search_arg {
 			Some(p) if p.is_empty() => Some(BString::from(".")),
 			Some(p) => Some(p.clone()),
-			None if ctx.option(OptId::Sourcepath)? => Some(ctx.scalar(b"PATH")?.unwrap_or_default()),
+			None if sourcepath => ctx.scalar(b"PATH")?,
 			None => None,
 		};
+		// bash's `source_searches_cwd`, off in posix mode: a name not found
+		// on the path, or not searched for without `sourcepath`, is not
+		// read from the working directory but reported.
+		let reported = search_arg.is_some() || (posix && (search.is_some() || !sourcepath));
 		if let Some(search) = search {
 			let cwd = ctx.vp.cwd.clone();
-			for cand in candidates(&search, file, &cwd, ctx.k.engine.config().platform, &[]) {
-				if let ProbeResult::Stat(Some(st)) =
-					ctx.probe(Probe::Stat { path: cand.clone(), follow: true })?
-					&& st.kind == StatKind::File
-				{
+			let platform = ctx.k.engine.config().platform;
+			let windows = platform == crate::bash::ids::Platform::Windows;
+			for entry in search.split(|&c| c == path_separator(platform)) {
+				// bash's `find_in_path_element`: outside posix mode an entry
+				// starting with `~` is tilde-expanded first; the file must
+				// exist, be no directory and be readable (`FS_READABLE`: a
+				// device such as `/dev/null` is found).
+				let dir = if !posix && entry.first() == Some(&b'~') {
+					tilde_entry(ctx, entry)?
+				} else {
+					BString::from(entry)
+				};
+				let cand = candidate(&dir, file, &cwd, platform);
+				let hit = match ctx.probe(Probe::Stat { path: cand.clone(), follow: true })? {
+					ProbeResult::Stat(Some(st)) if st.kind != StatKind::Dir => {
+						ctx.probe(Probe::Access { path: cand.clone(), mode: 1 })? == ProbeResult::Ok(true)
+					},
+					_ => false,
+				};
+				if hit {
+					let mut name = if dir.is_empty() {
+						BString::from(".")
+					} else {
+						dir
+					};
+					if !(name.ends_with(b"/") || windows && name.ends_with(b"\\")) {
+						name.push(b'/');
+					}
+					name.extend_from_slice(file);
+					found = Some(name);
 					path = Some(cand);
 					break;
 				}
 			}
-			if path.is_none() && (search_arg.is_some() || posix) {
-				let utf8 = locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
-				let name = quote::printable_filename(file, utf8, false);
-				ctx.err(Diag::Usage { msg: format!("{}: file not found", name.as_bstr()).into() });
-				ctx.usage_error = true;
-				return done(1);
-			}
+		}
+		if path.is_none() && reported {
+			let utf8 = locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+			let name = quote::printable_filename(file, utf8, false);
+			ctx.err(Diag::Usage { msg: format!("{}: file not found", name.as_bstr()).into() });
+			ctx.usage_error = true;
+			return done(1);
 		}
 	}
 	// bash's `_evalfile` names the file it found.
-	let shown = path.clone().unwrap_or_else(|| file.clone());
+	let shown = found.unwrap_or_else(|| file.clone());
 	let path = path.unwrap_or_else(|| absolute(&ctx.vp.cwd, file));
 	if bang_before_read(ctx, &path) {
 		return Err(Need::Park(WaitKey::Signal));
@@ -129,48 +165,123 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			return done(1);
 		},
 	};
-	source_text(ctx, file, &shown, &path, rest, &text)
+	source_text(ctx, &shown, &path, rest, &text)
 }
 
 fn source_text(
 	ctx: &mut Ctx<'_, '_>,
-	file: &BString,
 	shown: &BString,
 	path: &[u8],
 	rest: &[BString],
 	text: &[u8],
 ) -> R {
-	// bash drops NUL bytes from a sourced file; more than 256 make it a
-	// binary file (`EX_BINARY_FILE`).
-	let nuls = text.find_iter(b"\0").count();
-	if nuls > 256 {
-		ctx.err(Diag::Usage {
-			msg: format!("{}: cannot execute binary file", shown.as_bstr()).into(),
-		});
-		return done(126);
-	}
+	// bash's `_evalfile` removes each NUL byte and does not look at the byte
+	// after it (a second NUL stays); more than 256 removals make it a binary
+	// file (`EX_BINARY_FILE`). The text then ends at the first NUL left, as
+	// the C string `parse_and_execute` reads.
+	let clean = if text.contains(&0) {
+		let mut clean = Vec::with_capacity(text.len());
+		let mut removed = 0u32;
+		let mut bytes = text.iter().copied();
+		while let Some(c) = bytes.next() {
+			if c != 0 {
+				clean.push(c);
+				continue;
+			}
+			removed += 1;
+			if removed > 256 {
+				ctx.err(Diag::Usage {
+					msg: format!("{}: cannot execute binary file", shown.as_bstr()).into(),
+				});
+				return done(126);
+			}
+			clean.extend(bytes.next());
+		}
+		if let Some(end) = clean.iter().position(|&c| c == 0) {
+			clean.truncate(end);
+		}
+		Some(clean)
+	} else {
+		None
+	};
+	// `BASH_SOURCE` shows the file `_evalfile` read: the name as given, or
+	// where the path search found it; under `bash_source_fullpath` its
+	// physical full path when that resolves (`push_source`'s
+	// `sh_realpath`).
+	let entry = if ctx.option(OptId::BashSourceFullpath)? {
+		match ctx.probe(Probe::RealPath { path: absolute(&ctx.vp.cwd, shown) })? {
+			ProbeResult::Path(Some(full)) => (full, Some(shown.clone())),
+			_ => (shown.clone(), None),
+		}
+	} else {
+		(shown.clone(), None)
+	};
 	let restore = source_args(ctx, rest, true)?;
 	// As for `eval`: the file sees the caller's `$?`.
-	if nuls == 0 {
-		push_script(ctx.vp, text, 1, ScriptKind::Source);
-	} else {
-		let clean: Vec<_> = text.iter().copied().filter(|&c| c != 0).collect();
-		push_script(ctx.vp, &clean, 1, ScriptKind::Source);
-	}
-	// `BASH_SOURCE` shows the name as given.
+	push_script(ctx.vp, clean.as_deref().unwrap_or(text), 1, ScriptKind::Source);
 	crate::bash::vm::callstack::push_source(
 		ctx.k,
 		ctx.cx.store,
 		ctx.vp,
-		file.clone(),
+		entry,
 		ctx.line,
 		rest,
 		restore,
 		None,
 	)?;
+	// bash `source_builtin`: without `functrace` the file runs without the
+	// DEBUG trap, which comes back as it ends unless it set one.
+	let depth = ctx.vp.frames.len() - 1;
+	crate::bash::vm::exec::save_call_traps(ctx.k, ctx.vp, ctx.cx, depth, false, true);
 	ctx.k
 		.emit_op(ctx.cx, ctx.vp, 0, EventData::SourceEnter { path: path.as_bstr() });
 	Ok(Outcome { status: 0, control: Control::Frame })
+}
+
+/// bash's `bash_tilde_expand` of a `$PATH` entry starting with `~`: the
+/// tilde-prefix (up to the first `/`) becomes `$HOME` (the user database's
+/// home when unset), `$PWD` (`~+`), `$OLDPWD` (`~-`), a directory stack
+/// entry (`~N`) or the named user's home; a prefix none of these knows
+/// stays as written.
+fn tilde_entry(ctx: &mut Ctx<'_, '_>, entry: &[u8]) -> Result<BString, Need> {
+	let end = entry.iter().position(|&c| c == b'/').unwrap_or(entry.len());
+	let user = &entry[1..end];
+	let digits = user
+		.strip_prefix(b"+")
+		.or_else(|| user.strip_prefix(b"-"))
+		.unwrap_or(user);
+	let home = match user {
+		b"" => Some(ctx.scalar(b"HOME")?.unwrap_or_else(|| {
+			let home = ctx.cx.host.user().home;
+			if home.is_empty() {
+				BString::from("/")
+			} else {
+				home
+			}
+		})),
+		b"+" => ctx.scalar(b"PWD")?,
+		b"-" => ctx.scalar(b"OLDPWD")?,
+		_ if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
+			super::dirstack::tilde(ctx.k, ctx.cx.store, ctx.vp, user)?
+		},
+		_ => {
+			let req = FsReq::UserDb(PwQuery::UserName(BString::from(user)));
+			match ctx.probe(Probe::Fs { seq: 0, req: Box::new(req) })? {
+				ProbeResult::Fs(Ok(FsAns::Users(users))) => users.into_iter().next().map(|u| u.dir),
+				_ => {
+					let me = ctx.cx.host.user();
+					(me.name.as_slice() == user).then_some(me.home)
+				},
+			}
+		},
+	};
+	Ok(match home {
+		Some(mut dir) => {
+			dir.extend_from_slice(&entry[end..]);
+			dir
+		},
+		None => BString::from(entry),
+	})
 }
 
 /// `.` and `source` read the whole file before they run any of it. A file
@@ -281,7 +392,7 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		ctx.k,
 		ctx.cx.store,
 		ctx.vp,
-		file.clone(),
+		(file.clone(), None),
 		ctx.line,
 		rest,
 		restore,
@@ -408,22 +519,42 @@ pub fn return_(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	Ok(Outcome { status, control: Control::Return })
 }
 
-/// `logout [n]`: `exit` in a login shell, else an error.
+/// `logout [n]`: `exit` in a login shell, else an error. bash's
+/// `logout_builtin` goes to `exit_or_logout` without printing a word.
 pub fn logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if ctx.option(OptId::LoginShell)? {
-		return exit(ctx, args);
+		return exit_or_logout(ctx, args);
 	}
 	ctx.err(Diag::Usage { msg: "not login shell: use `exit'".into() });
 	done(1)
 }
 
-/// `exit [n]`.
+/// `exit [n]`. bash's `exit_builtin`: a shell reading commands at its
+/// interactive prompt (`interactive`: not in a `.` file, a trap action or
+/// a subshell) first prints `exit` on standard error, `logout` in a login
+/// shell.
 pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& ctx.k.interactivity(ctx.cx.store, ctx.vp).1
+	{
+		let word: &[u8] = if ctx.option(OptId::LoginShell)? {
+			b"logout\n"
+		} else {
+			b"exit\n"
+		};
+		ctx.out_fd(2, word);
+	}
+	exit_or_logout(ctx, args)
+}
+
+/// bash's `exit_or_logout`: the shell exits with the status argument or
+/// `$?` ([`bare_exit_status`]).
+fn exit_or_logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	// A non-numeric argument (`exit status`) is reported and the shell goes
 	// on (status 2), as bash 5.3 does outside posix mode; extra arguments
 	// abandon the line.
 	let status = match status_arg(ctx, args) {
-		Ok(n) => n.unwrap_or(ctx.vp.status),
+		Ok(n) => n.unwrap_or_else(|| bare_exit_status(ctx.vp)),
 		Err(BadArg::NotNumeric) => return done(2),
 		Err(BadArg::TooMany) => return too_many(ctx),
 	};
@@ -441,9 +572,40 @@ pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	Ok(Outcome { status, control: Control::Exit(Jump::Exit) })
 }
 
+/// The status of an `exit` with no argument. bash's `exit_builtin` and
+/// `get_exitstat`: in the EXIT trap's action, also in a function it calls,
+/// the `$?` the last trap to start saved (`trap_saved_exit_value`,
+/// [`Vproc::trap_saved`]); the same in another trap's action but DEBUG's
+/// while no function or `.` file it called runs; else `$?`.
+fn bare_exit_status(vp: &crate::bash::vm::proc::Vproc) -> i32 {
+	use crate::bash::{store::TrapKey, vm::proc::FrameKind};
+	if vp.mode.dialect() != crate::bash::ids::Dialect::Bash {
+		return vp.status;
+	}
+	let mut called = false;
+	for f in vp.frames.iter().rev() {
+		match f.kind {
+			FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } => {
+				return match key {
+					TrapKey::Exit => vp.trap_saved,
+					TrapKey::Debug => vp.status,
+					_ if called => vp.status,
+					_ => vp.trap_saved,
+				};
+			},
+			FrameKind::Function { .. } | FrameKind::Script { what: ScriptKind::Source, .. } => {
+				called = true;
+			},
+			_ => {},
+		}
+	}
+	vp.status
+}
+
 /// bash's `bash_logout`: `exit`/`logout` in a login shell (not a subshell)
 /// first sources `~/.bash_logout`, once; the shell then exits with
-/// `status` (`builtin exit N` runs after the file).
+/// `status`. `builtin logout N` runs after the file: `logout`, which prints
+/// no word, as the word was printed before the file.
 fn bash_logout(ctx: &mut Ctx<'_, '_>, status: i32) -> Result<Option<Outcome>, super::Need> {
 	if !ctx.option(OptId::LoginShell)?
 		|| crate::bash::vm::nested::in_subshell(ctx.cx.store, ctx.vp)
@@ -461,7 +623,7 @@ fn bash_logout(ctx: &mut Ctx<'_, '_>, status: i32) -> Result<Option<Outcome>, su
 	};
 	ctx.store_record(KeyBuf::Misc(MiscKey::LoggedOut), Some(Record::Misc(BString::from("1"))));
 	ctx.vp.status = status;
-	push_script(ctx.vp, format!("builtin exit {status}\n").as_bytes(), ctx.line, ScriptKind::Eval);
+	push_script(ctx.vp, format!("builtin logout {status}\n").as_bytes(), ctx.line, ScriptKind::Eval);
 	push_script(ctx.vp, &text, 1, ScriptKind::Source);
 	ctx.k
 		.emit_op(ctx.cx, ctx.vp, 0, EventData::SourceEnter { path: path.as_bstr() });
