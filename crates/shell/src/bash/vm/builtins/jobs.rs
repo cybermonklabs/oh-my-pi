@@ -592,6 +592,7 @@ fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 		into:     None,
 		force:    false,
 		fg:       Some((vpid, cont)),
+		end:      super::super::proc::WaitEnd::Last,
 	};
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }

@@ -42,7 +42,7 @@ use crate::bash::{
 	ids::{Dialect, JobId, Platform, Vpid},
 	ir::{Opcode, Unit},
 	signal::{SigTarget, Signal},
-	store::{KeyBuf, MiscKey, OptId, TrapKey},
+	store::{JobProcs, KeyBuf, MiscKey, OptId, ProcState, TrapKey},
 	term::{SetWhen, TermFlag, Termios},
 	zshopt::ZshOpt,
 };
@@ -109,6 +109,14 @@ pub struct JobCtl {
 	/// The terminal `read -k`/`-q` put in cbreak mode, with the modes it
 	/// had ([`set_cbreak`]).
 	cbreak:      Option<(FdRef, Termios)>,
+	/// zsh `scriptname` and `lineno` as the shell leaves, which the
+	/// `SIGHUP` warning names: a script's path and the line its end is on;
+	/// `None` and line 1 for a `-c` string (`zsh`; zsh `execlist` puts back
+	/// the line it started at).
+	site:        (Option<BString>, u32),
+	/// zsh ran the last command of its `-c` string in place of itself
+	/// ([`replaced`]): the shell's process is that program now.
+	replaced:    bool,
 }
 
 /// Notices reach the terminal in order, each written and settled before
@@ -197,22 +205,31 @@ pub fn death_signal(status: i32, platform: Platform) -> Option<Signal> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JobLine {
 	/// `lng & 1` (`jobs -l`): the job's pid before its status.
-	pub pid:     bool,
+	pub pid:      bool,
 	/// `lng & 2` (`jobs -p`): the process group leader's pid.
-	pub leader:  bool,
+	pub leader:   bool,
 	/// The job continued (`fg`, `bg`): `continued` instead of `running`.
-	pub conted:  bool,
+	pub conted:   bool,
 	/// The shell's current foreground job (zsh `thisfmt`): `zsh: ` instead
 	/// of `[n]  + `.
-	pub thisfmt: bool,
+	pub thisfmt:  bool,
+	/// The columns a line of processes in the same state fills at most
+	/// (zsh `lineleng`, `zterm_columns`).
+	pub lineleng: usize,
 }
 
 /// zsh `printjob`'s line for job `number` of `vp`'s table: `[1]  + done
 /// sleep 1`, `zsh: suspended  vim`. The status word is padded to the
 /// longest one shown plus two (at least `continued`'s nine). `None` when
-/// there is no such job. The `(pwd …)` line is the caller's.
+/// there is no such job. The `(pwd …)` line is the caller's. A job of
+/// several processes (a background pipeline, [`JobProcs`], or the job of a
+/// pipeline the shell runs, [`super::zsh::jobslots::add_pipeline`]) gets a
+/// line per process ([`format_procs`]).
 pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> Option<Vec<u8>> {
 	let job = vp.jobs.get(number)?;
+	if let Some(procs) = job.procs.as_deref().filter(|p| !p.list.is_empty()) {
+		return Some(format_procs(vp, number, procs, how, platform));
+	}
 	let word: String = match job.state {
 		JobState::Running if how.conted => "continued".into(),
 		JobState::Running => "running".into(),
@@ -228,14 +245,7 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 	if how.thisfmt {
 		line.extend_from_slice(b"zsh: ");
 	} else {
-		let mark = if vp.jobs.current == Some(number) {
-			'+'
-		} else if vp.jobs.previous == Some(number) {
-			'-'
-		} else {
-			' '
-		};
-		line.extend_from_slice(format!("[{number}]  {mark} ").as_bytes());
+		line.extend_from_slice(format!("[{number}]  {} ", mark(vp, number)).as_bytes());
 	}
 	if how.pid || how.leader {
 		line.extend_from_slice(format!("{} ", job.pid()).as_bytes());
@@ -245,6 +255,99 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 	line.extend_from_slice(job.owner_note().as_bytes());
 	line.push(b'\n');
 	Some(line)
+}
+
+/// zsh's mark of job `number`: `+` for the current job, `-` for the
+/// previous one.
+fn mark(vp: &Vproc, number: u32) -> char {
+	if vp.jobs.current == Some(number) {
+		'+'
+	} else if vp.jobs.previous == Some(number) {
+		'-'
+	} else {
+		' '
+	}
+}
+
+/// zsh `printjob`'s lines for job `number`, whose processes are `procs`:
+/// each line shows a process's state, then the commands of it and of the
+/// processes after it in the same state while they fit in `how.lineleng`
+/// columns (none for `jobs -l` or `-p`, each its own line); a line ends
+/// with `| ` when a process follows. The first line has the job's number
+/// and mark, the others spaces in their place. The states are padded to
+/// the longest signal name shown plus two (at least nine).
+fn format_procs(
+	vp: &Vproc,
+	number: u32,
+	procs: &JobProcs,
+	how: JobLine,
+	platform: Platform,
+) -> Vec<u8> {
+	let list = &procs.list;
+	let len = list
+		.iter()
+		.filter_map(|p| match p.state {
+			ProcState::Killed(sig) | ProcState::Stopped(sig) => Some(sigmsg(sig, platform).len()),
+			ProcState::Running | ProcState::Exited(_) => None,
+		})
+		.fold(9, usize::max);
+	let mut out = Vec::new();
+	let (pid, mut leader) = (how.pid, how.leader);
+	let mut skip = 0;
+	let mut i = 0;
+	while i < list.len() {
+		// `qn`: the first process on the next line.
+		let mut q = i + 1;
+		if !(pid || leader) {
+			let mut len2 = if how.thisfmt { 5 } else { 10 } + len;
+			while let Some(p) = list.get(q) {
+				let more = if q + 1 < list.len() { 3 } else { 0 };
+				if p.state != list[i].state || p.text.len() + len2 + more > how.lineleng {
+					break;
+				}
+				len2 += p.text.len() + 2;
+				q += 1;
+			}
+		}
+		if !how.thisfmt || pid || leader {
+			if i == 0 {
+				out.extend_from_slice(format!("[{number}]  {} ", mark(vp, number)).as_bytes());
+			} else {
+				let indent = if number > 9 { 8 } else { 7 };
+				out.resize(out.len() + indent, b' ');
+			}
+		} else {
+			out.extend_from_slice(b"zsh: ");
+		}
+		if pid {
+			out.extend_from_slice(format!("{} ", list[i].pid()).as_bytes());
+		} else if leader {
+			// `gleader`: the first process.
+			let text = format!("{} ", list[0].pid());
+			skip = text.len();
+			out.extend_from_slice(text.as_bytes());
+			leader = false;
+		} else {
+			out.resize(out.len() + skip, b' ');
+		}
+		let word = match list[i].state {
+			ProcState::Running if how.conted => String::from("continued"),
+			ProcState::Running => String::from("running"),
+			ProcState::Exited(0) => String::from("done"),
+			ProcState::Exited(status) => format!("exit {status:<4}"),
+			ProcState::Killed(sig) | ProcState::Stopped(sig) => String::from(sigmsg(sig, platform)),
+		};
+		out.extend_from_slice(format!("{word:<w$}", w = len + 2).as_bytes());
+		for (j, p) in list.iter().enumerate().take(q).skip(i) {
+			out.extend_from_slice(&p.text);
+			if j + 1 < list.len() {
+				out.extend_from_slice(b" | ");
+			}
+		}
+		out.push(b'\n');
+		i = q;
+	}
+	out
 }
 
 /// Queue a job notice on the shell's terminal (zsh `shout`), else its
@@ -568,7 +671,12 @@ fn interrupt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 /// Whether the shell does job control now: it acquired the terminal and
 /// `MONITOR` is on.
 pub fn jobbing(k: &mut Kernel, cx: &mut Cx<'_>) -> bool {
-	k.jobctl.pgrp.is_some() && k.root.option(cx.store, OptId::Monitor).unwrap_or(false)
+	jobbing_with(k, cx.store)
+}
+
+/// [`jobbing`] with the store alone (a fork as it starts).
+pub fn jobbing_with(k: &mut Kernel, store: &mut dyn crate::bash::store::StateStore) -> bool {
+	k.jobctl.pgrp.is_some() && k.root.option(store, OptId::Monitor).unwrap_or(false)
 }
 
 /// Whether the shell is interactive ([`init_io`] ran).
@@ -710,6 +818,33 @@ pub fn started(k: &mut Kernel, cx: &mut Cx<'_>, vpid: Vpid, number: u32) {
 /// Whether job `job`'s `[n] pid…` line is still to be printed.
 pub fn announcing(k: &Kernel, job: Vpid) -> bool {
 	k.jobctl.announce.iter().any(|a| a.job == job)
+}
+
+/// The root's run starts its script `src`, read from `file` (`None`: a
+/// `-c` string or standard input): where the warning the shell prints as
+/// it leaves says it is ([`Shell::leave_job_control`]).
+pub fn run_started(k: &mut Kernel, file: Option<&BString>, src: &[u8]) {
+	k.jobctl.site = match file {
+		// zsh reads the script to its end: the line after its last newline.
+		Some(path) => {
+			let lines = src.iter().filter(|&&b| b == b'\n').count();
+			(Some(path.clone()), u32::try_from(lines).unwrap_or(u32::MAX).saturating_add(1))
+		},
+		None => (None, 1),
+	};
+}
+
+/// Whether the shell does job control ([`JobCtl::pgrp`]).
+pub fn controls_jobs(k: &Kernel) -> bool {
+	k.jobctl.pgrp.is_some()
+}
+
+/// zsh runs the last command of its `-c` string in place of itself
+/// (`execcmd_exec`'s `last1`, no trap set): its process is the program from
+/// now on, so no job's end is reported any more (`update_job`) and no job
+/// is hung up as it leaves (`killrunjobs`).
+pub fn replaced(k: &mut Kernel) {
+	k.jobctl.replaced = true;
 }
 
 /// Background job `job`'s pipeline started its stages: its line names each
@@ -981,7 +1116,12 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 		set_group(k, jvpid, pgid);
 	}
 	let id = k.job_id(cx.store);
-	let number = vp.jobs.add(id, jvpid, text, true, vp.cwd.clone());
+	// zsh: the lowest free slot of its table (`initjob`).
+	let number = if vp.mode.dialect() == Dialect::Zsh {
+		super::zsh::jobslots::add_stopped(k, cx.store, vp, id, jvpid, text)
+	} else {
+		vp.jobs.add(id, jvpid, text, true, vp.cwd.clone())
+	};
 	if let Some(entry) = vp.jobs.get_mut(number) {
 		entry.state = JobState::Stopped(sig);
 		entry.notified = true;
@@ -997,7 +1137,7 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	if sig == Signal::Tstp && !construct && vp.mode.dialect() == Dialect::Zsh {
 		line.push(b'\n');
 	}
-	let how = JobLine { thisfmt: true, pid: long_list(k, cx, vp), ..JobLine::default() };
+	let how = notice_how(k, cx, vp, true);
 	if let Some(text) = notice_line(k, cx, vp, number, how, platform) {
 		line.extend_from_slice(&text);
 	}
@@ -1180,7 +1320,7 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 				}
 			},
 			Some(_) => {
-				let how = JobLine { thisfmt: true, pid: long_list(k, cx, vp), ..JobLine::default() };
+				let how = notice_how(k, cx, vp, true);
 				if let Some(line) = format_job(vp, number, how, platform) {
 					notice(k, vp, &line);
 				}
@@ -1188,7 +1328,41 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 		}
 		return;
 	}
-	if state::option(&mut k.root, cx.store, vp, OptId::Notify).unwrap_or(false) {
+	if !k.jobctl.replaced && state::option(&mut k.root, cx.store, vp, OptId::Notify).unwrap_or(false)
+	{
+		if vp.mode.dialect() == Dialect::Zsh {
+			notices_held(k, cx, vp, false);
+		} else {
+			report_async(k, cx, vp, number, platform);
+		}
+	}
+}
+
+/// zsh takes `SIGCHLD` only while it waits: for a foreground child
+/// ([`Vproc::waiting_foreground`]), in `wait`, in the line editor. A job
+/// that ends while the shell runs its own code is reported (`notify`) when
+/// it next waits, once it is not replaced by its last command
+/// ([`replaced`]); not at all if it never waits again. Reports every job
+/// that ended and waits so, when the shell waits now (`waits`: it starts
+/// to).
+pub fn notices_held(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, waits: bool) {
+	if k.jobctl.replaced
+		|| k.jobctl.pgrp.is_none()
+		|| vp.parent.is_some()
+		|| vp.mode.dialect() != Dialect::Zsh
+		|| !(waits || vp.waiting_foreground() || vp.in_wait_builtin() || super::zle::active(vp))
+		|| !state::option(&mut k.root, cx.store, vp, OptId::Notify).unwrap_or(false)
+	{
+		return;
+	}
+	let platform = k.engine.config().platform;
+	let ended: Vec<u32> = vp
+		.jobs
+		.iter()
+		.filter(|j| !j.notified && j.own() && matches!(j.state, JobState::Done(_)))
+		.map(|j| j.number)
+		.collect();
+	for number in ended {
 		report_async(k, cx, vp, number, platform);
 	}
 }
@@ -1197,11 +1371,12 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 /// `SIGCHLD` handler; bash `set -b`): while the line editor waits for a key
 /// the notice goes above the line it redraws.
 fn report_async(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, number: u32, platform: Platform) {
-	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
+	let how = notice_how(k, cx, vp, false);
 	if let Some(line) = notice_line(k, cx, vp, number, how, platform)
 		&& super::zle::display::print_above(k, cx, vp, &line)
 	{
-		settle_report(vp, number);
+		let jobbing = jobbing(k, cx);
+		settle_report(vp, number, jobbing);
 		return;
 	}
 	report(k, cx, vp, number, platform, how);
@@ -1211,6 +1386,38 @@ fn report_async(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, number: u32, pl
 fn long_list(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 	vp.mode.dialect() == Dialect::Zsh
 		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Longlistjobs).unwrap_or(false)
+}
+
+/// How a job notice prints (zsh `printjob` from `update_job` or
+/// `bin_fg`): the pid under `LONG_LIST_JOBS`, fitted to `zterm_columns`,
+/// as `zsh: …` with `thisfmt`.
+fn notice_how(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, thisfmt: bool) -> JobLine {
+	JobLine {
+		thisfmt,
+		pid: long_list(k, cx, vp),
+		lineleng: zterm_columns(k, cx, vp),
+		..JobLine::default()
+	}
+}
+
+/// zsh `zterm_columns`, the columns a job's lines fit in (`printjob`'s
+/// `lineleng`): a positive `$COLUMNS`; else 80 with a terminal (zsh
+/// `adjustcolumns` with no size and no `tccolumns`), 0 without one
+/// (`adjustwinsize` returns at `SHTTY == -1`).
+pub fn zterm_columns(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> usize {
+	let columns = state::lookup_declared(&k.root, cx.store, vp, b"COLUMNS")
+		.ok()
+		.flatten()
+		.and_then(state::Var::as_scalar)
+		.map(super::zsh::params::parse_int);
+	match columns
+		.and_then(|c| usize::try_from(c).ok())
+		.filter(|&c| c > 0)
+	{
+		Some(c) => c,
+		None if k.jobctl.shtty.is_some() => 80,
+		None => 0,
+	}
 }
 
 /// Job `number`'s notice in `vp`'s dialect, for a job that stopped, or
@@ -1268,27 +1475,28 @@ fn report(
 	if let Some(line) = notice_line(k, cx, vp, number, how, platform) {
 		notice(k, vp, &line);
 	}
-	settle_report(vp, number);
+	let jobbing = jobbing(k, cx);
+	settle_report(vp, number, jobbing);
 }
 
 /// Job `number` was reported: forget it when done, else mark it reported.
-fn settle_report(vp: &mut Vproc, number: u32) {
+fn settle_report(vp: &mut Vproc, number: u32, jobbing: bool) {
 	let done = vp
 		.jobs
 		.get(number)
 		.is_some_and(|j| matches!(j.state, JobState::Done(_)));
 	if done {
-		forget(vp, number);
+		forget(vp, number, jobbing);
 	} else if let Some(job) = vp.jobs.get_mut(number) {
 		job.notified = true;
 	}
 }
 
-/// zsh `deletejob` after a report: the current job falls back to the
-/// previous one (`curjob = prevjob; prevjob = job`, then `setprevjob`);
-/// bash `cleanup_dead_jobs`, which deletes none while no job may be deleted
+/// zsh `deletejob` after a report, with `printjob`'s fix-up of the current
+/// and previous jobs ([`super::zsh::jobslots::gone`]); bash
+/// `cleanup_dead_jobs`, which deletes none while no job may be deleted
 /// (the job stays, reported: [`Vproc::jobs_kept`]).
-fn forget(vp: &mut Vproc, number: u32) {
+fn forget(vp: &mut Vproc, number: u32, jobbing: bool) {
 	if vp.mode.dialect() != Dialect::Zsh {
 		if vp.jobs_kept() {
 			if let Some(job) = vp.jobs.get_mut(number) {
@@ -1302,31 +1510,9 @@ fn forget(vp: &mut Vproc, number: u32) {
 	let Some(i) = vp.jobs.list.iter().position(|j| j.number == number) else {
 		return;
 	};
+	super::zsh::jobslots::pin(vp, jobbing);
 	vp.jobs.list.remove(i);
-	if vp.jobs.current == Some(number) {
-		vp.jobs.current = vp.jobs.previous;
-		vp.jobs.previous = None;
-	}
-	if vp.jobs.previous == Some(number) || vp.jobs.previous.is_none() {
-		vp.jobs.previous = zsh_prevjob(vp);
-	}
-}
-
-/// zsh `setprevjob`: the newest stopped job other than the current one,
-/// else the newest other job.
-pub fn zsh_prevjob(vp: &Vproc) -> Option<u32> {
-	let current = vp.jobs.current;
-	let mut other = None;
-	for j in vp.jobs.list.iter().rev() {
-		if Some(j.number) == current || !j.own() {
-			continue;
-		}
-		if matches!(j.state, JobState::Stopped(_)) {
-			return Some(j.number);
-		}
-		other = other.or(Some(j.number));
-	}
-	other
+	super::zsh::jobslots::gone(vp, number, super::zsh::jobslots::At::Idle, jobbing);
 }
 
 /// Before each prompt (zsh `preprompt` → `scanjobs` when `notify` is off;
@@ -1345,7 +1531,7 @@ pub fn notices_before_prompt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 		.filter(|j| !j.notified && j.own() && j.state != JobState::Running)
 		.map(|j| j.number)
 		.collect();
-	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
+	let how = notice_how(k, cx, vp, false);
 	if vp.mode.dialect() == Dialect::Zsh {
 		for number in changed {
 			report(k, cx, vp, number, platform, how);
@@ -1361,19 +1547,28 @@ pub fn notices_before_prompt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 		}
 	}
 	for number in changed {
-		settle_report(vp, number);
+		settle_report(vp, number, true);
 	}
 }
 
 /// A background job whose `[n] pid…` line waits for its pids to settle:
 /// the interactive shell reads its next line only after printing it (zsh
-/// prints it right after the fork).
+/// prints it right after the fork). What the shell waits on: the key of
+/// the first pid still to settle, so that its decision counts the shell
+/// as a reader of `$!` ([`Shell::decide_waited_bangs`]): a stage's own,
+/// or the job's for the stage that took over the job's decision.
 pub fn announce_wait(k: &Kernel) -> Option<Vpid> {
-	k.jobctl
+	let (vproc, _) = k
+		.jobctl
 		.announce
 		.iter()
-		.find(|a| a.pids.iter().any(|(_, pid)| pid.is_none()))
-		.map(|a| a.job)
+		.find_map(|a| a.pids.iter().find(|(_, pid)| pid.is_none()))?;
+	Some(
+		k.bangs
+			.iter()
+			.find(|b| b.vproc == *vproc)
+			.map_or(*vproc, |b| b.job),
+	)
 }
 
 /// The process vproc `vproc` decides is known by its pid now (its OS pid
@@ -1442,10 +1637,13 @@ pub fn job_count(vp: &Vproc) -> usize {
 /// under `checkrunningjobs`) and `checkjobs` set, warn `you have suspended
 /// jobs.` and stay; the next command clears the warning, so an `exit`
 /// right after it leaves. bash: `There are stopped jobs.` (running ones
-/// under `shopt -s checkjobs`). `true`: the shell must not exit now.
-pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
+/// under `shopt -s checkjobs`). `Some`: the shell must not exit now. bash's
+/// message is written here; zsh's is returned for the caller to report as
+/// the error it is (`checkjobs` calls `zerr`,
+/// [`super::builtins::zsh_args::zerr`]).
+pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<&'static str> {
 	if vp.parent.is_some() || !k.jobctl.interactive || k.jobctl.stopmsg > 0 || !jobbing(k, cx) {
-		return false;
+		return None;
 	}
 	notices_before_prompt(k, cx, vp);
 	let zsh = vp.mode.dialect() == Dialect::Zsh;
@@ -1458,7 +1656,7 @@ pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> boo
 		(true, state::option(&mut k.root, cx.store, vp, OptId::Checkjobs).unwrap_or(false))
 	};
 	if !check {
-		return false;
+		return None;
 	}
 	let found = vp.jobs.iter().find(|j| {
 		j.own()
@@ -1468,18 +1666,19 @@ pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> boo
 				JobState::Done(_) => false,
 			}
 	});
-	let Some(stopped) = found.map(|j| matches!(j.state, JobState::Stopped(_))) else {
-		return false;
+	let stopped = found.map(|j| matches!(j.state, JobState::Stopped(_)))?;
+	let msg = match (zsh, stopped) {
+		(true, true) => "you have suspended jobs.",
+		(true, false) => "you have running jobs.",
+		(false, true) => "There are stopped jobs.",
+		(false, false) => "There are running jobs.",
 	};
-	let msg: &[u8] = match (zsh, stopped) {
-		(true, true) => b"zsh: you have suspended jobs.\n",
-		(true, false) => b"zsh: you have running jobs.\n",
-		(false, true) => b"There are stopped jobs.\n",
-		(false, false) => b"There are running jobs.\n",
-	};
-	vp.out.push_back(PendingWrite::new(2, BString::from(msg)));
+	if !zsh {
+		vp.out
+			.push_back(PendingWrite::new(2, BString::from(format!("{msg}\n"))));
+	}
 	k.jobctl.stopmsg = 2;
-	true
+	Some(msg)
 }
 
 /// zsh `bin_suspend` in a shell doing job control: stop ignoring the
@@ -1687,8 +1886,7 @@ impl Shell {
 						if sig == Signal::Tstp && zsh {
 							line.push(b'\n');
 						}
-						let pid = long_list(&mut self.k, cx, &self.procs[owner]);
-						let how = JobLine { thisfmt: true, pid, ..JobLine::default() };
+						let how = notice_how(&mut self.k, cx, &self.procs[owner], true);
 						let ovp = &self.procs[owner];
 						if let Some(text) = notice_line(&mut self.k, cx, ovp, number, how, platform) {
 							line.extend_from_slice(&text);
@@ -1845,18 +2043,26 @@ impl Shell {
 		};
 		let zsh = self.procs[i].mode.dialect() == Dialect::Zsh;
 		let hup = zsh
+			&& !self.k.jobctl.replaced
 			&& state::zsh_option(&mut self.k.root, cx.store, &self.procs[i], ZshOpt::Hup)
 				.unwrap_or(false)
 			&& jobbing(&mut self.k, cx);
 		if hup {
-			let targets: Vec<u32> = self.procs[i]
+			// zsh `killrunjobs`: each running job's group gets `SIGHUP`. A job
+			// of in-engine processes alone (no group) ends with the shell, as
+			// zsh's forked job ends of the signal: it counts too.
+			let targets: Vec<Option<u32>> = self.procs[i]
 				.jobs
 				.iter()
 				.filter(|j| j.own() && !j.nohup && j.state == JobState::Running)
-				.filter_map(|j| group(&self.k, j.vpid))
+				.map(|j| group(&self.k, j.vpid))
 				.collect();
 			let mut killed = 0;
 			for pgid in targets {
+				let Some(pgid) = pgid else {
+					killed += 1;
+					continue;
+				};
 				if let Ok(pgid) = i32::try_from(pgid)
 					&& pgid != pgrp.mine
 					&& cx.host.signal_process(-pgid, Some(Signal::Hup)).is_ok()
@@ -1865,9 +2071,24 @@ impl Shell {
 				}
 			}
 			if killed > 0 {
+				// zsh `zwarn`: `zsh: ` for commands read from standard input,
+				// else the script's name and the line it left at.
+				let shinstdin =
+					state::zsh_option(&mut self.k.root, cx.store, &self.procs[i], ZshOpt::Shinstdin)
+						.unwrap_or(false);
+				let mut line = b"zsh".to_vec();
+				if !shinstdin {
+					let (script, lineno) = &self.k.jobctl.site;
+					if let Some(script) = script {
+						line.clone_from(script);
+					}
+					if *lineno > 0 {
+						line.extend_from_slice(format!(":{lineno}").as_bytes());
+					}
+				}
+				line.extend_from_slice(format!(": warning: {killed} jobs SIGHUPed\n").as_bytes());
 				// The shell is leaving: written and settled on this thread.
-				let line = format!("zsh: warning: {killed} jobs SIGHUPed\n");
-				write_waiting(&self.procs[i].fds.handle(2), line.as_bytes());
+				write_waiting(&self.procs[i].fds.handle(2), &line);
 			}
 		}
 		if pgrp.orig != pgrp.mine
@@ -2218,6 +2439,79 @@ mod tests {
 		let _ = step_until_done(&mut shell, &mut host, &mut store);
 		let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
 		assert!(continued(&host, JOB), "the job was not continued; stderr {stderr:?}");
+	}
+
+	/// A zsh shell doing job control on a pty (as [`shell_with_a_terminal`];
+	/// `MONITOR` on, the process group taken) whose job `%1` is stopped:
+	/// the processes `procs`, each stopped, for more than one.
+	fn zsh_with_a_stopped_job(
+		procs: &[&str],
+	) -> (crate::bash::Shell, crate::testkit::FakeHost, MemStore, std::fs::File) {
+		let mut host = crate::testkit::FakeHost::new();
+		let mut store = MemStore::new();
+		let engine = Engine::new(EngineConfig::default());
+		let init = crate::bash::ShellInit {
+			mode: crate::bash::ids::ModeId::Zsh,
+			argv0: BString::from("zsh"),
+			..crate::testkit::fault::skeleton_init(&[])
+		};
+		let mut shell =
+			crate::bash::Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init)
+				.unwrap();
+		let vp = &mut shell.procs[0];
+		let cwd = vp.cwd.clone();
+		let number = vp
+			.jobs
+			.add(JOB, Vpid(99), BString::from(procs.join(" | ")), true, cwd);
+		let job = vp.jobs.get_mut(number).unwrap();
+		job.state = JobState::Stopped(Signal::Tstp);
+		if procs.len() > 1 {
+			let list = procs
+				.iter()
+				.zip(99..)
+				.map(|(text, v)| crate::bash::store::JobProc {
+					vpid:   Vpid(v),
+					os_pid: None,
+					text:   BString::from(*text),
+					state:  ProcState::Stopped(Signal::Tstp),
+				})
+				.collect();
+			job.procs = Some(Box::new(JobProcs { list, pipefail: false }));
+		}
+		vp.jobs.set_current(number);
+		let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+		let tty = crate::sys::StdFile::new(std::fs::File::from(slave));
+		shell.k.jobctl.shtty = Some(FdRef::open(Box::new(tty), FdOrigin::Host));
+		shell.k.jobctl.root = Some(shell.procs[0].vpid);
+		let pid = i32::try_from(std::process::id()).unwrap();
+		shell.k.jobctl.pgrp = Some(Pgrp { mine: pid, orig: pid });
+		shell.k.root.set_option(&mut store, OptId::Monitor, true);
+		let master = std::fs::File::from(master);
+		crate::sys::set_nonblocking(master.as_fd()).expect("making the pty master nonblocking");
+		(shell, host, store, master)
+	}
+
+	/// zsh `bg` of a stopped job of two processes: `makerunning` runs its
+	/// stopped processes again, so its line shows them `continued`, on one
+	/// line while they fit in `$COLUMNS` and on a line each past it
+	/// (`printjob(…, -1, 3)`, zsh 5.9 with `/bin/sleep .60 | /bin/sleep
+	/// .55`: `[1]  + continued  /bin/sleep .60 | /bin/sleep .55`). Control:
+	/// a job of one process.
+	#[test]
+	fn zsh_bg_shows_a_pipelines_stopped_processes_continued() {
+		for (columns, procs, want) in [
+			(80, &["a", "b"][..], "[1]  + continued  a | b\r\n"),
+			(12, &["a", "b"][..], "[1]  + continued  a | \r\n       continued  b\r\n"),
+			(80, &["sleep 100"][..], "[1]  + continued  sleep 100\r\n"),
+		] {
+			let (mut shell, mut host, mut store, mut master) = zsh_with_a_stopped_job(procs);
+			let src = format!("COLUMNS={columns}; bg %1");
+			shell.submit(crate::bash::Script::command(src.into_bytes()));
+			let status = step_until_done(&mut shell, &mut host, &mut store);
+			let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+			assert_eq!(status, 0, "COLUMNS={columns} {procs:?}: stderr {stderr:?}");
+			assert_eq!(read_terminal(&mut master, want.len()), want, "COLUMNS={columns} {procs:?}");
+		}
 	}
 
 	/// A compound command whose redirection fails (`{ :; } 2>err >/no/f`)

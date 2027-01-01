@@ -76,7 +76,7 @@
 //! stage forked from it), nor from a posix shell's fork of a substitution
 //! ([`Comsub`]). zsh prints nothing in any of these cases.
 
-use bstr::BString;
+use bstr::{BString, ByteSlice as _};
 use strum::IntoEnumIterator as _;
 
 use super::{
@@ -93,6 +93,7 @@ use crate::bash::{
 	Platform,
 	diag::Diag,
 	event::NodeKind,
+	fd::FdFlags,
 	ids::{Dialect, Vpid},
 	ir::{Op, Opcode, RedirTargetIr, SpawnIr, SpawnKind, Unit},
 	signal::Signal,
@@ -1110,6 +1111,45 @@ pub(super) fn in_place(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool 
 		&& misc_is(cx, vp, MiscKey::RunOrigin, b"c")
 		&& !misc_is(cx, vp, MiscKey::Interactive, b"1")
 		&& (vp.in_place() || !nested::in_subshell(cx.store, vp))
+}
+
+/// Whether zsh runs the command of `op`, an external the root's process
+/// starts, in place of itself as [`in_place`] says, in an interactive shell
+/// too (zsh's `execcmd_exec` asks only `last1`, the traps and the files to
+/// delete): the shell's process is the program from then on.
+pub(super) fn zsh_replaced(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	op: Op,
+	argv: &[BString],
+) -> bool {
+	vp.mode.dialect() == Dialect::Zsh
+		&& (vp.parent.is_none() || vp.in_place())
+		&& !vp.frames.iter().any(|f| f.kind == FrameKind::Stage)
+		&& no_fork(k, cx, vp, op)
+		&& misc_is(cx, vp, MiscKey::RunOrigin, b"c")
+		&& (vp.in_place() || !nested::in_subshell(cx.store, vp))
+		&& !zsh_keeps_files(vp, argv)
+}
+
+/// zsh forks the last command after all while files of `=(…)` wait to be
+/// deleted (`havefiles`: from its arguments or a caller's) or the shell
+/// holds a `zsystem flock` lock (`fdtable_flocks`). A `<=(…)` redirection,
+/// which this shell expands before the fork is decided and zsh after it,
+/// does not count.
+fn zsh_keeps_files(vp: &Vproc, argv: &[BString]) -> bool {
+	let here = u32::try_from(vp.frames.len()).unwrap_or(u32::MAX);
+	let files = vp.zsh.as_ref().is_some_and(|z| {
+		z.tempfiles
+			.iter()
+			.any(|(depth, path)| *depth < here || argv.iter().any(|a| a.contains_str(path)))
+	});
+	files
+		|| vp
+			.fds
+			.iter()
+			.any(|(_, h)| h.is_open() && h.flags().contains(FdFlags::FLOCK))
 }
 
 /// Whether the misc record `key` of `vp` is `value`.

@@ -217,6 +217,17 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		if (cfg!(not(feature = "no-safepoint-check")) && k.ctl.word() != 0) || n >= slice {
 			return;
 		}
+		// zsh `spawnjob` prints a background job's `[n] pid…` line right
+		// after the fork: the interactive shell runs nothing more before it
+		// ([`super::jobctl::announce_wait`]).
+		if vp.parent.is_none()
+			&& vp.mode.dialect() == Dialect::Zsh
+			&& vp.frames.last().is_some_and(|f| f.scratch.is_none())
+			&& let Some(job) = super::jobctl::announce_wait(k)
+		{
+			let at = k.ctl.wakes();
+			return park(k, cx, vp, WaitKey::Proc(job), at);
+		}
 		n += 1;
 		*ops += 1;
 		let at = k.ctl.wakes();
@@ -270,6 +281,10 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 			let ran = vp.frames[fi].debug_pc == Some(vp.frames[fi].pc);
 			if !ran && zsh_debug_trap(k, vp, cx, unit, op) {
 				continue;
+			}
+			// The pipelines of the frame's last list have ended.
+			if op.b == Op::LIST_START {
+				super::zsh::jobslots::list_start(vp);
 			}
 			unblock(k, cx, vp);
 			let frame = top_frame(vp);
@@ -1266,6 +1281,13 @@ fn run_boundary(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
 		}
 	}
 	let from_stdin = matches!(run.chain.links[0].origin, Origin::Stdin);
+	if vp.parent.is_none() && vp.mode.dialect() == Dialect::Zsh {
+		let file = match &run.chain.links[0].origin {
+			Origin::File(path) => Some(path),
+			_ => None,
+		};
+		super::jobctl::run_started(k, file, &run.src);
+	}
 	let mut kind = FrameKind::script(&run.src, Pos::START, ScriptKind::Run);
 	if let FrameKind::Script { stdin, .. } = &mut kind {
 		*stdin = from_stdin;
@@ -2583,6 +2605,7 @@ fn zsh_pop(
 	top: Option<usize>,
 	keep: usize,
 ) {
+	super::zsh::jobslots::frames_gone(vp, keep);
 	if matches!(f.kind, FrameKind::Function { zsh: true, .. })
 		&& let Some(top) = top
 	{
@@ -2646,7 +2669,10 @@ fn pass_reply(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
 }
 
 /// Abandon an op's scratch: pop the temporary scope of a builtin and
-/// restore the fds its redirections replaced.
+/// restore the fds its redirections replaced. The job zsh made of a
+/// pipeline whose last stage the shell ran leaves the table with it
+/// ([`super::zsh::jobslots::pipeline_ended`]), whether the pipeline ended or
+/// the shell left it.
 pub fn drop_scratch(
 	root: &mut Root,
 	store: &mut dyn StateStore,
@@ -2660,6 +2686,12 @@ pub fn drop_scratch(
 		for s in io.saved.drain(..).rev() {
 			vp.fds.set(s.fd, s.prev);
 		}
+	}
+	if sc.inline().is_some()
+		&& vp.mode.dialect() == Dialect::Zsh
+		&& let Some(&(first, _)) = sc.children.first()
+	{
+		super::zsh::jobslots::pipeline_ended(vp, first);
 	}
 	// Keep it cleared for a next op: a function call's op holds its own
 	// while the body runs, so one spare per level saves a scratch (and
@@ -4018,6 +4050,11 @@ pub fn start_zsh_sub(
 	k.bang_kin_add(vp.vpid, child.vpid);
 	zsh_subshell_traps(k, cx, &mut child, false);
 	child.jobs = inherited_jobs(vp, vp.jobs.subshell);
+	// zsh `clearjobtab`: the child lists the shell's jobs only under
+	// `MONITOR`, as any fork ([`Vproc::child`]).
+	if !state::option(&mut k.root, cx.store, vp, OptId::Monitor).unwrap_or(false) {
+		child.jobs.list.retain(|_| false);
+	}
 	child.outer_loops = fork_loops(vp, true);
 	sub_runs_no_debug_trap(vp, &mut child);
 	// Its externals stay in the shell's process group (zsh
@@ -4400,6 +4437,7 @@ const fn keeps_clock(code: Opcode) -> bool {
 			| Opcode::LoopBack
 			| Opcode::LoopExit
 			| Opcode::End
+			| Opcode::PipeStatus
 	)
 }
 
@@ -4452,8 +4490,18 @@ fn control_flow(
 			top_frame(vp).enters.pop();
 			Some(Flow::Next)
 		},
+		Opcode::PipeStatus => Some(pipe_status(vp)),
 		_ => None,
 	}
+}
+
+/// `PipeStatus`: zsh `waitjobs` of a complex sublist's job that had no
+/// process: `$pipestatus` is `$?` alone.
+fn pipe_status(vp: &mut Vproc) -> Flow {
+	let status = vp.status;
+	vp.pipestatus.clear();
+	vp.pipestatus.push(status);
+	Flow::Next
 }
 
 /// `LoopEnter`: a `while`/`until` loop's record.
@@ -4659,6 +4707,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			vp.status = op.a as i32;
 			Flow::Next
 		},
+		Opcode::PipeStatus => pipe_status(vp),
 		Opcode::Enter => {
 			let on = k.mask.any_op(op.ev);
 			// The clock only with events on: the `CmdStart` stamp (shared
@@ -4848,8 +4897,17 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 					vp.status = i32::from(!negated);
 					// Only a `( … )` fork supplies a pipeline status here.
 					if fork {
+						let status = vp.status;
 						vp.pipestatus.clear();
-						vp.pipestatus.push(vp.status);
+						vp.pipestatus.push(status);
+					}
+					// zsh makes them in the `( … )`'s fork, which ended with
+					// the failure's status: its job's process.
+					if subshell && !forked && unit.mode.dialect() == Dialect::Zsh {
+						let status = vp.status;
+						vp.pipestatus.clear();
+						vp.pipestatus.push(status);
+						super::zsh::jobslots::program_ended(k, cx.store, vp, status);
 					}
 					Flow::Jump(op.b)
 				},
@@ -5157,6 +5215,7 @@ fn time_mark(host: &dyn crate::bash::host::Host) -> super::proc::TimeMark {
 		user:        cpu.user_ns.saturating_add(cpu.child_user_ns),
 		sys:         cpu.sys_ns.saturating_add(cpu.child_sys_ns),
 		reset_traps: false,
+		forked:      false,
 	}
 }
 
@@ -5177,8 +5236,8 @@ fn time_end(
 	let pc = vp.frames.last().map_or(0, |f| f.pc as usize);
 	let null = time_null(unit, pc, op.node);
 	if vp.mode.dialect() == Dialect::Zsh {
-		let desc = (!null).then(|| node_text(unit, op.node));
-		zsh_time_end(k, vp, cx, desc.as_deref().map(Vec::as_slice), start, end);
+		let procs = (!null).then(|| zsh_timed_procs(k, cx, vp, unit, pc, op.node, start.forked));
+		zsh_time_end(k, vp, cx, procs, start, end);
 		return;
 	}
 	let posix = null && state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
@@ -5897,19 +5956,24 @@ pub(super) fn top_level_jump(cx: &mut Cx<'_>, vp: &Vproc, cleanup: bool) -> Jump
 	}
 }
 
-/// zsh's `time` report (`dumptime`, `shelltime`): the times of the
-/// pipeline written `src` in `$TIMEFMT` (zsh's default when unset) on
-/// stderr, `%J` being its text after `time`; `time` alone (`None`)
-/// reports the shell's own times since it started (`shell`) and its
-/// children's (`children`).
+/// zsh's `time` report (`dumptime`, `shelltime`) on stderr in `$TIMEFMT`
+/// (zsh's default when unset): a line for each process of the timed job
+/// (`procs`, [`zsh_timed_procs`]), `%J` being its text, and none for a job
+/// with no process (a builtin, `{ … }`, a function). Each line has the
+/// times of the whole job: the host reports no times of one process. `time`
+/// alone (`None`) reports the shell's own times since it started (`shell`)
+/// and its children's (`children`).
 fn zsh_time_end(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
-	src: Option<&[u8]>,
+	procs: Option<Vec<BString>>,
 	start: super::proc::TimeMark,
 	end: super::proc::TimeMark,
 ) {
+	if procs.as_ref().is_some_and(Vec::is_empty) {
+		return;
+	}
 	let format = match state::lookup(&k.root, cx.store, vp, b"TIMEFMT") {
 		Ok(Some(v)) => BString::from(v.as_scalar().unwrap_or_default()),
 		Ok(None) => BString::from(ZSH_TIMEFMT),
@@ -5918,14 +5982,16 @@ fn zsh_time_end(
 			return;
 		},
 	};
-	let text = if let Some(src) = src {
-		let desc = src.strip_prefix(b"time").unwrap_or(src).trim_ascii_start();
+	let text: Vec<u8> = if let Some(procs) = procs {
 		let times = [
 			end.real.saturating_sub(start.real),
 			end.user.saturating_sub(start.user),
 			end.sys.saturating_sub(start.sys),
 		];
-		zsh_time_report(&format, desc, times)
+		procs
+			.iter()
+			.flat_map(|desc| zsh_time_report(&format, desc, times))
+			.collect()
 	} else {
 		let cpu = cx.host.cpu_times().unwrap_or_default();
 		let real = end.real.saturating_sub(k.start_of(vp));
@@ -5935,6 +6001,164 @@ fn zsh_time_end(
 		text
 	};
 	vp.out.push_back(PendingWrite::new(2, text.into()));
+}
+
+/// The processes of the job zsh's `time` timed, whose `TimeEnd` for
+/// pipeline `node` is at `pc`, each named as zsh names it (`getjobtext`,
+/// with the `2>&1` of a `|&`), in order: each stage of a pipeline the shell
+/// forks, then the command or last stage the shell runs itself where zsh
+/// forks for it: a `( … )`, or a simple command that ran an external or one
+/// not found (`forked`, [`zsh_time_fork`]). That last process has no text
+/// inside a function, a fork of one too (`execcmd_exec` takes it only
+/// without `sfcontext`). A builtin, a function or another compound command
+/// the shell runs is no process: the forks inside it are jobs of their own.
+fn zsh_timed_procs(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	unit: &Unit,
+	pc: usize,
+	node: u32,
+	forked: bool,
+) -> Vec<BString> {
+	let Some(first) = unit.ops[..pc.min(unit.ops.len())]
+		.iter()
+		.rposition(|o| o.code == Opcode::TimeStart && o.node == node)
+		.and_then(|t| u32::try_from(t + 1).ok())
+	else {
+		return Vec::new();
+	};
+	let forks = |entry: u32| forked || subshell_at(unit, stage_command(unit, entry));
+	let spawn = unit
+		.ops
+		.get(first as usize)
+		.filter(|o| o.code == Opcode::Spawn)
+		.and_then(|o| unit.spawns.get(o.a as usize))
+		.filter(|s| s.kind == SpawnKind::Pipeline);
+	let blank = super::callstack::in_function(vp);
+	let Some(info) = spawn else {
+		if !forks(first) {
+			return Vec::new();
+		}
+		if blank {
+			return vec![BString::default()];
+		}
+		let at = stage_command(unit, first);
+		let node = unit.ops.get(at as usize).map_or(node, |o| o.node);
+		return vec![job_text(k, cx, vp, unit, node)];
+	};
+	let n = info.stages.len();
+	let here = last_stage_here(k, cx, vp, unit);
+	(0..n)
+		.filter(|&i| i + 1 < n || !here || forks(info.stages[i].entry))
+		.map(|i| {
+			if here && blank && i + 1 == n {
+				BString::default()
+			} else {
+				super::killed::stage_command(k, cx, vp, unit, info, i)
+			}
+		})
+		.collect()
+}
+
+/// Whether the command at `at` is a `( … )`: its `Enter`, then its `Spawn`.
+fn subshell_at(unit: &Unit, at: u32) -> bool {
+	let op = |at: u32| unit.ops.get(at as usize);
+	op(at).is_some_and(|o| o.code == Opcode::Enter)
+		&& op(at + 1).is_some_and(|o| {
+			o.code == Opcode::Spawn
+				&& unit
+					.spawns
+					.get(o.a as usize)
+					.is_some_and(|s| s.kind == SpawnKind::Subshell)
+		})
+}
+
+/// Whether frame `at` of `frames` runs the last stage of the pipeline
+/// whose `Spawn` the frame below is at, on the stage's own command: its
+/// simple command, or with `subshell` the `Spawn` of the `( … )` it is.
+/// zsh adds the process it forks for that command to the pipeline's job
+/// (`execcmd`'s `addproc` with `thisjob` the pipeline's).
+pub(super) fn own_last_stage(frames: &[Frame], at: usize, subshell: bool) -> bool {
+	let (Some(top), Some(below)) = (frames.get(at), at.checked_sub(1).and_then(|b| frames.get(b)))
+	else {
+		return false;
+	};
+	let Some(unit) = top.unit.as_ref() else {
+		return false;
+	};
+	top.kind == FrameKind::Stage
+		&& below.unit.as_ref().is_some_and(|u| Arc::ptr_eq(u, unit))
+		&& unit
+			.ops
+			.get(below.pc as usize)
+			.filter(|o| o.code == Opcode::Spawn)
+			.and_then(|o| unit.spawns.get(o.a as usize))
+			.is_some_and(|s| {
+				s.kind == SpawnKind::Pipeline
+					&& s.stages.last().is_some_and(|st| {
+						let command = stage_command(unit, st.entry);
+						if subshell {
+							subshell_at(unit, command) && top.pc == command + 1
+						} else {
+							top.pc == command
+						}
+					})
+			})
+}
+
+/// zsh forks for the simple command on top of `vp`, which runs an external
+/// or a command not found: where that is the command a `time` times, or
+/// the last stage of the pipeline it times, which the shell runs itself in
+/// a stage frame ([`last_stage_here`]) over the pipeline's `Spawn`, its
+/// process is the timed job's ([`zsh_timed_procs`]).
+pub(super) fn zsh_time_fork(vp: &mut Vproc) {
+	let n = vp.frames.len();
+	let Some(top) = vp.frames.last() else {
+		return;
+	};
+	let Some(unit) = top.unit.clone() else {
+		return;
+	};
+	let pc = top.pc;
+	let op = |at: usize| unit.ops.get(at);
+	let lone = !top.times.is_empty()
+		&& unit.ops[..(pc as usize).min(unit.ops.len())]
+			.iter()
+			.enumerate()
+			.any(|(t, o)| {
+				o.code == Opcode::TimeStart
+					&& u32::try_from(t + 1).is_ok_and(|first| stage_command(&unit, first) == pc)
+			});
+	let owner = if lone {
+		Some(n - 1)
+	} else if top.kind == FrameKind::Stage {
+		n.checked_sub(2).filter(|&below| {
+			let f = &vp.frames[below];
+			let at = f.pc as usize;
+			!f.times.is_empty()
+				&& f.unit.as_ref().is_some_and(|u| Arc::ptr_eq(u, &unit))
+				&& at
+					.checked_sub(1)
+					.and_then(op)
+					.is_some_and(|o| o.code == Opcode::TimeStart)
+				&& op(at)
+					.filter(|o| o.code == Opcode::Spawn)
+					.and_then(|o| unit.spawns.get(o.a as usize))
+					.is_some_and(|s| {
+						s.kind == SpawnKind::Pipeline
+							&& s
+								.stages
+								.last()
+								.is_some_and(|st| stage_command(&unit, st.entry) == pc)
+					})
+		})
+	} else {
+		None
+	};
+	if let Some(mark) = owner.and_then(|i| vp.frames[i].times.last_mut()) {
+		mark.forked = true;
+	}
 }
 
 /// zsh's default `TIMEFMT` (`DEFAULT_TIMEFMT`).
@@ -6612,6 +6836,23 @@ fn stage_command(unit: &Unit, entry: u32) -> u32 {
 	}
 }
 
+/// Whether the pipeline stage at `entry` is assignments alone: its own
+/// command ([`stage_command`]) is an `Exec` of no word and no redirection,
+/// then the stage's end.
+fn assignments_stage(unit: &Unit, entry: u32) -> bool {
+	let at = stage_command(unit, entry) as usize;
+	unit
+		.ops
+		.get(at + 1)
+		.is_some_and(|op| op.code == Opcode::SubExit)
+		&& unit.ops.get(at).is_some_and(|op| {
+			op.code == Opcode::Exec
+				&& unit.cmds.get(op.a as usize).is_some_and(|c| {
+					c.redirs.is_none() && unit.lists.get(c.words as usize).is_none_or(Vec::is_empty)
+				})
+		})
+}
+
 /// Whether pipeline spawn `si` is the whole body of a background job
 /// (with or without `!`, [`bash_job_keeps`]): bash runs it as an async
 /// pipeline and zsh forks it element by element, so the job's own fork
@@ -6877,9 +7118,11 @@ pub(super) fn job_pipeline(unit: &Unit, pc: u32) -> bool {
 /// fits, each gets one now, which its stage's vproc takes when the job's
 /// vproc starts the stages ([`Kernel::stage_vpids`]); otherwise the child's
 /// pipeline fork fails before it starts any stage, as the vpid check in
-/// [`spawn`] makes it, and each remains named by the job's vproc. None for a
-/// zsh job whose vproc runs the last stage itself (`last1`, outside sh
-/// emulation, as [`spawn`] decides `lastpipe`).
+/// [`spawn`] makes it, and each remains named by the job's vproc. A zsh
+/// job's vproc runs the last stage itself (`last1`, outside sh emulation,
+/// as [`spawn`] decides `lastpipe`): that process is the job's vproc, and
+/// only the stages before it get vpids (zsh's job has a process per stage,
+/// `addproc`).
 fn pipeline_job(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
@@ -6888,14 +7131,17 @@ fn pipeline_job(
 	entry: u32,
 	job: Vpid,
 ) -> Option<JobProcs> {
-	let s = job_stage_spawn(vp, unit, entry)?;
-	let reserve = u32::try_from(s.stages.len()).is_ok_and(|n| k.vpids_left() >= n);
+	let s = job_stage_spawn(unit, entry)?;
+	let n = s.stages.len();
+	let here = unit.mode.dialect() == Dialect::Zsh && vp.mode != ModeId::ZshSh;
+	let forked = n - usize::from(here);
+	let reserve = u32::try_from(forked).is_ok_and(|n| k.vpids_left() >= n);
 	let vpids: Vec<Vpid> = if reserve {
-		(0..s.stages.len()).map(|_| k.vpid(cx.store)).collect()
+		(0..forked).map(|_| k.vpid(cx.store)).collect()
 	} else {
 		Vec::new()
 	};
-	let list = (0..s.stages.len())
+	let list = (0..n)
 		.map(|i| {
 			let vpid = vpids.get(i).copied().unwrap_or(job);
 			JobProc::started(vpid, super::killed::stage_command(k, cx, vp, unit, s, i))
@@ -6910,13 +7156,9 @@ fn pipeline_job(
 
 /// The pipeline that is the whole command of the background job whose
 /// command starts at `entry` ([`job_pipeline`]), whose stages
-/// [`pipeline_job`] makes the job's processes; none for a zsh job whose
-/// vproc runs the last stage itself (`last1`, outside sh emulation, as
-/// [`spawn`] decides `lastpipe`).
-fn job_stage_spawn<'u>(vp: &Vproc, unit: &'u Unit, entry: u32) -> Option<&'u ir::SpawnIr> {
-	if !job_pipeline(unit, entry)
-		|| (unit.mode.dialect() == Dialect::Zsh && vp.mode != ModeId::ZshSh)
-	{
+/// [`pipeline_job`] makes the job's processes.
+fn job_stage_spawn(unit: &Unit, entry: u32) -> Option<&ir::SpawnIr> {
+	if !job_pipeline(unit, entry) {
 		return None;
 	}
 	unit.spawns.get(unit.ops.get(entry as usize)?.a as usize)
@@ -6931,24 +7173,19 @@ fn has_stage_vpids(k: &Kernel, vp: &Vproc, unit: &Unit) -> bool {
 		&& k.stage_vpids.iter().any(|(job, _)| *job == vp.vpid)
 }
 
-/// The job bash makes of the forked stages `children` of the pipeline
-/// `info` of `unit` that the shell waits for
-/// ([`super::killed::foreground_job`]): its processes, each named by its vproc
-/// with its command, the job's text theirs joined as bash prints them
-/// (`print_pipeline`), its status taken under the `pipefail` on now
-/// (`J_PIPEFAIL`). A `lastpipe` pipeline's job has the stages before the one
-/// the shell runs.
-fn pipeline_foreground_job(
+/// The processes of the forked stages `children` of the pipeline `info` of
+/// `unit`, each named by its vproc with its command, and their commands
+/// joined as bash and zsh print them (`print_pipeline`, zsh `printjob`),
+/// with the `pipefail` on now (`J_PIPEFAIL`). `None` without children.
+fn pipeline_procs(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &mut Vproc,
 	unit: &Unit,
 	info: &ir::SpawnIr,
 	children: &[Vpid],
-) {
-	let Some(&first) = children.first() else {
-		return;
-	};
+) -> Option<(Vpid, BString, JobProcs)> {
+	let &first = children.first()?;
 	let list: Vec<JobProc> = children
 		.iter()
 		.enumerate()
@@ -6962,8 +7199,62 @@ fn pipeline_foreground_job(
 			.join(&b" | "[..]),
 	);
 	let pipefail = state::option(&mut k.root, cx.store, vp, OptId::Pipefail).unwrap_or(false);
+	Some((first, text, JobProcs { list, pipefail }))
+}
+
+/// The job bash makes of the forked stages `children` of the pipeline
+/// `info` of `unit` that the shell waits for
+/// ([`super::killed::foreground_job`], [`pipeline_procs`]). A `lastpipe`
+/// pipeline's job has the stages before the one the shell runs.
+fn pipeline_foreground_job(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	unit: &Unit,
+	info: &ir::SpawnIr,
+	children: &[Vpid],
+) {
+	let Some((first, text, procs)) = pipeline_procs(k, cx, vp, unit, info, children) else {
+		return;
+	};
 	let id = k.job_id(cx.store);
-	super::killed::foreground_job(vp, id, first, text, Some(JobProcs { list, pipefail }));
+	super::killed::foreground_job(vp, id, first, text, Some(procs));
+}
+
+/// The job zsh makes of the forked stages `children` of the pipeline
+/// `info` of `unit` whose last stage the shell runs itself, in the slot
+/// the pipeline holds ([`super::zsh::jobslots::add_pipeline`]).
+fn zsh_pipeline_job(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	unit: &Unit,
+	info: &ir::SpawnIr,
+	children: &[Vpid],
+) {
+	let Some(number) = super::zsh::jobslots::pipeline_number(k, cx.store, vp) else {
+		return;
+	};
+	let Some((_, text, procs)) = pipeline_procs(k, cx, vp, unit, info, children) else {
+		return;
+	};
+	let id = k.job_id(cx.store);
+	super::zsh::jobslots::add_pipeline(k, cx.store, vp, number, id, text, procs);
+}
+
+/// zsh `zwaitjob`'s `pipecleanfilelist`: a wait for the job of a running
+/// pipeline's forked stages (one of `waited`) closes the pipe read ends the
+/// shell holds for it ([`super::proc::PipelineWait::held`]).
+pub fn release_pipe_ends(vp: &mut Vproc, waited: &[Vpid]) {
+	for frame in &mut vp.frames {
+		if let Some(sc) = frame.scratch.as_deref_mut()
+			&& let Some(p) = sc.pipeline.as_deref_mut()
+			&& !p.held.is_empty()
+			&& sc.children.iter().any(|(v, _)| waited.contains(v))
+		{
+			p.held.clear();
+		}
+	}
 }
 
 /// Whether the `( … )` that `info` spawns at `pc` is the whole body of a
@@ -7079,10 +7370,14 @@ fn stage_node(unit: &Unit, info: &ir::SpawnIr, i: usize) -> Option<u32> {
 /// `Spawn`: start children; wait for subshells and pipelines.
 fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: Op) -> Flow {
 	let info = &unit.spawns[op.a as usize];
+	// zsh: a pipeline whose forked stages `disown` or `wait` took out
+	// ([`super::zsh::jobslots::pipeline_disowned`]) has no children left,
+	// but its last stage runs or ran here.
+	let zsh = vp.mode.dialect() == Dialect::Zsh;
 	let started = top_frame(vp)
 		.scratch
 		.as_ref()
-		.is_some_and(|s| !s.children.is_empty());
+		.is_some_and(|s| !s.children.is_empty() || (zsh && s.inline().is_some()));
 	if !started {
 		// A job that forks (a subshell, pipeline, job or coprocess of its
 		// own) before it decides its pid takes the signals `kill` held for
@@ -7317,7 +7612,15 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					if op.flags & Op::DISOWN == 0 {
 						let cwd = vp.cwd.clone();
 						let procs = pipeline_job(k, cx, vp, unit, info.stages[0].entry, vpid);
-						let number = vp.jobs.add(job, vpid, text, control, cwd);
+						// zsh: the lowest free slot (`initjob`, `spawnjob`).
+						let number = if vp.mode.dialect() == Dialect::Zsh {
+							let (number, fork) =
+								super::zsh::jobslots::add_job(k, cx.store, vp, job, vpid, text, control);
+							child.zsh_state().job_fork = Some(fork);
+							number
+						} else {
+							vp.jobs.add(job, vpid, text, control, cwd)
+						};
 						if let (Some(procs), Some(entry)) = (procs, vp.jobs.get_mut(number)) {
 							entry.procs = Some(Box::new(procs));
 						}
@@ -7328,6 +7631,9 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						if vp.parent.is_none() {
 							super::jobctl::started(k, cx, vpid, number);
 						}
+					} else if vp.mode.dialect() == Dialect::Zsh {
+						let fork = super::zsh::jobslots::disowned_fork(k, cx.store, vp);
+						child.zsh_state().job_fork = Some(fork);
 					}
 					k.spawned.push(Box::new(child));
 					k.emit_op(cx, vp, op.node, EventData::Background { job, pid: vpid });
@@ -7382,6 +7688,11 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 				// An async pipeline's elements sit at the job's level.
 				let async_elements = async_pipeline(unit, op.a as usize);
 				let zsh = unit.mode.dialect() == Dialect::Zsh;
+				// zsh holds each pipe's read end until its last stage ran
+				// ([`super::proc::PipelineWait::held`]); an async job's it
+				// closes as the job starts (`spawnjob`).
+				let holds = zsh && lastpipe && !job_stages;
+				let mut held = Vec::new();
 				// `extdebug`: a stage whose DEBUG trap failed in the shell is not
 				// started, as bash forks no process for it: its input closes,
 				// the next stage reads end of input, and `PIPESTATUS` has no
@@ -7404,15 +7715,19 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						}
 						// bash freezes the job list, then makes the forked stages a
 						// job (`execute_pipeline`'s `freeze_jobs_list (1)` and
-						// `stop_pipeline`): it outlives the pipeline.
+						// `stop_pipeline`): it outlives the pipeline. zsh's job of
+						// them lasts while the pipeline runs.
 						if vp.mode.dialect() == Dialect::Bash {
 							pipeline_foreground_job(k, cx, vp, unit, info, &children);
+						} else {
+							zsh_pipeline_job(k, cx, vp, unit, info, &children);
 						}
 						k.emit_op(cx, vp, op.node, EventData::Pipeline { stages: &children });
 						let line_shift = top_frame(vp).line_shift;
 						let sc = scratch(vp);
 						sc.children = children.into_iter().map(|v| (v, None)).collect();
 						sc.pipeline().inline = Some(InlineStage::Running);
+						sc.pipeline().held = std::mem::take(&mut held);
 						let mut frame = Frame::new(Some(Arc::clone(unit)), stage.entry, FrameKind::Stage);
 						// As [`mark_debug_done`]: at its `Exec`, past the jumps
 						// over its words' substitution bodies.
@@ -7454,7 +7769,11 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						if stage.pipe_stderr {
 							fds.set(2, Some(w));
 						}
-						stdin = Some(FdRef::mem(r));
+						let r = FdRef::mem(r);
+						if holds {
+							held.push(r.clone());
+						}
+						stdin = Some(r);
 					}
 					if skip_stage {
 						// Dropping `fds` closes this stage's ends of its pipes.
@@ -7462,6 +7781,10 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					}
 					let vpid = reserved.get(i).copied();
 					let mut child = vp.child_as(k, cx.store, Arc::clone(unit), stage.entry, fds, vpid);
+					// zsh: the stage is one command of the shell's pipeline.
+					if let Some(fork) = child.zsh.as_deref_mut().and_then(|z| z.job_fork.as_mut()) {
+						fork.element = true;
+					}
 					child.exit_trap_due = stage.exit_trap;
 					zsh_subshell_traps(k, cx, &mut child, true);
 					// The shell ran a simple stage's DEBUG trap.
@@ -7486,14 +7809,16 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					// xargs kill`; [`super::proc::JobTable::stage_words`]). Only
 					// a substitution in its words or redirections, or the `jobs`
 					// builtin itself (also by a name its expansion gives), can
-					// read the list, so only such a stage gets a copy. zsh keeps
-					// it only for a `jobs` builtin.
+					// read the list, so only such a stage gets a copy. A zsh stage
+					// keeps what any fork keeps (`clearjobtab`: a copy only under
+					// `MONITOR`, [`Vproc::child`]).
 					let bash = vp.mode.dialect() == Dialect::Bash;
-					if !vp.jobs.is_empty()
-						&& (runs_jobs(unit, stage.entry) || bash && substituting_stage(unit, stage.entry))
+					if bash
+						&& !vp.jobs.is_empty()
+						&& (runs_jobs(unit, stage.entry) || substituting_stage(unit, stage.entry))
 					{
 						child.jobs = inherited_jobs(vp, true);
-						child.jobs.stage_words = bash;
+						child.jobs.stage_words = true;
 					}
 					k.bang_kin_add(vp.vpid, child.vpid);
 					children.push(child.vpid);
@@ -7534,13 +7859,28 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 	if sc.inline() == Some(InlineStage::Running) {
 		// Back from the last stage's frame.
 		sc.pipeline().inline = Some(InlineStage::Done(status));
+		// zsh: `zwaitjob` closes the pipe ends the shell held
+		// (`pipecleanfilelist`).
+		sc.pipeline().held.clear();
 		// bash appends the stage to the pipeline's job, named by the last
 		// command it ran ([`super::proc::JobTable::lastpipe_stage_ended`]).
-		if let Some(first) = sc.children.first().map(|&(v, _)| v) {
+		let first = sc.children.first().map(|&(v, _)| v);
+		if vp.mode.dialect() == Dialect::Bash
+			&& let Some(first) = first
+		{
 			let text = BString::from(vp.command_text());
 			let platform = k.engine.config().platform;
 			vp.jobs
 				.lastpipe_stage_ended(first, vp.vpid, text, status, platform);
+		}
+		// zsh: the last stage a background job's vproc ran is the job's last
+		// process ([`pipeline_job`]), which its table shows ended while the
+		// stages before it run ([`Kernel::last_stages`]).
+		if vp.mode.dialect() == Dialect::Zsh
+			&& vp.parent.is_some()
+			&& job_pipeline(unit, top_frame(vp).pc)
+		{
+			k.last_stages.push((vp.vpid, status));
 		}
 	}
 	let sc = scratch(vp);
@@ -7555,7 +7895,16 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 	let pipefail = state::option(&mut k.root, cx.store, vp, OptId::Pipefail).unwrap_or(false);
 	let sc = scratch(vp);
 	let mut statuses: Vec<i32> = sc.children.iter().map(|(_, s)| s.unwrap_or(0)).collect();
-	if let Some(InlineStage::Done(last)) = sc.inline() {
+	// zsh runs a last stage of assignments alone in the shell, but not as
+	// the job's process (no `STAT_CURSH`): the job's status and
+	// `$pipestatus` are its forked stages'.
+	if let Some(InlineStage::Done(last)) = sc.inline()
+		&& !(unit.mode.dialect() == Dialect::Zsh
+			&& info
+				.stages
+				.last()
+				.is_some_and(|s| assignments_stage(unit, s.entry)))
+	{
 		statuses.push(last);
 	}
 	// A signal ended the process whose end is the pipeline's status: its
@@ -7638,7 +7987,18 @@ pub(super) fn job_text(
 		let feat = feat | Features::ZSH;
 		return match crate::bash::syntax::parse_all(&src, feat) {
 			Ok(p) if p.commands.len() == 1 => {
-				BString::from(crate::bash::syntax::zsh::getjobtext(p.commands[0].list()))
+				let list = p.commands[0].list();
+				let text = BString::from(crate::bash::syntax::zsh::getjobtext(list));
+				// The `!` of a job's pipeline is a flag of its sublist, no part
+				// of zsh's text of it (but in `time ! …`, which `time` holds).
+				let bang = list.items().one().is_some_and(|item| {
+					let ao = item.and_or();
+					ao.rest().len() == 0 && ao.first().bang() && ao.first().time().is_none()
+				});
+				match text.strip_prefix(b"! ") {
+					Some(rest) if bang => BString::from(rest),
+					_ => text,
+				}
 			},
 			_ => src,
 		};
@@ -7923,9 +8283,8 @@ fn drop_finished_jobs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, child: &mut V
 	}
 }
 
-/// Whether the pipeline stage starting at `entry` may run the `jobs`
-/// builtin, which keeps the job list. zsh keeps it only for a stage whose
-/// text starts with the word `jobs`. bash decides on the stage's command
+/// Whether the bash pipeline stage starting at `entry` may run the `jobs`
+/// builtin, which keeps the job list. bash decides on the stage's command
 /// after its prefix assignments and redirections, and runs `command [-p |
 /// --]… jobs` as the `jobs` builtin itself (`execute_simple_command` drops
 /// the `command` word; measured: `2>/dev/null jobs | cat`, `x=1 jobs |
@@ -7935,18 +8294,6 @@ fn drop_finished_jobs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, child: &mut V
 /// gets the list and drops it as it runs another command, which is never
 /// on the fast path (`plain_statement` takes a literal name only).
 fn runs_jobs(unit: &Unit, entry: u32) -> bool {
-	if unit.mode.dialect() != Dialect::Bash {
-		let Some(op) = unit.ops.get(skip_blocks(unit, entry) as usize) else {
-			return false;
-		};
-		let text = node_text(unit, op.node);
-		let text: &[u8] = &text;
-		return text.strip_prefix(b"jobs").is_some_and(|rest| {
-			rest
-				.first()
-				.is_none_or(|c| matches!(c, b' ' | b'\t' | b'\n' | b';' | b'|'))
-		});
-	}
 	let Some(words) = stage_exec(unit, entry)
 		.and_then(|(op, _)| unit.cmds.get(op.a as usize))
 		.and_then(|cmd| unit.lists.get(cmd.words as usize))
@@ -8067,10 +8414,28 @@ fn start_coproc(
 	vp.fds.set(write, Some(FdRef::mem(in_w)));
 	vp.last_bg = LastBg::new(vpid);
 	let job = k.job_id(cx.store);
-	let text = job_text(k, cx, vp, unit, op.node);
+	let mut text = job_text(k, cx, vp, unit, op.node);
 	let control = job_control(k, cx, vp);
 	let cwd = vp.cwd.clone();
-	vp.jobs.add(job, vpid, text, control, cwd);
+	if vp.mode.dialect() == Dialect::Zsh {
+		// zsh's job is the pipeline after `coproc`, a flag of its sublist.
+		if let Some(rest) = text.strip_prefix(b"coproc ") {
+			text = BString::from(rest);
+		}
+		// `time coproc cmd`: `exectime`'s pipeline is the coprocess's job,
+		// which `time` marks timed: its report comes as it ends.
+		let timed = vp.frames.last().is_some_and(|f| timed_spawn(unit, f.pc));
+		let (_, fork) = super::zsh::jobslots::add_job(k, cx.store, vp, job, vpid, text, control);
+		if let Some(p) = k.spawned.iter_mut().rev().find(|p| p.vpid == vpid) {
+			p.zsh_state().job_fork = Some(fork);
+		}
+		if timed {
+			let mark = time_mark(&*cx.host);
+			vp.zsh_state().timed_jobs.push((vpid, mark));
+		}
+	} else {
+		vp.jobs.add(job, vpid, text, control, cwd);
+	}
 	k.emit_op(cx, vp, op.node, EventData::Background { job, pid: vpid });
 	let line = line_of(vp, op.node);
 	let fds = AssignValue::Array(vec![
@@ -8097,6 +8462,35 @@ fn start_coproc(
 		.coprocs
 		.push(Coproc { vpid, name, read, write });
 	vp.status = 0;
+}
+
+/// Whether the `Spawn` at `pc` is what a `time` times on its own: the
+/// op before it is the `time`'s `TimeStart`.
+pub(super) fn timed_spawn(unit: &Unit, pc: u32) -> bool {
+	pc.checked_sub(1)
+		.and_then(|at| unit.ops.get(at as usize))
+		.is_some_and(|o| o.code == Opcode::TimeStart)
+}
+
+/// zsh `printjob` of the job of vproc `vpid` that `time` timed as it
+/// started it ([`super::proc::VprocZsh::timed_jobs`]), which ended: its
+/// `time` report, `%J` being the job's text `text`.
+pub(super) fn zsh_timed_job_ended(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	vpid: Vpid,
+	text: BString,
+) {
+	let Some(z) = vp.zsh.as_deref_mut() else {
+		return;
+	};
+	let Some(i) = z.timed_jobs.iter().position(|&(v, _)| v == vpid) else {
+		return;
+	};
+	let (_, start) = z.timed_jobs.remove(i);
+	let end = time_mark(&*cx.host);
+	zsh_time_end(k, vp, cx, Some(vec![text]), start, end);
 }
 
 /// The coprocess `waited` (whose status `wait` just took): unset `NAME`
@@ -9320,6 +9714,13 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		f.loops.clear();
 		vp.status = status;
 	} else {
+		// zsh `execlist`: the error is still set when a `-c` string ends,
+		// so no EXIT trap runs, and it is cleared (exec.c 1597-1601).
+		if runs_c_in(cx.store, vp)
+			&& let Some(run) = vp.runs.front_mut()
+		{
+			run.exit_trap_started = true;
+		}
 		unwind(&mut k.root, cx.store, vp, 0);
 		exit_shell(k, vp, cx, status, Jump::Other);
 	}
