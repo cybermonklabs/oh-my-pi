@@ -464,7 +464,7 @@ fn read_login_file(
 	path: &Path,
 	limit: usize,
 ) -> Result<Vec<u8>, crate::held::TooLong> {
-	let mut bytes = match fs.metadata(path) {
+	let bytes = match fs.metadata(path) {
 		Ok(metadata) if metadata.is_file() => match crate::held::read_file(fs, path, limit) {
 			Ok(bytes) => bytes,
 			Err(error) if crate::held::is_too_long(&error) => {
@@ -474,7 +474,6 @@ fn read_login_file(
 		},
 		_ => Vec::new(),
 	};
-	bytes.shrink_to_fit();
 	crate::held::check_limit(
 		bytes.capacity() + bytes.len() / RECORD_BYTES * size_of::<Record>(),
 		limit,
