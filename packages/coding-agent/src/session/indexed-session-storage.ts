@@ -4002,6 +4002,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#becomeAmbiguous(entry: RequestEntry, err: SessionWriteOutcomeUnknownError): void {
 		entry.state = "ambiguous";
 		entry.unknown = err;
+		entry.terminal.reject(err);
 		for (const path of entry.paths) {
 			let pending = this.#ambiguous.get(path);
 			if (!pending) this.#ambiguous.set(path, (pending = new Set()));
