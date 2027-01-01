@@ -9703,7 +9703,7 @@ fn process_file(
 	// ([`line_beside`]; a stream holds no input whole), once more after they
 	// give back their spare capacity.
 	'lines: while let Some(mut pattern) = reader
-		.get_line_giving_back(line_beside(context), context.input_limit, || {
+		.get_line_giving_back(line_beside(context), usize::MAX, || {
 			give_back_beside(context).then(|| line_beside(context))
 		})
 		.map_err(|e| read_error(&context.input_name, &e))?
