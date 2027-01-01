@@ -3879,13 +3879,15 @@ mod tests {
 		assert_eq!(held, (false, false), "an end of the other FIFO stayed open");
 	}
 
-	/// Waits until the helper thread `tid` is seen waiting in `open(2)`
-	/// ([`crate::tests::waits_in_open`]), for at most `limit`: the event a
-	/// test needs before it changes what the name names under a helper past
-	/// its last check, as a helper still on its way would open what the name
-	/// names after the change. Where `/proc/self/task/<tid>/syscall` is not
-	/// there (gVisor), a sleeping thread counts: the helpers here have nothing
-	/// to sleep on between the hook that hands over `tid` and their open.
+	/// Waits until the helper thread `tid` is seen waiting in `open(2)` for
+	/// the FIFO's other end ([`crate::tests::waits_in_open`]), for at most
+	/// `limit`: the event a test needs before it changes what the name names
+	/// under a helper past its last check, as a helper still on its way, in
+	/// `openat` before its lookup too, would open what the name names after
+	/// the change. Where the kernel names no wait in a thread's wchan, a
+	/// thread in `openat` counts, or where `/proc/self/task/<tid>/syscall` is
+	/// not there either (gVisor), a sleeping thread: there a helper before
+	/// its lookup counts too.
 	#[cfg(target_os = "linux")]
 	fn wait_in_open(tid: libc::c_long, limit: Duration) {
 		let start = std::time::Instant::now();
