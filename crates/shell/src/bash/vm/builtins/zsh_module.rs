@@ -1145,7 +1145,7 @@ impl Tables {
 			Some((i, _)) if self.mods[i].loaded => self.do_module_features(msgs, i, enables, 0),
 			// zsh `find_module(…, FINDMOD_ALIASP, &module)`: the name
 			// `load_module` checks and loads is the end of the alias chain.
-			_ => self.load_module(msgs, &self.resolve(module), enables, silent),
+			_ => self.load_module(msgs, module, enables, silent),
 		}
 	}
 
