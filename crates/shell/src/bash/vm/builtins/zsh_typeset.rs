@@ -1139,7 +1139,7 @@ fn typeset_single(
 		// in the function: zsh 5.9's `unset PATH; g() { local PATH=$C; print
 		// ${+path}; }; g` prints `0`.
 		let marked = match new_tie_local {
-			Some(t) => special_path || specials::array_marked_unset(ex, t)?,
+			Some(t) => specials::array_marked_unset(ex, t)?,
 			None => false,
 		};
 		assign(ex, pname, &value, array_param)?;
