@@ -2048,7 +2048,7 @@ mod read {
 	impl Sum {
 		/// What the sum takes beyond what its operands take now.
 		pub fn more(&self) -> usize {
-			self.size.saturating_sub(self.moved.unwrap_or(0))
+			self.size
 		}
 	}
 
