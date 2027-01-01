@@ -10864,8 +10864,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		try {
 			const settling = this.#settleOnce(id, deadline, hooks);
 			settling.catch(() => undefined);
-			const found = await beforeDeadline(settling, deadline, () => undefined);
-			if (found === PAST_DEADLINE) {
+			const found = await settling;
+			if ((found as unknown) === PAST_DEADLINE) {
 				return {
 					state: "unknown",
 					cause: new Error("SqlSessionStorage: the settle did not answer by its deadline"),
