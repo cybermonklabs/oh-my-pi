@@ -32,7 +32,9 @@ async function createModeWithExtension(on: (pi: ExtensionAPI) => void): Promise<
 		},
 		session: ({ dir, modelRegistry, sessionManager }) => ({
 			extensionRunner: new ExtensionRunner([extension!], runtime, dir, sessionManager, modelRegistry),
-			settings: Settings.isolated({ "startup.quiet": true }),
+			// Word completion is not under test: typed text would ask the per-user daemon's predictor, which outlives
+			// the file's end.
+			settings: Settings.isolated({ "startup.quiet": true, "spelling.autocomplete": "off" }),
 		}),
 	});
 	await h.mode.init({ suppressWelcomeIntro: true });

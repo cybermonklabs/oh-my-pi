@@ -222,6 +222,7 @@ describe("createModelMentionSource", () => {
 				getAvailable: () => [gpt],
 				getAll: () => [gpt],
 				retryUnavailableDiscovery: () => undefined,
+				discoveryRetryDue: () => false,
 			},
 			scopedModels: () => [],
 		});

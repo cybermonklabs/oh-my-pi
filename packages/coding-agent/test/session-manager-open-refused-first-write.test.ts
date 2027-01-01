@@ -205,7 +205,7 @@ describe("errors that are not refusals still reject the open, as before", () => 
 		const sessionDir = dir.join("sessions");
 		fs.mkdirSync(sessionDir, { recursive: true });
 		const sessionFile = path.join(sessionDir, "leased.jsonl");
-		const sessionId = "01a2a555-9126-7000-8000-000000000001";
+		const sessionId = "01a2a000-9126-7000-8000-000000000001";
 		const disk = installFullDisk(fpath => fpath === path.resolve(sessionFile));
 		disk.dirs = false;
 		// What a store write reports when the server ended its transaction for idleness and the repair that

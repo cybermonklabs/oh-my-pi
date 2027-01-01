@@ -38,13 +38,14 @@ function harness(draft = "") {
 		leaf = id in prompts ? (target.parentId ?? "") : id;
 		return { cancelled: false, editorText: prompts[id] };
 	});
+	const releaseHeldResults = vi.fn();
 	const ctx = {
 		sessionManager: {
 			getBranch: () => branch,
 			getEntry: (id: string) => branch.find(e => e.id === id),
 			getLeafId: () => leaf,
 		},
-		session: { navigateTree, isBusyForSnapshot: false, abortForRewind: async () => {} },
+		session: { navigateTree, isBusyForSnapshot: false, abortForRewind: async () => {}, releaseHeldResults },
 		eventController: { resetTranscriptAnchors: () => {} },
 		statusLine: { refresh: () => {} },
 		cancelGoalContinuation: () => {},
@@ -78,7 +79,7 @@ function harness(draft = "") {
 		},
 		showError: vi.fn(),
 	} as unknown as InteractiveModeContext;
-	return { controller: new SelectorController(ctx), navigateTree, editor, statuses };
+	return { controller: new SelectorController(ctx), navigateTree, releaseHeldResults, editor, statuses };
 }
 
 describe("SelectorController turn actions", () => {
@@ -90,6 +91,11 @@ describe("SelectorController turn actions", () => {
 		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses).toEqual([]);
+		// The results the rewind's abort held go back to the queue once the move has ended; a move took them already.
+		expect(h.releaseHeldResults).toHaveBeenCalledTimes(1);
+		expect(h.releaseHeldResults.mock.invocationCallOrder[0]).toBeGreaterThan(
+			h.navigateTree.mock.invocationCallOrder[0],
+		);
 	});
 
 	it("keeps an unsent draft: retry refuses instead of sending over it", async () => {

@@ -151,7 +151,8 @@ export function getProxyForProvider(provider: string): string | undefined {
 	return value;
 }
 
-function getStandardProxyForUrl(url: URL): string | undefined {
+/** The proxy the standard variables name for `url`; the caller judges `NO_PROXY`. */
+export function getStandardProxyForUrl(url: URL): string | undefined {
 	const protocolProxy =
 		url.protocol === "https:" || url.protocol === "wss:"
 			? Bun.env.HTTPS_PROXY || Bun.env.https_proxy
@@ -181,6 +182,7 @@ export function withProxyInit(
 	if (!proxyUrl && !fallback) return init;
 	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy))) return init;
 	let urlObj: URL;
+	if (init && "proxy" in init && init.proxy === false) return init;
 	try {
 		urlObj = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
 	} catch {

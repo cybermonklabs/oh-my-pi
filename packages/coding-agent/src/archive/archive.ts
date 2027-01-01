@@ -17,6 +17,8 @@ import {
 	findSessionFiles,
 	listRecentProjects,
 	listRecentSessions,
+	listStatedSessionFiles,
+	parseSessionFileName,
 	readSessionInfo,
 	type SessionInfo,
 	type SessionStatus,
@@ -24,8 +26,9 @@ import {
 } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { visitEntriesFromFileStream } from "../session/session-loader";
-import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { localMinute, type TimeWindow } from "../session/time-window";
+import { mapWithConcurrencyLimit } from "../task/parallel";
 import { syncTranscripts } from "../daemon/modules/transcripts";
 import {
 	indexedMessageCounts,
@@ -114,6 +117,8 @@ const PROMPT_DETAIL_WIDTH = 600;
 /** Matching recaps and messages printed under a search hit; records keep them all. */
 const SEARCH_MATCH_LINES = 3;
 const SEARCH_MESSAGE_MATCHES = 5;
+/** Reads of a store's id table that one search has in flight. */
+const RECAP_LOOKUPS = 8;
 /** How long a search waits for the index to catch up before answering from what it holds. */
 const TRANSCRIPT_SYNC_WAIT_MS = 1000;
 /** A sync completed this recently, in any process, spares a search its catch-up. */
@@ -122,6 +127,8 @@ const TRANSCRIPT_FRESH_MS = 30_000;
 const SHORT_ID_LENGTH = 13;
 const TRANSCRIPTS_LAG_NOTICE =
 	"Transcript index is still catching up: messages of recent or not yet indexed sessions may be missing.";
+const MESSAGES_NOT_SEARCHED_NOTICE =
+	"Only titles and recaps were searched: messages are not searched with session.storage: sql.";
 
 /** `none` when there are no records, else `header` then each record's lines; past `shown` records, an overflow note. */
 export function listing<T>(
@@ -174,11 +181,13 @@ export async function archiveSessions(scope: ArchiveScope): Promise<ArchiveView<
  * Sessions in scope whose indexed title, a journaled recap, or a user or assistant message holds every `query` term
  * as words, newest activity first. Within a window, recaps and messages must fall in it and a title match needs the
  * session active in it. Brings the transcript index up to date first, answering from what it holds (and saying so)
- * when that takes longer than {@link TRANSCRIPT_SYNC_WAIT_MS}.
+ * when that takes longer than {@link TRANSCRIPT_SYNC_WAIT_MS}. That index reads transcripts on disk, so on a storage
+ * that keeps none there the search looks at titles and recaps, and says so.
  */
 export async function archiveSearch(query: string, scope: ArchiveScope): Promise<ArchiveView<ArchiveSearchHit[]>> {
 	const words = wordQuery(query);
-	const caughtUp = words ? await transcriptsCaughtUp() : true;
+	const onDisk = defaultSessionStorage() instanceof FileSessionStorage;
+	const caughtUp = words && onDisk ? await transcriptsCaughtUp() : true;
 	const records = words ? await searchSessions(words, scope) : [];
 	const subject = `${scopeLabel(scope)} matching ${JSON.stringify(query)}`;
 	let text = listing(records, `No sessions ${subject}.`, `Sessions ${subject}, newest first:`, hit => {
@@ -193,23 +202,24 @@ export async function archiveSearch(query: string, scope: ArchiveScope): Promise
 		return lines;
 	});
 	if (!caughtUp) text += `\n${TRANSCRIPTS_LAG_NOTICE}`;
+	if (!onDisk) text += `\n${MESSAGES_NOT_SEARCHED_NOTICE}`;
 	return { text, records };
 }
 
 /** The newest `scope.limit` sessions matching `words`, each with its matches. */
-async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveScope): Promise<ArchiveSearchHit[]> {
-	const matches = new Map<string, ArchiveMatch[]>();
-	const add = (session: string, match: ArchiveMatch) => {
-		const found = matches.get(session);
-		if (found) found.push(match);
-		else matches.set(session, [match]);
-	};
-	for (const [session, title] of listSessionTitles()) {
-		if (words.test(title)) add(session, { source: "title", text: title, at: null });
-	}
+async function searchSessions(words: WordQuery, scope: ArchiveScope): Promise<ArchiveSearchHit[]> {
+	const { cwd, window, limit } = scope;
+	const recaps = new Map<string, ArchiveMatch[]>();
 	for (const recap of listSessionRecaps({ cwd, window }).map(toArchiveRecap)) {
-		if (words.test(recap.text)) add(recap.session, { source: "recap", text: recap.text, at: recap.at });
+		if (words.test(recap.text)) addMatch(recaps, recap.session, { source: "recap", text: recap.text, at: recap.at });
 	}
+	const storage = defaultSessionStorage();
+	if (!(storage instanceof FileSessionStorage)) return await searchStoredSessions(storage, words, recaps, scope);
+	const matches = new Map<string, ArchiveMatch[]>();
+	for (const [session, title] of listSessionTitles()) {
+		if (words.test(title)) addMatch(matches, session, { source: "title", text: title, at: null });
+	}
+	for (const [session, found] of recaps) for (const match of found) addMatch(matches, session, match);
 	const ids = transcriptSessionIds(words, cwd, window);
 	for (const session of matches.keys()) ids.add(session);
 	// The index knows every synced session's file; a directory scan would cost more than the search.
@@ -218,9 +228,58 @@ async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveS
 	const sessions = await sessionsWithRecaps(await listRecentSessions({ limit, files, window }));
 	const listed = sessions.map(session => session.id);
 	for (const match of transcriptMatches(words, listed, SEARCH_MESSAGE_MATCHES, window)) {
-		add(match.sessionId, { source: match.role, text: match.snippet, at: new Date(match.at).toISOString() });
+		const at = new Date(match.at).toISOString();
+		addMatch(matches, match.sessionId, { source: match.role, text: match.snippet, at });
 	}
 	return sessions.map(session => ({ ...session, matches: matches.get(session.id) ?? [] }));
+}
+
+function addMatch(matches: Map<string, ArchiveMatch[]>, session: string, match: ArchiveMatch): void {
+	const found = matches.get(session);
+	if (found) found.push(match);
+	else matches.set(session, [match]);
+}
+
+/**
+ * {@link searchSessions} on a storage that keeps no transcript on disk: by the titles it holds beside its sessions, and
+ * by `recaps`, the matching ones by session id. A file counts for the session its stored header names, whatever the
+ * file is named, and the newest matching file of a session stands for it.
+ */
+async function searchStoredSessions(
+	storage: SessionStorage,
+	words: WordQuery,
+	recaps: ReadonlyMap<string, ArchiveMatch[]>,
+	{ cwd, window, limit }: ArchiveScope,
+): Promise<ArchiveSearchHit[]> {
+	const titles = new Map<string, string>();
+	for (const { path: file, title } of (await storage.findTitles?.(words.tokens)) ?? []) {
+		if (words.test(title)) titles.set(file, title);
+	}
+	const files = new Set(titles.keys());
+	// A session with no row in the id table, or in a storage that keeps none, is found by the name of its file.
+	const byName = new Set<string>();
+	await mapWithConcurrencyLimit([...recaps.keys()], RECAP_LOOKUPS, async id => {
+		const rows = (await storage.findPathsById?.(id)) ?? [];
+		for (const row of rows) files.add(row.path);
+		if (rows.length === 0) byName.add(id);
+	});
+	if (files.size + byName.size === 0) return [];
+	const candidates = (await listStatedSessionFiles({ sessionDir: cwd ? sessionDirForCwd(cwd) : undefined }))
+		.map(({ file }) => file)
+		.filter(file => files.has(file) || byName.has(parseSessionFileName(file)?.id ?? ""));
+	const hits = new Map<string, ArchiveSearchHit>();
+	for (let at = 0; at < candidates.length && hits.size < limit; at += limit) {
+		const page = await listRecentSessions({ limit, files: candidates.slice(at, at + limit), window });
+		for (const session of await sessionsWithRecaps(page)) {
+			const matches = [...(recaps.get(session.id) ?? [])];
+			const title = titles.get(session.file);
+			if (title !== undefined) matches.unshift({ source: "title", text: title, at: null });
+			if (matches.length > 0 && !hits.has(session.id) && hits.size < limit) {
+				hits.set(session.id, { ...session, matches });
+			}
+		}
+	}
+	return [...hits.values()];
 }
 
 /**

@@ -1,14 +1,19 @@
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
-import { inheritReferenceInput } from "../identity/reference";
+import { ListingRoster, listingName } from "../discovery/own-prefix";
+import { inheritReferenceInput, lentReferenceThinking } from "../identity/reference";
 import type { ModelManagerOptions } from "../model-manager";
 import type { Api, FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { DESCRIBED_ENDPOINT_ROWS, withEndpointDescription } from "./advertised-reasoning";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
+import { listRequestCredentials } from "./list-credentials";
 
 export interface OllamaCloudModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** The endpoint's list is the provider's roster; see `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 type OllamaTagEntry = {
@@ -94,7 +99,7 @@ export function normalizeOllamaCloudBaseUrl(baseUrl?: string): string {
 function createCloudHeaders(apiKey: string): Record<string, string> {
 	return {
 		Accept: "application/json",
-		Authorization: `Bearer ${apiKey}`,
+		...listRequestCredentials("bearer", apiKey).headers,
 	};
 }
 
@@ -141,8 +146,10 @@ export function ollamaCloudModelManagerOptions(
 	const getProviderReferences = () =>
 		(providerReferences ??= createBundledReferenceMap<"ollama-chat">("ollama-cloud"));
 	const resolveReference = createReferenceResolver(getProviderReferences);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "ollama-cloud",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		// `/api/tags` is the full roster Ollama Cloud serves; bundled ids missing
 		// from it are retired and fail with HTTP 410, so a successful fetch prunes them.
 		dynamicModelsAuthoritative: true,
@@ -162,27 +169,43 @@ export function ollamaCloudModelManagerOptions(
 			}
 			const payload = (await response.json()) as { models?: OllamaTagEntry[] };
 			const entries = payload.models ?? [];
-			const models = await Promise.all(
+			// `/api/show` takes the id the endpoint listed.
+			const listings = await Promise.all(
 				entries.map(async entry => {
-					const id = entry.model ?? entry.name;
-					if (!id) {
+					const listedId = entry.model ?? entry.name;
+					if (!listedId) {
 						return undefined;
 					}
-					const reference = resolveReference(id);
-					const providerReference = getProviderReferences().get(id);
 					let metadata: OllamaShowResponse | undefined;
 					try {
-						metadata = await fetchShowMetadata(baseUrl, apiKey, id, config?.fetch);
+						metadata = await fetchShowMetadata(baseUrl, apiKey, listedId, config?.fetch);
 					} catch {
 						metadata = undefined;
 					}
+					return { entry, listedId, metadata };
+				}),
+			);
+			const roster = new ListingRoster<"ollama-chat" | "ollama-systemone">(
+				"ollama-cloud",
+				"last",
+				redirected,
+				baseUrl,
+			);
+			for (const listing of listings) {
+				if (!listing) continue;
+				const { entry, metadata } = listing;
+				roster.add(listing.listedId, (id, unnamed) => {
+					const reference = resolveReference(id);
+					const providerReference = getProviderReferences().get(id);
 					const capabilities = metadata?.capabilities;
 					const discoveredContextWindow = getContextWindow(metadata?.model_info);
 					// `/api/show` reports the context length but never a per-model output
 					// cap. DeepSeek V4 Pro/Flash deployments enforce a 65536 output ceiling
 					// (ollama/ollama#16890, #7266); every other id keeps the trusted
 					// reference limit, falling back to the historical safe cap otherwise.
-					const contextWindow = discoveredContextWindow ?? 128000;
+					// At another endpoint a window `/api/show` leaves out keeps the catalog's.
+					const catalogWindow = redirected ? (reference?.contextWindow ?? undefined) : undefined;
+					const contextWindow = discoveredContextWindow ?? catalogWindow ?? 128000;
 					const reasoning = capabilities ? capabilities.includes("thinking") : (reference?.reasoning ?? false);
 					// `/api/show` reports only a boolean `thinking` capability, never a
 					// tier vocabulary, so the effort ladder is left to the compat rules
@@ -192,8 +215,9 @@ export function ollamaCloudModelManagerOptions(
 					// over the KDL, so a fabricated `minimal..high` ladder overrode the
 					// DeepSeek V4 `low/high/max` contract and silently clamped `max`
 					// down to `high` (#8334 regression). Models whose ladder the rules
-					// do not know still fall back to the generic four-tier default.
-					const thinking = capabilities ? undefined : reference?.thinking;
+					// do not know still fall back to the generic four-tier default. A
+					// reference from another host lends its ladder, not its routed effort ids.
+					const thinking = capabilities ? undefined : lentReferenceThinking(reference, "ollama-cloud");
 					const input = capabilities
 						? capabilities.includes("vision")
 							? (["text", "image"] as Array<"text" | "image">)
@@ -201,7 +225,11 @@ export function ollamaCloudModelManagerOptions(
 						: reference
 							? inheritReferenceInput(reference, "ollama-cloud")
 							: ["text" as const];
-					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
+					const listedName = listingName(entry.name);
+					const resolvedName =
+						listedName !== undefined && listedName !== listing.listedId
+							? listedName
+							: (reference?.name ?? unnamed);
 					const row = {
 						id,
 						name: resolvedName,
@@ -210,27 +238,30 @@ export function ollamaCloudModelManagerOptions(
 						cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						contextWindow,
 					};
-					if (capabilities ? capabilities.includes("decision") : providerReference?.kind === "judge") {
-						return ollamaJudgeSpec(row, baseUrl);
-					}
-					return {
-						...row,
-						api: "ollama-chat" as const,
-						baseUrl,
-						reasoning,
-						thinking,
-						maxTokens: isOllamaCloudOutputCapped(id)
-							? Math.min(contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS)
-							: discoveredContextWindow !== null && discoveredContextWindow !== undefined
-								? (providerReference?.maxTokens ?? Math.min(contextWindow, 8192))
-								: Math.min(contextWindow, 8192),
-						omitMaxOutputTokens: true,
-					};
-				}),
-			);
-			return models
-				.filter((model): model is NonNullable<(typeof models)[number]> => model !== undefined)
-				.sort((left, right) => left.id.localeCompare(right.id));
+					const isJudge = capabilities ? capabilities.includes("decision") : providerReference?.kind === "judge";
+					const spec: ModelSpec<"ollama-chat" | "ollama-systemone"> = isJudge
+						? ollamaJudgeSpec(row, baseUrl)
+						: {
+								...row,
+								api: "ollama-chat",
+								baseUrl,
+								reasoning,
+								thinking,
+								maxTokens: isOllamaCloudOutputCapped(id)
+									? Math.min(contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS)
+									: discoveredContextWindow !== undefined || catalogWindow !== undefined
+										? (providerReference?.maxTokens ?? Math.min(contextWindow, 8192))
+										: Math.min(contextWindow, 8192),
+								omitMaxOutputTokens: true,
+							};
+					if (!redirected) return spec;
+					return withEndpointDescription({ ...entry }, spec, {
+						contextWindow: discoveredContextWindow,
+						...(capabilities && { reasoning, input }),
+					});
+				});
+			}
+			return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 		},
 	};
 }

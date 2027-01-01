@@ -1,12 +1,11 @@
 /**
  * Which failed queued writes a drain of an indexed session store (the base of the Redis and SQL stores)
- * reports. A failure on one path is reported to the drain of every path while no write has landed on the
- * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
- * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
- * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
- * path and a session manager's close wait for. Last, what `SessionManager.flushSyncThenConfirm()` promises a host that
- * must know its entries are stored before it goes on.
+ * reports. A failure is reported only to its own path's drain, also while no write has landed on the store
+ * since it: a subagent's failed append on a store its parent shares does not fail the parent's flush or
+ * close, and a session whose own writes all landed has lost nothing. A drain with no path reports the first
+ * failure of any path. Also which queued writes a drain of one path and a session manager's close wait for.
+ * Last, what `SessionManager.flushSyncThenConfirm()` promises a host that must know its entries are stored
+ * before it goes on.
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -67,7 +66,10 @@ class PathFailingBackend implements SessionStorageBackend {
 	}
 
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
-		return Promise.resolve([]);
+		const mtimeMs = Date.now();
+		return Promise.resolve(
+			Array.from(this.files, ([path, text]) => ({ path, size: Buffer.byteLength(text), mtimeMs })),
+		);
 	}
 
 	readFull(path: string): Promise<SessionStorageFullRead | null> {
@@ -75,8 +77,10 @@ class PathFailingBackend implements SessionStorageBackend {
 		return Promise.resolve(text === undefined ? null : { text, title: undefined });
 	}
 
-	readSlices(): Promise<[string, string, undefined]> {
-		return Promise.resolve(["", "", undefined]);
+	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string, undefined]> {
+		const bytes = Buffer.from(this.files.get(path) ?? "");
+		const suffix = suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString() : "";
+		return Promise.resolve([bytes.subarray(0, prefixBytes).toString(), suffix, undefined]);
 	}
 
 	async writeFull(path: string, content: string): Promise<void> {
@@ -166,10 +170,11 @@ async function storeWithRefusedAppend(): Promise<{
 }
 
 describe("IndexedSessionStorage.drain", () => {
-	it("while no write has landed since a failure, reports it to the drain of every path, once each", async () => {
+	it("while no write has landed since a failure, still reports it only to its own path's drain", async () => {
+		// If this regresses, the drain of every path reports another path's refused write while no write has landed
+		// since it, so a session whose own writes all landed fails its flush or close with another session's failure.
 		const { storage, a, b } = await storeWithRefusedAppend();
 
-		await expect(storage.drain(b)).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain(b)).resolves.toBeUndefined();
 		await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain(a)).resolves.toBeUndefined();
@@ -285,7 +290,7 @@ describe("IndexedSessionStorage.drain of one path", () => {
 
 	it("a session's flush returns while another session of the store has an append on the wire", async () => {
 		// If this regresses, a session's flush waits until no session of the store has a write in flight. A
-		// compaction awaits one (its entry patch flushes): on 2026-12-28 the LEGION daemon's compaction waited 48
+		// compaction awaits one (its entry patch flushes): on 2026-12-28 a compaction on a busy host waited 48
 		// minutes for that moment among about 70 sessions writing to one SQL store.
 		const { backend, storage } = await indexedStore();
 		const child = await SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {
@@ -494,12 +499,20 @@ describe("SessionManager.close and the sessions its manager had", () => {
 
 	const leaves: Array<{
 		how: string;
-		leave: (manager: SessionManager, question: string, target: string) => unknown;
+		leave: (manager: SessionManager, question: string, target: string, copy: string) => unknown;
 	}> = [
 		{ how: "/new", leave: manager => manager.newSession() },
 		{ how: "a fork", leave: manager => manager.fork() },
 		{ how: "a branch", leave: (manager, question) => manager.createBranchedSession(question) },
 		{ how: "a switch", leave: (manager, _question, target) => manager.setSessionFile(target) },
+		{
+			how: "a switch to another file of the same session",
+			leave: async (manager, _question, _target, copy) => {
+				const id = manager.getSessionId();
+				await manager.setSessionFile(copy);
+				expect(manager.getSessionId()).toBe(id);
+			},
+		},
 	];
 	for (const { how, leave } of leaves) {
 		for (const when of ["open when", "queued after"] as const) {
@@ -512,11 +525,13 @@ describe("SessionManager.close and the sessions its manager had", () => {
 				await other.close();
 				const manager = SessionManager.create("/cwd", "/sessions/main", storage);
 				const { file, question } = await answered(manager);
+				const copy = "/sessions/main/copy.jsonl";
+				await storage.writeTextAtomic(copy, backend.files.get(file) as string);
 				const worker = await workerOf(backend, storage, file);
 				let close: Promise<void> | undefined;
 				try {
 					if (when === "open when") await worker.queue();
-					await leave(manager, question, target.file);
+					await leave(manager, question, target.file, copy);
 					expect(manager.getSessionFile()).not.toBe(file);
 					if (when === "queued after") await worker.queue();
 					let flushed = false;
@@ -598,6 +613,27 @@ describe("SessionManager.close and the sessions its manager had", () => {
 			expect(worker.stored()).toBe(true);
 		});
 	}
+
+	it("waits for a subagent's write under a branch that a restored state took back", async () => {
+		// If this regresses, a branch that was rolled back is forgotten, and a process that exits after the close loses
+		// what was still queued under it.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		const { file, question } = await answered(manager);
+		const before = manager.captureState();
+		const worker = await workerOf(backend, storage, manager.createBranchedSession(question) as string);
+		await worker.queue();
+		manager.restoreState(before);
+		expect(manager.getSessionFile()).toBe(file);
+		const { done, returned } = closing(manager);
+		try {
+			expect(await returned()).toBe(false);
+		} finally {
+			worker.release();
+			await done;
+		}
+		expect(worker.stored()).toBe(true);
+	});
 
 	it("drains the whole of a store without drainSessions, and logs the failure that reports instead of failing", async () => {
 		// If this regresses, a session on a user's storage module that has no `drainSessions`, and whose drain of a path

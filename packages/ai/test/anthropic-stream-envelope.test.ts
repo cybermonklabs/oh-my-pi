@@ -878,8 +878,9 @@ describe("anthropic stream envelope handling", () => {
 			true,
 		],
 		["none", { type: "api_error", message: "invalid response" }, undefined, undefined, 1, false],
-		// Streamed rate limits/overloads carry the HTTP status of the same refusal.
-		["none", rateLimited, undefined, 429, 11, true],
+		// Streamed rate limits/overloads carry the HTTP status of the same refusal. Only the overload is repeated here:
+		// a rate limit goes back after one request, for the caller to wait it out.
+		["none", rateLimited, undefined, 429, 1, true],
 		["none", overloaded, undefined, 529, 11, true],
 	])(
 		"classifies an in-band error frame after the %s prefix: %j",

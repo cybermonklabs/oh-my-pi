@@ -120,16 +120,14 @@ export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, la
 }));
 
 /**
- * Default threshold/overflow fallback order: the methods that read the warm prompt cache in the
- * background first (server-native, then handoff), then local/fast methods, portable summary last.
+ * Default threshold/overflow fallback order: server-native first, then the snapcompact archive (no
+ * LLM call), then handoff and shake, portable summary last.
  */
 export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
 	"remote",
-	"handoff",
 	"snapcompact",
-	"spotlight",
+	"handoff",
 	"shake",
-	"smolscan",
 	"soft",
 ];
 
@@ -173,6 +171,11 @@ export function resolveMethodSettings(
 		strategy: METHOD_DEF_BY_ID[method].engineStrategy,
 		remoteEnabled: method === "remote",
 	};
+}
+
+/** Whether `method` works on the history alone, so it can still run while no model provider answers. */
+export function runsWithoutProvider(method: CompactionMethod): boolean {
+	return method === "snapcompact" || method === "shake";
 }
 
 /** Whether server compaction has either a configured endpoint or an active native route. */

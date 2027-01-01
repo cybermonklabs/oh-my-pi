@@ -28,6 +28,10 @@ pub const RESUME: u32 = 1 << 1;
 pub const CANCEL: u32 = 1 << 2;
 pub const SUSPEND: u32 = 1 << 3;
 pub const SIGNAL: u32 = 1 << 4;
+/// An OS signal handler caught a signal the host has not forwarded yet
+/// ([`ControlHandle::signal_word`]): the next safepoint has the host
+/// forward it ([`crate::bash::Host::forward_signals`]).
+pub const OS_SIGNAL: u32 = 1 << 5;
 
 /// Shared control state of one shell.
 pub struct Ctl {
@@ -39,17 +43,27 @@ pub struct Ctl {
 	parked:     AtomicU64,
 	waiters:    Mutex<Vec<Waker>>,
 	signals:    Mutex<Vec<(SigTarget, Signal)>>,
+	/// How many signals [`ControlHandle::signal`] has queued, the last one's
+	/// number ([`Self::signals_queued`]); changed under `signals`' lock.
+	queued:     AtomicU64,
+	/// Wakes and requests between their change and the end of their
+	/// `wake_waiters` ([`ControlHandle::wake_delivered`]).
+	#[cfg(any(test, feature = "test-support"))]
+	notifying:  AtomicU32,
 }
 
 impl Ctl {
 	pub(crate) fn new() -> Arc<Self> {
 		Arc::new(Self {
-			word:       AtomicU32::new(0),
+			word: AtomicU32::new(0),
 			cancel_sig: AtomicU8::new(Signal::Term as u8),
-			wakes:      AtomicU64::new(0),
-			parked:     AtomicU64::new(0),
-			waiters:    Mutex::new(Vec::new()),
-			signals:    Mutex::new(Vec::new()),
+			wakes: AtomicU64::new(0),
+			parked: AtomicU64::new(0),
+			waiters: Mutex::new(Vec::new()),
+			signals: Mutex::new(Vec::new()),
+			queued: AtomicU64::new(0),
+			#[cfg(any(test, feature = "test-support"))]
+			notifying: AtomicU32::new(0),
 		})
 	}
 
@@ -68,8 +82,24 @@ impl Ctl {
 		Signal::from_repr(self.cancel_sig.load(Ordering::Acquire)).unwrap_or(Signal::Term)
 	}
 
-	pub(crate) fn take_signals(&self) -> Vec<(SigTarget, Signal)> {
-		std::mem::take(&mut *self.signals.lock())
+	/// Take the queued signals, with the number of the first: they are
+	/// numbered from 1 in the order they were queued.
+	pub(crate) fn take_signals(&self) -> (Vec<(SigTarget, Signal)>, u64) {
+		let mut signals = self.signals.lock();
+		let first = self.queued.load(Ordering::Acquire) + 1 - signals.len() as u64;
+		(std::mem::take(&mut *signals), first)
+	}
+
+	/// The number of the last signal queued: one with a higher number was
+	/// queued after this call.
+	pub(crate) fn signals_queued(&self) -> u64 {
+		self.queued.load(Ordering::Acquire)
+	}
+
+	/// Whether `sig` is forwarded ([`ControlHandle::signal`]) and not yet
+	/// delivered (the next safepoint delivers it).
+	pub(crate) fn signal_pending(&self, sig: Signal) -> bool {
+		self.signals.lock().iter().any(|&(_, s)| s == sig)
 	}
 
 	#[inline]
@@ -87,10 +117,14 @@ impl Ctl {
 	/// vproc runs next. Requests that concern blocked vprocs (signals,
 	/// cancel) unblock them where they are applied.
 	pub(crate) fn request(&self, set: u32, clear: u32) {
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_add(1, Ordering::SeqCst);
 		let _ = self
 			.word
 			.update(Ordering::AcqRel, Ordering::Acquire, |w| (w | set) & !clear);
 		self.wake_waiters();
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_sub(1, Ordering::SeqCst);
 	}
 
 	pub(crate) fn request_cancel(&self, sig: Signal) {
@@ -99,8 +133,12 @@ impl Ctl {
 	}
 
 	pub(crate) fn notify(&self) {
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_add(1, Ordering::SeqCst);
 		self.wakes.fetch_add(1, Ordering::AcqRel);
 		self.wake_waiters();
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_sub(1, Ordering::SeqCst);
 	}
 
 	fn wake_waiters(&self) {
@@ -155,6 +193,9 @@ impl Wake for Ctl {
 pub struct ControlHandle(pub(crate) Arc<Ctl>);
 
 impl ControlHandle {
+	/// [`OS_SIGNAL`], for [`Self::signal_word`].
+	pub(crate) const OS_SIGNAL: u32 = OS_SIGNAL;
+
 	/// Pause the whole shell: virtual processes park at their next safepoint,
 	/// externals are stopped and tasks paused; `step` returns `Paused` until
 	/// [`ControlHandle::resume`].
@@ -191,7 +232,10 @@ impl ControlHandle {
 	/// Deliver a signal on the virtual signal bus (the `kill` builtin uses
 	/// the same path).
 	pub fn signal(&self, target: SigTarget, sig: Signal) {
-		self.0.signals.lock().push((target, sig));
+		let mut signals = self.0.signals.lock();
+		signals.push((target, sig));
+		self.0.queued.fetch_add(1, Ordering::AcqRel);
+		drop(signals);
 		self.0.request(SIGNAL, 0);
 	}
 
@@ -209,6 +253,28 @@ impl ControlHandle {
 	/// spinning on `step`.
 	pub fn poll_runnable(&self, cx: &mut Context<'_>) -> Poll<()> {
 		self.0.poll_since(self.0.parked.load(Ordering::Acquire), cx)
+	}
+
+	/// Whether a wake or a request came since the shell last returned
+	/// `Blocked` or `Paused`, and has woken every waker registered then
+	/// ([`Ctl::notify`], [`Ctl::request`]): a park that times out after
+	/// this was not ended by that wake. An OS signal's mark alone is not
+	/// such a wake: its handler wakes no waker ([`Self::signal_word`]).
+	#[cfg(any(test, feature = "test-support"))]
+	pub(crate) fn wake_delivered(&self) -> bool {
+		let c = &self.0;
+		let came = c.wakes.load(Ordering::SeqCst) != c.parked.load(Ordering::Acquire)
+			|| c.word.load(Ordering::SeqCst) & !OS_SIGNAL != 0;
+		came && c.notifying.load(Ordering::SeqCst) == 0
+	}
+
+	/// The control word, for a host's OS signal handler to set
+	/// [`OS_SIGNAL`] in, with one atomic `fetch_or` (async-signal-safe): the
+	/// running vproc stops at its next op, as for any request, so a signal
+	/// that comes while the shell runs shell code is taken before the next
+	/// command, as bash takes one.
+	pub(crate) fn signal_word(&self) -> &AtomicU32 {
+		&self.0.word
 	}
 }
 

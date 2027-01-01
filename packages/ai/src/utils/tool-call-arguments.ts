@@ -1,15 +1,92 @@
-import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
+import { nestsDeeperThan, parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { ToolCall } from "../types";
+
+/**
+ * Most levels of arrays and objects a call's arguments may nest. Between 10,000 and 20,000 levels the
+ * token count, the session writer and the request builders overflow the stack, so one such call in the
+ * history would fail every later request of its session, after a restart too.
+ */
+export const MAX_ARGUMENT_LEVELS = 1_000;
 
 /** Final arguments must not reuse the streaming parser's auto-closed preview. */
 export function parseToolCallArguments(json: string | undefined): ToolCall["arguments"] {
 	// Some providers omit arguments entirely for zero-argument tools.
 	if (!json?.trim()) return {};
 	try {
-		return parseJsonWithRepair<ToolCall["arguments"]>(json);
+		const args = parseJsonWithRepair<ToolCall["arguments"]>(json);
+		// Each level is at least one character of the text, so a short text needs no walk.
+		if (json.length > MAX_ARGUMENT_LEVELS && nestsDeeperThan(args, MAX_ARGUMENT_LEVELS)) {
+			throw new Error(`the arguments nest more than ${MAX_ARGUMENT_LEVELS} arrays and objects inside each other`);
+		}
+		return args;
 	} catch (error) {
 		return invalidToolCallArguments(json, error);
 	}
+}
+
+/** Max `function_call.arguments` length OpenAI accepts on replay; larger valid JSON is compacted on replay. */
+export const REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH = 1_048_576;
+
+/**
+ * Drop JSON whitespace outside string literals, preserving every other byte verbatim.
+ *
+ * Re-serializing (parse + `JSON.stringify`) would rewrite number literals (`1.50`, `1e400` ->
+ * `Infinity` -> `null`), key order, and duplicate keys; a lexical scan keeps the exact text the
+ * model emitted minus insignificant whitespace, which is all that trips the replay cap.
+ */
+export function compactJsonWhitespaceOutsideStrings(json: string): string {
+	let result = "";
+	let segmentStart = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < json.length; i++) {
+		const ch = json.charAt(i);
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+			result += json.slice(segmentStart, i);
+			let next = i + 1;
+			while (next < json.length) {
+				const ws = json.charAt(next);
+				if (ws !== " " && ws !== "\t" && ws !== "\n" && ws !== "\r") break;
+				next++;
+			}
+			segmentStart = next;
+			i = next - 1;
+		}
+	}
+	return result + json.slice(segmentStart);
+}
+
+/** Compact the wire copy of oversized function calls without changing stored history. */
+export function compactOversizedFunctionCallArguments<T extends { type?: unknown; arguments?: unknown }>(
+	items: T[],
+): T[] {
+	let compacted: T[] | undefined;
+	for (let index = 0; index < items.length; index++) {
+		const item = items[index]!;
+		if (item.type !== "function_call") continue;
+		const raw = item.arguments;
+		if (typeof raw !== "string" || raw.length <= REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH) continue;
+		try {
+			JSON.parse(raw);
+		} catch {
+			continue;
+		}
+		const args = compactJsonWhitespaceOutsideStrings(raw);
+		if (args.length === raw.length) continue;
+		compacted ??= items.slice();
+		compacted[index] = { ...item, arguments: args };
+	}
+	return compacted ?? items;
 }
 
 /**
@@ -18,12 +95,17 @@ export function parseToolCallArguments(json: string | undefined): ToolCall["argu
  * {@link parseToolCallArguments} repairs some invalid JSON (e.g. `"name": ,`) and the tool runs with the
  * repaired value; replay must carry what was executed (#14155), not the {@link invalidToolCallArguments}
  * diagnostic it substitutes for stored arguments that do not parse (#15568).
- * Returns `raw` when it already parses or the arguments were unrepairable, else the executed arguments.
+ * Returns `raw` when it already parses within the replay cap or the arguments were unrepairable, the
+ * lexically compacted `raw` when valid `raw` exceeds the cap, else the executed arguments.
  */
 export function replayableToolCallArguments(raw: string, executed: ToolCall["arguments"]): string {
 	try {
 		JSON.parse(raw);
-		return raw;
+		// Replaying >1MiB of insignificant whitespace trips `string_above_max_length` (#22900).
+		// Compact lexically, never by re-serializing `executed`: re-serialization rewrites number
+		// literals, key order, and duplicate keys. Content still over the cap after compaction is
+		// returned as-is (no truncation), matching the previous over-cap behaviour.
+		return raw.length > REPLAYABLE_TOOL_CALL_ARGUMENTS_MAX_LENGTH ? compactJsonWhitespaceOutsideStrings(raw) : raw;
 	} catch {
 		return executed && typeof executed === "object" && "__parseError" in executed ? raw : JSON.stringify(executed);
 	}

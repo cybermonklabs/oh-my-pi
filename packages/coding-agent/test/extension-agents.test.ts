@@ -341,8 +341,8 @@ describe("ExtensionContext.startAgent", () => {
 	it("keeps the transcript under the owner's key when a store holds that key spelled relative", async () => {
 		const storage = new MemorySessionStorage();
 		// A leading `./` is what `path.join` drops, which files the child in another key's tree.
-		const stem = `./${path.relative(process.cwd(), tempDir)}/sessions/2026-12-30T00-00-00-000Z_01a2a555-9126-7000-8000-000000000003`;
-		const header = { type: "session", version: 3, id: "01a2a555-9126-7000-8000-000000000003", cwd: tempDir };
+		const stem = `./${path.relative(process.cwd(), tempDir)}/sessions/2026-12-30T00-00-00-000Z_01a2a000-9126-7000-8000-000000000003`;
+		const header = { type: "session", version: 3, id: "01a2a000-9126-7000-8000-000000000003", cwd: tempDir };
 		await storage.writeText(
 			`${stem}.jsonl`,
 			`${JSON.stringify({ ...header, timestamp: new Date().toISOString() })}\n`,

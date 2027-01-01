@@ -13,7 +13,9 @@
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
-use bstr::{BStr, BString};
+use std::sync::Arc;
+
+use bstr::{BStr, BString, ByteSlice as _};
 
 use super::{
 	arith, brace,
@@ -27,18 +29,24 @@ use super::{
 };
 use crate::bash::{
 	diag::Diag,
-	ir::WordKind,
+	event::RedirKind,
+	ir::{Opcode, RedirFdIr, RedirTargetIr, Unit, WordKind},
 	pattern::zsh::{Captures, SubFlags},
-	syntax::zsh::tok::{
-		BNULL, BNULLKEEP, DASH, DNULL, EQUALS, HAT, INANG, INBRACE, INBRACK, INPAR, INPARMATH,
-		MARKER, META, NULARG, OUTANGPROC, OUTBRACE, OUTBRACK, OUTPAR, OUTPARMATH, POUND, QSTRING,
-		QTICK, QUEST, SNULL, STAR, STRING, TICK, TILDE, at, head, is_null, is_tok, metafy, span,
-		tail, tok_char, unmetafy, untokenize,
+	syntax::{
+		AliasLookup, NO_ALIASES, Parser,
+		zsh::tok::{
+			BNULL, BNULLKEEP, DASH, DNULL, EQUALS, HAT, INANG, INBRACE, INBRACK, INPAR, INPARMATH,
+			MARKER, META, NULARG, OUTANGPROC, OUTBRACE, OUTBRACK, OUTPAR, OUTPARMATH, POUND, QSTRING,
+			QTICK, QUEST, SNULL, STAR, STRING, TICK, TILDE, at, head, is_null, is_tok, metafy, span,
+			tail, tok_char, unmetafy, untokenize,
+		},
 	},
 	vm::{
-		builtins::zsh_quote,
+		builtins::{alias_table, zsh_quote},
+		exec::features,
 		expand::{Expander, Stop, X},
-		proc::Atom,
+		probe,
+		proc::{Atom, Probe},
 		state,
 	},
 	zshopt::ZshOpt,
@@ -191,20 +199,28 @@ fn note(ex: &mut Expander<'_, '_>, a: impl FnOnce() -> Atom) {
 
 /// Run a side effect once across replays. When the effect itself logged
 /// atoms (a filesystem probe of zsh/mapfile, a substitution in a
-/// subscript), it runs again on the replay, reading them, up to its `Done`.
+/// subscript), it runs again on the replay, reading them, until it is
+/// done; then `Done` replaces them ([`done`]).
 fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<()>) -> X<()> {
+	let at = ex.cursor;
 	match replay(ex) {
 		Some(Atom::Done) => return Ok(()),
 		Some(_) => ex.cursor -= 1,
 		None => {},
 	}
 	f(ex)?;
-	if ex.record && matches!(ex.log.get(ex.cursor), Some(Atom::Done)) {
-		ex.cursor += 1;
-	} else {
-		note(ex, || Atom::Done);
-	}
+	done(ex, at, Atom::Done);
 	Ok(())
+}
+
+/// The step begun at `at` of the log is finished: its result `a` replaces
+/// what it logged, so a replay finds the result first and neither
+/// evaluates nor draws again.
+fn done(ex: &mut Expander<'_, '_>, at: usize, a: Atom) {
+	if ex.record {
+		ex.log.splice(at..ex.cursor, [a]);
+		ex.cursor = at + 1;
+	}
 }
 
 /// Run `${name::=word}`'s assignment `f` on every pass: [`begin_pass`] has
@@ -220,6 +236,11 @@ fn redo(
 ) -> X<()> {
 	let fresh = ex.record && ex.cursor >= ex.log.len();
 	let name = unmetafy(name);
+	// Reading `RANDOM` draws and assigning it seeds: nothing can be put
+	// back, and a pass that seeded again would draw the same numbers again.
+	if name == b"RANDOM" {
+		return effect(ex, f);
+	}
 	let old = if fresh && !name.contains(&b'[') {
 		saved(ex, &name)?
 	} else {
@@ -317,31 +338,35 @@ fn decided(ex: &mut Expander<'_, '_>, now: bool) -> bool {
 	}
 }
 
-/// A value computed once across replays (`$((…))`).
-fn once(
+/// A value computed once across replays (`$((…))`, `(( … ))`, a `$RANDOM`
+/// draw). Its start is marked (`Str(None)`): a pass that parked inside it
+/// leaves the mark and what it logged (a math function's call, a draw),
+/// and the replay runs it again, reading them; finished, its value
+/// replaces them all ([`done`]).
+pub(super) fn once(
 	ex: &mut Expander<'_, '_>,
 	f: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<u8>>,
 ) -> X<Vec<u8>> {
+	let at = ex.cursor;
 	match replay(ex) {
 		Some(Atom::Str(Some(s))) => return Ok(s.to_vec()),
-		// What the computation itself logged (a math function's call):
-		// it runs again, reading it.
+		Some(Atom::Str(None)) => {},
 		Some(_) => ex.cursor -= 1,
-		None => {},
+		None => note(ex, || Atom::Str(None)),
 	}
 	let v = f(ex)?;
-	if ex.record && matches!(ex.log.get(ex.cursor), Some(Atom::Str(Some(_)))) {
-		ex.cursor += 1;
-	} else {
-		note(ex, || Atom::Str(Some(BString::from(v.clone()))));
-	}
+	done(ex, at, Atom::Str(Some(BString::from(v.clone()))));
 	Ok(v)
 }
 
 /// zsh `getoutput`: the output of the command substitution `body` (raw
 /// zsh source, metafied). On the first pass it parks the op
-/// ([`Stop::ZshSub`]); on the replay it is the logged output.
+/// ([`Stop::ZshSub`]); on the replay it is the logged output. `$(< word)`
+/// reads the file in the shell itself ([`read_subst`]).
 pub(super) fn getoutput(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
+	if let Some((unit, word)) = read_subst_word(ex, body)? {
+		return read_subst(ex, &unit, word);
+	}
 	let atom = if ex.record {
 		replay(ex)
 	} else {
@@ -357,6 +382,118 @@ pub(super) fn getoutput(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
 		},
 		_ => Err(Stop::ZshSub { text: BString::from(unmetafy(body)), here: false }),
 	}
+}
+
+/// zsh `getoutput`'s `simple_redir_name`: when command substitution `body`
+/// (raw zsh source, metafied) is one simple command made of a lone `<` on
+/// fd 0 (`< f`, `0< f`) and nothing else, its compiled unit and the
+/// redirection's word (a `words` index). zsh parses the body as it runs it,
+/// with the aliases then in effect; so does this, once per pass (a body
+/// that does not start with `<` or `0<` is not parsed).
+fn read_subst_word(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Option<(Arc<Unit>, u32)>> {
+	let src = unmetafy(body);
+	let start = src.trim_ascii_start();
+	if !(start.starts_with(b"<") || start.starts_with(b"0<")) {
+		return Ok(None);
+	}
+	let feat = features(ex.k, ex.cx.store, ex.vp)?;
+	let aliases = alias_table(ex.k, ex.cx, ex.vp)?;
+	let lookup: &dyn AliasLookup = aliases.as_ref().map_or(NO_ALIASES, |a| a);
+	let mut parser = Parser::new(&src, feat, lookup);
+	let Some(Ok(cc)) = parser.next_command() else {
+		return Ok(None);
+	};
+	// Anything after the command (`< f; x`) is no simple redirection.
+	if parser.next_command().is_some() {
+		return Ok(None);
+	}
+	let (unit, _) = ex.k.engine.compile(cc, &src, ex.vp.mode, feat, false);
+	// The list markers (`Nop`s) aside: the command, then the unit's end.
+	let mut ops = unit.ops.iter().filter(|op| op.code != Opcode::Nop);
+	let (Some(exec), Some(end), None) = (ops.next(), ops.next(), ops.next()) else {
+		return Ok(None);
+	};
+	if exec.code != Opcode::Exec || end.code != Opcode::End {
+		return Ok(None);
+	}
+	let Some(cmd) = unit.cmds.get(exec.a as usize) else {
+		return Ok(None);
+	};
+	let no_words = unit.lists.get(cmd.words as usize).is_none_or(Vec::is_empty);
+	let word = cmd
+		.redirs
+		.and_then(|l| unit.redirs.get(l as usize))
+		.and_then(|rs| match rs.as_slice() {
+			[r] if r.op == RedirKind::In && matches!(r.fd, RedirFdIr::Default | RedirFdIr::Num(0)) => {
+				match r.target {
+					RedirTargetIr::Word(w) => Some(w),
+					RedirTargetIr::HereDoc { .. } => None,
+				}
+			},
+			_ => None,
+		});
+	Ok(word
+		.filter(|_| no_words && cmd.assigns.is_empty())
+		.map(|w| (unit, w)))
+}
+
+/// zsh `getoutput`'s `$(< word)`: the word substituted as one string, not
+/// globbed (`singsub`), and that file read in the shell, as zsh does
+/// without a fork. On success `$?` and the command's status stay as they
+/// were (zsh sets `lastval` only on failure). A file that does not open is
+/// `zsh: %e: NAME` and one that does not read (a directory) `zsh: error
+/// when reading NAME: %e`, each with status 1 and an empty value. The read
+/// is a probe of the op ([`Probe::Read`]); its message is printed once.
+fn read_subst(ex: &mut Expander<'_, '_>, unit: &Arc<Unit>, word: u32) -> X<Vec<u8>> {
+	let name = ex.scalar(unit, &unit.words[word as usize])?;
+	// zsh opens the name as it is: an empty one is no file.
+	let path = if name.is_empty() {
+		name.clone()
+	} else {
+		probe::absolute(&ex.vp.cwd, &name)
+	};
+	let answer = if let Some(atom) = ex.log.get(ex.cursor).cloned() {
+		ex.cursor += 1;
+		atom
+	} else {
+		return Err(Stop::Probe(Probe::Read { path }));
+	};
+	match answer {
+		Atom::Str(Some(data)) => Ok(data.to_vec()),
+		// The read failed: its `strerror` text ([`exec::probe_atom`]).
+		Atom::List(err) => {
+			// Printed on the pass that first reads the answer; the replays
+			// find the mark.
+			match replay(ex) {
+				Some(Atom::Done) => {},
+				other => {
+					ex.cursor -= usize::from(other.is_some());
+					let err = err.into_iter().next().unwrap_or_default();
+					let msg = if err.as_slice() == b"Is a directory" {
+						format!("error when reading {}: is a directory", name.as_bstr())
+					} else {
+						format!("{}: {}", lower_first(&err.to_str_lossy()), name.as_bstr())
+					};
+					let line = ex.line;
+					ex.k
+						.diag(ex.cx, ex.vp, line, Diag::Usage { msg: msg.into() });
+					note(ex, || Atom::Done);
+				},
+			}
+			ex.sub_status = Some(1);
+			ex.vp.status = 1;
+			Ok(Vec::new())
+		},
+		_ => Ok(Vec::new()),
+	}
+}
+
+/// zsh's `%e`: `strerror` text with its first letter in lower case.
+fn lower_first(text: &str) -> String {
+	let mut chars = text.chars();
+	chars
+		.next()
+		.map_or_else(String::new, |c| c.to_lowercase().chain(chars).collect())
 }
 
 /// zsh `subst_string_by_func`'s call of hook function code `call` (raw zsh
@@ -889,7 +1026,10 @@ fn procsubst(ex: &mut Expander<'_, '_>, c: u8, body: &[u8]) -> X<Vec<u8>> {
 	if let Some(Atom::Str(Some(p))) = replay(ex) {
 		return Ok(metafy(&p));
 	}
-	let p = crate::bash::vm::exec::start_zsh_procsub(ex.k, ex.vp, ex.cx, &unmetafy(&b), kind);
+	let Some(p) = crate::bash::vm::exec::start_zsh_procsub(ex.k, ex.vp, ex.cx, &unmetafy(&b), kind)
+	else {
+		return Err(Stop::ForkFailed);
+	};
 	note(ex, || Atom::Str(Some(p.clone())));
 	Ok(metafy(&p))
 }
@@ -1354,7 +1494,10 @@ pub fn findcmd(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) -> X<Option<
 
 /// zsh `equalsubstr`: `=cmd` (`s` is `cmd`, possibly followed by text
 /// from a `(` or `:`): the command's path, from the command hash table or
-/// the host's resolution.
+/// the host's resolution, looked up once across replays
+/// ([`specials::read_once`](super::specials::read_once)): a `$commands`
+/// after it can hash `cmd`, and a replay would then skip the search the
+/// first pass logged.
 ///
 /// # Errors
 /// `CMD not found` when `nomatch`.
@@ -1372,11 +1515,12 @@ pub fn equalsubstr(
 	untokenize(&mut cmd);
 	crate::bash::pattern::zsh::remnulargs(&mut cmd);
 	let name = unmetafy(&cmd);
-	let found = if let Some(crate::bash::store::Record::CmdHash { path, .. }) =
-		state::record(ex.cx.store, ex.vp, crate::bash::store::Key::CmdHash(BStr::new(&name)))?
-	{
-		Some(path.to_vec())
-	} else {
+	let found = super::specials::read_once(ex, |ex| {
+		if let Some(crate::bash::store::Record::CmdHash { path, .. }) =
+			state::record(ex.cx.store, ex.vp, crate::bash::store::Key::CmdHash(BStr::new(&name)))?
+		{
+			return Ok(vec![path.clone()]);
+		}
 		let path_var = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 			.and_then(|v| v.as_scalar().map(BString::from))
 			.unwrap_or_default();
@@ -1384,11 +1528,17 @@ pub fn equalsubstr(
 			has_slash: name.contains(&b'/'),
 			via:       crate::bash::host::Via::Type,
 		};
-		match ex.cx.host.resolve(BStr::new(&name), ex.vp.mode, why) {
-			crate::bash::host::Resolved::External(p) => Some(p.to_vec()),
-			_ => findcmd(ex, &name, &path_var)?,
-		}
-	};
+		Ok(match ex.cx.host.resolve(BStr::new(&name), ex.vp.mode, why) {
+			crate::bash::host::Resolved::External(p) => vec![BString::from(p.to_vec())],
+			_ => findcmd(ex, &name, &path_var)?
+				.map(BString::from)
+				.into_iter()
+				.collect(),
+		})
+	})?
+	.into_iter()
+	.next()
+	.map(|p| p.to_vec());
 	match found {
 		Some(p) => {
 			let mut r = metafy(&p);
@@ -4364,7 +4514,8 @@ pub fn heredoc(ex: &mut Expander<'_, '_>, raw: &[u8]) -> X<BString> {
 }
 
 /// The value of arithmetic text `src` (a tokstr: `(( ))`, `for ((;;))`,
-/// `repeat`): substituted (zsh `singsub`), then evaluated.
+/// `repeat`): substituted (zsh `singsub`), then evaluated once across
+/// replays ([`once`]).
 ///
 /// # Errors
 /// A substitution or math error.
@@ -4374,20 +4525,17 @@ pub fn arith_value(ex: &mut Expander<'_, '_>, src: &[u8]) -> X<Number> {
 	} else {
 		src.to_vec()
 	};
-	if let Some(Atom::Str(Some(s))) = replay(ex) {
-		let t = std::str::from_utf8(&s).unwrap_or("0");
-		return Ok(t
-			.parse::<i64>()
-			.map_or_else(|_| Number::Float(t.parse().unwrap_or(0.0)), Number::Int));
-	}
-	let v = arith::matheval(ex, &e)?;
-	note(ex, || {
-		Atom::Str(Some(BString::from(match v {
+	let s = once(ex, |ex| {
+		Ok(match arith::matheval(ex, &e)? {
 			Number::Int(i) => i.to_string(),
 			Number::Float(f) => format!("{f:?}"),
-		})))
-	});
-	Ok(v)
+		}
+		.into_bytes())
+	})?;
+	let t = std::str::from_utf8(&s).unwrap_or("0");
+	Ok(t
+		.parse::<i64>()
+		.map_or_else(|_| Number::Float(t.parse().unwrap_or(0.0)), Number::Int))
 }
 
 #[cfg(test)]

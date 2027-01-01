@@ -128,6 +128,11 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 	{
 		use std::os::unix::process::CommandExt;
 		command.process_group(0);
+		// Only its pipes: a supervised child must not keep open a lock or a
+		// pipe end this process holds without close-on-exec (`flock(1)` hands
+		// its command the lock so), nor a sibling's pipe kept across an
+		// in-place re-exec.
+		crate::pty::unix::seal_on_exec(&mut command);
 	}
 	#[cfg(windows)]
 	{
@@ -252,6 +257,11 @@ pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
 			.stderr(Stdio::null());
+		// Before the double fork below, so the grandchild inherits the marked
+		// descriptors: the detached program, which may outlive this process by
+		// days, must not keep open a lock or a pipe end of it (`flock(1)` hands
+		// its command the lock without close-on-exec).
+		crate::pty::unix::seal_on_exec(&mut command);
 		// SAFETY: runs in the forked child before exec and calls only
 		// async-signal-safe functions (`setsid`, `fork`, `write`, `_exit`). The
 		// grandchild returns into std's exec path, which reports an exec failure

@@ -7,8 +7,6 @@ export interface LoopWatchdogOptions {
 	intervalMs?: number;
 	/** A tick later than this past its deadline counts as a block. Default 250. */
 	thresholdMs?: number;
-	/** Overshoot beyond this is suppressed only when the process burned negligible CPU. Default 60_000. */
-	sleepMs?: number;
 	/** Monotonic clock source; injectable for tests. Default `performance.now`. */
 	now?: () => number;
 	/** Process CPU time in ms; injectable for tests. Default `process.cpuUsage`. */
@@ -28,25 +26,16 @@ interface LoopWatchdogTimer {
 	cancel?(): void;
 }
 
-/**
- * Fraction of a missed interval that may be process CPU time while the gap is
- * still treated as system sleep. Keep this near zero: cgroup throttling and
- * scheduler contention can make a CPU-bound loop consume far less CPU than wall
- * time. One percent allows a little measurement/background jitter while erring
- * toward reporting a severe stall instead of hiding it.
- */
-const CPU_BUSY_RATIO = 0.01;
-
-// Bound the healthy CPU history included in a late tick's cpuMs. Extra
-// pre-stall CPU can only favor reporting a block, never hide one as sleep.
+// Bound the healthy CPU history included in a late tick's cpuMs: healthy ticks
+// read CPU time at most once per window, and every late tick reads it.
 const CPU_WINDOW_MS = 1000;
 
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
  * with that target recorded as its deadline; a tick that fires `thresholdMs`
- * past its deadline means the loop was blocked that long. The overshoot is
- * logged once on the rising edge (one block ⇒ one line, deduped via
- * `#wasBlocked`). Attribution via
+ * past its deadline means the loop was blocked that long. Every late tick logs
+ * one `ui.loop-blocked` line with its `blockedMs` and `cpuMs`, so a freeze made
+ * of several blocks logs one line for each late tick. Attribution via
  * {@link takeLoopPhaseAttribution} totals each innermost phase only after the tick's
  * deadline. A phase is named, with `phaseMs`, only when its total outweighs all
  * unlabeled time in that late window; otherwise the block remains "unknown".
@@ -56,11 +45,13 @@ const CPU_WINDOW_MS = 1000;
  * `setTimeout` handle does, via `clearTimeout`). The `#generation` guard remains
  * as a fallback for injected handles that cannot cancel.
  *
- * A long overshoot is classified by CPU time rather than by duration. System
- * sleep and a CPU-bound wedge both produce an arbitrarily large gap, so duration
- * alone cannot tell them apart, and suppressing on duration discards exactly the
- * worst stalls. Only a gap the process spent negligible CPU on is treated as
- * sleep. CPU accounting is process-wide, so worker activity errs toward logging.
+ * No late tick is dropped, whatever its length or CPU time. A synchronous wait
+ * that uses no CPU (a syscall in uninterruptible sleep, a synchronous child
+ * process, `Atomics.wait`) blocks the loop as surely as a busy loop does, so
+ * CPU time cannot tell a blocked loop from a suspended one. `cpuMs` on each
+ * line lets a reader tell a busy loop from a wait. It is process-wide, so it
+ * can include other threads, and it can include up to one window plus one
+ * interval of CPU time from before the deadline.
  *
  * With a sampler, a logged block also carries `cause`, `causeShare` and `top`
  * from {@link summarizeBlock}: the stack frames that dominated the blocked
@@ -71,14 +62,12 @@ const CPU_WINDOW_MS = 1000;
 export class LoopWatchdog {
 	#intervalMs: number;
 	#thresholdMs: number;
-	#sleepMs: number;
 	#now: () => number;
 	#cpuNow: () => number;
 	#schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
 	#expected = 0;
 	#cpuBaseline = 0;
 	#nextCpuSample = 0;
-	#wasBlocked = false;
 	// When the most recent late tick ran — the moment a detected block ended.
 	#stallEndedAt = Number.NEGATIVE_INFINITY;
 	#running = false;
@@ -92,7 +81,6 @@ export class LoopWatchdog {
 	constructor(options: LoopWatchdogOptions = {}) {
 		this.#intervalMs = options.intervalMs ?? 250;
 		this.#thresholdMs = options.thresholdMs ?? 250;
-		this.#sleepMs = options.sleepMs ?? 60_000;
 		this.#now = options.now ?? (() => performance.now());
 		this.#cpuNow =
 			options.cpuNow ??
@@ -112,7 +100,6 @@ export class LoopWatchdog {
 	start(): void {
 		if (this.#running) return;
 		this.#running = true;
-		this.#wasBlocked = false;
 		this.#stallEndedAt = Number.NEGATIVE_INFINITY;
 		if (this.#sampler) {
 			this.#sampler.start();
@@ -126,7 +113,6 @@ export class LoopWatchdog {
 		// Attribution state is process-global: a watchdog that is not running must not disarm another's window.
 		if (!this.#running) return;
 		this.#running = false;
-		this.#wasBlocked = false;
 		this.#stallEndedAt = Number.NEGATIVE_INFINITY;
 		this.#generation++;
 		this.#handle?.cancel?.();
@@ -140,22 +126,13 @@ export class LoopWatchdog {
 	 * than `thresholdMs` overdue — or a detected block ended within the last
 	 * `thresholdMs`. Input read at such a moment may be keystrokes the block
 	 * batched into one read. Resolves both orders in which a resumed loop can
-	 * run the late tick and the queued stdin read. A suspended-process gap is
-	 * not a stall, and a stopped watchdog never reports one.
+	 * run the late tick and the queued stdin read. A stopped watchdog never
+	 * reports one.
 	 */
 	isStalled(): boolean {
 		if (!this.#running) return false;
 		const now = this.#now();
-		if (now - this.#stallEndedAt <= this.#thresholdMs) return true;
-		const overdueMs = now - this.#expected;
-		if (overdueMs <= this.#thresholdMs) return false;
-		// Sampling CPU time is a syscall; only a gap long enough to be a suspension needs it.
-		return overdueMs <= this.#sleepMs || !this.#isSuspension(overdueMs, this.#cpuNow() - this.#cpuBaseline);
-	}
-
-	/** A long gap the process spent negligible CPU on: it was suspended, not blocked. */
-	#isSuspension(blockedMs: number, cpuMs: number): boolean {
-		return blockedMs > this.#sleepMs && cpuMs < blockedMs * CPU_BUSY_RATIO;
+		return now - this.#stallEndedAt <= this.#thresholdMs || now - this.#expected > this.#thresholdMs;
 	}
 
 	#armTick(cpuSample?: number): void {
@@ -178,36 +155,24 @@ export class LoopWatchdog {
 		// Consume every valid tick, even without a warning, so no phase carries
 		// forward into a later, phase-less block.
 		const phase = takeLoopPhaseAttribution(now);
-		let cpuSample: number | undefined;
-		if (blockedMs > this.#thresholdMs) {
-			// Close the CPU window on every late tick, including suspended gaps.
-			cpuSample = this.#cpuNow();
-			const cpuMs = cpuSample - this.#cpuBaseline;
-			if (this.#isSuspension(blockedMs, cpuMs)) {
-				this.#wasBlocked = false;
-			} else {
-				this.#stallEndedAt = now;
-				if (!this.#wasBlocked) {
-					this.#wasBlocked = true;
-					const samples = this.#sampler?.drain();
-					const block = samples?.length ? summarizeBlock(samples, blockedMs) : undefined;
-					logger.warn("ui.loop-blocked", {
-						blockedMs: Math.round(blockedMs),
-						cpuMs: Math.round(cpuMs),
-						phase: phase?.label ?? "unknown",
-						...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
-						...(block
-							? { cause: block.cause, causeShare: Math.round(block.share * 100) / 100, top: block.top }
-							: {}),
-					});
-					this.#armTick(cpuSample);
-					return;
-				}
-			}
-		} else {
-			this.#wasBlocked = false;
+		if (blockedMs <= this.#thresholdMs) {
+			this.#sampler?.discard();
+			this.#armTick();
+			return;
 		}
-		this.#sampler?.discard();
+		// Close the CPU window on every late tick.
+		const cpuSample = this.#cpuNow();
+		const cpuMs = cpuSample - this.#cpuBaseline;
+		this.#stallEndedAt = now;
+		const samples = this.#sampler?.drain();
+		const block = samples?.length ? summarizeBlock(samples, blockedMs) : undefined;
+		logger.warn("ui.loop-blocked", {
+			blockedMs: Math.round(blockedMs),
+			cpuMs: Math.round(cpuMs),
+			phase: phase?.label ?? "unknown",
+			...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
+			...(block ? { cause: block.cause, causeShare: Math.round(block.share * 100) / 100, top: block.top } : {}),
+		});
 		this.#armTick(cpuSample);
 	}
 }

@@ -1029,7 +1029,8 @@ export interface ExtensionLiveSession {
 
 export interface WithdrawnQueuedInput {
 	readonly tag: string;
-	readonly queue: "steering" | "followUp" | "aside";
+	/** `nextTurn` holds only `sendMessage` cards: those sent for the next turn and those an ACP session defers. */
+	readonly queue: "steering" | "followUp" | "aside" | "nextTurn";
 	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
 	/** Absent when the input was still being admitted. */
 	readonly message?: AgentMessage;
@@ -1094,10 +1095,17 @@ export interface ExtensionContext {
 	isIdle(): boolean;
 	/** Abort the current agent operation */
 	abort(): void;
-	/** Whether there are queued messages waiting */
+	/**
+	 * Whether a message still waits for its turn: a queued steer or follow-up, or an aside, another agent's message
+	 * or a background result. While the session is idle, one that waits starts a turn by itself.
+	 */
 	hasPendingMessages(): boolean;
+	/** Whether input is queued for the agent: a steer, a follow-up or a message for the next turn. */
+	hasQueuedMessages(): boolean;
 	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
 	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
+	/** `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, `undefined` elsewhere. */
+	readonly withdrawsQueuedCards?: true;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -2157,6 +2165,12 @@ export interface BeforeAgentStartEventResult {
 	message?: CustomMessagePayload;
 	/** Replace policy for the next request and its continuations, until the next preparation. Extensions chain in order. */
 	systemPrompt?: string[];
+	/**
+	 * With `systemPrompt`: when it differs from the previous run's override, a prefix-bound Responses model replays no
+	 * reasoning from before it (`Context.systemPromptReplacedAt`), and one that keeps the prompt it was first sent
+	 * leads its requests with this one instead. The last handler that sets `systemPrompt` decides.
+	 */
+	replaceSystemPromptPrefix?: boolean;
 }
 
 export interface BeforeSubagentSpawnEventResult {
@@ -2657,6 +2671,9 @@ export interface ExtensionAPI {
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session.
 	 *
+	 * `message.tag` is recorded on the message and its session entry, and lets `ctx.withdrawQueued` take the
+	 * message back while it waits. A message with `excludeFromContext` keeps its tag but cannot be withdrawn.
+	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once that
 	 * turn ends. Rejects when the send fails. The host reports a failed send too, so a caller need not await. A send
 	 * from a `session_start` or `resources_discover` handler is held until those handlers return: it resolves once
@@ -3096,6 +3113,8 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	/** A host that gives none has {@link hasPendingMessages} answer for it. */
+	hasQueuedMessages?: () => boolean;
 	withdrawQueued?: ExtensionContext["withdrawQueued"];
 	shutdown: () => void;
 	resolvePlanReview?: (

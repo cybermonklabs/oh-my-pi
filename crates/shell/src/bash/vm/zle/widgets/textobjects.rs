@@ -379,6 +379,10 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(
+		clippy::literal_string_with_formatting_args,
+		reason = "Bash parameter expansion is intentional fixture syntax, not Rust formatting."
+	)]
 	fn shell_words() {
 		let mut e = ed("ls \"a b\" c", 5);
 		assert_eq!(select_argument(&mut e, false, false), 0);

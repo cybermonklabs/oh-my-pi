@@ -16,6 +16,7 @@ const TOOL_DECLARATION_KEYS = Object.keys({
 	native: true,
 	examples: true,
 	editPayload: true,
+	lenientArgValidation: true,
 } satisfies Record<keyof Tool, true>) as (keyof Tool)[];
 
 /**

@@ -39,6 +39,7 @@ c_math! {
 	cosh(x: f64) -> f64;
 	exp(x: f64) -> f64;
 	exp2(x: f64) -> f64;
+	exp2f(x: f32) -> f32;
 	expf(x: f32) -> f32;
 	expm1(x: f64) -> f64;
 	hypot(x: f64, y: f64) -> f64;
@@ -48,6 +49,7 @@ c_math! {
 	log10f(x: f32) -> f32;
 	log1p(x: f64) -> f64;
 	log2(x: f64) -> f64;
+	log2f(x: f32) -> f32;
 	logf(x: f32) -> f32;
 	pow(x: f64, y: f64) -> f64;
 	powf(x: f32, y: f32) -> f32;
@@ -144,4 +146,125 @@ unsafe extern "C" fn openpty(
 		slave.write(s);
 	}
 	0
+}
+
+#[cfg(test)]
+mod tests {
+	use std::ffi::CStr;
+
+	type F32Fn = extern "C" fn(f32) -> f32;
+
+	/// glibc's `name`, looked up in `libm.so.6` itself: an implementation
+	/// independent of the `libm` crate. A call to `f32::exp2` would bind to the
+	/// wrapper under test, which this binary defines.
+	fn glibc(name: &CStr) -> F32Fn {
+		// SAFETY: both names are NUL-terminated, and glibc declares `name` as a
+		// function from one `float` to `float`.
+		unsafe {
+			let lib = libc::dlopen(c"libm.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+			assert!(!lib.is_null(), "libm.so.6 does not load");
+			let f = libc::dlsym(lib, name.as_ptr());
+			assert!(!f.is_null(), "libm.so.6 defines no {name:?}");
+			std::mem::transmute::<*mut libc::c_void, F32Fn>(f)
+		}
+	}
+
+	/// `f` behind an opaque pointer. LLVM treats a call to a C math name as a
+	/// call into the C library: it folds such calls at constant arguments and
+	/// rewrites them (`exp2f` of an integer into `ldexpf`), so a direct call can
+	/// skip the wrapper under test.
+	fn opaque(f: F32Fn) -> F32Fn {
+		std::hint::black_box(f)
+	}
+
+	fn exp2f(x: f32) -> f32 {
+		opaque(super::exp2f)(x)
+	}
+
+	fn log2f(x: f32) -> f32 {
+		opaque(super::log2f)(x)
+	}
+
+	/// 2^k for k in -149..=127, built from its bits.
+	fn pow2(k: i32) -> f32 {
+		if k >= -126 {
+			f32::from_bits(((k + 127) as u32) << 23)
+		} else {
+			f32::from_bits(1 << (k + 149))
+		}
+	}
+
+	/// The number of floats from `a` to `b`, counted across zero.
+	fn ulps(a: f32, b: f32) -> u64 {
+		let ordered = |x: f32| {
+			let bits = i64::from(x.to_bits() as i32);
+			if bits < 0 {
+				i64::from(i32::MIN) - bits
+			} else {
+				bits
+			}
+		};
+		ordered(a).abs_diff(ordered(b))
+	}
+
+	#[test]
+	fn exp2f_is_exact_at_integers_zeros_and_the_infinities() {
+		for k in -149..=127 {
+			assert_eq!(exp2f(k as f32).to_bits(), pow2(k).to_bits(), "exp2f({k})");
+		}
+		for (x, want) in [
+			(-0.0, 1.0),
+			(f32::from_bits(1), 1.0),
+			(-f32::from_bits(1), 1.0),
+			(128.0, f32::INFINITY),
+			(f32::MAX, f32::INFINITY),
+			(f32::INFINITY, f32::INFINITY),
+			(-151.0, 0.0),
+			(f32::MIN, 0.0),
+			(f32::NEG_INFINITY, 0.0),
+		] {
+			assert_eq!(exp2f(x).to_bits(), f32::to_bits(want), "exp2f({x:e})");
+		}
+		assert!(exp2f(f32::NAN).is_nan());
+	}
+
+	#[test]
+	fn log2f_is_exact_at_powers_of_two_and_the_edges() {
+		for k in -149..=127 {
+			assert_eq!(log2f(pow2(k)), k as f32, "log2f(2^{k})");
+		}
+		assert_eq!(log2f(1.0).to_bits(), 0.0f32.to_bits(), "log2f(1) is +0");
+		for (x, want) in
+			[(0.0, f32::NEG_INFINITY), (-0.0, f32::NEG_INFINITY), (f32::INFINITY, f32::INFINITY)]
+		{
+			assert_eq!(log2f(x).to_bits(), f32::to_bits(want), "log2f({x:e})");
+		}
+		for x in [-1.0, -f32::from_bits(1), -f32::MIN_POSITIVE, f32::MIN, f32::NEG_INFINITY, f32::NAN]
+		{
+			assert!(log2f(x).is_nan(), "log2f({x:e}) is NaN");
+		}
+	}
+
+	#[test]
+	fn exp2f_and_log2f_are_within_one_ulp_of_glibc() {
+		let checks: [(&str, F32Fn, F32Fn); 2] = [
+			("exp2f", opaque(super::exp2f), glibc(c"exp2f")),
+			("log2f", opaque(super::log2f), glibc(c"log2f")),
+		];
+		// Every 4099th bit pattern: both signs, subnormals, normals and NaNs.
+		for bits in (0..=u32::MAX).step_by(4099) {
+			let x = f32::from_bits(bits);
+			for (name, ours, theirs) in checks {
+				let (got, want) = (ours(x), theirs(x));
+				let close = if want.is_nan() {
+					got.is_nan()
+				} else if want.is_infinite() {
+					got == want
+				} else {
+					ulps(got, want) <= 1
+				};
+				assert!(close, "{name}({x:e}, bits {bits:#010x}) = {got:e}; glibc gives {want:e}");
+			}
+		}
+	}
 }

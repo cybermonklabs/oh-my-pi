@@ -15,9 +15,13 @@
  * `runtime` (`ColdKind.coreCustom`). `JSON.stringify`, spread and
  * `structuredClone` still see every field. A read returns a deep-frozen value,
  * so a place that writes into a nested value of a cold body fails with a
- * `TypeError` instead of losing the write; assigning a field
- * (`entry.message = …`, `message.content = …`) first makes the whole entry
- * whole again ({@link hydrateColdEntry}).
+ * `TypeError` instead of losing the write; assigning a field the store keeps
+ * (`message.content = …`) first makes the whole entry whole again
+ * ({@link hydrateColdEntry}). `entry.message` stays a data field holding the
+ * same message object ({@link currentColdMessage}). A direct write to it makes
+ * nothing whole: the entry's marks then answer for nothing (`marksAnswerForMessage`
+ * in `cold-message.ts`), and the cold message the write took out keeps reading
+ * its record ({@link COLD_LEFT_RECORD}).
  *
  * Accessor functions are shared per field name and find their entry's record
  * through a symbol-keyed property, so a cold entry costs no closure.
@@ -28,16 +32,20 @@ import { TOOL_COMMAND_TRANSPORT_TOOLS } from "../tools/tool-commands";
 import { isBlobRef } from "./blob-store";
 import { semanticToolResult } from "./checkpoint-entries";
 import {
+	admitColdMessageProxy,
 	approvedPlanFileOf,
 	COLD_APPROVED_PLAN_FILE,
+	COLD_CACHE_TOKENS,
 	COLD_CHECKPOINT_TOOL,
 	COLD_ENTRY_MARKS,
 	COLD_MARKS_AGAIN,
 	COLD_EVAL_CALL,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,
+	COLD_OWN_RECORD,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
+	COLD_SHELL_RECORD,
 	COLD_TOOL_CALLS,
 	COLD_TOOL_START,
 	COLD_TOOL_START_DETAIL,
@@ -47,11 +55,15 @@ import {
 	type ColdMessageSlots,
 	type ColdToolCall,
 	type ColdToolStart,
+	currentColdMessage,
 	customMessageOpensUserTurn,
 	dropColdMarks,
 	isEvalActivityEntry,
+	ownedColdMessage,
+	packColdCacheTokens,
 	packColdToolCalls,
 	packColdToolStartDetail,
+	releaseColdMessageProxy,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
 import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
@@ -112,7 +124,8 @@ const MESSAGE_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set(["role"]);
  * each entry that is not a message (every tool call appends a start marker)
  * by `timestamp`, `provider`, `model`, `responseId`, `stopReason`,
  * `toolCallId`, `toolName` and `attribution`; the prompt cache scan of a new
- * branch view reads `stopReason` and `usage`; the to-do restore `toolName`
+ * branch view reads `stopReason`, and of `usage` only the two counters a mark
+ * keeps (`COLD_CACHE_TOKENS` in `cold-message.ts`); the to-do restore `toolName`
  * and `isError`; the retry checks that find a failed reply `errorMessage`;
  * the prune passes that run at the end of every turn read `prunedAt`
  * (`collectSupersededResults` and `collectUselessResults`) and `useless`
@@ -131,7 +144,6 @@ const MESSAGE_FIELDS_KEPT_WHILE_SMALL: ReadonlySet<string> = new Set([
 	"provider",
 	"model",
 	"api",
-	"usage",
 	"responseId",
 	"customType",
 	"display",
@@ -165,9 +177,18 @@ const MESSAGE_IDENTITY_FIELDS: ReadonlySet<string> = new Set([
 const COLD_STORE = Symbol("omp.coldStore");
 const COLD_OFFSET = Symbol("omp.coldOffset");
 const COLD_LENGTH = Symbol("omp.coldLength");
-const COLD_MESSAGE = Symbol("omp.coldMessage");
 /** On an entry made whole again: the record it had, which it takes back if it goes cold unchanged. */
 const COLD_FORMER = Symbol("omp.coldFormer");
+/**
+ * On a `message` entry made whole while its `message` field held no cold message of its own, as after a direct write
+ * to the field: the record the cold message the write took out reads ({@link messageRecordOf}), kept until that
+ * message is made whole. The entry can go cold again; each cold message it then holds keeps its own record
+ * ({@link COLD_OWN_RECORD}), so the two read apart.
+ */
+const COLD_LEFT_RECORD = Symbol("omp.coldLeftRecord");
+interface ColdMessageRecordSlots {
+	[COLD_OWN_RECORD]?: ColdRecord;
+}
 
 /**
  * Under test, a cold entry refuses a direct write to a field its marks are derived from while that field stays plain
@@ -251,8 +272,9 @@ interface ColdEntrySlots {
 	[COLD_STORE]?: ColdEntryStore;
 	[COLD_OFFSET]?: number;
 	[COLD_LENGTH]?: number;
-	[COLD_MESSAGE]?: object;
 	[COLD_FORMER]?: ColdRecord;
+	[COLD_LEFT_RECORD]?: ColdRecord;
+	[COLD_SHELL_RECORD]?: ColdRecord;
 }
 
 function recordOf(entry: object): ColdRecord | undefined {
@@ -292,6 +314,40 @@ function ownerOf(message: object): object {
 	return owner;
 }
 
+/**
+ * The record cold `message` reads: its own where it keeps one ({@link COLD_OWN_RECORD}); else the record a direct write
+ * left on its owner ({@link COLD_LEFT_RECORD}), which only the message that write took out reads, as every message
+ * that went cold after it keeps its own; else its owner's, the record the message went cold over, also when a direct
+ * write took it out of the owner's field while the owner stays cold.
+ */
+function messageRecordOf(message: object): ColdRecord {
+	const own: ColdMessageRecordSlots = message;
+	const owner: ColdEntrySlots = ownerOf(message);
+	const record = own[COLD_OWN_RECORD] ?? owner[COLD_LEFT_RECORD] ?? recordOf(owner);
+	if (!record) throw new Error("A cold session entry lost its record.");
+	return record;
+}
+
+/**
+ * Make cold `message` whole, alone, as {@link hydrateColdEntry} makes its owner's message: for a message a direct write
+ * took out of its owner's `message` field, which a write to the owner can no longer reach. Its image data are read
+ * back from the blob store unless `resolveBlobs` is false.
+ */
+function hydrateLeftMessage(message: object, resolveBlobs = true): void {
+	const record = messageRecordOf(message);
+	const parsed = record.store.parse(record, resolveBlobs).message;
+	if (isRecord(parsed)) restoreFields(message, parsed, messageFieldAccessors);
+	// The record a write left on the owner is read by the one message that keeps no record of its own. A message that
+	// keeps one can hold the same record, which an entry going cold unchanged takes back, without reading that slot.
+	const owner: ColdEntrySlots = ownerOf(message);
+	const slots: ColdMessageSlots & ColdMessageRecordSlots = message;
+	if (!slots[COLD_OWN_RECORD]) delete owner[COLD_LEFT_RECORD];
+	delete slots[COLD_OWNER];
+	delete slots[COLD_OWN_RECORD];
+	releaseColdMessageProxy(message);
+	if (REFUSES_MARK_FIELD_WRITES) allowWrites(message);
+}
+
 const entryFieldAccessors = new Map<string, PropertyDescriptor>();
 const messageFieldAccessors = new Map<string, PropertyDescriptor>();
 
@@ -319,11 +375,14 @@ function messageFieldAccessor(key: string): PropertyDescriptor {
 	if (!accessor) {
 		accessor = {
 			get(this: object): unknown {
-				const message = materializedRecordOf(ownerOf(this)).message;
+				const record = messageRecordOf(this);
+				const message = record.store.materialize(record).message;
 				return typeof message === "object" && message !== null ? Reflect.get(message, key) : undefined;
 			},
 			set(this: object, value: unknown): void {
-				hydrateColdEntry(ownerOf(this));
+				// The message its owner holds is made whole with the owner; one a write took out of the field, alone.
+				const owner = ownerOf(this);
+				if (currentColdMessage(owner) !== this || !hydrateColdEntry(owner)) hydrateLeftMessage(this);
 				Reflect.set(this, key, value);
 			},
 			enumerable: true,
@@ -333,20 +392,6 @@ function messageFieldAccessor(key: string): PropertyDescriptor {
 	}
 	return accessor;
 }
-
-/** `entry.message` of a cold entry: the same message object, whose own large values are accessors. */
-const entryMessageAccessor: PropertyDescriptor = {
-	get(this: object): unknown {
-		const slots: ColdEntrySlots = this;
-		return slots[COLD_MESSAGE];
-	},
-	set(this: object, value: unknown): void {
-		hydrateColdEntry(this);
-		Reflect.set(this, "message", value);
-	},
-	enumerable: true,
-	configurable: true,
-};
 
 function isAccessorFrom(target: object, key: string, accessors: ReadonlyMap<string, PropertyDescriptor>): boolean {
 	const getter = Object.getOwnPropertyDescriptor(target, key)?.get;
@@ -533,7 +578,7 @@ interface HeldMessage {
 
 /**
  * Whether `holder`'s marks may be recorded as it goes cold, `storeBacked` its fields about to become accessors and
- * `held` the message it keeps in memory behind its `message` accessor: `holder`, and that message, is no proxy, its
+ * `held` the message it keeps in memory as its cold message: `holder`, and that message, is no proxy, its
  * prototype is `Object.prototype` or none, its own names are all enumerable, and each field the store does not take is
  * plain ({@link fieldIsPlain}). A mark decided while a getter, a proxy or a `toJSON` answered could differ from what the
  * record holds, and so from what a reader computes once the mark is dropped. A throw is a refusal. The fields the
@@ -561,9 +606,8 @@ function marksMayBeRecorded(holder: object, storeBacked: readonly string[], held
 
 /**
  * {@link marksMayBeRecorded} of a cold entry, for marks recorded again ({@link recordColdMarksAgain}), from descriptors
- * alone, so no getter or proxy trap runs: each field still the store's accessor counts as one the store took, and the
- * message it keeps behind its `message` accessor must be an own data slot, still the one that accessor reads, owned
- * by `entry`.
+ * alone, so no getter or proxy trap runs: each field still the store's accessor counts as one the store took, and a
+ * message object in its `message` field must be its own cold message ({@link currentColdMessage}).
  */
 function marksMayBeRecordedAgain(entry: object): boolean {
 	try {
@@ -571,15 +615,9 @@ function marksMayBeRecordedAgain(entry: object): boolean {
 		const storeBacked = Object.getOwnPropertyNames(entry).filter(name =>
 			isAccessorFrom(entry, name, entryFieldAccessors),
 		);
-		const slot = Object.getOwnPropertyDescriptor(entry, COLD_MESSAGE);
-		if (!slot) return marksMayBeRecorded(entry, storeBacked);
-		const shell: unknown = "value" in slot ? slot.value : undefined;
-		if (typeof shell !== "object" || shell === null || !isPlainObject(shell)) return false;
-		const message = Object.getOwnPropertyDescriptor(entry, "message");
-		const owner = Object.getOwnPropertyDescriptor(shell, COLD_OWNER);
-		if (message?.get !== entryMessageAccessor.get || !owner || !("value" in owner) || owner.value !== entry) {
-			return false;
-		}
+		const shell = currentColdMessage(entry);
+		if (!shell) return marksMayBeRecorded(entry, storeBacked);
+		if (!isPlainObject(shell)) return false;
 		const messageBacked = Object.getOwnPropertyNames(shell).filter(name =>
 			isAccessorFrom(shell, name, messageFieldAccessors),
 		);
@@ -697,6 +735,9 @@ function recordColdMarks(entry: SessionEntry): void {
 		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
 		const calls = toolCallsMark(message.content);
 		if (calls !== undefined) setHiddenSlot(entry, COLD_TOOL_CALLS, calls);
+		const usage = message.usage;
+		const cacheTokens = isRecord(usage) ? packColdCacheTokens(usage.cacheRead, usage.cacheWrite) : undefined;
+		if (cacheTokens !== undefined) setHiddenSlot(entry, COLD_CACHE_TOKENS, cacheTokens);
 	} else if (entry.type === "message" && isRecord(message) && entry.message.role === "toolResult") {
 		const { toolName } = entry.message;
 		if (toolName !== undefined && Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName)) {
@@ -765,28 +806,46 @@ export function dropChangedColdMarks(entry: object): void {
  * store, but for snapcompact frames, which stay blob references that
  * `lazyImageDataSync` reads when a context build selects them. The entry
  * remembers its record, which it takes back when it goes cold again unchanged
- * ({@link convertToColdEntry}). Returns false when `entry` is not cold.
+ * ({@link convertToColdEntry}); a `message` entry whose field holds no cold
+ * message of its own keeps it for the cold message a direct write took out
+ * ({@link COLD_LEFT_RECORD}) until that message is made whole. A message the
+ * entry went cold over before and a write put back in the field is made whole
+ * from its own record. Returns false when `entry` is not cold.
  */
 export function hydrateColdEntry(entry: object, options?: { resolveBlobs?: boolean }): boolean {
 	const record = recordOf(entry);
 	if (!record) return false;
-	const parsed = record.store.parse(record, options?.resolveBlobs !== false);
+	const resolveBlobs = options?.resolveBlobs !== false;
+	const parsed = record.store.parse(record, resolveBlobs);
 	const slots: ColdEntrySlots = entry;
-	const shell = slots[COLD_MESSAGE];
+	const shell = currentColdMessage(entry);
 	if (shell) {
 		const parsedMessage = parsed.message;
 		if (typeof parsedMessage === "object" && parsedMessage !== null) {
 			restoreFields(shell, parsedMessage as Record<string, unknown>, messageFieldAccessors);
 		}
-		const shellSlots: ColdMessageSlots = shell;
+		const shellSlots: ColdMessageSlots & ColdMessageRecordSlots = shell;
 		delete shellSlots[COLD_OWNER];
-		setOwnField(entry, "message", shell);
-		delete slots[COLD_MESSAGE];
+		delete shellSlots[COLD_OWN_RECORD];
+		releaseColdMessageProxy(shell);
+	} else {
+		// A message the entry went cold over before and a write put back reads its own record: made whole from it, as a
+		// write to it makes it. The message it displaced is one a write took out, below.
+		const putBack = ownedColdMessage(entry);
+		if (putBack) hydrateLeftMessage(putBack, resolveBlobs);
+		if (parsed.type === "message" && isRecord(parsed.message) && !slots[COLD_LEFT_RECORD]) {
+			// A direct write took the cold message out of the field, or the message went cold whole, which this cannot
+			// tell apart: a message a write took out reads this record from now on. A record kept already is the one a
+			// message an earlier write took out reads; the message taken out now keeps its own.
+			const field = Object.getOwnPropertyDescriptor(entry, "message");
+			if (field && "value" in field) setHiddenSlot(entry, COLD_LEFT_RECORD, record);
+		}
 	}
 	restoreFields(entry, parsed, entryFieldAccessors);
 	delete slots[COLD_STORE];
 	delete slots[COLD_OFFSET];
 	delete slots[COLD_LENGTH];
+	delete slots[COLD_SHELL_RECORD];
 	dropColdMarks(entry);
 	setHiddenSlot(entry, COLD_FORMER, record);
 	if (REFUSES_MARK_FIELD_WRITES) allowMarkFieldWrites(entry);
@@ -822,8 +881,7 @@ export function coldEntryForPersistence(entry: FileEntry): FileEntry | undefined
 	const parsed = record.store.parse(record, false);
 	repairTruncatedSnapcompactFrames(parsed as unknown as FileEntry);
 	const view = fieldsOver(entry, parsed, entryFieldAccessors);
-	const slots: ColdEntrySlots = entry as object;
-	const shell = slots[COLD_MESSAGE];
+	const shell = currentColdMessage(entry);
 	if (shell) view.message = fieldsOver(shell, isRecord(parsed.message) ? parsed.message : {}, messageFieldAccessors);
 	return view as unknown as FileEntry;
 }
@@ -871,25 +929,37 @@ function copyFields(
 /**
  * A new cold entry over the same record as cold `entry`: the same fields in
  * the same order, with its own message object, and `overrides` applied as
- * data. The copy shares no mutable value with `entry`.
+ * data. The copy shares no mutable value with `entry`. Its message is a cold
+ * message over the record, but for a message the entry went cold over before
+ * and a write put back, which the copy holds whole, read from its own record.
  */
 export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<string, unknown>>): SessionEntry {
 	const record = recordOf(entry);
 	if (!record) throw new Error("Only a cold session entry can be copied over its record.");
 	const copy: Record<string, unknown> = {};
-	const slots: ColdEntrySlots = entry as object;
-	const shell = slots[COLD_MESSAGE];
+	const shell = currentColdMessage(entry);
+	const putBack = shell ? undefined : ownedColdMessage(entry);
 	copyFields(entry, copy, entryFieldAccessors, key => {
 		if (overrides && Object.hasOwn(overrides, key)) {
 			setOwnField(copy, key, overrides[key]);
 			return true;
 		}
-		if (key !== "message" || !shell) return false;
+		if (key !== "message" || (!shell && !putBack)) return false;
 		const messageCopy: Record<string, unknown> = {};
-		copyFields(shell, messageCopy, messageFieldAccessors);
-		setHiddenSlot(messageCopy, COLD_OWNER, copy);
-		setHiddenSlot(copy, COLD_MESSAGE, messageCopy);
-		Object.defineProperty(copy, "message", entryMessageAccessor);
+		if (shell) {
+			copyFields(shell, messageCopy, messageFieldAccessors);
+			setHiddenSlot(messageCopy, COLD_OWNER, copy);
+		} else if (putBack) {
+			// Its accessors read another record than the copy's, and a proxy cannot be cloned: each field is read anew.
+			const record = messageRecordOf(putBack);
+			const parsed = record.store.parse(record, true).message;
+			copyFields(putBack, messageCopy, messageFieldAccessors, field => {
+				if (!isAccessorFrom(putBack, field, messageFieldAccessors)) return false;
+				setOwnField(messageCopy, field, isRecord(parsed) ? parsed[field] : undefined);
+				return true;
+			});
+		}
+		setOwnField(copy, "message", messageCopy);
 		return true;
 	});
 	for (const key of Object.keys(overrides ?? {})) {
@@ -988,18 +1058,22 @@ export function compactColdStore(entries: readonly SessionEntry[], store: ColdEn
  * bytes count toward the next paced collection
  * (`COLLECT_AFTER_RECORD_BYTES` in cold-entry-store.ts), as a read's do. Returns false,
  * changing nothing, when every value stays, `entry` is cold already, the
- * store is closed, or the record cannot be made, which only a value JSON
- * cannot write causes ({@link entryRecordText}; reported once per store): the
- * entry then stays whole.
+ * store is closed, or the record cannot be
+ * made, which only a value JSON cannot write causes ({@link entryRecordText};
+ * reported once per store): the entry then stays whole.
  */
 export function convertToColdEntry(
 	entry: SessionEntry,
 	openStore: () => ColdEntryStore,
 	options?: { imagesExternalized?: boolean; paced?: boolean },
 ): boolean {
+	const slots: ColdEntrySlots = entry as object;
 	if (isColdEntry(entry) || !Object.isExtensible(entry)) return false;
 	const holder = entry as unknown as Record<string, unknown>;
-	const message = entry.type === "message" ? holder.message : undefined;
+	// Only a data field holds a cold message (currentColdMessage): a message a getter gives is no shell, but an
+	// entry field.
+	const messageField = entry.type === "message" ? Object.getOwnPropertyDescriptor(holder, "message") : undefined;
+	const message: unknown = messageField && "value" in messageField ? messageField.value : undefined;
 	const shell =
 		typeof message === "object" && message !== null && !Array.isArray(message) && Object.isExtensible(message)
 			? (message as Record<string, unknown>)
@@ -1028,7 +1102,6 @@ export function convertToColdEntry(
 		return false;
 	}
 	const data = Buffer.from(text, "utf8");
-	const slots: ColdEntrySlots = entry as object;
 	const former = slots[COLD_FORMER];
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
@@ -1043,9 +1116,14 @@ export function convertToColdEntry(
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {
 		setHiddenSlot(shell, COLD_OWNER, entry);
+		admitColdMessageProxy(shell);
+		// The record the entry keeps for a message a direct write took out is that message's (messageRecordOf). This
+		// message and the entry name the record it goes cold over, so that message put back is not taken for this one.
+		if (slots[COLD_LEFT_RECORD]) {
+			setHiddenSlot(shell, COLD_OWN_RECORD, record);
+			setHiddenSlot(entry, COLD_SHELL_RECORD, record);
+		}
 		for (const key of messageKeys) Object.defineProperty(shell, key, messageFieldAccessor(key));
-		setHiddenSlot(entry, COLD_MESSAGE, shell);
-		Object.defineProperty(entry, "message", entryMessageAccessor);
 		// The message keeps its identity, so its conversion for the model would
 		// keep the bodies it held in memory; none is kept while it is cold.
 		forgetConvertMemo(shell);

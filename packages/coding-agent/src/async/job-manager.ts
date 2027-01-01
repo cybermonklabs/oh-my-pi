@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
+import { errorText, isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -8,6 +8,7 @@ import { IrcBus } from "../irc/bus";
 import { deriveJobSlug, sanitizeJobSlug } from "./job-id";
 import type { JobOutputSet, JobResultTail } from "./job-output";
 import type { NotifyBatch } from "./notify";
+import type { RetainedArtifacts } from "./retained-artifacts";
 import { TailCursorStore } from "./wait-output";
 
 import type { HandedOffJob } from "../session/agent-session-types";
@@ -195,9 +196,10 @@ export interface AsyncJob {
 	 */
 	intent?: string;
 	/**
-	 * The tool call whose run this job is (an `eval` cell, a `bash` command). A session tool
+	 * The tool call whose run this job is (an `eval` cell, a `bash` command, a `task` spawn). A session tool
 	 * called from inside that run (eval's tool bridge, a shell tool command) carries it as
-	 * `parentToolCallId`, so it can tell the job it runs in from the jobs it may wait on.
+	 * `parentToolCallId`, so it can tell the job it runs in from the jobs it may wait on. A move of the
+	 * conversation to another leaf or session queues the job's completed result where this call is.
 	 */
 	toolCallId?: string;
 	/**
@@ -249,6 +251,8 @@ export interface AsyncJob {
 	process?: AsyncJobProcess;
 	/** What the job's live widget reads; set by bash and task jobs. */
 	widgetInputs?: JobWidgetInputs;
+	/** A shell command whose caller disabled its deadline, so it may run for as long as the session. */
+	noDeadline?: boolean;
 	/**
 	 * Job is registered but parked behind a caller-managed gate (e.g. a task
 	 * batch semaphore). Queued jobs do not count toward the running-job limit
@@ -276,14 +280,14 @@ export interface AsyncJob {
 	/** Epoch ms when this settled wave member's held push is released, while held (see {@link deliveryGroup}). */
 	waveHeldUntil?: number;
 	/**
-	 * Disposal closure for a detached spawn's temporary artifacts directory
-	 * that `runStructuredSubagent()` retained past completion (so a
-	 * delayed `agent://<id>` handle in an `async-result` delivery still
-	 * resolves). The manager invokes and clears this exactly once — on
-	 * eviction or manager disposal — so the retained directory does not
-	 * outlive the job row it was kept alive for.
+	 * The temporary artifacts a detached spawn's run kept past completion
+	 * (so a delayed `agent://<id>` handle in an `async-result` delivery still
+	 * resolves), bound to this row when the job registers
+	 * ({@link AsyncJobRegisterOptions.retainedArtifacts}). The manager releases
+	 * them exactly once — on eviction or manager disposal — so the retained
+	 * directory does not outlive the job row it was kept alive for.
 	 */
-	retainedArtifactsCleanup?: () => Promise<void>;
+	retainedArtifacts?: RetainedArtifacts;
 }
 
 /**
@@ -334,7 +338,10 @@ export interface AsyncJobManagerOptions {
 	 * would leak one agent's result into another session.
 	 */
 	onJobComplete?: AsyncJobDeliverySink;
-	/** Running-job cap; a function is re-read on every capacity check so a live setting resizes the cap. */
+	/**
+	 * Running-job cap; `0` or less means no limit. A function is re-read on every capacity check so a live setting
+	 * resizes the cap.
+	 */
 	maxRunningJobs?: number | (() => number);
 	retentionMs?: number;
 	/**
@@ -477,7 +484,24 @@ export interface AsyncJobRegisterOptions {
 	widgetInputs?: JobWidgetInputs;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
+	/** See {@link AsyncJob.noDeadline}. */
+	noDeadline?: boolean;
+	/**
+	 * Bound to the row as {@link AsyncJob.retainedArtifacts} when it is inserted: the job's work deposits its
+	 * retained artifacts there, and no step looks the row up by id to hand them over.
+	 */
+	retainedArtifacts?: RetainedArtifacts;
+	/**
+	 * Called once when the row settles, whether its body ran or not; on a worker, also when the link to main closes
+	 * (main can no longer call the body then), but not when the request to learn of the settle fails with the link
+	 * still up (logged). It comes with the registration, so no lookup of the row (on a worker, a call that can fail)
+	 * can lose it. A hook that throws is logged.
+	 */
+	onSettled?: () => void;
 }
+
+/** The row {@link AsyncJobManager.admit} inserted: its id and generation. */
+export type AsyncJobReceipt = Pick<AsyncJob, "id" | "generation">;
 
 /**
  * Filter applied to job query/cancel/delivery APIs. Matches jobs registered by
@@ -493,6 +517,10 @@ export interface AsyncJobFilter {
 export interface AsyncJobRunContext {
 	jobId: string;
 	signal: AbortSignal;
+	/**
+	 * Publish the job's progress. Never rejects, on main or on a worker: a failed report is logged, so a body that
+	 * awaits its reports before its work's result cannot fail while that work runs on.
+	 */
 	reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	/** Clear the queued flag once the job actually starts executing. */
 	markRunning: () => void;
@@ -809,10 +837,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			try {
 				listener(jobId);
 			} catch (error) {
-				logger.warn("Async job change listener failed", {
-					jobId,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				// `register` notifies once the job exists: a listener's throw, printable or not, must not fail it.
+				logger.warn("Async job change listener failed", { jobId, error: errorText(error) });
 			}
 		}
 	}
@@ -852,11 +878,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#waveHoldMs = options.waveHoldMs ?? defaultWaveHoldMs;
 	}
 
-	/** Effective running-job cap (at least 1), resolved at check time. */
+	/** Effective running-job cap, resolved at check time: at least 1, or `Infinity` when the configured cap is 0 or less. */
 	get #maxRunningJobs(): number {
 		const option = this.#maxRunningJobsOption;
-		const value = typeof option === "function" ? option() : option;
-		return Math.max(1, Math.floor(value ?? DEFAULT_MAX_RUNNING_JOBS));
+		const value = (typeof option === "function" ? option() : option) ?? DEFAULT_MAX_RUNNING_JOBS;
+		return value > 0 ? Math.max(1, Math.floor(value)) : Number.POSITIVE_INFINITY;
 	}
 
 	/** True when the running-job count has reached the configured cap. */
@@ -883,7 +909,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (
 				job.status === "running" ||
 				(job.status === "cancelled" && job.endTime === undefined) ||
-				job.retainedArtifactsCleanup
+				job.retainedArtifacts?.held
 			) {
 				throw new Error(`Cannot freeze project with active job ${job.id}`);
 			}
@@ -993,6 +1019,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
+		return this.admit(type, label, run, options).id;
+	}
+
+	/**
+	 * {@link register}, returning the receipt of the row it inserted. A caller that reports the job (a worker's
+	 * registration) reads its id and generation here, not through a lookup after the insert that could fail.
+	 */
+	admit(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): AsyncJobReceipt {
 		if (this.#disposed) {
 			throw new Error(options?.parentJob ? RETIRED_SHELL_PARENT : "Async job manager is disposed");
 		}
@@ -1047,9 +1081,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentId: options?.agentId,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
+			...(options?.noDeadline ? { noDeadline: true } : {}),
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
 			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
+			...(options?.retainedArtifacts ? { retainedArtifacts: options.retainedArtifacts } : {}),
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
@@ -1060,10 +1096,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			try {
 				await options.onProgress(text, details);
 			} catch (error) {
-				logger.warn("Async job progress callback failed", {
-					jobId: id,
-					error: error instanceof Error ? error.message : String(error),
-				});
+				// A job awaits its reports before its result: a callback's throw, printable or not, must not fail the job
+				// while its work runs on.
+				logger.warn("Async job progress callback failed", { jobId: id, error: errorText(error) });
 			}
 		};
 		this.#jobs.set(id, job);
@@ -1131,7 +1166,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 
 		this.#notifyJobsChanged(id);
-		return id;
+		const onSettled = options?.onSettled;
+		if (onSettled) {
+			const fire = (): void => {
+				try {
+					onSettled();
+				} catch (error) {
+					logger.warn("Async job settled hook failed", { jobId: id, error: errorText(error) });
+				}
+			};
+			job.promise.then(fire, fire);
+		}
+		return { id, generation: job.generation };
 	}
 
 	/**
@@ -1716,10 +1762,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return jobsSettled && drained;
 	}
 
-	/** Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of `proc://`. */
+	/**
+	 * Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of
+	 * `proc://` whose stream had closed. A result that says more output may still come points at
+	 * the live stream, which lives only as long as the row.
+	 */
 	#consumedResultMayShorten(job: AsyncJob): boolean {
 		if (job.origin !== "shellChild" || !job.resultTail) return true;
-		return job.resultTail.spilled === true;
+		return job.resultTail.spilled === true && job.resultTail.live === undefined;
 	}
 
 	#consumeJobResult(jobId: string): boolean {
@@ -1834,13 +1884,25 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * turn has any chance to read the pointer via a tool call, so a grace
 	 * period covers that round trip.
 	 * Errors are logged, not thrown — a failed disposal must not block job
-	 * eviction or manager teardown.
+	 * eviction or manager teardown, nor change the outcome the row reported.
+	 * A row whose work holds nothing yet owes no handle anything: it releases
+	 * at once, so artifacts the work keeps later are removed as they arrive.
 	 */
 	#runRetainedArtifactsCleanup(job: AsyncJob, options?: { bypassGrace?: boolean }): void {
-		const cleanup = job.retainedArtifactsCleanup;
-		if (!cleanup) return;
-		job.retainedArtifactsCleanup = undefined;
+		const retained = job.retainedArtifacts;
+		if (!retained) return;
+		job.retainedArtifacts = undefined;
 		const jobId = job.id;
+		const release = (): Promise<void> =>
+			Promise.resolve()
+				.then(() => retained.release())
+				.catch(error => {
+					logger.warn("Async job retained artifacts cleanup failed", { jobId, error: errorText(error) });
+				});
+		if (!retained.held) {
+			void release();
+			return;
+		}
 		this.#artifactCleanups.add(job);
 		const bypassGrace = options?.bypassGrace === true;
 		void this.#waitForJobDeliverySettledBounded(jobId)
@@ -1849,13 +1911,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					? Bun.sleep(this.#retainedArtifactsCleanupGraceMs)
 					: undefined,
 			)
-			.then(cleanup)
-			.catch(error => {
-				logger.warn("Async job retained artifacts cleanup failed", {
-					jobId,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			})
+			.then(release, release)
 			.finally(() => this.#artifactCleanups.delete(job));
 	}
 

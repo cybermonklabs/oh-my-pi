@@ -200,7 +200,7 @@ function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClie
 	const dying = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			if (dead) return hang();
-			const heartbeat = query.startsWith("UPDATE ") && query.includes(" SET heartbeat_at = ");
+			const heartbeat = query.includes(" SET heartbeat_at = ");
 			if (heartbeat && stopBeating) throw new Error("heartbeat stopped by the test");
 			const answer = executor.unsafe(query, values);
 			if (heartbeat) updates.add(answer);

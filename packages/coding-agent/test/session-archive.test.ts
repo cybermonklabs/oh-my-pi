@@ -3349,6 +3349,42 @@ test("plain open restores missing archived A and its artifacts without minting a
 	}
 });
 
+test("required open of archived A reports a restored transcript deleted before adoption as a recovery failure", async () => {
+	expect((await archiveEverything()).archive).toMatchObject({ archived: 1, errors: [] });
+	expect(await Bun.file(sessionFile).exists()).toBe(false);
+	// The restored transcript goes inside the open's one read of it, so only the check at adoption observes it.
+	const readText = FileSessionStorage.prototype.readText;
+	let deleted = false;
+	const read = spyOn(FileSessionStorage.prototype, "readText").mockImplementation(async function (
+		this: FileSessionStorage,
+		file: string,
+		view?: "stored",
+	) {
+		const text = await readText.call(this, file, view);
+		if (file === sessionFile && !deleted) {
+			await fs.rm(file);
+			deleted = true;
+		}
+		return text;
+	});
+	try {
+		const result: unknown = await openSession(sessionFile).then(
+			manager => manager.close().then(() => undefined),
+			(error: unknown) => error,
+		);
+		expect(deleted).toBe(true);
+		expect(result).toBeInstanceOf(Error);
+		if (!(result instanceof Error))
+			throw new Error("Opening A after its restored transcript went unexpectedly succeeded");
+		expect(result.message).toContain("Cannot finish archive recovery");
+		expect(result.message).toContain(archiveRestoreCommand(archiveFile));
+		expect(result.cause).toMatchObject({ code: "ENOENT" });
+		expect(await Bun.file(sessionFile).exists()).toBe(false);
+	} finally {
+		read.mockRestore();
+	}
+});
+
 test.each([
 	["required open", "missing"],
 	["plain open", "missing"],

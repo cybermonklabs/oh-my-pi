@@ -86,6 +86,22 @@ describe("auth-broker migrate", () => {
 		]);
 	});
 
+	test("uploads an Anthropic Console login beside the broker's subscription login of the same account", async () => {
+		const account = { email: "alice@example.com", accountId: "acct-5555", orgId: TEAM_ORG, orgName: "Team" };
+		await seedBroker("anthropic", { ...account, refresh: "refresh-broker-subscription" });
+		await seedLocal("anthropic", {
+			...account,
+			refresh: "refresh-local-console",
+			workspaceId: "wrkspc_console",
+			loginProvider: "anthropic-console",
+		});
+		expect(await migrate()).toContain("uploaded");
+		expect(broker.store.listAuthCredentials("anthropic").map(row => row.credential)).toMatchObject([
+			{ refresh: "refresh-broker-subscription" },
+			{ refresh: "refresh-local-console", workspaceId: "wrkspc_console", loginProvider: "anthropic-console" },
+		]);
+	});
+
 	test.each([
 		{
 			// Stored before its email was recovered, so keyed by account: uploading would claim it and overwrite the token.

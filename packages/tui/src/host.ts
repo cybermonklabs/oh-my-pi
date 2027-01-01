@@ -173,6 +173,11 @@ export interface Host {
 	 * plain terminal, where a history replay already starts at the end.
 	 */
 	renew(): void;
+	/**
+	 * Paint `node`, a main block about to be shown, as the next frame will, so that frame finds it painted
+	 * (nothing natively, where Tern draws).
+	 */
+	paintAhead(node: UiNode): void;
 	/** Send the frames {@link HostOptions.holdFirstFrame} kept back; nothing when none are held. */
 	releaseFirstFrame(): void;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
@@ -319,6 +324,7 @@ type Renderer = Pick<
 	| "redescribe"
 	| "restoreEvicted"
 	| "renew"
+	| "paintAhead"
 	| "releaseFirstFrame"
 	| "dispatch"
 	| "feature"
@@ -486,6 +492,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			redescribe: node => backend.redescribe(node),
 			restoreEvicted: () => backend.restoreEvicted(),
 			renew: () => backend.renew(),
+			paintAhead: () => {},
 			releaseFirstFrame,
 			dispatch: event => backend.dispatch(event),
 			feature: name => connection.hasFeature(name),
@@ -564,6 +571,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			redescribe: () => {},
 			restoreEvicted: () => {},
 			renew: () => {},
+			paintAhead: node => backend.paintAhead(node),
 			releaseFirstFrame: () => {},
 			dispatch: event => backend.dispatch(event),
 			feature: () => false,
@@ -623,6 +631,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		redescribe: node => renderer.redescribe(node),
 		restoreEvicted: () => renderer.restoreEvicted(),
 		renew: () => renderer.renew(),
+		paintAhead: node => renderer.paintAhead(node),
 		releaseFirstFrame: () => renderer.releaseFirstFrame(),
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),

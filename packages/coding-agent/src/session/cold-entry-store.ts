@@ -6,9 +6,9 @@
  */
 import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { openPrivateTempFile, type PrivateTempFile, privateTempDir } from "../utils/owner-private-dir";
+import { openFreshPrivateTempFile, openPrivateTempFile, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
@@ -33,6 +33,8 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  * once, so a write can be smaller and so can the block a failed write leaves.
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
+const COLD_DIR_KIND = "cold";
+const COLD_DIR_LABEL = "Older session entry store directory";
 /**
  * Free space a write to a store's file leaves on the file's filesystem: this
  * share of the filesystem, and at least {@link MIN_FREE_BYTES}. The filesystem
@@ -46,16 +48,18 @@ const MIN_FREE_FRACTION = 0.05;
 const MIN_FREE_BYTES = 512 * 1024 * 1024;
 
 /**
- * Throw when writing `bytes` to a file under `dir` would leave its filesystem
- * less free space than {@link MIN_FREE_FRACTION} keeps. A filesystem whose free
- * space cannot be read is not refused.
+ * Throw when writing `bytes` to a file on the filesystem of `dir` would leave it less free space than
+ * {@link MIN_FREE_FRACTION} keeps, or when that free space cannot be read: the floor cannot be kept on a filesystem
+ * whose free space is unknown, so the records go where it is known, to a new file or to compressed memory.
  */
 function refuseNearlyFull(dir: string, bytes: number): void {
 	let stats: fs.StatsFs;
 	try {
 		stats = fs.statfsSync(dir);
-	} catch {
-		return;
+	} catch (error) {
+		throw new Error(`The free space on the filesystem of ${dir} cannot be read: ${toError(error).message}`, {
+			cause: error,
+		});
 	}
 	const floor = Math.max(MIN_FREE_BYTES, stats.blocks * stats.bsize * MIN_FREE_FRACTION);
 	if (stats.bavail * stats.bsize - bytes < floor) {
@@ -164,11 +168,26 @@ interface DecompressedBlock {
 	readonly data: Buffer;
 }
 
+export type ColdStoreBacking = "primary" | "fallback" | "memory";
+
+export interface ColdStoreNotice {
+	readonly reason: "cold-store";
+	readonly backing: ColdStoreBacking;
+	readonly detail: string;
+}
+
+/** A file holding records from `start` up to the next file or memory block. */
+interface StoreFile {
+	readonly file: PrivateTempFile;
+	readonly start: number;
+}
+
 /**
  * Whether a store whose file could not be made was reported; the cause is the
  * host's, so once per process is enough.
  */
 let openFailureLogged = false;
+let openFallbackLogged = false;
 
 /**
  * Closes a store's file once no manager and no cold entry refers to the
@@ -198,23 +217,16 @@ interface CachedRecord {
 }
 
 /**
- * One loaded manager's records of cold entries, with one of two backings.
- * Normally a file under `os.tmpdir()/omp-cold-<uid>/`, a directory the account
- * owns alone, unlinked as soon as it is open (its disk is freed when the
- * descriptor closes, and a killed process leaves nothing). Otherwise the
- * records are kept in memory: where the platform has no account ids (Windows,
- * see {@link open}), where that file cannot be made, and from a failed write
- * to it on (a full disk, or a write that would leave its filesystem less free
- * space than {@link MIN_FREE_FRACTION} keeps), they are zstd-compressed in blocks of whole records
- * of at most {@link WRITE_BATCH_BYTES} (a larger record alone); the records
- * gathered for the next block stay as bytes, and the records the file already
- * holds are read from it. A read of a record in a block decompresses that
- * block, and the reads after it in the same synchronous pass share it while
- * they stay in that block, so a pass over the records in store order
- * decompresses each block once; the block is dropped as soon as the pass ends
- * (in a microtask), leaving only the parsed records in the record cache. No
- * other directory is used. A record is the entry exactly as the manager held
- * it, with image data replaced by blob references but for data URLs, whose text
+ * One loaded manager's records of cold entries. They normally go to a private
+ * file under the temporary directory. A write failure lets the store try a
+ * new file once, while the old file keeps the records it already holds. A
+ * write that would leave the file's filesystem less free space than
+ * {@link MIN_FREE_FRACTION} keeps fails as a full disk does.
+ * When no file can be used, new records are compressed in blocks of whole
+ * records of at most {@link WRITE_BATCH_BYTES} (a larger record goes alone).
+ * A synchronous read pass shares the decompressed block until it moves on
+ * or yields. A record is the entry as the manager held it, with image data
+ * replaced by blob references except for data URLs, whose text
  * can hold a secret no store may get unmasked. Every cold entry refers to
  * its store, so a clone sharing the entries keeps it open as long as it needs
  * it; the last manager holding it closes it when that manager closes
@@ -222,18 +234,20 @@ interface CachedRecord {
  */
 export class ColdEntryStore {
 	readonly #blobs: BlobStore;
-	/** The store's file; undefined for a store kept in memory from its start. */
-	readonly #file: PrivateTempFile | undefined;
-	/** The directory of {@link #file}, whose filesystem a write leaves free space on ({@link refuseNearlyFull}). */
-	readonly #dir: string | undefined;
+	readonly #uid: number | undefined;
+	readonly #files: StoreFile[] = [];
+	#backing: ColdStoreBacking;
+	#retriedWrite = false;
+	/** The notices from opening the store and its bounded write recovery, in order. */
+	readonly #notices: ColdStoreNotice[] = [];
+	/** A cold entry can keep the store alive after its manager is collected. */
+	readonly #noticeListeners = new Set<WeakRef<(notice: ColdStoreNotice) => void>>();
 	#closed = false;
 	/** Bytes handed out to records. */
 	#bytes = 0;
-	/** Bytes in the file; every later record is in a block or in `#pending`. */
+	/** Bytes in the files. Every later record is in a block or in `#pending`. */
 	#written = 0;
-	/** Whether new records go to compressed blocks: there is no file, or a write to it failed. */
-	#inMemory: boolean;
-	/** The records past the file kept compressed, in offset order. */
+	/** Records past the files, compressed in memory in offset order. */
 	readonly #blocks: CompressedBlock[] = [];
 	/**
 	 * The block the latest read decompressed, for the reads of the same
@@ -241,7 +255,7 @@ export class ColdEntryStore {
 	 * microtask, so nothing of it outlives the pass ({@link #readBlock}).
 	 */
 	#decompressed: DecompressedBlock | undefined;
-	/** The records after the file and the blocks, gathered for the next write or block, in offset order. */
+	/** Records after the files and the blocks, gathered for the next write or block. */
 	#pending: Buffer[] = [];
 	#pendingBytes = 0;
 	/** Managers holding the store ({@link retain}). */
@@ -268,44 +282,52 @@ export class ColdEntryStore {
 	#recordFailures = 0;
 
 	/**
-	 * A new store: over a file under `os.tmpdir()/omp-cold-<uid>/`, a directory
-	 * that account `uid` owns alone (`openPrivateTempFile`), or in memory where
-	 * the account id cannot be read (Windows) and where its file cannot be made
-	 * (`os.tmpdir()` read-only, under a regular file, full, out of descriptors,
-	 * or its directory not one the account owns alone), which last is logged
-	 * once per process with the reason.
+	 * A new store over a private temporary file, or in compressed memory if
+	 * the platform has no account ID or neither directory yields a file.
 	 */
 	static open(blobs: BlobStore): ColdEntryStore {
 		// Without an account id there is no owner to check the store directory
 		// against, and a file takes its directory's access list (Windows): the
 		// records, which hold the entries unmasked, stay in memory instead.
 		const uid = process.getuid?.();
-		if (uid === undefined) return new ColdEntryStore(blobs, undefined);
+		if (uid === undefined) return new ColdEntryStore(blobs, uid);
+		let file: PrivateTempFile;
 		try {
-			return new ColdEntryStore(
-				blobs,
-				openPrivateTempFile("cold", uid, "Older session entry store directory"),
-				privateTempDir("cold", uid),
-			);
+			file = openPrivateTempFile(COLD_DIR_KIND, uid, COLD_DIR_LABEL);
 		} catch (error) {
+			const store = new ColdEntryStore(blobs, uid);
+			const detail = toError(error).message;
+			store.#setNotice("memory", detail);
 			if (!openFailureLogged) {
 				openFailureLogged = true;
 				logger.warn(
 					"Older session entries are kept compressed in memory: their store cannot be made under the temporary directory",
-					{ error: error instanceof Error ? error.message : String(error) },
+					{ error: detail },
 				);
 			}
-			return new ColdEntryStore(blobs, undefined);
+			return store;
 		}
+		const store = new ColdEntryStore(blobs, uid, file);
+		if (file.fallbackReason !== undefined) {
+			store.#setNotice("fallback", file.fallbackReason);
+			if (!openFallbackLogged) {
+				openFallbackLogged = true;
+				logger.warn("Older session entries use a fresh private temporary directory", {
+					error: file.fallbackReason,
+				});
+			}
+		}
+		return store;
 	}
 
-	/** A store over `file` in `dir`, or in memory without one; see {@link open}. */
-	private constructor(blobs: BlobStore, file: PrivateTempFile | undefined, dir?: string) {
+	private constructor(blobs: BlobStore, uid: number | undefined, file?: PrivateTempFile) {
 		this.#blobs = blobs;
-		this.#file = file;
-		this.#dir = dir;
-		this.#inMemory = file === undefined;
-		if (file) storeRegistry.register(this, file, this);
+		this.#uid = uid;
+		this.#backing = file ? (file.fallbackReason === undefined ? "primary" : "fallback") : "memory";
+		if (file) {
+			this.#files.push({ file, start: 0 });
+			storeRegistry.register(this, file, this);
+		}
 	}
 
 	/** Whether the store takes new records: it is open. */
@@ -323,9 +345,36 @@ export class ColdEntryStore {
 		return this.#holders;
 	}
 
-	/** Whether new records are kept compressed in memory: the store has no file, or a write to it failed. */
+	/** Whether new records are kept compressed in memory. */
 	get inMemory(): boolean {
-		return this.#inMemory;
+		return this.#backing === "memory";
+	}
+
+	get backing(): ColdStoreBacking {
+		return this.#backing;
+	}
+
+	get notices(): readonly ColdStoreNotice[] {
+		return this.#notices;
+	}
+
+	/** Observe backing changes while the caller holds the listener. */
+	onNotice(listener: (notice: ColdStoreNotice) => void): () => void {
+		const ref = new WeakRef(listener);
+		this.#noticeListeners.add(ref);
+		return () => {
+			this.#noticeListeners.delete(ref);
+		};
+	}
+
+	#setNotice(backing: ColdStoreBacking, detail: string): void {
+		const notice: ColdStoreNotice = { reason: "cold-store", backing, detail };
+		this.#notices.push(notice);
+		for (const ref of this.#noticeListeners) {
+			const listener = ref.deref();
+			if (listener) listener(notice);
+			else this.#noticeListeners.delete(ref);
+		}
 	}
 
 	/** Bytes of the compressed blocks the store keeps in memory. */
@@ -455,9 +504,10 @@ export class ColdEntryStore {
 		this.#pendingBytes = 0;
 		this.#blocks.length = 0;
 		this.#decompressed = undefined;
-		if (!this.#file) return;
+		this.#noticeListeners.clear();
 		storeRegistry.unregister(this);
-		this.#file.close();
+		for (const { file } of this.#files) file.close();
+		this.#files.length = 0;
 	}
 
 	/** Write one record; its entry becomes cold through `convertToColdEntry` (cold-entries.ts). Only while {@link writable}. */
@@ -506,7 +556,7 @@ export class ColdEntryStore {
 		}
 		store.#hydrated = this.#hydrated;
 		this.#hydrated = [];
-		if (this.#file) collectReplacedStoreSoon();
+		if (this.#files.length > 0) collectReplacedStoreSoon();
 		return { store, moved };
 	}
 
@@ -516,34 +566,57 @@ export class ColdEntryStore {
 	}
 
 	/**
-	 * Write the gathered records to the file, or compress them into one block
-	 * when the store keeps its records in memory. A failed write (a full disk,
-	 * or one {@link refuseNearlyFull} refuses before it starts)
-	 * moves the store to blocks, the records that write held first, and tries
-	 * no write again, so a full disk costs one attempt; the file keeps serving
-	 * the records it holds.
+	 * Write the gathered records or put them into a compressed block. A write
+	 * that {@link refuseNearlyFull} refuses before it starts fails as any other.
 	 */
 	#flush(): void {
 		if (this.#pendingBytes === 0) return;
 		const data = this.#pending.length === 1 ? this.#pending[0]! : Buffer.concat(this.#pending, this.#pendingBytes);
 		this.#pending = [];
 		this.#pendingBytes = 0;
-		if (this.#file && !this.#inMemory) {
-			const fd = this.#file.fd;
+		const current = this.#files.at(-1);
+		let failure: string | undefined;
+		if (current && !this.inMemory) {
 			try {
-				if (this.#dir !== undefined) refuseNearlyFull(this.#dir, data.length);
-				let done = 0;
-				while (done < data.length) {
-					done += fs.writeSync(fd, data, done, data.length - done, this.#written + done);
-				}
+				this.#writeBatch(current.file, data, this.#written - current.start);
 				this.#written += data.length;
 				return;
 			} catch (error) {
-				this.#inMemory = true;
-				logger.warn("Older session entries are kept compressed in memory: writing their store failed", {
-					error: error instanceof Error ? error.message : String(error),
-				});
+				failure = toError(error).message;
 			}
+			if (this.#written === 0) {
+				current.file.close();
+				this.#files.pop();
+				storeRegistry.unregister(this);
+			}
+			if (!this.#retriedWrite && this.#uid !== undefined) {
+				this.#retriedWrite = true;
+				let replacement: PrivateTempFile | undefined;
+				try {
+					replacement =
+						this.#backing === "fallback"
+							? openFreshPrivateTempFile(COLD_DIR_KIND, this.#uid, COLD_DIR_LABEL, failure)
+							: openPrivateTempFile(COLD_DIR_KIND, this.#uid, COLD_DIR_LABEL);
+					this.#writeBatch(replacement, data, 0);
+				} catch (error) {
+					replacement?.close();
+					replacement = undefined;
+					failure = `${failure}. Retrying with a new temporary file failed: ${toError(error).message}`;
+				}
+				if (replacement) {
+					this.#files.push({ file: replacement, start: this.#written });
+					storeRegistry.register(this, replacement, this);
+					this.#written += data.length;
+					const reason = replacement.fallbackReason;
+					const wasPrimary = this.#backing === "primary";
+					this.#backing = reason === undefined ? "primary" : "fallback";
+					if (wasPrimary && reason !== undefined) failure = `${failure}. ${reason}`;
+					this.#setNotice(this.#backing, failure);
+					logger.warn("Older session entries use a new temporary file after a write failed", { error: failure });
+					return;
+				}
+			}
+			this.#backing = "memory";
 		}
 		const start = this.#bytes - data.length;
 		const block: CompressedBlock = {
@@ -552,6 +625,23 @@ export class ColdEntryStore {
 			data: Bun.zstdCompressSync(data, { level: BLOCK_ZSTD_LEVEL }),
 		};
 		this.#blocks.push(block);
+		if (failure !== undefined) {
+			this.#setNotice("memory", failure);
+			logger.warn("Older session entries are kept compressed in memory: writing their store failed", {
+				error: failure,
+			});
+		}
+	}
+
+	#writeBatch(file: PrivateTempFile, data: Buffer, offset: number): void {
+		refuseNearlyFull(file.filesystemDir, data.length);
+		const fd = file.fd;
+		let done = 0;
+		while (done < data.length) {
+			const written = fs.writeSync(fd, data, done, data.length - done, offset + done);
+			if (written === 0) throw new Error("Writing the older session entry store made no progress");
+			done += written;
+		}
 	}
 
 	#read(record: ColdRecord): Buffer {
@@ -560,7 +650,7 @@ export class ColdEntryStore {
 		if (record.offset >= pendingStart) {
 			// A file store writes the batch the record is in, and reads it back
 			// from where that left it; a store in memory reads the gathered bytes.
-			if (!this.#inMemory) this.#flush();
+			if (!this.inMemory) this.#flush();
 			else return this.#readPending(record, pendingStart);
 		}
 		if (record.offset < this.#written) return this.#readFile(record);
@@ -578,13 +668,15 @@ export class ColdEntryStore {
 	}
 
 	#readFile(record: ColdRecord): Buffer {
-		const file = this.#file;
-		if (!file) throw new Error("A cold session entry's record is missing from its store.");
-		const fd = file.fd;
+		const latest = this.#files.at(-1);
+		const segment = latest && record.offset >= latest.start ? latest : this.#files[0];
+		if (!segment) throw new Error("A cold session entry's record is missing from its store.");
+		const fd = segment.file.fd;
+		const offset = record.offset - segment.start;
 		const data = Buffer.allocUnsafe(record.length);
 		let done = 0;
 		while (done < record.length) {
-			const read = fs.readSync(fd, data, done, record.length - done, record.offset + done);
+			const read = fs.readSync(fd, data, done, record.length - done, offset + done);
 			if (read === 0) throw new Error("A cold session entry's record is truncated.");
 			done += read;
 		}

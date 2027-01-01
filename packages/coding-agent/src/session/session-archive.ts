@@ -312,7 +312,7 @@ async function hasRestoreOccupant(file: string): Promise<boolean> {
 	}
 }
 
-async function readRestoreSessionId(file: string): Promise<string | undefined> {
+export async function readRestoreSessionId(file: string): Promise<string | undefined> {
 	try {
 		return (await readSessionHeaderPrefix(file))?.header.id;
 	} catch (error) {
@@ -334,9 +334,10 @@ function hasRestoreRecord(names: readonly string[], sessionFile: string, except?
 export async function inspectSessionRestoreState(
 	sessionFile: string,
 	agentDir?: string,
+	restoreId: Promise<string | undefined> = readRestoreSessionId(sessionFile),
 ): Promise<{ state: "incomplete" | "absent" } | { state: "unknown"; path: string; error: unknown }> {
 	const parent = path.dirname(sessionFile);
-	const id = await readRestoreSessionId(sessionFile);
+	const id = await restoreId;
 	if (id !== undefined) {
 		const file = pendingRestorePath(id, agentDir);
 		try {
@@ -777,8 +778,11 @@ async function saveRestoreLocation(lineage: ArchiveRestoreLineage, destination: 
  * Stable-id lookup, independent of the session's current bucket or transcript header path.
  * A missing original can still have archive-bound pending metadata after a move.
  */
-export async function archiveForSessionRestore(sessionFile: string): Promise<string | undefined> {
-	const id = await readRestoreSessionId(sessionFile);
+export async function archiveForSessionRestore(
+	sessionFile: string,
+	restoreId: Promise<string | undefined> = readRestoreSessionId(sessionFile),
+): Promise<string | undefined> {
+	const id = await restoreId;
 	if (id === undefined) {
 		const paired = archivedSessionPathForLive(sessionFile);
 		if (!paired) return undefined;

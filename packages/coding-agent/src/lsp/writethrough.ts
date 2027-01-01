@@ -34,29 +34,6 @@ import { summarizeDiagnosticMessages } from "./utils";
 
 const TSSERVER_REQUEST_COMMAND = "typescript.tsserverRequest";
 
-/**
- * How long a writethrough whose budget or caller ended a custom formatter waits for that formatter to settle before
- * it puts its content back. The abort ends the formatter's run, so the wait covers only the end of its process tree.
- */
-const FORMAT_SETTLE_TIMEOUT_MS = 4_500;
-
-/** Wait for `run` to settle, at most `timeoutMs`; its outcome is not reported. */
-async function settleWithin(run: Promise<unknown>, timeoutMs: number): Promise<void> {
-	const { promise: elapsed, resolve } = Promise.withResolvers<void>();
-	const timer = setTimeout(resolve, timeoutMs);
-	try {
-		await Promise.race([
-			run.then(
-				() => {},
-				() => {},
-			),
-			elapsed,
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
-}
-
 function supportsTsserverRequest(capabilities: unknown): boolean {
 	if (!isRecord(capabilities)) return false;
 	const executeCommandProvider = capabilities.executeCommandProvider;
@@ -480,21 +457,13 @@ async function runLspWritethrough(
 		if (onCommitted) await (committed ??= onCommitted(finalContent));
 	};
 	let writeNotified = false;
-	const notifyWriteCommitted = async (notifySignal: AbortSignal | undefined = signal) => {
+	// Every call follows a commit, and the notice is bounded by its own timeout
+	// rather than by the caller's abort or the operation budget: the change is
+	// on disk either way.
+	const notifyWriteCommitted = async () => {
 		if (writeNotified) return;
 		writeNotified = true;
-		try {
-			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: documentPath, type: changeType }], notifySignal);
-		} catch (error) {
-			if (notifySignal?.aborted && !signal?.aborted) {
-				// The operation budget died mid-notify while the caller is still
-				// live: allow the post-write retry below to re-announce with the
-				// caller's signal (didChangeWatchedFiles is idempotent).
-				writeNotified = false;
-				return;
-			}
-			throw error;
-		}
+		await notifyWorkspaceWatchedFiles(cwd, [{ filePath: documentPath, type: changeType }]);
 	};
 	if (!enableFormat && !enableDiagnostics) {
 		await commitFinalWrite();
@@ -532,11 +501,6 @@ async function runLspWritethrough(
 	let diagnosticsDeferred = false;
 	let timedOut = false;
 	let synced = false;
-	let operationSignal: AbortSignal | undefined;
-	/** A custom formatter's run, which writes the file itself, while it has not settled. */
-	let pendingFormat: Promise<unknown> | undefined;
-	/** Ends that run once this write stops waiting for it, whatever ended the wait. */
-	const formatStop = new AbortController();
 	// The overlay leads disk from the first sync below until the write commits;
 	// bar disk-reconciliation for the file so a concurrent semantic query cannot
 	// revert the server to pre-write content.
@@ -550,8 +514,7 @@ async function runLspWritethrough(
 			},
 			{ once: true },
 		);
-		operationSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-		const formatSignal = AbortSignal.any([operationSignal, formatStop.signal]);
+		const operationSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 		await untilAborted(operationSignal, async () => {
 			if (enableDiagnostics) {
 				// The target overlay leads disk until commit; reconcile only other
@@ -567,26 +530,24 @@ async function runLspWritethrough(
 				// Custom linters operate on on-disk input; the shared pre-write also
 				// supports implementations that inspect the file before formatting.
 				if (diskContent !== content) await writeContent(content);
-				const formatting = formatContent(
-					documentPath,
-					content,
-					cwd,
-					customFormatters,
-					formatSignal,
-					options.lspSession,
-					options.sourcePolicy,
-				);
-				pendingFormat = formatting;
-				const [formattedContent, capturedVersions] = await Promise.all([formatting, minVersionsPromise]);
-				// An abort while the formatter ran hands the file to the catch below, which puts the content back once the
-				// formatter has settled: this run, which goes on after that abort, must not write the file as well.
-				formatSignal.throwIfAborted();
-				pendingFormat = undefined;
+				const [formattedContent, capturedVersions] = await Promise.all([
+					formatContent(
+						documentPath,
+						content,
+						cwd,
+						customFormatters,
+						operationSignal,
+						options.lspSession,
+						options.sourcePolicy,
+					),
+					minVersionsPromise,
+				]);
+				// An abort while the formatter ran hands the write to the catch below, which commits the content: this
+				// run, which goes on after that abort, must not commit a late result of the formatter.
+				operationSignal.throwIfAborted();
 				finalContent = formattedContent.content;
 				minVersions = capturedVersions;
 				if (formattedContent.failed) {
-					// A failed formatter may have left part of its output on disk: the commit below writes the content back.
-					diskContent = undefined;
 					formatter = FileFormatResult.FAILED;
 				} else if (formattedContent.unsupported) {
 					formatter = FileFormatResult.UNSUPPORTED;
@@ -594,7 +555,7 @@ async function runLspWritethrough(
 					formatter = finalContent !== content ? FileFormatResult.FORMATTED : FileFormatResult.UNCHANGED;
 				}
 				await commitFinalWrite();
-				await notifyWriteCommitted(operationSignal);
+				await notifyWriteCommitted();
 				if (changeType === FileChangeType.Created) {
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal, {
 						createMissing: enableDiagnostics,
@@ -608,7 +569,7 @@ async function runLspWritethrough(
 				// dependent's cached missing-module resolution indefinitely.
 				if (changeType === FileChangeType.Created) {
 					await commitWrite();
-					await notifyWriteCommitted(operationSignal);
+					await notifyWriteCommitted();
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal);
 				}
 
@@ -644,7 +605,7 @@ async function runLspWritethrough(
 				// 4. Write to disk. A formatter-altered body is the only thing left to
 				// commit when the create already landed above; the hook runs either way.
 				await commitFinalWrite();
-				await notifyWriteCommitted(operationSignal);
+				await notifyWriteCommitted();
 			}
 
 			if (enableDiagnostics) {
@@ -662,13 +623,6 @@ async function runLspWritethrough(
 		});
 		synced = true;
 	} catch (error) {
-		if (pendingFormat) {
-			// End the custom formatter's run, which writes the file itself and, once aborted, writes nothing more. Let
-			// it end before the content goes back, so that no write of it lands after this returns.
-			formatStop.abort();
-			await settleWithin(pendingFormat, FORMAT_SETTLE_TIMEOUT_MS);
-			diskContent = undefined;
-		}
 		// The commit (and its hook) precedes the late fetch below, so that fetch
 		// cannot lint the file before the bytes and their metadata are final.
 		await commitFinalWrite();
@@ -705,9 +659,8 @@ async function runLspWritethrough(
 				incomplete,
 			};
 		}
-		// The write above committed even though the operation budget elapsed:
-		// announce it on the caller's signal — the dead `operationSignal` would
-		// abort the notify before it ever reaches the server.
+		// The write above committed even though the operation stopped early:
+		// announce it, unless the step that stopped came after the notice.
 		await notifyWriteCommitted();
 	} finally {
 		endPendingDiskWrite(documentPath);

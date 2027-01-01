@@ -582,7 +582,9 @@ mod tests {
 			ofd_close(file.into_raw_fd());
 		}
 		std::fs::remove_dir_all(dir).unwrap();
-		// Reading `/proc/locks` per inode stalled every file lock on the machine.
+		// A first lock on an inode makes no `read`: each `read` of `/proc/locks`
+		// takes the kernel's global file-lock rwsem for writing, so every lock,
+		// unlock and close of a locked file on the machine waits for it.
 		assert_eq!(reads, one_probe);
 	}
 

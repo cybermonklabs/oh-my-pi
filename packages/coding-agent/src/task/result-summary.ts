@@ -67,10 +67,11 @@ export function formatTaskResultSummary(
 	// <abort-reason>; an empty output already previews the error itself.
 	const error = result.exitCode !== 0 && !result.aborted && result.output.trim().length > 0 ? result.error : undefined;
 	const outputCharCount = result.outputMeta?.charCount ?? output.length;
-	// A stopped agent stays messageable; tell the parent so it can resume via
-	// irc instead of redoing the work. Isolated runs are parked without a
-	// reviver (their worktree is gone), so they must not read as resumable.
-	const resumable = result.aborted && !result.isolated && isResumable(AgentRegistry.global().get(result.id));
+	// A stopped agent stays messageable, and so does one that crossed its budget and still
+	// completed: tell the parent, so it resumes the agent instead of redoing the work.
+	// Isolated runs are parked without a reviver, so messaging one would point the parent
+	// at a dead agent.
+	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
 	const render = (truncated: boolean): string =>
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,
@@ -82,6 +83,8 @@ export function formatTaskResultSummary(
 			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
 			error: error === undefined ? undefined : escapeHarnessTags(error),
 			resumable,
+			crossedBudget: result.aborted ? undefined : result.crossedBudget,
+			requests: result.requests,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
 			truncated,
 			meta: result.outputMeta

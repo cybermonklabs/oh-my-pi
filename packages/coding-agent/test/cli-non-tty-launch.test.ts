@@ -29,7 +29,10 @@ async function launchWithoutTerminal(
 	{ extensionDiscovery = false }: { extensionDiscovery?: boolean } = {},
 ): Promise<LaunchRun> {
 	const home = tempDir.join("home");
-	fs.mkdirSync(home, { recursive: true });
+	fs.mkdirSync(path.join(home, ".omp", "agent"), { recursive: true });
+	// The mesh is not under test: an RPC launch would join it and start the per-user daemon, which
+	// outlives a quit by 3 to 18 s, past the file's end.
+	fs.writeFileSync(path.join(home, ".omp", "agent", "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 	// An isolated home, minimal environment, and explicit authenticated model
 	// keep prompts off ambient cloud credentials and keyless on-device models.
 	const env: Record<string, string | undefined> = {

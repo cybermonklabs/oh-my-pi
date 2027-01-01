@@ -1,9 +1,10 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	markdownToPhases,
@@ -22,6 +23,15 @@ import {
 	type TodoToolDetails,
 	todoMatchesAnyDescription,
 } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import {
+	createTodoHudStateData,
+	getTodoHudVisibility,
+	latestTodoPhases,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+	type TodoHudVisibility,
+	todoHudVisibility,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -589,5 +599,71 @@ describe("todo card sanitization", () => {
 		const rendered = render();
 		for (const bytes of forbidden) expect(rendered).not.toContain(bytes);
 		for (const fragment of readable) expect(Bun.stripANSI(rendered)).toContain(fragment);
+	});
+});
+
+describe("the to-do panel's saved choice", () => {
+	const plan = (status: TodoStatus): TodoPhase[] => [{ name: "Plan", tasks: [{ content: "ship", status }] }];
+	const snapshot = (m: SessionManager, phases = plan("in_progress")) =>
+		m.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+	const choose = (m: SessionManager, visibility: TodoHudVisibility) =>
+		m.appendCustomEntry(
+			TODO_HUD_STATE_CUSTOM_TYPE,
+			createTodoHudStateData(m.getBranch(), plan("in_progress"), visibility),
+		);
+	const prompt = (m: SessionManager, text: string) => m.appendMessage({ role: "user", content: text, timestamp: 1 });
+
+	it.each<[string, (m: SessionManager) => void, TodoPhase[], TodoHudVisibility | undefined]>([
+		["no list", m => prompt(m, "hi"), plan("in_progress"), undefined],
+		["a list and no choice", m => snapshot(m), plan("in_progress"), undefined],
+		[
+			"a choice, with messages after it",
+			m => (snapshot(m), choose(m, "dismissed"), prompt(m, "later")),
+			plan("in_progress"),
+			"dismissed",
+		],
+		[
+			"the newest of two choices",
+			m => (snapshot(m), choose(m, "dismissed"), choose(m, "revealed")),
+			plan("in_progress"),
+			"revealed",
+		],
+		[
+			"a choice for an older list of the same tasks",
+			m => (snapshot(m), choose(m, "dismissed"), snapshot(m)),
+			plan("in_progress"),
+			undefined,
+		],
+		["tasks that are not the list's", m => (snapshot(m), choose(m, "dismissed")), plan("completed"), undefined],
+	])("reads the choice as the branch copy gives it: %s", (_name, fill, phases, expected) => {
+		const m = SessionManager.inMemory("/tmp/test");
+		fill(m);
+		expect(getTodoHudVisibility(m.getBranch(), phases)).toBe(expected);
+		expect(todoHudVisibility(m, phases)).toBe(expected);
+		// After the to-do scan of the start, and on a mirror, which has no branch view.
+		latestTodoPhases(m);
+		expect(todoHudVisibility(m, phases)).toBe(expected);
+		expect(todoHudVisibility({ getBranch: () => m.getBranch() }, phases)).toBe(expected);
+	});
+
+	it("reads the choice from the to-do scan of the start, reading no message and copying no branch", () => {
+		const m = SessionManager.inMemory("/tmp/test");
+		snapshot(m);
+		for (let i = 0; i < 100; i++) prompt(m, `before ${i}`);
+		choose(m, "dismissed");
+		for (let i = 0; i < 100; i++) prompt(m, `after ${i}`);
+		latestTodoPhases(m);
+		let reads = 0;
+		for (const entry of m.getBranchView()) {
+			if (entry.type !== "message") continue;
+			const { message } = entry;
+			Object.defineProperty(entry, "message", { get: () => (reads++, message) });
+		}
+		const copies = vi.spyOn(m, "getBranch");
+		expect(todoHudVisibility(m, plan("in_progress"))).toBe("dismissed");
+		expect({ reads, copies: copies.mock.calls.length }).toEqual({ reads: 0, copies: 0 });
+		// The branch copy reads every message back to the list.
+		expect(getTodoHudVisibility(m.getBranch(), plan("in_progress"))).toBe("dismissed");
+		expect(reads).toBe(200);
 	});
 });

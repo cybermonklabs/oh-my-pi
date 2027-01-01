@@ -16,18 +16,24 @@ fn run(argv: &[&str], cwd: &Path) -> (i32, String, String) {
 	(code, cap.out(), cap.err())
 }
 
-/// The reference rsync 3.x binary, when one is installed.
+/// The reference rsync 3.x binary, when one is installed. Without one, the
+/// calling test skips: it prints `skipped: <reason>`, as every test that
+/// cannot run here does, and returns.
 fn reference() -> Option<PathBuf> {
 	let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/rsync")];
 	if let Some(path) = std::env::var_os("PATH") {
 		candidates.extend(std::env::split_paths(&path).map(|d| d.join("rsync")));
 	}
-	candidates.into_iter().find(|p| {
+	let found = candidates.into_iter().find(|p| {
 		Command::new(p)
 			.arg("--version")
 			.output()
 			.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("rsync  version 3."))
-	})
+	});
+	if found.is_none() {
+		eprintln!("skipped: no rsync 3.x on PATH");
+	}
+	found
 }
 
 /// A small tree: a file, a nested file, and (unix) a symlink.
@@ -138,7 +144,7 @@ fn a_local_half_stopped_in_its_handshake_exits_as_signalled() {
 	sopts.old_style_args = 2;
 	let kill = Arc::new(AtomicBool::new(false));
 	let (mut client, server) = transport::local_pair(Arc::clone(&kill));
-	let mut sio = io.clone();
+	let mut sio = io;
 	sio.cancel = Arc::clone(&kill);
 	let local = LocalServer {
 		conn: server,
@@ -337,12 +343,10 @@ fn log_file_exit_line_uses_live_counters() {
 	// received 300264 or 300280 against server sent 300264.
 	#[cfg(unix)]
 	{
-		use std::os::unix::fs::PermissionsExt;
 		let Some(rsync) = reference() else { return };
 		// Runs the remote command through sh so --rsync-path can carry options.
 		let rsh = dir.path().join("shrsh");
-		fs::write(&rsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$*\"\n").unwrap();
-		fs::set_permissions(&rsh, fs::Permissions::from_mode(0o755)).unwrap();
+		crate::testprog::write(&rsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$*\"\n");
 		let server_log = dir.path().join("s.log");
 		let rpath = format!("--rsync-path={} --log-file={}", rsync.display(), server_log.display());
 		let source = format!("h:{}/src/", dir.path().display());
@@ -439,8 +443,6 @@ fn push_handshake_bytes(up: &Path, down: &Path) -> (i64, i64) {
 /// Checks five pushes against captured connection bytes, not another copy's log.
 #[cfg(unix)]
 fn assert_push_totals(rsync: &Path) {
-	use std::os::unix::fs::PermissionsExt;
-
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
 	make_totals_tree(&src);
@@ -459,9 +461,9 @@ fn assert_push_totals(rsync: &Path) {
 		let done = dir.path().join(format!("up{copy}.done"));
 		let failed = dir.path().join(format!("up{copy}.failed"));
 		let input_err = dir.path().join(format!("up{copy}.err"));
-		fs::write(
+		crate::testprog::write(
 			&rsh,
-			format!(
+			&format!(
 				"#!/bin/sh\nshift\nmkfifo '{fifo}' '{output_fifo}' || exit $?\nexec 4<&0\n\
 				 {{ if tee -a '{up}' > '{fifo}'; then : > '{done}'; else : > '{failed}'; fi; }} \
 				 <&4 >/dev/null 2>'{input_err}' &\n\
@@ -477,9 +479,7 @@ fn assert_push_totals(rsync: &Path) {
 				input_err = input_err.display(),
 				down = down.display(),
 			),
-		)
-		.unwrap();
-		fs::set_permissions(&rsh, fs::Permissions::from_mode(0o755)).unwrap();
+		);
 		let log = format!("--log-file=c{copy}.log");
 		let rpath = format!("--rsync-path={}", rsync.display());
 		let dest = format!("h:{}/d{copy}/", dir.path().display());
@@ -572,6 +572,93 @@ fn assert_local_totals(stats: bool) {
 	}
 }
 
+/// Byte totals are a function of the transfer, not of thread timing: copies of
+/// one tree carry the same payload, and their `sent` and `received` totals
+/// differ only by whole 4-byte multiplex headers, a few at most. Where a frame
+/// ends is timing in rsync 3.5.1 itself: whether its generator's reply reaches
+/// the sender before or after the sender's next read decides whether that
+/// read's flush goes out as one frame or as several. With only the generator's
+/// writes delayed (an `LD_PRELOAD` shim), rsync 3.5.1 copying this tree sent
+/// 803,108 and received 467 bytes with no delay, and sent 803,116 and received
+/// 471 with 2, 20 or 100 ms: two headers more one way, one the other, in 10 of
+/// 10 copies each. The builtin's frame logs under CPU load show the same
+/// split at the same read, and the test this replaced, which wanted equal
+/// totals, failed 17 of 1,416 runs of the whole test binary, each failure a
+/// whole number of headers: in those runs at most two headers on `sent` and
+/// one on `received`, on one copy of five or on several. Each copy must also
+/// be the source tree, because a difference of whole headers alone does not
+/// say the payload is the same: a counter wrong by a whole multiple of four,
+/// within the bound, passes this check, and only `assert_same_tree` sees the
+/// copy itself; the counters themselves are checked against the bytes on the
+/// connection (`local_copy_stats_match_duplex_bytes`,
+/// `a_pushs_totals_move_with_the_bytes_on_the_connection`). The bound is
+/// measured headroom, not a guarantee rsync makes.
+/// The test runs in a process of its own, away from the other tests'
+/// threads.
+#[test]
+fn local_copy_byte_totals_differ_only_by_frame_headers() {
+	if !crate::own_process::own_process() {
+		return;
+	}
+	let dir = tempfile::tempdir().unwrap();
+	let src = dir.path().join("src");
+	make_totals_tree(&src);
+	let mut totals = Vec::new();
+	for run_no in 0..5 {
+		let dest = format!("d{run_no}/");
+		let (code, out, err) = run(&["-a", "--stats", "src/", &dest], dir.path());
+		assert_eq!((code, err.as_str()), (0, ""), "{out}");
+		assert_same_tree(&src, &dir.path().join(&dest));
+		let summary = out.lines().find(|l| l.starts_with("sent ")).unwrap();
+		totals.push(sent_received(summary));
+	}
+	if let Err(why) = header_differences(&totals) {
+		panic!("{why}");
+	}
+}
+
+/// The most multiplex headers by which one copy's total may exceed or fall
+/// short of another's, each way. rsync 3.5.1 and the builtin were measured at
+/// two sent and one received.
+const MAX_HEADER_DIFFERENCE: i64 = 4;
+
+/// Whether every copy's `(sent, received)` differs from the first copy's by
+/// whole 4-byte multiplex headers, at most [`MAX_HEADER_DIFFERENCE`] each way:
+/// only its framing moved. A difference of whole headers inside the bound is
+/// not by itself a payload that agrees: a counter wrong by a whole multiple
+/// of four passes this check, and only the tree comparison sees the copy
+/// itself. The error names the first copy that does not.
+fn header_differences(totals: &[(i64, i64)]) -> Result<(), String> {
+	let Some((first, rest)) = totals.split_first() else {
+		return Err("no copy".to_owned());
+	};
+	for (copy, total) in rest.iter().enumerate() {
+		for (way, diff) in [("sent", total.0 - first.0), ("received", total.1 - first.1)] {
+			if diff % 4 != 0 || diff.abs() > 4 * MAX_HEADER_DIFFERENCE {
+				return Err(format!(
+					"copy {} {way} {diff:+} bytes against copy 0, not a whole number of at most \
+					 {MAX_HEADER_DIFFERENCE} frame headers: {totals:?}",
+					copy + 1
+				));
+			}
+		}
+	}
+	Ok(())
+}
+
+/// The check accepts the splits rsync 3.5.1 and the builtin show (two headers
+/// more sent and one more received, or one header fewer sent), and refuses a
+/// difference that is not whole headers or is more of them than the bound.
+#[test]
+fn header_difference_check_accepts_only_a_few_whole_headers() {
+	assert_eq!(header_differences(&[(803_108, 467), (803_116, 471), (803_108, 467)]), Ok(()));
+	assert_eq!(header_differences(&[(803_116, 471), (803_108, 467)]), Ok(()));
+	assert_eq!(header_differences(&[(803_214, 467), (803_210, 467)]), Ok(()));
+	assert!(header_differences(&[(803_108, 467), (803_109, 467)]).is_err(), "one payload byte");
+	assert!(header_differences(&[(803_108, 467), (803_108, 470)]).is_err(), "three bytes");
+	assert!(header_differences(&[(803_108, 467), (803_128, 467)]).is_err(), "five headers");
+}
+
 /// A server's stdio may be O_NONBLOCK: EAGAIN is retried, not fatal.
 #[test]
 fn shared_writer_retries_would_block() {
@@ -608,23 +695,28 @@ fn shared_writer_retries_would_block() {
 /// `received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874)` trailer.
 /// The run must end within 30 s of the cancel: the bound starts at the
 /// cancel, so a slow start does not count against it. The shell's
-/// `sleep 120` outlives the bound, so a run that missed the cancel fails it
+/// `sleep 600` outlives the bound, so a run that missed the cancel fails it
 /// instead of ending inside it when the shell exits.
 #[cfg(unix)]
 #[test]
 fn cancel_mid_connection_exits_20_with_trailer() {
-	use std::os::unix::fs::PermissionsExt;
-
 	use clap::Parser as _;
+
+	use crate::rsync::transport::wait;
 	let dir = tempfile::tempdir().unwrap();
 	make_tree(&dir.path().join("src"));
 	let rsh = dir.path().join("stuckrsh");
-	fs::write(&rsh, "#!/bin/sh\nexec sleep 120\n").unwrap();
-	fs::set_permissions(&rsh, fs::Permissions::from_mode(0o755)).unwrap();
+	// The shell takes the client's protocol version, says so, and never answers.
+	crate::testprog::write(&rsh, "#!/bin/sh\nhead -c 4 >/dev/null\n: > \"$0.ready\"\nexec sleep 600\n");
+	let ready = dir.path().join("stuckrsh.ready");
 	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
 	let cancel = host.cancel_flag_for_test();
+	let client = wait::Sleeper::current();
 	let canceller = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_millis(300));
+		// Cancel once the client waits on its peer: the shell has the client's
+		// version, and the client sleeps reading the reply.
+		wait::until("the shell to receive the client's version", || ready.exists());
+		client.wait_asleep("the client to block on the shell's reply", Duration::from_millis(300));
 		let cancelled_at = Instant::now();
 		cancel.store(true, Ordering::Relaxed);
 		cancelled_at
@@ -730,20 +822,34 @@ fn local_archive_copy_then_noop_rerun() {
 	assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
 }
 
+/// The builtin itemizes a transfer as rsync 3.5.1 does, given the same
+/// destination: both are the same older tree, an `a` of the source's size
+/// and a root, whose mtimes the fixture sets to one time far from the
+/// source's. Written at the moment they are, the two destinations would get
+/// whatever mtimes the clock gave them: compared by the second (the default
+/// `--modify-window`), a host slow enough that a second ended between the
+/// two writes gave `ours/` the source's times and `theirs/` later ones, so
+/// the tools were compared on different trees; and where no second ended,
+/// neither tool had a time to itemize, nor `a` to send.
 #[test]
 fn itemize_output_matches_reference() {
 	let Some(rsync) = reference() else { return };
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
 	make_tree(&src);
-	fs::create_dir_all(dir.path().join("ours")).unwrap();
-	fs::create_dir_all(dir.path().join("theirs")).unwrap();
-	fs::write(dir.path().join("ours/a"), b"old!!\n").unwrap();
-	fs::write(dir.path().join("theirs/a"), b"old!!\n").unwrap();
+	let old = fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
+	for side in ["ours", "theirs"] {
+		let root = dir.path().join(side);
+		fs::create_dir_all(&root).unwrap();
+		fs::write(root.join("a"), b"old!!\n").unwrap();
+		fs::set_times_nofollow(root.join("a"), old).unwrap();
+		fs::set_times_nofollow(&root, old).unwrap();
+	}
 	let theirs = Command::new(&rsync).args(["-ai", "src/", "theirs/"]).current_dir(dir.path()).output().unwrap();
 	let (code, out, _) = run(&["-ai", "src/", "ours/"], dir.path());
 	assert_eq!(code, 0);
 	assert_eq!(out, String::from_utf8_lossy(&theirs.stdout));
+	assert!(out.starts_with(".d..t...... ./\n>f..t...... a\n"), "the times the fixture set are itemized: {out}");
 	let theirs = Command::new(&rsync).args(["-ai", "src/", "theirs/"]).current_dir(dir.path()).output().unwrap();
 	let (_, out, _) = run(&["-ai", "src/", "ours/"], dir.path());
 	assert_eq!(out, String::from_utf8_lossy(&theirs.stdout));
@@ -822,10 +928,8 @@ fn list_only_matches_reference() {
 /// A fake remote shell that runs the remote command locally.
 #[cfg(unix)]
 fn fake_rsh(dir: &Path) -> PathBuf {
-	use std::os::unix::fs::PermissionsExt;
 	let path = dir.join("fakersh");
-	fs::write(&path, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
-	fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+	crate::testprog::write(&path, "#!/bin/sh\nshift\nexec \"$@\"\n");
 	path
 }
 

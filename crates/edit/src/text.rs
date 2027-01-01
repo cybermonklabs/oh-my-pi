@@ -35,14 +35,32 @@ pub fn detect_line_ending(content: &str) -> LineEnding {
 	}
 }
 
-/// Normalize every `\r\n` to `\n`. A lone `\r` (progress-bar logs) stays
-/// content, as grep, `wc -l` and editors count lines. Borrows when nothing
-/// changes.
+/// Normalize line ends to `\n`: each `\n` absorbs the run of `\r` before it.
+///
+/// A `\r` no `\n` follows stays inside its line, since grep, ast-grep and read
+/// number lines at `\n` alone; a snapshot that split there would number lines
+/// past it differently. Absorbing the whole run, not one `\r`, keeps this
+/// idempotent: `"a\r\r\n"` becomes `"a\n"`, not `"a\r\n"`. Borrows when
+/// nothing changes.
 pub fn normalize_to_lf(text: &str) -> std::borrow::Cow<'_, str> {
 	if !text.contains("\r\n") {
 		return std::borrow::Cow::Borrowed(text);
 	}
-	std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+	let mut out = String::with_capacity(text.len());
+	let mut crs = 0usize;
+	for ch in text.chars() {
+		if ch == '\r' {
+			crs += 1;
+			continue;
+		}
+		if ch != '\n' {
+			out.extend(std::iter::repeat_n('\r', crs));
+		}
+		crs = 0;
+		out.push(ch);
+	}
+	out.extend(std::iter::repeat_n('\r', crs));
+	std::borrow::Cow::Owned(out)
 }
 
 /// Re-encode LF text with the requested line ending.
@@ -457,6 +475,8 @@ mod tests {
 	#[test]
 	fn lf_normalization_round_trips() {
 		assert_eq!(normalize_to_lf("a\r\nb\rc\n"), "a\nb\rc\n");
+		assert_eq!(normalize_to_lf("a\r\r\nb"), "a\nb");
+		assert_eq!(normalize_to_lf("last\r"), "last\r");
 		assert_eq!(restore_line_endings("a\nb", LineEnding::CrLf), "a\r\nb");
 		assert_eq!(strip_bom("\u{FEFF}x"), (BOM, "x"));
 	}
@@ -464,7 +484,7 @@ mod tests {
 	#[test]
 	fn normalization_and_tab_conversion_preserve_line_shapes() {
 		assert!(matches!(normalize_to_lf("a\n"), std::borrow::Cow::Borrowed(_)));
-		assert_eq!(normalize_to_lf("\r\r\n界\r"), "\r\n界\r");
+		assert_eq!(normalize_to_lf("\r\r\n界\r"), "\n界\r");
 		assert_eq!(
 			convert_leading_tabs_to_spaces("\t\u{a0}x\r\n \tx\n\t \n\t\tz\n", 2),
 			"  x\r\n \tx\n\t \n    z\n"
@@ -488,6 +508,16 @@ mod tests {
 			"a".repeat(64),
 		] {
 			assert_eq!(build_indent_profile(&text).lines, text.split('\n').collect::<Vec<_>>());
+		}
+	}
+
+	#[test]
+	fn lf_normalization_is_idempotent_in_text_and_hash() {
+		for text in ["a\r\r\nb", "a\rb", "a\r\nb\rc\r\r\n\r"] {
+			let once = normalize_to_lf(text);
+			let twice = normalize_to_lf(&once);
+			assert_eq!(once, twice, "{text:?}");
+			assert_eq!(crate::store::file_hash(&once), crate::store::file_hash(&twice), "{text:?}");
 		}
 	}
 

@@ -162,11 +162,11 @@ spawns: api-reviewer, scout
 
 | Setting | Default | What it does |
 |---|---|---|
-| `task.maxRecursionDepth` | `1` | Generations of subagents allowed. `1` lets the main session delegate, but not its subagents. `0` turns subagents off. `-1` is unlimited. |
+| `task.maxRecursionDepth` | `2` | Generations of subagents allowed. `1` lets the main session delegate, but not its subagents. `0` turns subagents off. `-1` is unlimited. |
 | `task.disabledAgents` | none | Agent names omp refuses to start. |
 
 > [!IMPORTANT]
-> With the default depth, an agent's `spawns` has no effect. Raise `task.maxRecursionDepth` to `2` to let your agents delegate.
+> With `task.maxRecursionDepth` at `1`, an agent's `spawns` has no effect. The default, `2`, lets your agents delegate.
 
 ## Return a structured result
 
@@ -221,7 +221,7 @@ Add `--force` to overwrite files that exist.
 | omp does not pick the agent on its own | Ask for it by name, and make the `description` say what sets it apart. Check that it is enabled in `/agents`. |
 | The model does not resolve | Check that the model or the role in `model` is set up and signed in. List more than one model for a fallback. |
 | The agent cannot use a tool | Add the tool's exact name to `tools`. |
-| The agent cannot delegate | Set `spawns`, and raise `task.maxRecursionDepth` above `1`. |
+| The agent cannot delegate | Set `spawns`, and keep `task.maxRecursionDepth` above `1`. |
 | A plugin's agent does not appear | Run `/reload keep`. |
 
 ## Related

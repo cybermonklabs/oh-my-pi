@@ -108,6 +108,8 @@ export async function runInteractiveBashPty(
 		/** The session shell's exports the program starts from. */
 		env: Record<string, string>;
 		allocateArtifact?: ArtifactAllocator;
+		/** `true` for a caller whose program parses the output: no `Image saved:` link lines; the images stay in `images`. */
+		keepRawOutput?: boolean;
 		sanitizeOutput?: (text: string) => string;
 		/** Called with the program's pid once the terminal spawned it. */
 		onStart?: (pid: number) => void;
@@ -206,7 +208,9 @@ export async function runInteractiveBashPty(
 						const tail = graphics.finish();
 						if (tail) sink.push(tail);
 						const [summary, images] = await Promise.all([sink.dump(), graphics.images()]);
-						const output = await appendImageLinks(summary.output, images);
+						const output = options.keepRawOutput
+							? summary.output
+							: await appendImageLinks(summary.output, images);
 						done({
 							exitCode,
 							cancelled,

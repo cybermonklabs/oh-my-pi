@@ -1,10 +1,10 @@
 /**
- * Where no private store can be made under `os.tmpdir()`, or a write to the
- * store's file fails later, the bodies of the entries before the cut are kept
+ * When neither private directory yields a file, or a failed write cannot
+ * be recovered, the bodies of the entries before the cut are kept
  * compressed in memory, in blocks of whole records: the entries go cold as with
  * a file store, read back unchanged, and the session holds at most a quarter of
  * their size (plus the record cache and the records not yet gathered into a
- * block). No other directory is used.
+ * block).
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -17,10 +17,12 @@ import {
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { formatPersistenceNotice } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { HAS_PROC_FD, isUnder } from "../helpers/open-descriptors";
+import { coldDirIn } from "../helpers/account-id";
+import { descriptorsUnder, HAS_PROC_FD, isUnder } from "../helpers/open-descriptors";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** Words of a body: varied enough that a block of them does not shrink to nothing, as session text does not. */
@@ -127,16 +129,36 @@ function heldWhole(manager: SessionManager, ids: readonly string[]): string[] {
 	});
 }
 
-/** Let the first `allowed` writes to files under `dir` through, then fail each with ENOSPC, as a disk filling up does. */
-function diskFillsUnder(dir: string, allowed: number): void {
+/** Allow a prefix, cut off one file partway through a write, then serve or refuse a fresh file. */
+function failColdWrites(tmp: string, retry: "primary" | "fallback" | "memory"): () => number {
+	const coldDir = coldDirIn(tmp);
+	let firstFd: number | undefined;
 	let writes = 0;
+	let refusals = 0;
 	const writeSync = fs.writeSync;
 	vi.spyOn(fs, "writeSync").mockImplementation(((fd: number, data: unknown, ...rest: unknown[]) => {
-		if (isUnder(fd, dir) && ++writes > allowed) {
-			throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28 });
+		if (isUnder(fd, tmp) && path.dirname(fs.readlinkSync(`/proc/self/fd/${fd}`)).startsWith(coldDir)) {
+			firstFd ??= fd;
+			writes++;
+			if (writes === 2) return Reflect.apply(writeSync, fs, [fd, data, rest[0], 37, rest[2]]) as number;
+			if (writes === 3 && retry === "fallback") fs.chmodSync(coldDir, 0o755);
+			if ((fd === firstFd && writes >= 3) || (retry === "memory" && writes >= 3)) {
+				refusals++;
+				throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28 });
+			}
 		}
 		return Reflect.apply(writeSync, fs, [fd, data, ...rest]) as number;
 	}) as typeof fs.writeSync);
+	return () => refusals;
+}
+
+function coldNotices(manager: SessionManager): string[] {
+	const notices: string[] = [];
+	manager.onPersistenceNotice(notice => notices.push(formatPersistenceNotice(notice)), {
+		includeArchive: true,
+		includeColdStore: true,
+	});
+	return notices;
 }
 
 /** Bytes the engine holds: the heap and the buffers outside it, after a full collection. */
@@ -296,6 +318,44 @@ describe("older bodies kept compressed in memory when no store file can be used"
 		}
 	});
 
+	for (const retry of ["primary", "fallback"] as const) {
+		it.skipIf(!HAS_PROC_FD)(`retries a partial write in the ${retry} directory and reads both files`, async () => {
+			using dir = TempDir.createSync("@omp-cold-retry-");
+			using tmp = TempDir.createSync("@omp-cold-retry-tmp-");
+			// Resume flushes one batch. Reading the pending records flushes the rest after subscribing.
+			const { entries, beforeCut } = compactedSession(26, 64 * 1024);
+			const file = await writeSession(dir.path(), entries);
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const refusals = failColdWrites(tmp.path(), retry);
+			const manager = await open(file);
+			try {
+				const notices = coldNotices(manager);
+				expect(notices).toEqual([]);
+				expect(JSON.parse(JSON.stringify(manager.getEntries()))).toEqual(await entriesInFile(file));
+				expect(heldWhole(manager, beforeCut)).toEqual([]);
+				expect(manager.coldStoreStats()).toMatchObject({
+					storeInMemory: false,
+					storeBacking: retry,
+					compressedBytes: 0,
+				});
+				expect(refusals()).toBe(1);
+				expect(descriptorsUnder(tmp.path())).toHaveLength(2);
+				expect(notices).toEqual([
+					expect.stringMatching(
+						retry === "primary"
+							? /new file in the usual temporary directory.*ENOSPC/
+							: /fresh private temporary directory.*ENOSPC/,
+					),
+				]);
+			} finally {
+				await manager.close();
+			}
+			expect(descriptorsUnder(tmp.path())).toEqual([]);
+			expect(fs.readdirSync(tmp.path())).toEqual([path.basename(coldDirIn(tmp.path()))]);
+		});
+	}
+
 	// A disk that fills up during a long resume must not leave the rest of the older bodies whole in memory.
 	it.skipIf(!HAS_PROC_FD)(
 		"moves the records a failed write left, and later ones, into compressed blocks while the file keeps the ones it holds",
@@ -305,7 +365,7 @@ describe("older bodies kept compressed in memory when no store file can be used"
 			const { entries, beforeCut } = compactedSession(96, 64 * 1024);
 			const file = await writeSession(dir.path(), entries);
 			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
-			diskFillsUnder(tmp.path(), 1);
+			const refusals = failColdWrites(tmp.path(), "memory");
 
 			const manager = await open(file);
 			try {
@@ -315,10 +375,37 @@ describe("older bodies kept compressed in memory when no store file can be used"
 				expect(stats.compressedBytes).toBeGreaterThan(0);
 				expect(stats.compressedBytes).toBeLessThanOrEqual(stats.storeBytes / 4);
 				expect(JSON.parse(JSON.stringify(manager.getEntries()))).toEqual(await entriesInFile(file));
+				expect(refusals()).toBe(2);
+				expect(coldNotices(manager)).toEqual([expect.stringContaining("ENOSPC")]);
 				expect(heldWhole(manager, beforeCut)).toEqual([]);
 			} finally {
 				await manager.close();
 			}
 		},
+	);
+
+	it.skipIf(!HAS_PROC_FD)(
+		"replays the fresh-directory and memory warnings in order after a resume",
+		async () => {
+			using dir = TempDir.createSync("@omp-cold-notices-");
+			using tmp = TempDir.createSync("@omp-cold-notices-tmp-");
+			const { entries } = compactedSession(96, 64 * 1024);
+			const file = await writeSession(dir.path(), entries);
+			fs.mkdirSync(coldDirIn(tmp.path()));
+			fs.chmodSync(coldDirIn(tmp.path()), 0o755);
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp.path());
+			failColdWrites(tmp.path(), "memory");
+			const manager = await open(file);
+			try {
+				expect(manager.coldStoreStats()).toMatchObject({ storeInMemory: true });
+				expect(coldNotices(manager)).toEqual([
+					expect.stringMatching(/fresh private temporary directory.*must be mode 0700/),
+					expect.stringMatching(/compressed in memory.*ENOSPC/),
+				]);
+			} finally {
+				await manager.close();
+			}
+		},
+		30_000,
 	);
 });

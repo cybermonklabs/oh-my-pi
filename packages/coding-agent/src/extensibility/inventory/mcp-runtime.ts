@@ -73,6 +73,8 @@ export interface MCPRuntimeCatalogItem {
 
 export interface MCPRuntimeSnapshot {
 	health: MCPConnectionHealth;
+	/** A lazy server that waits for its first use. */
+	dormant?: boolean;
 	transport: "stdio" | "sse" | "http";
 	title?: string;
 	description?: string;
@@ -92,6 +94,7 @@ export interface MCPRuntimeSnapshot {
 /** Narrow manager surface so tests can stub without constructing MCPManager. */
 export interface MCPRuntimeSource {
 	getConnectionStatus(name: string): "connected" | "connecting" | "disconnected";
+	describeServer?(name: string): { dormant?: boolean } | undefined;
 	getConnection(name: string): MCPConnectionDisplay | undefined;
 	getTools(): Array<{
 		mcpServerName?: string;
@@ -215,6 +218,7 @@ export function snapshotMcpRuntime(
 	return {
 		...base,
 		health,
+		dormant: manager.describeServer?.(server.name)?.dormant,
 		...identity,
 		instructions: sanitizeDisplayField(connection?.instructions),
 		tools,

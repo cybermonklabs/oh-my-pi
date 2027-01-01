@@ -4,7 +4,7 @@ import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
-import { mediaRequestError, mediaRequestHeaders, modelHeaders } from "../utils/media-request";
+import { mediaReplyFailure, mediaRequestError, mediaRequestHeaders, modelHeaders } from "../utils/media-request";
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -47,16 +47,33 @@ export function errorMessage(rawText: string): string {
 	}
 }
 
+/**
+ * The error a failed image response raises, for every image client: `<label> (<status>): <reason>`, and the
+ * body's code ({@link mediaReplyFailure}) on the error, where the shared classifiers read it, so a `cyber_policy`
+ * refusal is recognized whatever message comes with it.
+ */
+export function imageResponseError(label: string, response: Response, text: string): ImageApiError {
+	return new ImageApiError(`${label} (${response.status}): ${errorMessage(text)}`, response.status, {
+		headers: response.headers,
+		code: mediaReplyFailure(text)?.code,
+	});
+}
+
+/**
+ * The error a reply that failed without an error status raises (a failed HTTP 200 body, a failed stream event),
+ * or undefined when `body` is no failure: its code read as {@link imageResponseError} reads it.
+ */
+export function imageFailureError(body: unknown, message: string): AIError.ProviderResponseError | undefined {
+	const failure = mediaReplyFailure(body);
+	return failure ? new AIError.ProviderResponseError(message, { code: failure.code }) : undefined;
+}
+
 async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
 	const text = await response.text();
 	if (!response.ok) {
 		throw mediaRequestError(
 			model,
-			new ImageApiError(
-				`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
-				response.status,
-				{ headers: response.headers },
-			),
+			imageResponseError(`${model.provider}/${model.id} image request failed`, response, text),
 			text,
 		);
 	}

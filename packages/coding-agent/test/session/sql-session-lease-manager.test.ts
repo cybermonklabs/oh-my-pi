@@ -61,6 +61,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { recordingClient } from "./sql-statement-recorder";
 import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
@@ -841,9 +842,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		// If this regresses, an entry recorded while a rename's fallback full rewrite publishes is not appended once that
-		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it.
+		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it. The row
+		// checks when the entry becomes visible in the database, and simulates no crash: it reads the transcript through
+		// the fixture's admin client, a connection apart from the store's, which sees each committed transaction whether
+		// or not the commit waited for fsync. So SQLite keeps the fixture's synchronous OFF. With FULL, each commit's
+		// fsync holds the JavaScript thread, so a slow disk can make the row time out and can delay the rows after it
+		// (see openTestSqlClient).
 		it("appends an entry recorded during a rename's fallback full rewrite once that rewrite lands", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
+			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate!: GatedClient;
 			const storage = await db.open({
 				lease: STILL,
@@ -871,10 +877,21 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				renamed => ({ renamed }),
 				(err: unknown) => ({ rejected: String(err) }),
 			);
-			await closed.promise;
-			await gate.paused();
-			manager.appendMessage(userTurn("recorded during the rename"));
-			gate.open();
+			// In a correct run, the rename waits for its fallback rewrite, which the gate holds. If the rename settles
+			// first, the row fails at once with the rename's outcome, instead of waiting for a pause that cannot come.
+			const settled = rename.then(early => ({ early }));
+			try {
+				const first = await Promise.race([closed.promise.then(() => gate.paused()).then(() => undefined), settled]);
+				if (first) {
+					throw new Error(
+						`the rename settled (${JSON.stringify(first.early)}) before the gate held its fallback rewrite's size check`,
+					);
+				}
+				manager.appendMessage(userTurn("recorded during the rename"));
+			} finally {
+				// A row that fails here leaves no transaction waiting at the gate.
+				gate.open();
+			}
 			const outcome = await rename;
 			// What the store holds once its own queued writes land, before any later write of the session.
 			await storage.confirmWrites(file);
@@ -1517,29 +1534,22 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 			wrap: client => {
 				const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
 					let confirming = false;
-					let heartbeat = false;
 					return {
 						async unsafe(query, values) {
-							if (
-								query.startsWith("SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout")
-							) {
-								if (blockHeartbeats) {
-									throw Object.assign(new Error("Heartbeat disconnected"), {
-										code: "ERR_POSTGRES_CONNECTION_CLOSED",
-									});
-								}
-								heartbeat = true;
+							const heartbeat = query.includes(" SET heartbeat_at = ");
+							if (heartbeat && blockHeartbeats) {
+								throw Object.assign(new Error("Heartbeat disconnected"), {
+									code: "ERR_POSTGRES_CONNECTION_CLOSED",
+								});
 							}
 							if (delayConfirmation && query.includes("pg_try_advisory_xact_lock(")) confirming = true;
 							const result = await connection.unsafe(query, values);
-							if (query === "COMMIT") {
-								if (confirming && delayConfirmation) {
-									delayConfirmation = false;
-									blockHeartbeats = true;
-									confirmationCommitted.resolve();
-									await deliverConfirmation.promise;
-								}
-								if (heartbeat) heartbeatCommits++;
+							if (heartbeat) heartbeatCommits++;
+							if (query === "COMMIT" && confirming && delayConfirmation) {
+								delayConfirmation = false;
+								blockHeartbeats = true;
+								confirmationCommitted.resolve();
+								await deliverConfirmation.promise;
 							}
 							return result;
 						},
@@ -2063,6 +2073,73 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 				await manager.close().catch(() => undefined);
 			}
 		}, 30_000);
+	}
+
+	// If this regresses, the manager takes the next session's identity while the move that another holder's takeover
+	// started is still being written.
+	for (const leave of ["newSession", "fork"] as const) {
+		it(`${leave} keeps the outgoing session until the sibling that a takeover moves it to is stored whole`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const file = await storeCompactedSession(db);
+			const atOpen = await readWhole(db, file);
+			const parked = Promise.withResolvers<string>();
+			const resumeWrite = Promise.withResolvers<void>();
+			let takenOver = false;
+			const storage = await db.open({
+				lease: STILL,
+				wrap: client =>
+					recordingClient(client, [], {
+						recording: () => false,
+						// The first statement that stores a transcript beside the session's own is the sibling's.
+						before: (sql, values) => {
+							if (!takenOver || !/\bINSERT INTO\b/.test(sql)) return undefined;
+							const target = values.find(
+								(value): value is string =>
+									typeof value === "string" && value.endsWith(".jsonl") && value !== file,
+							);
+							if (!target) return undefined;
+							parked.resolve(target);
+							return resumeWrite.promise;
+						},
+					}),
+			});
+			const { manager, notices } = await resume(storage, file);
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+			takenOver = true;
+			try {
+				const refused = manager.appendMessage(userTurn("refused by the fence"));
+				const sibling = await parked.promise;
+				const leftFile = () => ![file, sibling].includes(manager.getSessionFile() ?? file);
+				const leaving = leave === "newSession" ? manager.newSession() : manager.fork();
+				// Nothing between the drain and the identity change waits on I/O, so without the wait for the sibling
+				// the session has been left by the end of this read.
+				const whileWriting = { stored: (await db.row(sibling)) !== undefined, left: leftFile() };
+				resumeWrite.resolve();
+				await leaving;
+				await manager.flush();
+				expect({
+					whileWriting,
+					notices,
+					sibling: await readWhole(db, sibling),
+					original: (await readWhole(db, file)).ids,
+					left: leftFile(),
+				}).toEqual({
+					whileWriting: { stored: false, left: false },
+					notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
+					sibling: { id: expect.any(String), parentSession: atOpen.id, ids: [...atOpen.ids, kept, refused] },
+					original: [...atOpen.ids, kept],
+					left: true,
+				});
+			} finally {
+				resumeWrite.resolve();
+				await manager.close().catch(() => undefined);
+				releaseNext?.();
+			}
+		}, 60_000);
 	}
 });
 

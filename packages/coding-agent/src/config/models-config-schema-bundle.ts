@@ -18,6 +18,18 @@ import {
 } from "@oh-my-pi/snapcompact";
 import { PROVIDER_ENDPOINT_TYPES } from "./provider-endpoint-type";
 
+/**
+ * `value` with its `baseUrl` trimmed, and without the field when nothing is left: a blank value, as
+ * an unset variable leaves behind, is no address. A trailing space would reach each request as `%20`.
+ */
+function withTrimmedBaseUrl<T extends { baseUrl?: string }>(value: T): T {
+	if (value.baseUrl === undefined) return value;
+	const baseUrl = value.baseUrl.trim();
+	if (baseUrl) return { ...value, baseUrl };
+	const { baseUrl: _blank, ...rest } = value;
+	return rest as T;
+}
+
 /** String vocabulary a catalog axis declares; `T` is the catalog type over that vocabulary. */
 function axisValues<T extends string>(axis: string): readonly T[] {
 	const values = (AXES[axis]?.values ?? []).filter((value): value is T => typeof value === "string");
@@ -311,33 +323,32 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"contextPromotionTarget?": "string",
 		"compactionModel?": "string",
 		"remoteCompaction?": RemoteCompactionSchema,
-	}).narrow((value, ctx) => {
-		// Enforce id non-empty
-		if (typeof value.id === "string" && value.id.length === 0) {
-			return ctx.mustBe("id a non-empty string");
-		}
-		if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
-			return ctx.mustBe("name a non-empty string");
-		}
-		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
-			return ctx.mustBe("baseUrl a non-empty string");
-		}
-		if (
-			value.contextPromotionTarget !== undefined &&
-			typeof value.contextPromotionTarget === "string" &&
-			value.contextPromotionTarget.length === 0
-		) {
-			return ctx.mustBe("contextPromotionTarget a non-empty string");
-		}
-		if (
-			value.compactionModel !== undefined &&
-			typeof value.compactionModel === "string" &&
-			value.compactionModel.length === 0
-		) {
-			return ctx.mustBe("compactionModel a non-empty string");
-		}
-		return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
-	});
+	})
+		.narrow((value, ctx) => {
+			// Enforce id non-empty
+			if (typeof value.id === "string" && value.id.length === 0) {
+				return ctx.mustBe("id a non-empty string");
+			}
+			if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
+				return ctx.mustBe("name a non-empty string");
+			}
+			if (
+				value.contextPromotionTarget !== undefined &&
+				typeof value.contextPromotionTarget === "string" &&
+				value.contextPromotionTarget.length === 0
+			) {
+				return ctx.mustBe("contextPromotionTarget a non-empty string");
+			}
+			if (
+				value.compactionModel !== undefined &&
+				typeof value.compactionModel === "string" &&
+				value.compactionModel.length === 0
+			) {
+				return ctx.mustBe("compactionModel a non-empty string");
+			}
+			return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
+		})
+		.pipe(withTrimmedBaseUrl);
 
 	const ModelOverrideSchema = type({
 		"name?": "string",
@@ -486,15 +497,14 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * comes from the gateway's `GET /v1/pi/models`.
 		 */
 		"transport?": '"pi-native"',
-	}).narrow((value, ctx) => {
-		if (value.baseUrl !== undefined && typeof value.baseUrl === "string" && value.baseUrl.length === 0) {
-			return ctx.mustBe("baseUrl a non-empty string");
-		}
-		if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
-			return ctx.mustBe("apiKey a non-empty string");
-		}
-		return true;
-	});
+	})
+		.narrow((value, ctx) => {
+			if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
+				return ctx.mustBe("apiKey a non-empty string");
+			}
+			return true;
+		})
+		.pipe(withTrimmedBaseUrl);
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },

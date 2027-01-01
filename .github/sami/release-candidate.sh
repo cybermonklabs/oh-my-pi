@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
-# release-candidate.sh find|verify: the checks of sami-build.yml's publish
-# job. That job runs on a push to sami, and publishes the archives and the
-# release notes of the green sami-build run of $CANDIDATE_BRANCH at the same
-# commit. It never builds them again.
+# release-candidate.sh find|exists|verify: the checks of sami-build.yml's
+# candidate and publish jobs, which run on a push to sami. publish publishes
+# the archives and the release notes of the green sami-build run of
+# $CANDIDATE_BRANCH at the same commit, and never builds them again;
+# candidate runs first and tells publish whether that branch has any
+# sami-build run at the commit.
 #
-#   find    Finds that run with one REST call, checks each of the query's
-#           filters again on the answer, and writes the highest such run id
-#           to $GITHUB_OUTPUT as run_id. No such run: it fails.
+#   find    Finds that green run with one REST call, checks each of the
+#           query's filters again on the answer, and writes the highest such
+#           run id to $GITHUB_OUTPUT as run_id. No such run: it fails.
+#   exists  Lists the sami-build runs of a push to $CANDIDATE_BRANCH at the
+#           commit with one REST call, of any status and conclusion, and
+#           checks each of the query's filters again on the answer. With one
+#           or more it writes exists=true to $GITHUB_OUTPUT and names them;
+#           when none of them is green, find then fails. With none it writes
+#           exists=false and the notice "no candidate at <commit>: nothing to
+#           publish": a push to sami that no candidate run built is no
+#           release, and publish does not run.
 #   verify  Checks run $RUN_ID's artifacts, downloaded under
 #           $RUNNER_TEMP/candidate. For each target of $RELEASE_TARGETS,
 #           mise-<target>/ holds exactly one omp-<tag>-<target>.tar.gz and its
@@ -27,8 +37,8 @@
 #           sami-build.yml's publish comment for automatic publication limits
 #           and the manual procedure. It reads the tags of the checkout it
 #           runs in.
-# Each failure writes ::error lines and a step summary and exits 1, so the
-# job publishes nothing.
+# Each failure writes ::error lines and a step summary and exits 1, so
+# nothing is published.
 set -euo pipefail
 
 workflow=.github/workflows/sami-build.yml
@@ -56,26 +66,65 @@ need() { # <variable>...: each one must be set and not empty
 	done
 }
 
+# list_runs <what> [<filter>]: sets runs to the answer of one REST call for
+# the sami-build runs of a push to $CANDIDATE_BRANCH at $GITHUB_SHA, with
+# <filter> (status=success) added to the query, or of any status without
+# one. <what> names those runs in a failure.
+list_runs() {
+	local what="$1" filter="${2:-}"
+	runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/sami-build.yml/runs?branch=$CANDIDATE_BRANCH&event=push&head_sha=$GITHUB_SHA${filter:+&$filter}&per_page=100")" ||
+		fail "the query for $what of $CANDIDATE_BRANCH at $GITHUB_SHA failed; nothing is published"
+	# One page holds every run of one commit; if it did not, a run could be
+	# on a page this call did not read.
+	jq -e '(.workflow_runs | length) == .total_count' <<<"$runs" >/dev/null ||
+		fail "UNKNOWN: the query for $what of $CANDIDATE_BRANCH at $GITHUB_SHA returned $(jq '.workflow_runs | length' <<<"$runs") of $(jq .total_count <<<"$runs") runs; nothing is published"
+}
+
+# pushed: the runs of the answer whose head_sha, event, head_branch and path
+# are the query's, as one JSON array. The query's filters are not trusted:
+# each one is checked again here.
+pushed() {
+	jq -c --arg sha "$GITHUB_SHA" --arg branch "$CANDIDATE_BRANCH" --arg path "$workflow" '
+		[.workflow_runs[]
+		 | select(.head_sha == $sha and .event == "push" and .head_branch == $branch
+		          and .path == $path)]' <<<"$runs"
+}
+
 find_run() {
 	need GITHUB_REPOSITORY GITHUB_SHA CANDIDATE_BRANCH GITHUB_OUTPUT
 	local runs id url
-	runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/sami-build.yml/runs?branch=$CANDIDATE_BRANCH&event=push&head_sha=$GITHUB_SHA&status=success&per_page=100")" ||
-		fail "the query for green sami-build runs of $CANDIDATE_BRANCH at $GITHUB_SHA failed; nothing is published"
-	# One page holds every run of one commit; if it did not, the newest
-	# could be on a page this call did not read.
-	jq -e '(.workflow_runs | length) == .total_count' <<<"$runs" >/dev/null ||
-		fail "UNKNOWN: the query for sami-build runs of $CANDIDATE_BRANCH at $GITHUB_SHA returned $(jq '.workflow_runs | length' <<<"$runs") of $(jq .total_count <<<"$runs") runs; nothing is published"
-	# The query's filters are not trusted: each one is checked again here.
-	id="$(jq -r --arg sha "$GITHUB_SHA" --arg branch "$CANDIDATE_BRANCH" --arg path "$workflow" '
-		[.workflow_runs[]
-		 | select(.head_sha == $sha and .event == "push" and .head_branch == $branch
-		          and .conclusion == "success" and .path == $path)
-		 | .id] | max // empty' <<<"$runs")"
+	list_runs "green sami-build runs" "status=success"
+	id="$(pushed | jq -r 'map(select(.conclusion == "success") | .id) | max // empty')"
 	[ -n "$id" ] || fail "no green sami-build run of $CANDIDATE_BRANCH at $GITHUB_SHA; nothing is published"
 	url="$(jq -r --argjson id "$id" '.workflow_runs[] | select(.id == $id) | .html_url' <<<"$runs")"
 	echo "run_id=$id" >>"$GITHUB_OUTPUT"
 	echo "The candidate run: $url ($CANDIDATE_BRANCH at $GITHUB_SHA)"
 	printf 'Candidate run: [%s](%s), %s at %s\n\n' "$id" "$url" "$CANDIDATE_BRANCH" "$GITHUB_SHA" >>"$summary"
+}
+
+# any_run: exists, above. A run of any status counts: a commit whose only
+# candidate runs are red, cancelled, queued or running must fail publish,
+# not end the run green.
+any_run() {
+	need GITHUB_REPOSITORY GITHUB_SHA CANDIDATE_BRANCH GITHUB_OUTPUT
+	local runs found n
+	list_runs "sami-build runs"
+	found="$(pushed)"
+	n="$(jq length <<<"$found")"
+	if [ "$n" = 0 ]; then
+		echo "exists=false" >>"$GITHUB_OUTPUT"
+		echo "::notice::no candidate at $GITHUB_SHA: nothing to publish"
+		printf 'No candidate at %s: no sami-build run of a push to %s at this commit, so nothing is published.\n\n' "$GITHUB_SHA" "$CANDIDATE_BRANCH" >>"$summary"
+		return 0
+	fi
+	echo "exists=true" >>"$GITHUB_OUTPUT"
+	echo "sami-build runs of a push to $CANDIDATE_BRANCH at $GITHUB_SHA: $n; publish takes only a green one"
+	jq -r '.[] | "  \(.html_url): \(.status), \(.conclusion // "no conclusion yet")"' <<<"$found"
+	{
+		printf 'sami-build runs of a push to %s at %s; publish takes only a green one:\n\n' "$CANDIDATE_BRANCH" "$GITHUB_SHA"
+		jq -r '.[] | "- [\(.id)](\(.html_url)): \(.status), \(.conclusion // "no conclusion yet")"' <<<"$found"
+		echo
+	} >>"$summary"
 }
 
 # attested <file>: true when gh attestation verify accepts the file as built
@@ -286,9 +335,10 @@ verify() {
 
 case "${1:-}" in
 find) find_run ;;
+exists) any_run ;;
 verify) verify ;;
 *)
-	echo "usage: $0 find|verify" >&2
+	echo "usage: $0 find|exists|verify" >&2
 	exit 2
 	;;
 esac

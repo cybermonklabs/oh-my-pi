@@ -40,7 +40,8 @@ interface StoredDispatcher {
 	skipIdleFlush?: boolean;
 }
 
-interface StoredEntry {
+/** A queued entry with its receipt, as {@link YieldQueue.takeEntries} hands it back. */
+export interface StoredEntry {
 	value: unknown;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
@@ -62,6 +63,17 @@ interface Settlement {
  */
 export interface IdleDelivery extends Settlement {
 	readonly messages: AgentMessage[];
+}
+
+/** Entries {@link YieldQueue.hold} took out of the queue unbuilt, each with its receipt; `take` settles them once. */
+export interface HeldDelivery<P> {
+	/** The held values, in queue order. */
+	readonly values: readonly P[];
+	/**
+	 * Build them as {@link YieldQueue.take} builds a kind's entries, with `isStale` as the staleness filter: the
+	 * survivors' receipts ride the message, which the caller must commit or discard. Null when none survives.
+	 */
+	take(isStale: (entry: P) => boolean): AgentMessage | null;
 }
 
 export class YieldQueue {
@@ -158,6 +170,14 @@ export class YieldQueue {
 		});
 	}
 
+	/** Non-consuming check for an entry that {@link takeIdle} would deliver, so that waits for a turn of its own. */
+	hasIdleDeliverable(): boolean {
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (!dispatcher.skipIdleFlush && this.hasDeliverable(kind)) return true;
+		}
+		return false;
+	}
+
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
 		for (const [kind, dispatcher] of this.#dispatchers) {
@@ -249,6 +269,45 @@ export class YieldQueue {
 		return thunks;
 	}
 
+	/**
+	 * Drain one kind now and hand back the batched message its entries build, or null when the kind has nothing
+	 * deliverable: the dispatcher's staleness filter runs as it does in a flush, and the surviving entries' receipts
+	 * ride the message, so the caller must commit or discard it or they never settle. For a host that is about to drop
+	 * the queue and still has somewhere to put what is in it.
+	 */
+	take(kind: string): AgentMessage | null {
+		const dispatcher = this.#dispatchers.get(kind);
+		if (!dispatcher) return null;
+		const entries = this.#drain(kind);
+		if (entries.length === 0) return null;
+		const built = this.#build(kind, dispatcher, entries);
+		if (!built) return null;
+		this.#attachEntrySettlement(built);
+		return built.message;
+	}
+
+	/**
+	 * Remove the entries of `kind` whose value `pick` selects and hand them back, receipts and all, for {@link restore}.
+	 * One that its dispatcher calls stale is rejected instead, as {@link take} drops it: a `wait` has returned it, say.
+	 */
+	takeEntries(kind: string, pick: (value: unknown) => boolean): StoredEntry[] {
+		const entries = this.#entries.get(kind) ?? [];
+		const taken = entries.filter(entry => pick(entry.value));
+		this.#entries.set(
+			kind,
+			entries.filter(entry => !taken.includes(entry)),
+		);
+		return this.#withoutStale(kind, this.#dispatchers.get(kind), taken);
+	}
+
+	/** Queue again entries {@link takeEntries} took, each value as `update` rewrites it, with their receipts. */
+	restore(kind: string, entries: readonly StoredEntry[], update: (value: unknown) => unknown): void {
+		for (const entry of entries) {
+			if (this.#enqueue(kind, { ...entry, value: update(entry.value) })) continue;
+			entry.reject?.(new Error(`Yield queue entry ignored for unregistered kind: ${kind}`));
+		}
+	}
+
 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving
 	 *  any pending idle-flush for other kinds intact); otherwise drop everything. */
 	clear(kind?: string): void {
@@ -266,6 +325,31 @@ export class YieldQueue {
 	/** Clear a scheduled-flush latch when its host task is cancelled before running. */
 	cancelIdleFlushScheduling(): void {
 		this.#idleFlushPending = false;
+	}
+
+	/**
+	 * Remove every entry of `kind`, the ones its dispatcher says are not ready yet included, and hand them back unbuilt
+	 * with their receipts, so a {@link clear} leaves them alone. For a host that drops the queue but must ask elsewhere
+	 * before it builds them. Undefined when `kind` has no entry.
+	 */
+	hold<P>(kind: string): HeldDelivery<P> | undefined {
+		const dispatcher = this.#dispatchers.get(kind);
+		const entries = this.#entries.get(kind);
+		if (!dispatcher || !entries || entries.length === 0) return undefined;
+		this.#entries.delete(kind);
+		let pending: StoredEntry[] | undefined = entries;
+		return {
+			values: entries.map(entry => entry.value as P),
+			take: isStale => {
+				const held = pending ?? [];
+				pending = undefined;
+				if (held.length === 0) return null;
+				const built = this.#build(kind, { ...dispatcher, isStale: entry => isStale(entry as P) }, held);
+				if (!built) return null;
+				this.#attachEntrySettlement(built);
+				return built.message;
+			},
+		};
 	}
 
 	#scheduleIdleFlush(): void {
@@ -306,26 +390,31 @@ export class YieldQueue {
 		}
 	}
 
-	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {
+	/** `entries` without those the dispatcher of `kind` calls stale, each of which is rejected. */
+	#withoutStale(kind: string, dispatcher: StoredDispatcher | undefined, entries: StoredEntry[]): StoredEntry[] {
+		if (!dispatcher?.isStale) return entries;
 		const survivors: StoredEntry[] = [];
 		for (const entry of entries) {
-			if (dispatcher.isStale) {
-				let stale: boolean;
-				try {
-					stale = dispatcher.isStale(entry.value);
-				} catch (error) {
-					const staleError = toError(error);
-					entry.reject?.(staleError);
-					logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
-					continue;
-				}
-				if (stale) {
-					entry.reject?.(new Error(yieldQueueStaleMessage(kind)));
-					continue;
-				}
+			let stale: boolean;
+			try {
+				stale = dispatcher.isStale(entry.value);
+			} catch (error) {
+				const staleError = toError(error);
+				entry.reject?.(staleError);
+				logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
+				continue;
+			}
+			if (stale) {
+				entry.reject?.(new Error(yieldQueueStaleMessage(kind)));
+				continue;
 			}
 			survivors.push(entry);
 		}
+		return survivors;
+	}
+
+	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {
+		const survivors = this.#withoutStale(kind, dispatcher, entries);
 		if (survivors.length === 0) return null;
 		try {
 			const message = dispatcher.build(survivors.map(entry => entry.value));

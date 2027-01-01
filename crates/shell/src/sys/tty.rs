@@ -2,7 +2,7 @@
 //!
 //! - [`NativeTerminal`]: the process host's [`Terminal`] over the real
 //!   terminals of this process (Unix), or over its console (Windows,
-//!   [`crate::sys::console`]).
+//!   `crate::sys::console`).
 //! - [`TermiosGuard`]: saves a terminal's modes and puts them back when dropped
 //!   (optionally switching it to raw mode first).
 //! - Free functions over raw descriptors (`attrs`, `set_attrs`, `window_size`,
@@ -360,18 +360,26 @@ mod unix {
 	/// Make `pgid` the foreground process group of terminal `fd`
 	/// (`tcsetpgrp`) with `SIGTTOU` blocked on this thread, so a caller in
 	/// a background group is not stopped by it.
+	///
+	/// The mask goes back through `crate::sys::try_restore_mask`, which
+	/// keeps a block of glibc's signals 32 and 33. A refused block fails it
+	/// before the handover; a refused restore is its error even after a
+	/// handover that took (the thread then keeps `SIGTTOU` blocked).
 	pub fn set_foreground(fd: RawFd, pgid: i32) -> io::Result<()> {
-		// SAFETY: the sets are initialized by sigemptyset before use; the
-		// mask is restored before returning.
+		// SAFETY: the sets are initialized by sigemptyset or the kernel before
+		// use; the mask is restored before returning.
 		unsafe {
 			let mut block = MaybeUninit::<libc::sigset_t>::zeroed();
 			libc::sigemptyset(block.as_mut_ptr());
 			libc::sigaddset(block.as_mut_ptr(), libc::SIGTTOU);
 			let mut old = MaybeUninit::<libc::sigset_t>::zeroed();
-			libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
+			let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), old.as_mut_ptr());
+			if blocked != 0 {
+				return Err(io::Error::from_raw_os_error(blocked));
+			}
 			let rc = libc::tcsetpgrp(fd, pgid);
 			let err = io::Error::last_os_error();
-			libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
+			crate::sys::try_restore_mask(old.assume_init_ref())?;
 			if rc == -1 { Err(err) } else { Ok(()) }
 		}
 	}
@@ -674,7 +682,7 @@ mod unix {
 				let raw = attrs(s.as_raw_fd()).unwrap();
 				assert!(!raw.get(TermFlag::Icanon) && !raw.get(TermFlag::Echo));
 				assert!(guard.same_device(s.as_raw_fd()));
-				let mut t = raw.clone();
+				let mut t = raw;
 				t.set(TermFlag::Isig, true);
 				t.set_char(CtlChar::Intr, Some(7));
 				set_attrs(s.as_raw_fd(), &t, SetWhen::Now).unwrap();

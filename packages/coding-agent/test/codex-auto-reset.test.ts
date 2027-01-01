@@ -18,11 +18,12 @@ import {
 	isTerminalRedeemOutcome,
 	overlayLiveResetCredits,
 	planCodexResetRedemptions,
+	resetPlanSettings,
 	resetWindowMode,
 	SALVAGE_MIN_USED_FRACTION,
 	salvageAttemptKey,
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
-import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgCodexResets, resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 // Epoch ms divisible by 60_000 so minute-boundary reset/expiry times let the
 // debounce-jitter cases reason about bucket crossings precisely.
@@ -617,5 +618,14 @@ describe("codexResets policy plumbing", () => {
 		const settings = Settings.isolated({ "codexResets.autoRedeem": true, claudeResets: { autoRedeem: false } });
 		expect(resetWindowModes("openai-codex", settings)).toEqual({ "5h": "yes", weekly: "yes" });
 		expect(resetWindowModes("anthropic", settings)).toEqual({ "5h": "no", weekly: "no", fable: "unset" });
+	});
+
+	it("spends a reset in its last 5 minutes without asking after a legacy autoRedeem yes, at the default settings", () => {
+		const settings = Settings.isolated({ codexResets: { autoRedeem: "yes" } });
+		const modes = resetWindowModes("openai-codex", settings);
+		// The planner input AgentSession builds from its settings.
+		const planned = plan([imminent()], sweep({ settings: resetPlanSettings(modes, cfgCodexResets.get(settings)) }));
+		expect(planned.actions).toMatchObject([{ reason: "expiring-credit", attemptKey: IMMINENT_KEY }]);
+		expect(resetWindowMode(modes, planned.actions[0]?.window)).toBe("yes");
 	});
 });

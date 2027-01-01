@@ -7,6 +7,8 @@ import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
 import { mcpCommandTools, resolveMCPCommand } from "../tools/mcp-commands";
+import { withProgrammaticToolCall } from "../tools/output-meta";
+import { formatOutputNotice, readOutputMeta } from "../tools/output-meta-format";
 import { specialToolCommands } from "../tools/resolve";
 import {
 	dispatchToolCommand,
@@ -150,7 +152,13 @@ function appendLine(output: string, text: string): string {
 	return output + text + (text.endsWith("\n") ? "" : "\n");
 }
 
-/** Shell view of a tool result: text to stdout (stderr with exit 1 on error), images as terminal graphics on stdout. */
+/**
+ * Shell view of a tool result: text to stdout (stderr with exit 1 on error), images as terminal graphics on stdout.
+ * A dispatch runs `programmatic`, so its text carries no notice for what `details.meta` records (a cut output, a hit
+ * limit, diagnostics), and the shell never sees details: that notice goes to stderr, out of the way of a pipe that
+ * parses stdout, so a cut output never passes for the whole one. Only the metadata parts of the shape omp gives them
+ * are formatted: an extension's own fields under `meta` change nothing.
+ */
 async function renderToolResult(result: AgentToolResult<unknown>): Promise<ShellCommandResult> {
 	let text = "";
 	let images = "";
@@ -162,8 +170,10 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 		else if (block.type === "audio") text = appendLine(text, `[audio: ${block.mimeType}]`);
 		else if (block.type === "video") text = appendLine(text, `[video: ${block.videoId}]`);
 	}
-	if (result.isError) return { stdout: images, stderr: text, exitCode: 1 };
-	return { stdout: text + images, stderr: "", exitCode: 0 };
+	const meta = isRecord(result.details) ? readOutputMeta(result.details.meta) : undefined;
+	const notice = meta ? formatOutputNotice(meta).trimStart() : "";
+	if (result.isError) return { stdout: images, stderr: appendLine(text, notice), exitCode: 1 };
+	return { stdout: text + images, stderr: appendLine("", notice), exitCode: 0 };
 }
 
 /** Why a background job's tool command cannot ask for approval: the call that started it returned. */
@@ -201,7 +211,8 @@ export function backgroundJobToolContext(
  * Every dispatch runs `programmatic`: its stdout feeds pipes and redirects, so it
  * carries the tool's whole result; the caller's own output sink (bash, eval `sh()`)
  * caps what reaches the display. Without a caller `context` (an SDK or extension
- * running the tool directly) dispatches run in the session's.
+ * running the tool directly) dispatches run in the session's, and the call id
+ * alone carries the mode.
  */
 export function createToolCommandHandler(options: {
 	session: ToolSession;
@@ -247,18 +258,21 @@ export function createToolCommandHandler(options: {
 						exitCode: 2,
 					};
 				}
-				const outcome = await dispatchToolCommand(
-					dispatchState,
-					tool.name,
-					args,
-					invocationId,
-					signal,
-					onProgress
-						? partial => {
-								if (partial.details) onProgress(partial.details, index);
-							}
-						: undefined,
-					context,
+				// The mode rides on the call id too: a context-free dispatch has no context to mark.
+				const outcome = await withProgrammaticToolCall(invocationId, () =>
+					dispatchToolCommand(
+						dispatchState,
+						tool.name,
+						args,
+						invocationId,
+						signal,
+						onProgress
+							? partial => {
+									if (partial.details) onProgress(partial.details, index);
+								}
+							: undefined,
+						context,
+					),
 				);
 				dispatch = outcome.dispatch;
 				throwIfAborted(signal);

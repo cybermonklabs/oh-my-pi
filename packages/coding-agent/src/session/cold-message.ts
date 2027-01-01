@@ -1,4 +1,5 @@
-import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import { isProxy } from "node:util/types";
+import type { AssistantMessage, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { isEvalActivity } from "../eval/state";
 import type { SemanticCheckpointToolName } from "./checkpoint-entries";
 import type { ModeChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
@@ -16,6 +17,59 @@ export const COLD_OWNER = Symbol("omp.coldOwner");
 /** The hidden slot of a cold entry's message. */
 export interface ColdMessageSlots {
 	[COLD_OWNER]?: object;
+}
+
+/**
+ * On a cold message whose entry went cold while it kept the record of a message a direct write took out of its
+ * `message` field: the record this message reads (`cold-entries.ts`).
+ */
+export const COLD_OWN_RECORD = Symbol("omp.coldOwnRecord");
+/**
+ * On such an entry while cold: the record its message went cold over, the one that message keeps
+ * ({@link COLD_OWN_RECORD}).
+ */
+export const COLD_SHELL_RECORD = Symbol("omp.coldShellRecord");
+
+/** Proxies a cold entry's `message` field held as it went cold: {@link ownedColdMessage} inspects no other. */
+const coldMessageProxies = new WeakSet<object>();
+
+/** Note `message`, made the cold message of an entry going cold, where it is a proxy. */
+export function admitColdMessageProxy(message: object): void {
+	if (isProxy(message)) coldMessageProxies.add(message);
+}
+
+/** Forget `message` as a cold message proxy, once it is whole. */
+export function releaseColdMessageProxy(message: object): void {
+	coldMessageProxies.delete(message);
+}
+
+/**
+ * A cold message of `entry` in its `message` field: the data value of that field where it is a message the entry went
+ * cold over, owned by it ({@link COLD_OWNER}), the last one or one a write put back after the entry went cold over
+ * another. Undefined where the field is an accessor or missing or holds another object, as one a direct write put
+ * there. Read from descriptors alone, so no getter runs, and no trap of a proxy no conversion took.
+ */
+export function ownedColdMessage(entry: object): object | undefined {
+	const field = Object.getOwnPropertyDescriptor(entry, "message");
+	const message: unknown = field && "value" in field ? field.value : undefined;
+	if (typeof message !== "object" || message === null) return undefined;
+	if (isProxy(message) && !coldMessageProxies.has(message)) return undefined;
+	const owner = Object.getOwnPropertyDescriptor(message, COLD_OWNER);
+	return owner && "value" in owner && owner.value === entry ? message : undefined;
+}
+
+/**
+ * The cold message of cold `entry` its record holds: its {@link ownedColdMessage} where that is the message the entry
+ * went cold over last, keeping the record the entry names for it ({@link COLD_SHELL_RECORD}; neither keeps one but
+ * after a direct write). Undefined for a message the entry went cold over before and a write put back, which reads its
+ * own record.
+ */
+export function currentColdMessage(entry: object): object | undefined {
+	const message = ownedColdMessage(entry);
+	if (!message) return undefined;
+	const kept = Object.getOwnPropertyDescriptor(message, COLD_OWN_RECORD);
+	const named = Object.getOwnPropertyDescriptor(entry, COLD_SHELL_RECORD);
+	return kept?.value === named?.value ? message : undefined;
 }
 
 /** Whether `message` is a cold entry's message, whose bodies are read back from the store on access. */
@@ -42,6 +96,25 @@ function markSlots(entry: object): ColdEntryMarkSlots {
 	const again = (entry as ColdMarksAgainSlots)[COLD_MARKS_AGAIN];
 	if (again) again(entry);
 	return entry;
+}
+
+/**
+ * Whether the marks of `entry` answer for the message it holds: unless its `message` is a data field holding another
+ * object than the cold message its record holds ({@link currentColdMessage}). A direct write to that field makes
+ * nothing whole and tells no reader (`cold-entries.ts`), so the marks of the message it replaced stay on the entry;
+ * they answer for nothing then, and each reader reads the message the field holds. A field the store holds goes
+ * through an accessor, whose write makes the entry whole.
+ */
+function marksAnswerForMessage(entry: object): boolean {
+	const field = Object.getOwnPropertyDescriptor(entry, "message");
+	if (field === undefined || !("value" in field)) return true;
+	return currentColdMessage(entry) !== undefined;
+}
+
+/** The mark `key` of `entry` ({@link markSlots}) while its marks answer for its message ({@link marksAnswerForMessage}). */
+function messageMark<Key extends keyof ColdEntryMarkSlots>(entry: object, key: Key): ColdEntryMarkSlots[Key] {
+	const mark = markSlots(entry)[key];
+	return mark === undefined || marksAnswerForMessage(entry) ? mark : undefined;
 }
 
 /**
@@ -113,7 +186,7 @@ export interface ColdOpensUserTurnSlots {
  * record is read; undefined for an entry holding no custom message.
  */
 export function customMessageOpensUserTurn(entry: SessionEntry): boolean | undefined {
-	const marked = markSlots(entry)[COLD_OPENS_USER_TURN];
+	const marked = messageMark(entry, COLD_OPENS_USER_TURN);
 	if (marked !== undefined) return marked;
 	let message: Pick<CustomMessage, "customType" | "attribution">;
 	if (entry.type === "custom_message") message = entry;
@@ -217,11 +290,12 @@ export type ColdToolCall = Readonly<Pick<ToolCall, "type" | "id" | "name">>;
 export interface ColdAssistantEntrySlots {
 	[COLD_EVAL_CALL]?: boolean;
 	[COLD_TOOL_CALLS]?: string;
+	[COLD_CACHE_TOKENS]?: number;
 }
 
 /** {@link COLD_EVAL_CALL} of `entry`; undefined unless it is a cold `message` entry of an assistant turn. */
 export function coldEvalCallMark(entry: object): boolean | undefined {
-	return markSlots(entry)[COLD_EVAL_CALL];
+	return messageMark(entry, COLD_EVAL_CALL);
 }
 
 /**
@@ -246,7 +320,7 @@ export function packColdToolCalls(calls: readonly (ColdToolCall | null)[]): stri
  * null; undefined unless it is a cold `message` entry of an assistant turn that has it.
  */
 export function coldToolCallsMark(entry: object): readonly (ColdToolCall | null)[] | undefined {
-	const mark = markSlots(entry)[COLD_TOOL_CALLS];
+	const mark = messageMark(entry, COLD_TOOL_CALLS);
 	if (mark === undefined) return undefined;
 	const calls: (ColdToolCall | null)[] = [];
 	for (let left = mark.charCodeAt(0); left > 0; left--) calls.push(null);
@@ -286,6 +360,52 @@ export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
 }
 
 /**
+ * The mark a cold `message` entry of an assistant turn carries: the turn's `usage.cacheRead` and `usage.cacheWrite`,
+ * packed in one number ({@link packColdCacheTokens}), decided as the entry went cold while both are integers from 0
+ * below {@link COLD_CACHE_TOKENS_BOUND}. The turn's `usage` and its `cost` lie in the store, and the prompt-cache scan
+ * of a new branch view (`scanBranchPromptCache` in `agent-session.ts`) reads those two counters of every reply on the
+ * branch. The mark answers for them from memory, and a number holds no heap cell of its own.
+ */
+export const COLD_CACHE_TOKENS = Symbol("omp.coldCacheTokens");
+
+/** Each counter {@link COLD_CACHE_TOKENS} packs is below this bound, so the two fit one safe integer. */
+export const COLD_CACHE_TOKENS_BOUND = 2 ** 26;
+
+/**
+ * {@link COLD_CACHE_TOKENS} of `cacheRead` and `cacheWrite`: `cacheRead` times {@link COLD_CACHE_TOKENS_BOUND} plus
+ * `cacheWrite`. Undefined when either is not an integer from 0 below the bound (-0 too, which the number cannot
+ * give back): the turn then has no mark, and its readers read `usage` from the store.
+ */
+export function packColdCacheTokens(cacheRead: unknown, cacheWrite: unknown): number | undefined {
+	if (typeof cacheRead !== "number" || typeof cacheWrite !== "number") return undefined;
+	for (const count of [cacheRead, cacheWrite]) {
+		if (!Number.isInteger(count) || count < 0 || count >= COLD_CACHE_TOKENS_BOUND || Object.is(count, -0)) {
+			return undefined;
+		}
+	}
+	return cacheRead * COLD_CACHE_TOKENS_BOUND + cacheWrite;
+}
+
+/** The prompt-cache counters of a turn without usage: none. */
+const NO_CACHE_TOKENS: Readonly<Pick<Usage, "cacheRead" | "cacheWrite">> = Object.freeze({
+	cacheRead: 0,
+	cacheWrite: 0,
+});
+
+/**
+ * The prompt-cache counters (`cacheRead`, `cacheWrite`) of the assistant turn `entry` holds: for a cold turn from its
+ * mark ({@link COLD_CACHE_TOKENS}), so no record is read, else its `usage` itself; none for any other message.
+ */
+export function assistantCacheTokens(entry: SessionMessageEntry): Readonly<Pick<Usage, "cacheRead" | "cacheWrite">> {
+	const mark = messageMark(entry, COLD_CACHE_TOKENS);
+	if (mark !== undefined) {
+		const cacheWrite = mark % COLD_CACHE_TOKENS_BOUND;
+		return { cacheRead: (mark - cacheWrite) / COLD_CACHE_TOKENS_BOUND, cacheWrite };
+	}
+	return entry.message.role === "assistant" ? entry.message.usage : NO_CACHE_TOKENS;
+}
+
+/**
  * The mark a cold `message` entry of a command transport's tool result
  * (`TOOL_COMMAND_TRANSPORT_TOOLS` in `tools/tool-commands.ts`, such as `bash`)
  * carries: the checkpoint-domain tool its `details` report as the last
@@ -306,7 +426,7 @@ export interface ColdToolResultSlots {
 
 /** {@link COLD_CHECKPOINT_TOOL} of `entry`; undefined unless it is a cold `message` entry of a tool result. */
 export function coldCheckpointToolMark(entry: object): SemanticCheckpointToolName | null | undefined {
-	return markSlots(entry)[COLD_CHECKPOINT_TOOL];
+	return messageMark(entry, COLD_CHECKPOINT_TOOL);
 }
 
 /**
@@ -412,8 +532,10 @@ export type ColdEntryMarkSlots = ColdCustomMessageSlots &
  * over its entries (`session-entry-indexes.ts`): a change naming the entry, or a change naming none, drops it
  * (`cold-mark-changes.ts`), and the first read of a mark after it records them again from the entry's fields
  * ({@link COLD_MARKS_AGAIN}); a new entry list changes no entry's content and keeps them. A write the session is not
- * told of leaves the marks as they were, which is outside what a mark answers for. A copy of the entry takes each mark
- * it has, and an entry made whole again drops them all ({@link dropColdMarks}).
+ * told of leaves the marks as they were, which is outside what a mark answers for, but for a write to a message
+ * entry's `message` field: the marks of the message answer only while the field holds the entry's own cold message
+ * ({@link marksAnswerForMessage}). A copy of the entry takes each mark it has, and an entry made whole again drops
+ * them all ({@link dropColdMarks}).
  */
 export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_ROLLOVER_REQUEST,
@@ -422,6 +544,7 @@ export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_APPROVED_PLAN_FILE,
 	COLD_EVAL_CALL,
 	COLD_TOOL_CALLS,
+	COLD_CACHE_TOKENS,
 	COLD_CHECKPOINT_TOOL,
 	COLD_TOOL_START,
 	COLD_TOOL_START_NAME,

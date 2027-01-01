@@ -14,7 +14,7 @@ use super::{
 	Cx, Kernel,
 	builtins::history::io::{ErrKind, HistErr, HistOp},
 	glob::Walk,
-	proc::{Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
+	proc::{InputCounts, Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
 };
 use crate::bash::{
 	diag,
@@ -35,10 +35,120 @@ const READS_PER_TURN: u32 = 16 * 1024;
 const DOCUMENT_PIPE_MAX: usize = 64 * 1024;
 
 /// Give the turn back with `key`: the engine waker fires first, so the op
-/// is runnable again at once (`Shell::runnable`).
-fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
+/// is runnable again at once (`Shell::runnable`). `sc` is marked
+/// ([`ScratchIo::gave_turn`](super::proc::ScratchIo::gave_turn)): input is
+/// still coming, so a builtin's op goes on with this probe before it runs
+/// the builtin again, which would replay every answer the builtin has. The
+/// probe keeps what it `counted` in its input
+/// ([`ScratchIo::counts`](super::proc::ScratchIo::counts)), so it goes on
+/// without counting it again.
+fn yield_turn<T>(tcx: &Context<'_>, sc: &mut Scratch, counted: InputCounts, key: T) -> T {
+	let io = sc.io();
+	io.gave_turn = true;
+	io.counts = Some(counted);
+	#[cfg(test)]
+	tally::TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	tcx.waker().wake_by_ref();
 	key
+}
+
+/// Test only: what the input probe ([`Probe::Input`]) does, for tests that
+/// check it does not do a part of its work again. Each test reads them in
+/// a process of its own.
+#[cfg(test)]
+pub(crate) mod tally {
+	use std::sync::atomic::AtomicUsize;
+
+	/// The times a probe gave the turn back ([`super::yield_turn`]).
+	pub static TURNS: AtomicUsize = AtomicUsize::new(0);
+	/// The times an input probe waited for its input.
+	pub static WAITS: AtomicUsize = AtomicUsize::new(0);
+	/// The bytes [`super::Scan::recount`] has looked at.
+	pub static COUNTED: AtomicUsize = AtomicUsize::new(0);
+	/// The answers `select` took from its scratch again.
+	pub static REPLAYS: AtomicUsize = AtomicUsize::new(0);
+	/// The times a builtin gave the turn back after so many input parts.
+	pub static PART_TURNS: AtomicUsize = AtomicUsize::new(0);
+	/// The answers of input probes.
+	pub static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+}
+
+/// How an input probe ([`Probe::Input`]) takes in the bytes it reads.
+#[derive(Clone, Copy)]
+struct Scan {
+	delim:       Option<u8>,
+	lines:       usize,
+	squeeze_nul: bool,
+	escapes:     Option<u8>,
+}
+
+impl Scan {
+	/// The counts of `input` for a probe that starts, or that a restored op
+	/// starts over. A probe that goes on after a turn or a wait has its
+	/// counts ([`ScratchIo::counts`](super::proc::ScratchIo::counts)):
+	/// counting the input again on each of the turns of one long line made
+	/// its read quadratic in the length of the line. What [`Self::take`]
+	/// keeps it takes again unchanged.
+	fn recount(self, input: &mut Vec<u8>) -> InputCounts {
+		let mut counts = InputCounts::default();
+		if self.delim.is_none() && !self.squeeze_nul && self.escapes.is_none() {
+			return counts;
+		}
+		#[cfg(test)]
+		tally::COUNTED.fetch_add(input.len(), std::sync::atomic::Ordering::Relaxed);
+		self.take(input, 0, &mut counts);
+		counts
+	}
+
+	/// Take in `input[start..]`, read just now, after the input `counts`
+	/// describes: count the delimiters and the bytes that are no
+	/// characters, keep a run of NULs as one (`squeeze_nul`), and drop a
+	/// vanishing `\` pair right after another (`escapes`). It stops after
+	/// the `lines`-th delimiter and drops what follows; it answers how many
+	/// of the bytes read it took in.
+	fn take(self, input: &mut Vec<u8>, start: usize, counts: &mut InputCounts) -> usize {
+		let (end, mut w, mut r) = (input.len(), start, start);
+		while r < end {
+			let c = input[r];
+			r += 1;
+			if counts.escaped {
+				counts.escaped = false;
+				let pair = Some(c) == self.escapes;
+				if pair && counts.after_pair {
+					// The `\` kept last goes with this byte.
+					w -= 1;
+					counts.uncounted -= 1;
+					continue;
+				}
+				counts.after_pair = pair;
+				// An escaped newline or NUL vanishes (bash `read`).
+				counts.uncounted += usize::from(pair || c == 0);
+			} else if self.escapes.is_some() && c == b'\\' {
+				counts.escaped = true;
+				counts.uncounted += 1;
+			} else if Some(c) == self.delim {
+				counts.after_pair = false;
+				counts.delims += 1;
+				if counts.delims >= self.lines {
+					input[w] = c;
+					w += 1;
+					break;
+				}
+			} else {
+				counts.after_pair = false;
+				if c == 0 && self.squeeze_nul {
+					if w > 0 && input[w - 1] == 0 {
+						continue;
+					}
+					counts.uncounted += 1;
+				}
+			}
+			input[w] = c;
+			w += 1;
+		}
+		input.truncate(w);
+		r - start
+	}
 }
 
 /// The error of a read past `limit` bytes
@@ -46,12 +156,24 @@ fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
 /// the bytes kept so far are freed.
 fn input_too_large(input: &mut Vec<u8>, limit: usize) -> BString {
 	drop(std::mem::take(input));
+	limit_message(limit)
+}
+
+/// The text of [`input_too_large`] for `limit`.
+fn limit_message(limit: usize) -> BString {
 	let size = if limit.is_multiple_of(1 << 20) {
 		format!("{} MiB", limit >> 20)
 	} else {
 		format!("{limit} bytes")
 	};
 	BString::from(format!("input exceeds {size}, the most a read keeps"))
+}
+
+/// Whether `msg`, a failed read's answer (`ProbeResult::Bytes(Err)`), is the
+/// engine's bound on one read ([`input_too_large`]) rather than the
+/// `strerror` text of a read the system failed.
+pub fn over_input_limit(k: &Kernel, msg: &[u8]) -> bool {
+	msg == limit_message(k.engine.config().input_limit).as_slice()
 }
 
 /// The cached answer to `p`.
@@ -144,6 +266,12 @@ pub fn perform(
 	probe: &Probe,
 ) -> Result<ProbeResult, WaitKey> {
 	begin(sc, probe);
+	// What the probe that gave the turn back or waited for input counted in
+	// its input; the mark of a turn given is for this perform alone.
+	let resumed = sc.io.as_mut().and_then(|io| {
+		io.gave_turn = false;
+		io.counts.take()
+	});
 	let mut tcx = Context::from_waker(&k.waker);
 	let res = match probe {
 		Probe::Stat { path, follow } => match poll_stat(cx, vp, sc, &mut tcx, path, *follow) {
@@ -227,7 +355,7 @@ pub fn perform(
 			let io = sc.io();
 			if io.search.is_none() {
 				let extensions = executable_extensions(k, cx, vp);
-				io.search = Some(PathSearch {
+				io.search = Some(Box::new(PathSearch {
 					cands:         candidates(
 						path,
 						name,
@@ -238,17 +366,19 @@ pub fn perform(
 					idx:           0,
 					checking_exec: false,
 					nonexec:       None,
-				});
+				}));
 			}
-			match path_search(&mut tcx, cx, sc, false) {
+			match path_search(&mut tcx, cx, sc, false, false) {
 				// Windows reports the probed path: `shown_candidate` splits PATH
 				// on `:` and its `idx` stops addressing one entry once every
 				// entry expands to a name plus its PATHEXT candidates.
-				Search::Found(found) if k.engine.config().platform == Platform::Windows => {
+				Search::Found(found) | Search::Refused(found)
+					if k.engine.config().platform == Platform::Windows =>
+				{
 					ProbeResult::Path(Some(found))
 				},
 				// bash shows `dir/name` as built (`./e` for an empty entry).
-				Search::Found(_) => {
+				Search::Found(_) | Search::Refused(_) => {
 					let idx = sc
 						.io
 						.as_ref()
@@ -274,7 +404,7 @@ pub fn perform(
 				let mut reads = 0;
 				loop {
 					if reads == READS_PER_TURN {
-						return Err(yield_turn(&tcx, WaitKey::Read { fd }));
+						return Err(yield_turn(&tcx, sc, InputCounts::default(), WaitKey::Read { fd }));
 					}
 					reads += 1;
 					let mut buf = [0u8; 8192];
@@ -351,8 +481,8 @@ pub fn perform(
 				.io()
 				.walk
 				.take()
-				.unwrap_or_else(|| Box::new(Walk::new(pattern)));
-			match walk.poll(&mut tcx, cx, sc, &vp.cwd, *opts) {
+				.unwrap_or_else(|| Box::new(Walk::new(pattern, &vp.cwd)));
+			match walk.poll(&mut tcx, cx, sc, *opts) {
 				Ok(paths) => ProbeResult::Paths(paths),
 				Err(key) => {
 					sc.io().walk = Some(walk);
@@ -391,7 +521,17 @@ pub fn perform(
 			let handle = input_handle(k, vp, *fd);
 			ProbeResult::Ok(handle.is_open() && handle.poll_read(&mut tcx, &mut []).is_ready())
 		},
-		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
+		Probe::Input {
+			fd,
+			delim,
+			lines,
+			nchars,
+			timeout_ns,
+			squeeze_nul,
+			escapes,
+			span_parts,
+			..
+		} => {
 			let handle = input_handle(k, vp, *fd);
 			let file = handle.kind() == Some(FileKind::Regular);
 			// What a host reads ahead for an external is taken byte by byte
@@ -403,7 +543,12 @@ pub fn perform(
 			let console_lines = delim == &Some(b'\n')
 				&& handle.kind() == Some(FileKind::Tty)
 				&& k.engine.config().platform == Platform::Windows;
-			let squeeze_nul = *squeeze_nul && *delim != Some(0);
+			let mut scan = Scan {
+				delim:       *delim,
+				lines:       (*lines).max(1) as usize,
+				squeeze_nul: *squeeze_nul && *delim != Some(0),
+				escapes:     *escapes,
+			};
 			let limit = k.engine.config().input_limit;
 			// The parts of one read share the bound: what the earlier parts
 			// kept leaves less room for this one.
@@ -439,6 +584,12 @@ pub fn perform(
 					.document_len()
 					.is_none_or(|len| len > DOCUMENT_PIPE_MAX);
 			let timeout_ns = if regular { None } else { *timeout_ns };
+			// A timed read (not of a regular file) ends a part at each
+			// continued line, so its deadline is checked between them, as
+			// bash's timeout reaches a read of a pipe between its bytes.
+			if timeout_ns.is_some() {
+				scan.escapes = None;
+			}
 			let (at, check_first) = match (timeout_ns, kept) {
 				(None, _) => (None, false),
 				(Some(_), Some(at)) => (Some(at), true),
@@ -450,14 +601,21 @@ pub fn perform(
 			};
 			// The bytes so far, beside `sc.live` (the deadline).
 			let input = &mut sc.io.get_or_insert_with(Box::default).input;
-			let lines = (*lines).max(1) as usize;
-			// Delimiters read so far.
-			#[expect(clippy::naive_bytecount, reason = "bytecount is not a omp-shell dependency")]
-			let mut seen = delim.map_or(0, |d| input.iter().filter(|&&c| c == d).count());
+			// Bytes that are no characters do not count toward `nchars`, and
+			// a run of what keeps nothing is kept as one: NULs bash drops and
+			// continuation lines. Input of them alone stays one part that
+			// holds one or two bytes. When each NUL or continuation line ended
+			// a part, the builtin kept an answer for each and ran again over
+			// all of them, so `read -n 1 x < /dev/zero` and
+			// `yes '\' | read x` grew without end and kept nothing.
+			let mut counts = match resumed {
+				Some(counted) => counted,
+				None => scan.recount(input),
+			};
 			let mut reads = 0;
 			loop {
-				let done_len = nchars.is_some_and(|n| input.len() >= n);
-				let done_delim = delim.is_some() && seen >= lines;
+				let done_len = nchars.is_some_and(|n| input.len() - counts.uncounted >= n);
+				let done_delim = delim.is_some() && counts.delims >= scan.lines;
 				if done_len || done_delim {
 					break ProbeResult::Input {
 						data:      line_input(std::mem::take(input), console_lines),
@@ -473,7 +631,7 @@ pub fn perform(
 					break timed_out(input);
 				}
 				if reads == READS_PER_TURN {
-					return Err(yield_turn(&tcx, WaitKey::Read { fd: *fd }));
+					return Err(yield_turn(&tcx, sc, counts, WaitKey::Read { fd: *fd }));
 				}
 				reads += 1;
 				// On seekable fds read ahead, then give back what follows
@@ -484,7 +642,7 @@ pub fn perform(
 					(true, true) => 256,
 					(true, false) => 4096,
 				};
-				let want = nchars.map_or(want, |n| want.min(n - input.len()));
+				let want = nchars.map_or(want, |n| want.min(n - (input.len() - counts.uncounted)));
 				let start = input.len();
 				input.resize(start + want, 0);
 				let polled = handle.poll_read(&mut tcx, &mut input[start..]);
@@ -502,24 +660,10 @@ pub fn perform(
 						};
 					},
 					Poll::Ready(Ok(n)) => {
-						let mut cut = None;
-						if let Some(d) = *delim {
-							for (i, _) in input[start..].iter().enumerate().filter(|&(_, &c)| c == d) {
-								seen += 1;
-								if seen == lines {
-									cut = Some(i + 1);
-									break;
-								}
-							}
-						}
-						if let Some(c) = cut
-							&& c < n
-						{
-							input.truncate(start + c);
-							let _ = handle.seek(crate::bash::fs::SeekFrom::Current(c as i64 - n as i64));
-						}
-						if squeeze_nul {
-							squeeze_nul_runs(input, start);
+						let took = scan.take(input, start, &mut counts);
+						if took < n {
+							let _ =
+								handle.seek(crate::bash::fs::SeekFrom::Current(took as i64 - n as i64));
 						}
 						if input.len() > room {
 							break ProbeResult::Bytes(Err(input_too_large(input, limit)));
@@ -540,6 +684,11 @@ pub fn perform(
 								break timed_out(input);
 							}
 						}
+						// The bytes so far stay for the next perform, and their
+						// count with them.
+						sc.io().counts = Some(counts);
+						#[cfg(test)]
+						tally::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 						return Err(WaitKey::Read { fd: *fd });
 					},
 				}
@@ -590,21 +739,6 @@ fn line_input(mut data: Vec<u8>, console: bool) -> BString {
 	BString::from(data)
 }
 
-/// Keep each run of NUL bytes in `input[start..]` as one NUL, joining a
-/// run that began before `start`.
-fn squeeze_nul_runs(input: &mut Vec<u8>, start: usize) {
-	let mut w = start;
-	for r in start..input.len() {
-		let c = input[r];
-		if c == 0 && w > 0 && input[w - 1] == 0 {
-			continue;
-		}
-		input[w] = c;
-		w += 1;
-	}
-	input.truncate(w);
-}
-
 /// [`perform`] for a builtin's probe ([`Need::Probe`](super::builtins::Need)):
 /// the fd-level probes ([`Probe::Fd`]) may install descriptors in `vp`'s
 /// fd table ([`super::fdprobe`]); everything else is [`perform`].
@@ -637,6 +771,8 @@ pub(super) fn begin(sc: &mut Scratch, probe: &Probe) {
 		io.search = None;
 		io.walk = None;
 		io.input.clear();
+		io.gave_turn = false;
+		io.counts = None;
 		if let Some(z) = io.zsh.as_mut() {
 			z.stats.clear();
 		}
@@ -649,9 +785,15 @@ pub(super) fn finish(sc: &mut Scratch, r: ProbeResult) -> ProbeResult {
 	let io = sc.io();
 	io.search = None;
 	io.walk = None;
+	io.gave_turn = false;
+	io.counts = None;
 	let probe = io.probing.take();
 	keep_deadline(&mut sc.live, probe.as_ref());
 	if let Some(p) = probe {
+		#[cfg(test)]
+		if matches!(p, Probe::Input { .. }) {
+			tally::ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
 		sc.io().probes.push((p, r.clone()));
 	}
 	r
@@ -704,7 +846,7 @@ fn read_file(
 					return Poll::Ready(Ok(BString::from(std::mem::take(input))));
 				}
 				if reads == READS_PER_TURN {
-					return yield_turn(tcx, Poll::Pending);
+					return yield_turn(tcx, sc, InputCounts::default(), Poll::Pending);
 				}
 				reads += 1;
 				let mut buf = [0u8; 8192];
@@ -751,7 +893,10 @@ pub const fn path_separator(platform: Platform) -> u8 {
 }
 
 /// `dir/name` for every `$PATH` entry; on Windows each is followed by the
-/// `extensions` (`PATHEXT`) spellings unless `name` already ends in one.
+/// `extensions` (`PATHEXT`) spellings unless `name` already ends in one. An
+/// empty or `.` entry is the current directory, where an empty name names
+/// no file (zsh runs `execve("")` there, bash skips the directory `./`):
+/// its candidate is empty.
 pub fn candidates(
 	path: &[u8],
 	name: &[u8],
@@ -766,6 +911,10 @@ pub fn candidates(
 	let windows = platform == Platform::Windows;
 	let mut out = Vec::new();
 	for dir in path.split(|&c| c == path_separator(platform)) {
+		if name.is_empty() && (dir.is_empty() || dir == b".") {
+			out.push(BString::default());
+			continue;
+		}
 		let mut base = if dir.is_empty() {
 			BString::from(cwd)
 		} else {
@@ -820,7 +969,8 @@ pub fn shown_candidate(path: &[u8], name: &[u8], idx: usize) -> Option<BString> 
 pub use crate::bash::fs::url_root_len;
 
 /// `name` made absolute against `cwd`: a name starting with `/` or a URL
-/// path ([`url_root_len`]) is already absolute.
+/// path ([`url_root_len`]) is already absolute. An empty name stays empty:
+/// it names no file (the kernel's `ENOENT`), not the working directory.
 pub fn absolute(cwd: &[u8], name: &[u8]) -> BString {
 	absolute_on(
 		cwd,
@@ -842,7 +992,7 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	{
 		return native;
 	}
-	if name.first() == Some(&b'/') || url_root_len(name).is_some() {
+	if name.is_empty() || name.first() == Some(&b'/') || url_root_len(name).is_some() {
 		return name.into();
 	}
 	if platform == Platform::Windows && is_windows_absolute(name) {
@@ -864,19 +1014,24 @@ pub const fn is_windows_absolute(name: &[u8]) -> bool {
 
 pub enum Search {
 	Found(BString),
+	/// No candidate can be run: the one the OS refuses (`EACCES`).
+	Refused(BString),
 	NotFound,
 	Pending(WaitKey),
 }
 
 /// Probe PATH candidates through the pollable `Fs`: `stat` (regular file),
 /// then `access(X)`. Unless `executable_only`, without an executable
-/// candidate the first regular file is found (bash's `FS_EXEC_PREFERRED`;
-/// running it fails with `Permission denied`).
+/// candidate the first regular file is refused (bash's `FS_EXEC_PREFERRED`;
+/// running it fails with `Permission denied`), and for `zsh` the first that
+/// exists but is not a regular file (a directory) too: zsh's `execute` tries
+/// it, and reports the `EACCES` `execve` gives.
 pub fn path_search(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
 	sc: &mut Scratch,
 	executable_only: bool,
+	zsh: bool,
 ) -> Search {
 	// The search, beside `sc.live` (its fs operation).
 	let Some(search) = sc.io.as_mut().and_then(|io| io.search.as_mut()) else {
@@ -886,7 +1041,7 @@ pub fn path_search(
 		let Some(path) = search.cands.get(search.idx) else {
 			if !executable_only && let Some(i) = search.nonexec.take() {
 				search.idx = i;
-				return Search::Found(search.cands[i].clone());
+				return Search::Refused(search.cands[i].clone());
 			}
 			return Search::NotFound;
 		};
@@ -939,10 +1094,13 @@ pub fn path_search(
 				},
 				Poll::Ready(r) => {
 					sc.live = Live::None;
-					if r.is_ok_and(|st| st.kind == StatKind::File) {
-						search.checking_exec = true;
-					} else {
-						search.idx += 1;
+					match r {
+						Ok(st) if st.kind == StatKind::File => search.checking_exec = true,
+						Ok(_) if zsh => {
+							search.nonexec.get_or_insert(search.idx);
+							search.idx += 1;
+						},
+						_ => search.idx += 1,
 					}
 				},
 			}
@@ -1024,6 +1182,15 @@ mod tests {
 	fn absolute_keeps_absolute_names() {
 		assert_eq!(absolute(b"/x", b"/bin/sh"), "/bin/sh");
 		assert_eq!(absolute(b"/x/", b"./a"), "/x/./a");
+	}
+
+	/// An empty name names no file (`open("")` is `ENOENT`): under a URL
+	/// working directory or on Windows too, it does not become the working
+	/// directory (the provider's or the drive's).
+	#[test]
+	fn an_empty_name_stays_empty_under_any_working_directory() {
+		assert_eq!(absolute(b"virtual://d", b""), "");
+		assert_eq!(absolute_on(br"C:\project", b"", Platform::Windows), "");
 	}
 
 	#[test]

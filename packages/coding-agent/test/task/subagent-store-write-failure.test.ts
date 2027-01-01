@@ -160,7 +160,7 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 			const artifactsDir = path.join(
 				temp.path(),
 				"sessions",
-				"2026-12-25T00-00-00-000Z_01a2a555-9126-7000-8000-000000000001",
+				"2026-12-25T00-00-00-000Z_01a2a000-9126-7000-8000-000000000001",
 			);
 			const cwd = temp.path();
 			// Armed only now: the store's own start-up ran without the fault.

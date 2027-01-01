@@ -120,6 +120,7 @@ export class TurnUsageTally {
 	#input = 0;
 	#output = 0;
 	#cost = 0;
+	#startUnseen = false;
 
 	/** When the current turn's prompt was sent; undefined when no prompt anchors it. */
 	get startedAt(): number | undefined {
@@ -129,7 +130,17 @@ export class TurnUsageTally {
 	/** Forget the turn: its clock and partial sums (a new session view). */
 	reset(): void {
 		this.#startedAt = undefined;
+		this.#startUnseen = false;
 		this.#clearSums();
+	}
+
+	/**
+	 * The current run started before the first message this tally sees (a replay of a window that
+	 * opens inside a run), so its sums cover only part of it: the run gets no summary. A turn that
+	 * starts, or the end of the run, clears this.
+	 */
+	markStartUnseen(): void {
+		this.#startUnseen = true;
 	}
 
 	/**
@@ -152,6 +163,7 @@ export class TurnUsageTally {
 		} else {
 			return false;
 		}
+		this.#startUnseen = false;
 		this.#clearSums();
 		return true;
 	}
@@ -170,7 +182,7 @@ export class TurnUsageTally {
 		this.#cost += usage.cost.total;
 		if (message.stopReason === "toolUse") return undefined;
 		const summary =
-			this.#input + this.#output > 0 || this.#cost > 0
+			!this.#startUnseen && (this.#input + this.#output > 0 || this.#cost > 0)
 				? {
 						elapsedMs: turnElapsedMs(this.#startedAt, message),
 						input: this.#input,
@@ -178,6 +190,9 @@ export class TurnUsageTally {
 						cost: this.#cost,
 					}
 				: undefined;
+		// The sums start over after a run's last reply, so the next run counts whole even when nothing
+		// marks its start (an agent-attributed custom message starts no turn).
+		this.#startUnseen = false;
 		this.#clearSums();
 		return summary;
 	}

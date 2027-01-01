@@ -405,9 +405,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const foundBeforeAll = findFirst.find("anthropic", "claude-sonnet-4-5");
 		const availableBeforeAll = findFirst.getAvailable();
 		const availableAgain = findFirst.getAvailable();
-		expect(availableAgain).not.toBe(availableBeforeAll);
-		availableAgain.forEach((model, index) => expect(model).toBe(availableBeforeAll[index]));
-		expect(availableAgain).toHaveLength(availableBeforeAll.length);
+		expect(availableAgain).toBe(availableBeforeAll);
 		const allAfterSelective = findFirst.getAll();
 		expect(findFirst.getAll()).toBe(allAfterSelective);
 		expect(foundBeforeAll).toBeTruthy();

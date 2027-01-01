@@ -12,6 +12,7 @@ import { registerRpcPersistenceSurface } from "../../src/modes/rpc/rpc-mode";
 import type { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
+import { coldDirIn } from "../helpers/account-id";
 
 const error = "ENOSPC: no space left on device";
 const prefix = "Session persistence failed: ";
@@ -97,6 +98,66 @@ function once(close: () => Promise<void>) {
 
 const prompt = { mode: "text", initialMessage: "hello" } as const;
 
+const coldWarning = "Older session entries will use a file in a fresh private temporary directory";
+
+async function openColdFallback(): Promise<SessionManager> {
+	const manager = await store();
+	cleanup.push(() => manager.close());
+	const tmp = tempDir();
+	fs.mkdirSync(coldDirIn(tmp));
+	fs.chmodSync(coldDirIn(tmp), 0o755);
+	const tempBase = spyOn(os, "tmpdir").mockReturnValue(tmp);
+	cleanup.push(() => tempBase.mockRestore());
+	append(manager, "older body ".repeat(4096));
+	const kept = manager.appendMessage({ role: "user", content: "current prompt", timestamp: 3 });
+	manager.appendCompaction("compacted history", undefined, kept, 1024);
+	manager.buildSessionContext();
+	expect(manager.coldStoreStats().storeBacking).toBe("fallback");
+	return manager;
+}
+
+it.skipIf(process.getuid === undefined)("prints a cold-store warning on stderr in JSON mode", async () => {
+	const manager = await openColdFallback();
+	const stderr = captureStderr();
+	const chunks: string[] = [];
+	const stdout = spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
+		chunks.push(String(args[0]));
+		const callback = args.at(-1);
+		if (typeof callback === "function") (callback as (error?: Error | null) => void)(null);
+		return true;
+	});
+	cleanup.push(() => stdout.mockRestore());
+
+	expect(await runPrintMode(session(manager), { mode: "json", initialMessage: "continue" })).toBe(0);
+	expect(
+		stderr
+			.text()
+			.split("\n")
+			.filter(line => line.includes(coldWarning)),
+	).toEqual([expect.stringContaining(`Warning: ${coldWarning}`)]);
+	expect(chunks[0]).toBeDefined();
+	expect(JSON.parse(chunks.join("")).type).toBe("session");
+	expect(chunks.join("")).not.toContain(coldWarning);
+});
+
+it.skipIf(process.getuid === undefined)("gives cold-store warnings their own RPC notice source", async () => {
+	const manager = await openColdFallback();
+	const stderr = captureStderr();
+	const frames: object[] = [];
+	const unsubscribe = registerRpcPersistenceSurface({ sessionManager: manager }, frame => frames.push(frame));
+	cleanup.push(unsubscribe);
+
+	expect(frames).toEqual([
+		{
+			type: "notice",
+			level: "warning",
+			message: expect.stringContaining(coldWarning),
+			source: "session-cold-store",
+		},
+	]);
+	expect(stderr.text()).toContain(coldWarning);
+});
+
 describe("headless persistence failure (#11493)", () => {
 	it.each(["live", "latched", "broken stderr"] as const)("fails print mode with %s write failure", async condition => {
 		const manager = await store();
@@ -164,17 +225,31 @@ describe("headless persistence failure (#11493)", () => {
 		);
 		const manager = await SessionManager.open(original, dir, storage, { suppressBreadcrumb: true });
 		const stderr = captureStderr();
+		const frames: object[] = [];
+		cleanup.push(registerRpcPersistenceSurface({ sessionManager: manager }, frame => frames.push(frame)));
 		expect(await runPrintMode(session(manager), prompt)).toBe(0);
 
 		const moved = manager.getSessionFile()!;
 		expect(moved).not.toBe(original);
-		const warning = stderr
+		const lines = stderr
 			.text()
 			.split("\n")
-			.find(line => line.startsWith("Warning: "));
+			.filter(line => line.length > 0);
+		const warnings = lines.filter(line => line.startsWith("Warning: "));
+		expect(warnings).toHaveLength(1);
+		const warning = warnings[0]!;
 		expect(warning).toContain(`~/${path.basename(original)}`);
 		expect(warning).toContain(`~/${path.basename(moved)}`);
 		expect(warning).not.toContain(dir);
+		expect(lines.filter(line => line === warning.slice("Warning: ".length))).toHaveLength(1);
+		expect(frames).toEqual([
+			{
+				type: "notice",
+				level: "warning",
+				message: warning.slice("Warning: ".length),
+				source: "session-persistence",
+			},
+		]);
 		expect(stderr.diagnostics()).toEqual([]);
 	});
 

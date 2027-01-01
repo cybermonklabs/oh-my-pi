@@ -22,6 +22,8 @@ export * from "./oauth-discovery";
 export * from "./reload";
 // Tool bridge
 export * from "./tool-bridge";
+// Tool cache
+export * from "./tool-cache";
 // Built-in transforms
 export * from "./transforms";
 // Protocol (MCP 2026-07-28) and the session ↔ host contract

@@ -139,41 +139,260 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
 	}
 }
 
-/**
- * Move a live file across devices without exposing a partial destination.
- * The source remains authoritative while the copy is staged. Publication and
- * source removal are synchronous so in-process writers cannot land between them.
- */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
-	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
+/** Flush the contents of the file at `filePath` to the disk through a handle of its own, on the thread pool. */
+export async function syncFileContents(filePath: string): Promise<void> {
+	const handle = await fs.promises.open(filePath, "r+");
 	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * A move across devices left its source where it was and published nothing: the file under the source's name was not
+ * the one it copied (another file replaced it), or it kept changing while the move took the name.
+ */
+export class MoveSourceChangedError extends Error {
+	readonly source: string;
+
+	constructor(source: string, reason: "replaced" | "changing") {
+		super(
+			reason === "replaced"
+				? `Another file replaced ${source} while it was moved across devices; it stays where it is`
+				: `${source} kept changing while it was moved across devices; it stays where it is`,
+		);
+		this.name = "MoveSourceChangedError";
+		this.source = source;
+	}
+}
+
+/** Options of {@link moveFileAcrossDevices}. */
+export interface MoveAcrossDevicesOptions {
+	/**
+	 * Whether the file that replaced the source while its copy was staged is the caller's own write, by its identity
+	 * (`"<dev>:<ino>"`). Yes: the move copies that file instead. No, or no answer: the source stays where it is and the
+	 * move throws {@link MoveSourceChangedError}.
+	 */
+	isOwnReplacement?(identity: string): boolean;
+}
+
+/** Synchronous copies a move makes of a source that changed after its last look, before it gives the move up. */
+const MOVE_RECOPY_LIMIT = 3;
+
+/**
+ * Move a live file across devices without exposing a partial destination, and without removing a byte the published
+ * copy lacks.
+ *
+ * The copy is staged and flushed off the event loop while the source stays authoritative. A source that changed
+ * meanwhile is copied again; one that another file replaced stays where it is, unless the caller owns the replacement
+ * ({@link MoveAcrossDevicesOptions.isOwnReplacement}). Then, synchronously, so that no write of this process lands in
+ * between: the source's name is taken off the file by a rename to a private sibling name, the file taken is checked
+ * against the copy (copied again if it grew, put back if it is another file), the copy is linked in at the
+ * destination, and the private name is removed. A writer that opens the source's name after the rename makes a file
+ * of its own there, as after a rename on one device. Nothing removes the destination once it is linked in. Where the
+ * source's name went before the move took it, the flushed copy is the only one left, and it is published.
+ *
+ * Limit: a writer that already holds the file open and writes after the last check (between that check and the
+ * removal of the private name) writes to a file the move no longer carries. A copy across devices cannot take an
+ * open file with it.
+ */
+export async function moveFileAcrossDevices(
+	source: string,
+	destination: string,
+	options: MoveAcrossDevicesOptions = {},
+): Promise<void> {
+	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
+	// Set while the staged copy can be the only copy left: then nothing removes it.
+	let onlyCopy = false;
+	try {
+		let copied = fs.statSync(source, { bigint: true });
 		for (;;) {
-			const before = fs.statSync(source, { bigint: true });
 			await fs.promises.copyFile(source, staging);
-			const after = fs.statSync(source, { bigint: true });
-			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
 			// Flush the completed copy before making it discoverable. Neither the
 			// temporary copy nor an existing destination is ever a live write target.
-			const fd = fs.openSync(staging, "r+");
-			try {
-				fs.fsyncSync(fd);
-			} finally {
-				fs.closeSync(fd);
+			await syncFileContents(staging);
+			const seen = statOrNull(source);
+			if (!seen) {
+				onlyCopy = true;
+				publishOnlyCopy(source, staging, destination);
+				onlyCopy = false;
+				return;
 			}
-			fs.linkSync(staging, destination);
+			if (!sameFile(seen, copied)) {
+				if (!options.isOwnReplacement?.(`${seen.dev}:${seen.ino}`))
+					throw new MoveSourceChangedError(source, "replaced");
+				copied = seen;
+				continue;
+			}
+			if (!sameContent(seen, copied)) {
+				copied = seen;
+				continue;
+			}
+			const aside = `${source}.${process.pid}.${crypto.randomUUID()}.moving`;
+			if (!takeName(source, aside)) {
+				// The name went after the last look, which vouched for the flushed copy: it is the only one left.
+				onlyCopy = true;
+				publishOnlyCopy(source, staging, destination);
+				onlyCopy = false;
+				return;
+			}
 			try {
-				fs.unlinkSync(source);
+				let last = seen;
+				// `statSync` follows a symlink, as the looks above do: the copy holds the file the link points at.
+				let held = fs.statSync(aside, { bigint: true });
+				if (!sameFile(held, last)) throw new MoveSourceChangedError(source, "replaced");
+				for (let recopies = 0; !sameContent(held, last); recopies++) {
+					if (recopies === MOVE_RECOPY_LIMIT) throw new MoveSourceChangedError(source, "changing");
+					// Bytes landed between the last look and the rename. Copy again without yielding: while the
+					// source's name is free, a write of this process would make a file of its own there.
+					copyFlushedSync(aside, staging);
+					last = held;
+					held = fs.statSync(aside, { bigint: true });
+				}
+				fs.linkSync(staging, destination);
 			} catch (error) {
-				fs.unlinkSync(destination);
+				putBack(aside, source);
 				throw error;
+			}
+			try {
+				fs.unlinkSync(aside);
+			} catch (error) {
+				logger.warn("A moved file's source could not be removed under its private name; both copies are kept", {
+					source,
+					kept: aside,
+					destination,
+					error: toError(error).message,
+				});
 			}
 			return;
 		}
 	} finally {
-		await fs.promises.unlink(staging).catch(error => {
-			if (!isEnoent(error))
-				logger.warn("Failed to remove staged move copy", { staging, error: toError(error).message });
+		if (!onlyCopy) {
+			await fs.promises.unlink(staging).catch(error => {
+				if (!isEnoent(error))
+					logger.warn("Failed to remove staged move copy", { staging, error: toError(error).message });
+			});
+		}
+	}
+}
+
+/** Whether two looks saw one file: the same inode on the same device. */
+function sameFile(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Whether one file's two looks saw the same bytes, as far as its size and modification time tell. */
+function sameContent(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+	return a.size === b.size && a.mtimeNs === b.mtimeNs;
+}
+
+/** `fs.statSync`, or null where nothing is under the name. */
+function statOrNull(file: string): fs.BigIntStats | null {
+	try {
+		return fs.statSync(file, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+/** `fs.lstatSync`, or null where nothing is under the name. */
+function lstatOrNull(file: string): fs.BigIntStats | null {
+	try {
+		return fs.lstatSync(file, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+/**
+ * Rename `source` to `aside`, its private sibling name. True when the name moved, also where the rename reported an
+ * error after it moved the name; false when the source's name was already gone. Any other failure is thrown, and
+ * then nothing moved.
+ */
+function takeName(source: string, aside: string): boolean {
+	try {
+		fs.renameSync(source, aside);
+		return true;
+	} catch (error) {
+		if (lstatOrNull(aside)) return true;
+		if (!lstatOrNull(source)) return false;
+		throw error;
+	}
+}
+
+/**
+ * Put a file a move took off `source`'s name back under it, never over a file another hand put there since. Where that
+ * fails, the file stays under its private name `aside`, which the warning names: it is never removed.
+ */
+function putBack(aside: string, source: string): void {
+	try {
+		fs.linkSync(aside, source);
+	} catch (error) {
+		// A file system without hard links: a rename puts the file back while the name is still free.
+		if (isEexist(error) || !renameIfFree(aside, source)) {
+			logger.warn("A file a move took off its name could not go back under it; it is kept under another name", {
+				source,
+				kept: aside,
+				error: toError(error).message,
+			});
+		}
+		return;
+	}
+	try {
+		fs.unlinkSync(aside);
+	} catch (error) {
+		logger.warn("A file a move put back under its name keeps a second name", {
+			source,
+			aside,
+			error: toError(error).message,
 		});
+	}
+}
+
+/** Rename `from` to `to` where `to` names nothing; whether it did. */
+function renameIfFree(from: string, to: string): boolean {
+	try {
+		if (lstatOrNull(to)) return false;
+		fs.renameSync(from, to);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Publish the flushed copy of a source whose name went before the move took it: the copy is then the only one. A
+ * copy that cannot be published stays where it was staged, which the warning names.
+ */
+function publishOnlyCopy(source: string, staging: string, destination: string): void {
+	try {
+		fs.linkSync(staging, destination);
+	} catch (error) {
+		logger.warn("A moved file's source was gone and its copy could not be published; the copy is kept", {
+			source,
+			kept: staging,
+			destination,
+			error: toError(error).message,
+		});
+		throw error;
+	}
+	logger.warn("A moved file's source was gone before its move took the name; the flushed copy landed", {
+		source,
+		destination,
+	});
+}
+
+/** Copy `from` over `to` and flush it, without yielding to the event loop. */
+function copyFlushedSync(from: string, to: string): void {
+	fs.copyFileSync(from, to);
+	const fd = fs.openSync(to, "r+");
+	try {
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
 	}
 }
 
@@ -186,12 +405,7 @@ export async function replaceFileAcrossDevices(source: string, destination: stri
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		await fs.promises.copyFile(source, staging);
-		const fd = fs.openSync(staging, "r+");
-		try {
-			fs.fsyncSync(fd);
-		} finally {
-			fs.closeSync(fd);
-		}
+		await syncFileContents(staging);
 		await replaceFileAtomically(staging, destination);
 	} catch (error) {
 		await fs.promises.rm(staging, { force: true });

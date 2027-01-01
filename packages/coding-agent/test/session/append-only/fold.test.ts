@@ -19,6 +19,7 @@ import {
 	committedHeads,
 	customTypes,
 	defaultSettings,
+	expectAddedTool,
 	expectPrefix,
 	expectPromptChange,
 	expectSequence,
@@ -275,9 +276,16 @@ inventory("compaction", target => ({
 
 // Notice kinds a held change produces: tool roster, tool command mount, instruction section, eval prelude, session
 // agent, task agent, per-call model, skill, and settings. `upstreamType` marks the kinds the session records under
-// that custom type; the others are checked on the wire alone.
+// that custom type; the others are checked on the wire alone. The tool roster here is set before the first request,
+// which then lists and declares the tool, so no roster notice is due; the row after this loop adds a tool after a
+// request has gone out.
 const noticeKinds = [
-	{ type: "tool-roster-notice", marker: "Now available: lookup_record", promptText: false, upstreamType: true },
+	{
+		type: "tool-roster-notice",
+		marker: "Enabled, callable once the next context refresh declares them: lookup_record",
+		promptText: false,
+		upstreamType: true,
+	},
 	{
 		type: "tool-command-mount-notice",
 		marker: "Tool command inventory changed.",
@@ -397,6 +405,18 @@ for (const kind of noticeKinds) {
 			},
 			assert(requests, { session }) {
 				const [first, changed] = logical(requests);
+				if (kind.type === "tool-roster-notice") {
+					// Added before the first request: that request's prompt lists the tool and its tools declare it.
+					expect(
+						textOf(first!.input?.filter(item => item.role === "developer")),
+						"the first prompt lists the added tool",
+					).toContain("lookup_record");
+					expect(first!.tools, "the first request declares the added tool").toContainEqual(
+						expect.objectContaining({ name: "lookup_record" }),
+					);
+					expect(customTypes(session), "a roster notice for a tool already declared").not.toContain(kind.type);
+					return;
+				}
 				if (kind.promptText) {
 					expectPromptChange(first!, changed!, kind.marker);
 					if (kind.upstreamType) {
@@ -416,6 +436,50 @@ for (const kind of noticeKinds) {
 		};
 	});
 }
+
+// A tool added after a request has gone out. An append-only model is told at once: the next request declares the tool
+// in an `additional_tools` item, so no roster notice goes out (it would say the tool is callable only once a context
+// refresh declares it). The next context refresh, a compaction, declares the tool top-level.
+inventory(
+	"notice-kinds tool-roster-notice after the first request",
+	() => ({
+		customPrefix: true,
+		options: {
+			settings: Settings.isolated({
+				...defaultSettings,
+				"computer.enabled": false,
+				"browser.enabled": false,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["remote"],
+				"compaction.remoteStreamingV2Enabled": false,
+			}),
+			skills: [],
+			toolNames: ["read", "task", "eval"],
+		},
+		async drive({ session }) {
+			await session.prompt("First turn.");
+			await session.refreshRpcHostTools([lookupTool()]);
+			await session.prompt("Turn after the tool was added.");
+			await session.compact();
+			await session.prompt("First turn after compaction.");
+		},
+		assert(requests, { session }) {
+			const [first, added, after] = logical(requests);
+			expectAddedTool(first!, added!, "lookup_record");
+			expect(
+				textOf(tail(first!, added!).filter(item => item.role === "user")),
+				"a roster notice for a tool the request declares",
+			).not.toContain("Tool availability changed.");
+			expect(customTypes(session), "a roster notice for a tool the request declares").not.toContain(
+				"tool-roster-notice",
+			);
+			expect(after!.tools, "the compaction declares the added tool").toContainEqual(
+				expect.objectContaining({ name: "lookup_record" }),
+			);
+		},
+	}),
+	APPEND_ONLY_TARGETS,
+);
 
 // The production transition: two GPT-6.2 requests, a switch to a model that keeps no prefix serves a turn, and a real
 // manual compaction. Back on GPT-6.2 with a changed setting, the first request after the compaction leads with the

@@ -8,6 +8,8 @@
  * tests to spy on.
  */
 
+import { agentPauseGate, type DispatchHold } from "@oh-my-pi/pi-agent-core";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { USER_AGENT, truncate, tryParseJson } from "@oh-my-pi/pi-utils";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import type { HindsightConfig } from "./config";
@@ -43,6 +45,8 @@ export interface HindsightApiOptions {
 	userAgent?: string;
 	/** Per-op deadlines; unset entries fall back to built-in defaults. */
 	timeouts?: HindsightTimeouts;
+	/** Ends the wait of a request held for `/pause`: the owning session's disposal. */
+	lifetime?: AbortSignal;
 }
 
 /** Caller cancellation shared by Hindsight request option bags. */
@@ -55,11 +59,25 @@ export interface RecallResult {
 	text: string;
 	type?: string | null;
 	mentioned_at?: string | null;
+	/** The metadata of the document the memory came from; `null` when it was retained without any. */
+	metadata?: Record<string, unknown> | null;
+	/** For an observation, the ids of the facts it was consolidated from (keys of {@link RecallResponse.source_facts}). */
+	source_fact_ids?: string[] | null;
+	[key: string]: unknown;
+}
+
+/** One source fact of a recall answer asked for with `include.source_facts`. */
+export interface RecallSourceFact {
+	metadata?: Record<string, unknown> | null;
 	[key: string]: unknown;
 }
 
 export interface RecallResponse {
 	results: RecallResult[];
+	/** Source facts by id, with `include.source_facts`; `null` when none were returned. */
+	source_facts?: Record<string, RecallSourceFact> | null;
+	/** True when the source-fact budget left some referenced facts out. */
+	source_facts_truncated?: boolean;
 	[key: string]: unknown;
 }
 
@@ -100,6 +118,20 @@ export interface ListDocumentsResponse {
 	[key: string]: unknown;
 }
 
+/** `GET /v1/default/banks/{bank_id}/config`: the bank's resolved config and its own overrides. */
+export interface HindsightBankConfig {
+	bank_id?: string;
+	config?: { store_document_text?: boolean; [key: string]: unknown };
+	overrides?: Record<string, unknown>;
+	[key: string]: unknown;
+}
+
+/** An entity a retained item names, as Hindsight's `EntityInput`. */
+export interface RetainEntity {
+	text: string;
+	type: string;
+}
+
 /** Mirrors the shape accepted by `POST /v1/default/banks/{bank_id}/memories`. */
 export interface MemoryItemInput {
 	content: string;
@@ -113,6 +145,7 @@ export interface MemoryItemInput {
 	/** Per-item extraction strategy override. */
 	strategy?: string;
 	updateMode?: UpdateMode;
+	entities?: RetainEntity[];
 }
 
 export interface RetainOptions extends HindsightRequestOptions {
@@ -123,6 +156,9 @@ export interface RetainOptions extends HindsightRequestOptions {
 	async?: boolean;
 	tags?: string[];
 	updateMode?: UpdateMode;
+	/** Async retains only: the request's idempotency key; a replay of the same id answers the original operation. */
+	operationId?: string;
+	entities?: RetainEntity[];
 }
 
 export interface RetainBatchOptions extends HindsightRequestOptions {
@@ -139,6 +175,12 @@ export interface RecallOptions extends HindsightRequestOptions {
 	budget?: Budget;
 	tags?: string[];
 	tagsMatch?: TagsMatch;
+	include?: RecallIncludeOptions;
+}
+
+/** `include` of a recall request; `source_facts.max_tokens: -1` lifts the source-fact budget. */
+export interface RecallIncludeOptions {
+	source_facts?: { max_tokens?: number };
 }
 
 export interface ReflectOptions extends HindsightRequestOptions {
@@ -262,6 +304,8 @@ interface RequestOptions {
 	signal?: AbortSignal;
 	/** Op deadline (ms); defaults to the client's request timeout. */
 	timeoutMs?: number;
+	/** The server answers with work of its models, so `/pause` holds the request. */
+	modelWork?: true;
 }
 
 /** Public surface of {@link HindsightApi}; a subagent worker holds a remote implementation of main's client. */
@@ -296,6 +340,7 @@ export interface HindsightClientApi {
 	refreshMentalModel(bankId: string, mentalModelId: string): Promise<RefreshMentalModelResponse>;
 	deleteMentalModel(bankId: string, mentalModelId: string): Promise<boolean>;
 	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]>;
+	getBankConfig(bankId: string): Promise<HindsightBankConfig>;
 }
 
 export class HindsightApi implements HindsightClientApi {
@@ -305,6 +350,7 @@ export class HindsightApi implements HindsightClientApi {
 	#recallTimeoutMs: number;
 	#retainTimeoutMs: number;
 	#requestTimeoutMs: number;
+	readonly #hold: DispatchHold;
 
 	constructor(options: HindsightApiOptions) {
 		this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -320,6 +366,7 @@ export class HindsightApi implements HindsightClientApi {
 		this.#reflectTimeoutMs = timeouts?.reflect ?? DEFAULT_REFLECT_TIMEOUT_MS;
 		this.#recallTimeoutMs = timeouts?.recall ?? DEFAULT_RECALL_TIMEOUT_MS;
 		this.#retainTimeoutMs = timeouts?.retain ?? DEFAULT_RETAIN_TIMEOUT_MS;
+		this.#hold = agentPauseGate.userPauseHold(options.lifetime);
 	}
 
 	async retain(bankId: string, content: string, options?: RetainOptions): Promise<RetainResponse> {
@@ -331,6 +378,7 @@ export class HindsightApi implements HindsightClientApi {
 			documentId: options?.documentId,
 			tags: options?.tags,
 			updateMode: options?.updateMode,
+			entities: options?.entities,
 		});
 
 		return this.#request<RetainResponse>(
@@ -338,9 +386,10 @@ export class HindsightApi implements HindsightClientApi {
 			`/v1/default/banks/${encodeURIComponent(bankId)}/memories`,
 			"retain",
 			{
-				body: { items: [item], async: options?.async },
+				body: { items: [item], async: options?.async, operation_id: options?.operationId },
 				signal: options?.signal,
 				timeoutMs: this.#retainTimeoutMs,
+				modelWork: true,
 			},
 		);
 	}
@@ -373,6 +422,7 @@ export class HindsightApi implements HindsightClientApi {
 				},
 				signal: options?.signal,
 				timeoutMs: this.#retainTimeoutMs,
+				modelWork: true,
 			},
 		);
 	}
@@ -390,9 +440,11 @@ export class HindsightApi implements HindsightClientApi {
 					budget: options?.budget ?? "mid",
 					tags: options?.tags,
 					tags_match: options?.tagsMatch,
+					include: options?.include,
 				},
 				signal: options?.signal,
 				timeoutMs: this.#recallTimeoutMs,
+				modelWork: true,
 			},
 		);
 	}
@@ -412,6 +464,7 @@ export class HindsightApi implements HindsightClientApi {
 				},
 				signal: options?.signal,
 				timeoutMs: this.#reflectTimeoutMs,
+				modelWork: true,
 			},
 		);
 	}
@@ -575,6 +628,7 @@ export class HindsightApi implements HindsightClientApi {
 					trigger: options?.trigger,
 				},
 				signal: options?.signal,
+				modelWork: true,
 			},
 		);
 	}
@@ -585,7 +639,7 @@ export class HindsightApi implements HindsightClientApi {
 			"POST",
 			`/v1/default/banks/${encodeURIComponent(bankId)}/mental-models/${encodeURIComponent(mentalModelId)}/refresh`,
 			"refreshMentalModel",
-			{},
+			{ modelWork: true },
 		);
 	}
 
@@ -616,6 +670,16 @@ export class HindsightApi implements HindsightClientApi {
 		return response.items ?? [];
 	}
 
+	/** The bank's resolved config (`config`) and its own overrides (`overrides`). */
+	async getBankConfig(bankId: string): Promise<HindsightBankConfig> {
+		return this.#request<HindsightBankConfig>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/config`,
+			"getBankConfig",
+			{},
+		);
+	}
+
 	async #request<T>(method: string, path: string, operation: string, opts?: RequestOptions): Promise<T> {
 		let url = `${this.#baseUrl}${path}`;
 		if (opts?.query) {
@@ -624,18 +688,20 @@ export class HindsightApi implements HindsightClientApi {
 		}
 
 		const timeoutMs = opts?.timeoutMs ?? this.#requestTimeoutMs;
-		const init: RequestInit = {
-			method,
-			headers: this.#headers,
-			signal: withTimeoutSignal(timeoutMs, opts?.signal),
-		};
+		const init: RequestInit = { method, headers: this.#headers };
 		if (opts?.body !== undefined) {
 			init.body = JSON.stringify(pruneUndefined(opts.body));
 		}
 
+		// The deadline bounds the server, not a human's /pause, so it starts as the request goes out.
+		const send = (): Promise<Response> => {
+			init.signal = withTimeoutSignal(timeoutMs, opts?.signal);
+			return fetch(url, init);
+		};
+
 		let response: Response;
 		try {
-			response = await fetch(url, init);
+			response = await (opts?.modelWork ? dispatchWhenOpen(this.#hold, opts.signal, send) : send());
 		} catch (err) {
 			const message = isTimeoutError(err)
 				? `${operation} request timed out after ${Math.round(timeoutMs / 1000)}s`
@@ -680,6 +746,7 @@ interface BuiltMemoryItem {
 	observation_scopes?: "per_tag" | "combined" | "all_combinations" | string[][];
 	strategy?: string;
 	update_mode?: UpdateMode;
+	entities?: RetainEntity[];
 }
 
 function buildMemoryItem(item: MemoryItemInput): BuiltMemoryItem {
@@ -694,6 +761,7 @@ function buildMemoryItem(item: MemoryItemInput): BuiltMemoryItem {
 	if (item.observationScopes !== undefined) out.observation_scopes = item.observationScopes;
 	if (item.strategy !== undefined) out.strategy = item.strategy;
 	if (item.updateMode !== undefined) out.update_mode = item.updateMode;
+	if (item.entities !== undefined) out.entities = item.entities;
 	return out;
 }
 
@@ -746,7 +814,11 @@ function pruneUndefined(obj: Record<string, unknown>): Record<string, unknown> {
 	return out;
 }
 
-export function createHindsightClient(config: HindsightConfig & { hindsightApiUrl: string }): HindsightApi {
+/** `lifetime` ends the requests the client holds for `/pause`; see {@link HindsightApiOptions.lifetime}. */
+export function createHindsightClient(
+	config: HindsightConfig & { hindsightApiUrl: string },
+	lifetime?: AbortSignal,
+): HindsightApi {
 	return new HindsightApi({
 		baseUrl: config.hindsightApiUrl,
 		apiKey: config.hindsightApiToken ?? undefined,
@@ -757,5 +829,6 @@ export function createHindsightClient(config: HindsightConfig & { hindsightApiUr
 			recall: config.recallTimeoutMs,
 			retain: config.retainTimeoutMs,
 		},
+		lifetime,
 	});
 }

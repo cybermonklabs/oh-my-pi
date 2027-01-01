@@ -1,4 +1,4 @@
-//! `FakeHost`: a deterministic [`Host`] for engine tests.
+//! `FakeHost`: a deterministic [`Host`](crate::bash::Host) for engine tests.
 //!
 //! Output is captured in memory; the clock advances 1 µs per read (and
 //! jumps to the next timer deadline when every vproc waits); host
@@ -120,14 +120,88 @@ impl File for CaptureFile {
 	}
 }
 
-/// Stdin from bytes; the read position is shared, so it survives a restore.
-struct Stdin(Arc<Mutex<(Vec<u8>, usize)>>);
+/// A captured output stream that keeps what is written until it is
+/// settled or flushed, as a host file's writer thread holds a chunk it
+/// took: only settled bytes are in the [`Capture`] (and, when dropped, the
+/// rest).
+struct BufferedCaptureFile {
+	buf:     Capture,
+	pending: Vec<u8>,
+}
+
+impl File for BufferedCaptureFile {
+	fn poll_read(&mut self, _cx: &mut Context<'_>, _buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+	}
+
+	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+		self.pending.extend_from_slice(buf);
+		Poll::Ready(Ok(buf.len()))
+	}
+
+	fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.buf.0.lock().append(&mut self.pending);
+		Poll::Ready(Ok(()))
+	}
+
+	fn poll_settle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.buf.0.lock().append(&mut self.pending);
+		Poll::Ready(Ok(()))
+	}
+
+	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	fn kind(&self) -> FileKind {
+		FileKind::Pipe
+	}
+
+	fn os_handle(&self) -> Option<OsHandle> {
+		None
+	}
+
+	fn dup(&self) -> io::Result<Box<dyn File>> {
+		Ok(Box::new(Self { buf: self.buf.clone(), pending: Vec::new() }))
+	}
+}
+
+impl Drop for BufferedCaptureFile {
+	fn drop(&mut self) {
+		self.buf.0.lock().append(&mut self.pending);
+	}
+}
+
+/// Stdin bytes and the read position, shared, so they survive a restore.
+#[derive(Default)]
+struct StdinBytes {
+	data:   Vec<u8>,
+	pos:    usize,
+	/// Answer `Pending` once (waking at once) at each multiple of this many
+	/// bytes, as a pipe whose writer is slower than its reader
+	/// ([`FakeHost::with_stdin_pauses`]).
+	pause:  Option<usize>,
+	/// The position of the last such `Pending`.
+	paused: usize,
+}
+
+/// Stdin from bytes.
+struct Stdin(Arc<Mutex<StdinBytes>>);
 
 impl File for Stdin {
-	fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		let mut s = self.0.lock();
-		let (data, pos) = &mut *s;
-		let n = buf.len().min(data.len() - *pos);
+		let StdinBytes { data, pos, pause, paused } = &mut *s;
+		let mut n = buf.len().min(data.len() - *pos);
+		if let Some(every) = *pause {
+			if *pos > 0 && *pos < data.len() && pos.is_multiple_of(every) && *paused != *pos {
+				*paused = *pos;
+				cx.waker().wake_by_ref();
+				return Poll::Pending;
+			}
+			// No read crosses the next pause.
+			n = n.min(every - *pos % every);
+		}
 		buf[..n].copy_from_slice(&data[*pos..*pos + n]);
 		*pos += n;
 		Poll::Ready(Ok(n))
@@ -255,6 +329,10 @@ impl ExtProc for CountedExt {
 	fn cont(&mut self) -> io::Result<()> {
 		self.ext.cont()
 	}
+
+	fn release(&mut self) {
+		self.ext.release();
+	}
 }
 
 impl Drop for CountedExt {
@@ -278,7 +356,7 @@ pub struct FakeHost {
 	pub stdout:  Capture,
 	/// Captured fd 2.
 	pub stderr:  Capture,
-	stdin:       Arc<Mutex<(Vec<u8>, usize)>>,
+	stdin:       Arc<Mutex<StdinBytes>>,
 	tools:       Vec<(BString, ToolFn)>,
 	natives:     Vec<Native>,
 	/// The natives answer only after a `PATH` search found nothing
@@ -310,6 +388,20 @@ pub struct FakeHost {
 	/// The login database [`Host::logins`](crate::bash::Host::logins)
 	/// reports (`None`: none, `Unsupported`).
 	pub logins:  Option<crate::bash::Logins>,
+	/// Stdout keeps writes until they are settled
+	/// ([`Self::with_buffered_stdout`]).
+	buffered:    bool,
+	/// Stderr too, into stdout's capture: one pipe for fds 1 and 2
+	/// ([`Self::with_buffered_output`]).
+	merged:      bool,
+	/// Signals whose disposition the host cannot change:
+	/// [`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)
+	/// answers `false` for them, as for a signal ignored on entry.
+	pub fixed:   crate::bash::SigSet,
+	/// Every disposition the shell asked for
+	/// ([`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)), in
+	/// order: the signal and the action (`None`: the default back).
+	pub asked:   Vec<(Signal, Option<BString>)>,
 }
 
 impl Default for FakeHost {
@@ -325,7 +417,7 @@ impl FakeHost {
 			fs:          MemFs::new(),
 			stdout:      Capture::default(),
 			stderr:      Capture::default(),
-			stdin:       Arc::new(Mutex::new((Vec::new(), 0))),
+			stdin:       Arc::default(),
 			tools:       Vec::new(),
 			natives:     Vec::new(),
 			fallback:    false,
@@ -344,6 +436,10 @@ impl FakeHost {
 			pipe_tap:    None,
 			child_opens: false,
 			logins:      None,
+			buffered:    false,
+			merged:      false,
+			fixed:       crate::bash::SigSet::EMPTY,
+			asked:       Vec::new(),
 		}
 	}
 
@@ -353,6 +449,25 @@ impl FakeHost {
 	#[must_use]
 	pub const fn with_child_opens(mut self) -> Self {
 		self.child_opens = true;
+		self
+	}
+
+	/// Make stdout keep what is written until it is settled, as a host
+	/// file's writer thread holds a chunk it took: [`Self::stdout`] then
+	/// shows only settled output.
+	#[must_use]
+	pub const fn with_buffered_stdout(mut self) -> Self {
+		self.buffered = true;
+		self
+	}
+
+	/// Give fds 1 and 2 one pipe, [`Self::stdout`], each through a writer
+	/// of its own that keeps what it took until it is settled: the capture
+	/// then shows the order in which the two writers' output went out.
+	#[must_use]
+	pub const fn with_buffered_output(mut self) -> Self {
+		self.buffered = true;
+		self.merged = true;
 		self
 	}
 
@@ -477,8 +592,8 @@ impl FakeHost {
 	/// Virtual time: when every vproc waits, jump the clock to the earliest
 	/// armed timer's deadline and fire it. `false` when no timer is armed.
 	///
-	/// [`crate::testkit::advance`] calls it on `Step::Blocked`, so `read -t`
-	/// times out deterministically. A test that mixes timers with real-time
+	/// [`crate::testkit::run::advance`] calls it on `Step::Blocked`, so `read
+	/// -t` times out deterministically. A test that mixes timers with real-time
 	/// `MemFs` latency may see a timer fire before a slow fs answer.
 	pub fn fire_next_timer(&self) -> bool {
 		let next = self
@@ -500,6 +615,13 @@ impl FakeHost {
 		true
 	}
 
+	/// Start the clock at `ns` instead of 0, as a host that has run for a
+	/// while (a start time moved back past 0 wraps on a fresh clock).
+	pub fn with_clock_at(self, ns: u64) -> Self {
+		self.clock.store(ns, Ordering::Relaxed);
+		self
+	}
+
 	/// Use `fs` as the filesystem.
 	pub fn with_fs(mut self, fs: MemFs) -> Self {
 		self.fs = fs;
@@ -508,7 +630,18 @@ impl FakeHost {
 
 	/// Provide stdin bytes.
 	pub fn with_stdin(self, bytes: &[u8]) -> Self {
-		*self.stdin.lock() = (bytes.to_vec(), 0);
+		{
+			let mut s = self.stdin.lock();
+			s.data = bytes.to_vec();
+			s.pos = 0;
+		}
+		self
+	}
+
+	/// Make a stdin read answer `Pending` once (waking at once) at each
+	/// multiple of `every` bytes, as a pipe whose writer is slower.
+	pub fn with_stdin_pauses(self, every: usize) -> Self {
+		self.stdin.lock().pause = Some(every);
 		self
 	}
 
@@ -676,7 +809,13 @@ impl crate::bash::Host for FakeHost {
 	fn stdio(&mut self, fd: StdFd) -> Option<Box<dyn File>> {
 		Some(match fd {
 			StdFd::Stdin => Box::new(Stdin(Arc::clone(&self.stdin))),
+			StdFd::Stdout if self.buffered => {
+				Box::new(BufferedCaptureFile { buf: self.stdout.clone(), pending: Vec::new() })
+			},
 			StdFd::Stdout => self.capture(&self.stdout, 1),
+			StdFd::Stderr if self.merged => {
+				Box::new(BufferedCaptureFile { buf: self.stdout.clone(), pending: Vec::new() })
+			},
 			StdFd::Stderr => self.capture(&self.stderr, 2),
 		})
 	}
@@ -744,6 +883,11 @@ impl crate::bash::Host for FakeHost {
 			.logins
 			.clone()
 			.ok_or_else(|| io::ErrorKind::Unsupported.into())
+	}
+
+	fn set_signal_trap(&mut self, signal: Signal, action: Option<&BStr>) -> io::Result<bool> {
+		self.asked.push((signal, action.map(BString::from)));
+		Ok(!self.fixed.contains(signal))
 	}
 
 	fn event(&mut self, ev: &Event<'_>) -> Verdict {

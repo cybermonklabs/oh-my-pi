@@ -29,6 +29,24 @@
 //!   on and is reaped in the background when it exits, and the leak checks do
 //!   not count it.
 //!
+//! **Busy programs.** Linux refuses to run a program while a process holds
+//! it open for writing (`ETXTBSY`). A host runs its shell sessions as
+//! threads of one process: while one session writes a program (a
+//! redirection to `run.sh` opens it in this process), a child another
+//! session forks holds a copy of the write descriptor until its own exec,
+//! and the first session's `./run.sh` fails with "Text file busy". bash
+//! never meets this race: each of its sessions is a process of its own,
+//! which no other session's fork copies. [`NativeSpawner::start`] reports
+//! such a spawn as [`Started::Busy`], with no process left of it, and
+//! [`Started::settle`] tries it again after each wait of [`BUSY_WAITS_MS`]
+//! on the host's timers, so no thread waits. The child of a spawn that
+//! applies its own redirections ([`SpawnSpec::redirs`]) is already the
+//! program's process (its pid is `$!`, its FIFO opens are done): that child
+//! tries again itself, holding only the descriptors the program will. The
+//! external that gives a background job its `$!` gets such a child too
+//! ([`crate::bash::OnBusy::Child`]): `$!` is known at once, as bash's
+//! forked child is `$!` before its exec.
+//!
 //! **Leak checks.** The spawner remembers every group (session, job) it
 //! created; [`NativeSpawner::leftovers`] lists the processes still in them,
 //! [`NativeSpawner::kill_leftovers`] kills those. The testkit calls them after
@@ -66,6 +84,11 @@ pub fn has_seccomp_tracking() -> bool {
 
 #[cfg(unix)]
 use self::unix as imp;
+#[cfg(all(test, unix))]
+pub(crate) use self::unix::Escalation;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use self::unix::seccomp::timed_waits;
 #[cfg(windows)]
 use self::windows as imp;
 use crate::{
@@ -83,17 +106,13 @@ pub enum SpawnChanges {
 
 /// Tell the spawners that the process changed a signal's disposition.
 ///
-/// They read which signals the host ignores once per change (`sigaction`,
-/// `signal`), not per spawn, to reset those in the child. Everything that
-/// changes a disposition while spawners may run calls it (the shell's trap
-/// table, an embedding runtime's reset); a change it misses leaves a newly
-/// ignored signal ignored in later children.
-#[cfg_attr(
-	not(unix),
-	expect(clippy::missing_const_for_fn, reason = "the unix body re-reads signal dispositions")
-)]
+/// On macOS they read which signals the host ignores once per change, not
+/// per spawn, to reset those in a `posix_spawn` child. Every component that
+/// changes a disposition while spawners may run calls it. Linux's vfork and
+/// the fork paths reset dispositions from the spec before every exec.
+#[allow(clippy::missing_const_for_fn, reason = "the macOS body re-reads signal dispositions")]
 pub fn dispositions_changed() {
-	#[cfg(unix)]
+	#[cfg(target_os = "macos")]
 	imp::dispositions_changed();
 }
 
@@ -118,9 +137,8 @@ pub struct SpawnConfig {
 	/// Who observes the exits of externals (Linux).
 	pub exits:       Exits,
 	/// The process umask, when the host knows it (Unix): `None` makes the
-	/// spawner read it itself, from `/proc/self/status` on Linux or via a
-	/// forked probe on other Unix systems. Externals asking for exactly this
-	/// mask take the `posix_spawn` path, which cannot set one.
+	/// spawner read it itself. On macOS, `posix_spawn` can only use this mask;
+	/// Linux's vfork child sets the requested mask before exec.
 	pub umask:       Option<u32>,
 	/// Hand `python` spawns that lead a new session to an interpreter
 	/// started ahead of time, which skips its start-up (Unix; `unix/warm.rs`).
@@ -240,36 +258,66 @@ impl Shared {
 	/// (see [`Feed`]); the child's `ExtProc` keeps and polls the feed through
 	/// `held`. A host file without an OS handle has no identity: it gets its
 	/// own pipe.
+	///
+	/// A feed chosen here can end before its end is duplicated: a feed of
+	/// another spawner made for the same object ends it
+	/// (`FdRef::read_ahead`). The choice is then made again, with a new feed.
+	/// After [`CHOICES`] such ends the spawn fails with an error that says so:
+	/// no child gets the end of a feed that ended.
 	fn input(
 		&self,
 		end: End,
 		pumps: &mut Vec<Pump>,
 		held: &mut Vec<Arc<Feed>>,
 	) -> io::Result<fs::File> {
+		self.input_chosen(end, pumps, held, |_| {})
+	}
+
+	/// [`Self::input`], with `chosen` called on each feed chosen, before its
+	/// end is duplicated (tests end it there).
+	fn input_chosen(
+		&self,
+		end: End,
+		pumps: &mut Vec<Pump>,
+		held: &mut Vec<Arc<Feed>>,
+		chosen: impl Fn(&Feed),
+	) -> io::Result<fs::File> {
 		let End::Fd(fd) = end else {
 			return pipe_end(end, true, pumps);
 		};
-		let mut feeds = self.feeds.lock();
-		feeds.retain(|f| f.strong_count() > 0);
-		let found = feeds
-			.iter()
-			.filter_map(Weak::upgrade)
-			.find(|f| f.feeds(&fd));
-		let feed = if let Some(feed) = found {
-			feed
-		} else {
-			let feed = Arc::new(Feed::new(fd)?);
-			feeds.push(Arc::downgrade(&feed));
-			feed
-		};
-		drop(feeds);
-		let child = feed.child_end()?;
-		if !held.iter().any(|h| Arc::ptr_eq(h, &feed)) {
-			held.push(feed);
+		for _ in 0..CHOICES {
+			let mut feeds = self.feeds.lock();
+			feeds.retain(|f| f.strong_count() > 0);
+			let found = feeds
+				.iter()
+				.filter_map(Weak::upgrade)
+				.find(|f| f.feeds(&fd));
+			let feed = if let Some(feed) = found {
+				feed
+			} else {
+				let feed = Arc::new(Feed::new(fd.clone())?);
+				feeds.push(Arc::downgrade(&feed));
+				feed
+			};
+			drop(feeds);
+			chosen(&feed);
+			let Some(child) = feed.child_end()? else {
+				continue;
+			};
+			if !held.iter().any(|h| Arc::ptr_eq(h, &feed)) {
+				held.push(feed);
+			}
+			return Ok(child);
 		}
-		Ok(child)
+		Err(io::Error::other(format!(
+			"the input's feed ended as it was chosen, {CHOICES} times: another spawner's feed of the \
+			 same object ends it"
+		)))
 	}
 }
+
+/// How many times [`Shared::input`] chooses a feed that ends as it is chosen.
+const CHOICES: usize = 8;
 
 impl NativeSpawner {
 	/// A spawner with `config`.
@@ -297,8 +345,7 @@ impl NativeSpawner {
 
 	/// The process umask read when the spawner was created (Unix; `None`
 	/// elsewhere or when it could not be read). A host gives its shells
-	/// this mask: externals spawned with it take the `posix_spawn` path,
-	/// which cannot set another.
+	/// this mask. On macOS, matching it allows `posix_spawn`.
 	#[cfg_attr(
 		not(unix),
 		expect(clippy::missing_const_for_fn, reason = "the Unix version reads the spawner's state")
@@ -319,11 +366,13 @@ impl NativeSpawner {
 	/// whoever calls this (every external's `poll_wait` and a
 	/// [`Parker`](crate::sys::Parker) do) and wakes `cx`'s task when it can go
 	/// on.
-	pub fn poll_orphans(cx: &Context<'_>) {
-		crate::sys::pump::orphan::poll(cx);
+	pub fn poll_orphans(cx: &Context<'_>, key: &mut crate::sys::WaitKey) {
+		crate::sys::pump::orphan::poll(cx, key);
 	}
 
-	/// Spawn `spec`; see the module docs for the process lifecycle.
+	/// Spawn `spec`; see the module docs for the process lifecycle. A program
+	/// the kernel refuses as busy fails at once with `ETXTBSY`
+	/// ([`NativeSpawner::start`] can try it again).
 	///
 	/// # Errors
 	///
@@ -347,15 +396,7 @@ impl NativeSpawner {
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
-		#[cfg(unix)]
-		{
-			imp::spawn(&self.shared, spec, false, changes)
-		}
-		#[cfg(windows)]
-		{
-			drop(changes);
-			imp::spawn(&self.shared, spec)
-		}
+		self.start_tracked(spec, false, changes).immediate()
 	}
 
 	/// [`Self::spawn`] for a program whose resource usage is reported
@@ -384,14 +425,32 @@ impl NativeSpawner {
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
+		self.start_tracked(spec, true, changes).immediate()
+	}
+
+	/// First try, keeping a busy program for an asynchronous retry.
+	pub(crate) fn start(&self, spec: SpawnSpec<'_>) -> Started {
+		self.start_tracked(spec, false, None)
+	}
+
+	/// First try with resource measurement and file-change tracking.
+	pub(crate) fn start_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		measured: bool,
+		changes: Option<SpawnChanges>,
+	) -> Started {
+		#[cfg(any(test, feature = "test-support"))]
+		crate::sys::work::spawned();
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, true, changes)
+			imp::start(&self.shared, spec, measured, changes)
 		}
 		#[cfg(windows)]
 		{
+			let _ = measured;
 			drop(changes);
-			imp::spawn(&self.shared, spec)
+			Started::Done(imp::spawn(&self.shared, spec))
 		}
 	}
 
@@ -410,6 +469,14 @@ impl NativeSpawner {
 	pub fn kill_leftovers(&self) -> io::Result<Vec<Leftover>> {
 		imp::kill_leftovers(&self.shared)
 	}
+
+	/// What the abandon escalation of each external this spawner dropped
+	/// while it ran (or before the engine collected its exit) did, as it
+	/// recorded it, in the order they were dropped.
+	#[cfg(all(test, unix))]
+	pub(crate) fn escalations(&self) -> Vec<imp::Escalation> {
+		self.shared.state.escalations()
+	}
 }
 
 impl Default for NativeSpawner {
@@ -423,6 +490,73 @@ impl fmt::Debug for NativeSpawner {
 		f.debug_struct("NativeSpawner")
 			.field("config", &self.shared.config)
 			.finish_non_exhaustive()
+	}
+}
+
+/// The waits, in milliseconds, before each new try of a spawn whose program
+/// the kernel refused as busy (`ETXTBSY`): 1023 ms in all.
+///
+/// The copy of a write descriptor that makes a program busy lives only from
+/// another session's fork to that child's exec, so the first short waits
+/// outlast it, and the doubling waits cover a child a loaded host leaves
+/// unscheduled for a while. A program someone really keeps open for writing
+/// still fails after the last wait, with the error bash reports at once.
+#[cfg(unix)]
+const BUSY_WAITS_MS: [u64; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+
+/// The first try of a spawn ([`NativeSpawner::start`]).
+pub(crate) enum Started {
+	/// The external, or the error of its spawn.
+	Done(io::Result<Box<dyn ExtProc>>),
+	/// The kernel refused to run the program: a process holds it open for
+	/// writing (`ETXTBSY`). No process exists; dropping it spawns nothing.
+	#[cfg(unix)]
+	Busy(Busy),
+}
+
+impl Started {
+	/// Synchronous callers report a busy program without waiting.
+	fn immediate(self) -> io::Result<Box<dyn ExtProc>> {
+		match self {
+			Self::Done(spawned) => spawned,
+			#[cfg(unix)]
+			Self::Busy(_) => Err(io::Error::from_raw_os_error(libc::ETXTBSY)),
+		}
+	}
+}
+
+/// A spawn whose program the kernel refused as busy ([`Started::Busy`]):
+/// its descriptors, pumps and placement, kept for the next try.
+#[cfg(unix)]
+pub(crate) struct Busy(Box<imp::Busy>);
+
+#[cfg(unix)]
+impl Started {
+	/// The external once its program ran, or the error: a busy spawn is
+	/// tried again after each wait of [`BUSY_WAITS_MS`], each a timer `sleep`
+	/// makes for that long (the host's), so no thread waits; once the waits
+	/// ran out the error is `ETXTBSY`, the one the first try met. Dropping
+	/// the future before then spawns nothing. Only the Unix hosts call it:
+	/// only a Unix kernel refuses a busy program.
+	pub(crate) async fn settle<S>(self, mut sleep: S) -> io::Result<Box<dyn ExtProc>>
+	where
+		S: FnMut(Duration) -> Box<dyn crate::bash::Timer>,
+	{
+		let mut started = self;
+		let mut waits = BUSY_WAITS_MS.iter();
+		loop {
+			match started {
+				Self::Done(spawned) => return spawned,
+				Self::Busy(busy) => {
+					let Some(&ms) = waits.next() else {
+						return Err(io::Error::from_raw_os_error(libc::ETXTBSY));
+					};
+					let mut timer = sleep(Duration::from_millis(ms));
+					std::future::poll_fn(|cx| timer.poll(cx)).await;
+					started = busy.0.retry();
+				},
+			}
+		}
 	}
 }
 
@@ -503,4 +637,68 @@ fn pipe_end(mut end: End, child_reads: bool, pumps: &mut Vec<Pump>) -> io::Resul
 	// and let the child exit 0 before its relay failed, so `yes | xargs
 	// /bin/echo | head` never ended.
 	Ok(theirs)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::cell::{Cell, RefCell};
+
+	use super::*;
+	use crate::bash::{FdRef, mem::MemBuf};
+
+	/// An engine object of a few bytes that a feed reads ahead of the shell,
+	/// so that a new feed of it ends the one before (`FdRef::read_ahead`).
+	fn object() -> FdRef {
+		FdRef::mem(MemBuf::new((0..64u8).collect::<Vec<u8>>()))
+	}
+
+	// Failure mode: a feed chosen for a child ends before its end is
+	// duplicated, as another spawner's feed of the same object ends it; the
+	// child gets the end of a feed that ended (on macOS the spawn fails), not
+	// its input.
+	#[test]
+	fn a_feed_that_ends_as_it_is_chosen_is_chosen_again() {
+		let fd = object();
+		let spawner = NativeSpawner::new(SpawnConfig::default());
+		let (mut pumps, mut held) = (Vec::new(), Vec::new());
+		let chosen = Cell::new(0);
+		let others = RefCell::new(Vec::new());
+		let child = spawner
+			.shared
+			.input_chosen(End::Fd(fd.clone()), &mut pumps, &mut held, |_| {
+				chosen.set(chosen.get() + 1);
+				// The first two choices end as they are made.
+				if chosen.get() <= 2 {
+					others
+						.borrow_mut()
+						.push(Feed::new(fd.clone()).expect("another spawner's feed"));
+				}
+			});
+		assert!(child.is_ok(), "{child:?}");
+		assert_eq!(chosen.get(), 3, "choices made");
+		assert!(matches!(&held[..], [feed] if feed.feeds(&fd)), "a live feed held");
+	}
+
+	// Failure mode: a spawn whose every choice of a feed ends as it is made
+	// chooses for ever, or hands the child the end of a feed that ended.
+	#[test]
+	fn a_spawn_whose_feeds_keep_ending_fails() {
+		let fd = object();
+		let spawner = NativeSpawner::new(SpawnConfig::default());
+		let (mut pumps, mut held) = (Vec::new(), Vec::new());
+		let chosen = Cell::new(0);
+		let others = RefCell::new(Vec::new());
+		let child = spawner
+			.shared
+			.input_chosen(End::Fd(fd.clone()), &mut pumps, &mut held, |_| {
+				chosen.set(chosen.get() + 1);
+				others
+					.borrow_mut()
+					.push(Feed::new(fd.clone()).expect("another spawner's feed"));
+			});
+		let error = child.expect_err("no feed to give the child");
+		assert!(error.to_string().contains("ended as it was chosen"), "{error}");
+		assert_eq!(chosen.get(), CHOICES, "choices made");
+		assert!(held.is_empty(), "no feed held");
+	}
 }

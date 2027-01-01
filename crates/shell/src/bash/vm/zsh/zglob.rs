@@ -43,7 +43,7 @@ use crate::bash::{
 		Cx, Kernel,
 		exec::{self, Flow},
 		expand::{Expander, Stop, X},
-		glob::{Ask, Fact, answer},
+		glob::{Ask, Fact, answer, first_of_each},
 		probe,
 		proc::{Atom, Scratch, Vproc},
 	},
@@ -870,7 +870,8 @@ struct Run<'a> {
 
 impl Run<'_> {
 	/// The cwd-relative fs path for a metafied path. Keep an empty path
-	/// empty: `answer` joins it to the cwd without an artificial `.` component.
+	/// empty: `answer` lists the cwd for it without an artificial `.`
+	/// component, and its stat fails, as zsh's `stat("")` does.
 	fn fspath(p: &[u8]) -> BString {
 		BString::from(unmetafy(p))
 	}
@@ -1659,22 +1660,21 @@ fn glob_words(
 		if missing.is_empty() && eval_missing.is_empty() {
 			break Ok(words);
 		}
-		for m in missing {
-			if !walk.facts.contains_key(&m) && !walk.asking.contains(&m) {
-				walk.asking.push_back(m);
-			}
-		}
+		// The loop above asked every open question: `asking` is empty.
+		walk
+			.asking
+			.extend(first_of_each(missing.into_iter().filter(|m| !walk.facts.contains_key(m))));
 		// File-system questions first: the code runs once the walk has
 		// reached its file, in the walk's order.
 		if !walk.asking.is_empty() {
 			continue;
 		}
 		walk.eval_asking.clear();
-		for m in eval_missing {
-			if !walk.evals.contains_key(&m) && !walk.eval_asking.contains(&m) {
-				walk.eval_asking.push_back(m);
-			}
-		}
+		walk.eval_asking.extend(first_of_each(
+			eval_missing
+				.into_iter()
+				.filter(|m| !walk.evals.contains_key(m)),
+		));
 		let Some(ask) = walk.eval_asking.pop_front() else {
 			continue;
 		};

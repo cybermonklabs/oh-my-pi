@@ -1768,11 +1768,16 @@ export function registerRpcPersistenceSurface(
 				type: "notice",
 				level: "warning",
 				message,
-				source: notice.reason === "archive-recovery" ? "session-archive" : "session-persistence",
+				source:
+					notice.reason === "cold-store"
+						? "session-cold-store"
+						: notice.reason === "archive-recovery"
+							? "session-archive"
+							: "session-persistence",
 			});
 			process.stderr.write(`${message}\n`);
 		},
-		{ includeArchive: true },
+		{ includeArchive: true, includeColdStore: true },
 	);
 	return () => {
 		unsubscribeFailures();
@@ -1940,7 +1945,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
-	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+	const liveBridge = new RpcLiveBridge(session, output, createLiveSession, undefined, () => {
+		if (sessionDictationBridge.active) return "End dictation before starting live voice";
+		if (sessionChangesInProgress > 0 || shutdownState.requested) return "Session is changing or shutting down";
+		return undefined;
+	});
 	let lastDictationError: { message: string } | undefined;
 	const sessionDictationBridge = new RpcDictationBridge(
 		session,
@@ -1988,6 +1997,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// mode emits `session_start`, so a signal there disposes the session too. Earlier in startup, while extensions
 	// load, the store that holds the lease gives it back itself (postmortem's `afterOthers`).
 	postmortem.register("rpc-mode-session", async reason => {
+		// The awaits below come before the session's own dispose, so the session is marked disposing first, as its
+		// contract asks of such a wrapper ({@link AgentSession.beginDispose}): told then that the process is ending, it
+		// keeps its completed background results at once ({@link AgentSession.markProcessEnding}), before the bridge
+		// shutdown spends postmortem's cleanup window; a session not disposing would ignore that. The same holds when
+		// the signal joins the stdin-end disposal. A project move in progress refuses the mark: the dispose waits for
+		// the move and marks then.
+		try {
+			session.beginDispose();
+		} catch (error) {
+			logger.warn("Could not mark the RPC session disposing at a signal", { reason, error: String(error) });
+		}
+		session.markProcessEnding(reason);
 		subagentRegistry?.dispose();
 		loopController.dispose();
 		sessionDictationBridge.dispose();
@@ -2219,7 +2240,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output(error(id, command, promptError.message, rpcBusyCode(promptError)));
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
-	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
+	const hostFeatures: Record<SlashCommandHostFeature, boolean> = {
+		plan: !options.headless,
+		loop: true,
+		goal: true,
+		live: true,
+	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
@@ -2245,6 +2271,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommandsUpdate }),
 		// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
 		setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
+		live: liveBridge,
 		notifyTitleChanged: async () => {
 			output({
 				type: "session_info_update",
@@ -2988,9 +3015,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim())) {
 					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
 				}
-				if (dictationBridge.active) return error(id, command.type, "End dictation before starting live voice");
-				if (sessionChangesInProgress > 0 || shutdownState.requested)
-					return error(id, command.type, "Session is changing or shutting down");
 				try {
 					return success(
 						id,

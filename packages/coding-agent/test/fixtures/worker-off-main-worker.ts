@@ -8,11 +8,14 @@
  */
 import { type MessagePort, parentPort } from "node:worker_threads";
 import { Agent, type AgentMessage, type AsideBoundary, type AsideMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Shell } from "@oh-my-pi/pi-natives";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { executeCancel } from "../../src/async/job-control";
 import { ModelRegistry } from "../../src/config/model-registry";
+import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { getFileChangePrivacyAsync } from "../../src/exec/file-change-privacy";
 import { shellJobController, type ShellJobLaunch } from "../../src/exec/shell-job-controller";
 import { Settings } from "../../src/config/settings";
@@ -84,6 +87,10 @@ type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Pr
 /** The executor's wake-turn observer on this worker's session, once `armWakeMonitor` attached it. */
 let wakeObserver: WakeObserver | undefined;
 let meterTimer: Timer | undefined;
+/** Reached by a format step once `holdArtifact` holds this session's artifact allocation. */
+const artifactReached = Promise.withResolvers<void>();
+/** Ends the hold `holdArtifact` put on this session's artifact allocation. */
+const artifactRelease = Promise.withResolvers<void>();
 let meterLast = 0;
 let meterLongest = 0;
 
@@ -119,8 +126,11 @@ function entryId(entry: unknown): string {
 	return typeof id === "string" ? id : "";
 }
 
-/** A real session homed here on a mock model, whose job manager and agent registry are main's. */
-async function open(manager: RemoteAsyncJobManager, interactive: boolean): Promise<AgentSession> {
+/**
+ * A real session homed here on a mock model, whose job manager and agent registry are main's. Its transcript is in
+ * memory, or in a session file under `sessionDir`.
+ */
+async function open(manager: RemoteAsyncJobManager, interactive: boolean, sessionDir?: string): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
@@ -134,7 +144,7 @@ async function open(manager: RemoteAsyncJobManager, interactive: boolean): Promi
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const opened = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: sessionDir ? SessionManager.create(sessionDir, sessionDir) : SessionManager.inMemory(),
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: WORKER_AGENT_ID,
@@ -188,6 +198,50 @@ function remoteRegistry(): RemoteAgentRegistry {
 	return registry;
 }
 
+/** An assistant reply of the worker's model, with `content`, for a history a row seeds. */
+function reply(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+/**
+ * Main's artifacts directory, read through main's `local://` options, as the manager a subagent adopts from its parent
+ * gives it: `sessionDir` waits for main, `readSessionDir` awaits it. It reads main each time.
+ */
+function mainArtifacts(options: LocalProtocolOptions): ArtifactManagerApi {
+	const unused = (): never => {
+		throw new Error("this row allocates no artifact");
+	};
+	return {
+		get dir(): string {
+			return unused();
+		},
+		get sessionDir(): string | null {
+			return options.getArtifactsDir?.() ?? null;
+		},
+		readSessionDir: async () => (options.readArtifactsDir ? await options.readArtifactsDir() : null),
+		allocatePath: unused,
+		save: unused,
+		exists: unused,
+		getPath: unused,
+	};
+}
+
 /** Main's `local://` options as this worker decodes them: getters that read main. */
 function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 	return typeof value === "object" && value !== null && typeof Reflect.get(value, "getArtifactsDir") === "function";
@@ -197,7 +251,7 @@ const probe: OffMainProbe = async (op, ...args) => {
 	switch (op) {
 		case "open":
 			mainManager = remoteManager(args[0]);
-			session = await open(mainManager, args[1] === true);
+			session = await open(mainManager, args[1] === true, typeof args[2] === "string" ? args[2] : undefined);
 			return true;
 		case "meterStart":
 			clearInterval(meterTimer);
@@ -259,6 +313,60 @@ const probe: OffMainProbe = async (op, ...args) => {
 		case "dispose":
 			await current().dispose();
 			return true;
+		// Dispose this worker's session and return the job results it wrote to the transcript while this probe's
+		// subscription was live, that is before the dispose detached. args[0] "sigterm": the process is ending.
+		case "disposeKeeping": {
+			const kept: unknown[] = [];
+			const unsubscribe = current().subscribe(event => {
+				if (event.type !== "message_end") return;
+				const { message } = event;
+				if (message.role === "custom" && message.customType === "async-result") kept.push(message.content);
+			});
+			try {
+				await current().dispose(args[0] === "sigterm" ? { reason: postmortem.Reason.SIGTERM } : {});
+			} finally {
+				unsubscribe();
+			}
+			return kept;
+		}
+		// Begin this worker's session's dispose and run no full dispose after it, as a teardown that throws after
+		// `beginDispose` leaves it; return the job results written to the transcript within args[0] ms.
+		case "beginDisposeKeeping": {
+			const kept: unknown[] = [];
+			const written = Promise.withResolvers<void>();
+			const unsubscribe = current().subscribe(event => {
+				if (event.type !== "message_end") return;
+				const { message } = event;
+				if (message.role !== "custom" || message.customType !== "async-result") return;
+				kept.push(message.content);
+				written.resolve();
+			});
+			try {
+				current().beginDispose();
+				await Promise.race([written.promise, Bun.sleep(Number(args[0]))]);
+			} finally {
+				unsubscribe();
+			}
+			return kept;
+		}
+		// Hold this session's artifact allocation, the format step of a result too long to carry inline, until
+		// `releaseArtifact`; `artifactHeld` returns once a format step reached it.
+		case "holdArtifact": {
+			const manager = current().sessionManager;
+			const allocate = manager.allocateArtifactPath.bind(manager);
+			manager.allocateArtifactPath = async (...params) => {
+				artifactReached.resolve();
+				await artifactRelease.promise;
+				return allocate(...params);
+			};
+			return true;
+		}
+		case "artifactHeld":
+			await artifactReached.promise;
+			return true;
+		case "releaseArtifact":
+			artifactRelease.resolve();
+			return true;
 		case "openNotify": {
 			const send = current().openAsyncNotify({
 				id: String(args[0]),
@@ -272,6 +380,56 @@ const probe: OffMainProbe = async (op, ...args) => {
 		case "prompt":
 			await current().prompt(String(args[0]));
 			return true;
+		// A new session, as `/new` starts one: whether it went on.
+		case "newSession":
+			return await current().newSession();
+		// A clear of the conversation, as `/clear` makes one: whether it went on.
+		case "clear":
+			return (await current().resetSessionContext()) !== undefined;
+		case "sessionFile":
+			return current().sessionFile ?? null;
+		// A switch to the session file args[0], as `/resume` makes one: whether it went on.
+		case "switchTo":
+			return await current().switchSession(String(args[0]), { keepModel: true });
+		// How many times the text args[0] is in this session's entries.
+		case "entriesWith":
+			return JSON.stringify(current().sessionManager.getEntries()).split(String(args[0])).length - 1;
+		// A history in which the tool call args[0] launched a job: a prompt, that call and its result, a reply, a prompt
+		// and a reply. Returns the second prompt's entry: a move onto it keeps the launch on the branch.
+		case "seedLaunch": {
+			const manager = current().sessionManager;
+			const call = String(args[0]);
+			manager.appendMessage({ role: "user", content: "first prompt", timestamp: Date.now() });
+			manager.appendMessage(
+				reply([{ type: "toolCall", id: call, name: "bash", arguments: { command: "sleep 1" } }], "toolUse"),
+			);
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: call,
+				toolName: "bash",
+				content: [{ type: "text", text: "Started background job." }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			manager.appendMessage(reply([{ type: "text", text: "launched" }]));
+			const second = manager.appendMessage({ role: "user", content: "second prompt", timestamp: Date.now() });
+			manager.appendMessage(reply([{ type: "text", text: "second reply" }]));
+			return second;
+		}
+		// A rewind onto entry args[0], as the extension API makes one (abortForRewind, then navigateTree): whether it
+		// moved.
+		case "rewindTo": {
+			if (await current().abortForRewind()) throw new Error("the rewind kept the turn");
+			return !(await current().navigateTree(String(args[0]), { requireIdle: true })).cancelled;
+		}
+		// Give this session main's artifacts directory, read through main's `local://` options args[0] (see
+		// `mainArtifacts`), as a subagent adopts its parent's artifact manager.
+		case "adoptMainArtifacts": {
+			const options = args[0];
+			if (!isLocalProtocolOptions(options)) throw new Error("expected main's local:// options");
+			current().sessionManager.adoptArtifactManager(mainArtifacts(options));
+			return true;
+		}
 		case "keepRealResultReceipts":
 			keepRealResultReceipts = true;
 			return true;
@@ -378,6 +536,16 @@ const probe: OffMainProbe = async (op, ...args) => {
 		case "wakeTurnStart": {
 			if (!wakeObserver) throw new Error("arm the wake monitor first");
 			return wakeObserver([ircMessage(String(args[0]))]) !== undefined;
+		}
+		// The native job limit a shell run of this worker's agent gets from main's free slots: `undefined` is none.
+		case "shellLimit": {
+			if (!mainManager) throw new Error("open the worker session first");
+			const admission = await shellJobController(mainManager).admit();
+			try {
+				return { unlimited: admission.jobLimit === undefined, slots: admission.jobLimit ?? null };
+			} finally {
+				admission.release();
+			}
 		}
 		// A shell run of this worker's agent whose command args[0] leaves a background job: the run's admit, the job's
 		// publish and its end go to main's job manager. Returns the job's id.

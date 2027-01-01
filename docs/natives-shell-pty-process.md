@@ -38,6 +38,8 @@ Both stream merged stdout/stderr text through a threadsafe callback and return `
 
 Persistent `Shell` also exposes `liveBackgroundJobCount()`, which silently reaps completed jobs and returns the number of live jobs tracked by the session. Hosts can retain per-call shells while ordinary background jobs remain alive. Only jobs that still run an external process count; exited ones are reaped between commands and keep their status for a later `wait`. Builtin `nohup <command> &` is special: the operand is detached so it survives shell teardown; this is not the behavior of the system `nohup` binary.
 
+`close()` ends the session now, as collecting the `Shell` does later: its background jobs end, in-engine work only (`while :; do :; done &`) among them, and the next `run()` starts a fresh session. The processes of jobs a run observed (`observeJobs`) stay with the host that observes them, as at a collection. It waits for a command in flight to finish first. A host that stops keeping a per-call shell closes it, so work no count keeps does not run on until a garbage collection.
+
 `ShellOptions` supports `sessionEnv`, `snapshotPath`, output `minimizer`, and `filesystem`. `ShellExecuteOptions` additionally supports `command`, `cwd`, command-scoped `env`, `timeoutMs`, and `signal`. `ShellRunOptions` supports `command`, `cwd`, command-scoped `env`, `timeoutMs`, `signal`, and a run-only `filesystem` override.
 
 ### Session creation and environment model
@@ -54,7 +56,7 @@ Rust starts a `omp_shell::session::Session` (the bash engine driven by a task on
 - skip-list for shell-sensitive vars (`PS1`, `PWD`, `SHLVL`, bash function exports, etc.),
 - a non-exported `env="$env"` fallback so PowerShell-style `$env:NAME` survives parameter expansion unless the user shadows `env`.
 
-URL-backed external spawns return an owned `SpawnFuture`, which the VM polls without blocking the driver. Cancelling a pending spawn drops its provider request before launching a process. External I/O pumps and decoding relays are cooperative state machines polled with the process; they do not park threads around engine I/O. Shared input feeds retain one OS pipe per engine descriptor and return unread bytes when their last holder closes. The shell's own reads and seeks of that descriptor go through the feed until then: they first take back what no child has read from the pipe, so builtins and externals share one input. Linux takes it back through `/proc/self/fd`, Windows by reading an unbuffered pipe on a thread, and other systems through a FIFO in the temporary directory. The standalone `obash` driver uses the same pollable operations without requiring a Tokio runtime.
+URL-backed external spawns return an owned `SpawnFuture`, which the VM polls without blocking the driver. Cancelling a pending spawn drops its provider request before launching a process. External I/O pumps and decoding relays are cooperative state machines polled with the process; they do not park threads around engine I/O. Shared input feeds retain one OS pipe per engine descriptor and return unread bytes when their last holder closes. The shell's own reads and seeks of that descriptor go through the feed until then: they first take back what no child has read from the pipe, so builtins and externals share one input. Linux takes it back through `/proc/self/fd`, Windows by reading an unbuffered pipe on a thread, and other systems through a FIFO in the temporary directory. macOS gives the end of a FIFO to one waiting reader at a time, so the feed repeats it until its last holder closes, then after its close until no process holds the FIFO open for reading (at most 2 s; a process that ends waits a quarter of a second for those repeats). The shell reads such a FIFO only while a write end is open, so it never takes the end from a child. The standalone `obash` driver uses the same pollable operations without requiring a Tokio runtime.
 
 Session env behavior:
 
@@ -316,6 +318,7 @@ Layout behavior:
 | `shell.run(options, onChunk?)`               | `Shell::run`                       | Reuses session on keepalive control flow         |
 | `shell.abort()`                              | `Shell::abort`                     | Aborts active run for that shell instance        |
 | `shell.liveBackgroundJobCount()`             | `Shell::live_background_job_count` | Reaps jobs, then counts live background children |
+| `shell.close()`                              | `Shell::close`                     | Ends the session and its background jobs now     |
 | `new PtySession()`                           | `PtySession` class                 | Stateful PTY session                             |
 | `pty.start(options, onChunk?, onStart?)`     | `PtySession::start`                | Shell-command PTY run                            |
 | `pty.startArgv(options, onChunk?, onStart?)` | `PtySession::start_argv`           | Direct executable/argv PTY run                   |

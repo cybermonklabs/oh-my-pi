@@ -8,8 +8,10 @@ import {
 	type AsyncJobManagerApi,
 } from "../async/job-manager";
 import {
-	jobOutputSources,
+	type JobOutputLines,
+	type JobOutputSource,
 	type JobResultTail,
+	jobOutputSources,
 	primaryOutputSource,
 	RESULT_TAIL_LINES,
 	shellJobOutputs,
@@ -41,7 +43,7 @@ export interface ShellJobLaunch {
 	lifecycle: "interactive" | "externalHost";
 	/** The host kills the launch's children at session end ({@link reapsBackground}); unset follows `lifecycle`. */
 	reapsBackground?: boolean;
-	/** An external host that opted in to waiting for finite-deadline jobs. */
+	/** An external host that holds the run for finite-deadline jobs: one that waits for them, or takes the turns they start. */
 	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
@@ -50,6 +52,79 @@ export interface ShellJobLaunch {
 	parentJobId?: string;
 	/** Saves a settled child's full output as a session artifact (`local://<id>.log`), returning its id. */
 	saveArtifact?: (text: string) => Promise<string | undefined>;
+}
+
+/** How long a settled job's result waits for the job's output streams to close. */
+const OPEN_STREAM_GRACE_MS = 250;
+
+/** How long one read of a settled job's output may take before its result goes on without it. */
+const OUTPUT_READ_MS = 2_000;
+
+/**
+ * `work`'s value, or `undefined` once `deadline` (a `Date.now()` time) passes or `signal` aborts
+ * first. The work goes on: the caller only stops waiting for it, and drops its failure.
+ */
+async function byDeadline<T>(work: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T | undefined> {
+	if (signal?.aborted) {
+		work.catch(() => {});
+		return undefined;
+	}
+	const stop = Promise.withResolvers<undefined>();
+	const handle = setTimeout(() => stop.resolve(undefined), Math.max(0, deadline - Date.now()));
+	const abort = () => stop.resolve(undefined);
+	signal?.addEventListener("abort", abort, { once: true });
+	try {
+		return await Promise.race([work, stop.promise]);
+	} finally {
+		clearTimeout(handle);
+		signal?.removeEventListener("abort", abort);
+	}
+}
+
+/** A stream whose lines a result may show: the job's output or a file it wrote, never a pipe. */
+function shownOpen(source: JobOutputSource): boolean {
+	return source.open && source.kind !== "pipe";
+}
+
+/**
+ * What a settled job's result shows: the newest lines of its primary stream, read once each
+ * stream it may show has closed, or as they stand when {@link OPEN_STREAM_GRACE_MS} ends (listed
+ * once more then) or at an abort. A stream is often still open for a moment after the job
+ * settles, until the shell drops the job's descriptors. One that stays open has a writer the job
+ * left behind (a program it started that forked): more output may still come there (`live`), and
+ * the result says so. An abort ends only the wait: a cancelled job's result still shows what it
+ * wrote. A read that does not answer in {@link OUTPUT_READ_MS} (a list while waiting: by the
+ * wait's end) leaves the result without what it would have read; a list that fails while it
+ * waits leaves the result with what the list before it showed.
+ */
+export async function settledTail(
+	job: Parameters<typeof jobOutputSources>[0],
+	signal: AbortSignal,
+): Promise<{ primary: JobOutputSource; live?: JobOutputSource; tail: JobOutputLines } | undefined> {
+	const deadline = Date.now() + OPEN_STREAM_GRACE_MS;
+	let sources = (await byDeadline(jobOutputSources(job), Date.now() + OUTPUT_READ_MS)) ?? [];
+	const relist = () => jobOutputSources(job).catch(() => undefined);
+	for (let pause = 1; sources.some(shownOpen) && !signal.aborted; pause = Math.min(pause * 2, 32)) {
+		const left = deadline - Date.now();
+		if (left <= 0) {
+			// A timer can fire late (on macOS by tens of ms) and a list still pending at the wait's
+			// end is dropped, so the last answer can be older than the wait: one that showed a
+			// stream open which has closed since would report a writer that is gone.
+			sources = (await byDeadline(relist(), Date.now() + OUTPUT_READ_MS, signal)) ?? sources;
+			break;
+		}
+		const next = await byDeadline(Bun.sleep(Math.min(pause, left)).then(relist), deadline, signal);
+		// None: the list failed, the wait has ended (listed once more above), or an abort ended it.
+		if (next) sources = next;
+	}
+	const primary = primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0);
+	if (!primary) return undefined;
+	const live = shownOpen(primary) ? primary : sources.find(shownOpen);
+	const tail = await byDeadline(
+		primary.readLines(1, RESULT_TAIL_LINES, { newest: true }),
+		Date.now() + OUTPUT_READ_MS,
+	);
+	return tail && { primary, live, tail };
 }
 
 export function validateShellJobTimeout(session: ToolSession, seconds: number | undefined, maxTimeout: number): void {
@@ -91,14 +166,15 @@ export function shellJobLaunch(
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
 		reapsBackground: reapsBackground(session.backgroundLifecycle, session.settings),
-		waitShellJobs: session.waitShellJobs,
+		waitShellJobs: session.waitShellJobs === true || session.hostTakesAgentTurns === true,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
 		saveArtifact: session.allocateOutputArtifact ? text => saveOutputArtifact(session, text) : undefined,
 	};
 }
 
 export interface ShellJobAdmission {
-	readonly jobLimit: number;
+	/** Jobs the shell may start; undefined for no limit, since the native side would read `Infinity` as 0. */
+	readonly jobLimit: number | undefined;
 	release(): void;
 }
 
@@ -129,6 +205,8 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 			})),
 			interactive,
 			reaps,
+			// The children of one call share its timeout, so they all hold the run or none does.
+			holds: jobs.some(job => !job.observeOnly),
 		})
 		.trim();
 }
@@ -137,13 +215,26 @@ interface Transport {
 	readonly listeners: Map<number, (event: ShellJobEvent) => void>;
 	/** A published unit can finish before the run's promise transports its descriptors to JS. */
 	readonly pending: Map<number, ShellJobEvent>;
+	/** Runs once the shell's last published row retires: a host let the shell go meanwhile. */
+	afterRows?: () => void;
 }
 const kTransport = Symbol("shell.jobTransport");
 const kKeepsJobs = Symbol("shell.keepsJobs");
 type ObservedShell = Shell & { [kTransport]?: Transport; [kKeepsJobs]?: true };
-/** A session shell may serve both observed tool calls and unobserved user commands. */
-export function hasShellJobTransport(shell: ObservedShell): boolean {
-	return shell[kTransport] !== undefined;
+/**
+ * Whether a published job row is still on this shell: its job and output live in the shell's
+ * session. A session shell may serve both observed tool calls and unobserved user commands, so a
+ * shell the bash tool used holds no row once its rows retire.
+ */
+export function hasLiveShellJobRows(shell: ObservedShell): boolean {
+	return (shell[kTransport]?.listeners.size ?? 0) > 0;
+}
+
+/** Runs `then` once no published job row is left on this shell: now when none is, else when the last one retires. */
+export function afterShellJobRows(shell: ObservedShell, then: () => void): void {
+	const state = shell[kTransport];
+	if (!state?.listeners.size) then();
+	else state.afterRows = then;
 }
 
 /**
@@ -228,7 +319,9 @@ export class ShellJobController {
 			if (shell && this.#launches.get(shell) === launch) this.#launches.delete(shell);
 		};
 		try {
-			return { jobLimit: await this.manager.availableSlotsAsync(), release };
+			// A finite count, 0 included, is a limit; no cap (Infinity) gives the shell none.
+			const slots = await this.manager.availableSlotsAsync();
+			return { jobLimit: Number.isFinite(slots) ? slots : undefined, release };
 		} catch (error) {
 			release();
 			throw error;
@@ -295,8 +388,9 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
-		// holds a run for a strict-scope or finite-deadline job. Otherwise the job is observe-only.
+		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422) or
+		// takes the turns jobs start, holds a run for a strict-scope or finite-deadline job. Otherwise the
+		// job is observe-only.
 		const holdsRun =
 			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&
 			(launch.strictScope || launch.timeout.kind === "finite");
@@ -323,6 +417,11 @@ export class ShellJobController {
 			if (!rows?.size) this.#published.delete(shell);
 			shell.releaseJob(token);
 			settled.resolve(undefined);
+			if (state.listeners.size === 0 && state.afterRows) {
+				const then = state.afterRows;
+				state.afterRows = undefined;
+				then();
+			}
 		};
 		const id = await manager.registerAsync(
 			"bash",
@@ -357,17 +456,17 @@ export class ShellJobController {
 					let resultTail: JobResultTail | undefined;
 					try {
 						// Read on the originating thread, not through the manager's worker proxy.
-						const sources = await jobOutputSources({ id: jobId, generation: row.generation, outputs });
-						const primary = primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0);
-						if (primary) {
-							const tail = await primary.readLines(1, RESULT_TAIL_LINES, { newest: true });
-							if (tail && tail.total > 0) {
+						const shown = await settledTail({ id: jobId, generation: row.generation, outputs }, signal);
+						if (shown) {
+							const { primary, live, tail } = shown;
+							// An open stream with nothing in it yet is not a silent job.
+							if (tail.total > 0 || live) {
 								let uri = primary.uri;
 								let spilled = false;
 								// Spill every non-empty text stream so the advertised Output:
 								// handle outlives the job row and consumed short-output children
 								// still take the short eviction grace.
-								if (!tail.binary && launch.saveArtifact) {
+								if (!tail.binary && launch.saveArtifact && tail.total > 0) {
 									let text: string | undefined;
 									if (tail.from === 1 && tail.lines.length === tail.total) {
 										text = `${tail.lines.join("\n")}\n`;
@@ -375,7 +474,13 @@ export class ShellJobController {
 										try {
 											const lines: string[] = [];
 											for (let from = 1; from <= tail.total;) {
-												const page = await primary.readLines(from, 1024);
+												const page = await byDeadline(
+													primary.readLines(from, 1024).then(read => read ?? null),
+													Date.now() + OUTPUT_READ_MS,
+												);
+												if (page === undefined) {
+													throw new Error(`no answer in ${OUTPUT_READ_MS} ms`);
+												}
 												if (!page || page.lines.length === 0) break;
 												lines.push(...page.lines);
 												from = page.from + page.lines.length;
@@ -402,6 +507,7 @@ export class ShellJobController {
 									from: tail.from,
 									lines: tail.lines,
 									...(spilled ? { spilled: true } : {}),
+									...(live ? { live: live.uri } : {}),
 								};
 							}
 						}

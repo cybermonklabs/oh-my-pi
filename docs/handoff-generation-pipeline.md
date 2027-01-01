@@ -62,7 +62,7 @@ Before the oneshot, the prepared context (handoff instruction, system prompt, an
 
 If a provider rejects explicit `toolChoice: "none"` because it supports only automatic tool choice, the function retries once with `toolChoice: "auto"`. Tools remain present for cache-prefix compatibility, but returned tool-call blocks are ignored; only text blocks are joined.
 
-Each tool-choice lane also opts into the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). This is separate from the session's `auto_retry_*` lifecycle.
+Each tool-choice lane also opts into the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). In an automatic pass it does not repeat what the provider repeated already, and the handoff runs under the pass's [limit on the time without an answer](./compaction.md#while-no-provider-answers). This is separate from the session's `auto_retry_*` lifecycle.
 
 ```ts
 await generateHandoffFromContext(context, model, {
@@ -107,7 +107,7 @@ On LLM conversion, `method: "handoff"` selects `packages/agent/src/compaction/pr
 
 ### Automatic handoff
 
-Manual `/handoff` works regardless of the context-maintenance method order. To use this pipeline automatically, include `handoff` in `compaction.methodOrder` (the default order is `remote`, `handoff`, `snapcompact`, `shake`, `soft`). With async compaction on, threshold-triggered handoffs are generated in the background (see below). Threshold passes that background generation cannot absorb (post-turn, pre-prompt, mid-turn) and `incomplete` recovery generate and commit the document inline; a post-turn handoff completes before the run's `agent_end` settles. Input `overflow` skips handoff generation because the request would carry the same oversized input — but an already-armed speculative handoff result can still be applied during overflow recovery.
+Manual `/handoff` works regardless of the context-maintenance method order. To use this pipeline automatically, include `handoff` in `compaction.methodOrder` (the default order is `remote`, `snapcompact`, `handoff`, `shake`, `soft`). With async compaction on, threshold-triggered handoffs are generated in the background (see below). Threshold passes that background generation cannot absorb (post-turn, pre-prompt, mid-turn) and `incomplete` recovery generate and commit the document inline; a post-turn handoff completes before the run's `agent_end` settles. Input `overflow` skips handoff generation because the request would carry the same oversized input — but an already-armed speculative handoff result can still be applied during overflow recovery.
 
 Async compaction (`compaction.asyncEnabled`, on by default) generates the handoff document speculatively in the pre-threshold band and commits it instantly when the threshold is crossed. A turn that jumps past the threshold first starts the generation in the background and keeps running until context outgrows the grace band. A speculative handoff that times out, returns no usable document, or fails with a non-retriable error is not requested again until a compaction commits. See `docs/compaction.md`.
 

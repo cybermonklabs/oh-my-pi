@@ -13,8 +13,9 @@ use std::{
 
 use omp_shell::{
 	SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
-	SessionCommands, Shell, ShellRunOptions, ShellRunResult, cancel::CancelToken,
-	reserved_command_names,
+	SessionCommands, Shell, ShellOptions, ShellRunOptions, ShellRunResult,
+	cancel::{CancelToken, Deadline},
+	reserved_command_names, testkit,
 };
 
 /// A handler answering with `reply`.
@@ -65,15 +66,16 @@ impl Drop for DropFlag {
 }
 
 /// Commands whose calls never answer; `dropped` is set once one is abandoned,
-/// and `started` is created when one begins.
-fn hanging(names: &[&str], dropped: &Arc<AtomicBool>, started: Option<&Path>) -> SessionCommands {
+/// and `began` runs when one begins.
+fn hanging(
+	names: &[&str],
+	dropped: &Arc<AtomicBool>,
+	began: impl Fn() + Send + Sync + 'static,
+) -> SessionCommands {
 	let dropped = Arc::clone(dropped);
-	let started = started.map(Path::to_path_buf);
 	commands(names, move |_| {
 		let flag = DropFlag(Arc::clone(&dropped));
-		if let Some(started) = &started {
-			std::fs::write(started, b"").expect("mark started");
-		}
+		began();
 		Box::pin(async move {
 			let _flag = flag;
 			std::future::pending::<Result<SessionCommandResult, String>>().await
@@ -88,6 +90,17 @@ async fn run(
 	cwd: Option<&Path>,
 	timeout_ms: Option<u32>,
 ) -> (ShellRunResult, String) {
+	run_until(shell, command, commands, cwd, CancelToken::new(timeout_ms)).await
+}
+
+/// [`run`], stopped by `cancel`.
+async fn run_until(
+	shell: &Shell,
+	command: &str,
+	commands: Option<SessionCommands>,
+	cwd: Option<&Path>,
+	cancel: CancelToken,
+) -> (ShellRunResult, String) {
 	let (tx, rx) = flume::unbounded::<String>();
 	let result = shell
 		.run(
@@ -98,16 +111,16 @@ async fn run(
 				..Default::default()
 			},
 			Some(tx),
-			CancelToken::new(timeout_ms),
+			cancel,
 		)
 		.await
 		.expect("run");
 	(result, rx.drain().collect())
 }
 
-/// Wait up to a second for `flag`.
-async fn eventually(flag: &AtomicBool) -> bool {
-	let deadline = Instant::now() + Duration::from_secs(1);
+/// Wait for `flag`, at most `limit`.
+async fn eventually(flag: &AtomicBool, limit: Duration) -> bool {
+	let deadline = Instant::now() + limit;
 	while !flag.load(Ordering::Acquire) {
 		if Instant::now() > deadline {
 			return false;
@@ -366,21 +379,49 @@ async fn concurrent_invocations_are_in_flight_together() {
 	assert_eq!(lines, ["a", "b"]);
 }
 
-/// A timed-out run ends promptly and abandons the pending call; the shell
+/// A timed-out run ends by itself and abandons the pending call; the shell
 /// then serves the next run's commands.
+///
+/// The run's limit starts when the call begins: one that passes while the
+/// shell still starts ends the run with no call to abandon. The shell's cancel
+/// grace is past the test runner's bound, so a run that waits for its call
+/// ends only at the fixed outer abort of the run (`CANCEL_RUN_GRACE`), which
+/// marks its output incomplete.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_the_run_abandons_a_pending_call() {
-	let shell = Shell::new(None);
+	let shell = Shell::new(Some(ShellOptions {
+		cancel_grace: Some(testkit::child::LIFETIME),
+		..Default::default()
+	}));
 	let dropped = Arc::new(AtomicBool::new(false));
-	let started = Instant::now();
-	let (result, _) =
-		run(&shell, "probe pending", Some(hanging(&["probe"], &dropped, None)), None, Some(100))
-			.await;
-	let elapsed = started.elapsed();
-	assert!(elapsed < Duration::from_millis(1500), "the cancelled run took {elapsed:?}");
+	let limit = Arc::new(Deadline::new(Duration::from_millis(100)));
+	limit.pause();
+	let began = Arc::new(AtomicBool::new(false));
+	let pending = hanging(&["probe"], &dropped, {
+		let (limit, began) = (Arc::clone(&limit), Arc::clone(&began));
+		move || {
+			began.store(true, Ordering::Release);
+			limit.resume();
+		}
+	});
+	let cancel = CancelToken::with_deadline(Some(limit));
+	// The limit stands still until the call begins, so nothing else ends a run
+	// that never makes it.
+	let (result, _) = tokio::time::timeout(
+		Duration::from_secs(30),
+		run_until(&shell, "probe pending", Some(pending), None, cancel),
+	)
+	.await
+	.expect("the run neither made its call nor ended within 30 s");
+	assert!(began.load(Ordering::Acquire), "the run ended before its call began: {result:?}");
 	assert!(result.timed_out);
 	assert_eq!(result.exit_code, None);
-	assert!(eventually(&dropped).await, "the pending call was not abandoned");
+	assert!(!result.incomplete, "the cancelled run did not end by itself: {result:?}");
+	// Only a call that is kept uses this up, so it is past any stall of a host.
+	assert!(
+		eventually(&dropped, Duration::from_secs(30)).await,
+		"the pending call was not abandoned"
+	);
 
 	let log = Log::default();
 	let (result, output) =
@@ -399,7 +440,9 @@ async fn term_cancels_like_an_extra() {
 		&Shell::new(None),
 		"sleep 100 & p=$!; sleep 0.3; kill -TERM $p; wait $p; echo \"extra=$?\"; probe hang & p=$!; \
 		 while [ ! -e started ]; do sleep 0.01; done; kill -TERM $p; wait $p; echo \"command=$?\"",
-		Some(hanging(&["probe"], &dropped, Some(&started))),
+		Some(hanging(&["probe"], &dropped, move || {
+			std::fs::write(&started, b"").expect("mark started");
+		})),
 		Some(root.path()),
 		Some(10_000),
 	)
@@ -414,7 +457,10 @@ async fn term_cancels_like_an_extra() {
 	let extra = status("extra=").expect("extra status");
 	assert_eq!(status("command=").as_deref(), Some(extra.as_str()), "{output}");
 	assert_ne!(extra, "0");
-	assert!(eventually(&dropped).await, "the cancelled call was not abandoned");
+	assert!(
+		eventually(&dropped, Duration::from_secs(1)).await,
+		"the cancelled call was not abandoned"
+	);
 }
 
 /// Each run's commands are its own: a later run replaces them, and one without

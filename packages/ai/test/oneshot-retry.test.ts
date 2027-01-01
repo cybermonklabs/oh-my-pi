@@ -192,6 +192,27 @@ describe("retryTransientCompletion", () => {
 		expect(delays).toEqual([90]);
 	});
 
+	it.each([
+		["returns a failure that the provider repeated itself", overloaded(), 1],
+		[
+			"still waits as long as the provider asks",
+			message({ stopReason: "error", errorStatus: 429, errorMessage: "rate_limit_error: try again in 2ms" }),
+			2,
+		],
+		[
+			"still sends a request again that met a usage limit, which no provider repeats",
+			message({ stopReason: "error", errorStatus: 429, errorMessage: "You have hit your usage limit." }),
+			2,
+		],
+	] as const)("%s", async (_name, failure, expectedCalls) => {
+		let calls = 0;
+		await retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+			...fast,
+			providerRetried: () => true,
+		});
+		expect(calls).toBe(expectedCalls);
+	});
+
 	it("applies the provider reset-timezone policy to a naive absolute reset", async () => {
 		// "2099-09-01 06:00:00" with no offset: Z.AI reads it as Beijing time
 		// (2099-08-31T22:00Z, already elapsed → discarded → normal backoff retry),

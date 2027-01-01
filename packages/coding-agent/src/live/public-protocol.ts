@@ -1,6 +1,7 @@
 /**
  * OpenAI's public GPT-Live dialect, as Stencil Cloud's live socket speaks it, adapted to omp's
  * Frameless Bidi events ({@link LiveServerEvent}) and messages ({@link LiveClientMessage}).
+ * `openai-live.ts` builds OpenAI's own API on it.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
@@ -13,6 +14,9 @@ import {
 
 /** The GPT-Live model Stencil Cloud serves. */
 export const STENCIL_LIVE_MODEL = "openai/gpt-live-1.1" as const;
+
+/** The GPT-Live model of calls on OpenAI's own API. */
+export const OPENAI_LIVE_MODEL = "gpt-live-1.1" as const;
 
 /** Prefix of user-facing errors from Stencil Cloud's live socket. */
 export const STENCIL_LIVE_LABEL = "Stencil live";
@@ -67,7 +71,7 @@ function startsBefore(a: OpenTurn | undefined, b: OpenTurn | undefined): boolean
 	return a?.start !== undefined && b?.start !== undefined && a.start < b.start;
 }
 
-function parseRecord(payload: unknown): Record<string, unknown> | null {
+export function parseRecord(payload: unknown): Record<string, unknown> | null {
 	if (typeof payload !== "string") return isRecord(payload) ? payload : null;
 	try {
 		const parsed: unknown = JSON.parse(payload);

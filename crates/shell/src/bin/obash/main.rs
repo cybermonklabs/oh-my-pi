@@ -24,6 +24,8 @@
 //!                       pause: pause/resume after each op with p = 1/K;
 //!                       exec: every K ops a snapshot restored in a new
 //!                       process (Unix)
+//! --next-vpid=N         start the shell with N as its next vpid (tests of
+//!                       the last vpid, `Vpid::CEILING`)
 //! --ir                  print the IR of every command instead of running
 //! --print               print every command (`declare -f` layout) instead of running
 //! --json=DIALECT        print the parse as JSON (`native`, or `shfmt` for bash-viz)
@@ -36,6 +38,12 @@
 //! bash's messages: `--login`, `--posix`, `--norc`, `--rcfile`,
 //! `--pretty-print`, `--help`, `--version`, `-c`, `-s`, `-i`, `-l`, set flags,
 //! `-o`/`-O`. Invoked as `sh`, the shell starts in posix mode.
+//!
+//! Built with omp-shell's `test-support` feature and run with
+//! `PI_SHELL_WORK=PATH` in its environment, obash counts its engine's work
+//! into the file `PATH` (`omp_shell::sys::work`) for a test in another
+//! process to read, and its shell does not inherit the variable. The shell
+//! runs as without it.
 //!
 //! The entry point is C's `main` (`#![no_main]`): std's runtime setup sets
 //! `SIGPIPE` to ignored before a Rust `main`, while bash keeps the
@@ -64,8 +72,11 @@ use bstr::BString;
 use clap::Parser;
 use omp_shell::{
 	bash::{
-		Cx, Engine, EngineConfig, EventMask, EventSink, MemStore, ModeId, Origin, RestoreOpts,
-		Script, Shell, ir, syntax::Features, trace::RunTrace,
+		Budget, Cx, Engine, EngineConfig, EventMask, EventSink, MemStore, ModeId, Origin,
+		RestoreOpts, Script, Shell, Step, ir,
+		store::{Change, Key, MiscKey, Record, StateStore},
+		syntax::Features,
+		trace::RunTrace,
 	},
 	process::{self, ExtrasOrder, Input, Launch, NativeHost, ProcessOptions, Start},
 };
@@ -113,6 +124,11 @@ struct Cli {
 	/// comes from `PATH`.
 	#[arg(long)]
 	no_extras:    bool,
+	/// Start the shell with N as its next vpid: it is created, then
+	/// restored from its store with the counter rewritten (the vpid
+	/// ceiling's tests start near `Vpid::CEILING` this way).
+	#[arg(long, value_name = "N")]
+	next_vpid:    Option<u32>,
 }
 
 /// obash's own long options without a value.
@@ -129,10 +145,11 @@ const OBASH_WITH_VALUE: &[&str] = &[
 	"--fault-resume",
 	"--json",
 	"--parse-corpus",
+	"--next-vpid",
 ];
 
 /// Split `args` (program name first) into obash's own options (for clap)
-/// and bash's command line (for [`ShellArgs::parse`]). obash's options are
+/// and bash's command line (for `ShellArgs::parse`). obash's options are
 /// taken from the leading options only, where bash's parser would stop at
 /// them; the values of `-o`/`-O`/`--rcfile`/`--init-file` are skipped.
 fn split_args(args: Vec<OsString>) -> (Vec<OsString>, Vec<BString>) {
@@ -212,6 +229,13 @@ extern "C" fn main(
 ) -> std::ffi::c_int {
 	let status = std::panic::catch_unwind(obash).unwrap_or(101);
 	let _ = io::stdout().flush();
+	// The repeats of the end of file of its macOS feeds get up to a quarter
+	// of a second before the process goes. `Exit::end` gave them that for a
+	// shell that ran (also one that died of a signal, which never comes
+	// here); this is for the test modes, which return without it, and for
+	// feeds that closed since. Each call has its own quarter second: one
+	// that finds feeds closed after `Exit::end` adds up to that much.
+	omp_shell::sys::settle_feed_ends();
 	#[cfg(unix)]
 	// SAFETY: `_exit` has no preconditions.
 	unsafe {
@@ -225,6 +249,16 @@ extern "C" fn main(
 /// or test modes this is [`process::main`]; otherwise the test modes run on
 /// the pieces it is made of.
 fn obash() -> i32 {
+	#[cfg(all(unix, feature = "test-support"))]
+	if let Some(path) = std::env::var_os(omp_shell::sys::work::ENV) {
+		// SAFETY: obash has started no thread yet.
+		unsafe { std::env::remove_var(omp_shell::sys::work::ENV) };
+		// Before any thread starts, so that every count reaches the file.
+		if let Err(err) = omp_shell::sys::work::publish(std::path::Path::new(&path)) {
+			eprintln!("obash: {}: {err}", std::path::Path::new(&path).display());
+			return 2;
+		}
+	}
 	#[cfg(feature = "alloc-stats")]
 	let _alloc_stats = alloc_stats::Report::from_env();
 	let (clap_args, argv) = split_args(std::env::args_os().collect());
@@ -247,7 +281,8 @@ fn obash() -> i32 {
 		return process::main(argv, ProcessOptions {
 			extras: cli.extras(),
 			..ProcessOptions::default()
-		});
+		})
+		.end();
 	}
 	let whole_stdin = cli.print || cli.ir || cli.json.is_some();
 	let mut launch = match process::start(&argv, whole_stdin) {
@@ -334,10 +369,10 @@ fn run(cli: &Cli, launch: Launch, modes: EnvModes) -> Result<i32, Box<dyn std::e
 	let ignored = resume.map_or_else(process::ignored_on_entry, |r| r.ignored());
 	let clock_ns = resume.map_or(0, |r| r.clock_ns());
 	let mut host = NativeHost::new(sink, modes.pending_fs, inherited, ignored, clock_ns, false);
-	if let Some(order) = cli.extras() {
-		host.offer_extras(&env, order);
-	}
 	let cfg = EngineConfig::default();
+	if let Some(order) = cli.extras() {
+		host.offer_extras(&env, order, cfg.input_limit);
+	}
 	let engine = Engine::new(cfg);
 	if let Some(resume) = &resume {
 		let mut store = injector.take_image(resume)?;
@@ -377,6 +412,9 @@ fn run(cli: &Cli, launch: Launch, modes: EnvModes) -> Result<i32, Box<dyn std::e
 		host.set_event_sink(Some(Arc::clone(trace) as Arc<dyn EventSink>));
 	}
 	let mut shell = Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init)?;
+	if let Some(next) = cli.next_vpid {
+		shell = with_next_vpid(shell, &engine, &mut host, &mut store, next)?;
+	}
 	host.bind_signals(shell.control(), omp_shell::bash::Vpid(cfg.vpid_base));
 	shell.set_event_mask(mask);
 	let run = shell.submit(Script { origin, ..Script::command(source) });
@@ -386,6 +424,32 @@ fn run(cli: &Cli, launch: Launch, modes: EnvModes) -> Result<i32, Box<dyn std::e
 		fs::write(path, trace.snapshot_json())?;
 	}
 	Ok(status?)
+}
+
+/// `--next-vpid`: suspend the new shell, rewrite its stored next vpid as
+/// `next`, and restore it from the store, as a host restores a shell.
+fn with_next_vpid(
+	mut shell: Shell,
+	engine: &Arc<Engine>,
+	host: &mut NativeHost,
+	store: &mut MemStore,
+	next: u32,
+) -> Result<Shell, Box<dyn std::error::Error>> {
+	shell.control().request_suspend();
+	{
+		let mut cx = Cx { host: &mut *host, store: &mut *store };
+		match shell.step(&mut cx, Budget::default()) {
+			Step::SuspendReady => {},
+			other => {
+				return Err(format!("--next-vpid: the new shell did not suspend: {other:?}").into());
+			},
+		}
+		shell.externalize(&mut cx)?;
+	}
+	drop(shell);
+	store.apply(Change::Put(Key::Misc(MiscKey::NextVpid), Record::Misc(next.to_string().into())))?;
+	let (shell, _) = Shell::restore(engine, &mut Cx { host, store }, RestoreOpts::default())?;
+	Ok(shell)
 }
 
 /// obash's own options an `exec`-mode fault run passes to the process it
@@ -447,5 +511,6 @@ impl Cli {
 			|| self.ir
 			|| self.print
 			|| self.json.is_some()
+			|| self.next_vpid.is_some()
 	}
 }

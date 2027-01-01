@@ -16,6 +16,9 @@ import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type ExtensionRunner, ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { HindsightClientApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
@@ -210,6 +213,7 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	hindsight?: HindsightSessionState;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
@@ -227,6 +231,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		preparedExtensions: owner.preparedExtensions,
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
+		getHindsightSessionState: () => owner.hindsight,
 		model: owner.model,
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
@@ -566,6 +571,46 @@ describe("persisted subagent revival", () => {
 		expect(created.options).toMatchObject({ enableLsp: true, enableMCP: true, mcpManager: hostileMcp });
 		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
+	});
+
+	it("gives a cold-revived subagent its root's memory, unless its spawn had none", async () => {
+		const recalled: string[] = [];
+		const client = {
+			recall: async (bankId: string, query: string) => {
+				recalled.push(`${bankId}: ${query}`);
+				return { results: [] };
+			},
+		} as unknown as HindsightClientApi;
+		const settings = Settings.isolated({
+			"memory.backend": "hindsight",
+			"hindsight.apiUrl": "http://localhost:8888",
+		});
+		const hindsight = new HindsightSessionState({
+			sessionId: "root-session",
+			client,
+			bankId: "root-bank",
+			config: loadHindsightConfig(settings),
+			session: {} as AgentSession,
+			banksSet: new Set(),
+		});
+		const revive = async (init: InitContract) =>
+			(
+				await realReviver(
+					makeTempDir(),
+					{ tools: ["recall", "yield"], mcpServers: [], ...init },
+					{ settings, hindsight },
+				)
+			).revive();
+
+		const session = await revive({});
+		await session.getToolByName("recall")?.execute("call", { query: "what was decided" });
+		expect(recalled).toEqual(["root-bank: what was decided"]);
+
+		const withoutMemory = await revive({ memory: false });
+		expect([withoutMemory.getHindsightSessionState(), withoutMemory.getToolByName("recall")]).toEqual([
+			undefined,
+			undefined,
+		]);
 	});
 
 	it("cold-revives a subagent with the MCP servers it spawned with", async () => {
@@ -1687,6 +1732,48 @@ it.each([1, 2])("names what an agent under qualified id %s spawns by its bare na
 	expect(created.options).toMatchObject({ agentId: id, parentTaskPrefix: "Worker" });
 });
 
+describe("cold revival of a saved model whose provider was removed", () => {
+	const RETIRED = "retired-gateway/anthropic/claude-sonnet-4-5";
+
+	/** Cold-revives, over the real SDK with Anthropic keyed, a subagent last saved on `RETIRED` with no spawn model. */
+	async function reviveOnRetired(chains: Record<string, string[]>) {
+		const cwd = makeTempDir();
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		manager.appendSessionInit({
+			systemPrompt: ["persisted prompt"],
+			task: "persisted task",
+			tools: ["read", "yield"],
+		});
+		manager.appendModelChange(RETIRED);
+		manager.appendMessage({ ...createAssistantMessage("persisted"), model: "claude-sonnet-4-5" });
+		await manager.close();
+		const ref = registerAgent("persisted-restricted", createRef(sessionFile));
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		cleanups.push(() => authStorage.close());
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const settings = Settings.isolated({ "retry.fallbackChains": chains });
+		const reviver = await reviverFor(cwd, ref, { authStorage, modelRegistry, settings });
+		const session = localSession(await reviver(ref));
+		cleanups.unshift(() => session.dispose());
+		return session;
+	}
+
+	it("revives on the same model under the provider the saved model's chain key names", async () => {
+		const session = await reviveOnRetired({ [RETIRED]: ["anthropic/claude-sonnet-4-5"] });
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe("anthropic/claude-sonnet-4-5");
+		expect(session.messages.length).toBeGreaterThan(0);
+	});
+
+	it("refuses without a chain key for the saved model", async () => {
+		await expect(reviveOnRetired({ default: ["anthropic/claude-sonnet-4-5"] })).rejects.toThrow(
+			`Could not restore model ${RETIRED}`,
+		);
+	});
+});
+
 describe("fail-closed revival", () => {
 	/** The factory's lock-free peek succeeds; the returned reviver runs later under the writer lock. */
 	async function peeked() {
@@ -1697,27 +1784,72 @@ describe("fail-closed revival", () => {
 		return { sessionFile, revive: () => reviver(ref) };
 	}
 
-	// Fail closed without minting: the missing path stays missing. The snapshot-read case deletes the
-	// file inside open's own (single-shot) read, so only the publish-time re-read observes it.
+	// Fail closed without minting: the missing path stays missing. The header-probe case deletes the file
+	// inside open's header probe, before the probe yields, so only open's one read of the transcript
+	// observes it. The snapshot-read case deletes it inside that read, so only the check at adoption
+	// observes it. The settle case deletes it after that read, while open still awaits the entry of the
+	// cwd its read found, so a check made right after the read cannot observe it. Each hooked case also
+	// checks that its hook ran.
 	it.each([
-		{ name: "between the peek and the locked open", inSnapshotRead: false },
-		{ name: "between open's snapshot read and its adoption", inSnapshotRead: true },
-	])("refuses a transcript deleted $name", async ({ inSnapshotRead }) => {
+		{ name: "between the peek and the locked open", during: "none" },
+		{ name: "between open's header probe and its read", during: "head" },
+		{ name: "between open's snapshot read and its adoption", during: "read" },
+		{ name: "after open's read, while open settles before its adoption", during: "settle" },
+	] as const)("refuses a transcript deleted $name", async ({ during }) => {
 		const { sessionFile, revive } = await peeked();
 		const originalReadText = FileSessionStorage.prototype.readText;
-		if (!inSnapshotRead) await fs.promises.rm(sessionFile);
-		else {
+		const originalReadTextSlices = FileSessionStorage.prototype.readTextSlices;
+		let deleted = false;
+		if (during === "none") {
+			await fs.promises.rm(sessionFile);
+			deleted = true;
+		} else if (during === "head") {
+			vi.spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementationOnce(async function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["readTextSlices"]>
+			) {
+				const slices = await originalReadTextSlices.apply(this, args);
+				await fs.promises.rm(args[0]);
+				deleted = true;
+				return slices;
+			});
+		} else if (during === "read") {
 			vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
 				this: FileSessionStorage,
 				p: string,
 			) {
 				const text = await originalReadText.call(this, p);
 				await fs.promises.rm(p);
+				deleted = true;
 				return text;
+			});
+		} else {
+			// Another writer replaces the transcript inside open's header probe with one that records another
+			// cwd, so after its read open awaits whether that cwd can be entered; the transcript goes then.
+			const movedCwd = makeTempDir();
+			const originalAccess = fs.promises.access;
+			vi.spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementationOnce(async function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["readTextSlices"]>
+			) {
+				const slices = await originalReadTextSlices.apply(this, args);
+				const lines = (await fs.promises.readFile(args[0], "utf8")).split("\n");
+				const header = lines.findIndex(line => line.startsWith('{"type":"session"'));
+				lines[header] = JSON.stringify({ ...JSON.parse(lines[header] ?? ""), cwd: movedCwd });
+				await fs.promises.writeFile(args[0], lines.join("\n"));
+				return slices;
+			});
+			vi.spyOn(fs.promises, "access").mockImplementation(async (file, mode) => {
+				if (!deleted && String(file) === movedCwd) {
+					await fs.promises.rm(sessionFile);
+					deleted = true;
+				}
+				return originalAccess(file, mode);
 			});
 		}
 
 		await expect(revive()).rejects.toThrow(/ENOENT/);
+		expect(deleted).toBe(true);
 		expect(await Bun.file(sessionFile).exists()).toBe(false);
 	});
 

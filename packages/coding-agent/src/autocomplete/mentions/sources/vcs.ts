@@ -2,14 +2,16 @@
  * The repository-refs half of the Git mention category (diffs, branches, commits, tags), one half
  * of the composite in `sources/git.ts`; the GitHub half is `sources/forge.ts`.
  *
- * Uses a stale-while-revalidate per-repo snapshot backed strictly by
- * `@oh-my-pi/pi-natives/vcs` and {@link listGitTags} (no shell spawning).
- * `headSync()` checks for HEAD movement in <0.1ms on every keystroke; stale
- * snapshots refresh in the background without blocking frame 0.
+ * Uses a stale-while-revalidate per-repo snapshot. Branches, status and the default branch come
+ * from `@oh-my-pi/pi-natives/vcs`, tags from {@link listGitTags}. The recent commits come from one
+ * `git log` process ({@link gitLogOnelines}): the native log needs many seconds of CPU per commit
+ * in a clone with many pack files. `headSync()` checks for HEAD movement in <0.1ms on every
+ * keystroke; stale snapshots refresh in the background without blocking frame 0.
  */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { listGitTags } from "../../../internal-urls/git-protocol";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 import {
@@ -25,9 +27,102 @@ import {
 
 const MAX_VCS_ITEMS = 25;
 const COMMIT_LOG_COUNT = 80;
+/** The `git log` process ends after this; the snapshot then has no commits. */
+const COMMIT_LOG_TIMEOUT_MS = 10_000;
+/** How long a refresh waits for the commits after the other reads; later commits join the snapshot when they come. */
+const COMMIT_LOG_WAIT_MS = 250;
+/** Variables that point git at another repository than the one its working dir is in. */
+const GIT_LOCATION_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] as const;
+/**
+ * The list reads a repository before anyone has trusted it, so its git runs no program that the repository's config
+ * names, as the native reads do: no fsmonitor hook (empty, since git before 2.36 would run `false` as a hook), no
+ * signature checker, and no remote command for a lazy fetch.
+ */
+const GIT_UNTRUSTED_ARGS = ["-c", "core.fsmonitor=", "-c", "log.showSignature=false"] as const;
+const GIT_UNTRUSTED_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
 const SNAPSHOT_TTL_MS = 15_000;
+/**
+ * Past this many substring matches a fuzzy match shows nowhere: the list draws the strongest tiers first, at most
+ * {@link MAX_VCS_ITEMS} rows, and a count only up to 99 (the arbiter's `shownCount`).
+ */
+const FUZZY_PASS_MAX_MATCHES = 100;
+/** The fuzzy texts (about 1.2 KB each) go this long after a list's last query. */
+const FUZZY_TEXTS_IDLE_MS = SNAPSHOT_TTL_MS;
+/**
+ * Fuzzy texts built in one slice, a few milliseconds of work, before the build lets input and frames run. A key that
+ * lacks at most this many builds them in its own frame.
+ */
+const FUZZY_TEXT_SLICE = 2_000;
 const HEX_PREFIX_RE = /^[0-9a-f]{5,40}$/i;
+/** A whole SHA-1 or SHA-256 commit id: HEAD of a repository nobody trusted yet goes into argv only in this form. */
+const FULL_HASH_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const TAG_HINT_RE = /^v\d/i;
+
+/**
+ * The `git log --oneline` lines of `commit` and its `count - 1` newest ancestors in the repository at `cwd`; none when
+ * git is missing, fails or runs past {@link COMMIT_LOG_TIMEOUT_MS}. The process runs beside the program and holds no
+ * exit (an unref'd `Bun.spawn`: `ptree`'s wrapper keeps the event loop alive while it reads); `signal` or a cleanup pass
+ * (the session's end, the process's exit) ends it.
+ */
+async function gitLogOnelines(cwd: string, commit: string, count: number, signal: AbortSignal): Promise<string[]> {
+	const env: Record<string, string | undefined> = {
+		...Bun.env,
+		...GIT_UNTRUSTED_ENV,
+		GIT_OPTIONAL_LOCKS: "0",
+		GIT_TERMINAL_PROMPT: "0",
+	};
+	for (const name of GIT_LOCATION_ENV) delete env[name];
+	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
+	const stop = () => child?.kill();
+	const unregister = postmortem.register("mention-git-log", stop);
+	signal.addEventListener("abort", stop, { once: true });
+	const timer = setTimeout(stop, COMMIT_LOG_TIMEOUT_MS);
+	timer.unref();
+	try {
+		child = Bun.spawn(
+			[
+				"git",
+				...GIT_UNTRUSTED_ARGS,
+				"-C",
+				cwd,
+				"--no-pager",
+				"log",
+				`-${count}`,
+				"--oneline",
+				"--no-decorate",
+				"--no-color",
+				"--encoding=UTF-8",
+				commit,
+				"--",
+			],
+			{
+				env,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "ignore",
+				windowsHide: true,
+			},
+		);
+		child.unref();
+		const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (code === 0) return out.split("\n");
+		logger.debug("git log for the Git mentions gave no commits", { cwd, code, signal: child.signalCode });
+	} catch (error) {
+		logger.debug("git log for the Git mentions did not run", { cwd, error: String(error) });
+	} finally {
+		clearTimeout(timer);
+		signal.removeEventListener("abort", stop);
+		unregister();
+	}
+	return [];
+}
+
+/** Resolves once `promise` settles or `signal` aborts, whichever comes first. */
+async function settledOrAborted(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
+	const aborted = Promise.withResolvers<void>();
+	signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+	await Promise.race([promise, aborted.promise]);
+}
 
 interface CommitEntry {
 	readonly sha: string;
@@ -144,15 +239,24 @@ function parsePorcelainDirtyPaths(porcelain: string): Set<string> {
 	return dirty;
 }
 
-function headCacheKey(repo: VcsGitRepo): { key: string; branch: string | undefined } {
+/** HEAD as a snapshot keys it: `key` names the kind, branch and commit. */
+interface HeadKey {
+	readonly key: string;
+	readonly branch: string | undefined;
+	/** HEAD's full commit hash, the one form that goes into `git log`'s arguments; undefined for any other value. */
+	readonly commit: string | undefined;
+}
+
+function headCacheKey(repo: VcsGitRepo): HeadKey {
 	try {
 		const head = repo.headSync();
 		return {
 			key: `${head.kind}:${head.branch ?? ""}:${head.commit ?? ""}`,
 			branch: head.branch ?? undefined,
+			commit: head.commit && FULL_HASH_RE.test(head.commit) ? head.commit : undefined,
 		};
 	} catch {
-		return { key: "", branch: undefined };
+		return { key: "", branch: undefined, commit: undefined };
 	}
 }
 
@@ -244,11 +348,50 @@ function wantsRefs(subKind: MentionSubKind | undefined): boolean {
 	);
 }
 
+/**
+ * The fuzzy texts of one directory's ref names and commit subjects, by text. `complete` is the snapshot whose every
+ * name has its text.
+ */
+interface FuzzyTexts {
+	readonly cwd: string;
+	readonly byText: Map<string, FuzzyText>;
+	complete?: VcsSnapshot;
+}
+
+/** The one `git log` a {@link GitRefsMentionPart} runs, by directory and HEAD. */
+interface CommitLog {
+	readonly key: string;
+	readonly lines: Promise<string[]>;
+	readonly stop: AbortController;
+	/** The published snapshot its lines are still to join; `joined` settles once they joined it or were dropped. */
+	late?: { readonly snapshot: VcsSnapshot; readonly joined: Promise<void> };
+}
+
 /** The refs half of Git: branches, recent commits, tags, and diffs with warm SWR caching. */
 export class GitRefsMentionPart implements MentionPart {
 	readonly #getCwd: () => string;
 	#snapshot: VcsSnapshot | undefined;
-	#inflight: { cwd: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
+	#inflight: { key: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
+	#log: CommitLog | undefined;
+	/**
+	 * The fuzzy texts while a list is in use: building one costs far more than matching it, and a new snapshot reuses
+	 * the texts of the names it shares with the old one.
+	 */
+	#texts: FuzzyTexts | undefined;
+	/**
+	 * Runs from a list's query until {@link FUZZY_TEXTS_IDLE_MS} after its last one; then the texts and the last answer
+	 * go.
+	 */
+	#idle: NodeJS.Timeout | undefined;
+	/** The build of a snapshot's missing texts that a list's query started. */
+	#build: { readonly snap: VcsSnapshot; readonly done: Promise<boolean> } | undefined;
+	/**
+	 * The last whole answer: one key asks the same snapshot the same query up to three times (the sync pass, then the
+	 * Git source's baseline and refinement), all before its frame.
+	 */
+	#lastAnswer:
+		| { snap: VcsSnapshot; query: string; subKind: MentionSubKind | undefined; result: MentionSourceResult }
+		| undefined;
 
 	constructor(getCwd: () => string) {
 		this.#getCwd = getCwd;
@@ -261,14 +404,17 @@ export class GitRefsMentionPart implements MentionPart {
 		return new Set();
 	}
 
-	/** Kick off a non-blocking background warm of branches, commits, tags, and dirty status. */
+	/**
+	 * Kick off a non-blocking background warm of branches, commits, tags, and dirty status. It builds no fuzzy texts:
+	 * only a list's query does.
+	 */
 	warm(): void {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
 		if (!repo) return;
-		const { key } = headCacheKey(repo);
-		if (this.#isFresh(cwd, key)) return;
-		void this.#refresh(cwd, repo, key);
+		const head = headCacheKey(repo);
+		if (this.#isFresh(cwd, head.key)) return;
+		void this.#refresh(cwd, repo, head);
 	}
 
 	#isFresh(cwd: string, headKey: string): boolean {
@@ -278,33 +424,80 @@ export class GitRefsMentionPart implements MentionPart {
 		return Date.now() - snap.loadedAt < SNAPSHOT_TTL_MS;
 	}
 
-	#refresh(cwd: string, repo: VcsGitRepo, headKey: string): Promise<VcsSnapshot | undefined> {
-		if (this.#inflight?.cwd === cwd) return this.#inflight.promise;
+	#refresh(cwd: string, repo: VcsGitRepo, head: HeadKey): Promise<VcsSnapshot | undefined> {
+		const key = `${cwd}\0${head.key}`;
+		if (this.#inflight?.key === key) return this.#inflight.promise;
 		const { promise, resolve } = Promise.withResolvers<VcsSnapshot | undefined>();
-		this.#inflight = { cwd, promise };
+		this.#inflight = { key, promise };
+		// One log per provider: a refresh for another directory or HEAD ends the running one first.
+		if (this.#log?.key !== key) {
+			const ended = this.#log;
+			ended?.stop.abort();
+			// Its early snapshot, if still the current one, never gets the commits: it counts as stale, so a query there
+			// reads again rather than showing it without commits and without loading until its 15 s are over.
+			if (ended?.late && ended.late.snapshot === this.#snapshot)
+				this.#snapshot = { ...ended.late.snapshot, loadedAt: 0 };
+			const stop = new AbortController();
+			const started = head.commit
+				? { key, stop, lines: gitLogOnelines(cwd, head.commit, COMMIT_LOG_COUNT, stop.signal) }
+				: undefined;
+			this.#log = started;
+			// A log with lines stays for its HEAD; one that gave none (it failed or met its limit) goes, so the next
+			// refresh reads again.
+			void started?.lines.then(lines => {
+				if (lines.length === 0 && this.#log === started) this.#log = undefined;
+			});
+		}
+		const log = this.#log;
+		const commitLines = log?.lines ?? Promise.resolve([]);
+		// Neither phase is published once the directory or HEAD has changed: the next query reads again.
+		const current = () => this.#getCwd() === cwd && headCacheKey(repo).key === head.key;
 		void (async () => {
 			try {
-				const [branches, onelines, tags, porcelain, defaultBranch] = await Promise.all([
+				const [branches, tags, porcelain, defaultBranch] = await Promise.all([
 					repo.listBranches(false).catch(() => [] as string[]),
-					repo.logOnelines(COMMIT_LOG_COUNT).catch(() => [] as string[]),
 					listGitTags(repo).catch(() => [] as string[]),
 					repo.statusPorcelain({}).catch(() => ""),
 					repo.defaultBranch().catch(() => null),
 				]);
-				const latest = headCacheKey(repo);
+				// A slow log does not hold back the rest: past a short wait, the commits join the snapshot when they come.
+				const early = await Promise.race([commitLines, Bun.sleep(COMMIT_LOG_WAIT_MS).then(() => undefined)]);
+				// A refresh that a newer one replaced publishes nothing either: its snapshot would hide the newer one.
+				if (!current() || this.#inflight?.promise !== promise) {
+					resolve(undefined);
+					return;
+				}
 				const snapshot: VcsSnapshot = {
 					cwd,
-					headKey: latest.key || headKey,
-					currentBranch: latest.branch,
+					headKey: head.key,
+					currentBranch: head.branch,
 					branches,
-					commits: parseOnelines(onelines),
+					commits: parseOnelines(early ?? []),
 					tags,
 					dirtyFiles: parsePorcelainDirtyPaths(porcelain),
 					...parsePorcelainCounts(porcelain),
 					defaultBranch: defaultBranch ?? undefined,
 					loadedAt: Date.now(),
 				};
+				// While a list is in use, the new snapshot comes with the texts of its names; the stale one keeps its own until
+				// then.
+				if (this.#idle) {
+					await this.#addTexts(snapshot);
+					if (!current() || this.#inflight?.promise !== promise) {
+						resolve(undefined);
+						return;
+					}
+				}
 				this.#snapshot = snapshot;
+				if (log && !early) {
+					const joined = commitLines.then(async lines => {
+						if (this.#snapshot !== snapshot || !current()) return;
+						const withCommits = { ...snapshot, commits: parseOnelines(lines) };
+						if (this.#idle) await this.#addTexts(withCommits);
+						if (this.#snapshot === snapshot && current()) this.#snapshot = withCommits;
+					});
+					log.late = { snapshot, joined };
+				}
 				resolve(snapshot);
 			} catch {
 				resolve(this.#snapshot);
@@ -315,7 +508,92 @@ export class GitRefsMentionPart implements MentionPart {
 		return promise;
 	}
 
-	#querySnapshot(q: MentionQuery, snap: VcsSnapshot, loading: boolean): MentionSourceResult {
+	/** A list asked: the texts stay until {@link FUZZY_TEXTS_IDLE_MS} after this. */
+	#touch(): void {
+		clearTimeout(this.#idle);
+		this.#idle = setTimeout(() => {
+			this.#idle = undefined;
+			this.#texts = undefined;
+			this.#lastAnswer = undefined;
+		}, FUZZY_TEXTS_IDLE_MS);
+		this.#idle.unref();
+	}
+
+	/**
+	 * `cwd`'s texts. New ones come with their drop: a query whose refresh or log outlasted the list's idle time builds
+	 * them after that time ended, and they would otherwise stay until the next query.
+	 */
+	#textsOf(cwd: string): FuzzyTexts {
+		if (this.#texts?.cwd !== cwd) {
+			this.#texts = { cwd, byText: new Map() };
+			if (!this.#idle) this.#touch();
+		}
+		return this.#texts;
+	}
+
+	/**
+	 * Adds the texts `snap` lacks, a slice at a time, letting input and frames run before each slice, so no key waits for
+	 * more than one slice. True once every name of `snap` has its text; false when the list's idle time ended or the
+	 * directory changed first.
+	 */
+	async #addTexts(snap: VcsSnapshot): Promise<boolean> {
+		const texts = this.#textsOf(snap.cwd);
+		if (texts.complete === snap) return true;
+		const ended = () => this.#texts !== texts || this.#getCwd() !== snap.cwd;
+		await Bun.sleep(0);
+		if (ended()) return false;
+		const missing: string[] = [];
+		for (const name of snap.branches) if (!texts.byText.has(name)) missing.push(name);
+		for (const name of snap.tags) if (!texts.byText.has(name)) missing.push(name);
+		for (const { subject } of snap.commits) if (!texts.byText.has(subject)) missing.push(subject);
+		for (let start = 0; start < missing.length; start += FUZZY_TEXT_SLICE) {
+			if (start > 0) {
+				await Bun.sleep(0);
+				if (ended()) return false;
+			}
+			for (const text of missing.slice(start, start + FUZZY_TEXT_SLICE)) {
+				if (!texts.byText.has(text)) texts.byText.set(text, new FuzzyText(text));
+			}
+		}
+		texts.complete = snap;
+		return true;
+	}
+
+	/** Builds `snap`'s missing texts once; a later key does not stop the build, only the list's idle time or a new directory. */
+	#buildTexts(snap: VcsSnapshot): Promise<boolean> {
+		if (this.#texts?.cwd === snap.cwd && this.#texts.complete === snap) return Promise.resolve(true);
+		if (this.#build?.snap === snap) return this.#build.done;
+		const build = { snap, done: this.#addTexts(snap) };
+		this.#build = build;
+		void build.done.finally(() => {
+			if (this.#build === build) this.#build = undefined;
+		});
+		return build.done;
+	}
+
+	/**
+	 * The answer to `q`. `pending` when it lacks fuzzy matches because more than {@link FUZZY_TEXT_SLICE} of their texts
+	 * are not built yet (in a big repository's first frames after a list's first query): {@link #buildTexts} builds them.
+	 */
+	#querySnapshot(
+		q: MentionQuery,
+		snap: VcsSnapshot,
+		loading: boolean,
+	): { result: MentionSourceResult; pending: boolean } {
+		const last = this.#lastAnswer;
+		if (last?.snap === snap && last.query === q.query && last.subKind === q.subKind) {
+			return { result: { ...last.result, loading }, pending: false };
+		}
+		const answer = this.#rankSnapshot(q, snap, loading);
+		if (!answer.pending) this.#lastAnswer = { snap, query: q.query, subKind: q.subKind, result: answer.result };
+		return answer;
+	}
+
+	#rankSnapshot(
+		q: MentionQuery,
+		snap: VcsSnapshot,
+		loading: boolean,
+	): { result: MentionSourceResult; pending: boolean } {
 		const trimmed = q.query.trim();
 		const lower = trimmed.toLowerCase();
 		const wantBranches = !q.subKind || q.subKind === "branch";
@@ -357,7 +635,7 @@ export class GitRefsMentionPart implements MentionPart {
 				(wantBranches ? snap.branches.length : 0) +
 				(wantCommits ? snap.commits.length : 0) +
 				(wantTags ? snap.tags.length : 0);
-			return {
+			const result: MentionSourceResult = {
 				category: "vcs",
 				items: items.slice(0, MAX_VCS_ITEMS),
 				bestTier: items.length > 0 ? MATCH_TIER.Medium : MATCH_TIER.None,
@@ -365,6 +643,7 @@ export class GitRefsMentionPart implements MentionPart {
 				loading,
 				available: true,
 			};
+			return { result, pending: false };
 		}
 
 		const fuzzyQuery = new FuzzyQuery(trimmed);
@@ -372,6 +651,26 @@ export class GitRefsMentionPart implements MentionPart {
 		const looksTag = TAG_HINT_RE.test(trimmed);
 		const looksBranch = trimmed.includes("/");
 		const scored: ScoredVcsItem[] = [];
+		const addBranch = (branch: string, tier: MatchTier, score: number) => {
+			const currentBonus = branch === snap.currentBranch ? -3 : 0;
+			const kindOrder = looksBranch ? 0 : looksHex || looksTag ? 2 : 0;
+			scored.push({
+				item: buildBranchItem(branch, branch === snap.currentBranch, tier),
+				kindOrder,
+				score: score + currentBonus,
+			});
+		};
+		const addCommit = (idx: number, tier: MatchTier, score: number) => {
+			const item = buildCommitItem(snap.commits[idx]!, tier);
+			scored.push({ item, kindOrder: looksHex ? 0 : 1, score: idx * 0.1 + score });
+		};
+		const addTag = (tag: string, tier: MatchTier, score: number) => {
+			scored.push({ item: buildTagItem(tag, tier), kindOrder: looksTag ? 0 : 2, score });
+		};
+		// The refs no substring tier matched: the fuzzy pass's candidates.
+		const unmatchedBranches: string[] = [];
+		const unmatchedCommits: number[] = [];
+		const unmatchedTags: string[] = [];
 
 		for (const row of diffs) {
 			const words = `${row.keywords} ${row.detail}`.toLowerCase().split(/\s+/);
@@ -386,31 +685,15 @@ export class GitRefsMentionPart implements MentionPart {
 		if (wantBranches) {
 			for (const branch of snap.branches) {
 				const bLower = branch.toLowerCase();
-				let tier: MatchTier | null = null;
-				let score = 0;
 				if (bLower === lower) {
-					tier = MATCH_TIER.Exact;
+					addBranch(branch, MATCH_TIER.Exact, 0);
 				} else if (bLower.startsWith(lower) || bLower.includes(`/${lower}`) || bLower.includes(`-${lower}`)) {
-					tier = MATCH_TIER.Strong;
-					score = bLower.startsWith(lower) ? 5 : 15;
+					addBranch(branch, MATCH_TIER.Strong, bLower.startsWith(lower) ? 5 : 15);
 				} else if (bLower.includes(lower)) {
-					tier = MATCH_TIER.Medium;
-					score = 30;
+					addBranch(branch, MATCH_TIER.Medium, 30);
 				} else {
-					const hit = fuzzyQuery.match(new FuzzyText(branch));
-					if (hit.matches) {
-						tier = MATCH_TIER.Weak;
-						score = 60 + hit.score;
-					}
+					unmatchedBranches.push(branch);
 				}
-				if (tier === null) continue;
-				const currentBonus = branch === snap.currentBranch ? -3 : 0;
-				const kindOrder = looksBranch ? 0 : looksHex || looksTag ? 2 : 0;
-				scored.push({
-					item: buildBranchItem(branch, branch === snap.currentBranch, tier),
-					kindOrder,
-					score: score + currentBonus,
-				});
 			}
 		}
 
@@ -419,58 +702,71 @@ export class GitRefsMentionPart implements MentionPart {
 				const commit = snap.commits[idx]!;
 				const shaLower = commit.sha.toLowerCase();
 				const subjLower = commit.subject.toLowerCase();
-				let tier: MatchTier | null = null;
-				let score = idx * 0.1;
 				if (shaLower === lower || shaLower.startsWith(lower)) {
-					tier = shaLower === lower || lower.length >= 7 ? MATCH_TIER.Exact : MATCH_TIER.Strong;
-					score += 0;
+					addCommit(idx, shaLower === lower || lower.length >= 7 ? MATCH_TIER.Exact : MATCH_TIER.Strong, 0);
 				} else if (subjLower.startsWith(lower)) {
-					tier = MATCH_TIER.Strong;
-					score += 12;
+					addCommit(idx, MATCH_TIER.Strong, 12);
 				} else if (subjLower.includes(lower)) {
-					tier = MATCH_TIER.Medium;
-					score += 25;
+					addCommit(idx, MATCH_TIER.Medium, 25);
 				} else {
-					const hit = fuzzyQuery.match(new FuzzyText(commit.subject));
-					if (hit.matches) {
-						tier = MATCH_TIER.Weak;
-						score += 70 + hit.score;
-					}
+					unmatchedCommits.push(idx);
 				}
-				if (tier === null) continue;
-				const kindOrder = looksHex ? 0 : 1;
-				scored.push({ item: buildCommitItem(commit, tier), kindOrder, score });
 			}
 		}
 
 		if (wantTags) {
 			for (const tag of snap.tags) {
 				const tLower = tag.toLowerCase();
-				let tier: MatchTier | null = null;
-				let score = 0;
 				if (tLower === lower) {
-					tier = MATCH_TIER.Exact;
+					addTag(tag, MATCH_TIER.Exact, 0);
 				} else if (tLower.startsWith(lower)) {
-					tier = MATCH_TIER.Strong;
-					score = 8;
+					addTag(tag, MATCH_TIER.Strong, 8);
 				} else if (tLower.includes(lower)) {
-					tier = MATCH_TIER.Medium;
-					score = 28;
+					addTag(tag, MATCH_TIER.Medium, 28);
 				} else {
-					const hit = fuzzyQuery.match(new FuzzyText(tag));
-					if (hit.matches) {
-						tier = MATCH_TIER.Weak;
-						score = 65 + hit.score;
-					}
+					unmatchedTags.push(tag);
 				}
-				if (tier === null) continue;
-				const kindOrder = looksTag ? 0 : 2;
-				scored.push({ item: buildTagItem(tag, tier), kindOrder, score });
 			}
 		}
 
+		// From 100 substring matches on, no fuzzy match would show. Below that, each candidate needs its text.
+		const fuzzyPass = scored.length < FUZZY_PASS_MAX_MATCHES;
+		let texts = this.#texts?.cwd === snap.cwd ? this.#texts.byText : undefined;
+		let pending = false;
+		if (fuzzyPass) {
+			const missing: string[] = [];
+			const need = (text: string) => {
+				if (missing.length <= FUZZY_TEXT_SLICE && !texts?.has(text)) missing.push(text);
+			};
+			for (const branch of unmatchedBranches) need(branch);
+			for (const idx of unmatchedCommits) need(snap.commits[idx]!.subject);
+			for (const tag of unmatchedTags) need(tag);
+			// A slice at most: built here, so the key draws the rows it will keep, in its own frame.
+			pending = missing.length > FUZZY_TEXT_SLICE;
+			if (!pending && missing.length > 0) {
+				texts = this.#textsOf(snap.cwd).byText;
+				for (const text of missing) if (!texts.has(text)) texts.set(text, new FuzzyText(text));
+			}
+		}
+		if (fuzzyPass && !pending) {
+			for (const branch of unmatchedBranches) {
+				const hit = fuzzyQuery.match(texts!.get(branch)!);
+				if (hit.matches) addBranch(branch, MATCH_TIER.Weak, 60 + hit.score);
+			}
+			for (const idx of unmatchedCommits) {
+				const hit = fuzzyQuery.match(texts!.get(snap.commits[idx]!.subject)!);
+				if (hit.matches) addCommit(idx, MATCH_TIER.Weak, 70 + hit.score);
+			}
+			for (const tag of unmatchedTags) {
+				const hit = fuzzyQuery.match(texts!.get(tag)!);
+				if (hit.matches) addTag(tag, MATCH_TIER.Weak, 65 + hit.score);
+			}
+		}
+
+		// Ties keep the order above: a kind's refs in list order, and every fuzzy match after the stronger tiers.
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.kindOrder - b.kindOrder || a.score - b.score);
-		return rankedSourceResult("vcs", scored, MAX_VCS_ITEMS, { loading, available: true });
+		const result = rankedSourceResult("vcs", scored, MAX_VCS_ITEMS, { loading: loading || pending, available: true });
+		return { result, pending };
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {
@@ -479,10 +775,14 @@ export class GitRefsMentionPart implements MentionPart {
 		if (!repo || !wantsRefs(q.subKind)) {
 			return { category: "vcs", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
+		this.#touch();
 		const { key, branch } = headCacheKey(repo);
 		const fresh = this.#isFresh(cwd, key);
 		if (this.#snapshot?.cwd === cwd) {
-			return this.#querySnapshot(q, this.#snapshot, !fresh);
+			// A list's first query starts the build of the texts its later keys need.
+			void this.#buildTexts(this.#snapshot);
+			// An early snapshot counts as loading until its own late log has settled, so the picker waits for the commits.
+			return this.#querySnapshot(q, this.#snapshot, !fresh || this.#log?.late?.snapshot === this.#snapshot).result;
 		}
 		// Cold snapshot: still emit HEAD branch synchronously on frame 0 while full refresh runs.
 		const cold: VcsSnapshot = {
@@ -498,26 +798,57 @@ export class GitRefsMentionPart implements MentionPart {
 			defaultBranch: undefined,
 			loadedAt: 0,
 		};
-		return this.#querySnapshot(q, cold, true);
+		return this.#querySnapshot(q, cold, true).result;
 	}
 
 	async queryAsync(
 		q: MentionQuery,
 		signal: AbortSignal,
-		_onPartial: (result: MentionSourceResult) => void,
+		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null> {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
 		if (!repo || signal.aborted || !wantsRefs(q.subKind)) return null;
-		const { key } = headCacheKey(repo);
+		this.#touch();
+		const head = headCacheKey(repo);
 		let snap = this.#snapshot?.cwd === cwd ? this.#snapshot : undefined;
-		if (!this.#isFresh(cwd, key)) {
-			snap = await this.#refresh(cwd, repo, key);
+		// The list runs this pass for a stale snapshot, a query in the Git scope, a late log, or a pending answer. A pending
+		// answer adds only its fuzzy matches: it looks up no SHA, as the list did not before the matches could be pending.
+		const stale = !this.#isFresh(cwd, head.key);
+		if (stale) {
+			snap = await this.#refresh(cwd, repo, head);
 			if (signal.aborted || !snap) return null;
 		}
 		if (!snap) return null;
+		const late = this.#log?.late?.snapshot === snap ? this.#log.late : undefined;
+		if (late) {
+			// An open list shows what there is and gets the commits once the log has ended (or met its limit); a key that
+			// waits for its texts gets its fuzzy rows once they are built, not only at that end.
+			const first = this.#querySnapshot(q, snap, true);
+			onPartial(first.result);
+			let joined = false;
+			if (first.pending) {
+				void this.#buildTexts(late.snapshot).then(built => {
+					if (built && !joined && !signal.aborted) onPartial(this.#querySnapshot(q, late.snapshot, true).result);
+				});
+			}
+			await settledOrAborted(late.joined, signal);
+			joined = true;
+			if (signal.aborted || this.#snapshot?.cwd !== cwd) return null;
+			snap = this.#snapshot;
+		}
 
-		const base = this.#querySnapshot(q, snap, false);
+		const answer = this.#querySnapshot(q, snap, false);
+		let base = answer.result;
+		if (answer.pending) {
+			// The key came before the texts its list's first query started were built: wait for them (a later key ends the
+			// wait, not the build) and answer again.
+			await settledOrAborted(this.#buildTexts(snap), signal);
+			if (signal.aborted) return null;
+			const again = this.#querySnapshot(q, snap, false);
+			base = again.pending ? { ...again.result, loading: false } : again.result;
+			if (!stale && !late && q.syntaxLock !== "vcs") return base;
+		}
 
 		// For a hex SHA query not in the top 80 commits, resolve directly via native git.
 		const trimmed = q.query.trim();

@@ -40,7 +40,6 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -63,7 +62,7 @@ import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
+import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { branchReferences } from "./atoms/branch-references";
@@ -102,13 +101,14 @@ import {
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	providerModelHint,
+	refreshSessionModelProviders,
 	resolveAllowedModels,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
+	type RestoredSessionModel,
 	resolveSessionModelSelector,
-	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
@@ -210,6 +210,7 @@ import {
 	type MCPLoadResult,
 	MCPManager,
 	type MCPManagerApi,
+	MCPToolCache,
 	type MCPToolScope,
 	type MCPToolsLoadResult,
 	reconnectMCPServers,
@@ -271,19 +272,26 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import { codexPrewarmHold, prewarmUnlessPaused } from "./session/connection-prewarm";
 import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
-import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
+import {
+	createSessionDateCwdReminderJournal,
+	DateCwdReminderInjector,
+	type HeldTurn,
+} from "./session/date-cwd-reminder";
 import { SentImages } from "./session/sent-images";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { findInlineSloppyEdit, recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import { PersistentThinking } from "./session/persistent-thinking";
 import {
 	type CustomMessage,
+	convertMessagesForContextView,
 	convertToLlm,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
 	USER_INTERRUPT_LABEL,
@@ -299,6 +307,7 @@ import {
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import { loadProviderMedia } from "./session/provider-media";
+import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/provider-request-capture";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -308,6 +317,7 @@ import {
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
+import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
@@ -487,11 +497,13 @@ import { textToolCallsAllowed } from "./session/text-tool-call-consent";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
 	cfgDefaultThinkingLevel,
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
 	cfgPersonality,
+	cfgProviderCaptureDestination,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheWarmingCompactPercent,
 	cfgProvidersCacheWarmingCompactTokens,
@@ -739,6 +751,12 @@ export interface CreateAgentSessionOptions {
 	cwd?: string;
 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
 	additionalDirectories?: string[];
+	/**
+	 * Project directories whose `.omp/secrets.yml` the secret mask loads besides cwd's (each directory once, cwd
+	 * included; the global secrets load once either way): a subagent revived from its file whose live inputs come
+	 * from a session in another directory passes that directory, so the secrets of both projects stay masked.
+	 */
+	secretsProjectDirs?: string[];
 	/** Global config directory. Default: ~/.omp/agent */
 	agentDir?: string;
 	/** Spawns to allow. Default: "*" */
@@ -1281,6 +1299,11 @@ export interface CreateAgentSessionOptions {
 	backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 	/** External host only: shell jobs with a finite `timeout` hold the run until they finish. Default: false. */
 	waitShellJobs?: boolean;
+	/**
+	 * External host only: the host runs the turns the agent starts after a run ends (an ACP client with
+	 * `agentTurns`). Background jobs then deliver as in an interactive host. Default: false.
+	 */
+	hostTakesAgentTurns?: boolean;
 	strictJobScope?: boolean;
 	/**
 	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
@@ -1611,7 +1634,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		modelRegistry: ctx.modelRegistry,
 		model: ctx.model,
 		isIdle: ctx.isIdle,
-		hasQueuedMessages: ctx.hasPendingMessages,
+		hasQueuedMessages: ctx.hasQueuedMessages,
 		abort: ctx.abort,
 		localProtocolOptions: ctx.localProtocolOptions,
 		// The call's own UI, not the extension's: plain RPC mode gives tools none.
@@ -2333,6 +2356,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cacheDbPath: getModelDbPath(agentDir),
 			},
 		);
+	// A registry built here belongs to the session: disposing the session disposes it.
+	const ownedModelRegistry = options.modelRegistry ? undefined : modelRegistry;
 	let prewalk = options.prewalk;
 	let deferredPrewalk = options.deferredPrewalk;
 	// Track whether we internally created the authStorage so we can close it
@@ -2688,7 +2713,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
-	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	// Besides the session cwd's, the mask loads the `.omp/secrets.yml` of each `secretsProjectDirs` project.
+	const secrets = new SessionSecrets(
+		settings,
+		agentDir,
+		() => sessionManager.getCwd(),
+		secretKeyDir,
+		undefined,
+		options.secretsProjectDirs,
+	);
 	startupCleanup.defer(() => secrets.dispose());
 
 	// Read before this launch appends to the session, as the interrupted-turn records below do.
@@ -2890,7 +2923,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			resolveConfiguredThinkingLevel(resolvedModel, thinkingLevel),
 		);
 		if (!options.deferInteractiveStartupWork) {
-			void prewarmModelConnection(resolvedModel);
+			prewarmUnlessPaused(resolvedModel);
 			prefetchCredentialUsage(resolvedModel, providerSessionId);
 		}
 	}
@@ -3022,7 +3055,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// With `bash.reapBackground` off, a shell child outlives its owner and the manager.
 					backgroundLifecycle: () =>
 						reapsBackground(options.backgroundLifecycle, settings) ? "interactive" : "externalHost",
-					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
+					maxRunningJobs: () => cfgAsyncMaxJobs.get(settings),
 				})
 			: undefined;
 	if (asyncJobManager) {
@@ -3154,6 +3187,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
 			backgroundLifecycle: options.backgroundLifecycle ?? "externalHost",
 			waitShellJobs: options.waitShellJobs,
+			hostTakesAgentTurns: options.hostTakesAgentTurns,
 			strictJobScope:
 				options.strictJobScope ??
 				(isSubagentSession && (!options.parentAgentId || cfgTaskPendingJobs.get(settings) === "block")),
@@ -3583,7 +3617,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
-				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
+				const cacheStorage = settings.getStorage();
+				const deferredMCPManager = new MCPManager(
+					cwd,
+					undefined,
+					mcpIdleStopMs,
+					undefined,
+					cacheStorage ? new MCPToolCache(cacheStorage) : undefined,
+				);
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
@@ -3904,57 +3945,82 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// downstream fallback filling `model`). Reclaim it here so resume
 		// honors the last active role in either case.
 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
+		// These hosts refuse to start when no saved model restores (below); an interactive host moves
+		// to the default model with a notice instead.
+		const sessionModelRestoreRefuses =
+			!options.hasUI || options.allowSessionModelFallback === false || !cfgRetryModelFallback.get(settings);
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
+			const retryCandidates = sessionModelStrings.slice(0, sessionRetryLimit);
+			const adoptRestoredSessionModel = (restored: RestoredSessionModel, index: number): void => {
+				const restoredModel = restored.model;
+				model = restoredModel;
+				modelFallbackMessage = undefined;
+				restoredSessionModelIndex = index;
+				restoredSessionThinkingLevel = restored.thinkingLevel;
+				// Recompute thinking-level from scratch against the reclaimed
+				// model: any value derived from the earlier fallback model's
+				// `thinking.defaultLevel` must not become sticky.
+				adoptThinkingForModel(restoredModel);
+				prewarmUnlessPaused(restoredModel);
+			};
 			const restoreSessionModel = (): boolean => {
-				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i], restoreKeyless);
+				for (let i = 0; i < retryCandidates.length; i++) {
+					const restored = resolveSessionModelSelector(modelRegistry, retryCandidates[i], restoreKeyless);
 					if (restored) {
-						const restoredModel = restored.model;
-						model = restoredModel;
-						modelFallbackMessage = undefined;
-						restoredSessionModelIndex = i;
-						restoredSessionThinkingLevel = restored.thinkingLevel;
-						// Recompute thinking-level from scratch against the reclaimed
-						// model: any value derived from the earlier fallback model's
-						// `thinking.defaultLevel` must not become sticky.
-						adoptThinkingForModel(restoredModel);
-						void prewarmModelConnection(restoredModel);
+						adoptRestoredSessionModel(restored, i);
 						return true;
 					}
 				}
 				return false;
 			};
+			// A saved model whose provider was removed moves to the same model under the provider its
+			// own model-key `retry.fallbackChains` entry names, but only where the resume would refuse
+			// otherwise: no saved model restored, on a host that refuses.
+			const migrateRetiredSessionModel = (): void => {
+				for (let i = 0; i < retryCandidates.length; i++) {
+					const resolution = resolveRetiredSessionModel(modelRegistry, settings, retryCandidates[i]);
+					if (resolution.kind === "migrated") {
+						adoptRestoredSessionModel(resolution, i);
+						return;
+					}
+				}
+			};
 			if (!restoreSessionModel()) {
 				// The saved candidates weren't in the static+cached catalog. If any
-				// belongs to a discovery-backed provider that hasn't been fetched
-				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry
-				// before resume silently downgrades to the default role. The
-				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh.
-				const candidateProviders = sessionModelDiscoveryProviders(
-					modelRegistry,
-					sessionModelStrings.slice(0, sessionRetryLimit),
-					disabledProviderIds(settings),
-				);
-				if (candidateProviders.size > 0) {
-					// This skips the static reload and all-other-runtime restore
-					// performed by `refreshProvider`, so unrelated runtime providers
-					// continue independently.
-					await logger.time("restoreSessionModelDiscoveryFallback", () =>
-						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
-					);
-					restoreSessionModel();
+				// belongs to a provider whose discovery could list it (models.yml
+				// `discovery:`, extension `fetchDynamicModels`, or a built-in model
+				// manager whose cached list this build lacks), run a cache-aware,
+				// provider-scoped discovery pass and retry before resume silently
+				// downgrades to the default role. The pass skips the static reload
+				// and all-other-runtime restore performed by `refreshProvider`, so
+				// unrelated runtime providers continue independently. Where a removed
+				// provider's saved model may move, the same pass fetches its chain targets.
+				// A resume that can fall back waits for it only briefly: nothing is drawn yet.
+				const mayMigrate = restoredSessionModelIndex < 0 && sessionModelRestoreRefuses;
+				const migrationProviders = new Set<string>();
+				if (mayMigrate) {
+					for (const selector of retryCandidates) {
+						for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
+							migrationProviders.add(provider);
+						}
+					}
 				}
+				const refreshed = await logger.time("restoreSessionModelDiscoveryFallback", () =>
+					refreshSessionModelProviders(
+						modelRegistry,
+						retryCandidates,
+						disabledProviderIds(settings),
+						migrationProviders,
+						restoredSessionModelIndex >= 0 || !sessionModelRestoreRefuses,
+					),
+				);
+				const restored = refreshed && restoreSessionModel();
+				if (!restored && mayMigrate) migrateRetiredSessionModel();
 			}
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)
 		// before permitting a settings-default or first-available substitution.
-		if (
-			sessionModelStrings.length > 0 &&
-			restoredSessionModelIndex < 0 &&
-			(!options.hasUI || options.allowSessionModelFallback === false || !cfgRetryModelFallback.get(settings))
-		) {
+		if (sessionModelStrings.length > 0 && restoredSessionModelIndex < 0 && sessionModelRestoreRefuses) {
 			throw new SessionModelRestoreError(sessionModelStrings[0]);
 		}
 		// Resolve deferred --model/subagent patterns now that extension models are
@@ -4291,7 +4357,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				} else if (refusedCopy) {
 					modelFallbackMessage = `Fallback: ${refusedCopy.pattern} -> ${target}\n${refusedCopy.reason}`;
 				}
-				void prewarmModelConnection(selectedModel);
+				prewarmUnlessPaused(selectedModel);
 				break;
 			}
 			if (!model) {
@@ -4316,7 +4382,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					model = parentFallback.model;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
-					void prewarmModelConnection(parentFallback.model);
+					prewarmUnlessPaused(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
 			}
@@ -4356,7 +4422,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// `pickInitialThinkingLevel` closes over `defaultRoleSpec`,
 				// so the role's explicit selector (e.g. `:max`) now applies.
 				adoptThinkingForModel(resolvedDefaultModel);
-				void prewarmModelConnection(resolvedDefaultModel);
+				prewarmUnlessPaused(resolvedDefaultModel);
 				return true;
 			};
 
@@ -4430,7 +4496,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
 					}
 					adoptThinkingForModel(resolved.model);
-					void prewarmModelConnection(resolved.model);
+					prewarmUnlessPaused(resolved.model);
 					return true;
 				}
 				return false;
@@ -5713,6 +5779,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createTransformProviderContext = (
 			dateCwdReminder = new DateCwdReminderInjector(),
 			sent = new SentImages({ epoch: sentFormEpoch }),
+			heldTurns?: (model: Model) => (() => readonly HeldTurn[]) | undefined,
 		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
@@ -5769,11 +5836,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					formatLocalCalendarDate(),
 					normalizePromptPath(sessionManager.getCwd()),
+					heldTurns?.(transformModel),
 				);
 			};
 		};
 		const mainReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
-		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages);
+		// A request on a model that is not sent the history's interrupted-thinking notes leaves them out, and a later
+		// request on a model that is sent them sends them again: the injector is then given the history's turns, so the
+		// reminders placed on a note, and on the turns that share its key, stay with them. Only then is it converted.
+		const mainHeldTurns = (model: Model): (() => readonly HeldTurn[]) | undefined => {
+			const messages = agent.state.messages;
+			const leavesOutNotes =
+				!readerIncludesThinking(model) &&
+				messages.some(
+					message =>
+						message.role === "custom" &&
+						message.customType === INTERRUPTED_THINKING_MESSAGE_TYPE &&
+						!message.excludeFromContext,
+				);
+			if (!leavesOutNotes) return undefined;
+			return () =>
+				convertMessagesForContextView(messages, model, { anyReader: true }).map(({ message, readerOnly }) => ({
+					message,
+					sent: readerOnly !== true,
+				}));
+		};
+		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages, mainHeldTurns);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -5968,6 +6056,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// mid-session settings UI toggles take effect without a session recreate.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		let mainRequestProvider: string | undefined;
+		/** The main request's capture, until its reply's `message_end` hands it to the session. */
+		let requestCaptureTurn: ProviderRequestCaptureTurn | undefined;
 
 		agent = new Agent({
 			initialState: {
@@ -5994,7 +6084,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `/btw` and asides read the main conversation's cached prompt: its reminders, and its images as sent. What
 			// they add to the images stays theirs.
 			transformSideProviderContext: (context, model, signal) =>
-				createTransformProviderContext(mainReminder, sentImages.fork())(context, model, signal),
+				createTransformProviderContext(mainReminder, sentImages.fork(), mainHeldTurns)(context, model, signal),
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
@@ -6003,6 +6093,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
+				requestCaptureTurn = undefined;
 				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
 				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				options.assertDispatchModel?.(streamModel);
@@ -6040,6 +6131,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				};
 				session.noteRequestOpening(reportsSend(streamModel));
 				mainRequestProvider = streamModel.provider;
+				// Only the user profile or an operator overlay turns capture on or names where it goes: a project cannot.
+				const captureOptIn = cfgCaptureProviderRequests.provenance(settings);
+				const destinationSource = cfgProviderCaptureDestination.provenance(settings);
+				const capture =
+					(captureOptIn === "global" || captureOptIn === "overlay") && cfgCaptureProviderRequests.get(settings)
+						? new ProviderRequestCaptureTurn(
+								sessionManager,
+								(destinationSource === "global" || destinationSource === "overlay"
+									? cfgProviderCaptureDestination.get(settings)
+									: undefined) ?? "",
+							)
+						: undefined;
+				requestCaptureTurn = capture;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
 				const send = () =>
@@ -6048,7 +6152,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						...(session.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+						...(capture ? { onWireRequest: capture.observe } : {}),
 						onPayload: async (payload, payloadModel, signal) => {
+							// A new attempt: a request an earlier attempt sent is not this one's.
+							capture?.beginAttempt();
 							session.markPromptCacheDispatched(requestContext);
 							const replacement = await onPayload?.(payload, payloadModel, signal);
 							// A provider that reports its send can still await a handshake here.
@@ -6183,8 +6290,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
 					kUsageLimitRequestProvider
 				] = mainRequestProvider;
+				if (requestCaptureTurn) {
+					pendingRequestCaptures.set(event.message, requestCaptureTurn);
+					requestCaptureTurn = undefined;
+				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequestProvider = undefined;
+				requestCaptureTurn = undefined;
 			}
 		});
 		// Catalog rows carry the registry settings' extended-window opt-ins; this
@@ -6496,6 +6608,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// streamed and parsed on the main thread.
 		session = new AgentSession({
 			cacheWarmer,
+			dateCwdReminder: mainReminder,
 			costGate: options.costGate,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
@@ -6648,6 +6761,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
+			isMcpServerDormant: name => mcpManager?.describeServer(name)?.dormant === true,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},
@@ -6738,6 +6852,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
 		if (ownsAuthStorage) createAuthStorageSettingsSync(session, authStorage, modelRegistry);
+		if (ownedModelRegistry) session.addDisposer(() => ownedModelRegistry.dispose());
 		// Prompt inputs (rule bucketing, the `tools.format` dialect, personality, …) reach the
 		// head through the settings-wide head refresh below; security settings fold at once (further down).
 		// Privacy applies at once: sent messages re-render without images from the next request.
@@ -7462,6 +7577,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
 							serviceTier,
+							beforeDispatch: codexPrewarmHold,
 						});
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);
@@ -7475,7 +7591,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Broker-shared language servers (see lsp/mux/protocol.ts). The mode is
+		// Daemon-shared language servers (see lsp/mux/protocol.ts). The mode is
 		// process state read on every client cold start, so only a session that binds
 		// process state holds it, until disposed. A subagent or helper session (usually
 		// enableLsp=false) must not switch the parent's later cold starts to private
@@ -7890,6 +8006,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await releaseComputerSessionsForOwner(evalKernelOwnerId);
 				await disposeKernelSessionsByOwner(evalKernelOwnerId);
 				await disposeVmContextsByOwner(evalKernelOwnerId);
+				ownedModelRegistry?.dispose();
 				if (ownsAuthStorage) authStorage.close();
 			}
 		} catch (cleanupError) {

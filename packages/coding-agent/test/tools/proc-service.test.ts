@@ -776,6 +776,33 @@ describe("bash services via proc://", () => {
 		}
 	});
 
+	it.each([undefined, { log: "READY" }])(
+		"starts a service that also asks for `async`, saying it is ignored",
+		async ready => {
+			const unit = serviceUnit("brief", { state: "ready", readyAt: Date.now() });
+			const client = stubClient(async operation => {
+				if (operation.op === "open") return { unit, lease: "lease-1", created: true };
+				if (operation.op === "wait") return { unit, matched: true, match: "READY" };
+				if (operation.op === "logs") return { text: "READY\n", terminalOutput: "", cursor: 6, unit };
+				throw new Error(`Unexpected daemon op ${operation.op}`);
+			});
+			const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+			try {
+				const result = await new BashTool(toolSession()).execute("brief", {
+					name: "brief",
+					command: "./serve",
+					ready,
+					async: true,
+				});
+				expect(result.details?.service?.name).toBe("brief");
+				expect(result.details?.async).toBeUndefined();
+				expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("[async ignored") });
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
 	it("keeps the settled service result when a steer arrives during log retrieval", async () => {
 		const now = Date.now();
 		const daemon = serviceUnit("ready-service", { state: "starting", pids: [12345], owner: "Main" });

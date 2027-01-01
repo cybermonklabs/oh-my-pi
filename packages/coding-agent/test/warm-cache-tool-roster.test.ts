@@ -257,7 +257,10 @@ describe("tool roster changes against a warm prompt cache", () => {
 		const reply = session.messages.at(-1);
 		if (reply?.role !== "assistant") throw new Error("Expected the second reply");
 		expect(reply.contextSnapshot?.toolSchemaTokens).toBe(session.getContextBreakdown()?.systemToolsTokens);
-		expect(session.getContextUsage()?.tokens).toBe(calculatePromptTokens(reply.usage));
+		// The reply's prompt, which already held the folded tools, and its answer (the mock reports no output to cap it).
+		expect(session.getContextUsage()?.tokens).toBe(
+			calculatePromptTokens(reply.usage) + session.agent.tokenizer.countLatestTurn(reply),
+		);
 	});
 
 	it.each(["empty transcript", "uncached reply", "expired cache"] as const)(

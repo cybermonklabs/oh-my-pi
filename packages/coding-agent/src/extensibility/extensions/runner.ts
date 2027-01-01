@@ -153,6 +153,8 @@ import {
 interface BeforeAgentStartCombinedResult {
 	messages?: NonNullable<BeforeAgentStartEventResult["message"]>[];
 	systemPrompt?: string[];
+	/** The flag of the last handler that set `systemPrompt`. */
+	replaceSystemPromptPrefix?: boolean;
 }
 
 export type ExtensionErrorListener = (error: ExtensionError) => void;
@@ -725,6 +727,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#hasQueuedMessagesFn: () => boolean = () => false;
 	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
 	#withdrawQueuedFn?: ExtensionContextActions["withdrawQueued"];
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
@@ -1170,6 +1173,7 @@ export class ExtensionRunner {
 		this.#isIdleFn = contextActions.isIdle;
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
+		this.#hasQueuedMessagesFn = contextActions.hasQueuedMessages ?? contextActions.hasPendingMessages;
 		this.#withdrawQueuedFn = contextActions.withdrawQueued;
 		this.#shutdownHandler = contextActions.shutdown;
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
@@ -2374,8 +2378,12 @@ export class ExtensionRunner {
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+			hasQueuedMessages: () => this.#hasQueuedMessagesFn(),
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
+			},
+			get withdrawsQueuedCards() {
+				return runner.#withdrawQueuedFn && true;
 			},
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
@@ -2530,6 +2538,9 @@ export class ExtensionRunner {
 			},
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
+			},
+			get withdrawsQueuedCards() {
+				return runner.#withdrawQueuedFn && true;
 			},
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
@@ -3453,6 +3464,7 @@ export class ExtensionRunner {
 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
 		let currentSystemPrompt = systemPrompt;
 		let systemPromptModified = false;
+		let replaceSystemPromptPrefix = false;
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("before_agent_start");
@@ -3485,6 +3497,7 @@ export class ExtensionRunner {
 						currentSystemPrompt =
 							typeof result.systemPrompt === "string" ? [result.systemPrompt] : result.systemPrompt;
 						systemPromptModified = true;
+						replaceSystemPromptPrefix = result.replaceSystemPromptPrefix === true;
 					}
 				}
 			}
@@ -3494,6 +3507,7 @@ export class ExtensionRunner {
 			return {
 				messages: messages.length > 0 ? messages : undefined,
 				systemPrompt: systemPromptModified ? currentSystemPrompt : undefined,
+				...(replaceSystemPromptPrefix ? { replaceSystemPromptPrefix } : {}),
 			};
 		}
 

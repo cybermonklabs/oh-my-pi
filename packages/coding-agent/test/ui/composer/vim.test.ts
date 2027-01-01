@@ -770,6 +770,49 @@ describe("composer Vim mode", () => {
 			expect(walk(editor, CTRL_R)).toEqual(["abc", "ab", "a"]);
 		});
 
+		// A prompt the session dropped and nobody typed goes into history while k and j are in it.
+		it("k and j keep their place in prompt history, and its edits, when a prompt arrives there", () => {
+			const editor = withHistory("current draft", "oldest", "older", "newest");
+			check(editor, ["k", "newest", "k", "older", "x", "lder", "j", "newest"]);
+			editor.composer.keepInHistory(["a prompt nobody typed"]);
+			check(editor, ["k", "lder", "k", "oldest", "j", "lder", "j", "newest"]);
+			check(editor, ["j", "a prompt nobody typed", "j", "current draft"]);
+		});
+
+		// A full history drops its oldest entry for one that arrives: the one on screen may be it.
+		it("k on the oldest entry of a full history stays there when a prompt arrives, as Up does", () => {
+			const history = Array.from({ length: 100 }, (_, i) => `prompt ${i}`);
+			const editor = withHistory("current draft", ...history);
+			check(editor, ["100k", "prompt 0"]);
+			editor.composer.keepInHistory(["a prompt nobody typed"]);
+			check(editor, ["k", "prompt 0", "j", "prompt 1"]);
+
+			const plain = new VimComposer();
+			for (const entry of history) plain.addToHistory(entry);
+			for (let i = 0; i < 100; i++) plain.handleInput(UP);
+			expect(plain.getText()).toBe("prompt 0");
+			plain.composer.keepInHistory(["a prompt nobody typed"]);
+			check(plain, [UP, "prompt 0", DOWN, "prompt 1"]);
+		});
+
+		// Each arrival pushes out one more old entry: the next newer one still in the list is "prompt 2".
+		it("Down and j on the oldest entry of a full history go to the next newer entry after two prompts arrive", () => {
+			const history = Array.from({ length: 100 }, (_, i) => `prompt ${i}`);
+			const editor = withHistory("current draft", ...history);
+			check(editor, ["100k", "prompt 0"]);
+			editor.composer.keepInHistory(["a prompt nobody typed"]);
+			editor.composer.keepInHistory(["another prompt nobody typed"]);
+			check(editor, ["k", "prompt 0", "j", "prompt 2", "k", "prompt 2"]);
+
+			const plain = new VimComposer();
+			for (const entry of history) plain.addToHistory(entry);
+			for (let i = 0; i < 100; i++) plain.handleInput(UP);
+			expect(plain.getText()).toBe("prompt 0");
+			plain.composer.keepInHistory(["a prompt nobody typed"]);
+			plain.composer.keepInHistory(["another prompt nobody typed"]);
+			check(plain, [UP, "prompt 0", DOWN, "prompt 2", UP, "prompt 2"]);
+		});
+
 		it("/ and ? open the host's history search and leave the draft and Normal mode alone", () => {
 			const editor = vimEditor("draft");
 			let opened = 0;

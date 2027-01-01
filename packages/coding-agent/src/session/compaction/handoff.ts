@@ -32,6 +32,7 @@ import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
+import { completeSideRequest, type ProviderSilence } from "./provider-silence";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -70,6 +71,8 @@ export interface HandoffGenerationOptions {
 	betweenTurns?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
+	/** The limit of the automatic pass this handoff is part of; {@link signal} carries its end. */
+	silence?: ProviderSilence;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -119,7 +122,15 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
+		{
+			model,
+			signal: cancelSignal,
+			messages,
+			autoTriggered,
+			betweenTurns,
+			onAttempt,
+			silence,
+		}: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -173,8 +184,13 @@ export class SessionHandoff {
 					{
 						streamOptions: handoffRequest.options,
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
+							const message = await completeSideRequest(
+								this.#host.sideStreamFn,
+								requestModel,
+								requestContext,
+								requestOptions,
+								silence,
+							);
 							journal?.(message);
 							onAttempt?.(message);
 							return message;
@@ -184,6 +200,7 @@ export class SessionHandoff {
 						// One more turn over the live conversation: keep its reasoning.
 						conversationShaped: onActiveModel,
 						liveSession: liveSessionId !== undefined,
+						retry: silence?.retryOptions(),
 					},
 				);
 			} finally {

@@ -102,7 +102,13 @@ describe("createAgentSession job widgets", () => {
 			modelRegistry,
 			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
 			sessionManager: SessionManager.inMemory(tempDir),
-			settings: Settings.isolated({ modelRoles: { widget: "anthropic/claude-sonnet-4-5" }, ...overrides }),
+			settings: Settings.isolated({
+				modelRoles: { widget: "anthropic/claude-sonnet-4-5" },
+				// Services are not under test: `wait` would list them from the per-user daemon, which outlives the
+				// file's end.
+				"launch.enabled": false,
+				...overrides,
+			}),
 			hasUI,
 		}));
 		const manager = session.asyncJobManager!;

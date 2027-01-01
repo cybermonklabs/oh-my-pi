@@ -66,6 +66,9 @@ stencil-path.workspace = true
 stencil-svg.workspace = true
 omp-vcs.workspace = true
 flume.workspace = true
+# The facade the forwarder in src/native_log.rs installs a subscriber for, beside `log`.
+# Already in the graph via jj-lib (omp-vcs) and zbus.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 omp-ast = { workspace = true, features = ["wasm"] }
 omp-builtins.workspace = true
 omp-edit.workspace = true
@@ -101,6 +104,8 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 libm.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+omp-shell = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
 # Peer-to-peer connections stand in for applications in the AT-SPI tests.
 zbus = { version = "5.19", default-features = false, features = ["p2p"] }
 
