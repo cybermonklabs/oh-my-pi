@@ -1694,10 +1694,14 @@ function streamCursorWithWireMode(
 					: Bun.hash(toBinary(proto.ConversationStateStructureSchema, retryCheckpoint)).toString(36);
 			const repeatedCheckpoint = checkpointHash !== undefined && checkpointHash === retryContext?.checkpointHash;
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
+			const maxRetries =
+				hasFreshCheckpoint || options?.maxHttpAttempts === undefined
+					? CURSOR_MAX_STREAM_RETRIES
+					: options.maxHttpAttempts - 1;
 			const checkpointRetry =
 				(hasFreshCheckpoint || !sawProgressOrSideEffect) &&
 				!options?.signal?.aborted &&
-				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&
+				retryAttempt < maxRetries &&
 				noProgressResumes <= 2 &&
 				(AIError.isProviderRetryableError(error) ||
 					(error instanceof AIError.ProviderResponseError && error.kind === "incomplete-stream")) &&
@@ -1721,7 +1725,7 @@ function streamCursorWithWireMode(
 				logger.debug("cursor stream retrying", { attempt: retryAttempt + 1, checkpoint: checkpointHash, delayMs });
 				notifyProviderRetry(options, model, {
 					attempt: retryAttempt + 1,
-					maxAttempts: CURSOR_MAX_STREAM_RETRIES + 1,
+					maxAttempts: maxRetries + 1,
 					reason: error instanceof Error ? error.message : String(error),
 					delayMs,
 				});

@@ -20,6 +20,7 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 	return fn(input, init);
 };
 import type { Api, FetchImpl, Model, WireRequestObserver } from "../types";
+import { fetchConnectingWithin } from "./connect-timeout";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled, type RequestDebugSession } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
@@ -185,6 +186,9 @@ export async function awaitDispatchHold(
  * body it was given; a `fetchImpl` that throws before it returns sent nothing,
  * and the observer does not hear of it. A throwing observer is ignored. A later
  * pass adds an observer the fetch already has no second time.
+ *
+ * `connectTimeoutMs` bounds the time the default fetch takes to get a connection
+ * (`StreamOptions.connectTimeoutMs`); a `fetchImpl` connects as it likes.
  */
 export function transportFetch(
 	model: Model<Api>,
@@ -193,6 +197,7 @@ export function transportFetch(
 	deltaTunnel?: { sessionId?: string },
 	hold?: () => void | Promise<void>,
 	onWireRequest?: WireRequestObserver,
+	connectTimeoutMs?: number,
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
 	const extend = given?.[TRANSPORT_FETCH];
@@ -200,7 +205,16 @@ export function transportFetch(
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
-	const http: FetchImpl = given ?? ((input, init) => fetchNamingLostConnection(direct, input, init));
+	const connecting: FetchImpl =
+		connectTimeoutMs === undefined
+			? direct
+			: direct === lazyCoworkFetch
+				? (input, init) => {
+						const limited: RequestInit & { connectTimeoutMs: number } = { ...init, connectTimeoutMs };
+						return direct(input, limited);
+					}
+				: (input, init) => fetchConnectingWithin(connectTimeoutMs, direct, input, init);
+	const http: FetchImpl = given ?? ((input, init) => fetchNamingLostConnection(connecting, input, init));
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
@@ -332,6 +346,7 @@ export function withTransportFetch<
 		beforeDispatch?: () => void | Promise<void>;
 		beforeHttpAttempt?: () => void;
 		onWireRequest?: WireRequestObserver;
+		connectTimeoutMs?: number;
 	},
 >(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(
@@ -341,6 +356,7 @@ export function withTransportFetch<
 		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
 		options.beforeDispatch,
 		options.onWireRequest,
+		options.connectTimeoutMs,
 	);
 	if (fetch === options.fetch) return options;
 	return { ...options, fetch, beforeHttpAttempt: undefined };
