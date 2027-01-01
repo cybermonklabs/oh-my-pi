@@ -141,6 +141,18 @@ describe("InteractiveMode todo HUD", () => {
 		expect(render()).not.toContain("stale main task");
 	});
 
+	it("reads no branch to load the HUD of a session without a to-do list, and reads it for one with a list", async () => {
+		const manager = SessionManager.inMemory(harness.dir);
+		const loaded = newSession(manager);
+		const reads = vi.spyOn(manager, "getBranch");
+		await mode.reloadTodos(loaded);
+		expect(reads).not.toHaveBeenCalled();
+		loaded.setTodoPhases(todos("Plan", { task: "in_progress" }));
+		await mode.reloadTodos(loaded);
+		expect(reads).toHaveBeenCalled();
+		await loaded.dispose();
+	});
+
 	it("keeps a matching todo open and the plan visible when its subagent completes", async () => {
 		setDelay(0);
 		const phases = todos("Implementation", { "Fix review comments": "pending" });

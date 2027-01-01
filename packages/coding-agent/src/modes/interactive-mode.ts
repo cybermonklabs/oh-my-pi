@@ -4523,7 +4523,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#syncTodoHudState(owner: AgentViewSession): void {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
-		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
+		// With no plan the HUD shows nothing, and setting the phases again reads the choice: no branch to read.
+		const persisted = phases.length > 0 ? getTodoHudVisibility(owner.sessionManager.getBranch(), phases) : undefined;
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
