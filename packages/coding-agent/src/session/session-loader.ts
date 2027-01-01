@@ -1715,10 +1715,8 @@ function entriesForBlobResolution(entries: FileEntry[]): SessionEntry[] {
 }
 
 /**
- * The newest compaction on the active branch, when it holds a snapcompact
- * archive: the one a rebuilt context draws frames from, its legacy truncated
- * frames repaired. Finding it reads only the entries' tree fields (`type`,
- * `id`, `parentId`, `activeLeafId`), which a cold entry keeps as data.
+ * The newest compaction after the active branch's reset, when it holds the snapcompact archive a rebuilt context
+ * draws frames from. Finding it reads only the entry types and tree links, which a cold entry keeps as data.
  */
 function activeSnapcompactCompaction(
 	entries: readonly FileEntry[],
@@ -1730,6 +1728,7 @@ function activeSnapcompactCompaction(
 	let current = leafId === null ? undefined : byId.get(leafId);
 	let compaction: CompactionEntry | undefined;
 	while (current && !seen.has(current.id)) {
+		if (current.type === "reset_boundary") return undefined;
 		seen.add(current.id);
 		if (current.type === "compaction") {
 			compaction = current;

@@ -1786,6 +1786,11 @@ export class SessionEntryIndex implements SessionEntryLookup {
 		}
 	}
 
+	/** Release the edited copies held by the model view when its cold cut changes. */
+	dropModelProjection(): void {
+		if (this.#branchCache) this.#branchCache.model = undefined;
+	}
+
 	/**
 	 * Active branch with its model-only edits applied; ordinary appends extend the cached projection. `appliedCut` is
 	 * the cut that last moved entries to and from the cold store: the projection holds the edited copies of the entries
@@ -7682,14 +7687,10 @@ export class SessionManager {
 	}
 
 	/**
-	 * The boundary to apply before the next context build, with the rules it was
-	 * found by, or undefined when the last one still holds. A trigger (load,
-	 * compaction, branch move) marks it stale. A build that names a model whose
-	 * provider or API differs from the model the cut was computed for adopts
-	 * that model, whose readable compaction can start the context earlier, and
-	 * computes the cut again: the first build for a model switched to reads no
-	 * cold entry. A build that only measures (`measureOnly`) changes neither.
-	 * The cut stays stale until the build applies it ({@link buildSessionContext}).
+	 * The boundary and rules to apply, or undefined while the prior cut still holds. A compaction, reset or leaf move
+	 * marks the cut stale. A context build for a different provider or API adopts that model and recomputes the cut,
+	 * so entries its context reads can be made whole before the build. A measurement-only build keeps the prior cut.
+	 * The cut stays stale until a context build or {@link applyColdCut} applies it.
 	 */
 	#staleColdBoundary(
 		options: SessionContextBuildOptions | undefined,
@@ -7803,12 +7804,8 @@ export class SessionManager {
 		this.#index.insert(entry);
 		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
 		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
-		// A compaction moves the cut once the agent's context is rebuilt from it
-		// (the next context build). A model change moves it at the first build
-		// for the new model, which adopts that model.
-		if (entry.type === "compaction") this.#coldCutStale = true;
-		// A `/clear` moves the start of the window a chat draws, which the cold rules keep whole.
-		if (entry.type === "reset_boundary" && this.#displayWindowMessages !== undefined) this.#coldCutStale = true;
+		// Apply a compaction's cut at the next context build and a reset's cut when clearing the context.
+		if (entry.type === "compaction" || entry.type === "reset_boundary") this.#coldCutStale = true;
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -14046,14 +14043,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * The active-leaf branch from the cut on: the first entry the model context
-	 * keeps of the latest compaction (see `coldCutPathIndex`) to the leaf. Their
-	 * bodies stay in memory, except the records no turn reads there (patch
-	 * records, `session_exit` records, a user's to-do edit, a to-do HUD choice
-	 * or a mode change older than the newest of its kind, a compaction older
-	 * than the one the context starts from), so a reader of the recent turns
-	 * reads no older body.
-	 * The whole branch when the context uses no compaction.
+	 * The active branch from the cut on, starting at the compaction's kept entry, after the newest reset, or the
+	 * branch root as decided by `coldCutPathIndex`. These bodies stay in memory except for records the context does
+	 * not read there, such as patch records and superseded compactions.
 	 * The array is the manager's memo, as `getBranchView()`'s is: never mutate it, and copy it to keep what it holds
 	 * across an await. It stays the same array while the branch view, the cut, the compactions the cut comes from and
 	 * the body revision hold, and an entry that extends the leaf is pushed onto it in the same step as onto the branch
@@ -14139,11 +14131,18 @@ export class SessionManager {
 			? this.getBranch()
 			: [...this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut)];
 		const context = buildBranchContext(branch, buildOptions);
-		// Applied: a hydration or a build that throws leaves the cut stale, so
-		// the next build applies it again instead of reading the entries it
-		// keeps through their accessors.
+		// A hydration or build that throws leaves the cut stale for the next build.
 		if (stale) this.#markColdCutApplied(stale);
 		return context;
+	}
+
+	/** Apply the pending cut before returning from a clear, without building a model context. */
+	applyColdCut(): void {
+		const stale = this.#staleColdBoundary(undefined);
+		if (!stale) return;
+		this.#applyColdBoundary(stale.boundary, "hydrate");
+		this.#coldStore?.takeHydrated(this.#owns);
+		this.#markColdCutApplied(stale, true);
 	}
 
 	/**
@@ -14196,16 +14195,17 @@ export class SessionManager {
 	}
 
 	/** Record the cut `stale` as applied, and take the entries it leaves behind cold again. */
-	#markColdCutApplied(stale: { boundary: ColdBoundary; rules: ColdRules }): void {
+	#markColdCutApplied(stale: { boundary: ColdBoundary; rules: ColdRules }, paced = false): void {
 		this.#coldCutStale = false;
 		this.#appliedCut = appliedCutOf(stale.rules);
 		this.#uncheckedChanges.clear();
+		this.#index.dropModelProjection();
 		if (this.#coldStoreTakesRecords()) {
 			// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
 			const entries = this.#entries;
 			const failed: SessionEntry[] = [];
 			for (let index = 0; index < entries.length; index++) {
-				if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
+				if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!, paced)) failed.push(entries[index]!);
 			}
 			this.#recoolCandidates.clear();
 			for (const entry of failed) this.#recoolCandidates.add(entry);
@@ -14480,9 +14480,9 @@ export class SessionManager {
 	}
 
 	/** Put `entry` in the store; false when it stays whole because its record could not be made. */
-	#recool(entry: SessionEntry): boolean {
+	#recool(entry: SessionEntry, paced = false): boolean {
 		const failures = this.#coldStore?.recordFailures ?? 0;
-		if (convertToColdEntry(entry, () => this.#openColdStore())) return true;
+		if (convertToColdEntry(entry, () => this.#openColdStore(), { paced })) return true;
 		return (this.#coldStore?.recordFailures ?? 0) === failures;
 	}
 

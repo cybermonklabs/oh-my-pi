@@ -13513,6 +13513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pre-reset history. The results kept above are stored first ({@link #storeKeptResults}).
 		await this.#storeKeptResults();
 		this.sessionManager.appendResetBoundary();
+		this.sessionManager.applyColdCut();
 		resetWindow.close();
 		// The manager reports a latched persistence failure once. A clear removes
 		// its previous hidden warning with the old context. Check only after the
