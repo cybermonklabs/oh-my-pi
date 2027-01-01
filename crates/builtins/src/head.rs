@@ -661,10 +661,7 @@ pub(super) fn copy_all_but_n_lines<R: Read, W: Write>(
 		// at the end of the input), every byte buffered is held. The check
 		// comes before a read, so a line that can be written is written first
 		// and its bytes do not count against the limit.
-		while buffered_terminated_lines < n
-			|| (buffered_terminated_lines == n
-				&& !buffers.back().is_some_and(TakeAllLinesBuffer::partial_line))
-		{
+		while buffered_terminated_lines <= n {
 			check_held(buffered_bytes, limit)?;
 			let mut limited = reader.by_ref().take(read_room(buffered_bytes, limit));
 			let fill_result = match buffers.back_mut() {
