@@ -568,7 +568,7 @@ mod filter {
 		type V<'a> = Val;
 
 		const CHECK_CANCELLATION: bool = true;
-		const CHECK_COLLECT: bool = true;
+		const CHECK_COLLECT: bool = false;
 		const CHECK_MATH: bool = true;
 
 		/// A cancel, or a holder past the input limit
