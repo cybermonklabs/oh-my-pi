@@ -17,7 +17,7 @@
  * ({@link listTranscriptTree}) walks the directory, as it always has.
  */
 import * as path from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, toError } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
@@ -25,6 +25,7 @@ import {
 	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
+	existsReconciled,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
 	type SessionStorage,
@@ -90,6 +91,30 @@ function treePlacements(
 	);
 }
 
+/** A transcript {@link copyTranscriptTree} could not copy, and why. */
+export interface TranscriptCopyFailure extends TranscriptPlacement {
+	readonly error: Error;
+}
+
+/**
+ * The failure of a {@link copyTranscriptTree} in which one copy or more failed: it names each transcript it could not
+ * copy (`failures`) and keeps the ones it copied (`copied`).
+ */
+export class TranscriptTreeCopyError extends Error {
+	readonly failures: readonly TranscriptCopyFailure[];
+	readonly copied: readonly TranscriptPlacement[];
+	constructor(failures: readonly TranscriptCopyFailure[], copied: readonly TranscriptPlacement[]) {
+		super(
+			`Failed to copy ${failures.length} transcript${failures.length === 1 ? "" : "s"}: ${failures
+				.map(({ from, to, error }) => `${from} to ${to}: ${error.message}`)
+				.join("; ")}`,
+		);
+		this.name = "TranscriptTreeCopyError";
+		this.failures = failures;
+		this.copied = copied;
+	}
+}
+
 /**
  * Copy every file the storage holds under `fromDir` whose name matches
  * `pattern` (default: transcripts) to the same relative path under `toDir`:
@@ -97,7 +122,9 @@ function treePlacements(
  * the session's draft row goes too. Never replaces: a file already at the
  * destination (one the filesystem copy of the artifacts directory already
  * placed, one written there since, or one an earlier placement of this copy
- * took) wins. Returns the files it copied.
+ * took) wins. Returns the files it copied. A copy that fails does not stop the
+ * others (r6 section 13, 06:11Z): once each was tried, one
+ * {@link TranscriptTreeCopyError} names every transcript that failed.
  */
 export async function copyTranscriptTree(
 	storage: SessionStorage,
@@ -106,16 +133,23 @@ export async function copyTranscriptTree(
 	pattern = "*.jsonl",
 ): Promise<TranscriptPlacement[]> {
 	const copied: TranscriptPlacement[] = [];
+	const failures: TranscriptCopyFailure[] = [];
 	// A shared store may hold rows another client committed since this one
 	// loaded its view; a tree copy that missed them would drop children. It
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		if (await storage.exists(to)) continue;
-		// Removed since the listing: nothing left to copy.
-		if (!(await copyTranscript(storage, from, to))) continue;
+		try {
+			if (await existsReconciled(storage, to)) continue;
+			// Removed since the listing: nothing left to copy.
+			if (!(await copyTranscript(storage, from, to))) continue;
+		} catch (err) {
+			failures.push({ from, to, error: toError(err) });
+			continue;
+		}
 		copied.push({ from, to });
 	}
+	if (failures.length > 0) throw new TranscriptTreeCopyError(failures, copied);
 	return copied;
 }
 
@@ -214,7 +248,7 @@ export async function moveTranscriptTree(
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	try {
 		for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-			if (!storage.renameNoReplace && (await storage.exists(to))) continue;
+			if (!storage.renameNoReplace && (await existsReconciled(storage, to))) continue;
 			storage.ensureDirSync(path.dirname(to));
 			try {
 				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));

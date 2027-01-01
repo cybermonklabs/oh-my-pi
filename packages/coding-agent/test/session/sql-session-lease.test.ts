@@ -585,8 +585,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 				const writes: Promise<void>[] = [];
 				for (let n = 0; n < 8; n++) {
-					writes.push(throughAlias.writeText(db.dir.join(`alias-${n}.jsonl`), transcript(ID, `alias ${n}`)));
-					writes.push(direct.writeText(db.dir.join(`direct-${n}.jsonl`), transcript(OTHER_ID, `direct ${n}`)));
+					writes.push(
+						throughAlias.writeText(db.dir.join(`alias-${n}.jsonl`), transcript(ID, `alias ${n}`)).then(() => {}),
+					);
+					writes.push(
+						direct
+							.writeText(db.dir.join(`direct-${n}.jsonl`), transcript(OTHER_ID, `direct ${n}`))
+							.then(() => {}),
+					);
 				}
 				const outcomes = await Promise.allSettled(writes);
 
@@ -2939,8 +2945,9 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
 		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
 		// Every table is there, so PostgreSQL's start-up makes none.
+		// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
-			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
+			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true, receipts: true }];
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
 		// MySQL: the blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
 		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
@@ -3007,6 +3014,9 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	// pg_catalog SELECT, matched whole so that nothing else rides under it.
 	/^SELECT pg_catalog\.to_jsonb\(c\)::pg_catalog\.text AS collation, pg_catalog\.to_jsonb\(d\)::pg_catalog\.text AS database FROM pg_catalog\.pg_attribute a JOIN pg_catalog\.pg_collation c ON c\.oid = a\.attcollation JOIN pg_catalog\.pg_database d ON d\.datname = pg_catalog\.current_database\(\) WHERE a\.attrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND a\.attname = 'path' AND NOT a\.attisdropped$/,
 	/^SELECT a\.attname::text AS name FROM pg_catalog\.pg_index i /,
+	// PostgreSQL: the receipt table's check constraints and their definitions (r6 section 13,
+	// 2027-01-01): one read-only pg_catalog SELECT, matched whole.
+	/^SELECT k\.conname::text AS name, pg_catalog\.pg_get_constraintdef\(k\.oid\) AS definition FROM pg_catalog\.pg_constraint k WHERE k\.conrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND k\.contype = 'c'$/,
 	/^SELECT pg_catalog\.has_table_privilege\(/,
 	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
 	// PostgreSQL: whether the session table has an index on `path` in the C collation, for directory loads: one
@@ -3039,9 +3049,9 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
 			).toEqual([]);
 			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
-			// before, and the id table.
+			// before, the id table, and the receipt table `<table>_reqs` (CHAIN9 r6 section 4 and U5).
 			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
-				adapter === "postgres" ? 0 : 6,
+				adapter === "postgres" ? 0 : 7,
 			);
 		});
 	}

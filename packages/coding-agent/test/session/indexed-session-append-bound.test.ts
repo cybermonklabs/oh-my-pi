@@ -5,16 +5,12 @@
  * of queued appends, and never for another store's, the wait ends once
  * enough of them settle (or the turn is aborted), a wait that lasts 10 s
  * logs one warning, a writer's append resolves once its own line is stored,
- * and a path's lines queued behind an append in flight go to a backend that
- * has `appendBatch` in one call, the index rolling back as it does for
- * failed appends one at a time.
+ * and a path's lines queued behind an append in flight go to the backend one
+ * append each, the index rolling back past a failed one.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { heapStats } from "bun:jsc";
-import {
-	IndexedSessionStorage,
-	SessionAppendBatchRolledBackError,
-} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MemoryBackend } from "../helpers/memory-session-backend";
@@ -460,10 +456,10 @@ describe("indexed session storage bounds the appends it queues", () => {
 		}
 	});
 
-	it("lets go of each line of a batch a backend without appendBatch stores one at a time once its write lands", async () => {
-		// If this regresses, a backend without appendBatch (Redis session storage, an SDK store) whose
-		// last write of a batch stalls keeps every line of the batch in memory, past the admission count
-		// that stopped counting each as it landed.
+	it("lets go of each line of a batch the backend stores one at a time once its write lands", async () => {
+		// If this regresses, a backend (Redis session storage, an SDK store) whose last write of a batch
+		// stalls keeps every line of the batch in memory, past the admission count that stopped counting
+		// each as it landed.
 		const releases = new Releases();
 		const storage = new IndexedSessionStorage(new ForgetfulBackend(releases));
 		await storage.initialize();
@@ -493,16 +489,14 @@ describe("indexed session storage bounds the appends it queues", () => {
 	});
 });
 
-/** A {@link MemoryBackend} with `appendBatch` that records each call, holds an append until released, and fails on request. */
-class BatchingBackend extends MemoryBackend {
-	readonly calls: Array<{ call: "append" | "appendBatch"; lines: string[]; expectedSize?: number }> = [];
+/** A {@link MemoryBackend} that records each append, holds an append until released, and fails on request. */
+class RecordingBackend extends MemoryBackend {
+	readonly calls: Array<{ lines: string[]; expectedSize?: number }> = [];
 	#hold: { gate: Promise<void>; reached: () => void } | undefined;
-	/** What the next `appendBatch` throws, storing nothing. */
-	failBatch: Error | undefined;
 	/** A line whose `append` throws this, storing nothing. */
 	failAppend: { line: string; error: Error } | undefined;
 
-	/** Hold the next append or batch until `release` runs; `reached` resolves once it waits. */
+	/** Hold the next append until `release` runs; `reached` resolves once it waits. */
 	holdNext(): { reached: Promise<void>; release: () => void } {
 		const gate = Promise.withResolvers<void>();
 		const reached = Promise.withResolvers<void>();
@@ -519,19 +513,10 @@ class BatchingBackend extends MemoryBackend {
 	}
 
 	override async append(path: string, line: string, _mtimeMs?: number, expectedSize?: number): Promise<void> {
-		this.calls.push({ call: "append", lines: [line], expectedSize });
+		this.calls.push({ lines: [line], expectedSize });
 		await this.#wait();
 		if (this.failAppend?.line === line) throw this.failAppend.error;
 		await super.append(path, line);
-	}
-
-	async appendBatch(path: string, lines: readonly string[], _mtimeMs: number, expectedSize?: number): Promise<void> {
-		this.calls.push({ call: "appendBatch", lines: [...lines], expectedSize });
-		await this.#wait();
-		const failure = this.failBatch;
-		this.failBatch = undefined;
-		if (failure) throw failure;
-		await super.append(path, lines.join(""));
 	}
 }
 
@@ -543,12 +528,12 @@ function outcome(promise: Promise<unknown>): Promise<{ ok: true } | { error: unk
 	);
 }
 
-describe("indexed session storage batches a path's queued appends", () => {
-	it("batches a path's queued lines through a backend's appendBatch and rolls the index back when the batch fails", async () => {
-		// If this regresses, a busy SQL session sends each transcript line in its own transaction, so the
-		// queue outruns the database; or a failed batch leaves the index describing lines the store never
-		// accepted, and the session's next recovery rewrite carries a size the backend refuses.
-		const backend = new BatchingBackend();
+describe("indexed session storage sends a path's queued appends one at a time", () => {
+	it("sends the lines queued behind an append in flight one append each, in order, and fails a failed line and the ones after it, the index ending after the last that landed", async () => {
+		// The backend's appendBatch is deleted (r6 section 13, 03:57Z): a line longer than one
+		// statement carries goes in parts inside its own append. If this regresses, a failed line leaves the index
+		// describing lines the store never accepted, or a line after it is sent at a size the store does not hold.
+		const backend = new RecordingBackend();
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
 		const path = "/s/batch.jsonl";
@@ -556,7 +541,6 @@ describe("indexed session storage batches a path's queued appends", () => {
 		await storage.writeText(path, header);
 		const size = (...lines: string[]) => Buffer.byteLength(header + lines.join(""));
 
-		// The lines queued while one append is in flight go to the backend in one appendBatch, in order.
 		const writer = storage.openWriter(path);
 		const held = backend.holdNext();
 		const first = writer.append("first\n");
@@ -564,70 +548,46 @@ describe("indexed session storage batches a path's queued appends", () => {
 		const gathered = ["second\n", "third ✓\n", "fourth\n"].map(line => writer.append(line));
 		held.release();
 		await Promise.all([first, ...gathered]);
-		expect(backend.calls).toEqual([
-			{ call: "append", lines: ["first\n"], expectedSize: size() },
-			{ call: "appendBatch", lines: ["second\n", "third ✓\n", "fourth\n"], expectedSize: size("first\n") },
-		]);
 		const landed = ["first\n", "second\n", "third ✓\n", "fourth\n"];
-		expect({ stored: backend.sessions.get(path), size: storage.statSync(path).size }).toEqual({
+		expect({
+			calls: backend.calls,
+			stored: backend.sessions.get(path),
+			size: storage.statSync(path).size,
+		}).toEqual({
+			calls: [
+				{ lines: ["first\n"], expectedSize: size() },
+				{ lines: ["second\n"], expectedSize: size("first\n") },
+				{ lines: ["third ✓\n"], expectedSize: size("first\n", "second\n") },
+				{ lines: ["fourth\n"], expectedSize: size("first\n", "second\n", "third ✓\n") },
+			],
 			stored: header + landed.join(""),
 			size: size(...landed),
 		});
 
-		// A batch that fails with its outcome unknown fails every line, none sent again, and the index
-		// falls back to the last line that landed.
-		backend.calls.length = 0;
-		const heldAgain = backend.holdNext();
-		const fifth = writer.append("fifth\n");
-		await heldAgain.reached;
-		const lost = ["sixth\n", "seventh\n"].map(line => outcome(writer.append(line)));
-		const commitLost = new Error("connection lost during COMMIT");
-		backend.failBatch = commitLost;
-		heldAgain.release();
-		await fifth;
-		expect(await Promise.all(lost)).toEqual([{ error: commitLost }, { error: commitLost }]);
-		expect({
-			calls: backend.calls.map(({ call, lines }) => ({ call, lines })),
-			stored: backend.sessions.get(path),
-			size: storage.statSync(path).size,
-			writerError: writer.getError(),
-		}).toEqual({
-			calls: [
-				{ call: "append", lines: ["fifth\n"] },
-				{ call: "appendBatch", lines: ["sixth\n", "seventh\n"] },
-			],
-			stored: header + [...landed, "fifth\n"].join(""),
-			size: size(...landed, "fifth\n"),
-			writerError: commitLost,
-		});
-		await storage.drain().catch(() => undefined);
-
-		// A batch the backend rolled back runs again one append each: the lines before a failing one
-		// land, it and the lines after it fail with its error, and the index ends after the last that landed.
+		// The lines before a failing one land; it and the lines after it fail with its error, and the index ends after
+		// the last that landed.
 		const other = "/s/replay.jsonl";
 		await storage.writeText(other, header);
-		const replayWriter = storage.openWriter(other);
+		const otherWriter = storage.openWriter(other);
 		backend.calls.length = 0;
-		const heldReplay = backend.holdNext();
-		const one = replayWriter.append("one\n");
-		await heldReplay.reached;
-		const replayed = ["two\n", "three\n", "four\n"].map(line => outcome(replayWriter.append(line)));
+		const heldOther = backend.holdNext();
+		const one = otherWriter.append("one\n");
+		await heldOther.reached;
+		const queued = ["two\n", "three\n", "four\n"].map(line => outcome(otherWriter.append(line)));
 		const conflict = new SessionWriteConflictError(other, size("one\n", "two\n"), size("one\n", "two\n", "x\n"));
-		backend.failBatch = new SessionAppendBatchRolledBackError(other, new Error("statement timeout"));
 		backend.failAppend = { line: "three\n", error: conflict };
-		heldReplay.release();
+		heldOther.release();
 		await one;
-		expect(await Promise.all(replayed)).toEqual([{ ok: true }, { error: conflict }, { error: conflict }]);
+		expect(await Promise.all(queued)).toEqual([{ ok: true }, { error: conflict }, { error: conflict }]);
 		expect({
 			calls: backend.calls,
 			stored: backend.sessions.get(other),
 			size: storage.statSync(other).size,
 		}).toEqual({
 			calls: [
-				{ call: "append", lines: ["one\n"], expectedSize: size() },
-				{ call: "appendBatch", lines: ["two\n", "three\n", "four\n"], expectedSize: size("one\n") },
-				{ call: "append", lines: ["two\n"], expectedSize: size("one\n") },
-				{ call: "append", lines: ["three\n"], expectedSize: size("one\n", "two\n") },
+				{ lines: ["one\n"], expectedSize: size() },
+				{ lines: ["two\n"], expectedSize: size("one\n") },
+				{ lines: ["three\n"], expectedSize: size("one\n", "two\n") },
 			],
 			stored: `${header}one\ntwo\n`,
 			size: size("one\n", "two\n"),

@@ -41,6 +41,7 @@ import { CANONICAL_SESSION_ID_RE, WHOLE_SESSION_ID_RE } from "./session-id-forma
 import { findArchivedSessionFiles, isArchivedSessionPath, liveSessionPathForArchive } from "./session-archive";
 import { readAdoptionSlices, readSessionHeaderId, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
+import { SessionIndexUnconfirmedError } from "./session-storage-errors";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -1198,6 +1199,19 @@ async function readSessionHeads(files: readonly string[], storage: SessionStorag
  *
  * Exported for testing.
  */
+/**
+ * Whether the primary of a backup is present for {@link recoverOrphanedBackups}. A primary the store holds as
+ * unconfirmed (CHAIN9 section 5) counts as present: a backup never replaces it (U1 Q2, r6 section 13, 22:27Z).
+ */
+function primaryPresentOrUnconfirmed(storage: SessionStorage, primaryPath: string): boolean {
+	try {
+		return storage.existsSync(primaryPath);
+	} catch (err) {
+		if (err instanceof SessionIndexUnconfirmedError) return true;
+		throw err;
+	}
+}
+
 export async function recoverOrphanedBackups(sessionDir: string, storage: SessionStorage): Promise<void> {
 	let backups: string[];
 	try {
@@ -1208,6 +1222,9 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 	if (backups.length === 0) return;
 	// For each primary path, pick the newest backup (highest mtime) as the recovery source.
 	const candidates = new Map<string, { backup: string; mtimeMs: number }>();
+	// Primaries with a backup the store holds as unconfirmed (CHAIN9 section 5): which backup is newest is not known, so
+	// none is promoted in this pass.
+	const unconfirmed = new Set<string>();
 	for (const backup of backups) {
 		const name = path.basename(backup);
 		// Expect "<primary>.<snowflake>.bak" where <primary> ends in ".jsonl".
@@ -1223,7 +1240,8 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 		let mtimeMs = 0;
 		try {
 			mtimeMs = storage.statSync(backup).mtimeMs;
-		} catch {
+		} catch (err) {
+			if (err instanceof SessionIndexUnconfirmedError) unconfirmed.add(primaryPath);
 			continue;
 		}
 		const existing = candidates.get(primaryPath);
@@ -1232,7 +1250,7 @@ export async function recoverOrphanedBackups(sessionDir: string, storage: Sessio
 		}
 	}
 	for (const [primaryPath, { backup }] of candidates) {
-		if (storage.existsSync(primaryPath)) continue;
+		if (unconfirmed.has(primaryPath) || primaryPresentOrUnconfirmed(storage, primaryPath)) continue;
 		try {
 			await storage.rename(backup, primaryPath);
 			logger.warn("Recovered orphaned session backup", {
@@ -3614,7 +3632,15 @@ async function sessionsInProjectDirs(
 	if (direct.length === 0) return direct;
 	const owners = new Set(direct.map(file => `${path.dirname(file)}.jsonl`));
 	await storage.load?.({ paths: [...owners] });
-	return direct.filter(file => !storage.existsSync(`${path.dirname(file)}.jsonl`));
+	return direct.filter(file => {
+		try {
+			return !storage.existsSync(`${path.dirname(file)}.jsonl`);
+		} catch (err) {
+			// An owner the store holds as unconfirmed (CHAIN9 section 5) leaves its file out of this pass (U1 Q2, r6 section 13, 22:27Z).
+			if (err instanceof SessionIndexUnconfirmedError) return false;
+			throw err;
+		}
+	});
 }
 
 /**
@@ -3704,7 +3730,10 @@ async function hasExactSessionId(files: string[], sessionId: string, storage: Se
 			let size: number;
 			try {
 				size = storage.statSync(file).size;
-			} catch {
+			} catch (err) {
+				// A journal the store holds as unconfirmed (CHAIN9 section 5) may hold the id: the resolve fails until the
+				// settle decides, and never answers "create" for it.
+				if (err instanceof SessionIndexUnconfirmedError) throw err;
 				return false;
 			}
 			return (await adoptedListHeader(file, storage, size))?.id.toLowerCase() === sessionId;
@@ -3751,16 +3780,23 @@ export async function resolveExplicitSessionId(
 		if (ownDir !== undefined && resolved.startsWith(ownDir)) rowsHere.push(file);
 		else if (resolved.startsWith(root)) rowsElsewhere.push(file);
 	}
+	// A file the id table names for the id that the store holds as unconfirmed (CHAIN9 section 5) may hold the id: the
+	// resolve fails until its settle decides, and never answers "create" for it (r6 section 13, 00:18Z, case B (b)).
+	const heldByRows = async (files: readonly string[]): Promise<boolean> => {
+		const unconfirmed = files.find(file => storage.isUnconfirmed?.(file) === true);
+		if (unconfirmed !== undefined) throw new SessionIndexUnconfirmedError(unconfirmed);
+		return (await sessionHoldingId(sessionId, [files], storage)) !== undefined;
+	};
 	if (
 		sessionDir !== undefined &&
 		((await hasExactSessionId(storage.listFilesSync(sessionDir, "*.jsonl"), sessionId, storage)) ||
-			(await sessionHoldingId(sessionId, [rowsHere], storage)) !== undefined)
+			(await heldByRows(rowsHere)))
 	) {
 		if (resume !== "never") return "resume";
 	} else if (
 		rows === undefined
 			? await hasExactSessionId(await pickProjectSessionFiles(sessionsRoot, () => true, storage), sessionId, storage)
-			: (await sessionHoldingId(sessionId, [rowsElsewhere], storage)) !== undefined
+			: await heldByRows(rowsElsewhere)
 	) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {

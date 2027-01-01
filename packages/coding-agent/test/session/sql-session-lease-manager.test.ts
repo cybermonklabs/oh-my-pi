@@ -182,6 +182,12 @@ async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; paren
 }
 
 /**
+ * The statement that locks a session row's size, alone (`lockSize`) or with its tag (`lockRevision`, which a write its
+ * owner's pin compares reads), as a full write's swap opens with it: never the read of a row's start record.
+ */
+const SWAP_SIZE_CHECK = /^SELECT byte_len(?:, [^,]*? AS tag)? FROM /;
+
+/**
  * `client`, whose statements, its transactions' and a SQLite store's (which
  * runs its own BEGIN on the client), wait right before the first one `pause`
  * matches once the gate is closed, until the test opens it.
@@ -309,27 +315,18 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const changed = (await db.row(file))?.content ?? "";
 			const replacement = transcript("01a1f100-0000-7000-8000-0000000000d6", "another session");
 			const older = await db.open({ claims: false });
-			const readChunks = storage.readChunks?.bind(storage);
-			if (!readChunks) throw new Error("expected a store that reads in chunks");
-			let replaced = false;
-			const reads = vi.spyOn(storage, "readChunks").mockImplementation(async function* (
-				target: string,
-				...rest: unknown[]
-			) {
-				yield* Reflect.apply(readChunks, storage, [target, ...rest]);
-				if (target !== file || replaced) return;
-				replaced = true;
-				await older.writeText(file, replacement);
-				await older.drain();
-				// The index then states the new session's size, which a later append of this one would match.
-				await storage.refresh({ paths: [file] });
-			});
-
-			// A transcript longer than the changed file: the close compares the two to the file's end.
+			// A transcript longer than the changed file, sealed. The store takes receipts, so the close reads no bytes
+			// back (r6 sections 6 and 11: the byte read-backs on receipt stores are removed), and the other session
+			// replaces the file before the close's write: its request carries the revision this manager read, which
+			// the replacement changed.
 			const mine = manager.appendMessage(userTurn("mine ".repeat(changed.length)));
 			manager.seal({ keepEntries: true });
+			await older.writeText(file, replacement);
+			await older.drain();
+			// The index then states the new session's size, which a later append of this one would match.
+			await storage.refresh({ paths: [file] });
+			const replaced = (await db.row(file))?.content === replacement;
 			const closed = await rejection(manager.close());
-			reads.mockRestore();
 
 			expect({
 				replaced,
@@ -671,7 +668,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
 			}).toEqual({
 				outcomes: ["stored", "stored"],
-				refused: 1,
+				// The pin this manager's own append left sends its next append to the database, past the reloaded listing:
+				// the database refuses it at the size the older build left, and the read back appends what is missing, so
+				// no full write is refused.
+				refused: 0,
 				retriesOfAStaleSize: [],
 				notices: [],
 				kept: [true, true, true, true],
@@ -689,7 +689,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const storage = await db.open({
 				lease: STILL,
 				// The size check that opens the swap of a full write, once its body is staged: the rewrite is publishing.
-				wrap: client => (gate = holdBefore(client, /^SELECT byte_len FROM/)).client,
+				// A write its owner's pin compares reads the tag beside the size (`lockRevision`).
+				wrap: client => (gate = holdBefore(client, SWAP_SIZE_CHECK)).client,
 			});
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -850,7 +851,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const storage = await db.open({
 				lease: STILL,
 				// The size check that opens the swap of a full write, once its body is staged: the rewrite is publishing.
-				wrap: client => (gate = holdBefore(client, /^SELECT byte_len FROM/)).client,
+				// A write its owner's pin compares reads the tag beside the size (`lockRevision`).
+				wrap: client => (gate = holdBefore(client, SWAP_SIZE_CHECK)).client,
 			});
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));

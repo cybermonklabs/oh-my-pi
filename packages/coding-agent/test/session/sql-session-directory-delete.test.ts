@@ -90,7 +90,9 @@ const LOCKING = /^(DELETE|UPDATE) | FOR UPDATE$/;
  * the gate: that transaction then holds every lock it takes, so a write on another connection meets them all. With
  * `explained`, while the gate is closed each locking statement is first EXPLAINed on its own connection, in its
  * transaction, so the plan is the one the statement then runs with (on MySQL InnoDB's estimates change with every row
- * the transaction deletes).
+ * the transaction deletes). A transaction is one of the client's `transaction()`, or one the store opens on a
+ * connection `reserve()` gave it (`START TRANSACTION` ... `COMMIT`): on MySQL and MariaDB every journal write runs so,
+ * a session delete and a rename among them (r6 section 4).
  */
 function heldBeforeCommit(
 	client: SqlSessionStorageClient,
@@ -102,6 +104,32 @@ function heldBeforeCommit(
 	let gate: PromiseWithResolvers<void> | undefined;
 	let reached = Promise.withResolvers<void>();
 	let heldConnection: number | undefined;
+	// One statement of a transaction on `executor`: recorded, matched, and EXPLAINed first while the gate is closed.
+	const statement = async (
+		executor: SqlSessionStorageTransaction,
+		query: string,
+		values: unknown[] | undefined,
+	): Promise<boolean> => {
+		into.push({ sql: query, values: [...(values ?? [])] });
+		if (gate && explained && LOCKING.test(query)) {
+			const plan = (await executor.unsafe(`EXPLAIN ${query}`, values)) as ExplainedStatement["plan"];
+			explained.push({ sql: query, values: [...(values ?? [])], plan });
+		}
+		return match.test(query);
+	};
+	// After the last statement of a transaction on `executor` that ran a matching one, while the gate is closed.
+	const hold = async (executor: SqlSessionStorageTransaction): Promise<void> => {
+		const holding = gate;
+		if (!holding) return;
+		if (identify) {
+			// A read of no table, after the transaction's last statement: it takes no lock and no snapshot.
+			const [row] = (await executor.unsafe("SELECT CONNECTION_ID() AS id")) as Array<Record<string, unknown>>;
+			heldConnection = Number(row?.id);
+		}
+		reached.resolve();
+		await holding.promise;
+	};
+	const reserve = client.reserve?.bind(client);
 	return {
 		client: {
 			options: client.options,
@@ -111,32 +139,35 @@ function heldBeforeCommit(
 					let matched = false;
 					await callback({
 						async unsafe(query, values) {
-							into.push({ sql: query, values: [...(values ?? [])] });
-							matched ||= match.test(query);
-							if (gate && explained && LOCKING.test(query)) {
-								const plan = (await transaction.unsafe(
-									`EXPLAIN ${query}`,
-									values,
-								)) as ExplainedStatement["plan"];
-								explained.push({ sql: query, values: [...(values ?? [])], plan });
-							}
+							matched = (await statement(transaction, query, values)) || matched;
 							return transaction.unsafe(query, values);
 						},
 					});
-					const holding = gate;
-					if (!matched || !holding) return;
-					if (identify) {
-						// A read of no table, after the transaction's last statement: it takes no lock and no snapshot.
-						const [row] = (await transaction.unsafe("SELECT CONNECTION_ID() AS id")) as Array<
-							Record<string, unknown>
-						>;
-						heldConnection = Number(row?.id);
-					}
-					reached.resolve();
-					await holding.promise;
+					if (matched) await hold(transaction);
 				}),
 			end: () => client.end?.() ?? Promise.resolve(),
-			...reserveWrapped(client, connection => connection),
+			...(reserve && {
+				async reserve() {
+					const connection = await reserve();
+					// The store's own transaction on this connection, from its START TRANSACTION to its end.
+					let open = false;
+					let matched = false;
+					return {
+						async unsafe(query, values) {
+							if (query === "START TRANSACTION") {
+								open = true;
+								matched = false;
+							} else if (open && (query === "COMMIT" || query === "ROLLBACK")) {
+								open = false;
+								if (query === "COMMIT" && matched) await hold(connection);
+							} else if (open) matched = (await statement(connection, query, values)) || matched;
+							return connection.unsafe(query, values);
+						},
+						release: () => connection.release(),
+						close: () => connection.close(),
+					};
+				},
+			}),
 		},
 		close() {
 			gate = Promise.withResolvers<void>();
@@ -2637,9 +2668,10 @@ for (const { isolation, sweep, purged } of [
 				end: () => client.end?.() ?? Promise.resolve(),
 				...reserveWrapped(client, executor => executor),
 				async transaction(work) {
-					// The delete's transaction, then the check's.
-					if (!armed || ++transactions === 1) return client.transaction(work);
-					if (transactions === 2) {
+					// The check's transactions: the delete's own runs on a connection reserve() gave it, as every journal
+					// write does on MySQL and MariaDB (r6 section 4), so it never comes here.
+					if (!armed) return client.transaction(work);
+					if (++transactions === 1) {
 						if (sweep) swept = await sweepBlob();
 						if (purged) await writer.connection.unsafe(`ALTER TABLE ${db.table}_blobs FORCE`);
 					}
