@@ -10906,6 +10906,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		let found: StoredReceipt | undefined;
 		const settle = async (transaction: SqlSessionStorageTransaction): Promise<void> => {
+			if (!storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[])) {
+				found = { state: "void", result: undefined };
+				return;
+			}
 			if (this.#adapter === "postgres") {
 				await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
 				if (receipts.lockText) await transaction.unsafe(receipts.lockText(id));
