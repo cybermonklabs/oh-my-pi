@@ -818,3 +818,118 @@ describe("a move of the conversation keeps a result that a wave holds for a memb
 		});
 	}
 });
+
+/**
+ * Start jobs of a `wake: "all"` call that `CALL` launched, with nothing held yet: each of `ending` finishes with its
+ * text once its end is called; with `runner`, "runner" runs until a move stops it. `wave: false`: the same jobs, with no
+ * wave. Answers the end of each of `ending`, which resolves once that job has settled.
+ */
+function runningWave(
+	f: Fixture,
+	ending: Record<string, string>,
+	{ wave = true, runner = true } = {},
+): Record<string, () => Promise<void>> {
+	const launch = { ownerId: OWNER, toolCallId: CALL, ...(wave ? { deliveryGroup: WAVE } : {}) };
+	if (runner) f.jobs.register("task", "runner", runUntilCancelled, { id: "runner", ...launch });
+	const ends: Record<string, () => Promise<void>> = {};
+	for (const [id, text] of Object.entries(ending)) {
+		const gate = Promise.withResolvers<void>();
+		f.jobs.register("task", id, () => gate.promise.then(() => text), { id, ...launch });
+		ends[id] = async () => {
+			gate.resolve();
+			for (let i = 0; i < 200 && f.jobs.getJob(id)?.status !== "completed"; i++) await Bun.sleep(5);
+		};
+	}
+	return ends;
+}
+
+/** Another job's long result, of no recorded call, whose artifact takes `ms` to allocate; resolves once it formats. */
+function savingResult(f: Fixture, ms: number): Promise<void> {
+	const manager = f.live.sessionManager;
+	const allocate = manager.allocateArtifactPath.bind(manager);
+	const started = Promise.withResolvers<void>();
+	spyOn(manager, "allocateArtifactPath").mockImplementation(
+		async (...args: Parameters<SessionManager["allocateArtifactPath"]>) => {
+			started.resolve();
+			await Bun.sleep(ms);
+			return allocate(...args);
+		},
+	);
+	f.jobs.register("bash", "saving job", async () => "z".repeat(200_000), { id: "saving", ownerId: OWNER });
+	return started.promise;
+}
+
+describe("a move of the conversation keeps the result of a job of a wave that held nothing when it started", () => {
+	// Before, the release ended the batching only of a wave that held a result already: a job of a wave that held
+	// nothing yet and ended during the move was held, and the stop of the jobs dropped it without a word.
+	for (const wave of [true, false]) {
+		const control = wave ? "" : "control: with no wave, ";
+
+		it(`${control}tells of one that ends while an entry fork after the launch waits after its sort`, async () => {
+			const f = await start();
+			const notices = watchNotices(f);
+			const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+			const end = runningWave(f, { job: MARKER }, { wave });
+			const held = holdFlushAfterSort(f);
+			const moving = f.live.fork(f.a3);
+			await held.entered;
+			await end.job!();
+			held.open();
+			expect(await moving).toBe(true);
+			idle.mockRestore();
+			await settle(f);
+			const told = notices.filter(notice => notice.startsWith(MISSED)).length;
+			expect({ all: await allCopies(f), ...calls(f.mock), told }).toEqual({ all: 0, calls: 0, seen: 0, told: 1 });
+			expect(await keptAtDispose(f)).toBe(0);
+		}, 20_000);
+
+		it(`${control}sends by its launch one that ends while a rewind in place waits for another result's save`, async () => {
+			const f = await start();
+			const notices = watchNotices(f);
+			const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+			const end = runningWave(f, { job: MARKER }, { wave });
+			await savingResult(f, 1_000);
+			const rewinding = f.live.abortForRewind();
+			await Bun.sleep(300);
+			await end.job!();
+			expect(await rewinding).toBe(false);
+			expect((await f.live.navigateTree(f.u2, { requireIdle: true })).cancelled).toBe(false);
+			idle.mockRestore();
+			await settle(f);
+			const told = notices.filter(notice => notice.startsWith(MISSED)).length;
+			const seen = { file: await copies(f.outgoingFile), onBranch: onBranch(f), ...calls(f.mock), told };
+			expect(seen).toEqual({ file: 1, onBranch: 1, calls: 1, seen: 1, told: 0 });
+			expect(await keptAtDispose(f)).toBe(0);
+		}, 20_000);
+	}
+
+	// A fork that fails has ended the batching all the same: each job reports alone when it ends, once.
+	it("gives each result of such a wave its own turn, once, after an entry fork fails", async () => {
+		const second = "SECOND-JOB-RESULT";
+		const f = await start();
+		const end = runningWave(f, { job: MARKER, second }, { runner: false });
+		spyOn(SessionManager.prototype, "createBranchedSession").mockImplementation(refuse);
+		const outcome = await f.live.fork(f.a3).then(
+			done => (done ? "forked" : "refused"),
+			() => "failed",
+		);
+		await end.job!();
+		await settleTurn(f);
+		await end.second!();
+		for (let i = 0; i < 200 && f.mock.calls.length < 2; i++) await Bun.sleep(10);
+		await settle(f);
+		const file = (await Bun.file(f.outgoingFile).text()).split(second).length - 1;
+		const inRequest = Math.max(
+			0,
+			...f.mock.calls.map(call => JSON.stringify(call.context.messages).split(second).length - 1),
+		);
+		const seen = { outcome, job: { file: await copies(f.outgoingFile), seen: calls(f.mock).seen } };
+		expect({ ...seen, second: { file, seen: inRequest }, turns: f.mock.calls.length }).toEqual({
+			outcome: "failed",
+			job: { file: 1, seen: 1 },
+			second: { file: 1, seen: 1 },
+			turns: 2,
+		});
+		expect(await keptAtDispose(f)).toBe(0);
+	}, 20_000);
+});

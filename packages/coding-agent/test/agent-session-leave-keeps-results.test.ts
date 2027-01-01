@@ -1203,6 +1203,157 @@ describe("a background result that a wave holds for a job still running, in the 
 	});
 });
 
+/**
+ * Start jobs as a `wake: "all"` task call does, with nothing held yet: each of `ending` finishes with its text once its
+ * end is called; with `runner`, "runner" runs until the transition stops it. `wave: false`: the same jobs, with no
+ * wave. Answers the end of each of `ending`, which resolves once that job has settled.
+ */
+function runningWave(
+	jobs: AsyncJobManager,
+	ending: Record<string, string>,
+	{ wave = true, runner = true } = {},
+): Record<string, () => Promise<void>> {
+	const group = wave ? { deliveryGroup: "wave:launch" } : {};
+	if (runner) jobs.register("task", "runner", runUntilCancelled, { id: "runner", ownerId: OWNER, ...group });
+	const ends: Record<string, () => Promise<void>> = {};
+	for (const [id, text] of Object.entries(ending)) {
+		const gate = Promise.withResolvers<void>();
+		jobs.register("task", id, () => gate.promise.then(() => text), { id, ownerId: OWNER, ...group });
+		ends[id] = async () => {
+			gate.resolve();
+			await until(() => jobs.getJob(id)?.status === "completed");
+		};
+	}
+	return ends;
+}
+
+/** Another job's long result whose artifact takes `ms` to allocate; resolves once its format step runs. */
+function savingResult(live: AgentSession, jobs: AsyncJobManager, ms: number): Promise<void> {
+	const manager = live.sessionManager;
+	const allocating = Promise.withResolvers<void>();
+	const allocate = manager.allocateArtifactPath.bind(manager);
+	vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+		allocating.resolve();
+		await Bun.sleep(ms);
+		return allocate(...args);
+	});
+	jobs.register("task", "saving", async () => "z".repeat(200_000), { id: "saving", ownerId: OWNER });
+	return allocating.promise;
+}
+
+describe("the result of a job of a wave that held nothing when the transition started", () => {
+	// Before, the release ended the batching only of a wave that held a result already: a job of a wave that held
+	// nothing yet and ended during the transition was held, and the stop of the jobs dropped it without a word.
+	for (const wave of [true, false]) {
+		const control = wave ? "" : "control: with no wave, ";
+
+		it(`${control}that ends after switchSession() loaded the target is named in a warning`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, otherFile, outgoingFile, notices } = await start(dir.path());
+			const end = runningWave(jobs, { job: MARKER }, { wave });
+			const load = live.sessionManager.setSessionFile.bind(live.sessionManager);
+			vi.spyOn(live.sessionManager, "setSessionFile").mockImplementation(async (...args) => {
+				await load(...args);
+				await end.job!();
+				await jobs.drainDeliveries({ timeoutMs: 200, filter: { ownerId: OWNER } });
+			});
+
+			expect(await live.switchSession(otherFile)).toBe(true);
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			expect({
+				outgoing: await copies(outgoingFile),
+				next: await copies(live.sessionFile),
+				turns: mock.calls.length,
+				told: notices.filter(notice => notice.startsWith(MISSED)).length,
+			}).toEqual({ outgoing: 0, next: 0, turns: 0, told: 1 });
+		});
+
+		it(`${control}that ends while newSession() waits for another result's save goes into the conversation left`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile, notices } = await start(dir.path());
+			const end = runningWave(jobs, { job: MARKER }, { wave });
+			await savingResult(live, jobs, 1_000);
+
+			const leaving = live.newSession();
+			await Bun.sleep(300);
+			await end.job!();
+			expect(await leaving).toBe(true);
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			expect({
+				outgoing: await copies(outgoingFile),
+				next: await copies(live.sessionFile),
+				turns: mock.calls.length,
+				told: notices.filter(notice => notice.startsWith(MISSED)).length,
+			}).toEqual({ outgoing: 1, next: 0, turns: 0, told: 0 });
+		});
+
+		it(`${control}that ends while a clear waits for another result's save stays before the clear`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile, notices } = await start(dir.path());
+			const end = runningWave(jobs, { job: MARKER }, { wave });
+			await savingResult(live, jobs, 1_000);
+
+			const clearing = live.resetSessionContext();
+			await Bun.sleep(300);
+			await end.job!();
+			expect(await clearing).toBeDefined();
+			await live.waitForIdle();
+			expect(mock.calls).toHaveLength(0);
+			await live.prompt("after the clear");
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			const lines = (await Bun.file(outgoingFile).text()).split("\n");
+			const result = lines.findIndex(line => line.includes(MARKER));
+			const boundary = lines.findIndex(line => line.includes('"reset_boundary"'));
+			expect({
+				copies: await copies(outgoingFile),
+				beforeBoundary: result >= 0 && result < boundary,
+				turns: mock.calls.length,
+				inRequest: mostInOneRequest(mock),
+				told: notices.filter(notice => notice.startsWith(MISSED)).length,
+			}).toEqual({ copies: 1, beforeBoundary: true, turns: 1, inRequest: 0, told: 0 });
+		});
+	}
+
+	// A switch that is refused has ended the batching all the same: each job reports alone when it ends, once.
+	it("gives each result of such a wave its own turn, once, after a switch is refused", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path());
+		const end = runningWave(jobs, { job: MARKER, second: FIRST }, { runner: false });
+		const broken = path.join(dir.path(), "broken.jsonl");
+		fs.mkdirSync(broken);
+
+		expect(await live.switchSession(broken).catch(() => false)).toBe(false);
+		await end.job!();
+		const firstAlone = await until(() => mock.calls.length === 1, 2_000).then(
+			() => true,
+			() => false,
+		);
+		await live.waitForIdle();
+		await end.second!();
+		await until(() => mock.calls.length === (firstAlone ? 2 : 1));
+		await live.waitForIdle();
+		await Bun.sleep(200);
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+
+		const outgoing = await Bun.file(outgoingFile).text();
+		const inOneRequest = (marker: string) =>
+			Math.max(0, ...mock.calls.map(call => JSON.stringify(call.context.messages).split(marker).length - 1));
+		expect({
+			firstAlone,
+			turns: mock.calls.length,
+			job: { file: outgoing.split(MARKER).length - 1, inRequest: inOneRequest(MARKER) },
+			second: { file: outgoing.split(FIRST).length - 1, inRequest: inOneRequest(FIRST) },
+		}).toEqual({ firstAlone: true, turns: 2, job: { file: 1, inRequest: 1 }, second: { file: 1, inRequest: 1 } });
+	});
+});
+
 describe("the warning for a result that missed its conversation, in the terminal", () => {
 	async function resumeHarness() {
 		const jobs = new AsyncJobManager({ retentionMs: 60_000 });
