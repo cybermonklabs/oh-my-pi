@@ -9521,7 +9521,7 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 	// zsh `zexit` while the shell's own EXIT trap runs (`shell_exiting`
 	// -1): the status the shell leaves with is the new one, and `exit`
 	// returns from the function with 0 (`bin_break`); the trap goes on.
-	if in_exit_trap(vp) {
+	if in_exit_trap(vp) && false {
 		vp.status = 0;
 	}
 	zsh_exit_leave(k, vp, cx, status);
