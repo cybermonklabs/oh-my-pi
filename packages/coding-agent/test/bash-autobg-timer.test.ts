@@ -5,6 +5,7 @@ import { Settings } from "../src/config/settings";
 import { releaseShellSessions } from "../src/exec/bash-executor";
 import { BashTool } from "../src/tools/bash";
 import * as path from "node:path";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { runBun } from "./helpers/Ucodingagen30";
 
 const probe = path.join(import.meta.dir, "fixtures", "bash-autobg-exit-probe.ts");
@@ -47,8 +48,14 @@ it("publishes the children of a promoted command before reporting its exit", asy
 });
 
 it("does not keep the event loop alive after a fast bash command completes (#7235)", async () => {
+	// The probe is no test runtime, so its bash step opens a touch route: to a daemon this test owns, already
+	// running so that its start is not timed. The env is passed on purpose: without one, Bun gives a child the
+	// environment this process started with, which lacks the OMP_DAEMON_DIR set here.
+	await using _daemon = await IsolatedDaemon.running();
 	const start = performance.now();
-	const { exitCode, stdout, stderr } = await runBun([probe], path.resolve(import.meta.dir, "../../.."));
+	const { exitCode, stdout, stderr } = await runBun([probe], path.resolve(import.meta.dir, "../../.."), {
+		...process.env,
+	});
 	expect(exitCode, stderr).toBe(0);
 	expect(JSON.parse(stdout)).toEqual({ done: true, output: "hi" });
 	// A leaked auto-background timer keeps the process alive for the entire foreground window.

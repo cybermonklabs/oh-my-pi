@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { createConnection } from "node:net";
 import * as os from "node:os";
@@ -15,6 +15,7 @@ import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/u
 import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
 import { trackedFilesPrefix } from "./helpers/tracked-files";
@@ -51,6 +52,14 @@ async function runJournaled(script: string, cwd: string, journal: ChangeJournal,
 }
 
 describe.skipIf(process.platform === "win32")("selective commit of shell changes", () => {
+	// Programs report writes over the daemon's touch channel where syscall tracking is off, and the
+	// daemon-write row needs it everywhere; the test runner opens none to the user's daemon.
+	let daemon: IsolatedDaemon | undefined;
+	beforeAll(async () => {
+		daemon = await IsolatedDaemon.create();
+	});
+	afterAll(() => daemon?.dispose());
+
 	beforeEach(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: os.tmpdir() });

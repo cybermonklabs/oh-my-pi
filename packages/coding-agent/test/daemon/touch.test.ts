@@ -1,9 +1,11 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint, TouchBroker, TouchOwner, TouchSession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { DAEMON_IDLE_EXIT_GRACE_ENV } from "../../src/daemon/protocol";
+import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import * as client from "../../src/daemon/client";
+import { DAEMON_DIR_ENV, DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
 import { type DaemonTouchRoute, openDaemonTouch } from "../../src/daemon/touch-client";
 import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { touchFrame } from "../fixtures/touch-wire";
@@ -254,3 +256,54 @@ it("snapshots while the host JS thread is blocked and pins the daemon only while
 		}
 	}
 }, 15_000);
+
+it("opens no route, and starts no daemon, in the test runner unless a test set a private daemon dir", async () => {
+	expect(isBunTestRuntime()).toBe(true);
+	using temp = TempDir.createSync("omp-touch-gate-");
+	const dir = process.env[DAEMON_DIR_ENV];
+	const tcp = process.env[DAEMON_TCP_ENV];
+	// A call would start the user's daemon; the stand-in refuses, so none starts at all.
+	const start = spyOn(client, "daemonClient").mockRejectedValue(new Error("daemon start refused by the test"));
+	try {
+		delete process.env[DAEMON_DIR_ENV];
+		delete process.env[DAEMON_TCP_ENV];
+		expect(await openDaemonTouch("step")).toBeUndefined();
+		expect(start).not.toHaveBeenCalled();
+		// A TCP address alone, or a blank dir, still puts the route's endpoint and token in the user's dir.
+		process.env[DAEMON_TCP_ENV] = "127.0.0.1:9";
+		expect(await openDaemonTouch("step")).toBeUndefined();
+		delete process.env[DAEMON_TCP_ENV];
+		process.env[DAEMON_DIR_ENV] = " ";
+		expect(await openDaemonTouch("step")).toBeUndefined();
+		expect(start).not.toHaveBeenCalled();
+		// Only a dir a test set is tried.
+		process.env[DAEMON_DIR_ENV] = temp.path();
+		expect(await openDaemonTouch("step")).toBeUndefined();
+		expect(start.mock.calls).toEqual([["startup-only"]]);
+	} finally {
+		start.mockRestore();
+		if (dir === undefined) delete process.env[DAEMON_DIR_ENV];
+		else process.env[DAEMON_DIR_ENV] = dir;
+		if (tcp === undefined) delete process.env[DAEMON_TCP_ENV];
+		else process.env[DAEMON_TCP_ENV] = tcp;
+	}
+});
+
+it("opens no route, and starts no daemon, in a worker thread of the test runner", async () => {
+	// The worker is no test entry and not marked as a test child; only the runner's thread id tells.
+	const env: Record<string, string> = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (value !== undefined && name !== DAEMON_DIR_ENV && name !== DAEMON_TCP_ENV && name !== "PI_TEST_RUNTIME") {
+			env[name] = value;
+		}
+	}
+	const worker = new Worker(new URL("./fixtures/touch-gate.worker.ts", import.meta.url).href, { type: "module", env });
+	const answer = Promise.withResolvers<unknown>();
+	worker.addEventListener("message", event => answer.resolve(event.data));
+	worker.addEventListener("error", event => answer.reject(event.error ?? new Error(event.message)));
+	try {
+		expect(await answer.promise).toEqual({ gated: true, opened: false });
+	} finally {
+		worker.terminate();
+	}
+});
