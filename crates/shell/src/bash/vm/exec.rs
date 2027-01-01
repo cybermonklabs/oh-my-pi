@@ -1938,7 +1938,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		// `TRAPEXIT` whose return an `exit` forced.
 		let owned_exit = (func_trap
 			&& !matches!(frame.kind, FrameKind::Script {
-				what: ScriptKind::Trap { key: TrapKey::Exit, .. },
+				what: ScriptKind::Trap { key: TrapKey::Exit | TrapKey::Err | TrapKey::Debug, .. },
 				..
 			}))
 		.then(|| exit_owner(vp, vp.frames.len() - 1))
