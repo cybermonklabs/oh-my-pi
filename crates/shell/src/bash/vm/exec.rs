@@ -9127,7 +9127,8 @@ fn run_always(
 			f.loops
 				.iter()
 				.rposition(|r| match r.kind {
-					LoopKind::Try { always, .. } => through_always || !always,
+					// MUTANT: an always-list being left is abandoned.
+					LoopKind::Try { always, .. } => (through_always && false) || !always,
 					_ => false,
 				})
 				.map(|ri| (fi, ri))
