@@ -619,6 +619,9 @@ describe("keyed reads of the session listings", () => {
 				expect(first.sessions).toEqual([14, 13, 12, 11, 10].map(n => file(5, n)));
 				expect(first.read).toBe(PROJECTS * EACH);
 				expect(await lists(store)).toEqual({ ...first, read: 0 });
+				// An ordinary read that finds nothing new leaves the next call nothing to read.
+				await store.refresh();
+				expect(await lists(store)).toEqual({ ...first, read: 0 });
 
 				// A new turn, a delete, a new session, a session written by a clock that is days behind, and a move, which
 				// keeps the file's size and time.
@@ -702,6 +705,118 @@ describe("keyed reads of the session listings", () => {
 				await writer.drain();
 				await store.refreshChanged();
 				expect(store.listAllSync().sort()).toEqual([...files].sort());
+			},
+			60_000,
+		);
+
+		// If this regresses, the list keeps a session at a path that it got from an ordinary read, or from this store's
+		// own rename, after another process moved the session back or deleted it.
+		it.skipIf(!url)(
+			`an update of the whole list takes back a path that came from elsewhere, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const store = await db.open({ claims: false, load: false });
+				const [home = "", beside = "", lone = ""] = [1, 2, 3].map(n => sessionPath(DIR, n, sessionId(n)));
+				const [away = "", loneAway = ""] = [1, 3].map(n => sessionPath(`${ROOT}/--away--`, n, sessionId(n)));
+				for (const file of [home, beside, lone]) await writer.writeText(file, sessionText(sessionId(1), 1));
+				await writer.drain();
+				const at = (file: string, mtimeMs: number) =>
+					db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+				const move = (from: string, to: string) =>
+					db.sql(`UPDATE ${db.table} SET path = @1 WHERE path = @2`, [to, from]);
+				await at(home, BASE_MS);
+				await at(beside, BASE_MS);
+				await at(lone, BASE_MS + 5 * 3_600_000);
+				const list = async () => {
+					await store.refreshChanged();
+					return store.listAllSync().sort();
+				};
+				const all = [home, beside, lone].sort();
+				expect(await list()).toEqual(all);
+
+				await move(home, away);
+				await store.refresh();
+				await move(away, home);
+				const afterRead = await list();
+				await store.refresh();
+				await store.rename(home, away);
+				await store.drain();
+				await move(away, home);
+				const afterRename = await list();
+				await store.refresh();
+				// The only session of its hour: once it is deleted, no row names that hour.
+				await move(lone, loneAway);
+				await store.refresh();
+				await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [loneAway]);
+				expect({ afterRead, afterRename, afterDelete: await list() }).toEqual({
+					afterRead: all,
+					afterRename: all,
+					afterDelete: [home, beside].sort(),
+				});
+			},
+			60_000,
+		);
+
+		// If this regresses, of two calls at once the older answer can land last, and the list keeps what it says.
+		it.skipIf(!url || adapter !== "postgres")(
+			`two updates of the whole list at once leave no session at a path it has left, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const [home = "", other = ""] = [1, 2].map(n => sessionPath(DIR, n, sessionId(n)));
+				const away = sessionPath(`${ROOT}/--away--`, 1, sessionId(1));
+				for (const file of [home, other]) await writer.writeText(file, sessionText(sessionId(1), 1));
+				await writer.drain();
+				const at = (file: string, mtimeMs: number) =>
+					db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+				const move = (from: string, to: string) =>
+					db.sql(`UPDATE ${db.table} SET path = @1 WHERE path = @2`, [to, from]);
+				await at(home, BASE_MS);
+				await at(other, BASE_MS + 5 * 3_600_000);
+
+				let step: "off" | "first's rows" | "first's answer" | "second's rows" = "off";
+				let second: Promise<void> | undefined;
+				const secondReads = Promise.withResolvers<void>();
+				const firstDone = Promise.withResolvers<void>();
+				const store = await db.open({
+					claims: false,
+					load: false,
+					wrap: client =>
+						recordingClient(client, [], {
+							recording: () => false,
+							before: sql => {
+								const rows = sql.startsWith("SELECT path, mtime_ms, byte_len");
+								if (step === "first's rows" && rows) step = "first's answer";
+								else if (step === "first's answer" && sql === "COMMIT") {
+									step = "second's rows";
+									return (async () => {
+										await move(away, home);
+										await at(other, BASE_MS + 5 * 3_600_000 + 1);
+										second = store.refreshChanged();
+										// Calls that take turns send nothing here, so this wait has an end of its own.
+										await Promise.race([secondReads.promise, Bun.sleep(300)]);
+									})();
+								} else if (step === "second's rows" && rows) {
+									step = "off";
+									secondReads.resolve();
+									return firstDone.promise;
+								}
+								return undefined;
+							},
+						}),
+				});
+				await store.refreshChanged();
+				await move(home, away);
+				step = "first's rows";
+				await store.refreshChanged();
+				firstDone.resolve();
+				await second;
+				await store.refreshChanged();
+				expect({ second: second !== undefined, listed: store.listAllSync().sort() }).toEqual({
+					second: true,
+					listed: [home, other].sort(),
+				});
 			},
 			60_000,
 		);

@@ -422,6 +422,31 @@ for (const backend of BACKENDS) {
 			TIMEOUT_MS,
 		);
 
+		// If this regresses, a session whose header line is too long for an id row is not found by its recap.
+		it.skipIf(backend.name === "file")(
+			"search finds a session with no id row by its recap",
+			async () => {
+				const own = await seed(backend);
+				try {
+					const storage = defaultSessionStorage();
+					const id = "01a1f900-0000-7000-8000-0000000000d1";
+					const timestamp = "2026-12-05T00:00:00.000Z";
+					const file = path.join(path.dirname(own.b.file), `2026-12-05T00-00-00-000Z_${id}.jsonl`);
+					const header = { type: "session", version: 3, id, timestamp, cwd: own.lib, note: "x".repeat(70_000) };
+					const turn = { type: "message", id: "m1", parentId: null, timestamp };
+					const message = { role: "user", content: "hello" };
+					await storage.writeText(file, `${JSON.stringify(header)}\n${JSON.stringify({ ...turn, message })}\n`);
+					expect(await storage.findPathsById?.(id)).toEqual([]);
+					recordSessionRecap(id, own.lib, "Mended the hedge.");
+					const hits = await view<ArchiveSearchHit[]>({ action: "search", query: "hedge", project: "*" }, own.app);
+					expect(hits.map(hit => ({ id: hit.id, file: hit.file }))).toEqual([{ id, file }]);
+				} finally {
+					await own.dispose();
+				}
+			},
+			TIMEOUT_MS,
+		);
+
 		for (const [by, id] of [
 			["its id prefix", () => fx.a.id.slice(0, 13)],
 			["its absolute file", () => fx.a.file],

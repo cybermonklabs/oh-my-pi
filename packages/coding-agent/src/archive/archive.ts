@@ -256,12 +256,12 @@ async function searchStoredSessions(
 		if (words.test(title)) titles.set(file, title);
 	}
 	const files = new Set(titles.keys());
-	// A storage without an id table finds a recap's session by the name of its file.
+	// A session with no row in the id table, or in a storage that keeps none, is found by the name of its file.
 	const byName = new Set<string>();
 	await mapWithConcurrencyLimit([...recaps.keys()], RECAP_LOOKUPS, async id => {
-		const rows = await storage.findPathsById?.(id);
-		if (rows) for (const row of rows) files.add(row.path);
-		else byName.add(id);
+		const rows = (await storage.findPathsById?.(id)) ?? [];
+		for (const row of rows) files.add(row.path);
+		if (rows.length === 0) byName.add(id);
 	});
 	if (files.size + byName.size === 0) return [];
 	const candidates = (await listStatedSessionFiles({ sessionDir: cwd ? sessionDirForCwd(cwd) : undefined }))
