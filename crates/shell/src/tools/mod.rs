@@ -1096,6 +1096,7 @@ mod tests {
 					stdio: [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
 					extra_fds: Vec::new(),
 					pgroup: PgroupSpec::New(JobId(1)),
+					watch_stops: false,
 					tag: CmdTag { run: RunId(1), vpid: Vpid(Vpid::BASE), seq: 1 },
 					vpid: Vpid(Vpid::BASE),
 					umask: 0o022,

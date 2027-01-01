@@ -1121,6 +1121,7 @@ fn try_start(
 		stdio,
 		extra_fds,
 		pgroup,
+		watch_stops,
 		umask,
 		sigmask_ign,
 		rlimits,
@@ -1265,6 +1266,7 @@ fn try_start(
 			at_busy_wait();
 			let kept = Kept {
 				pgroup,
+				watch_stops,
 				lineage,
 				tracker,
 				pumps,
@@ -1294,6 +1296,7 @@ fn try_start(
 	let (pid, place) = launched?;
 	Ok(Started::Done(started(shared, pid, place, tty, handover, Kept {
 		pgroup,
+		watch_stops,
 		lineage,
 		tracker,
 		pumps,
@@ -1306,16 +1309,17 @@ fn try_start(
 
 /// What a spawn keeps from its preparation for the process it starts.
 struct Kept {
-	pgroup:  PgroupSpec,
-	lineage: crate::bash::Lineage,
-	tracker: Arc<Tracker>,
+	pgroup:      PgroupSpec,
+	watch_stops: bool,
+	lineage:     crate::bash::Lineage,
+	tracker:     Arc<Tracker>,
 	/// Polled by the `ExtProc`; dropped (stopping every pump) when no
 	/// process starts.
-	pumps:   Pumps,
+	pumps:       Pumps,
 	#[cfg(target_os = "linux")]
-	report:  Option<fs::File>,
+	report:      Option<fs::File>,
 	#[cfg(target_os = "linux")]
-	changes: Option<SpawnChanges>,
+	changes:     Option<SpawnChanges>,
 }
 
 /// The external `pid`, spawned at `place`: placed, recorded and watched.
@@ -1331,6 +1335,7 @@ fn started(
 ) -> io::Result<Box<dyn ExtProc>> {
 	let Kept {
 		pgroup,
+		watch_stops,
 		lineage,
 		tracker,
 		pumps,
@@ -1371,15 +1376,18 @@ fn started(
 		shared.state.record(scope);
 	}
 	// Parked: the engine thread waits on the pidfd itself (see `Exits::Park`).
-	// A job-controlled external has a waiter thread: a pidfd reports its
-	// exit, not its stops.
+	// A job-controlled external, and one whose stops the shell waits for
+	// without job control (`watch_stops`), has a waiter thread: a pidfd
+	// reports its exit, not its stops.
 	#[cfg(target_os = "linux")]
-	let pidfd =
-		if shared.config.exits == super::Exits::Park && !matches!(pgroup, PgroupSpec::Job { .. }) {
-			pidfd_open(pid)
-		} else {
-			None
-		};
+	let pidfd = if shared.config.exits == super::Exits::Park
+		&& !watch_stops
+		&& !matches!(pgroup, PgroupSpec::Job { .. })
+	{
+		pidfd_open(pid)
+	} else {
+		None
+	};
 	#[cfg(target_os = "linux")]
 	let parked = pidfd.is_some();
 	#[cfg(not(target_os = "linux"))]

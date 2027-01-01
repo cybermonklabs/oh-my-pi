@@ -592,6 +592,7 @@ fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 		into:     None,
 		force:    false,
 		fg:       Some((vpid, cont)),
+		resume:   None,
 	};
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
@@ -850,6 +851,7 @@ mod tests {
 			log_cursor: 0,
 			arrayref: Vec::new(),
 			resumed: 0,
+			waited: 0,
 			arith_at: None,
 			discard: false,
 		};

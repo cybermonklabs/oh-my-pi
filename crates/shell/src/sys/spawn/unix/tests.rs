@@ -91,6 +91,7 @@ pub(super) fn spec<'a>(argv: &'a [BString], env: &'a EnvView, pgroup: PgroupSpec
 		stdio: [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
 		extra_fds: Vec::new(),
 		pgroup,
+		watch_stops: false,
 		tag: CmdTag { run: RunId(1), vpid: Vpid(Vpid::BASE), seq: 1 },
 		vpid: Vpid(Vpid::BASE),
 		umask: process_umask().unwrap_or(0o022),
