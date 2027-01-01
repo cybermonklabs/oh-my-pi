@@ -9,10 +9,12 @@
  * `OMP_TEST_SQL_MYSQL_URL` name a database; the MySQL-only cases, of a name
  * under the directory that starts below the space and of paths too long for a
  * staging path (staged under a name made from their hash), run when the
- * latter does.
+ * latter does. The cases of a session another store commits under the
+ * directory during the delete run against PostgreSQL and MySQL only.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
 	type GatedClient,
@@ -20,6 +22,7 @@ import {
 	LEASE_BACKENDS,
 	type LeaseDb,
 	openLeaseDb,
+	ROW_LEASE_BACKENDS,
 	STILL,
 	transcript,
 	until,
@@ -236,3 +239,65 @@ describe.skipIf(!MYSQL_URL)("deleting a MySQL session whose transcripts have pat
 		});
 	}, 120_000);
 });
+
+// SQLite runs one writer at a time: no other client commits inside the delete's transaction, so these cases skip it.
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(`deleting a SQL session while another store commits a session under it (${adapter})`, () => {
+		for (const live of [true, false]) {
+			it(`${live ? "refuses" : "control: runs"} the delete when another store commits a session under the artifacts directory just before the delete's lock, ${live ? "under that store's live lease" : "under no lease"}`, async () => {
+				// If this regresses, deleting a session also deletes a session another live process committed under its
+				// artifacts directory after the delete listed them, with no check of that session's lease.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// The parent's name holds no session id: only the child's own lease can fence the delete.
+				const parent = path.join(db.dir.path(), "sessions", "-project-", "parent.jsonl");
+				const childId = crypto.randomUUID();
+				const child = path.join(parent.slice(0, -".jsonl".length), `2026-11-17T00-00-00-000Z_${childId}.jsonl`);
+				let gate: GatedClient | undefined;
+				const deleter = await db.open({
+					lease: STILL,
+					wrap: client => {
+						// The delete's lock of its rows and of every row under the artifacts directory.
+						gate = gatedClient(
+							client,
+							new RegExp(`^SELECT path FROM (?:"[^"]+"\\.)?${db.table} WHERE path IN .* FOR UPDATE$`),
+							"before",
+						);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the deleting store's client was not gated");
+				await deleter.writeText(parent, transcript(crypto.randomUUID(), "parent"));
+				await deleter.drain();
+				const other = await db.open({ lease: STILL });
+				const release = live ? await other.acquireSessionClaim?.(childId, child) : undefined;
+				if (live) expect(release).toBeFunction();
+
+				// The delete's transaction waits before its lock while the other store commits the child: the delete's
+				// refresh did not list it.
+				gate.close();
+				const deleting = deleter.deleteSessionWithArtifacts(parent).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				await gate.paused();
+				await other.writeText(child, transcript(childId, "child"));
+				await other.drain();
+				expect((await db.paths()).sort()).toEqual([child, parent].sort());
+				gate.open();
+				const outcome = await deleting;
+
+				expect({
+					name: outcome instanceof Error ? outcome.name : outcome,
+					path: outcome instanceof SessionLeaseLostError ? outcome.path : undefined,
+					sessionId: outcome instanceof SessionLeaseLostError ? outcome.sessionId : undefined,
+					kept: (await db.paths()).sort(),
+				}).toEqual(
+					live
+						? { name: "SessionLeaseLostError", path: child, sessionId: childId, kept: [child, parent].sort() }
+						: { name: undefined, path: undefined, sessionId: undefined, kept: [] },
+				);
+				release?.();
+			}, 60_000);
+		}
+	});
+}

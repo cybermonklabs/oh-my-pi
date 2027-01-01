@@ -1397,6 +1397,18 @@ class FenceLockRefused extends Error {
 }
 
 /**
+ * A directory delete's lock took rows under leases its fences did not check: sessions another store committed under
+ * the directory after the delete's caller listed its paths. The delete's transaction is thrown away, having changed
+ * nothing, and the delete runs again with those leases' fences too (see {@link SqlSessionStorage.remove}). Never
+ * leaves the store.
+ */
+class UnfencedRows extends Error {
+	constructor(readonly paths: readonly string[]) {
+		super("SqlSessionStorage: a directory delete locked rows under leases it had not checked");
+	}
+}
+
+/**
  * A claim statement waited past its lock bound while the lease row still names this store, or the confirmation of a
  * lapsed claim did. Whose lock it was is unknown, so the claim is neither held nor refused. Never leaves the store: a
  * write that meets it fails with {@link SessionLeaseFenceTimeoutError}, with the same `cause`.
@@ -5362,11 +5374,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its own path, not the absolute one it resolves to), else the session the
 	 * path belongs to by its name (see {@link sessionLeaseId}), which this
 	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease.
+	 * artifact) is under no lease. `startedAt` is the write's start, which
+	 * bounds the claims' wait ({@link #awaitClaims}).
 	 */
-	#fencesOf(files: readonly string[]): LeaseFence[] {
+	#fencesOf(files: readonly string[], startedAt = performance.now()): LeaseFence[] {
 		const fences: LeaseFence[] = [];
-		const startedAt = performance.now();
 		for (const file of files) {
 			const claim = this.#leasedPaths.get(file);
 			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
@@ -8433,7 +8445,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			dir === undefined
 				? undefined
 				: { dir, len: [...dir].length, stem: dir.slice(0, -1), dir_end: `${dir.slice(0, -1)}0` };
-		const fences = this.#fencesOf(paths);
+		// Every row the delete takes is fenced before it goes. An attempt checks the leases of `paths` first; its lock
+		// also takes each session another store committed under `dir` after the caller listed `paths`, whose lease can
+		// be none of those. Such an attempt changes nothing and ends (UnfencedRows), and the delete runs again with
+		// those leases checked too. Each attempt takes its fences before any session row, as every other write does (a
+		// claim, a heartbeat and the lease sweep lock lease rows alone), and waits for a claim of this store's before
+		// its transaction (#awaitClaims), never while it holds a row. Each attempt counts from the delete's start, so a
+		// claim's wait ends where the first attempt's would.
+		const startedAt = performance.now();
+		let fenced: readonly string[] = paths;
+		for (;;) {
+			try {
+				await this.#removeFenced(paths, under, this.#fencesOf(fenced, startedAt));
+				return;
+			} catch (err) {
+				if (!(err instanceof UnfencedRows)) throw err;
+				fenced = [...fenced, ...err.paths];
+			}
+		}
+	}
+
+	/**
+	 * One attempt of {@link remove} behind `fences`. It throws {@link UnfencedRows}, changing nothing, when its lock
+	 * takes a row under `under` whose lease none of `fences` checks.
+	 */
+	async #removeFenced(
+		paths: string[],
+		under: UnderDirectory | undefined,
+		fences: readonly LeaseFence[],
+	): Promise<void> {
 		await this.#awaitClaims(fences);
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
 		await this.#fencedTransaction("remove", fences, async transaction => {
@@ -8457,6 +8497,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lockedUnder = under
 				? [...new Set(locked.map(({ path }) => path))].filter(path => path.startsWith(under.dir))
 				: [];
+			// A row under a lease this attempt did not check goes only after an attempt that checks it (see remove).
+			const checked = new Set(fences.map(({ sessionId }) => sessionId));
+			const unfenced = this.#fencesOf(lockedUnder).filter(({ sessionId }) => !checked.has(sessionId));
+			if (unfenced.length > 0) throw new UnfencedRows(unfenced.map(({ file }) => file));
 			for (const path of ordered) this.#wrote(path);
 			for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
 			// The staging sets the directory delete does not take: those of a path not under `dir`, and on
