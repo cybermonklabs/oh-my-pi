@@ -3124,7 +3124,7 @@ impl Shell {
 				// EXIT trap sees 300); the parent sees the process's exit
 				// status, its low 8 bits (`(exit 300)` is 44).
 				if p.mode.dialect() == Dialect::Zsh {
-					p.status &= 0xff;
+					// MUTANT: a subshell's status is not cut to 8 bits.
 				}
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
