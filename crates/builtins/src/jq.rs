@@ -1939,7 +1939,7 @@ mod read {
 			(sum, l > stop || r > stop)
 		};
 		match (op, l, r) {
-			(Math::Add, Val::Arr(_), Val::Arr(_)) => Some(both(l, r).0),
+			(Math::Add, Val::Arr(_), Val::Arr(_)) => None,
 			(Math::Add, Val::Obj(a), Val::Obj(b)) => {
 				let (sum, past) = both(l, r);
 				if past {
