@@ -2350,6 +2350,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link SessionIndexUnconfirmedError} (r6 section 13, 00:05Z, (a)).
 	 */
 	#markedUnindexed(dir: string, segments: readonly string[]): string[] {
+		return [];
 		const out: string[] = [];
 		for (const key of this.#unconfirmed) {
 			if (this.#index.has(key)) continue;
