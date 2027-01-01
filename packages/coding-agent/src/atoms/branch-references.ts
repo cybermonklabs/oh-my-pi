@@ -1,3 +1,4 @@
+import { isProxy } from "node:util/types";
 import { skillPromptSecretIds } from "../secrets/session-secrets";
 import { type ColdBranchReferences, coldBranchReferencesMark } from "../session/cold-message";
 import type { SessionEntry } from "../session/session-entries";
@@ -77,11 +78,16 @@ export function branchReferences(session: Pick<SessionManager, "getBranchView" |
 	const { atomRefs, secretIds } = walk;
 	for (; walk.length < branch.length; walk.length++) {
 		const entry = branch[walk.length]!;
-		if (
-			entry.type !== "custom_message" &&
-			(entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "custom"))
-		)
-			continue;
+		if (entry.type === "message") {
+			const { message } = entry;
+			if (message.role === "user") {
+				// A plain message without rich text has no references, even if it replaced a cold message.
+				if (!isProxy(message)) {
+					const prototype: unknown = Object.getPrototypeOf(message);
+					if ((prototype === Object.prototype || prototype === null) && !("richText" in message)) continue;
+				}
+			} else if (message.role !== "custom") continue;
+		} else if (entry.type !== "custom_message") continue;
 		const mark = coldBranchReferencesMark(entry);
 		const references = mark === undefined ? entryBranchReferences(entry) : mark;
 		if (!references) continue;

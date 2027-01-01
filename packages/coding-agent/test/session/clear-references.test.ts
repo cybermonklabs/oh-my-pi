@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { branchReferences } from "@oh-my-pi/pi-coding-agent/atoms/branch-references";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -12,7 +12,7 @@ const REFERENCES = {
 	secretIds: ["skill-secret", "first-secret", "second-secret"],
 };
 
-async function writeReferences(dir: TempDir, boundary: "compaction" | "reset") {
+async function writeReferences(dir: TempDir, boundary: "compaction" | "reset", richHistory = true) {
 	const writer = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
 		suppressBreadcrumb: true,
 	});
@@ -38,7 +38,9 @@ async function writeReferences(dir: TempDir, boundary: "compaction" | "reset") {
 				writer.appendMessage({
 					role: "user",
 					content: `history ${index} ${BODY}`,
-					richText: ["references ", { type: "image", n: 1, ref: index + 1 }, { type: "secret", id: secretId }],
+					richText: richHistory
+						? ["references ", { type: "image", n: 1, ref: index + 1 }, { type: "secret", id: secretId }]
+						: undefined,
 					timestamp: index,
 				}),
 			);
@@ -91,4 +93,65 @@ it("reads compacted branch references without materializing history", async () =
 
 it("reads cleared branch references without materializing history", async () => {
 	await expectColdReferences("reset");
+});
+
+it("walks cleared messages that carry no rich text without inspecting their message descriptors", async () => {
+	await using dir = await TempDir.create("plain-branch-references-");
+	const { file } = await writeReferences(dir, "reset", false);
+	const cold = await SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
+	try {
+		const messages = new Set(cold.getBranchView().filter(entry => entry.type === "message" && isColdEntry(entry)));
+		expect(messages.size).toBe(HISTORY_COUNT);
+		const descriptor = spyOn(Object, "getOwnPropertyDescriptor");
+		try {
+			expect(branchReferences(cold)).toEqual({
+				atomRefs: { image: 0, video: 0, audio: 0, attachment: 0 },
+				secretIds: ["skill-secret"],
+			});
+			expect(
+				descriptor.mock.calls.filter(([target, key]) => key === "message" && messages.has(target)),
+			).toHaveLength(0);
+		} finally {
+			descriptor.mockRestore();
+		}
+		expect(cold.coldStoreStats().materializations).toBe(0);
+	} finally {
+		await cold.close();
+	}
+});
+
+it("reads a replaced cold message's references without reading its former body or probing the proxy", async () => {
+	await using dir = await TempDir.create("replaced-branch-references-");
+	const { file, olderIds } = await writeReferences(dir, "reset");
+	const cold = await SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
+	try {
+		const entry = cold.getEntry(olderIds.at(-1) ?? "");
+		if (entry?.type !== "message" || !isColdEntry(entry)) throw new Error("Expected the last cold message");
+		const replacement = new Proxy(
+			{
+				role: "user",
+				content: "new message",
+				richText: ["references ", { type: "image", n: 1, ref: 201 }, { type: "secret", id: "new-secret" }],
+				timestamp: HISTORY_COUNT,
+			},
+			{
+				has() {
+					throw new Error("The branch walk must not probe a replacement proxy");
+				},
+			},
+		);
+		Object.defineProperty(entry, "message", {
+			value: replacement,
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+		expect(branchReferences(cold)).toEqual({
+			atomRefs: { image: 201, video: 0, audio: 0, attachment: 0 },
+			secretIds: ["skill-secret", "first-secret", "second-secret", "new-secret"],
+		});
+		expect(cold.coldStoreStats().materializations).toBe(0);
+	} finally {
+		await cold.close();
+	}
 });
