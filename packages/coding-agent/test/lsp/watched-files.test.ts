@@ -227,13 +227,15 @@ describe("WatchedFilesForwarder", () => {
 			),
 		).toEqual([]);
 
-		// Only Windows says a vanished entry was a directory; elsewhere it is gone before it can be asked.
+		// Asserted on Windows only. A Linux tree also reports a directory it watched as deleted; on macOS the
+		// entry is gone before it can be asked.
 		if (process.platform !== "win32") return;
 		await fs.rename(moved, path.join(outside, "back"));
 		await waitForEvent(sent, { uri: fileToUri(moved), type: FileChangeType.Deleted });
 	});
 
-	// Only Windows says a vanished entry was a directory.
+	// Runs on Windows only. A Linux tree also knows the directories it watches; on macOS a vanished entry is
+	// gone before it can be asked.
 	it.skipIf(process.platform !== "win32")(
 		"reports a directory's files created again after it was moved out and back",
 		async () => {
