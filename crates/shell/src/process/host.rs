@@ -228,8 +228,15 @@ impl NativeHost {
 	}
 
 	/// Offer pi's builtin utilities where `order` puts them, as `env` allows
-	/// them (`PI_DISABLE_UUTILS_BUILTINS`, …).
-	pub fn offer_extras(&mut self, env: &[(BString, BString)], order: ExtrasOrder) {
+	/// them (`PI_DISABLE_UUTILS_BUILTINS`, …), each holding at most
+	/// `input_limit` bytes of input (the engine's
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)).
+	pub fn offer_extras(
+		&mut self,
+		env: &[(BString, BString)],
+		order: ExtrasOrder,
+		input_limit: usize,
+	) {
 		let var = |name: &str| {
 			env.iter()
 				.rev()
@@ -238,6 +245,7 @@ impl NativeHost {
 		};
 		let tools = ToolConfig {
 			extras: crate::extras::ExtrasGate::from_switches(|name| crate::git::flag_on(var(name))),
+			input_limit,
 			..ToolConfig::default()
 		};
 		self.extras = Some(Extras { order, tools, spawns: SpawnLog::default(), runtime: None });

@@ -559,10 +559,10 @@ fn run(args: &ShellArgs, env: Vec<(BString, BString)>, input: Input, opts: Proce
 	// Before the process opens any fd of its own.
 	let inherited = inherited_fds(opts.embedded);
 	let mut host = NativeHost::new(None, false, inherited, ignored_on_entry(), 0, opts.embedded);
-	if let Some(order) = opts.extras {
-		host.offer_extras(&env, order);
-	}
 	let cfg = EngineConfig { input_limit: input_limit(), ..EngineConfig::default() };
+	if let Some(order) = opts.extras {
+		host.offer_extras(&env, order, cfg.input_limit);
+	}
 	let engine = Engine::new(cfg);
 	let mut store = MemStore::new();
 	let Input { source, origin, argv0, args: params } = input;

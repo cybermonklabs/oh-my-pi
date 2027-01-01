@@ -12,7 +12,10 @@ use memchr::memmem;
 use thiserror::Error;
 use uucore::display::Quotable;
 
-use crate::host::{Host, Utility, format_usage, matches_parser, strip_errno};
+use crate::{
+	held,
+	host::{Host, Utility, format_usage, matches_parser, strip_errno},
+};
 
 mod options {
 	pub static BEFORE: &str = "before";
@@ -32,9 +35,25 @@ enum TacError {
 	/// An error reading the contents of a file or stdin.
 	#[error("{}: read error: {}", .0.maybe_quote(), strip_errno(.1))]
 	Read(OsString, std::io::Error),
+	/// Input past the limit on what tac holds ([`held::TooLong`]): the
+	/// shell's own text for a read past its limit.
+	#[error("{}: {}", .0.maybe_quote(), .1)]
+	TooLong(OsString, std::io::Error),
 	/// An error writing the reversed contents of a file or stdin.
 	#[error("failed to write to stdout: {}", strip_errno(.0))]
 	Write(std::io::Error),
+}
+
+impl TacError {
+	/// A failed read of `name`: [`TacError::TooLong`] past the limit, else
+	/// [`TacError::Read`].
+	fn read(name: OsString, error: std::io::Error) -> Self {
+		if held::is_too_long(&error) {
+			Self::TooLong(name, error)
+		} else {
+			Self::Read(name, error)
+		}
+	}
 }
 
 /// Parsed `tac` invocation.
@@ -192,14 +211,23 @@ const OUTPUT_BUFFER: usize = 64 * 1024;
 /// keeps only one block and its unfinished line in memory. Separators match as
 /// `memmem::rfind_iter` over the whole input would: each search ends where the
 /// previously found separator starts.
+///
+/// The unfinished line is input held: past [`Host::input_limit`] bytes it
+/// fails with [`TacError::TooLong`] naming `name`, and so does any line it
+/// would write. The window holds at most the limit and one separator more,
+/// the separator that ends the line before one of exactly the limit.
 fn reverse_lines(
 	mut window: Vec<u8>,
 	mut start: usize,
 	before: bool,
 	separator: &[u8],
 	host: &mut Host,
+	name: &OsStr,
 	mut read_before: impl FnMut(usize, &mut [u8]) -> Result<(), TacError>,
 ) -> Result<(), TacError> {
+	let max_held = host.input_limit();
+	let max_window = max_held.saturating_add(separator.len());
+	let too_long = || TacError::TooLong(name.to_owned(), held::TooLong { limit: max_held }.into());
 	let finder = memmem::FinderRev::new(separator);
 	let mut out = BufWriter::with_capacity(OUTPUT_BUFFER, &mut host.stdout);
 	// `window[..end]` is not written yet; separators are searched in `window[..limit]`.
@@ -208,24 +236,42 @@ fn reverse_lines(
 	loop {
 		if let Some(i) = finder.rfind(&window[..limit]) {
 			let line_start = if before { i } else { i + separator.len() };
+			if end - line_start > max_held {
+				return Err(too_long());
+			}
 			out.write_all(&window[line_start..end]).map_err(TacError::Write)?;
 			end = line_start;
 			limit = i;
 		} else if start == 0 {
 			break;
+		} else if end >= max_window {
+			// A full window holds no separator: its unfinished line passes
+			// the limit.
+			return Err(too_long());
 		} else {
 			// Prepend the input before the window, at least as much as the
-			// unfinished line holds, so a long line costs linear time.
-			let read = BLOCK.max(end).min(start);
+			// unfinished line holds, so a long line costs linear time, but
+			// no more than keeps the window within `max_window`.
+			let read = BLOCK.max(end).min(max_window - end).min(start);
 			if window.len() < read + end {
+				// Exactly: amortized growth would double the window past it.
+				window.reserve_exact(read + end - window.len());
 				window.resize(read + end, 0);
 			}
+			held::keep_within(
+				window.capacity() <= max_window,
+				format_args!("tac holds its window within the limit"),
+			);
 			window.copy_within(..end, read);
 			read_before(start, &mut window[..read])?;
 			start -= read;
 			end += read;
 			limit += read;
 		}
+	}
+	// The input's first line: no separator before it ends it.
+	if end > max_held {
+		return Err(too_long());
 	}
 	out.write_all(&window[..end]).map_err(TacError::Write)?;
 	out.flush().map_err(TacError::Write)
@@ -336,6 +382,7 @@ fn tac(
 		None
 	};
 
+	let limit = host.input_limit();
 	for filename in filenames {
 		if host.is_cancelled() {
 			break;
@@ -345,8 +392,8 @@ fn tac(
 		// writer's SetEndOfFile fail).
 		let mut data = Vec::new();
 		if filename == "-" {
-			if let Err(error) = host.stdin.read_to_end(&mut data) {
-				show(host, &TacError::Read(OsString::from("stdin"), error));
+			if let Err(error) = held::read_to_end(&mut host.stdin, &mut data, limit) {
+				show(host, &TacError::read(OsString::from("stdin"), error));
 				continue;
 			}
 		} else {
@@ -376,6 +423,7 @@ fn tac(
 					before,
 					separator.as_encoded_bytes(),
 					host,
+					filename,
 					|offset, buffer| {
 						native
 							.seek(SeekFrom::Start((offset - buffer.len()) as u64))
@@ -384,13 +432,13 @@ fn tac(
 					},
 				);
 				match result {
-					Err(error @ TacError::Read(..)) => show(host, &error),
+					Err(error @ (TacError::Read(..) | TacError::TooLong(..))) => show(host, &error),
 					result => result?,
 				}
 				continue;
 			}
-			if let Err(error) = file.read_to_end(&mut data) {
-				show(host, &TacError::Read(filename.clone(), error));
+			if let Err(error) = held::read_to_end(&mut file, &mut data, limit) {
+				show(host, &TacError::read(filename.clone(), error));
 				continue;
 			}
 		}
@@ -398,7 +446,11 @@ fn tac(
 		match &maybe_pattern {
 			Some(pattern) => buffer_tac_regex(&data, pattern, before, host).map_err(TacError::Write)?,
 			// The whole input is in the window, so nothing is read before it.
-			None => reverse_lines(data, 0, before, separator.as_encoded_bytes(), host, |_, _| Ok(()))?,
+			None => {
+				reverse_lines(data, 0, before, separator.as_encoded_bytes(), host, filename, |_, _| {
+					Ok(())
+				})?
+			},
 		}
 	}
 	Ok(())
@@ -441,10 +493,16 @@ mod tests {
 	use std::{ffi::OsString, fs, path::PathBuf};
 
 	use super::{BLOCK, Tac, run_argv};
-	use crate::host::{Host, run_util};
+	use crate::host::{Host, run_util, run_util_limited};
 
 	fn run(cwd: PathBuf, stdin: &str, args: &[&str]) -> (i32, String, String) {
 		let (code, capture) = run_util::<Tac>(args, stdin, cwd);
+		(code, capture.out(), capture.err())
+	}
+
+	/// [`run`] with the input limit `limit`.
+	fn run_limited(cwd: PathBuf, stdin: &str, args: &[&str], limit: usize) -> (i32, String, String) {
+		let (code, capture) = run_util_limited::<Tac>(args, stdin, cwd, limit);
 		(code, capture.out(), capture.err())
 	}
 
@@ -566,5 +624,120 @@ mod tests {
 			assert_eq!(from_file.0, 0, "{args:?}");
 			assert!(from_file == from_stdin, "{args:?}: file and stdin output differ");
 		}
+	}
+
+	/// Contract: a whole input past the limit is not reversed: the named
+	/// error, status 1, and the next operand still runs; one within it is.
+	/// Status 1 is GNU tac's for a failed read: GNU coreutils 9.5
+	/// src/tac.c:236-239 `error (0, errno, _("%s: read error"), ...)` /
+	/// `return false`, :573 `ok &= tac_file (file[i])`, :585
+	/// `main_exit (ok ? EXIT_SUCCESS : EXIT_FAILURE)`.
+	#[test]
+	fn whole_input_past_the_limit_fails_with_the_named_error() {
+		let (_dir, root) = canonical_tempdir();
+		fs::write(root.join("small"), b"a\nb\n").unwrap();
+		let (code, stdout, stderr) = run_limited(root.clone(), "0123456789\n", &["-", "small"], 8);
+		assert_eq!(code, 1);
+		assert_eq!(stdout, "b\na\n");
+		assert_eq!(stderr, "tac: stdin: input exceeds 8 bytes, the most a read keeps\n");
+		assert_eq!(run_limited(root, "abc\ndef\n", &[], 8), (0, "def\nabc\n".into(), String::new()));
+	}
+
+	/// Contract: a file read backwards holds only its unfinished line, and a
+	/// line past the limit fails with the named error; short lines pass.
+	#[test]
+	fn backward_line_past_the_limit_fails_with_the_named_error() {
+		let (_dir, root) = canonical_tempdir();
+		fs::write(root.join("long"), vec![b'x'; 3 * BLOCK]).unwrap();
+		let (code, stdout, stderr) = run_limited(root.clone(), "", &["long"], BLOCK);
+		assert_eq!((code, stdout.as_str()), (1, ""));
+		assert_eq!(
+			stderr,
+			format!("tac: long: input exceeds {BLOCK} bytes, the most a read keeps\n")
+		);
+		let lines: Vec<u8> = (0..3 * BLOCK)
+			.map(|i| if i % 100 == 99 { b'\n' } else { b'y' })
+			.collect();
+		fs::write(root.join("lines"), &lines).unwrap();
+		let (code, stdout, stderr) = run_limited(root, "", &["lines"], BLOCK);
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		assert_eq!(stdout.len(), lines.len());
+	}
+
+	/// The named error of `tac` for `name` past `limit` bytes.
+	fn refused(name: &str, limit: usize) -> String {
+		format!("tac: {name}: input exceeds {limit} bytes, the most a read keeps\n")
+	}
+
+	/// Contract: a file read backwards to its start writes its first line
+	/// only within the limit: a separator-free file one byte past it fails
+	/// with the named error and writes nothing; one exactly at it is written.
+	/// Failure mode: the read reached offset 0 and wrote the whole file with
+	/// status 0.
+	#[test]
+	fn backward_first_line_past_the_limit_fails_with_the_named_error() {
+		let (_dir, root) = canonical_tempdir();
+		let data = vec![b'x'; BLOCK + 1];
+		fs::write(root.join("long"), &data).unwrap();
+		assert_eq!(
+			run_limited(root.clone(), "", &["long"], BLOCK),
+			(1, String::new(), refused("long", BLOCK))
+		);
+		let (code, stdout, stderr) = run_limited(root, "", &["long"], BLOCK + 1);
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		assert!(stdout.as_bytes() == data, "the line of exactly the limit is written whole");
+	}
+
+	/// Contract: with `-b` a line starts at its separator; a line found there
+	/// past the limit fails with the named error, one at the limit is written.
+	#[test]
+	fn backward_line_from_its_separator_past_the_limit_fails() {
+		let (_dir, root) = canonical_tempdir();
+		let data = [b"/".as_slice(), &vec![b'x'; BLOCK]].concat();
+		fs::write(root.join("long"), &data).unwrap();
+		let args = ["-b", "-s", "/", "long"];
+		assert_eq!(
+			run_limited(root.clone(), "", &args, BLOCK),
+			(1, String::new(), refused("long", BLOCK))
+		);
+		let (code, stdout, stderr) = run_limited(root, "", &args, BLOCK + 1);
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		assert!(stdout.as_bytes() == data, "the line of exactly the limit is written whole");
+	}
+
+	/// Contract: the window keeps room for a separator longer than a byte
+	/// before a line of exactly the limit: that line is written, one a byte
+	/// longer fails with the named error.
+	#[test]
+	fn backward_line_of_the_limit_after_a_long_separator_is_written() {
+		let (_dir, root) = canonical_tempdir();
+		let line = |len: usize| [vec![b'x'; len], b"ab".to_vec()].concat();
+		fs::write(root.join("exact"), [b"ab".to_vec(), line(BLOCK - 1)].concat()).unwrap();
+		let (code, stdout, stderr) = run_limited(root.clone(), "", &["-s", "ab", "exact"], BLOCK + 1);
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		assert!(stdout.as_bytes() == [line(BLOCK - 1), b"ab".to_vec()].concat());
+		fs::write(root.join("over"), [b"ab".to_vec(), line(BLOCK)].concat()).unwrap();
+		assert_eq!(
+			run_limited(root, "", &["-s", "ab", "over"], BLOCK + 1),
+			(1, String::new(), refused("over", BLOCK + 1))
+		);
+	}
+
+	/// Contract: the window of a file read backwards stays within the limit
+	/// and one separator: under a limit smaller than a block it reads less
+	/// than a block, and it grows to the limit exactly, not doubling past it.
+	/// `reverse_lines` checks the bound (`held::keep_within`), and the test
+	/// host fails a run that broke it.
+	#[test]
+	fn backward_window_stays_within_the_limit() {
+		let (_dir, root) = canonical_tempdir();
+		let lines = "y\n".repeat(BLOCK);
+		fs::write(root.join("lines"), &lines).unwrap();
+		assert_eq!(run_limited(root.clone(), "", &["lines"], 100), (0, lines, String::new()));
+		let (head, tail) = ("y\n".repeat(BLOCK / 2), "x".repeat(BLOCK + BLOCK / 4));
+		fs::write(root.join("tail"), head.clone() + &tail).unwrap();
+		let (code, stdout, stderr) = run_limited(root, "", &["tail"], BLOCK + BLOCK / 2);
+		assert_eq!((code, stderr.as_str()), (0, ""));
+		assert!(stdout == tail + &head, "the long last line comes first, then the short ones");
 	}
 }
