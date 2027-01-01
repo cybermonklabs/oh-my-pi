@@ -1843,7 +1843,7 @@ mod read {
 							.saturating_add(kept(k))
 							.saturating_add(kept(v))
 					});
-				Some(sum.saturating_sub(replaced))
+				Some(sum.saturating_sub(replaced.min(0)))
 			},
 			(Math::Add, Val::TStr(a), Val::TStr(b)) | (Math::Add, Val::BStr(a), Val::BStr(b)) => {
 				Some(string_size(a.len().saturating_add(b.len())))
