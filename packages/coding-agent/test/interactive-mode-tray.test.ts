@@ -859,6 +859,15 @@ describe("InteractiveMode tray", () => {
 		expect(mode.hud.jobs.lines()).toEqual([]);
 	});
 
+	it("opens over a job manager that already runs an agent's job, and lists that agent", async () => {
+		sub("TrayReview", { status: "running" });
+		manager.register("task", "review", hold, { id: "TrayReview", agentId: "TrayReview" });
+		const mode = await open();
+		await traySynced();
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayReview");
+		expect(mode.hud.jobs.lines()).toEqual([]);
+	});
+
 	it("opens the Tape for /hub, only on a tray host", async () => {
 		const mode = await open();
 		await seed();

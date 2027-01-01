@@ -2092,6 +2092,26 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerRegistry = new SessionObserverRegistry();
 		this.session.attachSubagentObservers(this.#observerRegistry);
 		const observers = this.#observerRegistry;
+		// Built before the fleet, whose first sync of the job manager asks which agents are tangents.
+		this.#tangents = new TangentFeed(
+			{
+				jobs: () => this.session.asyncJobManager,
+				observers,
+				revive: id => AgentLifecycleManager.global().ensureLive(id),
+				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
+				open: id => void this.focusAgentSession(id),
+				cancelJob: id => this.session.cancelAsyncJob(id),
+				trayAct: (act, id) => this.#tray.act(act, id),
+				record: details =>
+					this.#recordFleetRow({ customType: TAN_RESULT_MESSAGE_TYPE, content: details.work, details }),
+				copy: text =>
+					void copyToClipboard(replaceTabs(text).trim()).then(
+						() => this.showStatus("Copied the tangent's report to clipboard", feedback.receipt),
+						(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
+					),
+			},
+			this.hud.tangents,
+		);
 		this.#fleet = new FleetThreads({
 			items: this.hud.tray.items,
 			fleetJobs: this.hud.tray.jobs,
@@ -2114,25 +2134,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			now: () => Date.now(),
 		});
 		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
-		this.#tangents = new TangentFeed(
-			{
-				jobs: () => this.session.asyncJobManager,
-				observers,
-				revive: id => AgentLifecycleManager.global().ensureLive(id),
-				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
-				open: id => void this.focusAgentSession(id),
-				cancelJob: id => this.session.cancelAsyncJob(id),
-				trayAct: (act, id) => this.#tray.act(act, id),
-				record: details =>
-					this.#recordFleetRow({ customType: TAN_RESULT_MESSAGE_TYPE, content: details.work, details }),
-				copy: text =>
-					void copyToClipboard(replaceTabs(text).trim()).then(
-						() => this.showStatus("Copied the tangent's report to clipboard", feedback.receipt),
-						(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
-					),
-			},
-			this.hud.tangents,
-		);
 		this.#eventBusUnsubscribers.push(() => this.#tangents.dispose());
 		// A draft that starts with an agent's mention shows (and goes to) that agent.
 		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
