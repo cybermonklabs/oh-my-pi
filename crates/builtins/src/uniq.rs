@@ -273,7 +273,6 @@ impl UniqState {
 		};
 		let mut result = read(&*kept);
 		if result.as_ref().is_err_and(held::is_too_long) && kept.capacity() > kept.len() {
-			kept.shrink_to_fit();
 			result = read(&*kept);
 		}
 		held::keep_within(
