@@ -1,8 +1,8 @@
 /**
  * `SqlSessionStorage` session claims at the storage level: who may claim a
  * session, the database fence on every content write, the heartbeat that
- * keeps a claim and the self-fence that pauses writes when it cannot be
- * confirmed. PostgreSQL and MySQL claim with a lease row in the lease table;
+ * keeps a claim and the confirmation a write needs when its claim's row
+ * lapsed. PostgreSQL and MySQL claim with a lease row in the lease table;
  * a SQLite file database with an OS lock the kernel drops when its process
  * dies. Each runs against SQLite always and against PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -10,7 +10,11 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	isSessionStoreOutage,
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	postgresWriteIdleCapMs,
@@ -62,6 +66,16 @@ const PAST_EXPIRY = BEATING.expiryMs + 60_000;
 const LOCK_SLACK_MS = 3500;
 
 /**
+ * A taker's lease that expires at half the lapse of an owner's `lease` (its expiry less one heartbeat interval), and
+ * the age {@link takeable} gives the owner's row: stale to the taker, not lapsed to the owner. The owner's fence then
+ * passes on the database clock, and the taker can take the row once that write ends.
+ */
+function takerOf(lease: { expiryMs: number; heartbeatMs: number }) {
+	const lapseMs = lease.expiryMs - lease.heartbeatMs;
+	return { lease: { expiryMs: lapseMs / 2, heartbeatMs: lapseMs / 4 }, takeable: (lapseMs * 3) / 4 };
+}
+
+/**
  * Session {@link ID} claimed by a store whose next write stalls inside its
  * transaction, right after its fence locked the lease row, until
  * `holdMs` passed or `finish()` runs; with `stale`, the lease was aged past
@@ -103,6 +117,17 @@ async function stallHolderInsideAWrite(
 	};
 }
 
+/**
+ * The source of a pattern of the held fence's lease check of a session in `leaseTable`: `SELECT holder, CASE WHEN
+ * ... END AS lapsed FROM` the table, on PostgreSQL through a subquery that locks the row first.
+ */
+function heldFence(leaseTable: string): string {
+	return (
+		`SELECT holder, CASE WHEN .* END AS lapsed FROM (?:\\(SELECT holder, heartbeat_at FROM )?` +
+		`(?:"[^"]+"\\.)?${leaseTable} WHERE session_id = .* AND holder = `
+	);
+}
+
 function sessionFile(db: LeaseDb, id = ID): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
 }
@@ -124,15 +149,17 @@ function forgingFence(
 	leaseTable: string,
 	forging: () => boolean,
 ): SqlSessionStorageClient {
-	const fence = new RegExp(`^SELECT holder FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id = .* AND holder = `);
+	const fence = new RegExp(`^${heldFence(leaseTable)}`);
 	const forged = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			if (!forging()) return executor.unsafe(query, values);
-			if (fence.test(query)) return [{ holder: "forged" }];
+			if (fence.test(query)) return [{ holder: "forged", lapsed: 0 }];
 			const statements = values === undefined ? query.split("; ") : [];
 			if (!statements.some(statement => fence.test(statement))) return executor.unsafe(query, values);
 			const results = await executor.unsafe(query, values);
-			return statements.map((statement, index) => (fence.test(statement) ? [{ holder: "forged" }] : results[index]));
+			return statements.map((statement, index) =>
+				fence.test(statement) ? [{ holder: "forged", lapsed: 0 }] : results[index],
+			);
 		},
 	});
 	return {
@@ -533,9 +560,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					let gate: GatedClient | undefined;
 					// The held fence locks the row with this read. A PostgreSQL append sends it in
 					// the opening's simple query, so the gate stops that entire round trip.
-					const fence = new RegExp(
-						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
-					);
+					const fence = new RegExp(`(?:^|; )${heldFence(db.leaseTable)}`);
 					const owner = await db.open({
 						lease: STILL,
 						wrap: client => {
@@ -579,9 +604,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
 				// On PostgreSQL an append's fence goes in its first round trip, with its opening.
-				const fence = new RegExp(
-					`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
-				);
+				const fence = new RegExp(`(?:^|; )${heldFence(db.leaseTable)}`);
 				const owner = await db.open({
 					lease: STILL,
 					wrap: client => {
@@ -597,7 +620,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await owner.writeText(file, transcript(ID, "owner"));
 				if (write.otherSession) await owner.writeText(other, transcript(OTHER_ID, "unclaimed"));
 				await owner.drain();
-				await db.ageLease(ID, STILL.expiryMs + 60_000);
+				// Stale to the taker, held to the owner: the owner's fence passes.
+				const taker = takerOf(STILL);
+				await db.ageLease(ID, taker.takeable);
 
 				// The write checked its lease and holds its transaction open.
 				gate.close();
@@ -606,9 +631,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					(err: unknown) => err,
 				);
 				await gate.paused();
-				const taker = await db.open({ lease: STILL });
+				const takingStore = await db.open({ lease: taker.lease });
 				let settled = false;
-				const takeover = (taker.acquireSessionClaim?.(ID, file) ?? Promise.resolve(null)).finally(() => {
+				const takeover = (takingStore.acquireSessionClaim?.(ID, file) ?? Promise.resolve(null)).finally(() => {
 					settled = true;
 				});
 				await Bun.sleep(1500);
@@ -645,8 +670,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const release = await owner.acquireSessionClaim?.(ID, file);
 				expect(release).toBeFunction();
 				await owner.writeText(file, transcript(ID, "before"));
-				await db.ageLease(ID, HELD_LEASE.expiryMs + 60_000);
-				await using next = await LeaseProcess.start(processConfig(db, HELD_LEASE), db.dir.join("home"));
+				// Stale to the next process, held to the owner: the owner's fence passes.
+				const taker = takerOf(HELD_LEASE);
+				await db.ageLease(ID, taker.takeable);
+				await using next = await LeaseProcess.start(processConfig(db, taker.lease), db.dir.join("home"));
 
 				// The owner's write has checked its lease and holds its transaction open.
 				gate.close();
@@ -679,10 +706,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 
-		it("ends a claim's validity at its heartbeat's send time plus the self-fence, however late the answer", async () => {
+		// If this regresses, a write lands on a lease row past its expiry, which another holder could take, because the
+		// store handled a heartbeat's answer late.
+		it("writes nothing on a row its heartbeats last reached more than one expiry ago, however late their answers, until the row confirms the claim", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const lease = { expiryMs: 4000, heartbeatMs: 500 };
-			const validityMs = lease.expiryMs - lease.heartbeatMs;
 			const answerDelayMs = 5000;
 			let delaying = false;
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
@@ -717,19 +745,40 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 			const t0 = Date.now();
 			delaying = true;
-			// Within the validity the last answered heartbeat gave, a write goes out at once.
+			// On a fresh row a write goes out at once.
 			await storage.writeText(first, transcript(ID, "early"));
 			expect(Date.now() - t0).toBeLessThan(1000);
 
-			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
-			await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
+			// Every heartbeat sent from t0 on reaches the row at once and is answered 5 s late, and the store sends
+			// none while one is unanswered: the last to reach the row did so by t0 + 0.5 s, so by t0 + 4.7 s the row is
+			// past its expiry on the database clock.
+			await Bun.sleep(t0 + lease.expiryMs + lease.heartbeatMs + 200 - Date.now());
+			const [row] = await db.leases(OTHER_ID);
 			const late = storage.writeText(second, transcript(OTHER_ID, "late"));
-			// By now a heartbeat sent after t0 has been answered; its answer did not extend the validity.
+			// By now a heartbeat sent after t0 has been answered. The write waits for the row to confirm the claim,
+			// whose answer is late too.
 			await Bun.sleep(t0 + lease.heartbeatMs + answerDelayMs + 1000 - Date.now());
-			expect((await db.row(second))?.content).not.toContain("late");
+			expect({
+				expiredAtSend: (row?.ageMs ?? 0) > lease.expiryMs,
+				stored: (await db.row(second))?.content.includes("late"),
+			}).toEqual({ expiredAtSend: true, stored: false });
 			delaying = false;
-			await late;
-			expect((await db.row(second))?.content).toContain("late");
+			// The confirmation's own answer came 5 s late, past the lapse, so the write's retry may find the row lapsed
+			// again: then it refuses the write for now, with nothing written, and keeps the claim.
+			const outcome = await late.then(
+				() => "written",
+				(err: unknown) => (err instanceof SessionLeaseFenceTimeoutError ? err.reason : String(err)),
+			);
+			expect(["written", "claim-unanswered"]).toContain(outcome ?? "no reason");
+			// What the store holds right after: the late write's text when it says written, the one before when refused.
+			expect((await db.row(second))?.content).toBe(
+				outcome === "written" ? transcript(OTHER_ID, "late") : transcript(OTHER_ID, "two"),
+			);
+			await storage.writeText(second, transcript(OTHER_ID, "again"));
+			expect({
+				lost: storage.sessionClaimLost?.(OTHER_ID),
+				stored: (await db.row(second))?.content,
+			}).toEqual({ lost: false, stored: transcript(OTHER_ID, "again") });
 			for (const release of releases) release?.();
 		}, 30_000);
 
@@ -962,7 +1011,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 									`^${opening}; ${readOnlyCheck}; ` +
 										"SET LOCAL lock_timeout = 500; " +
 										`UPDATE ${table} SET heartbeat_at = .* WHERE holder = ${holder} AND session_id IN \\(` +
-										`${held} FOR NO KEY UPDATE SKIP LOCKED\\) RETURNING session_id; ${held}; COMMIT$`,
+										`${held} FOR NO KEY UPDATE SKIP LOCKED\\) AND pg_catalog\\.pg_try_advisory_xact_lock\\(.*\\) RETURNING session_id; ${held}; COMMIT$`,
 								),
 							),
 						},
@@ -1450,7 +1499,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 60_000);
 
-		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
+		it("refuses a write past the fence's lock bound for now, and keeps the claim", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -1474,10 +1523,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await unlock();
 			}
 			expect({
-				refused: adapter === "postgres" ? isSessionStoreOutage(outcome) : outcome instanceof SessionLeaseLostError,
+				refused: isSessionStoreOutage(outcome),
+				reason: outcome instanceof SessionLeaseFenceTimeoutError ? outcome.reason : outcome,
 				withinBound: elapsedMs < LOCK_SLACK_MS,
 				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ refused: true, withinBound: true, lost: adapter !== "postgres" });
+			}).toEqual({ refused: true, reason: "lock-wait", withinBound: true, lost: false });
 			if (adapter === "postgres") expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
 			await storage.drain().catch(() => undefined);
 			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
@@ -1762,7 +1812,7 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	// MySQL: whether the server has NOWAIT locking reads.
 	/^SELECT VERSION\(\) AS version$/,
 	// MySQL and MariaDB: the lock form the version picked, once, matching no row (a read a row grant allows).
-	/^SELECT holder FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
+	/^SELECT holder, CASE WHEN .* END AS lapsed FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
 	/^SET STATEMENT innodb_lock_wait_timeout = 1 FOR SELECT holder FROM \S+ WHERE false$/,
 ];
 
@@ -1848,8 +1898,9 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				expect(release).toBeFunction();
 				await owner.writeText(file, transcript(ID, "before"));
 				await owner.drain();
-				// The owner looks dead to the database clock, so a taker nothing makes wait takes the session at once.
-				await db.ageLease(ID, STILL.expiryMs + 60_000);
+				// Stale to the taker, so nothing but the write makes it wait; held to the owner, whose fence passes.
+				const taker = takerOf(STILL);
+				await db.ageLease(ID, taker.takeable);
 				// Another transaction holds the lease row for 300 ms, so the write's fence meets its lock first.
 				const unlock = await db.lockLeaseRow(ID);
 				gate.close();
@@ -1861,10 +1912,10 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				await gate.paused();
 
 				// The write is past its fence and holds its transaction open.
-				const taker = await db.open({ lease: STILL });
+				const takingStore = await db.open({ lease: taker.lease });
 				let settled = false;
 				const takeover = (
-					taker.acquireSessionClaim?.(ID, file, { waitMs: 10_000 }) ?? Promise.resolve(null)
+					takingStore.acquireSessionClaim?.(ID, file, { waitMs: 10_000 }) ?? Promise.resolve(null)
 				).finally(() => {
 					settled = true;
 				});
