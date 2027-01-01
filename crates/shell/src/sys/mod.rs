@@ -274,5 +274,103 @@ pub(crate) const fn write_only(_h: crate::bash::OsHandle) -> bool {
 	false
 }
 
+/// A reference that keeps the inode of OS handle `h` allocated while it
+/// lives, so no new file takes its number: on Linux an `O_PATH` open of the
+/// descriptor, which neither reads nor writes. A pipe's writer does not
+/// count it as a reader and still gets its broken pipe once every real
+/// reader closed. `None` where that open is not there (macOS, Windows, a
+/// Linux without `/proc`) or fails: a duplicate of the handle would be a
+/// reader, and would keep the writer of a refused pipe or FIFO from its
+/// broken pipe until this process exits.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn pin_inode(h: crate::bash::OsHandle) -> Option<std::fs::File> {
+	use std::os::unix::fs::OpenOptionsExt as _;
+	let raw = i32::try_from(h.0).ok()?;
+	std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_PATH)
+		.open(format!("/proc/self/fd/{raw}"))
+		.ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) const fn pin_inode(_h: crate::bash::OsHandle) -> Option<std::fs::File> {
+	None
+}
+
+/// The device and inode of every file a descriptor of some process holds
+/// open, this process's `pins` ([`pin_inode`]) left out: a pinned pipe,
+/// socket or FIFO missing from it has lost both its ends. Read from
+/// `/proc/PID/fd`; a process whose descriptors cannot be read (another
+/// user's) is left out. `None` when `/proc` cannot be listed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn streams_in_use(
+	pins: &[&std::fs::File],
+) -> Option<std::collections::HashSet<(u64, u64)>> {
+	use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+	let pins: Vec<i32> = pins.iter().map(|f| f.as_raw_fd()).collect();
+	let me = std::process::id();
+	let mut open = std::collections::HashSet::new();
+	for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+		let Some(pid) = entry
+			.file_name()
+			.to_str()
+			.and_then(|s| s.parse::<u32>().ok())
+		else {
+			continue;
+		};
+		let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+			continue;
+		};
+		for fd in fds.flatten() {
+			if pid == me
+				&& fd
+					.file_name()
+					.to_str()
+					.and_then(|s| s.parse::<i32>().ok())
+					.is_some_and(|n| pins.contains(&n))
+			{
+				continue;
+			}
+			if let Ok(meta) = std::fs::metadata(fd.path()) {
+				open.insert((meta.dev(), meta.ino()));
+			}
+		}
+	}
+	Some(open)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) const fn streams_in_use(
+	_pins: &[&std::fs::File],
+) -> Option<std::collections::HashSet<(u64, u64)>> {
+	None
+}
+
+/// Discard the input a terminal holds and nobody has read yet
+/// (`tcflush(TCIFLUSH)`; on Windows `FlushConsoleInputBuffer`). Best effort:
+/// `false` when the terminal refused it. What its writer sends after this
+/// call is not discarded.
+#[cfg(unix)]
+pub(crate) fn flush_terminal_input(f: &std::fs::File) -> bool {
+	use std::os::fd::AsRawFd as _;
+	// SAFETY: tcflush takes a descriptor this `File` owns and an int.
+	unsafe { libc::tcflush(f.as_raw_fd(), libc::TCIFLUSH) == 0 }
+}
+
+#[cfg(windows)]
+pub(crate) fn flush_terminal_input(f: &std::fs::File) -> bool {
+	use std::os::windows::io::AsRawHandle as _;
+	// SAFETY: the handle is owned by `f`, which lives for the call.
+	unsafe {
+		windows_sys::Win32::System::Console::FlushConsoleInputBuffer(f.as_raw_handle().cast()) != 0
+	}
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn flush_terminal_input(_f: &std::fs::File) -> bool {
+	false
+}
+
 #[cfg(test)]
 mod suites;

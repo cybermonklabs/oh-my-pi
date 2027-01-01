@@ -3001,8 +3001,36 @@ impl ScratchIo {
 pub struct DrainState {
 	/// Imaged: a restored op goes on dropping the line.
 	pub drain: Drain,
-	/// Not imaged: a restored drain takes it again before its first read.
+	/// Not imaged: the restore takes it again before any vproc runs.
 	pub hold:  Option<crate::bash::fd::DrainHold>,
+	/// A terminal's deadline for this phase of its drain
+	/// ([`super::probe::TERMINAL_DRAIN_NS`], then
+	/// [`super::probe::TERMINAL_AFTER_FLUSH_NS`]). Imaged as the time left
+	/// ([`Drain::left_ns`]): a restored drain keeps it.
+	pub at:    Option<crate::bash::host::Deadline>,
+	/// The timer of `at`. Not imaged: made again from `at`.
+	pub bound: Option<Box<dyn crate::bash::host::Timer>>,
+	/// The refusal made this drain and it has not run yet: a terminal read
+	/// with no line end flushes the terminal as it starts. Not imaged: a
+	/// restored drain started before its image.
+	pub fresh: bool,
+}
+
+impl DrainState {
+	/// The drain of a line just refused.
+	pub fn new(drain: Drain) -> Self {
+		Self { drain, hold: None, at: None, bound: None, fresh: true }
+	}
+
+	/// A drain restored from an image at host time `now`: its terminal
+	/// deadline is what the image left of it, from `now`.
+	pub fn restored(mut drain: Drain, now: u64) -> Self {
+		let at = drain
+			.left_ns
+			.take()
+			.map(|left| crate::bash::host::Deadline(now.saturating_add(left)));
+		Self { drain, hold: None, at, bound: None, fresh: false }
+	}
 }
 
 /// The rest of a line the shell refused for passing
@@ -3010,26 +3038,82 @@ pub struct DrainState {
 /// being read and dropped ([`super::probe::drain`]): what ends it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
-	/// The byte that ends the line.
-	pub delim:     u8,
-	/// A backslash that escapes `delim` continues the line
+	/// What ends the line.
+	pub end:          LineEnd,
+	/// A backslash that escapes `end` continues the line
 	/// ([`OnLimit::DrainContinued`]).
-	pub continued: bool,
+	pub continued:    bool,
 	/// The last byte dropped is a backslash that escapes the next byte.
-	pub escaped:   bool,
+	pub escaped:      bool,
+	/// How many bytes of a multibyte `end` the last bytes dropped are, the
+	/// first of them not escaped: `end` read across two reads, or begun
+	/// before the limit, ends the line where its last byte comes.
+	pub matched:      u8,
+	/// A terminal's drain flushed the terminal: what it held unread is
+	/// discarded, and the refusal says so ([`super::probe::drain`]).
+	pub flushed:      bool,
+	/// A flush of the terminal failed: what it held is still there, and the
+	/// refusal says so.
+	pub flush_failed: bool,
+	/// In an image: what was left of the terminal's deadline for this phase
+	/// ([`DrainState::at`]) when the image was made. `None` otherwise.
+	pub left_ns:      Option<u64>,
 }
 
 impl Drain {
-	/// Drop `bytes`: the index just past the delimiter that ends the line,
-	/// when it is among them (nothing after it is the line's).
+	/// Drop `bytes`: the index just past the `end` that ends the line, when
+	/// it is among them (nothing after it is the line's). A byte equal to the
+	/// last of a multibyte `end` ends nothing alone.
 	pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+		let end = self.end.bytes();
 		for (i, &c) in bytes.iter().enumerate() {
-			if c == self.delim && !(self.continued && self.escaped) {
+			let escaped = self.continued && self.escaped;
+			let next = usize::from(self.matched);
+			self.matched = if end.get(next) == Some(&c) && (next > 0 || !escaped) {
+				self.matched.saturating_add(1)
+			} else {
+				u8::from(end[0] == c && !escaped)
+			};
+			if usize::from(self.matched) >= end.len() {
 				return Some(i + 1);
 			}
-			self.escaped = self.continued && c == b'\\' && !self.escaped;
+			self.escaped = self.continued && c == b'\\' && !escaped;
 		}
 		None
+	}
+}
+
+/// What ends a line a drain drops ([`Drain`], [`OnLimit::DrainTo`]): one
+/// byte, or the two to four bytes of one multibyte character (zsh's `read
+/// -d é`). Four bytes, those past the end NUL: no byte of a multibyte
+/// character is NUL, so the end is the first NUL past the first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineEnd([u8; 4]);
+
+impl LineEnd {
+	/// The line ends at byte `b`.
+	pub const fn byte(b: u8) -> Self {
+		Self([b, 0, 0, 0])
+	}
+
+	/// The line ends at the character `bytes`: one byte, or two to four of
+	/// which none is NUL. `None` for anything else.
+	pub fn char(bytes: &[u8]) -> Option<Self> {
+		match *bytes {
+			[b] => Some(Self::byte(b)),
+			_ if (2..=4).contains(&bytes.len()) && !bytes.contains(&0) => {
+				let mut all = [0; 4];
+				all[..bytes.len()].copy_from_slice(bytes);
+				Some(Self(all))
+			},
+			_ => None,
+		}
+	}
+
+	/// The bytes that end the line.
+	pub fn bytes(&self) -> &[u8] {
+		let len = 1 + self.0[1..].iter().take_while(|&&b| b != 0).count();
+		&self.0[..len]
 	}
 }
 
@@ -3046,15 +3130,20 @@ pub enum OnLimit {
 	/// line (bash's and zsh's `read` without `-r`): the continuation lines are
 	/// the refused line's too.
 	DrainContinued,
-	/// A read with no delimiter of its own (to the end of the input, as
-	/// `mapfile` without a count reads): as `Drain`, the line it cut ending
-	/// at this byte.
-	DrainTo(u8),
+	/// As `Drain`, the line ending at this end rather than at the read's
+	/// delimiter: a read with no delimiter of its own (to the end of the
+	/// input, as `mapfile` without a count reads), or one whose delimiter is
+	/// the last byte of a multibyte character (zsh's `read -d é`), which ends
+	/// the line only whole.
+	DrainTo(LineEnd),
 	/// Leave the rest where it is and refuse at once: the shell's own script
 	/// and prompt readers, whose refusal ends their input; their end does not
 	/// wait on a line that may never end. The stream is cut inside the line
 	/// ([`crate::bash::fd::DrainHold::cut`]).
 	Leave,
+	/// As `DrainTo`, and a backslash that escapes the end continues the line
+	/// (zsh's `read -d é` without `-r`).
+	DrainContinuedTo(LineEnd),
 }
 
 /// The I/O progress only zsh code keeps ([`ScratchIo::zsh`]).

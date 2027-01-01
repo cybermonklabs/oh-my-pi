@@ -49,10 +49,12 @@ fn comsub_of_a_builtin_past_the_limit_fails() {
 	super::read_runaway_kit::alone!();
 	let width = INPUT_MAX + 1;
 	let command = format!(r#"x=$(printf '%0{width}d' 0); echo "status=$? len=${{#x}}""#);
-	let measured = run_measured(&command, None, 1 << 30);
+	let measured = run_measured(&command, None, WATCH_CAP);
 	let out = shown(&measured.ran.output);
-	assert!(!measured.watched, "grew past 1 GiB and was cancelled: {out}");
+	// The message first: with the bound removed the value takes the field, and
+	// the row fails here, not at the watchdog's cap.
 	assert!(measured.ran.output.contains(TOO_LONG), "{out}");
+	assert!(!measured.watched, "grew past {} MiB and was cancelled: {out}", WATCH_CAP >> 20);
 	// Non-zero only: the contract asks a non-zero status for `$(...)`, not a
 	// value.
 	assert!(number_after(&measured.ran.output, "status=").is_some_and(|s| s != 0), "{out}");
@@ -99,19 +101,20 @@ fn comsub_of_an_external_past_the_limit_fails() {
 	assert_xs_fails(&command, TOO_LONG, None);
 }
 
-/// `command`, in a directory holding `zeros` (`2 * INPUT_MAX` NULs, no
-/// newline), grows the peak resident set by less than 1.5 [`INPUT_MAX`].
+/// `command`, in a directory holding `zeros` ([`PAST`] NULs, no newline),
+/// grows the peak resident set by less than [`HELD_MAX`]: a read that kept
+/// the whole file would grow it by more than [`PAST`].
 fn assert_zeros_held_bounded(command: &str) {
 	let dir = tempfile::tempdir().expect("temp dir");
-	zeros(dir.path(), "zeros", 2 * INPUT_MAX);
-	let measured = run_measured(command, Some(dir.path()), 640 << 20);
-	assert!(!measured.watched, "{command}: cancelled by the watchdog");
+	zeros(dir.path(), "zeros", PAST);
+	let measured = run_measured(command, Some(dir.path()), WATCH_CAP);
 	assert!(
-		measured.grew < INPUT_MAX + INPUT_MAX / 2,
+		measured.grew < HELD_MAX,
 		"{command}: the peak resident set grew by {} MiB for {} MiB of input",
 		measured.grew_mib(),
-		(2 * INPUT_MAX) >> 20
+		PAST >> 20
 	);
+	assert!(!measured.watched, "{command}: cancelled by the watchdog");
 }
 
 /// Control: `$(< file)` holds at most [`INPUT_MAX`].

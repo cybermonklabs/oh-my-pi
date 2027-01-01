@@ -6,8 +6,12 @@
 )]
 //! A builtin reading input that never runs out and never waits
 //! (`/dev/zero`): `read -t` ends at its deadline, a cancel ends the read,
-//! NULs hold no memory, and input past the probe limit (`INPUT_MAX`,
-//! 256 MiB) fails with a message instead of growing.
+//! NULs hold no memory, and input past the probe limit
+//! (`EngineConfig::input_limit`) fails with a message instead of growing.
+//! Each row runs in a process of its own, where the limit is
+//! [`INPUT_MAX`] (`read_runaway_kit::SMALL_LIMIT`, 4 MiB); one row
+//! (`the_engines_default_limit_holds_without_the_test_hook`) keeps the
+//! engine's default, [`DEFAULT_INPUT_MAX`].
 //!
 //! Each run is on a thread and runtime of its own, and the test waits for
 //! it at most [`BOUND`]. A read that never yields never lets its runtime
@@ -29,16 +33,23 @@ use std::time::Instant;
 use super::*;
 use crate::cancel::AbortReason;
 
-/// The longest a run here may take. Each ends within a few seconds; one
-/// that streams 512 MiB through a pipeline of in-process utilities takes
-/// tens of seconds on a slow runner.
-pub(super) const BOUND: Duration = Duration::from_secs(120);
+/// The longest a run here may take. At [`INPUT_MAX`] each ends within a
+/// few seconds, also under Bazel's load; a run that hangs fails here, well
+/// inside the bound of the row's process (`read_runaway_kit::ALONE_FOR`).
+pub(super) const BOUND: Duration = Duration::from_secs(30);
 
-/// The most input one probe holds (`probe::INPUT_MAX`).
-pub(super) const INPUT_MAX: usize = 256 << 20;
+/// The most input one read holds in a row's process: the engine's limit
+/// there (`read_runaway_kit::SMALL_LIMIT`, which `alone!` sets).
+pub(super) const INPUT_MAX: usize = super::read_runaway_kit::SMALL_LIMIT;
 
 /// What the shell prints for input past [`INPUT_MAX`].
-pub(super) const TOO_LONG: &str = "input exceeds 256 MiB, the most a read keeps";
+pub(super) const TOO_LONG: &str = "input exceeds 4 MiB, the most a read keeps";
+
+/// The engine's default limit on one read (`EngineConfig::input_limit`).
+pub(super) const DEFAULT_INPUT_MAX: usize = 256 << 20;
+
+/// What the shell prints for input past [`DEFAULT_INPUT_MAX`].
+pub(super) const DEFAULT_TOO_LONG: &str = "input exceeds 256 MiB, the most a read keeps";
 
 /// What a bounded run gave: its result, its output (stdout and stderr),
 /// how long it took, and when each output chunk reached the test.
@@ -132,16 +143,16 @@ pub(super) fn aborted_after(delay: Duration) -> CancelToken {
 	token
 }
 
-/// A directory holding `big`: `#` and [`INPUT_MAX`] bytes `x`, no newline,
-/// one byte past the limit.
-fn big_file() -> tempfile::TempDir {
+/// A directory holding `big`: `#` and `limit` bytes `x`, no newline, one
+/// byte past `limit`.
+fn big_file(limit: usize) -> tempfile::TempDir {
 	use std::io::Write as _;
 	let dir = tempfile::tempdir().expect("temp dir");
 	let mut file =
 		std::io::BufWriter::new(fs::File::create(dir.path().join("big")).expect("create big"));
 	file.write_all(b"#").expect("write big");
 	let chunk = vec![b'x'; 1 << 20];
-	for _ in 0..INPUT_MAX / chunk.len() {
+	for _ in 0..limit / chunk.len() {
 		file.write_all(&chunk).expect("write big");
 	}
 	file.flush().expect("flush big");
@@ -423,33 +434,38 @@ fn read_drops_nuls() {
 	assert_eq!(ran.output, "[abc] [] [d\\e] []\n");
 }
 
-/// Defect 3: a run of NULs holds one byte. 512 MiB of NULs (a sparse file)
-/// read as one line take no memory and no limit: status 1 (no newline),
-/// an empty line, no message. Before, every NUL was kept until the line
-/// ended: the peak resident set grew by more than the file. On every
-/// platform (the peak working set on Windows).
+/// Defect 3: a run of NULs holds one byte. NULs (a sparse file of 8 times
+/// [`INPUT_MAX`]) read as one line take no memory and no limit: status 1
+/// (no newline), an empty line, no message. Before, every NUL was kept
+/// until the line ended: such a read passes the limit 8 times over and
+/// fails with its message, and the peak resident set grew by more than the
+/// file. On every platform (the peak working set on Windows).
 #[test]
 fn nuls_read_as_one_line_hold_no_memory() {
 	super::read_runaway_kit::alone!();
-	use super::read_runaway_kit::{run_measured, zeros};
+	use super::read_runaway_kit::{STREAMED_MAX, WATCH_CAP, run_measured, zeros};
 	let dir = tempfile::tempdir().expect("temp dir");
-	zeros(dir.path(), "zeros", 2 * INPUT_MAX);
+	zeros(dir.path(), "zeros", 8 * INPUT_MAX);
 	let measured =
-		run_measured("read x < zeros; echo \"status=$? x=[$x]\"", Some(dir.path()), 640 << 20);
-	assert!(!measured.watched, "cancelled by the watchdog");
+		run_measured("read x < zeros; echo \"status=$? x=[$x]\"", Some(dir.path()), WATCH_CAP);
 	// 1 at end of file: bash 5.3 builtins/read.def:947 "retval = eof ?
 	// EXECUTION_FAILURE : EXECUTION_SUCCESS;", shell.h:52 "#define
 	// EXECUTION_FAILURE 1".
 	assert_eq!(measured.ran.output, "status=1 x=[]\n");
-	assert!(measured.grew < 128 << 20, "the peak resident set grew by {} MiB", measured.grew_mib());
+	assert!(!measured.watched, "cancelled by the watchdog");
+	assert!(
+		measured.grew < STREAMED_MAX,
+		"the peak resident set grew by {} MiB",
+		measured.grew_mib()
+	);
 }
 
-/// Defect 3: a line past [`INPUT_MAX`] fails with bash's read error
-/// (status 1, nothing assigned). Before, it was read to its end.
+/// Defect 3: a line past [`INPUT_MAX`] fails with bash's read error (status
+/// 1, nothing assigned). Before, it was read to its end.
 #[test]
 fn read_of_a_line_past_the_limit_fails() {
 	super::read_runaway_kit::alone!();
-	let dir = big_file();
+	let dir = big_file(INPUT_MAX);
 	let ran = run_bounded(
 		"read x < big; echo \"status=$? len=${#x}\"",
 		Some(dir.path()),
@@ -461,12 +477,41 @@ fn read_of_a_line_past_the_limit_fails() {
 	assert!(ran.output.ends_with("status=1 len=0\n"), "{:?}", ran.output);
 }
 
+/// The engine's own limit, [`DEFAULT_INPUT_MAX`], and its message hold in a
+/// session without the test hook, as the tool starts one: every other row
+/// runs at [`INPUT_MAX`]. `$(< zeros)` of zeros one byte past the default
+/// fails with [`DEFAULT_TOO_LONG`] and a non-zero status, and keeps
+/// nothing. The zeros are a sparse file, so the row writes no 256 MiB
+/// fixture; `read` of a line that long took 10.6 s (platform checks run
+/// 53049832563), the longest of these rows.
+#[test]
+fn the_engines_default_limit_holds_without_the_test_hook() {
+	super::read_runaway_kit::alone!();
+	// The engine's own default, in place of the small limit `alone!` set.
+	crate::session::TEST_INPUT_LIMIT.store(0, std::sync::atomic::Ordering::Relaxed);
+	let dir = tempfile::tempdir().expect("temp dir");
+	super::read_runaway_kit::zeros(dir.path(), "zeros", DEFAULT_INPUT_MAX + 1);
+	let ran = run_bounded(
+		"x=$(< zeros); echo \"comsub=$? len=${#x}\"",
+		Some(dir.path()),
+		CancelToken::default(),
+	);
+	let out = &ran.output;
+	assert!(out.contains(DEFAULT_TOO_LONG), "{out:?}");
+	assert!(out.contains(" len=0\n"), "{out:?}");
+	// Non-zero only, as in `whole_input_reads_past_the_limit_fail`.
+	assert!(
+		number_after(out, "comsub=").is_some_and(|status| status != 0),
+		"the substitution's status is 0: {out:?}"
+	);
+}
+
 /// The probe limit holds for `mapfile`, `$(< file)` and `.` too. `$(< file)`
 /// past the limit is empty with a non-zero status (before, status 0).
 #[test]
 fn whole_input_reads_past_the_limit_fail() {
 	super::read_runaway_kit::alone!();
-	let dir = big_file();
+	let dir = big_file(INPUT_MAX);
 	let ran = run_bounded(
 		"mapfile a < big; echo \"mapfile=$? n=${#a[@]}\"\nx=$(< big); echo \"comsub=$? \
 		 len=${#x}\"\n. ./big; echo \"source=$?\"",
@@ -506,22 +551,32 @@ pub(super) fn number_after(text: &str, key: &str) -> Option<i64> {
 	digits.parse().ok()
 }
 
+/// How long a row over input that never ends lets the run go on before it
+/// cancels it ([`super::read_runaway_kit::run_measured_until`]). At
+/// [`INPUT_MAX`] the run fails at the limit in about two seconds, `mapfile`
+/// reading a byte at a time; a run with no limit is cancelled here, inside
+/// [`BOUND`], and fails at the message, not at the bound.
+const ENDLESS_STOP: Duration = Duration::from_secs(20);
+
 /// `mapfile` of input that never ends reaches the limit and fails, in
 /// a bounded time.
 #[cfg(unix)]
 #[test]
 fn mapfile_of_an_endless_fd_fails_at_the_limit() {
 	super::read_runaway_kit::alone!();
-	let ran = run_bounded(
+	use super::read_runaway_kit::{WATCH_CAP, run_measured_until};
+	let measured = run_measured_until(
 		"mapfile a < /dev/zero; echo \"status=$? n=${#a[@]}\"",
 		None,
-		CancelToken::default(),
+		WATCH_CAP,
+		Some(ENDLESS_STOP),
 	);
-	assert!(ran.output.contains(&format!("mapfile: {TOO_LONG}")), "{:?}", ran.output);
+	let out = &measured.ran.output;
+	assert!(out.contains(&format!("mapfile: {TOO_LONG}")), "{out:?}");
 	// 1: the contract's status for mapfile's read error (see
 	// `whole_input_reads_past_the_limit_fail`; bash's own mapfile.def:219
 	// returns 0).
-	assert!(ran.output.ends_with("status=1 n=0\n"), "{:?}", ran.output);
+	assert!(out.ends_with("status=1 n=0\n"), "{out:?}");
 }
 
 /// `.` of a descriptor on a device that never ends (`/dev/zero`, through
@@ -532,13 +587,16 @@ fn mapfile_of_an_endless_fd_fails_at_the_limit() {
 #[test]
 fn source_of_an_endless_fd_fails_at_the_limit() {
 	super::read_runaway_kit::alone!();
-	let ran = run_bounded(
+	use super::read_runaway_kit::{WATCH_CAP, run_measured_until};
+	let measured = run_measured_until(
 		"exec 3< /dev/zero; . /dev/fd/3; echo \"status=$?\"",
 		None,
-		CancelToken::default(),
+		WATCH_CAP,
+		Some(ENDLESS_STOP),
 	);
-	assert!(ran.output.contains(TOO_LONG), "{:?}", ran.output);
+	let out = &measured.ran.output;
+	assert!(out.contains(TOO_LONG), "{out:?}");
 	// 1, as for `.` of a file past the limit
 	// (`whole_input_reads_past_the_limit_fail`).
-	assert!(ran.output.ends_with("status=1\n"), "{:?}", ran.output);
+	assert!(out.ends_with("status=1\n"), "{out:?}");
 }

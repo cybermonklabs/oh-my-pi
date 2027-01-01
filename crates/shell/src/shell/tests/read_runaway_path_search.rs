@@ -123,7 +123,6 @@ fn assert_a_cancel_in_the_search_ends(command: &str) {
 		);
 	};
 	let after_stop = ended.saturating_duration_since(at);
-	eprintln!("{command}: reported {after_stop:?} after the cancel, {:?}", ran.result);
 	assert!(
 		after_stop < slack(),
 		"{command}: reported {after_stop:?} after the cancel in its PATH search, {:?} or more: {:?} \
@@ -228,7 +227,8 @@ fn turns_given_back_in_a_search_are_no_spins() {
 /// The run's deadline comes inside its PATH search: its clock stands still
 /// (a paused [`Deadline`]) until the shell asks the first PATH `stat`, and
 /// then runs [`STOP`]. The run reported within [`slack`] of the deadline's
-/// expiry, read from the deadline as its clock started.
+/// expiry: the instant the deadline holds (`Deadline::expires`), read after
+/// the run, not one rebuilt from a second clock read.
 #[test]
 fn the_deadline_ends_hash_of_many_names() {
 	super::read_runaway_kit::alone!();
@@ -237,25 +237,22 @@ fn the_deadline_ends_hash_of_many_names() {
 	let deadline = Arc::new(Deadline::new(STOP));
 	deadline.pause();
 	let done = Arc::new(AtomicBool::new(false));
-	let expiry = Arc::new(Mutex::new(None));
 	{
-		let (deadline, done, expiry) =
-			(Arc::clone(&deadline), Arc::clone(&done), Arc::clone(&expiry));
+		let (deadline, done) = (Arc::clone(&deadline), Arc::clone(&done));
 		std::thread::spawn(move || {
 			while !done.load(Ordering::Relaxed) {
 				if stats() > before {
 					deadline.resume();
-					*expiry.lock() = deadline.remaining().map(|left| Instant::now() + left);
 					return;
 				}
 				std::thread::sleep(Duration::from_millis(1));
 			}
 		});
 	}
-	let ran = run_bounded(&command, None, CancelToken::with_deadline(Some(deadline)));
+	let ran = run_bounded(&command, None, CancelToken::with_deadline(Some(Arc::clone(&deadline))));
 	let ended = Instant::now();
 	done.store(true, Ordering::Relaxed);
-	let Some(expired) = *expiry.lock() else {
+	let Some(expired) = deadline.expires().map(tokio::time::Instant::into_std) else {
 		panic!(
 			"precondition: {command} asked no PATH stat, so the deadline's clock never started and \
 			 the row tells nothing: {:?} {}",
@@ -265,7 +262,6 @@ fn the_deadline_ends_hash_of_many_names() {
 	};
 	assert!(ran.result.timed_out, "no timeout: {:?} {}", ran.result, shown(&ran.output));
 	let after_expiry = ended.saturating_duration_since(expired);
-	eprintln!("{command}: reported {after_expiry:?} after the deadline, {:?}", ran.result);
 	assert!(
 		after_expiry < slack(),
 		"{command}: reported {after_expiry:?} after the deadline in its PATH search, {:?} or more: \

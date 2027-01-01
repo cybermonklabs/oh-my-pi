@@ -16,9 +16,47 @@ use std::{
 
 pub use executable::obash_path;
 
+/// The variable in which a runner that builds obash twice names the build
+/// with omp-shell's `test-support` feature: Bazel names `:obash_test_support`
+/// there, as `CARGO_BIN_EXE_obash` names the product `:obash`.
+pub const OBASH_TEST_SUPPORT: &str = "CARGO_BIN_EXE_obash_test_support";
+
+/// Whether the runner built the product obash apart from the test-support
+/// one ([`OBASH_TEST_SUPPORT`] set): Cargo builds one obash per package, with
+/// the features the workspace gives omp-shell (on Linux omp-natives' tests
+/// give it `test-support`), and Bazel builds both.
+pub fn product_built_apart() -> bool {
+	std::env::var_os(OBASH_TEST_SUPPORT).is_some()
+}
+
+/// The obash built with omp-shell's `test-support` feature, as an absolute
+/// path: the one [`OBASH_TEST_SUPPORT`] names, else, in a test Cargo built,
+/// Cargo's one obash ([`obash_path`]). Whether that obash has the feature is
+/// [`with_small_limit`]'s precondition.
+pub fn obash_test_support_path() -> &'static str {
+	static PATH: std::sync::LazyLock<String> =
+		std::sync::LazyLock::new(|| match std::env::var_os(OBASH_TEST_SUPPORT) {
+			// Bazel's path is relative to the runfiles directory, the test's
+			// working directory.
+			Some(executable) => std::path::absolute(executable)
+				.expect("absolute test-support obash path")
+				.into_os_string()
+				.into_string()
+				.expect("UTF-8 test-support obash path"),
+			None if option_env!("CARGO").is_some() => obash_path().to_owned(),
+			None => panic!(
+				"{OBASH_TEST_SUPPORT} is unset: this test runs obash built with omp-shell's \
+				 `test-support` feature, and only a test that Cargo built, whose one obash has the \
+				 workspace's features, may leave it unset"
+			),
+		});
+	&PATH
+}
+
 /// Variables of the caller that change what obash does: the startup files
-/// and options bash imports, the fault injector's and the fs mode.
-const CALLER_VARS: [&str; 13] = [
+/// and options bash imports, the fault injector's, the fs mode, and the
+/// test-support build's input limit ([`INPUT_LIMIT_ENV`]).
+const CALLER_VARS: [&str; 14] = [
 	"BASH_ENV",
 	"ENV",
 	"SHELLOPTS",
@@ -32,6 +70,7 @@ const CALLER_VARS: [&str; 13] = [
 	"PI_SHELL_FAULT_DEPTH",
 	"PI_SHELL_LOST_LOG",
 	"PI_SHELL_FS",
+	INPUT_LIMIT_ENV,
 ];
 
 /// How long a test process may run before it is killed.
@@ -89,6 +128,57 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 pub fn obash() -> Command {
 	let mut cmd = command(obash_path());
 	cmd.arg("--no-extras");
+	cmd
+}
+
+/// The variable in which a test gives the test-support obash its input
+/// limit, a byte count (`omp_shell::process::INPUT_LIMIT_ENV`, which a test
+/// crate built without the feature cannot name). That obash takes it out of
+/// its environment; the product obash ignores it.
+pub const INPUT_LIMIT_ENV: &str = "PI_SHELL_INPUT_LIMIT";
+
+/// The input limit of the rows that pass it ([`obash_small`]): 256 KiB, a
+/// 1024th of the default (256 MiB), which takes a read of a pipe or a
+/// terminal a byte at a time for minutes, and under gVisor for an hour. It is
+/// still past the 64 KiB a pipe holds, so a refused line takes the shell more
+/// than one read of the pipe.
+pub const SMALL_LIMIT: usize = 256 << 10;
+
+/// What obash says when it refuses an input past [`SMALL_LIMIT`]
+/// (`probe::limit_message`).
+pub const SMALL_REFUSED: &str = "input exceeds 262144 bytes, the most a read keeps";
+
+/// Give `cmd`, which runs [`obash_test_support_path`] or a shell that starts
+/// it, the input limit [`SMALL_LIMIT`]. Its precondition, checked once per
+/// test process: that obash takes the variable out of its environment, as
+/// only a build with the feature does, so the limit holds.
+pub fn with_small_limit(cmd: &mut Command) -> &mut Command {
+	static CHECKED: std::sync::Once = std::sync::Once::new();
+	CHECKED.call_once(|| {
+		let mut probe = command(obash_test_support_path());
+		probe
+			.args(["--no-extras", "-c", "echo \"${PI_SHELL_INPUT_LIMIT-unset}\""])
+			.env(INPUT_LIMIT_ENV, SMALL_LIMIT.to_string());
+		let out = output(&mut probe);
+		assert_eq!(
+			String::from_utf8_lossy(&out.stdout),
+			"unset\n",
+			"precondition: {} gave its shell {INPUT_LIMIT_ENV}, so it is no build with omp-shell's \
+			 `test-support` feature and the limit {SMALL_LIMIT} does not hold: stderr {:?}",
+			obash_test_support_path(),
+			String::from_utf8_lossy(&out.stderr)
+		);
+	});
+	cmd.env(INPUT_LIMIT_ENV, SMALL_LIMIT.to_string())
+}
+
+/// [`obash`] for a row that passes the input limit: the test-support obash
+/// ([`obash_test_support_path`]) with the limit [`SMALL_LIMIT`]
+/// ([`with_small_limit`]).
+pub fn obash_small() -> Command {
+	let mut cmd = command(obash_test_support_path());
+	cmd.arg("--no-extras");
+	with_small_limit(&mut cmd);
 	cmd
 }
 
@@ -151,32 +241,4 @@ pub fn kill_all(child: &mut Child) {
 	}
 	// The process itself (on Unix the group took it already).
 	let _ = child.kill();
-}
-
-/// Whether a row that reads 256 MiB one byte at a time (`process_input_tty`,
-/// `process_input_tty_flush`, `process_input_pin`, `process_input_tail`,
-/// `process_input_limit`) stops unchecked: it does under gVisor, where the
-/// gate's gVisor rows name the kernel in `PI_VFS_TEST_KERNEL`. There each
-/// byte is a read of gVisor's own kernel: with their bounds raised to 6600 s
-/// the terminal rows passed in 4086 to 5308 s and the pin rows in 2118 to
-/// 3782 s (sami-checks run 52701968361), against 1071 s and 346 s on the
-/// slow host runner. One bound per test serves every kernel
-/// (`.config/nextest.toml`, which the gate's bound runner reads too), so a
-/// bound for gVisor would widen it on every runner. There this prints an
-/// `UNKNOWN:` line and returns true, and the row returns: the gate reads a
-/// passing test's `UNKNOWN:` line as a self-skip, which
-/// `.github/sami-checks/known-failures.txt` names as known (`skips: `) for
-/// each such row on both gVisor set rows. The host set rows, nextest and
-/// Bazel check it.
-#[must_use]
-pub fn unchecked_on_gvisor() -> bool {
-	let unchecked = std::env::var_os("PI_VFS_TEST_KERNEL").is_some_and(|kernel| kernel == "gvisor");
-	if unchecked {
-		eprintln!(
-			"UNKNOWN: under gVisor this row reads 256 MiB a byte at a time for 35 minutes or more \
-			 (sami-checks run 52701968361), past the gVisor rows' bounds, so nothing is checked; the \
-			 host set rows check it"
-		);
-	}
-	unchecked
 }

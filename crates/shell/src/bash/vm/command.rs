@@ -2961,7 +2961,23 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			if k.ctl.word() & super::control::SIGNAL != 0 {
 				return Some(Flow::Block(WaitKey::Signal));
 			}
-			if let Some(key) = waits_for_drain(k, vp, &extra_fds(vp)) {
+			// An extra fd (above 2) the process's own redirections close or
+			// replace before any of them reads it (`4<&-`, `4<file`, `4>&1`) is
+			// not handed over: the process would hold its engine object (a feed
+			// of the shell's pipe, whose bytes the shell then could not read)
+			// and never use it. stdio is handed over as before. The spawn waits
+			// for a drain only on what it hands over: a `4<&-` of the read end
+			// of the stream the process writes would have it wait for the drain
+			// that waits for its output.
+			let replaced = match k.deferral(vp.vpid) {
+				Some(d) if d.phase == DeferPhase::Collect => replaced_before_read(&d.list),
+				_ => Vec::new(),
+			};
+			let handed: Vec<_> = extra_fds(vp)
+				.into_iter()
+				.filter(|(fd, _)| !replaced.contains(fd))
+				.collect();
+			if let Some(key) = waits_for_drain(k, vp, &handed) {
 				return Some(Flow::Block(key));
 			}
 			let exec_as = st(vp).exec_as.clone();
@@ -3057,14 +3073,6 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			if (vp.parent.is_none() || vp.in_place()) && super::runs_in_place(vp) {
 				super::untrapped::program_in_place(k, cx, vp, true);
 			}
-			// An extra fd (above 2) the process's own redirections close or
-			// replace before any of them reads it (`4<&-`, `4<file`, `4>&1`) is
-			// not handed over: the process would hold its engine object (a feed
-			// of the shell's pipe, whose bytes the shell then could not read)
-			// and never use it. stdio is handed over as before.
-			let replaced = redirs
-				.as_ref()
-				.map_or_else(Vec::new, |r| replaced_before_read(&r.list));
 			let spec = SpawnSpec {
 				path: BStr::new(&path),
 				argv: &argv,
@@ -3075,9 +3083,8 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					stdio_spec(&vp.fds.handle(1), true),
 					stdio_spec(&vp.fds.handle(2), true),
 				],
-				extra_fds: extra_fds(vp)
+				extra_fds: handed
 					.iter()
-					.filter(|(fd, _)| !replaced.contains(fd))
 					.map(|(fd, h)| (*fd, stdio_spec(h, false)))
 					.collect(),
 				pgroup,

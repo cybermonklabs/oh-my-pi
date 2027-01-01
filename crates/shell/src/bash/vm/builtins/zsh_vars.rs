@@ -30,7 +30,7 @@ use crate::bash::{
 	vm::{
 		Cx, Kernel,
 		expand::{Expander, Stop},
-		proc::{GetoptsState, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
+		proc::{GetoptsState, LineEnd, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
 		state,
 		zsh::{arith, math::Number, params},
 	},
@@ -648,8 +648,10 @@ fn read_input(
 	let mut data = Vec::new();
 	let mut part = 0;
 	// The probe stops at the delimiter's last byte; the whole sequence
-	// must end the data.
+	// must end the data. It ends a refused line too: its drain does not stop
+	// at a byte that only equals the last one.
 	let stop = delim.and_then(|d| d.last().copied());
+	let line_end = delim.and_then(LineEnd::char);
 	// zsh ends a read at a `\` delimiter before it looks for escapes.
 	let pairs = delim
 		.filter(|d| d.len() == 1 && d[0] != b'\\' && !raw)
@@ -675,10 +677,11 @@ fn read_input(
 			span_parts: true,
 			// Without `-r` a backslash before the delimiter continues the line,
 			// so the rest of a refused line runs past it.
-			on_limit: if raw {
-				OnLimit::Drain
-			} else {
-				OnLimit::DrainContinued
+			on_limit: match (line_end, raw) {
+				(Some(end), true) => OnLimit::DrainTo(end),
+				(Some(end), false) => OnLimit::DrainContinuedTo(end),
+				(None, true) => OnLimit::Drain,
+				(None, false) => OnLimit::DrainContinued,
 			},
 		};
 		let answer = match ctx.probe(probe) {

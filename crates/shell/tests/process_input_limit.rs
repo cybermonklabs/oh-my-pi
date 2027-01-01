@@ -4,11 +4,11 @@
 	unused_macros,
 	reason = "`obash_support` is shared by the test binaries, and each uses part of it"
 )]
-//! What the 256 MiB input limit does at the two callers that read a whole
-//! input in one go: the script reader on standard input, and `zpty -w`.
+//! What the input limit does at the two callers that read a whole input in
+//! one go: the script reader on standard input, and `zpty -w`.
 //!
-//! The limit (`probe::INPUT_MAX`) came in with the fix for a read of an
-//! always-ready input that never ended. Both of these callers took the
+//! The limit (`EngineConfig::input_limit`) came in with the fix for a read of
+//! an always-ready input that never ended. Both of these callers took the
 //! probe's answer as "input", and a limit error is NOT input, so both
 //! quietly did the wrong thing with it:
 //!
@@ -23,9 +23,12 @@
 //! of its body read before the limit, a cut nobody was told of. It runs
 //! nothing now, and the shell ends with status 1.
 //!
-//! The rows past the limit take their input from a FILE of 256 MiB + 1 bytes,
-//! one byte past the limit, and the shared-stream row from a pipe as well:
-//! its writer thread ends with a broken pipe once the shell is gone.
+//! Every row runs the obash built with omp-shell's `test-support` feature at
+//! a 256 KiB limit (`obash_small`): the default, 256 MiB, takes a read of a
+//! pipe a byte at a time for minutes, and the limit's value is not what a row
+//! here checks. The rows past the limit take their input from a FILE of the
+//! limit + 1 bytes, and the shared-stream row from a pipe as well: its writer
+//! thread ends with a broken pipe once the shell is gone.
 #![cfg(target_os = "linux")]
 
 mod obash_support;
@@ -39,21 +42,23 @@ use std::{
 	time::Duration,
 };
 
-use crate::obash_support::{finish, obash};
+use crate::obash_support::{
+	INPUT_LIMIT_ENV, SMALL_LIMIT, SMALL_REFUSED, command, finish, obash_path, obash_small,
+	product_built_apart,
+};
 
-/// One byte past the input limit (`probe::INPUT_MAX`, 256 MiB).
-const PAST_LIMIT: usize = (256 << 20) + 1;
+/// One byte past the rows' input limit ([`SMALL_LIMIT`]).
+const PAST_LIMIT: usize = SMALL_LIMIT + 1;
 
-/// The time after which a run is killed: a run that never ends. A row fed
-/// from a file takes about 4 s. A `read` of a pipe takes a byte per read
-/// (bash's `read` does too: nothing past the line may be taken), and 256
-/// MiB that way took 337 s on the CI's ubuntu runner (`drain_cost`, run
-/// 52632721436). In the gate's Bazel build on the slow runner type this
-/// binary took 820.9 s, and the same rows of `process_input_tail` ran past
-/// the 900 s this bound was (sami-checks run 52762063473). It is the
-/// terminal rows' bound (`tty_input_support`), and each row's nextest bound
-/// is past it (`.config/nextest.toml`), so a run that never ends fails here.
-const KILL_AFTER: Duration = Duration::from_mins(25);
+/// The time after which a run is killed: a run that never ends. A `read` of
+/// a pipe takes a byte per read (bash's `read` does too: nothing past the
+/// line may be taken): 256 MiB that way took 337 s on the CI's ubuntu runner
+/// (`drain_cost`, run 52632721436), about 1.3 s per MiB, and under gVisor
+/// the pipe rows of `process_input_pin` took up to 3782 s for 256 MiB, about
+/// 15 s per MiB (sami-checks run 52701968361). The nextest bound of a row
+/// (`.config/nextest.toml`, 240 s) is past this one, so a run that never ends
+/// fails here.
+const KILL_AFTER: Duration = Duration::from_secs(120);
 
 /// A file of `lead`, then `bytes` bytes of `b'x'`, then `tail`, in a
 /// directory of its own that goes when the row ends. Every row has its own
@@ -97,7 +102,7 @@ impl Big {
 fn a_script_line_past_the_limit_runs_nothing_after_it() {
 	let big = Big::new("script", b"# ", PAST_LIMIT, b" ; echo TAIL\n");
 	let input = fs::File::open(big.path()).expect("open the input file");
-	let child = obash()
+	let child = obash_small()
 		.arg("-s")
 		.stdin(Stdio::from(input))
 		.stdout(Stdio::piped())
@@ -112,11 +117,7 @@ fn a_script_line_past_the_limit_runs_nothing_after_it() {
 		!stderr.contains("command not found"),
 		"the comment's own bytes ran as a command: stderr {stderr:?}"
 	);
-	assert!(
-		stderr.contains("input exceeds 256 MiB, the most a read keeps"),
-		"the limit was not reported: stderr {stderr:?}"
-	);
-	eprintln!("refused script line: status {:?}; stderr {stderr:?}", out.status.code());
+	assert!(stderr.contains(SMALL_REFUSED), "the limit was not reported: stderr {stderr:?}");
 	assert_eq!(
 		out.status.code(),
 		Some(1),
@@ -141,7 +142,7 @@ fn a_here_document_cut_by_the_limit_runs_nothing_and_fails() {
 		b"\nbody after\nEOF\necho TAIL\n",
 	);
 	let input = fs::File::open(big.path()).expect("open the input file");
-	let child = obash()
+	let child = obash_small()
 		.arg("-s")
 		.stdin(Stdio::from(input))
 		.stdout(Stdio::piped())
@@ -151,19 +152,12 @@ fn a_here_document_cut_by_the_limit_runs_nothing_and_fails() {
 	let out = finish(child, KILL_AFTER);
 	let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
 	let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-	eprintln!(
-		"cut here-document: status {:?}; stdout {stdout:?}; stderr {stderr:?}",
-		out.status.code()
-	);
 	assert!(
 		!stdout.contains("body before"),
 		"`cat` ran on the part of its body read before the limit: stdout {stdout:?}"
 	);
 	assert!(!stdout.contains("TAIL"), "the text after the cut ran: stdout {stdout:?}");
-	assert!(
-		stderr.contains("input exceeds 256 MiB, the most a read keeps"),
-		"the cut was not reported: stderr {stderr:?}"
-	);
+	assert!(stderr.contains(SMALL_REFUSED), "the cut was not reported: stderr {stderr:?}");
 	assert_eq!(
 		out.status.code(),
 		Some(1),
@@ -182,7 +176,7 @@ fn a_here_document_inside_the_limit_still_feeds_its_command() {
 	fs::write(&path, b"cat <<EOF\nbody before\nbody after\nEOF\necho TAIL\n")
 		.expect("write the script");
 	let input = fs::File::open(&path).expect("open the input file");
-	let child = obash()
+	let child = obash_small()
 		.arg("-s")
 		.stdin(Stdio::from(input))
 		.stdout(Stdio::piped())
@@ -219,7 +213,7 @@ fn a_zpty_write_past_the_limit_fails_and_a_small_one_still_works() {
 		),
 	)
 	.expect("write the script");
-	let child = obash()
+	let child = obash_small()
 		.arg0("zsh")
 		.arg(&script)
 		.stdin(Stdio::null())
@@ -247,10 +241,7 @@ fn a_zpty_write_past_the_limit_fails_and_a_small_one_still_works() {
 		stdout.contains("big=1"),
 		"a write past the limit reported success: stdout {stdout:?} stderr {stderr:?}"
 	);
-	assert!(
-		stderr.contains("input exceeds 256 MiB, the most a read keeps"),
-		"the dropped write was not reported: stderr {stderr:?}"
-	);
+	assert!(stderr.contains(SMALL_REFUSED), "the dropped write was not reported: stderr {stderr:?}");
 }
 
 /// A builtin that reads past the limit from the SAME stream the script is
@@ -265,12 +256,9 @@ fn a_zpty_write_past_the_limit_fails_and_a_small_one_still_works() {
 /// the end of the refused line as a command.
 #[test]
 fn a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on() {
-	if crate::obash_support::unchecked_on_gvisor() {
-		return;
-	}
 	let big = Big::new("shared", b"read -r v\n", PAST_LIMIT, b" ; echo TAIL\necho NEXT\n");
 	for pipe in [false, true] {
-		let mut command = obash();
+		let mut command = obash_small();
 		command
 			.arg("-s")
 			.stdout(Stdio::piped())
@@ -300,7 +288,7 @@ fn a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on() {
 			"pipe={pipe}: the script ran the end of the refused line: stdout {stdout:?}"
 		);
 		assert!(
-			stderr.contains("input exceeds 256 MiB, the most a read keeps"),
+			stderr.contains(SMALL_REFUSED),
 			"pipe={pipe}: the refused read was not reported: stderr {stderr:?}"
 		);
 		assert!(
@@ -325,7 +313,7 @@ fn a_read_inside_the_limit_still_feeds_the_script() {
 	let path = dir.path().join("small");
 	fs::write(&path, b"read -r v\nhello\necho TAIL $v\n").expect("write the script");
 	let input = fs::File::open(&path).expect("open the input file");
-	let child = obash()
+	let child = obash_small()
 		.arg("-s")
 		.stdin(Stdio::from(input))
 		.stdout(Stdio::piped())
@@ -340,4 +328,58 @@ fn a_read_inside_the_limit_still_feeds_the_script() {
 		"an ordinary read of a line stopped the script: stdout {stdout:?}"
 	);
 	assert_eq!(out.status.code(), Some(0), "stdout {stdout:?}");
+}
+
+/// The input limit in the environment ([`INPUT_LIMIT_ENV`]) is the
+/// test-support build's alone. That build takes the variable out of its
+/// environment and refuses a line one byte past it; the product obash leaves
+/// the variable to its shell and reads the same line whole, at its default
+/// limit (256 MiB). The product half runs where the runner builds the product
+/// apart (Bazel's `:obash`, beside `:obash_test_support`): Cargo builds one
+/// obash, with the features the workspace gives omp-shell, and on Linux the
+/// tests of omp-natives give it `test-support`.
+#[test]
+fn the_product_obash_ignores_the_input_limit_variable() {
+	let big = Big::new("line", b"", PAST_LIMIT, b"\n");
+	let probe = "read -r v; echo \"READ=$? LEN=${#v} VAR=${PI_SHELL_INPUT_LIMIT-unset}\"";
+	let run = |mut command: std::process::Command| {
+		let input = fs::File::open(big.path()).expect("open the input file");
+		let child = command
+			.args(["-c", probe])
+			.stdin(Stdio::from(input))
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("spawn");
+		let out = finish(child, KILL_AFTER);
+		(
+			String::from_utf8_lossy(&out.stdout).into_owned(),
+			String::from_utf8_lossy(&out.stderr).into_owned(),
+		)
+	};
+	let (stdout, stderr) = run(obash_small());
+	assert_eq!(
+		stdout, "READ=1 LEN=0 VAR=unset\n",
+		"the test-support obash did not take the limit from the variable: stderr {stderr:?}"
+	);
+	assert!(stderr.contains(SMALL_REFUSED), "the limit was not reported: stderr {stderr:?}");
+	if !product_built_apart() {
+		// This runner builds one obash, with the workspace's features: there
+		// is no product obash to run. A row prints nothing when it passes.
+		return;
+	}
+	let mut product = command(obash_path());
+	product
+		.arg("--no-extras")
+		.env(INPUT_LIMIT_ENV, SMALL_LIMIT.to_string());
+	let (stdout, stderr) = run(product);
+	assert_eq!(
+		stdout,
+		format!("READ=0 LEN={PAST_LIMIT} VAR={SMALL_LIMIT}\n"),
+		"the product obash took the input limit from the variable: stderr {stderr:?}"
+	);
+	assert!(
+		!stderr.contains(SMALL_REFUSED),
+		"the product obash refused the line: stderr {stderr:?}"
+	);
 }

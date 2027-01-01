@@ -494,11 +494,25 @@ pub(super) fn assert_linear(
 /// Set in the process [`runs_alone`] starts: the name of the test it runs.
 const ALONE: &str = "PI_SHELL_TEST_ALONE";
 
-/// How long a test run alone ([`runs_alone`]) may take before it is killed:
-/// past the longest row (85.8 s, `read_runaway_held`, run 52653110826) and
-/// under the 240 s nextest gives each test (`.config/nextest.toml`), so the
-/// parent reports the child's output before its own bound.
-const ALONE_FOR: Duration = Duration::from_secs(200);
+/// How long a test run alone ([`runs_alone`]) may take before it is killed.
+/// At [`SMALL_LIMIT`] each row ends in seconds, also under Bazel's load; one
+/// that hangs fails here, far under the 240 s nextest gives each test
+/// (`.config/nextest.toml`) and the shell target's 400 s run budget
+/// (`LIBTEST_BOUND_RUN_BUDGET`), so the parent reports the child's output
+/// before either bound.
+const ALONE_FOR: Duration = Duration::from_secs(60);
+
+/// The most one read keeps in the process of its own each row runs in:
+/// [`runs_alone`] sets it there through the test hook
+/// [`TEST_INPUT_LIMIT`](crate::session::TEST_INPUT_LIMIT), in place of the
+/// engine's default of 256 MiB (`EngineConfig::input_limit`). At the default
+/// a row moved 512 MiB of input, and the rows of one branch ran the shell
+/// target past its 400 s run budget under Bazel (sami-checks run
+/// 53035004328); at 4 MiB a row crosses the limit in a fraction of a second.
+/// [`INPUT_MAX`](super::read_runaway_rest::INPUT_MAX) is this limit, and
+/// [`TOO_LONG`](super::read_runaway_rest::TOO_LONG) its message. A row that
+/// needs another limit stores it after [`alone`].
+pub(super) const SMALL_LIMIT: usize = 4 << 20;
 
 /// Run the calling `#[test]` alone in a process of its own and return from
 /// it there once that process passed ([`runs_alone`]); in that process the
@@ -508,7 +522,8 @@ const ALONE_FOR: Duration = Duration::from_secs(200);
 /// (`assert_idle`), its peak resident set ([`peak_rss`]) and how fast a
 /// run reports beside its load threads. Under libtest (`cargo test`, Bazel,
 /// the gate's lib row) the other tests share the process, and their CPU and
-/// memory count as the row's.
+/// memory count as the row's. In that process the engine keeps at most
+/// [`SMALL_LIMIT`] in one read.
 macro_rules! alone {
 	() => {
 		fn here() {}
@@ -521,13 +536,15 @@ pub(super) use alone;
 
 /// True where the test at `path` (the path of a function inside it, as
 /// [`alone`] gives it) already runs in a process of its own: under nextest,
-/// which starts one per test, or in the process this starts. Otherwise this
-/// runs the test again in a child process of this binary (`--exact`, one
-/// thread) and fails where it fails there. The child is killed and reaped
-/// past [`ALONE_FOR`], and ends with this test on Linux. A child that
-/// stopped on a `UNKNOWN:` panic stops this test with the same first line.
-/// The child's stderr is shown here as the test's own, so an `UNKNOWN:`
-/// line it printed before it passed reads as this test's self-skip.
+/// which starts one per test, or in the process this starts. There it sets
+/// the engine's limit to [`SMALL_LIMIT`]. Otherwise this runs the test again
+/// in a child process of this binary (`--exact`, one thread) and fails where
+/// it fails there, with the child's output in the panic. The child is killed
+/// and reaped past [`ALONE_FOR`], and ends with this test on Linux. A child
+/// that stopped on a `UNKNOWN:` panic stops this test with the same first
+/// line. A child that passed prints nothing here (the gate's `rust_test` job
+/// fails a passing test that prints), save its `UNKNOWN:` and `skipped:`
+/// lines, which read as this test's self-skip.
 pub(super) fn runs_alone(path: &str) -> bool {
 	use std::{io::Read as _, process::Stdio, sync::mpsc};
 
@@ -536,6 +553,8 @@ pub(super) fn runs_alone(path: &str) -> bool {
 	if std::env::var_os("NEXTEST_EXECUTION_MODE").is_some_and(|mode| mode == "process-per-test")
 		|| std::env::var_os(ALONE).is_some_and(|alone| alone == name)
 	{
+		// This process runs this test alone: no other test's session sees it.
+		crate::session::TEST_INPUT_LIMIT.store(SMALL_LIMIT, Ordering::Relaxed);
 		return true;
 	}
 	let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary"));
@@ -610,7 +629,14 @@ pub(super) fn runs_alone(path: &str) -> bool {
 		panic!("{lead}\n{name} alone: {status}\nstdout:\n{out}\nstderr:\n{err}");
 	}
 	assert!(out.contains("1 passed"), "{name} alone ran no test:\nstdout:\n{out}\nstderr:\n{err}");
-	eprint!("{err}");
+	// A passing row prints nothing but a self-skip: what else the child
+	// wrote (its measure lines, its reports) is in the panic above when it
+	// fails.
+	for line in err.lines() {
+		if line.starts_with("UNKNOWN:") || line.starts_with("skipped:") {
+			eprintln!("{line}");
+		}
+	}
 	false
 }
 
@@ -676,19 +702,27 @@ fn the_peak_resident_set_sees_a_growth() {
 
 // ── Held-input helpers shared by the held-input rows of each port branch ──
 
-/// The input past the limit: 512 MiB.
-pub(super) const PAST: usize = 2 * INPUT_MAX;
+/// The input past the limit: 128 MiB, 32 times [`INPUT_MAX`]. A holder with
+/// no limit grows the peak resident set by at least this much, which stands
+/// clear of [`HELD_MAX`] by more than the noise of a run: a run that failed
+/// at once grew it by 43 MiB (`sort --files0-from=- < /dev/zero`, 14 ms;
+/// sami-checks run 53034481228).
+pub(super) const PAST: usize = 128 << 20;
 
 /// The most the peak resident set may grow for input past the limit: the
-/// limit and 128 MiB.
-pub(super) const HELD_MAX: usize = INPUT_MAX + (128 << 20);
+/// limit and 64 MiB, the noise of a run and the buffers a utility keeps
+/// beside what it counts.
+pub(super) const HELD_MAX: usize = INPUT_MAX + (64 << 20);
 
-/// The watchdog cancels a run whose peak resident set grew past this.
-pub(super) const WATCH_CAP: usize = 640 << 20;
+/// The watchdog cancels a run whose peak resident set grew past this: three
+/// times [`PAST`], past the growth of a holder of all of it (a buffer that
+/// doubles, beside the noise), so with no limit a row's run ends and fails
+/// at its message, not at this cap.
+pub(super) const WATCH_CAP: usize = 3 * PAST;
 
 /// The most a streaming utility may grow the peak resident set: it keeps
 /// a few short lines.
-pub(super) const STREAMED_MAX: usize = 128 << 20;
+pub(super) const STREAMED_MAX: usize = 64 << 20;
 
 /// A directory holding `xs`: [`PAST`] bytes `x`, one line with no newline
 /// and no NUL.
@@ -702,7 +736,7 @@ pub(super) fn xs() -> tempfile::TempDir {
 pub(super) const LINE: usize = 128;
 
 /// A directory holding `lines`: [`PAST`] bytes in lines of [`LINE`] bytes
-/// (4 Mi lines).
+/// (1 Mi lines).
 pub(super) fn lines() -> tempfile::TempDir {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let mut line = vec![b'x'; LINE - 1];
@@ -764,11 +798,20 @@ pub(super) const JQ_ERROR_SYSTEM: i64 = 2;
 /// `measured` failed past the limit: its output holds `error` (the named
 /// error with its prefix), the status after `status=` is `status` (any
 /// non-zero one when `None`), and the peak resident set grew by less than
-/// [`HELD_MAX`].
+/// [`HELD_MAX`]. The message is checked first, so a run with no limit fails
+/// there, also one the watchdog cancelled.
 pub(super) fn assert_failed_bounded(measured: &Measured, error: &str, status: Option<i64>) {
 	let out = shown(&measured.ran.output);
+	assert!(
+		measured.ran.output.contains(error),
+		"no {error:?}{}: {out}",
+		if measured.watched {
+			format!(" (grew past {} MiB and was cancelled)", WATCH_CAP >> 20)
+		} else {
+			String::new()
+		}
+	);
 	assert!(!measured.watched, "grew past {} MiB and was cancelled: {out}", WATCH_CAP >> 20);
-	assert!(measured.ran.output.contains(error), "no {error:?}: {out}");
 	let got = number_after(&measured.ran.output, "status=");
 	match status {
 		Some(want) => assert_eq!(got, Some(want), "status: {out}"),
@@ -790,13 +833,13 @@ pub(super) fn assert_xs_fails(command: &str, error: &str, status: Option<i64>) {
 	assert_failed_bounded(&measured, error, status);
 }
 
-/// One input of a pair: 150 MiB, under the limit alone; the two together
-/// pass it.
-pub(super) const HALF: usize = 150 << 20;
+/// One input of a pair: five eighths of [`INPUT_MAX`], under the limit
+/// alone; the two together pass it.
+pub(super) const HALF: usize = INPUT_MAX / 8 * 5;
 
-/// `command` over [`lines`] (512 MiB of short lines) succeeds and grows
-/// the peak resident set by less than [`STREAMED_MAX`]: it keeps only the
-/// lines its semantics need. `out` gets the utility's output; its length
+/// `command` over [`lines`] ([`PAST`] bytes of short lines) succeeds and
+/// grows the peak resident set by less than [`STREAMED_MAX`]: it keeps only
+/// the lines its semantics need. `out` gets the utility's output; its length
 /// is `want`.
 pub(super) fn assert_streams(command: &str, want: u64) {
 	let dir = lines();

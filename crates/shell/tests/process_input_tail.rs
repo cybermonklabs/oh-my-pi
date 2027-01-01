@@ -5,7 +5,7 @@
 	reason = "`obash_support` is shared by the test binaries, and each uses part of it"
 )]
 //! What is left of a line the shell refused for passing the input limit
-//! (`probe::INPUT_MAX`, 256 MiB) reaches no reader. The reader that meets
+//! (`EngineConfig::input_limit`) reaches no reader. The reader that meets
 //! the limit reads the rest of that line up to its delimiter and drops it
 //! (`probe::drain`) before it reports the refusal, so the next reader of the
 //! input, in the shell or in a program it starts, starts at the next line,
@@ -28,7 +28,10 @@
 //! well as over a file.
 //!
 //! The bash `read` case and its control are rows of `process_input_limit`.
-//! Each row here drives a real `obash`, and carries its own control: the
+//! Each row here drives a real `obash`, the one built with omp-shell's
+//! `test-support` feature at a 256 KiB limit (`obash_small`), as the default
+//! limit, 256 MiB, takes a read of a pipe a byte at a time for minutes. Each
+//! row carries its own control: the
 //! same shape with a short line delivers what follows, so a row cannot pass
 //! by failing everything. A pipe or socket feed is written by a thread of
 //! this test and ends with a broken pipe once the shell is gone.
@@ -49,26 +52,27 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use crate::obash_support::{command, finish, obash, obash_path};
+use crate::obash_support::{
+	SMALL_LIMIT, SMALL_REFUSED, command, finish, obash_small, obash_test_support_path,
+	with_small_limit,
+};
 
-/// One byte past the input limit (`probe::INPUT_MAX`, 256 MiB).
-const PAST_LIMIT: usize = (256 << 20) + 1;
+/// One byte past the rows' input limit ([`SMALL_LIMIT`]).
+const PAST_LIMIT: usize = SMALL_LIMIT + 1;
 
-/// The time after which a run is killed: a run that never ends. A row fed
-/// from a file takes a few seconds, as the rows of `process_input_limit`
-/// do. A `read` of a pipe takes a byte per read (bash's `read` does too:
-/// nothing past the line may be taken), and 256 MiB that way took 337 s on
-/// the CI's ubuntu runner (`drain_cost`, run 52632721436). In the gate's
-/// Bazel build, which builds the crates the shell depends on unoptimized,
-/// three such rows at once on the slow runner type ran past the 900 s
-/// this bound was (sami-checks run 52762063473, where the pipe rows of
-/// `process_input_pin` took 1045.8 s as a binary). It is the terminal rows'
-/// bound (`tty_input_support`), and each row's nextest bound is past it
-/// (`.config/nextest.toml`), so a run that never ends fails here.
-const KILL_AFTER: Duration = Duration::from_mins(25);
+/// The time after which a run is killed: a run that never ends. A `read` of
+/// a pipe takes a byte per read (bash's `read` does too: nothing past the
+/// line may be taken): 256 MiB that way took 337 s on the CI's ubuntu runner
+/// (`drain_cost`, run 52632721436), about 1.3 s per MiB, and under gVisor
+/// the pipe rows of `process_input_pin` took up to 3782 s for 256 MiB, about
+/// 15 s per MiB (sami-checks run 52701968361). It is past
+/// [`CUT_DEADLINE`] + [`CUT_GRACE`], the longest a run here waits on
+/// purpose, and the nextest bound of a row (`.config/nextest.toml`, 240 s)
+/// is past it, so a run that never ends fails here.
+const KILL_AFTER: Duration = Duration::from_secs(120);
 
 /// What the shell says when it refuses an input.
-const REFUSED: &str = "input exceeds 256 MiB, the most a read keeps";
+const REFUSED: &str = SMALL_REFUSED;
 
 /// How the shell's standard input is fed.
 #[derive(Clone, Copy, Debug)]
@@ -119,7 +123,7 @@ struct Ran {
 /// Run `obash` (as zsh when `zsh`) with `args`, its standard input fed from
 /// the file `stdin` by `feed`.
 fn run(zsh: bool, args: &[&OsStr], stdin: &Path, feed: Feed) -> Ran {
-	let mut command = obash();
+	let mut command = obash_small();
 	if zsh {
 		command.arg0("zsh");
 	}
@@ -389,6 +393,49 @@ fn a_native_child_pumped_from_a_refused_pipe_reads_from_the_next_line() {
 	);
 }
 
+/// The interactive prompt reports a line past the limit and ends with
+/// status 1, as a failed read of the terminal does, in both dialects. Before
+/// the repair the limit reached the prompt as an ordinary end of input, and
+/// the shell exited 0 in silence. The control, a short line, still runs and
+/// exits 0.
+#[test]
+fn the_prompt_reports_a_line_past_the_limit() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let small = input(dir.path(), "small", b"echo SHORT", 0, b"\n");
+	let big = input(dir.path(), "big", b"", PAST_LIMIT, b"\necho TAIL\n");
+	for (zsh, args) in [(false, ["--norc", "-i", "-s"]), (true, ["-f", "-i", "-s"])] {
+		let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+		let shell = if zsh { "zsh" } else { "bash" };
+		let ok = run(zsh, &args, &small, Feed::File);
+		assert!(
+			ok.stdout.contains("SHORT") && ok.code == Some(0),
+			"{shell}: the short line did not run, so the row proves nothing: code {:?} stdout {:?} \
+			 stderr {:?}",
+			ok.code,
+			ok.stdout,
+			ok.stderr
+		);
+		let ran = run(zsh, &args, &big, Feed::File);
+		assert!(
+			ran.stderr.contains(REFUSED),
+			"{shell}: the prompt said nothing about the limit: code {:?} stderr {:?}",
+			ran.code,
+			ran.stderr
+		);
+		assert_eq!(
+			ran.code,
+			Some(1),
+			"{shell}: status after the refused line; stderr {:?}",
+			ran.stderr
+		);
+		assert!(
+			!ran.stdout.contains("TAIL"),
+			"{shell}: the refused tail ran: stdout {:?}",
+			ran.stdout
+		);
+	}
+}
+
 /// A FRESH open of a live named pipe after a refusal starts at the next
 /// line: the drain read the rest of the refused line out of the pipe's one
 /// queue before the refusal, so what the new descriptor reads is the line
@@ -454,9 +501,6 @@ fn a_fresh_open_of_a_live_named_pipe_starts_at_the_next_line() {
 /// the line). Its control, with a short line, hands `cat` the same.
 #[test]
 fn a_reader_after_the_shell_starts_at_the_next_line() {
-	if crate::obash_support::unchecked_on_gvisor() {
-		return;
-	}
 	let dir = tempfile::tempdir().expect("temp dir");
 	// `exit` ends the shell before its parser reaches the line after the
 	// read: what is left is the reader's, not the script's.
@@ -464,7 +508,8 @@ fn a_reader_after_the_shell_starts_at_the_next_line() {
 	let big = input(dir.path(), "big", b"read -r v; exit\n", PAST_LIMIT, AFTER);
 	let after = |stdin: &Path, feed: Feed| {
 		let mut command = command("/bin/sh");
-		command.args(["-c", "\"$0\" -s; cat", obash_path()]);
+		command.args(["-c", "\"$0\" -s; cat", obash_test_support_path()]);
+		with_small_limit(&mut command);
 		run_fed(command, stdin, feed)
 	};
 	for feed in BOTH {
@@ -640,7 +685,8 @@ fn a_pumped_child_after_a_refusal_runs_nothing_of_the_line() {
 /// obash binary, `$1` the code), standard input fed from `stdin` by `feed`.
 fn under_sh(wrapper: &str, code: &str, stdin: &Path, feed: Feed) -> Ran {
 	let mut command = command("/bin/sh");
-	command.args(["-c", wrapper, obash_path(), code]);
+	command.args(["-c", wrapper, obash_test_support_path(), code]);
+	with_small_limit(&mut command);
 	run_fed(command, stdin, feed)
 }
 
@@ -743,8 +789,9 @@ fn a_child_started_before_the_refusal_runs_nothing_of_the_line() {
 /// so the parts are of `x`, which is held byte for byte. No part passes
 /// the limit; the second one takes the line past it, and the third
 /// physical line (`CONTINUATION_CANARY`) is still the same line: the drain
-/// drops it, and the parser goes on at `DONE`. Its control, two parts of
-/// 8 MiB, reads the whole line into `v`: the canary is data there too.
+/// drops it, and the parser goes on at `DONE`. Its control, two parts of a
+/// quarter of the limit each, reads the whole line into `v`: the canary is
+/// data there too.
 #[test]
 fn a_refused_continued_line_runs_nothing_of_its_continuations() {
 	let dir = tempfile::tempdir().expect("temp dir");
@@ -768,8 +815,8 @@ fn a_refused_continued_line_runs_nothing_of_its_continuations() {
 		out.flush().expect("flush the input");
 		path
 	};
-	let small = make("small", &[8 << 20, 8 << 20]);
-	let cross = make("cross", &[32 << 10, (256 << 20) - (16 << 10)]);
+	let small = make("small", &[SMALL_LIMIT / 4, SMALL_LIMIT / 4]);
+	let cross = make("cross", &[32 << 10, SMALL_LIMIT - (16 << 10)]);
 	let ok = run(false, &[OsStr::new("-s")], &small, Feed::File);
 	assert!(
 		ok.stdout.contains("READ=0") && ok.stdout.contains("DONE"),
@@ -801,17 +848,20 @@ fn a_refused_continued_line_runs_nothing_of_its_continuations() {
 }
 
 /// The deadline of the `read -t` of the row below. The read takes the
-/// refused line from a pipe a byte at a time: 256 MiB took 337 s on the
-/// CI's ubuntu runner (`KILL_AFTER`), and this file's pipe rows ran 325 s
-/// to 333 s there (run 52990724962). The deadline is far past that, so the
-/// limit comes long before it.
-const CUT_DEADLINE: Duration = Duration::from_mins(15);
+/// refused line from a pipe a byte at a time, about 1.3 s per MiB on the
+/// CI's ubuntu runner and up to about 15 s per MiB under gVisor
+/// ([`KILL_AFTER`]), so about 4 s at most for the [`SMALL_LIMIT`]. The row's
+/// precondition holds the limit to the first half of this deadline, so the
+/// drain waits on the stalled pipe for the other half or more.
+const CUT_DEADLINE: Duration = Duration::from_secs(24);
 
 /// How long past its deadline the row's writer waits for the read to end
 /// before it sends the rest of the line anyway: a drain the deadline did not
 /// cut then reads that rest to the line's end, and the row fails at its
-/// assertion, not at the run's bound.
-const CUT_GRACE: Duration = Duration::from_secs(120);
+/// assertion, not at the run's bound ([`KILL_AFTER`] is past both).
+const CUT_GRACE: Duration = Duration::from_secs(10);
+
+const _: () = assert!(CUT_DEADLINE.as_secs() + CUT_GRACE.as_secs() < KILL_AFTER.as_secs());
 
 /// A drain waits for the rest of the line it drops, and the read's deadline
 /// (`read -t`, set as the read starts and kept over its parts) cuts it
@@ -829,9 +879,6 @@ const CUT_GRACE: Duration = Duration::from_secs(120);
 /// [`CUT_GRACE`] past the deadline.
 #[test]
 fn a_drain_cut_by_its_deadline_leaves_nothing_for_a_child() {
-	if crate::obash_support::unchecked_on_gvisor() {
-		return;
-	}
 	let dir = tempfile::tempdir().expect("temp dir");
 	let read_done = dir.path().join("read-done");
 	let text = format!(
@@ -843,7 +890,7 @@ fn a_drain_cut_by_its_deadline_leaves_nothing_for_a_child() {
 	// The run, and how long after its start the writer had sent `bytes`
 	// (`None`: the shell stopped reading first).
 	let feed_run = |bytes: usize, deadline: Duration| {
-		let mut command = obash();
+		let mut command = obash_small();
 		command
 			.arg0("zsh")
 			.arg(&main)
@@ -891,7 +938,6 @@ fn a_drain_cut_by_its_deadline_leaves_nothing_for_a_child() {
 		ok.stderr
 	);
 	let (ran, fed) = feed_run(PAST_LIMIT, CUT_DEADLINE);
-	eprintln!("the refused line's {PAST_LIMIT} bytes were sent {fed:?} after the start");
 	assert!(
 		fed.is_some_and(|fed| fed < CUT_DEADLINE / 2),
 		"precondition: the limit came {fed:?} after the start, not well before the {CUT_DEADLINE:?} \
@@ -920,9 +966,6 @@ fn a_drain_cut_by_its_deadline_leaves_nothing_for_a_child() {
 /// nothing.
 #[test]
 fn a_reader_after_a_refusal_reads_the_next_line_whole() {
-	if crate::obash_support::unchecked_on_gvisor() {
-		return;
-	}
 	let dir = tempfile::tempdir().expect("temp dir");
 	let big = input(dir.path(), "big", b"", PAST_LIMIT, b" tail-of-the-refused-line\nNEXT_LINE\n");
 	let main = script(
@@ -949,5 +992,122 @@ fn a_reader_after_a_refusal_reads_the_next_line_whole() {
 			ran.stdout,
 			ran.stderr
 		);
+	}
+}
+
+/// zsh's `read -d` with a multibyte delimiter (`é`, the bytes C3 A9) drops
+/// the rest of a refused line up to the whole delimiter. The line holds `ĩ`
+/// (C4 A9), whose last byte is the delimiter's, before the real `é`: past
+/// the limit, where the drain reads it, and as the byte past the limit,
+/// where the read stops. Failure caught: the drain, and the check that the
+/// line ended at the limit, matched only the delimiter's last byte, so both
+/// took `ĩ` for the line's end and the rest of the refused line (`TAIL`)
+/// reached the next `read`. Its control, a short line, shows that the
+/// delimiter is the whole character: the next `read` gets `NEXT` and no
+/// stray byte.
+#[test]
+fn a_refused_zsh_read_drops_up_to_its_whole_multibyte_delimiter() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let main = script(
+		dir.path(),
+		"multibyte.zsh",
+		"LC_ALL=C.UTF-8\nread -r -d é v\nprint -r -- \"read=$? v=${#v}\"\nread -r w\nprint -r -- \
+		 \"next=[$w]\"\n",
+	);
+	let tail = " TAILéNEXT\n".as_bytes();
+	let line = ["ĩ".as_bytes(), tail].concat();
+	let short = input(dir.path(), "short", "xĩ".as_bytes(), 0, tail);
+	// The limit is passed in the `x`s: the drain reads `ĩ`.
+	let past = input(dir.path(), "past", b"", PAST_LIMIT, &line);
+	// The last byte of `ĩ` is the byte past the limit.
+	let at = input(dir.path(), "at", b"", SMALL_LIMIT - 1, &line);
+	for feed in BOTH {
+		let ok = run(true, &[main.as_os_str()], &short, feed);
+		assert!(
+			ok.stdout.contains("read=0") && ok.stdout.contains("next=[NEXT]\n"),
+			"{feed:?}: the control did not read up to the whole `é`, so the row proves nothing: \
+			 stdout {:?} stderr {:?}",
+			ok.stdout,
+			ok.stderr
+		);
+		for (name, path) in [("past", &past), ("at", &at)] {
+			let ran = run(true, &[main.as_os_str()], path, feed);
+			assert!(
+				ran.stderr.contains(REFUSED) && ran.stdout.contains("read=1"),
+				"{name} {feed:?}: precondition: the read did not pass the limit: stdout {:?} stderr \
+				 {:?}",
+				ran.stdout,
+				ran.stderr
+			);
+			assert!(
+				!ran.stdout.contains("TAIL") && ran.stdout.contains("next=[NEXT]\n"),
+				"{name} {feed:?}: the drain did not drop the refused line up to the whole `é`: stdout \
+				 {:?} stderr {:?}",
+				ran.stdout,
+				ran.stderr
+			);
+		}
+	}
+}
+
+/// zsh's `read -d က` (the bytes E1 80 80) ends a probe part at each 80, so
+/// a delimiter can end in a part past the limit that holds only its last
+/// byte: the first part reads up to the first 80 and keeps the limit
+/// whole, and the next part, with no room left, reads the last 80. The
+/// line ended there: the refusal answers at once and the next `read` gets
+/// `NEXT`. Failure caught: the check that the line ended saw only the last
+/// part, took the line as cut at its last 80 and drained the next line (up
+/// to a `က` that never comes). Without `-r` a backslash before the split
+/// delimiter escapes it, so the line goes on to the next `က` and the drain
+/// drops `TAIL`: the escape counts across parts too. The controls, short
+/// lines, show that each script reads up to its whole delimiter.
+#[test]
+fn a_refused_zsh_read_sees_its_multibyte_delimiter_split_across_parts() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let raw = script(
+		dir.path(),
+		"split-raw.zsh",
+		"LC_ALL=C.UTF-8\nread -r -d က v\nprint -r -- \"read=$?\"\nread -r w\nprint -r -- \
+		 \"next=[$w]\"\n",
+	);
+	let cont = script(
+		dir.path(),
+		"split-cont.zsh",
+		"LC_ALL=C.UTF-8\nread -d က v\nprint -r -- \"read=$?\"\nread -r w\nprint -r -- \
+		 \"next=[$w]\"\n",
+	);
+	let raw_short = input(dir.path(), "raw-short", b"", 1, "ကNEXT\n".as_bytes());
+	let raw_split = input(dir.path(), "raw-split", b"", SMALL_LIMIT - 2, "ကNEXT\n".as_bytes());
+	let cont_short = input(dir.path(), "cont-short", b"", 1, "\\ကTAILကNEXT\n".as_bytes());
+	let cont_split =
+		input(dir.path(), "cont-split", b"", SMALL_LIMIT - 3, "\\ကTAILကNEXT\n".as_bytes());
+	for feed in BOTH {
+		for (name, main, short, split) in
+			[("raw", &raw, &raw_short, &raw_split), ("continued", &cont, &cont_short, &cont_split)]
+		{
+			let ok = run(true, &[main.as_os_str()], short, feed);
+			assert!(
+				ok.stdout.contains("read=0") && ok.stdout.contains("next=[NEXT]\n"),
+				"{name} {feed:?}: the control did not read up to the whole `က`, so the row proves \
+				 nothing: stdout {:?} stderr {:?}",
+				ok.stdout,
+				ok.stderr
+			);
+			let ran = run(true, &[main.as_os_str()], split, feed);
+			assert!(
+				ran.stderr.contains(REFUSED) && ran.stdout.contains("read=1"),
+				"{name} {feed:?}: precondition: the read did not pass the limit: stdout {:?} stderr \
+				 {:?}",
+				ran.stdout,
+				ran.stderr
+			);
+			assert!(
+				!ran.stdout.contains("TAIL") && ran.stdout.contains("next=[NEXT]\n"),
+				"{name} {feed:?}: the refusal did not see the `က` split across the read's parts: \
+				 stdout {:?} stderr {:?}",
+				ran.stdout,
+				ran.stderr
+			);
+		}
 	}
 }

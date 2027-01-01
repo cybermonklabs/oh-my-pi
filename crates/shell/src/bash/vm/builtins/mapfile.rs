@@ -16,7 +16,7 @@ use crate::bash::{
 	vm::{
 		exec::push_script,
 		is_ident,
-		proc::{AssignValue, OnLimit, Probe, ProbeResult, ScriptKind},
+		proc::{AssignValue, LineEnd, OnLimit, Probe, ProbeResult, ScriptKind},
 		quote::sh_single_quote,
 	},
 };
@@ -216,7 +216,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			escapes:     None,
 			span_parts:  false,
 			// The line the limit cuts ends at `mapfile`'s delimiter.
-			on_limit:    OnLimit::DrainTo(spec.delim),
+			on_limit:    OnLimit::DrainTo(LineEnd::byte(spec.delim)),
 		};
 		match ctx.probe(probe)? {
 			ProbeResult::Input { data, .. } => {
