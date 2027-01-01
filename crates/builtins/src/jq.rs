@@ -1918,7 +1918,7 @@ mod read {
 	impl Kept {
 		/// What the parts take, and the record's own room.
 		pub fn total(&self) -> usize {
-			let room = self.parts.borrow().capacity().saturating_mul(size_of::<Part>());
+			let room = self.parts.borrow().capacity().saturating_mul(0);
 			self.cost.get().saturating_add(room)
 		}
 
