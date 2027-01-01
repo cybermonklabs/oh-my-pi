@@ -23,7 +23,7 @@ import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { $which, isRecord, logger, stringifyDeepJson, structuredCloneDeep } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -34,6 +34,7 @@ import type { SessionManager } from "../session/session-manager";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
 import { buildSessionData, type SessionData } from "./html";
+import { jsonTextPieces } from "./html/payload";
 
 export { DEFAULT_SHARE_URL };
 
@@ -43,6 +44,12 @@ export const SERVER_MAX_SEALED_BYTES = 1_000_000;
 const GIST_MAX_SEALED_BYTES = 5_000_000;
 
 const IV_LENGTH = 12;
+/** What AES-GCM adds to the ciphertext. */
+const TAG_LENGTH = 16;
+/** How long a share works on entries before it gives the event loop a turn. */
+const WORK_SLICE_MS = 50;
+/** Characters of JSON text handed to the compressor at once. */
+const CHUNK_CHARS = 64 * 1024;
 const SHARE_KEY_BYTES = 32;
 /** The viewer picks the gist file by this suffix. */
 const GIST_FILENAME = "session.ompshare.txt";
@@ -96,8 +103,8 @@ export interface ShareSessionResult {
 }
 
 /**
- * Build the snapshot that gets sealed and uploaded: redacted when an obfuscator is provided, then masked with the
- * session store's values. The store's mask holds secrets the obfuscator may not (a `_FILE` variable's, or every
+ * The whole document that {@link shareSession} seals entry by entry: redacted when an obfuscator is provided, then masked
+ * with the session store's values. The store's mask holds secrets the obfuscator may not (a `_FILE` variable's, or every
  * environment one under `secrets.enabled: auto`), and the live entries hold their values.
  */
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
@@ -106,9 +113,23 @@ export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOpt
 
 /** `data` of `sm` as a share may carry it, its sub-sessions included; see {@link buildShareSnapshot}. */
 export function maskForShare(sm: SessionManager, data: SessionData, obfuscator?: SecretObfuscator): SessionData {
-	const redacted = obfuscator?.hasSecrets() ? redactSessionDataForShare(obfuscator, data) : data;
-	const mask = sm.storeMask();
-	return mask ? maskEveryShareText(redacted, mask) : redacted;
+	return maskWith(sm.storeMask(), data, obfuscator);
+}
+
+/**
+ * {@link maskForShare} under a given store mask. For a part of a document, `sharedRegexSecretValues` holds what
+ * {@link collectShareRegexSecretValues} finds in all of it.
+ */
+function maskWith(
+	storeMask: TextMask | null,
+	data: SessionData,
+	obfuscator?: SecretObfuscator,
+	sharedRegexSecretValues?: SecretValueSet,
+): SessionData {
+	const redacted = obfuscator?.hasSecrets()
+		? redactSessionDataForShare(obfuscator, data, sharedRegexSecretValues)
+		: data;
+	return storeMask ? maskEveryShareText(redacted, storeMask) : redacted;
 }
 
 /**
@@ -179,8 +200,11 @@ function withoutUnsharedFields(entry: SessionEntry): SessionEntry {
  * extension `details`/`data`, `mode_change.data`, structured output schemas)
  * are dropped so they cannot leak.
  */
-function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): SecretValueSet {
-	const values = new SecretValueSet();
+function collectShareRegexSecretValues(
+	o: SecretObfuscator,
+	data: SessionData,
+	values = new SecretValueSet(),
+): SecretValueSet {
 	const add = (value: string | undefined): void => {
 		if (value === undefined) return;
 		for (const secretValue of o.collectRegexSecretValuesForObfuscation(value)) {
@@ -327,12 +351,21 @@ function redactShareHeader(
 	};
 }
 
-function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+function redactSessionDataForShare(
+	o: SecretObfuscator,
+	data: SessionData,
+	sharedRegexSecretValues?: SecretValueSet,
+): SessionData {
+	return o.batch(() =>
+		redactSessionDataBatch(o, data, sharedRegexSecretValues ?? collectShareRegexSecretValues(o, data)),
+	);
 }
 
-function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
-	const sharedRegexSecretValues = collectShareRegexSecretValues(o, data);
+function redactSessionDataBatch(
+	o: SecretObfuscator,
+	data: SessionData,
+	sharedRegexSecretValues: SecretValueSet,
+): SessionData {
 	const redacted: SessionData = {
 		...data,
 		header: redactShareHeader(o, data.header, sharedRegexSecretValues),
@@ -580,13 +613,49 @@ function redactShareMessage(
 	}
 }
 
+/** What a share writes for an entry. It is asked again at each attempt to fit the share, so that no result is kept. */
+type ShareEntryPreparer = (entry: SessionEntry) => Promise<SessionEntry>;
+
 /** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
 export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
 	const source = buildSessionData(sm, options?.state);
-	const entries = options?.obfuscator?.hasSecrets() ? source.entries.map(withoutUnsharedFields) : source.entries;
+	const redactor = options?.obfuscator?.hasSecrets() ? options.obfuscator : undefined;
+	// Every part is masked as the first one is, whatever the session's settings become while the share is written.
+	const storeMask = sm.storeMask();
+	const lossesAtStart = redactor?.redactionLosses;
+	let sliceStart = performance.now();
 	// Resolved before the masks, which have to read the text that a reference stands for.
-	const resolved = await sm.resolveReadOnlyImages(entries);
-	const data = maskForShare(sm, { ...source, entries: resolved }, options?.obfuscator);
+	const resolvedAlone = async (entry: SessionEntry): Promise<SessionData> => {
+		if (performance.now() - sliceStart > WORK_SLICE_MS) {
+			await Bun.sleep(0);
+			sliceStart = performance.now();
+		}
+		const entries = await sm.resolveReadOnlyImages([redactor ? withoutUnsharedFields(entry) : entry]);
+		return { header: null, entries, leafId: null };
+	};
+	const frame = { ...source, entries: [] };
+	const sharedValues = new SecretValueSet();
+	const masked = (part: SessionData): SessionData => {
+		const result = maskWith(storeMask, part, redactor, sharedValues);
+		if (redactor?.redactionLosses !== lossesAtStart) {
+			throw new Error(
+				"A secret was removed or secret redaction was switched off while the session was being shared, so nothing was uploaded. Share it again.",
+			);
+		}
+		return result;
+	};
+	if (redactor) {
+		collectShareRegexSecretValues(redactor, frame, sharedValues);
+		for (const entry of source.entries) {
+			collectShareRegexSecretValues(redactor, await resolvedAlone(entry), sharedValues);
+		}
+		// An early entry can hold a placeholder whose value only a later one shows, next to text that is secret together
+		// with that value. So the redactor meets every value before the first entry is written.
+		masked(frame);
+		for (const entry of source.entries) masked(await resolvedAlone(entry));
+	}
+	const data = { ...masked(frame), entries: source.entries };
+	const prepareEntry: ShareEntryPreparer = async entry => masked(await resolvedAlone(entry)).entries[0]!;
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
 	crypto.getRandomValues(keyBytes);
 	const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
@@ -594,7 +663,7 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 	const base = normalizeShareServerUrl(options?.serverUrl);
 
 	if (options?.store === "gist") {
-		const forGist = await sealToFit(key, data, GIST_MAX_SEALED_BYTES);
+		const forGist = await sealToFit(key, data, GIST_MAX_SEALED_BYTES, prepareEntry);
 		const gist = await tryCreateGist(forGist.sealed);
 		if (gist) {
 			return {
@@ -606,10 +675,10 @@ export async function shareSession(sm: SessionManager, options?: ShareSessionOpt
 			};
 		}
 		// gh unusable or gist creation failed — fall back to the share server.
-		return shareViaServer(key, data, base, keyText, forGist);
+		return shareViaServer(key, data, base, keyText, prepareEntry, forGist);
 	}
 
-	return shareViaServer(key, data, base, keyText);
+	return shareViaServer(key, data, base, keyText, prepareEntry);
 }
 
 /** Strip trailing slashes so `<base>/<id>` composes cleanly. */
@@ -623,37 +692,70 @@ interface SealedSession {
 	truncated: boolean;
 }
 
-/** Seal `data`, trimming content until the sealed blob fits `maxBytes`. Exported for tests. */
-export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: number): Promise<SealedSession> {
-	let sealed = await sealSessionData(key, data);
-	if (sealed.byteLength <= maxBytes) return { sealed, truncated: false };
+/**
+ * Seal `data`, each entry as `prepareEntry` gives it, trimming content until the sealed blob fits `maxBytes`. An
+ * attempt writes entry after entry and ends where it passes the limit, so besides `data` it holds one entry and
+ * `maxBytes` of what it packed. Exported for tests.
+ */
+export async function sealToFit(
+	key: CryptoKey,
+	data: SessionData,
+	maxBytes: number,
+	prepareEntry: ShareEntryPreparer = async entry => entry,
+): Promise<SealedSession> {
+	const whole = await sealWithin(key, data, maxBytes, prepareEntry);
+	if (whole) return { sealed: whole, truncated: false };
 
-	// Work on a deep copy; the caller may re-fit the original at another budget.
-	const working = structuredCloneDeep(data);
-	walkInPlace(working, stripImagePayloads);
-	sealed = await sealSessionData(key, working);
-	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
-
-	for (const cap of TEXT_CAPS) {
-		walkInPlace(working, (value, pending) => capLongStrings(value, cap, pending));
-		sealed = await sealSessionData(key, working);
-		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+	const sealTrimmed = (entries: SessionEntry[], cap: number) =>
+		sealWithin(key, { ...trimmedForShare({ ...data, entries: [] }, cap), entries }, maxBytes, async entry =>
+			trimmedForShare(await prepareEntry(entry), cap),
+		);
+	for (const cap of [Number.POSITIVE_INFINITY, ...TEXT_CAPS]) {
+		const sealed = await sealTrimmed(data.entries, cap);
+		if (sealed) return { sealed, truncated: true };
 	}
 
 	// Last resort: drop oldest entries (orphaned children render as roots).
-	while (working.entries.length > 4) {
-		working.entries = working.entries.slice(Math.ceil(working.entries.length / 2));
-		sealed = await sealSessionData(key, working);
-		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+	let entries = data.entries;
+	while (entries.length > 4) {
+		entries = entries.slice(Math.ceil(entries.length / 2));
+		const sealed = await sealTrimmed(entries, Math.min(...TEXT_CAPS));
+		if (sealed) return { sealed, truncated: true };
 	}
 
-	throw new Error(`Session too large to share: ${sealed.byteLength} bytes sealed exceeds the ${maxBytes} byte limit`);
+	throw new Error(
+		`Session too large to share: trimmed as far as it goes, it still exceeds the ${maxBytes} byte limit`,
+	);
 }
 
-/** `[12B IV][AES-256-GCM(gzip(JSON))]` — decrypted and gunzipped by share-loader.js. */
-async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8Array<ArrayBuffer>> {
-	const json = stringifyDeepJson(data, { probeDepth: true }) as string;
-	const compressed = Bun.gzipSync(new TextEncoder().encode(json));
+/** A copy of `value`, whose parts the live session may hold, without image payloads and with every string cut at `cap`. */
+function trimmedForShare<T>(value: T, cap: number): T {
+	const copy = structuredCloneDeep(value);
+	walkInPlace(copy, stripImagePayloads);
+	walkInPlace(copy, (item, pending) => capLongStrings(item, cap, pending));
+	return copy;
+}
+
+/** `[12B IV][AES-256-GCM(gzip(JSON))]` — decrypted and gunzipped by share-loader.js. Undefined when over `maxBytes`. */
+async function sealWithin(
+	key: CryptoKey,
+	data: SessionData,
+	maxBytes: number,
+	prepareEntry: ShareEntryPreparer,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+	const pieces = jsonTextPieces(data, {
+		arrays: new Set([data.entries]),
+		prepare: entry => prepareEntry(entry as SessionEntry),
+	});
+	const packed: Uint8Array[] = [];
+	let sealedBytes = IV_LENGTH + TAG_LENGTH;
+	const text = new Response(utf8Chunks(pieces)).body!;
+	for await (const chunk of text.pipeThrough(new CompressionStream("gzip"))) {
+		sealedBytes += chunk.byteLength;
+		if (sealedBytes > maxBytes) return undefined;
+		packed.push(chunk);
+	}
+	const compressed = Buffer.concat(packed);
 	const iv = new Uint8Array(IV_LENGTH);
 	crypto.getRandomValues(iv);
 	const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, compressed));
@@ -661,6 +763,19 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	out.set(iv, 0);
 	out.set(ciphertext, IV_LENGTH);
 	return out;
+}
+
+/** `pieces` as UTF-8, the small ones together: a chunk each would cost more to hand on than to pack. */
+async function* utf8Chunks(pieces: AsyncIterable<string>): AsyncGenerator<Uint8Array<ArrayBuffer>> {
+	const encoder = new TextEncoder();
+	let text = "";
+	for await (const piece of pieces) {
+		text += piece;
+		if (text.length < CHUNK_CHARS) continue;
+		yield encoder.encode(text);
+		text = "";
+	}
+	if (text) yield encoder.encode(text);
 }
 
 /** Call `step` with `root` and with each value it adds to `pending`, on no call stack: an entry nests past what one holds. */
@@ -752,12 +867,13 @@ async function shareViaServer(
 	data: SessionData,
 	base: string,
 	keyText: string,
+	prepareEntry: ShareEntryPreparer,
 	preFit?: SealedSession,
 ): Promise<ShareSessionResult> {
 	const forServer =
 		preFit && preFit.sealed.byteLength <= SERVER_MAX_SEALED_BYTES
 			? preFit
-			: await sealToFit(key, data, SERVER_MAX_SEALED_BYTES);
+			: await sealToFit(key, data, SERVER_MAX_SEALED_BYTES, prepareEntry);
 	const id = await uploadToServer(forServer.sealed, base);
 	return {
 		url: `${base}/${id}#${keyText}`,

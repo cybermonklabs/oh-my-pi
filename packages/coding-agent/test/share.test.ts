@@ -977,6 +977,117 @@ describe("shareSession", () => {
 		}
 	});
 
+	// If this regresses, sharing a long session needs several copies of all its text and images in memory at once.
+	test("writes a session entry by entry at every attempt to fit it, and builds no copy of the whole", async () => {
+		const secret = "long-session-secret-ABCDE";
+		const entries = Array.from({ length: 40 }, (_, index) =>
+			messageEntry(`e${index}`, index === 0 ? null : `e${index - 1}`, `${secret} ${randomHex(12_000)}`),
+		);
+		const entrySize = JSON.stringify(entries[0]).length;
+		const resolvedTogether = new Set<number>();
+		const sm = {
+			...manager(sessionData(entries, "e39")),
+			resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => {
+				resolvedTogether.add(values.length);
+				return values;
+			},
+		} as SessionManager;
+		const { server, uploads, base } = shareServer();
+		const stringify = spyOn(JSON, "stringify");
+		const encode = spyOn(TextEncoder.prototype, "encode");
+		const clone = spyOn(globalThis, "structuredClone");
+		try {
+			const shared = await shareSession(sm, { serverUrl: base, obfuscator: redactor(secret) });
+			const written = stringify.mock.results.map(result => String(result.value).length);
+			const encoded = encode.mock.calls.map(([text]) => text?.length ?? 0);
+			const cloned = clone.mock.calls.map(([value]) => value);
+			vi.restoreAllMocks();
+			const copied = cloned.map(value => JSON.stringify(value).length);
+
+			expect(shared.truncated).toBe(true);
+			expect(Math.max(...written, ...encoded, ...copied)).toBeLessThan(2 * entrySize);
+			expect([...resolvedTogether]).toEqual([1]);
+			const opened = await decodeUpload(shared.url, uploads[0]!);
+			expect(opened.entries.map(each => each.id)).toEqual(entries.map(each => each.id));
+			expect(JSON.stringify(opened)).not.toContain(secret);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	// If this regresses, a secret removed while a long session is being shared is uploaded with the entries still to come.
+	test.each<[string, (obfuscator: SecretObfuscator) => void]>([
+		["a secret is removed", obfuscator => obfuscator.removeNamedSecret("mine")],
+		["a secret gets another value", obfuscator => obfuscator.registerNamedSecret("mine", "its-next-value-ABCDE")],
+		["redaction is switched off", obfuscator => obfuscator.setObfuscating(false)],
+	])("uploads nothing when %s between two entries", async (_name, change) => {
+		const secret = "named-session-secret-ABCDE";
+		const entries = [messageEntry("e0", null, secret), messageEntry("e1", "e0", secret)];
+		for (let at = 1; at <= 3 * entries.length; at++) {
+			const obfuscator = new SecretObfuscator([]);
+			obfuscator.registerNamedSecret("mine", secret);
+			let resolved = 0;
+			const sm = {
+				...manager(sessionData(entries, "e1")),
+				resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => {
+					if (++resolved === at) change(obfuscator);
+					return values;
+				},
+			} as SessionManager;
+			const { server, uploads, base } = shareServer();
+			try {
+				await expect(shareSession(sm, { serverUrl: base, obfuscator })).rejects.toThrow("nothing was uploaded");
+				expect({ resolved: resolved >= at, uploads }).toEqual({ resolved: true, uploads: [] });
+			} finally {
+				server.stop(true);
+			}
+		}
+	});
+
+	test("masks every entry as the session store masks when the share begins", async () => {
+		const stored = "synthetic-environment-value-5521";
+		const mask = new storeMask.SessionStoreMasker({
+			env: () => ({ SERVICE_API_KEY: stored }),
+			agentDir: "/nonexistent/agent",
+		}).snapshot("/tmp");
+		let reads = 0;
+		const sm = {
+			...manager(sessionData([messageEntry("e0", null, stored), messageEntry("e1", "e0", stored)], "e1")),
+			storeMask: () => (reads++ === 0 ? mask : null),
+		} as SessionManager;
+		const { server, uploads, base } = shareServer();
+		try {
+			const shared = await shareSession(sm, { serverUrl: base });
+			expect(JSON.stringify(await decodeUpload(shared.url, uploads[0]!))).not.toContain(stored);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	// If this regresses, the text beside a placeholder goes out although it is secret together with the placeholder's value.
+	test("redacts a secret whose first half stands as a placeholder that only a later entry explains", async () => {
+		const rules = ["acct_[0-9]{8}", "acct_[0-9]{8}:[a-z]{12}"].map(content => ({ type: "regex" as const, content }));
+		const key = "one-key-for-both-sessions-0123456789";
+		const placeholder = new SecretObfuscator(rules, key).obfuscate("acct_12345678");
+		expect(placeholder).not.toContain("12345678");
+		const entries = [
+			messageEntry("e0", null, `login with ${placeholder}:abcdefghijkl please`),
+			messageEntry("e1", "e0", "the account is acct_12345678"),
+		];
+		const { server, uploads, base } = shareServer();
+		try {
+			const shared = await shareSession(manager(sessionData(entries, "e1")), {
+				serverUrl: base,
+				obfuscator: new SecretObfuscator(rules, key),
+			});
+			const text = JSON.stringify(await decodeUpload(shared.url, uploads[0]!));
+			expect(text).toContain("login with ");
+			expect(text).not.toMatch(/abcdefghijkl|12345678/);
+		} finally {
+			server.stop(true);
+		}
+	});
+
 	test("uploads a session holding a tool result nested deeper than JSON.stringify recurses", async () => {
 		const details = nestedChain({ leaf: "bottom" });
 		const content = [{ type: "text", text: "inspected" }];
