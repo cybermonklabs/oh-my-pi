@@ -592,6 +592,12 @@ impl Shell {
 		self.units()?.exit(token)
 	}
 
+	/// How the unit is known by pid now: a unit reported before its lone
+	/// program's launch ended gets that program's pid here once it does.
+	pub fn job_pid(&self, token: JobToken) -> Option<crate::units::UnitPid> {
+		self.units()?.pid(token)
+	}
+
 	pub fn job_streams(&self, token: JobToken) -> Option<Arc<PipeTaps>> {
 		self.units()?.streams(token)
 	}

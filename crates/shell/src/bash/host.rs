@@ -312,6 +312,12 @@ pub trait Host {
 		_detached: bool,
 	) {
 	}
+	/// Whether unit `token`'s pid is still to be decided by the program its
+	/// lone command may spawn (`$!`, `proc::Bang`): `true` as it starts when
+	/// it is, `false` once it keeps its virtual pid after all (it ran another
+	/// program, or none). A decision for the program's pid comes through
+	/// [`Self::unit_identified`] instead.
+	fn unit_deciding(&mut self, _token: JobToken, _deciding: bool) {}
 	/// `Ready` once the output unit `token` wrote so far reached where the
 	/// host forwards it; otherwise registers `cx`'s waker. Asked before the
 	/// ended command vproc is reaped, so a `wait` for it returns after its

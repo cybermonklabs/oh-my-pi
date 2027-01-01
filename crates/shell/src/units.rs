@@ -30,6 +30,20 @@ pub struct UnitInfo {
 	pub started_at: SystemTime,
 }
 
+/// How a unit is known by pid ([`Units::pid`]), decided as it runs: a unit
+/// reported before its decision came has it here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitPid {
+	/// The OS pid of the lone program it runs (`$!` names it).
+	Program(u32),
+	/// Its lone command's program may still give it that program's pid: the
+	/// decision is still to come.
+	Deciding,
+	/// Its virtual pid: it runs more than one program, or none, or is a
+	/// pipeline.
+	Virtual,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitExitKind {
 	Exited,
@@ -90,6 +104,8 @@ struct Record {
 	exit:      Option<UnitExit>,
 	published: bool,
 	cancelled: bool,
+	/// Its pid is still to be decided ([`UnitPid::Deciding`]).
+	deciding:  bool,
 	streams:   Option<Arc<PipeTaps>>,
 	// Pumps hold only a weak mirror: releasing a live unit releases its ring.
 	output:    Option<Arc<dyn PipeMirror>>,
@@ -174,6 +190,7 @@ impl Units {
 			exit: None,
 			published: false,
 			cancelled: false,
+			deciding: false,
 			streams: Some(streams),
 			output: Some(output),
 			watch: None,
@@ -192,7 +209,27 @@ impl Units {
 			r.info.number = number.or(r.info.number);
 			r.info.pid = pid.or(r.info.pid);
 			r.info.detached |= detached;
+			r.deciding &= pid.is_none();
 		}
+	}
+
+	pub(crate) fn deciding(&self, token: JobToken, deciding: bool) {
+		if let Some(r) = self.records.lock().get_mut(&token) {
+			r.deciding = deciding;
+		}
+	}
+
+	/// How unit `token` is known by pid now, also when it was reported before
+	/// that was decided ([`Self::publish`] copies what it knew then). `None`
+	/// for a unit not (or no longer) recorded.
+	pub(crate) fn pid(&self, token: JobToken) -> Option<UnitPid> {
+		let records = self.records.lock();
+		let r = records.get(&token)?;
+		Some(match r.info.pid {
+			Some(pid) => UnitPid::Program(pid),
+			None if r.deciding && r.exit.is_none() => UnitPid::Deciding,
+			None => UnitPid::Virtual,
+		})
 	}
 
 	pub(crate) fn publish(&self, run: RunId) -> Vec<UnitInfo> {

@@ -201,6 +201,29 @@ function exitText(exit: ShellJobExit): string {
 	}
 }
 
+/**
+ * Longest an adoption waits for a shell to decide a job's pid. A pid an adoption names is a live program of the
+ * job, so a decision still pending then is the launch of that program ending, within a step of the shell.
+ */
+const ADOPTION_DECISION_WAIT_MS = 2_000;
+const ADOPTION_DECISION_POLL_MS = 10;
+
+/**
+ * Longest {@link ShellJobController.terminate} waits, once the jobs settled, for their programs to be gone: past the
+ * shell's TERM grace (1 s), after which the shell sends KILL to what is left.
+ */
+const TERMINATE_EXIT_WAIT_MS = 2_000;
+
+/** Whether process `pid` exists, a zombie not yet reaped included. */
+function exists(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
 export class ShellJobController {
 	readonly #published = new Map<Shell, Map<number, PublishedShellJob>>();
 	readonly #launches = new Map<Shell, ShellJobLaunch>();
@@ -417,7 +440,10 @@ export class ShellJobController {
 				process: {
 					command,
 					cwd: launch.sanitize?.(launch.cwd) ?? launch.cwd,
-					adoptablePid: info.pid,
+					// The program's launch can end after the run reported the job.
+					get adoptablePid() {
+						return shell.jobPid(token)?.pid ?? info.pid;
+					},
 					pids: () =>
 						shell
 							.heldProcesses()
@@ -520,10 +546,20 @@ export class ShellJobController {
 		}
 	}
 
+	/**
+	 * Cancel the shell jobs `filter` selects and return once their programs are gone, for up to
+	 * {@link TERMINATE_EXIT_WAIT_MS}. A job settles once its shell is done with its programs, which can be before they
+	 * are gone: the program a `nohup` runs gets TERM as its job settles, and its exit is collected on another thread.
+	 */
 	async terminate(filter: AsyncJobFilter): Promise<void> {
 		const jobs = this.manager.getRunningJobs(filter).filter(job => job.origin === "shellChild");
+		const pids = jobs.flatMap(job => job.process?.pids() ?? []);
 		for (const job of jobs) this.manager.cancel(job.id, filter);
 		await Promise.all(jobs.map(job => job.promise));
+		const deadline = Date.now() + TERMINATE_EXIT_WAIT_MS;
+		for (let left = pids.filter(exists); left.length > 0 && Date.now() < deadline; left = left.filter(exists)) {
+			await Bun.sleep(ADOPTION_DECISION_POLL_MS);
+		}
 	}
 
 	detach(filter: AsyncJobFilter): void {
@@ -532,12 +568,18 @@ export class ShellJobController {
 		}
 	}
 
-	/** Transfer only after the daemon acknowledged this exact pid. Never signal that unit again. */
-	prepareAdoption(pid: number, filter: AsyncJobFilter): (() => string | undefined) | undefined {
+	/**
+	 * Transfer only after the daemon acknowledged this exact pid. Never signal that unit again.
+	 *
+	 * A job is adoptable by the pid of the lone program it runs. The shell can decide that pid after it reported
+	 * the job (the program's launch still resolving the URLs it is spawned with), so it is read from the owning
+	 * shell now, and a decision still pending is awaited for up to {@link ADOPTION_DECISION_WAIT_MS}.
+	 */
+	async prepareAdoption(pid: number, filter: AsyncJobFilter): Promise<(() => string | undefined) | undefined> {
 		for (const job of this.manager.getRunningJobs()) {
 			if (job.origin !== "shellChild" || !job.process?.pids().includes(pid)) continue;
 			if (job.ownerId !== filter.ownerId) throw new ToolError(`pid ${pid} belongs to another agent's shell job`);
-			if (job.process.adoptablePid !== pid)
+			if (job.process.adoptablePid !== pid && (await this.#decidedPid(job.id)) !== pid)
 				throw new ToolError(`pid ${pid} is part of a compound shell job; start the service with name instead`);
 			return () => {
 				const current = this.manager.getJob(job.id);
@@ -556,6 +598,8 @@ export class ShellJobController {
 			if (held?.job === undefined) continue;
 			if (launch.ownerId !== filter.ownerId) throw new ToolError(`pid ${pid} belongs to another agent's shell job`);
 			const token = held.job;
+			if ((await decidedPid(shell, token)) !== pid)
+				throw new ToolError(`pid ${pid} is part of a compound shell job; start the service with name instead`);
 			return () => {
 				const published = this.#published.get(shell)?.get(token);
 				const job = published && this.manager.getJob(published.id);
@@ -564,6 +608,29 @@ export class ShellJobController {
 			};
 		}
 		return undefined;
+	}
+
+	/**
+	 * {@link decidedPid} of published job `id`; undefined for a row this controller did not publish.
+	 */
+	async #decidedPid(id: string): Promise<number | undefined> {
+		for (const [shell, rows] of this.#published) {
+			for (const row of rows.values()) if (row.id === id) return await decidedPid(shell, row.token);
+		}
+		return undefined;
+	}
+}
+
+/**
+ * The program pid `shell` reports for its job `token` (`Shell.jobPid`), once it is no longer pending or
+ * {@link ADOPTION_DECISION_WAIT_MS} passed. Undefined for a job known by its virtual pid.
+ */
+async function decidedPid(shell: Shell, token: number): Promise<number | undefined> {
+	const deadline = Date.now() + ADOPTION_DECISION_WAIT_MS;
+	for (;;) {
+		const decision = shell.jobPid(token);
+		if (!decision?.pending || Date.now() >= deadline) return decision?.pid;
+		await Bun.sleep(ADOPTION_DECISION_POLL_MS);
 	}
 }
 
