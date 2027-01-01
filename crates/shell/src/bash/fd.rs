@@ -370,10 +370,8 @@ impl DrainHold {
 			if !entry.imaged {
 				return Resume::Leave;
 			}
-			let id = NEXT_HOLD.fetch_add(1, Ordering::Relaxed);
-			entry.hold = id;
-			entry.imaged = false;
-			return Resume::Hold(Some(Self::unlisted(fd, key, id)));
+			drop(draining);
+			return Resume::Hold(Self::of_fd(fd));
 		}
 		let mut handed = HANDED.lock();
 		let Some(i) = handed.iter().position(|&h| h == id) else {
