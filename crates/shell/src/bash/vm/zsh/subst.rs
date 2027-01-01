@@ -197,23 +197,37 @@ fn note(ex: &mut Expander<'_, '_>, a: impl FnOnce() -> Atom) {
 	}
 }
 
-/// Run a side effect once across replays. When the effect itself logged
-/// atoms (a filesystem probe of zsh/mapfile, a substitution in a
-/// subscript), it runs again on the replay, reading them, until it is
-/// done; then `Done` replaces them ([`done`]).
+/// Run a side effect once across replays. Its start is marked
+/// (`Str(None)`, as [`once`] marks its own): a pass that parked inside it
+/// leaves the mark and what it logged (a filesystem probe of zsh/mapfile,
+/// a substitution in a subscript), and the replay runs it again, reading
+/// them; finished, `Done` replaces them all ([`done`]). So a `Wrote` in
+/// front is a `${name::=…}` of the finished effect ([`wrote_again`]), never
+/// one of an effect that parked, which its run reads again.
 fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<()>) -> X<()> {
 	let at = ex.cursor;
 	match replay(ex) {
 		Some(Atom::Done) => return Ok(()),
-		Some(Atom::Wrote { name, new: Some(new), .. }) => {
-			params::assignsparam(ex, &name, &new, 0)?;
+		Some(Atom::Wrote { name, new: Some(new), back, .. }) => {
+			wrote_again(ex, &name, &new, back)?;
 			return effect(ex, f);
 		},
+		Some(Atom::Str(None)) => {},
 		Some(_) => ex.cursor -= 1,
-		None => {},
+		None => note(ex, || Atom::Str(None)),
 	}
 	f(ex)?;
 	done(ex, at, Atom::Done);
+	Ok(())
+}
+
+/// A finished step's `${name::=…}` on a replay: assign `new` again where
+/// this pass put back what it replaced ([`begin_pass`]); a name something
+/// else assigned since keeps that value.
+fn wrote_again(ex: &mut Expander<'_, '_>, name: &[u8], new: &[u8], back: bool) -> X<()> {
+	if back {
+		params::assignsparam(ex, name, new, 0)?;
+	}
 	Ok(())
 }
 
@@ -272,7 +286,7 @@ fn redo(
 		},
 		None => None,
 	};
-	note(ex, || Atom::Wrote { name: BString::from(name), old: Box::new(old), new });
+	note(ex, || Atom::Wrote { name: BString::from(name), old: Box::new(old), new, back: false });
 	Ok(())
 }
 
@@ -292,8 +306,10 @@ fn saved(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Atom>> {
 /// Start a pass of a recorded expansion over the log of earlier passes:
 /// put back what their `${name::=…}` assignments replaced ([`Atom::Wrote`]),
 /// newest first, so this pass sees the state the first one saw; a name
-/// something else assigned since (the substitution that ran) keeps its
-/// value.
+/// something else assigned since (the substitution that ran, a later
+/// `$(( x = 1 ))`) keeps its value. Each record keeps whether this pass
+/// put it back (`back`), so the replay assigns again only those
+/// ([`wrote_again`]), also where the later value equals the one replaced.
 ///
 /// # Errors
 /// A store failure, a read-only parameter.
@@ -301,19 +317,19 @@ pub fn begin_pass(ex: &mut Expander<'_, '_>) -> X<()> {
 	if !ex.record || ex.cursor != 0 || !ex.log.iter().any(|a| matches!(a, Atom::Wrote { .. })) {
 		return Ok(());
 	}
-	let undo: Vec<(BString, Atom, Option<BString>)> = ex
-		.log
-		.iter()
-		.rev()
-		.filter_map(|a| match a {
-			Atom::Wrote { name, old, new } => Some((name.clone(), (**old).clone(), new.clone())),
-			_ => None,
-		})
-		.collect();
-	for (name, old, new) in undo {
-		if let Some(new) = new
-			&& params::getsparam(ex, &name)?.is_none_or(|now| now != new)
-		{
+	for i in (0..ex.log.len()).rev() {
+		let Atom::Wrote { name, old, new, .. } = &ex.log[i] else {
+			continue;
+		};
+		let (name, old, new) = (name.clone(), (**old).clone(), new.clone());
+		let back = match new {
+			Some(new) => params::getsparam(ex, &name)?.is_some_and(|now| now == new),
+			None => true,
+		};
+		if let Atom::Wrote { back: b, .. } = &mut ex.log[i] {
+			*b = back;
+		}
+		if !back {
 			continue;
 		}
 		match old {
@@ -357,8 +373,8 @@ pub(super) fn once(
 	match replay(ex) {
 		Some(Atom::Str(Some(s))) => return Ok(s.to_vec()),
 		Some(Atom::Str(None)) => {},
-		Some(Atom::Wrote { name, new: Some(new), .. }) => {
-			params::assignsparam(ex, &name, &new, 0)?;
+		Some(Atom::Wrote { name, new: Some(new), back, .. }) => {
+			wrote_again(ex, &name, &new, back)?;
 			return once(ex, f);
 		},
 		Some(_) => ex.cursor -= 1,

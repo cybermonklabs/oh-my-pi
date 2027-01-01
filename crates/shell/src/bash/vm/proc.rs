@@ -2714,8 +2714,17 @@ pub enum Atom {
 	/// `List` (an array); `new` the scalar it left (`None`: an array). The
 	/// next pass puts `old` back first while `name` still holds `new`, then
 	/// assigns again as it replays, so it sees the first pass's state at
-	/// every point.
-	Wrote { name: BString, old: Box<Self>, new: Option<BString> },
+	/// every point. `back`: whether the pass under way put `old` back; a
+	/// name something else assigned since keeps that value, and a replay
+	/// that reads the record in front of a finished step's result does not
+	/// assign `new` again.
+	Wrote {
+		name: BString,
+		old:  Box<Self>,
+		new:  Option<BString>,
+		#[serde(default)]
+		back: bool,
+	},
 	/// The binding of `name` at `level` an argument of a declaration
 	/// builtin (`declare`, `typeset`, `local`, `export`, `readonly`) was
 	/// about to change, as it was on the builtin's first run (`old`: its
