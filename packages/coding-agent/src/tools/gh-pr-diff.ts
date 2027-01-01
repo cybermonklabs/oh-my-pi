@@ -434,24 +434,79 @@ export async function fetchPrDiffFresh(
 }
 
 interface GhPrRevision {
+	baseRefName?: string;
 	baseRefOid?: string;
 	headRefOid?: string;
 }
 
+interface GhCompare {
+	merge_base_commit?: { sha?: string };
+}
+
+/**
+ * The live merge base of a pull request's head and its base branch, which its diff is computed from.
+ * GitHub's `baseRefOid` is the base as of the last push to the head, so a push to the base branch
+ * leaves it, though it can move the merge base (a stacked pull request's parent landing, say). The
+ * base branch's tip is no key either: it moves with every push to that branch, and most leave the
+ * diff as it was. The second page of one commit holds no file and no patch. `baseRefOid` stands in
+ * for a base branch that no longer exists, and so no longer moves.
+ */
+async function fetchMergeBase(
+	cwd: string,
+	repo: string,
+	pull: { baseRefName: string; baseRefOid: string; headRefOid: string },
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const ref = parseRepoRef(repo);
+	const branch = pull.baseRefName.split("/").map(encodeURIComponent).join("/");
+	try {
+		const compared = await github.json<GhCompare>(
+			cwd,
+			[
+				"api",
+				...ghApiHostArgs(ref),
+				"--method",
+				"GET",
+				`/repos/${ref.slug}/compare/${branch}...${pull.headRefOid}`,
+				"-F",
+				"per_page=1",
+				"-F",
+				"page=2",
+			],
+			signal,
+			{ repoProvided: true },
+		);
+		const sha = compared.merge_base_commit?.sha;
+		return typeof sha === "string" && sha ? sha : undefined;
+	} catch (err) {
+		if (/\bHTTP 404\b/.test(err instanceof Error ? err.message : String(err))) return pull.baseRefOid;
+		throw err;
+	}
+}
+
+/** Key of the diff GitHub serves now: the pull request's head commit and its live merge base. */
 async function fetchPrRevision(
 	cwd: string,
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-	const args = ["pr", "view", String(number), "--json", "baseRefOid,headRefOid"];
+	const args = ["pr", "view", String(number), "--json", "baseRefName,baseRefOid,headRefOid"];
 	appendRepoFlag(args, repo, String(number));
 	const revision = await github.json<GhPrRevision>(cwd, args, signal, { repoProvided: true });
-	const { baseRefOid, headRefOid } = revision;
-	if (typeof baseRefOid !== "string" || !baseRefOid || typeof headRefOid !== "string" || !headRefOid) {
+	const { baseRefName, baseRefOid, headRefOid } = revision;
+	if (
+		typeof baseRefOid !== "string" ||
+		!baseRefOid ||
+		typeof headRefOid !== "string" ||
+		!headRefOid ||
+		typeof baseRefName !== "string" ||
+		!baseRefName
+	) {
 		return undefined;
 	}
-	return `${baseRefOid}:${headRefOid}`;
+	const mergeBase = await fetchMergeBase(cwd, repo, { baseRefName, baseRefOid, headRefOid }, signal);
+	return mergeBase === undefined ? undefined : `${mergeBase}:${headRefOid}`;
 }
 
 /**
@@ -462,7 +517,6 @@ async function fetchPrRevision(
  */
 export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
-	const doFetch = () => fetchPrDiffFresh(options.cwd, options.repo, options.number, options.signal);
 	const lookup = await getOrFetchView<PrDiffPayload>({
 		repo: options.repo,
 		kind: "pr-diff",
@@ -470,8 +524,9 @@ export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchFresh: doFetch,
-		fetchRevision: () => fetchPrRevision(options.cwd, options.repo, options.number, options.signal),
+		signal: options.signal,
+		fetchFresh: signal => fetchPrDiffFresh(options.cwd, options.repo, options.number, signal),
+		fetchRevision: signal => fetchPrRevision(options.cwd, options.repo, options.number, signal),
 	});
 	return {
 		rendered: lookup.rendered,

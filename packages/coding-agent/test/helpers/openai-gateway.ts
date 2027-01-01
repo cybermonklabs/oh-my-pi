@@ -89,6 +89,8 @@ export function gatewayModel(modelRegistry: ModelRegistry, api?: OpenAIGatewayAp
 
 /** A request body as far as the tests read it, on the gateway's Anthropic or OpenAI APIs. */
 export interface GatewayRequest {
+	/** The model the request names. */
+	model?: string;
 	/** The system prompt of a `/v1/messages` request. */
 	system?: unknown;
 	/** The system prompt a Responses request sends as its instructions. */

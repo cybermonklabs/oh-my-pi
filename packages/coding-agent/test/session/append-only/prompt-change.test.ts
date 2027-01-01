@@ -3,12 +3,35 @@
  * new user turn, and later requests keep it there. Opus and GPT-6.1 are the control rows.
  */
 import { expect } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { heldOpen, answer as messagesAnswer, textOf } from "../../helpers/anthropic-gateway";
 import { responsesTextAnswer } from "../../helpers/openai-gateway";
-import { CHANGED_GUIDE, expectPromptChange, GUIDE, inventory, logical, wireNotices } from "./harness";
+import {
+	APPEND_ONLY_TARGETS,
+	CHANGED_GUIDE,
+	changePersonality,
+	defaultSettings,
+	expectPromptChange,
+	GUIDE,
+	inventory,
+	leadingDeveloperTexts,
+	logical,
+	PRAGMATIC,
+	tail,
+	wireNotices,
+} from "./harness";
+
+const CHANGED_TEXT = "Check the renderer before editing.";
+
+/** A `before_agent_start` hook that adds the guide `current()` gives to the turn's system prompt. */
+function guideHook(current: () => string): ExtensionFactory {
+	return pi => {
+		pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, current()] }));
+	};
+}
 
 for (const kind of ["a", "b", "b2", "c", "d"] as const) {
 	inventory(`extension-prompt (${kind})`, () => {
@@ -131,3 +154,118 @@ for (const name of ["fx2-lapse-release", "fx2-released-notices", "fx2-one-messag
 		},
 	}));
 }
+
+// A hook's prompt change told just before a compaction reaches the model after it: the compaction drops the notice
+// that told it. With `settle`, a later turn comes first and the fold after the compaction settles before the next turn.
+for (const settle of [false, true] as const) {
+	inventory(
+		`extension-prompt after compaction${settle ? ", fold settled" : ""}`,
+		() => {
+			let guide = GUIDE;
+			return {
+				customPrefix: true,
+				options: {
+					extensions: [guideHook(() => guide)],
+					settings: Settings.isolated({
+						...defaultSettings,
+						"compaction.keepRecentTokens": 1,
+						"compaction.methodOrder": ["remote"],
+						"compaction.remoteStreamingV2Enabled": false,
+					}),
+				},
+				async drive({ session }) {
+					await session.prompt("First turn.");
+					guide = CHANGED_GUIDE;
+					await session.prompt("Second turn.");
+					if (settle) await session.prompt("Third turn.");
+					await session.compact();
+					if (settle) await session.runToolRegistryMutation(async () => undefined);
+					await session.prompt("First turn after compaction.");
+					await session.prompt("Second turn after compaction.");
+				},
+				assert(requests) {
+					const all = logical(requests);
+					const [after, later] = all.slice(-2);
+					expect({
+						compacted: requests.some(request => request.compact),
+						toldBefore: textOf(all[1]!.input).includes(CHANGED_TEXT),
+						afterHasChanged: textOf(after!.input).includes(CHANGED_TEXT),
+						laterHasChanged: textOf(later!.input).includes(CHANGED_TEXT),
+					}).toEqual({ compacted: true, toldBefore: true, afterHasChanged: true, laterHasChanged: true });
+				},
+			};
+		},
+		APPEND_ONLY_TARGETS,
+	);
+}
+
+// A hook's prompt change on the first turns after a restart reaches the model.
+inventory(
+	"extension-prompt after a restart",
+	() => {
+		let guide = GUIDE;
+		const extension = guideHook(() => guide);
+		return {
+			customPrefix: true,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("First turn.");
+			},
+			reopen: {
+				options: { extensions: [extension] },
+				async drive({ session }) {
+					guide = CHANGED_GUIDE;
+					await session.prompt("Turn after resuming.");
+					await session.prompt("Second turn after resuming.");
+				},
+			},
+			assert(requests) {
+				const [, second, third] = logical(requests);
+				expect({
+					secondHasChanged: textOf(second!.input).includes(CHANGED_TEXT),
+					thirdHasChanged: textOf(third!.input).includes(CHANGED_TEXT),
+				}).toEqual({ secondHasChanged: true, thirdHasChanged: true });
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// A held settings change reaches the model on a turn whose hook changes its prompt too, and later turns keep it; the
+// requests keep the leading items the first one sent.
+inventory(
+	"extension-prompt with a held prompt change",
+	() => {
+		let guide = GUIDE;
+		return {
+			customPrefix: true,
+			options: { extensions: [guideHook(() => guide)] },
+			async drive(fixture) {
+				await fixture.session.prompt("First turn.");
+				await changePersonality(fixture);
+				guide = CHANGED_GUIDE;
+				await fixture.session.prompt("Second turn.");
+				guide = "<guide>Check the lexer before editing.</guide>";
+				await fixture.session.prompt("Third turn.");
+			},
+			assert(requests) {
+				const [first, second, third] = logical(requests);
+				const lead = JSON.stringify(leadingDeveloperTexts(first!));
+				expect({
+					pragmaticToldIn2: textOf(tail(first!, second!)).includes(PRAGMATIC),
+					pragmaticIn3: textOf(third!.input).includes(PRAGMATIC),
+					changedToldIn2: textOf(tail(first!, second!)).includes(CHANGED_TEXT),
+					lexerToldIn3: textOf(tail(second!, third!)).includes("Check the lexer before editing."),
+					leadKept: [second!, third!].map(request => JSON.stringify(leadingDeveloperTexts(request)) === lead),
+				}).toEqual({
+					pragmaticToldIn2: true,
+					pragmaticIn3: true,
+					changedToldIn2: true,
+					lexerToldIn3: true,
+					leadKept: [true, true],
+				});
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);

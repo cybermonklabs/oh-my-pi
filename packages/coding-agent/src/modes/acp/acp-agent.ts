@@ -71,6 +71,7 @@ import {
 import { createExtensionAgentActions } from "../../extensibility/extensions/agents-handler";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
+import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -160,8 +161,13 @@ import { extensionTheme } from "../../ui/extensions/render-output";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
-/** `/plan` drives the session mode; ACP runs no loop or goal controller. */
-const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = { plan: true, loop: false, goal: false };
+/** `/plan` drives the session mode; ACP runs no loop, goal controller or live call. */
+const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = {
+	plan: true,
+	loop: false,
+	goal: false,
+	live: false,
+};
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";
 const REFINE_OPTION = "Refine plan";
@@ -3696,7 +3702,13 @@ export class AcpAgent implements Agent {
 			{
 				sendMessage: (message, options) => {
 					const held = extensionRunner.sends.holding;
-					const task = extensionRunner.sends.dispatch(() => record.session.sendCustomMessage(message, options));
+					const task = dispatchSessionMessage(
+						record.session,
+						extensionRunner.sends,
+						message,
+						options,
+						sessionOptions => record.session.sendCustomMessage(message, sessionOptions),
+					);
 					task.catch((error: unknown) => {
 						logger.warn("ACP extension sendMessage failed", { error });
 					});

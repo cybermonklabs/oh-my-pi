@@ -22,6 +22,11 @@ import { resolveReadTarget } from "./utils";
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
 	/**
+	 * The history's current compaction epoch keeps a prefix that the model already sent, on any model:
+	 * blanking a tool result would change input that prefix carried, so no result is pruned.
+	 */
+	retainsPrefix?: boolean;
+	/**
 	 * Prompt-cache lookback of the model the next request goes to, in block
 	 * positions (catalog `prompt-cache-lookback`; Anthropic: 20). When set,
 	 * warm-cache pruning also leaves a result whose rewrite would put the next
@@ -443,13 +448,15 @@ function collectUselessResults(
  * the read→edit→read loop) or when the context has been idle long enough that
  * the provider cache is cold anyway (then all still-sent candidates flush).
  * Never mutates entries before `keepBoundaryId` (summarized away — not sent),
- * and never walks them unless a sent result's call lives there.
+ * and never walks them unless a sent result's call lives there. Prunes nothing
+ * while `retainsPrefix` holds: an already-sent prefix carries each result as it went out.
  */
 function selectSupersededCandidates(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
 ): SupersedeCandidate[] {
+	if (config.retainsPrefix) return [];
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
 	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const candidates = config.supersedeKey
@@ -570,6 +577,8 @@ export function pruneToolOutputs(
 	tokenizer: Tokenizer,
 	config: PruneConfig = DEFAULT_PRUNE_CONFIG,
 ): PruneResult {
+	if (config.retainsPrefix) return NOTHING_PRUNED;
+
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 

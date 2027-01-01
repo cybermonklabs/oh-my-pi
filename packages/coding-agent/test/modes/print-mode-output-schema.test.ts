@@ -111,7 +111,7 @@ describe("print mode with an output schema", () => {
 			settings: Settings.isolated({
 				"retry.enabled": false,
 				"compaction.enabled": false,
-				...(options.printWake === undefined ? {} : { "async.printWake": options.printWake }),
+				"async.printWake": options.printWake ?? true,
 				...(options.maxCost === undefined ? {} : { "session.maxCost": options.maxCost }),
 			}),
 			model: mock.model,

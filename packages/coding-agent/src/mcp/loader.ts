@@ -3,9 +3,12 @@
  *
  * Integrates MCP tool discovery with the custom tools system.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import type { LoadedCustomTool } from "../extensibility/custom-tools/types";
+import { AgentStorage } from "../session/agent-storage";
 import type { AuthStorage } from "../session/auth-storage";
 import { type MCPDiscoverOptions, type MCPLoadResult, MCPManager } from "./manager";
+import { MCPToolCache } from "./tool-cache";
 
 /** Result from loading MCP tools */
 export interface MCPToolsLoadResult {
@@ -29,6 +32,17 @@ export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
 	authStorage?: AuthStorage;
 }
 
+/** The cache in the storage of `settings`, or in the user's own storage without settings; none when there is no storage. */
+async function openToolCache(settings: MCPDiscoverOptions["settings"]): Promise<MCPToolCache | undefined> {
+	try {
+		const storage = settings ? settings.getStorage() : await AgentStorage.open();
+		return storage ? new MCPToolCache(storage) : undefined;
+	} catch (error) {
+		logger.warn("MCP tool cache unavailable", { error: String(error) });
+		return undefined;
+	}
+}
+
 /**
  * Discover and load MCP tools from .mcp.json files.
  *
@@ -37,7 +51,8 @@ export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
  * @returns MCP tools in LoadedCustomTool format for integration
  */
 export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoadOptions): Promise<MCPToolsLoadResult> {
-	const manager = new MCPManager(cwd, undefined, options?.idleStopMs);
+	const toolCache = await openToolCache(options?.settings);
+	const manager = new MCPManager(cwd, undefined, options?.idleStopMs, undefined, toolCache);
 	if (options?.authStorage) {
 		manager.setAuthStorage(options.authStorage);
 	}

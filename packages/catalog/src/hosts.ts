@@ -279,6 +279,28 @@ export function isBedrockOpenAIUrl(baseUrl: string | undefined): boolean {
 }
 
 /**
+ * A configured bedrock-mantle address on a host AWS does not own (a gateway),
+ * or `undefined`. A gateway lists and serves its models at its own address
+ * with its own key. AWS's addresses (region, FIPS and PrivateLink names, the
+ * catalog's `{region}` template) and an address no URL parser reads keep
+ * Mantle's region endpoint per wire.
+ */
+export function bedrockMantleGatewayBaseUrl(baseUrl: string | undefined): string | undefined {
+	const value = baseUrl?.trim();
+	if (!value) return undefined;
+	let hostname: string;
+	try {
+		hostname = new URL(value).hostname.toLowerCase().replace(/\.$/, "");
+	} catch {
+		return undefined;
+	}
+	const awsOwned = ["api.aws", "amazonaws.com", "amazonaws.com.cn"].some(
+		domain => hostname === domain || hostname.endsWith(`.${domain}`),
+	);
+	return awsOwned ? undefined : value;
+}
+
+/**
  * True when `baseUrl` resolves to a loopback, RFC1918 or `.local` host — local/LAN servers
  * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
  * unparseable URLs do not count.

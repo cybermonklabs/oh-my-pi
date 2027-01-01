@@ -17,7 +17,7 @@ import { reconnectMcpManagerServer } from "@oh-my-pi/pi-coding-agent/mcp/oauth-r
 import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPHttpServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { FakeHost, type FakeTunnel, type Message, paramsOf, settled, unauthorized } from "./link-fake-host";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
@@ -161,6 +161,32 @@ describe("MCPManager on a scripted host", () => {
 		expect(startup.connected).toEqual([]);
 		expect(startup.failed.map(entry => entry.name)).toEqual([SERVER]);
 		expect(manager.getTools()).toHaveLength(1);
+	});
+
+	it.each<[string, () => void, () => void]>([
+		[
+			"its catalogs cannot be loaded",
+			() => (answers["tools/list"] = () => ({ error: { code: -32603, message: "catalog unavailable" } })),
+			() => (answers["tools/list"] = () => ({ result: TOOLS })),
+		],
+		[
+			"its link finds no host",
+			() => (host.attachFailure = new Error("host unreachable")),
+			() => (host.attachFailure = undefined),
+		],
+	])("tries a remote server again on its own when, after the host is replaced, %s", async (_label, fail, recover) => {
+		manager = new MCPManager(workDir, undefined, undefined, host, undefined, { retryBaseMs: 5, retryMaxMs: 5 });
+		const first = await connect();
+		fail();
+		const failed = nextStatus("failed");
+		first.drop();
+		await failed;
+		const back = nextStatus("connected");
+
+		recover();
+
+		await withTimeout(back, 2_000, "the server was not tried again");
+		expect(manager.getConnectionStatus(SERVER)).toBe("connected");
 	});
 
 	/** A manager whose config discovery finds `config` as the only server. */

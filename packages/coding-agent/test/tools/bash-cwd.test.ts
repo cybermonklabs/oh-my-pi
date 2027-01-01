@@ -37,16 +37,18 @@ describe.skipIf(process.platform === "win32")("bash tool cwd argument", () => {
 		for (const dir of made.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	it("advertises cwd in every schema variant", async () => {
+	it("advertises cwd and async in every schema variant", async () => {
 		const workspace = await tempDir("bash-cwd-schema-");
 		const variants = [
 			new BashTool(sessionFor(workspace)),
 			new BashTool(sessionFor(workspace, {}, { "launch.enabled": false })),
+			new BashTool(sessionFor(workspace, { hasUI: true }, { "launch.enabled": false })),
 			new BashTool(sessionFor(workspace, {}, { "tools.maxTimeout": 60 })),
 		];
 		for (const tool of variants) {
 			const schema = tool.parameters.toJsonSchema() as { properties: Record<string, { type?: string }> };
 			expect(schema.properties.cwd?.type).toBe("string");
+			expect(schema.properties.async?.type).toBe("boolean");
 		}
 	});
 

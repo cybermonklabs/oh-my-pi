@@ -3,6 +3,7 @@ import {
 	AgentBusyError,
 	type AgentContinueOptions,
 	type AgentMessage,
+	agentPauseGate,
 	type AgentRouteStop,
 	isExcludedFromContext,
 	isSyntheticToolResultMessage,
@@ -77,6 +78,7 @@ import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-func
 import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
+import rateLimitContinueTemplate from "../prompts/system/rate-limit-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import { AUTO_THINKING } from "../thinking/levels";
@@ -152,6 +154,7 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
+import { settleRequestCapture } from "./provider-request-capture";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import {
 	type CappedRoute,
@@ -456,6 +459,12 @@ function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean 
 const FALLBACK_RETURN_CACHE_MARGIN_MS = 5 * 60 * 1000;
 
 /**
+ * The end of the reason the router gives when the hold of `retry.fallbackReturn: compaction` passes over the
+ * requested model. The move the router then records is the hold's own, not a cause of it.
+ */
+const FALLBACK_HOLD_WAIT_REASON = " waits for the next compaction (retry.fallbackReturn: compaction)";
+
+/**
  * The `scheduleAgentContinue` sources of a run that continues a failed or broken call: a retry, `/retry`, a stall,
  * an empty, unexpected or length stop, a malformed function call, and a context overflow resent after a shake, a
  * compaction or a context promotion. Such a run is routed as without the hold of `retry.fallbackReturn`, so the
@@ -720,7 +729,22 @@ type RetryPolicyOptions = {
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
 	preserveFailedTurn?: boolean;
+	/**
+	 * A rate limit cut the reply after its text rendered ({@link TurnRecovery.isCommittedTextRateLimit}): the turn
+	 * stays, and once the wait is over, or on the next model, the answer goes on from where it stopped.
+	 */
+	continueCommittedText?: boolean;
 };
+
+/** Whether `message` holds visible text and nothing a continuation could repeat: no tool call, image or server tool. */
+function isTextOnlyTurn(message: AssistantMessage): boolean {
+	let hasText = false;
+	for (const block of message.content) {
+		if (block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool") return false;
+		if (block.type === "text" && hasNonWhitespace(block.text)) hasText = true;
+	}
+	return hasText;
+}
 
 type UsageLimitOutcome = {
 	switchedCredential: boolean;
@@ -1506,12 +1530,7 @@ export class TurnRecovery {
 		}
 		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		if (this.#host.textOutput() === "buffered") return false;
-		let hasText = false;
-		for (const block of message.content) {
-			if (block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool") return false;
-			if (block.type === "text" && hasNonWhitespace(block.text)) hasText = true;
-		}
-		if (!hasText) return false;
+		if (!isTextOnlyTurn(message)) return false;
 
 		this.#streamStallContinueCount++;
 		if (this.#streamStallContinueCount > STREAM_STALL_CONTINUE_MAX_RETRIES) {
@@ -1541,6 +1560,20 @@ export class TurnRecovery {
 			generation: this.#host.promptGeneration(),
 		});
 		return true;
+	}
+
+	/**
+	 * A rate limit that ended a turn after its text rendered: a text-only turn, or one whose tool calls all have
+	 * results, a real one for a call that ran and an `executed: false` one for a call that did not. Its text is shown
+	 * and its calls may have run, so {@link isRetryableError} refuses to send it again; {@link handleRetryableError}
+	 * with `continueCommittedText` keeps it and goes on from there.
+	 */
+	isCommittedTextRateLimit(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error" || message.errorStatus !== 429) return false;
+		if (AIError.is(this.#classifyRetryMessage(message), AIError.Flag.UsageLimit)) return false;
+		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (this.#host.textOutput() === "buffered") return false;
+		return isTextOnlyTurn(message) || this.#toolCallsResolved(message);
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
@@ -1877,6 +1910,8 @@ export class TurnRecovery {
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		if (!isEmptyErrorTurn(message)) return;
+		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
+		await settleRequestCapture(message);
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		this.#host.appendSessionMessage(message);
 	}
@@ -2460,6 +2495,8 @@ export class TurnRecovery {
 			: yieldAskController.signal;
 
 		try {
+			await agentPauseGate.waitOutUserPause(askSignal);
+			if (isSuperseded()) return "superseded";
 			const judgeBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_JUDGE_TIMEOUT_MS);
 			const judgeController = new AbortController();
 			const judgeTimeout = setTimeout(() => judgeController.abort(), judgeBudgetMs);
@@ -2483,6 +2520,8 @@ export class TurnRecovery {
 			if (isSuperseded()) return "superseded";
 			if (!verdict?.shouldExtract) return "pass";
 
+			await agentPauseGate.waitOutUserPause(askSignal);
+			if (isSuperseded()) return "superseded";
 			const extractBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_EXTRACT_TIMEOUT_MS);
 			const extractController = new AbortController();
 			const extractTimeout = setTimeout(() => extractController.abort(), extractBudgetMs);
@@ -2673,43 +2712,76 @@ export class TurnRecovery {
 
 	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
 		const branch = this.#host.sessionManager.getBranchView();
-		const branchIndex = branch.findLastIndex(
+		const replyIndex = branch.findLastIndex(
 			entry =>
 				entry.type === "message" &&
 				entry.message.role === "assistant" &&
 				this.#isSameAssistantMessage(entry.message, assistantMessage),
 		);
-		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
-		// A branch entry's parent is the entry before it on the branch.
-		const parentEntry =
-			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
-		const prunePrompt = parentEntry?.type === "custom_message";
-
-		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
-		const messages = this.#host.agent.state.messages;
-		const promptIndex = lastContextIndex(messages);
-		if (prunePrompt && messages[promptIndex]?.role === "custom") {
-			this.#host.agent.replaceMessages(messages.toSpliced(promptIndex, 1));
+		// The custom prompt the reply answered is the row before it on the branch, past the rows kept out of context
+		// stored between them (a fleet row is saved where it showed, mid-run).
+		let promptIndex = replyIndex - 1;
+		while (promptIndex >= 0) {
+			const row = branch[promptIndex]!;
+			if (row.type !== "custom_message" || row.excludeFromContext !== true) break;
+			promptIndex--;
 		}
+		const promptRow = promptIndex >= 0 ? branch[promptIndex] : undefined;
+		const prompt = promptRow?.type === "custom_message" ? promptRow : undefined;
 
-		if (!branchEntry) return;
-		this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
+		this.#takeAcceptedEmptyStopOutOfContext(assistantMessage, prompt);
+
+		if (replyIndex < 0) return;
+		this.#cutBranchOut(branch, prompt ? promptIndex : replyIndex, replyIndex);
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 
 	/**
-	 * Move the persisted leaf to the parent of `branch[cutIndex]`, dropping that entry and the rest of the
-	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
-	 * not to the discarded turn, and active context keeps them too.
+	 * Takes the accepted empty reply out of the agent's messages wherever it sits, and the custom prompt it answered
+	 * when the stored branch takes that prompt off too: the last context message before the reply, when it is that
+	 * stored prompt (same type and time). A message that landed after the reply, such as an advisor card, stays.
 	 */
-	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
-		const parentId = branch[cutIndex]!.parentId;
-		const kept = branch
-			.slice(cutIndex + 1)
-			.filter(
-				(entry): entry is CustomMessageEntry =>
-					entry.type === "custom_message" && entry.excludeFromContext === true,
-			);
+	#takeAcceptedEmptyStopOutOfContext(
+		assistantMessage: AssistantMessage,
+		prompt: CustomMessageEntry | undefined,
+	): void {
+		const messages = this.#host.agent.state.messages;
+		const conversation = expandLeftOutTurns(messages);
+		const at = this.#assistantIndex(conversation, assistantMessage);
+		if (at < 0) {
+			logger.debug("agent active context assistant removal missed", {
+				reason: "accepted-terminal-empty-stop",
+				candidateTimestamp: assistantMessage.timestamp,
+			});
+			return;
+		}
+		let promptAt: number | undefined;
+		if (prompt) {
+			let candidate = at - 1;
+			while (candidate >= 0 && isExcludedFromContext(conversation[candidate]!)) candidate--;
+			const message = conversation[candidate];
+			if (
+				message?.role === "custom" &&
+				message.customType === prompt.customType &&
+				message.timestamp === Date.parse(prompt.timestamp)
+			) {
+				promptAt = indexBeforeExpansion(messages, candidate);
+			}
+		}
+		// Taking the reply out keeps every message before it at its index, the prompt too.
+		const remaining = withoutFailedTurn(messages, conversation[at] as AssistantMessage);
+		this.#host.agent.replaceMessages(promptAt === undefined ? remaining : remaining.toSpliced(promptAt, 1));
+	}
+
+	/**
+	 * Move the persisted leaf to the parent of `branch[first]`, taking the entries at `first` and `last` off the
+	 * branch, then copy every other row stored after `branch[first]` back onto it, in order. Those rows belong to the
+	 * transcript, not to the discarded turn, and active context keeps them too: the rows kept out of context, and a
+	 * newer turn's input stored while the run's end waited.
+	 */
+	#cutBranchOut(branch: readonly SessionEntry[], first: number, last: number): void {
+		const parentId = branch[first]!.parentId;
+		const kept = branch.filter((_, index) => index > first && index !== last);
 		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
@@ -2717,17 +2789,7 @@ export class TurnRecovery {
 				this.#host.sessionManager.branch(parentId);
 			}
 		});
-		for (const entry of kept) {
-			this.#host.sessionManager.appendCustomMessageEntry(
-				entry.customType,
-				entry.content,
-				entry.display,
-				entry.details,
-				entry.attribution,
-				new Date(entry.timestamp).getTime(),
-				true,
-			);
-		}
+		if (kept.length > 0) this.#host.sessionManager.appendEntryCopies(kept);
 	}
 
 	/**
@@ -3050,24 +3112,27 @@ export class TurnRecovery {
 		// race, so unmarked MCP/todo blocks can continue once every emitted
 		// call has a matching result. A reasonless abort ends the turn and
 		// the agent loop pairs leftover calls with `executed: false`.
-		const resolvedToolCallIds: string[] = [];
+		if (!this.#toolCallsResolved(message)) return undefined;
+		return reasonlessAbort ? "reasonless-abort" : "stream-stall";
+	}
+
+	/** Whether `message` emitted tool calls and every one of them has a result after it in the live context. */
+	#toolCallsResolved(message: AssistantMessage): boolean {
+		const unresolvedToolCallIds = new Set<string>();
 		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
-			resolvedToolCallIds.push(block.id);
+			if (block.type === "toolCall") unresolvedToolCallIds.add(block.id);
 		}
-		if (resolvedToolCallIds.length === 0) return undefined;
+		if (unresolvedToolCallIds.size === 0) return false;
 
 		const messages = expandLeftOutTurns(this.#host.agent.state.messages);
 		const assistantIndex = this.#assistantIndex(messages, message);
-		if (assistantIndex < 0) return undefined;
+		if (assistantIndex < 0) return false;
 
-		const unresolvedToolCallIds = new Set(resolvedToolCallIds);
 		for (let i = assistantIndex + 1; i < messages.length; i++) {
 			const candidate = messages[i];
 			if (candidate.role === "toolResult") unresolvedToolCallIds.delete(candidate.toolCallId);
 		}
-		if (unresolvedToolCallIds.size > 0) return undefined;
-		return reasonlessAbort ? "reasonless-abort" : "stream-stall";
+		return unresolvedToolCallIds.size === 0;
 	}
 
 	/**
@@ -3346,13 +3411,7 @@ export class TurnRecovery {
 				add({ model: standard, spelling: formatModelStringWithRouting(standard), role: FIREWORKS_FAST_ROLE });
 			}
 		}
-		if (
-			!cfgRetryModelFallback.get(settings) ||
-			this.#host.modelFallbackDisabled?.() ||
-			Object.keys(this.#getRetryFallbackChains()).length === 0
-		) {
-			return candidates;
-		}
+		if (!this.#walksFallbackChains()) return candidates;
 		const usable = (model: Model | undefined): model is Model =>
 			model !== undefined && !disabled.has(model.provider) && registry.hasConfiguredAuth(model);
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
@@ -3376,6 +3435,48 @@ export class TurnRecovery {
 			}
 		}
 		return candidates;
+	}
+
+	/** The last {@link routeReaders} list, and the inputs of the walk that built it. */
+	#keptRouteReaders: { key: string; catalog: readonly Model[]; models: readonly Model[] } | undefined;
+
+	/**
+	 * The models of {@link routeCandidates} for `requested`, kept between calls: compaction asks on every read of its
+	 * settings. The list is built again when an input of the walk changes: the requested model or its thinking level,
+	 * the settings (fallback chains, `retry.modelFallback`, offline mode, disabled providers), the catalog, the stored
+	 * logins, a spent quota, the pinned role, a disabled fallback, or the role the session's model was chosen as. The
+	 * session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) is asked only when the list is built.
+	 */
+	routeReaders(requested: Model): readonly Model[] {
+		// With no chain to walk and no Fireworks Standard model to add, the requested model is the only route.
+		const fireworksFast = requested.provider === "fireworks" && isFireworksFastModelId(requested.id);
+		if (!fireworksFast && !this.#walksFallbackChains()) return [requested];
+		const { settings, modelRegistry: registry } = this.#host;
+		const catalog = registry.getAll("all");
+		const key = JSON.stringify([
+			formatModelStringWithRouting(requested),
+			this.#host.requestedThinkingLevel() ?? null,
+			settings.revision,
+			registry.authStorage.credentials.generation,
+			this.#spentQuotaProvider !== undefined,
+			this.#pinnedRole ?? null,
+			this.#host.modelFallbackDisabled?.() === true,
+			this.#ownRole() ?? null,
+		]);
+		const kept = this.#keptRouteReaders;
+		if (kept?.key === key && kept.catalog === catalog) return kept.models;
+		const models = this.routeCandidates(requested).map(candidate => candidate.model);
+		this.#keptRouteReaders = { key, catalog, models };
+		return models;
+	}
+
+	/** Whether {@link routeCandidates} walks the fallback chains: `retry.modelFallback` on, fallback not disabled, a chain set. */
+	#walksFallbackChains(): boolean {
+		return (
+			cfgRetryModelFallback.get(this.#host.settings) &&
+			!this.#host.modelFallbackDisabled?.() &&
+			Object.keys(this.#getRetryFallbackChains()).length > 0
+		);
 	}
 
 	/** Whether the session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) lets a request go to `model`. */
@@ -3417,8 +3518,13 @@ export class TurnRecovery {
 	 * ({@link holdsFallback}); with none recorded there, another session's cooldown of `requested` moved this one,
 	 * and that holds too, unless the router's newest move to a fallback there names another trigger than a failed or
 	 * cooling request (the usage check before a turn, a missing credential, the effort cap) or `requested` refused the
-	 * content: those hold nothing. The router's own records of its moves and returns ({@link isRouterModelChange}) are
-	 * no choice: they end nothing and are read past. A compaction `requested` cannot read (an OpenAI native one) would
+	 * content: those hold nothing. With no cooldown and no move of the router recorded there, nothing moved the
+	 * session: the other model's replies came from where it was before it chose `requested` (a prewalk's planner in a
+	 * session `/new` opened, which records no model), and hold nothing, also after a failed request of `requested` that
+	 * left it where it was (a thinking loop, a rate limit kept on its model). The move the router records when the hold
+	 * passes over `requested` ({@link FALLBACK_HOLD_WAIT_REASON}) is the hold's own, and counts as no move. The
+	 * router's own records of its moves and returns ({@link isRouterModelChange}) are no choice: they end nothing and
+	 * are read past. A compaction `requested` cannot read (an OpenAI native one) would
 	 * hand it the messages before it, so it ends nothing, and the read goes on past it (the whole branch, not the
 	 * cut: such a compaction is the serving model's cut) with no early return after it: the next automatic compaction
 	 * writes none while `requested` reads the session's routes. An automatic switch (a prewalk or a context promotion)
@@ -3485,6 +3591,12 @@ export class TurnRecovery {
 						entry.resolvedModelIsFallback === true &&
 						(moveAt === undefined || (moveAt.index === index + 1 && moveAt.model === entry.model))
 					) {
+						// The hold's own move, with the entries the effort cap added to it, is no cause of a hold.
+						if (entry.fallback?.reason?.endsWith(FALLBACK_HOLD_WAIT_REASON)) {
+							moveTrigger = undefined;
+							moveAt = undefined;
+							continue;
+						}
 						moveTrigger = entry.fallback?.trigger ?? null;
 						moveAt = { index, model: entry.model };
 					}
@@ -3556,6 +3668,8 @@ export class TurnRecovery {
 			if (failed && AIError.isCyberPolicyRefusal(failed)) return undefined;
 			// Another session's cooldown moved this one: only a move after a failed or cooling request holds.
 			if (moveTrigger && moveTrigger !== "request-error") return undefined;
+			// Nothing moved this session: the replies are those of the model it was on before it chose `requested`.
+			if (moveTrigger === undefined) return undefined;
 		}
 		const maxTokens = cfgRetryFallbackReturnMaxTokens.get(settings);
 		if (pending === "unknown" || maxTokens <= 0 || answer === undefined || unreadable || rewritten) return staying;
@@ -3725,7 +3839,7 @@ export class TurnRecovery {
 							const admitted = admitsUsage ? await admitsUsage(candidate, signal) : true;
 							if (admitted !== true || !staying.has(candidate)) return admitted;
 							return {
-								reserve: `${formatModelStringWithRouting(candidate.model)} waits for the next compaction (retry.fallbackReturn: compaction)`,
+								reserve: `${formatModelStringWithRouting(candidate.model)}${FALLBACK_HOLD_WAIT_REASON}`,
 							};
 						}
 					: undefined,
@@ -4653,11 +4767,11 @@ export class TurnRecovery {
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
-		const retryBudgetExhausted =
-			transportRetriesExhausted ||
+		const sessionRetriesExhausted =
 			this.#retryAttempt > maxRetries ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES ||
 			this.#keyCommandFailureStreak > KEY_COMMAND_MAX_RETRIES;
+		const retryBudgetExhausted = transportRetriesExhausted || sessionRetriesExhausted;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
@@ -4666,6 +4780,7 @@ export class TurnRecovery {
 			this.#sessionLeftProvider(requestProvider, message, model);
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
+			options?.continueCommittedText === true ||
 			(!schemaEnforcementFailure &&
 				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
@@ -4694,6 +4809,13 @@ export class TurnRecovery {
 					})
 				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		// `x-should-retry: false` on a rate limit rules out a replay before its wait, not after it: with no other route
+		// to serve, the turn waits on its model, the stated time or the limit's usual window, within the session's budget.
+		const waitsOutRateLimit =
+			transportRetriesExhausted &&
+			!sessionRetriesExhausted &&
+			message.errorStatus === 429 &&
+			!AIError.is(id, AIError.Flag.UsageLimit);
 		// Spread held wire retries across the whole backoff window.
 		const connectionHold = this.#holdsChainForConnectionRetry(message, id, retryBudgetExhausted);
 		let delayMs = staleOpenAIResponsesReplayError
@@ -5070,7 +5192,7 @@ export class TurnRecovery {
 			// hard-error or Fast-degrade consult the classifier would not retry, a
 			// wait past the fail-fast cap.
 			const sameModelRetryAvailable =
-				!retryBudgetExhausted &&
+				(!retryBudgetExhausted || waitsOutRateLimit) &&
 				!classifierRefusal &&
 				!accountPolicyDenial &&
 				!((options?.fireworksFastFallback || options?.hardErrorFallback) && !this.isRetryableError(message)) &&
@@ -5119,7 +5241,7 @@ export class TurnRecovery {
 					// Under `retry.rateLimitWalksChain` a rate limit counts as no attempt:
 					// the retry re-hits the same cap, while a chain entry may sit under a
 					// different one.
-					sameModelRetry: sameModelRetryAvailable && !sourceRateLimited,
+					sameModelRetry: sameModelRetryAvailable && !sourceRateLimited && !waitsOutRateLimit,
 					retriesFailedRoute: sameModelRetryAvailable,
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
@@ -5163,7 +5285,7 @@ export class TurnRecovery {
 			this.#retryAttempt = 1;
 			delayMs = 0;
 		} else if (retryBudgetExhausted) {
-			if (!switchedModel && !switchedCredential) {
+			if (!switchedModel && !switchedCredential && !waitsOutRateLimit) {
 				const attempt = this.#retryAttempt - 1;
 				await this.#closeRetrySaga(
 					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
@@ -5321,9 +5443,16 @@ export class TurnRecovery {
 		// tail after the backoff (covering rebuilds during the sleep too) and
 		// strip a still-failed assistant tail by position. Never when preserving
 		// the failed turn — the kept turn ends in synthetic tool results that
-		// continue() accepts — and never once a newer prompt owns the session.
-		if (!preserveFailedTurn && this.#host.promptGeneration() === generation) {
-			this.#stripFailedAssistantTail();
+		// continue() accepts, or in the reminder below — and never once a newer
+		// prompt owns the session.
+		if (this.#host.promptGeneration() === generation) {
+			if (!preserveFailedTurn) {
+				this.#stripFailedAssistantTail();
+			} else if (options?.continueCommittedText && isTextOnlyTurn(message)) {
+				this.#continueFrom(
+					prompt.render(rateLimitContinueTemplate, { retryCount: this.#retryAttempt, maxRetries }),
+				);
+			}
 		}
 
 		const continuation = ++this.#retryContinuation;

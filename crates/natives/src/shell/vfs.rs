@@ -47,7 +47,10 @@ use omp_vfs::{
 	ResolveMode, StatFs, SymlinkKind,
 };
 
-use super::{change_privacy::FileChangePrivacy, changes::FileChangeSink};
+use super::{
+	change_privacy::{FileChangePrivacy, RunPrivacy},
+	changes::FileChangeSink,
+};
 
 /// Largest payload moved by one `read`/`write` round trip. Larger requests
 /// are served short, which every `Read`/`Write` caller already handles, and
@@ -480,6 +483,16 @@ pub struct ShellFilesystem {
 impl ShellFilesystem {
 	/// Filesystem facade backed by this provider.
 	pub fn into_fs(self) -> Fs {
+		let (fs, privacy) = self.into_run_fs();
+		if let Some(privacy) = privacy {
+			privacy.resolve_now();
+		}
+		fs
+	}
+
+	/// [`Self::into_fs`] for a run, which awaits the privacy boundaries
+	/// ([`RunPrivacy::resolved`]) before its command begins.
+	pub(super) fn into_run_fs(self) -> (Fs, Option<RunPrivacy>) {
 		let fs = Fs::new(Arc::new(JsFileSystem {
 			bridge:             Arc::new(Bridge { handler: self.handler }),
 			native_local_paths: self.native_local_paths.unwrap_or(false),
@@ -487,13 +500,11 @@ impl ShellFilesystem {
 			cleanup:            false,
 		}));
 		if self.on_file_change.is_none() && self.on_access.is_none() {
-			return fs;
+			return (fs, None);
 		}
-		fs.with_change_sink(Arc::new(FileChangeSink::new(
-			self.on_file_change,
-			self.on_access,
-			self.change_privacy,
-		)))
+		let privacy = RunPrivacy::from(self.change_privacy.unwrap_or_default());
+		let sink = FileChangeSink::new(self.on_file_change, self.on_access, privacy.clone());
+		(fs.with_change_sink(Arc::new(sink)), Some(privacy))
 	}
 
 	/// Blocking facade for synchronous search workers: `filesystem`'s

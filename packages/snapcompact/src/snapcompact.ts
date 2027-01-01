@@ -495,11 +495,21 @@ export const HQ_EDGE_FRAMES = 3;
  *  undercounting a high-res archive at the raised {@link MAX_FRAMES_DEFAULT}. */
 export const FRAME_TOKEN_ESTIMATE = 5024;
 
-/** Conservative upper bound for one persisted frame's base64 payload. The
- *  measured high-res Anthropic `8x13`/`11on16` PNG frames sit around 159 KB;
- *  170 KB leaves margin for denser glyph pages without permitting multi-MB
- *  standing request bodies at large context windows. */
-export const FRAME_DATA_BYTES_ESTIMATE = 170_000;
+/** Conservative upper bound for one persisted frame's base64 payload at
+ *  {@link FRAME_DATA_BYTES_EDGE}, about 10% over the heaviest page measured.
+ *  Pages are drawn with a TrueType face whose glyph edges are grey, not with a
+ *  1-bit pixel font, so they weigh up to about 1.9 times what pixel-font pages
+ *  did (157 KB). Measured on 1932px `11on16-bw` pages, the high-res Anthropic
+ *  shape, of dense code, prose, JSON and coding-session transcript text: the
+ *  heaviest page was 295,484 bytes with the bundled DejaVu Sans Mono subset and
+ *  290,492 with Liberation Mono. `8on16-bw` pages of the densest text weigh as
+ *  much, and at 1568px every area-priced variant stayed under its scaled charge. */
+export const FRAME_DATA_BYTES_ESTIMATE = 325_000;
+
+/** {@link FRAME_DATA_BYTES_ESTIMATE} for `8on22-bw`, whose extra leading leaves
+ *  more pixel rows blank: about 10% over its heaviest page measured, 202,624
+ *  bytes of coding-session transcript text at 1932px (140,572 at 1568px). */
+const FRAME_DATA_BYTES_ESTIMATE_8ON22 = 225_000;
 
 /** Frame edge {@link FRAME_DATA_BYTES_ESTIMATE} was measured at. */
 const FRAME_DATA_BYTES_EDGE = 1932;
@@ -508,8 +518,14 @@ const FRAME_DATA_BYTES_EDGE = 1932;
  *  an unmeasured backend can accept the HTTP body and still fail mid-stream
  *  with opaque 5xx errors. Keep this independent from visual-token budgeting:
  *  a 1M-token model can afford 70 images on paper, but not the resulting
- *  ~11 MB JSON payload on every turn. */
-export const DEFAULT_FRAME_DATA_BYTES_BUDGET = 3_000_000;
+ *  JSON payload on every turn (11.6 MB of pixel-font pages in #3792). The cap holds 17 frames at
+ *  {@link FRAME_DATA_BYTES_ESTIMATE}, as 3 MB held 17 at the 170 KB estimate
+ *  of pixel-font pages: the frame count and its token price stay, only each
+ *  frame got heavier. One gateway was measured at this size: Claude Opus 5.6
+ *  read 17 of the heaviest pages (5.03 MB) whole, also with 4 more images
+ *  (10.8 MB), and Fable 5.2 read 20 pages of source code (5.23 MB) whole.
+ *  Every other address without its own rule gets this cap unmeasured. */
+export const DEFAULT_FRAME_DATA_BYTES_BUDGET = 5_700_000;
 
 /** Base64 image bytes the archive frames riding every request to `model` may
  *  carry: half the deployment's inline-image byte budget, else
@@ -521,17 +537,21 @@ export function frameDataBytesBudget(model: Model | undefined): number {
 	return inlineBudget === undefined ? DEFAULT_FRAME_DATA_BYTES_BUDGET : Math.floor(inlineBudget / 2);
 }
 
-/** Default edge variants whose frames shrink with pixel area. Inkier variants
- *  keep the full {@link FRAME_DATA_BYTES_ESTIMATE} at any frame size. */
-const AREA_PRICED_VARIANTS: readonly ShapeGeometry[] = [SHAPE_VARIANTS["8on22-bw"], SHAPE_VARIANTS["11on16-bw"]];
+/** Default edge variants whose frames shrink with pixel area, with their charge at
+ *  {@link FRAME_DATA_BYTES_EDGE}. Inkier variants keep the full
+ *  {@link FRAME_DATA_BYTES_ESTIMATE} at any frame size. */
+const AREA_PRICED_VARIANTS: readonly { geometry: ShapeGeometry; edgeBytes: number }[] = [
+	{ geometry: SHAPE_VARIANTS["8on22-bw"], edgeBytes: FRAME_DATA_BYTES_ESTIMATE_8ON22 },
+	{ geometry: SHAPE_VARIANTS["11on16-bw"], edgeBytes: FRAME_DATA_BYTES_ESTIMATE },
+];
 
 /** Frame-count cap a `budget` of base64 bytes implies for frames rendered by
- *  `shape`. {@link AREA_PRICED_VARIANTS} below {@link FRAME_DATA_BYTES_EDGE} are charged
- *  {@link FRAME_DATA_BYTES_ESTIMATE} scaled by pixel area; every other shape
- *  pays the full estimate. */
+ *  `shape`. {@link AREA_PRICED_VARIANTS} up to {@link FRAME_DATA_BYTES_EDGE} are charged
+ *  their own edge charge scaled by pixel area; larger frames and every other shape
+ *  pay the full {@link FRAME_DATA_BYTES_ESTIMATE}. */
 export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): number {
-	const areaPriced = AREA_PRICED_VARIANTS.some(
-		variant =>
+	const priced = AREA_PRICED_VARIANTS.find(
+		({ geometry: variant }) =>
 			variant.cellWidth === shape.cellWidth &&
 			variant.cellHeight === shape.cellHeight &&
 			variant.wideCells === shape.wideCells &&
@@ -540,8 +560,10 @@ export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): nu
 			variant.columns === shape.columns &&
 			variant.lineRepeat === shape.lineRepeat,
 	);
-	const areaRatio = areaPriced ? (shape.frameSize / FRAME_DATA_BYTES_EDGE) ** 2 : 1;
-	const frameBytes = Math.min(FRAME_DATA_BYTES_ESTIMATE, Math.ceil(FRAME_DATA_BYTES_ESTIMATE * areaRatio));
+	const frameBytes =
+		priced && shape.frameSize <= FRAME_DATA_BYTES_EDGE
+			? Math.ceil(priced.edgeBytes * (shape.frameSize / FRAME_DATA_BYTES_EDGE) ** 2)
+			: FRAME_DATA_BYTES_ESTIMATE;
 	return Math.max(1, Math.floor(budget / frameBytes));
 }
 

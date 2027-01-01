@@ -152,6 +152,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		isStreaming: false,
 		runStartedAt: undefined,
 		ircWakesPending: false,
+		turnInFlight: false,
 		hasPendingWake: false,
 		ircQueuedFrom: [],
 		isPaused: false,
@@ -308,6 +309,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #holds = new Set<() => void>();
 	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
 	readonly #abandonOn = new Set<AbortSignal>();
+	/** Prompts, steers, resumes and retries asked through this handle that have not returned (see {@link turnInFlight}). */
+	#turnCalls = 0;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	readonly #agentRegistry: AgentRegistryApi | undefined;
@@ -342,6 +345,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
+	readonly #wakeStateListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -455,6 +459,21 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get ircWakesPending(): boolean {
 		return this.#state.ircWakesPending;
+	}
+
+	get turnInFlight(): boolean {
+		return this.#turnCalls > 0 || this.#state.turnInFlight || this.#state.isStreaming;
+	}
+
+	async ircWakesPendingNow(): Promise<boolean> {
+		// Gone with its home worker: nothing there runs a wake any more.
+		if (this.#closed !== undefined) return false;
+		try {
+			return await this.#command("ircWakesPendingNow");
+		} catch (error) {
+			if (error instanceof RpcClosedError) return false;
+			throw error;
+		}
 	}
 
 	get hasPendingWake(): boolean {
@@ -895,11 +914,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	resume(): Promise<void> {
-		return this.#command("resume");
+		return this.#turnCall(this.#command("resume"));
 	}
 
 	retry(): Promise<boolean> {
-		return this.#command("retry");
+		return this.#turnCall(this.#command("retry"));
 	}
 
 	abortRetry(): void {
@@ -965,6 +984,17 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	/**
+	 * Told when a patch from the home worker changes `ircWakesPending`, the pending wake or the home's turn state, and
+	 * when the last turn call asked through this handle returns.
+	 */
+	subscribeWakeState(listener: () => void): () => void {
+		this.#wakeStateListeners.add(listener);
+		return () => {
+			this.#wakeStateListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -975,11 +1005,24 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		return this.#command("prompt", text, options);
+		return this.#turnCall(this.#command("prompt", text, options));
 	}
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
-		return this.#command("steer", text, images, options);
+		return this.#turnCall(this.#command("steer", text, images, options));
+	}
+
+	/**
+	 * Count `call`, which asks the home for a turn, until it returns. The home publishes the run it starts before its
+	 * answer, but a park on this thread must not dispose the session while the call is still on its way.
+	 */
+	async #turnCall<T>(call: Promise<T>): Promise<T> {
+		this.#turnCalls++;
+		try {
+			return await call;
+		} finally {
+			if (--this.#turnCalls === 0) this.#notifyWakeState();
+		}
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {
@@ -1045,6 +1088,24 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+		if (
+			patch.ircWakesPending !== undefined ||
+			patch.pendingWake !== undefined ||
+			patch.turnInFlight !== undefined ||
+			patch.isStreaming !== undefined
+		) {
+			this.#notifyWakeState();
+		}
+	}
+
+	#notifyWakeState(): void {
+		notifyObservers(
+			[...this.#wakeStateListeners],
+			listener => listener(),
+			error => {
+				logger.warn("RemoteAgentSession wake-state listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	#emitSpeculationChange(): void {
@@ -1173,6 +1234,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#state = {
 			...this.#state,
 			isStreaming: false,
+			turnInFlight: false,
 			runStartedAt: undefined,
 			pendingWake: false,
 			streamMessage: null,
@@ -1186,6 +1248,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
+		this.#wakeStateListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

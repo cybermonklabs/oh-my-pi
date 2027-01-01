@@ -49,6 +49,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
@@ -1937,16 +1938,12 @@ export class ExtensionUiController {
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
-		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
-		const task = this.#dispatchExtensionSend(async () => {
-			const wasStreaming = this.ctx.session.isStreaming;
-			const messageCountBefore = this.ctx.session.messages.length;
-			await this.ctx.session.sendCustomMessage(normalized, options);
-			// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
-			// to the session silently (no message_start/message_end), so nothing else
-			// paints it and nothing else in the transcript changed.
-			const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
-			this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
+		const { session } = this.ctx;
+		const sends = session.extensionRunner?.sends;
+		const held = sends?.holding === true;
+		// The view draws the message from its event: now, or when the turn it waits for takes it.
+		const task = dispatchSessionMessage(session, sends, normalized, options, async sessionOptions => {
+			await this.ctx.session.sendCustomMessage(normalized, sessionOptions);
 		});
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
@@ -1976,35 +1973,6 @@ export class ExtensionUiController {
 		if (this.#rejectGuestExtensionTurn()) return { handled: "unavailable" };
 		return sendSessionUserInput(this.ctx.session, text, options, tuiSlashCommandHost(this.ctx));
 	};
-
-	/**
-	 * @param silentAppendBaseline message count before a silent idle `nextTurn` append,
-	 *   or `undefined` when the send was not such an append.
-	 */
-	#applyCustomMessageDisplay(
-		wasStreaming: boolean,
-		message: { customType: string; display?: boolean },
-		silentAppendBaseline: number | undefined,
-	): void {
-		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
-		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
-		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
-		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
-			// Append only the new message instead of replaying the whole transcript (#12183), unless
-			// it did not land as a plain append (queued behind a turn that began meanwhile).
-			const messages = this.ctx.session.messages;
-			const appended = messages.at(-1);
-			if (
-				messages.length === silentAppendBaseline + 1 &&
-				appended?.role === "custom" &&
-				appended.customType === message.customType
-			) {
-				this.ctx.addMessageToChat(appended);
-				return;
-			}
-		}
-		this.ctx.rebuildChatFromMessages();
-	}
 
 	/**
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view

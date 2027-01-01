@@ -179,6 +179,7 @@ import {
 	isTranscriptEntry,
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
+	replayPointKeepingUnread,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
@@ -323,7 +324,7 @@ function throwIfNativeCompactionFailureBlocks(
  * method-order loop so every caller agrees with what would really be selected.
  *
  * `excludeMedia` skips `snapcompact` regardless of model support: it archives
- * history onto base64-encoded image frames (up to ~3 MB), which is the opposite
+ * history onto base64-encoded image frames (megabytes of them), which is the opposite
  * of what a byte/payload-limit 413 recovery needs — a request already rejected
  * for being too large in bytes should not be retried with an even larger,
  * media-heavy one (#11482).
@@ -664,6 +665,12 @@ export interface SessionMaintenanceHost {
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	/**
+	 * Every model a run of the session may be served by: the route candidates of its requested model
+	 * (`TurnRecovery.routeCandidates`). Remote compaction runs only when each of them can replay its result.
+	 * Omitted: the active model alone.
+	 */
+	routeReaders?(): readonly Model[];
+	/**
 	 * The fallback a session held by `retry.fallbackReturn: compaction` stays on; undefined when nothing holds it. Its
 	 * compaction goes there first, not to the requested model, which the hold keeps from the whole context. `pending`
 	 * is the request's own input (a handoff's instructions), which the hold's early return counts.
@@ -683,6 +690,11 @@ export interface SessionMaintenanceHost {
 	goalModeState(): GoalModeState | undefined;
 	planReferencePath(): string;
 	nonMessageTokenSource(): NonMessageTokenSource;
+	/**
+	 * Whether the branch keeps a prefix a model that reads its input append-only already sent, so no
+	 * stored tool result may be blanked until a compaction ends that epoch.
+	 */
+	retainsAppendOnlyPrefix?(): boolean;
 	hasExperimentalContextRolloverTools(): boolean;
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
 	queueExperimentalContextNotesReminder(prompt: string): void;
@@ -760,6 +772,13 @@ export interface SessionMaintenanceHost {
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
 	rebaseAfterCompaction(): void;
+	/**
+	 * After a compaction moved the cut, with the live history rebuilt: drop what the session keeps for the
+	 * messages before the cut. The prompt-cache warmer's armed request holds them until the next request, which
+	 * arms it again; a run still open after its loop ended holds them for the extension `agent_end` it sends at its
+	 * end; the date/cwd reminder's turn state keeps only the turns from the cut on.
+	 */
+	releaseBeforeCut(): void;
 	shakeAnchorSnapshot(
 		assistant: AssistantMessage,
 		tokensRemoved: number,
@@ -1039,22 +1058,45 @@ export class SessionMaintenance {
 
 	/**
 	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
-	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
-	 * compaction, the remote method is left out (soft summarization when it was the only one): the
-	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
-	 * everything after it. It is left out too while the requested model serves a session that
-	 * `retry.fallbackReturn: compaction` holds on a fallback (a resumed session before its first run):
-	 * a native compaction runs on the model that serves, and would send it the whole context.
+	 * The remote method is left out (soft summarization when it was the only one) while any model a run of the
+	 * session may go to ({@link SessionMaintenanceHost.routeReaders}) cannot replay the active model's
+	 * provider-native compaction: a later move to that model would stand on an older compaction and send
+	 * everything after it. While a retry fallback stands in for a primary that cannot replay the fallback's
+	 * provider-native compaction, it is left out for the same reason. It is left out too while the requested
+	 * model serves a session that `retry.fallbackReturn: compaction` holds on a fallback (a resumed session
+	 * before its first run): a native compaction runs on the model that serves, and would send it the whole
+	 * context.
 	 */
 	get #compactionSettings(): CompactionSettings {
-		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
+		const settings = this.#withReadableFallback(resolveModelCompactionSettings(this.#host.settings, this.#model));
 		const order = resolveCompactionMethodOrder(settings.methodOrder);
 		const model = this.#model;
 		if (!model || !order.includes("remote")) return settings;
 		const primary = this.#host.retryFallbackPrimary?.();
-		if (primary ? canReplayRemoteCompactionFrom(model, primary) : !this.#host.heldFallback?.()) return settings;
+		if (
+			(primary ? canReplayRemoteCompactionFrom(model, primary) : !this.#host.heldFallback?.()) &&
+			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
+		) {
+			return settings;
+		}
 		const methodOrder = order.filter(method => method !== "remote");
 		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
+	}
+
+	/**
+	 * `settings` with soft summarization added at the end of its method order when the active model cannot read the
+	 * branch's newest compaction (an OpenAI remote item on Claude, say) and the order, not empty, has no soft. That model's context
+	 * is the history behind the compaction; remote, handoff and shake can all leave it over the window, and the
+	 * session would send it raw on every turn.
+	 */
+	#withReadableFallback(settings: CompactionSettings): CompactionSettings {
+		const model = this.#model;
+		const order = resolveCompactionMethodOrder(settings.methodOrder);
+		// An empty order means no automatic method: the session shows Auto-Compact as off.
+		if (!model || order.length === 0 || order.includes("soft")) return settings;
+		const newest = this.#host.sessionManager.getLatestCompaction();
+		if (!newest || canReplayRemoteCompaction(newest.preserveData, model)) return settings;
+		return { ...settings, methodOrder: [...order, "soft"] };
 	}
 
 	get #tokenizer() {
@@ -1245,6 +1287,7 @@ export class SessionMaintenance {
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
+				retainsPrefix: this.#host.retainsAppendOnlyPrefix?.() === true,
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
@@ -1815,6 +1858,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		chain?: CompactionMethod[],
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
@@ -1973,12 +2017,14 @@ export class SessionMaintenance {
 			const order = resolveCompactionMethodOrder(modeOrder ?? compactionSettings.methodOrder).filter(
 				method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
 			);
+			// A nested pass walks the chain that the first one resolved, which `methodOffset` indexes: the setting can
+			// change while a method runs.
 			// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
 			// order that omits it. `/compact <mode>` keeps its pinned chain.
-			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
+			methods = chain ?? (modeOrder || order.includes("soft") ? order : [...order, "soft"]);
 			// One handoff request instead of a summary of history the reader cannot hold, even outside `methodOrder`.
 			const handoffForReader = !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
-			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
+			if (handoffForReader && !chain) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const explicitSpotlight = compactMode?.name === "spotlight";
 			if (explicitSpotlight) forgetSpotlightDenial(this.#host.settings, this.#host.modelRegistry.authStorage);
@@ -2057,6 +2103,7 @@ export class SessionMaintenance {
 								fallbackMethodIndex,
 								compactionAbortController,
 								markCommitted,
+								methods,
 							),
 						);
 					}
@@ -2160,6 +2207,7 @@ export class SessionMaintenance {
 						fallbackMethodIndex,
 						compactionAbortController,
 						markCommitted,
+						methods,
 					),
 				);
 			}
@@ -2418,6 +2466,13 @@ export class SessionMaintenance {
 						throw new Error("Conversation changed while compacting; discarded the summary");
 					}
 				}
+				this.#refuseUnreadable(preserveData, fromExtension);
+				providerReplayThroughEntryId = replayPointKeepingUnread(
+					manager.getBranchView(),
+					{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
+					// A hook's result may cover entries it saw after the pass read; only it can name its point.
+					compactionPrep.kind === "fromHook" ? undefined : pathEntries.at(-1)?.id,
+				);
 				markCommitted();
 				await this.#commitCompactionEntry({
 					summary,
@@ -2475,6 +2530,7 @@ export class SessionMaintenance {
 							fallbackMethodIndex,
 							compactionAbortController,
 							markCommitted,
+							methods,
 						),
 					);
 				} catch (fallbackError) {
@@ -3733,6 +3789,18 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Refuses, before a pass counts as committed, a compaction the live model cannot start its context from (the
+	 * rule `getReadableCompactionEntry` reads by): the model can change while the summary is made. Callers then go on
+	 * to their next method, as after any failed one. An extension's own compaction is stored as it gave it.
+	 */
+	#refuseUnreadable(preserveData: Record<string, unknown> | undefined, fromExtension: boolean): void {
+		const model = this.#model;
+		if (!fromExtension && model && !canReplayRemoteCompaction(preserveData, model)) {
+			throw new Error(`${model.provider}/${model.id} cannot replay this provider-native compaction`);
+		}
+	}
+
+	/**
 	 * Append a compaction entry and run the shared post-commit sequence:
 	 * rebuild the display context, swap live agent messages, re-anchor stats,
 	 * reset plan/advisor/todo runtime state derived from the replaced history,
@@ -3784,6 +3852,7 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
+		this.#host.releaseBeforeCut();
 		// Compaction discarded the conversation history that carried the approved
 		// plan reference. Clear the sent-flag so #buildPlanReferenceMessage re-reads
 		// the plan from disk and re-injects it on the next turn (issue #1246).
@@ -6734,6 +6803,7 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
+		this.#host.releaseBeforeCut();
 		// Same post-rewrite bookkeeping as the regular compaction append: the
 		// rebuilt context no longer carries the transient plan reference (#1246),
 		// and advisor cursors / todo phases were derived from the replaced
@@ -8545,6 +8615,11 @@ export class SessionMaintenance {
 				preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, compactResult.preserveData);
 				providerReplayThroughEntryId = compactResult.providerReplayThroughEntryId;
 			}
+			providerReplayThroughEntryId = replayPointKeepingUnread(
+				this.#host.sessionManager.getBranchView(),
+				{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
+				compactionPrep.kind === "fromHook" ? undefined : pathEntriesForCompaction.at(-1)?.id,
+			);
 
 			const liveTriggerTokensBefore =
 				options.triggerContextTokens !== undefined
@@ -8752,6 +8827,7 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
+		this.#refuseUnreadable(args.preserveData, args.fromExtension);
 		args.onCommitted();
 		const journal = this.#host.sessionManager.getJournal();
 		const savedCompactionEntry = await this.#commitCompactionEntry({

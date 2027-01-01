@@ -682,6 +682,18 @@ export interface ModelDoses {
 	readonly neurons: readonly NeuronDose[];
 }
 
+/**
+ * Sees the exact request a transport sent: over HTTP once the fetch took a POST, over a WebSocket once the request's
+ * frame went to the socket. A throw is ignored: an observer neither refuses nor fails the request.
+ */
+export type WireRequestObserver = (
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+) => void;
+
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
@@ -979,6 +991,8 @@ export interface StreamOptions {
 	 * other model, the return of `onPayload` is that moment.
 	 */
 	onSend?: (model?: Model<Api>) => void;
+	/** Sees each request this call sends, exactly as sent ({@link WireRequestObserver}), and not nested requests. */
+	onWireRequest?: WireRequestObserver;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with
@@ -1003,7 +1017,7 @@ export interface StreamOptions {
 	 * in the iterator while waiting for the first semantic stream event. Set to
 	 * `0` to disable both layers for this request. After the first semantic
 	 * event arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls
-	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900s default.
+	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 300s default.
 	 * OpenAI-family transports additionally honor
 	 * `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` as the most-specific override and
 	 * floor the first-event budget at the resolved idle (per-call
@@ -1022,7 +1036,7 @@ export interface StreamOptions {
 	 * mid-stream stalls (broker dies, half-open socket, model produces no real
 	 * progress for too long). Set to `0` to disable. Falls back to
 	 * `PI_STREAM_IDLE_TIMEOUT_MS` (alias: `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`)
-	 * and then to a 900s default.
+	 * and then to a 300s default.
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
@@ -1131,6 +1145,14 @@ export interface StreamOptions {
 	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
+	/**
+	 * With a `none` tool choice: the caller runs no tool call the reply makes, so the Anthropic Messages adapter keeps
+	 * the tools and sends no `tool_choice`, as the requests before it did: Anthropic keys the cached messages on
+	 * `tool_choice`, so a `none` they did not send writes them all to the cache again. It sends `none` when the request
+	 * as sent, after `onPayload`, declares a tool the provider runs itself, which only `none` keeps from running.
+	 * Other adapters send `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**
@@ -1865,10 +1887,36 @@ export interface ResponsesToolControls {
 	messageIndex: number;
 	/** Top-level `tools` in wire order. */
 	declared: string[];
-	/** Tools this request added in an `additional_tools` item placed right before its response. */
-	added: string[];
+	/**
+	 * Tools this request added in an `additional_tools` item placed right before its response, each as sent, so
+	 * later requests replay that item unchanged, a resumed one included, also where its tools went from the context
+	 * or changed since. A name alone is a record from a release that kept no definition: the context supplies it.
+	 */
+	added: (Tool | string)[];
 	/** Tools that item defined again, as sent, so later requests replay them. */
 	redefined?: Tool[];
+	/**
+	 * Top-level `tools` went without `strict` after a strict-schema refusal, on a model that reads its input
+	 * append-only. Later requests over the same transcript, a resumed one included, keep them that way.
+	 */
+	withoutStrict?: true;
+}
+
+/**
+ * The reasoning effort an OpenAI Responses request kept stable (`configuration_update` items, or the
+ * baseline of a model that reads its input append-only), recorded on its response so a later request
+ * over the same transcript plans against it when the provider session state has none (a restart).
+ * Wire efforts; an index counts the request's input items without `configuration_update` items.
+ */
+export interface ResponsesEffortControls {
+	/** The request-level effort the conversation's baseline request sent, and every later request kept. */
+	baseEffort: string;
+	/** Where a conversation that sends no `configuration_update` items set its baseline. */
+	baseAnchor?: { index: number; anchor: string };
+	/** The effort in force after this request. */
+	currentEffort: string;
+	/** Each change sent as a `configuration_update` item before `input[index]`; `anchor` fingerprints `input[index - 1]`. */
+	transitions: { index: number; anchor: string; effort: string }[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -1959,8 +2007,14 @@ export interface RefusalTimeline {
 	readonly events: readonly RefusalStreamEvent[];
 }
 
+export type ProviderRequestCapture =
+	| { status: "CAPTURED"; turnId: string; manifest: string }
+	| { status: "UNCAPTURED"; reason: string };
+
 export interface AssistantMessage {
 	role: "assistant";
+	/** Reference to an opt-in exact wire capture, or why the turn was not captured. */
+	requestCapture?: ProviderRequestCapture;
 	content: (
 		| TextContent
 		| ThinkingContent
@@ -2076,6 +2130,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
 	responsesToolControls?: ResponsesToolControls;
+	/** Reasoning effort an OpenAI Responses request kept stable; see {@link ResponsesEffortControls}. */
+	responsesEffortControls?: ResponsesEffortControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
@@ -2440,6 +2496,12 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	parameters: TParameters;
 	/** If true, tool is strictly typed and validated against the parameters schema before execution */
 	strict?: boolean;
+	/**
+	 * The tool refuses bad arguments itself: callers pass it the raw arguments when they do not validate, and
+	 * `validateToolArguments` keeps each key the closed schema does not name, at every depth, except one whose
+	 * value is null. Malformed argument JSON still returns the parse error.
+	 */
+	lenientArgValidation?: boolean;
 	/** Withhold this Anthropic tool until a `tool_addition` message references it. */
 	deferLoading?: boolean;
 	/**
@@ -2484,6 +2546,13 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/**
+	 * When an extension last deliberately replaced the leading system prompt (ms since epoch). A Responses model that
+	 * binds its reasoning to the prompt prefix (`thinking.prefixBinding`) replays no reasoning from turns at or before
+	 * it, and one that reads its input append-only no prompt notice either (`DeveloperMessage.promptChange`). A payload
+	 * hook may not change the previous response ID such a request was built with.
+	 */
+	systemPromptReplacedAt?: number;
 	messages: Message[];
 	tools?: Tool[];
 	/**

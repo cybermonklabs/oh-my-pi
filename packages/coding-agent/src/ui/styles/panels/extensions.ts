@@ -358,7 +358,7 @@ function kindRows(
 				title: snap?.title,
 				description: snap?.description,
 				guidance: snap?.instructions,
-				runtimeLine: `${healthIcon(theme, health, false)} ${mcpHealthLabel(health)}     ${theme.fg("muted", snap?.transport ?? "stdio")}`,
+				runtimeLine: `${healthIcon(theme, health, false)} ${mcpHealthLabel(health, snap?.dormant)}     ${theme.fg("muted", snap?.transport ?? "stdio")}`,
 				runtimeExtra,
 				surface: [],
 				contents,

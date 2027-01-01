@@ -1,5 +1,6 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { openAIBaseUrlFromEnv } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -101,9 +102,11 @@ import {
 	clearStreamingPartialJson,
 	demotedThinkingSource,
 	isCarriedReasoning,
+	isToolCallIncomplete,
 	kStreamingArgumentsDone,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markToolCallIncomplete,
 	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
@@ -160,6 +163,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
+import { ResponsesCallIds } from "./responses-call-ids";
 import { applyStencilSpeedHeader, recordStencilServedTier } from "./stencil-speed";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
@@ -417,7 +421,7 @@ export function resolveOpenAIRequestSetup(
 	if (model.provider === "stencil") applyStencilSpeedHeader(headers, model, options.serviceTier);
 
 	if (options.defaultBaseUrl !== undefined) {
-		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
+		baseUrl = baseUrl ?? (openAIBaseUrlFromEnv() || options.defaultBaseUrl);
 	}
 	// Attribute xAI traffic as omp unless a User-Agent is already set.
 	if (model.provider === "xai" || model.provider === "xai-oauth") {
@@ -2677,12 +2681,15 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			targetCompat: filteredCompat,
 		},
 	);
-	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
-		options.nativeHistory?.filterReasoning
+	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean, dropAll: boolean): T[] =>
+		dropAll || options.nativeHistory?.filterReasoning
 			? items.filter(item => item?.type !== "reasoning")
 			: dropEncrypted
 				? items.filter(item => !isEncryptedReasoningItem(item))
 				: items;
+	// Reasoning bound to a prompt prefix that an extension deliberately replaced is not replayed: turns at or before
+	// the replacement carry no reasoning, and later turns' reasoning was issued under the new prefix.
+	const reasoningCutoff = options.model.thinking?.prefixBinding ? options.context.systemPromptReplacedAt : undefined;
 	// Turns before this index replay no encrypted reasoning: the server refused
 	// it once, and the turn that recovered (it carries the floor marker) was
 	// requested without it. Later turns' blobs were issued after the refusal.
@@ -2707,8 +2714,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		const msg = transformedMessages[position];
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
+		const beforePromptReplacement = reasoningCutoff !== undefined && msg.timestamp <= reasoningCutoff;
 		if (msg.role === "developer" && msg.additionalTools) {
 			if (options.additionalToolsItem) messages.push(options.additionalToolsItem(msg.additionalTools));
+			continue;
+		}
+		// The fold that replaced the prompt holds what its notices told, or replaced that too.
+		if (beforePromptReplacement && msg.role === "developer" && msg.promptChange && isAppendOnlyModel(options.model)) {
 			continue;
 		}
 		if (msg.role === "user" || msg.role === "developer") {
@@ -2726,7 +2738,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					false);
 			if (historyItems && shouldReplayPayloadItems) {
 				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(
-					filterReasoning(historyItems, dropEncryptedReasoning),
+					filterReasoning(historyItems, dropEncryptedReasoning, beforePromptReplacement),
 					{
 						supportsImageDetailOriginal,
 						supportsComputerUse: options.model.supportsComputerUse === true,
@@ -2786,7 +2798,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
 				const rawSanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-					filterReasoning(historyItems, dropEncryptedReasoning),
+					filterReasoning(historyItems, dropEncryptedReasoning, beforePromptReplacement),
 					{
 						supportsImageDetailOriginal,
 						supportsComputerUse: options.model.supportsComputerUse === true,
@@ -2868,7 +2880,9 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				msgIndex,
 				knownCallIds,
 				// A thinking signature embeds the turn's reasoning item, blob included.
-				suppressHiddenEmptyFallback || dropEncryptedReasoning ? false : includeThinkingSignatures,
+				suppressHiddenEmptyFallback || dropEncryptedReasoning || beforePromptReplacement
+					? false
+					: includeThinkingSignatures,
 				customCallIds,
 				options.preserveAssistantMessageIds,
 				supportsCustomToolCalls,
@@ -4202,6 +4216,10 @@ export async function processResponsesStream<TApi extends Api>(
 	// Set when routing cannot tell which call an event or item belongs to: its ids name two calls, or name no
 	// call at the output index of a call that owns an id. Then no call of the turn runs: it ends at `length`.
 	let keysDisagree = false;
+	// Calls with a blank arguments done that neither whole streamed JSON nor a `completed` item backs: nothing
+	// proves that they finished.
+	const unprovenCalls = new Set<ToolCall>();
+	const callIds = new ResponsesCallIds();
 	let lastOpenItem: StreamingItem | null = null;
 	const openItemsInOrder: StreamingItem[] = [];
 
@@ -4489,21 +4507,24 @@ export async function processResponsesStream<TApi extends Api>(
 	): void => {
 		pushContentBlock(block);
 		registerOpenItem(outputIndex, itemId, entry, alternateItemKey, prefixedAlternateItemKey);
+		callIds.item(entry, itemId, alternateItemKey, outputIndex);
 		stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 	};
 	/**
 	 * Emits `toolcall_end` for a finished call on its streamed block (partial input
 	 * cleared) or, when `output_item.added` never arrived (lossy proxy), on a
 	 * synthesized block so the final message carries the call the consumer was
-	 * told completed; then closes its open item. `itemKeys` are the ids of the item
-	 * that ended the call.
+	 * told completed; then closes its open item. `item` ended the call; `itemKeys` are
+	 * its ids.
 	 */
 	const endToolCall = (
 		block: StreamingToolCallBlock | undefined,
 		toolCall: ToolCall,
 		entry: StreamingItem | undefined,
+		item: object,
 		itemKeys: readonly (string | undefined)[],
 	): void => {
+		markIncompleteResponsesCall(item, toolCall, block);
 		let contentIndex: number;
 		if (block) {
 			clearStreamingPartialJson(block);
@@ -4667,11 +4688,13 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.function_call_arguments.delta") {
 			const entry = lookupOpenFunctionCallItem(event);
+			callIds.event(entry, event.item_id, event.output_index);
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
 				accumulateToolCallArgumentsDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
 			}
 		} else if (event.type === "response.function_call_arguments.done") {
 			const entry = lookupOpenFunctionCallItem(event);
+			callIds.event(entry, event.item_id, event.output_index);
 			const args = optionalResponsesText(event.arguments, "function call arguments");
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall" && args !== undefined) {
 				// A `.done` that names no item, while two or more calls are open, may belong to another call:
@@ -4686,6 +4709,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
+			callIds.event(entry, event.item_id, event.output_index);
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
 				accumulateCustomToolCallInputDelta(
 					entry.block,
@@ -4698,6 +4722,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.custom_tool_call_input.done") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
+			callIds.event(entry, event.item_id, event.output_index);
 			const input = optionalResponsesText(event.input, "custom tool input");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall" && input !== undefined) {
 				finalizeCustomToolCallInputDone(entry.block, input, options?.tools);
@@ -4712,14 +4737,14 @@ export async function processResponsesStream<TApi extends Api>(
 						? (item.id ?? item.call_id)
 						: (item.id ?? undefined),
 			};
-			const entry =
+			const isToolCall =
 				item.type === "function_call" ||
 				item.type === "custom_tool_call" ||
 				item.type === "computer_call" ||
 				item.type === "video_metadata_call" ||
-				item.type === "video_read_call"
-					? lookupToolCallItem([item.id, item.call_id], itemKey)
-					: lookupOpenItem(itemKey);
+				item.type === "video_read_call";
+			const entry = isToolCall ? lookupToolCallItem([item.id, item.call_id], itemKey) : lookupOpenItem(itemKey);
+			if (isToolCall) callIds.item(entry ?? item, item.id, item.call_id, event.output_index);
 			// Its ids name a closed call, two open calls, or no call at the output index of a call that owns an
 			// id: no call takes the item, and native history keeps no second item with a call's ids.
 			if (entry === null) continue;
@@ -4793,8 +4818,21 @@ export async function processResponsesStream<TApi extends Api>(
 					// and the persisted block must agree.
 					block.arguments = args;
 					if (item.namespace) block.namespace = item.namespace;
+					const streamed = block[kStreamingPartialJson];
+					if (
+						block[kStreamingArgumentsDone] &&
+						streamed !== undefined &&
+						item.status !== "completed" &&
+						classifyJsonPrefix(streamed) !== "complete"
+					) {
+						unprovenCalls.add(block);
+					}
 				}
-				endToolCall(block, toolCall, entry, [item.id, item.call_id, prefixedFunctionCallItemKey(item.call_id)]);
+				endToolCall(block, toolCall, entry, item, [
+					item.id,
+					item.call_id,
+					prefixedFunctionCallItemKey(item.call_id),
+				]);
 			} else if (item.type === "computer_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4808,7 +4846,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.id = toolCall.id;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
-				endToolCall(block, toolCall, entry, [item.id, item.call_id]);
+				endToolCall(block, toolCall, entry, item, [item.id, item.call_id]);
 			} else if (item.type === "video_metadata_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4823,7 +4861,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = toolCall.arguments;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
-				endToolCall(block, toolCall, entry, [item.id, item.call_id]);
+				endToolCall(block, toolCall, entry, item, [item.id, item.call_id]);
 			} else if (item.type === "video_read_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4838,7 +4876,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = toolCall.arguments;
 					block.providerMetadata = toolCall.providerMetadata;
 				}
-				endToolCall(block, toolCall, entry, [item.id, item.call_id]);
+				endToolCall(block, toolCall, entry, item, [item.id, item.call_id]);
 			} else if (item.type === "custom_tool_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				// A supplied null/non-string terminal input is malformed; an empty or
@@ -4873,7 +4911,11 @@ export async function processResponsesStream<TApi extends Api>(
 					block.arguments = { input };
 					if (item.namespace) block.namespace = item.namespace;
 				}
-				endToolCall(block, toolCall, entry, [item.id, item.call_id, prefixedFunctionCallItemKey(item.call_id)]);
+				endToolCall(block, toolCall, entry, item, [
+					item.id,
+					item.call_id,
+					prefixedFunctionCallItemKey(item.call_id),
+				]);
 			} else if (item.type === "web_search_call" && (item.status === undefined || item.status === "completed")) {
 				// A completed provider-hosted web search is progress evidence even when
 				// the model never surfaced an answer; the agent loop continues from it.
@@ -4888,7 +4930,8 @@ export async function processResponsesStream<TApi extends Api>(
 			const shouldPromoteIncompleteToolUse =
 				response?.status === "incomplete" &&
 				response.incomplete_details?.reason === "max_output_tokens" &&
-				hasExecutableIncompleteResponsesToolCalls(output);
+				settleCutResponsesToolCalls(output, response.output, unprovenCalls) &&
+				!callIds.mixed(response.output);
 			finalizePendingResponsesToolCalls(output);
 			if (response?.id) {
 				output.responseId = response.id;
@@ -4987,36 +5030,72 @@ export function mapOpenAIResponsesStopReason(status: ResponseStatus | undefined)
 	}
 }
 
-export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessage): boolean {
+/** Marks a call cut when the Responses output item that ended it is `incomplete`. */
+export function markIncompleteResponsesCall(item: object, toolCall: ToolCall, block: ToolCall | undefined): void {
+	// The wire type of a custom tool call has no `status`, but the API and our encoder send one.
+	if (!("status" in item) || item.status !== "incomplete") return;
+	markToolCallIncomplete(toolCall);
+	if (block) markToolCallIncomplete(block);
+}
+
+/**
+ * Marks the cut calls of a turn that `max_output_tokens` ended, and returns whether the turn may run its
+ * calls: it has some, and none is cut. A call is cut when its own item ended `incomplete`, when `listing` (the
+ * terminal `output`) names it `incomplete` or `in_progress`, or when its own events do not prove it finished,
+ * which holds for each of `unproven`. The listing never finishes a call.
+ */
+export function settleCutResponsesToolCalls(
+	output: AssistantMessage,
+	listing: unknown,
+	unproven?: ReadonlySet<ToolCall>,
+): boolean {
+	const unfinished = Array.isArray(listing)
+		? listing.filter(isRecord).filter(entry => entry.status === "incomplete" || entry.status === "in_progress")
+		: [];
 	let hasToolCall = false;
+	let hasCutCall = false;
 	for (const block of output.content) {
 		if (block.type !== "toolCall") continue;
 		hasToolCall = true;
-		const pending = block as ToolCall & {
-			[kStreamingPartialJson]?: string;
-			[kStreamingArgumentsDone]?: boolean;
-		};
-		if (pending.providerMetadata?.type === "computer") {
-			if (pending.providerMetadata.actions.length === 0) return false;
-			continue;
+		if (!provesFinished(block) || unproven?.has(block) || unfinished.some(entry => listsCall(block, entry))) {
+			markToolCallIncomplete(block);
 		}
-		const rawArguments = pending[kStreamingPartialJson];
-		// `output_item.done` is not positive completion proof: our Responses
-		// compatibility encoder force-closes still-open calls before forwarding an
-		// upstream `length` stop. Only an explicit arguments/input-done event sets
-		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON. The encoder also sends a cut function
-		// call's streamed text as its arguments-done, so the marker proves such a
-		// call finished only when those arguments parsed; it sends no input-done
-		// for a custom call the stop may have cut.
-		if (pending[kStreamingArgumentsDone]) {
-			if (pending.customWireName === undefined && "__parseError" in pending.arguments) return false;
-			continue;
-		}
-		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
-		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
+		hasCutCall ||= isToolCallIncomplete(block);
 	}
-	return hasToolCall;
+	return hasToolCall && !hasCutCall;
+}
+
+/** Whether an item of a terminal `output` carries the call id or the item id of `call`. */
+function listsCall(call: ToolCall, entry: Record<string, unknown>): boolean {
+	const separator = call.id.indexOf("|");
+	const callId = call.id.slice(0, separator);
+	return (callId !== "" && entry.call_id === callId) || entry.id === call.id.slice(separator + 1);
+}
+
+/** Whether the events of `call` itself prove that it finished. */
+function provesFinished(call: ToolCall): boolean {
+	const pending = call as ToolCall & {
+		[kStreamingPartialJson]?: string;
+		[kStreamingArgumentsDone]?: boolean;
+	};
+	if (pending.providerMetadata?.type === "computer") return pending.providerMetadata.actions.length > 0;
+	const rawArguments = pending[kStreamingPartialJson];
+	// `output_item.done` is not positive completion proof: our Responses
+	// compatibility encoder force-closes still-open calls before forwarding an
+	// upstream `length` stop. Only an explicit arguments/input-done event sets
+	// this marker; an open ordinary call can instead prove completion with its
+	// retained strict-complete JSON. The encoder also sends a cut function
+	// call's streamed text as its arguments-done, so the marker proves such a
+	// call finished only when those arguments parsed; it sends no input-done
+	// for a custom call the stop may have cut.
+	if (pending[kStreamingArgumentsDone]) {
+		if (pending.customWireName !== undefined) return true;
+		// A blank arguments-done leaves the streamed text in place and proves nothing: that text must be whole.
+		if (rawArguments !== undefined && classifyJsonPrefix(rawArguments) !== "complete") return false;
+		return !("__parseError" in pending.arguments);
+	}
+	if (pending.customWireName !== undefined || rawArguments === undefined) return false;
+	return classifyJsonPrefix(rawArguments) === "complete";
 }
 
 /**
@@ -5498,6 +5577,15 @@ export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown):
 	);
 }
 
+/**
+ * The machine code a failed event's error object names (`cyber_policy`, say). It rides as the thrown error's `code`,
+ * where the shared classifiers read it; the text's leading code is display only.
+ */
+function responsesEventErrorCode(error: Record<string, unknown> | undefined): string | undefined {
+	const code = error?.code;
+	return typeof code === "string" && code.trim() ? code.trim() : undefined;
+}
+
 /** Preserve one error/usage mapping for ordinary processing and pre-generation validation negotiation. */
 export function throwOpenAIResponsesEventError(
 	event: ResponseStreamEvent,
@@ -5511,7 +5599,7 @@ export function throwOpenAIResponsesEventError(
 		if (inBand) throw inBand;
 		throw new AIError.ProviderResponseError(
 			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output" },
+			{ provider, kind: "output", code: responsesEventErrorCode(error) },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
@@ -5534,5 +5622,5 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output" });
+	throw new AIError.ProviderResponseError(message, { provider, kind: "output", code: responsesEventErrorCode(error) });
 }

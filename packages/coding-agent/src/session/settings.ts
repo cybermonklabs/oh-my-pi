@@ -42,6 +42,8 @@ const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
+/** Mirrors the catalog's `server-side-fallback-models` chain for Fable/Mythos on first-party Anthropic. */
+const DEFAULT_ANTHROPIC_SERVER_SIDE_FALLBACK_MODELS: string[] = ["claude-opus-5"];
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -1158,6 +1160,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicServerSideFallbackModels = register({
+	id: "providers.anthropic.serverSideFallbackModels",
+	type: "array",
+	default: DEFAULT_ANTHROPIC_SERVER_SIDE_FALLBACK_MODELS,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Server-Side Fallback Chain",
+		description:
+			'Ordered bare Anthropic model ids forwarded as the server-side `fallbacks` chain when Anthropic Server-Side Fallback is enabled, e.g. ["claude-opus-5", "claude-opus-4-8"]. These are API model ids, not provider/model selectors, and each must be in the requested model\'s allowed fallback models. Unset follows the catalog chain for the model (Claude Opus 5 for Fable/Mythos). An empty list sends no fallbacks even when the toggle is on; the API accepts at most three entries, so longer chains use the first three.',
+	},
+});
+
 export const cfgProvidersAnthropicDumpRefusals = register({
 	id: "providers.anthropic.dumpRefusals",
 	type: "boolean",
@@ -2007,4 +2022,21 @@ export const cfgSessionMaxCost = register({
 	type: "number",
 	default: undefined,
 	validate: validateCostThreshold("session.maxCost"),
+});
+
+/**
+ * Keep a screened copy of each main-turn provider request for replay. Read only from the user profile or an operator
+ * overlay: a project cannot turn it on.
+ */
+export const cfgCaptureProviderRequests = register({
+	id: "session.captureProviderRequests",
+	type: "boolean",
+	default: false,
+});
+
+/** `gs://<bucket>/<prefix>/` for {@link cfgCaptureProviderRequests}; read only from the user profile or an operator overlay. */
+export const cfgProviderCaptureDestination = register({
+	id: "session.providerCaptureDestination",
+	type: "string",
+	default: undefined,
 });

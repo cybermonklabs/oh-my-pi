@@ -966,7 +966,7 @@ describe("Hindsight recall across a resume", () => {
 		hindsightApiToken: null,
 	};
 
-	/** What a Hindsight recall reads besides its bank: server, account, and tag filter. */
+	/** What a Hindsight recall reads besides its bank: server and tag filter, and the API token no scope names. */
 	interface HindsightScope {
 		hindsightApiUrl?: string;
 		hindsightApiToken?: string;
@@ -1043,7 +1043,20 @@ describe("Hindsight recall across a resume", () => {
 		expect(await hindsightFirstTurn(resumed)).toContain("beta-9");
 	});
 
-	it("reuses the transcript's recall for the same server, account, bank and tag filter only", async () => {
+	/** The scope of the one recall entry `state`'s session holds. */
+	function recordedRecallScope(state: HindsightSessionState): string {
+		const entries = state.session.sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType === "memory_recall" ? [entry.data] : []));
+		expect(entries).toHaveLength(1);
+		const data = entries[0];
+		if (!data || typeof data !== "object" || !("scope" in data) || typeof data.scope !== "string") {
+			throw new Error("the recall entry has no scope");
+		}
+		return data.scope;
+	}
+
+	it("reuses the transcript's recall for the same server, bank and tag filter only, whatever the API token", async () => {
 		const dir = tempDir();
 		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.");
 		const sent = await hindsightFirstTurn(live);
@@ -1053,10 +1066,14 @@ describe("Hindsight recall across a resume", () => {
 		const sessions = dir.join("sessions");
 		const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "moved to beta-9");
 		expect(await hindsightFirstTurn(resumed)).toBe(sent);
+		// The scope holds nothing derived from the token, so another token alone does not recall again.
+		const otherToken = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "gamma-3", {
+			hindsightApiToken: "token",
+		});
+		expect(await hindsightFirstTurn(otherToken)).toBe(sent);
 
 		const elsewhere: Array<[bankId: string, scope: HindsightScope]> = [
 			["other", {}],
-			["project", { hindsightApiToken: "token" }],
 			["project", { hindsightApiUrl: "http://memory.internal:8888" }],
 			["project", { recallTags: ["project:other"] }],
 		];
@@ -1064,5 +1081,110 @@ describe("Hindsight recall across a resume", () => {
 			const state = startHindsight(await SessionManager.open(sessionFile, sessions), bankId, "gamma-3", scope);
 			expect(await hindsightFirstTurn(state)).toContain("gamma-3");
 		}
+	});
+
+	it("keeps nothing derived from the API token in the recall entry the session stores", async () => {
+		// The entry is written into the session, which is stored, copied and read wherever the transcript is.
+		const tokens = ["hsk-first-account-token", "hsk-second-account-token"];
+		const scopes: string[] = [];
+		for (const token of tokens) {
+			const live = startHindsight(newSession(tempDir()), "project", "alpha-7", { hindsightApiToken: token });
+			await hindsightFirstTurn(live);
+			const sessionFile = await writeTranscript(live.session.sessionManager);
+			scopes.push(recordedRecallScope(live));
+			const text = await Bun.file(sessionFile).text();
+			const hash = Bun.hash(token);
+			for (const derived of [token, hash.toString(16), hash.toString(36), hash.toString(10)]) {
+				expect(text).not.toContain(derived);
+			}
+		}
+		// A field derived from the token in any form differs between the two accounts.
+		expect(scopes[0]).toBe(scopes[1]);
+	});
+
+	it.each([
+		["http://u:hsk-userinfo-key@localhost:8888/v1?key=hsk-query-key#hsk-fragment", "http://localhost:8888/v1"],
+		["http://u:hsk-userinfo-key@host:99999?key=hsk-query-key", "http://host:99999"],
+	])(
+		"names the server of %p in the recall entry the session stores without its userinfo, query and fragment",
+		async (hindsightApiUrl, server) => {
+			const live = startHindsight(newSession(tempDir()), "project", "alpha-7", { hindsightApiUrl });
+			await hindsightFirstTurn(live);
+			const sessionFile = await writeTranscript(live.session.sessionManager);
+			expect(JSON.parse(recordedRecallScope(live))[1]).toBe(server);
+			const text = await Bun.file(sessionFile).text();
+			for (const key of ["hsk-userinfo-key", "hsk-query-key", "hsk-fragment"]) expect(text).not.toContain(key);
+		},
+	);
+
+	it("reuses the transcript's recall for another spelling of its server with another key in the URL", async () => {
+		const dir = tempDir();
+		const live = startHindsight(newSession(dir), "project", "alpha-7", {
+			hindsightApiUrl: "HTTP://u:p@LocalHost:8888///?key=one",
+		});
+		const sent = await hindsightFirstTurn(live);
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+		const sessions = dir.join("sessions");
+		const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "beta-9", {
+			hindsightApiUrl: "http://localhost:8888?key=two",
+		});
+		expect(await hindsightFirstTurn(resumed)).toBe(sent);
+	});
+
+	// Earlier releases recorded the recall under a scope that named `hindsight.apiUrl` as configured
+	// and a hash of the API token. A transcript they wrote must resume with the recall its first
+	// prompt sent, and only for the server, token, bank and tag filter that recorded it.
+	describe("a transcript an earlier release wrote", () => {
+		const hindsightApiUrl = "http://u:p@localhost:8888/v1?key=one";
+		const hindsightApiToken = "hsk-earlier-release-token";
+		const recorded = "The deploy host is alpha-7.";
+
+		/** The scope an earlier release recorded for a recall from bank `project` with no tag filter. */
+		function earlierScope(url: string, token: string): string {
+			return JSON.stringify(["hindsight", url, Bun.hash(token).toString(16), "project", [], null]);
+		}
+
+		async function earlierTranscript(dir: TempDir): Promise<string> {
+			const sessionManager = newSession(dir);
+			persistRecall(sessionManager, earlierScope(hindsightApiUrl, hindsightApiToken), {
+				text: recorded,
+				memories: [],
+			});
+			return writeTranscript(sessionManager);
+		}
+
+		it("reuses its recall for the server and token that recorded it", async () => {
+			const dir = tempDir();
+			const sessionFile = await earlierTranscript(dir);
+			const resumed = startHindsight(
+				await SessionManager.open(sessionFile, dir.join("sessions")),
+				"project",
+				"beta-9",
+				{
+					hindsightApiUrl,
+					hindsightApiToken,
+				},
+			);
+			expect(await hindsightFirstTurn(resumed)).toBe(recorded);
+		});
+
+		it.each([
+			["another token", { hindsightApiUrl, hindsightApiToken: "hsk-other-token" }],
+			["another server", { hindsightApiUrl: "http://u:p@localhost:9999/v1?key=one", hindsightApiToken }],
+			["another tag filter", { hindsightApiUrl, hindsightApiToken, recallTags: ["project:other"] }],
+		] as const)("recalls again for %s", async (_label, scope) => {
+			const dir = tempDir();
+			const sessionFile = await earlierTranscript(dir);
+			const resumed = startHindsight(
+				await SessionManager.open(sessionFile, dir.join("sessions")),
+				"project",
+				"beta-9",
+				{
+					...scope,
+					recallTags: "recallTags" in scope ? [...scope.recallTags] : undefined,
+				},
+			);
+			expect(await hindsightFirstTurn(resumed)).toContain("beta-9");
+		});
 	});
 });

@@ -31,6 +31,7 @@ import {
 	type AgentContinueOptions,
 	type AgentMessage,
 	type AgentRouteChoice,
+	type AgentRouteStop,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -59,10 +60,12 @@ import {
 	type CompactionPreparation,
 	type CompactionResult,
 	calculatePromptTokens,
+	canReplayRemoteCompaction,
 	collectEntriesForBranchSummary,
 	generateBranchSummary,
 	getMessageFromEntry,
 	messageEstimateVersion,
+	retireRemoteCompaction,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AnthropicFallbackCreditHandle,
@@ -108,7 +111,6 @@ import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
-import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -541,10 +543,11 @@ import {
 	resetWindowsEnabled,
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
+import { prewarmUnlessPaused } from "./connection-prewarm";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
-import { isDateCwdReminderControl } from "./date-cwd-reminder";
+import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import type { SentImages } from "./sent-images";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
@@ -571,7 +574,13 @@ import { heldShellProcesses } from "../exec/bash-executor";
 import { type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
 import { reapsBackground } from "../exec/settings";
 import { hasVmContextOwnedBy } from "../eval/js/context-manager";
-import { discardRecordReceipts, IrcBridge, type IrcBridgeHost, type IrcPendingSnapshot } from "./irc-bridge";
+import {
+	commitRecordReceipts,
+	discardRecordReceipts,
+	IrcBridge,
+	type IrcBridgeHost,
+	type IrcPendingSnapshot,
+} from "./irc-bridge";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -588,6 +597,7 @@ import {
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
 	type CustomMessage,
 	type CustomMessagePayload,
+	convertMessagesForContextView,
 	convertToLlm,
 	dedupeEphemeralReply,
 	demoteInterruptedThinking,
@@ -609,17 +619,20 @@ import {
 	logTurnError,
 	markDuringLiveCall,
 	normalizeCustomMessagePayload,
+	type NormalizedCustomMessagePayload,
 	operatorTitleText,
 	type PersistedAssistantMessage,
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type PythonExecutionMessage,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
+	replaceLiveMessages,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	withdrawalTagOf,
 } from "./messages";
 import { expandLeftOutTurns } from "./left-out-turns";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
@@ -627,6 +640,8 @@ import { ModelControls, type ModelControlsHost } from "./model-controls";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
 import {
 	type CappedRoute,
+	type CoolingRoute,
+	describeCooldownWait,
 	keylessServing,
 	knownCoolingCause,
 	MODEL_COOLDOWN_ENTRY_TYPE,
@@ -649,6 +664,7 @@ import {
 	providerRefusalData,
 	refusalReportFileName,
 } from "./provider-refusal";
+import { pendingRequestCaptures, settleRequestCapture } from "./provider-request-capture";
 import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
@@ -682,7 +698,12 @@ import {
 	type SessionAdvisorsHost,
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
+import {
+	buildSessionContext,
+	getOpenAiRemoteCompactionPayload,
+	getRestorableSessionModels,
+	isTranscriptEntry,
+} from "./session-context";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import {
 	type CacheBridgeEstimate,
@@ -720,6 +741,7 @@ import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
+	type ModelChangeEntry,
 	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
@@ -829,11 +851,13 @@ import { LeftoverProcessTracker } from "./leftover-processes";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
 import { isGuardedWireApi, PrefixEpochGuard } from "./prefix-epoch-guard";
+import { payloadKeepsHead } from "./head-keeping-payload";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
 	cfgClaudeResets,
 	cfgCodexResets,
 	cfgDefaultThinkingLevel,
@@ -958,6 +982,15 @@ function bringsPlan(entry: SessionEntry): boolean {
 	if (message.role === "toolResult") return proposeDispatchDetails(message.toolName, message) !== undefined;
 	return message.role === "developer";
 }
+/**
+ * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
+ * system prompt, with `promptHash`, the override's hash: an export or a share carries the entry, and the prompt holds
+ * workspace rules and context files. `at` is the timestamp of the newest assistant reply before the
+ * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
+ * earlier ones, also after a resume. A later run that moves the prompt off that override without opting in writes one
+ * with `promptHash: null`, keeping `at`.
+ */
+const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -1030,6 +1063,8 @@ interface HeldIdleRecord extends ResetWindowEntry {
 interface HeldSend extends ResetWindowEntry {
 	/** The message's type, or `prompt`, for the log. */
 	readonly kind: string;
+	/** The message, which a withdrawal can take back while it is held; absent for a prompt. */
+	readonly message?: CustomMessage;
 	send(): void;
 	/** Runs instead of `send` when the session it was meant for did not come about. */
 	drop?(): void;
@@ -1399,6 +1434,10 @@ interface NextTurnTake {
 	preserveAdvisors: boolean;
 	resetHeld?: boolean;
 	hiddenDrain?: boolean;
+	/** A hidden drain's prompt setup, until its run starts: so long, the messages still wait. */
+	setup?: AbortController;
+	/** A withdrawal took a message out, so the prompt built from this take must not run. */
+	withdrawn?: boolean;
 }
 
 /** A `triggerTurn` aside that was sent and is not queued, folded or prompted yet. */
@@ -1467,6 +1506,18 @@ interface TitleInput {
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
+
+/** Whether `refreshed` describes the same selector differently: limits, input, price class, reasoning or its effort levels. */
+function describesDifferently(current: Model, refreshed: Model): boolean {
+	return (
+		refreshed.contextWindow !== current.contextWindow ||
+		refreshed.maxTokens !== current.maxTokens ||
+		refreshed.reasoning !== current.reasoning ||
+		refreshed.input.join() !== current.input.join() ||
+		refreshed.pricingStatus !== current.pricingStatus ||
+		!Bun.deepEquals(refreshed.thinking, current.thinking)
+	);
+}
 
 /**
  * Translate a `power.sleepPrevention` mode into `PowerAssertion.start` options,
@@ -1937,6 +1988,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
 	#disposers: Array<() => void> = [];
+	/** Aborts as this session begins to dispose: ends what its background work still holds for `/pause`. */
+	readonly disposalSignal: AbortSignal;
 	/** Releases registered via {@link addRetainedMemoryRelease}; every post-dispose memory release runs them all. */
 	#retainedMemoryReleases: Array<() => void> = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
@@ -1961,7 +2014,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
 	readonly #reloadScope = new AsyncLocalStorage<Promise<void>>();
-	#settledAgentEnd: AgentEndEvent | undefined;
+	/** Run ends already settled, by their `agent_end`: a weak set, so a settled end keeps none of its messages. */
+	readonly #settledAgentEnds = new WeakSet<AgentEndEvent>();
 	/** A run is open: from its first `agent_start` until its `agent_end` (see {@link isRunActive}). */
 	#runActive = false;
 	/** The open run's latest loop end; undefined while that loop is live or still routing. */
@@ -1993,6 +2047,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Enqueue order survives overlapping takes, out-of-order releases, and a restored message being taken again. */
 	readonly #nextTurnMessageOrder = new WeakMap<CustomMessage, number>();
 	#nextTurnMessageSequence = 0;
+	/** Next-turn messages sent with `triggerTurn`: a withdrawal of another message in their take leaves them their turn. */
+	readonly #turnRequestingNextTurnMessages = new WeakSet<CustomMessage>();
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
 	/** Resolvers woken on any change to an input that {@link queuedMessageCount} reads, or on dispose. */
 	readonly #queueDrainWaiters = new Set<() => void>();
@@ -2056,6 +2112,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Takes matching messages out of the next-turn queue, out of what a rolled-back switch would put back in it, and
+	 *  out of the takes that no run can have: those the reset window holds, and those of the hidden drains, whose
+	 *  `setups` the caller then cancels. Another prompt that took one keeps it: its request may already carry it. */
+	#withdrawNextTurnMessages(matches: (message: CustomMessage) => boolean): {
+		messages: Set<CustomMessage>;
+		setups: AbortController[];
+	} {
+		const removed = new Set<CustomMessage>();
+		const keep = (message: CustomMessage): boolean => {
+			if (!matches(message)) return true;
+			removed.add(message);
+			return false;
+		};
+		const kept = this.#pendingNextTurnMessages.filter(keep);
+		if (removed.size > 0) this.#pendingNextTurnMessages = kept;
+		for (const rollback of this.#nextTurnQueueRollbacks) rollback.messages = rollback.messages.filter(keep);
+		const setups: AbortController[] = [];
+		for (const take of this.#nextTurnTakes) {
+			if (!take.setup && !take.resetHeld) continue;
+			const left = take.messages.filter(keep);
+			if (left.length === take.messages.length) continue;
+			take.messages = left;
+			take.withdrawn = true;
+			if (take.setup) setups.push(take.setup);
+		}
+		return { messages: removed, setups };
+	}
+
 	/**
 	 * A take that ends unclaimed returns where its queue would hold it: in the queue, in the rollback snapshot of the
 	 * switch still in progress whose clear came next, or nowhere after any other clear. Abort's advisor preservation
@@ -2105,7 +2189,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		AgentMessage,
 		{ withdrawn: boolean; admission: ActiveQueuedInputAdmission | undefined }
 	>();
-	/** Wakes waiting for a context replacement; their records are in no queue meanwhile. */
+	/** Wake records waiting for a context replacement or for their turn's preparation; they are in no queue meanwhile. */
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
 	/** Tagged inputs that open a run, from its setup until the transcript records them. */
 	readonly #runOpeners = new Set<AgentMessage>();
@@ -2153,6 +2237,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planReferencePath = "local://PLAN.md";
 	/** The approval in force: each approval is a symbol of its own, also one of the same file. */
 	#planReferenceApproval: symbol | undefined;
+	/** Types of the custom messages the history held each time a rebuild replaced it ({@link #replaceHistory}). */
+	readonly #replacedCustomTypes = new Set<string>();
 	/** The approval each reference was built for, until the transcript records it. */
 	readonly #unrecordedPlanReferences = new WeakMap<AgentMessage, symbol>();
 	#clientBridge: ClientBridge | undefined;
@@ -2288,12 +2374,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #startIrcWake}). */
 	#ircWakesAwaitingCompaction = 0;
+	/**
+	 * IRC wake turns started and not yet ended (see {@link #startIrcWake}): until a turn runs, its records are in
+	 * no queue.
+	 */
+	#ircWakesInFlight = 0;
 	/** Signal of the task that closes the open idle delivery window (see {@link #openIdleDeliveryWindow}). */
 	#idleDeliveryWindow: AbortSignal | undefined;
 	/** The yield queue's pending idle flush, run as the window closes unless an IRC wake takes its deliveries. */
 	#idleYieldFlush: (() => Promise<void>) | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
+	/** {@link turnInFlight} as {@link subscribeWakeState} listeners were last told it ({@link #noteTurnState}). */
+	#turnInFlightTold = false;
+	/** Whether a {@link #noteTurnState} check waits for its microtask. */
+	#turnStateCheckQueued = false;
 	/** {@link onBeforeSessionSwitchHooks} listeners. */
 	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
@@ -2332,10 +2427,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before it may fold again, and no other event folds one (see {@link #headFoldAllowed}).
 	 */
 	#compactionHeadSeq = Number.NEGATIVE_INFINITY;
-	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
+	/**
+	 * The latest fold not yet written to the branch; written when a primary model call sends it, or, for a model that
+	 * reads its input append-only, once the provider accepts that call ({@link #writeHead}). A later fold for another
+	 * model replaces it; an append-only head no accepted call wrote is then written from the live head
+	 * ({@link #unrecordedAppendOnlyHead}).
+	 */
 	#unpersistedHead: HeadFold | undefined;
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
+	/**
+	 * The head the main request in flight sends to a model that reads its input append-only, written once the
+	 * provider accepts that request, and only when its payload keeps the prefix ({@link #settleAcceptingHead}).
+	 */
+	#acceptingHead: { fold: HeadFold; data: PersistedHeadData; keepsPrefix: boolean } | undefined;
 	/**
 	 * Sanctioned moves of every model's request prefix so far: forced events, transcript changes and
 	 * message-layer rewrites. With {@link #modelPrefixEpochs}, the epoch the transforms that keep a sent
@@ -2362,6 +2467,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
+	/** False until a run of this transcript commits in this process: {@link #lastTurnSystemPromptOverride} is not known. */
+	#lastTurnSystemPromptOverrideKnown = false;
+	#systemPromptReplacedMemo:
+		| {
+				branch: WeakRef<object>;
+				length: number;
+				replacement: { at: number | undefined; promptHash: string | null } | undefined;
+		  }
+		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -2390,6 +2504,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	/** The reply whose request capture settles before the reply is stored; its tool results wait behind it. */
+	#settlingJournalCapture?: AgentMessage;
+	/**
+	 * A reply kept although the user interrupted while its request capture settled. Run output of its prompt that ended
+	 * before the interrupt and waited behind the settle is kept with it; of tool results, only those of kept replies.
+	 */
+	#keptAcrossInterrupt?: {
+		promptGeneration: number;
+		sessionGeneration: number;
+		owned: () => boolean;
+		branchSelectionVersion: number;
+		callIds: Set<string>;
+	};
 	#sentImages: SentImages | undefined;
 	readonly #persistedMessageKeys = new TurnPersistenceIndex();
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
@@ -2443,6 +2570,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that takes the turn.
 	 */
 	#routeLeft: { run: number; generation: number } | undefined;
+	/**
+	 * The cooldown (route and end) a wait notice last named ({@link #noticeRouteWait}), and the run that named it, by
+	 * the run's abort signal (held weakly): another run names the cooldown it waits for again.
+	 */
+	#routeWaitNamed: { cooling: string; run: WeakRef<AbortSignal> } | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/** Claude account lane (`cred:<id>`/`key:<hash>`) that served the latest Anthropic request. */
@@ -2573,6 +2705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  commands, image normalization) runs before #promptInFlightCount is
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
+	#lastSentMessageTime = 0;
 	/** Dispatches preparing a run of their own. */
 	readonly #pendingRunSetups = new Set<PromptDispatchOutcome>();
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
@@ -2696,6 +2829,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#inheritedKeyShape: string | undefined;
 	readonly #cacheWarmer: CacheWarmer | undefined;
+	readonly #dateCwdReminder: DateCwdReminderInjector | undefined;
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
@@ -2752,6 +2886,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#beginInFlight(): number {
 		this.#promptInFlightCount++;
+		this.#noteTurnState();
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
 			this.#beginComputerTurn();
@@ -2765,6 +2900,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count to a newer turn; with none in flight it still settles, since a turn begun while abort() was
 		// finishing has its bracket reset by it and ends here.
 		if (epoch === this.#inFlightEpoch) this.#promptInFlightCount = Math.max(0, this.#promptInFlightCount - 1);
+		this.#noteTurnState();
 		if (this.#promptInFlightCount !== 0) return;
 		// No turn is in flight any more, a continued run or one that queued messages started included.
 		this.#tools.clearTurnSystemPromptOverride();
@@ -3021,8 +3157,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (custom and non-custom alike) route through emitExternalEvent so message_end both appends to
 	 *  context and notifies event listeners — #persistMessageEnd handles custom-role persistence
 	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
-	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
-	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending().
+	 *  went stranded mid-stream is drawn, since a view draws a sent message from its events alone,
+	 *  matching IrcBridge.flushPending().
 	 *  Nothing saves or draws the events of a disconnected agent, and a held record is saved before
 	 *  any is drawn, so those records take the three steps themselves. */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
@@ -3030,9 +3166,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#idleRecordsHeld || (this.#unsubscribeAgent === undefined && !this.#isDisposed)) {
 			for (const message of records) {
 				this.recordIdle({
+					message,
 					make: () => {
 						this.#applyTaggedInputEffectsFor([message]);
 						this.agent.appendMessage(message);
+						commitRecordReceipts([message]);
 					},
 					save: () => {
 						if (message.role === "custom") this.#saveCustomMessage(message);
@@ -3048,6 +3186,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const record of records) {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 
@@ -3268,6 +3407,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (contextReplacement) {
 			const promptGeneration = this.#promptGeneration;
 			const sessionGeneration = this.#sessionGeneration;
+			const woken = wakeRecords.length;
 			this.#ircWakesAwaitingCompaction++;
 			this.#parkedIrcWakes.add(wakeRecords);
 			this.#notifyWakeState();
@@ -3295,15 +3435,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
-					if (this.#promptGeneration !== promptGeneration) {
+					if (this.#promptGeneration !== promptGeneration || wakeRecords.length < woken) {
 						// An abort during the wait never saw this wake start, so it does not cancel it: the records
 						// take the stranded-aside path, which wakes for IRC messages as a delivery right after the
-						// abort would, and folds asides without `triggerTurn` while the user's interrupt holds.
+						// abort would, and folds asides without `triggerTurn` while the user's interrupt holds. It
+						// judges again what a withdrawal left, which may ask for no turn.
 						this.#irc.queueAside(wakeRecords);
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
-					this.#startIrcWake(wakeRecords);
+					// A copy: the cleanup below unparks this array while the wake prepares its turn.
+					this.#startIrcWake([...wakeRecords]);
 				})
 				.catch(error => logger.warn("IRC wake after compaction failed", { error: String(error) }))
 				.finally(() => {
@@ -3346,7 +3488,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generation = this.#promptGeneration;
 		const sessionGeneration = this.#sessionGeneration;
 		const releaseOpeners = this.#trackRunOpeners(records);
+		const woken = records.length;
+		this.#parkedIrcWakes.add(records);
 		const inFlightEpoch = this.#beginInFlight();
+		// Owed to the records until the wake ends: the lifecycle must not park the session before the turn has run.
+		this.#ircWakesInFlight++;
+		this.#notifyWakeState();
 		// The records are in no queue until the turn starts or the wake gives up on it: an abort in between must not
 		// read the session as quiet and end the run that waits for them.
 		const dispatch = Promise.withResolvers<void>();
@@ -3365,6 +3512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
 			.then(async () => {
+				if (records.length === 0) return undefined;
 				try {
 					return await this.#prepareAgentStart(
 						records[0],
@@ -3397,6 +3545,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
 					return;
 				}
+				this.#parkedIrcWakes.delete(records);
+				// A withdrawal can have taken every record, or the one that asked for this turn.
+				const unasked = records.length < woken && !records.some(record => this.#strandedRecordWakes(record));
 				if (this.#isDisposed) {
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 					return;
@@ -3430,6 +3581,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					releaseOpeners?.();
 					this.#irc.queueAside(records);
 					logger.debug("IRC wake turn deferred behind the running turn");
+					return;
+				}
+				if (unasked || !preparation) {
+					this.#recordWithoutTurn(records);
 					return;
 				}
 				const prepared = this.#tools.commitTurnSystemPrompt(
@@ -3489,6 +3644,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.finally(async () => {
 				returnSystemPrompt?.();
 				releaseOpeners?.();
+				this.#parkedIrcWakes.delete(records);
 				dispatched();
 				try {
 					await this.#waitForPostPromptRecovery(generation);
@@ -3510,6 +3666,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				// Release the in-flight bracket BEFORE settling owned async work.
+				this.#ircWakesInFlight--;
+				this.#notifyWakeState();
 				this.#endInFlight(inFlightEpoch);
 				await this.#finishTurnObservation(observation, turnError);
 			});
@@ -3691,6 +3849,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
+		this.#noteTurnState();
 		this.#clientRunClaimed = false;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
@@ -4098,6 +4257,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#extensionRunner = config.extensionRunner;
 		this.#extensionRunner?.bindPendingWork?.(() => this.pendingWork());
 		this.#cacheWarmer = config.cacheWarmer;
+		this.#dateCwdReminder = config.dateCwdReminder;
 		if (config.cacheWarmer) {
 			const warmer = config.cacheWarmer;
 			warmer.onWarmed = (message, extensionOverride, refresh) =>
@@ -4292,6 +4452,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// parked request instead of sending it.
 		const disposed = new AbortController();
 		this.addDisposer(() => disposed.abort(new Error("Session disposed")));
+		this.disposalSignal = disposed.signal;
 		this.#sideStreamFn = (model, context, options) => {
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed.signal]) : disposed.signal;
 			return runInModelCallScope(this.#modelCallScope, () =>
@@ -4353,6 +4514,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			// The run goes on without a prompt, which is what brings a mode's instructions otherwise.
+			if (!signal?.aborted && (context?.willContinue || this.agent.hasQueuedMessages())) {
+				messages.push(...(await this.#restoreModeInstructions(messages)));
+			}
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent, and a scheduled
@@ -4653,6 +4818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
 			modelInstructions: config.modelInstructions,
 			getMcpServerInstructions: config.getMcpServerInstructions,
+			isMcpServerDormant: config.isMcpServerDormant,
 			bindsMcpToEval: config.bindsMcpToEval,
 			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
 			evalBoundToolNames: config.evalBoundToolNames,
@@ -4723,6 +4889,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+		// A model that reads its input append-only has its prompt replaced by a fold: its head holds the time.
+		this.agent.setSystemPromptReplacedAt(() =>
+			isAppendOnlyModel(this.model) ? this.#tools.promptReplacedAt : this.#systemPromptReplacement()?.at,
+		);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
@@ -4736,7 +4906,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
 		this.agent.setOnModelCallDispatch(() => {
-			this.#persistFoldedHead();
+			// An append-only model's fold is written as its payload goes out, with the leading run it sent.
+			const model = this.model;
+			if (!model || !isAppendOnlyModel(model) || this.#inFlightFold?.modelKey !== wireModelKey(model)) {
+				this.#persistFoldedHead();
+				this.#persistUnrecordedHead();
+			}
 			this.#tools.markHeadSent();
 		});
 		this.#secrets =
@@ -4996,6 +5171,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
+			// Every model a run of this session may be served by: remote compaction runs only when each reads it.
+			routeReaders: () => {
+				const requested = this.requestedModel ?? this.model;
+				return requested ? this.#recovery.routeReaders(requested) : [];
+			},
 			heldFallback: pending => this.#recovery.heldFallback(pending),
 			isStreaming: () => this.isStreaming,
 			activeRunStopped: () =>
@@ -5101,6 +5281,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			retainsAppendOnlyPrefix: () => this.#retainsAppendOnlyPrefix(),
 			forkCacheAffinitySessionId: model => this.forkCacheAffinitySessionId(model),
 			conversationTextVerbosity: model => this.conversationTextVerbosity(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
@@ -5118,12 +5299,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebaseAfterCompaction: () => {
 				this.#stats.rebaseAfterCompaction();
 				this.#persistedMessageKeys.releaseKeys();
+				// A prompt-change notice the compaction dropped is told again.
+				this.#tools.forgetTakenPromptChangeNotice();
 				// The history the head's cache covered is gone: fold held drift into the head now. The fold's
 				// own forced event is the compaction that lets an append-only model's head fold.
 				this.#compactionHeadSeq = this.#forcedHeadSeq + 1;
 				this.forceHeadFold().catch(error => {
 					logger.warn("Head fold after compaction failed", { error: String(error) });
 				});
+			},
+			releaseBeforeCut: () => {
+				// The armed refresh holds the last request and the messages it sent, some of them now before the cut;
+				// the next request arms it again.
+				this.#cacheWarmer?.cancel();
+				const messages = this.agent.state.messages;
+				// A run left open after its loop ended (paused while a child or job can still wake it) keeps the
+				// session messages of that end for the extension `agent_end` it sends when it ends: from now on they
+				// read from the cut on, as a compaction in the end's own maintenance leaves them.
+				const end = this.#loopEnd;
+				if (end && end.activeMessages !== messages) replaceLiveMessages(end.activeMessages, messages);
+				// The turns a later request may send, as the provider context names them: an interrupted-thinking note
+				// reaches only a model that reads it, a reminder may be placed on one, and the model may change before
+				// that request, so every turn some model is sent keeps its state.
+				this.#dateCwdReminder?.retainTurns(
+					convertMessagesForContextView(messages, this.agent.state.model, { anyReader: true }).map(
+						({ message }) => message,
+					),
+				);
+				this.#models.releaseAutoThinkingLevel();
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
@@ -5273,7 +5476,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// once discovery settles.
 		void this.#retryInactiveAdvisorAfterModelDiscovery();
 		void this.#revalidateFallbackChainsAfterModelDiscovery();
-		if (config.rebindModelAfterDiscovery) void this.#rebindActiveModelAfterModelDiscovery();
+		if (config.rebindModelAfterDiscovery) {
+			void this.#rebindActiveModelAfterModelDiscovery();
+			if (typeof this.#modelRegistry.onCatalogLanded === "function") {
+				this.addDisposer(this.#modelRegistry.onCatalogLanded(() => void this.#followEndpointDescription()));
+			}
+		}
 		void this.#surfaceModelRegistryWarningsAfterDiscovery();
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
@@ -6375,6 +6583,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome.setupGeneration = this.#promptGeneration;
 		outcome.setupAdmission = admission;
 		this.#pendingRunSetups.add(outcome);
+		this.#noteTurnState();
 	}
 
 	async #admitSubmission<T>(
@@ -6411,6 +6620,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<T> {
 		while (this.#inputBlocked) await this.#inputBlocked;
 		this.#admittedSubmissionCount++;
+		this.#noteTurnState();
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
@@ -6419,6 +6629,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Remove the aside from the inactive count before removing its matching submission.
 			asideAdmission?.settle();
 			this.#admittedSubmissionCount--;
+			this.#noteTurnState();
 			// Excluded asides (replaced transcript or ACP-deferred) can remain admitted without holding this run open.
 			this.#scheduleRunCheck();
 			this.#projectMoveWake?.();
@@ -6980,6 +7191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#emitRunState(state: "running" | "idle"): void {
 		if (state === "idle") this.#runStartedAt = undefined;
 		else this.#runStartedAt ??= Date.now();
+		this.#noteTurnState();
 		for (const listener of this.#runStateListeners) {
 			try {
 				listener(state);
@@ -7433,7 +7645,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = toError(error).message;
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
-			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
+			if (!this.#settledAgentEnds.has(event)) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
@@ -7530,6 +7742,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
+		if (message.role === "assistant" && !message.requestCapture) {
+			// A reply of an opted-in session says why it has no capture.
+			const optIn = cfgCaptureProviderRequests.provenance(this.settings);
+			if ((optIn === "global" || optIn === "overlay") && cfgCaptureProviderRequests.get(this.settings)) {
+				message.requestCapture = { status: "UNCAPTURED", reason: "no-capture" };
+			}
+		}
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
@@ -7594,12 +7813,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (lastAssistant?.role !== "assistant") return;
 		const knownCalls = new Set(lastAssistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+		// A reply whose request capture still settles is not stored yet: its results go behind it.
+		const deferred: AgentMessage[] | undefined =
+			this.#settlingJournalCapture === lastAssistant || pendingRequestCaptures.has(lastAssistant) ? [] : undefined;
 		for (let index = start; index < messages.length; index++) {
 			const message = messages[index];
 			if (message.role !== "toolResult" || !knownCalls.has(message.toolCallId)) continue;
 			if (semanticToolResult(message.toolName, message)?.toolName === "rewind") continue;
-			this.#persistSessionMessageIfMissing(message);
+			if (deferred) deferred.push(message);
+			else this.#persistSessionMessageIfMissing(message);
 		}
+		if (!deferred?.length) return;
+		// Queued, not awaited: the capture can wait for a switch to commit or roll back, and the switch waits for this.
+		const owned = this.#transcriptOwner();
+		const sessionGeneration = this.#sessionGeneration;
+		const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+		const assistant = lastAssistant;
+		const ownsJournal = () => owned() && this.sessionManager.getBranchSelectionVersion() === branchSelectionVersion;
+		this.#messageEndPersistenceTail = this.#messageEndPersistenceTail
+			.then(async () => {
+				if (
+					(this.#sessionGeneration !== sessionGeneration &&
+						(await this.#sessionGenerationChanged(sessionGeneration))) ||
+					!this.#sessionMessageAlreadyPersisted(assistant)
+				)
+					return;
+				for (const message of deferred) {
+					if (!ownsJournal()) return;
+					this.#persistSessionMessageIfMissing(message);
+				}
+			})
+			.catch(error => logger.warn("Persisting disconnected tool results failed", { error: String(error) }));
 	}
 
 	#noteRunStart(): void {
@@ -7796,12 +8040,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// An abort ends the prompt, not the conversation: input the run took stays part of it.
 		const runOutput = message.role === "assistant" || message.role === "toolResult";
 		if (runOutput ? this.#promptGeneration !== promptGeneration : !owned()) {
-			// The message has already left the agent queue. If it was a deferred TTSR
-			// delivery, queue cleanup cannot clear its reservation.
-			if (message.role === "custom" && message.customType === "ttsr-injection") {
-				this.#ttsr.releaseDeferredReservationFromDetails(message.details);
+			// No await on this path unless a reply was kept behind a settled capture.
+			const keep =
+				runOutput &&
+				this.#keptAcrossInterrupt?.promptGeneration === promptGeneration &&
+				(await this.#keptBehindSettledCapture(promptGeneration, owned));
+			if (keep && message.role === "toolResult") {
+				if (
+					this.#keptAcrossInterrupt?.callIds.delete(message.toolCallId) &&
+					(message.isError || semanticToolResult(message.toolName, message)?.toolName !== "rewind")
+				) {
+					this.#persistSessionMessageIfMissing(message);
+				}
+				return;
 			}
-			return;
+			if (!keep) {
+				// The message has already left the agent queue. If it was a deferred TTSR
+				// delivery, queue cleanup cannot clear its reservation.
+				if (message.role === "custom" && message.customType === "ttsr-injection") {
+					this.#ttsr.releaseDeferredReservationFromDetails(message.details);
+				}
+				return;
+			}
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
 			// One-run instructions must not return from persisted history: prewalk
@@ -7842,7 +8102,72 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#saveRefusalReport(message);
 			return;
 		}
+		if (message.role === "assistant" && pendingRequestCaptures.has(message)) {
+			const sessionGeneration = this.#sessionGeneration;
+			const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+			this.#settlingJournalCapture = message;
+			try {
+				await settleRequestCapture(message);
+				// An abort ends the prompt, not its journal. A switch can still roll back; a committed switch, a reset or
+				// another branch disowns the reply.
+				if (
+					(this.#sessionGeneration !== sessionGeneration &&
+						(await this.#sessionGenerationChanged(sessionGeneration))) ||
+					!owned() ||
+					this.sessionManager.getBranchSelectionVersion() !== branchSelectionVersion ||
+					this.#sessionMessageAlreadyPersisted(message)
+				)
+					return;
+			} finally {
+				this.#settlingJournalCapture = undefined;
+			}
+			if (this.#promptGeneration !== promptGeneration) {
+				this.#persistSessionMessageIfMissing(message, archiveFrames);
+				this.#keepAcrossInterrupt(message, promptGeneration, sessionGeneration, owned, branchSelectionVersion);
+				return;
+			}
+		}
 		this.#persistSessionMessageIfMissing(message, archiveFrames);
+		// After an interrupt, only a reply kept behind a settled capture (above) gets here.
+		if (message.role === "assistant" && this.#promptGeneration !== promptGeneration) {
+			const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+			this.#keepAcrossInterrupt(message, promptGeneration, this.#sessionGeneration, owned, branchSelectionVersion);
+		}
+	}
+
+	/** Once `reply` is stored after an interrupt, the results of its tool calls and later run output of its prompt follow it. */
+	#keepAcrossInterrupt(
+		reply: AssistantMessage,
+		promptGeneration: number,
+		sessionGeneration: number,
+		owned: () => boolean,
+		branchSelectionVersion: number,
+	): void {
+		if (!this.#sessionMessageAlreadyPersisted(reply)) return;
+		const kept =
+			this.#keptAcrossInterrupt?.promptGeneration === promptGeneration ? this.#keptAcrossInterrupt : undefined;
+		const callIds = kept?.callIds ?? new Set<string>();
+		for (const block of reply.content) if (block.type === "toolCall") callIds.add(block.id);
+		this.#keptAcrossInterrupt = kept ?? {
+			promptGeneration,
+			sessionGeneration,
+			owned,
+			branchSelectionVersion,
+			callIds,
+		};
+	}
+
+	/** Whether run output of a prompt that an interrupt ended follows a reply kept behind its settled capture. */
+	async #keptBehindSettledCapture(promptGeneration: number, owned: () => boolean): Promise<boolean> {
+		const kept = this.#keptAcrossInterrupt;
+		if (kept?.promptGeneration !== promptGeneration) return false;
+		// As for that reply: a switch can still roll back; a committed switch, a reset or another branch disowns it.
+		if (
+			this.#sessionGeneration !== kept.sessionGeneration &&
+			(await this.#sessionGenerationChanged(kept.sessionGeneration))
+		)
+			return false;
+		return kept.owned() && owned() && kept.branchSelectionVersion === this.sessionManager.getBranchSelectionVersion();
 	}
 
 	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
@@ -8081,7 +8406,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// bookkeeping — leaving maintenance looking at the previous (e.g.
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
-			this.#lastAssistantMessage = event.message;
+			// A reply from outside the agent's runs is not the run's: the run's end reads the run's own last turn,
+			// and writes it when it failed with nothing streamed. The run may end the same message again later.
+			if (!this.agent.isExternalEvent(event)) this.#lastAssistantMessage = event.message;
 			this.#maintenance.noteAssistantTurn(event.message);
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
@@ -8176,6 +8503,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.steer(checkpointReminder);
 		}
 
+		// The provider accepted the request once its reply streams content, or once the reply ends with neither an
+		// error nor an abort. A reply that ends before any content shows no acceptance; its head stays unwritten.
+		if (
+			event.type === "message_update" &&
+			event.message.role === "assistant" &&
+			event.assistantMessageEvent.type !== "start"
+		) {
+			this.#settleAcceptingHead(true);
+		}
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			const reply = event.message;
+			const output = reply.content.some(block => block.type !== "text" || block.text.length > 0);
+			this.#settleAcceptingHead(output || (reply.stopReason !== "error" && reply.stopReason !== "aborted"));
+		}
 		// Local completion time for prompt→yield timing: stamped here, not by the
 		// provider, so the usage row's Δ is exact and provider-independent — some
 		// providers never report `duration` (gitlab-duo) or stamp `timestamp` at
@@ -8193,6 +8534,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
 			this.#inFlightFold = undefined;
+			this.#acceptingHead = undefined;
 		}
 		if (event.type === "turn_start") {
 			this.#advisors.onPrimaryTurnStart();
@@ -8570,6 +8912,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					maintenanceRoute("resume-post-turn-maintenance");
 				} else if (msg.stopReason !== "error") {
 					maintenanceRoute("skip-post-turn-maintenance");
+					// Speculation skips maintenance, not the stop hooks of a turn that ended on its own: a
+					// hook's continuation comes in this run, not later from the hook owner's own timer.
+					if (
+						msg.stopReason !== "aborted" &&
+						!successfulYieldMessage &&
+						!this.#yieldTerminationPending &&
+						!msg.content.some(content => content.type === "toolCall") &&
+						!event.stop &&
+						this.#routeLeft?.run !== loopEpoch &&
+						!this.#wakeSources()
+					) {
+						const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
+						endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
+						return;
+					}
 					endLoop();
 					return;
 				}
@@ -8765,6 +9122,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maintenanceRoute("malformed-function-call-handled");
 				endLoop({ continuing: true });
 				return;
+			} else if (!requestBodyTimeoutTerminal && this.#recovery.isCommittedTextRateLimit(msg)) {
+				// A rate limit cut the reply after its text rendered: the turn cannot be sent
+				// again, so keep it, wait the limit out or change the model, and go on from there.
+				const didRetry = await this.#recovery.handleRetryableError(msg, { continueCommittedText: true });
+				if (didRetry) {
+					endLoop({ continuing: true });
+					return;
+				}
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
 				// A non-retryable hard error on a model covered by a configured
 				// fallback chain: retrying the SAME model is pointless, but a
@@ -9065,6 +9430,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
+					// After a finished reply only queued input starts a run: a message added there would start one itself.
+					if (!this.agent.state.isStreaming && this.agent.state.messages.at(-1)?.role !== "assistant") {
+						await this.#restoreModeInstructions(this.agent.state.messages);
+					}
 					// While a user interrupt suppresses auto-resume, only a queued steer or a tagged follow-up
 					// authorizes this drain, and it must still be there when the drain claims the agent: a
 					// withdrawal can remove it in between.
@@ -9141,11 +9510,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			schedulerToken: request.schedulerToken,
 		});
 		this.#pendingAgentContinueCount++;
+		this.#noteTurnState();
 		let pendingReleased = false;
 		const releasePending = (flushIfIdle: boolean): void => {
 			if (pendingReleased) return;
 			pendingReleased = true;
 			this.#pendingAgentContinueCount = Math.max(0, this.#pendingAgentContinueCount - 1);
+			this.#noteTurnState();
 			if (flushIfIdle && this.#pendingAgentContinueCount === 0 && !this.isStreaming && !this.#isDisposed) {
 				this.yieldQueue.requestIdleFlush();
 			}
@@ -9555,7 +9926,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on, whichever way its maintenance went: it stopped before a request it would have sent.
 	 */
 	#endLoop(event: AgentEndEvent, activeMessages: AgentMessage[], loopEpoch: number, options?: LoopEndOptions): void {
-		this.#settledAgentEnd = event;
+		this.#settledAgentEnds.add(event);
 		// Maintenance awaits before routing, and a wake, steer or scheduled continuation can
 		// start the next loop meanwhile. Its `agent_start` already told subscribers the run
 		// goes on, so this end folds into the run instead of being announced after it;
@@ -10280,7 +10651,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pinnedTextVerbosity.clear();
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
+		this.#acceptingHead = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
+		this.#lastTurnSystemPromptOverrideKnown = false;
 		// A compaction of the transcript left behind folds nothing in this one.
 		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
@@ -10313,25 +10686,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return head;
 	}
 
+	/**
+	 * Whether this branch keeps a prefix that a model reading its input append-only ({@link isAppendOnlyModel})
+	 * already sent. Such a prefix holds every stored tool result as it went out, so blanking one would change
+	 * input the model has seen. True while such a model is live, and after a switch away from it while one of
+	 * its replies or committed heads is on the branch since the latest compaction or reset.
+	 */
+	#retainsAppendOnlyPrefix(): boolean {
+		if (isAppendOnlyModel(this.model)) return true;
+		const branch = this.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+			let provider: string | undefined;
+			let modelId: string | undefined;
+			if (entry.type === "message" && entry.message.role === "assistant") {
+				({ provider, model: modelId } = entry.message);
+			} else if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) {
+				[provider, modelId] = persistedHeadOf(entry.data)?.modelKey.split("\u0000") ?? [];
+			}
+			if (provider && modelId && isAppendOnlyModel(this.#modelRegistry.find(provider, modelId))) return true;
+		}
+		return false;
+	}
+
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
+		const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
+		// An append-only model's carried tool change rides its tool controls after the sent head, and that
+		// head stays the one on record until a compaction.
+		if (fold.cause === "tool-change" && isAppendOnlyModel(this.#modelRegistry.find(provider, modelId))) return;
 		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
 		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
 		if (
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash
+			persisted.toolsHash === fold.toolsHash &&
+			persisted.replacedAt === fold.replacedAt
 		) {
 			return;
 		}
 		this.#unpersistedHead = fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
-		if (fold.cause !== "tool-change") {
-			const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
-			this.#moveModelPrefix(provider, modelId);
-		}
+		if (fold.cause !== "tool-change") this.#moveModelPrefix(provider, modelId);
 	}
 
 	#moveModelPrefix(provider: string, modelId: string): void {
@@ -10400,15 +10799,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		logger.debug("Extension rewrote the request prefix", { event, extensions });
 	}
 
-	/** Compares a turn's `before_agent_start` override with the previous turn's. */
-	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
+	/**
+	 * Compares a turn's `before_agent_start` override with the previous turn's: true when it changed, undefined when the
+	 * previous turn's is not known (the transcript's first run in this process). A model that reads its input
+	 * append-only keeps the prompt it was sent and is told the change (`SessionTools.setTurnSystemPromptOverride`):
+	 * its prefix does not move.
+	 */
+	#noteTurnSystemPromptOverride(override: string[] | undefined): boolean | undefined {
 		const previous = this.#lastTurnSystemPromptOverride;
+		const known = this.#lastTurnSystemPromptOverrideKnown;
 		this.#lastTurnSystemPromptOverride = override;
+		this.#lastTurnSystemPromptOverrideKnown = true;
 		const same =
 			override === undefined
 				? previous === undefined
 				: previous !== undefined && samePromptBlocks(previous, override);
-		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+		if (!same && !isAppendOnlyModel(this.model)) this.noteExtensionPrefixRewrite("before_agent_start");
+		return known ? !same : undefined;
+	}
+
+	/**
+	 * Records a committed `before_agent_start` override against the replacements on the branch. An opted-in override
+	 * (`replaceSystemPromptPrefix`) that replaced the leading system prompt means the replies so far were reasoned under
+	 * the old prompt: a prefix-bound Responses model replays none of their reasoning. The replacement is recorded on the
+	 * branch with the override's hash, so a resume, a switch back and a `/tree` move read it. A run that moves the prompt
+	 * off the recorded override without opting in is recorded too, with `promptHash: null` and the cutoff kept, so an opted-in
+	 * return to it later reads as a replacement. `changed` is undefined when the previous run's override is not known
+	 * (after a resume or a transcript change): the newest record's override stands for it.
+	 */
+	#noteSystemPromptReplacement(override: string[] | undefined, optedIn: boolean, changed: boolean | undefined): void {
+		const recorded = this.#systemPromptReplacement();
+		const promptHash = override && systemPromptHash(override);
+		const sameAsRecorded = promptHash !== undefined && recorded?.promptHash === promptHash;
+		if (!optedIn || promptHash === undefined) {
+			if (typeof recorded?.promptHash !== "string" || sameAsRecorded) return;
+			this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+				...(recorded?.at === undefined ? {} : { at: recorded.at }),
+				promptHash: null,
+			});
+			return;
+		}
+		if (!(changed ?? !sameAsRecorded)) return;
+		let at = recorded?.at;
+		for (const message of this.agent.state.messages) {
+			if (message.role === "assistant" && (at === undefined || message.timestamp > at)) at = message.timestamp;
+		}
+		if (recorded?.at === at && sameAsRecorded) return;
+		this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+			...(at === undefined ? {} : { at }),
+			promptHash,
+		});
+	}
+
+	/**
+	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `promptHash` is
+	 * null when that record says the prompt moved off an opted-in override.
+	 */
+	#systemPromptReplacement(): { at: number | undefined; promptHash: string | null } | undefined {
+		const branch = this.sessionManager.getBranchView();
+		const memo = this.#systemPromptReplacedMemo;
+		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
+		let replacement: { at: number | undefined; promptHash: string | null } | undefined;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
+			const { at, promptHash } = isRecord(entry.data) ? entry.data : {};
+			if (typeof promptHash !== "string" && promptHash !== null) continue;
+			replacement = { at: typeof at === "number" ? at : undefined, promptHash };
+			break;
+		}
+		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };
+		return replacement;
 	}
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
@@ -10474,22 +10936,95 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Writes the fold the dispatched request captured to the branch as that request goes out. A fold
-	 * made while it was in flight stays unpersisted until a request sends it.
+	 * made while it was in flight stays unpersisted until a request sends it. `sent` is the leading run an
+	 * append-only model's request sent for the fold's prompt, and `override` the per-turn override it sent
+	 * in place of that prompt ({@link SessionTools.keepSentSystemPrompt}). A request to a model that reads its
+	 * input append-only may carry no fold of its own while the branch holds no record of that model's live head;
+	 * {@link #persistUnrecordedHead} writes it then.
 	 */
-	#persistFoldedHead(): void {
+	#persistFoldedHead(sent?: readonly string[], override?: readonly string[]): void {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
-		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
+		this.#writeHead(fold, sent, override);
+	}
+
+	/**
+	 * Writes the live head of a model that reads its input append-only, as a main request to it goes out with no
+	 * fold of its own and the branch holds no record of that head ({@link #unrecordedAppendOnlyHead}). `sent` and
+	 * `override` are that request's, as in {@link #persistFoldedHead}.
+	 */
+	#persistUnrecordedHead(sent?: readonly string[], override?: readonly string[]): void {
+		const unrecorded = this.#unrecordedAppendOnlyHead();
+		if (unrecorded) this.#writeHead(unrecorded, sent, override);
+	}
+
+	/**
+	 * The live head of the current model when that model reads its input append-only and the branch holds no record
+	 * of it. Its fold went unwritten while no request that sent it was accepted, and a fold for another model then
+	 * replaced it in {@link #unpersistedHead}; a switch back restores the head without a fold. Without the record a
+	 * restart renders a new head.
+	 */
+	#unrecordedAppendOnlyHead(): HeadFold | undefined {
+		const model = this.model;
+		if (!model || !isAppendOnlyModel(model)) return undefined;
+		const head = this.#tools.committedHead;
+		if (!head || head.modelKey !== wireModelKey(model)) return undefined;
+		// A carried tool change moves the live head's tools and leaves its record as it was ({@link #onHeadFolded}).
+		const recorded = this.#persistedHeadFor(model);
+		if (recorded?.promptHash === head.promptHash && recorded.replacedAt === head.replacedAt) return undefined;
+		return { ...head, changed: false, cause: "unrecorded" };
+	}
+
+	/**
+	 * Writes a fold's head: `sent` is the leading run the request writing it sent for the fold's prompt, which the
+	 * head then records as built, and `override` the per-turn override that request sent in place of it. A model
+	 * that reads its input append-only has its head written only once the provider accepts the request that sends
+	 * it ({@link #settleAcceptingHead}); until then the fold stays unwritten, so a request that is rejected, or
+	 * whose payload keeps no prefix, leaves it for the next request to write. A request to another model leaves such a
+	 * fold unwritten too.
+	 */
+	#writeHead(fold: HeadFold, sent?: readonly string[], override?: readonly string[]): void {
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,
-			systemPrompt: [...fold.systemPrompt],
+			systemPrompt: [...(sent ?? fold.systemPrompt)],
+			...(sent ? { built: [...fold.systemPrompt], ...(override ? { override: [...override] } : {}) } : {}),
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
+			replacedAt: fold.replacedAt,
 		};
+		const model = this.model;
+		const current = model && fold.modelKey === wireModelKey(model) ? model : undefined;
+		const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
+		if (isAppendOnlyModel(current ?? this.#modelRegistry.find(provider, modelId))) {
+			if (current) this.#acceptingHead = { fold, data, keepsPrefix: true };
+			// A request to another model does not send this fold: it stays in #unpersistedHead for a request that does.
+			return;
+		}
+		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
+	}
+
+	/**
+	 * A main request's payload, as the hook left it, that keeps no prefix ({@link payloadKeepsHead}): its tools
+	 * carry MCP credentials, or it no longer sends the system prompt. It writes no head.
+	 */
+	#noteAcceptingHeadPayload(model: Model, payload: unknown): void {
+		const pending = this.#acceptingHead;
+		if (!pending || pending.fold.modelKey !== wireModelKey(model)) return;
+		if (!payloadKeepsHead(payload, pending.data.systemPrompt)) pending.keepsPrefix = false;
+	}
+
+	/** Writes the head of the request in flight if the provider `accepted` it and it kept the prefix; else drops it. */
+	#settleAcceptingHead(accepted: boolean): void {
+		const pending = this.#acceptingHead;
+		if (!pending) return;
+		this.#acceptingHead = undefined;
+		if (!accepted || !pending.keepsPrefix) return;
+		if (this.#unpersistedHead === pending.fold) this.#unpersistedHead = undefined;
+		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, pending.data);
 	}
 
 	/** Count of forced head-fold events so far (mode changes, compaction, explicit reloads, extension rewrites). */
@@ -10921,14 +11456,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#holdSendForReset(
 		message: CustomMessage,
-		options: { acceptTerminalEmptyStop?: boolean; onDropped?: () => void } | undefined,
+		options:
+			| { acceptTerminalEmptyStop?: boolean; onDropped?: () => void; inputAdmission?: QueuedInputAdmission }
+			| undefined,
 		sessionGeneration: number,
 	): boolean {
 		if (this.#resetWindowDepth === 0) return false;
 		const fromOpened = this.#isCallerInOpenedSession();
+		options?.inputAdmission?.finish();
 		this.#resetHeldSends.push({
 			generation: fromOpened ? sessionGeneration : Math.min(sessionGeneration, this.#resetWindowOpenGeneration),
 			kind: message.customType,
+			message,
 			send: () => this.#sendHeldMessage(message, options),
 			drop: options?.onDropped,
 		});
@@ -10955,13 +11494,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#irc.queueAside([message]);
 			return;
 		}
+		// The send has answered, so its admission is over; a withdrawal can end this turn's setup too.
+		const inputAdmission =
+			message.tag === undefined ? undefined : this.createQueuedInputAdmission(message.tag, "aside");
 		// No caller awaits this turn, so waitForIdle() has to, up to its settle, which wakes the peer messages behind it.
-		const turn: Promise<void> = this.#promptAgentInitiatedMessage(message, options)
+		const turn: Promise<void> = this.#promptAgentInitiatedMessage(message, { ...options, inputAdmission })
 			.then(() => {})
 			.catch(error => {
 				logger.warn("Turn of a held message failed", { customType: message.customType, error: String(error) });
 			})
 			.finally(() => {
+				inputAdmission?.finish();
 				this.#abortUnwinds.delete(turn);
 				this.#scheduleRunCheck();
 			});
@@ -10994,7 +11537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#holdSendForReset(message, options, sessionGeneration);
 		} else if (this.isStreaming) this.#pendingExcludedRows.push(message);
 		else if (aside) this.#recordWithoutTurn([message]);
-		else this.#appendIdleMessage(message, message.display === true && options?.deliverAs !== "nextTurn");
+		else this.#appendIdleMessage(message, message.display === true);
 	}
 
 	/**
@@ -11067,17 +11610,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#settleResetWindow(): void {
 		const generation = this.#sessionGeneration;
-		const wakes = this.#resetIrcRecords;
-		const sends = this.#resetHeldSends;
 		const returns = this.#resetPromptReturns;
-		this.#resetIrcRecords = [];
-		this.#resetHeldSends = [];
 		this.#resetPromptReturns = [];
 		// Newest first: a later prompt's setup built on what an earlier one had taken.
 		for (const held of returns.reverse()) held.giveBack(this.#generationNow(held.generation) === generation);
 		this.#settleIdleRecords();
+		// Read only now: a listener that heard of a record above can have withdrawn what the window still held.
+		const wakes = this.#resetIrcRecords;
+		const sends = [...this.#resetHeldSends];
+		this.#resetIrcRecords = [];
 		// A disposed session starts no turn and puts back nothing the window held.
 		if (this.#isDisposed) {
+			this.#resetHeldSends = [];
 			for (const take of this.#nextTurnTakes) if (take.resetHeld) this.#nextTurnTakes.delete(take);
 			for (const wake of wakes) this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 			for (const held of sends) this.#dropHeldSend(held);
@@ -11087,8 +11631,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const take of this.#nextTurnTakes) {
 			if (!take.resetHeld) continue;
 			take.resetHeld = false;
-			if (take.hiddenDrain && take.clear === this.#nextTurnQueueClear && take.messages.length > 0)
+			if (
+				take.hiddenDrain &&
+				take.clear === this.#nextTurnQueueClear &&
+				take.messages.length > 0 &&
+				(!take.withdrawn || take.messages.some(message => this.#turnRequestingNextTurnMessages.has(message)))
+			) {
 				hiddenDrain = true;
+			}
 			this.#endNextTurnTake(take);
 		}
 		const records: AgentMessage[] = [];
@@ -11115,6 +11665,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		for (const held of sends) {
+			// A listener of an earlier step or send can have withdrawn it.
+			const at = this.#resetHeldSends.indexOf(held);
+			if (at < 0) continue;
+			this.#resetHeldSends.splice(at, 1);
 			if (this.#generationNow(held.generation) === generation) held.send();
 			else this.#dropHeldSend(held);
 		}
@@ -12107,6 +12661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#dropPendingTaggedInputStages();
 		this.agent.reset();
 		this.#maintenance.clearConversationCaches();
+		this.#models.releaseAutoThinkingLevel();
 		this.#prunedTerminalFailure = undefined;
 		// Input that no request carried goes with the conversation it was in: the model never reads it now.
 		this.#inputUnsent = false;
@@ -12467,7 +13022,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The user is active: a live cache-keepalive record keeps renewing.
 		const sessionId = this.agent.sessionId;
 		if (sessionId) noteClaudeCacheActivity(sessionId);
-		void prewarmModelConnection(model);
+		prewarmUnlessPaused(model);
 	}
 
 	get isAborting(): boolean {
@@ -13331,6 +13886,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
+		this.#replaceHistory(messages);
+	}
+
+	/** Makes rebuilt messages the live history; {@link #restoreModeInstructions} adds what a run still needs of the old. */
+	#replaceHistory(messages: AgentMessage[]): void {
+		for (const message of this.agent.state.messages) {
+			if (message.role === "custom") this.#replacedCustomTypes.add(message.customType);
+		}
 		this.agent.replaceMessages(messages);
 	}
 
@@ -14055,6 +14618,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/**
+	 * Appends to the history the instructions of each active mode that a rebuild replaced and `context`, which the next
+	 * request sends, lacks. Returns them. A mode whose instructions the history never held gets none, as its own
+	 * message is still on the way; neither does one whose newer message waits in the steering queue.
+	 */
+	async #restoreModeInstructions(context: readonly AgentMessage[]): Promise<CustomMessage[]> {
+		if (this.#replacedCustomTypes.size === 0) return [];
+		const active = [await this.#buildPlanModeMessage(), this.#buildGoalModeMessage(), this.#buildVibeModeMessage()];
+		const missing = new Set(this.#replacedCustomTypes);
+		for (const held of [context, this.agent.peekSteeringQueue()]) {
+			for (const message of held) if (message.role === "custom") missing.delete(message.customType);
+		}
+		const restored = active.filter(
+			(message): message is CustomMessage => message !== null && missing.has(message.customType),
+		);
+		for (const message of restored) {
+			this.agent.emitExternalEvent({ type: "message_start", message });
+			this.agent.emitExternalEvent({ type: "message_end", message });
+		}
+		return restored;
+	}
+
 	#sanitizeGoalTodoText(text: string): string {
 		return escapeXmlText(text)
 			.replace(/\r\n/g, "\\n")
@@ -14461,6 +15046,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
+		this.#noteTurnState();
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -14483,6 +15069,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			if (claimEpoch === this.#inFlightEpoch) {
 				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+				this.#noteTurnState();
 				// Dropped after the settle wake inside #endInFlight (this
 				// frame settles after #promptWithMessage returns): wake the
 				// parked steers again so they re-check against zero and
@@ -15513,6 +16100,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Folds the head for a prompt a hook asked to replace the sent one with ({@link SessionTools.foldReplacedPrompt}).
+	 * An opaque compaction made under the old prompt goes with it, also one a speculation holds ready: the model reads
+	 * the history behind it from now on.
+	 * A running loop holds the messages of its context, so with such a compaction in it the next run replaces the
+	 * prompt; until then the turn is told the change.
+	 */
+	async #replaceSentPrompt(prompt: readonly string[]): Promise<void> {
+		const native = () =>
+			this.messages.find(
+				message =>
+					message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory",
+			);
+		if (this.agent.state.isStreaming && native()) return;
+		if (await this.#tools.foldReplacedPrompt(prompt)) this.#maintenance.cancelSpeculation();
+		const { model } = this;
+		const replacedAt = this.#tools.promptReplacedAt;
+		const summary = native();
+		if (!model || replacedAt === undefined || !summary || summary.timestamp > replacedAt) return;
+		const patches = this.sessionManager.getBranch().flatMap(entry => {
+			if (entry.type !== "compaction" || !entry.preserveData || !getOpenAiRemoteCompactionPayload(entry)) return [];
+			if (!canReplayRemoteCompaction(entry.preserveData, model)) return [];
+			return [{ entryId: entry.id, entry: { preserveData: retireRemoteCompaction(entry.preserveData, model) } }];
+		});
+		// The fields are set at once: the rebuild reads them, and no other session can come in between.
+		const stored = this.sessionManager.patchEntries(patches);
+		this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext(model).messages);
+		await stored;
+	}
+
+	/**
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
 	 * `signal` cancels awaited setup (memory auto-recall, the handlers) for both direct and queued turns.
@@ -15596,6 +16213,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			};
 			if (!overrideIsCurrent()) continue;
+			const replaces = result?.replaceSystemPromptPrefix === true;
+			if (replaces && result?.systemPrompt !== undefined) {
+				await this.#replaceSentPrompt(result.systemPrompt);
+				if (!isCurrent()) return cancelled;
+			}
 			const messages: AgentMessage[] = [];
 			if (basePreparation.memoryRecall) messages.push(basePreparation.memoryRecall);
 			if (basePreparation.memoryNotice) {
@@ -15641,9 +16263,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
-					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					const overrideChanged = this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					this.#noteSystemPromptReplacement(result?.systemPrompt, replaces, overrideChanged);
 					if (result?.systemPrompt !== undefined) {
-						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
+						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt, replaces);
 					} else {
 						this.#tools.clearTurnSystemPromptOverride({ applyBase: true });
 					}
@@ -15806,7 +16429,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.queuedTake) options.queuedTake.resetHeld = true;
 			return false;
 		}
-		if (queuedInputTag(message) !== undefined) this.#runOpeners.add(message);
+		const releaseOpeners = this.#trackRunOpeners([...(options?.prependMessages ?? []), message]);
+		let releaseNextTurnOpeners: (() => void) | undefined;
 		const inFlightEpoch = this.#beginInFlight();
 		// Client ownership is reserved by #prompt before dispatch preprocessing
 		// and released when its bracket settles; callers that reach this
@@ -15816,6 +16440,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		this.#promptSequence++;
 		const setupAbort = this.#beginTurnSetup();
+		if (options?.queuedTake) options.queuedTake.setup = setupAbort;
 		const taken: Array<(refusedInPlace: boolean) => void> = [];
 		const preparation = {
 			generation: sessionGeneration,
@@ -15866,16 +16491,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#flushExcludedRows();
 			// A transition or abort that began meanwhile owns what is pending.
 			if (this.#promptGeneration !== generation) return false;
-			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
-			if (this.#ircAwaitingAssignment) {
-				const owner = Symbol("assignment wait");
-				this.#assignmentWaitOwner = owner;
-				this.#ircAwaitingAssignment = false;
-				taken.push(refusedInPlace => {
-					if (refusedInPlace && this.#assignmentWaitOwner === owner) this.#ircAwaitingAssignment = true;
-				});
-			}
-			this.#foldIdleDeliveriesIntoPrompt();
+			const foldWaitingDeliveries = (): void => {
+				// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
+				if (this.#ircAwaitingAssignment) {
+					const owner = Symbol("assignment wait");
+					this.#assignmentWaitOwner = owner;
+					this.#ircAwaitingAssignment = false;
+					taken.push(refusedInPlace => {
+						if (refusedInPlace && this.#assignmentWaitOwner === owner) this.#ircAwaitingAssignment = true;
+					});
+				}
+				this.#foldIdleDeliveriesIntoPrompt();
+			};
+			if (!options?.queuedTake) foldWaitingDeliveries();
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
@@ -15996,7 +16624,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			nextTurnTake.messages = nextTurnTake.messages.filter(
 				msg => msg.customType !== "session-persistence-error" || this.sessionManager.getPersistenceFailure(),
 			);
+			releaseNextTurnOpeners = this.#trackRunOpeners(nextTurnTake.messages);
 			messages.push(...nextTurnTake.messages);
+			if (options?.queuedTake) {
+				// A withdrawal reaches the messages of a hidden drain through the drain's own take.
+				this.#nextTurnTakes.delete(nextTurnTake);
+				options.queuedTake.messages.push(...nextTurnTake.messages);
+				nextTurnTake = undefined;
+			}
 
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
@@ -16030,35 +16665,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages.push(...prepared.messages);
 			const { catalog: baseCatalogDelivered, routes: baseRoutesDelivered } = prepared.toolCommandDelivery;
 
-			// Auto thinking: classify this real user turn and set the effective level
-			// before the model request. A user-invoked `/skill:<name>` arrives as a
-			// user-attributed skill custom message whose expanded body is the task
-			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
-			// (developer roles), agent-originated or autoloaded skill injections, and
-			// non-auto sessions are skipped. Never blocks the turn — failures fall
-			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
-			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
-			const effortText = isUserTurn ? expandedText : options?.keywordSource;
-			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
-			if (
-				this.isAutoThinking &&
-				effortText !== undefined &&
-				!relaxed &&
-				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
-			) {
-				await this.#models.applyAutoThinkingLevel(
-					effortText,
-					generation,
-					options?.solutionSpace,
-					setupAbort.signal,
-				);
-				if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
-					return false;
-				}
-			}
-
 			// Only the tool command mount notice can carry substantial inline docs (up to
 			// TOOL_COMMAND_DOCS_TOTAL_BUDGET), so preview it in a copy and let context
 			// maintenance see the request's true size without consuming a delta a
@@ -16081,6 +16688,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
 				return false;
+			}
+			// Auto thinking: classify this real user turn and set the effective level
+			// before the model request. A user-invoked `/skill:<name>` arrives as a
+			// user-attributed skill custom message whose expanded body is the task
+			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
+			// (developer roles), agent-originated or autoloaded skill injections, and
+			// non-auto sessions are skipped. Never blocks the turn — failures fall
+			// back to a concrete level inside the helper. After the pre-prompt compaction:
+			// its request reads the cache at the level the conversation was sent with, and
+			// the level it releases is classified for this turn, not the next one.
+			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
+			const effortText = isUserTurn ? expandedText : options?.keywordSource;
+			// `chillax` settles the turn's effort itself, so classification is skipped.
+			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
+			let classifiedLevel: Effort | undefined;
+			if (
+				this.isAutoThinking &&
+				effortText !== undefined &&
+				!relaxed &&
+				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
+			) {
+				classifiedLevel = await this.#models.applyAutoThinkingLevel(
+					effortText,
+					generation,
+					options?.solutionSpace,
+					setupAbort.signal,
+				);
+				if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
+					return false;
+				}
 			}
 			// A failed image description due for a retry is retried now, so a description it recovers
 			// reaches this request as a notice instead of trailing it.
@@ -16118,6 +16755,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (eager >= 0) messages.splice(eager, 1);
 				}
 			}
+			// A busy-retry waiting behind a run the dispose ended starts no run on the closing session.
+			const refused = (): boolean =>
+				setupAbort.signal.aborted || this.#resetWindowDepth > 0 || this.#sessionGeneration !== sessionGeneration;
+			if (options?.queuedTake) {
+				// A withdrawal or an abort can still end this prompt while another run goes on. That run keeps its waiting
+				// asides and finished jobs until this prompt takes the agent, which no await below separates from this wait.
+				while (this.agent.state.isStreaming) await this.agent.waitForIdle();
+				if (refused()) return false;
+				foldWaitingDeliveries();
+			}
 			// A tagged opener's effects apply once its run is about to start: the notices below then announce
 			// its aliases and preludes, and a run that failed before this point leaves none.
 			const openerEffects = this.#taggedInputEffects.get(message);
@@ -16146,6 +16793,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#tools.takeMcpInstructionsNotice()
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
+			const taskAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeTaskAgentNotice() : undefined;
+			const perCallModelNotice = isUserQueuedMessage(message) ? this.#tools.takePerCallModelNotice() : undefined;
 			// Changed rules may not wait for a person, as tool and skill notices do: every turn start tells them.
 			const promptChangeNotice = this.#tools.takePromptChangeNotice();
 			// After the prompt change notice: a skill list that notice holds is not told again.
@@ -16166,6 +16815,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				evalPreludeNotice ||
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
+				taskAgentNotice ||
+				perCallModelNotice ||
 				skillNotice ||
 				promptChangeNotice ||
 				recoveryNotice ||
@@ -16179,6 +16830,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
+					...(taskAgentNotice ? [taskAgentNotice] : []),
+					...(perCallModelNotice ? [perCallModelNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
 					...(recoveryNotice ? [recoveryNotice] : []),
@@ -16209,9 +16862,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#promptPreludes.set(prelude, true);
 				}
 			}
-			// A busy-retry waiting behind a run the dispose ended starts no run on the closing session.
-			const refused = (): boolean =>
-				setupAbort.signal.aborted || this.#resetWindowDepth > 0 || this.#sessionGeneration !== sessionGeneration;
 			if (giveBackPreparation) giveBackPreparation = this.#holdUntilSent(messages, giveBackPreparation);
 			try {
 				for (;;) {
@@ -16231,6 +16881,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							if (planReferenceMessage && this.#carriesPendingPlan(planReferenceMessage)) {
 								this.#planReferenceSent = true;
 							}
+							if (classifiedLevel !== undefined) this.#models.commitAutoThinkingLevel(classifiedLevel);
 							this.#assignmentWaitOwner = undefined;
 							if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
 							if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
@@ -16244,8 +16895,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							if (refused() || this.#pendingPlanApproval() !== planApproval) return true;
 							// The reply this prompt was set up or waited behind queues its notice only once it has settled.
 							const notices = this.#takeFallbackNotices();
-							nextTurnTake?.messages.push(...notices);
+							(nextTurnTake ?? options?.queuedTake)?.messages.push(...notices);
 							messages.push(...notices);
+							// The attempt that follows at once starts the run, unless another run has the agent.
+							if (options?.queuedTake && !this.agent.state.isStreaming) options.queuedTake.setup = undefined;
 							return false;
 						},
 						options?.onRunClaim,
@@ -16270,12 +16923,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} finally {
 			giveBackPreparation?.();
-			if (!claimed && options?.queuedTake && this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
+			if (options?.queuedTake && !claimed) {
+				// No run has the messages: a withdrawal finds them until their queue has them back.
+				options.queuedTake.setup = setupAbort;
+				if (this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
+			}
 			this.#returnPromptPreparation(preparation);
 			if (nextTurnTake) this.#endNextTurnTake(nextTurnTake);
-			this.#runOpeners.delete(message);
-			// The per-turn before_agent_start override lives only for this turn.
-			this.#tools.clearTurnSystemPromptOverride();
+			releaseOpeners?.();
+			releaseNextTurnOpeners?.();
+			// The per-turn before_agent_start override lives only for this turn; one that did not start took its own back
+			// above, and what is left belongs to the run that has the agent.
+			if (claimed) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
@@ -16386,6 +17045,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			hasPendingMessages: () => this.queuedMessageCount > 0,
 			withdrawQueued: (tags, options) => this.withdrawQueued(tags, options),
+			withdrawsQueuedCards: true,
 			shutdown: () => {
 				// Await the idempotent dispose() before exiting so the browser
 				// reaper and other bounded teardown complete — a fire-and-forget
@@ -16488,6 +17148,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...baseCtx,
 			get withdrawQueued() {
 				return baseCtx.withdrawQueued;
+			},
+			get withdrawsQueuedCards() {
+				return baseCtx.withdrawsQueuedCards;
 			},
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 			signal: controller.signal,
@@ -17421,7 +18084,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean): void {
 		this.#pushPendingNextTurnMessage(message);
-		if (triggerTurn) this.#scheduleHiddenNextTurnDrain();
+		if (!triggerTurn) return;
+		this.#turnRequestingNextTurnMessages.add(message);
+		this.#scheduleHiddenNextTurnDrain();
 	}
 
 	#scheduleHiddenNextTurnDrain(): void {
@@ -17494,6 +18159,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		take.hiddenDrain = true;
 		const prependMessages = take.messages.filter(pending => pending !== message);
 		const textContent = this.#getCustomMessageTextContent(message);
+		const generation = this.#promptGeneration;
 		let started = false;
 		try {
 			started =
@@ -17503,12 +18169,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queuedTake: take,
 				})) === true;
 		} finally {
+			// After an abort, a withdrawal gives the messages that stay no new turn: they wait for the next prompt.
+			const resumes = !started && take.withdrawn === true && this.#promptGeneration === generation;
 			// A refused stop request must not reach a later prompt of the user.
-			if (!started && !take.resetHeld) {
+			if (!started && !take.resetHeld && !resumes) {
 				take.messages = take.messages.filter(queued => queued.customType !== "session-stop-continuation");
 			}
 			this.#endNextTurnTake(take);
+			if (resumes) this.#resumeNextTurnMessages();
+			else if (!started && !take.resetHeld && this.#unsubscribeAgent === undefined) {
+				void this.#resumeNextTurnMessagesAfterCompaction();
+			}
 		}
+	}
+
+	/** Schedules a turn for the next-turn messages when one of them asked for it. */
+	#resumeNextTurnMessages(): void {
+		if (this.#pendingNextTurnMessages.some(message => this.#turnRequestingNextTurnMessages.has(message))) {
+			this.#scheduleHiddenNextTurnDrain();
+		}
+	}
+
+	/** `/compact` leaves the next-turn queue in place, and nothing else resumes the turn whose setup it ended. */
+	async #resumeNextTurnMessagesAfterCompaction(): Promise<void> {
+		await this.#maintenance.waitForContextReplacement();
+		await this.waitForSessionTransition();
+		if (!this.#isDisposed && this.#unsubscribeAgent !== undefined) this.#resumeNextTurnMessages();
 	}
 
 	#getCustomMessageTextContent(message: Pick<CustomMessage, "content">): string {
@@ -17565,16 +18251,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
 	 *  are expected) must not assume dispatch happened just because this was awaited. A message
 	 *  whose turn did not start is kept or held here ({@link #keepUnstartedMessage},
-	 *  {@link #holdSendForReset}), so no caller stores it again. */
+	 *  {@link #holdSendForReset}), so no caller stores it again, unless it was withdrawn. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean; turnRequested?: boolean; onDropped?: () => void },
+		options?: {
+			acceptTerminalEmptyStop?: boolean;
+			turnRequested?: boolean;
+			onDropped?: () => void;
+			inputAdmission?: QueuedInputAdmission;
+		},
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
 		if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
+		// Until its own run has the message, an abort or another run can still leave it waiting: keep it withdrawable.
+		const inputAdmission = options?.inputAdmission;
+		inputAdmission?.track();
 		const turnRequested = options?.turnRequested !== false;
 		const inFlightEpoch = this.#beginInFlight();
 		const setupAbort = this.#beginTurnSetup();
+		// A withdrawal ends the message's own preparation, and no other work of the session.
+		inputAdmission?.signal.addEventListener("abort", () => setupAbort.abort(), { once: true });
+		let releaseOpener: (() => void) | undefined;
 		let claimed = false;
 		let returnSystemPrompt: (() => void) | undefined;
 		let turnError: unknown;
@@ -17590,16 +18287,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			const wake = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration, undo => {
+			const wake = await this.#prepareTriggeredTurn(message, setupAbort.signal, undo => {
 				returnSystemPrompt = undo;
 			});
 			prepared = wake?.messages;
 			if (wake) giveBackPreparation = this.#holdUntilSent(wake.messages, wake.rollback);
+			if (inputAdmission?.withdrawn) return false;
 			// A transition stopped the preparation, or began during it.
 			if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 			// An aside that starts a turn only because the session was idle gets none once a dispose began.
 			if (!prepared || setupAbort.signal.aborted || (!turnRequested && this.#disposeInProgress())) {
-				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
+				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
+				return false;
+			}
+			// A run that started during the preparation has the agent. The message goes to it, and has a turn of its own if
+			// that run ends before taking it. No await may separate this check from the dispatch.
+			if (this.agent.state.isStreaming) {
+				inputAdmission?.finish();
+				if (turnRequested) this.#turnRequestingAsides.add(message);
+				this.#irc.queueAside([message]);
 				return false;
 			}
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -17609,6 +18315,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
+			// The observer is an outside callback and can withdraw the message: no run has it yet.
+			if (inputAdmission?.withdrawn) return false;
+			inputAdmission?.finish();
+			releaseOpener = this.#trackRunOpeners([message]);
 			claimed = true;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
@@ -17619,14 +18329,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#waitForPostPromptRecovery();
 			return true;
 		} catch (error) {
+			if (inputAdmission?.withdrawn) return false;
 			turnError = error;
-			// A run that started during the preparation has the agent: the message goes to it, as one sent to it does.
-			const busy = error instanceof AgentBusyError;
-			if (busy) claimed = false;
-			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested);
-			if (busy) return false;
+			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
 			throw error;
 		} finally {
+			releaseOpener?.();
 			giveBackPreparation?.();
 			if (!claimed) returnSystemPrompt?.();
 			// A notice the preparation took for a turn that did not start goes to the next turn start or step.
@@ -17646,12 +18354,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Keeps a message whose turn did not start, exactly once: with the transition that has the agent disconnected, with
-	 * the run that started meanwhile, or in the transcript without a turn. Dropped when its session is gone.
+	 * the run that started meanwhile, or in the transcript without a turn. Dropped when it was withdrawn or its session
+	 * is gone.
 	 */
-	async #keepUnstartedMessage(message: CustomMessage, sessionGeneration: number, triggerTurn: boolean): Promise<void> {
-		if (await this.#sessionGenerationChanged(sessionGeneration)) return;
-		// The preparation of a user-authored message may have recorded it already.
-		if (this.agent.state.messages.includes(message)) return;
+	async #keepUnstartedMessage(
+		message: CustomMessage,
+		sessionGeneration: number,
+		triggerTurn: boolean,
+		inputAdmission: QueuedInputAdmission | undefined,
+	): Promise<void> {
+		if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return;
+		inputAdmission?.finish();
 		if (this.#unsubscribeAgent === undefined && !this.#isDisposed) {
 			this.#parkAsideForSessionTransition(message, { triggerTurn, sessionGeneration });
 		} else if (this.agent.state.isStreaming) {
@@ -17663,13 +18376,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Prepares the turn that `message` starts and passes its usage check ({@link #admitRun}). A user-authored message
 	 * starts user work, so its preparation is that of a prompt; any other is prepared as a wake. Returns the messages
-	 * to send with the preparation's give-back, or undefined when preparation was cancelled: a user-authored message
-	 * is then kept in the transcript without a turn (dropped only when the session it belonged to is gone).
+	 * to send with the preparation's give-back, or undefined when preparation was cancelled.
 	 */
 	async #prepareTriggeredTurn(
 		message: CustomMessage,
 		signal: AbortSignal,
-		sessionGeneration: number,
 		onSystemPrompt: (undo: () => void) => void,
 	): Promise<{ messages: AgentMessage[]; rollback: () => void } | undefined> {
 		const userAuthored = isUserAuthoredQueuedMessage(message);
@@ -17677,29 +18388,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!userAuthored || typeof message.content === "string"
 				? []
 				: message.content.filter((part): part is ImageContent => part.type === "image");
-		let prepared: PreparedRunStart | undefined;
-		try {
-			prepared = await this.#prepareAdmittedStart(
-				message,
-				userAuthored ? this.#getCustomMessageTextContent(message) : "",
-				images.length > 0 ? images : undefined,
-				this.#promptGeneration,
-				signal,
-				onSystemPrompt,
-				userAuthored ? "prompt" : "wake",
-			);
-		} catch (error) {
-			if (userAuthored && !(await this.#sessionGenerationChanged(sessionGeneration))) {
-				this.#recordWithoutTurn([message]);
-			}
-			throw error;
-		}
-		if (!prepared) {
-			// An open reset window takes the message in {@link #promptAgentInitiatedMessage}, which keeps any other too.
-			if (!userAuthored || this.#resetWindowDepth > 0) return undefined;
-			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
-			return undefined;
-		}
+		const prepared = await this.#prepareAdmittedStart(
+			message,
+			userAuthored ? this.#getCustomMessageTextContent(message) : "",
+			images.length > 0 ? images : undefined,
+			this.#promptGeneration,
+			signal,
+			onSystemPrompt,
+			userAuthored ? "prompt" : "wake",
+		);
+		if (!prepared) return undefined;
 		const notice = this.#tools.takePromptChangeNotice();
 		return {
 			messages: notice ? [notice, message, ...prepared.messages] : [message, ...prepared.messages],
@@ -17764,7 +18462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			attribution: message.attribution ?? "agent",
 			...(message.tag !== undefined && { tag: message.tag }),
-			timestamp: Date.now(),
+			timestamp: this.#nextSentMessageTime(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const preprocessed = options?.preprocessed;
@@ -17836,16 +18534,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			origin?: InputOrigin;
 			/** Called when the session is left before the turn that the message asks for: no session has the message. */
 			onDropped?: () => void;
+			/** The admission of a message its host has held since the send; without one, a tagged message gets its own. */
+			inputAdmission?: QueuedInputAdmission;
 		},
 	): Promise<boolean> {
 		// A dispose under way rejects new work at once ({@link beginDispose}). A send that could start a turn is new
 		// work: refuse it here, before any admission. A send admitted before the dispose began is not refused here.
 		if (this.#disposeInProgress() && (options?.triggerTurn === true || options?.deliverAs === "aside")) return false;
+		const payload = normalizeCustomMessagePayload<T>(message);
+		const tag = withdrawalTagOf(payload);
+		const inputAdmission =
+			options?.inputAdmission ??
+			(tag === undefined ? undefined : this.createQueuedInputAdmission(tag, options?.deliverAs ?? "steer"));
+		if (inputAdmission?.withdrawn) return false;
+		inputAdmission?.track();
 		// Tied to the session the record goes to: the run check does not wait for an admission that a committed
 		// transition has overtaken or an ACP client defers ({@link #inactiveAsideAdmissionCount}).
 		const admission =
 			options?.deliverAs === "aside" && options.triggerTurn === true ? this.#admitTurnRequestingAside() : undefined;
-		return this.#admitSubmission(() => this.#sendCustomMessage(message, options, admission), undefined, admission);
+		try {
+			return await this.#admitSubmission(
+				() => this.#sendCustomMessage(payload, options, admission, inputAdmission),
+				undefined,
+				admission,
+			);
+		} finally {
+			inputAdmission?.finish();
+		}
 	}
 
 	/** Append a custom message to the agent context and persist it as a session entry. */
@@ -17865,11 +18580,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// queued matches the entry to them by it.
 			message.timestamp,
 			message.excludeFromContext,
+			undefined,
+			message.tag,
 		);
 	}
 
 	#appendIdleMessage(message: CustomMessage, paint: boolean): void {
 		this.recordIdle({
+			message,
 			make: () => this.agent.appendMessage(message),
 			save: () => this.#saveCustomMessage(message),
 			paint: paint ? () => this.#paintRecord(message) : undefined,
@@ -17877,15 +18595,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #sendCustomMessage<T = unknown>(
-		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-			onDropped?: () => void;
-		},
-		admission?: TurnRequestingAsideAdmission,
+		message: NormalizedCustomMessagePayload<T>,
+		options:
+			| {
+					triggerTurn?: boolean;
+					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+					queueChipText?: string;
+					acceptTerminalEmptyStop?: boolean;
+					onDropped?: () => void;
+			  }
+			| undefined,
+		admission: TurnRequestingAsideAdmission | undefined,
+		inputAdmission: QueuedInputAdmission | undefined,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -17895,16 +18616,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission, inputAdmission);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome, admission);
+			return await this.#dispatchCustomMessage(message, options, outcome, admission, inputAdmission);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
 	}
 
+	/**
+	 * The time of a sent custom message, which no other sent one has: a view tells messages of one type apart by it,
+	 * in their events and in a history rebuilt from the session, and an extension can send many in a millisecond.
+	 */
+	#nextSentMessageTime(): number {
+		const stored = this.messages.findLast(message => message.role === "custom")?.timestamp;
+		// A damaged entry's time is no number.
+		const after = Math.max(this.#lastSentMessageTime, stored !== undefined && Number.isFinite(stored) ? stored : 0);
+		this.#lastSentMessageTime = Math.max(Date.now(), after + 1);
+		return this.#lastSentMessageTime;
+	}
+
 	async #dispatchCustomMessage<T = unknown>(
-		message: CustomMessagePayload<T>,
+		normalizedPayload: NormalizedCustomMessagePayload<T>,
 		options:
 			| {
 					triggerTurn?: boolean;
@@ -17916,6 +18649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		admission: TurnRequestingAsideAdmission | undefined,
+		inputAdmission: QueuedInputAdmission | undefined,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
@@ -17950,7 +18684,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options = { ...options, triggerTurn: false, deliverAs: undefined };
 			}
 		}
-		const normalizedPayload = normalizeCustomMessagePayload<T>(message);
 		const suppressQueueChip = options?.deliverAs === "nextTurn" || options?.deliverAs === "aside";
 		const details =
 			options?.queueChipText && !suppressQueueChip
@@ -17969,10 +18702,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			attribution: normalizedPayload.attribution,
 			excludeFromContext: normalizedPayload.excludeFromContext,
-			timestamp: Date.now(),
+			...(normalizedPayload.tag !== undefined && { tag: normalizedPayload.tag }),
+			timestamp: this.#nextSentMessageTime(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (inputAdmission?.withdrawn) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -17989,9 +18724,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 		}
 		if (this.#resetWindowDepth > 0) {
+			inputAdmission?.finish();
 			this.#dispatchInResetWindow(normalizedAppMessage, options, sessionGeneration);
 			return false;
 		}
+		// An aside still awaits its session check; every other delivery reaches its queue or its run with no more awaits.
+		if (options?.deliverAs !== "aside") inputAdmission?.finish();
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -18001,7 +18739,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
-				if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
+				if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return false;
+				inputAdmission?.finish();
 				// The record lands below, where the run check can see it: this send no longer holds the run open.
 				admission?.settle();
 				// Non-interrupting: the agent loop's step-boundary poll (see the setAsideMessageProvider
@@ -18034,15 +18773,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 					onDropped: options.onDropped,
+					inputAdmission,
 				});
 				return outcome.sessionClaimed;
 			}
-			this.#appendCustomMessage(normalizedAppMessage);
-			return false;
 		}
 
 		if (options?.deliverAs === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
+			if ((await this.#sessionGenerationChanged(sessionGeneration)) || inputAdmission?.withdrawn) return false;
+			inputAdmission?.finish();
 			if (this.#resetWindowDepth > 0) {
 				this.#dispatchInResetWindow(normalizedAppMessage, options, sessionGeneration);
 				return false;
@@ -18064,7 +18803,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Plan mode stays user-driven: fold into context without an autonomous turn, same as
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
 				// event-emitting fold path (not a direct append) so a displayable aside that began
-				// streaming still gets the message_end its sender's rebuild-skip decision expects.
+				// streaming is drawn.
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
@@ -18096,6 +18835,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				turnRequested,
 				onDropped: options.onDropped,
+				inputAdmission,
 			});
 			return outcome.sessionClaimed;
 		}
@@ -18107,6 +18847,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 				onDropped: options.onDropped,
+				inputAdmission,
 			});
 			return outcome.sessionClaimed;
 		}
@@ -18118,13 +18859,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// above, before any listener sees these events, so a transcript replay racing this
 			// append always finds it — EventController defers pre-initial-render custom paints
 			// to that replay. Extension observers are detached so they cannot stall the caller.
-			await this.#emitSessionEvent(
-				{ type: "message_start", message: normalizedAppMessage },
-				{ detachExtensions: true },
-			);
-			await this.#emitSessionEvent(
-				{ type: "message_end", message: normalizedAppMessage },
-				{ detachExtensions: true },
+			// Both go out before anything else can: a listener pairs a start with the next end.
+			await Promise.all(
+				(["message_start", "message_end"] as const).map(type =>
+					this.#emitSessionEvent({ type, message: normalizedAppMessage }, { detachExtensions: true }),
+				),
 			);
 		}
 		return false;
@@ -18267,7 +19006,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Track a tagged input before it is a message; withdrawal applies once it is queue-bound. */
-	createQueuedInputAdmission(tag: string, delivery: "steer" | "followUp" | "aside"): QueuedInputAdmission {
+	createQueuedInputAdmission(
+		tag: string,
+		delivery: "steer" | "followUp" | "aside" | "nextTurn",
+	): QueuedInputAdmission {
 		const queue = delivery === "steer" ? "steering" : delivery;
 		const controller = new AbortController();
 		const admission: ActiveQueuedInputAdmission = {
@@ -18316,7 +19058,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const wanted = new Set(tags);
 		const matches = (message: AgentMessage): boolean => {
 			const tag = queuedInputTag(message);
-			return tag !== undefined && wanted.has(tag);
+			// The model never sees a row kept out of context, so there is nothing to withdraw.
+			return tag !== undefined && wanted.has(tag) && !(message.role === "custom" && message.excludeFromContext);
 		};
 		const pending = new Set<AgentMessage>();
 		const undelivered = new Set<AgentMessage>();
@@ -18333,6 +19076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				publication.withdrawn = true;
 				if (publication.admission) publication.admission.withdrawn = true;
 			}
+			this.#runOpeners.delete(message);
 			withdrawn.push({ tag: queuedInputTag(message)!, queue, state, message, companions });
 		};
 		const batches = this.agent.peekUndeliveredQueuedBatches();
@@ -18383,9 +19127,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else taken.add(queuedInputTag(message)!);
 			}
 		}
-		for (const message of this.#runOpeners) {
-			if (matches(message) && !isEmitted(message)) taken.add(queuedInputTag(message)!);
-		}
+		const nextTurn = this.#withdrawNextTurnMessages(matches);
 		const withdrawAsides = (records: AgentMessage[]): void => {
 			for (const { message, companions } of matchingQueuedGroups(records, matches)) {
 				note("aside", "queued", message, companions);
@@ -18395,6 +19137,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const held of this.#resetIrcRecords) {
 			withdrawAsides(takeQueuedGroups(held.records, matches));
 		}
+		withdrawAsides(this.#takeResetHeldMessages(matches));
 		for (const records of this.#parkedIrcWakes) {
 			withdrawAsides(takeQueuedGroups(records, matches));
 		}
@@ -18405,6 +19148,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const queuedAsides = this.#irc.withdrawAsides(matches);
 		withdrawAsides(queuedAsides);
+		const wokenAsides = this.#irc.withdrawIdleWakes(matches);
+		withdrawAsides(wokenAsides);
+		for (const message of nextTurn.messages) note("nextTurn", "queued", message, []);
+		// After the queues: the openers include messages that wait for their turn's preparation and could be withdrawn.
+		for (const message of this.#runOpeners) {
+			if (matches(message) && !isEmitted(message)) taken.add(queuedInputTag(message)!);
+		}
 
 		let withdrawnAdmissions: ActiveQueuedInputAdmission[] | undefined;
 		for (const admission of this.#queuedInputAdmissions) {
@@ -18431,14 +19181,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (discard.length > 0) {
 			discardRecordReceipts(discard, new Error("Queued input was withdrawn"));
-			if (queuedAsides.length > 0 && this.#ircRollbackSnapshots.size === 0) this.#scheduleRunCheck();
+			if (queuedAsides.length + wokenAsides.length > 0 && this.#ircRollbackSnapshots.size === 0) {
+				this.#scheduleRunCheck();
+			}
 		}
 		if (withdrawnAdmissions) {
 			for (const admission of withdrawnAdmissions) admission.controller.abort();
 		}
+		for (const setup of nextTurn.setups) setup.abort();
 		// A withdrawn input leaves no effect: release what it staged.
 		for (const entry of withdrawn) if (entry.message) this.#dropTaggedInputEffects([entry.message]);
+		// The withdrawn record can be the one that asked for the wake: the resume judges the others again.
+		if (wokenAsides.length > 0) this.#resumeStrandedIrcAsides();
 		return { withdrawn, taken: [...taken] };
+	}
+
+	/** Takes matching messages out of what the reset window holds: those it sends or records once it closes, and those a
+	 *  run that is being stopped gets behind its last message. */
+	#takeResetHeldMessages(matches: (message: AgentMessage) => boolean): AgentMessage[] {
+		const removed = takeQueuedGroups(this.#pendingExcludedRows, matches);
+		const keep = (message: AgentMessage | undefined): boolean => {
+			if (!message || !matches(message)) return true;
+			removed.push(message);
+			return false;
+		};
+		const sends = this.#resetHeldSends.filter(held => keep(held.message));
+		if (sends.length < this.#resetHeldSends.length) {
+			this.#resetHeldSends = sends;
+			this.#wakeQueueDrainWaiters();
+		}
+		this.#resetIdleRecords = this.#resetIdleRecords.filter(held => keep(held.record.message));
+		return removed;
 	}
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {
@@ -19803,6 +20576,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const recordNone = left && recorded === undefined;
 		if (sameSessionModelPreset(preset, recorded) && !recordNone) return;
 		this.sessionManager.appendModelPreset(preset ?? null);
+	}
+
+	/**
+	 * Record the live model choice where the session now continues, after a move in the session tree or into a branched
+	 * session. The move keeps the session's model, but the new branch may not hold the change that chose it.
+	 * `choice` is the newest model change of the branch left behind. It is recorded again when it names the requested
+	 * model and the new branch's newest change is another. A resume then restores that model. A reply on the new
+	 * branch from an earlier model then does not read as a fallback's reply.
+	 */
+	#recordModelChoice(choice: ModelChangeEntry | undefined): void {
+		const requested = this.requestedModel;
+		if (!choice || choice.resolvedModelIsFallback || !requested) return;
+		if (choice.model !== formatModelStringWithRouting(requested)) return;
+		const recorded = this.sessionManager.getLastModelChange();
+		if (recorded?.model === choice.model && recorded.role === choice.role) return;
+		this.sessionManager.appendModelChange(choice.model, choice.role);
 	}
 
 	/** Whether a main session moving to another transcript starts it from the launch state (`modelRoleStorage: session`). */
@@ -21280,7 +22069,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Takes the requested model's row from the catalog again when its window, inputs, price class or pass speeds changed,
+	 * Takes the requested model's row from the catalog again when its description or pass speeds changed,
 	 * so a return to it serves with the current ones.
 	 */
 	#refreshRequestedModel(): void {
@@ -21289,9 +22078,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!found) return;
 		const refreshed = this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, requested), this.settings);
 		if (
-			refreshed.contextWindow !== requested.contextWindow ||
-			refreshed.input.join() !== requested.input.join() ||
-			refreshed.pricingStatus !== requested.pricingStatus ||
+			describesDifferently(requested, refreshed) ||
 			refreshed.serviceTiers?.join() !== requested.serviceTiers?.join()
 		) {
 			this.#requestedModel = refreshed;
@@ -21535,8 +22322,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted) return { model: this.model! };
 			// A choice made while the router answered is chosen for before anything serves the earlier one.
 			if (this.requestedModel !== requested) continue;
-			if (answer.kind === "wait") return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
-			if (answer.kind === "blocked") return { blocked: this.#router.stopFor(answer.cooling) };
+			if (answer.kind === "wait") {
+				this.#noticeRouteWait(answer.cooling, signal);
+				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+			}
+			if (answer.kind === "blocked") return this.#blockRun(this.#router.stopFor(answer.cooling));
 			const candidate =
 				answer.kind === "model"
 					? answer.candidate
@@ -21545,12 +22335,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: undefined;
 			if (!candidate) {
 				const route = formatModelStringWithRouting(requested);
-				return {
-					blocked: noRouteStop(
+				return this.#blockRun(
+					noRouteStop(
 						requested,
 						`No model this turn can use may serve it: ${route} and the models of its chain are over the session's effort cap or passed over by the turn, and none is cooling, so the turn ends without a request.`,
 					),
-				};
+				);
 			}
 			if (await this.#serve(candidate, answer.kind === "model" || answer.kind === "none" ? answer : undefined)) {
 				await this.#tools.reconcileHead();
@@ -21560,6 +22350,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return { model: this.model! };
 		}
+	}
+
+	/**
+	 * The route hook's answer that makes the run of `signal` wait for `cooling`: the `model-router` warning and a warn
+	 * line name the route, the cause and the end whenever the cooldown differs from the one the run named last. The
+	 * agent loop asks the hook again after each sleep, so a look that finds the same cooldown (the wall clock behind
+	 * the monotonic one) says nothing. A cooldown another failure renewed or replaced is named with its own end, and so
+	 * is one the run comes back to after it waited for another route's, so the last notice names the wait in force.
+	 */
+	#noticeRouteWait(cooling: CoolingRoute, signal: AbortSignal): void {
+		const named = `${cooling.route}@${cooling.untilMs}`;
+		const last = this.#routeWaitNamed;
+		if (last?.cooling === named && last.run.deref() === signal) return;
+		this.#routeWaitNamed = { cooling: named, run: new WeakRef(signal) };
+		this.emitNotice("warning", describeCooldownWait(cooling), "model-router");
+		logger.warn("Run waits for a cooling model route", {
+			sessionId: this.sessionManager.getSessionId(),
+			route: cooling.route,
+			cause: cooling.cause,
+			until: new Date(cooling.untilMs).toISOString(),
+			waitMs: Math.max(0, cooling.untilMs - Date.now()),
+		});
+	}
+
+	/**
+	 * The route hook's answer that ends the run with `stop` before any request: the run ends on an error turn with the
+	 * stop's reason, its `agent_end` carries the stop, and the `model-router` error notice says why. Interactive mode
+	 * shows the notice's text whole; the error turn's banner can show a label in its place (a usage limit's).
+	 */
+	#blockRun(stop: AgentRouteStop): AgentRouteChoice {
+		this.emitNotice("error", stop.reason, "model-router");
+		return { blocked: stop };
 	}
 
 	/**
@@ -21661,7 +22483,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(this.#providerBoundary.readsOtherCompaction(currentModel, model) ||
 				(!model && frameDataBytesBudget(currentModel) !== frameDataBytesBudget(model)))
 		) {
-			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
+			this.#replaceHistory(this.buildDisplaySessionContext(model).messages);
 		}
 
 		await this.#reconcileModelDependentState();
@@ -22152,12 +22974,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session
+	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link turnInFlight} that no session
 	 * event carries: an IRC wake hold taken or released, an idle compaction's waiting wakes
 	 * settling, an owned job settling, its delivery ending or being acknowledged, a child
-	 * agent's status or any block changing. A worker-homed session's publisher republishes
-	 * on them, so main's lifecycle parks it once it may and agents waiting on it read a
-	 * current {@link hasPendingWake}.
+	 * agent's status or any block changing, a submission that ends before its turn. Main's lifecycle observes them to
+	 * park the session once its wakes and turn end (a worker-homed session's publisher republishes on them
+	 * for main's mirror), and agents waiting on it read a current {@link hasPendingWake}.
 	 */
 	subscribeWakeState(listener: () => void): () => void {
 		this.#wakeStateListeners.add(listener);
@@ -22167,6 +22989,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#notifyWakeState(): void {
 		notifyObservers(this.#wakeStateListeners, listener => listener(), "Session wake state observer failed");
 		this.#scheduleRunCheck();
+	}
+
+	/**
+	 * Tell {@link subscribeWakeState} listeners on the next microtask when {@link turnInFlight} changed; calls coalesce.
+	 * Called wherever one of its terms changes (the run-setup terms end with their submission's admission).
+	 */
+	#noteTurnState(): void {
+		if (this.#turnStateCheckQueued) return;
+		this.#turnStateCheckQueued = true;
+		queueMicrotask(() => {
+			this.#turnStateCheckQueued = false;
+			const inFlight = this.turnInFlight;
+			if (inFlight === this.#turnInFlightTold) return;
+			this.#turnInFlightTold = inFlight;
+			notifyObservers(this.#wakeStateListeners, listener => listener(), "Session wake state observer failed");
+		});
 	}
 
 	/**
@@ -22208,12 +23046,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Whether IRC messages still wait here for a turn: under a {@link holdIrcWakes}
-	 * hold, behind a running idle compaction, or queued (e.g. behind a pooled yield
-	 * contract or the idle delivery window). The lifecycle must not park this session
-	 * yet, since parking would drop them.
+	 * hold, behind a running idle compaction, queued (e.g. behind a pooled yield
+	 * contract or the idle delivery window), or taken by a wake turn that has not
+	 * ended. The lifecycle must not park this session yet, since parking would drop them.
 	 */
 	get ircWakesPending(): boolean {
-		return this.#ircWakeHolds > 0 || this.#ircWakesAwaitingCompaction > 0 || this.#irc.hasPending();
+		return (
+			this.#ircWakeHolds > 0 ||
+			this.#ircWakesAwaitingCompaction > 0 ||
+			this.#ircWakesInFlight > 0 ||
+			this.#irc.hasPending()
+		);
+	}
+
+	/** {@link ircWakesPending}, answered for a handle on another thread that asks this session's home. */
+	ircWakesPendingNow(): Promise<boolean> {
+		return Promise.resolve(this.ircWakesPending);
+	}
+
+	/**
+	 * {@link AgentSessionHandle.turnInFlight}: from a submission's admission or run setup until its run settles, and
+	 * while a continuation is scheduled (a retry returns once it has scheduled one).
+	 */
+	get turnInFlight(): boolean {
+		return (
+			this.hasRunInProgress ||
+			this.hasAdmittedSubmission ||
+			this.#pendingAgentContinueCount > 0 ||
+			this.#clientPromptInFlightCount > 0 ||
+			this.#promptInFlightCount > 0
+		);
 	}
 
 	/** Emits an IRC relay observation for UI rendering without persisting it. */
@@ -22249,6 +23111,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const isMain = options.cursorRole !== "fork" && (parent === undefined || parent === prepared.sessionId);
 		const role = isMain ? "main" : "fork";
 		prepared.cursorRole = role;
+		if (isMain && isAppendOnlyModel(model)) {
+			prepared.onPayload = this.#keepSentSystemPrompt(model, prepared.onPayload);
+		}
 		if (isGuardedWireApi(model.api)) {
 			prepared.onPayload = this.#wrapPrefixEpochGuard(model, prepared.onPayload, role);
 		}
@@ -22262,6 +23127,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/**
+	 * On a model that reads its input append-only, a main request sends, after the payload hook, the leading run
+	 * its head was first sent with ({@link SessionTools.keepSentSystemPrompt}); the request that sends a fold
+	 * writes it with the run it sent, and so does a request that writes the live head with no fold of its own
+	 * ({@link #persistUnrecordedHead}).
+	 */
+	#keepSentSystemPrompt(
+		model: Model,
+		upstreamOnPayload: SimpleStreamOptions["onPayload"],
+	): NonNullable<SimpleStreamOptions["onPayload"]> {
+		// Captured now: a cache-warming request reuses this hook after a later request captured another fold.
+		const captured = this.#inFlightFold?.modelKey === wireModelKey(model) ? this.#inFlightFold : undefined;
+		// With no fold of its own, the head this request's dispatch put up for writing, if it had no record.
+		const pending = this.#acceptingHead;
+		const unrecorded = !captured && pending?.fold.cause === "unrecorded" ? pending : undefined;
+		return async (payload, requestModel, signal) => {
+			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
+			const fold = captured && this.#inFlightFold === captured ? captured : undefined;
+			const live = unrecorded && this.#acceptingHead === unrecorded ? unrecorded.fold : undefined;
+			const kept = this.#tools.keepSentSystemPrompt(
+				requestModel ?? model,
+				payload,
+				replacement ?? payload,
+				fold ?? live,
+			);
+			if (fold) this.#persistFoldedHead(kept.sent, kept.override);
+			else if (live && kept.sent) this.#writeHead(live, kept.sent, kept.override);
+			return kept.payload ?? replacement;
+		};
+	}
+
 	#wrapPrefixEpochGuard(
 		model: Model,
 		upstreamOnPayload: SimpleStreamOptions["onPayload"],
@@ -22271,6 +23167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
 			const effective = replacement ?? payload;
 			const targetModel = requestModel ?? model;
+			if (role === "main") this.#noteAcceptingHeadPayload(targetModel, effective);
 			if (isGuardedWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
 				this.#prefixEpochGuard.observe({
 					api: targetModel.api,
@@ -23015,9 +23912,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousModel = this.model;
 		const previousRequestedModel = this.requestedModel;
 		const previousServingCandidate = this.#servingCandidate;
-		const previousThinkingLevel = this.thinkingLevel;
-		const previousAutoThinking = this.isAutoThinking;
-		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
+		const previousThinking = this.#models.captureThinkingSnapshot();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
 		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
@@ -23486,7 +24381,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#requestedModel = previousRequestedModel;
 			this.#servingCandidate = previousServingCandidate;
 			this.#installModel(previousModel);
-			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
+			this.#models.restoreThinkingSnapshot(previousThinking);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
 			await undoModelSettings?.();
 			if (this.settings.sessionModelPreset !== previousModelPreset) {
@@ -23677,11 +24572,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
+				// The newest model change of the branch left behind, read just before the move.
+				let modelChoice: ModelChangeEntry | undefined;
 				if (!leafId) {
 					// The awaits above let more entries come. The other path flushes again too.
 					await this.sessionManager.flushBeforeLeaving();
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
+					modelChoice = this.sessionManager.getLastModelChange();
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
 						forkTrigger: options.trigger,
@@ -23720,6 +24618,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#promptGeneration++;
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					modelChoice = this.sessionManager.getLastModelChange();
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -23742,6 +24641,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				this.#recordActivation();
 				this.#recordModelPreset();
+				this.#recordModelChoice(modelChoice);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				// Input that no request carried was owed to the transcript left behind; the next prompt here carries
@@ -24249,6 +25149,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
+		// The newest model change of the branch left behind, read before anything below writes to the session.
+		const modelChoice = this.sessionManager.getLastModelChange();
 
 		if (draft) {
 			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
@@ -24322,8 +25224,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
-		// The live preset stays across the move: record it where the branch now continues, so a resume restores it.
+		// The live preset and model choice stay across the move: record them where the branch now continues, so a resume
+		// restores them.
 		this.#recordModelPreset();
+		this.#recordModelChoice(modelChoice);
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({
@@ -25634,7 +26538,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window, input modalities, price class or pass speeds changed, fold
+	 * active selector post-discovery and, when its description or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -25655,6 +26559,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#rebindDiscoveredModel(current);
 	}
 
+	/** Takes the active and the requested model's description again after its endpoint listed its models anew. */
+	async #followEndpointDescription(): Promise<void> {
+		if (this.#isDisposed) return;
+		const requested = this.#requestedModel;
+		if (requested && this.#modelRegistry.followsEndpointList(requested.provider)) this.#refreshRequestedModel();
+		const current = this.model;
+		if (current && this.#modelRegistry.followsEndpointList(current.provider)) {
+			await this.#rebindDiscoveredModel(current);
+		}
+	}
+
 	async #rebindDiscoveredModel(current: Model): Promise<void> {
 		const found = this.#modelRegistry.find(current.provider, current.id);
 		const speedsChanged =
@@ -25669,14 +26584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? { ...current, serviceTiers: [] }
 				: undefined;
 		if (!refreshed) return;
-		if (
-			!speedsChanged &&
-			refreshed.contextWindow === current.contextWindow &&
-			refreshed.input.join() === current.input.join() &&
-			refreshed.pricingStatus === current.pricingStatus
-		) {
-			return;
-		}
+		if (!speedsChanged && !describesDifferently(current, refreshed)) return;
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;

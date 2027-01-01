@@ -488,7 +488,8 @@ export function typesafeModelManagerOptions(config: TypeSafeModelManagerConfig =
 	const staticModels = seedModels<"typesafe">("typesafe").map(model => ({ ...model, baseUrl }));
 	return {
 		providerId: "typesafe",
-		cacheProviderId: resolveModelCacheProviderId("typesafe"),
+		// The registry's startup read names the list by the configured address, so the write must too.
+		cacheProviderId: resolveModelCacheProviderId("typesafe", { baseUrl: config.baseUrl }),
 		staticModels,
 		...(apiKey ? { dynamicModelsAuthoritative: true } : undefined),
 		...(apiKey

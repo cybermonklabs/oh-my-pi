@@ -1,17 +1,21 @@
 import * as os from "node:os";
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { resolveCmuxKind } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import * as orphans from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
+import * as sharedDaemon from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
 import { getTabsMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import type { UnitLease } from "@oh-my-pi/pi-coding-agent/tools/browser/unit-lease";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import type { Browser } from "puppeteer-core";
 import { TimeoutError } from "puppeteer-core";
+import * as utils from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
 import { mockCmux, releaseBrowserTestTabs } from "../helpers/Ucodingagen3";
 
@@ -253,6 +257,59 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 		const handle = await second;
 		await registry.releaseBrowser(handle, { kill: false });
 		expect(events).toEqual(["lookup", "connect", "kill-start", "kill-end", "lookup", "connect"]);
+	});
+});
+
+describe("browser open — a tab's shared-browser handle whose connection dropped", () => {
+	it("keeps that tab's lease on shared Chromium while another open replaces the handle and closes", async () => {
+		// Each attach takes its own lease on the shared Chromium unit. The unit stops Chromium once no lease is held.
+		const leases: { release: Mock<() => Promise<undefined>> }[] = [];
+		spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+		spyOn(sharedDaemon, "ensureSharedBrowser").mockImplementation(async opts => {
+			const lease = { release: vi.fn(async () => undefined) };
+			leases.push(lease);
+			return {
+				wsEndpoint: "ws://127.0.0.1:1/devtools/browser/shared",
+				daemonName: "omp.browser.headless",
+				projectDir: opts.projectDir,
+				lease: lease as unknown as UnitLease,
+			};
+		});
+		spyOn(launch, "loadPuppeteer").mockResolvedValue({} as never);
+		spyOn(launch, "connectPuppeteer").mockImplementation(async () => {
+			let connected = true;
+			return {
+				get connected() {
+					return connected;
+				},
+				disconnect: async () => {
+					connected = false;
+				},
+				wsEndpoint: () => "ws://127.0.0.1:1/devtools/browser/shared",
+			} as unknown as Browser;
+		});
+		spyOn(orphans, "reapOrphanSharedTargets").mockResolvedValue(0);
+		const kind = { kind: "headless" as const, headless: true };
+
+		// Tab A holds the first handle; its tab worker keeps a CDP connection of its own.
+		const first = await registry.acquireBrowser(kind, { cwd: "/tmp" });
+		registry.holdBrowser(first);
+		if (!("browser" in first)) throw new Error("expected a Puppeteer handle");
+		await first.browser.disconnect();
+
+		// Tab B opens on a fresh handle and closes again.
+		const second = await registry.acquireBrowser(kind, { cwd: "/tmp" });
+		expect(second).not.toBe(first);
+		registry.holdBrowser(second);
+		await registry.releaseBrowser(second, { kill: false });
+		expect(leases).toHaveLength(2);
+		expect(leases[1]?.release).toHaveBeenCalledTimes(1);
+		expect(leases[0]?.release, "tab A's lease must outlive tab B").not.toHaveBeenCalled();
+
+		// Tab A's close gives the last lease back.
+		await registry.releaseBrowser(first, { kill: false });
+		expect(leases[0]?.release).toHaveBeenCalledTimes(1);
+		expect(registry.getBrowsersMapForTest().has(first.key)).toBe(false);
 	});
 });
 

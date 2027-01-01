@@ -1,6 +1,7 @@
 use std::{
 	io,
 	os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+	path::PathBuf,
 	ptr,
 };
 
@@ -18,20 +19,84 @@ use windows_sys::{
 	},
 };
 
-/// Windows lease held by the exclusive lifetime of a named kernel object.
+/// Windows lease held by the exclusive lifetime of a named kernel object, the
+/// name of the path as given. A lease of [`try_acquire_removable`] also holds
+/// the folded name of the path, which decides between its spellings.
 pub struct PlatformFileLock {
-	handle: Option<OwnedHandle>,
+	given:  Option<OwnedHandle>,
+	folded: Option<OwnedHandle>,
 }
 
-fn wide_name(path: &str) -> Vec<u16> {
-	format!(r"Global\{}", super::memory_lock_name(path))
+/// `path` made absolute, its longest existing ancestor canonicalized (the long
+/// names Windows stores, a junction or link followed) and the rest as given:
+/// every spelling of one file then folds to one name
+/// ([`super::folded_lock_name`]). A path with no ancestor that canonicalizes
+/// stays as made absolute.
+fn canonical_lock_path(path: &str) -> String {
+	#[cfg(test)]
+	CANONICALIZED.set(CANONICALIZED.get() + 1);
+	let absolute = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+	let mut rest = Vec::new();
+	let mut existing = absolute.as_path();
+	loop {
+		if let Ok(mut canonical) = std::fs::canonicalize(existing) {
+			canonical.extend(rest.iter().rev());
+			return canonical.to_string_lossy().into_owned();
+		}
+		match (existing.parent(), existing.file_name()) {
+			(Some(parent), Some(name)) => {
+				rest.push(name);
+				existing = parent;
+			},
+			_ => return absolute.to_string_lossy().into_owned(),
+		}
+	}
+}
+
+#[cfg(test)]
+thread_local! {
+	/// How many times [`canonical_lock_path`] ran on this thread: only a lease
+	/// taken with `removeOnRelease`, and its probe, canonicalize the path.
+	pub(super) static CANONICALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The names a lease of `path` holds: the folded name of its canonical path,
+/// then the name of the path as given.
+fn lock_names(path: &str) -> [String; 2] {
+	[super::folded_lock_name(&canonical_lock_path(path)), super::memory_lock_name(path)]
+}
+
+fn wide_name(name: &str) -> Vec<u16> {
+	format!(r"Global\{name}")
 		.encode_utf16()
 		.chain(std::iter::once(0))
 		.collect()
 }
 
+/// Take the name of the path as given, the one lock older builds take.
 pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
-	let wide_name = wide_name(path);
+	let given = create_lease(&super::memory_lock_name(path))?;
+	Ok(given.map(|given| PlatformFileLock { given: Some(given), folded: None }))
+}
+
+/// The folded name decides between holders of this build, whatever spelling
+/// of the path each was given. An older build takes only the name of the path
+/// as given, so a lease takes that name too: a holder of either name keeps the
+/// other out. An attempt that loses the second name lets go of the first.
+pub fn try_acquire_removable(path: &str) -> io::Result<Option<PlatformFileLock>> {
+	let [folded, given] = lock_names(path);
+	let Some(folded) = create_lease(&folded)? else {
+		return Ok(None);
+	};
+	let Some(given) = create_lease(&given)? else {
+		return Ok(None);
+	};
+	Ok(Some(PlatformFileLock { given: Some(given), folded: Some(folded) }))
+}
+
+/// Create the mutex `name`; `None` when it exists, so another handle holds it.
+fn create_lease(name: &str) -> io::Result<Option<OwnedHandle>> {
+	let wide_name = wide_name(name);
 
 	// The name's existence, not thread-affine mutex ownership, is the lease.
 	// A handle can therefore be released from a different native worker thread.
@@ -57,7 +122,7 @@ pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
 	if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
 		return Ok(None);
 	}
-	Ok(Some(PlatformFileLock { handle: Some(handle) }))
+	Ok(Some(handle))
 }
 
 /// The object-manager directory that `Global\` names live in.
@@ -87,7 +152,20 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
 	Err(io::Error::from_raw_os_error(code.cast_signed()))
 }
 
-/// Looks the name up by listing `\BaseNamedObjects` instead of opening the
+/// Whether the mutex of `path` as given exists, the one lease older builds
+/// take.
+pub fn is_held(path: &str) -> io::Result<bool> {
+	listed(&[super::memory_lock_name(path)])
+}
+
+/// Whether either name a lease of [`try_acquire_removable`] holds
+/// ([`lock_names`]) exists: an older build's holder takes only the name of the
+/// path as given.
+pub fn is_held_removable(path: &str) -> io::Result<bool> {
+	listed(&lock_names(path))
+}
+
+/// Looks the names up by listing `\BaseNamedObjects` instead of opening the
 /// mutex: any open handle, even one that only observes, keeps a releasing
 /// holder's object alive, so a racing `try_acquire` would see
 /// `ERROR_ALREADY_EXISTS` with no owner left. A directory listing references
@@ -99,8 +177,11 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
 // LISTING_MAX_BYTES) until it does; only a larger directory is read in pages,
 // where an insert between pages can skip the name and misreport a held lease
 // as free (never blocking a claim).
-pub fn is_held(path: &str) -> io::Result<bool> {
-	let name: Vec<u16> = super::memory_lock_name(path).encode_utf16().collect();
+fn listed(names: &[String]) -> io::Result<bool> {
+	let names: Vec<Vec<u16>> = names
+		.iter()
+		.map(|name| name.encode_utf16().collect())
+		.collect();
 	let directory_name: Vec<u16> = BASE_NAMED_OBJECTS.encode_utf16().collect();
 	let directory_bytes = u16::try_from(directory_name.len() * 2).expect("short directory name");
 	let directory_unicode = UNICODE_STRING {
@@ -177,7 +258,7 @@ pub fn is_held(path: &str) -> io::Result<bool> {
 			let found = unsafe {
 				std::slice::from_raw_parts(entry.name.Buffer, usize::from(entry.name.Length / 2))
 			};
-			if found == name.as_slice() {
+			if names.iter().any(|name| found == name.as_slice()) {
 				return Ok(true);
 			}
 		}
@@ -190,7 +271,22 @@ pub fn is_held(path: &str) -> io::Result<bool> {
 impl PlatformFileLock {
 	#[allow(clippy::unnecessary_wraps, reason = "uniform cross-platform interface")]
 	pub fn release(&mut self) -> io::Result<()> {
-		drop(self.handle.take());
+		// The folded name goes last, so a holder of this build that takes the
+		// lease next never finds the other name still held by this one.
+		drop(self.given.take());
+		drop(self.folded.take());
+		Ok(())
+	}
+
+	/// A named mutex has no file, so a Windows lock has nothing to remove as it
+	/// is let go.
+	#[allow(
+		clippy::unused_self,
+		clippy::missing_const_for_fn,
+		clippy::unnecessary_wraps,
+		reason = "uniform cross-platform interface"
+	)]
+	pub fn remove_file(&self, _path: &str) -> io::Result<()> {
 		Ok(())
 	}
 }
@@ -213,6 +309,8 @@ mod tests {
 
 	use super::*;
 
+	/// The mutex an older build's holder of `path` creates (the name of the
+	/// path as given), with a DACL that allows only `allowed_access`.
 	fn restricted_mutex(path: &str, allowed_access: u32) -> OwnedHandle {
 		let mut sid = SID {
 			Revision:            1,
@@ -244,7 +342,7 @@ mod tests {
 			lpSecurityDescriptor: (&raw mut descriptor).cast(),
 			bInheritHandle:       0,
 		};
-		let name = wide_name(path);
+		let name = wide_name(&super::super::memory_lock_name(path));
 		// SAFETY: descriptor, ACL, SID, and NUL-terminated name all remain
 		// valid for the call. Zero access is enough to hold the object's
 		// lifetime.
@@ -254,40 +352,155 @@ mod tests {
 		unsafe { OwnedHandle::from_raw_handle(handle) }
 	}
 
+	/// Each way to take a lease: without options, and with `removeOnRelease`.
+	type Acquire = fn(&str) -> io::Result<Option<PlatformFileLock>>;
+	const ACQUIRES: [(&str, Acquire); 2] =
+		[("default", try_acquire), ("removeOnRelease", try_acquire_removable)];
+	/// Each probe, for the lease of the same index in [`ACQUIRES`].
+	type Probe = fn(&str) -> io::Result<bool>;
+	const PROBES: [(&str, Probe); 2] =
+		[("default", is_held), ("removeOnRelease", is_held_removable)];
+
+	/// Two spellings, in different cases, of a path in a new dir.
+	fn two_spellings(label: &str) -> (std::path::PathBuf, String, String) {
+		let nonce = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.expect("system clock")
+			.as_nanos();
+		let dir =
+			std::env::temp_dir().join(format!("omp-lock-{label}-{}-{nonce}", std::process::id()));
+		std::fs::create_dir(&dir).expect("lock dir");
+		let given = dir
+			.join("Slot.lock")
+			.to_str()
+			.expect("utf-8 temp path")
+			.to_owned();
+		let other = given.to_uppercase();
+		assert_ne!(given, other, "the two spellings must differ");
+		(dir, given, other)
+	}
+
+	/// If this regresses, a lease taken under one spelling of a path with
+	/// `removeOnRelease` does not keep out an attempt under another case of
+	/// it: `omp worktree clear --all` takes a second lease on a slot a run
+	/// holds, and removes it.
+	#[test]
+	fn two_cases_of_one_path_take_one_lease() {
+		let (dir, given, other) = two_spellings("case");
+		let mut lease = try_acquire_removable(&given)
+			.expect("acquire")
+			.expect("free lease");
+		assert!(
+			try_acquire_removable(&other).expect("contend").is_none(),
+			"another case of the path took a second lease"
+		);
+		assert!(is_held_removable(&other).expect("probe the other case"));
+		// The probe without the option looks up the name of the path as given
+		// only, as older builds do.
+		assert!(is_held(&given).expect("probe the spelling as given"));
+		assert!(!is_held(&other).expect("probe the other case without the option"));
+		lease.release().expect("release");
+		assert!(!is_held_removable(&other).expect("probe after the release"));
+		let mut successor = try_acquire_removable(&other)
+			.expect("acquire the other case")
+			.expect("released lease");
+		successor.release().expect("release successor");
+		let _ = std::fs::remove_dir(&dir);
+	}
+
+	/// If this regresses, a lease taken without options is no longer the lease
+	/// older builds take: it canonicalizes its path and takes a second, folded
+	/// name, so a caller that never asked for it meets new names and new
+	/// errors.
+	#[test]
+	fn a_default_lease_takes_only_the_name_of_the_path_as_given() {
+		let (dir, given, other) = two_spellings("default");
+		CANONICALIZED.set(0);
+		let mut lease = try_acquire(&given).expect("acquire").expect("free lease");
+		assert!(is_held(&given).expect("probe the lease"));
+		assert!(!is_held(&other).expect("probe another case"));
+		let mut other_lease = try_acquire(&other)
+			.expect("acquire another case")
+			.expect("another case of the path is another lease, as in older builds");
+		other_lease.release().expect("release the other case");
+		assert_eq!(CANONICALIZED.get(), 0, "a lease without removeOnRelease canonicalized its path");
+		let folded = create_lease(&super::super::folded_lock_name(&canonical_lock_path(&given)))
+			.expect("take the folded name");
+		assert!(folded.is_some(), "a lease without removeOnRelease took the folded name");
+		drop(folded);
+		assert!(
+			create_lease(&super::super::memory_lock_name(&given))
+				.expect("take the name as given")
+				.is_none(),
+			"the lease does not hold the name of the path as given"
+		);
+		lease.release().expect("release");
+		// Control: a lease taken with the option canonicalizes.
+		CANONICALIZED.set(0);
+		let mut removable = try_acquire_removable(&given)
+			.expect("acquire with the option")
+			.expect("free lease");
+		removable.release().expect("release with the option");
+		assert!(CANONICALIZED.get() > 0, "the counter missed the canonical path of the option");
+		let _ = std::fs::remove_dir(&dir);
+	}
+
+	/// If this regresses, an older build that runs beside this one takes a
+	/// lease this build holds.
+	#[test]
+	fn a_lease_holds_the_name_an_older_build_takes() {
+		for (way, acquire) in ACQUIRES {
+			let path = format!("oauth-lock-older-build-{way}-{}", std::process::id());
+			let mut lease = acquire(&path).expect("acquire").expect("free lease");
+			let older =
+				create_lease(&super::super::memory_lock_name(&path)).expect("older build's attempt");
+			assert!(older.is_none(), "an older build took a held {way} lease");
+			lease.release().expect("release");
+			let older =
+				create_lease(&super::super::memory_lock_name(&path)).expect("older build's attempt");
+			assert!(older.is_some(), "the released {way} lease kept the older build's name");
+		}
+	}
+
 	#[test]
 	fn limited_access_contender_observes_held_lease_and_can_acquire_after_release() {
-		let path = format!("oauth-lock-limited-{}", std::process::id());
-		let owner = restricted_mutex(&path, SYNCHRONIZATION_SYNCHRONIZE);
-		assert!(
-			try_acquire(&path)
-				.expect("limited-access contention")
-				.is_none()
-		);
-		drop(owner);
-		let mut successor = try_acquire(&path)
-			.expect("acquire after release")
-			.expect("exclusive lease");
-		successor.release().expect("release successor");
+		for (way, acquire) in ACQUIRES {
+			let path = format!("oauth-lock-limited-{way}-{}", std::process::id());
+			let owner = restricted_mutex(&path, SYNCHRONIZATION_SYNCHRONIZE);
+			assert!(
+				acquire(&path).expect("limited-access contention").is_none(),
+				"a {way} attempt took a held lease"
+			);
+			drop(owner);
+			let mut successor = acquire(&path)
+				.expect("acquire after release")
+				.expect("exclusive lease");
+			successor.release().expect("release successor");
+		}
 	}
 
 	#[test]
 	fn denied_access_is_not_treated_as_contention() {
-		let path = format!("oauth-lock-denied-{}", std::process::id());
-		let _owner = restricted_mutex(&path, 0);
-		let Err(error) = try_acquire(&path) else {
-			panic!("denied access must remain an error");
-		};
-		assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+		for (way, acquire) in ACQUIRES {
+			let path = format!("oauth-lock-denied-{way}-{}", std::process::id());
+			let _owner = restricted_mutex(&path, 0);
+			let Err(error) = acquire(&path) else {
+				panic!("denied access must remain an error for a {way} attempt");
+			};
+			assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{way}");
+		}
 	}
 
 	#[test]
 	fn probe_reports_an_owner_that_denies_access_as_held() {
-		let path = format!("oauth-lock-probe-denied-{}", std::process::id());
-		assert!(!is_held(&path).expect("probe free name"));
-		let owner = restricted_mutex(&path, 0);
-		assert!(is_held(&path).expect("probe denied owner"));
-		drop(owner);
-		assert!(!is_held(&path).expect("probe released name"));
+		for (way, probe) in PROBES {
+			let path = format!("oauth-lock-probe-denied-{way}-{}", std::process::id());
+			assert!(!probe(&path).expect("probe free name"), "{way}");
+			let owner = restricted_mutex(&path, 0);
+			assert!(probe(&path).expect("probe denied owner"), "{way}");
+			drop(owner);
+			assert!(!probe(&path).expect("probe released name"), "{way}");
+		}
 	}
 
 	#[test]

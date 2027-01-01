@@ -99,9 +99,9 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		return entry;
 	}
 
-	/** Appends a 4.8 MB three-frame archive: over the 3 MB default, inside half of Anthropic's 120 MB budget. */
+	/** Appends a 9 MB three-frame archive: over the 5.7 MB default, inside half of Anthropic's 120 MB budget. */
 	function appendFrameArchive(): string {
-		const frames = ["a", "b", "c"].map(fill => ({ ...pngFrame, data: fill.repeat(1_600_000) }));
+		const frames = ["a", "b", "c"].map(fill => ({ ...pngFrame, data: fill.repeat(3_000_000) }));
 		const firstKept = sessionManager.getBranch().at(-1)!.id;
 		return sessionManager.appendCompaction("Archived history.", "archive", firstKept, 150_000, {
 			preserveData: { [snapcompact.PRESERVE_KEY]: { frames, totalChars: 24, truncatedChars: 0 } },

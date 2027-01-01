@@ -48,7 +48,7 @@ const HEADER_RESTORE_VERSION = 1;
  * semantics change without an app-version change. The compiled-rules content
  * hash catches every KDL policy edit even when the package version is unchanged.
  */
-const MODEL_MATERIALIZATION_VERSION = 2;
+const MODEL_MATERIALIZATION_VERSION = 3;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
 const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;
@@ -155,6 +155,8 @@ export interface ModelCacheWriteStats {
 	skippedWrites: number;
 	/** Provider ids of the most recent payload writes (bounded). */
 	recentPayloadProviders: readonly string[];
+	/** Rows waiting for the shared writer now, for example behind another connection's write lock. */
+	queuedWrites: number;
 }
 
 const writeStats = { payloadWrites: 0, payloadBytes: 0, refreshWrites: 0, skippedWrites: 0 };
@@ -163,7 +165,7 @@ const RECENT_PAYLOAD_PROVIDERS_MAX = 64;
 
 /** Snapshot of this process's model-cache write counters. */
 export function getModelCacheWriteStats(): ModelCacheWriteStats {
-	return { ...writeStats, recentPayloadProviders: [...recentPayloadProviders] };
+	return { ...writeStats, recentPayloadProviders: [...recentPayloadProviders], queuedWrites: writeQueue.length };
 }
 
 /** Main-thread time one event-loop turn may spend in sliced model-refresh work. */
@@ -1547,6 +1549,15 @@ function claimWrite(): number {
 	return ++writeClaims;
 }
 
+/**
+ * A write claim for `writeModelCacheAsync` to share across writes that store one answer in two
+ * steps: a row another caller lands after the first step supersedes every later one, which a fresh
+ * claim per write would replace.
+ */
+export function claimModelCacheWrite(): number {
+	return claimWrite();
+}
+
 /** Whether a write called after `claim` has already landed for `key`. */
 function isSuperseded(key: string, claim: number, landedNow?: ReadonlyMap<string, number>): boolean {
 	return Math.max(landedWriteClaims.get(key) ?? 0, landedNow?.get(key) ?? 0) > claim;
@@ -1622,6 +1633,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 	signal?: AbortSignal,
+	sharedClaim?: number,
 ): Promise<ModelCacheWriteOutcome> {
 	if (signal?.aborted) return "aborted";
 	let target: { resolvedPath: string; shared: boolean };
@@ -1632,7 +1644,7 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	}
 	const { resolvedPath, shared } = target;
 	const key = readCacheKey(resolvedPath, providerId);
-	const claim = claimWrite();
+	const claim = sharedClaim ?? claimWrite();
 	// Keeps one connection to a non-default path for the comparison and the write.
 	using _connection = retainModelCacheConnection(dbPath);
 	try {
