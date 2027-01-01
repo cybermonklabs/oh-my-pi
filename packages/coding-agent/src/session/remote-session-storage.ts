@@ -21,9 +21,10 @@
  *   keeps; the blob tier's `store` is a notification on the same port, so it is admitted before any later transcript
  *   write that names its blob;
  * - a callback in an option (a claim's `onLost`, a write's `onPublished`) is called back asynchronously;
- * - every object a caller passes (an option bag, a scope, a title update) crosses key by key through an encoder that
- *   names each key of its type (`OptionEncoder`): a key with no encoder fails the type check, and one a caller passes
- *   anyway is refused with the method and the key. A directory snapshot goes back only to the thread that made it.
+ * - every object a caller passes (an option bag, a scope, a title update, a spooled entry) crosses key by key through
+ *   an encoder that names each key of its type (`OptionEncoder`, `wireEntry`): a key with no encoder fails the type
+ *   check, and one a caller passes anyway is refused with the method and the key. A directory snapshot goes back only
+ *   to the thread that made it, and the shared coordination carries primitives alone (`SessionCoordinationValue`).
  *
  * The client mirrors the opened store's optional members exactly: the storage thread reports them at open.
  */
@@ -37,22 +38,27 @@ import type {
 	SessionStorageIndexEntry,
 	SessionStorageReadTitle,
 } from "./indexed-session-storage";
-import type {
-	SessionAcquireOptions,
-	SessionArtifactPaths,
-	SessionClaimHolder,
-	SessionClaimOptions,
-	SessionLine,
-	SessionOwnerUpdate,
-	SessionStorage,
-	SessionStorageScope,
-	SessionStorageStat,
-	SessionStorageWriteOptions,
-	SessionStorageWriter,
-	SessionWriterOptions,
-	TranscriptDirectorySnapshot,
-	TranscriptIndexSnapshot,
-	WriteTextAtomicOptions,
+import {
+	deliverSessionCoordination,
+	type SessionAcquireOptions,
+	type SessionArtifactPaths,
+	type SessionClaimHolder,
+	type SessionClaimOptions,
+	type SessionCoordination,
+	type SessionLine,
+	type SessionOwnerUpdate,
+	type SessionStorage,
+	type SessionStorageScope,
+	type SessionStorageStat,
+	type SessionStorageWriteOptions,
+	type SessionStorageWriter,
+	type SessionWriterAttach,
+	type SessionWriterEntry,
+	type SessionWriterHandle,
+	type SessionWriterOptions,
+	type TranscriptDirectorySnapshot,
+	type TranscriptIndexSnapshot,
+	type WriteTextAtomicOptions,
 } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import {
@@ -137,6 +143,7 @@ const WRITE_OPTIONS: OptionEncoder<SessionStorageWriteOptions> = {
 	expectedSize: copied,
 	expectedIdentity: copied,
 	onPublished: callback,
+	writerHandle: copied,
 };
 /** `commitGuard` never crosses: the client sends a shared word in its place (see `#guarded`). */
 const ATOMIC_WRITE_OPTIONS: OptionEncoder<Omit<WriteTextAtomicOptions, "commitGuard">> = { ...WRITE_OPTIONS };
@@ -171,6 +178,49 @@ const WRITER_OPTIONS: OptionEncoder<SessionWriterOptions> = {
 /** A scope of `refresh`, `load` and `refreshAndFindPathsById`. */
 const SCOPE: OptionEncoder<SessionStorageScope> = { dirs: copied, paths: copied, prefixes: copied };
 const TITLE_UPDATE: OptionEncoder<SessionTitleUpdate> = { title: copied, source: copied, updatedAt: copied };
+
+/**
+ * A spooled entry as it crosses: each field of `SessionWriterEntry` named once, so a field added to it fails the
+ * type check here until someone writes how it crosses, and a field a caller passes anyway is refused.
+ */
+function wireEntry({ id, parentId, line, ...rest }: SessionWriterEntry): SessionWriterEntry {
+	const [extra] = Object.keys(rest);
+	if (extra !== undefined) {
+		throw new TypeError(`spoolAccept: the storage thread client has no encoder for entry field ${extra}`);
+	}
+	return { id, parentId, line } satisfies Required<SessionWriterEntry> & Record<keyof SessionWriterEntry, WireData>;
+}
+
+/**
+ * One manager's writer handle on the storage thread (`SessionStorage.attachWriter`): the thread knows it by its id,
+ * on this client's link only.
+ */
+class RemoteWriterHandle implements SessionWriterHandle {
+	readonly id: string;
+	readonly #link: ClientLink;
+	#detached = false;
+
+	constructor(link: ClientLink, id: string) {
+		this.#link = link;
+		this.id = id;
+	}
+
+	accept(
+		path: string,
+		entries: readonly SessionWriterEntry[],
+		prefix: string | undefined,
+		materialize: boolean,
+	): boolean {
+		return this.#link.callSync("spoolAccept", this.id, path, entries.map(wireEntry), prefix, materialize);
+	}
+
+	detach(): void {
+		if (this.#detached) return;
+		this.#detached = true;
+		// A closed link has no thread to tell: the thread revoked every handle of this client at its close.
+		if (!this.#link.closed) this.#link.notify("spoolDetach", this.id);
+	}
+}
 
 interface GuardEntry {
 	readonly guard: () => boolean;
@@ -327,6 +377,12 @@ export interface RemoteSessionStorageOptions {
 	 * answer. A worker client never sets it: its loop is its thread's life.
 	 */
 	readonly unreferenced?: boolean;
+	/**
+	 * A subagent worker's client: every entry its managers make is handed to the storage thread's spool before it
+	 * counts as made, through each manager's writer handle ({@link RemoteSessionStorage.attachWriter}), so the
+	 * worker's death loses none of them.
+	 */
+	readonly spool?: boolean;
 }
 
 /** Hold this thread's event loop open through a client's ports, or let it go (see {@link RemoteSessionStorageOptions}). */
@@ -344,6 +400,15 @@ export class RemoteSessionStorage implements SessionStorage {
 	readonly blobTier?: SessionBlobTier;
 	/** Which thread this client serves, e.g. `main` or `w2`. */
 	readonly client: string;
+	/** Shared with the managers of main and the other workers through the storage thread. */
+	readonly coordination: SessionCoordination;
+	/**
+	 * Attach one manager to the transcript at `path` (`SessionStorage.attachWriter`): the storage thread issues the
+	 * handle, bound to the transcript the manager's load found there, or reserving the transcript the manager makes.
+	 * Each entry the manager makes goes to the thread's spool through the handle before it counts as made
+	 * (`./storage-thread-spool`). Present only on a subagent worker's client: main's death is the process's.
+	 */
+	readonly attachWriter?: (path: string, attach: SessionWriterAttach) => SessionWriterHandle;
 	readonly #link: ClientLink;
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
@@ -375,6 +440,14 @@ export class RemoteSessionStorage implements SessionStorage {
 			},
 		);
 		if (options.unreferenced) holdPorts(ends, false);
+		// What the managers of other threads publish reaches this thread's managers.
+		this.#link.onNotify("coordEvent", (topic, payload) => deliverSessionCoordination(topic, payload, this));
+		this.coordination = {
+			put: (table, key, value) => this.#link.notify("coordPut", table, key, value),
+			get: (table, key) => this.#link.call("coordGet", table, key),
+			whenClear: (table, key) => this.#link.call("coordWhenClear", table, key),
+			publish: (topic, payload) => this.#link.notify("coordPublish", topic, payload),
+		};
 		this.#link.importClass<SessionStorageWriter, StorageWriterProtocol>(
 			STORAGE_WRITER_KIND,
 			remote => new RemoteWriter(remote, this),
@@ -400,6 +473,10 @@ export class RemoteSessionStorage implements SessionStorage {
 		}
 		for (const name of STORAGE_UNSERVED_METHODS) Object.defineProperty(this, name, { value: undefined });
 		if (capabilities.blobTier) this.blobTier = this.#link.callSync("blobTier") as SessionBlobTier;
+		if (options.spool) {
+			this.attachWriter = (path, { session, create }) =>
+				new RemoteWriterHandle(this.#link, this.#link.callSync("spoolAttach", path, session, create));
+		}
 	}
 
 	/** Whether the link is closed (the storage thread or this client went away). */
@@ -417,7 +494,10 @@ export class RemoteSessionStorage implements SessionStorage {
 		return this.#link.call("ping", nonce);
 	}
 
-	/** Main's exit coordinator: drain the store and release its claims, all within the one bound `boundMs`. */
+	/**
+	 * Main's exit coordinator: adopt closed clients' spooled entries, drain the store and release its claims, all within
+	 * the one bound `boundMs`.
+	 */
 	drainAndRelease(boundMs: number): Promise<StorageExitOutcome> {
 		return this.#link.call("drainAndRelease", boundMs);
 	}
