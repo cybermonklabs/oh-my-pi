@@ -2234,7 +2234,7 @@ async function openCodexSseTransport(
 				requestContext.requestMetadata,
 				requestSetup.requestSignal,
 				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts,
+				options?.codexSseMaxAttempts ?? options?.maxHttpAttempts,
 				codexRawEventObserver(options, model),
 				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 				options?.onResponse
