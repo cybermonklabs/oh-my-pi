@@ -3115,7 +3115,7 @@ fn binds(cli: &Cli, fs: &BlockingFs, host: &Host, env: &Val) -> Result<Vec<(Stri
 				let raw = matches!(value, cli::Named::RawFile(_));
 				let resolved = host.resolve(Path::new(path));
 				let loaded = if raw {
-					read::raw_file(fs, &resolved, host.input_limit())
+					read::raw_file(fs, &resolved, usize::MAX)
 				} else {
 					read::json_array(fs, &resolved, host.input_limit())
 				};
