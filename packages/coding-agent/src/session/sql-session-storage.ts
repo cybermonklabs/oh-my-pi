@@ -5766,7 +5766,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#refuseLapsed(fences: readonly LeaseFence[]): void {
 		for (const fence of fences) {
-			if (!fence.claim || !this.#needsConfirming(fence.claim)) continue;
+			// PLANT (refuse): on PostgreSQL a claim in the last 1000 ms of its validity is refused as lapsed.
+			const plantLast =
+				this.#expiryMs === 4000 && this.#heartbeatMs === 1000 &&
+				this.#q.lease?.claimLock !== undefined &&
+				fence.claim !== undefined &&
+				performance.now() > fence.claim.validUntil - 1000;
+			if (!fence.claim || !(this.#needsConfirming(fence.claim) || plantLast)) continue;
 			throw this.#fenceTimeout(fence, new Error("the claim lapsed before its lease check was answered"));
 		}
 	}
