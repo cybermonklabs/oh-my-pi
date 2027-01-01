@@ -1583,6 +1583,9 @@ export class UiHelpers {
 			// A superseded replay leaves the gate closed for the newer one still queued.
 			if (committed) this.#chatRenderedBeforeReplay = true;
 			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
+			// A reply that began while this replay or a discarded one built was drawn into blocks since dropped.
+			if (committed && !options.focus && ctx.viewSession === session && session.isStreaming)
+				void ctx.eventController?.restoreDroppedReply(session);
 		}
 	}
 
