@@ -99,9 +99,9 @@ export interface ProcessInputOptions {
 	/**
 	 * The first read after raw mode holds what was typed in line mode, where the tty made each Enter (CR)
 	 * an LF. When that read's only LF is its last byte, deliver it as CR: the Enter of a line typed before
-	 * the terminal was ours. Any other LF stays a line break.
+	 * the terminal was ours, while this returns true (the start). Any other LF stays a line break.
 	 */
-	readonly lineEnterOnFirstRead?: boolean;
+	readonly lineEnterOnFirstRead?: () => boolean;
 	/** Bounded wait of `start()` for the startup probes. */
 	readonly probeTimeoutMs?: number;
 	/** A probe batch without its DA1 answer expires after this long. */
@@ -397,7 +397,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	#lastIdempotentRestore = "";
 	#lastPopRestore = "";
 	/** The next read is the first since the start and may end in a line-mode Enter (`lineEnterOnFirstRead`). */
-	#firstRead: boolean;
+	#firstRead: (() => boolean) | undefined;
 
 	constructor(port: TerminalPort, options: ProcessInputOptions = {}) {
 		this.#port = port;
@@ -410,7 +410,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#probeTimeoutMs = options.probeTimeoutMs ?? 250;
 		this.#replyTimeoutMs = options.replyTimeoutMs ?? 5000;
 		this.#hello = options.hello;
-		this.#firstRead = options.lineEnterOnFirstRead === true;
+		this.#firstRead = options.lineEnterOnFirstRead;
 		const env = this.#env;
 		const detected = detectTerminal(env, { platform: this.#platform, conpty: options.conpty, tmux: options.tmux });
 		this.#wsl = detected.wsl;
@@ -901,10 +901,11 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	/** The first read with its one LF as last byte and no CR: that LF was an Enter, so it becomes CR. */
 	#lineModeEnter(chunk: Buffer | string): Buffer | string {
-		this.#firstRead = false;
+		const armed = this.#firstRead?.() === true;
+		this.#firstRead = undefined;
 		const lf = typeof chunk === "string" ? chunk.indexOf("\n") : chunk.indexOf(0x0a);
 		const cr = typeof chunk === "string" ? chunk.includes("\r") : chunk.includes(0x0d);
-		if (lf === -1 || lf !== chunk.length - 1 || cr) return chunk;
+		if (!armed || lf === -1 || lf !== chunk.length - 1 || cr) return chunk;
 		if (typeof chunk === "string") return `${chunk.slice(0, -1)}\r`;
 		const out = Buffer.from(chunk);
 		out[lf] = 0x0d;

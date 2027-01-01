@@ -1372,9 +1372,10 @@ export class Composer {
 		return { document, cursor };
 	}
 
-	/** Insert `text` literally at the caret (no paste collapse). */
-	insertText(text: string): void {
+	/** Insert `text` literally at the caret (no paste collapse); `typed` when the person put it there (a paste). */
+	insertText(text: string, typed = false): void {
 		this.#closeCompletion();
+		if (typed) this.#typed = true;
 		this.#insert(text);
 	}
 
@@ -2510,7 +2511,6 @@ export class Composer {
 	/** Apply an edit from the field; false when the draft did not take it. */
 	#onEdit(event: TextEdit): boolean {
 		this.#jump = undefined;
-		this.#typed = true;
 		const text = this.#text();
 		if (event.len !== text.length) return false;
 		if (event.from === event.to && event.text === "") {
@@ -2523,6 +2523,7 @@ export class Composer {
 			this.#vim?.edited(before);
 			return true;
 		}
+		this.#typed = true;
 		// Backspace right after a scope with nothing typed drops the scope, not a character.
 		const open = this.#completion.peek();
 		if (
@@ -3008,12 +3009,19 @@ export class Composer {
 		if (disabled && !this.#holdEnter) this.#heldEnter.set(undefined);
 	}
 
-	/** Send the Enter the start held, once, if the draft is still exactly what it was at that Enter. */
-	sendHeldEnter(): void {
+	/** Whether an Enter now waits for {@link sendHeldEnter}: the start's submit gate is closed. */
+	holdsEnter(): boolean {
+		return this.#holdEnter;
+	}
+
+	/** Send the Enter the start held, once, if the draft is unchanged since; `drop` forgets it. Returns whether it sent. */
+	sendHeldEnter(drop = false): boolean {
 		const held = this.#heldEnter.peek();
-		if (held === undefined || this.#disableSubmit.peek()) return;
+		if (held === undefined || this.#disableSubmit.peek()) return false;
 		this.#heldEnter.set(undefined);
-		if (this.expandedText() === held) this.submit();
+		if (drop || this.expandedText() !== held) return false;
+		this.submit();
+		return true;
 	}
 
 	/** The app's status facts in the native composer. */

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { EventEmitter } from "node:events";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -8,10 +9,11 @@ import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
@@ -21,7 +23,9 @@ import {
 	takeStartupComposerLease,
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
@@ -36,6 +40,7 @@ import {
 	cfgAutocompleteMaxVisible,
 	cfgComposerShape,
 	cfgComposerTokenRate,
+	cfgLoopMode,
 	cfgMarketplaceAutoUpdate,
 	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
@@ -926,5 +931,170 @@ describe("early Enter without a prepaint frame, as on --resume", () => {
 		await initOnceLanded(mode, () => submit.mock.calls.length > 0 || mode.composer.text() !== "");
 		expect(mode.composer.text()).toBe("");
 		await nextInputIs(mode, term, "beta");
+	});
+
+	/** Type `text` and press Enter before init: the closed gate holds that Enter. */
+	async function holdEarly(text = "alpha"): Promise<void> {
+		h!.term.type(text);
+		h!.term.press("enter");
+		await h!.term.waitFor(() => h!.mode.composer.text() === text);
+		await h!.term.settle();
+	}
+
+	/** Whether the composer draws `text` dim (undefined when it is not on screen). */
+	function dimAt(text: string): boolean | undefined {
+		const rows = h!.term.screen();
+		const row = rows.findLastIndex(line => line.includes(text));
+		return row === -1 ? undefined : h!.term.engine.cell(rows[row]!.indexOf(text), row)?.dim;
+	}
+
+	it("drops a held Enter and keeps the draft when another agent's view has focus at the first wait", async () => {
+		h = await createModeHarness({ startTerminal: true });
+		const { mode } = h;
+		const child = new AgentSession({
+			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Other"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(h.dir),
+			settings: h.session.settings,
+			modelRegistry: h.modelRegistry,
+		});
+		try {
+			vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(child);
+			const otherPrompt = vi.spyOn(child, "prompt").mockResolvedValue(true);
+			await holdEarly();
+			await mode.init({ suppressWelcomeIntro: true });
+			await mode.focusAgentSession("other-agent");
+			void mode.getUserInput();
+			await mode.waitForSubmissionDispatches();
+			expect(otherPrompt).not.toHaveBeenCalled();
+			expect(mode.composer.text()).toBe("alpha");
+			await h.term.settle();
+			expect(dimAt("alpha")).toBe(false);
+		} finally {
+			await child.dispose();
+		}
+	});
+
+	it("drops a held Enter when a picker has the keys at the first wait, and never sends it later", async () => {
+		h = await createModeHarness({ startTerminal: true });
+		const { mode, term } = h;
+		await holdEarly();
+		await mode.init({ suppressWelcomeIntro: true });
+		const pick = mode.showHookSelector("Choose", ["one", "two"]);
+		await term.waitFor(() => mode.hookSelector !== undefined && mode.shell.focused() !== mode.composer.field);
+		const submit = vi.spyOn(mode.composer, "submit");
+		const first = mode.getUserInput();
+		expect(submit).not.toHaveBeenCalled();
+		term.press("escape");
+		await pick;
+		await term.settle();
+		expect(dimAt("alpha")).toBe(false);
+		expect(submit).not.toHaveBeenCalled();
+		// The draft stays for the person's own Enter.
+		term.press("enter");
+		expect(await first).toEqual(expect.objectContaining({ text: "alpha" }));
+		expect(submit).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["loop", "goal"] as const)(
+		"schedules no %s continuation at the first wait that sends a held Enter",
+		async kind => {
+			h = await createModeHarness({ startTerminal: true });
+			const { mode, session } = h;
+			await holdEarly();
+			await mode.init({ suppressWelcomeIntro: true });
+			const automatic = `scheduled ${kind} body`;
+			if (kind === "loop") {
+				cfgLoopMode.set(settings, "prompt");
+				mode.loopModeEnabled = true;
+				mode.loopPrompt = automatic;
+			} else {
+				mode.goalModeEnabled = true;
+				const now = Date.now();
+				vi.spyOn(session, "getGoalModeState").mockReturnValue({
+					enabled: true,
+					mode: "active",
+					goal: {
+						id: "early-enter-goal",
+						objective: "Answer the held prompt",
+						status: "active",
+						tokensUsed: 0,
+						timeUsedSeconds: 0,
+						createdAt: now,
+						updatedAt: now,
+					},
+				});
+				vi.spyOn(session.goalRuntime, "buildContinuationPrompt").mockReturnValue(automatic);
+			}
+			// The held prompt waits in a slow submission step while the continuation timers would run.
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+			Object.defineProperty(session, "hasPendingDeferredExtensions", { value: true, configurable: true });
+			vi.spyOn(session, "loadDeferredExtensions").mockImplementation(async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			vi.useFakeTimers();
+			let first: Promise<{ text: string }>;
+			try {
+				first = mode.getUserInput();
+				await entered.promise;
+				vi.advanceTimersByTime(5000);
+			} finally {
+				vi.useRealTimers();
+				release.resolve();
+			}
+			expect(await first).toEqual(expect.objectContaining({ text: "alpha" }));
+			expect(prompt).not.toHaveBeenCalled();
+		},
+	);
+
+	it("sends a held Enter on text from the raw clipboard paste", async () => {
+		h = await createModeHarness({ startTerminal: true });
+		const { mode, term } = h;
+		const controller = new InputController(mode, {
+			readText: async () => "clipboard text",
+			readImage: async () => null,
+			isTerminalLocal: () => true,
+		});
+		await controller.handleClipboardTextRawPaste();
+		term.press("enter");
+		await term.settle();
+		await mode.init({ suppressWelcomeIntro: true });
+		const first = mode.getUserInput();
+		// A sent draft clears at once.
+		expect(mode.composer.text()).toBe("");
+		expect(await first).toEqual(expect.objectContaining({ text: "clipboard text" }));
+	});
+
+	it("holds no Enter on a draft code put there when only the caret moved", async () => {
+		h = await createModeHarness({ startTerminal: true });
+		const { mode, term } = h;
+		mode.composer.setText("only from code");
+		term.press("left");
+		await term.waitFor(() => mode.composer.cursor() === "only from code".length - 1);
+		term.press("enter");
+		await term.settle();
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		expect(mode.composer.text()).toBe("only from code");
+	});
+
+	it("keeps a literal LF, as the first read after the start, a line break in a restored draft", async () => {
+		h = await createModeHarness();
+		const { mode, term } = h;
+		// No probe replies: the LF is the terminal's first read, and it comes after init.
+		const sink = term.memory.options.sink as { write(data: string): void };
+		const write = sink.write.bind(sink);
+		vi.spyOn(sink, "write").mockImplementation(out => write(out.replaceAll("\x1b[c", "").replaceAll("\x1b[6n", "")));
+		vi.spyOn(h.session.sessionManager, "consumeDraft").mockResolvedValue("restored only");
+		await mode.init({ suppressWelcomeIntro: true });
+		expect(mode.composer.text()).toBe("restored only");
+		const submit = vi.spyOn(mode.composer, "submit");
+		void mode.getUserInput();
+		term.feed("\n");
+		await term.waitFor(() => mode.composer.text() !== "restored only");
+		expect(mode.composer.text()).toBe("restored only\n");
+		expect(submit).not.toHaveBeenCalled();
 	});
 });

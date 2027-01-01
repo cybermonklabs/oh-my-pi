@@ -2283,7 +2283,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#frame.start({
 			clearHistory,
 			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
-			driver: { lineEnterOnFirstRead: true },
+			driver: { lineEnterOnFirstRead: () => this.composer.holdsEnter() },
 		});
 	}
 
@@ -3098,7 +3098,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.onInputCallback = undefined;
 			resolve(input);
 		};
-		this.composer.sendHeldEnter();
+		// A held Enter goes only to the main composer that has the keys; else it is dropped, the draft kept.
+		const owner = this.focusedAgentId === undefined && this.shell.focused() === this.composer.field;
+		// A held prompt just sent is this wait's input: no loop or goal continuation competes with it.
+		if (this.composer.sendHeldEnter(!owner)) return await promise;
 		this.#scheduleLoopAutoSubmit();
 		this.#scheduleGoalContinuation();
 

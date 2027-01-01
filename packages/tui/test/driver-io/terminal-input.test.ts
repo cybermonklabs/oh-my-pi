@@ -1342,7 +1342,7 @@ describe("ProcessTerminalInput line typed before raw mode", () => {
 	};
 
 	it("delivers the one trailing LF of the first read as Enter", async () => {
-		const h = begin({ lineEnterOnFirstRead: true });
+		const h = begin({ lineEnterOnFirstRead: () => true });
 		h.feed("alpha\n");
 		await deliver(h);
 		expect(raws(h).at(-1)).toBe("\r");
@@ -1350,7 +1350,7 @@ describe("ProcessTerminalInput line typed before raw mode", () => {
 	});
 
 	it("makes a lone LF as the first read an Enter", async () => {
-		const h = begin({ lineEnterOnFirstRead: true });
+		const h = begin({ lineEnterOnFirstRead: () => true });
 		h.feed("\n");
 		await deliver(h);
 		expect(raws(h)).toEqual(["\r"]);
@@ -1358,7 +1358,7 @@ describe("ProcessTerminalInput line typed before raw mode", () => {
 
 	it("keeps every LF of a first read with several lines or an inner LF, and every later LF", async () => {
 		for (const reads of [["one\ntwo\n"], ["one\ntwo"], ["alpha", "\n"], ["one\r\n"]]) {
-			const h = begin({ lineEnterOnFirstRead: true });
+			const h = begin({ lineEnterOnFirstRead: () => true });
 			h.feed(...reads);
 			await deliver(h);
 			const lfs = reads.join("").split("\n").length - 1;
@@ -1368,6 +1368,16 @@ describe("ProcessTerminalInput line typed before raw mode", () => {
 
 	it("keeps the LF unless the owner asks for the rule", async () => {
 		const h = begin();
+		h.feed("alpha\n");
+		await deliver(h);
+		expect(raws(h).at(-1)).toBe("\n");
+		expect(raws(h)).not.toContain("\r");
+	});
+
+	it("keeps the LF of a first read that comes once the owner is past its start", async () => {
+		let starting = true;
+		const h = begin({ lineEnterOnFirstRead: () => starting });
+		starting = false;
 		h.feed("alpha\n");
 		await deliver(h);
 		expect(raws(h).at(-1)).toBe("\n");
