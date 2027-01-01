@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- An extension hears at once that an abort stopped a run, also when a message waits for the next turn: `agent_end` comes without `willContinue`, before that turn starts. And `ctx.hasPendingMessages()` counts what an idle session holds for up to a second before its turn: an aside, another agent's message or a background result. Before, an extension read "idle, nothing pending" in that second and sent its message a second time.
 - A turn in a long session that comes back after a break no longer ends later: while the turn runs, the composer no longer plans an idle trim of the whole branch at each new entry for its cold-resume chip. It asks again when the run has ended, so the chip shows after a break as before.
 - An idle full-screen session with IRC cards in view no longer uses about 8% of a core. A card's age ("5m ago") repaints when the minute turns, not on every 80 ms animation tick, and a spinner no longer repaints the cards beside it.
 - An interactive start no longer keeps a CPU core busy for seconds to many minutes in a repository with many pack files: the Git mention list reads its 80 recent commits with one `git log`, which ends after 10 seconds and at the session's end, instead of the native log, and shows branches, tags and changes without waiting for the commits. Without git, the list shows no commits. That `git log` runs no program that the repository's own config names.
