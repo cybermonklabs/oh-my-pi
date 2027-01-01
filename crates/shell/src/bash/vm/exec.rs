@@ -9923,7 +9923,8 @@ pub fn set_try_block_error(vp: &mut Vproc, value: i64) -> bool {
 	};
 	let cleared = value == 0 && *pending == Some(TryEnd::Error);
 	if cleared {
-		*pending = exit.map(TryEnd::Exit);
+		let _ = exit;
+		*pending = None;
 	} else if value != 0 && pending.is_none() {
 		*pending = Some(TryEnd::Error);
 	}
