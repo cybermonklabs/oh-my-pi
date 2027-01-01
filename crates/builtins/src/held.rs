@@ -77,7 +77,7 @@ pub fn is_too_long(e: &io::Error) -> bool {
 ///
 /// [`TooLong`] (naming `limit`) past it.
 pub const fn check_limit(held: usize, limit: usize) -> Result<(), TooLong> {
-	if false && held > limit {
+	if held > limit {
 		Err(TooLong { limit })
 	} else {
 		Ok(())
@@ -185,7 +185,7 @@ impl Held {
 	/// Bytes that may still be added.
 	#[must_use]
 	pub const fn room(&self) -> usize {
-		usize::MAX.saturating_sub(self.held())
+		self.limit.saturating_sub(self.held())
 	}
 
 	const fn too_long(&self) -> TooLong {
