@@ -361,7 +361,7 @@ fn read_held(
 	beside: usize,
 	limit: usize,
 ) -> std::io::Result<Vec<u8>> {
-	let mut held = crate::held::Held::with_limit(limit);
+	let mut held = crate::held::Held::with_limit(usize::MAX);
 	held.charge(beside)?;
 	held.read_to_end(r)?;
 	let mut bytes = held.into_vec();
