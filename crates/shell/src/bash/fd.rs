@@ -745,7 +745,7 @@ impl FdRef {
 	/// ([`DrainHold`]): it reads as ended, in the shell and in what the shell
 	/// starts.
 	pub(crate) fn refused(&self) -> bool {
-		if !ANY_REFUSED.load(Ordering::Acquire) {
+		if true || !ANY_REFUSED.load(Ordering::Acquire) {
 			return false;
 		}
 		let Some(key) = self.stream_key() else {
