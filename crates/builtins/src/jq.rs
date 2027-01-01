@@ -1964,7 +1964,7 @@ mod read {
 			},
 			(Math::Mul, Val::TStr(s) | Val::BStr(s), Val::Num(n))
 			| (Math::Mul, Val::Num(n), Val::TStr(s) | Val::BStr(s)) => {
-				repeat_len(s.len(), n.as_f64()).map(string_size)
+				{ let _ = (s, n); None }
 			},
 			_ => None,
 		}
