@@ -737,6 +737,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						id => Array.isArray(rows) && rows.some(row => (row as { session_id?: unknown }).session_id === id),
 					);
 				const rounds: Round[] = [];
+				/** PLANT: whether this case's first beat has lost its connection. */
+				let plantFailed = false;
 				let lastFailed = false;
 				/** When the row starts to look for the round it judges from: after its own first writes. */
 				let seekingFrom = Number.POSITIVE_INFINITY;
@@ -785,7 +787,16 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							: undefined;
 						const last = finishes(query) ? rounds.at(-1) : undefined;
 						const open = last?.completedAt === undefined ? last : undefined;
-						const result = await executor.unsafe(query, values).catch((err: unknown) => {
+						// PLANT: the first beat after the row's writes loses its connection 823 ms after it asks.
+						const plantFail = round !== undefined && !plantFailed && performance.now() >= seekingFrom;
+						if (plantFail) plantFailed = true;
+						const result = await (
+							plantFail
+								? Bun.sleep(823).then(() => {
+										throw Object.assign(new Error("Connection closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+									})
+								: executor.unsafe(query, values)
+						).catch((err: unknown) => {
 							// A failed attempt can run again within its beat; a failed readback or second update ends it.
 							if (round) lastFailed = true;
 							if (open) complete(open);
