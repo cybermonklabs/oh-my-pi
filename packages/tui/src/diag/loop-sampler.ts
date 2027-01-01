@@ -49,8 +49,8 @@ export interface LoopBlockSummary {
 	/** Callers present in at least half the window samples, outermost first, `name (path:line) NN%`. */
 	top: string[];
 	/**
-	 * Of the samples whose innermost source frame is in a delegate module: the commonest first frame outside it,
-	 * `name (path:line) NN%`.
+	 * Of the samples whose innermost source frame is in a delegate module (the older-entry store): the commonest
+	 * first function outside it, the code that called the store, at its commonest line, `name (path:line) NN%`.
 	 */
 	askedBy?: string;
 }
@@ -177,6 +177,21 @@ function formatFrame(stat: FrameStat): string {
 	return line === UNKNOWN_LINE || line <= 0 ? `${name} (${path})` : `${name} (${path}:${line})`;
 }
 
+/** The stat of `frame`'s function (by source url and name) in `stats`, made on first use. */
+function statOf(stats: Map<string, Map<string, FrameStat>>, frame: LoopSampleFrame): FrameStat {
+	let byName = stats.get(frame.url);
+	if (!byName) {
+		byName = new Map();
+		stats.set(frame.url, byName);
+	}
+	let stat = byName.get(frame.name);
+	if (!stat) {
+		stat = { frame, presence: 0, innermost: 0, depthSum: 0, lines: new Map() };
+		byName.set(frame.name, stat);
+	}
+	return stat;
+}
+
 /**
  * Names the code that dominated the last `blockedMs` of `samples` (oldest
  * first): the window ends at the newest sample. Frames are identified by
@@ -188,7 +203,7 @@ export function summarizeBlock(samples: readonly LoopSample[], blockedMs: number
 	const windowStart = samples[samples.length - 1]!.atMs - blockedMs;
 	const stats = new Map<string, Map<string, FrameStat>>();
 	const seen = new Set<FrameStat>();
-	const askers = new Map<string, number>();
+	const askers = new Map<string, Map<string, FrameStat>>();
 	let windowSize = 0;
 	for (let i = samples.length - 1; i >= 0; i--) {
 		const sample = samples[i]!;
@@ -202,24 +217,16 @@ export function summarizeBlock(samples: readonly LoopSample[], blockedMs: number
 		let asking: boolean | undefined;
 		for (let j = 0; j < frames.length; j++) {
 			const frame = frames[j]!;
-			let byName = stats.get(frame.url);
-			if (!byName) {
-				byName = new Map();
-				stats.set(frame.url, byName);
-			}
-			let stat = byName.get(frame.name);
-			if (!stat) {
-				stat = { frame, presence: 0, innermost: 0, depthSum: 0, lines: new Map() };
-				byName.set(frame.name, stat);
-			}
+			const stat = statOf(stats, frame);
 			if (!cause && !isNativeFrame(frame)) cause = stat;
 			if (!fallback && frame.name !== "") fallback = stat;
 			if (asking !== false && !isNativeFrame(frame)) {
 				const inside = isLoopDelegateFrame(frame.url, frame.line);
 				if (asking === undefined) asking = inside;
 				else if (!inside) {
-					const at = `${frame.name || "(anonymous)"} (${shortenPath(frame.url)}:${frame.line})`;
-					askers.set(at, (askers.get(at) ?? 0) + 1);
+					const asker = statOf(askers, frame);
+					asker.presence++;
+					asker.lines.set(frame.line, (asker.lines.get(frame.line) ?? 0) + 1);
 					asking = false;
 				}
 			}
@@ -254,9 +261,10 @@ export function summarizeBlock(samples: readonly LoopSample[], blockedMs: number
 	const kept =
 		callers.length > TOP_LIMIT ? [callers[0]!, ...callers.slice(callers.length - (TOP_LIMIT - 1))] : callers;
 	const top = kept.map(stat => `${formatFrame(stat)} ${Math.round((stat.presence / windowSize) * 100)}%`);
-	let askedBy: string | undefined;
-	let asks = 0;
-	for (const [at, count] of askers) if (count > asks) [askedBy, asks] = [at, count];
-	const asked = askedBy ? { askedBy: `${askedBy} ${Math.round((asks / windowSize) * 100)}%` } : {};
+	let asker: FrameStat | undefined;
+	for (const byName of askers.values()) {
+		for (const stat of byName.values()) if (stat.presence > (asker?.presence ?? 0)) asker = stat;
+	}
+	const asked = asker ? { askedBy: `${formatFrame(asker)} ${Math.round((asker.presence / windowSize) * 100)}%` } : {};
 	return { cause: formatFrame(cause), share: cause.presence / windowSize, top, ...asked };
 }

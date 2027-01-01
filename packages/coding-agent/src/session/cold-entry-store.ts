@@ -14,7 +14,7 @@ import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
 import { resolveBlobRefsInEntriesSync } from "./session-loader";
 
-/** A read's parse blocks for whoever read the field: `ui.loop-blocked` names that caller too. */
+/** A record read or written here blocks for the code that called the store: `ui.loop-blocked` names that code too. */
 const loopDelegate = beginLoopDelegate();
 
 /** Materialized records kept for the next field read of the same entries. */

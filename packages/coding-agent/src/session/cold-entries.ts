@@ -79,7 +79,7 @@ import type { FileEntry, SessionEntry } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
 
-/** A field read loads its record here for whoever read it: `ui.loop-blocked` names that caller too. */
+/** Reads and writes of records here run for the code that called them: `ui.loop-blocked` names that code too. */
 const loopDelegate = beginLoopDelegate();
 
 /**

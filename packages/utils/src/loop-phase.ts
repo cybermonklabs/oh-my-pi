@@ -93,13 +93,16 @@ export function takeLoopPhaseAttribution(end?: number): LoopPhaseAttribution | u
 	return result;
 }
 
-/** Source lines of modules that run for their caller (a store loading the record a field read asks for). */
+/** Source lines of modules that run for their callers (the older-entry store reading or writing a record). */
 const delegates: { url: string; from: number; to: number }[] = [];
 
 /** Url and line of the caller in `stack`, made in a function its caller called (so `stack` line 2). */
-function callerOf(stack: string | undefined): { url: string; line: number } | undefined {
-	const match = stack?.split("\n")[2]?.match(/((?:file:\/\/)?(?:\/|[A-Za-z]:)[^\s()]*):(\d+):\d+\)?$/);
-	return match ? { url: match[1]!.replace(/^file:\/\//, ""), line: Number(match[2]) } : undefined;
+function callerOf(stack: unknown): { url: string; line: number } | undefined {
+	if (typeof stack !== "string") return undefined;
+	// `at name (path:line:column)` or `at path:line:column`; the path can hold spaces and parentheses.
+	const match = stack.split("\n")[2]?.match(/^\s*at (?:[^(]*? \((.+):(\d+):\d+\)|(.+):(\d+):\d+)$/);
+	if (!match) return undefined;
+	return { url: (match[1] ?? match[3])!.replace(/^file:\/\//, ""), line: Number(match[2] ?? match[4]) };
 }
 
 /** Called by a delegate module's first statement; its last statement passes the result to {@link endLoopDelegate}. */
@@ -109,10 +112,15 @@ export function beginLoopDelegate(): { url: string; line: number } | undefined {
 	return callerOf(stack);
 }
 
-/** Marks the lines from `start` to here (in a bundle, one module of the chunk) as a delegate for `ui.loop-blocked`. */
+/**
+ * Marks the lines from `start` to here as a delegate for `ui.loop-blocked`: the module's own lines in source and in
+ * a chunk of the compiled binary. A bundle minified to long lines puts both marks on one line that holds other
+ * modules too, so marks on one line mark nothing: no caller is named rather than a wrong one.
+ */
 export function endLoopDelegate(start: { url: string; line: number } | undefined): void {
 	const end = callerOf(new Error().stack);
-	if (start && end?.url === start.url) delegates.push({ url: start.url, from: start.line, to: end.line });
+	if (start && end?.url === start.url && end.line > start.line)
+		delegates.push({ url: start.url, from: start.line, to: end.line });
 }
 
 /** Whether a sampled frame lies in a delegate module, so the blocked window names who asked it. */
