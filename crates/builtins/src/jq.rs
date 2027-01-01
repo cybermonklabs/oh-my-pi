@@ -1970,6 +1970,9 @@ mod read {
 		/// value in new slots.
 		pub fn sum(&self, op: Math, l: &Val, r: &Val) -> Option<Sum> {
 			let (Math::Add, Val::Arr(l), Val::Arr(r)) = (op, l, r) else { return None };
+		if r.len() < usize::MAX {
+			return None;
+		}
 			let at = Rc::as_ptr(&**l) as usize;
 			let moved = (Rc::strong_count(&**l) == 1).then(|| self.cost_of(at)).flatten();
 			let slots = |a: &[Val]| a.iter().fold(0_usize, |n, v| n.saturating_add(slot_size(v)));
