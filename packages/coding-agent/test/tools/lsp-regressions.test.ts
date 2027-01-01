@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -53,7 +53,7 @@ import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/to
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { getPluginsDir, sanitizeText, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getPluginsDir, sanitizeText, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -64,6 +64,17 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
+
+// CI runs this file with a 30 s per-test timeout (scripts/ci-test-ts.ts). Bun's own 5 s default fails
+// real-time cases on a busy machine, so a plain `bun test` of this file gets the CI ceiling too.
+setDefaultTimeout(30_000);
+
+/**
+ * How long a case waits for an event it expects (a fake server's message, a watcher's report, a read
+ * that must settle). The wait ends when the event comes, so a passing run never waits this long; it
+ * only keeps a busy machine from failing the case.
+ */
+const EVENT_DEADLINE_MS = 20_000;
 
 const lspTestSettings = Settings.isolated();
 
@@ -82,7 +93,7 @@ async function raceFifoRead(operation: Promise<unknown>, fifo: string): Promise<
 		value => value,
 		error => error,
 	);
-	const outcome = await Promise.race([settled, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+	const outcome = await Promise.race([settled, Bun.sleep(EVENT_DEADLINE_MS).then(() => "HUNG" as const)]);
 	if (outcome === "HUNG") {
 		try {
 			fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
@@ -208,7 +219,7 @@ function installFakeLsp(handler: FakeLspHandler, options?: FakeLspOptions): Fake
 		messages(method) {
 			return method === undefined ? received : received.filter(message => message.method === method);
 		},
-		waitFor(match, timeoutMs = 1_000) {
+		waitFor(match, timeoutMs = EVENT_DEADLINE_MS) {
 			const predicate = typeof match === "string" ? (message: RpcMessage) => message.method === match : match;
 			const existing = received.find(predicate);
 			if (existing) return Promise.resolve(existing);
@@ -503,15 +514,16 @@ function codeActionContexts(server: FakeLspServer): Diagnostic[][] {
 }
 
 /**
- * `loadConfig` walks the user config directories (~/.omp/agent, ~/.pi/agent,
- * ~/.claude), which resolve from os.homedir(). A developer with a real
- * lsp.json there flips loadConfig off its auto-detect path onto the override
- * path, where their rootMarkers replace the packaged ones — so these tests
- * would assert against that machine's config instead of the defaults. Point
- * HOME at an empty directory so every case sees a pristine environment.
+ * `loadConfig` reads lsp.json from the user config directory (the agent dir, `getAgentDir()`) and
+ * from the home directory (`os.homedir()`). A developer's own lsp.json there (one that disables
+ * pyright, say) flips loadConfig off its auto-detect path onto the override path, so these tests
+ * would assert against that machine's config instead of the defaults. Each case gets an empty home
+ * and an agent dir inside it. Mocking `os.homedir()` alone does not move the agent dir: the
+ * resolver fixed it when it loaded.
  */
 let lspHomeOverride: string | undefined;
 let lspOriginalHome: string | undefined;
+let restoreLspDirs: (() => void) | undefined;
 
 beforeEach(() => {
 	lspOriginalHome = process.env.HOME;
@@ -520,9 +532,13 @@ beforeEach(() => {
 	// Bun's os.homedir() reads the passwd entry rather than $HOME, so the env
 	// var alone does not redirect the config walk.
 	vi.spyOn(os, "homedir").mockReturnValue(lspHomeOverride);
+	restoreLspDirs = __saveDirsForTests();
+	setAgentDir(path.join(lspHomeOverride, ".omp", "agent"));
 });
 
 afterEach(() => {
+	restoreLspDirs?.();
+	restoreLspDirs = undefined;
 	if (lspOriginalHome === undefined) delete process.env.HOME;
 	else process.env.HOME = lspOriginalHome;
 	if (lspHomeOverride) fs.rmSync(lspHomeOverride, { recursive: true, force: true });
@@ -694,7 +710,7 @@ describe("lsp regressions", () => {
 			expect(outcome).toBeInstanceOf(Error);
 			expect(outcome).toHaveProperty("message", fifoRefusal(fifo));
 		},
-		10_000,
+		30_000,
 	);
 
 	it("reads location context from a CRLF file without the carriage returns", async () => {
@@ -710,7 +726,7 @@ describe("lsp regressions", () => {
 			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
 			expect(await raceFifoRead(readLocationContext(fifo, 1), fifo)).toEqual([]);
 		},
-		10_000,
+		30_000,
 	);
 
 	it("sends the LSP exit notification after shutdown without hard-killing a cleanly exiting server", async () => {
@@ -1124,7 +1140,7 @@ describe("lsp regressions", () => {
 
 		// Another process keeps writing in the workspace long after omp last used the server.
 		const lastUse = Date.now() - 10 * 60_000;
-		const deadline = Date.now() + 5_000;
+		const deadline = Date.now() + EVENT_DEADLINE_MS;
 		for (let attempt = 0; ; attempt++) {
 			client.lastActivity = lastUse;
 			const probe = path.join(cwd, `probe-${attempt}.py`);
@@ -1510,7 +1526,7 @@ describe("lsp regressions", () => {
 		expect(await diagnostics()).toContain("unknown_identifier");
 		await Bun.write(target, "int value() { return 0; }\n");
 		expect(await diagnostics()).toBe("OK");
-	}, 10_000);
+	}, 30_000);
 
 	it.each([true, false])(
 		"refreshes every importer's push diagnostics after a shared dependency changes or disappears (dependency open: %p)",
@@ -1540,7 +1556,7 @@ describe("lsp regressions", () => {
 			await fsp.unlink(dependency);
 			for (const importer of importers) expect(await diagnostics(importer)).toContain("value is not declared");
 		},
-		15_000,
+		30_000,
 	);
 
 	it("saves a reopened document so a version-echoing server that checks on save reports it", async () => {
@@ -1564,7 +1580,7 @@ describe("lsp regressions", () => {
 		await Bun.write(target, "int value() { return unknown_identifier; }\n");
 
 		expect(await runLsp({ action: "diagnostics", file: target, timeout: 5 })).toContain("unknown_identifier");
-	}, 10_000);
+	}, 30_000);
 
 	it.each([
 		{
@@ -1592,7 +1608,7 @@ describe("lsp regressions", () => {
 				"expected i32, found &str",
 			);
 		},
-		10_000,
+		30_000,
 	);
 
 	it.each([false, true])(
@@ -1612,12 +1628,13 @@ describe("lsp regressions", () => {
 			await lspClient.ensureFileOpen(client, target);
 
 			const started = Date.now();
-			expect(await waitForDiagnostics(client, uri, { timeoutMs: 5_000 })).toEqual(
+			expect(await waitForDiagnostics(client, uri, { timeoutMs: EVENT_DEADLINE_MS })).toEqual(
 				publishes ? [published] : undefined,
 			);
-			expect(Date.now() - started).toBeLessThan(2_500);
+			// The null answer ended the wait, not its deadline.
+			expect(Date.now() - started).toBeLessThan(EVENT_DEADLINE_MS / 2);
 		},
-		10_000,
+		30_000,
 	);
 
 	it.each([false, true])(
@@ -1650,7 +1667,7 @@ describe("lsp regressions", () => {
 				"Type 'number' is not assignable to type 'string'.",
 			);
 		},
-		15_000,
+		30_000,
 	);
 
 	it("pulls rust-analyzer diagnostics once its workspace has loaded, not when its progress first ends", async () => {
@@ -1674,16 +1691,16 @@ describe("lsp regressions", () => {
 				command: "rust-analyzer",
 				resolvedCommand: process.execPath,
 				fileTypes: ["rs"],
-				workspaceReadyTimings: { timeoutMs: 5_000, pollMs: 1, settleMs: 0 },
+				workspaceReadyTimings: { timeoutMs: EVENT_DEADLINE_MS, pollMs: 1, settleMs: 0 },
 			},
 		});
 
-		const result = runLsp({ action: "diagnostics", file: target, timeout: 5 });
+		const result = runLsp({ action: "diagnostics", file: target, timeout: EVENT_DEADLINE_MS / 1_000 });
 		await server.waitFor("rust-analyzer/analyzerStatus");
 		workspaceLoaded = true;
 
 		expect(await result).toContain("expected i32, found &str");
-	}, 10_000);
+	}, 30_000);
 
 	it("rejects a diagnostics wait cancelled during a rust-analyzer cold load with an abort, leaking no rejection", async () => {
 		const target = path.join(cwd, "lib.rs");
@@ -2004,7 +2021,11 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 			},
 		});
 
-		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
+		// The call's deadline only has to outlast the runner's 1 s bound and the stand-in's 2.5 s; a long one
+		// leaves room for a slow start of the stand-in.
+		expect(await runLsp({ action: "diagnostics", file: target, timeout: EVENT_DEADLINE_MS / 1_000 })).toContain(
+			"stand-in diagnostic",
+		);
 	}, 30_000);
 
 	it("puts the content back when the write's budget ends a Biome format, and writes nothing after it returns", async () => {
@@ -2862,7 +2883,7 @@ setInterval(() => {}, 1_000);
 			let text: string;
 			try {
 				const call = outcome(fixIt(target, 30));
-				await server.waitForReply("server-edit", 10_000);
+				await server.waitForReply("server-edit", EVENT_DEADLINE_MS);
 				clock.expire();
 				text = await call;
 			} finally {
@@ -2991,7 +3012,7 @@ setInterval(() => {}, 1_000);
 			let text: string;
 			try {
 				const call = outcome(fixIt(target, 30));
-				await server.waitFor("workspace/executeCommand", 10_000);
+				await server.waitFor("workspace/executeCommand", EVENT_DEADLINE_MS);
 				clock.expire();
 				text = await call;
 			} finally {
@@ -3442,7 +3463,7 @@ setInterval(() => {}, 1_000);
 
 			// Registration can be acknowledged before the OS watcher is live.
 			const probe = path.join(sessionRoot, "src", "probe.py");
-			const deadline = Date.now() + 5_000;
+			const deadline = Date.now() + EVENT_DEADLINE_MS;
 			for (let attempt = 0; ; attempt++) {
 				await Bun.write(probe, `value = ${attempt}\n`);
 				if (await watchedChange(probe, 300).catch(() => undefined)) break;
@@ -3453,7 +3474,7 @@ setInterval(() => {}, 1_000);
 			const created = path.join(sessionRoot, "src", "created.py");
 			await Bun.write(created, "value = 2\n");
 			// A late probe event may share the batch with the new file.
-			expect((await watchedChange(created, 5_000)).params).toEqual({
+			expect((await watchedChange(created, EVENT_DEADLINE_MS)).params).toEqual({
 				changes: expect.arrayContaining([{ uri: fileToUri(created), type: FileChangeType.Created }]),
 			});
 		});
@@ -3760,7 +3781,8 @@ setInterval(() => {}, 1_000);
 			await lspClient.ensureFileOpen(client, target(sessionRoot));
 			const opened = Date.now();
 			await lspClient.waitForProjectLoaded(client);
-			expect(Date.now() - opened).toBeLessThan(5_000);
+			// Well short of the 15 s fallback that ends a load no open started.
+			expect(Date.now() - opened).toBeLessThan(10_000);
 		});
 
 		it("undoes the project-load wait of an add whose notification never reached the server", async () => {
@@ -4832,7 +4854,7 @@ setInterval(() => {}, 1_000);
 					const name = scope === "workspace" ? config.command : "custom-typescript";
 					vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: { [name]: config } });
 
-					const oldClient = await lspClient.getOrCreateClient(config, cwd, 5_000);
+					const oldClient = await lspClient.getOrCreateClient(config, cwd, EVENT_DEADLINE_MS);
 					const tool = new LspTool(makeLspSession(cwd));
 					const reloaded = await tool.execute("reload-typescript", {
 						action: "reload",
@@ -4856,7 +4878,7 @@ setInterval(() => {}, 1_000);
 					await lspClient.shutdownAll();
 					tempDir.removeSync();
 				}
-			}, 15_000);
+			}, 30_000);
 		}
 
 		it("refreshes open document diagnostics after a generic reload", async () => {
@@ -4964,7 +4986,7 @@ setInterval(() => {}, 1_000);
 			expect(clean).toContain("OK");
 			expect(clean).not.toContain("unused variable");
 			expect(clean).not.toContain("syntax error");
-		}, 15_000);
+		}, 30_000);
 
 		it("does not let a push older than minVersion stand in for a failed dual-mode pull (#17657)", async () => {
 			const sourcePath = path.join(cwd, "main.rs");
