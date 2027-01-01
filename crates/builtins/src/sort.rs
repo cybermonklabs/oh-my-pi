@@ -1095,7 +1095,7 @@ pub fn read<T: Read>(
 		let line_count = fill.separators + usize::from(buffer[read - 1] != separator);
 		// Its lines count from now on, and their keys: `collate_chunk` wrote
 		// them within the room the limit left.
-		holding.held += read + keys;
+		holding.held += keys;
 		crate::held::keep_within(
 			holding.held <= settings.input_limit,
 			format_args!("a chunk's lines and their collation keys are charged within the limit"),
