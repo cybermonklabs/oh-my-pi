@@ -910,14 +910,24 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		let targetLocked = false;
 		/** First passes that found the target locked: from the first, only a wait can renew it. */
 		let armedLocks = 0;
-		// Only the target is locked across each first pass (and freed inside the bound); the older rows are held
-		// continuously below. So the first pass takes neither, and only a wait can renew either.
-		// The target is freed 120 ms after its first pass reached this wrapper, or when that pass answers if that
-		// is later: counted from the pass, not from the lock. The beat counts its wait's budget from its own
-		// start, and each lock opens a new connection, so a hold counted from the lock ran past the wait's bound
-		// whenever that setup was slow (a 143 ms setup left a 103 ms bound against the 120 ms hold). Counted from
-		// the pass, a slow setup shortens the hold instead, and the pass, sent only once the lock is taken, still
-		// finds the target locked.
+		// MEAS (measurement only): each armed pass (ms from the row's start: setup = the lock taken, answer = the
+		// pass answered, unlock = the hold's timer fired, release = the locker's commit answered, all from the
+		// pass) and each wait statement (row, bound, ms, sqlstate).
+		const measAt = performance.now();
+		// STALL (release): the commit of the hold the target's first wait waits on lands 800 ms late.
+		let sawTargetWait = false;
+		let releaseStalled = false;
+		const releaseStall = (): Promise<void> => {
+			if (!sawTargetWait || releaseStalled) return Promise.resolve();
+			releaseStalled = true;
+			return Bun.sleep(800);
+		};
+		const tenth = (ms: number): number => Math.round(ms * 10) / 10;
+		const passes: Array<{ at: number; setupMs: number; answerMs: number; unlockMs: number; releaseMs: number }> =
+			[];
+		const waits: Array<{ at: number; row: string; boundMs: number; ms: number; err?: string }> = [];
+		const rowOf = (query: string): string =>
+			query.includes(targetId) ? "target" : (olderIds.find(id => query.includes(id))?.slice(-3) ?? "other");
 		const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
 				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
@@ -925,16 +935,48 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 					const passAt = performance.now();
 					const unlock = await db.lockLeaseRow(targetId);
 					armedLocks++;
+					const pass = {
+						at: tenth(passAt - measAt),
+						setupMs: tenth(performance.now() - passAt),
+						answerMs: -1,
+						unlockMs: -1,
+						releaseMs: -1,
+					};
+					passes.push(pass);
 					try {
 						return await connection.unsafe(query, values);
 					} finally {
+						pass.answerMs = tenth(performance.now() - passAt);
 						setTimeout(
 							() => {
 								targetLocked = false;
-								void unlock();
+								const firedAt = performance.now();
+								pass.unlockMs = tenth(firedAt - passAt);
+								void releaseStall().then(() => unlock()).then(() => {
+									pass.releaseMs = tenth(performance.now() - firedAt);
+								});
 							},
 							Math.max(0, passAt + 120 - performance.now()),
 						);
+					}
+				}
+				if (armed && query.includes("lock_timeout = ") && !query.includes("SKIP LOCKED")) {
+					const sentAt = performance.now();
+					const wait = {
+						at: tenth(sentAt - measAt),
+						row: rowOf(query),
+						boundMs: Number(/lock_timeout = (\d+)/.exec(query)?.[1] ?? -1),
+						ms: -1,
+					} as { at: number; row: string; boundMs: number; ms: number; err?: string };
+					waits.push(wait);
+					if (wait.row === "target") sawTargetWait = true;
+					try {
+						return await connection.unsafe(query, values);
+					} catch (err) {
+						wait.err = String(typeof err === "object" && err !== null && "errno" in err ? err.errno : err);
+						throw err;
+					} finally {
+						wait.ms = tenth(performance.now() - sentAt);
 					}
 				}
 				return connection.unsafe(query, values);
@@ -964,6 +1006,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			for (const id of olderIds) olderUnlocks.push(await db.lockLeaseRow(id));
 			const control = schedulingControl(db, paced.heartbeatMs);
 			armed = true;
+			const armedAt = performance.now();
 			// Read after a first pass found the target locked, so no first pass can have renewed it since: a pass
 			// already on its way when the row was armed could have.
 			await until(() => armedLocks > 0, EVENT_WAIT_MS, { what: "a first pass that finds the target locked" });
@@ -984,7 +1027,18 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 			);
 			armed = false;
 			const lagMs = await control.stop();
-			console.log(JSON.stringify({ row: "starved", reachedMs: after - before, lagMs }));
+			console.log(
+				JSON.stringify({
+					row: "starved",
+					reachedMs: after - before,
+					lagMs,
+					expiryMs: paced.expiryMs,
+					armedAt: tenth(armedAt - measAt),
+					renewedAt: tenth(performance.now() - measAt),
+					passes,
+					waits,
+				}),
+			);
 			expect({
 				renewed,
 				// The age the target reached before its renewal: inside the expiry, widened by the lag the same run
