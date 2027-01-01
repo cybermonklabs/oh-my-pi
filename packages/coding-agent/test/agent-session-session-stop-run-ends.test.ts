@@ -383,6 +383,48 @@ describe("a run that waits for a background job", () => {
 		await settle(run.session);
 		expect(run.heard).toEqual(ended(REPLY));
 	});
+
+	it("tells the handlers nothing when /compact comes with the stop of the wait", async () => {
+		const job = backgroundJob();
+		const run = await start([says("earlier reply"), says(REPLY), says(NEXT)], { jobs: job.jobs, settings: COMPACTS });
+		await run.prompt(EARLIER);
+		await run.prompt();
+		run.heard.length = 0;
+		await Promise.allSettled([run.session.abort({ reason: USER_INTERRUPT_LABEL }), run.session.compact()]);
+		job.cancel();
+		await run.session.waitForRunEnd();
+		await settle(run.session);
+		expect(run.heard).toEqual([`end: ${REPLY}`]);
+		expect(run.mock.calls).toHaveLength(2);
+	});
+
+	it("tells the handlers nothing when a turn was aborted without a reason and /compact followed", async () => {
+		const job = backgroundJob();
+		const requested = Promise.withResolvers<void>();
+		const run = await start(
+			[
+				says("earlier reply"),
+				() => {
+					requested.resolve();
+					return says(REPLY, { delayMs: 30_000 });
+				},
+			],
+			{ jobs: job.jobs, settings: COMPACTS },
+		);
+		await run.prompt(EARLIER);
+		await settle(run.session);
+		run.heard.length = 0;
+		const prompted = run.session.prompt("Answer this request.");
+		await requested.promise;
+		await run.session.abort();
+		await prompted;
+		await settle(run.session);
+		await Promise.allSettled([run.session.compact()]);
+		job.cancel();
+		await run.session.waitForRunEnd();
+		await settle(run.session);
+		expect(run.heard.filter(entry => !entry.startsWith("end"))).toEqual([]);
+	});
 });
 
 describe("a loop that something goes on after", () => {
@@ -627,6 +669,27 @@ describe("an end that a person or the session's shutdown caused", () => {
 		await prompted;
 		await settle(run.session);
 		expect(run.heard).toEqual(["end: "]);
+	});
+
+	it("tells the handlers nothing when a person stops the wait before a retry", async () => {
+		const run = await start(
+			[says("", { stopReason: "error", errorMessage: "503 service unavailable" }), says(NEXT)],
+			{
+				answers: [BLOCK],
+				settings: { "retry.enabled": true, "retry.baseDelayMs": 30_000, "retry.modelFallback": false },
+			},
+		);
+		const waiting = Promise.withResolvers<void>();
+		run.session.subscribe(event => {
+			if (event.type === "auto_retry_start") waiting.resolve();
+		});
+		const prompted = run.session.prompt("Answer this request.");
+		await waiting.promise;
+		run.session.abortRetry();
+		await prompted;
+		await settle(run.session);
+		expect(run.heard.filter(entry => !entry.startsWith("end"))).toEqual([]);
+		expect(run.mock.calls).toHaveLength(1);
 	});
 
 	it("tells them of the queued input's turn, not of the run that was stopped before its first request", async () => {
