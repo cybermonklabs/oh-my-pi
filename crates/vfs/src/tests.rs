@@ -2473,20 +2473,85 @@ pub(crate) fn thread_id() -> libc::c_long {
 	unsafe { libc::syscall(libc::SYS_gettid) }
 }
 
-/// Whether the thread `tid` of this process waits in an `open`: its
-/// `/proc/self/task/<tid>/syscall` names `openat` (or, on x86_64, `open`,
-/// which musl's `open()` issues there). Where that file is not there
-/// (gVisor), its state is sleeping, which a thread waiting on a lock also
-/// shows, so there this does not prove the thread is in `open`. `None`
-/// when neither can be read.
+/// Whether the thread `tid` of this process waits in an `open` of a FIFO
+/// for the FIFO's other end: its `/proc/self/task/<tid>/wchan` names the
+/// kernel's wait for that end ([`waits_for_a_fifo_end`]). A thread in
+/// `openat` that has not yet looked up its path (asleep on a lock or a
+/// page there) also shows `openat` in its `/proc/self/task/<tid>/syscall`,
+/// but not that wait, and a name replaced then is the one it opens. On a
+/// kernel that names a sleeping thread's wait ([`WCHAN_IS_GIVEN`]), a
+/// wchan of `0` is a thread that runs: not waiting.
+///
+/// Where the kernel names no wait (the wchan is `0`, empty or cannot be
+/// read), the `syscall` file naming `openat` (or, on x86_64, `open`, which
+/// musl's `open()` issues there) counts; where that file is not there
+/// either (gVisor), a sleeping state counts, which a thread waiting on a
+/// lock also shows. There a thread that has not yet looked up its path
+/// counts as waiting: this fallback, the last two reads of this function,
+/// leaves the race open. `None` when none of the three can be read.
 #[cfg(target_os = "linux")]
 pub(crate) fn waits_in_open(tid: libc::c_long) -> Option<bool> {
+	let wchan = wchan_of(tid);
+	if !wchan.is_empty() && wchan != "0" {
+		return Some(waits_for_a_fifo_end(&wchan));
+	}
+	if wchan == "0" && *WCHAN_IS_GIVEN {
+		return Some(false);
+	}
 	if let Ok(syscall) = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")) {
 		let number = syscall.split_whitespace().next()?;
 		return Some(number.parse::<libc::c_long>().is_ok_and(is_open_call));
 	}
 	let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
 	Some(stat.rsplit_once(')')?.1.trim_start().starts_with('S'))
+}
+
+/// The `/proc/self/task/<tid>/wchan` of the thread `tid` of this process,
+/// trimmed; empty when it cannot be read.
+#[cfg(target_os = "linux")]
+fn wchan_of(tid: libc::c_long) -> String {
+	std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+		.map_or_default(|wchan| wchan.trim().to_owned())
+}
+
+/// Whether this kernel names a sleeping thread's wait in its wchan: seen
+/// once per process, of a thread made to sleep on a channel, for at most
+/// a second. Where it does not, a wchan of `0` tells nothing.
+#[cfg(target_os = "linux")]
+static WCHAN_IS_GIVEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+	let (tid_tx, tid) = std::sync::mpsc::channel();
+	let (wake, woken) = std::sync::mpsc::channel::<()>();
+	let sleeper = std::thread::spawn(move || {
+		let _ = tid_tx.send(thread_id());
+		let _ = woken.recv();
+	});
+	let given = tid.recv().is_ok_and(|tid| {
+		let start = std::time::Instant::now();
+		loop {
+			let wchan = wchan_of(tid);
+			if !wchan.is_empty() && wchan != "0" {
+				return true;
+			}
+			if start.elapsed() > std::time::Duration::from_secs(1) {
+				return false;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	});
+	drop(wake);
+	let _ = sleeper.join();
+	given
+});
+
+/// Whether `wchan`, a thread's `/proc/self/task/<tid>/wchan`, is the wait
+/// of a FIFO's `open` for the other end: `wait_for_partner` (Linux 5.6 on),
+/// `pipe_wait` (which that function called before 5.6), or `fifo_open`
+/// (where the compiler put the wait inline), with any suffix the compiler
+/// gave it (`wait_for_partner.isra.0`).
+#[cfg(target_os = "linux")]
+fn waits_for_a_fifo_end(wchan: &str) -> bool {
+	let name = wchan.split('.').next().unwrap_or(wchan);
+	matches!(name, "wait_for_partner" | "pipe_wait" | "fifo_open")
 }
 
 /// Whether the system call `number` opens a file by path: `openat`, and

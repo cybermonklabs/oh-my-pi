@@ -1783,7 +1783,15 @@ mod unix {
 	/// A release reaches the FIFO its open waits on after the FIFO's name was
 	/// given to another FIFO: the helper's open ends, and a writer to the new
 	/// FIFO meets no release's end. The helper runs into its `open` and is
-	/// seen waiting there before the name is replaced and the open dropped.
+	/// seen waiting there for the FIFO's other end (`wait_for_partner` in its
+	/// wchan: `crate::tests::waits_in_open`) before the name is replaced and
+	/// the open dropped. Where the kernel names no wait in a wchan, a helper
+	/// in `openat` counts before its lookup of the name (the fallback of
+	/// `waits_in_open`: its reads of the thread's `syscall` and `stat`),
+	/// and the race stays open there for the `>` options: a name replaced
+	/// then is the one the helper opens, and the row fails with the helper's
+	/// open still waiting, or with `mkfifo` refused where its `O_CREAT` made
+	/// a file.
 	/// With a write-only open, whose helper reopens the pin, and with the
 	/// shell's `>` options (write, create, truncate), whose helper opens the
 	/// name before the name is replaced; through a handle and the facade,
