@@ -7123,6 +7123,34 @@ mod tests {
 		file.read_to_string(&mut out).unwrap();
 		assert_eq!(out, "baz\n");
 	}
+
+	/// Contract: a regular file opened for sed holds nothing until sed
+	/// reaches it (`LineReader::reach`), so a file opened ahead is never
+	/// loaded before it is charged. An empty one opens read whole, with no
+	/// bytes, so it is known to hold no line without a read; a file that
+	/// reports no size but holds bytes, as a file in /proc does, streams from
+	/// its first byte.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_opened_holds_nothing_until_it_is_reached() {
+		let (host, _) = Host::for_test("sed", "", ".");
+		let open = |path: &Path| LineReader::open_with_host(&path.to_path_buf(), &host, b'\n', false);
+		let input = NamedTempFile::new().unwrap();
+		fs::write(input.path(), "ab\n").unwrap();
+		assert_eq!(open(input.path()).unwrap().held(), 0);
+		let empty = NamedTempFile::new().unwrap();
+		let mut reader = open(empty.path()).unwrap();
+		assert!(matches!(reader, LineReader::SliceInput { .. }));
+		assert!(reader.get_line().unwrap().is_none());
+		#[cfg(target_os = "linux")]
+		{
+			let comm = fs::read_to_string("/proc/self/comm").unwrap();
+			let mut reader = open(Path::new("/proc/self/comm")).unwrap();
+			assert!(matches!(reader, LineReader::ReadInput(_)));
+			let line = reader.get_line().unwrap().unwrap();
+			assert_eq!(line.as_bytes(), comm.trim_end_matches('\n').as_bytes());
+		}
+	}
 }
 }
 pub mod fast_regex {
@@ -12441,14 +12469,15 @@ mod tests {
 	}
 
 	/// Contract: sed opens the next file only when a `$` (or an `n` or `N` on
-	/// the last line) asks whether input follows, as GNU does, and reads a
-	/// regular file whole when it opens it; from then on both files are held,
-	/// and both count with the spaces. At a limit of 64, `h;G` of a 16-byte
-	/// file fits beside that file alone. With no `$` the next file opens only
-	/// once the first has ended, so each holds alone; a `$` on the first
-	/// file's last line opens the next 16-byte file, and `h;G` then fails with
-	/// the named error, naming the file opened last as `F` does. With `-s` sed
-	/// opens each file only when it reaches it.
+	/// the last line) asks whether input follows, as GNU does, and reads it
+	/// only when it reaches it; so only the file it edits is held, and counts
+	/// with the spaces. At a limit of 64, `h;G` of a 16-byte file fits beside
+	/// that file alone; with no `$` the next file opens only once the first
+	/// has ended, and a `$` on the first file's last line opens the next
+	/// 16-byte file but does not read it, so `h;G` fits there too. With `-s`
+	/// sed opens each file only when it reaches it. Failure mode: the file a
+	/// `$` opened was read whole then, so both were held and `h;G` failed
+	/// with the named error.
 	#[cfg(unix)]
 	#[test]
 	fn a_file_opened_ahead_counts_with_the_spaces() {
@@ -12463,13 +12492,57 @@ mod tests {
 		let (code, capture) = run(&["h;G", "a", "b"]);
 		assert_eq!((code, capture.out(), capture.err()), (0, line.repeat(4), String::new()));
 		let (code, capture) = run(&["$=;h;G", "a", "b"]);
-		assert_eq!(
-			(code, capture.out(), capture.err()),
-			(1, String::new(), "sed: b: input exceeds 64 bytes, the most a read keeps\n".to_owned())
-		);
+		let numbered = line.repeat(2) + "2\n" + &line.repeat(2);
+		assert_eq!((code, capture.out(), capture.err()), (0, numbered, String::new()));
 		let (code, capture) = run(&["-s", "$=;h;G", "a", "b"]);
 		let each = format!("1\n{}", line.repeat(2));
 		assert_eq!((code, capture.out(), capture.err()), (0, each.repeat(2), String::new()));
+	}
+
+	/// Contract: sed opens the next file before it edits one, but reads a
+	/// regular file only when it reaches it, and whole only within the room
+	/// left beside what it holds then: the hold space and the lines a pending
+	/// `N` holds. A larger file streams, so no file is loaded past the limit
+	/// and charged after, and the file opened ahead holds nothing. At a limit
+	/// of 64 the 16-byte `c` streams beside a 51-byte hold space, and the
+	/// 2-byte `b` before it is held alone; and so beside a 31-byte hold space
+	/// and the 21-byte line a pending `N` holds.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_opened_ahead_is_read_whole_only_within_the_room() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("b"), "y\n").unwrap();
+		let lines: String = (1..=8).map(|n| format!("{n}\n")).collect();
+		std::fs::write(dir.path().join("c"), lines).unwrap();
+		let run = |script: &[&str], operands: &[&str], stdin: &str| {
+			let args: Vec<&str> = ["-n"].iter().chain(script).chain(operands).copied().collect();
+			crate::host::run_util_limited::<Sed>(&args, stdin, dir.path(), 64)
+		};
+		let stdin = "h".repeat(50) + "\n";
+		let (code, capture) = run(&["-e", "1x", "-e", "$p"], &["-", "b", "c"], &stdin);
+		assert_eq!((code, capture.out(), capture.err()), (0, "8\n".to_owned(), String::new()));
+		let stdin = "h".repeat(30) + "\n" + &"p".repeat(20) + "\n";
+		let (code, capture) = run(&["-e", "1x", "-e", "2N", "-e", "$p"], &["-", "c"], &stdin);
+		assert_eq!((code, capture.out(), capture.err()), (0, "8\n".to_owned(), String::new()));
+	}
+
+	/// Contract: a `$` test on the last line of a file opens the next file
+	/// while the pattern space is held, and that file holds nothing until the
+	/// run reaches it, so it is never loaded beside the pattern space. At a
+	/// limit of 64, beside a 20-byte line and a 30-byte hold space, the
+	/// 16-byte `c` is opened and not read, and `$!=` numbers every line but
+	/// the last. Failure mode: `c` was read whole when the `$` opened it, and
+	/// the check after the command failed with the named error.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_a_last_line_test_opens_is_read_only_when_reached() {
+		let dir = tempfile::tempdir().unwrap();
+		let numbers = |n: usize| (1..=n).map(|n| format!("{n}\n")).collect::<String>();
+		std::fs::write(dir.path().join("c"), numbers(8)).unwrap();
+		let stdin = "h".repeat(30) + "\n" + &"p".repeat(20) + "\n";
+		let args = ["-n", "-e", "1x", "-e", "$!=", "-", "c"];
+		let (code, capture) = crate::host::run_util_limited::<Sed>(&args, &stdin, dir.path(), 64);
+		assert_eq!((code, capture.out(), capture.err()), (0, numbers(9), String::new()));
 	}
 
 	/// Contract: `l` writes its text in pieces, as GNU sed writes each escape
