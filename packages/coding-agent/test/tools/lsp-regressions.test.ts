@@ -2432,24 +2432,298 @@ const wait = setInterval(() => {
 			}
 		});
 
-		it("prefers tsc --lsp for a TypeScript 7 install outside any npm layout", async () => {
-			// #17659: nixpkgs ships TypeScript 7 without a package.json.
-			if (process.platform === "win32") return;
-			const tsc = path.join(cwd, "store", "typescript-7.0.2", "bin", "tsc");
-			await Bun.write(tsc, "#!/bin/sh\nprintf 'Version 7.0.2\\n'\n");
+		/** A TypeScript 7 `tsc` that reports its version only after the 3 s the version probe waits. */
+		const SLOW_TSC = "#!/bin/sh\nsleep 5\nprintf 'Version 7.0.2\\n'\n";
+		/** The start of a 64-bit ELF executable: a native `tsc` as far as its file tells. */
+		const ELF_TSC = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
+		const PLATFORM_PACKAGE = "node_modules/@typescript/typescript-linux-x64";
+		const PLATFORM_MANIFEST = {
+			name: "@typescript/typescript-linux-x64",
+			version: "7.0.2",
+			os: ["linux"],
+			cpu: ["x64"],
+		};
+
+		/** Write an executable `tsc` at `relative` under `cwd` and return its path. */
+		async function writeTsc(relative: string, content: string | Uint8Array): Promise<string> {
+			const tsc = path.join(cwd, relative);
+			await Bun.write(tsc, content);
 			await fs.promises.chmod(tsc, 0o755);
+			return tsc;
+		}
+
+		/** The config of a TypeScript project whose PATH starts with the directory of `tsc`, with `nix/store` as the Nix store. */
+		async function loadConfigWithTsc(tsc: string): Promise<{ config: LspConfig; project: string }> {
 			const project = path.join(cwd, "project");
 			await Bun.write(path.join(project, "tsconfig.json"), "{}");
-			const originalPath = process.env.PATH;
-			process.env.PATH = `${path.dirname(tsc)}${path.delimiter}${originalPath ?? ""}`;
+			const original = { PATH: process.env.PATH, NIX_STORE_DIR: process.env.NIX_STORE_DIR };
+			process.env.PATH = `${path.dirname(tsc)}${path.delimiter}${original.PATH ?? ""}`;
+			process.env.NIX_STORE_DIR = path.join(cwd, "nix", "store");
 			try {
-				const config = loadConfig(project);
+				return { config: loadConfig(project), project };
+			} finally {
+				for (const [name, value] of Object.entries(original)) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		}
+
+		const TSC_FALLBACK_LOG = "LSP: tsc did not report its version in time; chose the TypeScript server by its file.";
+
+		it.each<{ layout: string; tsc: string; content: string | Uint8Array; files: Record<string, string> }>([
+			// #17659: nixpkgs ships TypeScript 7 without a package.json. This one answers only after the probe's bound.
+			{
+				layout: "a Nix store path",
+				tsc: "nix/store/7xgl9lqwnpvyvrxa1bq6c9kkv3pxgmb5-typescript-7.0.2/bin/tsc",
+				content: SLOW_TSC,
+				files: {},
+			},
+			// This one cannot run here, so it never reports a version.
+			{
+				layout: "the platform package",
+				tsc: `${PLATFORM_PACKAGE}/lib/tsc`,
+				content: ELF_TSC,
+				files: { [`${PLATFORM_PACKAGE}/package.json`]: JSON.stringify(PLATFORM_MANIFEST) },
+			},
+			{
+				layout: "the platform package of a prerelease",
+				tsc: `${PLATFORM_PACKAGE}/lib/tsc`,
+				content: ELF_TSC,
+				files: {
+					[`${PLATFORM_PACKAGE}/package.json`]: JSON.stringify({
+						...PLATFORM_MANIFEST,
+						version: "7.1.0-dev.20260101",
+					}),
+				},
+			},
+		])(
+			"prefers tsc --lsp for a TypeScript 7 install outside any npm layout: $layout, by the version it records",
+			async ({ tsc: relative, content, files }) => {
+				if (process.platform === "win32") return;
+				await writeTree(cwd, files);
+				// A choice that waited for tsc to report its version would drop the server.
+				const tsc = await writeTsc(relative, content);
+				const spawnSync = vi.spyOn(Bun, "spawnSync");
+				const { config } = await loadConfigWithTsc(tsc);
 				expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
 				expect(config.servers["typescript-native"]?.resolvedCommand).toBe(tsc);
+				expect(spawnSync.mock.calls.filter(([cmd]) => Array.isArray(cmd) && cmd[0] === tsc)).toEqual([]);
+			},
+			30_000,
+		);
+
+		it.each<{ layout: string; tsc: string; content: string | Uint8Array; files: Record<string, string> }>([
+			{
+				layout: "a store name with more after the version",
+				tsc: "nix/store/7xgl9lqwnpvyvrxa1bq6c9kkv3pxgmb5-typescript-7.0.2-compat/bin/tsc",
+				content: "#!/bin/sh\nexit 1\n",
+				files: {},
+			},
+			{
+				layout: "a store name in a directory named store that is not the Nix store",
+				tsc: "opt/store/7xgl9lqwnpvyvrxa1bq6c9kkv3pxgmb5-typescript-7.0.2/bin/tsc",
+				content: "#!/bin/sh\nexit 1\n",
+				files: {},
+			},
+			{
+				layout: "a package named for a platform its manifest does not list",
+				tsc: "node_modules/@typescript/typescript-compat-linux/lib/tsc",
+				content: ELF_TSC,
+				files: {
+					"node_modules/@typescript/typescript-compat-linux/package.json": JSON.stringify({
+						...PLATFORM_MANIFEST,
+						name: "@typescript/typescript-compat-linux",
+					}),
+				},
+			},
+			{
+				layout: "a platform package that names no os and cpu",
+				tsc: `${PLATFORM_PACKAGE}/lib/tsc`,
+				content: ELF_TSC,
+				files: {
+					[`${PLATFORM_PACKAGE}/package.json`]: JSON.stringify({ name: PLATFORM_MANIFEST.name, version: "7.0.2" }),
+				},
+			},
+			{
+				layout: "a platform package whose lib/tsc is a script",
+				tsc: `${PLATFORM_PACKAGE}/lib/tsc`,
+				content: "#!/bin/sh\nexit 1\n",
+				files: { [`${PLATFORM_PACKAGE}/package.json`]: JSON.stringify(PLATFORM_MANIFEST) },
+			},
+		])(
+			"asks a tsc that only looks like a TypeScript 7 install for its version: $layout",
+			async ({ tsc: relative, content, files }) => {
+				if (process.platform === "win32") return;
+				await writeTree(cwd, files);
+				const tsc = await writeTsc(relative, content);
+				const spawnSync = vi.spyOn(Bun, "spawnSync").mockReturnValue({
+					stdout: Buffer.from("Version 6.0.3\n"),
+					exitCode: 0,
+					success: true,
+				} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+				const { config, project } = await loadConfigWithTsc(tsc);
+				expect(config.servers["typescript-native"]).toBeUndefined();
+				expect(spawnSync).toHaveBeenCalledWith([tsc, "--version"], expect.objectContaining({ cwd: project }));
+			},
+		);
+
+		it("asks a platform package tsc whose package.json is a named pipe, without waiting for a writer", async () => {
+			if (process.platform === "win32") return;
+			const tsc = await writeTsc(`${PLATFORM_PACKAGE}/lib/tsc`, ELF_TSC);
+			const manifest = path.join(cwd, PLATFORM_PACKAGE, "package.json");
+			expect(Bun.spawnSync(["mkfifo", manifest]).exitCode).toBe(0);
+			// The only writer comes after 15 s and leaves a mark first: a read that waits on the pipe returns after the mark.
+			const opened = path.join(cwd, "writer-opened-the-pipe");
+			const writer = Bun.spawn([
+				"sh",
+				"-c",
+				`sleep 15; : > "${opened}"; printf '%s' '${JSON.stringify(PLATFORM_MANIFEST)}' > "${manifest}"`,
+			]);
+			try {
+				const spawnSync = vi.spyOn(Bun, "spawnSync").mockReturnValue({
+					stdout: Buffer.from("Version 6.0.3\n"),
+					exitCode: 0,
+					success: true,
+				} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+				const { config, project } = await loadConfigWithTsc(tsc);
+				expect(fs.existsSync(opened)).toBe(false);
+				expect(config.servers["typescript-native"]).toBeUndefined();
+				expect(spawnSync).toHaveBeenCalledWith([tsc, "--version"], expect.objectContaining({ cwd: project }));
 			} finally {
-				if (originalPath === undefined) delete process.env.PATH;
-				else process.env.PATH = originalPath;
+				writer.kill();
+				await writer.exited;
 			}
+		}, 60_000);
+
+		it("judges the Nix tsc a project links to by its store version, not by an npm package beside the link", async () => {
+			if (process.platform === "win32") return;
+			const stored = await writeTsc("nix/store/7xgl9lqwnpvyvrxa1bq6c9kkv3pxgmb5-typescript-7.0.2/bin/tsc", SLOW_TSC);
+			await writeTree(cwd, {
+				"project/node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version: "5.9.3" }),
+				"project/node_modules/typescript/lib/tsserver.js": "",
+			});
+			const link = path.join(cwd, "project", "node_modules", ".bin", "tsc");
+			fs.mkdirSync(path.dirname(link), { recursive: true });
+			fs.symlinkSync(stored, link);
+			const spawnSync = vi.spyOn(Bun, "spawnSync");
+			const { config } = await loadConfigWithTsc(link);
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			expect(spawnSync.mock.calls.filter(([cmd]) => Array.isArray(cmd) && [link, stored].includes(cmd[0]))).toEqual(
+				[],
+			);
+		});
+
+		it.each([
+			{ version: "6.not-a-version", answer: "Version 7.0.2", native: true },
+			{ version: "6.0.3-dev.", answer: "Version 7.0.2", native: true },
+			{ version: "6.0.3+build.", answer: "Version 7.0.2", native: true },
+			{ version: "7.x", answer: "Version 6.0.3", native: false },
+		])(
+			"asks a platform package tsc whose package.json has no valid version, through a link beside an npm package: $version",
+			async ({ version, answer, native }) => {
+				if (process.platform === "win32") return;
+				// The npm package beside the link is not the compiler the link names, so it must not decide.
+				await writeTree(cwd, {
+					[`${PLATFORM_PACKAGE}/package.json`]: JSON.stringify({ ...PLATFORM_MANIFEST, version }),
+					"project/node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version: "5.9.3" }),
+					"project/node_modules/typescript/lib/tsserver.js": "",
+				});
+				const platformTsc = await writeTsc(`${PLATFORM_PACKAGE}/lib/tsc`, ELF_TSC);
+				const tsc = path.join(cwd, "project", "node_modules", ".bin", "tsc");
+				fs.mkdirSync(path.dirname(tsc), { recursive: true });
+				fs.symlinkSync(platformTsc, tsc);
+				const spawnSync = vi.spyOn(Bun, "spawnSync").mockReturnValue({
+					stdout: Buffer.from(`${answer}\n`),
+					exitCode: 0,
+					success: true,
+				} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+				const { config, project } = await loadConfigWithTsc(tsc);
+				expect(config.servers["typescript-native"] !== undefined).toBe(native);
+				expect(spawnSync).toHaveBeenCalledWith([tsc, "--version"], expect.objectContaining({ cwd: project }));
+			},
+		);
+
+		it.each([
+			{ answer: "Version 7.0.2", native: true },
+			{ answer: "Version 5.9.3", native: false },
+		])("asks a tsc that records no version for it, in the project: $answer", async ({ answer, native }) => {
+			if (process.platform === "win32") return;
+			// A version manager's shim: nothing beside it says which TypeScript it runs.
+			const tsc = await writeTsc("shims/tsc", "#!/bin/sh\nexit 1\n");
+			const spawnSync = vi.spyOn(Bun, "spawnSync").mockReturnValue({
+				stdout: Buffer.from(`${answer}\n`),
+				exitCode: 0,
+				success: true,
+			} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+			const warn = vi.spyOn(piUtils.logger, "warn");
+			const { config, project } = await loadConfigWithTsc(tsc);
+			expect(config.servers["typescript-native"] !== undefined).toBe(native);
+			expect(spawnSync).toHaveBeenCalledWith([tsc, "--version"], expect.objectContaining({ cwd: project }));
+			expect(warn).not.toHaveBeenCalledWith(TSC_FALLBACK_LOG, expect.anything());
+		});
+
+		it("judges a tsc script that does not report its version in time as older, and logs the choice", async () => {
+			if (process.platform === "win32") return;
+			const tsc = await writeTsc("shims/tsc", SLOW_TSC);
+			const warn = vi.spyOn(piUtils.logger, "warn");
+			const { config } = await loadConfigWithTsc(tsc);
+			expect(config.servers["typescript-native"]).toBeUndefined();
+			expect(warn).toHaveBeenCalledWith(
+				TSC_FALLBACK_LOG,
+				expect.objectContaining({ tsc, timeoutMs: 3_000, server: "typescript-language-server" }),
+			);
+		}, 30_000);
+
+		it("kills a tsc that ignores SIGTERM at the probe's bound instead of waiting for it to exit", async () => {
+			if (process.platform === "win32") return;
+			// It would exit by itself only after 40 s.
+			const tsc = await writeTsc("shims/tsc", "#!/bin/sh\ntrap '' TERM\nexec sleep 40\n");
+			const warn = vi.spyOn(piUtils.logger, "warn");
+			const started = performance.now();
+			const { config } = await loadConfigWithTsc(tsc);
+			expect(performance.now() - started).toBeLessThan(20_000);
+			expect(config.servers["typescript-native"]).toBeUndefined();
+			expect(warn).toHaveBeenCalledWith(
+				TSC_FALLBACK_LOG,
+				expect.objectContaining({ tsc, timeoutMs: 3_000, server: "typescript-language-server" }),
+			);
+		}, 60_000);
+
+		it("takes the version a tsc printed before the probe's bound, though it had not exited", async () => {
+			if (process.platform === "win32") return;
+			const tsc = await writeTsc("shims/tsc", "#!/bin/sh\nexit 1\n");
+			vi.spyOn(Bun, "spawnSync").mockReturnValue({
+				stdout: Buffer.from("Version 7.0.2\n"),
+				exitCode: null,
+				signalCode: "SIGTERM",
+				exitedDueToTimeout: true,
+				success: false,
+			} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+			const warn = vi.spyOn(piUtils.logger, "warn");
+			const { config } = await loadConfigWithTsc(tsc);
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			expect(warn).not.toHaveBeenCalledWith(TSC_FALLBACK_LOG, expect.anything());
+		});
+
+		it("keeps typescript-native for a native tsc that does not report its version in time, and logs the choice", async () => {
+			if (process.platform === "win32") return;
+			// An ELF header outside any install that records a version. The probe below stands in for its run.
+			const tsc = await writeTsc("opt/bin/tsc", ELF_TSC);
+			vi.spyOn(Bun, "spawnSync").mockReturnValue({
+				stdout: Buffer.alloc(0),
+				exitCode: null,
+				signalCode: "SIGTERM",
+				exitedDueToTimeout: true,
+				success: false,
+			} as unknown as Bun.SyncSubprocess<"pipe", "pipe">);
+			const warn = vi.spyOn(piUtils.logger, "warn");
+			const { config } = await loadConfigWithTsc(tsc);
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			expect(warn).toHaveBeenCalledWith(
+				TSC_FALLBACK_LOG,
+				expect.objectContaining({ tsc, timeoutMs: 3_000, server: "typescript-native" }),
+			);
 		});
 	});
 
@@ -4985,14 +5259,11 @@ const wait = setInterval(() => {
 		expect(output).toContain("typescript-language-server (ready)");
 	});
 
-	it.skipIf(process.platform === "win32")("status reports a rustup proxy missing the component", async () => {
+	/** `lsp status` with rust-analyzer resolved to a rustup proxy in `$CARGO_HOME/bin` that runs `script`. */
+	async function statusWithRustupProxy(script: string): Promise<string> {
 		const proxy = path.join(cwd, "bin", "rust-analyzer");
 		fs.mkdirSync(path.dirname(proxy));
-		fs.writeFileSync(
-			proxy,
-			"#!/bin/sh\necho \"error: Unknown binary 'rust-analyzer' in official toolchain 'stable'\" >&2\nexit 1\n",
-			{ mode: 0o755 },
-		);
+		fs.writeFileSync(proxy, script, { mode: 0o755 });
 		const previousCargoHome = process.env.CARGO_HOME;
 		process.env.CARGO_HOME = cwd;
 		try {
@@ -5000,14 +5271,77 @@ const wait = setInterval(() => {
 				"rust-analyzer": { ...FAKE_TS, command: "rust-analyzer", resolvedCommand: proxy, fileTypes: [".rs"] },
 			});
 			vi.spyOn(lspClient, "getActiveClients").mockReturnValue([]);
-			expect(await runLsp({ action: "status" })).toContain(
-				"rust-analyzer (unusable: error: Unknown binary 'rust-analyzer'",
-			);
+			return await runLsp({ action: "status" });
 		} finally {
 			if (previousCargoHome === undefined) delete process.env.CARGO_HOME;
 			else process.env.CARGO_HOME = previousCargoHome;
 		}
+	}
+
+	const MISSING_COMPONENT =
+		"echo \"error: Unknown binary 'rust-analyzer' in official toolchain 'stable'\" >&2\nexit 1\n";
+
+	it.skipIf(process.platform === "win32")("status reports a rustup proxy missing the component", async () => {
+		expect(await statusWithRustupProxy(`#!/bin/sh\n${MISSING_COMPONENT}`)).toContain(
+			"rust-analyzer (unusable: error: Unknown binary 'rust-analyzer'",
+		);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"status asks a rustup proxy in the session directory, where a toolchain file picks its toolchain",
+		async () => {
+			// A stubbed answer: the row checks where the probe runs the proxy, not how soon a busy machine starts it.
+			const exec = vi.spyOn(piUtils.ptree, "exec").mockResolvedValue({
+				ok: false,
+				exitCode: 1,
+				stdout: "",
+				stderr: "error: the pinned toolchain lacks rust-analyzer\n",
+			});
+			const output = await statusWithRustupProxy("#!/bin/sh\nexit 0\n");
+			expect(exec).toHaveBeenCalledWith(
+				[path.join(cwd, "bin", "rust-analyzer"), "--version"],
+				expect.objectContaining({ cwd }),
+			);
+			expect(output).toContain("rust-analyzer (unusable: error: the pinned toolchain lacks rust-analyzer)");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"status does not let a rustup proxy install a missing toolchain",
+		async () => {
+			const exec = vi.spyOn(piUtils.ptree, "exec").mockResolvedValue({
+				ok: true,
+				exitCode: 0,
+				stdout: "rust-analyzer 1.90.0\n",
+				stderr: "",
+			});
+			// rustup installs the toolchain a toolchain file pins unless RUSTUP_AUTO_INSTALL is 0, and this caller allows it.
+			const previous = process.env.RUSTUP_AUTO_INSTALL;
+			process.env.RUSTUP_AUTO_INSTALL = "1";
+			try {
+				expect(await statusWithRustupProxy("#!/bin/sh\nexit 0\n")).toContain(
+					"rust-analyzer (configured, not started)",
+				);
+			} finally {
+				if (previous === undefined) delete process.env.RUSTUP_AUTO_INSTALL;
+				else process.env.RUSTUP_AUTO_INSTALL = previous;
+			}
+			expect(exec).toHaveBeenCalledWith(
+				[path.join(cwd, "bin", "rust-analyzer"), "--version"],
+				expect.objectContaining({ env: expect.objectContaining({ RUSTUP_AUTO_INSTALL: "0" }) }),
+			);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"status says when a rustup proxy does not answer in time",
+		async () => {
+			expect(await statusWithRustupProxy("#!/bin/sh\nexec sleep 10\n")).toContain(
+				"rust-analyzer (configured, not started; its rustup proxy did not answer --version within 5 s)",
+			);
+		},
+		30_000,
+	);
 
 	it("routes position actions to a server that advertises them and explains when none does", async () => {
 		const file = path.join(cwd, "app.py");
