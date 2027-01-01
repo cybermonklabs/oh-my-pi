@@ -21,7 +21,7 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { racingTitleUpdate } from "../helpers/sql-session-storage";
+import { mysqlStoreShapeAnswer, racingTitleUpdate } from "../helpers/sql-session-storage";
 
 interface FakeRow {
 	byteLen: number;
@@ -77,13 +77,9 @@ function mysqlFake(): {
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
 			// The start that adds byte_len measures the rows written before it: this fresh table has none.
 			if (sql.startsWith("UPDATE omp_session_files SET byte_len = ")) return mysqlResult(0);
-			// The blob and reference tables' keys, as docs/session.md gives them.
-			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-				return mysqlResult(
-					0,
-					String(values[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }],
-				);
-			}
+			// The start-up table check, on the store's tables as docs/session.md gives them.
+			const shape = mysqlStoreShapeAnswer(sql, values);
+			if (shape) return mysqlResult(0, shape);
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
 			}
@@ -133,7 +129,8 @@ function mysqlFake(): {
 				if (moved) parts.set(dst, moved);
 				return mysqlResult(moved?.size ?? 0);
 			}
-			if (sql.startsWith("INSERT IGNORE INTO omp_session_files ")) {
+			// A create: the row if it is missing, the one there left as it is (affectedRows 0).
+			if (sql.startsWith("INSERT INTO omp_session_files ") && sql.endsWith(" ON DUPLICATE KEY UPDATE path = path")) {
 				const [path, mtimeMs, title, source, updatedAt, byteLen] = values as [string, number, ...unknown[]];
 				assertFits(path);
 				if (rows.has(path)) return mysqlResult(0);

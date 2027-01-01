@@ -20,8 +20,11 @@ import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/
 import { openLeaseDb, until } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
-/** An id with a non-ASCII letter, an emoji, a backslash, a quote and control characters. */
-const QUOTED_ID = "café-🚀-\\'\n\t";
+/**
+ * An id with a non-ASCII letter, an emoji, a backslash, a quote and control characters, inside it: the store refuses
+ * an id with white space at an edge.
+ */
+const QUOTED_ID = "café-🚀-\\'\n\t-x";
 /** A canonical id, which every beat writes in as a plain literal. */
 const PLAIN_ID = "lease-encoding-plain";
 

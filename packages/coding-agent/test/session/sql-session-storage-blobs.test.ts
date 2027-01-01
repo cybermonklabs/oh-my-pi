@@ -32,6 +32,7 @@ import {
 import { __saveDirsForTests, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
+import { mysqlStoreShapeAnswer } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
 	gatedClient,
@@ -1463,8 +1464,8 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(sessionFile))?.content ?? "").toContain(IMAGE_HASH);
 				// The write waited for its blob before it began, so it ran once: without that wait its first
 				// transaction would find the row missing, roll back, and run again once the blob landed. A first
-				// write makes the row if it is missing, which MySQL spells `INSERT IGNORE INTO`.
-				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} (?:AS target )?\\(`);
+				// write makes the row if it is missing, which MySQL spells `INSERT … ON DUPLICATE KEY UPDATE path = path`.
+				const sessionRow = new RegExp(`^INSERT INTO \\S*\\b${db.table} (?:AS target )?\\(`);
 				expect(queries.filter(query => sessionRow.test(query))).toHaveLength(1);
 				await manager.close();
 			});
@@ -3011,9 +3012,17 @@ describe("session blobs in the SQL session storage", () => {
 			await rejection(
 				SqlSessionStorage.create({
 					client: mysqlStub((sql, values) => {
-						// The blob table without its key.
-						if (sql.includes("information_schema.KEY_COLUMN_USAGE") && String(values?.[0]).endsWith("_blobs")) {
-							return [];
+						// The blob table without its key: the catalog lists no unique index part of it.
+						if (sql.startsWith("SELECT TABLE_NAME AS tbl, INDEX_NAME AS name, SEQ_IN_INDEX AS seq, ")) {
+							return (mysqlStoreShapeAnswer(sql, values) ?? []).filter(
+								row =>
+									!(
+										typeof row === "object" &&
+										row !== null &&
+										"tbl" in row &&
+										String(row.tbl).endsWith("_blobs")
+									),
+							);
 						}
 						if (sql.startsWith("INSERT INTO omp_session_files_blobs") && sql.endsWith("WHERE 1 = 0")) {
 							throw new Error("INSERT command denied to user 'agent'@'%' for table 'omp_session_files_blobs'");
@@ -3047,12 +3056,9 @@ function mysqlStub(
 			return (ids ? ["path", "session_id"] : columns).map(column_name => ({ column_name }));
 		}
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
-		// The blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
-		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-			const table = String(values?.[0]);
-			if (table.endsWith("_ids")) return [{ name: "path" }];
-			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
-		}
+		// The start-up table check, on the store's tables as docs/session.md gives them.
+		const shape = mysqlStoreShapeAnswer(sql, values);
+		if (shape) return shape;
 		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 		if (BLOB_INSERT.test(sql) && !sql.endsWith("WHERE 1 = 0")) {
 			inserted.push(values?.[0]);

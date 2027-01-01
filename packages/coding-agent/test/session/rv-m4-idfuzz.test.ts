@@ -82,6 +82,17 @@ function bodies(): Body[] {
 	add("escaped lone surrogate in another field", [`{"type":"session","id":"${ID}","x":"\\ud800"}`]);
 	add("escaped surrogate pair in id", [`{"type":"session","id":"\\ud83d\\ude00x"}`]);
 	add("escaped lone surrogate in id", [`{"type":"session","id":"\\udc00x"}`]);
+	// An id that starts or ends with white space (JavaScript's `\s`) gets no row; one with white space inside does.
+	add("id with a leading space", [hdr({}, ` ${ID}`)]);
+	add("id with a trailing space", [hdr({}, `${ID} `)]);
+	add("id with a leading tab, escaped", [`{"type":"session","id":"\\t${ID}"}`]);
+	add("id with a trailing U+3000", [hdr({}, `${ID}\u3000`)]);
+	add("id with a leading U+FEFF, escaped", [`{"type":"session","id":"\\ufeff${ID}"}`]);
+	add("id with a trailing U+2028, escaped", [`{"type":"session","id":"${ID}\\u2028"}`]);
+	add("id with a leading U+00A0", [hdr({}, `\u00a0${ID}`)]);
+	add("id of one space", [hdr({}, " ")]);
+	add("id with a trailing U+0085, which is no white space", [hdr({}, `${ID}\u0085`)]);
+	add("id with a space inside", [hdr({}, `a ${ID}`)]);
 	add("1e1000000 in another field", [`{"type":"session","id":"${ID}","x":1e1000000}`]);
 	add("1e-1000000 in another field", [`{"type":"session","id":"${ID}","x":1e-1000000}`]);
 	add("huge integer in another field", [`{"type":"session","id":"${ID}","x":1${"0".repeat(400)}}`]);

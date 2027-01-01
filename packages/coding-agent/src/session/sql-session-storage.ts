@@ -21,12 +21,14 @@ import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./sessi
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
+	hasEdgeWhitespace,
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
+	SessionKeyWhitespaceError,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	SessionReadConflictError,
@@ -38,6 +40,7 @@ import {
 	storedSessionHeader,
 	storedSessionId,
 	tryAcquireSessionLock,
+	WHITESPACE_CODE_POINTS,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
@@ -83,7 +86,10 @@ export interface SqlSessionStorageTransaction {
  * On MySQL the store runs on it a chunked read's snapshot transaction, which
  * it opens and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
  * `START TRANSACTION`, the statements that read the title and the bytes, then
- * `COMMIT`; the check at the read's end runs after that, on the client.
+ * `COMMIT`; the check at the read's end runs after that, on the client. At
+ * start-up it also runs on one the table check's reads, with no transaction:
+ * `SHOW CREATE TABLE` of each store table, `SHOW SESSION VARIABLES` and the
+ * catalog reads, whose answers must be that connection's.
  * So a wrapper's `reserve()` must hand back one real server connection that
  * sends each message of the store to that connection, and nothing else:
  * `SET LOCAL`, the transaction, its level, its snapshot and its locks hold
@@ -105,7 +111,8 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
  * a PostgreSQL client must provide `reserve()`. On MySQL the store calls it
- * only for a chunked read's snapshot (see `reserve`); SQLite never calls it.
+ * for a chunked read's snapshot and for the start-up table check (see
+ * `reserve`); SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
@@ -116,7 +123,10 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 * read from inside the title slot runs its snapshot transaction on one, at
 	 * REPEATABLE READ whatever the server's default level is; without
 	 * `reserve()` that transaction runs in `transaction()`, at the server's
-	 * default level. SQLite never calls it.
+	 * default level. The start-up table check reads the temporary tables and
+	 * the settings of one; without `reserve()` it reads them through the
+	 * client, on whichever connection each statement goes to. SQLite never
+	 * calls it.
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
@@ -383,7 +393,12 @@ interface DialectQueries {
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
-	/** Insert the session row of a full write only when `path` has none. */
+	/**
+	 * Insert the session row of a full write only when `path` has none; answers a row only when it inserted one
+	 * (MySQL: `affectedRows`, 0 for the row already there, which `ON DUPLICATE KEY UPDATE path = path` leaves as it
+	 * was). Not MySQL's `INSERT IGNORE`, which makes strict mode's errors warnings: a path too long for its column
+	 * would be cut short and inserted.
+	 */
 	insertRowIfMissing: Statement;
 	deleteRow: Statement;
 	/** Whether `path` has any parts, read without locking. */
@@ -675,7 +690,10 @@ interface DialectQueries {
 	lockSessionRowsForWrite: ((count: number, under: boolean) => Statement) | undefined;
 	/** MySQL: the paths of `count` paths that have a session row, read without a lock. */
 	sessionRowsOf: ((count: number) => Statement) | undefined;
-	/** MySQL and SQLite: the columns of a table's primary key, in key order (PostgreSQL: {@link PG_PRIMARY_KEY}). */
+	/**
+	 * SQLite: the columns of a table's primary key, in key order (PostgreSQL: {@link PG_PRIMARY_KEY}; MySQL:
+	 * {@link mysqlUniquePartsOf}).
+	 */
 	primaryKey: Statement | undefined;
 	/** MySQL: statements that change no row and need, each, one privilege the store's writes need on the blob and reference tables. */
 	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
@@ -1014,6 +1032,12 @@ interface LeaseQueries {
 	sweepRowLock: Statement | undefined;
 	/** MySQL and MariaDB: delete the row `@sid0` by its key, which `sweepLock` or `sweepRowLock` locked. */
 	sweepDelete: Statement | undefined;
+	/**
+	 * MySQL and MariaDB: statements that change no row and need, each, one privilege a claiming store's lease
+	 * statements need on the table: `INSERT` of every column, `UPDATE` of every column the claim's takeover and the
+	 * heartbeat set, `DELETE`, and `SELECT` of every column the store reads. Empty on PostgreSQL.
+	 */
+	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 }
 
 /** `lease.sweepMarker` row on MySQL and MariaDB. */
@@ -1890,8 +1914,12 @@ function pgSessionHeader(text: string): string {
 		// The header line: the first line, read above, or the second past a title slot.
 		"LATERAL (SELECT CASE WHEN f.slot THEN r.kind ELSE f.kind END AS kind, " +
 		`CASE WHEN f.slot THEN r.j ELSE f.j END AS j FROM ${read(secondLine)} OFFSET 0) AS g, ` +
-		// The id the header line names, and whether it is one whose length the statement cannot tell.
+		// The id the header line names, and whether it is one whose length the statement cannot tell. An id that starts
+		// or ends with white space gets no row (see sessionIdRowKey): its first and last characters' code points are
+		// compared with JavaScript's `\s` (WHITESPACE_CODE_POINTS), so no locale decides it.
 		"LATERAL (SELECT CASE WHEN length(i.id) > 0 AND i.within " +
+		`AND ascii(left(i.id, 1)) NOT IN (${WHITESPACE_CODE_POINTS.join(", ")}) ` +
+		`AND ascii(right(i.id, 1)) NOT IN (${WHITESPACE_CODE_POINTS.join(", ")}) ` +
 		"THEN translate(i.id, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') END AS sid, " +
 		"i.id IS NOT NULL AND length(i.id) > 0 AND i.within IS NULL AS unsure " +
 		`FROM (SELECT x.id, ${pgUtf16Within("x.id", MAX_STORED_SESSION_ID_CHARS)} AS within ` +
@@ -2745,6 +2773,184 @@ const PG_COMPARED_COLUMNS: Partial<Record<PgTableRole, readonly string[]>> = {
  */
 const PG_COMPARED_ACROSS: Readonly<Record<string, PgTableRole>> = { path: "session", sha256: "blobs" };
 
+/** A type the store declares a MySQL or MariaDB column with, as `information_schema.COLUMNS.DATA_TYPE` names it. */
+type MysqlDeclaredType = "varchar" | "longtext" | "bigint" | "text" | "char" | "longblob";
+/**
+ * The columns of the store's MySQL and MariaDB tables and the types their DDL declares: a column must have its
+ * type's `DATA_TYPE`. A length is not compared: under strict mode a value too long for its column is refused (1406).
+ */
+const MYSQL_DECLARED_COLUMNS = {
+	session: {
+		path: "varchar",
+		content: "longtext",
+		mtime_ms: "bigint",
+		title: "text",
+		title_source: "varchar",
+		title_updated_at: "varchar",
+		byte_len: "bigint",
+	},
+	parts: { path: "varchar", start_offset: "bigint", content: "longtext" },
+	blobs: { sha256: "char", content: "longblob", byte_len: "bigint", mime_type: "varchar", created_ms: "bigint" },
+	refs: { path: "varchar", sha256: "char" },
+	ids: { path: "varchar", session_id: "varchar" },
+	lease: {
+		session_id: "varchar",
+		holder: "varchar",
+		host: "varchar",
+		pid: "bigint",
+		acquired_at: "bigint",
+		heartbeat_at: "bigint",
+	},
+} satisfies Record<PgTableRole, Record<string, MysqlDeclaredType>>;
+/**
+ * The columns of the store's MySQL and MariaDB tables that its statements compare for identity, which must be in a
+ * binary collation (its name ends in `_bin`): in another, two paths, digests, ids or holders that differ would name
+ * one row.
+ */
+const MYSQL_COMPARED_COLUMNS: Readonly<Record<PgTableRole, readonly string[]>> = {
+	session: ["path"],
+	parts: ["path"],
+	blobs: ["sha256"],
+	refs: ["path", "sha256"],
+	ids: ["path", "session_id"],
+	lease: ["session_id", "holder"],
+};
+/**
+ * The columns of the store's MySQL and MariaDB tables whose bytes its statements count (`length()`, and `substr()`
+ * of the bytes), as offsets the store counts in UTF-8: each must be in a character set that stores a character in
+ * its UTF-8 bytes ({@link MYSQL_UTF8_CHARSETS}). In another, such as `latin1`, whose `é` is one byte, a read from an
+ * offset misses or repeats text without an error.
+ */
+const MYSQL_UTF8_COLUMNS: Readonly<Record<PgTableRole, readonly string[]>> = {
+	session: ["content"],
+	parts: ["content"],
+	blobs: [],
+	refs: [],
+	ids: [],
+	lease: [],
+};
+/** The character sets that store each character they have in its UTF-8 bytes (MariaDB 10.3 names utf8mb3 `utf8`). */
+const MYSQL_UTF8_CHARSETS: ReadonlySet<string> = new Set(["utf8mb4", "utf8mb3", "utf8", "ascii"]);
+/**
+ * The session table's columns its append's insert leaves out, whose value must then be NULL: no default, and no
+ * generated value.
+ */
+const MYSQL_NO_DEFAULT_COLUMNS = ["title", "title_source", "title_updated_at"] as const;
+/** The primary key of each of the store's MySQL and MariaDB tables, the one unique index each may have. */
+const MYSQL_PRIMARY_KEYS: Readonly<Record<PgTableRole, readonly string[]>> = {
+	session: ["path"],
+	parts: ["path", "start_offset"],
+	blobs: [...BLOB_TABLE_NEEDS.blobs.key],
+	refs: [...BLOB_TABLE_NEEDS.refs.key],
+	ids: [...ID_TABLE_NEEDS.key],
+	lease: ["session_id"],
+};
+/** The rules of a foreign key the store's deletes and key updates can meet and still act as written. */
+const MYSQL_INERT_FK_RULES: Readonly<Record<string, true>> = { RESTRICT: true, "NO ACTION": true };
+/** The variables {@link MYSQL_SESSION_SETTINGS} reads. */
+const MYSQL_SETTING_NAMES = [
+	"sql_mode",
+	"autocommit",
+	"transaction_isolation",
+	"tx_isolation",
+	"version",
+	"lower_case_table_names",
+	"partial_revokes",
+] as const;
+/**
+ * MySQL and MariaDB: the connection's settings the store's statements depend on, read at start-up on the connection
+ * that also looks for temporary tables, with the server's own that the check reads: a variable that has no session
+ * value (`version`, `lower_case_table_names`, `partial_revokes`) shows its global one. MySQL 8 has no
+ * `tx_isolation`, MariaDB 10.3 no `transaction_isolation`, MariaDB no `partial_revokes`.
+ */
+const MYSQL_SESSION_SETTINGS = statement(
+	"mysql",
+	`SHOW SESSION VARIABLES WHERE Variable_name IN (${MYSQL_SETTING_NAMES.map(name => `'${name}'`).join(", ")})`,
+);
+/** MySQL and MariaDB: each of `@t0` … in the connection's database, with its type and storage engine. */
+const mysqlTablesOf = (count: number): Statement =>
+	statement(
+		"mysql",
+		"SELECT TABLE_NAME AS name, TABLE_TYPE AS type, ENGINE AS engine FROM information_schema.TABLES " +
+			`WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${inList("t", count)})`,
+	);
+/**
+ * MySQL and MariaDB: the columns of `@t0` …, with the declared type, default, collation and character set of each,
+ * and its generation expression (MySQL: empty, MariaDB: NULL, for a column that is not generated).
+ */
+const mysqlColumnsOf = (count: number): Statement =>
+	statement(
+		"mysql",
+		"SELECT TABLE_NAME AS tbl, COLUMN_NAME AS name, DATA_TYPE AS type, COLUMN_DEFAULT AS dflt, " +
+			"COLLATION_NAME AS coll, CHARACTER_SET_NAME AS cs, GENERATION_EXPRESSION AS gen " +
+			"FROM information_schema.COLUMNS " +
+			`WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${inList("t", count)})`,
+	);
+/**
+ * MySQL and MariaDB: each part of every unique index of `@t0` …: its column (NULL for an expression, MySQL's
+ * functional key part) and the length of a prefix (NULL for the whole column).
+ */
+const mysqlUniquePartsOf = (count: number): Statement =>
+	statement(
+		"mysql",
+		"SELECT TABLE_NAME AS tbl, INDEX_NAME AS name, SEQ_IN_INDEX AS seq, COLUMN_NAME AS col, SUB_PART AS sub_part " +
+			"FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() " +
+			`AND TABLE_NAME IN (${inList("t", count)}) AND NON_UNIQUE = 0`,
+	);
+/**
+ * MySQL and MariaDB: every foreign key that references one of `@t0` …, in any database. The catalog shows a key
+ * only to a login with some privilege on the table the key is on.
+ */
+const mysqlReferencesOf = (count: number): Statement =>
+	statement(
+		"mysql",
+		"SELECT CONSTRAINT_SCHEMA AS db, CONSTRAINT_NAME AS name, TABLE_NAME AS tbl, " +
+			"REFERENCED_TABLE_NAME AS ref, UPDATE_RULE AS on_update, DELETE_RULE AS on_delete " +
+			"FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE UNIQUE_CONSTRAINT_SCHEMA = DATABASE() " +
+			`AND REFERENCED_TABLE_NAME IN (${inList("t", count)})`,
+	);
+/** MySQL and MariaDB: every trigger on one of `@t0` … that the login can see. */
+const mysqlTriggersOf = (count: number): Statement =>
+	statement(
+		"mysql",
+		"SELECT EVENT_OBJECT_TABLE AS tbl, TRIGGER_NAME AS name FROM information_schema.TRIGGERS " +
+			`WHERE EVENT_OBJECT_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE IN (${inList("t", count)})`,
+	);
+/** `CURRENT_USER()` as the privilege views spell a grantee: `'user'@'host'`, the host after the last `@`. */
+const MYSQL_GRANTEE =
+	"CONCAT('''', LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), " +
+	"'@', -1)) - 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''')";
+/**
+ * MySQL and MariaDB: whether the login holds `TRIGGER` on every table, by a grant on all databases or on the
+ * connection's database (by its name, or that name with `_` and `%` escaped, as a grant spells it to match only
+ * it). A grant on all databases counts only with `@global` 1: where MySQL's `partial_revokes` is on, a revoke on
+ * the database can take `TRIGGER` there from such a grant, and no view the login may read shows that revoke. A
+ * grant through a role is in neither view.
+ */
+const MYSQL_TRIGGER_GRANT_WIDE = statement(
+	"mysql",
+	`SELECT 1 AS can FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = ${MYSQL_GRANTEE} ` +
+		"AND PRIVILEGE_TYPE = 'TRIGGER' AND @global = 1 UNION ALL " +
+		`SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = ${MYSQL_GRANTEE} ` +
+		"AND PRIVILEGE_TYPE = 'TRIGGER' AND TABLE_SCHEMA IN (DATABASE(), " +
+		"REPLACE(REPLACE(DATABASE(), '_', CONCAT(CHAR(92 USING utf8mb4), '_')), '%', CONCAT(CHAR(92 USING utf8mb4), '%')))",
+);
+/** MySQL and MariaDB: the tables among `@t0` … on which the login holds `TRIGGER` by a grant on the table. */
+const mysqlTriggerGrantsOn = (count: number): Statement =>
+	statement(
+		"mysql",
+		`SELECT TABLE_NAME AS tbl FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = ${MYSQL_GRANTEE} ` +
+			"AND PRIVILEGE_TYPE = 'TRIGGER' AND TABLE_SCHEMA = DATABASE() " +
+			`AND TABLE_NAME IN (${inList("t", count)})`,
+	);
+/** MySQL and MariaDB: the errno of a table that does not exist (`ER_NO_SUCH_TABLE`). */
+const MYSQL_NO_SUCH_TABLE = 1146;
+/**
+ * MySQL and MariaDB: the errno of a statement refused on a table the login has no privilege on
+ * (`ER_TABLEACCESS_DENIED_ERROR`); `SHOW CREATE TABLE` gives it for such a table, never for a temporary table.
+ */
+const MYSQL_TABLE_ACCESS_DENIED = 1142;
+
 /** {@link PG_TABLE_COLUMNS} row. */
 interface TableColumnRow {
 	name: string;
@@ -3151,7 +3357,7 @@ function buildQueries(
 		),
 		insertRowIfMissing: sql(
 			mysql
-				? `INSERT IGNORE INTO ${table} (${rowColumns}) VALUES (${rowValues})`
+				? `INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ON DUPLICATE KEY UPDATE path = path`
 				: `INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ON CONFLICT (path) DO NOTHING RETURNING path`,
 		),
 		deleteRow: sql(`DELETE FROM ${table} WHERE path = @path`),
@@ -3413,14 +3619,8 @@ function buildQueries(
 		sessionRowsOf: mysql
 			? count => sql(`SELECT path FROM ${table} WHERE path IN (${inList("p", count)})`)
 			: undefined,
-		primaryKey: {
-			postgres: undefined,
-			mysql: sql(
-				"SELECT COLUMN_NAME AS name FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() " +
-					"AND TABLE_NAME = @table AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION",
-			),
-			sqlite: sql("SELECT name FROM pragma_table_info(@table) WHERE pk > 0 ORDER BY pk"),
-		}[adapter],
+		primaryKey:
+			adapter === "sqlite" ? sql("SELECT name FROM pragma_table_info(@table) WHERE pk > 0 ORDER BY pk") : undefined,
 		privilegeProbes: mysql
 			? [
 					{
@@ -3790,6 +3990,30 @@ function buildLeaseQueries(
 			? sql(`SELECT session_id FROM ${leases} WHERE session_id = @sid0 AND ${swept} FOR UPDATE NOWAIT`)
 			: undefined,
 		sweepDelete: mysql ? sql(`DELETE FROM ${leases} WHERE session_id = @sid0`) : undefined,
+		// Each probe names constants alone, so it needs its one privilege and no SELECT: a login without the grant is
+		// refused at the statement, before any row (errno 1142, or 1143 for a column).
+		privilegeProbes: mysql
+			? [
+					{
+						table: leaseName,
+						privilege: "INSERT",
+						probe: sql(`INSERT INTO ${leases} (${columns}) SELECT '', '', '', 0, 0, 0 FROM DUAL WHERE 1 = 0`),
+					},
+					{
+						table: leaseName,
+						privilege: "UPDATE",
+						probe: sql(
+							`UPDATE ${leases} SET acquired_at = 0, holder = '', host = '', pid = 0, heartbeat_at = 0 WHERE 1 = 0`,
+						),
+					},
+					{ table: leaseName, privilege: "DELETE", probe: sql(`DELETE FROM ${leases} WHERE 1 = 0`) },
+					{
+						table: leaseName,
+						privilege: "SELECT",
+						probe: sql(`SELECT ${columns} FROM ${leases} WHERE 1 = 0`),
+					},
+				]
+			: [],
 	};
 }
 
@@ -3871,6 +4095,27 @@ function isPrivilegeRefusal(error: unknown): boolean {
 	const code = "code" in error ? error.code : undefined;
 	if (errno === "42501" || errno === 1044 || errno === 1142 || errno === 1227) return true;
 	return typeof code === "string" && (code.startsWith("SQLITE_READONLY") || code === "SQLITE_AUTH");
+}
+
+/**
+ * Refuse a claim or a write that names a key with white space at an edge
+ * ({@link SessionKeyWhitespaceError}): `sessionId`, when given, then each of
+ * `files` and the session id its lease is under ({@link sessionLeaseId}).
+ * Under MySQL's PAD SPACE `utf8mb4_bin` such a key is one row with the key
+ * less its trailing spaces, so the store refuses it on every engine, before
+ * it sends anything.
+ */
+function refuseEdgeWhitespace(files: readonly string[], sessionId?: string): void {
+	if (sessionId !== undefined && hasEdgeWhitespace(sessionId)) {
+		throw new SessionKeyWhitespaceError("session id", sessionId);
+	}
+	for (const file of files) {
+		if (hasEdgeWhitespace(file)) throw new SessionKeyWhitespaceError("path", file);
+		const leaseId = sessionLeaseId(file);
+		if (leaseId !== undefined && hasEdgeWhitespace(leaseId)) {
+			throw new SessionKeyWhitespaceError("session id", leaseId);
+		}
+	}
 }
 
 /**
@@ -4124,8 +4369,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			};
 		// A claim holds the session's key exactly as given, as every write names it: the store keeps keys as given,
 		// so a relative key's session and the absolute key it resolves to are two sessions, and a claim of one must
-		// never fence the other's writes.
+		// never fence the other's writes. An id or a path with white space at an edge is refused before any of it.
 		this.claimSession = (sessionId, file, options) => {
+			refuseEdgeWhitespace([file], sessionId);
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
 			const claim = backend.claim(sessionId, file, options?.onLost);
@@ -4136,6 +4382,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
 		this.acquireSessionClaim = async (sessionId, file, options) => {
+			refuseEdgeWhitespace([file], sessionId);
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
 			const claim = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
@@ -4461,6 +4708,8 @@ class SqlBlobTier implements SessionBlobTier {
 	}
 
 	async reference(sessionPath: string, hashes: readonly string[]): Promise<void> {
+		// Refused before the blobs land, so nothing is written for such a path.
+		refuseEdgeWhitespace([sessionPath]);
 		await this.land(hashes);
 		await this.#backend.addReferences(sessionPath, hashes);
 	}
@@ -6060,9 +6309,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its own path, not the absolute one it resolves to), else the session the
 	 * path belongs to by its name (see {@link sessionLeaseId}), which this
 	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease.
+	 * artifact) is under no lease. Every write asks this first, so a path, or
+	 * its lease's session id, with white space at an edge refuses the write
+	 * here ({@link refuseEdgeWhitespace}).
 	 */
 	#fencesOf(files: readonly string[]): LeaseFence[] {
+		refuseEdgeWhitespace(files);
 		const fences: LeaseFence[] = [];
 		const startedAt = performance.now();
 		for (const file of files) {
@@ -7094,6 +7346,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * MySQL and MariaDB: {@link #checkMysqlTables}; SQLite: {@link #checkSqliteKeys}.
+	 *
 	 * PostgreSQL: refuse to start on tables that would run code the store did
 	 * not declare on its writes. A login that owned a table (before an
 	 * external migration moved it to its owner) can give a column a type of its
@@ -7154,8 +7408,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #checkTables(
 		pending: { columns?: ReadonlySet<string>; holderIndex?: boolean; idIndex?: boolean } = {},
 	): Promise<void> {
-		if (this.#adapter !== "postgres") {
-			await this.#checkKeysAndGrants();
+		if (this.#adapter === "mysql") {
+			await this.#checkMysqlTables(pending);
+			return;
+		}
+		if (this.#adapter === "sqlite") {
+			await this.#checkSqliteKeys();
 			return;
 		}
 		const tables: Array<[string, PgTableRole]> = [
@@ -7364,16 +7622,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * MySQL and SQLite: the blob and reference tables' primary keys, and on
-	 * MySQL the privileges the store's blob writes and deletes need, each
-	 * proved by a statement that changes no row ({@link DialectQueries.privilegeProbes}).
-	 * A table without its key would take duplicate rows (MySQL) or refuse
-	 * every insert (`ON CONFLICT` names the key); a missing grant would fail
-	 * every write that names an image, or every session delete. The id table,
-	 * when the store keeps it ({@link #ids}), the same way, with its columns
-	 * and an index led by `session_id`.
+	 * SQLite: the blob and reference tables' primary keys. A table without
+	 * its key would refuse every insert (`ON CONFLICT` names the key). The id
+	 * table, when the store keeps it ({@link #ids}), the same way, with its
+	 * columns and an index led by `session_id`.
 	 */
-	async #checkKeysAndGrants(): Promise<void> {
+	async #checkSqliteKeys(): Promise<void> {
 		const problems: string[] = [];
 		const keyQuery = this.#q.primaryKey;
 		const idTable = `${this.#table}_ids`;
@@ -7395,10 +7649,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (keyProblem) problems.push(`table ${table} has ${keyProblem}`);
 			}
 		}
-		const probes = [...this.#q.privilegeProbes];
 		const indexes = this.#q.ids.sidIndexes;
 		if (this.#ids) {
-			probes.push(...this.#q.ids.privilegeProbes);
 			const columns = await this.#columns(idTable);
 			const found = Object.keys(PG_DECLARED_COLUMNS.ids)
 				.filter(column => !columns.has(column))
@@ -7408,6 +7660,363 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (found.length > 0) problems.push(`table ${idTable} has ${found.join(", ")}`);
 		}
+		if (problems.length === 0) return;
+		throw new Error(
+			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
+				`${SCHEMA_DOCS} gives them.`,
+		);
+	}
+
+	/**
+	 * MySQL and MariaDB: refuse to start on tables, or on a connection, on
+	 * which the store would act wrongly without an error: give a session to
+	 * two holders or to the wrong one, let two keys name one row, lose or
+	 * rewrite rows, or run another login's code on its writes. Every store
+	 * table is checked (the session, parts, blob and reference tables, the
+	 * lease table for a store that claims, and the id table when the store
+	 * keeps it, {@link #ids}), each by its catalog rows in the connection's
+	 * database (`TABLE_SCHEMA = DATABASE()`), of exactly its name where the
+	 * server tells names apart by case (`lower_case_table_names` 0, though
+	 * MariaDB's catalog matches them without case) and by the name folded
+	 * where it does not:
+	 * - its storage engine must be InnoDB (MyISAM, MEMORY and Aria keep the
+	 *   rows of a transaction that rolls back) and its type `BASE TABLE`: a
+	 *   view is refused, since its catalog rows say nothing of the table under
+	 *   it, and so is MariaDB's system versioning, whose history keeps every
+	 *   row the store deletes;
+	 * - each column the store declares ({@link MYSQL_DECLARED_COLUMNS}) must
+	 *   be there, of its declared type (a `FLOAT` time or a `VARBINARY` id
+	 *   compares wrongly); lengths are not compared, and other columns are not
+	 *   refused;
+	 * - each column whose bytes the store counts ({@link MYSQL_UTF8_COLUMNS})
+	 *   must be in a character set that stores a character in its UTF-8 bytes
+	 *   ({@link MYSQL_UTF8_CHARSETS}): in `latin1` a read from an offset
+	 *   misses or repeats text;
+	 * - each column the store compares for identity
+	 *   ({@link MYSQL_COMPARED_COLUMNS}) must be in a binary collation, one
+	 *   whose name ends in `_bin`: in a case-insensitive one two paths or two
+	 *   ids name one row;
+	 * - the session table's `title`, `title_source` and `title_updated_at`,
+	 *   which its append's insert leaves out, must have no default (MariaDB
+	 *   reports none as the text `NULL`) and no generated value: either is a
+	 *   title the writer never wrote;
+	 * - the one unique index is the primary key, of exactly the declared
+	 *   columns ({@link MYSQL_PRIMARY_KEYS}), each whole (no prefix, no
+	 *   expression): another unique key, or a narrower one, makes
+	 *   `ON DUPLICATE KEY UPDATE` change another row, or lets two rows stand
+	 *   for one key. This one allow-list also refuses two shapes that fail
+	 *   loudly (1062, SQLSTATE 23000, at the first write): a key on a prefix
+	 *   of the lease table's `session_id`, and a unique index on its `holder`;
+	 * - no foreign key may reference the lease table (a release that a
+	 *   foreign key refuses is given up, so the row stays), nor reference any
+	 *   other store table with a rule other than `RESTRICT` or `NO ACTION` (a
+	 *   cascade changes rows the store did not write);
+	 * - no trigger may be on it.
+	 * The login must also be able to run what it will run on the blob,
+	 * reference and id tables ({@link DialectQueries.privilegeProbes},
+	 * {@link IdQueries.privilegeProbes}) and, for a store that claims, on the
+	 * lease table ({@link LeaseQueries.privilegeProbes}), each proved by a
+	 * statement that changes no row: the store gives up a release, a lookup of
+	 * the holder or a blob write that a missing grant refuses. The id table
+	 * needs an index led by `session_id`.
+	 *
+	 * On one connection of the store's client (`reserve()`, or the client
+	 * itself without it) the check reads, besides the catalog, whether a
+	 * temporary table of a store table's name hides that table there
+	 * (`SHOW CREATE TABLE` says `CREATE TEMPORARY TABLE`: the claims and rows
+	 * written there are lost when the connection ends), and that connection's
+	 * settings: `sql_mode` must hold `STRICT_TRANS_TABLES` or
+	 * `STRICT_ALL_TABLES` (otherwise a value too long for its column is cut
+	 * short), `autocommit` must be on, and the isolation level not
+	 * `READ-UNCOMMITTED`. A setting the server does not report is refused.
+	 * A connection with such a temporary table or setting is closed, not
+	 * given back to the pool.
+	 *
+	 * Limits: a shape whose one effect is an error of the server at the first
+	 * statement it affects, which rolls that statement's transaction back, the
+	 * check leaves to that error; docs/session.md lists them with their codes.
+	 * The temporary tables and settings are read on that one connection, at
+	 * start-up: a temporary table made later, or on another connection, and a
+	 * setting changed later or set otherwise on another connection, are not
+	 * seen. The catalog shows a foreign key only to a login with a privilege
+	 * on the table the key is on, and a trigger on MySQL 8.4 and MariaDB 10.3
+	 * only to a login with `TRIGGER` (MariaDB 11.8 shows it to one that can
+	 * write the table too). Where no trigger is seen and the login cannot be
+	 * shown to hold `TRIGGER` on every store table, the check refuses nothing
+	 * and warns once that provisioning must check; a privilege the login holds
+	 * through a role is in no view it reads, so such a login is warned though
+	 * its look was complete, and so is one that holds it on all databases
+	 * where MySQL's `partial_revokes` is on (a revoke on the database may have
+	 * taken it there, in no view the login may read). Nor does the check see
+	 * the rows already in the tables, DDL run while the store runs, or a
+	 * plugin of the server.
+	 */
+	async #checkMysqlTables(pending: { columns?: ReadonlySet<string> }): Promise<void> {
+		const tables: Array<[string, PgTableRole]> = [
+			[this.#table, "session"],
+			[`${this.#table}_parts`, "parts"],
+			[`${this.#table}_blobs`, "blobs"],
+			[`${this.#table}_refs`, "refs"],
+		];
+		// Only a store that claims writes the lease table (see #assertSchema); one that does not reads no more of it
+		// than a lease another store wrote.
+		if (this.#gate === "row" && this.#q.lease) tables.push([this.#leaseTable, "lease"]);
+		if (this.#ids) tables.push([`${this.#table}_ids`, "ids"]);
+		const names = tables.map(([name]) => name);
+		const values = listValues("t", names);
+		// Where the server tells table names apart by case (`lower_case_table_names` 0), a catalog row is of the
+		// table of exactly its name: MariaDB's catalog matches `TABLE_NAME IN (…)` without case, so it also answers
+		// for a table whose name differs only in case. Where it does not, the catalog may spell a name in another
+		// case: rows go to their table by name, folded. The setting is read first on the check's connection.
+		let foldNames = true;
+		const folded = new Map(names.map(name => [name.toLowerCase(), name]));
+		const exact = new Set(names);
+		const tableOf = (spelled: unknown): string | undefined => {
+			const name = String(spelled);
+			if (foldNames) return folded.get(name.toLowerCase());
+			return exact.has(name) ? name : undefined;
+		};
+		const problems: string[] = [];
+		const found = new Map<string, string[]>(names.map(name => [name, []]));
+		const note = (table: unknown, problem: string): void => {
+			found.get(tableOf(table) ?? "")?.push(problem);
+		};
+		/** The store tables a trigger could be on unseen: there, and not shown to allow this login `TRIGGER`. */
+		let triggersUnseen: string[] = [];
+		await this.#onOneConnection(async executor => {
+			for (const name of names) {
+				try {
+					const [shown] = (await run(executor, { sql: `SHOW CREATE TABLE ${name}`, params: [] }, {})) as Array<
+						Record<string, unknown>
+					>;
+					if (/^CREATE TEMPORARY TABLE/i.test(String(shown?.["Create Table"] ?? ""))) {
+						problems.push(`table ${name} is hidden by a temporary table of that name on the store's connection`);
+					}
+				} catch (err) {
+					// No table of that name, or one this login has no privilege on: neither is a temporary table.
+					const errno = err instanceof Error && "errno" in err ? err.errno : undefined;
+					if (errno !== MYSQL_NO_SUCH_TABLE && errno !== MYSQL_TABLE_ACCESS_DENIED) {
+						problems.push(`table ${name}, which SHOW CREATE TABLE could not show (${toError(err).message})`);
+					}
+				}
+			}
+			const settings = new Map(
+				(
+					(await run(executor, MYSQL_SESSION_SETTINGS, {})) as Array<{ Variable_name: unknown; Value: unknown }>
+				).map(row => [String(row.Variable_name).toLowerCase(), String(row.Value ?? "")]),
+			);
+			const mode = settings.get("sql_mode");
+			if (mode === undefined) problems.push("the server reported no sql_mode for the store's connection");
+			else if (!/(^|,)STRICT_(TRANS|ALL)_TABLES(,|$)/i.test(mode)) {
+				problems.push(
+					`the store's connection has sql_mode '${mode}', without STRICT_TRANS_TABLES or STRICT_ALL_TABLES, ` +
+						"so a value too long for its column is cut short without an error",
+				);
+			}
+			const autocommit = settings.get("autocommit");
+			if (autocommit === undefined) problems.push("the server reported no autocommit for the store's connection");
+			else if (!/^(ON|1)$/i.test(autocommit)) {
+				problems.push(
+					`the store's connection has autocommit ${autocommit}, so a statement the store runs outside its ` +
+						"transactions opens one that nothing commits",
+				);
+			}
+			const levels = ["transaction_isolation", "tx_isolation"].flatMap(name => settings.get(name) ?? []);
+			if (levels.length === 0) {
+				problems.push("the server reported no transaction_isolation or tx_isolation for the store's connection");
+			} else if (levels.some(level => /^READ[-_ ]UNCOMMITTED$/i.test(level))) {
+				problems.push(
+					"the store's connection has the isolation level READ-UNCOMMITTED, under which a read sees rows " +
+						"another transaction has not committed",
+				);
+			}
+			// A temporary table or a setting found above goes with the connection: it is closed, not given back.
+			const fit = problems.length === 0;
+			foldNames = settings.get("lower_case_table_names") !== "0";
+			// MariaDB reports a column with no default as the text NULL; MySQL as no value.
+			const mariadb = /mariadb/i.test(settings.get("version") ?? "");
+
+			const present = new Set<string>();
+			for (const row of (await run(executor, mysqlTablesOf(names.length), values)) as Array<{
+				name: unknown;
+				type: unknown;
+				engine: unknown;
+			}>) {
+				const name = tableOf(row.name);
+				const type = String(row.type ?? "").toUpperCase();
+				// MariaDB 11 lists a temporary table of the connection too; SHOW CREATE TABLE above reports it.
+				if (name === undefined || type === "TEMPORARY") continue;
+				if (type === "VIEW") {
+					problems.push(`table ${name} is a view, not a base table, so the check cannot see the table under it`);
+					continue;
+				}
+				if (type === "SYSTEM VERSIONED") {
+					note(name, "system versioning, whose history keeps every row the store deletes or changes");
+				} else if (type !== "BASE TABLE") {
+					problems.push(`table ${name} is a ${type.toLowerCase()}, not a base table`);
+					continue;
+				}
+				present.add(name);
+				const engine = String(row.engine ?? "");
+				if (engine.toLowerCase() !== "innodb") {
+					note(
+						name,
+						`storage engine ${engine || "none"}, not InnoDB, which keeps the rows of a transaction that rolls back`,
+					);
+				}
+			}
+			// A table that does not exist is #assertSchema's to report, or one this store never reads (see #checkTables).
+			const checked = tables.filter(([name]) => present.has(name));
+
+			const columnsOf = new Map<
+				string,
+				Array<{ name: string; type: string; dflt: unknown; coll: unknown; cs: unknown; gen: unknown }>
+			>();
+			for (const row of (await run(executor, mysqlColumnsOf(names.length), values)) as Array<{
+				tbl: unknown;
+				name: unknown;
+				type: unknown;
+				dflt: unknown;
+				coll: unknown;
+				cs: unknown;
+				gen: unknown;
+			}>) {
+				const name = tableOf(row.tbl);
+				if (name === undefined) continue;
+				const list = columnsOf.get(name) ?? [];
+				list.push({
+					name: String(row.name).toLowerCase(),
+					type: String(row.type).toLowerCase(),
+					dflt: row.dflt,
+					coll: row.coll,
+					cs: row.cs,
+					gen: row.gen,
+				});
+				columnsOf.set(name, list);
+			}
+			for (const [name, role] of checked) {
+				const columns = columnsOf.get(name) ?? [];
+				const declared: Record<string, MysqlDeclaredType> = MYSQL_DECLARED_COLUMNS[role];
+				for (const [column, type] of Object.entries(declared)) {
+					const row = columns.find(candidate => candidate.name === column);
+					if (!row) {
+						if (role !== "session" || !pending.columns?.has(column)) note(name, `no column ${column}`);
+					} else if (row.type !== type) note(name, `column ${column} of type ${row.type}, not ${type}`);
+				}
+				for (const column of MYSQL_COMPARED_COLUMNS[role]) {
+					const row = columns.find(candidate => candidate.name === column);
+					if (row && row.coll !== null && !String(row.coll).toLowerCase().endsWith("_bin")) {
+						note(name, `column ${column} in collation ${String(row.coll)}, not a binary (_bin) one`);
+					}
+				}
+				for (const column of MYSQL_UTF8_COLUMNS[role]) {
+					const row = columns.find(candidate => candidate.name === column);
+					if (row && row.cs !== null && !MYSQL_UTF8_CHARSETS.has(String(row.cs).toLowerCase())) {
+						note(name, `column ${column} in character set ${String(row.cs)}, not utf8mb4 or utf8mb3`);
+					}
+				}
+				if (role === "session") {
+					for (const column of MYSQL_NO_DEFAULT_COLUMNS) {
+						const row = columns.find(candidate => candidate.name === column);
+						if (!row) continue;
+						if (row.dflt !== null && !(mariadb && row.dflt === "NULL"))
+							note(name, `a default on column ${column}`);
+						// MySQL reports a column that is not generated with an empty expression, MariaDB with none.
+						if (row.gen !== null && row.gen !== undefined && String(row.gen) !== "") {
+							note(name, `a generated value on column ${column}`);
+						}
+					}
+				}
+			}
+
+			const uniqueOf = new Map<string, Map<string, Array<{ seq: number; col: unknown; subPart: unknown }>>>();
+			for (const row of (await run(executor, mysqlUniquePartsOf(names.length), values)) as Array<{
+				tbl: unknown;
+				name: unknown;
+				seq: unknown;
+				col: unknown;
+				sub_part: unknown;
+			}>) {
+				const name = tableOf(row.tbl);
+				if (name === undefined) continue;
+				const indexes = uniqueOf.get(name) ?? new Map();
+				const parts = indexes.get(String(row.name)) ?? [];
+				parts.push({ seq: Number(row.seq), col: row.col, subPart: row.sub_part });
+				indexes.set(String(row.name), parts);
+				uniqueOf.set(name, indexes);
+			}
+			for (const [name, role] of checked) {
+				const indexes =
+					uniqueOf.get(name) ?? new Map<string, Array<{ seq: number; col: unknown; subPart: unknown }>>();
+				const key = (indexes.get("PRIMARY") ?? []).sort((a, b) => a.seq - b.seq);
+				for (const part of key) {
+					if (part.col === null) note(name, `a primary key part ${part.seq} on an expression`);
+					else if (part.subPart !== null) {
+						note(
+							name,
+							`a primary key on a prefix of column ${String(part.col)} (${String(part.subPart)} characters)`,
+						);
+					}
+				}
+				const keyProblem = primaryKeyProblem(
+					key.flatMap(part => (part.col === null ? [] : [String(part.col).toLowerCase()])),
+					MYSQL_PRIMARY_KEYS[role],
+				);
+				if (keyProblem) note(name, keyProblem);
+				for (const index of indexes.keys()) {
+					if (index !== "PRIMARY") note(name, `unique index ${index} besides the primary key`);
+				}
+			}
+
+			for (const row of (await run(executor, mysqlReferencesOf(names.length), values)) as Array<{
+				db: unknown;
+				name: unknown;
+				tbl: unknown;
+				ref: unknown;
+				on_update: unknown;
+				on_delete: unknown;
+			}>) {
+				const referenced = tableOf(row.ref);
+				if (referenced === undefined) continue;
+				const key = `foreign key ${String(row.name)} of table ${String(row.db)}.${String(row.tbl)} referencing it`;
+				const onDelete = String(row.on_delete).toUpperCase();
+				const onUpdate = String(row.on_update).toUpperCase();
+				if (referenced === this.#leaseTable && this.#q.lease) note(referenced, key);
+				else if (!MYSQL_INERT_FK_RULES[onDelete] || !MYSQL_INERT_FK_RULES[onUpdate]) {
+					note(referenced, `${key} ON DELETE ${onDelete} ON UPDATE ${onUpdate}`);
+				}
+			}
+
+			const triggers = (await run(executor, mysqlTriggersOf(names.length), values)) as Array<{
+				tbl: unknown;
+				name: unknown;
+			}>;
+			for (const row of triggers) note(row.tbl, `trigger ${String(row.name)}`);
+			if (triggers.length === 0 && checked.length > 0) {
+				// With MySQL's partial_revokes on, a grant on all databases is no proof (see MYSQL_TRIGGER_GRANT_WIDE).
+				const global = /^(ON|1)$/i.test(settings.get("partial_revokes") ?? "OFF") ? 0 : 1;
+				const wide = await run(executor, MYSQL_TRIGGER_GRANT_WIDE, { global });
+				if (wide.length === 0) {
+					const granted = new Set(
+						((await run(executor, mysqlTriggerGrantsOn(names.length), values)) as Array<{ tbl: unknown }>).map(
+							row => tableOf(row.tbl),
+						),
+					);
+					triggersUnseen = checked.flatMap(([name]) => (granted.has(name) ? [] : [name]));
+				}
+			}
+			return fit;
+		});
+		const probes = [...this.#q.privilegeProbes];
+		if (this.#gate === "row" && this.#q.lease) probes.push(...this.#q.lease.privilegeProbes);
+		if (this.#ids) {
+			probes.push(...this.#q.ids.privilegeProbes);
+			const idTable = `${this.#table}_ids`;
+			const indexes = this.#q.ids.sidIndexes;
+			if (indexes && (await this.#readOne("open", indexes, { table: idTable })).length === 0) {
+				note(idTable, "no index on column session_id");
+			}
+		}
 		for (const { table, privilege, probe } of probes) {
 			try {
 				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
@@ -7415,11 +8024,48 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				problems.push(`the store's login cannot ${privilege} on table ${table} (${toError(err).message})`);
 			}
 		}
-		if (problems.length === 0) return;
+		for (const [name, list] of found) if (list.length > 0) problems.push(`table ${name} has ${list.join(", ")}`);
+		if (problems.length === 0) {
+			if (triggersUnseen.length > 0) {
+				logger.warn(
+					"SqlSessionStorage: triggers not checked; provisioning must check that no trigger is on these tables, " +
+						"since this login cannot be shown to hold TRIGGER on them and the server shows a trigger only to a login that can",
+					{ tables: triggersUnseen },
+				);
+			}
+			return;
+		}
 		throw new Error(
-			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
-				`${SCHEMA_DOCS} gives them, which this login can write.`,
+			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on InnoDB tables as ${SCHEMA_DOCS} gives ` +
+				"them, with nothing on them that could change or keep rows the store writes, which this login can " +
+				"write, on a connection in strict mode with autocommit on.",
 		);
+	}
+
+	/**
+	 * MySQL: run `work` on one connection of the client, reserved for it
+	 * ({@link SqlSessionStorageClient.reserve}) and given back after when
+	 * `work` answers that the connection is fit to go back, or closed when it
+	 * is not or `work` fails; without `reserve()`, on the client itself, which
+	 * may send each statement on another connection.
+	 */
+	async #onOneConnection(work: (executor: SqlSessionStorageTransaction) => Promise<boolean>): Promise<void> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) {
+			await work(this.#client);
+			return;
+		}
+		const connection = await reserving;
+		let fit: boolean;
+		try {
+			fit = await work(connection);
+		} catch (err) {
+			// The work's own error is the one thrown, whatever the close gives.
+			await connection.close().catch(() => undefined);
+			throw err;
+		}
+		if (fit) await connection.release();
+		else await connection.close();
 	}
 
 	/**
@@ -8120,6 +8766,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 	): Promise<void> {
+		// A key with white space at an edge is refused before a blob lands (see #fencesOf).
+		refuseEdgeWhitespace([path]);
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -8498,6 +9146,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
+		refuseEdgeWhitespace([path]);
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -8720,12 +9369,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * Refuse a write that names `paths` before anything is sent, the open of
+	 * a store that opens on first use included: a key with white space at an
+	 * edge, or one whose lease id has it ({@link refuseEdgeWhitespace}).
+	 */
+	refuseWrite(paths: readonly string[]): void {
+		refuseEdgeWhitespace(paths);
+	}
+
+	/**
 	 * Reference `hashes` from `path` in a transaction of their own under the
 	 * session's fence, as a transcript write does (see {@link #addRefs}): for a
 	 * session written before the reference table, whose blobs the open wrote
-	 * back, so a delete of another session keeps them.
+	 * back, so a delete of another session keeps them. A path with white space
+	 * at an edge is refused first, before a deferred open.
 	 */
 	async addReferences(path: string, hashes: readonly string[]): Promise<void> {
+		refuseEdgeWhitespace([path]);
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
@@ -8738,8 +9398,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	/** Backfill held sessions too: adding references needs blob-row locks, not the session's write claim. */
+	/**
+	 * Backfill held sessions too: adding references needs blob-row locks, not the session's write claim. A path
+	 * with white space at an edge is refused, as every write refuses it (see #fencesOf).
+	 */
 	async backfillReferences(path: string, hashes: readonly string[]): Promise<void> {
+		refuseEdgeWhitespace([path]);
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
@@ -9200,6 +9864,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
 	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
+		refuseEdgeWhitespace([path]);
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -9504,6 +10169,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async move(src: string, dst: string, mtimeMs: number, noReplace = false): Promise<void> {
+		// Both paths, before anything is read: a move of such a path to itself too.
+		refuseEdgeWhitespace([src, dst]);
 		if (src === dst) {
 			const rows = await this.#exclusive(() => this.#readOne("move", this.#q.exists, { path: src }));
 			if (rows.length === 0) throw enoent(src);

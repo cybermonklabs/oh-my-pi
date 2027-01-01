@@ -186,6 +186,121 @@ export async function dropSessionStoreTables(
 	}
 }
 
+/** The store's MySQL tables, by role, and each declared column's `DATA_TYPE`, as docs/session.md gives them. */
+const MYSQL_STORE_COLUMNS: Record<string, Record<string, string>> = {
+	session: {
+		path: "varchar",
+		content: "longtext",
+		mtime_ms: "bigint",
+		title: "text",
+		title_source: "varchar",
+		title_updated_at: "varchar",
+		byte_len: "bigint",
+	},
+	parts: { path: "varchar", start_offset: "bigint", content: "longtext" },
+	blobs: { sha256: "char", content: "longblob", byte_len: "bigint", mime_type: "varchar", created_ms: "bigint" },
+	refs: { path: "varchar", sha256: "char" },
+	ids: { path: "varchar", session_id: "varchar" },
+	lease: {
+		session_id: "varchar",
+		holder: "varchar",
+		host: "varchar",
+		pid: "bigint",
+		acquired_at: "bigint",
+		heartbeat_at: "bigint",
+	},
+};
+
+/** The primary key of each of the store's MySQL tables, by role. */
+const MYSQL_STORE_KEYS: Record<string, string[]> = {
+	session: ["path"],
+	parts: ["path", "start_offset"],
+	blobs: ["sha256"],
+	refs: ["path", "sha256"],
+	ids: ["path"],
+	lease: ["session_id"],
+};
+
+/**
+ * The role of each table a MySQL start-up table check names in its list: the session, parts, blob and reference
+ * tables first, then the lease table and the id table (`<session>_ids`) when the store checks them.
+ */
+function mysqlStoreRoles(values: readonly unknown[]): Array<[string, string]> {
+	const names = values.map(String);
+	const session = names[0] ?? "";
+	return names.map((name, index) => [
+		name,
+		(["session", "parts", "blobs", "refs"] as const)[index] ?? (name === `${session}_ids` ? "ids" : "lease"),
+	]);
+}
+
+/**
+ * For a fake MySQL client: the answer a server gives the store's start-up table check on the store's own tables,
+ * as the store makes them (InnoDB base tables of the declared columns, binary collations in utf8mb4, no generated
+ * column, the declared primary key alone, no foreign key or trigger, a login that holds TRIGGER), on a connection
+ * in strict mode with autocommit on at REPEATABLE READ, on MySQL 8.4 with case-sensitive table names and
+ * partial_revokes off; `undefined` for any other statement. A fake calls it first and answers the rest itself.
+ */
+export function mysqlStoreShapeAnswer(
+	sql: string,
+	values: readonly unknown[] = [],
+): SqlSessionStorageResult | undefined {
+	if (sql.startsWith("SHOW SESSION VARIABLES WHERE Variable_name IN ")) {
+		return [
+			{ Variable_name: "autocommit", Value: "ON" },
+			{ Variable_name: "sql_mode", Value: "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION" },
+			{ Variable_name: "transaction_isolation", Value: "REPEATABLE-READ" },
+			{ Variable_name: "version", Value: "8.4.13" },
+			{ Variable_name: "lower_case_table_names", Value: "0" },
+			{ Variable_name: "partial_revokes", Value: "OFF" },
+		];
+	}
+	const shown = /^SHOW CREATE TABLE (\S+)$/.exec(sql);
+	if (shown) return [{ Table: shown[1], "Create Table": `CREATE TABLE \`${shown[1]}\` () ENGINE=InnoDB` }];
+	const roles = mysqlStoreRoles(values);
+	if (
+		sql.startsWith("SELECT TABLE_NAME AS name, TABLE_TYPE AS type, ENGINE AS engine FROM information_schema.TABLES ")
+	) {
+		return roles.map(([name]) => ({ name, type: "BASE TABLE", engine: "InnoDB" }));
+	}
+	if (sql.startsWith("SELECT TABLE_NAME AS tbl, COLUMN_NAME AS name, DATA_TYPE AS type, ")) {
+		return roles.flatMap(([tbl, role]) =>
+			Object.entries(MYSQL_STORE_COLUMNS[role] ?? {}).map(([name, type]) => {
+				const binary = type === "bigint" || type === "longblob";
+				return {
+					tbl,
+					name,
+					type,
+					dflt: null,
+					coll: binary ? null : "utf8mb4_bin",
+					cs: binary ? null : "utf8mb4",
+					gen: "",
+				};
+			}),
+		);
+	}
+	if (sql.startsWith("SELECT TABLE_NAME AS tbl, INDEX_NAME AS name, SEQ_IN_INDEX AS seq, ")) {
+		return roles.flatMap(([tbl, role]) =>
+			(MYSQL_STORE_KEYS[role] ?? []).map((col, index) => ({
+				tbl,
+				name: "PRIMARY",
+				seq: index + 1,
+				col,
+				sub_part: null,
+			})),
+		);
+	}
+	if (sql.startsWith("SELECT CONSTRAINT_SCHEMA AS db, CONSTRAINT_NAME AS name, ")) return [];
+	if (sql.startsWith("SELECT EVENT_OBJECT_TABLE AS tbl, TRIGGER_NAME AS name FROM information_schema.TRIGGERS ")) {
+		return [];
+	}
+	if (sql.startsWith("SELECT 1 AS can FROM information_schema.USER_PRIVILEGES ")) return [{ can: 1 }];
+	if (sql.startsWith("SELECT TABLE_NAME AS tbl FROM information_schema.TABLE_PRIVILEGES ")) {
+		return roles.map(([tbl]) => ({ tbl }));
+	}
+	return undefined;
+}
+
 /**
  * `default_transaction_read_only` on a PostgreSQL client's connection: `setting`
  * is the default new transactions start from, `reset_val` the one the session
