@@ -155,6 +155,7 @@ import {
 	withTimeout,
 	spillUrl,
 	withFileLock,
+	writeExitStderrLine,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
@@ -6911,6 +6912,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * transcript: each such job is named on stderr at the exit, where the user still reads it. A signal or fatal exit
 	 * ends through postmortem's hard exit, which skips the `exit` event, so the report is registered there as well,
 	 * and it runs once. The dispose stops the report once its close has ended ({@link #cancelUnsavedResultsExitReport}).
+	 *
+	 * The report logs its record first, then writes its line with {@link writeExitStderrLine}: the line waits for
+	 * stderr only within the exit's 500 ms, which every exit path shares, so a full stderr pipe holds no exit, and a
+	 * line stderr does not take is logged and makes an exit that would report success exit 1. That holds wherever
+	 * the report runs among the exit's steps: on the `exit` event after the logger's last flush, and on postmortem's
+	 * hard exit before it.
 	 */
 	#reportUnsavedResultsAtExit(): void {
 		if (this.#cancelUnsavedResultsExitReport) return;
@@ -6929,10 +6936,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				jobIds.length === 1
 					? `Background job ${jobIds[0]} finished while this session was closing, and the process exited before its result reached the transcript.`
 					: `Background jobs ${jobIds.join(", ")} finished while this session was closing, and the process exited before their results reached the transcript.`;
-			try {
-				fs.writeSync(2, `${message}\n`);
-			} catch {}
 			logger.error("Completed background results were still being delivered when the process exited", { jobIds });
+			writeExitStderrLine(message);
 		};
 		process.once("exit", report);
 		const cancelHardExitReport = postmortem.registerExitReport(report);
