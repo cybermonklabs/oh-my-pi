@@ -1898,6 +1898,7 @@ export class InputController {
 			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
 			if (!text && !hasInputImages && !richText?.length) return;
+			if (this.#refuseAudio(text, richText, inputImages, inputImageLinks, inputAudios)) return;
 
 			const queueBody = parseQueueShorthand(text);
 			if (queueBody !== undefined) {
@@ -2349,6 +2350,32 @@ export class InputController {
 				extensionCommandSpace === -1 ? text.slice(1) : text.slice(1, extensionCommandSpace),
 			) !== undefined
 		);
+	}
+
+	/**
+	 * A builtin (unless it `sendsAudio`), skill, extension or side command cannot send a recording: its draft, behind
+	 * `=>` too, goes back to the editor with the recording instead of running without it, as `refuseImages` does.
+	 */
+	#refuseAudio(
+		text: string,
+		richText: readonly RichTextPart[] | undefined,
+		images: ImageContent[] | undefined,
+		imageLinks: (string | undefined)[] | undefined,
+		audios: AudioContent[] | undefined,
+	): boolean {
+		const body = parseQueueShorthand(text) ?? text;
+		const name = audios?.length ? parseSlashCommand(body)?.name : undefined;
+		const refused =
+			name !== undefined &&
+			(this.#matchesBuiltinSlashCommand(body)
+				? !lookupBuiltinSlashCommand(name)?.sendsAudio
+				: isKnownSkillCommand(this.ctx, body) ||
+					this.#isLocalExtensionCommand(body) ||
+					this.ctx.session.slashCommands.some(command => command.name === name && command.side));
+		if (!refused) return false;
+		restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks, audios);
+		this.ctx.showWarning(`${body.split(/\s/, 1)[0]} takes text only; remove the recording to run it`);
+		return true;
 	}
 
 	#showMainSessionRequired(): void {
@@ -3051,6 +3078,7 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
+			if (this.#refuseAudio(text, richText, images, imageLinks, audios)) return;
 			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, audios);
 		} finally {
 			admitted();

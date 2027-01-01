@@ -30,6 +30,8 @@ export interface BuiltinSlashCommand {
 	icon?: SlashCommandIconName;
 	/** Whether the command consumes text after the command name; the dispatcher refuses arguments otherwise. */
 	allowArgs?: boolean;
+	/** A prompt it hands back is the typed text and goes with the draft's recording; other commands refuse one. */
+	sendsAudio?: true;
 	/** Set false when arguments are not file paths and must not fall back to file completion. */
 	allowFileArgs?: boolean;
 	/** The argument is one model selector (`/model opus:high:fast`), completed by the model mention palette. */

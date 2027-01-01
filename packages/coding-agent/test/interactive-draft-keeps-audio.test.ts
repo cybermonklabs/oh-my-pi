@@ -1,8 +1,10 @@
 /**
  * A message that goes back into the editor keeps the audio recorded with it: the draft holds the audio in a
  * slot, the audio chip names that slot, and Enter sends the audio once more. Images and their links come back
- * as before. A message sent through `=>` or typed during compaction reaches the model with its audio once.
+ * as before. A message sent through `=>` or typed during compaction reaches the model with its audio once, and a
+ * command that cannot send a recording gives it back instead of running without it.
  */
+import * as path from "node:path";
 import { describe, expect, it, vi } from "bun:test";
 import type { AudioContent, ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -508,5 +510,89 @@ describe("images on the same queues arrive as before", () => {
 	it("sends a `=>` message's image and a message's image typed during compaction once", async () => {
 		expect(await queueBehindTurn(IMAGE)).toEqual({ audios: [], images: [IMAGE.data] });
 		expect(await queueBehindCompaction(IMAGE)).toEqual({ audios: [], images: [IMAGE.data] });
+	});
+});
+
+/** Register `/skill:probe`, a skill whose file says what it does. */
+async function addSkill(h: ModeHarness): Promise<void> {
+	const filePath = path.join(h.dir, "probe.md");
+	await Bun.write(filePath, "---\nname: probe\n---\nSay what you hear.\n");
+	h.mode.skillCommands.set("skill:probe", {
+		name: "probe",
+		description: "",
+		filePath,
+		baseDir: h.dir,
+		source: "test",
+	});
+}
+
+/** Press Enter on `text` with `audio`; what the model, the compaction queue, the editor and the status line got. */
+async function submitCommand({ h, model }: Turn, text: string, audio?: AudioContent) {
+	const warn = vi.spyOn(h.mode, "showWarning");
+	send(h, text, audio);
+	await until(
+		() => model.calls.length > 0 || h.mode.compactionQueuedMessages.length > 0 || h.mode.composer.text() !== "",
+	);
+	await h.session.waitForIdle();
+	const warnings = warn.mock.calls.map(([message]) => message);
+	warn.mockRestore();
+	return {
+		sent: model.calls.length + h.mode.compactionQueuedMessages.length,
+		draft: h.mode.composer.text(),
+		...draftAudio(h),
+		warnings,
+	};
+}
+
+describe("a command that cannot send a recording gives it back", () => {
+	/** Nothing sent or queued; the draft as shown keeps its recording; the status line names the command. */
+	const refused = (shown: RegExp, command: string) => ({
+		sent: 0,
+		draft: expect.stringMatching(shown),
+		audios: [AUDIO.data],
+		chips: [1],
+		warnings: [`${command} takes text only; remove the recording to run it`],
+	});
+
+	it.each([
+		["a skill", "/skill:probe listen ", /^\S* ?probe listen /, "/skill:probe", false],
+		["`/queue`", "/queue listen ", /^\/queue listen /, "/queue", false],
+		["a skill behind `=>`", "=> /skill:probe listen ", /^=> \S* ?probe listen /, "/skill:probe", false],
+		["a skill typed during compaction", "/skill:probe listen ", /^\S* ?probe listen /, "/skill:probe", true],
+	])("refuses %s with a recording at Enter and keeps the draft", async (_, text, shown, command, compacting) => {
+		const turn = await openMode([{ content: ["answered"] }]);
+		try {
+			await addSkill(turn.h);
+			if (compacting) Object.defineProperty(turn.h.session, "isCompacting", { configurable: true, get: () => true });
+			expect(await submitCommand(turn, text, AUDIO)).toEqual(refused(shown, command));
+		} finally {
+			await turn.h.dispose();
+		}
+	});
+
+	it.each([
+		["a skill", "/skill:probe listen"],
+		["`/queue`", "/queue listen"],
+	])("runs %s without a recording as before", async (_, text) => {
+		const turn = await openMode([{ content: ["answered"] }]);
+		try {
+			await addSkill(turn.h);
+			const outcome = await submitCommand(turn, text);
+			expect(outcome).toMatchObject({ sent: 1, audios: [], warnings: [] });
+		} finally {
+			await turn.h.dispose();
+		}
+	});
+
+	it("sends the recording with the prompt `/force` passes on, as before", async () => {
+		const turn = await openMode([{ content: ["answered"] }]);
+		try {
+			// The harness starts no tools; the session takes the forced one as a real session would.
+			vi.spyOn(turn.h.session, "setForcedToolChoice").mockImplementation(() => {});
+			expect(await submitCommand(turn, "/force:read listen ", AUDIO)).toMatchObject({ sent: 1, warnings: [] });
+			expect(lastRequest(turn.model)).toEqual({ audios: [AUDIO.data], images: [] });
+		} finally {
+			await turn.h.dispose();
+		}
 	});
 });
