@@ -33,7 +33,7 @@ import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompa
 import type { AgentRef } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster, requirePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, requirePersistedRoster, resolveRosterRoot } from "../registry/persisted-agents";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -206,6 +206,44 @@ interface RefLookup {
 	visible: AgentRef[];
 	root?: string;
 	storage?: SessionStorage;
+}
+
+/**
+ * How long a `history://` read waits for the session store. The store reads a transcript only after the writes it
+ * queued for it have landed, and a busy store, or one that refuses writes and tries them again, has kept those
+ * waiting for half a minute: without a bound, the caller's own timeout ends the read first and nothing says why.
+ */
+export const HISTORY_STORE_WAIT_MS = 10_000;
+
+/** `work`, or an error that says what the read waited for once the store has not answered in {@link HISTORY_STORE_WAIT_MS}. */
+async function withinStoreWait<T>(work: Promise<T>, waitedFor: string): Promise<T> {
+	const expired = Promise.withResolvers<never>();
+	const timer = setTimeout(() => {
+		const seconds = HISTORY_STORE_WAIT_MS / 1000;
+		expired.reject(new Error(`${waitedFor}; waited ${seconds} s. Nothing was read; a later try may work.`));
+	}, HISTORY_STORE_WAIT_MS);
+	try {
+		return await Promise.race([work, expired.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** What a read of `agentId`'s stored transcript waits for. */
+function transcriptWait(agentId: string): string {
+	return `history://${agentId}: the session store has not finished writing ${agentId}'s transcript`;
+}
+
+/**
+ * A stored transcript without a single message: the store refused the agent's writes, or has not taken them yet.
+ * Rendered, it reads "no messages" as if the agent had done nothing.
+ */
+function noStoredMessagesError(agentId: string): Error {
+	return new Error(
+		`history://${agentId}: the session store holds no messages of ${agentId}'s transcript, at most its header. ` +
+			"An agent closed while the store refused its writes reads so until its last entries are stored; " +
+			"a later try may show them.",
+	);
 }
 
 /**
@@ -524,7 +562,10 @@ async function renderLiveTranscript(
 		}
 	}
 	if (sessionFile) {
-		const persisted = await loadSessionTranscriptReadOnly(sessionFile, storage);
+		const persisted = await withinStoreWait(
+			loadSessionTranscriptReadOnly(sessionFile, storage),
+			"the session store has not finished writing this agent's transcript",
+		);
 		if (persisted.length > 0) {
 			return {
 				content: renderTranscriptMessages(persisted, options).text,
@@ -668,20 +709,25 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * The registry roster as the caller sees it: the caller root's persisted
 	 * roster is refreshed first, and its own backend bounds transcript reads.
 	 * Both the bare index and `history://<id>` lookups read this one source.
+	 * `reading` names the URL in the error of a store that does not answer.
 	 */
-	async #roster(context: ResolveContext | undefined): Promise<Omit<RefLookup, "ref">> {
+	async #roster(context: ResolveContext | undefined, reading: string): Promise<Omit<RefLookup, "ref">> {
 		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+		// The scan reads every transcript of the tree, so it waits for each write the store has queued for them.
+		const scanWait = `${reading}: the session store has not finished writing this session's agent transcripts, which the read lists first`;
 		// A caller resolving a possibly-parked id refreshes its own root's
 		// persisted roster first: a same-named parked ref restored by another
 		// root's scan must not be served (or listed as known) in its place.
 		// The refresh is latched per root, so a settled roster never re-scans.
 		const root = context?.sessionFile
-			? await requirePersistedRoster(registry, context.sessionFile, storage)
+			? await withinStoreWait(requirePersistedRoster(registry, context.sessionFile, storage), scanWait)
 			: undefined;
 		// A caller without its own transcript scans the main session's tree when its storage matches, as message
 		// discovery does, so the tree's parked agents are listed; its listing stays unscoped.
-		if (context && !context.sessionFile) await ensurePersistedRoster(registry, undefined, storage);
+		if (context && !context.sessionFile) {
+			await withinStoreWait(ensurePersistedRoster(registry, undefined, storage), scanWait);
+		}
 		// Advisor transcripts are observability-only and never show up in agent-facing history.
 		const visible = registry
 			.list()
@@ -694,7 +740,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * skipping advisor transcripts.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
-		const { visible, root, storage } = await this.#roster(context);
+		const live = await this.#liveLookup(agentId, context);
+		if (live) return live;
+		const { visible, root, storage } = await this.#roster(context, `history://${agentId}`);
 		let ref = visible.find(candidate => candidate.id === agentId);
 		if (!ref) {
 			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
@@ -702,6 +750,24 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
 		}
 		return { ref, visible, root, storage };
+	}
+
+	/**
+	 * A live agent of the caller's tree registered as `agentId`, found without the roster scan. Its text is in
+	 * memory, while the scan reads every transcript of the tree from the store and waits for each write queued for
+	 * them. The scan restores parked agents and never replaces a live one, so it cannot change this answer.
+	 */
+	async #liveLookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup | undefined> {
+		const storage = callerTranscriptStorage(context);
+		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+		const ref = registry.get(agentId);
+		if (!ref?.session) return undefined;
+		// The root the scan would resolve, climbing the stored parents; it reads no transcript.
+		const root = context?.sessionFile ? await resolveRosterRoot(registry, context.sessionFile, storage) : undefined;
+		const inScope = (candidate: AgentRef) =>
+			candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage);
+		if (!inScope(ref)) return undefined;
+		return { ref, visible: registry.list().filter(inScope), root, storage };
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
@@ -765,7 +831,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (current === "archive") return this.#resolveCurrentArchive(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
-			const { visible, root, storage } = await this.#roster(context);
+			const { visible, root, storage } = await this.#roster(context, "history://");
 			const content = await this.#renderIndex(visible, root, storage);
 			return {
 				url: url.href,
@@ -830,7 +896,12 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			content = live.content;
 			notes.push(live.note);
 		} else {
-			const messages = await loadSessionTranscriptReadOnly(ref.sessionFile!, storage);
+			const messages = await withinStoreWait(
+				loadSessionTranscriptReadOnly(ref.sessionFile!, storage),
+				transcriptWait(ref.id),
+			);
+			// A running agent whose transcript is written elsewhere may have none stored yet.
+			if (messages.length === 0 && ref.status !== "running") throw noStoredMessagesError(ref.id);
 			content = renderTranscriptMessages(messages, options).text;
 			notes.push(`Source: session file (read-only, ${ref.status})`);
 		}
@@ -856,9 +927,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		storage: SessionStorage | undefined,
 		reader: Model | null | undefined,
 	): Promise<InternalResource | undefined> {
-		const match = await this.#findTranscript(agentId, root, storage);
+		const match = await withinStoreWait(this.#findTranscript(agentId, root, storage), transcriptWait(agentId));
 		if (!match) return undefined;
-		const messages = await loadSessionTranscriptReadOnly(match.file, storage);
+		const messages = await withinStoreWait(
+			loadSessionTranscriptReadOnly(match.file, storage),
+			transcriptWait(match.id),
+		);
+		if (messages.length === 0) throw noStoredMessagesError(match.id);
 		const content = renderTranscriptMessages(
 			messages,
 			historyViewOptions(url, `# ${match.id} (${storage ? "stored" : "on disk"})`, reader),
@@ -926,7 +1001,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const completions: UrlCompletion[] = [];
 		const seen = new Set<string>();
-		const { visible, root, storage } = await this.#roster(context);
+		const { visible, root, storage } = await this.#roster(context, "history://");
 		for (const ref of visible) {
 			seen.add(ref.id);
 			completions.push({
