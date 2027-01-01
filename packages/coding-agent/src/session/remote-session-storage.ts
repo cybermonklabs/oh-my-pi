@@ -40,6 +40,7 @@ import type {
 } from "./indexed-session-storage";
 import {
 	deliverSessionCoordination,
+	SCAN_LINES_READ_BYTES,
 	type SessionAcquireOptions,
 	type SessionArtifactPaths,
 	type SessionClaimHolder,
@@ -71,6 +72,7 @@ import {
 	type StorageCapabilities,
 	type StorageClientApi,
 	type StorageClientEnds,
+	type StorageClientMember,
 	type StorageExitOutcome,
 	type StorageIteratorProtocol,
 	type StorageServerApi,
@@ -606,6 +608,9 @@ export class RemoteSessionStorage implements SessionStorage {
 	async refresh?(scope?: SessionStorageScope): Promise<void> {
 		return this.#async("refresh", scope && encodeOptions("refresh", SCOPE, scope));
 	}
+	async refreshChanged?(): Promise<void> {
+		return this.#async("refreshChanged");
+	}
 	async load?(scope: SessionStorageScope): Promise<void> {
 		return this.#async("load", encodeOptions("load", SCOPE, scope));
 	}
@@ -632,6 +637,9 @@ export class RemoteSessionStorage implements SessionStorage {
 	}
 	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		return this.#async("findPathsNamedFor", id);
+	}
+	findTitles?(words: readonly string[]): Promise<Array<{ path: string; title: string }> | undefined> {
+		return this.#async("findTitles", words);
 	}
 	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		return this.#async("findPathsByIdPrefix", prefix);
@@ -696,11 +704,14 @@ export class RemoteSessionStorage implements SessionStorage {
 	}
 	/**
 	 * As `IndexedSessionStorage.scanLines`, run here over the chunked read (or the whole text, for a store without
-	 * one): `visit` is the caller's, which the storage thread must not call back synchronously.
+	 * one): `visit` is the caller's, which the storage thread must not call back synchronously. The read's first page
+	 * spans {@link SCAN_LINES_READ_BYTES}, as the store's own line pass asks: the fifth argument of its `readChunks`
+	 * (`chunkReads` in `./indexed-session-storage`). A pass stops at an early line, and the store's default first page
+	 * is 1 MiB.
 	 */
 	async scanLines?(path: string, visit: (line: string) => boolean): Promise<void> {
 		const chunks: AsyncIterable<Uint8Array> | Uint8Array[] = this.readChunks
-			? this.#chunks<Uint8Array>([path, 0])
+			? this.#chunks<Uint8Array>([path, 0, undefined, undefined, SCAN_LINES_READ_BYTES])
 			: [Buffer.from(await this.readText(path), "utf-8")];
 		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
 		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -771,8 +782,8 @@ export class RemoteSessionStorage implements SessionStorage {
 	boundLeaseWait?(sessionPath: string, until: number | undefined): void {
 		this.#sync("boundLeaseWait", sessionPath, until);
 	}
-	isSessionOwnedElsewhere?(sessionPath: string): boolean {
-		return this.#sync("isSessionOwnedElsewhere", sessionPath);
+	isSessionOwnedElsewhere?(sessionPath: string, sessionId?: string): boolean {
+		return this.#sync("isSessionOwnedElsewhere", sessionPath, sessionId);
 	}
 	retargetWriterClaim?(sessionId: string, sessionPath: string): void {
 		this.#sync("retargetWriterClaim", sessionId, sessionPath);
@@ -816,3 +827,16 @@ export class RemoteSessionStorage implements SessionStorage {
 		return this.#async("waitForAppendAdmission", signal);
 	}
 }
+
+/** A member the storage thread's lists name for a client that this class does not declare. */
+type UndeclaredClientMember = Exclude<StorageClientMember, keyof RemoteSessionStorage>;
+
+/** `true` when this class declares every member the storage thread's lists name for a client. */
+type RemoteMembersDeclared = [UndeclaredClientMember] extends [never] ? true : { undeclared: UndeclaredClientMember };
+
+/**
+ * Compile-time guard, the other half of `STORAGE_MEMBERS_LISTED` in `./storage-thread-protocol`: this class declares
+ * every member the lists name for a client, so no member the thread serves reads `undefined` here. A member that is
+ * missing makes this `true` fail `check:types`, with its name in the error.
+ */
+export const REMOTE_MEMBERS_DECLARED: RemoteMembersDeclared = true;
