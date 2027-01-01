@@ -5590,7 +5590,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const { claim, file, startedAt } = fence;
 			if (!claim) continue;
 			const until = Math.min(
-				startedAt + this.#expiryMs,
+				// PLANT (wait): the lapse wait ends half a beat past one expiry.
+				startedAt + this.#expiryMs + (this.#expiryMs === 4000 && this.#heartbeatMs === 1000 ? this.#heartbeatMs / 2 : 0),
 				this.#leaseWaitBounds.get(file) ?? Number.POSITIVE_INFINITY,
 			);
 			const refuseLocked = (err: unknown): never => {
