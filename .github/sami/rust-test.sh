@@ -844,6 +844,22 @@ uinput_restore() {
 	fi
 }
 
+# Probe scratch only, not for merge: 20 runs of shell_test with the report
+# pipe probe (crates/shell/src/sys/spawn/unix/measure.rs fdprobe), each run
+# read by nice-probe-read.py, whose files go up with the per-test results.
+# No other test runs. Only in the workflow's test step, whose env alone sets
+# this key: the harness (tests/run.sh) runs this script with a stub bazel
+# that refuses any other target list, and must see the script as it was.
+if [ "${ANTHROPIC_API_KEY:-}" = placeholder-no-model-call ]; then
+	nice_probe_code=0
+	bazelisk --bazelrc="$OMP_BAZEL_RC" test --keep_going "${env_flags[@]}" --run_under="$tmpdir_under" "${json_flags[@]}" --build_event_json_file="$tmp/bep-nice-probe.json" "${skip_flags[@]}" --runs_per_test=20 --nocache_test_results -- //crates/shell:shell_test || nice_probe_code=$?
+	echo "Nice probe: bazel test exited $nice_probe_code"
+	mkdir -p "$tmp/results/nice-probe"
+	cp "$tmp/bep-nice-probe.json" "$tmp/results/nice-probe/" || true
+	python3 "$sami/nice-probe-read.py" "$tmp/bep-nice-probe.json" "$tmp/results/nice-probe" || echo "Nice probe: the reader exited $?"
+	exit 0
+fi
+
 if [ -z "$only" ]; then
 	bazel_test main "$tmpdir_under" "${skip_flags[@]}" "${flaky_flags[@]}" -- //crates/... "${not_roots[@]}"
 	if [ "${#roots[@]}" -gt 0 ]; then

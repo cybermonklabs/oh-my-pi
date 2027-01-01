@@ -724,6 +724,64 @@ fn measured_tracked_spawn_sets_tool_nice() {
 	check_tool_nice("measured_tracked_spawn_sets_tool_nice", true, None, Some(unwanted_changes()));
 }
 
+/// Probe control (investigation only): the probe's `close` runs in this
+/// binary, so its events (on descriptor 2) can be trusted to show.
+#[cfg(target_os = "linux")]
+#[test]
+fn fdprobe_sees_an_ebadf_close() {
+	let before = super::measure::fdprobe::ebadf_reports();
+	// SAFETY: closes a number that is not open.
+	let r = unsafe { libc::close(100_000) };
+	assert_eq!(r, -1);
+	assert!(super::measure::fdprobe::ebadf_reports() > before);
+}
+
+/// Probe control (investigation only; ignored, run it with `--ignored`):
+/// the errno read fails at once (`EAGAIN`, the descriptor stays open), so
+/// the hook runs before the program's exec. Counts how often the check then
+/// shows the helper's image, as the flaky failure does.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "probe control: sets O_NONBLOCK on its own spawn's report pipe"]
+fn fdprobe_forced_nonblocking_read() {
+	let rounds: usize = std::env::var("FDPROBE_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(20);
+	let mut memfd = 0;
+	let mut passed = 0;
+	let mut other = Vec::new();
+	for _ in 0..rounds {
+		super::measure::fdprobe::before_report_read(|reader| {
+			// SAFETY: flag calls on the reader this thread's spawn owns.
+			unsafe {
+				let flags = libc::fcntl(reader, libc::F_GETFL);
+				libc::fcntl(reader, libc::F_SETFL, flags | libc::O_NONBLOCK);
+			}
+		});
+		let got = std::panic::catch_unwind(|| {
+			check_tool_nice("fdprobe_forced_nonblocking_read", true, None, None);
+		});
+		match &got {
+			Ok(()) => passed += 1,
+			Err(p) => {
+				let text = p
+					.downcast_ref::<String>()
+					.cloned()
+					.or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+					.unwrap_or_default();
+				if text.contains("/memfd:time (deleted)") {
+					memfd += 1;
+				} else {
+					other.push(text);
+				}
+			},
+		}
+	}
+	let early = super::measure::fdprobe::EARLY.load(std::sync::atomic::Ordering::SeqCst);
+	eprintln!(
+		"FORCED-EAGAIN: rounds {rounds} memfd {memfd} passed {passed} other {} early {early}; {other:?}",
+		other.len()
+	);
+}
+
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
 /// whose redirections its child installs (the fork path).
 #[cfg(target_os = "linux")]

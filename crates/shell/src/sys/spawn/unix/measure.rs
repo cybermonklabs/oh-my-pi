@@ -606,6 +606,10 @@ pub(super) struct Report {
 	reader: File,
 	/// `FD`: where the write end goes in the helper.
 	target: i32,
+	#[cfg(test)]
+	watch: Option<usize>,
+	#[cfg(test)]
+	ino: u64,
 }
 
 impl Report {
@@ -630,7 +634,16 @@ impl Report {
 			target += 1;
 		}
 		fds.push((target, Source::Owned(writer)));
-		Some(Self { reader: reader.into(), target })
+		#[cfg(test)]
+		let (watch, ino) = (fdprobe::watch(reader.as_raw_fd()), fdprobe::ino(reader.as_raw_fd()));
+		Some(Self {
+			reader: reader.into(),
+			target,
+			#[cfg(test)]
+			watch,
+			#[cfg(test)]
+			ino,
+		})
 	}
 
 	/// Spawn `prog` under the helper with `fds` (the write end last, taken
@@ -652,6 +665,8 @@ impl Report {
 		direct: impl FnOnce(&[(i32, Source)]) -> io::Result<(i32, Place)>,
 	) -> (io::Result<(i32, Place)>, Option<File>) {
 		let Some(helper) = HELPER.as_ref() else {
+			#[cfg(test)]
+			fdprobe::unwatch(self.watch);
 			fds.pop();
 			return (direct(fds), None);
 		};
@@ -669,11 +684,26 @@ impl Report {
 		// Only the helper holds the write end now: its exit ends the pipe.
 		fds.pop();
 		let Ok((pid, place)) = launched else {
+			#[cfg(test)]
+			fdprobe::unwatch(self.watch);
 			return (direct(fds), None);
 		};
 		let mut errno = [0; 4];
+		#[cfg(test)]
+		if let Some(f) = fdprobe::BEFORE_READ.with(|b| b.borrow_mut().take()) {
+			f(self.reader.as_raw_fd());
+		}
 		// End of file: the helper died before the exec; its status tells.
-		if (&self.reader).read_exact(&mut errno).is_ok() {
+		let read = (&self.reader).read_exact(&mut errno);
+		#[cfg(test)]
+		{
+			if let Err(e) = &read {
+				fdprobe::read_failed(e, self.reader.as_raw_fd(), self.ino, pid, self.target);
+			}
+			fdprobe::after_read(&read, i32::from_ne_bytes(errno), pid, self.reader.as_raw_fd());
+			fdprobe::unwatch(self.watch);
+		}
+		if read.is_ok() {
 			let errno = i32::from_ne_bytes(errno);
 			if errno != 0 {
 				reap(pid);
@@ -694,4 +724,384 @@ pub(super) fn usage(mut reader: File) -> Option<libc::rusage> {
 	// libc's type shares; any tail (musl's reserved fields) stays zero. Plain
 	// data.
 	Some(unsafe { raw.as_ptr().cast::<libc::rusage>().read_unaligned() })
+}
+
+/// Probe (investigation only): a close, dup2 or dup3 in this process that
+/// fails with `EBADF`, or that another thread makes on a measured spawn's
+/// pipe between its creation and the errno read, is written with a
+/// backtrace to descriptor 2 and to `$FDPROBE_LOG` (under Bazel, where that
+/// is unset: `$TEST_UNDECLARED_OUTPUTS_DIR/fdprobe.log`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) mod fdprobe {
+	use std::{
+		cell::{Cell, RefCell},
+		io::Write as _,
+		os::fd::RawFd,
+		sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst},
+	};
+
+	static HOST: AtomicI32 = AtomicI32::new(0);
+	#[used]
+	#[unsafe(link_section = ".init_array")]
+	static INIT: extern "C" fn() = init;
+	extern "C" fn init() {
+		// SAFETY: plain syscall.
+		HOST.store(unsafe { libc::getpid() }, SeqCst);
+	}
+
+	const SLOTS: usize = 256;
+	static WATCH_KEY: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+	static WATCH_TID: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+	static WATCH_FD: [AtomicI32; SLOTS] = [const { AtomicI32::new(-1) }; SLOTS];
+	static WATCHING: AtomicUsize = AtomicUsize::new(0);
+	static EBADF_REPORTS: AtomicUsize = AtomicUsize::new(0);
+
+	/// Closes and dups that failed with `EBADF` so far.
+	pub(in super::super) fn ebadf_reports() -> usize {
+		EBADF_REPORTS.load(SeqCst)
+	}
+
+	thread_local! {
+		pub(in super::super) static BEFORE_READ: RefCell<Option<Box<dyn FnOnce(RawFd)>>> =
+			const { RefCell::new(None) };
+		static IN_REPORT: Cell<bool> = const { Cell::new(false) };
+	}
+
+	/// Run `f` with the reader's number just before the errno read of the
+	/// next measured spawn of this thread.
+	pub(in super::super) fn before_report_read(f: impl FnOnce(RawFd) + 'static) {
+		BEFORE_READ.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+	}
+
+	fn tid() -> i32 {
+		// SAFETY: plain syscall.
+		unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+	}
+
+	fn in_host() -> bool {
+		// SAFETY: plain syscall.
+		unsafe { libc::getpid() == HOST.load(SeqCst) }
+	}
+
+	/// The file `fd` names, by device and inode folded together; 0 where
+	/// `fd` is not open. Both ends of a pipe have the same key.
+	pub(super) fn ino(fd: RawFd) -> u64 {
+		let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+		// SAFETY: fstat writes one stat.
+		if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+			return 0;
+		}
+		// SAFETY: fstat succeeded.
+		let st = unsafe { st.assume_init() };
+		st.st_ino ^ st.st_dev.rotate_left(40)
+	}
+
+	pub(super) fn watch(fd: RawFd) -> Option<usize> {
+		let key = ino(fd);
+		for i in 0..SLOTS {
+			if WATCH_KEY[i].compare_exchange(0, key, SeqCst, SeqCst).is_ok() {
+				WATCH_TID[i].store(tid(), SeqCst);
+				WATCH_FD[i].store(fd, SeqCst);
+				WATCHING.fetch_add(1, SeqCst);
+				return Some(i);
+			}
+		}
+		None
+	}
+
+	pub(super) fn unwatch(slot: Option<usize>) {
+		if let Some(i) = slot {
+			WATCH_TID[i].store(0, SeqCst);
+			WATCH_FD[i].store(-1, SeqCst);
+			WATCH_KEY[i].store(0, SeqCst);
+			WATCHING.fetch_sub(1, SeqCst);
+		}
+	}
+
+	/// Appends `text` to `$FDPROBE_LOG`, or where that is unset to
+	/// `fdprobe.log` in Bazel's undeclared outputs; else nowhere.
+	pub(in super::super) fn log(text: &str) {
+		let Some(path) = std::env::var_os("FDPROBE_LOG").or_else(|| {
+			std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").map(|d| std::path::Path::new(&d).join("fdprobe.log").into())
+		}) else {
+			return;
+		};
+		if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+			let _ = f.write_all(text.as_bytes());
+		}
+	}
+
+	/// An event: written to descriptor 2 directly, past libtest's capture of
+	/// the test that made it, and to `$FDPROBE_LOG`.
+	pub(in super::super) fn event(text: &str) {
+		let bytes = text.as_bytes();
+		let mut at = 0;
+		while at < bytes.len() {
+			// SAFETY: writes from a live buffer.
+			let n = unsafe { libc::write(2, bytes[at..].as_ptr().cast(), bytes.len() - at) };
+			if n <= 0 {
+				break;
+			}
+			at += n as usize;
+		}
+		log(text);
+	}
+
+	fn report(what: &str, fd: RawFd, extra: &str) {
+		if IN_REPORT.try_with(|r| r.replace(true)).unwrap_or(true) {
+			return;
+		}
+		let bt = std::backtrace::Backtrace::force_capture();
+		let comm = std::fs::read_to_string("/proc/thread-self/comm").unwrap_or_default();
+		event(&format!("=== FDPROBE {what} fd {fd} {extra} tid {} thread {}\n{bt}\n=== end\n", tid(), comm.trim()));
+		let _ = IN_REPORT.try_with(|r| r.set(false));
+	}
+
+	/// A close (`any_thread` false) or a dup onto `fd` (true) that hits a
+	/// watched pipe: a dup by anyone, a close of the reader's number by
+	/// anyone, a close of another number of the pipe (the write end) by a
+	/// thread other than the spawn's own.
+	fn check_watched(what: &str, fd: RawFd, any_thread: bool) {
+		if WATCHING.load(SeqCst) == 0 {
+			return;
+		}
+		let key = ino(fd);
+		if key == 0 {
+			return;
+		}
+		let me = tid();
+		for i in 0..SLOTS {
+			if WATCH_KEY[i].load(SeqCst) != key {
+				continue;
+			}
+			let owner = WATCH_TID[i].load(SeqCst);
+			let reader = WATCH_FD[i].load(SeqCst);
+			if any_thread || owner != me || fd == reader {
+				report(what, fd, &format!("hits a measured spawn's pipe (reader fd {reader}) owned by tid {owner}"));
+			}
+		}
+	}
+
+	fn after(what: &str, fd: RawFd, r: libc::c_int) {
+		// SAFETY: this thread's errno location.
+		let errno = unsafe { libc::__errno_location() };
+		// SAFETY: as above.
+		let saved = unsafe { *errno };
+		if r < 0 && saved == libc::EBADF && EBADF_REPORTS.fetch_add(1, SeqCst) < 50 {
+			report(what, fd, "EBADF");
+		}
+		// SAFETY: as above.
+		unsafe { *errno = saved };
+	}
+
+	/// # Safety
+	///
+	/// As `close(2)`: `fd` is not owned by anything that closes it again.
+	#[unsafe(no_mangle)]
+	pub unsafe extern "C" fn close(fd: libc::c_int) -> libc::c_int {
+		let host = in_host();
+		if host {
+			check_watched("close", fd, false);
+		}
+		// SAFETY: the real call.
+		let r = unsafe { libc::syscall(libc::SYS_close, fd) } as libc::c_int;
+		if host {
+			after("close", fd, r);
+		}
+		r
+	}
+
+	#[unsafe(no_mangle)]
+	pub extern "C" fn dup2(old: libc::c_int, new: libc::c_int) -> libc::c_int {
+		let host = in_host();
+		if host && old != new {
+			check_watched("dup2 onto", new, true);
+		}
+		// SAFETY: the real call.
+		let r = unsafe { libc::syscall(libc::SYS_dup2, old, new) } as libc::c_int;
+		if host {
+			after("dup2 from", old, r);
+		}
+		r
+	}
+
+	#[unsafe(no_mangle)]
+	pub extern "C" fn dup3(old: libc::c_int, new: libc::c_int, flags: libc::c_int) -> libc::c_int {
+		let host = in_host();
+		if host {
+			check_watched("dup3 onto", new, true);
+		}
+		// SAFETY: the real call.
+		let r = unsafe { libc::syscall(libc::SYS_dup3, old, new, flags) } as libc::c_int;
+		if host {
+			after("dup3 from", old, r);
+		}
+		r
+	}
+
+	/// `O_NONBLOCK` set on a measured spawn's pipe by anyone (the owner too:
+	/// nothing of the spawn sets it) while it is watched.
+	fn check_nonblock(what: &str, fd: RawFd) {
+		if WATCHING.load(SeqCst) == 0 {
+			return;
+		}
+		let key = ino(fd);
+		if key == 0 {
+			return;
+		}
+		for i in 0..SLOTS {
+			if WATCH_KEY[i].load(SeqCst) == key {
+				let owner = WATCH_TID[i].load(SeqCst);
+				let reader = WATCH_FD[i].load(SeqCst);
+				report(what, fd, &format!("sets O_NONBLOCK on a measured spawn's pipe (reader fd {reader}) owned by tid {owner}"));
+			}
+		}
+	}
+
+	#[unsafe(no_mangle)]
+	pub extern "C" fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_ulong) -> libc::c_int {
+		if cmd == libc::F_SETFL && arg as libc::c_int & libc::O_NONBLOCK != 0 && in_host() {
+			check_nonblock("fcntl F_SETFL", fd);
+		}
+		// SAFETY: the real call; the third argument passes through as given.
+		unsafe { libc::syscall(libc::SYS_fcntl, fd, cmd, arg) as libc::c_int }
+	}
+
+	#[unsafe(no_mangle)]
+	pub extern "C" fn ioctl(fd: libc::c_int, req: libc::c_ulong, arg: libc::c_ulong) -> libc::c_int {
+		if req == libc::FIONBIO as libc::c_ulong && in_host() {
+			// SAFETY: FIONBIO's argument points to an int.
+			if arg != 0 && unsafe { *(arg as *const libc::c_int) } != 0 {
+				check_nonblock("ioctl FIONBIO", fd);
+			}
+		}
+		// SAFETY: the real call; the third argument passes through as given.
+		unsafe { libc::syscall(libc::SYS_ioctl, fd, req, arg) as libc::c_int }
+	}
+
+	/// The name of the calling thread (libtest names a test's thread after
+	/// the test).
+	fn thread_name() -> String {
+		std::thread::current().name().unwrap_or("?").to_owned()
+	}
+
+	pub(super) fn read_failed(err: &std::io::Error, reader: RawFd, at_attach: u64, pid: i32, target: i32) {
+		// SAFETY: flag reads.
+		let (getfd, getfl) =
+			unsafe { (libc::fcntl(reader, libc::F_GETFD), libc::fcntl(reader, libc::F_GETFL)) };
+		let now = ino(reader);
+		let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+		let helper_fd = std::fs::read_link(format!("/proc/{pid}/fd/{target}"));
+		let reader_link = std::fs::read_link(format!("/proc/self/fd/{reader}"));
+		event(&format!(
+			"=== FDPROBE report read failed: {err:?}; reader fd {reader} -> {reader_link:?}: F_GETFD \
+			 {getfd} F_GETFL {getfl:#x} key now {now}, at attach {at_attach}; helper {pid} stat {:?}; \
+			 helper fd {target} -> {helper_fd:?}; tid {} thread {}\n{}\n=== end\n",
+			stat.trim(),
+			tid(),
+			thread_name(),
+			std::backtrace::Backtrace::force_capture()
+		));
+	}
+
+	/// Errno reads seen, and those that returned before the program's exec.
+	pub(in super::super) static READS: AtomicUsize = AtomicUsize::new(0);
+	pub(in super::super) static EARLY: AtomicUsize = AtomicUsize::new(0);
+
+	/// The children of `parent` (a scan of `/proc`: field 4 of each `stat`,
+	/// after the name's last `)`), each with what it runs or why that could
+	/// not be read. Reads only the pids above `parent` first (a child forked
+	/// after it, unless pids wrapped), so the scan delays the test's own
+	/// check as little as it can; all pids where that finds none.
+	fn children(parent: i32) -> Vec<(i32, String)> {
+		let found = children_in(parent, |pid| pid > parent);
+		if found.is_empty() { children_in(parent, |pid| pid <= parent) } else { found }
+	}
+
+	fn children_in(parent: i32, wanted: impl Fn(i32) -> bool) -> Vec<(i32, String)> {
+		let mut found = Vec::new();
+		let Ok(dir) = std::fs::read_dir("/proc") else {
+			return found;
+		};
+		for entry in dir.flatten() {
+			let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+				continue;
+			};
+			if !wanted(pid) {
+				continue;
+			}
+			let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+				continue;
+			};
+			let Some(after) = stat.rfind(')').map(|at| &stat[at + 1..]) else {
+				continue;
+			};
+			if after.split_whitespace().nth(1).and_then(|p| p.parse::<i32>().ok()) == Some(parent) {
+				let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+					.map_or_else(|e| format!("({e})"), |p| p.display().to_string());
+				found.push((pid, exe));
+			}
+		}
+		found
+	}
+
+	/// Bytes waiting in `reader`.
+	fn pending(reader: RawFd) -> libc::c_int {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD writes one int.
+		unsafe { libc::ioctl(reader, libc::FIONREAD, &raw mut n) };
+		n
+	}
+
+	/// Whether the program had exec'd when the errno read returned: the
+	/// helper's child runs it (no child runs the helper's image), or it
+	/// already ended and the helper reported. `EARLY` where a child runs the
+	/// helper's image, or where no child was there and one shows later.
+	fn classify(pid: i32, reader: RawFd) -> String {
+		let kids = children(pid);
+		if let Some((kid, exe)) = kids.iter().find(|(_, exe)| exe.contains("memfd:")) {
+			return format!("EARLY: child {kid} runs {exe}");
+		}
+		if !kids.is_empty() {
+			return format!("ok: children {kids:?}");
+		}
+		if pending(reader) > 0 {
+			return "ok: no child, the helper reported the end".to_owned();
+		}
+		std::thread::sleep(std::time::Duration::from_millis(50));
+		let later = children(pid);
+		if !later.is_empty() {
+			return format!("EARLY: no child at the read, then {later:?}");
+		}
+		if pending(reader) > 0 {
+			return "ok: no child, the helper reported the end within 50 ms".to_owned();
+		}
+		"UNKNOWN: no child and no report 50 ms after the read".to_owned()
+	}
+
+	/// Right after the errno read: logs one line per read (the thread, so
+	/// the test it is); an `EARLY` or `UNKNOWN` verdict is an event, with
+	/// the thread's backtrace.
+	pub(super) fn after_read(read: &std::io::Result<()>, errno: i32, pid: i32, reader: RawFd) {
+		READS.fetch_add(1, SeqCst);
+		let verdict = if read.is_ok() && errno != 0 {
+			"exec failed".to_owned()
+		} else {
+			classify(pid, reader)
+		};
+		let name = thread_name();
+		if verdict.starts_with("EARLY") || verdict.starts_with("UNKNOWN") {
+			if verdict.starts_with("EARLY") {
+				EARLY.fetch_add(1, SeqCst);
+			}
+			event(&format!(
+				"=== FDPROBE {verdict}; read {read:?} errno {errno}; helper {pid}; tid {} thread {name}\n{}\n=== end\n",
+				tid(),
+				std::backtrace::Backtrace::force_capture()
+			));
+		} else {
+			log(&format!("--- read {read:?} errno {errno}; helper {pid}; {verdict}; thread {name}\n"));
+		}
+	}
 }
