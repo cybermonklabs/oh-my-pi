@@ -627,29 +627,31 @@ function linuxTreeRss() {
 }
 
 /**
- * macOS: the members of G whose task information reads, each with its resident memory (libproc), or null where the
- * group cannot be listed.
+ * macOS: the pids libproc lists in G, zombies among them, or null where the listing failed. libproc returns 0 for a
+ * failure (and sets errno), and while the command is not reaped the group is never empty: the command stays in G, as a
+ * zombie once it exits. A group that something else's reap of the command emptied reads as a failed listing, which
+ * costs at most the rest of the grace.
  */
 function darwinGroupMembers() {
 	const pids = new Int32Array(4096);
 	// libproc's proc_listpgrppids returns the number of pids it wrote (proc_listpids' byte count / sizeof(int)).
 	const count = libc.proc_listpgrppids(G, pids, pids.byteLength);
-	if (count < 0) return null;
-	const info = new BigUint64Array(12); // struct proc_taskinfo, 96 bytes
-	const members = [];
-	for (let i = 0; i < Math.min(count, pids.length); i++) {
-		if (pids[i] <= 0) continue;
-		if (libc.proc_pidinfo(pids[i], 4 /* PROC_PIDTASKINFO */, 0, info, info.byteLength) === info.byteLength) {
-			members.push({ pid: pids[i], rss: Number(info[1]) }); // pti_resident_size
-		}
-	}
-	return members;
+	if (count <= 0) return null;
+	return Array.from(pids.subarray(0, Math.min(count, pids.length))).filter(pid => pid > 0);
 }
 
-/** macOS: the sum of the resident memory of the members of G (libproc). */
+/**
+ * macOS: the sum of the resident memory of the members of G (libproc), best effort: a member whose task information
+ * does not read (a zombie, or one the kernel does not show this process) counts as none.
+ */
 function darwinTreeRss() {
+	const info = new BigUint64Array(12); // struct proc_taskinfo, 96 bytes
 	let total = 0;
-	for (const member of darwinGroupMembers() ?? []) total += member.rss;
+	for (const pid of darwinGroupMembers() ?? []) {
+		if (libc.proc_pidinfo(pid, 4 /* PROC_PIDTASKINFO */, 0, info, info.byteLength) === info.byteLength) {
+			total += Number(info[1]); // pti_resident_size
+		}
+	}
 	return total;
 }
 
@@ -872,16 +874,20 @@ function tick() {
 		return;
 	}
 	// polite: the grace ends at its time, or once the command exited and no other process is left to stop: (subreaper)
-	// no other child, (macOS) no other member of G whose task reads; a group that cannot be listed waits out the grace
+	// no other child, (macOS) no other member of G; a group that cannot be listed waits out the grace
 	if (performance.now() >= graceUntil || (exited && !othersLeft())) startHard();
 }
 
-/** Whether a process other than the command may still be running for the polite stop to wait for. */
+/**
+ * Whether a process other than the command may still be running for the polite stop to wait for. On macOS a member
+ * counts whether or not its task information reads: the kernel can refuse that by effective user id to a process that
+ * may still signal the member by its real or saved one. A listed zombie costs at most the rest of the grace.
+ */
 function othersLeft() {
 	if (mode === "subreaper") return otherChildren().length > 0;
 	if (!darwin) return false;
 	const members = darwinGroupMembers();
-	return members === null || members.some(member => member.pid !== G);
+	return members === null || members.some(pid => pid !== G);
 }
 
 function startPolite(graceMs) {

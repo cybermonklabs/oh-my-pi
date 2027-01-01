@@ -2088,41 +2088,106 @@ function scriptFunction(
 }
 
 describe("the supervisor's polite stop", () => {
-	// In group mode on macOS the polite stop lists the command's group for what else still runs there, so a member
-	// that ignores SIGTERM gets the grace after the command has exited. Planted faults: (a) the grace ends once the
-	// command exited, whatever else of its group runs; (b) the command's own pid counts as another member.
-	test("macOS: it waits for a member of the group other than the command, and for a group it cannot list", () => {
-		const othersLeft = scriptFunction(
-			"darwin",
-			"othersLeft",
-			["libc", "G", "mode", "darwin", "otherChildren"],
-			["darwinGroupMembers"],
+	const command = 100;
+	const member = 101;
+
+	/**
+	 * What one tick of the supervisor's polite stop does, before the grace ends (`now` 10 of 1000) unless `now` says
+	 * otherwise, once the command has exited and is not reaped: "hard stop" or "wait". The command's group lists
+	 * `listed`, whose task information reads for `readable` alone; a listing that fails returns 0, as Apple's libproc
+	 * does on macOS 15 (it also sets errno, which the supervisor does not read).
+	 */
+	function politeTick({
+		platform = "darwin",
+		mode = "group",
+		listed = [] as number[],
+		readable = [] as number[],
+		listingFails = false,
+		now = 10,
+	}: {
+		platform?: NodeJS.Platform;
+		mode?: "group" | "subreaper";
+		listed?: number[];
+		readable?: number[];
+		listingFails?: boolean;
+		now?: number;
+	}): string {
+		const tick = scriptFunction(
+			platform,
+			"tick",
+			[
+				"libc",
+				"G",
+				"mode",
+				"darwin",
+				"otherChildren",
+				"performance",
+				"startHard",
+				"commandHasExited",
+				"state",
+				"ticks",
+				"graceUntil",
+				"hooks",
+			],
+			["darwinGroupMembers", "othersLeft"],
 		);
-		const reading = (listed: number[] | null, commandReads = false) =>
-			othersLeft(
-				{
-					proc_listpgrppids(_group: number, buffer: Int32Array): number {
-						if (listed === null) return -1;
-						buffer.set(listed);
-						return listed.length;
-					},
-					// The command, 100, has exited and is not reaped: its task information reads only where asked.
-					proc_pidinfo(pid: number, _flavor: number, _arg: number, _info: BigUint64Array, size: number): number {
-						return pid === 100 && !commandReads ? 0 : size;
-					},
+		let action = "wait";
+		tick(
+			{
+				proc_listpgrppids(group: number, buffer: Int32Array): number {
+					if (group !== command || listingFails) return 0;
+					buffer.set(listed);
+					return listed.length;
 				},
-				100,
-				"group",
-				true,
-				() => [],
-			);
+				proc_pidinfo(pid: number, _flavor: number, _arg: number, _info: BigUint64Array, size: number): number {
+					return readable.includes(pid) ? size : 0;
+				},
+			},
+			command,
+			mode,
+			platform === "darwin",
+			() => listed.filter(pid => pid !== command),
+			{ now: () => now },
+			() => {
+				action = "hard stop";
+			},
+			() => true,
+			"polite",
+			0,
+			1000,
+			{},
+		);
+		return action;
+	}
+
+	// In group mode on macOS the polite stop lists the command's group for what else still runs there, so a member
+	// that ignores SIGTERM gets the grace after the command has exited. Membership decides, not whether a member's
+	// task information reads: the kernel can refuse that by effective user id to a process that may still signal the
+	// member. Planted faults: (a) the grace ends once the command exited, whatever else of its group runs; (b) a member
+	// counts only where its task information reads; (c) a listing that returns 0 reads as an empty group; (d) the
+	// command's own pid counts as another member.
+	test("waits while the command's group has another member or cannot be listed, on macOS, and as before on Linux", () => {
 		expect({
-			orphan: reading([100, 101]),
-			commandOnly: reading([100]),
-			commandOnlyReadable: reading([100], true),
-			empty: reading([]),
-			unlisted: reading(null),
-		}).toEqual({ orphan: true, commandOnly: false, commandOnlyReadable: false, empty: false, unlisted: true });
+			readableMember: politeTick({ listed: [command, member], readable: [member] }),
+			readableMemberAtGraceEnd: politeTick({ listed: [command, member], readable: [member], now: 1000 }),
+			unreadableMember: politeTick({ listed: [command, member] }),
+			commandOnly: politeTick({ listed: [command] }),
+			commandOnlyReadable: politeTick({ listed: [command], readable: [command] }),
+			listingFails: politeTick({ listingFails: true }),
+			linuxGroup: politeTick({ platform: "linux", listed: [command, member], readable: [member] }),
+			linuxSubreaper: politeTick({ platform: "linux", mode: "subreaper", listed: [command, member] }),
+			linuxSubreaperAlone: politeTick({ platform: "linux", mode: "subreaper", listed: [command] }),
+		}).toEqual({
+			readableMember: "wait",
+			readableMemberAtGraceEnd: "hard stop",
+			unreadableMember: "wait",
+			commandOnly: "hard stop",
+			commandOnlyReadable: "hard stop",
+			listingFails: "wait",
+			linuxGroup: "hard stop",
+			linuxSubreaper: "wait",
+			linuxSubreaperAlone: "hard stop",
+		});
 	});
 });
 
