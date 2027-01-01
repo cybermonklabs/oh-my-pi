@@ -143,7 +143,7 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				.pending_traps
 				.iter()
 				.filter(|_| !winch_held)
-				.find(|&sig| (bash && sig != crate::bash::signal::Signal::Chld) || !running(sig));
+				.find(|&sig| !running(sig));
 			if let Some(sig) = pending {
 				// bash reaps every child that ended before it runs the `CHLD`
 				// trap (`waitchld`, then `queue_sigchld_trap`); one that ends
