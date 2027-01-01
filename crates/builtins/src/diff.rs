@@ -1552,7 +1552,7 @@ fn diff_dirs(
 					.and_then(|mut file| read_held(&mut file, held + bytes_a.capacity(), limit))
 					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
-				let beside = held.saturating_add(prefix.capacity());
+				let beside = prefix.capacity();
 				differed |= diff_pair(
 					&child_name_a,
 					&bytes_a,
