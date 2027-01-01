@@ -812,6 +812,19 @@ describe("async speculative compaction", () => {
 		expect(session.compactSpy).toHaveBeenCalledTimes(2);
 	});
 
+	it("neither waits for the store nor trims before each request after a dead end", async () => {
+		let barriers = 0;
+		const shake = shakeFreeingALittle();
+		const session = deadEndSession({ barrier: () => barriers++, shake });
+		await session.first();
+		const [barriersAtDeadEnd, shakesAtDeadEnd] = [barriers, shake.mock.calls.length];
+		expect(shakesAtDeadEnd).toBeGreaterThan(0);
+		for (let turn = 1; turn <= 5; turn++) await session.turnAt(THRESHOLD + 1_000 + turn * 1_000);
+		expect(barriers - barriersAtDeadEnd).toBe(0);
+		expect(shake.mock.calls.length - shakesAtDeadEnd).toBe(0);
+		expect(session.compactSpy).toHaveBeenCalledTimes(1);
+	});
+
 	/** A short conversation ending in a tool call whose result has not arrived. */
 	function appendPendingToolCall(): AssistantMessage {
 		return appendShortConversation({

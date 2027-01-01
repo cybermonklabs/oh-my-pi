@@ -1007,9 +1007,9 @@ export class SessionMaintenance {
 	#autoCompactionAbortController: AbortController | undefined;
 	/**
 	 * {@link #compactionKey} of the last threshold pass that could not get context under the ceiling. While it still
-	 * matches, only the end of a turn, a request the model rejects as too long, or a context grown
-	 * {@link COMPACTION_RETRY_GROWTH} of the ceiling past {@link #failedCompactionTokens} starts another full pass. A
-	 * configured `shake` still runs at every step: it is local, and skips itself while there is too little to remove.
+	 * matches, a mid-run step runs no pass at all, and only the end of a turn, a request the model rejects as too
+	 * long, or a context grown {@link COMPACTION_RETRY_GROWTH} of the ceiling past {@link #failedCompactionTokens}
+	 * starts another full pass.
 	 */
 	#failedCompactionKey: string | undefined;
 	/** Context tokens the failed pass of {@link #failedCompactionKey} left. */
@@ -4227,7 +4227,7 @@ export class SessionMaintenance {
 		if (!shouldCompact(tokens, contextWindow, settings)) return { ...result, automaticContinuationBlocked: false };
 		const ceiling = resolveThresholdTokens(contextWindow, settings);
 		this.#failedCompactionKey = key;
-		// Growth is measured from the pass that first failed, not from the shake-only passes that follow it.
+		// Growth is measured from the pass that first failed, not from the turn-end passes that fail again after it.
 		if (!alreadyShown) this.#failedCompactionTokens = tokens;
 		if (alreadyShown) return result;
 		logger.warn("Automatic compaction failed to get context under the ceiling; continuing", {
@@ -4671,11 +4671,13 @@ export class SessionMaintenance {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
-		const shakeOnly = this.#compactionFailed();
-		if (shakeOnly && !resolveCompactionMethodOrder(compactionSettings.methodOrder).includes("shake")) return;
+		// After a pass that could not get under the ceiling, a pass before every request only repeats it: the same
+		// summary fails again, and a shake frees a few thousand tokens for a rewrite of the whole prompt cache, with
+		// a store wait first. The next one waits for the end of the turn or for the context to grow well past it.
+		if (this.#compactionFailed()) return;
 		// Grace band: keep the tool loop moving while a background speculation
 		// (live or started here) produces the summary. Deferred boundaries never await the journal.
-		if (!shakeOnly && this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
+		if (this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
 			logger.debug("Mid-run threshold deferred to speculative compaction", {
 				contextTokens,
 				contextWindow,
@@ -4707,7 +4709,6 @@ export class SessionMaintenance {
 			triggerContextTokens: contextTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
-			...(shakeOnly && { methodsOverride: ["shake"] }),
 		});
 		if (signal?.aborted) return;
 		this.#replaceActiveMessages(activeMessages);

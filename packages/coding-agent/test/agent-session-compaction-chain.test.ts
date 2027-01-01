@@ -138,18 +138,18 @@ describe("automatic compaction method chain", () => {
 		});
 	}
 
-	it("shakes at every step after a failed pass, and reports the failure once", async () => {
+	it("runs no pass at the steps after a failed pass, tries again at the turn's end, and reports the failure once", async () => {
 		const state = await start(["shake"], [...overTrigger("a", 5), { content: ["again"], usage: { input: 190_000 } }]);
 
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
 		expect(state.mock.calls).toHaveLength(6);
-		expect(state.passesBefore).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(state.passesBefore).toEqual([1, 6]);
 		await state.session.prompt("two");
 		await state.session.waitForIdle();
 		expect(state.mock.calls).toHaveLength(7);
 		// The turn that just ended tried already, so the next prompt goes out without another pass.
-		expect(state.passesBefore).toEqual([1, 2, 3, 4, 5, 6, 7]);
+		expect(state.passesBefore).toEqual([1, 6, 7]);
 		expect(state.notices).toEqual([FAILED]);
 	});
 
@@ -332,7 +332,7 @@ describe("automatic compaction method chain", () => {
 		expect(state.notices).toEqual([FAILED]);
 	});
 
-	it("tries every method in order, then only shake until the turn ends", async () => {
+	it("tries every method in order, then none until the turn ends", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
 		const state = await start(["shake", "smolscan"], overTrigger("a", 6));
 
@@ -345,10 +345,6 @@ describe("automatic compaction method chain", () => {
 			"1 smolscan",
 			"2 shake",
 			"2 smolscan",
-			"3 shake",
-			"4 shake",
-			"5 shake",
-			"6 shake",
 			"7 shake",
 			"7 smolscan",
 		]);
@@ -364,9 +360,9 @@ describe("automatic compaction method chain", () => {
 		cfgCompactionMethodOrder.override(state.session.settings, ["smolscan", "shake"]);
 		await state.session.prompt("two");
 		await state.session.waitForIdle();
-		// The first turn's shakes, then the new order before the next request.
-		expect(state.methods.slice(0, 6)).toEqual(["shake", "shake", "shake", "shake", "shake", "smolscan"]);
-		expect(state.passesBefore[5]).toBe(5);
+		// The first turn's failed pass and the retry at its end, then the new order before the next request.
+		expect(state.methods.slice(0, 3)).toEqual(["shake", "shake", "smolscan"]);
+		expect(state.passesBefore[2]).toBe(5);
 	});
 
 	it("walks the chain a manual pass resolved when the method order gets shorter while its first method runs", async () => {
@@ -521,7 +517,8 @@ describe("automatic compaction method chain", () => {
 
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
-		expect(before).toEqual([1, 2, 3, 4, 5]);
+		// The new model's own pass at step 2 fails; the next one waits for the turn's end.
+		expect(before).toEqual([1, 2, 5]);
 		expect(state.notices).toEqual([FAILED]);
 	});
 
@@ -533,7 +530,7 @@ describe("automatic compaction method chain", () => {
 		await state.session.waitForIdle();
 		expect(state.mock.calls).toHaveLength(8);
 		// None before request 5: the reply it follows was billed under the ceiling.
-		expect(state.passesBefore).toEqual([1, 2, 3, 5, 6, 7, 8]);
+		expect(state.passesBefore).toEqual([1, 5, 8]);
 		expect(state.notices).toEqual([FAILED, FAILED]);
 	});
 
@@ -544,7 +541,7 @@ describe("automatic compaction method chain", () => {
 		await state.session.waitForIdle();
 		expect(state.notices).toEqual([FAILED]);
 		await state.session.runIdleCompaction({ methods: ["shake"] });
-		expect(state.passesBefore).toEqual([1, 2, 3]);
+		expect(state.passesBefore).toEqual([1, 3]);
 	});
 
 	it("reports nothing when a pass lands between the recovery band and the ceiling", async () => {
@@ -591,6 +588,6 @@ describe("automatic compaction method chain", () => {
 
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
-		expect(reasons).toEqual(["threshold", "threshold", "threshold", "overflow"]);
+		expect(reasons).toEqual(["threshold", "overflow"]);
 	});
 });
