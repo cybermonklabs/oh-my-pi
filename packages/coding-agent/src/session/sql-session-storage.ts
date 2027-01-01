@@ -6092,7 +6092,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					);
 				}
 			}
-			if (this.#adapter === "mysql" && !this.#client.reserve) throw new Error(MYSQL_NO_RESERVE);
 			if (this.#adapter === "mysql") {
 				// Read once, while the pool is free, by a store that claims sessions or not: a lost write's wait
 				// (#settleLostWrite) takes it from here, so a connection the pool gives that wait past its deadline
