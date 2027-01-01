@@ -223,6 +223,11 @@ pub struct Expander<'e, 'c> {
 	/// which bash does not expand as an assignment's value
 	/// (`a=([0]=${v:-a:~u})` keeps `~u`).
 	indexed_element: bool,
+	/// The word is one of a simple command's own redirections (its exec
+	/// state's stage is `Redirect`; the scratch holding that state is
+	/// detached while the word expands): a `=(…)` file it makes is tagged
+	/// [`super::proc::TEMPFILE_REDIR`].
+	pub own_redirection: bool,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -316,6 +321,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			assign_operand: false,
 			rhs_word: false,
 			indexed_element: false,
+			own_redirection: false,
 		}
 	}
 

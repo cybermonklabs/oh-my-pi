@@ -62,6 +62,7 @@ const ARITH_TEXT: usize = 0;
 
 const PIPE_STDERR: u8 = 1;
 const TYPESET: u8 = 1;
+const NOCORRECT: u8 = 2;
 const HAS_ELSE: u8 = 1;
 const UNTIL: u8 = 1;
 pub(super) const HAS_WORDS: u8 = 1;
@@ -229,6 +230,11 @@ impl Tree {
 	/// Mark command `cmd` as followed by `|&`.
 	pub fn set_pipe_stderr(&mut self, cmd: Id<CommandS>) {
 		self.nodes[cmd.index() as usize].flags |= PIPE_STDERR;
+	}
+
+	/// Mark simple command `s` as written after zsh `nocorrect`.
+	pub fn set_nocorrect(&mut self, s: Id<shape::Simple>) {
+		self.nodes[s.index() as usize].flags |= NOCORRECT;
 	}
 
 	/// `if` over `cond, body, …` lists collected since `mark`, then the
@@ -515,6 +521,11 @@ impl<'t> Simple<'t> {
 
 	pub fn typeset(self) -> bool {
 		self.0.flag(TYPESET)
+	}
+
+	/// zsh `nocorrect` came before it.
+	pub fn nocorrect(self) -> bool {
+		self.0.flag(NOCORRECT)
 	}
 }
 

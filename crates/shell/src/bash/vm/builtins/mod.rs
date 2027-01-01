@@ -185,6 +185,9 @@ pub struct Wait {
 	/// the terminal and continue it
 	/// ([`PendingWrite::then_foreground`](super::proc::PendingWrite::then_foreground)).
 	pub fg:       Option<(Vpid, Option<crate::bash::ids::JobId>)>,
+	/// How the status is found once the children are waited for (zsh's
+	/// `wait id …`).
+	pub end:      super::proc::WaitEnd,
 }
 
 /// `name` and the subscript of a `name[subscript]` variable reference.
