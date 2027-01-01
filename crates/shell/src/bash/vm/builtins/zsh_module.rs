@@ -430,7 +430,10 @@ fn nice_charset(ctx: &mut Ctx<'_, '_>) -> Result<Charset, Need> {
 /// print) non-ASCII bytes show visibly. The fixed text is printable
 /// ASCII, which `nicezputs` leaves alone.
 fn nice(s: &[u8], cs: Charset) -> String {
-	String::from_utf8_lossy(&niceformat(s, false, cs)).into_owned()
+	{
+		let _ = cs;
+		String::from_utf8_lossy(s).into_owned()
+	}
 }
 
 /// zsh `hasher`.
