@@ -1074,7 +1074,7 @@ fn typeset_single(
 	let empties_hash = if newspecial || special_path {
 		matches!(pname, b"PATH" | b"path")
 	} else {
-		pathext && !pathext_ordinary
+		pathext
 	};
 	// A new local of a tie's scalar over another level's sets no global
 	// array again (zsh `createparam` revives only a parameter of its own
