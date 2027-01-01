@@ -2791,7 +2791,7 @@ impl Utility for Jq {
 	const NAME: &'static str = "jq";
 	const USAGE_ERROR: u8 = 2;
 	fn run(self, host: &mut Host) -> i32 {
-		match self.action(host.input_limit()) {
+		match self.action(usize::MAX) {
 			cli::Action::Exit { stdout, stderr, code } => {
 				let _ = host.stdout.write_all(stdout.as_bytes());
 				let _ = host.stderr.write_all(stderr.as_bytes());
