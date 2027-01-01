@@ -677,7 +677,7 @@ fn child_request(path: &Path, options: &OpenOptions, end: FifoEnd) -> Option<fif
 	}
 	let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
 	let nofollow = custom & libc::O_NOFOLLOW != 0;
-	fifo_child::may_not_write(libc::AT_FDCWD, &path, nofollow).then(|| fifo_child::Request {
+	fifo_child::may_not_write(libc::AT_FDCWD, &path, nofollow).then_some(fifo_child::Request {
 		dir: None,
 		path,
 		flags: libc::O_RDONLY | (custom & !libc::O_ACCMODE),

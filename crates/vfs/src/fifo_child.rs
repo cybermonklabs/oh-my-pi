@@ -722,12 +722,14 @@ fn start(calls: Calls, request: &Request, socket: RawFd) -> Result<OwnedFd, NotS
 	if blocked != 0 {
 		return Err(NotStarted);
 	}
-	// SAFETY: the argument block is initialised and outlives the call; the
-	// kernel writes `pidfd` in this process. The child branch below ends in
-	// `_exit`, so no destructor and no `atexit` handler runs there.
-	let mut child = match calls.clone3 {
-		true => unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) },
-		false => -1,
+	let mut child = if calls.clone3 {
+		// SAFETY: the argument block is initialised and outlives the call;
+		// the kernel writes `pidfd` in this process. The child branch below
+		// ends in `_exit`, so no destructor and no `atexit` handler runs
+		// there.
+		unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) }
+	} else {
+		-1
 	};
 	// A thread can gain a filter after its probe, so `clone3` can answer
 	// `ENOSYS` here; that made no process, and `clone` is asked instead.
