@@ -19,8 +19,11 @@ rust_library(
     ],
 )
 
+# The unit tests include tests/common (`#[path]` in src/lib.rs), as each
+# integration test does.
 rust_test(
     name = "vcs_test",
+    compile_data = ["tests/common/mod.rs"],
     crate = ":vcs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
@@ -42,6 +45,7 @@ rust_test_suite(
     aliases = aliases(),
     edition = "2024",
     proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    shared_srcs = ["tests/common/mod.rs"],
     deps = _INTEGRATION_DEPS,
 )
 
@@ -55,7 +59,10 @@ rust_test_suite(
 rust_test(
     name = "vcs_integration_tests_tests/worktree_interrupt_test",
     timeout = "long",
-    srcs = ["tests/worktree_interrupt.rs"],
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/worktree_interrupt.rs",
+    ],
     aliases = aliases(),
     crate_name = "vcs_integration_tests_tests_worktree_interrupt_test",
     crate_root = "tests/worktree_interrupt.rs",

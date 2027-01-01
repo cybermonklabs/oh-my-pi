@@ -2,6 +2,8 @@
 //! `git worktree add --lock --reason <reason>` locks one, on the clone path and
 //! the ordinary-checkout path alike.
 
+mod common;
+
 use std::{
 	fs,
 	path::{Path, PathBuf},

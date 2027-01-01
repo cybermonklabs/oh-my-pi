@@ -10,6 +10,8 @@
 //! [`CHILD_SOURCE`] set, on the test [`interrupted_add_child`] alone.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::{
 	env, fs,
 	os::unix::process::{CommandExt, ExitStatusExt},
@@ -124,6 +126,7 @@ fn clone_works_on(root: &Path) -> bool {
 fn spawn_add(source: &Path, target: &Path, clone: &str) -> Child {
 	Command::new(env::current_exe().unwrap())
 		.process_group(0)
+		.args(common::KEEP_ENV)
 		.args(["interrupted_add_child", "--exact", "--nocapture", "--test-threads=1"])
 		.env(CHILD_SOURCE, source)
 		.env(CHILD_TARGET, target)
