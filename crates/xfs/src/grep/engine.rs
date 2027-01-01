@@ -227,15 +227,24 @@ fn find_valid_repetition(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Escapes `{` and `}` that open no repetition and no braced escape
-/// (`\p{…}`, `\x{…}`, `\u{…}`, and PCRE2's `\g{…}`, `\k{…}`, `\o{…}`,
-/// `\N{…}`): `${platform}` becomes `$\{platform\}`.
+/// (`\p{…}`, `\x{…}`, `\u{…}`, PCRE2's `\g{…}`, `\k{…}`, `\o{…}`, `\N{…}`,
+/// and Rust `regex`'s `\b{start}`, `\b{end}`, `\b{start-half}`,
+/// `\b{end-half}`), and a `$` right before such a `{` outside a character
+/// class, which as an anchor could never match there:
+/// `${platform}` becomes `\$\{platform\}`.
 fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
+	const WORD_BOUNDARY_FORMS: [&[u8]; 4] = [b"{start}", b"{end}", b"{start-half}", b"{end-half}"];
 	let bytes = pattern.as_bytes();
 	if !bytes.iter().any(|&b| b == b'{' || b == b'}') {
 		return Cow::Borrowed(pattern);
 	}
 	let mut out = String::with_capacity(pattern.len() + 8);
 	let mut modified = false;
+	// Open `[` not yet closed. A nested `[` (Rust sets, POSIX `[:alpha:]`)
+	// counts too, so a `$` is escaped only where it is surely outside.
+	let mut class_depth = 0usize;
+	// Where in `out` the last unescaped `$` outside a class went.
+	let mut dollar_at = None;
 	let mut i = 0;
 	while i < bytes.len() {
 		match bytes[i] {
@@ -250,6 +259,19 @@ fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 					let end = memchr::memchr(b'}', &bytes[i..]).map_or(bytes.len(), |off| i + off + 1);
 					out.push_str(&pattern[i..end]);
 					i = end;
+				} else if ch == 'b'
+					&& let Some(form) = WORD_BOUNDARY_FORMS
+						.into_iter()
+						.find(|form| bytes[i..].starts_with(form))
+				{
+					out.push_str(&pattern[i..i + form.len()]);
+					i += form.len();
+				} else if ch == 'Q' {
+					// PCRE2 takes all up to `\E` as text, backslashes too.
+					let end =
+						memchr::memmem::find(&bytes[i..], br"\E").map_or(bytes.len(), |off| i + off);
+					out.push_str(&pattern[i..end]);
+					i = end;
 				}
 			},
 			b'{' => {
@@ -257,6 +279,10 @@ fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 					out.push_str(&pattern[i..=end]);
 					i = end + 1;
 				} else {
+					if dollar_at.is_some_and(|at| at + 1 == out.len()) {
+						out.pop();
+						out.push_str("\\$");
+					}
 					out.push_str("\\{");
 					i += 1;
 					modified = true;
@@ -269,6 +295,28 @@ fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 			},
 			_ => {
 				let ch = next_char(pattern, i);
+				match ch {
+					'[' if class_depth == 0 => {
+						class_depth = 1;
+						out.push('[');
+						i += 1;
+						// A `]` first in the class, after an optional `^`, is a
+						// member.
+						if bytes.get(i) == Some(&b'^') {
+							out.push('^');
+							i += 1;
+						}
+						if bytes.get(i) == Some(&b']') {
+							out.push(']');
+							i += 1;
+						}
+						continue;
+					},
+					'[' => class_depth += 1,
+					']' if class_depth > 0 => class_depth -= 1,
+					'$' if class_depth == 0 => dollar_at = Some(out.len()),
+					_ => {},
+				}
 				out.push(ch);
 				i += ch.len_utf8();
 			},
@@ -352,10 +400,76 @@ mod tests {
 	}
 
 	#[test]
+	fn rust_word_boundary_forms_stay_regex() {
+		// Rust `regex` takes `\b{start}`, `\b{end}`, `\b{start-half}` and
+		// `\b{end-half}`; with escaped braces `\b{start}foo` found nothing.
+		for (pattern, hits, misses) in [
+			(r"\b{start}foo", &[&b"foo"[..], b"a foo"][..], &[&b"afoo"[..]][..]),
+			(r"foo\b{end}", &[b"foo", b"foo a"], &[b"fooa"]),
+			(r"\b{start-half}foo", &[b"foo", b"-foo"], &[b"afoo"]),
+			(r"foo\b{end-half}", &[b"foo", b"foo-"], &[b"fooa"]),
+		] {
+			assert_eq!(sanitize_braces(pattern), pattern);
+			let (engine, reason) =
+				Engine::compile_with_fallback(pattern, false, false).expect("Rust regex pattern");
+			assert!(matches!(engine, Engine::Rust(_)), "{pattern}");
+			assert_eq!(reason, None, "{pattern}");
+			for hit in hits {
+				assert!(engine.is_match(hit).unwrap(), "{pattern} over {hit:?}");
+			}
+			for miss in misses {
+				assert!(!engine.is_match(miss).unwrap(), "{pattern} over {miss:?}");
+			}
+		}
+		// Any other word in the braces is no boundary form: still escaped.
+		assert_eq!(sanitize_braces(r"\b{name}"), r"\b\{name\}");
+	}
+
+	#[test]
 	fn escapes_non_quantifier_braces() {
-		assert_eq!(sanitize_braces("${platform}"), "$\\{platform\\}");
+		assert_eq!(sanitize_braces("${platform}"), r"\$\{platform\}");
 		assert_eq!(sanitize_braces("a{b}"), "a\\{b\\}");
 		assert_eq!(sanitize_braces("x{2"), "x\\{2");
+	}
+
+	#[test]
+	fn dollar_before_an_escaped_brace_is_text() {
+		// `$` is an anchor, and no `{` can follow one, so `${platform}` found
+		// nothing. A repeat count, an escaped `$` and a `$` in a class stay.
+		for (pattern, sanitized) in [
+			("x ${name} y", r"x \$\{name\} y"),
+			("${2}", "${2}"),
+			(r"\${x}", r"\$\{x\}"),
+			("[$]{x}", r"[$]\{x\}"),
+			("[${]", r"[$\{]"),
+			("[]${]", r"[]$\{]"),
+			("$ {x}", r"$ \{x\}"),
+		] {
+			assert_eq!(sanitize_braces(pattern), sanitized, "{pattern}");
+		}
+		for (pattern, hit, miss) in [
+			("${platform}", &b"x ${platform} y"[..], &b"x platform y"[..]),
+			("x ${name} y", b"x ${name} y", b"x {name} y"),
+		] {
+			let (engine, reason) =
+				Engine::compile_with_fallback(pattern, false, false).expect("regex");
+			assert_eq!(reason, None, "{pattern}");
+			assert!(engine.is_match(hit).unwrap(), "{pattern}");
+			assert!(!engine.is_match(miss).unwrap(), "{pattern}");
+		}
+	}
+
+	#[test]
+	fn quoted_text_stays_as_written() {
+		// PCRE2 takes `\Q…\E` as text, backslashes too: an escaped brace
+		// there searched for a backslash.
+		assert_eq!(sanitize_braces(r"\Q${x}\E"), r"\Q${x}\E");
+		let (engine, reason) =
+			Engine::compile_with_fallback(r"\Q${x}\E", false, false).expect("PCRE2 pattern");
+		assert!(matches!(engine, Engine::Pcre(_)));
+		assert_eq!(reason, None);
+		assert!(engine.is_match(b"a ${x} b").unwrap());
+		assert!(!engine.is_match(br"a \$\{x\} b").unwrap());
 	}
 
 	#[test]
