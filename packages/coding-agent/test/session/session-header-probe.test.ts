@@ -7,13 +7,19 @@ import {
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { loadSessionFile, probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import {
+	loadSessionFile,
+	probeSessionFile,
+	readSessionHeaderId,
+} from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { byteSize, Longest, recordClient } from "../helpers/longest-value";
+import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const STREAMED_BYTES = 8 * 1024 * 1024;
@@ -128,6 +134,49 @@ describe("probeSessionFile", () => {
 			} finally {
 				await client.end();
 			}
+		});
+	}
+});
+
+describe("readSessionHeaderId", () => {
+	// If this regresses, each lookup that checks the header of a file an id row names takes up to 1 MiB of that file
+	// from the database, also where the row is stale and the file is passed over.
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		it.skipIf(!url)(`takes 4 KiB of a stored file, and more only for a header past them, on ${adapter}`, async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			/** The largest value each read returned. */
+			const returned: number[] = [];
+			const storage = await db.open({
+				wrap: client =>
+					recordClient(client, new Longest(), undefined, (_query, rows) => {
+						const values = rows.flat().flatMap(row => Object.values(row as Record<string, unknown>));
+						const largest = Math.max(0, ...values.map(byteSize));
+						if (largest > 0) returned.push(largest);
+					}),
+			});
+			const entry = (data: string) =>
+				`${JSON.stringify({ type: "custom", id: "c1", parentId: null, timestamp: TIMESTAMP, data })}\n`;
+			const long = entry("x".repeat(2 * 1024 * 1024));
+			const files = {
+				ordinary: `${headerLine("ordinary", 300)}${long}`,
+				"past 4 KiB": `${headerLine("past 4 KiB", 5000)}${long}`,
+				"past 64 KiB": `${headerLine("past 64 KiB", 70_000)}${long}`,
+				"short, no header": entry("short"),
+			};
+			const read: Record<string, { id: string | undefined; reads: string[] }> = {};
+			for (const [name, text] of Object.entries(files)) {
+				const file = `/sessions/p/${name}.jsonl`;
+				await storage.writeText(file, text);
+				returned.length = 0;
+				const id = await readSessionHeaderId(file, storage);
+				read[name] = { id, reads: returned.map(bytes => (bytes <= 4096 ? "4 KiB" : "more")) };
+			}
+			expect(read).toEqual({
+				ordinary: { id: "ordinary", reads: ["4 KiB"] },
+				"past 4 KiB": { id: "past 4 KiB", reads: ["4 KiB", "more"] },
+				"past 64 KiB": { id: "past 64 KiB", reads: ["4 KiB", "more"] },
+				"short, no header": { id: undefined, reads: ["4 KiB"] },
+			});
 		});
 	}
 });
