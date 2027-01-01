@@ -29,10 +29,15 @@ export function withToolCall(toolCall?: ToolCallContext): AgentToolContext {
 	return context;
 }
 
+/** The loop's call context of the call a tool runs for; the loop config must use {@link withToolCall}. */
+export function toolCallOf(context: AgentToolContext | undefined): ToolCallContext | undefined {
+	const host: HostToolContext | undefined = context;
+	return host?.toolCall;
+}
+
 /** The `earlierSettled` of the call a tool runs for; the loop config must use {@link withToolCall}. */
 export function earlierSettledOf(context: AgentToolContext | undefined) {
-	const host: HostToolContext | undefined = context;
-	const earlierSettled = host?.toolCall?.earlierSettled;
+	const earlierSettled = toolCallOf(context)?.earlierSettled;
 	if (!earlierSettled) throw new Error("the loop config must hand tools their call context (withToolCall)");
 	return earlierSettled;
 }

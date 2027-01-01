@@ -16,6 +16,7 @@
 - `AgentContinueOptions.onNoTurn` hears that `Agent.continue()` ended without starting a turn: a `queuedOnly` drain found nothing to deliver (a dequeue hook can take the queue back as the drain starts), an `accept` wake found no batch it accepts, or an abort came first.
 - `Agent.setSystemPromptReplacedAt(reader)` gives the time of a deliberate system prompt replacement to every model call, as `AgentContext.systemPromptReplacedAt` and `Context.systemPromptReplacedAt`. Side requests and remote compaction carry it too.
 - `retireRemoteCompaction(preserveData, model)` marks a stored OpenAI compaction as one that `model` reads no more, and `canReplayRemoteCompaction` and `remotePreserveReusable` honour the mark: the context is built on the history behind it, as for a model of another provider.
+- `AgentTool.effect` can also be a function of a call's arguments, as `approval` can: a tool whose calls differ in what they do (a `write` that sends a message to another agent rather than changing a file) says so per call. A function that throws counts as `write`. `ToolCallContext.toolCalls` names each call of the batch with its `effect`.
 
 ### Fixed
 

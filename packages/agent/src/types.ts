@@ -867,7 +867,11 @@ export interface ToolCallContext {
 	batchId: string;
 	index: number;
 	total: number;
-	toolCalls: Array<{ id: string; name: string }>;
+	/**
+	 * Every call of the batch, in order, with what each does ({@link EarlierToolCall.effect}). A host that builds this
+	 * context itself may leave `effect` out.
+	 */
+	toolCalls: Array<{ id: string; name: string; effect?: ToolEffect }>;
 	/** Provider-native metadata for the current call, when present. */
 	providerMetadata?: ToolCallProviderMetadata;
 	/**

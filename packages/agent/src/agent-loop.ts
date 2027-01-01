@@ -3875,7 +3875,6 @@ async function executeToolCalls(
 			c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
 	);
 	const emittedToolResults: ToolResultMessage[] = [];
-	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
 	const batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
 	// `interruptMode: "wait"` only spares side-effecting work from steering:
 	// interruptible waits are always cut short, since a pure wait has nothing
@@ -3969,6 +3968,7 @@ async function executeToolCalls(
 		args: record.args,
 		effect: resolveToolEffect(record.tool, record.args),
 	}));
+	const toolCallInfos = earlierCalls.map(({ id, name, effect }) => ({ id, name, effect }));
 	const settled = records.map(() => Promise.withResolvers<void>());
 	const earlierSettled = (index: number, matches: (call: EarlierToolCall) => boolean): Promise<void> | undefined => {
 		const waits: Promise<void>[] = [];
