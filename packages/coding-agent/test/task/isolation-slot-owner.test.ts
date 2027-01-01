@@ -61,9 +61,12 @@ const readOrNull = (file: string) =>
 		.text()
 		.catch(() => null);
 
-/** A native backend (rcopy) whose start only makes `m`, so a run opens without copying the repository. */
+/**
+ * A native backend whose start only makes `m`, so a run opens without copying the repository. A copy backend, not
+ * rcopy: an rcopy start must leave a registered checkout behind.
+ */
 function mockNativeBackend() {
-	const kind = natives.IsoBackendKind.Rcopy;
+	const kind = natives.IsoBackendKind.LinuxReflink;
 	vi.spyOn(natives, "isoResolve").mockResolvedValue({ kind, candidates: [kind], fellBack: false, reason: undefined });
 	vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
 	return vi.spyOn(natives, "isoStart").mockImplementation(async (_kind, _repo, dir) => {
