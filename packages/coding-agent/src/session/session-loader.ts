@@ -31,7 +31,7 @@ import {
 	type SessionStorageReadTitle,
 	titledBytes,
 } from "./indexed-session-storage";
-import type { JournalRevision } from "./journal-revision";
+import type { JournalRevision, JournalTitle } from "./journal-revision";
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	blobExtensionForAudioMimeType,
@@ -63,8 +63,9 @@ import {
 	retryRacedRead,
 	SessionReadConflictError,
 	type SessionStorage,
+	statReconciled,
 } from "./session-storage";
-import { enotdir } from "./session-storage-errors";
+import { enotdir, SessionIndexUnconfirmedError } from "./session-storage-errors";
 import {
 	readSessionHeaderPrefix,
 	SessionContentHasher,
@@ -237,6 +238,16 @@ export interface SessionLoadResult {
 	 * unset elsewhere.
 	 */
 	sourceRevision?: JournalRevision;
+	/**
+	 * With {@link sourceRevision}: a SHA-256 hasher fed exactly the stored bytes the read parsed (`sourceSize` of them),
+	 * never fed again, which a pin of that revision keeps as the bytes the row holds there.
+	 */
+	sourceStored?: Bun.CryptoHasher;
+	/**
+	 * With {@link sourceRevision}: the title metadata the read found beside the bytes, as the storage keeps it (none
+	 * where the row records none), which a pin of that revision keeps as the row's title there.
+	 */
+	sourceTitle?: JournalTitle;
 	/** The file at the path right before the read ({@link SessionStorageStat.identity}). */
 	sourceIdentity?: string;
 	contentSnapshot?: SessionContentSnapshot;
@@ -911,6 +922,8 @@ export async function loadEntriesFromFileStream(
 		options?.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
 	let titleSlot: SessionTitleUpdate | undefined;
 	let sourceRevision: JournalRevision | undefined;
+	let sourceStored: Bun.CryptoHasher | undefined;
+	let sourceTitle: JournalTitle | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -925,12 +938,15 @@ export async function loadEntriesFromFileStream(
 				chunks: options?.chunks,
 				onStart: start => {
 					sourceRevision = start.journalRevision;
+					if (sourceRevision !== undefined) sourceStored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+					sourceTitle = { title: start.title };
 				},
 				// Exactly the bytes parsed, before title folding, migrations or blob resolution.
 				onStoredChunk: chunk => {
 					storedSeen = true;
 					bytesConsumed += chunk.byteLength;
 					digests?.stored.update(chunk);
+					sourceStored?.update(chunk);
 					fingerprint?.update(chunk);
 				},
 				onChunk: digests
@@ -956,7 +972,7 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
-		...(sourceRevision !== undefined ? { sourceRevision } : {}),
+		...(sourceRevision !== undefined ? { sourceRevision, sourceStored, sourceTitle } : {}),
 		sourceFingerprint,
 		contentSnapshot: fingerprint?.finish().snapshot,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
@@ -989,8 +1005,9 @@ function refreshingViewSize(storage: SessionStorage, filePath: string): number |
 	try {
 		return storage.statSync(filePath).size;
 	} catch (caught) {
-		// The view holds the path as absent: the refreshing read finds the stored file, or its absence, by key.
-		if (isEnoent(caught)) return undefined;
+		// The view holds the path as absent, or holds it unconfirmed (CHAIN9 section 5): the refreshing read finds the
+		// stored file, or its absence, by key.
+		if (isEnoent(caught) || caught instanceof SessionIndexUnconfirmedError) return undefined;
 		throw caught;
 	}
 }
@@ -1099,7 +1116,11 @@ async function loadSessionText(
 ): Promise<SessionLoadResult> {
 	const reader = sessionContentReader(text, title);
 	const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
-	if (sourceRevision !== undefined) loaded.sourceRevision = sourceRevision;
+	if (sourceRevision !== undefined) {
+		loaded.sourceRevision = sourceRevision;
+		loaded.sourceStored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text);
+		loaded.sourceTitle = { title };
+	}
 	if (options?.digest) {
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
 		// A title can project a short stored transcript to a whole 256-byte slot, so the display bytes are not `text`.
@@ -1180,7 +1201,8 @@ export async function loadSessionFile(
 		}
 		// A key-indexed store answers the synchronous stat only for a path it loaded.
 		await storage.load?.({ paths: [filePath] });
-		const { size, identity } = storage.statSync(filePath);
+		// An unconfirmed key is reconciled first: the read strategy needs a size the store holds (CHAIN9 section 5).
+		const { size, identity } = await statReconciled(storage, filePath);
 		const loaded = await loadWithKnownSize(filePath, storage, size, options);
 		loaded.sourceIdentity = identity;
 		return loaded;
@@ -1224,6 +1246,10 @@ export interface SessionFileVisit {
 	sourceSize: number | null;
 	/** See {@link SessionLoadResult.sourceRevision}. */
 	sourceRevision?: JournalRevision;
+	/** See {@link SessionLoadResult.sourceStored}. */
+	sourceStored?: Bun.CryptoHasher;
+	/** See {@link SessionLoadResult.sourceTitle}. */
+	sourceTitle?: JournalTitle;
 	/** See {@link SessionLoadResult.sourceIdentity}. */
 	sourceIdentity?: string;
 	/** Raw post-header prefix fingerprint of the bytes visited, when requested. */
@@ -1266,7 +1292,9 @@ export async function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
-		...(loaded.sourceRevision !== undefined ? { sourceRevision: loaded.sourceRevision } : {}),
+		...(loaded.sourceRevision !== undefined
+			? { sourceRevision: loaded.sourceRevision, sourceStored: loaded.sourceStored, sourceTitle: loaded.sourceTitle }
+			: {}),
 		sourceIdentity: loaded.sourceIdentity,
 		contentSnapshot: loaded.contentSnapshot,
 		invalidHeader: loaded.invalidHeader,
@@ -1299,7 +1327,7 @@ export async function visitSessionFile(
 	} else {
 		try {
 			await storage.load?.({ paths: [filePath] });
-			({ size, identity: sourceIdentity } = storage.statSync(filePath));
+			({ size, identity: sourceIdentity } = await statReconciled(storage, filePath));
 		} catch (caught) {
 			return missingSessionVisit(caught, filePath, storage, options);
 		}
@@ -1310,6 +1338,8 @@ export async function visitSessionFile(
 	let malformedRecords = 0;
 	let sourceSize = 0;
 	let sourceRevision: JournalRevision | undefined;
+	let sourceStored: Bun.CryptoHasher | undefined;
+	let sourceTitle: JournalTitle | undefined;
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
@@ -1341,9 +1371,12 @@ export async function visitSessionFile(
 				},
 				onStart: start => {
 					sourceRevision = start.journalRevision;
+					if (sourceRevision !== undefined) sourceStored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+					sourceTitle = { title: start.title };
 				},
 				onStoredChunk: chunk => {
 					sourceSize += chunk.byteLength;
+					sourceStored?.update(chunk);
 					fingerprint?.update(chunk);
 				},
 			},
@@ -1352,7 +1385,7 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
-			...(sourceRevision !== undefined ? { sourceRevision } : {}),
+			...(sourceRevision !== undefined ? { sourceRevision, sourceStored, sourceTitle } : {}),
 			sourceIdentity,
 			contentSnapshot: fingerprint?.finish().snapshot,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
@@ -1396,7 +1429,7 @@ export async function probeSessionFile(
 	} else {
 		await storage.refresh?.({ paths: [filePath] });
 		try {
-			size = storage.statSync(filePath).size;
+			size = (await statReconciled(storage, filePath)).size;
 			streamed = shouldStreamEntries(storage, filePath, size);
 		} catch {
 			// A missing or unreadable path: the read below applies loadSessionFile's rules.
@@ -1842,6 +1875,13 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
  * are not in the tier; they are drawn again from their archive's text.
  * Cursor records stay local-only, matching their persistence path. Each of
  * `collected`'s blobs counts as one the references in `values` name.
+ * `revision` gives the revision of the transcript `values` came from, which
+ * the tier compares under the session row's lock before it inserts a
+ * reference (CHAIN9 section 9a), and how to read the session again: on a
+ * `stale` answer (the row moved since the load), the session's hashes and
+ * revision are read again and the references written at the new revision,
+ * at most {@link REFERENCE_STALE_RETRIES} more times; past that, the
+ * failure is logged as any reference failure.
  * Answers whether it wrote a blob to the local store.
  */
 async function restoreTierBlobs(
@@ -1850,6 +1890,7 @@ async function restoreTierBlobs(
 	writeBack: boolean,
 	sessionPath?: string,
 	collected?: ReadonlyMap<string, string | undefined>,
+	revision?: BlobReferenceRevision,
 ): Promise<boolean> {
 	const tier = blobStore.tier;
 	if (!tier) return false;
@@ -1903,7 +1944,23 @@ async function restoreTierBlobs(
 	}
 	if (!writeBack || !sessionPath || named.length === 0) return restored;
 	try {
-		await tier.reference(sessionPath, named);
+		let hashes: readonly string[] = named;
+		let at = revision?.at;
+		// A load that gave no revision reads the session again for one, where the storage keeps revisions.
+		if (at === undefined && revision) {
+			const again = await revision.reread();
+			if (!again) return restored;
+			({ hashes, at } = again);
+		}
+		for (let stale = 0; hashes.length > 0;) {
+			if ((await tier.reference(sessionPath, hashes, at)) !== false) break;
+			if (++stale > REFERENCE_STALE_RETRIES || !revision) {
+				throw new Error(`the session changed under each of ${stale} tries`);
+			}
+			const again = await revision.reread();
+			if (!again) break;
+			({ hashes, at } = again);
+		}
 	} catch (error) {
 		logger.warn("Writing a session's blob references to the session database failed", {
 			sessionPath,
@@ -1912,6 +1969,58 @@ async function restoreTierBlobs(
 		});
 	}
 	return restored;
+}
+
+/** How many times a load reads a session again after a `stale` reference answer (CHAIN9 section 9a). */
+const REFERENCE_STALE_RETRIES = 3;
+
+/**
+ * The revision a load read a session at, for its blob references (CHAIN9 section 9a), and how to read the
+ * session's blob hashes and revision again: `undefined` once the session is gone.
+ */
+export interface BlobReferenceRevision {
+	at: JournalRevision | undefined;
+	reread: () => Promise<{ hashes: string[]; at: JournalRevision | undefined } | undefined>;
+}
+
+/**
+ * The blob hashes `filePath`'s stored transcript names and the revision of the row they came from, from one read
+ * ({@link storedTranscriptChunks}); `undefined` when the session is gone.
+ */
+export async function readBlobHashesAt(
+	filePath: string,
+	storage: SessionStorage,
+): Promise<{ hashes: string[]; at: JournalRevision | undefined } | undefined> {
+	return retryRacedRead(async () => {
+		const decoder = new TextDecoder();
+		const lines = new ConcatSink();
+		const found = new Map<string, string | undefined>();
+		let at: JournalRevision | undefined;
+		const visit = (line: Uint8Array): void => {
+			const text = decoder.decode(line);
+			if (!text.includes("sha256")) return;
+			try {
+				addBlobRefNames([JSON.parse(text)], found);
+			} catch {
+				// A line that does not parse names no blob the load reads either.
+			}
+		};
+		try {
+			for await (const chunk of storedTranscriptChunks(filePath, storage)) {
+				if (!(chunk instanceof Uint8Array)) {
+					at = chunk.journalRevision;
+					continue;
+				}
+				for (const line of lines.appendAndFlushLines(chunk)) visit(line);
+			}
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+		const tail = lines.flush();
+		if (tail) visit(tail);
+		return { hashes: [...found.keys()], at };
+	});
 }
 
 /**
@@ -1939,10 +2048,12 @@ export async function resolveBlobRefsInEntries(
 	options?: {
 		collected?: ReadonlyMap<string, string | undefined>;
 		transcript?: readonly FileEntry[];
+		/** See {@link restoreTierBlobs}. */
+		revision?: BlobReferenceRevision;
 	},
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
-	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
+	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected, options?.revision);
 	await resolveBlobRefs(sessionEntries, blobStore);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }

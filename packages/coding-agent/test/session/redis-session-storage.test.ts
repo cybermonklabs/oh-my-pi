@@ -811,28 +811,28 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		{
 			operation: "a full write",
 			hashes: ["meta", "title"],
-			run: (storage, path) => storage.writeText(path, bodyOf("rewritten")),
+			run: (storage, path) => storage.writeText(path, bodyOf("rewritten")).then(() => {}),
 		},
 		{
 			operation: "a full rewrite",
 			hashes: ["meta", "title"],
-			run: (storage, path) => storage.writeLinesAtomic(path, rewriteLines("rewritten")),
+			run: (storage, path) => storage.writeLinesAtomic(path, rewriteLines("rewritten")).then(() => {}),
 		},
 		{
 			operation: "a title update",
 			hashes: ["meta", "title"],
 			run: (storage, path) =>
-				storage.updateSessionTitle(path, { title: "Never stored", source: "user", updatedAt: "t2" }),
+				storage.updateSessionTitle(path, { title: "Never stored", source: "user", updatedAt: "t2" }).then(() => {}),
 		},
 		{
 			operation: "a move to a free path",
 			hashes: ["meta", "title"],
-			run: (storage, path, dst) => storage.rename(path, dst),
+			run: (storage, path, dst) => storage.rename(path, dst).then(() => {}),
 		},
 		{
 			operation: "a removal",
 			hashes: ["meta", "title"],
-			run: (storage, path) => storage.unlink(path),
+			run: (storage, path) => storage.unlink(path).then(() => {}),
 		},
 		{
 			// The body exists, so the append writes no title.
