@@ -703,6 +703,29 @@ async fn a_job_whose_substitution_sources_an_endless_file_is_known_by_its_progra
 	assert_known_by_its_program("f() { local v=$(. /dev/zero 2>/dev/null); exec PROG; }; f").await;
 }
 
+/// `.` of an engine fd on a regular file whose one line runs 160 MiB past
+/// the input limit: the read refuses the line, and the drain of its rest
+/// gives the turn back once, after 16384 reads of 8 KiB.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_drains_a_refused_line_is_known_by_its_program() {
+	use std::io::Write;
+	let dir = tempfile::tempdir().expect("temp dir");
+	let file = dir.path().join("line");
+	let mut w = std::io::BufWriter::new(std::fs::File::create(&file).expect("create the line"));
+	let mib = vec![b'x'; 1 << 20];
+	for _ in 0..416 {
+		w.write_all(&mib).expect("write the line");
+	}
+	w.write_all(b"\n").expect("write the line");
+	w.flush().expect("write the line");
+	drop(w);
+	assert_known_by_its_program(&format!(
+		"f() {{ local v=$(. /dev/fd/3 3<'{}' 2>/dev/null); exec PROG; }}; f",
+		file.display()
+	))
+	.await;
+}
+
 /// Differences from bash, kept on purpose; bash names the program in each.
 /// A function or group job that runs a program before its `exec` (also in
 /// a command substitution, a subshell or a pipeline stage), or reads a
