@@ -1464,7 +1464,7 @@ const LEASE_WAIT_FLOOR_MS = 500;
  * held at a 1 ms bound, the bound a wait queued past its beat's budget
  * gets (PostgreSQL 18.7, measured 2026-12-31).
  */
-const LEASE_WAIT_STATEMENT_SLACK_MS = 50;
+const LEASE_WAIT_STATEMENT_SLACK_MS = 150; // PLANT (ii): A's wait ends 100 ms past its one bound
 /**
  * The lock bound of one of a beat's waits, from `leftMs`, what is left of the
  * beat's budget ({@link leaseWaitBudgetMs}), with `rowsLeft` rows still to be
