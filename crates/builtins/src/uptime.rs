@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint, builder::ValueParser};
 use jiff::{Timestamp, tz::TimeZone};
+use uucore::display::Quotable;
 
 use crate::{
 	host::{Host, Utility, format_usage, matches_parser},
@@ -51,7 +52,17 @@ impl Utility for Uptime {
 			Some(file) => (file.as_os_str(), false),
 			None => (OsStr::new(UTMP_FILE), true),
 		};
-		let utmp = read_utmp(host, name, check_pids);
+		let utmp = match read_utmp(host, name, check_pids) {
+			Ok(utmp) => utmp,
+			// GNU's report of a `read_utmp` failure (`FILE: ERROR`) and its
+			// status, 1 (coreutils 9.5 src/uptime.c:129-133, :139). GNU then
+			// prints a report of no records; this prints none, so a file past
+			// the limit is never reported as a file of no users.
+			Err(error) => {
+				host.error(format!("{}: {error}", name.maybe_quote()), 1);
+				return 1;
+			},
+		};
 		let now = Timestamp::now().as_second();
 		let zone = shell_time_zone(host);
 
@@ -341,9 +352,18 @@ const USER_PROCESS: i16 = 7;
 /// process-global, so one shell's `uptime FILE` would redirect another's
 /// default read; Apple's `getutxent` creates and signs a missing or empty
 /// file; and only [`Host::fs`] reaches the shell's virtual paths.
-fn read_utmp(host: &Host, name: &OsStr, check_pids: bool) -> UtmpSummary {
+///
+/// # Errors
+///
+/// [`crate::held::TooLong`] when the file and the records parsed from it
+/// pass the held-input limit.
+fn read_utmp(
+	host: &Host,
+	name: &OsStr,
+	check_pids: bool,
+) -> Result<UtmpSummary, crate::held::TooLong> {
 	let path = host.resolve(Path::new(name));
-	let records = read_records(host, &path);
+	let records = read_records(host, &path)?;
 	let mut summary = UtmpSummary::default();
 	let is_default = name == OsStr::new(UTMP_FILE);
 
@@ -374,7 +394,7 @@ fn read_utmp(host: &Host, name: &OsStr, check_pids: bool) -> UtmpSummary {
 		summary.boot_time = system_boot_time(host);
 	}
 	summary.boot_time = summary.boot_time.filter(|&boot| boot != 0);
-	summary
+	Ok(summary)
 }
 
 /// Whether `kill(pid, 0)` reports no such process (`READ_UTMP_CHECK_PIDS`).
@@ -405,24 +425,69 @@ mod layout {
 	pub const SIGNATURE_TYPE: i16 = 10;
 }
 
-/// The bytes of `path` when it is a readable regular file. Anything else
-/// holds no records: a directory or unreadable file reads as empty, and a
-/// FIFO or device is not opened at all (GNU would block on a FIFO).
-#[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
-fn regular_file_bytes(host: &Host, path: &Path) -> Vec<u8> {
-	match host.fs().metadata(path) {
-		Ok(metadata) if metadata.is_file() => host.fs().read(path).unwrap_or_default(),
-		_ => Vec::new(),
-	}
+/// The bytes of one login record on disk.
+#[cfg(target_vendor = "apple")]
+const RECORD_BYTES: usize = layout::RECORD;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const RECORD_BYTES: usize = size_of::<libc::utmpx>();
+/// No record is parsed where the format is not modelled.
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
+const RECORD_BYTES: usize = usize::MAX;
+
+/// The records of `path`: none when it is not a readable regular file. A
+/// directory or unreadable file reads as empty, and a FIFO or device is not
+/// opened at all (GNU would block on a FIFO).
+///
+/// # Errors
+///
+/// [`crate::held::TooLong`] when the file, held whole, and the records
+/// parsed from it, held beside it, pass the held-input limit
+/// ([`Host::input_limit`]): on every platform, also where the format is not
+/// modelled.
+fn read_records(host: &Host, path: &Path) -> Result<Vec<Record>, crate::held::TooLong> {
+	let bytes = read_login_file(host.fs(), path, host.input_limit())?;
+	Ok(parse_records(&bytes))
 }
 
-/// Reads the records of `path` as Apple libc's `getutxent` does: a file
-/// whose first record is not the signature holds no entries.
+/// The bytes of the login-records file `path` that [`read_records`] parses
+/// (none when it is not a readable regular file), shrunk to the bytes read:
+/// the room its reads reserved ahead of them (a chunk, up to the limit) is
+/// not held beside the records parsed from them, so what counts against
+/// `limit` is what is held.
+///
+/// # Errors
+///
+/// [`crate::held::TooLong`] when the bytes held and the records parsed from
+/// them, held beside them, pass `limit`.
+fn read_login_file(
+	fs: &omp_vfs::BlockingFs,
+	path: &Path,
+	limit: usize,
+) -> Result<Vec<u8>, crate::held::TooLong> {
+	let mut bytes = match fs.metadata(path) {
+		Ok(metadata) if metadata.is_file() => match crate::held::read_file(fs, path, limit) {
+			Ok(bytes) => bytes,
+			Err(error) if crate::held::is_too_long(&error) => {
+				return Err(crate::held::TooLong { limit });
+			},
+			Err(_) => Vec::new(),
+		},
+		_ => Vec::new(),
+	};
+	bytes.shrink_to_fit();
+	crate::held::check_limit(
+		bytes.capacity() + bytes.len() / RECORD_BYTES * size_of::<Record>(),
+		limit,
+	)?;
+	Ok(bytes)
+}
+
+/// Parses the records as Apple libc's `getutxent` does: a file whose first
+/// record is not the signature holds no entries.
 #[cfg(target_vendor = "apple")]
-fn read_records(host: &Host, path: &Path) -> Vec<Record> {
+fn parse_records(bytes: &[u8]) -> Vec<Record> {
 	use layout::*;
 
-	let bytes = regular_file_bytes(host, path);
 	let i16_at = |record: &[u8; RECORD], at: usize| i16::from_ne_bytes([record[at], record[at + 1]]);
 	let i32_at = |record: &[u8; RECORD], at: usize| {
 		i32::from_ne_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
@@ -451,8 +516,7 @@ fn read_records(host: &Host, path: &Path) -> Vec<Record> {
 /// Reads glibc `struct utmpx` records; like `getutxent`, a trailing partial
 /// record is ignored.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn read_records(host: &Host, path: &Path) -> Vec<Record> {
-	let bytes = regular_file_bytes(host, path);
+fn parse_records(bytes: &[u8]) -> Vec<Record> {
 	let text = |field: &[libc::c_char]| -> Vec<u8> {
 		field.iter().map(|&c| c as u8).take_while(|&byte| byte != 0).collect()
 	};
@@ -477,7 +541,7 @@ fn read_records(host: &Host, path: &Path) -> Vec<Record> {
 
 /// Platforms whose login-record format is not modelled read no entries.
 #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
-fn read_records(_host: &Host, _path: &Path) -> Vec<Record> {
+fn parse_records(_bytes: &[u8]) -> Vec<Record> {
 	Vec::new()
 }
 
@@ -551,7 +615,7 @@ fn system_boot_time(_host: &Host) -> Option<i64> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::host::run_util;
+	use crate::host::{run_util, run_util_limited};
 
 	fn run(args: &[&str]) -> (i32, String, String) {
 		let (code, capture) = run_util::<Uptime>(args, "", std::env::temp_dir());
@@ -735,6 +799,33 @@ mod tests {
 		assert_unknown_report(&out, 0);
 	}
 
+	/// Contract: a login-records file past the held-input limit fails with
+	/// the named error and status 1, with no report line: it is not read as a
+	/// file of no records. The status is GNU uptime's for a `read_utmp`
+	/// failure: GNU coreutils 9.5 src/uptime.c:129-133 `read_utmp_status =
+	/// ... EXIT_FAILURE` / `error (0, errno, "%s", quotef (filename))`, :139
+	/// `exit (MAX (read_utmp_status, print_uptime_status))`.
+	#[test]
+	fn file_past_the_limit_fails_with_the_named_error() {
+		use std::io::Write as _;
+
+		let mut file = tempfile::NamedTempFile::new().unwrap();
+		file.write_all(&[0; 2000]).unwrap();
+		let path = file.path().to_str().unwrap();
+		for args in [&[path][..], &["-s", path], &["-p", path]] {
+			let (code, capture) = run_util_limited::<Uptime>(args, "", std::env::temp_dir(), 1000);
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{args:?}");
+			assert_eq!(
+				capture.err(),
+				format!(
+					"uptime: {}: input exceeds 1000 bytes, the most a read keeps\n",
+					path.maybe_quote()
+				),
+				"{args:?}"
+			);
+		}
+	}
+
 	#[test]
 	fn since_and_pretty_fail_without_boot_time() {
 		for flag in ["-s", "-p"] {
@@ -823,6 +914,24 @@ mod tests {
 		assert_eq!(code, 1);
 		assert_eq!(err, "uptime: couldn't get boot time\n");
 		assert_unknown_report(&out, 1);
+	}
+
+	/// Contract: what uptime holds while it parses the login records, the
+	/// file's bytes and the records parsed from them, stays within the
+	/// limit: the buffer keeps no room its reads reserved past the bytes
+	/// read. Failure mode: the buffer kept the room of its reads (4,096 bytes
+	/// under a 4 KiB limit) while the check counted only its bytes, so a file
+	/// of one record held the whole limit and the record beside it.
+	#[cfg(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu")))]
+	#[test]
+	fn the_bytes_held_and_the_records_parsed_from_them_stay_within_the_limit() {
+		let file = utmp_file(&[(BOOT_TIME, 1, "", 1)]);
+		let (host, _) = Host::for_test("uptime", "", std::env::temp_dir());
+		let bytes = read_login_file(host.fs(), file.path(), 4096).expect("one record fits the limit");
+		let records = parse_records(&bytes);
+		assert_eq!(records.len(), 1);
+		let held = bytes.capacity() + records.capacity() * size_of::<Record>();
+		assert!(held <= 4096, "uptime holds {held} bytes under a 4,096-byte limit");
 	}
 
 	#[cfg(target_vendor = "apple")]

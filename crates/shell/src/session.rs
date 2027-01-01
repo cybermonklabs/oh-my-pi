@@ -701,7 +701,22 @@ impl Session {
 		let bell = Arc::new(Bell::default());
 		let waker = Waker::from(Arc::clone(&bell));
 		let extras = extras.unwrap_or_else(|| runtime.clone());
-		let tools = ToolConfig::from_env(&env, vfs.clone(), extras);
+		// A subshell's background in-engine work ends with it: nothing
+		// (no process for `pkill`, no job for `kill %N`) could reach it.
+		let engine_config = EngineConfig {
+			end_orphan_jobs: true,
+			#[cfg(test)]
+			input_limit: match TEST_INPUT_LIMIT.load(Ordering::Relaxed) {
+				0 => EngineConfig::default().input_limit,
+				limit => limit,
+			},
+			..EngineConfig::default()
+		};
+		// The builtin utilities hold input within the engine's own limit.
+		let tools = ToolConfig {
+			input_limit: engine_config.input_limit,
+			..ToolConfig::from_env(&env, vfs.clone(), extras)
+		};
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions, term_grace);
 		host.units = units.clone();
 		if output_decoding.is_some() {
@@ -711,17 +726,7 @@ impl Session {
 		host.set_vfs(vfs);
 		host.set_tools(tools.clone());
 		let tools = ToolCalls::new(tools, host.spawn_log(), waker.clone());
-		// A subshell's background in-engine work ends with it: nothing
-		// (no process for `pkill`, no job for `kill %N`) could reach it.
-		let engine = Engine::new(EngineConfig {
-			end_orphan_jobs: true,
-			#[cfg(test)]
-			input_limit: match TEST_INPUT_LIMIT.load(Ordering::Relaxed) {
-				0 => EngineConfig::default().input_limit,
-				limit => limit,
-			},
-			..EngineConfig::default()
-		});
+		let engine = Engine::new(engine_config);
 		let (mut shell, store) = match image {
 			None => {
 				let mut store = MemStore::new();
