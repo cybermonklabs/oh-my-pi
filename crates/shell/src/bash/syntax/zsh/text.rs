@@ -375,50 +375,68 @@ impl Text {
 		}
 	}
 
-	/// A word (zsh: its token string, untokenized when the text is done).
+	/// A word (zsh: its token string, untokenized when the text is done),
+	/// added whole as zsh's `taddstr` adds it.
 	fn word(&mut self, w: Word<'_>) {
+		let mut text = Vec::new();
 		for p in w.parts() {
-			let mut text = Vec::new();
 			match p.get() {
 				Part::Zsh(s) => zsh_text(s, &mut text),
 				Part::Compound(elems) => {
+					self.s(&std::mem::take(&mut text));
 					self.c(b'(');
 					self.elems(elems);
 					self.c(b')');
-					continue;
 				},
 				_ => one_part_text(p, &mut text),
 			}
-			if self.job {
-				self.s(&text);
-			} else {
-				self.out.extend_from_slice(&text);
-			}
 		}
+		self.s(&text);
 	}
 
-	/// zsh `taddlist`: words separated by spaces.
+	/// zsh `taddstr` of one string of the word code that this text builds
+	/// from parts: a job text drops all of it when it does not fit.
+	fn whole(&mut self, render: impl FnOnce(&mut Self)) {
+		let mut t = Self::new(Vec::new(), self.indent, self.expand);
+		render(&mut t);
+		self.s(&t.out);
+	}
+
+	/// An arithmetic expression's string, added whole.
+	fn arith(&mut self, src: &[u8]) {
+		let mut text = Vec::new();
+		zsh_text(src, &mut text);
+		self.s(&text);
+	}
+
+	/// zsh `taddlist`: each word and a space, and the last space taken back
+	/// (in a full job text, the byte before it).
 	fn words(&mut self, ws: Seq<'_, Word<'_>>) {
-		for (i, w) in ws.iter().enumerate() {
-			if i > 0 {
-				self.c(b' ');
-			}
+		for w in ws.iter() {
 			self.word(w);
+			self.c(b' ');
+		}
+		if !ws.is_empty() {
+			self.out.pop();
 		}
 	}
 
-	/// Array elements separated by spaces (`[k]=v` as zsh's word holds it).
+	/// Array elements as [`words`](Self::words) adds them (`[k]=v` is one
+	/// word, as zsh's word code holds it).
 	fn elems(&mut self, elems: Seq<'_, ArrayElem<'_>>) {
-		for (i, e) in elems.iter().enumerate() {
-			if i > 0 {
-				self.c(b' ');
-			}
-			if let Some(k) = e.key() {
-				self.c(b'[');
-				self.word(k);
-				self.s(if e.append() { b"]+=" } else { b"]=" });
-			}
-			self.word(e.value());
+		for e in elems.iter() {
+			self.whole(|t| {
+				if let Some(k) = e.key() {
+					t.c(b'[');
+					t.word(k);
+					t.s(if e.append() { b"]+=" } else { b"]=" });
+				}
+				t.word(e.value());
+			});
+			self.c(b' ');
+		}
+		if !elems.is_empty() {
+			self.out.pop();
 		}
 	}
 
@@ -452,24 +470,24 @@ impl Text {
 		}
 	}
 
-	/// The `WC_SUBLIST` flags, `WC_TIMED` and `WC_PIPE` cases.
+	/// The `WC_SUBLIST` flags, `WC_TIMED` and `WC_PIPE` cases. A pipeline
+	/// both timed and negated is `time ! …` (`! time …` is a `!` of the
+	/// timed pipeline): `WC_TIMED` holds the sublist whose flag is the `!`.
 	fn pipeline(&mut self, p: Pipeline<'_>) {
 		let stages = p.stages();
 		let empty = stages.len() == 1 && stages.first().is_some_and(is_empty);
-		if p.bang() {
-			self.s(if empty && p.time().is_none() {
-				b"!"
-			} else {
-				b"! "
-			});
-		}
 		if p.time().is_some() {
 			self.s(b"time");
+			if p.bang() {
+				self.s(b" !");
+			}
 			if empty {
 				return;
 			}
 			self.c(b' ');
 			self.indent += 1;
+		} else if p.bang() {
+			self.s(if empty { b"!" } else { b"! " });
 		}
 		if !empty {
 			for (i, st) in stages.iter().enumerate() {
@@ -503,7 +521,10 @@ impl Text {
 		match cmd.kind() {
 			CommandKind::Simple(s) => self.simple(s),
 			CommandKind::Subshell(l) => self.group(b"(", l, b")"),
-			CommandKind::Brace(l) => self.group(b"{", l, b"}"),
+			CommandKind::Brace(l) => match group_pipeline(cmd, l) {
+				Some(p) => self.pipeline(p),
+				None => self.group(b"{", l, b"}"),
+			},
 			CommandKind::Try(t) => {
 				self.s(b"{");
 				self.indent += 1;
@@ -563,11 +584,11 @@ impl Text {
 			},
 			CommandKind::For(f) => {
 				self.s(b"for ");
-				self.s(f.var());
-				for v in f.extra_vars() {
-					self.c(b' ');
+				for v in std::iter::once(f.var()).chain(f.extra_vars()) {
 					self.s(v);
+					self.c(b' ');
 				}
+				self.out.pop();
 				if let Some(ws) = f.words() {
 					self.s(b" in ");
 					self.words(ws);
@@ -583,11 +604,11 @@ impl Text {
 			},
 			CommandKind::ArithFor(f) => {
 				self.s(b"for ((");
-				zsh_text(f.init().src(), &mut self.out);
+				self.arith(f.init().src());
 				self.s(b"; ");
-				zsh_text(f.cond().src(), &mut self.out);
+				self.arith(f.cond().src());
 				self.s(b"; ");
-				zsh_text(f.step().src(), &mut self.out);
+				self.arith(f.step().src());
 				self.s(b")) do");
 				self.indent += 1;
 				self.nl();
@@ -647,7 +668,7 @@ impl Text {
 			},
 			CommandKind::Arith(a) => {
 				self.s(b"((");
-				zsh_text(a.src(), &mut self.out);
+				self.arith(a.src());
 				self.s(b"))");
 			},
 			CommandKind::Coproc(c) => {
@@ -677,25 +698,29 @@ impl Text {
 	/// The `WC_ASSIGN`/`WC_SIMPLE`/`WC_TYPESET` cases.
 	fn simple(&mut self, s: Simple<'_>) {
 		for a in s.assigns() {
-			self.s(a.name());
-			if let Some(i) = a.index() {
-				self.c(b'[');
-				self.word(i);
-				self.c(b']');
-			}
+			self.whole(|t| {
+				t.s(a.name());
+				if let Some(i) = a.index() {
+					t.c(b'[');
+					t.word(i);
+					t.c(b']');
+				}
+			});
 			if a.append() {
 				self.c(b'+');
 			}
 			self.c(b'=');
 			match a.value() {
-				AssignValue::Scalar(w) => self.word(w),
+				AssignValue::Scalar(w) => {
+					self.word(w);
+					self.c(b' ');
+				},
 				AssignValue::Array(elems) => {
 					self.c(b'(');
 					self.elems(elems);
-					self.c(b')');
+					self.s(b") ");
 				},
 			}
-			self.c(b' ');
 		}
 		let words = s.words();
 		let split = words
@@ -813,22 +838,32 @@ impl Text {
 				self.cond_paren(b, |x| matches!(x, Cond::And(..)));
 			},
 			Cond::Unary { op, arg } => {
-				self.s(op);
-				self.c(b' ');
 				if arg
 					.parts()
 					.one()
 					.is_some_and(|p| matches!(p.get(), Part::Zsh(_)))
 				{
+					// zsh: `-X ` is one string, the operand another.
+					let mut text = op.to_vec();
+					text.push(b' ');
+					self.s(&text);
 					self.word(arg);
 				} else {
-					for (i, p) in arg.parts().iter().enumerate() {
-						if i > 0 {
-							self.c(b' ');
-						}
+					// zsh `COND_MOD`: the name, a space and the operands as
+					// `taddlist` adds them.
+					self.s(op);
+					self.c(b' ');
+					let parts = arg.parts();
+					for p in parts.iter() {
+						let mut text = Vec::new();
 						if let Part::Zsh(s) = p.get() {
-							zsh_text(s, &mut self.out);
+							zsh_text(s, &mut text);
 						}
+						self.s(&text);
+						self.c(b' ');
+					}
+					if !parts.is_empty() {
+						self.out.pop();
 					}
 				}
 			},
@@ -888,7 +923,14 @@ impl Text {
 				self.s(v);
 				self.c(b'}');
 			},
-			Some(RedirFd::Num(n)) if n != u32::from(!read) => push_u32(&mut self.out, n),
+			Some(RedirFd::Num(n)) if n != u32::from(!read) => {
+				// zsh `taddchr('0' + fd1)`.
+				let mut digits = Vec::new();
+				push_u32(&mut digits, n);
+				for d in digits {
+					self.c(d);
+				}
+			},
 			_ => {},
 		}
 		let op: &[u8] = match r.op() {
@@ -914,7 +956,7 @@ impl Text {
 			self.s(b"<<<");
 			let body = d.text();
 			let body = body.strip_suffix(b"\n").unwrap_or(body);
-			let mut q = alloc::vec![b'\''];
+			let mut q = Vec::new();
 			for &c in body {
 				if c == b'\'' {
 					q.extend_from_slice(b"'\\''");
@@ -922,8 +964,9 @@ impl Text {
 					q.push(c);
 				}
 			}
-			q.push(b'\'');
+			self.c(b'\'');
 			self.s(&q);
+			self.c(b'\'');
 			return;
 		}
 		self.s(op);
@@ -954,4 +997,13 @@ fn ungroup(mut e: Cond<'_>) -> Cond<'_> {
 fn is_empty(c: Command<'_>) -> bool {
 	matches!(c.kind(), CommandKind::Simple(s) if s.assigns().is_empty() && s.words().is_empty())
 		&& c.redirs().is_empty()
+}
+
+/// The timed pipeline the parser put in a group of its own (`! time a`, a
+/// stage `time a`): a group no `{ … }` of the source, spanning just that
+/// pipeline. zsh's text of it is the pipeline's.
+fn group_pipeline<'a>(cmd: Command<'a>, l: List<'a>) -> Option<Pipeline<'a>> {
+	let ao = l.items().one()?.and_or();
+	let p = ao.first();
+	(ao.rest().len() == 0 && p.time().is_some() && p.span() == cmd.span()).then_some(p)
 }

@@ -410,6 +410,15 @@ pub fn return_(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 
 /// `logout [n]`: `exit` in a login shell, else an error.
 pub fn logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	// zsh `bin_break`: `exit`, or outside a login shell an error
+	// (`zerrnam`) that abandons the rest of the line.
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		if ctx.zsh_option(crate::bash::zshopt::ZshOpt::Login)? {
+			return zsh_exit(ctx, args);
+		}
+		ctx.err(Diag::Usage { msg: "not login shell".into() });
+		return Ok(Outcome { status: 1, control: Control::DiscardAll });
+	}
 	if ctx.option(OptId::LoginShell)? {
 		return exit(ctx, args);
 	}
@@ -428,7 +437,7 @@ pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Err(BadArg::TooMany) => return too_many(ctx),
 	};
 	// An interactive shell with stopped jobs warns once instead.
-	if crate::bash::vm::jobctl::check_before_exit(ctx.k, ctx.cx, ctx.vp) {
+	if crate::bash::vm::jobctl::check_before_exit(ctx.k, ctx.cx, ctx.vp).is_some() {
 		return done(1);
 	}
 	// zsh `zexit`: an interactive shell saves its history.
@@ -567,9 +576,13 @@ pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Err(outcome) => return Ok(outcome),
 	};
 	// zsh `zexit`: an interactive shell with jobs left warns
-	// (`checkjobs`) and stays; an `exit` right after leaves.
-	if crate::bash::vm::jobctl::check_before_exit(ctx.k, ctx.cx, ctx.vp) {
-		return Ok(Outcome { status: 0, control: Control::None });
+	// (`checkjobs`) and stays; an `exit` right after leaves. The warning is
+	// a `zerr`: the rest of the command line is abandoned up to the
+	// enclosing `eval`, trap or `.` file, whose caller goes on. `exit`
+	// itself returns 0 (`bin_break`).
+	if let Some(msg) = crate::bash::vm::jobctl::check_before_exit(ctx.k, ctx.cx, ctx.vp) {
+		ctx.diag(Diag::Usage { msg: msg.into() });
+		return Ok(Outcome { status: 0, control: Control::DiscardAll });
 	}
 	// An interactive login shell sources its logout files first.
 	if let Some(o) = crate::bash::vm::zle::reader::logout_on_exit(ctx, status)? {
@@ -622,17 +635,36 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let mut list = Vec::new();
 	let mut status = 0;
 	let zsh = ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let mut end = crate::bash::vm::proc::WaitEnd::Last;
+	if zsh {
+		// zsh `bin_fg`: `setcurjob` before the operands are looked up.
+		let jobbing = crate::bash::vm::zsh::jobslots::jobbing(ctx.k, ctx.cx.store, ctx.vp);
+		crate::bash::vm::zsh::jobslots::setcurjob(ctx.vp, jobbing);
+	}
 	for a in args {
 		if zsh && !a.iter().all(u8::is_ascii_digit) {
 			// zsh `bin_fg`: any other word is a job spec; a bad one ends
 			// the arguments with status 127.
-			if let Some(v) = zsh_wait_job(ctx, a)? {
-				list.push(v);
-				continue;
+			match zsh_wait_job(ctx, a, &list)? {
+				Some(ZshWait::Job(v)) => {
+					list.push(v);
+					end = crate::bash::vm::proc::WaitEnd::Lastval2;
+				},
+				// zsh `bin_fg`: `lastval2`, the status of the last job that
+				// ended, which a fork inherits.
+				Some(ZshWait::Slot) => {
+					status = crate::bash::vm::zsh::jobslots::lastval2(ctx.vp);
+					end = crate::bash::vm::proc::WaitEnd::Lastval2;
+				},
+				None => {
+					status = 127;
+					end = crate::bash::vm::proc::WaitEnd::Failed;
+					break;
+				},
 			}
-			status = 127;
-			break;
+			continue;
 		}
+		end = crate::bash::vm::proc::WaitEnd::Last;
 		if a.first().is_some_and(u8::is_ascii_digit) {
 			let Some(pid) = number(a).and_then(|n| u32::try_from(n).ok()) else {
 				// bash returns at once on a malformed pid.
@@ -688,28 +720,61 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if list.is_empty() {
 		return done(status);
 	}
-	let wait = Wait { children: list, all: false, any: false, into, force, fg: None };
+	let wait = Wait { children: list, all: false, any: false, into, force, fg: None, end };
 	Ok(Outcome { status, control: Control::Wait(wait) })
 }
 
-/// zsh `getjob` and `bin_fg`'s in-use check for `wait SPEC`: the job's
-/// vpid, or `None` after zsh's warning (silent under `posixbuiltins`). A
+/// What zsh's `wait SPEC` waits for ([`zsh_wait_job`]).
+enum ZshWait {
+	/// The job whose vproc this is.
+	Job(Vpid),
+	/// A fork's own slot 1, a job of no processes, which `zwaitjob` deleted
+	/// at once ([`crate::bash::vm::zsh::jobslots::own_slot`]).
+	Slot,
+}
+
+/// zsh `getjob` and `bin_fg`'s in-use check for `wait SPEC`: what to wait
+/// for, or `None` after zsh's warning (silent under `posixbuiltins`). A
 /// finished job is gone from zsh's table (it is deleted when reported),
-/// so `%%`, `%+`, `%-` and `%N` naming none are `SPEC: no such job`; a
-/// name or `%?text` matching none is `job not found: …`.
-fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, super::Need> {
+/// but for the job of a running pipeline, which stays until waited for or
+/// listed ([`crate::bash::vm::zsh::jobslots::add_pipeline`]); so `%%`,
+/// `%+`, `%-` and `%N` naming none are `SPEC: no such job`; a name or
+/// `%?text` matching none is `job not found: …`. The current and previous
+/// jobs are shuffled first, as for `fg`
+/// ([`crate::bash::vm::zsh::jobslots::shuffle`]).
+fn zsh_wait_job(
+	ctx: &mut Ctx<'_, '_>,
+	word: &[u8],
+	waited: &[Vpid],
+) -> Result<Option<ZshWait>, super::Need> {
+	use crate::bash::vm::zsh::jobslots;
 	let rest = word.strip_prefix(b"%").unwrap_or(word);
+	let jobbing = jobslots::jobbing(ctx.k, ctx.cx.store, ctx.vp);
+	if word.first() == Some(&b'%')
+		&& let Some(n) = spec_number(ctx.vp, rest)
+		&& jobslots::own_slot(ctx.vp, n, jobbing)
+	{
+		jobslots::shuffle(ctx.vp, n, false, jobbing);
+		jobslots::free_own_slot(ctx.vp, jobbing);
+		return Ok(Some(ZshWait::Slot));
+	}
 	let found = match ctx.vp.jobs.lookup(rest) {
 		crate::bash::vm::proc::JobLookup::Job(n) => ctx
 			.vp
 			.jobs
 			.get(n)
-			.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
+			.filter(|j| j.foreground || !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
 			.filter(|j| !j.in_sibling())
-			.map(|j| j.vpid),
+			// One an operand before waited for: zsh deleted it then.
+			.filter(|j| !waited.contains(&j.vpid))
+			.map(|j| (j.number, j.vpid)),
 		_ => None,
 	};
-	if found.is_none() && !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
+	if let Some((n, v)) = found {
+		jobslots::shuffle(ctx.vp, n, false, jobbing);
+		return Ok(Some(ZshWait::Job(v)));
+	}
+	if !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
 		let numbered = word.first() == Some(&b'%')
 			&& rest
 				.first()
@@ -726,7 +791,21 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 			ctx.usage(format!("job not found: {}", rest.as_bstr()));
 		}
 	}
-	Ok(found)
+	Ok(None)
+}
+
+/// The job number `%rest` names by number (`%N`, `%%`, `%+`, `%`, `%-`;
+/// zsh `getjob`), job or not.
+fn spec_number(vp: &crate::bash::vm::proc::Vproc, rest: &[u8]) -> Option<u32> {
+	match rest.first() {
+		None | Some(b'%' | b'+') => vp.jobs.current,
+		Some(b'-') => vp.jobs.previous,
+		Some(c) if c.is_ascii_digit() => {
+			let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+			rest[..digits].to_str().ok()?.parse().ok()
+		},
+		_ => None,
+	}
 }
 
 /// `wait` refuses `pid`: another shell's child, which that shell collects.
@@ -834,7 +913,11 @@ fn in_chld_trap(vp: &crate::bash::vm::proc::Vproc) -> bool {
 /// 5.3 lists a finished one after the `wait`, measured, in a fork of a
 /// frozen shell or not). Those a fork's source shell runs are left alone. A
 /// foreground job
-/// ([`crate::bash::vm::proc::Job::foreground`]) is none bash waits for. A
+/// ([`crate::bash::vm::proc::Job::foreground`]) is none bash waits for;
+/// zsh's, the job of a running pipeline, it waits for done or not, and the
+/// job then leaves the table
+/// ([`crate::bash::vm::zsh::jobslots::pipeline_waited`]); a fork's own
+/// slot 1 leaves it at once ([`crate::bash::vm::zsh::jobslots::own_slot`]). A
 /// job this shell's `kill` ended with no OS status for obash to reap is
 /// still running for bash, which has not reaped it
 /// ([`crate::bash::store::Job::unreaped`]): it takes its place in the list,
@@ -846,12 +929,16 @@ fn in_chld_trap(vp: &crate::bash::vm::proc::Vproc) -> bool {
 /// `Awaited::AllJobs` waits for its end and does not report it.
 fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	let control = super::jobs::active(ctx)?;
+	let bash = ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash;
+	// zsh waits for its own table's jobs alone (`oldjobtab` is none of
+	// them).
 	let foreign: Vec<u32> = ctx
 		.vp
 		.jobs
 		.iter()
 		.filter(|j| {
-			j.origin == JobOrigin::Parent
+			bash
+				&& j.origin == JobOrigin::Parent
 				&& !j.foreground
 				&& j.state == crate::bash::vm::proc::JobState::Running
 		})
@@ -860,7 +947,15 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	for pid in foreign {
 		ctx.usage(format!("pid {pid} is not a child of this shell"));
 	}
-	let bash = ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash;
+	// zsh: a fork's own slot 1 is a job of no processes, which `zwaitjob`
+	// deletes at once.
+	if !bash {
+		use crate::bash::vm::zsh::jobslots;
+		let jobbing = jobslots::jobbing(ctx.k, ctx.cx.store, ctx.vp);
+		if jobslots::own_slot(ctx.vp, 1, jobbing) {
+			jobslots::free_own_slot(ctx.vp, jobbing);
+		}
+	}
 	let held = |j: &crate::bash::vm::proc::Job| {
 		bash
 			&& j.unreaped
@@ -870,8 +965,14 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	};
 	let mut list = Vec::new();
 	let mut stopped = Vec::new();
-	for job in ctx.vp.jobs.iter().filter(|j| !j.foreground && j.own()) {
+	for job in ctx
+		.vp
+		.jobs
+		.iter()
+		.filter(|j| (!bash || !j.foreground) && j.own())
+	{
 		match job.state {
+			_ if job.foreground => list.push(job.vpid),
 			crate::bash::vm::proc::JobState::Stopped(_) if control => {
 				stopped.push((job.number, job.pid()));
 			},
@@ -891,7 +992,15 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	{
 		list.push(last);
 	}
-	let wait = Wait { children: list, all: true, any: false, into: None, force, fg: None };
+	let wait = Wait {
+		children: list,
+		all: true,
+		any: false,
+		into: None,
+		force,
+		fg: None,
+		end: crate::bash::vm::proc::WaitEnd::Last,
+	};
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
 
@@ -924,8 +1033,15 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 			(ctx.vp.jobs.by_vpid(pid).is_none() && kept).then_some(pid)
 		});
 		if let Some(pid) = kept {
-			let wait =
-				Wait { children: vec![pid], all: false, any: true, into, force: true, fg: None };
+			let wait = Wait {
+				children: vec![pid],
+				all: false,
+				any: true,
+				into,
+				force: true,
+				fg: None,
+				end: crate::bash::vm::proc::WaitEnd::Last,
+			};
 			return Ok(Outcome { status: 0, control: Control::Wait(wait) });
 		}
 		for a in args {
@@ -970,6 +1086,14 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 	if list.is_empty() {
 		return done(127);
 	}
-	let wait = Wait { children: list, all: false, any: true, into, force: true, fg: None };
+	let wait = Wait {
+		children: list,
+		all: false,
+		any: true,
+		into,
+		force: true,
+		fg: None,
+		end: crate::bash::vm::proc::WaitEnd::Last,
+	};
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }

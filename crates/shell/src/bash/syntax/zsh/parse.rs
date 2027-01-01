@@ -1194,9 +1194,10 @@ impl Ctx<'_> {
 		let mut argc = 0usize;
 		let mut sr = 0usize;
 		let mut typeset = false;
+		let mut nocorrect = false;
 		loop {
 			match self.lx.tok {
-				T::Nocorrect => {},
+				T::Nocorrect => nocorrect = true,
 				T::Envstring => {
 					let a = self.envstring_assign();
 					assigns.push(a);
@@ -1390,7 +1391,14 @@ impl Ctx<'_> {
 		}
 		self.ps.incmdpos = true;
 		self.ps.intypeset = false;
-		Some(func.unwrap_or_else(|| Payload::Simple(self.t.simple(&assigns, &words, typeset))))
+		if let Some(func) = func {
+			return Some(func);
+		}
+		let simple = self.t.simple(&assigns, &words, typeset);
+		if nocorrect {
+			self.t.set_nocorrect(simple);
+		}
+		Some(Payload::Simple(simple))
 	}
 
 	/// zsh `par_redir`: `( OUTANG | … | TRINANG ) STRING`; `idstring` is the

@@ -15,12 +15,19 @@ use super::{
 };
 use crate::bash::{
 	ControlHandle, Platform,
+	event::WaitKey,
+	ids::Vpid,
 	signal::{SigTarget, Signal},
-	store::{JobOrigin, JobState},
+	store::{JobOrigin, JobState, ProcState},
 	vm::{
+		expand::Stop,
 		jobctl::{self, JobLine},
 		proc::{LastBg, Vproc},
-		zsh::{nameddir, specials::Special},
+		zsh::{
+			jobslots::{self, At},
+			nameddir,
+			specials::Special,
+		},
 	},
 	zshopt::ZshOpt,
 };
@@ -48,34 +55,35 @@ pub fn findjobnam(vp: &Vproc, s: &[u8]) -> Option<u32> {
 		.map(|j| j.number)
 }
 
-/// zsh `curjob` when it names a job of the table.
-fn curjob(vp: &Vproc) -> Option<u32> {
-	vp.jobs.current.filter(|&n| vp.jobs.get(n).is_some())
-}
-
-/// zsh `prevjob` when it names a job of the table.
-fn prevjob(vp: &Vproc) -> Option<u32> {
-	vp.jobs.previous.filter(|&n| vp.jobs.get(n).is_some())
+/// zsh `curjob` when it names a job of the table, or the fork's own slot 1
+/// ([`jobslots::own_slot`]): a slot in use that is not `STAT_NOPRINT`.
+fn curjob(vp: &Vproc, jobbing: bool) -> Option<u32> {
+	vp.jobs
+		.current
+		.filter(|&n| vp.jobs.get(n).is_some() || jobslots::own_slot(vp, n, jobbing))
 }
 
 /// zsh `getjob`: the job `word` names (`%%`, `%+`, `%`, `%-`, `%N`,
 /// `%?text`, `%name`, `name`), or `None` after zsh's warning under the
 /// builtin's name (silent under `POSIX_BUILTINS` but for a name). Called
-/// by the job builtins and `kill`.
+/// by the job builtins and `kill`. `%+` and `%-` name the current and
+/// previous slots whatever they hold now (a fork keeps its shell's), `%N`
+/// a job or a running pipeline's slot other than the builtin's own
+/// ([`jobslots::names_job`]).
 pub fn getjob(ctx: &mut Ctx<'_, '_>, word: &[u8], posix: bool) -> Option<u32> {
 	let Some(s) = word.strip_prefix(b"%") else {
 		return by_name(ctx, word, posix);
 	};
 	match s.first() {
 		None | Some(b'%' | b'+') => {
-			let found = curjob(ctx.vp);
+			let found = ctx.vp.jobs.current;
 			if found.is_none() && !posix {
 				ctx.usage("no current job");
 			}
 			found
 		},
 		Some(b'-') => {
-			let found = prevjob(ctx.vp);
+			let found = ctx.vp.jobs.previous;
 			if found.is_none() && !posix {
 				ctx.usage("no previous job");
 			}
@@ -84,11 +92,12 @@ pub fn getjob(ctx: &mut Ctx<'_, '_>, word: &[u8], posix: bool) -> Option<u32> {
 		Some(c) if c.is_ascii_digit() => {
 			// `atoi`: the leading digits.
 			let digits = s.iter().take_while(|c| c.is_ascii_digit()).count();
+			let jobbing = jobbing(ctx);
 			let found = s[..digits]
 				.to_str()
 				.ok()
 				.and_then(|d| d.parse::<u32>().ok())
-				.filter(|&n| n > 0 && ctx.vp.jobs.get(n).is_some());
+				.filter(|&n| jobslots::names_job(ctx.vp, n, jobbing));
 			if found.is_none() && !posix {
 				ctx.usage(format!("%{}: no such job", s.as_bstr()));
 			}
@@ -121,30 +130,20 @@ fn by_name(ctx: &mut Ctx<'_, '_>, name: &[u8], posix: bool) -> Option<u32> {
 	found
 }
 
-/// zsh `setcurjob`: the current job falls back to the previous one when
-/// it is gone.
-fn setcurjob(vp: &mut Vproc) {
-	for _ in 0..2 {
-		if vp.jobs.current.is_some() && curjob(vp).is_none() {
-			vp.jobs.current = prevjob(vp);
-			vp.jobs.previous = jobctl::zsh_prevjob(vp);
-		}
-	}
-	if vp.jobs.previous.is_some() && prevjob(vp).is_none() {
-		vp.jobs.previous = jobctl::zsh_prevjob(vp);
-	}
+/// zsh `deletejob`: job `number` leaves the table, the slots of the
+/// running pipelines recorded first ([`jobslots::pin`]).
+fn deletejob(vp: &mut Vproc, number: u32, jobbing: bool) {
+	jobslots::pin(vp, jobbing);
+	vp.jobs.list.retain(|j| j.number != number);
 }
 
-/// zsh `deletejob` with `printjob`'s fix-up of the current and previous
-/// jobs (`curjob = prevjob; prevjob = job`, then `setprevjob`).
-fn delete(vp: &mut Vproc, number: u32) {
-	vp.jobs.list.retain(|j| j.number != number);
-	if vp.jobs.current == Some(number) {
-		vp.jobs.current = vp.jobs.previous;
-		vp.jobs.previous = Some(number);
-	}
-	if vp.jobs.previous == Some(number) {
-		vp.jobs.previous = jobctl::zsh_prevjob(vp);
+/// `printjob`'s deletion of a finished job: [`deletejob`], then under job
+/// control the fix-up of the current and previous jobs
+/// ([`jobslots::gone`]); without it the job's reaping did both.
+fn delete(vp: &mut Vproc, number: u32, jobbing: bool) {
+	deletejob(vp, number, jobbing);
+	if jobbing {
+		jobslots::gone(vp, number, At::Op, jobbing);
 	}
 }
 
@@ -152,17 +151,18 @@ fn delete(vp: &mut Vproc, number: u32) {
 /// finished job is gone from zsh's table as soon as it is reaped (its
 /// `printjob` prints nothing and deletes it); with it, the finished jobs
 /// already reported go, and under `NO_NOTIFY` the changes not reported yet
-/// are printed now.
+/// are printed now. The job of a pipeline the shell runs
+/// ([`jobslots::add_pipeline`]) stays once done, until listed.
 fn scanjobs(ctx: &mut Ctx<'_, '_>, jobbing: bool) -> Result<(), Need> {
 	let done: Vec<u32> = ctx
 		.vp
 		.jobs
 		.iter()
-		.filter(|j| matches!(j.state, JobState::Done(_)) && (!jobbing || j.notified))
+		.filter(|j| matches!(j.state, JobState::Done(_)) && !j.foreground && (!jobbing || j.notified))
 		.map(|j| j.number)
 		.collect();
 	for n in done {
-		delete(ctx.vp, n);
+		delete(ctx.vp, n, jobbing);
 	}
 	if jobbing && ctx.vp.parent.is_none() && !ctx.zsh_option(ZshOpt::Notify)? {
 		jobctl::notices_before_prompt(ctx.k, ctx.cx, ctx.vp);
@@ -183,10 +183,17 @@ fn printdir(ctx: &mut Ctx<'_, '_>, dir: &[u8]) -> Result<BString, Need> {
 
 /// `printjob(jn, lng, 2)` for `jobs`: the job's line on standard output,
 /// with `lng & 4` its directory; a finished job is deleted once shown.
+/// zsh fits the lines of a job's processes to `zterm_columns`
+/// ([`jobctl::zterm_columns`]).
 fn print_listed(ctx: &mut Ctx<'_, '_>, number: u32, lng: u8) -> Result<(), Need> {
 	let platform = ctx.k.engine.config().platform;
-	let how =
-		JobLine { pid: lng & 1 != 0, leader: lng & 2 != 0, conted: false, thisfmt: false };
+	let how = JobLine {
+		pid:      lng & 1 != 0,
+		leader:   lng & 2 != 0,
+		conted:   false,
+		thisfmt:  false,
+		lineleng: jobctl::zterm_columns(ctx.k, ctx.cx, ctx.vp),
+	};
 	let Some(line) = jobctl::format_job(ctx.vp, number, how, platform) else {
 		return Ok(());
 	};
@@ -204,9 +211,52 @@ fn print_listed(ctx: &mut Ctx<'_, '_>, number: u32, lng: u8) -> Result<(), Need>
 		.get(number)
 		.is_some_and(|j| matches!(j.state, JobState::Done(_)));
 	if finished {
-		delete(ctx.vp, number);
+		let jobbing = jobbing(ctx);
+		// The job of a running pipeline ([`jobslots::add_pipeline`]): the
+		// pipeline counts its processes' statuses no more, as after
+		// `disown` (zsh's `deletejob` empties its process list).
+		let procs: Vec<Vpid> = ctx
+			.vp
+			.jobs
+			.get(number)
+			.filter(|j| j.foreground && j.own())
+			.and_then(|j| j.procs.as_deref())
+			.map_or_default(|p| p.list.iter().map(|p| p.vpid).collect());
+		delete(ctx.vp, number, jobbing);
+		if !procs.is_empty() {
+			jobslots::pipeline_disowned(ctx.vp, &procs);
+			for v in procs {
+				ctx.k.proc_collect(ctx.cx.store, v);
+			}
+		}
 	} else if let Some(job) = ctx.vp.jobs.get_mut(number) {
 		job.notified = true;
+	}
+	Ok(())
+}
+
+/// zsh's `jobs -l` and `jobs -p` name each process by the OS pid its fork
+/// gave it at once. Before either prints anything, wait until each process
+/// of the table's jobs has settled on the pid it keeps
+/// ([`crate::bash::vm::proc::Bang`]): the builtin runs again then, as
+/// bash's `jobs -l` does for a job's pid. A pid this vproc decides itself
+/// is not waited for.
+fn settled(ctx: &Ctx<'_, '_>) -> Result<(), Need> {
+	if ctx.k.bangs.is_empty() {
+		return Ok(());
+	}
+	for job in ctx.vp.jobs.iter().filter(|j| !j.in_sibling()) {
+		let procs = job.procs.as_deref().map_or(&[][..], |p| p.list.as_slice());
+		for v in std::iter::once(job.vpid).chain(procs.iter().map(|p| p.vpid)) {
+			if let Some(bang) = ctx
+				.k
+				.bangs
+				.iter()
+				.find(|b| (b.job == v || b.vproc == v) && b.vproc != ctx.vp.vpid)
+			{
+				return Err(Need::Sub(Stop::Wait(WaitKey::Proc(bang.job))));
+			}
+		}
 	}
 	Ok(())
 }
@@ -245,8 +295,15 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 		return done(1);
 	}
 	super::jobs::take_in_exits(ctx)?;
+	if func == JobFunc::Jobs && lng & 3 != 0 {
+		settled(ctx)?;
+	}
 	scanjobs(ctx, jobbing)?;
-	setcurjob(ctx.vp);
+	// zsh lists a table copied from the shell as it was (`oldjobtab`).
+	let old = ctx.vp.jobs.iter().any(|j| j.origin == JobOrigin::Parent);
+	if func != JobFunc::Jobs || jobbing || !old {
+		jobslots::setcurjob(ctx.vp, jobbing);
+	}
 	if func == JobFunc::Jobs {
 		jobctl::jobs_listed(ctx.k);
 	}
@@ -269,7 +326,7 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 			}
 			return done(0);
 		}
-		let Some(cur) = curjob(ctx.vp) else {
+		let Some(cur) = curjob(ctx.vp, jobbing) else {
 			ctx.usage("no current job");
 			return done(1);
 		};
@@ -299,6 +356,24 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 			retval = 127;
 			break;
 		};
+		// A fork's own slot 1, a job of no processes: `jobs` prints
+		// nothing for it, `disown` deletes it (`fg` and `bg` refused
+		// already: a fork has no job control).
+		if jobslots::own_slot(ctx.vp, job, jobbing) {
+			if func == JobFunc::Disown {
+				jobslots::free_own_slot(ctx.vp, jobbing);
+			}
+			continue;
+		}
+		// A slot in use that is no job (a running pipeline's, with no
+		// processes: `STAT_NOPRINT`), or one no longer in use.
+		if ctx.vp.jobs.get(job).is_none() {
+			if !posix {
+				let arg = word.map_or_default(|w| w.to_str_lossy().into_owned());
+				ctx.usage(format!("{arg}: no such job"));
+			}
+			return done(127);
+		}
 		let stopped = ctx
 			.vp
 			.jobs
@@ -329,6 +404,14 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 				j.notified = true;
 				if stopped {
 					j.state = JobState::Running;
+					// zsh `makerunning`: its stopped processes run again.
+					if let Some(procs) = j.procs.as_deref_mut() {
+						for p in &mut procs.list {
+							if matches!(p.state, ProcState::Stopped(_)) {
+								p.state = ProcState::Running;
+							}
+						}
+					}
 					if f == JobFunc::Bg {
 						// `$!` names the job's last process.
 						ctx.vp.last_bg = LastBg::new(vpid);
@@ -337,28 +420,13 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						}
 					}
 				}
-				// Shuffle the current and previous jobs.
-				let jobs = &mut ctx.vp.jobs;
-				if jobs.current == Some(job) {
-					jobs.current = jobs.previous;
-					jobs.previous = if f == JobFunc::Bg { None } else { Some(job) };
-				}
-				if jobs.previous == Some(job) || jobs.previous.is_none() {
-					ctx.vp.jobs.previous = jobctl::zsh_prevjob(ctx.vp);
-				}
-				if ctx.vp.jobs.current.is_none() {
-					ctx.vp.jobs.current = ctx.vp.jobs.previous;
-					ctx.vp.jobs.previous = jobctl::zsh_prevjob(ctx.vp);
-				}
+				jobslots::shuffle(ctx.vp, job, f == JobFunc::Bg, jobbing);
 				// zsh `printjob(…, 3)` prints only under job control.
 				if jobbing {
 					let platform = ctx.k.engine.config().platform;
-					let how = JobLine {
-						pid:     lng & 1 != 0,
-						leader:  false,
-						conted:  stopped,
-						thisfmt: false,
-					};
+					let lineleng = jobctl::zterm_columns(ctx.k, ctx.cx, ctx.vp);
+					let how =
+						JobLine { pid: lng & 1 != 0, conted: stopped, lineleng, ..JobLine::default() };
 					if let Some(line) = jobctl::format_job(ctx.vp, job, how, platform) {
 						jobctl::notice(ctx.k, ctx.vp, &line);
 					}
@@ -380,6 +448,7 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						into:     None,
 						force:    false,
 						fg:       Some((vpid, stopped.then_some(id))),
+						end:      super::super::proc::WaitEnd::Last,
 					};
 					return Ok(Outcome { status: 0, control: Control::Wait(wait) });
 				}
@@ -408,18 +477,44 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 	done(retval)
 }
 
-/// zsh `disown` of job `number`: deleted, and no child of this shell any
+/// zsh `disown` of job `number`: deleted (`deletejob`, which leaves the
+/// current and previous jobs as they are), and no child of this shell any
 /// more (`wait` does not wait for it; [`crate::bash::vm::Kernel::disown`]).
+/// The job of a pipeline the shell runs ([`jobslots::add_pipeline`]) takes
+/// its processes out of the pipeline, which no longer waits for them nor
+/// counts their statuses ([`jobslots::pipeline_disowned`]); those that
+/// ended already are reaped.
 fn disown(ctx: &mut Ctx<'_, '_>, number: u32) {
-	if let Some(vpid) = ctx.vp.jobs.get(number).filter(|j| j.own()).map(|j| j.vpid) {
+	let jobbing = jobbing(ctx);
+	let (foreground, vpids): (bool, Vec<Vpid>) = match ctx.vp.jobs.get(number).filter(|j| j.own()) {
+		Some(j) if j.foreground => (
+			true,
+			j.procs
+				.as_deref()
+				.map_or_default(|p| p.list.iter().map(|p| p.vpid).collect()),
+		),
+		Some(j) => (false, vec![j.vpid]),
+		None => (false, Vec::new()),
+	};
+	// `deletejob`: the slots held are recorded while the job still holds
+	// its own.
+	jobslots::pin(ctx.vp, jobbing);
+	if foreground {
+		jobslots::pipeline_disowned(ctx.vp, &vpids);
+	}
+	for vpid in vpids {
+		if foreground && ctx.k.proc_collect(ctx.cx.store, vpid).is_some() {
+			continue;
+		}
 		ctx.k.disown(ctx.cx.store, vpid);
 	}
-	delete(ctx.vp, number);
+	ctx.vp.jobs.list.retain(|j| j.number != number);
 }
 
 /// The values of zsh/parameter's `jobstates`, `jobtexts` or `jobdirs`
 /// (`sp`) by job number (zsh `scanpmjobstates` and its siblings). Without
-/// job control a finished job is already gone from zsh's table.
+/// job control a finished job is already gone from zsh's table, but for
+/// the job of a pipeline the shell runs ([`jobslots::add_pipeline`]).
 pub fn job_params(
 	vp: &Vproc,
 	sp: Special,
@@ -427,26 +522,20 @@ pub fn job_params(
 	platform: Platform,
 ) -> Vec<(BString, BString)> {
 	// zsh `selectjobtab`: a subshell reports the job table it copied from
-	// the shell (`oldjobtab`) when there was one, else its own jobs; a
-	// subshell never makes its own jobs current (`spawnjob` under `subsh`).
+	// the shell (`oldjobtab`) when there was one, else its own jobs.
 	let old = vp.jobs.iter().any(|j| j.origin == JobOrigin::Parent);
-	// Once the subshell starts a job of its own, zsh's `curjob` no longer
-	// names a job of the copied table.
-	let own_jobs = vp.jobs.subshell && vp.jobs.iter().any(|j| j.own());
 	vp.jobs
 		.iter()
 		.filter(|j| j.own() != old)
-		.filter(|j| jobbing || !matches!(j.state, JobState::Done(_)))
+		.filter(|j| jobbing || j.foreground || !matches!(j.state, JobState::Done(_)))
 		.map(|j| {
-			let own_in_subshell = own_jobs || (vp.jobs.subshell && j.own());
 			let value = match sp {
 				Special::Jobtexts => j.text.clone(),
 				Special::Jobdirs => j.wd.clone(),
 				_ => {
-					// zsh `pmjobstate`.
-					let mark = if own_in_subshell {
-						":"
-					} else if vp.jobs.current == Some(j.number) {
+					// zsh `pmjobstate`: the job's state and mark, then each
+					// process's pid and state.
+					let mark = if vp.jobs.current == Some(j.number) {
 						":+"
 					} else if vp.jobs.previous == Some(j.number) {
 						":-"
@@ -467,7 +556,25 @@ pub fn job_params(
 							})
 						},
 					};
-					BString::from(format!("{whole}{mark}:{}={one}", j.pid()))
+					let each: Vec<String> = match j.procs.as_deref().filter(|p| !p.list.is_empty()) {
+						Some(procs) => procs
+							.list
+							.iter()
+							.map(|p| {
+								let state = match p.state {
+									ProcState::Running => String::from("running"),
+									ProcState::Exited(0) => String::from("done"),
+									ProcState::Exited(status) => format!("exit {}", status << 8),
+									ProcState::Killed(sig) | ProcState::Stopped(sig) => {
+										String::from(jobctl::sigmsg(sig, platform))
+									},
+								};
+								format!("{}={state}", p.pid())
+							})
+							.collect(),
+						None => vec![format!("{}={one}", j.pid())],
+					};
+					BString::from(format!("{whole}{mark}:{}", each.join(":")))
 				},
 			};
 			(BString::from(j.number.to_string()), value)

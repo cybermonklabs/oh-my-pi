@@ -46,7 +46,7 @@ use crate::bash::{
 		exec::features,
 		expand::{Expander, Stop, X},
 		probe,
-		proc::{Atom, Probe},
+		proc::{Atom, Probe, TEMPFILE_REDIR},
 		state,
 	},
 	zshopt::ZshOpt,
@@ -1106,7 +1106,17 @@ fn getoutputfile(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
 			msg: format!("process substitution failed: {why}").into(),
 		}));
 	}
-	let depth = u32::try_from(ex.vp.frames.len()).unwrap_or(u32::MAX);
+	let mut depth = u32::try_from(ex.vp.frames.len()).unwrap_or(u32::MAX) & !TEMPFILE_REDIR;
+	let own_redirection = ex
+		.vp
+		.frames
+		.last()
+		.and_then(|f| f.scratch.as_ref())
+		.and_then(|s| s.exec.as_ref())
+		.is_some_and(|e| e.stage == crate::bash::vm::proc::Stage::Redirect);
+	if own_redirection {
+		depth |= TEMPFILE_REDIR;
+	}
 	let keep = |ex: &mut Expander<'_, '_>, p: &BString| {
 		let files = &mut ex.vp.zsh.get_or_insert_with(Box::default).tempfiles;
 		if !files.iter().any(|(_, q)| q == p) {
