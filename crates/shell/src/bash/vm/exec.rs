@@ -9525,9 +9525,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		// (exec.c), so the exit that follows runs none. A script file or
 		// standard input ends in `loop`, and `zexit` clears the error
 		// before it runs the trap.
-		if super::nested::in_subshell(cx.store, vp) || runs_c(cx, vp) {
-			spend_exit_trap(vp);
-		}
+		// MUTANT: the error keeps the EXIT trap of a -c string or a subshell.
 		exit_shell(k, vp, cx, status, Jump::Other);
 	}
 }
