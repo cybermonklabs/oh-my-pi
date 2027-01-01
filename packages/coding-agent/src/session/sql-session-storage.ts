@@ -21,7 +21,6 @@ import {
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
-import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
@@ -878,57 +877,131 @@ interface LeaseQueries {
 	/**
 	 * Refresh `@holder`'s leases of the `count` sessions `@sid0` … this store
 	 * still holds a live claim on, and no other row of its: a row whose
-	 * release gave up is left to expire. The store reads the rows back with
-	 * `heldBy`. PostgreSQL's returns the `session_id` of each row it
-	 * refreshed; with `skipLocked` it locks only the rows no other transaction
-	 * locks (`FOR NO KEY UPDATE SKIP LOCKED`), so it never waits for a write's
-	 * held fence, and a row that `heldBy` finds and it did not refresh was
-	 * locked. `heartbeatText` is PostgreSQL's `heartbeat` and `heldBy` with the
-	 * holder and the session ids written in as {@link fenceText} writes them,
-	 * for a heartbeat's one simple query; `undefined` when one is not of its
-	 * form.
+	 * release gave up is left to expire. Returns their `session_id` (MySQL
+	 * reads them back with `heldBy`). It waits for a row another transaction
+	 * holds: MySQL's beat sends it, and so does the confirmation of a lapsed
+	 * claim, which must not read a row it could not lock as a lost one.
 	 */
-	heartbeat(count: number, skipLocked?: boolean): Statement;
-	heartbeatText: ((holder: string, sids: readonly string[], skipLocked: boolean) => string[] | undefined) | undefined;
+	heartbeat(count: number): Statement;
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
 	 * PostgreSQL's session lock beside the lease row, keyed by the lease
 	 * table and `@sid` (two tables are two claim domains, so the same session
 	 * id in each takes a different lock). A claim, and the confirmation of a
-	 * lapsed one, try it exclusively without queuing. A fence takes it shared
-	 * only for a session it does not hold: a missing row cannot be locked, so
-	 * without the advisory lock an insert would not wait. The key is a 32-bit
-	 * hash: a collision only delays claims.
+	 * lapsed one, try it exclusively without queuing. Every fence takes it
+	 * until the write ends: for a session the store does not hold, a missing
+	 * row cannot be locked, so without the advisory lock an insert would not
+	 * wait; for one it holds, a takeover waits for the write (see
+	 * {@link held}). The key is a 32-bit hash: a collision only delays claims
+	 * and serializes writes without a claim.
 	 */
 	claimLock: Statement | undefined;
+	/** The held fence's lock: the session's lock, shared (see {@link held}). */
 	fenceLock: Statement | undefined;
 	/**
-	 * PostgreSQL's held fence reads `@holder`'s row of `@sid` under `FOR SHARE`
-	 * until the write ends. A takeover waits for the row lock, and the held
-	 * fence takes no advisory lock. MySQL's fence is `nowait`'s `held`.
+	 * The lock of the fence of a write without a claim ({@link foreign}): the
+	 * session's lock, exclusive, which it waits for within the fence's bound.
+	 * Such a write passes its fence when the holder's row is stale to this
+	 * store, and a beat of the holder can renew that row before the write
+	 * commits, so the holder's next write skips its confirmation. Taken
+	 * shared, it let that next write of the holder commit, and then replaced
+	 * what that write committed. Exclusive, the held fence waits for it, and
+	 * reads the row once it has committed; and it waits for a held write in
+	 * flight, then reads the row that write left.
+	 */
+	foreignLock: Statement | undefined;
+	/**
+	 * PostgreSQL's held fence reads `@holder`'s row of `@sid` `FOR KEY SHARE`
+	 * until the write ends, after {@link fenceLock} and in a statement of its
+	 * own. A takeover needs the session's exclusive lock, so it waits for the
+	 * write and then sees what it committed. The heartbeat's update, which
+	 * takes the row `FOR NO KEY UPDATE`, does not wait for it, so the beat
+	 * renews a row while this store writes under it; a release or a sweep,
+	 * which delete the row, wait for the write. `FOR KEY SHARE` does not
+	 * recheck a row a takeover's update changed, since that update changes no
+	 * key, so the read cannot share a statement with the lock: it would read
+	 * the row from before the lock.
+	 *
+	 * A stated limit: PostgreSQL queues a shared lock request behind an
+	 * exclusive one that waits. A claimant of an older release waits for the
+	 * exclusive lock (this release only tries it), and so does a write
+	 * without a claim ({@link foreignLock}), so while one waits behind
+	 * a write in flight, every later write of the session waits behind it
+	 * too, and one that waits past {@link LEASE_FENCE_LOCK_BOUND_MS} is
+	 * refused with `SessionLeaseFenceTimeoutError`. The claim is kept, and
+	 * `SessionManager` sends the refused entry again (see its `#awaitsLock`).
+	 * MySQL's fence is `nowait`'s `held`.
 	 */
 	held: Statement;
 	/**
 	 * PostgreSQL's fence for a write to a path this store holds no claim on:
 	 * another holder's fresh lease row of `@sid`, read after the session's
-	 * shared advisory lock (`fenceLock`). MySQL's is `nowait`'s `foreign`.
+	 * exclusive advisory lock ({@link foreignLock}). MySQL's is `nowait`'s `foreign`.
 	 */
 	foreign: Statement;
 	/**
-	 * PostgreSQL: a write's fence statements as an append sends them, in the
-	 * simple query that opens its transaction, which carries no bound value:
-	 * {@link held} for a claimed session, else {@link fenceLock} followed by
-	 * {@link foreign}, with the session id and holder written as string literals.
-	 * Only the store's own identifiers go in, each checked
-	 * first against its form: `sid` a canonical session id
-	 * (`CANONICAL_SESSION_ID_RE`) and `holder` a holder token
-	 * ({@link HOLDER_RE}), neither of which can hold a quote; `undefined`
-	 * when one fails, and the write binds them instead, in statements of their
-	 * own. The rows of the last statement decide the fence, as those of
-	 * `held` and `foreign` do.
+	 * PostgreSQL: a write's fence statements as one simple query, which
+	 * carries no bound value: {@link fenceLock} followed by {@link held} for a
+	 * claimed session, or {@link foreignLock} followed by {@link foreign} for another, with the session id
+	 * and the holder written in. An append sends them in the simple query
+	 * that opens its transaction, and every other write in the one round trip
+	 * its fence takes. `holder` is checked first
+	 * against its form, a holder token ({@link HOLDER_RE}), and `sid` goes in
+	 * as {@link pgLeaseIdLiteral} writes it; `undefined` when either fails (an
+	 * id with a NUL, which no lease row can hold), and the write binds them
+	 * instead, in statements of their own. The rows of the last statement
+	 * decide the fence, as those of `held` and `foreign` do.
 	 */
 	fenceText: ((claimed: boolean, sid: string, holder: string) => string[] | undefined) | undefined;
+	/**
+	 * PostgreSQL: the heartbeat's first pass as statements of one simple
+	 * query, which carry no bound value: an update of {@link heartbeat}'s
+	 * rows taken `FOR NO KEY UPDATE SKIP LOCKED` (as the sweep takes its own
+	 * `FOR UPDATE SKIP LOCKED`: a row another transaction holds against an
+	 * update is left for the beat's waits instead of waited for, so one such
+	 * row cannot keep the beat from refreshing every other lease of this
+	 * store, and a row a write's fence holds `FOR KEY SHARE` is renewed) and
+	 * {@link heldBy}, since a skipped row is not a lost lease, with the holder
+	 * and every session id written in. The store sends them after its lock
+	 * bound, with its opening and its `COMMIT`, in one round trip (see
+	 * `SqlSessionStorageBackend.#beat`), so the transaction has no moment
+	 * between two statements in which the client could stall and the server
+	 * could end it for idleness.
+	 * The holder is checked first against its form, a holder token
+	 * ({@link HOLDER_RE}); every session id goes in as {@link pgLeaseIdLiteral}
+	 * writes it, which reads the same under every `client_encoding`,
+	 * `standard_conforming_strings` and `backslash_quote`. `undefined` only
+	 * when a value fails its form (an id with a NUL, which no lease row can
+	 * hold).
+	 */
+	heartbeatText: ((holder: string, sessionIds: readonly string[]) => string[] | undefined) | undefined;
+	/**
+	 * PostgreSQL: the beat's renewal of one row the first pass left
+	 * behind, every row of the holder among the ids that is at least
+	 * {@link leaseSkipGraceMs} old, as one simple query like
+	 * {@link heartbeatText}'s, with `lock_timeout` set to `boundMs`, which
+	 * the beat takes from what is left of its budget, at least 1 ms, and
+	 * `statement_timeout` to that and {@link LEASE_WAIT_STATEMENT_SLACK_MS},
+	 * or to the login's own when that is lower ({@link pgStatementBound}).
+	 * `lock_timeout` alone bounds each lock wait apart, and the update waits
+	 * for two: the table's lock, which DDL or a `LOCK TABLE` holds, and then
+	 * the row's, so it could wait twice its bound; `statement_timeout`, set in
+	 * the same simple query before the update, bounds the whole update
+	 * (PostgreSQL 13 and later time each statement of a simple query apart).
+	 * Nothing but `COMMIT` follows the update, and `COMMIT` does its work after
+	 * the statement timer is off (a deferred trigger's 200 ms under a 50 ms
+	 * timeout committed, PostgreSQL 18.7). The beat applies the first
+	 * pass's results before it sends any of these, and sends one row to
+	 * a transaction, so a wait that times out costs neither the renewals
+	 * already committed nor the losses already found. It is not isolated from
+	 * the rows behind it: at the deployed pool width one wait runs at a time,
+	 * so a wait that spends its bound delays them within this beat, and the
+	 * beat's budget bounds that.
+	 */
+	heartbeatWaitingText:
+		| ((holder: string, sessionIds: readonly string[], boundMs: number) => string[] | undefined)
+		| undefined;
 	/**
 	 * MySQL's and MariaDB's lease locks, by the form the store found at
 	 * start-up: the claim's `lock` of the row, the fences' `held` and
@@ -1322,8 +1395,9 @@ const DEFAULT_LEASE_TABLE = "omp_session_leases";
 const LEASE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,55}$/;
 /**
  * How long the database may take to delete a released lease row: PostgreSQL's
- * `statement_timeout` for that delete, and on MySQL and MariaDB how long the
- * release retries its `NOWAIT` lock of the row before it deletes it. A delete that
+ * `statement_timeout` for that delete (the login's own when that is lower, see
+ * {@link pgStatementBound}), and on MySQL and MariaDB how long the release
+ * retries its `NOWAIT` lock of the row before it deletes it. A delete that
  * takes longer is rolled back, and the row expires on its own.
  */
 const LEASE_RELEASE_BOUND_MS = 2000;
@@ -1369,13 +1443,159 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
- * The PostgreSQL heartbeat's local lock wait bound: a heartbeat gives up
- * promptly behind a conflicting claim, release or sweep. A heartbeat whose
- * holder or session ids cannot be written into its one simple query sends
- * its statements one by one, and takes the bound for idleness too, so it
- * cannot keep a row locked if it stalls before COMMIT.
+ * The lock bound of the PostgreSQL heartbeat's first pass. Its rows are
+ * taken `FOR NO KEY UPDATE SKIP LOCKED`, so it never waits for a row lock;
+ * this bounds the relation locks a statement still takes, which a
+ * concurrent `ALTER TABLE` of the lease table can hold.
+ *
+ * It bounds no wait for a row. A wait for a row the first pass left behind
+ * is bounded by {@link leaseWaitBoundMs}, from the beat's budget.
+ * This value used to cap each such wait too, when the commonest holder of
+ * such a row was the store's own content write, whose fence held it
+ * `FOR SHARE` until its `COMMIT`: a process whose one thread is starved
+ * sends that `COMMIT` late, so the wait gave up after 500 ms while the beat
+ * still had seconds of its budget, and the lease most of its expiry, left.
+ * The fence now holds the row `FOR KEY SHARE`, which the beat does not
+ * wait for (see {@link LeaseQueries.held}).
+ *
+ * It is no longer an idle-in-transaction bound either. Formerly the
+ * heartbeat also set `idle_in_transaction_session_timeout` to this value and
+ * then needed two more client round trips, its UPDATE and its `COMMIT`, so
+ * any half second in which the process did not reach the socket let the
+ * server end the transaction (SQLSTATE 25P03). Measured on a deployed store
+ * on 2026-12-25, a store transaction's idle span between two statements had a
+ * median of 0.246 s, a 90th percentile of 1.336 s and a maximum of 9.707 s,
+ * every one of them waiting on the client. The heartbeat now sends its whole
+ * transaction in one round trip, so it has no such moment and needs no such
+ * bound.
  */
-const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
+const LEASE_HEARTBEAT_RELATION_LOCK_BOUND_MS = 500;
+/**
+ * How old a lease row may be for a beat to leave it to the next one when
+ * another transaction holds it, rather than wait for its lock now. The next
+ * beat is one heartbeat interval away, so a row this beat defers must still be
+ * inside its expiry then: the grace can be no larger than
+ * `expiryMs - heartbeatMs`, the age past which one more interval would carry
+ * the row past takeover. Within that ceiling it is half an interval, so a row
+ * refreshed in the last half interval is left and an older one is waited for.
+ *
+ * Without the ceiling a holder could defer a row that would expire before its
+ * next beat: a 900 ms interval against a 1,000 ms expiry, where half the
+ * interval (450 ms) exceeded the 100 ms margin, let a contender take a
+ * 348 ms-old claim at 1.017 s, one beat too late. Without the grace at all a
+ * holder could skip its way past its expiry entirely: four locks of 197-250 ms
+ * across four beats left `heartbeat_at` unchanged and a contender took the
+ * lease at 40.085 s. The floor of 1 keeps the threshold positive when the two
+ * timings are close.
+ */
+function leaseSkipGraceMs(expiryMs: number, heartbeatMs: number): number {
+	return Math.max(1, Math.min(Math.floor(heartbeatMs / 2), expiryMs - heartbeatMs));
+}
+/** How long all of one beat's waits may take together, so a beat cannot delay the next one. */
+function leaseWaitBudgetMs(heartbeatMs: number): number {
+	return Math.max(1, Math.floor(heartbeatMs / 2));
+}
+/**
+ * The least lock bound a beat's wait gets while that much of the beat's
+ * budget is left: the fixed bound every wait had before the share, so no row
+ * gets a shorter wait, and none is renewed less often, than under it. Without
+ * it a share fell below the time a short lock is held: four rows locked
+ * 400 ms at each first pass got 248 ms each and the most urgent one timed out
+ * at every beat, and twenty rows locked 360 ms at the default timings got
+ * 249 ms and the oldest aged to 50.5 s against a 30 s expiry, where the fixed
+ * bound renewed both at every beat (measured on E9, bf0055bb).
+ */
+const LEASE_WAIT_FLOOR_MS = 500;
+/**
+ * What a beat's wait adds to its lock bound for its `statement_timeout`
+ * ({@link LeaseQueries.heartbeatWaitingText}): `lock_timeout` bounds each
+ * lock wait apart, so the statement's timeout bounds them together, and this
+ * room keeps it from cutting short the update's own work. A timeout of the
+ * bound alone cancelled 11 of 500 updates of a row no other transaction
+ * held at a 1 ms bound, the bound a wait queued past its beat's budget
+ * gets (PostgreSQL 18.7, measured 2026-12-31).
+ */
+const LEASE_WAIT_STATEMENT_SLACK_MS = 50;
+/**
+ * The lock bound of one of a beat's waits, from `leftMs`, what is left of the
+ * beat's budget ({@link leaseWaitBudgetMs}), with `rowsLeft` rows still to be
+ * waited for in this beat (this one included), `concurrency` of which run at
+ * once: the larger of an equal share of `leftMs` among the TURNS those rows
+ * take, `ceil(rowsLeft / concurrency)` of them, and
+ * {@link LEASE_WAIT_FLOOR_MS} (or all of `leftMs` when less is left). At the
+ * deployed pool, where one wait runs at a time, a turn is a row. A lone
+ * row gets all that is left, and a wait whose lock clears early leaves the
+ * rest of its bound to the rows after it. The beat caps a row's FIRST
+ * attempt at the floor while other rows are still queued and gives a row
+ * that spends it one more attempt at this bound, so one row's longer wait
+ * costs no other row its early attempt. With more rows than the budget
+ * holds floors, a row near the end of the queue may get no attempt in this
+ * beat; the order of the queue rotates those across beats. Never less than
+ * 1, so a statement always carries a valid bound.
+ */
+function leaseWaitBoundMs(leftMs: number, rowsLeft: number, concurrency: number): number {
+	const turns = Math.max(1, Math.ceil(rowsLeft / Math.max(1, concurrency)));
+	const share = Math.floor(leftMs / turns);
+	return Math.max(1, share, Math.min(LEASE_WAIT_FLOOR_MS, Math.floor(leftMs)));
+}
+/**
+ * A session id the heartbeat and a write's fence may write into their
+ * statements as a plain string literal: no quote, no backslash, no control
+ * character. Canonical session ids all match.
+ */
+const LEASE_LITERAL_ID_RE = /^[\w.:@+=-]{1,512}$/;
+/**
+ * `sessionId` as a PostgreSQL `text` expression that reads the same whatever
+ * `client_encoding`, `standard_conforming_strings` and `backslash_quote`
+ * are: a plain literal when {@link LEASE_LITERAL_ID_RE} matches, whose
+ * characters are ASCII, and else the id's UTF-8 bytes in hex, decoded and
+ * converted on the server, which is ASCII too. Both read the same under
+ * every encoding the server accepts from a client, all of which read the
+ * ASCII range as ASCII. The id's own bytes cannot: the server converts a
+ * whole simple-query message from the connection's `client_encoding` as it
+ * reads it, before it runs any statement of that message, so the opening's
+ * `SET LOCAL client_encoding = 'UTF8'` comes too late for the message it
+ * travels in. A beat that wrote a non-ASCII id raw into that message under
+ * `client_encoding = LATIN1` had each of its UTF-8 bytes read as one LATIN1
+ * character, matched no row, and reported a lease it holds lost.
+ * `pg_catalog` qualifies both functions, as the session lock's do, so a
+ * function another login made in `public` is never picked.
+ *
+ * So every id the lease table can hold goes into the heartbeat's one
+ * message and into a write's fence message ({@link LeaseQueries.fenceText}),
+ * and no beat binds its values in statements of their own, which left a
+ * moment between two statements for the server to end the transaction for
+ * idleness. `undefined` for an id with a NUL, which no PostgreSQL text
+ * holds. On a database whose own encoding cannot represent the id the
+ * conversion raises, and the statement fails: no lease row or session path
+ * there can hold such an id, so no claim of one, and no write to it, exists.
+ */
+function pgLeaseIdLiteral(sessionId: string): string | undefined {
+	if (LEASE_LITERAL_ID_RE.test(sessionId)) return `'${sessionId}'`;
+	if (sessionId.includes("\0")) return undefined;
+	const utf8 = Buffer.from(sessionId, "utf8").toString("hex");
+	return `pg_catalog.convert_from(pg_catalog.decode('${utf8}', 'hex'), 'UTF8')`;
+}
+/**
+ * A statement that bounds the rest of this transaction's statements at `ms`
+ * (`statement_timeout`, for this transaction alone), or at the login's own
+ * `statement_timeout` when that is lower: its `reset_val`, which a database,
+ * role, server or connection-start setting gives it and the opening sets
+ * back (`SET LOCAL statement_timeout TO DEFAULT`). So the store's bound
+ * shortens a statement and never lengthens one the operator cut shorter, as
+ * the opening keeps a lower `idle_in_transaction_session_timeout` of the login.
+ * It names the setting as a literal and binds nothing, so it can go into a
+ * simple query of several statements.
+ */
+function pgStatementBound(ms: number): string {
+	const bound = Math.max(1, Math.ceil(ms));
+	return (
+		"SELECT pg_catalog.set_config('statement_timeout', CAST(CASE " +
+		`WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) ${bound} THEN d.ms ELSE ${bound} ` +
+		"END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms " +
+		"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'statement_timeout') d"
+	);
+}
 interface SessionIdRow {
 	session_id: string;
 }
@@ -1835,8 +2055,13 @@ function isPgReadOnlyRefusal(error: unknown): boolean {
  * and `refused` when it ended there with the read-only check's refusal.
  */
 type PgTransactionState = "unopened" | "open" | "over" | "ended" | "refused";
+/**
+ * The statements `#postgres` sends in a transaction's first round trip, and whether that query ends with
+ * `COMMIT`. `statements` may be a function, called once per attempt after its connection is reserved, so a
+ * statement whose bound is the time left to a deadline (a heartbeat's wait) counts the wait for that connection.
+ */
 interface PgFirstTrip {
-	readonly statements: readonly string[];
+	readonly statements: readonly string[] | (() => readonly string[]);
 	readonly commits?: boolean;
 }
 /**
@@ -2296,12 +2521,65 @@ const PG_TABLE_COLUMNS = statement(
 	"SELECT a.attname AS name, a.atttypid::text AS type_oid, a.atttypmod AS type_mod, " +
 		"pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, " +
 		"a.atthasdef AS has_default, a.attgenerated::text AS generated, a.attidentity::text AS identity, " +
+		"a.attcollation::text AS collation_oid, COALESCE(pg_catalog.quote_ident(c.collname::text), '') AS collation, " +
+		"COALESCE(c.collisdeterministic, true) AS deterministic, " +
+		"a.attcollation = 'pg_catalog.\"default\"'::pg_catalog.regcollation AS default_collation, " +
 		"'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid::text AS text_oid, " +
 		"'pg_catalog.int8'::pg_catalog.regtype::pg_catalog.oid::text AS bigint_oid, " +
 		"'pg_catalog.bytea'::pg_catalog.regtype::pg_catalog.oid::text AS bytea_oid " +
-		"FROM pg_catalog.pg_attribute a WHERE a.attrelid = pg_catalog.to_regclass(@table) AND a.attnum > 0 " +
-		"AND NOT a.attisdropped",
+		"FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation " +
+		"WHERE a.attrelid = pg_catalog.to_regclass(@table) AND a.attnum > 0 AND NOT a.attisdropped",
 );
+/** Whether the relation `@table` names exists, as {@link SqlSessionStorageBackend}'s table check needs to know of a table with no column. */
+const PG_RELATION_PRESENT = statement("postgres", "SELECT pg_catalog.to_regclass(@table) IS NOT NULL AS present");
+/**
+ * The live indexes of a transcript table that compare a key column in a nondeterministic collation: such a unique
+ * index finds two byte-distinct paths or digests equal, and `ON CONFLICT` with no `COLLATE` infers it, so a write of
+ * one would update the other's row.
+ */
+const PG_INDEX_COLLATIONS = statement(
+	"postgres",
+	"SELECT i.indexrelid::pg_catalog.regclass::text AS name, pg_catalog.quote_ident(c.collname::text) AS collation " +
+		"FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.generate_series(0, i.indnkeyatts - 1) AS k (pos) " +
+		"JOIN pg_catalog.pg_collation c ON c.oid = i.indcollation[k.pos] " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND NOT c.collisdeterministic",
+);
+/**
+ * The operator classes of a transcript table's live indexes that the store does not allow (the row's `kind`), as
+ * {@link PG_LEASE_KEY_SHAPE} allows the lease table's:
+ * - A key of any index on a class that is not built in (`index class`: an object id of 12000, PostgreSQL's
+ *   `FirstUnpinnedObjectId`, or above): its functions, another login's, run on each of the store's writes.
+ * - A text key of a unique index compared by a class other than the built-in B-tree classes `text_ops`,
+ *   `varchar_ops`, `text_pattern_ops` and `varchar_pattern_ops` (`key class`), which compare as text's `=` does,
+ *   byte for byte. `ON CONFLICT` infers a unique index by its columns whatever its class, so one by `bpchar_ops`, which
+ *   ignores trailing spaces, finds two paths that differ only in those to be one row: the second write updated
+ *   nothing and stored nothing, with no error.
+ */
+const PG_INDEX_CLASSES = statement(
+	"postgres",
+	"SELECT CASE WHEN i.indclass[k.pos] >= 12000::pg_catalog.oid THEN 'index class' ELSE 'key class' END AS kind, " +
+		"i.indexrelid::pg_catalog.regclass::text AS name, COALESCE(a.attname::text, '') AS column, " +
+		"COALESCE(pg_catalog.quote_ident(n.nspname::text) || '.' || pg_catalog.quote_ident(o.opcname::text), " +
+		"i.indclass[k.pos]::text) AS detail FROM pg_catalog.pg_index i " +
+		"CROSS JOIN LATERAL pg_catalog.generate_series(0, i.indnkeyatts - 1) AS k (pos) " +
+		"LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k.pos] " +
+		"LEFT JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[k.pos] " +
+		"LEFT JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive " +
+		"AND (i.indclass[k.pos] >= 12000::pg_catalog.oid OR (i.indisunique " +
+		"AND a.atttypid = 'pg_catalog.text'::pg_catalog.regtype " +
+		"AND i.indclass[k.pos] NOT IN (SELECT c.oid FROM pg_catalog.pg_opclass c " +
+		"JOIN pg_catalog.pg_am m ON m.oid = c.opcmethod WHERE m.amname = 'btree' " +
+		"AND c.opcnamespace = 'pg_catalog'::pg_catalog.regnamespace " +
+		"AND c.opcname IN ('text_ops', 'varchar_ops', 'text_pattern_ops', 'varchar_pattern_ops'))))",
+);
+/** {@link PG_INDEX_CLASSES} row. */
+interface IndexClassRow {
+	kind: "index class" | "key class";
+	name: string;
+	column: string;
+	detail: string;
+}
 /**
  * Everything on one of the store's PostgreSQL tables, or above it, that runs
  * code on its writes and is not the store's: a trigger, a rule, a row-level
@@ -2316,7 +2594,10 @@ const PG_TABLE_COLUMNS = statement(
  * alone) is refused too, so the check fails closed. And a foreign key of
  * another table that references it: the store's updates and deletes fire that
  * key's referential action on the other table, and so the other table's
- * triggers.
+ * triggers. Also a table that is not permanent (`persistence`: an unlogged
+ * table loses its rows in a crash, a temporary one with its session), and one
+ * not stored by `heap` (`access method`): another table access method runs its
+ * own code for every row the store reads, locks and writes.
  */
 const PG_TABLE_OBJECTS = statement(
 	"postgres",
@@ -2344,7 +2625,120 @@ const PG_TABLE_OBJECTS = statement(
 		"AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid) " +
 		"UNION ALL SELECT 'referenced by', k.conrelid::pg_catalog.regclass::text || ' (' || k.conname::text || ')' " +
 		"FROM pg_catalog.pg_constraint k WHERE k.confrelid = pg_catalog.to_regclass(@table) AND k.contype = 'f' " +
-		"AND k.conrelid <> k.confrelid",
+		"AND k.conrelid <> k.confrelid " +
+		"UNION ALL SELECT 'persistence', CASE c.relpersistence WHEN 'u' THEN 'unlogged' WHEN 't' THEN 'temporary' " +
+		"ELSE c.relpersistence::text END FROM pg_catalog.pg_class c " +
+		"WHERE c.oid = pg_catalog.to_regclass(@table) AND c.relpersistence <> 'p' " +
+		"UNION ALL SELECT 'access method', COALESCE(pg_catalog.quote_ident(m.amname::text), c.relam::text) " +
+		"FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am m ON m.oid = c.relam " +
+		"WHERE c.oid = pg_catalog.to_regclass(@table) AND c.relkind = 'r' AND m.amname IS DISTINCT FROM 'heap'",
+);
+/**
+ * What on the lease table breaks a claim's `ON CONFLICT (session_id)` or a PostgreSQL write's lease check, which reads
+ * the holder's row `FOR KEY SHARE` after the session's shared advisory lock (`LeaseQueries.held`). The check allows one
+ * shape and names each way the table leaves it (the row's `kind`). It reads only live indexes (`indislive`): a failed
+ * `DROP INDEX CONCURRENTLY` leaves one that is not, which no statement reads or writes.
+ * - At least one unique index on `session_id` alone (`no key`), and every unique index keyed on `session_id` alone,
+ *   with no expression or predicate (`unique key`; a column it only `INCLUDE`s is no key). The claim's
+ *   `ON CONFLICT (session_id)` needs that index. An update of a key column takes the row `FOR UPDATE`, which waits for
+ *   that `FOR KEY SHARE`: the beat's first pass takes its rows `FOR NO KEY UPDATE SKIP LOCKED`, which does not skip a
+ *   row a write holds, so its update of `heartbeat_at` would wait for the write, and every other lease of that one
+ *   statement with it.
+ * - Every unique index valid and ready (`unique state`), which a failed `CREATE INDEX CONCURRENTLY` leaves one not:
+ *   `ON CONFLICT` infers no invalid index, so a table whose only index on `session_id` is one starts, then fails every
+ *   claim (42P10). And not deferrable (`deferrable`), which `ON CONFLICT` refuses.
+ * - No exclusion constraint's index (`exclusion`): a claim's insert checks it too.
+ * - Every unique index comparing `session_id` by one of the built-in B-tree classes `text_ops`, `varchar_ops`,
+ *   `text_pattern_ops` and `varchar_pattern_ops` (`key class`), in a deterministic collation (`key collation`), and
+ *   the columns `session_id` and `holder` in deterministic collations (`collation`): those compare as text's `=` does,
+ *   byte for byte. An index that finds two ids equal (`bpchar_ops`, which ignores trailing spaces; a class of the
+ *   planter's own; a case-insensitive collation) puts one row under two advisory locks. A claim under the other
+ *   spelling, whose `ON CONFLICT` infers that index, then takes the row over while a write's lease check holds it:
+ *   the claim's update of the holder takes the row `FOR NO KEY UPDATE`, which does not wait for `FOR KEY SHARE`.
+ *   PostgreSQL checks uniqueness with the class's comparison function, finds the conflicting row with its family's
+ *   equality operator, and checks neither against the other, so a family that names text's `=` proves nothing.
+ * - Every index on built-in operator classes (`index class`: an object id below 12000, PostgreSQL's
+ *   `FirstUnpinnedObjectId`), so none runs a function of another login's on the store's writes or answers the
+ *   planner's equality scan of the lease table other than as text's `=`; and a B-tree (`index method`), as the
+ *   store's own two are. A built-in class of another method can still refuse a row the store writes: the review's
+ *   BRIN index on `pid` by `int8_bloom_ops (n_distinct_per_range = 30000)` failed every claim (XX000, a filter of
+ *   35,944 bytes on an 8 KiB page). No built-in B-tree class takes such a parameter.
+ * - Every index naming each column once at most (`repeated column`), as a key or `INCLUDE`d, so no index row is wider
+ *   than one copy of the row's columns: for a session id of at most 512 characters (the bound of the MySQL schema,
+ *   2,048 bytes of UTF-8), the holder token and a host name of at most 255 bytes, 2,384 bytes (measured by the
+ *   review), inside B-tree's limit of 2,704. An index with `session_id` 32 times refused every claim and write of a
+ *   128-character id (54000).
+ * - Every column `NOT NULL` by a validated constraint (`nullable`): a null `session_id`, `holder` or `heartbeat_at`
+ *   makes the lease check's and the expiry's comparisons unknown, and a null `host` or `pid` gives a refused claim the
+ *   wrong holder to name. PostgreSQL 18 sets `attnotnull` for a `NOT NULL` constraint added `NOT VALID` too, which
+ *   leaves the rows already there unchecked, so such a constraint (`pg_constraint` of type `n`, not `convalidated`;
+ *   there is none before 18) counts as none.
+ * The columns' types, the table's persistence and its access method (`heap`, whose row locks the above describes) are
+ * checked as every table's are ({@link PG_TABLE_COLUMNS}, {@link PG_TABLE_OBJECTS}).
+ * Limits: the store reads this at start-up only, so a shape made while it runs is not seen until the next start.
+ * And an upgrade of the server's collation library after start-up can change which ids an index finds equal or how it
+ * orders them without changing a collation's `collisdeterministic`; PostgreSQL needs the index rebuilt
+ * (`REINDEX`), and this check does not see it. And a session id over 512 characters can be wider than an allowed
+ * index of several columns takes (54000), as one over about 2,700 bytes is for the unique index on it alone.
+ */
+const PG_LEASE_KEY_SHAPE = statement(
+	"postgres",
+	"SELECT 'no key' AS kind, '' AS name, '' AS detail WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_index i " +
+		"JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisunique AND i.indnkeyatts = 1 " +
+		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'session_id') " +
+		"UNION ALL SELECT 'unique key', i.indexrelid::pg_catalog.regclass::text, '' FROM pg_catalog.pg_index i " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisunique AND (i.indnkeyatts <> 1 " +
+		"OR i.indexprs IS NOT NULL OR i.indpred IS NOT NULL OR i.indkey[0] IS DISTINCT FROM (SELECT a.attnum " +
+		"FROM pg_catalog.pg_attribute a WHERE a.attrelid = i.indrelid AND a.attname = 'session_id')) " +
+		"UNION ALL SELECT 'unique state', i.indexrelid::pg_catalog.regclass::text, '' FROM pg_catalog.pg_index i " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisunique " +
+		"AND NOT (i.indisvalid AND i.indisready) " +
+		"UNION ALL SELECT 'deferrable', i.indexrelid::pg_catalog.regclass::text, '' FROM pg_catalog.pg_index i " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisunique AND NOT i.indimmediate " +
+		"UNION ALL SELECT 'exclusion', i.indexrelid::pg_catalog.regclass::text, '' FROM pg_catalog.pg_index i " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisexclusion " +
+		"UNION ALL SELECT 'key class', i.indexrelid::pg_catalog.regclass::text, " +
+		"COALESCE(pg_catalog.quote_ident(n.nspname::text) || '.' || pg_catalog.quote_ident(o.opcname::text), " +
+		"i.indclass[0]::text) FROM pg_catalog.pg_index i LEFT JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[0] " +
+		"LEFT JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisunique " +
+		"AND i.indclass[0] NOT IN (SELECT c.oid FROM pg_catalog.pg_opclass c " +
+		"JOIN pg_catalog.pg_am m ON m.oid = c.opcmethod WHERE m.amname = 'btree' " +
+		"AND c.opcnamespace = 'pg_catalog'::pg_catalog.regnamespace " +
+		"AND c.opcname IN ('text_ops', 'varchar_ops', 'text_pattern_ops', 'varchar_pattern_ops')) " +
+		"UNION ALL SELECT 'key collation', i.indexrelid::pg_catalog.regclass::text, " +
+		"pg_catalog.quote_ident(c.collname::text) FROM pg_catalog.pg_index i " +
+		"JOIN pg_catalog.pg_collation c ON c.oid = i.indcollation[0] " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND i.indisunique " +
+		"AND NOT c.collisdeterministic " +
+		"UNION ALL SELECT 'collation', a.attname::text, pg_catalog.quote_ident(c.collname::text) " +
+		"FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation " +
+		"WHERE a.attrelid = pg_catalog.to_regclass(@table) AND a.attname IN ('session_id', 'holder') " +
+		"AND NOT c.collisdeterministic " +
+		"UNION ALL SELECT 'nullable', a.attname::text, '' FROM pg_catalog.pg_attribute a " +
+		"WHERE a.attrelid = pg_catalog.to_regclass(@table) " +
+		"AND a.attname IN ('session_id', 'holder', 'host', 'pid', 'acquired_at', 'heartbeat_at') " +
+		"AND (NOT a.attnotnull OR EXISTS (SELECT " +
+		"FROM pg_catalog.pg_constraint k WHERE k.conrelid = a.attrelid AND k.contype = 'n' " +
+		"AND k.conkey[1] = a.attnum AND NOT k.convalidated)) " +
+		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text, " +
+		"COALESCE(pg_catalog.quote_ident(n.nspname::text) || '.' || pg_catalog.quote_ident(o.opcname::text), " +
+		"i.indclass[k.pos]::text) FROM pg_catalog.pg_index i " +
+		"CROSS JOIN LATERAL pg_catalog.generate_series(0, i.indnkeyatts - 1) AS k (pos) " +
+		"LEFT JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[k.pos] " +
+		"LEFT JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive " +
+		"AND i.indclass[k.pos] >= 12000::pg_catalog.oid " +
+		"UNION ALL SELECT 'index method', i.indexrelid::pg_catalog.regclass::text, " +
+		"COALESCE(pg_catalog.quote_ident(m.amname::text), x.relam::text) FROM pg_catalog.pg_index i " +
+		"JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid LEFT JOIN pg_catalog.pg_am m ON m.oid = x.relam " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive AND m.amname IS DISTINCT FROM 'btree' " +
+		"UNION ALL SELECT 'repeated column', i.indexrelid::pg_catalog.regclass::text, a.attname::text " +
+		"FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum > 0 " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indislive " +
+		"AND (SELECT pg_catalog.count(*) FROM pg_catalog.generate_series(0, i.indnatts - 1) AS c (pos) " +
+		"WHERE i.indkey[c.pos] = a.attnum) > 1",
 );
 /**
  * The columns of a table's primary key. The blob table's insert names its
@@ -2411,6 +2805,27 @@ const PG_DECLARED_COLUMNS = {
 		heartbeat_at: "bigint",
 	},
 } satisfies Record<string, Record<string, PgDeclaredType>>;
+/** Which of the store's PostgreSQL tables one is. */
+type PgTableRole = keyof typeof PG_DECLARED_COLUMNS;
+/**
+ * The columns of the store's transcript tables that its statements compare for identity. Each must be in a
+ * deterministic collation, so only equal bytes are equal: in a nondeterministic one two paths or digests that differ
+ * would name one row. The lease table's are {@link PG_LEASE_KEY_SHAPE}'s.
+ */
+const PG_COMPARED_COLUMNS: Partial<Record<PgTableRole, readonly string[]>> = {
+	session: ["path"],
+	parts: ["path"],
+	blobs: ["sha256"],
+	refs: ["path", "sha256"],
+	ids: ["path", "session_id"],
+};
+/**
+ * The columns the store compares across its tables, each with the table every other table's column is compared
+ * with: the parts', references' and ids' `path` with the session table's, the references' `sha256` with the blobs'.
+ * PostgreSQL combines the database's default collation with one other implicit one, which then decides, but refuses
+ * two other ones that differ (42P22), so such a pair is refused.
+ */
+const PG_COMPARED_ACROSS: Readonly<Record<string, PgTableRole>> = { path: "session", sha256: "blobs" };
 
 /** {@link PG_TABLE_COLUMNS} row. */
 interface TableColumnRow {
@@ -2421,6 +2836,14 @@ interface TableColumnRow {
 	has_default: boolean;
 	generated: string;
 	identity: string;
+	/**
+	 * The column's collation: its OID (`0` for a type with none), its name quoted, whether it is deterministic, and
+	 * whether it is the database's default.
+	 */
+	collation_oid: string;
+	collation: string;
+	deterministic: boolean;
+	default_collation: boolean;
 	text_oid: string;
 	bigint_oid: string;
 	bytea_oid: string;
@@ -2430,6 +2853,13 @@ interface TableColumnRow {
 interface TableObjectRow {
 	kind: string;
 	name: string;
+}
+
+/** {@link PG_LEASE_KEY_SHAPE} row: what it found, the index or column it found it on, and the class, collation or method. */
+interface LeaseShapeRow {
+	kind: string;
+	name: string;
+	detail: string;
 }
 
 /** `schema` as a PostgreSQL identifier, quoted. */
@@ -2442,6 +2872,7 @@ function buildQueries(
 	name: string,
 	leaseName: string,
 	leaseExpiryMs: number,
+	leaseHeartbeatMs: number,
 	schema?: string,
 ): DialectQueries {
 	// PostgreSQL statements name every table with its schema: the opening sets search_path to pg_catalog, pg_temp.
@@ -2505,11 +2936,15 @@ function buildQueries(
 	}[adapter];
 	const rowColumns = "path, content, mtime_ms, title, title_source, title_updated_at, byte_len";
 	const rowValues = "@path, '', @mtime, @title, @title_source, @title_updated_at, @len";
+	// A PostgreSQL upsert names its target by an alias, as `upserted`: under a table's own name, a table named `excluded`
+	// makes the name `excluded` in its update ambiguous (42P09).
+	const upsertTarget = adapter === "postgres" ? `${table} AS target` : table;
+	const upserted = adapter === "postgres" ? "target" : table;
 	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
-	const growOnConflict = `ON CONFLICT (path) DO UPDATE SET byte_len = ${table}.byte_len + excluded.byte_len, mtime_ms = excluded.mtime_ms`;
+	const growOnConflict = `ON CONFLICT (path) DO UPDATE SET byte_len = ${upserted}.byte_len + excluded.byte_len, mtime_ms = excluded.mtime_ms`;
 	// Grow the session row by `@len` bytes, inserting it when missing: the first step of an append and of a batch.
 	const growRow =
-		`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
+		`INSERT INTO ${upsertTarget} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
 		(mysql ? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime" : growOnConflict);
 	// Scalar subqueries rather than a CTE, so MySQL 5.7 runs this too.
 	const tailStart = `(SELECT byte_len FROM ${table} WHERE path = @path) - @suffix`;
@@ -2664,7 +3099,7 @@ function buildQueries(
 		const made = sql(
 			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
 				"FOR UPDATE), " +
-				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
+				`grown AS (INSERT INTO ${upsertTarget} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
 				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
 				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
@@ -2830,7 +3265,7 @@ function buildQueries(
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
 		upsertRow: sql(
-			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
+			`INSERT INTO ${upsertTarget} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
 					? "ON DUPLICATE KEY UPDATE content = '', mtime_ms = @mtime, title = @title, " +
 						"title_source = @title_source, title_updated_at = @title_updated_at, byte_len = @len"
@@ -3148,6 +3583,7 @@ function buildQueries(
 						relation(foldIdentifier(leaseName)),
 						leaseName,
 						leaseExpiryMs,
+						leaseHeartbeatMs,
 					),
 		ids: {
 			createTable: mysql
@@ -3281,6 +3717,7 @@ function buildLeaseQueries(
 	resolvedLeases: string,
 	leaseName: string,
 	expiryMs: number,
+	heartbeatMs: number,
 ): LeaseQueries {
 	const sql = (template: string): Statement => statement(adapter, template);
 	const mysql = adapter === "mysql";
@@ -3307,14 +3744,33 @@ function buildLeaseQueries(
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
-	const heldFence = `${heldRow} FOR SHARE`;
+	// A write without a claim takes the session's lock exclusively, waiting within its fence's bound (see
+	// `LeaseQueries.foreignLock`).
+	const foreignLock = sessionLock("pg_advisory_xact_lock");
+	// The held fence's read, after the session's shared lock in a statement of its own (see `LeaseQueries.held`).
+	const heldFence = `${heldRow} FOR KEY SHARE`;
 	const heldOf = (holder: string, sids: string): string =>
 		`SELECT session_id FROM ${leases} WHERE holder = ${holder} AND session_id IN (${sids})`;
+	// The beat's PostgreSQL first pass, and the confirmation of a lapsed claim, with the session ids and the holder
+	// either bound or written in (see `heartbeatText`). The first pass takes its rows `FOR NO KEY UPDATE SKIP LOCKED`,
+	// as the sweep takes its own `FOR UPDATE SKIP LOCKED`, so one row another transaction holds cannot keep the beat
+	// from refreshing every other lease of this store, and a row this store's own write holds `FOR KEY SHARE` is no
+	// such row: the beat renews it.
 	const beatOf = (holder: string, sids: string, skipLocked: boolean): string =>
 		skipLocked
 			? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (` +
 				`${heldOf(holder, sids)} FOR NO KEY UPDATE SKIP LOCKED) RETURNING session_id`
 			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (${sids}) RETURNING session_id`;
+	// The rows the skip left behind that can no longer afford to wait for another beat: a row of this holder whose
+	// heartbeat is at least `leaseSkipGraceMs` old (a row the first pass refreshed is not). This one waits for the
+	// row lock, inside the bound the beat sets, and a wait is a statement in flight, so it leaves the transaction
+	// nothing to be idle in. As `stale()` does, it carries an explicit future arm: without it a row dated past the
+	// clock would read as fresher than the grace and be deferred for ever, where every other age test in the
+	// protocol treats it as stale.
+	const staleEnoughToWaitFor = `(heartbeat_at <= ${now} - ${leaseSkipGraceMs(expiryMs, heartbeatMs)} OR heartbeat_at > ${future})`;
+	const waitOf = (holder: string, sids: string): string =>
+		`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = ${holder} AND session_id IN (${sids}) ` +
+		`AND ${staleEnoughToWaitFor} RETURNING session_id`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3342,45 +3798,70 @@ function buildLeaseQueries(
 				`acquired_at BIGINT NOT NULL, ` +
 				`heartbeat_at BIGINT NOT NULL)`,
 		createIndex: mysql ? undefined : `CREATE INDEX IF NOT EXISTS ${leaseName}_holder ON ${leases} (holder)`,
+		// The upserts name their target `target`: under the table's own name, a lease table named `excluded` makes the
+		// name `excluded` in the update ambiguous (42P09).
 		claim: sql(
-			`INSERT INTO ${leases} (${columns}) VALUES (${values}) ` +
+			`INSERT INTO ${leases} AS target (${columns}) VALUES (${values}) ` +
 				"ON CONFLICT (session_id) DO UPDATE SET holder = excluded.holder, host = excluded.host, pid = excluded.pid, " +
-				`acquired_at = CASE WHEN ${leases}.holder = excluded.holder THEN ${leases}.acquired_at ` +
+				"acquired_at = CASE WHEN target.holder = excluded.holder THEN target.acquired_at " +
 				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at " +
-				`WHERE ${stale(`${leases}.heartbeat_at`)} OR ${leases}.holder = excluded.holder RETURNING holder`,
+				`WHERE ${stale("target.heartbeat_at")} OR target.holder = excluded.holder RETURNING holder`,
 		),
 		insert: sql(`INSERT INTO ${leases} (${columns}) VALUES (${values})`),
 		take: sql(
 			`UPDATE ${leases} SET acquired_at = CASE WHEN holder = @holder THEN acquired_at ELSE ${now} END, ` +
 				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now} WHERE session_id = @sid`,
 		),
-		heartbeat: (count, skipLocked = false) =>
+		heartbeat: count =>
 			sql(
 				mysql
 					? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})`
-					: beatOf("@holder", sessions(count), skipLocked),
+					: beatOf("@holder", sessions(count), false),
 			),
-		heartbeatText: mysql
-			? undefined
-			: (holder, sids, skipLocked) => {
-					if (!HOLDER_RE.test(holder) || sids.length === 0) return undefined;
-					if (!sids.every(sid => CANONICAL_SESSION_ID_RE.test(sid))) return undefined;
-					const list = sids.map(sid => `'${sid}'`).join(", ");
-					return [beatOf(`'${holder}'`, list, skipLocked), heldOf(`'${holder}'`, list)];
-				},
 		heldBy: count => sql(heldOf("@holder", sessions(count))),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
-		held: sql(heldFence),
+		foreignLock: mysql ? undefined : sql(foreignLock),
+		held: sql(mysql ? `${heldRow} FOR SHARE` : heldFence),
 		foreign: sql(foreignRow),
 		fenceText: mysql
 			? undefined
 			: (claimed, sid, holder) => {
-					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
+					const id = pgLeaseIdLiteral(sid);
+					if (id === undefined || !HOLDER_RE.test(holder)) return undefined;
+					// One pass: an id may hold `@` (see LEASE_LITERAL_ID_RE), so nothing written in is read again.
 					const literal = (template: string): string =>
-						template.replaceAll("@sid", `'${sid}'`).replaceAll("@holder", `'${holder}'`);
-					return claimed ? [literal(heldFence)] : [literal(sharedLock), literal(foreignRow)];
+						template.replace(/@(sid|holder)\b/g, (_marker, name: string) =>
+							name === "sid" ? id : `'${holder}'`,
+						);
+					// Two statements, each with a snapshot of its own: the read follows the lock (see `held`).
+					return claimed ? [literal(sharedLock), literal(heldFence)] : [literal(foreignLock), literal(foreignRow)];
+				},
+		heartbeatText: mysql
+			? undefined
+			: (holder, sessionIds) => {
+					if (!HOLDER_RE.test(holder) || sessionIds.length === 0) return undefined;
+					const literals = sessionIds.map(pgLeaseIdLiteral);
+					if (!literals.every(literal => literal !== undefined)) return undefined;
+					const ids = literals.join(", ");
+					const token = `'${holder}'`;
+					return [beatOf(token, ids, true), heldOf(token, ids)];
+				},
+		heartbeatWaitingText: mysql
+			? undefined
+			: (holder, sessionIds, boundMs) => {
+					if (!HOLDER_RE.test(holder) || sessionIds.length === 0) return undefined;
+					const literals = sessionIds.map(pgLeaseIdLiteral);
+					if (!literals.every(literal => literal !== undefined)) return undefined;
+					if (!Number.isSafeInteger(boundMs) || boundMs < 1) return undefined;
+					const ids = literals.join(", ");
+					// statement_timeout first: lock_timeout bounds each lock wait apart (see heartbeatWaitingText).
+					return [
+						pgStatementBound(boundMs + LEASE_WAIT_STATEMENT_SLACK_MS),
+						`SET LOCAL lock_timeout = ${boundMs}`,
+						waitOf(`'${holder}'`, ids),
+					];
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
@@ -3417,10 +3898,10 @@ function buildLeaseQueries(
 						"WHERE session_id = @sid FOR UPDATE NOWAIT",
 				)
 			: sql(
-					`INSERT INTO ${leases} (${columns}) VALUES (${values}) ` +
+					`INSERT INTO ${leases} AS target (${columns}) VALUES (${values}) ` +
 						"ON CONFLICT (session_id) DO UPDATE SET holder = excluded.holder, host = excluded.host, " +
 						"pid = excluded.pid, acquired_at = excluded.acquired_at, heartbeat_at = excluded.heartbeat_at " +
-						`WHERE ${sweepDue(`${leases}.heartbeat_at`)} RETURNING holder`,
+						`WHERE ${sweepDue("target.heartbeat_at")} RETURNING holder`,
 				),
 		sweep: mysql
 			? undefined
@@ -4281,6 +4762,15 @@ interface LeaseClaim {
 	lapsed: boolean;
 	/** The confirmation of the lapsed claim in flight, which every write that needs one shares. */
 	confirming: Promise<void> | undefined;
+	/**
+	 * How many beats in a row left this row in the waiting queue without
+	 * reaching it, because the beat's budget ran out first. A beat waits for
+	 * the rows the first pass left behind most-starved first, so a row the
+	 * budget never reaches cannot be held out for ever by rows that do get
+	 * their turn: this is an order, not an extra wait, so it costs no time.
+	 * Reset to 0 when the row gets a wait of its own or a pass refreshes it.
+	 */
+	waitStarved: number;
 	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
@@ -4386,7 +4876,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#exitSettle: ClaimSettle | undefined;
 	#heartbeat: Timer | undefined;
 	#heartbeatRound = 0;
+	/** Set while a beat's first pass is in flight: the next tick sends none of its own until it has answered. */
 	#beating = false;
+	/**
+	 * Set while a beat's waits for the rows its first pass left behind are in flight (see {@link #beat}). They do
+	 * not hold up the next beat's first pass, and no other beat starts waits of its own meanwhile.
+	 */
+	#leaseWaiting = false;
 	/** `performance.now()` from which this store's heartbeat attempts its next sweep of expired leases: an interval after the last. */
 	#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
 	#leaseSweeping = false;
@@ -4475,7 +4971,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#expiryMs = lease.expiryMs;
 		this.#heartbeatMs = lease.heartbeatMs;
 		this.#schema = this.#adapter === "postgres" ? PG_SCHEMA : undefined;
-		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, this.#schema);
+		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, lease.heartbeatMs, this.#schema);
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = maxBlobBytes;
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
@@ -4577,7 +5073,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// is made here with the others, by the same login, whether or not this
 			// store claims: never at a first claim.
 			const lease = this.#q.lease;
-			const { indexMade, ids } = await this.#createTables(look);
+			const { indexMade, ids, idIndex } = await this.#createTables(look);
 			this.#ids = ids;
 			// Probe before altering: PostgreSQL's ALTER TABLE waits for every open
 			// transaction on the table even when the column exists. PostgreSQL also
@@ -4597,22 +5093,69 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				),
 				holder: createIndex ? await this.#holderIndex(executor) : undefined,
 			}));
-			for (const { column, ddl } of this.#q.addColumns) {
-				if (columns.has(column)) continue;
+			const adding = this.#q.addColumns.filter(({ column }) => !columns.has(column));
+			const makeIndex = Boolean(createIndex && holder && !holder.indexed && !holder.nameTakenBy);
+			// The check goes before this start changes a table that is there. Building an index runs its operator
+			// class's comparison on every row, and an update of the session table runs whatever another login put on
+			// it (a trigger, a rule, a policy): the check refuses both first. And a refused start changes no table that
+			// was there (a table that was missing #createTables has made, as the store makes it), so the start after the
+			// fix still finds `byte_len` missing and measures the rows from before it. The columns and the indexes this
+			// start is to add are no problem of the tables'.
+			await this.#checkTables({
+				columns: new Set(adding.map(({ column }) => column)),
+				holderIndex: makeIndex,
+				idIndex: idIndex.length > 0,
+			});
+			for (const statement of idIndex) {
 				try {
-					await this.#setup(ddl);
+					await this.#setup(statement);
 				} catch (err) {
-					// Another process starting at the same moment added it first.
+					// Only the id table's owner may index it: the store keeps no id table, as when it may not make one.
+					if (!isPrivilegeRefusal(err)) throw err;
+					logger.debug("SqlSessionStorage keeps no id table", {
+						table: `${this.#table}_ids`,
+						reason: toError(err).message,
+					});
+					this.#ids = false;
+				}
+			}
+			// The check passed the id table's missing index as one this start makes. But `CREATE INDEX IF NOT
+			// EXISTS` does nothing when anything already holds its name, `<table>_sid` (an index on another column
+			// or of another table, a table), so look again, before any id read relies on it, that the id table now
+			// has an index led by `session_id`. Nothing of a table that was there has changed yet.
+			if (this.#ids && idIndex.length > 0) {
+				const idRelation = this.#relation(`${this.#table}_ids`);
+				if ((await this.#readOne("open", PG_SID_INDEXES, { table: idRelation })).length === 0) {
+					throw new Error(
+						`SqlSessionStorage: table ${idRelation} has no index on column session_id, and its name ` +
+							`${this.#relation(`${this.#table}_sid`)} is taken, so the store made none. The store starts ` +
+							`only on tables as ${SCHEMA_DOCS} gives them.`,
+					);
+				}
+			}
+			// On PostgreSQL `byte_len` goes in with the backfill that measures the rows from before it, in one
+			// transaction: a backfill the server refuses (55000 on a table published for updates without a replica
+			// identity) takes the column back with it, so the start after the fix finds the column missing and
+			// measures those rows. Elsewhere, and on PostgreSQL for the other columns, each statement has its own.
+			const paired = this.#adapter === "postgres";
+			for (const { column, ddl } of adding) {
+				try {
+					await this.#setup(ddl, ...(paired && column === "byte_len" ? [this.#q.backfillByteLen] : []));
+				} catch (err) {
+					// Another process starting at the same moment added it first (and, on PostgreSQL, measured the
+					// rows with it).
 					if (!isDuplicateColumnError(err)) throw err;
 				}
 			}
+			if (makeIndex && createIndex) await this.#setup(createIndex);
 			// Only the start that found `byte_len` missing measures the rows written
 			// before it: every build since writes it, and a row given none since
 			// is refused when a read takes its length (see #unmeasured), so no
-			// start scans the table for one.
-			if (!columns.has("byte_len")) await this.#setup(this.#q.backfillByteLen);
-			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
-			await this.#checkTables();
+			// start scans the table for one. Elsewhere the column and the backfill
+			// run apart (MySQL commits an ALTER TABLE on its own), so a backfill
+			// refused there after the column went in leaves those rows to the
+			// backfill in docs/session.md, which #unmeasured names.
+			if (!paired && !columns.has("byte_len")) await this.#setup(this.#q.backfillByteLen);
 			await this.#checkLockSyntax();
 		});
 	}
@@ -4651,6 +5194,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
 				lapsed: false,
+				waitStarved: 0,
 				confirming: undefined,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lock,
@@ -4969,7 +5513,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Delete this store's lease row of `sessionId`, which the database gives up
 	 * after {@link LEASE_RELEASE_BOUND_MS} (waiting on another transaction's
 	 * lock of the row, a stalled server): PostgreSQL's `statement_timeout` set
-	 * for this transaction alone; on MySQL and MariaDB a `NOWAIT` lock of the
+	 * for this transaction alone, or the login's own when that is lower
+	 * ({@link pgStatementBound}); on MySQL and MariaDB a `NOWAIT` lock of the
 	 * row first, the whole transaction run again from its start while that
 	 * lock is refused within the bound (see {@link retryLockRefusals}), so the
 	 * delete itself never waits. A delete given up rolls back and rejects.
@@ -4978,7 +5523,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const values = { sid: sessionId, holder: this.#holder };
 		if (this.#adapter === "postgres") {
 			await this.#postgres("release", "write", async transaction => {
-				await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
+				await transaction.unsafe(pgStatementBound(LEASE_RELEASE_BOUND_MS));
 				await run(transaction, lease.release, values);
 			});
 			return;
@@ -5243,33 +5788,61 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Refresh the lease rows of every claim this store still holds, in one
-	 * statement, and no other row of its: a row whose release gave up (see
-	 * {@link release}) is left to expire instead of staying held while the
-	 * store lives. On PostgreSQL a heartbeat is a write of {@link #postgres}
-	 * from its first try, so the read-only check refuses it as it refuses every
-	 * write. Its opening, that check, its lock bound (`SET LOCAL lock_timeout`,
-	 * see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), the update with the
-	 * holder token and the session ids written in
-	 * ({@link LeaseQueries.heartbeatText}) and its `COMMIT` go in one simple
-	 * query: a client that stalls between two answers leaves no transaction
-	 * idle, and the update's row locks last only while the server runs it. The
-	 * update skips a row another transaction locks, such as this store's own
-	 * write behind its held fence, so that write cannot hold up the other
-	 * claims. The claims whose rows it skipped get one more update, in a
-	 * transaction of their own that waits for their rows within the bound: a
-	 * row whose write ends within it is refreshed as the write ends, and a
-	 * claim whose row stays locked keeps its validity as it is, neither
-	 * refreshed nor lost, for a later beat to settle. A session id that
-	 * cannot be written in sends the bounds and the update, its values bound,
-	 * as statements of their own, under the same bound for idleness. A
-	 * heartbeat whose one query ended its connection with no answer, or that
+	 * Refresh the lease rows of every claim this store still holds, and no
+	 * other row of its: a row whose release gave up (see {@link release}) is
+	 * left to expire instead of staying held while the store lives.
+	 *
+	 * On PostgreSQL a heartbeat is a write of {@link #postgres} from its first
+	 * try, so the read-only check refuses it as it refuses every write. Its
+	 * opening, that check, its lock bound (`SET LOCAL lock_timeout`, see
+	 * {@link LEASE_HEARTBEAT_RELATION_LOCK_BOUND_MS}), the update and the read
+	 * of the rows this store still holds, with the holder token and every
+	 * session id a lease row can hold written in
+	 * ({@link LeaseQueries.heartbeatText}, {@link pgLeaseIdLiteral}), and its
+	 * `COMMIT` go in one simple query: a client that stalls between two
+	 * answers leaves no transaction idle, and the update's row locks last
+	 * only while the server runs it, so a write's fence waits no longer either.
+	 *
+	 * The first update takes its rows `FOR NO KEY UPDATE SKIP LOCKED`: a row
+	 * another transaction holds against an update (a claim, a confirmation, a
+	 * release, a sweep) does not keep the beat from refreshing every other
+	 * lease this store holds, which one blocking update did, and a row this
+	 * store's own write holds under its fence (`FOR KEY SHARE`) is renewed
+	 * with the rest. The beat then renews each row the first left behind that
+	 * is at least {@link leaseSkipGraceMs} old, each in a one-round-trip
+	 * transaction of its own ({@link #waitForLeaseRow}): a skipped row is this
+	 * store's, but being this store's is not being fresh, and a holder must
+	 * not be able to skip its way past its own expiry. That row is waited for
+	 * on the server, within the wait's bound ({@link leaseWaitBoundMs}), its
+	 * locks' bound, under a statement bound of that and
+	 * {@link LEASE_WAIT_STATEMENT_SLACK_MS} (or the login's own, when lower).
+	 * A wait on the server is a statement in
+	 * flight, so it leaves that transaction nothing to be idle in; a wait
+	 * that times out costs neither the first transaction's renewals, already
+	 * committed, nor a loss it found, and the next beat waits again. The
+	 * waits do not hold up the next beat's first pass, the only renewal of
+	 * every row that is free: a wait can queue for a connection behind the
+	 * pool's other work for longer than any bound of its own. A beat whose
+	 * first pass finds an earlier beat's waits still in flight leaves its
+	 * rows to a later beat.
+	 *
+	 * The read beside the updates, not their rows, says which claims are
+	 * still held: only a claim the database no longer holds for this store is
+	 * lost, and only a row an update refreshed carries its claim's validity
+	 * forward. MySQL has read liveness that way all along, so the two dialects
+	 * agree on which claims are lost. They do not agree on contention, and
+	 * cannot: MySQL has no `SKIP LOCKED` here and no second pass, so one
+	 * contended row makes its whole beat wait for InnoDB's own lock timeout
+	 * and then advances every held row together.
+	 *
+	 * A heartbeat whose one query ended its connection with no answer, or that
 	 * the server ended for idleness (SQLSTATE 25P03), runs once more within the
 	 * same beat, on a new connection, from its opening (see {@link #postgres});
 	 * its claims' validity still counts from the first attempt's send.
 	 * A heartbeat whose transaction or COMMIT answer is lost otherwise is a
 	 * failed beat: it leaves every claim as it is until another database
-	 * answer proves it held or lost, and the next beat runs on a new connection.
+	 * answer proves it held or lost, says what it left, and the next beat
+	 * runs on a new connection.
 	 */
 	async #beat(): Promise<void> {
 		const lease = this.#q.lease;
@@ -5277,29 +5850,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const live = [...this.#leases.values()].filter(claim => claim.state === "held");
 		if (live.length === 0) return;
 		this.#beating = true;
+		// Whether this beat still holds `#beating`, and whether it holds `#leaseWaiting`: it hands the first back
+		// before its waits, and a later beat may have taken it by its end.
+		let beating = true;
+		let waiting = false;
 		const round = ++this.#heartbeatRound;
 		const sentAt = performance.now();
 		try {
 			const values: Record<string, string> = { holder: this.#holder };
 			for (const [index, claim] of live.entries()) values[`sid${index}`] = claim.sessionId;
-			let refreshed: SessionIdRow[] = [];
-			let held: SessionIdRow[] = [];
+			let refreshed: SessionIdRow[];
+			let held: SessionIdRow[];
 			if (this.#adapter === "postgres") {
-				[refreshed, held] = await this.#pgBeat(
-					lease,
+				const text = lease.heartbeatText?.(
+					this.#holder,
 					live.map(claim => claim.sessionId),
-					true,
 				);
-				const done = new Set(refreshed.map(row => row.session_id));
-				const locked = held.map(row => row.session_id).filter(id => !done.has(id));
-				if (locked.length > 0) {
-					try {
-						const [late] = await this.#pgBeat(lease, locked, false);
-						refreshed = [...refreshed, ...late];
-					} catch (err) {
-						logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
-					}
-				}
+				// Every session id a lease row can hold has a literal (see `heartbeatText`); only one with a NUL has
+				// none, and no claim of one exists.
+				if (!text) throw new Error("SqlSessionStorage: the lease heartbeat has no literal for a held session id");
+				[refreshed, held] = await this.#postgres(
+					"heartbeat",
+					"write",
+					async (_transaction, answers) =>
+						[answers.at(-3) ?? [], answers.at(-2) ?? []] as [SessionIdRow[], SessionIdRow[]],
+					{
+						statements: [`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_RELATION_LOCK_BOUND_MS}`, ...text],
+						commits: true,
+					},
+				);
 			} else {
 				// Two statements on their own, in no transaction: a lock wait timeout of the update (with
 				// `innodb_rollback_on_timeout` ON or OFF) fails this heartbeat alone, and leaves no transaction
@@ -5308,18 +5887,156 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as SessionIdRow[];
 				held = refreshed;
 			}
-			const beaten = new Set(refreshed.map(row => row.session_id));
-			const alive = new Set([...beaten, ...held.map(row => row.session_id)]);
+			// The first pass's results are applied here, before anything is tried for the rows it left behind: a
+			// claim the database no longer holds for this store is lost now, and a row it refreshed carries its
+			// validity forward now, whatever happens to the rest. Nothing later in this beat may discard them.
+			// MySQL's update waits for every row it updates, so its read carries the validity forward as well as
+			// the liveness.
+			const fresh = new Set(refreshed.map(row => row.session_id));
+			const alive = new Set([...fresh, ...held.map(row => row.session_id)]);
 			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
-			for (const claim of this.#leases.values()) {
-				if (claim.state !== "held" || claim.heldRound >= round) continue;
-				if (!alive.has(claim.sessionId)) {
-					this.#markLost(claim);
-					continue;
-				}
-				if (!beaten.has(claim.sessionId)) continue;
+			const renew = (claim: LeaseClaim): void => {
 				claim.lapsed ||= performance.now() > claim.validUntil;
 				claim.validUntil = Math.max(claim.validUntil, validUntil);
+			};
+			const left: LeaseClaim[] = [];
+			for (const claim of this.#leases.values()) {
+				if (claim.state !== "held" || claim.heldRound >= round) continue;
+				if (!alive.has(claim.sessionId)) this.#markLost(claim);
+				else if (fresh.has(claim.sessionId)) {
+					renew(claim);
+					claim.waitStarved = 0;
+				} else left.push(claim);
+			}
+			// The first pass has answered and its results are kept. From here the next tick may send its own: the
+			// waits below can queue for a connection behind the pool's other work, which no bound of theirs covers,
+			// and the next first pass, the only renewal of every row that is free, must not wait for them.
+			this.#beating = false;
+			beating = false;
+			// Every row the first pass left behind is renewed in a transaction of its own, under one shared budget
+			// of half a heartbeat interval counted from the beat's start. A free row never reaches here, and neither
+			// does a row this store's own content write holds: the first pass takes its rows FOR NO KEY UPDATE SKIP
+			// LOCKED, and a write's fence holds its lease row FOR KEY SHARE, which that lock does not conflict with.
+			// A row here is one another transaction holds against an update: a claim, a confirm or a release in
+			// flight, the sweep, DDL or a LOCK TABLE. Waiting for it must not delay the next beat.
+			//
+			// Each such row is waited for on the server. At the deployed pool width one wait runs at a time, so
+			// each wait gets a bound from what is left of the budget (see leaseWaitBoundMs): a share of it, never
+			// less than the 500 ms every wait had before the share while that much is left. A row's FIRST attempt
+			// in a beat, while other rows are still queued, is capped at that same 500 ms, and a row that spends it
+			// goes to the back of the queue for one more attempt with its share of what is then left. So a longer
+			// wait for one row never costs another row its early attempt. A wait that spends its bound delays the
+			// rows behind it by that bound, never by the rest of the beat, and a wait whose lock clears early leaves
+			// the rest of its bound to them.
+			//
+			// The order is most-starved first, then soonest to lapse. The budget can run out before the end of the
+			// queue: the waits' floors, the first pass or a wait for a connection spend it. A deadline-only order
+			// would then give the same oldest rows every attempt, since a row that keeps timing out never advances
+			// its `validUntil`, and a row at the back would never get a turn though its lock may have cleared for
+			// most of the cycle. Counting the beats a row was left for want of budget and taking the most-starved
+			// first rotates the ATTEMPTS through the contended set. It is an order, not an extra wait, so it moves
+			// no cost. Whether a row RENEWS is not the order's to give: that needs its lock to clear within its
+			// attempt and a beat to reach it before its expiry. A beat fits about `budget / 500 ms` full-length
+			// waits (ten at the default timings).
+			//
+			// Three things bound the waits whether they time out or succeed:
+			// - At most `concurrency` waits run at once, derived from the pool: pool - 1, so with the deployed pool
+			//   of two that is one wait at a time, and a pool of one waits for no row: its rows are left to the first
+			//   passes of later beats. That leaves a connection for the store's content writes, none of which a wait
+			//   is for (see above).
+			// - No two beats wait at once: a beat whose first pass finds an earlier beat's waits still in flight
+			//   (`#leaseWaiting`) leaves its rows to a later beat, so the limit above holds across beats too.
+			// - Each wait's bound is taken from the time left to the beat's budget, computed inside #postgres
+			//   AFTER it reserves a connection, so a wait queued behind the pool's other work counts that queue
+			//   against its bound instead of starting a fresh one. A new attempt starts only while the budget is
+			//   left; one that queued for a connection until past the budget's end still sends its statement, with
+			//   a bound of 1 ms, so it renews its row only if no other transaction holds it. A row the budget does
+			//   not reach is left to the next beat, still owned.
+			left.sort((one, other) => other.waitStarved - one.waitStarved || one.validUntil - other.validUntil);
+			let waited = 0;
+			let unreached = 0;
+			const budgetEndsAt = sentAt + leaseWaitBudgetMs(this.#heartbeatMs);
+			const poolMax =
+				typeof this.#client.options.max === "number" && this.#client.options.max >= 1
+					? Math.floor(this.#client.options.max)
+					: 2;
+			const concurrency = poolMax - 1;
+			const queue = this.#leaseWaiting || concurrency < 1 ? [] : [...left];
+			if (queue.length > 0) this.#leaseWaiting = waiting = true;
+			else {
+				// Left for want of a wait: each rises toward the front of a later beat's order.
+				for (const claim of left) claim.waitStarved++;
+				unreached = left.length;
+			}
+			// How often each row has been attempted in this beat: a row is attempted twice at most, a short
+			// first attempt and one with its share of what is left (see the comment above).
+			const attempts = new Map<LeaseClaim, number>();
+			// A row's lock bound now: its share of what is left of the budget (leaseWaitBoundMs), capped at the
+			// floor on its FIRST attempt while other rows are still queued, so every contended row is attempted
+			// early in the beat. A lone row, and any row's second attempt, gets the whole share.
+			const boundFor = (claim: LeaseClaim): number => {
+				const share = leaseWaitBoundMs(budgetEndsAt - performance.now(), queue.length + 1, concurrency);
+				return (attempts.get(claim) ?? 0) > 1 || queue.length === 0 ? share : Math.min(share, LEASE_WAIT_FLOOR_MS);
+			};
+			// Answers whether the row spent its whole bound without an answer, so another attempt in this beat
+			// may still find its lock clear.
+			const waitFor = async (claim: LeaseClaim): Promise<boolean> => {
+				// It got its turn this beat, whatever the wait answers: it is no longer starved.
+				claim.waitStarved = 0;
+				attempts.set(claim, (attempts.get(claim) ?? 0) + 1);
+				// When the wait's bound, taken after its connection is reserved, runs out.
+				let endsAt = Number.POSITIVE_INFINITY;
+				const boundMs = (): number => {
+					const ms = boundFor(claim);
+					endsAt = performance.now() + ms;
+					return ms;
+				};
+				try {
+					if (await this.#waitForLeaseRow(lease, claim, boundMs)) {
+						renew(claim);
+						waited++;
+					}
+				} catch (err) {
+					logger.debug("SqlSessionStorage lease heartbeat could not wait for a row another writer held", {
+						sessionId: claim.sessionId,
+						error: toError(err).message,
+						sqlstate: pgSqlstate(err),
+					});
+					// A wait that spent its bound (a lock timeout) may find the lock clear in a second attempt;
+					// one that failed sooner is left to the next beat.
+					return performance.now() >= endsAt;
+				}
+				return false;
+			};
+			const worker = async (): Promise<void> => {
+				for (let claim = queue.shift(); claim !== undefined; claim = queue.shift()) {
+					// A new attempt starts only while the beat's budget is left; one in flight finishes under its
+					// own bound. A row not reached is left to the next beat.
+					if (performance.now() >= budgetEndsAt) {
+						// Left for want of budget: it rises toward the front of the next beat's order. A row that
+						// already had an attempt in this beat had its turn, so it is not starved.
+						if (!attempts.has(claim)) {
+							claim.waitStarved++;
+							unreached++;
+						}
+						continue;
+					}
+					if (claim.state !== "held") continue;
+					// A row that spent a first, short attempt goes to the back of the queue for one more with its
+					// share of what is left, behind the rows that have had no attempt yet.
+					if ((await waitFor(claim)) && (attempts.get(claim) ?? 0) < 2 && performance.now() < budgetEndsAt) {
+						queue.push(claim);
+					}
+				}
+			};
+			await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
+			if (left.length > 0) {
+				logger.debug("SqlSessionStorage lease heartbeat met rows another transaction held", {
+					left: left.length,
+					renewed: waited,
+					unreached,
+					held: alive.size,
+				});
 			}
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {
 				this.#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
@@ -5338,42 +6055,52 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					});
 			}
 		} catch (err) {
-			logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+			// Nothing is marked lost here: a beat that did not answer proves nothing about who holds the rows.
+			logger.debug("SqlSessionStorage lease heartbeat failed", {
+				error: toError(err).message,
+				sqlstate: pgSqlstate(err),
+				claimsLeftHeld: live.length,
+			});
 		} finally {
-			this.#beating = false;
+			if (beating) this.#beating = false;
+			if (waiting) this.#leaseWaiting = false;
 		}
 	}
 
-	async #pgBeat(
-		lease: LeaseQueries,
-		ids: readonly string[],
-		skipLocked: boolean,
-	): Promise<[SessionIdRow[], SessionIdRow[]]> {
-		const texts = lease.heartbeatText?.(this.#holder, ids, skipLocked);
-		if (texts) {
-			return this.#postgres(
-				"heartbeat",
-				"write",
-				async (_transaction, answers) =>
-					[answers.at(-3) ?? [], answers.at(-2) ?? []] as [SessionIdRow[], SessionIdRow[]],
-				{
-					statements: [`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`, ...texts],
-					commits: true,
-				},
-			);
+	/**
+	 * Refresh the lease row of one claim of this store that a beat's first
+	 * pass left behind, waiting for the row's lock only while the row is at
+	 * least {@link leaseSkipGraceMs} old (the statement's own `WHERE`, so a
+	 * row another beat already refreshed is left alone), in one round trip:
+	 * the opening, the statement bound, the lock bound, the update and
+	 * `COMMIT` in one message, whatever the session id (see
+	 * {@link pgLeaseIdLiteral}). The lock bound is `boundMs()`
+	 * ({@link leaseWaitBoundMs}), taken inside {@link #postgres} after it
+	 * reserves its connection (a {@link PgFirstTrip} whose statements are a
+	 * function): a wait queued behind the pool's other work counts that queue
+	 * against its bound. It takes its connection as the first pass does,
+	 * through {@link #postgres} as a `heartbeat` write. Answers whether the
+	 * row was refreshed. One row to a transaction: a wait that times out
+	 * throws, and commits nothing of another row; at the deployed pool width,
+	 * where one wait runs at a time, it delays the rows behind it in the
+	 * beat's queue by its bound at most.
+	 */
+	async #waitForLeaseRow(lease: LeaseQueries, claim: LeaseClaim, boundMs: () => number): Promise<boolean> {
+		const { sessionId } = claim;
+		// Any valid bound answers the same here; the real one is taken after reserve by the function below.
+		if (!lease.heartbeatWaitingText?.(this.#holder, [sessionId], 1)) {
+			throw new Error("SqlSessionStorage: the lease heartbeat has no literal for a held session id");
 		}
-		const values: Record<string, string> = { holder: this.#holder };
-		for (const [index, id] of ids.entries()) values[`sid${index}`] = id;
-		return this.#postgres("heartbeat", "write", async transaction => {
-			await transaction.unsafe(
-				`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
-					`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
-			);
-			const beat = (await run(transaction, lease.heartbeat(ids.length, skipLocked), values)) as SessionIdRow[];
-			if (beat.length === ids.length) return [beat, beat] as [SessionIdRow[], SessionIdRow[]];
-			const rows = (await run(transaction, lease.heldBy(ids.length), values)) as SessionIdRow[];
-			return [beat, rows] as [SessionIdRow[], SessionIdRow[]];
-		});
+		return this.#postgres(
+			"heartbeat",
+			"write",
+			// The update is the last statement before the COMMIT (see heartbeatWaitingText).
+			async (_transaction, answers) => ((answers.at(-2) ?? []) as unknown as unknown[]).length > 0,
+			{
+				statements: () => lease.heartbeatWaitingText?.(this.#holder, [sessionId], boundMs()) ?? [],
+				commits: true,
+			},
+		);
 	}
 
 	/**
@@ -5583,7 +6310,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Refresh the lapsed `claim`'s row under the session's exclusive advisory lock. A write without a claim holds that
-	 * lock shared until it ends, so none is open then, and a later one finds the row fresh. The row is only updated,
+	 * lock until it ends (this release's exclusively, an older release's shared), so none is open then, and a later
+	 * one finds the row fresh. The row is only updated,
 	 * never inserted or taken over: once it is gone or names another holder, that holder may have written, and the claim
 	 * is lost. Throws {@link OwnLeaseLocked} when a lock outlasts {@link LEASE_FENCE_LOCK_BOUND_MS}.
 	 */
@@ -5621,11 +6349,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Run `work` in a write transaction behind the database fence, the first
 	 * statements of the transaction: refuse the write unless this store's
 	 * lease row of each claim is still there, and, for a session this store
-	 * holds no claim on, unless no other holder's lease of it is fresh. A held
-	 * fence share-locks the lease row until the write ends, so a takeover waits
-	 * and sees what the write committed. For a session this store does not
-	 * hold, PostgreSQL's fence takes the shared advisory lock instead, and
-	 * MySQL's fence locks the row or its gap.
+	 * holds no claim on, unless no other holder's lease of it is fresh. On
+	 * PostgreSQL every fence first takes the session's advisory lock, which a
+	 * claim takes exclusively ({@link LeaseQueries.claimLock}), so a takeover
+	 * waits for the write and sees what it committed: a held fence takes it
+	 * shared ({@link LeaseQueries.fenceLock}), and a fence without a claim
+	 * exclusively ({@link LeaseQueries.foreignLock}), so a held write and a
+	 * write without a claim never run at once. A held fence then reads this store's row
+	 * `FOR KEY SHARE` until the write ends: the heartbeat's update, which
+	 * takes the row `FOR NO KEY UPDATE`, does not wait for the write, and a
+	 * release or a sweep, which delete the row, do. MySQL's fence locks the
+	 * row or its gap.
 	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
 	 * another transaction's lock. On PostgreSQL its reads wait within its
 	 * `lock_timeout`, in one attempt; a timeout leaves ownership unconfirmed,
@@ -5672,11 +6406,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * run under the fence's lock bound: `SET LOCAL lock_timeout` sets it before
 	 * them and sets it back `TO DEFAULT` after them, the value the opening gave
 	 * the transaction (the login's, the database's or the server's), so the
-	 * write that follows waits as that default says. On MySQL and MariaDB a
-	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
-	 * caller runs the whole transaction again; one at or past it refuses the
-	 * write. A PostgreSQL read that times out throws {@link SessionLeaseFenceTimeoutError},
-	 * and so does a claim that lapsed while the fences waited (see {@link #refuseLapsed}).
+	 * write that follows waits as that default says. Each PostgreSQL fence is
+	 * one simple query ({@link LeaseQueries.fenceText}): the session's
+	 * advisory lock, then the read that decides it, in one round trip. On
+	 * MySQL and MariaDB a refused read before `deadline` throws
+	 * {@link FenceLockRefused}, so the caller runs the whole transaction again;
+	 * one at or past it refuses the write. A PostgreSQL fence that times out
+	 * throws {@link SessionLeaseFenceTimeoutError}, and so does a claim that
+	 * lapsed while the fences waited (see {@link #refuseLapsed}).
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -5690,12 +6427,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
 			try {
-				if (claim) {
-					if ((await this.#lockingRead(transaction, "held", values)).length > 0) continue;
+				const text = postgres ? lease.fenceText?.(claim !== undefined, sessionId, this.#holder) : undefined;
+				let found: boolean;
+				if (text) {
+					const answers = (await transaction.unsafe(text.join("; "))) as unknown as SqlSessionStorageResult[];
+					found = (answers.at(-1) ?? []).length > 0;
 				} else {
-					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
-					if ((await this.#lockingRead(transaction, "foreign", values)).length === 0) continue;
+					// MySQL's fence, and a PostgreSQL id no literal can hold: its values bound.
+					const lock = claim ? lease.fenceLock : lease.foreignLock;
+					if (lock) await run(transaction, lock, values);
+					found = (await this.#lockingRead(transaction, claim ? "held" : "foreign", values)).length > 0;
 				}
+				if (claim ? found : !found) continue;
 			} catch (err) {
 				if (!isLockTimeoutError(err)) throw err;
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
@@ -5740,8 +6483,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * append statement ({@link DialectQueries.pgAppend}); `COMMIT` is the
 	 * third. Within its bound the fence refuses as {@link #runFences} does,
 	 * and a fence whose wait passed it refuses the write the same way. A fence
-	 * of a session id that is not canonical runs as {@link #fencedTransaction}
-	 * runs it, its values bound, in round trips of its own.
+	 * whose session id no literal can hold (one with a NUL) runs as
+	 * {@link #fencedTransaction} runs it, its values bound.
 	 */
 	async #appendTransaction(
 		operation: "append" | "appendBatch",
@@ -5815,8 +6558,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Make whichever of the store's tables are missing, and the lease
 	 * table's holder index with a lease table this start-up makes; returns
-	 * whether it made that index, and whether the store keeps the id table
-	 * (see {@link #ids}). On PostgreSQL one look at which tables exist goes
+	 * whether it made that index, whether the store keeps the id table
+	 * (see {@link #ids}), and on PostgreSQL the statement that makes the
+	 * index of an id table that was there (`idIndex`), which init runs after
+	 * the table check. On PostgreSQL one look at which tables exist goes
 	 * first, outside any lock, with one read of what this login may make of
 	 * the id table ({@link #pgIdStatements}): when all of them exist, nothing
 	 * more runs, so a store starting on made tables never queues on the
@@ -5848,7 +6593,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `CREATE TABLE IF NOT EXISTS` without its privilege even for a table that
 	 * exists).
 	 */
-	async #createTables(look: TablesPresentRow | undefined): Promise<{ indexMade: boolean; ids: boolean }> {
+	async #createTables(
+		look: TablesPresentRow | undefined,
+	): Promise<{ indexMade: boolean; ids: boolean; idIndex: readonly string[] }> {
 		const lease = this.#q.lease;
 		const ids = this.#q.ids;
 		const idTable = `${this.#table}_ids`;
@@ -5862,7 +6609,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				await this.#setup(ids.createTable);
 				if (ids.createIndex) await this.#setup(ids.createIndex);
-				return { indexMade: false, ids: true };
+				return { indexMade: false, ids: true, idIndex: [] };
 			} catch (err) {
 				if (!isPrivilegeRefusal(err)) throw err;
 				const indexes = ids.sidIndexes;
@@ -5872,21 +6619,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					(await this.#readOne("open", indexes, { table: idTable })).length > 0;
 				if (!kept)
 					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
-				return { indexMade: false, ids: kept };
+				return { indexMade: false, ids: kept, idIndex: [] };
 			}
 		}
 		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-		const idStatements = await this.#pgIdStatements(look);
+		const id = await this.#pgIdStatements(look);
+		// The index of an id table that is there is built after the table check (see init), which its build's
+		// comparison of every row must not go before.
+		const idStatements = id?.existing ? [] : id?.statements;
+		const idIndex = id?.existing ? id.statements : [];
 		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
 		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
-			return { indexMade: false, ids: idStatements !== undefined };
+			return { indexMade: false, ids: id !== undefined, idIndex };
 		}
 		let indexMade = false;
-		let idsMade = idStatements !== undefined;
+		let idsMade = id !== undefined;
 		await this.#postgres("open", "start-up", async transaction => {
 			// A rolled-back attempt may have made an index or met a privilege refusal the next attempt does not.
 			indexMade = false;
-			idsMade = idStatements !== undefined;
+			idsMade = id !== undefined;
 			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
 			// The path index goes with the table, so the login that makes the table owns both.
@@ -5925,13 +6676,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				idsMade = false;
 			}
 		});
-		return { indexMade, ids: idsMade };
+		return { indexMade, ids: idsMade, idIndex: idsMade ? idIndex : [] };
 	}
 
 	/**
 	 * PostgreSQL, `createTable` on: the statements that make what is missing
 	 * of the id table and its index, read before the start-up transaction that
-	 * runs them (see {@link #createTables}); `undefined` when this login may
+	 * runs them (see {@link #createTables}), and whether the id table is there
+	 * (`existing`: then the statements are its index's, which init builds
+	 * after the table check); `undefined` when this login may
 	 * not make a missing one ({@link PG_ID_TABLE_RIGHTS}): no `CREATE` on the
 	 * store's schema, or not the owner of an id table that has no index, which
 	 * PostgreSQL asks of `CREATE INDEX` even with `IF NOT EXISTS`. Such a login
@@ -5941,7 +6694,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hold every writer of the table for its length, so a store without one
 	 * takes the id rows of a directory delete by their keys.
 	 */
-	async #pgIdStatements(look: TablesPresentRow | undefined): Promise<string[] | undefined> {
+	async #pgIdStatements(
+		look: TablesPresentRow | undefined,
+	): Promise<{ statements: string[]; existing: boolean } | undefined> {
 		const ids = this.#q.ids;
 		const name = `${this.#table}_ids`;
 		const index = ids.createIndex === undefined ? [] : [ids.createIndex];
@@ -5952,13 +6707,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let reason: string;
 		if (!(look?.ids ?? (await this.#hasTable(name)))) {
 			if (rights?.can_create === true) {
-				return [ids.createTable, ...index, ...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex])];
+				return {
+					statements: [
+						ids.createTable,
+						...index,
+						...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex]),
+					],
+					existing: false,
+				};
 			}
 			reason = "this login may not create a table in the schema";
 		} else if (rights?.indexed === true) {
-			return [];
+			return { statements: [], existing: true };
 		} else if (rights?.owns === true) {
-			return index;
+			return { statements: index, existing: true };
 		} else {
 			reason = "the table has no index led by session_id, which only its owner may make";
 		}
@@ -6024,27 +6786,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Run one start-up statement of `init`. Stores that start at the same
-	 * moment on a PostgreSQL database without the tables would race: two
-	 * `CREATE TABLE IF NOT EXISTS` of one name both find no table, and one
-	 * fails (SQLSTATE 23505, 42P07 or 42710). So there every start-up
-	 * statement runs in its own start-up transaction of {@link #postgres},
-	 * which takes one transaction-scoped advisory lock; they run
-	 * one after another, and the lock ends with the transaction. Each
-	 * statement keeps its own transaction, so a duplicate-column error still
-	 * fails only its own ALTER. The tables themselves are made together, by
-	 * {@link #createTables}. On MySQL and SQLite the statement runs straight
-	 * on the client, outside any store transaction. On SQLite that skips the
-	 * call queue, so the caller must already hold `#exclusive` (`init` does),
-	 * or the statement can join another call's `BEGIN IMMEDIATE` on SQLite's
-	 * one connection.
+	 * Run one start-up step of `init`: `query`, then each of `more`. Stores
+	 * that start at the same moment on a PostgreSQL database without the
+	 * tables would race: two `CREATE TABLE IF NOT EXISTS` of one name both
+	 * find no table, and one fails (SQLSTATE 23505, 42P07 or 42710). So there
+	 * every start-up step runs in its own start-up transaction of
+	 * {@link #postgres}, which takes one transaction-scoped advisory lock; they
+	 * run one after another, and the lock ends with the transaction. Each
+	 * step keeps its own transaction, so a duplicate-column error still fails
+	 * only its own ALTER, and an error in a later statement of a step takes
+	 * back the earlier ones (`byte_len` and its backfill). The tables
+	 * themselves are made together, by {@link #createTables}. On MySQL and
+	 * SQLite the statements run straight on the client, one by one, outside
+	 * any store transaction. On SQLite that skips the call queue, so the
+	 * caller must already hold `#exclusive` (`init` does), or the statement can
+	 * join another call's `BEGIN IMMEDIATE` on SQLite's one connection.
 	 */
-	async #setup(query: string): Promise<void> {
+	async #setup(query: string, ...more: string[]): Promise<void> {
 		if (this.#adapter !== "postgres") {
-			await this.#client.unsafe(query);
+			for (const statement of [query, ...more]) await this.#client.unsafe(statement);
 			return;
 		}
-		await this.#postgres("open", "start-up", transaction => transaction.unsafe(query));
+		await this.#postgres("open", "start-up", async transaction => {
+			for (const statement of [query, ...more]) await transaction.unsafe(statement);
+		});
 	}
 
 	/**
@@ -6101,11 +6866,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * With `after`, a write (an append, see {@link #appendTransaction}) sends
 	 * step 2, step 3 as {@link PG_READ_ONLY_CHECK} and `after.statements` in
 	 * one simple query, its first round trip, and hands `work` their results,
-	 * one per statement. With `after.commits` (a heartbeat, see {@link #beat})
-	 * that query ends with `COMMIT`, whose answer is the transaction's: `work`
-	 * reads the results and sends nothing, so no statement of the transaction
-	 * waits for the client. The check fails on a default the
-	 * store honours, before any statement of `after` runs: the transaction
+	 * one per statement. With `after.commits` (a heartbeat and each of its
+	 * waits, see {@link #beat}) that query ends with `COMMIT`, whose answer is
+	 * the transaction's: `work` reads the results and sends nothing, so no
+	 * statement of the transaction waits for the client. The check fails on
+	 * a default the store honours, before any statement of `after` runs: the transaction
 	 * fails with {@link READ_ONLY_REFUSAL} as in step 3. An error in that
 	 * query's answer is a failed opening only when it answered `BEGIN`
 	 * itself; after `BEGIN` (from a `SET LOCAL` of the opening, the check or
@@ -6115,11 +6880,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * behind, since the query commits nothing, unless it ends with `COMMIT`,
 	 * which only statements that can run twice do: the store runs the attempt
 	 * once more on a new connection, whose fence is read again. Which one it
-	 * was, {@link pgFirstRoundTripEnd} tells.
+	 * was, {@link pgFirstRoundTripEnd} tells. A query that ends with `COMMIT`
+	 * gives `work` its results only with that `COMMIT`'s answer; with no such
+	 * answer the attempt fails. An error in answer to such a query, after
+	 * which the store's `COMMIT` finds no transaction open, may have come from
+	 * the wire or a pooler after the server ran the whole query and committed
+	 * (a nonfatal 08007): the store closes the connection and throws, and runs
+	 * nothing again.
 	 *
 	 * A failure:
 	 * - Repairless: an error in answer to the opening (a pooler's own refusal
-	 *   included; with `after`, one in answer to `BEGIN`), a connection that
+	 *   included; with `after`, one in answer to `BEGIN`, unless the query
+	 *   ended with `COMMIT`, see above), a connection that
 	 *   ended before that answer (with `after`, see below), or
 	 *   SQLSTATE 25006 (`read_only_sql_transaction`) or 42501
 	 *   (`insufficient_privilege`) from a later statement: the connection
@@ -6185,12 +6957,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				onAttempt?.();
 				let readOnly: ReadOnlySettingsRow | undefined;
 				let answers: SqlSessionStorageResult[] = [];
+				// The answer to the COMMIT that a query with `after.commits` carries, in that query.
+				let answeredCommit: SqlSessionStorageResult | undefined;
 				if (after === undefined) {
 					await reserved.unsafe(opening);
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
-					const sent = after.commits ? [...after.statements, "COMMIT"] : after.statements;
+					// A function for the statements runs now, after reserve: a statement whose bound is the time left to
+					// a deadline (a heartbeat's wait) counts the wait for a connection against that bound.
+					const statements = typeof after.statements === "function" ? after.statements() : after.statements;
+					const sent = after.commits ? [...statements, "COMMIT"] : statements;
 					let first: SqlSessionStorageResult;
 					try {
 						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...sent].join("; "));
@@ -6201,15 +6978,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						}
 						throw err;
 					}
-					state = "open";
 					// A simple query of several statements answers one result each.
 					const results = first as unknown as SqlSessionStorageResult[];
 					answers = results.slice(results.length - sent.length);
+					// A query that carried its own COMMIT ended its transaction, whatever that COMMIT answered.
+					state = after.commits ? "over" : "open";
+					if (after.commits) {
+						answeredCommit = results.length >= sent.length ? answers.at(-1) : undefined;
+						// Without that answer, whether the transaction committed is unknown: `work` must not read its
+						// results as the transaction's.
+						if (!answeredCommit) {
+							throw new Error(`SqlSessionStorage: the ${operation} transaction's COMMIT answered nothing`);
+						}
+					}
 				}
 				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
 				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 				result = await work(reserved, answers);
-				committed = after?.commits ? (answers.at(-1) ?? []) : await reserved.unsafe("COMMIT");
+				committed = answeredCommit ?? (await reserved.unsafe("COMMIT"));
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
 				// 25P03 proves nothing committed, even at COMMIT; a second must not use another retry's budget.
@@ -6234,6 +7020,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						sqlstate: sqlstate ?? pgErrorCode(err),
 					});
 					continue;
+				}
+				// A query with `after.commits` sent its `COMMIT` in that same message, so `unopened` does not tell
+				// it apart: the error may have answered its `BEGIN`, with nothing run, or have come from the wire
+				// or a pooler after the server had run the whole message and committed (a nonfatal 08007, say).
+				// The outcome is unknown, and it is not run again: the caller's next beat renews. A server error
+				// raised inside the block leaves that block aborted, so its `COMMIT` answers `ROLLBACK` (`over`),
+				// and a refusal the store repairs is `open`: those are handled below as for any other query.
+				if (left === "unopened" && after?.commits) {
+					await reserved.close();
+					throw err;
 				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
@@ -6499,51 +7295,139 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * ({@link #ids}), must have its `path` key, an index led by `session_id`
 	 * and the privileges the id row rule and the id reads use; whether it has
 	 * an index on `path COLLATE "C"` is read here too ({@link #idsPathIndexed}).
-	 * Runs whatever `createTable` is; a table that does not exist is
-	 * `#assertSchema`'s to report, or one this store never reads. It also reads
+	 * Runs whatever `createTable` is, and before the start changes a table that
+	 * is there: adds the session table's columns (`pending.columns`, which it
+	 * takes as there), builds the lease table's holder index
+	 * (`pending.holderIndex`) or the id table's index on `session_id`
+	 * (`pending.idIndex`, which init looks for again after its build: a name
+	 * another object holds makes that build do nothing), or writes a row (the
+	 * `byte_len` backfill). The
+	 * build and the write can run code the check refuses, and a refused start
+	 * leaves each table that was there as it was (with `createTable`,
+	 * `#createTables` has made a missing one first, as the store makes it); a
+	 * table that does not exist is `#assertSchema`'s to report, or one this
+	 * store never reads, and a table
+	 * with no column is refused for each column it lacks. The columns it
+	 * declares are its own keys ({@link PG_DECLARED_COLUMNS}), never a key an
+	 * object's prototype has. The paths and digests the store compares
+	 * ({@link PG_COMPARED_COLUMNS}) must be in deterministic collations, and
+	 * two it compares with each other ({@link PG_COMPARED_ACROSS}) not in two
+	 * that differ besides the default, and no index of a transcript
+	 * table may compare a key in a nondeterministic one
+	 * ({@link PG_INDEX_COLLATIONS}), use an operator class that is not built in,
+	 * or, unique, compare a text key other than as text's `=`
+	 * ({@link PG_INDEX_CLASSES}). It also reads
 	 * whether the session table has an index on `path COLLATE "C"`
 	 * ({@link PG_CPATH_INDEXES}), which sets {@link scopeReads}; without one the
 	 * store says so here, once.
+	 *
+	 * Limits: the check refuses a shape on which the store would act wrongly
+	 * without an error. A shape whose one effect is an error of the server at
+	 * the first statement it affects, which rolls that statement's transaction
+	 * back, it leaves to that error: a table in a publication of updates or
+	 * deletes without a replica identity the publication can use, or whose row
+	 * filter or column list does not fit it (55000, 42P10); a privilege the
+	 * login lacks (42501); a `NOT NULL` on a column an insert leaves out, such as
+	 * the session table's `title` (23502); a transcript table without the unique
+	 * key an `ON CONFLICT` names, or with its columns only `INCLUDE`d (42P10); an
+	 * index of another method, or a column stored `PLAIN`, too narrow for a part
+	 * or a blob (54000); and a block size other than 8 KiB, which narrows
+	 * B-tree's 2,704 bytes. An index the planner cannot use costs only a scan.
+	 * Nor does it see the rows already in the tables, DDL run while the store
+	 * runs, or an extension or hook of the server.
 	 */
-	async #checkTables(): Promise<void> {
+	async #checkTables(
+		pending: { columns?: ReadonlySet<string>; holderIndex?: boolean; idIndex?: boolean } = {},
+	): Promise<void> {
 		if (this.#adapter !== "postgres") {
 			await this.#checkKeysAndGrants();
 			return;
 		}
-		const tables: Array<[string, Record<string, PgDeclaredType>]> = [
-			[this.#table, PG_DECLARED_COLUMNS.session],
-			[`${this.#table}_parts`, PG_DECLARED_COLUMNS.parts],
-			[`${this.#table}_blobs`, PG_DECLARED_COLUMNS.blobs],
-			[`${this.#table}_refs`, PG_DECLARED_COLUMNS.refs],
+		const tables: Array<[string, PgTableRole]> = [
+			[this.#table, "session"],
+			[`${this.#table}_parts`, "parts"],
+			[`${this.#table}_blobs`, "blobs"],
+			[`${this.#table}_refs`, "refs"],
 		];
-		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
-		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
+		if (this.#q.lease) tables.push([this.#leaseTable, "lease"]);
+		if (this.#ids) tables.push([`${this.#table}_ids`, "ids"]);
 		const problems: string[] = [];
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
 			// An idle-ended attempt may have seen a schema the successful retry no longer sees.
 			problems.length = 0;
+			/** By compared column, the collation of that column in each table, for one check across the tables. */
+			const comparedIn = new Map<
+				string,
+				Array<{ role: PgTableRole; relation: string; oid: string; collation: string; isDefault: boolean }>
+			>();
 			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;
 			pathIndexed = cpath?.indexed === true;
-			for (const [name, declared] of tables) {
+			for (const [name, role] of tables) {
+				const declared: Record<string, PgDeclaredType> = PG_DECLARED_COLUMNS[role];
 				const relation = this.#relation(name);
 				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
-				if (columns.length === 0) continue;
+				// A table that does not exist is #assertSchema's to report, or one this store never reads; a table with no
+				// column is checked as any other, so it is refused for each column it lacks.
+				if (columns.length === 0) {
+					const [presence] = (await run(executor, PG_RELATION_PRESENT, { table: relation })) as Array<{
+						present: unknown;
+					}>;
+					if (presence?.present !== true) continue;
+				}
 				const found: string[] = [];
 				for (const [column, type] of Object.entries(declared)) {
 					const row = columns.find(candidate => candidate.name === column);
-					if (!row) found.push(`no column ${column}`);
-					else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
+					if (!row) {
+						if (role !== "session" || !pending.columns?.has(column)) found.push(`no column ${column}`);
+					} else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
 						found.push(`column ${column} of type ${row.type}, not ${type}`);
 					}
 				}
 				for (const row of columns) {
-					if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
+					// Its own keys only: `in` takes `constructor` or `__proto__` from the object's prototype.
+					if (!Object.hasOwn(declared, row.name)) {
+						found.push(`column ${row.name}, which the store does not declare`);
+					}
 					if (row.has_default) found.push(`a default on column ${row.name}`);
 					if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
 					if (row.identity !== "") found.push(`identity column ${row.name}`);
+				}
+				// The lease table's columns and keys are PG_LEASE_KEY_SHAPE's.
+				for (const column of PG_COMPARED_COLUMNS[role] ?? []) {
+					const row = columns.find(candidate => candidate.name === column);
+					if (!row) continue;
+					if (!row.deterministic) found.push(`a nondeterministic collation ${row.collation} on column ${column}`);
+					const seen = comparedIn.get(column) ?? [];
+					seen.push({
+						role,
+						relation,
+						oid: row.collation_oid,
+						collation: row.collation,
+						isDefault: row.default_collation,
+					});
+					comparedIn.set(column, seen);
+				}
+				if (role !== "lease") {
+					const keyed = (await run(executor, PG_INDEX_COLLATIONS, { table: relation })) as Array<{
+						name: string;
+						collation: string;
+					}>;
+					for (const index of keyed) {
+						found.push(
+							`index ${index.name} that compares a key in the nondeterministic collation ${index.collation}`,
+						);
+					}
+					for (const index of (await run(executor, PG_INDEX_CLASSES, { table: relation })) as IndexClassRow[]) {
+						found.push(
+							index.kind === "index class"
+								? `index ${index.name} on operator class ${index.detail}, which is not built in`
+								: `unique index ${index.name} that compares ${index.column} by operator class ${index.detail}, ` +
+										"not by text_ops, varchar_ops, text_pattern_ops or varchar_pattern_ops",
+						);
+					}
 				}
 				for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
 					// A parent is not on the table: say what the table is, as its own problem.
@@ -6563,6 +7447,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							index: `index ${object.name} on an expression or with a predicate`,
 							inheritance: `table ${object.name} inheriting from it`,
 							"referenced by": `a foreign key of table ${object.name} referencing it`,
+							persistence: `${object.name} storage, not permanent: an unlogged table loses its rows in a crash`,
+							"access method": `table access method ${object.name}, not heap`,
 						}[object.kind] ?? `${object.kind} ${object.name}`,
 					);
 				}
@@ -6595,7 +7481,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// An id read finds its rows by session_id; without the index each read scans the table.
 				if (declared === PG_DECLARED_COLUMNS.ids) {
 					const indexes = (await run(executor, PG_SID_INDEXES, { table: relation })) as unknown[];
-					if (indexes.length === 0) found.push("no index on column session_id");
+					if (indexes.length === 0 && !pending.idIndex) found.push("no index on column session_id");
 					const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: relation })) as Array<{
 						indexed: boolean;
 					}>;
@@ -6609,9 +7495,39 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							`its index name ${this.#relation(`${this.#leaseTable}_holder`)} taken by ${nameTakenBy}, ` +
 								"not by an index of it on holder",
 						);
-					} else if (!indexed) found.push("no index on column holder");
+					} else if (!indexed && !pending.holderIndex) found.push("no index on column holder");
+					for (const shape of (await run(executor, PG_LEASE_KEY_SHAPE, { table: relation })) as LeaseShapeRow[]) {
+						found.push(
+							{
+								"no key": "no unique index on session_id alone, which a claim's ON CONFLICT (session_id) needs",
+								"unique key": `unique index ${shape.name} keyed on other than the column session_id alone`,
+								"unique state": `unique index ${shape.name} that is not valid and ready, as a failed concurrent build leaves one`,
+								deferrable: `deferrable unique index ${shape.name}`,
+								exclusion: `index ${shape.name} of an exclusion constraint`,
+								"key class": `unique index ${shape.name} that compares session_id by operator class ${shape.detail}, not by text_ops, varchar_ops, text_pattern_ops or varchar_pattern_ops`,
+								"key collation": `unique index ${shape.name} that compares session_id in the nondeterministic collation ${shape.detail}`,
+								collation: `a nondeterministic collation ${shape.detail} on column ${shape.name}`,
+								nullable: `column ${shape.name} without a validated NOT NULL`,
+								"repeated column": `index ${shape.name} that names column ${shape.detail} more than once`,
+								"index class": `index ${shape.name} on operator class ${shape.detail}, which is not built in`,
+								"index method": `index ${shape.name} by access method ${shape.detail}, not btree`,
+							}[shape.kind] ?? `${shape.kind} ${shape.name}`,
+						);
+					}
 				}
 				if (found.length > 0) problems.push(`table ${relation} has ${found.join(", ")}`);
+			}
+			for (const [column, hub] of Object.entries(PG_COMPARED_ACROSS)) {
+				const seen = comparedIn.get(column) ?? [];
+				const central = seen.find(entry => entry.role === hub);
+				if (!central || central.isDefault) continue;
+				for (const entry of seen) {
+					if (entry === central || entry.isDefault || entry.oid === central.oid) continue;
+					problems.push(
+						`column ${column} of table ${entry.relation} in collation ${entry.collation} and of table ` +
+							`${central.relation} in collation ${central.collation}, which the store compares (42P22)`,
+					);
+				}
 			}
 		});
 		this.#scopeReads = pathIndexed ? "range" : "scan";
