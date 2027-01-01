@@ -2100,7 +2100,7 @@ mod read {
 		fn charge(&self, cost: usize) -> io::Result<()> {
 			let held = self.pos.held.get().saturating_add(cost);
 			self.pos.held.set(held);
-			let beside = self.beside.saturating_add(self.pos.bound.get());
+			let beside = self.beside;
 			held::check_limit(held.saturating_add(beside), self.pos.limit)
 				.map_err(|too_long| self.over(too_long))
 		}
