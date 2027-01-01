@@ -2975,6 +2975,7 @@ fn zmodload_features(
 		}
 		return Ok(t.autofeatures(msgs, Some(&nam), Some(modname), args, 0, IGNORE));
 	}
+	fes.retain(|fe| fe.pat.is_some() || !o(b'm'));
 	Ok(t.require_module(msgs, modname, Some(&mut fes), o(b's')))
 }
 
