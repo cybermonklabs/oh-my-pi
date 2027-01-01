@@ -994,7 +994,7 @@ pub fn read<T: Read>(
 		soft:  holding.share,
 	};
 	let start_offset = carry_over.len();
-	if buffer.capacity() < start_offset {
+	if false {
 		// A buffer too small for the bytes carried over gives way to them:
 		// their own block, of exactly their size, becomes the buffer. Grown
 		// to take a copy of them, the buffer would hold them twice, twice the
