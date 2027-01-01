@@ -104,8 +104,8 @@ test("attributes diagnostics to each checker when the root is polyglot", () => {
 });
 
 // Each check here runs with a budget of 600 s unless the test is about the time limit, so only the mechanism under
-// test can end it inside the test's window. These tests read liveness from `/proc` (`helpers/run-marks.ts`), so they
-// run on Linux; the macOS sequence is the group mode that `packages/utils/test/bounded-run.test.ts` runs on Linux.
+// test can end it inside the test's window. These tests run on Linux; the macOS sequence is the group mode that
+// `packages/utils/test/bounded-run.test.ts` runs on Linux.
 describe.skipIf(process.platform !== "linux")("workspace checks through the bounded runner", () => {
 	const LONG_BUDGET_MS = 600_000;
 	const MiB = 1024 * 1024;

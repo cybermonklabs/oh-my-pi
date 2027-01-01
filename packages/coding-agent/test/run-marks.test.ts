@@ -1,11 +1,66 @@
 /**
- * The liveness scan of `helpers/run-marks.ts` (Linux: it reads `/proc`) on a process mid-exec and on one with an empty
- * environment. The processes run on the OS clock, so each window here is real time.
+ * The liveness scan of `helpers/run-marks.ts` on this host (Linux reads `/proc`, macOS the kernel's process table), and
+ * on Linux on a process mid-exec and on one with an empty environment. The processes run on the OS clock, so each
+ * window here is real time.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { type EnvironFs, environOf, holdsMark, MARK_ENV, markedPids, readEnvironFile } from "./helpers/run-marks";
+import {
+	type EnvironFs,
+	environOf,
+	holdsMark,
+	MARK_ENV,
+	markedPids,
+	readEnvironFile,
+	survivorsAfter,
+} from "./helpers/run-marks";
+
+// Planted fault: a scan that reads no environment (or reads it as empty) finds no marked process, and the first check
+// fails; one that matches a mark by its prefix finds the process with another mark.
+describe.skipIf(process.platform === "win32")("the liveness scan on this host", () => {
+	test("finds the marked processes, a shell's child too, in sessions of their own until they are gone, and no process with another mark", async () => {
+		const mark = crypto.randomUUID();
+		const start = (argv: string[], value: string) =>
+			spawn(argv[0]!, argv.slice(1), { env: { ...Bun.env, [MARK_ENV]: value }, detached: true, stdio: "ignore" });
+		// The shell runs `sleep` as a child of its own: `; :` keeps it from running the last command in its place.
+		const children = [
+			start([process.execPath, "-e", "setInterval(() => {}, 60_000)"], mark),
+			start(["sleep", "60"], mark),
+			start(["/bin/sh", "-c", "sleep 60; :"], mark),
+			start(["sleep", "60"], `${mark}0`),
+		];
+		const marked = children.slice(0, 3).map(child => child.pid!);
+		const other = children[3]!.pid!;
+		const endGroups = (pids: number[]) => {
+			for (const pid of pids) {
+				try {
+					process.kill(-pid, "SIGKILL");
+				} catch {}
+			}
+		};
+		try {
+			const reading = (found: number[]) => ({
+				count: found.length,
+				missing: marked.filter(pid => !found.includes(pid)),
+				other: found.includes(other),
+			});
+			const expected = { count: 4, missing: [], other: false };
+			let seen = reading(markedPids(mark));
+			for (const deadline = Date.now() + 5_000; !Bun.deepEquals(seen, expected) && Date.now() < deadline;) {
+				await Bun.sleep(25);
+				seen = reading(markedPids(mark));
+			}
+			expect(seen).toEqual(expected);
+
+			endGroups(marked);
+			expect(await survivorsAfter(mark, 3_000)).toEqual([]);
+		} finally {
+			endGroups([...marked, other]);
+		}
+	}, 15_000);
+});
 
 /** Whether process `pid` still runs: its stat reads, and not as a zombie's. */
 function running(pid: number): boolean {
