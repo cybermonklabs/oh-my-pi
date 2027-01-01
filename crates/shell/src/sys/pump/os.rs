@@ -44,10 +44,12 @@ pub fn pipe(child_reads: bool) -> io::Result<(OsPipe, fs::File)> {
 	imp::pipe(child_reads)
 }
 
-/// The process is about to end: wait, at most a quarter of a second, for
-/// the repeats of the end of file that the closes of its macOS FIFO feeds
-/// still make for children asleep in them ([`Channel::close`]), then
-/// remove those FIFOs. The bound is for that wait alone, not for a close
+/// The process is about to end: settle its macOS FIFO feeds.
+///
+/// Wait, at most a quarter of a second, for the repeats of the end of
+/// file that the closes of its macOS FIFO feeds still make for children
+/// asleep in them ([`Channel::close`]), then remove those FIFOs. The
+/// bound is for that wait alone, not for a close
 /// still in hand (its read of the FIFO waits out a child's read in hand)
 /// nor for the removals after it. The repeats end with the process, and a
 /// child that holds such a FIFO without reading it keeps them going until
@@ -458,7 +460,7 @@ mod imp {
 		#[cfg(any(target_os = "linux", target_os = "android"))]
 		read_watch: Option<ready::Watch>,
 		/// The children's end; none once the feed lets it go (macOS, at the
-		/// close: [`Self::kick_after_close`]).
+		/// close: `Self::kick_after_close`).
 		read:       Option<fs::File>,
 		/// Our own reader, once needed. Linux: from the start, as only it can end
 		/// a write the pipe's end has in hand ([`UnixEnd::settle`]).
@@ -539,7 +541,7 @@ mod imp {
 		}
 
 		/// A duplicate of the children's end; `BrokenPipe` once the feed let
-		/// it go ([`Self::kick_after_close`]).
+		/// it go (`Self::kick_after_close`).
 		pub fn child_end(&self) -> io::Result<fs::File> {
 			self
 				.read
@@ -660,17 +662,16 @@ mod imp {
 		/// without one, and a read of ours could take a child's end of file
 		/// ([`Self::take`]).
 		pub fn writer(&self) -> Option<OsPipe> {
-			let file = match &self.fifo {
-				Some(fifo) => fifo.open(libc::O_WRONLY).ok()?,
-				None => {
-					let file = open(&self.path, fs::OpenOptions::new().write(true)).ok()?;
-					let id = |f: &fs::File| f.metadata().ok().map(|m| (m.dev(), m.ino()));
-					let ours = self.read.as_ref().and_then(id);
-					if ours.is_none() || id(&file) != ours {
-						return None;
-					}
-					file
-				},
+			let file = if let Some(fifo) = &self.fifo {
+				fifo.open(libc::O_WRONLY).ok()?
+			} else {
+				let file = open(&self.path, fs::OpenOptions::new().write(true)).ok()?;
+				let id = |f: &fs::File| f.metadata().ok().map(|m| (m.dev(), m.ino()));
+				let ours = self.read.as_ref().and_then(id);
+				if ours.is_none() || id(&file) != ours {
+					return None;
+				}
+				file
 			};
 			UnixEnd::new(OwnedFd::from(file)).ok().map(OsPipe)
 		}
@@ -843,7 +844,7 @@ mod imp {
 		}
 
 		/// Whether `st` is of the FIFO made.
-		fn is(&self, st: &libc::stat) -> bool {
+		const fn is(&self, st: &libc::stat) -> bool {
 			st.st_mode & libc::S_IFMT == libc::S_IFIFO
 				&& st.st_dev == self.made.st_dev
 				&& st.st_ino == self.made.st_ino
