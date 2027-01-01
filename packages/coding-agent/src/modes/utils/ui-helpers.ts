@@ -26,6 +26,7 @@ import type {
 	TranscriptSessionContextOptions,
 } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
+import { SHAKE_DELTA_TYPE } from "../../session/shake-delta";
 import { listSessionRecaps } from "../../session/session-index";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
@@ -33,7 +34,7 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { isLiveTranscriptMessage } from "../../session/transcript/messages";
+import { isLiveTranscriptMessage, LIVE_TRANSCRIPT_ENTRY_TYPE } from "../../session/transcript/messages";
 import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
@@ -331,9 +332,37 @@ function sameViewKey(a: ViewKey, b: ViewKey): boolean {
  * Changes of the session a replay must start over for: a rewind or other branch selection, a patch,
  * a reload. Appended entries are not among them.
  */
-function rewriteMark(manager: AgentViewSession["sessionManager"]): string {
+export function rewriteMark(manager: AgentViewSession["sessionManager"]): string {
 	const own = manager as Partial<AgentSession["sessionManager"]>;
 	return `${own.bodyRevision}:${own.branchNavigationRevision}:${own.loadRevision}`;
+}
+
+/** Entry kinds no transcript row comes from. */
+const ROWLESS_ENTRY_TYPES: Partial<Record<SessionEntry["type"], true>> = {
+	model_usage: true,
+	thinking_level_change: true,
+	model_change: true,
+	service_tier_change: true,
+	model_preset: true,
+	sampling_change: true,
+	label: true,
+	title_change: true,
+	ttsr_injection: true,
+	session_init: true,
+	mode_change: true,
+	credential_pin: true,
+};
+
+/**
+ * Whether an entry saved while the start replay builds is drawn by its own events, or draws no row. A `!`/`$`
+ * run, a fleet row or a custom message can be saved without events; those, and every kind not named here, start
+ * the replay over.
+ */
+function drawnByItsEvents(entry: SessionEntry): boolean {
+	if (entry.type === "message") return ["user", "assistant", "toolResult"].includes(entry.message.role);
+	if (entry.type === "custom")
+		return entry.customType !== SHAKE_DELTA_TYPE && entry.customType !== LIVE_TRANSCRIPT_ENTRY_TYPE;
+	return ROWLESS_ENTRY_TYPES[entry.type] === true;
 }
 
 /**
@@ -1408,6 +1437,11 @@ export class UiHelpers {
 		this.ctx.shell.transcript.dropParked();
 	}
 
+	/** Resolves once no replay is queued or building. */
+	async replaysSettled(): Promise<void> {
+		for (let tail: Promise<void> | undefined; tail !== this.#replayTail;) await (tail = this.#replayTail);
+	}
+
 	/**
 	 * Rebuild the transcript from the view session. Calls run one at a time; a call
 	 * superseded by a newer one before or during its replay rolls back without
@@ -1529,10 +1563,11 @@ export class UiHelpers {
 				}
 				if (superseded()) return;
 				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				// The events of the entries saved while the start replay builds wait behind it and draw
-				// them: only a rewrite starts it over.
+				// The events of the user, assistant and tool-result entries saved while the start replay builds
+				// wait behind it and draw them: a rewrite, or an entry drawn without events, starts it over.
 				const changed = options.inRebuild
-					? rewriteMark(ctx.viewSession.sessionManager) !== rewrites
+					? rewriteMark(ctx.viewSession.sessionManager) !== rewrites ||
+						!ctx.viewSession.sessionManager.getEntries().slice(replayEntryCount).every(drawnByItsEvents)
 					: entriesChanged;
 				if (!changed && passRendererSetVersion === this.#textRendererSetVersion) break;
 				replayAttempts++;

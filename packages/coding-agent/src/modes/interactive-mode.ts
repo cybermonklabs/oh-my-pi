@@ -7792,6 +7792,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#uiHelpers.transcriptMessages();
 	}
 
+	replaysSettled(): Promise<void> {
+		return this.#uiHelpers.replaysSettled();
+	}
+
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
 		if (!this.#uiHelpers.keepTranscriptPrefix(shown)) return false;
 		this.#reconcileWithTranscript();

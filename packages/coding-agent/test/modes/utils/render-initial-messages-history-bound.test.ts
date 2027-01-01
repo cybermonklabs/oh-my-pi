@@ -20,6 +20,9 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
+import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { ExecRun } from "../../../src/ui/transcript/exec-run";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import {
@@ -141,6 +144,7 @@ function liveChat(manager: SessionManager, settings: Record<string, unknown> = {
 				? focus.replayStart(options)
 				: helpers.renderInitialMessages(options),
 		updatePendingMessagesDisplay: helpers.updatePendingMessagesDisplay.bind(helpers),
+		replaysSettled: () => helpers.replaysSettled(),
 	});
 	return {
 		ctx,
@@ -164,6 +168,11 @@ function liveChat(manager: SessionManager, settings: Record<string, unknown> = {
 			streaming = true;
 		},
 		text: () => renderTranscript(ctx).join("\n"),
+		/** Every row of the transcript; `text` shows the last 1,000. */
+		wholeText: () =>
+			createTestTerminal(() => ({ main: ctx.shell.transcript.nodes }), { columns: 120, rows: 20_000 })
+				.screen()
+				.join("\n"),
 	};
 }
 
@@ -1228,6 +1237,18 @@ describe("the hold of the start replay", () => {
 		await chat.ctx.renderInitialMessages();
 		expect(collected).toBe(0);
 	});
+
+	it("resolves, and later events draw as before, when the restore after its commit fails", async () => {
+		const chat = liveChat(longSession());
+		chat.events.restorePendingReply = () => {
+			throw new Error("RESTORE_FAILED");
+		};
+
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+		await chat.events.runSerialized(async () => {});
+
+		expect(await updatesMerge(chat)).toBe(true);
+	});
 });
 
 describe("the start replay and a rewrite of the session", () => {
@@ -1251,6 +1272,164 @@ describe("the start replay and a rewrite of the session", () => {
 		expect(chat.passes).toHaveLength(2);
 		expect(chat.text()).not.toContain("OLD_BRANCH");
 		expect(count(chat.text(), "SHARED_ROOT")).toBe(1);
+	});
+});
+
+describe("the start replay and the entries saved while it builds", () => {
+	/** Runs the start replay with `meanwhile` at its first chunk; returns the transcript text once all events drew. */
+	async function startWith(chat: ReturnType<typeof liveChat>, meanwhile: () => void): Promise<string> {
+		chat.atFirstChunk(meanwhile);
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+		await chat.events.runSerialized(async () => {});
+		return chat.wholeText();
+	}
+
+	it("draws a `!` run that ended while it built once, below the history", async () => {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const text = await startWith(chat, () => {
+			// As the `!` command does: the card now, the record when it ends, and no session event.
+			const run = new ExecRun({ kind: "bash", source: "echo BANG_CMD", excluded: false });
+			const presentation = chat.ctx.presentExecRun(run, { deferred: false });
+			const message: BashExecutionMessage = {
+				role: "bashExecution",
+				command: "echo BANG_CMD",
+				output: "BANG_OUTPUT",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: Date.now(),
+			};
+			manager.appendMessage(message);
+			presentation.record(message);
+			run.setComplete(0, false);
+		});
+
+		expect(count(text, "echo BANG_CMD")).toBe(1);
+		expect(text.indexOf("AFTER_1_REPLY_END")).toBeLessThan(text.indexOf("echo BANG_CMD"));
+	});
+
+	it("draws a row saved with no event while it built (a fleet row) once, below the history", async () => {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const text = await startWith(chat, () => {
+			// As a fleet row is recorded: saved, then drawn by its writer, and no session event.
+			const timestamp = Date.now();
+			manager.appendCustomMessageEntry("fleet-probe", "FLEET_ROW_END", true, undefined, "agent", timestamp, true);
+			chat.helpers.addMessageToChat({
+				role: "custom",
+				customType: "fleet-probe",
+				content: "FLEET_ROW_END",
+				display: true,
+				details: undefined,
+				excludeFromContext: true,
+				timestamp,
+			} as AgentMessage);
+		});
+
+		expect(count(text, "FLEET_ROW_END")).toBe(1);
+		expect(text.indexOf("AFTER_1_REPLY_END")).toBeLessThan(text.indexOf("FLEET_ROW_END"));
+	});
+
+	it("makes one pass when only a prompt and a setting change were saved while it built", async () => {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const text = await startWith(chat, () => {
+			chat.sendPrompt("HELD_PROMPT_END");
+			manager.appendThinkingLevelChange("high");
+		});
+
+		expect(chat.passes).toHaveLength(1);
+		expect(count(text, "HELD_PROMPT_END")).toBe(1);
+		expect(text.indexOf("AFTER_1_REPLY_END")).toBeLessThan(text.indexOf("HELD_PROMPT_END"));
+	});
+});
+
+describe("a newer replay that takes the start replay's place before it commits", () => {
+	/**
+	 * A prompt is saved and announced at the start replay's first chunk, then `then` asks for a newer
+	 * replay. Returns the transcript text once both replays and the held events are done.
+	 */
+	async function heldThen(chat: ReturnType<typeof liveChat>, then: () => Promise<unknown>): Promise<string> {
+		let newer: Promise<unknown> | undefined;
+		chat.atFirstChunk(() => {
+			chat.sendPrompt("HELD_PROMPT_END");
+			newer = then();
+		});
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+		await newer;
+		await chat.events.runSerialized(async () => {});
+		return chat.wholeText();
+	}
+
+	it("draws a prompt the newer replay's branch move left behind nowhere", async () => {
+		const manager = longSession();
+		const chat = liveChat(manager);
+		const early = manager.getEntries()[40]?.id;
+		if (!early) throw new Error("no entry 40");
+		const text = await heldThen(chat, () => {
+			manager.branch(early);
+			chat.events.resetTranscriptAnchors();
+			return chat.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		});
+
+		expect(text).toContain("OLD_19_REPLY_END");
+		expect(text).not.toContain("AFTER_1_REPLY_END");
+		expect(text).not.toContain("HELD_PROMPT_END");
+	});
+
+	it("draws the prompt once when a reload replays the same transcript", async () => {
+		const chat = liveChat(longSession());
+		const text = await heldThen(chat, () => {
+			chat.events.resetTranscriptAnchors();
+			return chat.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		});
+
+		expect(count(text, "HELD_PROMPT_END")).toBe(1);
+	});
+
+	it("draws the prompt once when a rewind replays the same transcript", async () => {
+		const chat = liveChat(longSession());
+		const text = await heldThen(chat, () => chat.ctx.renderInitialMessages({ clearTerminalHistory: true }));
+
+		expect(count(text, "HELD_PROMPT_END")).toBe(1);
+	});
+
+	it("draws the prompt once when the newer replay fails", async () => {
+		const chat = liveChat(longSession());
+		const draw = chat.ctx.renderSessionContextIncrementally;
+		let calls = 0;
+		chat.ctx.renderSessionContextIncrementally = async (...args) => {
+			await draw(...args);
+			if (++calls === 2) throw new Error("NEWER_REPLAY_FAILED");
+		};
+		let failure: unknown;
+		const text = await heldThen(chat, () =>
+			chat.ctx.renderInitialMessages({ clearTerminalHistory: true }).catch((error: unknown) => {
+				failure = error;
+			}),
+		);
+
+		expect(String(failure)).toContain("NEWER_REPLAY_FAILED");
+		expect(count(text, "HELD_PROMPT_END")).toBe(1);
+	});
+
+	it("draws a prompt sent while a reload's replay builds once, below the held one", async () => {
+		const chat = liveChat(longSession());
+		const draw = chat.ctx.renderSessionContextIncrementally;
+		let calls = 0;
+		chat.ctx.renderSessionContextIncrementally = async (...args) => {
+			if (++calls === 2) chat.atFirstChunk(() => chat.sendPrompt("LATER_PROMPT_END"));
+			await draw(...args);
+		};
+		const text = await heldThen(chat, () => {
+			chat.events.resetTranscriptAnchors();
+			return chat.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		});
+
+		expect(count(text, "HELD_PROMPT_END")).toBe(1);
+		expect(count(text, "LATER_PROMPT_END")).toBe(1);
+		expect(text.indexOf("HELD_PROMPT_END")).toBeLessThan(text.indexOf("LATER_PROMPT_END"));
 	});
 });
 

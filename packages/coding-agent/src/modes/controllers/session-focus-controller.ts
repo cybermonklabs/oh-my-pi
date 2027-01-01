@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type AgentRef,
@@ -12,6 +13,7 @@ import { type AgentViewSession, hasOpenRun, isAgentViewSession } from "../../ses
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { InteractiveModeContext, RenderInitialMessagesOptions } from "../types";
+import { rewriteMark } from "../utils/ui-helpers";
 
 /** Whether a rebuild's own reads of the session already show `event`, the `arrival`-th it emitted. */
 export type ShownByRebuild = (event: AgentSessionEvent, arrival: number) => boolean;
@@ -369,7 +371,10 @@ export class SessionFocusController {
 			restored = rebuilt?.restored;
 			return restored !== undefined;
 		});
-		await restored;
+		// A failed restore must not fail the start: the events behind it still draw.
+		await restored?.catch((error: unknown) => {
+			logger.warn("Start replay restore failed", { error: error instanceof Error ? error.message : String(error) });
+		});
 	}
 
 	/**
@@ -430,7 +435,12 @@ export class SessionFocusController {
 		let liveRead = 0;
 		// Read at the latest commit: the start replay's events also drop what a replay committed after it shows.
 		let lateRead = 0;
+		// Held messages up to here drop: a newer replay replaced the session or moved its branch.
+		let dropThrough = 0;
 		if (start) this.ctx.eventController.holdShown(shown, collect);
+		const manager = target.sessionManager;
+		// Only the start replay reads it: a worker's view can have no session manager.
+		const rewrites = start && rewriteMark(manager);
 		let committed = false;
 		await this.ctx.renderInitialMessages({
 			...(start ?? { clearTerminalHistory: true, renew: true, focus: true }),
@@ -440,6 +450,15 @@ export class SessionFocusController {
 				collect(context);
 			},
 		});
+		if (start && !committed && generation === this.#attachGeneration) {
+			// A newer replay took the start's place. The held events wait until it is done, so none draws into
+			// its staged view, then drop what it shows, or every message when it replaced the session or moved
+			// its branch: what the new view shows of those messages, it read.
+			const heldBefore = arrivals();
+			await this.ctx.replaysSettled();
+			const moved = target.sessionManager !== manager || rewriteMark(manager) !== rewrites;
+			if (moved && lateRead >= heldBefore) dropThrough = heldBefore;
+		}
 		if (generation !== this.#attachGeneration || (start && !committed)) return undefined;
 		this.ctx.eventController.restorePendingToolResults();
 
@@ -460,6 +479,7 @@ export class SessionFocusController {
 			}
 		});
 		function shown(event: AgentSessionEvent, arrival: number): boolean {
+			if (arrival <= dropThrough && event.type.startsWith("message_")) return true;
 			switch (event.type) {
 				case "agent_start":
 					// The status read started this run, or found it already over.

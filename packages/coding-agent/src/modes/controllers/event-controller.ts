@@ -1980,7 +1980,6 @@ export class EventController {
 		this.#dispatchGeneration++;
 		// The transcript is rebuilt for the new view; the old pending reply goes with it.
 		this.#pendingReply = undefined;
-		this.endRebuild();
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();

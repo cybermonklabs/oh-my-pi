@@ -1017,6 +1017,8 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	/** Resolves once no replay is queued or building. */
+	replaysSettled(): Promise<void>;
 	/**
 	 * Before a focus change leaves the main session's shown view: take it (blocks, live tool maps,
 	 * controller anchors) for the next focus replay to park (see
