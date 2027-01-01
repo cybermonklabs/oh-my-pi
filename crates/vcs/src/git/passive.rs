@@ -21,6 +21,7 @@ use std::{
 };
 
 use gix::config::source::Kind;
+use tokio_util::sync::CancellationToken;
 
 use super::{GitRepo, cli, open};
 use crate::error::{Error, Result};
@@ -62,23 +63,30 @@ struct CheckoutConfig {
 }
 
 /// The config of a checkout and the submodules status enters from it.
-struct Walk {
+struct Walk<'a> {
 	/// Superproject first.
 	configs:  Vec<CheckoutConfig>,
 	seen:     HashSet<PathBuf>,
 	/// Shared by every git call, and by the status that follows.
 	deadline: Instant,
+	/// Stops every git call, as it stops the status that follows.
+	cancel:   Option<&'a CancellationToken>,
 }
 
 impl GitRepo {
 	/// Derive the overrides a passive status of this checkout needs, by
-	/// `deadline`.
+	/// `deadline`. A triggered `cancel` stops the git that lists the config.
 	///
 	/// # Errors
 	/// When git cannot list the config in time, or the repository defines a
 	/// driver whose name cannot be overridden. Status must not run then.
-	pub(super) fn status_guard(&self, deadline: Instant) -> Result<StatusGuard> {
-		let mut walk = Walk { configs: Vec::new(), seen: HashSet::new(), deadline };
+	/// [`Error::Canceled`] after `cancel`.
+	pub(super) fn status_guard(
+		&self,
+		deadline: Instant,
+		cancel: Option<&CancellationToken>,
+	) -> Result<StatusGuard> {
+		let mut walk = Walk { configs: Vec::new(), seen: HashSet::new(), deadline, cancel };
 		if walk.add_checkout(self)?
 			&& let Some(overrides) = shared_overrides(&walk.configs)
 		{
@@ -122,7 +130,7 @@ impl GitRepo {
 	}
 }
 
-impl Walk {
+impl Walk<'_> {
 	/// Collect the config of `repo` and of every submodule status would enter.
 	/// `false` when some submodule could not be accounted for.
 	fn add_checkout(&mut self, repo: &GitRepo) -> Result<bool> {
@@ -136,7 +144,7 @@ impl Walk {
 		let args = ["--git-dir=.git", "config", "--show-scope", "-z", "--get-regexp", CONFIG_PATTERN]
 			.map(str::to_owned);
 		let timeout = self.deadline.saturating_duration_since(Instant::now());
-		let output = cli::run_sync(repo.root(), &args, timeout)?;
+		let output = cli::run_sync_cancellable(repo.root(), &args, timeout, self.cancel)?;
 		// Exit 1: nothing matched.
 		let listing = if output.exit_code == 1 {
 			String::new()
@@ -504,7 +512,7 @@ mod tests {
 			.expect("discover")
 			.expect("repository");
 		let guard = repo
-			.status_guard(Instant::now() + cli::COMMAND_TIMEOUT)
+			.status_guard(Instant::now() + cli::COMMAND_TIMEOUT, None)
 			.expect("guard");
 		let args = ["status", "--porcelain"].map(str::to_owned);
 		let args = if guard.ignore_submodules {
@@ -513,7 +521,7 @@ mod tests {
 			args.to_vec()
 		};
 		let out =
-			cli::run_status(repo.root(), &args, &guard.overrides, cli::COMMAND_TIMEOUT, 1 << 20)
+			cli::run_status(repo.root(), &args, &guard.overrides, cli::COMMAND_TIMEOUT, 1 << 20, None)
 				.expect("status");
 		assert_eq!(out.exit_code, 0, "{}", out.stderr);
 		Some(out.stdout)
@@ -642,7 +650,7 @@ mod tests {
 			.expect("discover")
 			.expect("repository");
 		let guard = repo
-			.status_guard(std::time::Instant::now() + std::time::Duration::from_secs(60))
+			.status_guard(std::time::Instant::now() + std::time::Duration::from_secs(60), None)
 			.expect("guard");
 		assert!(
 			!guard
