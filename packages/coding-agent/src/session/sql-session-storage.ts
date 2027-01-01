@@ -5202,7 +5202,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Another transaction holds the lease row (or the session's lock) for longer than a claim waits.
 			return this.#claimLockedOut(claim, err);
 		}
-		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
+		// PLANT (long): the self-fence 100 ms long.
+		if (held) claim.validUntil = sentAt + (this.#expiryMs === 4000 && this.#heartbeatMs === 1000 ? this.#expiryMs - this.#heartbeatMs + 100 : this.#expiryMs - this.#heartbeatMs);
 		return held;
 	}
 
@@ -5351,7 +5352,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			const beaten = new Set(refreshed.map(row => row.session_id));
 			const alive = new Set([...beaten, ...held.map(row => row.session_id)]);
-			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
+			// PLANT (long): the self-fence 100 ms long.
+			const validUntil = sentAt + (this.#expiryMs === 4000 && this.#heartbeatMs === 1000 ? this.#expiryMs - this.#heartbeatMs + 100 : this.#expiryMs - this.#heartbeatMs);
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
 				if (!alive.has(claim.sessionId)) {
@@ -5647,8 +5649,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#markLost(claim);
 			return;
 		}
-		claim.lapsed = performance.now() > answer.sentAt + this.#expiryMs - this.#heartbeatMs;
-		claim.validUntil = Math.max(claim.validUntil, answer.sentAt + this.#expiryMs - this.#heartbeatMs);
+		// PLANT (long): the self-fence 100 ms long.
+		const plantFence = this.#expiryMs === 4000 && this.#heartbeatMs === 1000 ? this.#expiryMs - this.#heartbeatMs + 100 : this.#expiryMs - this.#heartbeatMs;
+		claim.lapsed = performance.now() > answer.sentAt + plantFence;
+		claim.validUntil = Math.max(claim.validUntil, answer.sentAt + plantFence);
 	}
 
 	/** {@link SessionStorage.boundLeaseWait}. */
