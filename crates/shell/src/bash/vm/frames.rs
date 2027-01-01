@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 51;
+pub const FRAMES_VERSION: u32 = 53;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -443,6 +443,10 @@ struct ScratchImage {
 	/// A bash `( … )`'s own `{var}` redirections made so far
 	/// ([`ScratchIo::var_fds`]).
 	var_fds:      Option<Vec<super::proc::VarFd>>,
+	/// The rest of a refused line being dropped ([`ScratchIo::drain`]): a
+	/// restored op goes on dropping it, and the restore takes its hold on the
+	/// stream again before any vproc runs.
+	drain:        Option<super::proc::Drain>,
 	children:     Vec<(Vpid, Option<i32>)>,
 	/// How the stages of a pipeline the shell waits for ended so far
 	/// ([`super::proc::PipelineWait::procs`]).
@@ -553,6 +557,7 @@ fn scratch_image(
 		input: io.map_or_default(|io| io.input.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
+		drain: io.and_then(|io| io.drain.as_ref().map(|d| d.drain)),
 		children: sc.children.clone(),
 		procs: sc.pipeline.as_ref().map_or_default(|p| p.procs.clone()),
 		inline: sc.inline(),
@@ -795,7 +800,28 @@ impl Shell {
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
 		cx.store.put_blob(BlobSlot::Frames, &bytes)?;
 		report.bytes = bytes.len();
+		self.hand_drains();
 		Ok(report)
+	}
+
+	/// The drains are in the stored image: a drop of this shell before it
+	/// steps again hands them over to the ops restored from it, it does not
+	/// cut them ([`Shell::step`] takes them back).
+	fn hand_drains(&mut self) {
+		for p in &mut self.procs {
+			for f in &mut p.frames {
+				if let Some(hold) = f
+					.scratch
+					.as_mut()
+					.and_then(|sc| sc.io.as_mut())
+					.and_then(|io| io.drain.as_mut())
+					.and_then(|d| d.hold.as_mut())
+				{
+					hold.imaged();
+					self.handed = true;
+				}
+			}
+		}
 	}
 
 	/// Re-attach to a store that holds root state (and possibly a `Frames`
@@ -887,6 +913,7 @@ impl Shell {
 			fresh: Vec::new(),
 			ops: 0,
 			chld_in: Vec::new(),
+			handed: false,
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;
@@ -1120,16 +1147,24 @@ impl Shell {
 			// vprocs, jobs, in-memory pipes) keep their mark, so scheduling
 			// matches the plain run. Every other source (externals,
 			// callouts, tasks, fs, host files) was dropped or replaced by
-			// the restore: an `at` the count never holds retries it once.
+			// the restore: an `at` the count never holds retries it once. So
+			// do a timed read and a drain in flight, on any stream: their
+			// deadline (`Live`) is not imaged, and only the op that waits
+			// takes it again, when it retries (`probe::perform`,
+			// `probe::drain`).
+			let retries = p.frames.iter().filter_map(|f| f.scratch.as_ref()).any(|s| {
+				s.drain.is_some() || matches!(s.probing, Some(Probe::Input { timeout_ns: Some(_), .. }))
+			});
 			let blocked = p.blocked.map(|(key, at)| {
-				let exact = match &key {
-					WaitKey::Proc(_) | WaitKey::Job(_) => true,
-					WaitKey::Read { fd } | WaitKey::Write { fd } => vp
-						.fds
-						.get(*fd)
-						.is_some_and(|h| h.with_mem(|_| ()).is_some()),
-					_ => false,
-				};
+				let exact = !retries
+					&& match &key {
+						WaitKey::Proc(_) | WaitKey::Job(_) => true,
+						WaitKey::Read { fd } | WaitKey::Write { fd } => vp
+							.fds
+							.get(*fd)
+							.is_some_and(|h| h.with_mem(|_| ()).is_some()),
+						_ => false,
+					};
 				super::proc::Blocked { key, at: if exact { at } else { u64::MAX } }
 			});
 			vp.held_write =
@@ -1223,6 +1258,7 @@ impl Shell {
 							&& img.input.is_empty()
 							&& saved.is_empty()
 							&& img.var_fds.is_none()
+							&& img.drain.is_none()
 						{
 							None
 						} else {
@@ -1249,6 +1285,9 @@ impl Shell {
 								child: None,
 								gave_turn: false,
 								counts: None,
+								drain: img
+									.drain
+									.map(|drain| Box::new(super::proc::DrainState { drain, hold: None })),
 							}))
 						};
 						Some(Box::new(Scratch {
@@ -1326,6 +1365,25 @@ impl Shell {
 					vp.trap_frames += 1;
 				}
 				vp.frames.push(frame);
+			}
+			// A restored drain takes its hold on the stream again here, before
+			// any vproc runs: a sibling the saved order runs first would start
+			// a process on the stream in the middle of the refused line
+			// (`FdRef::drain_running`). That is a `read`'s drain and a `.
+			// /dev/fd/N`'s alike (`probe::drain_fd`). The shell's terminal has
+			// no key to hold.
+			for frame in &mut vp.frames {
+				let Some(io) = frame.scratch.as_mut().and_then(|s| s.io.as_mut()) else {
+					continue;
+				};
+				let Some(fd) = io.probing.as_ref().and_then(super::probe::drain_fd) else {
+					continue;
+				};
+				if let Some(state) = io.drain.as_mut()
+					&& state.hold.is_none()
+				{
+					state.hold = crate::bash::fd::DrainHold::of_fd(&vp.fds.handle(fd));
+				}
 			}
 			procs.push(Box::new(vp));
 		}
