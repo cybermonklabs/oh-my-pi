@@ -439,21 +439,22 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 		{
 			name: "terminates when entries are persisted during every pass (#7811)",
 			lengthAt: (call: number) => call + 1,
-			passes: 5,
+			// Five passes, and before the fifth, drawn in one piece, a build for the links of its replies.
+			builds: 6,
 		},
 		{
 			name: "replays once more when a single entry lands mid-replay",
 			lengthAt: (call: number) => (call === 0 ? 0 : 1),
-			passes: 2,
+			builds: 2,
 		},
-	])("replay convergence $name", async ({ lengthAt, passes }) => {
+	])("replay convergence $name", async ({ lengthAt, builds }) => {
 		const harness = makeRenderCtx(transcriptWith());
 		let call = 0;
 		spyOn(harness.ctx.viewSession.sessionManager, "getEntries").mockImplementation(
 			() => Array.from({ length: lengthAt(call++) }, () => ({ type: "message" })) as never,
 		);
 		await harness.helpers.renderInitialMessages();
-		expect(harness.transcriptSpy).toHaveBeenCalledTimes(passes);
+		expect(harness.transcriptSpy).toHaveBeenCalledTimes(builds);
 		expect(harness.ctx.initialChatRendered).toBeTrue();
 	});
 });

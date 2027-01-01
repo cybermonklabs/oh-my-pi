@@ -20,6 +20,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
+import { getAssistantMessageLinkTargets } from "@oh-my-pi/pi-coding-agent/session/transcript/link-targets";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { ExecRun } from "../../../src/ui/transcript/exec-run";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -1523,6 +1524,130 @@ describe("the start replay and the first frame of the history", () => {
 			expect(Array.from({ length: saved() }, (_, row) => count(text, `FLEET_${row}_END`))).toEqual([1, 1, 1, 1]);
 			expect(count(text, "REPLY_19")).toBe(1);
 			expect(chat.passes.map(pass => pass.sync)).toEqual([false, false, false, false, true]);
+		});
+	}
+
+	it("lets input run between the start replay's context build and its first chunk; a row saved then shows once", async () => {
+		const manager = history();
+		const chat = liveChat(manager);
+		const view = chat.ctx.viewSession;
+		const build = view.buildTranscriptSessionContext.bind(view);
+		// The passes begun when the first macrotask after the first context build runs (-1: it did not run).
+		let passesAtYield: number | undefined;
+		view.buildTranscriptSessionContext = options => {
+			const context = build(options);
+			if (passesAtYield === undefined) {
+				passesAtYield = -1;
+				setImmediate(() => {
+					passesAtYield = chat.passes.length;
+					manager.appendCustomMessageEntry(
+						"fleet-probe",
+						"YIELD_ROW_END",
+						true,
+						undefined,
+						"agent",
+						Date.now(),
+						true,
+					);
+				});
+			}
+			return context;
+		};
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+
+		const text = chat.wholeText();
+		expect(passesAtYield).toBe(0);
+		expect(chat.passes.map(pass => pass.sync)).toEqual([false, false]);
+		expect(count(text, "YIELD_ROW_END")).toBe(1);
+		expect(count(text, "REPLY_19")).toBe(1);
+	});
+
+	for (const [name, options] of [
+		["the start replay", { preserveExistingChat: true }],
+		["a replay", {}],
+	] as const) {
+		it(`draws every row a writer saves at each turn of input from the first context build to the commit (${name})`, async () => {
+			const manager = history();
+			const chat = liveChat(manager);
+			const transcript = chat.ctx.shell.transcript;
+			const commit = transcript.commit.bind(transcript);
+			let committed = false;
+			transcript.commit = (...args: Parameters<typeof commit>) => {
+				committed = true;
+				return commit(...args);
+			};
+			// The passes begun at each save: the first save is the turn after the first context build.
+			const passesAtSave: number[] = [];
+			const write = () => {
+				if (committed) return;
+				manager.appendCustomMessageEntry(
+					"fleet-probe",
+					`WRITER_${passesAtSave.length}_END`,
+					true,
+					undefined,
+					"agent",
+					Date.now(),
+					true,
+				);
+				passesAtSave.push(chat.passes.length);
+				setImmediate(write);
+			};
+			const view = chat.ctx.viewSession;
+			const build = view.buildTranscriptSessionContext.bind(view);
+			let started = false;
+			view.buildTranscriptSessionContext = buildOptions => {
+				const context = build(buildOptions);
+				if (!started) {
+					started = true;
+					setImmediate(write);
+				}
+				return context;
+			};
+			await chat.ctx.renderInitialMessages(options);
+
+			const text = chat.wholeText();
+			expect(passesAtSave[0]).toBe(0);
+			expect(chat.passes.map(pass => pass.sync)).toEqual([false, false, false, false, true]);
+			// How often each saved row shows: once each.
+			expect(passesAtSave.map((_, row) => count(text, `WRITER_${row}_END`))).toEqual(passesAtSave.map(() => 1));
+			expect(count(text, "REPLY_19")).toBe(1);
+		});
+	}
+
+	for (const [name, options, withEvents] of [
+		["the start replay", { preserveExistingChat: true }, true],
+		["a replay", {}, false],
+	] as const) {
+		it(`resolves the link of a reply saved during the fourth link-resolve call before the one-piece pass draws it (${name})`, async () => {
+			const manager = history();
+			manager.appendMessage(reply("EARLY_LINK_END see [a](./EARLY.md)"));
+			const chat = liveChat(manager);
+			const saved = saveEachPass(chat, manager);
+			const late = reply("LATE_LINK_END see [u](./LATE.md)");
+			const asked: string[][] = [];
+			Object.assign(chat.ctx, {
+				resolveAssistantMessageLinkHrefs: async (hrefs: readonly string[]) => {
+					asked.push([...hrefs]);
+					if (asked.length === 4) {
+						manager.appendMessage(late);
+						if (withEvents) {
+							void chat.events.dispatchSessionEvent({ type: "message_start", message: late });
+							void chat.events.dispatchSessionEvent({ type: "message_end", message: late });
+						}
+					}
+					return new Map(hrefs.map(href => [href, `/abs/${href}`]));
+				},
+			});
+			await chat.ctx.renderInitialMessages(options);
+			await chat.events.runSerialized(async () => {});
+
+			expect(asked).toHaveLength(5);
+			expect(asked[4]).toContain("./LATE.md");
+			expect(getAssistantMessageLinkTargets(chat.ctx).get("./LATE.md")).toBe("/abs/./LATE.md");
+			expect(chat.passes.map(pass => pass.sync)).toEqual([false, false, false, false, true]);
+			const text = chat.wholeText();
+			expect(count(text, "LATE_LINK_END")).toBe(1);
+			expect(Array.from({ length: saved() }, (_, row) => count(text, `FLEET_${row}_END`))).toEqual([1, 1, 1, 1]);
 		});
 	}
 });

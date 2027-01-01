@@ -1517,6 +1517,12 @@ export class UiHelpers {
 			}
 			let replayEntryCount = session.sessionManager.getEntries().length;
 			let rewrites = rewriteMark(session.sessionManager);
+			// Input runs between the context's build and the first chunk. A replay drawn in one piece while a run
+			// streams does not wait: live events must not land between its reads.
+			if (!ctx.viewSession.isStreaming || options.focus) {
+				await waitForImmediate();
+				if (superseded()) return;
+			}
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
 			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 			if (superseded()) return;
@@ -1599,8 +1605,9 @@ export class UiHelpers {
 				}
 				onePiece = replayAttempts + 1 >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS;
 				if (onePiece) {
-					// Its link targets first, the one wait; the context, the counts and the drawing follow in one step.
-					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+					// Its link targets first, the one wait: those of a context built now, so only a reply saved during the
+					// wait itself lacks its target. The context, the counts and the drawing follow in one step.
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(buildContext()));
 					if (superseded()) return;
 					logger.warn("renderInitialMessages: entries kept arriving; drawing the last replay pass in one piece", {
 						attempts: replayAttempts,
