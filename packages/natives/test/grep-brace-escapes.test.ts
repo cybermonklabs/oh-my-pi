@@ -12,7 +12,9 @@ describe("grep with braces", () => {
 	// text; `x\N\{U+61\}` searched for `x`, any character and `{U+61}`, and
 	// `\b\{start\}foo` for a boundary, then `{start}foo`. In `${platform}`
 	// the `$` stayed an anchor, which no `{` can follow, and inside
-	// `\Q…\E` an escaped brace searched for a backslash.
+	// `\Q…\E` an escaped brace searched for a backslash. A `\Q` without `\E`
+	// also took the `)` the matcher puts around the pattern as text, so the
+	// pattern failed and the search took it as literal text.
 	const rows: Array<[pattern: string, text: string]> = [
 		["(a)\\g{-1}", "aa\nab\n"],
 		["(?<n>a)\\k{n}", "aa\nab\n"],
@@ -23,6 +25,8 @@ describe("grep with braces", () => {
 		["${platform}", "x ${platform} y\nx platform y\n"],
 		// oxlint-disable-next-line no-template-curly-in-string -- literal `${…}` is the text under test
 		["\\Q${x}\\E", "a ${x} b\na x b\n"],
+		["\\Qfoo(bar)", "x foo(bar) y\nx foobar y\n"],
+		["foo\\Q", "foo\nbar\n"],
 	];
 	for (const [pattern, text] of rows) {
 		it(`finds the one matching line for ${pattern}`, async () => {

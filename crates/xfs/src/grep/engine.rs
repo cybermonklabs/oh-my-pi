@@ -231,11 +231,15 @@ fn find_valid_repetition(bytes: &[u8], start: usize) -> Option<usize> {
 /// and Rust `regex`'s `\b{start}`, `\b{end}`, `\b{start-half}`,
 /// `\b{end-half}`), and a `$` right before such a `{` outside a character
 /// class, which as an anchor could never match there:
-/// `${platform}` becomes `\$\{platform\}`.
+/// `${platform}` becomes `\$\{platform\}`. Text from `\Q` to `\E` stays as
+/// written, and a `\Q` without `\E` gets one at the end: `\Qfoo(bar)`
+/// becomes `\Qfoo(bar)\E`.
 fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 	const WORD_BOUNDARY_FORMS: [&[u8]; 4] = [b"{start}", b"{end}", b"{start-half}", b"{end-half}"];
 	let bytes = pattern.as_bytes();
-	if !bytes.iter().any(|&b| b == b'{' || b == b'}') {
+	if !bytes.iter().any(|&b| b == b'{' || b == b'}')
+		&& memchr::memmem::find(bytes, br"\Q").is_none()
+	{
 		return Cow::Borrowed(pattern);
 	}
 	let mut out = String::with_capacity(pattern.len() + 8);
@@ -267,11 +271,18 @@ fn sanitize_braces(pattern: &str) -> Cow<'_, str> {
 					out.push_str(&pattern[i..i + form.len()]);
 					i += form.len();
 				} else if ch == 'Q' {
-					// PCRE2 takes all up to `\E` as text, backslashes too.
-					let end =
-						memchr::memmem::find(&bytes[i..], br"\E").map_or(bytes.len(), |off| i + off);
-					out.push_str(&pattern[i..end]);
-					i = end;
+					// PCRE2 takes all up to `\E` as text, backslashes too, and
+					// to the end without one; the matcher's `(?:…)` around the
+					// pattern would then be text too, so close the quote here.
+					if let Some(off) = memchr::memmem::find(&bytes[i..], br"\E") {
+						out.push_str(&pattern[i..i + off]);
+						i += off;
+					} else {
+						out.push_str(&pattern[i..]);
+						out.push_str(r"\E");
+						i = bytes.len();
+						modified = true;
+					}
 				}
 			},
 			b'{' => {
@@ -470,6 +481,28 @@ mod tests {
 		assert_eq!(reason, None);
 		assert!(engine.is_match(b"a ${x} b").unwrap());
 		assert!(!engine.is_match(br"a \$\{x\} b").unwrap());
+	}
+
+	#[test]
+	fn unclosed_quote_is_text_to_the_end() {
+		// PCRE2 and Perl take `\Q` without `\E` as text to the end. The
+		// matcher wraps the pattern in `(?:…)`, whose `)` the quote then took
+		// too, so the pattern failed and the search took it as literal text.
+		for (pattern, sanitized, hit, miss) in [
+			(r"\Qfoo(bar)", r"\Qfoo(bar)\E", &b"x foo(bar) y"[..], &b"x foobar y"[..]),
+			(r"a.\Q", r"a.\Q\E", b"ab", b"a"),
+			(r"\Qa\", r"\Qa\\E", br"x a\ y", b"x a y"),
+		] {
+			assert_eq!(sanitize_braces(pattern), sanitized, "{pattern}");
+			let (engine, reason) =
+				Engine::compile_with_fallback(pattern, false, false).expect("PCRE2 pattern");
+			assert!(matches!(engine, Engine::Pcre(_)), "{pattern}");
+			assert_eq!(reason, None, "{pattern}");
+			assert!(engine.is_match(hit).unwrap(), "{pattern}");
+			assert!(!engine.is_match(miss).unwrap(), "{pattern}");
+		}
+		// An escaped backslash before `Q` opens no quote.
+		assert_eq!(sanitize_braces(r"a\\Qb"), r"a\\Qb");
 	}
 
 	#[test]
