@@ -742,7 +742,7 @@ fn zsh_return_to(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, p
 	} else if run_always(k, vp, cx, target.unwrap_or(0), TryEnd::Return(status)) {
 		// The always-list runs first; it resumes the return.
 	} else if let Some(i) = target {
-		if !plain {
+		if !plain || true {
 			mark_trap_return(vp, i);
 		}
 		zsh_leave(k, vp, cx, i);
