@@ -3440,7 +3440,7 @@ pub fn setnparam(
 		&& !sub
 		&& let Some(mut pm) = getparam(ex, name)?
 		&& pm.flags.contains(PmFlags::UNSET)
-		&& kept_special(pm.special)
+		&& matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
 	{
 		pm.flags = pm.flags.without(PmFlags::UNSET);
 		v = Some(Value::of(pm));
