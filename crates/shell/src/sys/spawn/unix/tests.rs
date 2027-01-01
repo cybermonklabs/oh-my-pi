@@ -631,12 +631,8 @@ fn check_tool_nice(
 	// SAFETY: no pointers.
 	let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
 	let tool = omp_builtins::TOOL_NICE;
-	if before >= tool {
-		// A nice value cannot be lowered back without privilege.
-		eprintln!(
-			"skipping {name}: this process runs at nice {before} already (a tool process started \
-			 it), so a child reading {tool} would not show that its spawn set it"
-		);
+	if let Some(line) = tool_nice_absence(name, before, tool) {
+		say_absent(name, &line);
 		return;
 	}
 	let env = EnvView::default();
@@ -687,6 +683,76 @@ fn check_tool_nice(
 	assert_eq!(String::from_utf8_lossy(&out.captured()), format!("{tool}\n{tool}\n"));
 	let nices = thread_nices();
 	assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+}
+
+/// The line test `name`'s nice check says in a process that runs at nice
+/// `before`, where a spawn gives tool processes nice `tool`; `None` below
+/// `tool`, where the check runs. At `tool` or above, a child reading `tool`
+/// would not show that its spawn set it, and a process cannot lower its own
+/// nice value back without privilege.
+#[cfg(target_os = "linux")]
+fn tool_nice_absence(name: &str, before: libc::c_int, tool: libc::c_int) -> Option<String> {
+	(before >= tool).then(|| {
+		format!(
+			"NOT-RUN {name}: ABSENT: a nice value below {tool}: this process runs at nice {before}, \
+			 so a child reading {tool} would not show that its spawn set it"
+		)
+	})
+}
+
+/// Failure mode: a nice check in a process that runs at the tool nice or
+/// above (one a tool process started) passes, and where libtest keeps a
+/// passing test's output to itself nothing says that it checked nothing, so
+/// a count of such runs reads each as a pass. The check records that it
+/// could not run where `SC_ABSENT_DIR` names a directory
+/// ([`crate::testkit::absent::record`]), and elsewhere says so on the
+/// binary's stderr, past libtest's capture.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nice_check_that_cannot_run_says_so() {
+	use std::os::unix::process::CommandExt as _;
+
+	const CHECK: &str = "ordinary_spawn_sets_tool_nice";
+	let line = tool_nice_absence(CHECK, 19, omp_builtins::TOOL_NICE)
+		.expect("nice 19 is at or above the tool nice");
+	assert_eq!(tool_nice_absence(CHECK, 0, omp_builtins::TOOL_NICE), None);
+	let records = tempfile::tempdir().expect("a directory for the record");
+	for recorded in [false, true] {
+		let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+		command
+			.args(["--exact", &format!("sys::spawn::unix::tests::{CHECK}"), "--test-threads=1"])
+			.env_remove("SC_ABSENT_DIR")
+			.stdin(std::process::Stdio::null());
+		if recorded {
+			command.env("SC_ABSENT_DIR", records.path());
+		}
+		// SAFETY: setpriority is async-signal-safe and takes no pointers.
+		unsafe {
+			command.pre_exec(|| {
+				if libc::setpriority(libc::PRIO_PROCESS, 0, 19) == 0 {
+					Ok(())
+				} else {
+					Err(io::Error::last_os_error())
+				}
+			});
+		}
+		let output = command.output().unwrap();
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		let said = format!("{}{stderr}", String::from_utf8_lossy(&output.stdout));
+		assert!(
+			output.status.success() && said.contains("1 passed"),
+			"the check at nice 19 did not pass: {said}"
+		);
+		let on_stderr = stderr.lines().any(|l| l == line);
+		let record = std::fs::read_to_string(records.path().join(CHECK)).ok();
+		if recorded {
+			assert_eq!(record.as_deref(), Some(line.as_str()), "the record: {said}");
+			assert!(!on_stderr, "a recorded absence was said on stderr too: {said}");
+		} else {
+			assert!(on_stderr, "the check at nice 19 did not say that it checked nothing: {said}");
+			assert_eq!(record, None, "an absence was recorded with no directory for it: {said}");
+		}
+	}
 }
 
 /// Failure mode: a program the shell starts, its child included, runs at
@@ -1906,7 +1972,6 @@ fn settle_now(
 /// probe ([`busy_exec_reading`]) fails the test.
 #[cfg(target_os = "linux")]
 fn busy_exec_absent(dir: &std::path::Path, test: &str) -> bool {
-	use std::io::Write as _;
 	let program = dir.join("busy-probe");
 	write_program(&program, "#!/bin/sh\nexit 0\n");
 	let held = std::fs::OpenOptions::new()
@@ -1918,12 +1983,22 @@ fn busy_exec_absent(dir: &std::path::Path, test: &str) -> bool {
 	match busy_exec_reading(ran, test) {
 		Ok(None) => false,
 		Ok(Some(line)) => {
-			if !crate::testkit::absent::record(test, &line) {
-				let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
-			}
+			say_absent(test, &line);
 			true
 		},
 		Err(why) => panic!("{why}"),
+	}
+}
+
+/// Says that `test` left out what needs a capability this run lacks, in
+/// `line`: recorded where sami checks gives a directory for it
+/// ([`crate::testkit::absent::record`]), else on the binary's stderr, past
+/// libtest's capture, one whole line in one write.
+#[cfg(target_os = "linux")]
+fn say_absent(test: &str, line: &str) {
+	use std::io::Write as _;
+	if !crate::testkit::absent::record(test, line) {
+		let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 	}
 }
 
