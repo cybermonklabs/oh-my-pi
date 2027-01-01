@@ -26,14 +26,29 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { storeFault } from "@oh-my-pi/pi-coding-agent/session/sql-store-fault";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { bundleDist } from "../../scripts/bundle-dist";
 import { compileCodingAgent } from "../../scripts/compile-binary";
-import { DB_NOW, type LeaseDb, openLeaseDb, rejection, STILL, transcript } from "./sql-session-lease-fixture";
+import {
+	DB_NOW,
+	type LeaseDb,
+	openLeaseDb,
+	rejection,
+	reserveWrapped,
+	STILL,
+	transcript,
+} from "./sql-session-lease-fixture";
 
 const PG_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const VARIABLE = "PI_SESSION_STORE_FAULT";
@@ -51,6 +66,8 @@ const CLIENT_AHEAD_MS = 20_000;
 const RELEASE_OMP = process.env.OMP_TEST_RELEASE_OMP;
 /** A build of a whole CLI bundle or binary, under a loaded runner. */
 const BUILD_MS = 600_000;
+/** How long after the store wrote it the append's first fence goes out in the lapse case. */
+const FENCE_DELAY_MS = 40;
 
 /** Run `run` with this tree a staging test image: the marker written beside the fault module, removed after. */
 async function inTestImage<T>(run: () => Promise<T> | T): Promise<T> {
@@ -184,9 +201,14 @@ describe.skipIf(!PG_URL)(`${VARIABLE} on PostgreSQL: each fault breaks the lease
 	}
 
 	/** A store of `db`, opened with `fault` in a test image, or as a release opens it with none. */
-	function openStore(db: LeaseDb, fault: Fault | undefined): Promise<SqlSessionStorage> {
-		if (fault === undefined) return db.open({ lease: STILL });
-		return inTestImage(() => withVariable(fault, () => db.open({ lease: STILL })));
+	function openStore(
+		db: LeaseDb,
+		fault: Fault | undefined,
+		wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient,
+		lease: { expiryMs: number; heartbeatMs: number } = STILL,
+	): Promise<SqlSessionStorage> {
+		if (fault === undefined) return db.open({ lease, wrap });
+		return inTestImage(() => withVariable(fault, () => db.open({ lease, wrap })));
 	}
 
 	it("refuses to open a store with a fault set outside a test image, naming the variable", async () => {
@@ -296,6 +318,311 @@ describe.skipIf(!PG_URL)(`${VARIABLE} on PostgreSQL: each fault breaks the lease
 			readAtWithin: readAt >= before && readAt <= after,
 		}).toEqual({ heartbeatNotAhead: true, readAtWithin: true });
 	});
+
+	/**
+	 * Another store holds a live lease of the session, and a transaction holds its lease row's lock (`FOR UPDATE`, no
+	 * session lock); a store with `fault` that holds no claim writes the session meanwhile. What the write did, and
+	 * the stored content.
+	 */
+	async function unclaimedWriteBesideLockedRow(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		const holder = await db.open({ lease: STILL });
+		expect(await holder.acquireSessionClaim?.(ID, file)).toBeFunction();
+		await holder.writeText(file, transcript(ID, "the holder's"));
+		await holder.drain();
+		const writer = await openStore(db, fault);
+		const unlock = await db.lockLeaseRow(ID);
+		try {
+			const outcome = await writer.writeText(file, transcript(ID, "without a claim")).then(
+				() => "written",
+				(error: unknown) => error,
+			);
+			return { outcome, content: (await db.row(file))?.content ?? "" };
+		} finally {
+			await unlock();
+		}
+	}
+
+	// If this regresses, the fault's write without a claim waits for the lease row's lock it never took before, and
+	// is refused for now where the fault let it through.
+	it("session_match: a write without a claim passes another holder's live lease while a transaction holds its row locked", async () => {
+		const { outcome, content } = await unclaimedWriteBesideLockedRow("session_match");
+		expect({ outcome, stored: content.includes("without a claim") }).toEqual({ outcome: "written", stored: true });
+	});
+
+	it("control for session_match beside a locked row: without the fault the live lease refuses the write", async () => {
+		const { outcome, content } = await unclaimedWriteBesideLockedRow(undefined);
+		expect({ lost: outcome instanceof SessionLeaseLostError, stored: content.includes("without a claim") }).toEqual({
+			lost: true,
+			stored: false,
+		});
+	});
+
+	/**
+	 * A store with `fault` claims a session and writes it; its row then lapses on the lease's clock alone (this
+	 * process saw the claim answered a moment ago), and the store appends a line, whose first fence goes out
+	 * {@link FENCE_DELAY_MS} after the store wrote it. What the append did, and the stored content.
+	 */
+	async function appendAfterRowLapse(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		let armed = false;
+		const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query, values) {
+				if (armed && query.includes(" AS held")) {
+					armed = false;
+					await Bun.sleep(FENCE_DELAY_MS);
+				}
+				return executor.unsafe(query, values);
+			},
+		});
+		const store = await openStore(db, fault, client => ({
+			options: client.options,
+			unsafe: late(client).unsafe,
+			transaction: callback => client.transaction(transaction => callback(late(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, late),
+		}));
+		expect(await store.acquireSessionClaim?.(ID, file)).toBeFunction();
+		await store.writeText(file, transcript(ID, "before the lapse"));
+		await store.drain();
+		await db.ageLease(ID, STILL.expiryMs * 2);
+		const line = `${JSON.stringify({ type: "custom", customType: "fault", id: "after", data: "after the lapse" })}\n`;
+		armed = true;
+		const outcome = await store
+			.openWriter(file)
+			.append(line)
+			.then(
+				() => "written",
+				(error: unknown) => (error instanceof SessionLeaseFenceTimeoutError ? error.reason : error),
+			);
+		return { outcome, content: (await db.row(file))?.content ?? "", lost: store.sessionClaimLost?.(ID) };
+	}
+
+	// If this regresses, the fault's append runs again after it confirmed its claim with the clock it read before
+	// the confirmation, finds the row the confirmation refreshed ahead of that clock, and refuses itself.
+	it("client_time: an append whose row lapsed lands once its claim is confirmed", async () => {
+		const { outcome, content, lost } = await appendAfterRowLapse("client_time");
+		expect({ outcome, stored: content.includes("after the lapse"), lost }).toEqual({
+			outcome: "written",
+			stored: true,
+			lost: false,
+		});
+	});
+
+	it("control for client_time after a lapse: without the fault the append lands once its claim is confirmed", async () => {
+		const { outcome, content, lost } = await appendAfterRowLapse(undefined);
+		expect({ outcome, stored: content.includes("after the lapse"), lost }).toEqual({
+			outcome: "written",
+			stored: true,
+			lost: false,
+		});
+	});
+
+	/**
+	 * A store with `fault` claims a session and writes it; its row then lapses on the lease's clock alone, so the
+	 * store's append confirms its claim and sends its exclusive fence, which passes. The server then ends that
+	 * transaction for idleness (SQLSTATE 25P03) before the append statement, and once its connection is closed the
+	 * claim's holder writes a heartbeat, on this process's clock under `client_time`, before the store runs the
+	 * transaction again. What the append did, how often the exclusive fence went out, the stored content, and whether
+	 * the claim was lost.
+	 */
+	async function appendRunAgainAfterBeat(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		let armed = false;
+		let idleEnds = 0;
+		let exclusiveSends = 0;
+		let beatDue = false;
+		const store = await openStore(db, fault, client => {
+			const reserve = client.reserve?.bind(client);
+			return {
+				options: client.options,
+				unsafe: (query, values) => client.unsafe(query, values),
+				transaction: callback => client.transaction(callback),
+				end: () => client.end?.() ?? Promise.resolve(),
+				...(reserve && {
+					async reserve() {
+						const connection = await reserve();
+						let ending = false;
+						return {
+							async unsafe(query, values) {
+								if (ending) {
+									ending = false;
+									idleEnds++;
+									beatDue = true;
+									const idle = new Error("terminating connection due to idle-in-transaction timeout");
+									throw Object.assign(idle, { errno: "25P03" });
+								}
+								const answer = await connection.unsafe(query, values);
+								if (query.includes("pg_advisory_xact_lock(") && query.includes(" AS held")) {
+									exclusiveSends++;
+									if (armed) {
+										armed = false;
+										ending = true;
+									}
+								}
+								return answer;
+							},
+							release: () => connection.release(),
+							async close() {
+								await connection.close();
+								if (!beatDue) return;
+								beatDue = false;
+								// Past the literal the ended transaction's fence was written with, on the clock the store reads.
+								await Bun.sleep(5);
+								const at = fault === "client_time" ? String(Date.now()) : DB_NOW.postgres;
+								await db.sql(`UPDATE ${db.leaseTable} SET heartbeat_at = ${at} WHERE session_id = @1`, [ID]);
+							},
+						};
+					},
+				}),
+			};
+		});
+		expect(await store.acquireSessionClaim?.(ID, file)).toBeFunction();
+		await store.writeText(file, transcript(ID, "before the lapse"));
+		await store.drain();
+		await db.ageLease(ID, STILL.expiryMs * 2);
+		const line = `${JSON.stringify({ type: "custom", customType: "fault", id: "after", data: "after the beat" })}\n`;
+		armed = true;
+		const outcome = await store
+			.openWriter(file)
+			.append(line)
+			.then(
+				() => "written",
+				(error: unknown) => (error instanceof SessionLeaseFenceTimeoutError ? error.reason : error),
+			);
+		return {
+			outcome,
+			idleEnds,
+			exclusiveSends,
+			stored: ((await db.row(file))?.content ?? "").includes("after the beat"),
+			lost: store.sessionClaimLost?.(ID),
+		};
+	}
+
+	// If this regresses, the store's own run-again after the idle end resends the fence with the clock it wrote
+	// before the heartbeat, finds the row ahead of that clock after its confirmation, and refuses itself.
+	it("client_time: an append the server ended for idleness after its confirmation lands once run again after a heartbeat", async () => {
+		expect(await appendRunAgainAfterBeat("client_time")).toEqual({
+			outcome: "written",
+			idleEnds: 1,
+			exclusiveSends: 2,
+			stored: true,
+			lost: false,
+		});
+	});
+
+	it("control for client_time after an idle end: without the fault the run-again lands after the heartbeat", async () => {
+		expect(await appendRunAgainAfterBeat(undefined)).toEqual({
+			outcome: "written",
+			idleEnds: 1,
+			exclusiveSends: 2,
+			stored: true,
+			lost: false,
+		});
+	});
+
+	/** Lease of the heartbeat rows. Their heartbeat timer never fires: the test holds it and drives one heartbeat. */
+	const BEAT_LEASE = { expiryMs: 20_000, heartbeatMs: 2000 };
+
+	/**
+	 * A store with `fault` holds a claim whose heartbeat timer this test holds, so the one heartbeat the test drives
+	 * is the only one. The server ends that heartbeat's transaction for idleness (SQLSTATE 25P03) before its
+	 * statements reach it, {@link FENCE_DELAY_MS} after the store wrote them, and the store runs the heartbeat again.
+	 * Whether a heartbeat answered after the idle end (only the run-again can), and whether the heartbeat it stored,
+	 * read before that heartbeat answers the store, is not older than the clock the store reads, taken at the idle end.
+	 */
+	async function beatRunAgain(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		const clock = async (): Promise<number> => {
+			if (fault === "client_time") return Date.now();
+			const [row] = await db.sql(`SELECT ${DB_NOW.postgres}::text AS now`);
+			return Number(row?.now);
+		};
+		let armed = false;
+		let endedAt: number | undefined;
+		let stored: number | undefined;
+		const store = await openStore(
+			db,
+			fault,
+			client => {
+				const reserve = client.reserve?.bind(client);
+				return {
+					options: client.options,
+					unsafe: (query, values) => client.unsafe(query, values),
+					transaction: callback => client.transaction(callback),
+					end: () => client.end?.() ?? Promise.resolve(),
+					...(reserve && {
+						async reserve() {
+							const connection = await reserve();
+							return {
+								async unsafe(query, values) {
+									const beat = query.includes("SET heartbeat_at = ") && query.endsWith("; COMMIT");
+									if (beat && armed) {
+										armed = false;
+										await Bun.sleep(FENCE_DELAY_MS);
+										endedAt = await clock();
+										const idle = new Error("terminating connection due to idle-in-transaction timeout");
+										throw Object.assign(idle, { errno: "25P03" });
+									}
+									const answer = await connection.unsafe(query, values);
+									if (beat && endedAt !== undefined && stored === undefined) {
+										const [row] = await db.sql(
+											`SELECT heartbeat_at::text AS at FROM ${db.leaseTable} WHERE session_id = @1`,
+											[ID],
+										);
+										stored = Number(row?.at);
+									}
+									return answer;
+								},
+								release: () => connection.release(),
+								close: () => connection.close(),
+							};
+						},
+					}),
+				};
+			},
+			BEAT_LEASE,
+		);
+		// The claim starts the store's heartbeat timer: it is taken here, and a timer that never fires stands in.
+		const realSetInterval = globalThis.setInterval;
+		let tick: (() => void) | undefined;
+		globalThis.setInterval = ((handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			if (tick === undefined && ms === BEAT_LEASE.heartbeatMs) {
+				tick = () => handler();
+				return realSetInterval(() => {}, 2 ** 31 - 1);
+			}
+			return realSetInterval(handler, ms, ...args);
+		}) as unknown as typeof setInterval;
+		try {
+			expect(await store.acquireSessionClaim?.(ID, file)).toBeFunction();
+		} finally {
+			globalThis.setInterval = realSetInterval;
+		}
+		if (!tick) throw new Error("the claim started no heartbeat timer");
+		armed = true;
+		tick();
+		const deadline = performance.now() + 5000;
+		while (stored === undefined && performance.now() < deadline) await Bun.sleep(20);
+		return {
+			ranAgain: stored !== undefined,
+			notOlder: stored !== undefined && endedAt !== undefined && stored >= endedAt,
+		};
+	}
+
+	// If this regresses, the heartbeat's run-again after the idle end stores the client clock it wrote before the
+	// idle end, and the row goes back by the time the ended run took. If the store stops running the heartbeat
+	// again, no heartbeat answers after the idle end: no other heartbeat runs.
+	it("client_time: a heartbeat the server ended for idleness runs again and stores the clock of its run-again", async () => {
+		expect(await beatRunAgain("client_time")).toEqual({ ranAgain: true, notOlder: true });
+	}, 20_000);
+
+	it("control for client_time after a heartbeat's idle end: without the fault the run-again stores the database clock", async () => {
+		expect(await beatRunAgain(undefined)).toEqual({ ranAgain: true, notOlder: true });
+	}, 20_000);
 });
 
 let temp: TempDir;
