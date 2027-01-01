@@ -3037,7 +3037,7 @@ impl DrainState {
 			.left_ns
 			.take()
 			.map(|left| crate::bash::host::Deadline(now.saturating_add(left)));
-		Self { drain, hold: None, from: Some(from), left: false, at, bound: None, fresh: false }
+		Self { drain, hold: None, from: Some(from), left: false, at, bound: None, fresh: true }
 	}
 
 	/// Resolve a restored drain, with `fd` the stream it reads now: it goes
