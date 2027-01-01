@@ -4811,7 +4811,7 @@ export async function finalizeSubagentLifecycle(args: {
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	// Awaited: from a subagent worker, a run's end does not hold the worker while main's event loop is busy.
-	const ref = await registry.getAsync(args.id);
+	const ref = registry.get(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const cleanupDeadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
 	const disposeSession = async (options?: AgentSessionDisposeOptions): Promise<void> => {
