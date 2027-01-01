@@ -698,8 +698,9 @@ function boundedTranscriptStart(path: readonly SessionEntry[], anchor: number, l
  * Where a bounded transcript starting at `from` starts instead so that it draws every `task` call
  * whose background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}): the
  * start of the turn holding the earliest such call before `from`, else `from`. Only a `task` card
- * follows its job on every surface, and a stowed `task` result keeps its details in memory, so the
- * walk reads no record back. Nothing is walked while no job runs.
+ * follows its job on every surface. A stowed result keeps its call id and tool name in memory but
+ * not its details, so the walk reads the details, a record read back from the store, only of a call
+ * whose job runs. Nothing is walked while no job runs.
  */
 function runningJobTurnStart(
 	path: readonly SessionEntry[],
@@ -717,8 +718,8 @@ function runningJobTurnStart(
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role !== "toolResult" || message.toolName !== "task") continue;
-		if (asyncJobState(message.details) !== "running") continue;
-		if (running.callIds.has(message.toolCallId)) return turnStart;
+		if (!running.callIds.has(message.toolCallId)) continue;
+		if (asyncJobState(message.details) === "running") return turnStart;
 	}
 	return from;
 }
