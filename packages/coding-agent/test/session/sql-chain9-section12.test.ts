@@ -9,6 +9,7 @@ import * as journalRevision from "@oh-my-pi/pi-coding-agent/session/journal-revi
 import { type JournalPin, NO_JOURNAL_TAG } from "@oh-my-pi/pi-coding-agent/session/journal-revision";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	type SessionWriteAnswer,
 	SessionWriteConflictError,
 	SessionWriteOutcomeUnknownError,
 	SessionWriteVoidError,
@@ -19,6 +20,7 @@ import type {
 	SqlSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
+	type Answer,
 	answerOf,
 	count,
 	faulted,
@@ -63,6 +65,26 @@ async function holdingResult(db: LeaseDb, adapter: SqlSessionStorageAdapter) {
 	const fault: LostReply = lostReplyFault(adapter, receiptResult);
 	const store = await db.open({ claims: false, wrap: client => lostReplyClient(client, adapter, fault) });
 	return { store, fault };
+}
+
+/**
+ * `call`, whose journal write commits with its reply lost and whose settle at once fails, as on a connection that
+ * ended: it answers unknown with its handle, and its outcome stays open until a later settle or a retry with the
+ * handle decides it.
+ */
+async function lostUndecided(fault: LostReply, call: () => Promise<SessionWriteAnswer | void>): Promise<Answer> {
+	const before = fault.lost;
+	fault.armed = true;
+	fault.holdSettle = async () => {
+		fault.blockSettle = fault.lost > before;
+	};
+	try {
+		return await answerOf(call());
+	} finally {
+		fault.holdSettle = undefined;
+		fault.blockSettle = false;
+		fault.armed = false;
+	}
 }
 
 /**
@@ -296,6 +318,184 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								}),
 				});
 			}, 60_000);
+		}
+
+		/**
+		 * A receipt answers for the revision its request left. The owner holds a pin of the seeded file, then appends a
+		 * line: the append commits, its reply is lost and its settle at once fails, so its outcome stays open. Another
+		 * store then changes the file: it appends a line, or it rewrites the file to other bytes of the same length, so
+		 * the size alone cannot tell the change. A later settle, or a retry with the request's handle, answers
+		 * `replayed` from the receipt and sends no journal write. The owner's pin then names the revision the append
+		 * left, not the row's current one: a pin that holds the bytes it names keeps them (the seed and the line), and a
+		 * tag-only pin names no revision at the size the append left. So the owner's next pinned whole write and its
+		 * next append are refused, and the row keeps the other store's bytes at the revision that store left. With no
+		 * other store's change (the control), the owner's whole write and its next append land. The other store changes
+		 * the file after the first settle failed and before the next one runs, so the row runs on SQLite too.
+		 */
+		const receiptPins = ["a pin that holds the bytes it names", "a tag-only pin"] as const;
+		const receiptChanges = [
+			"another store appends a line",
+			"another store rewrites the file to other bytes of the same length",
+			"no other store changes the file (the control)",
+		] as const;
+		const receiptAnswers = ["settled later", "repeated with its retry handle"] as const;
+		for (const how of receiptAnswers) {
+			for (const pinned of receiptPins) {
+				for (const change of receiptChanges) {
+					const control = change === "no other store changes the file (the control)";
+					if (control && pinned === "a tag-only pin") continue;
+					const n =
+						600 +
+						receiptAnswers.indexOf(how) * 10 +
+						receiptPins.indexOf(pinned) * 5 +
+						receiptChanges.indexOf(change);
+					it(`A receipt answers for the revision its request left, ${pinned}, ${change}, the append ${how}: ${control ? "replayed, the owner's pin names the revision the append left, and the owner's next whole write and append land" : "replayed, the owner's pin names the revision the append left, not the row's current one; the owner's next whole write and append are refused, and the row keeps the other store's bytes"}`, async () => {
+						await using db = await openLeaseDb(adapter, url!);
+						const s = session(n);
+						const seeded = await seed(db, s.file, s.id);
+						const { store, fault } = await faulted(db, adapter, s.file);
+						const owner = {};
+						const held = await revisionOf(store, s.file);
+						store.pinRevision!(
+							s.file,
+							pinned === "a pin that holds the bytes it names"
+								? { ...held, stored: new Bun.CryptoHasher("sha256").update(seeded) }
+								: held,
+							owner,
+						);
+						const text = "the owner's append whose reply is lost";
+						const X = line(`x${n}`, text);
+						const writer = store.openWriter(s.file, { pinOwner: owner });
+						const first = await lostUndecided(fault, () => writer.append(X));
+						if (fault.lost !== 1 || first.answer !== SessionWriteOutcomeUnknownError.name || !first.handle) {
+							throw new Error(
+								`UNKNOWN: the append did not commit with its reply lost and its outcome open (${first.answer}, ${fault.lost} lost)`,
+							);
+						}
+						// The revision the append left at its commit, which its receipt records.
+						const left = await revisionOf(store, s.file);
+						if ((await db.row(s.file))?.content !== seeded + X || left.size !== Buffer.byteLength(seeded + X)) {
+							throw new Error(`UNKNOWN: the append's line is not in the row after its commit (${left.size})`);
+						}
+						const peer = await db.open({ claims: false });
+						const Y = line(`y${n}`, "the other store's line");
+						// Other bytes of the same length as the seed and the line: the line's text in capitals.
+						const rewrite = seeded + X.replace(text, text.toUpperCase());
+						let theirs: string | undefined;
+						if (change === "another store appends a line") {
+							await peer.refresh({ paths: [s.file] });
+							await peer.openWriter(s.file).append(Y);
+							await peer.drain(s.file);
+							theirs = seeded + X + Y;
+						} else if (change === "another store rewrites the file to other bytes of the same length") {
+							if (Buffer.byteLength(rewrite) !== left.size || rewrite === seeded + X) {
+								throw new Error("UNKNOWN: the rewrite is not other bytes of the same length");
+							}
+							await peer.refresh({ paths: [s.file] });
+							await peer.writeText(s.file, rewrite);
+							await peer.drain(s.file);
+							theirs = rewrite;
+						}
+						const current = await revisionOf(store, s.file);
+						if (
+							theirs !== undefined &&
+							((await db.row(s.file))?.content !== theirs ||
+								current.tag === left.tag ||
+								current.size !== Buffer.byteLength(theirs))
+						) {
+							throw new Error(
+								`UNKNOWN: the other store's change is not the row's current revision (${current.size}, ${current.tag === left.tag ? "the append's tag" : "another tag"})`,
+							);
+						}
+						const from = fault.sent.length;
+						let answered: Answer;
+						if (how === "settled later") {
+							const settled = await answerOf(store.settleRequests!([s.file]));
+							if (settled.answer !== "ok")
+								throw new Error(`UNKNOWN: the later settle failed (${settled.answer})`);
+							answered = await answerOf(first.handle.outcome);
+						} else {
+							answered = await answerOf(writer.append(X, { retry: first.handle }));
+						}
+						const repeatWrites = journalWrites(fault, s.file, from);
+						await writer.close().catch(() => undefined);
+						const pin = store.pinnedRevision!(s.file, owner);
+						const stored = pin?.stored?.copy().digest("hex");
+						const body = line(`w${n}`, "the owner's whole write");
+						const whole = await answerOf(
+							store.writeTextAtomic(s.file, body, { expectedSize: left.size, pinOwner: owner }),
+						);
+						const Z = line(`z${n}`, "the owner's next append");
+						const nextWriter = store.openWriter(s.file, { pinOwner: owner });
+						const next = await answerOf(nextWriter.append(Z));
+						await nextWriter.close().catch(() => undefined);
+						const row = (await db.row(s.file))?.content;
+						const after = await revisionOf(store, s.file);
+						const pinSize =
+							pin?.size === left.size
+								? "the size the append left"
+								: pin?.size === current.size
+									? "the row's current size"
+									: `${pin?.size}`;
+						expect({
+							answered: answered.answer,
+							repeatWrites,
+							pin: !pin
+								? "none"
+								: pin.tag === NO_JOURNAL_TAG
+									? `${pinSize}, no revision`
+									: pin.size === left.size && pin.tag === left.tag
+										? "the revision the append left"
+										: pin.size === current.size && pin.tag === current.tag
+											? "the row's current revision"
+											: `${pinSize}, another revision`,
+							stored:
+								stored === undefined
+									? "none"
+									: stored === new Bun.CryptoHasher("sha256").update(seeded + X).digest("hex")
+										? "the seed and the line"
+										: "other bytes",
+							whole: whole.answer,
+							next: next.answer,
+							row:
+								row === theirs
+									? "the other store's bytes"
+									: row === body + Z
+										? "the owner's whole write and append"
+										: row === body
+											? "the owner's whole write"
+											: row === (theirs ?? seeded + X) + Z
+												? "the owner's append after the other store's bytes"
+												: row,
+							revision:
+								after.size === current.size && after.tag === current.tag
+									? "the revision before the owner's writes"
+									: "a new revision",
+						}).toEqual({
+							answered: "replayed",
+							repeatWrites: 0,
+							pin:
+								pinned === "a pin that holds the bytes it names"
+									? "the revision the append left"
+									: "the size the append left, no revision",
+							stored: pinned === "a pin that holds the bytes it names" ? "the seed and the line" : "none",
+							...(control
+								? {
+										whole: "written",
+										next: "written",
+										row: "the owner's whole write and append",
+										revision: "a new revision",
+									}
+								: {
+										whole: SessionWriteConflictError.name,
+										next: SessionWriteConflictError.name,
+										row: "the other store's bytes",
+										revision: "the revision before the owner's writes",
+									}),
+						});
+					}, 60_000);
+				}
+			}
 		}
 
 		/**
