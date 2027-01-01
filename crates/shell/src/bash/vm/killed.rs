@@ -1113,7 +1113,7 @@ pub(super) fn in_place(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool 
 }
 
 /// Whether the misc record `key` of `vp` is `value`.
-fn misc_is(cx: &mut Cx<'_>, vp: &Vproc, key: MiscKey, value: &[u8]) -> bool {
+pub(super) fn misc_is(cx: &mut Cx<'_>, vp: &Vproc, key: MiscKey, value: &[u8]) -> bool {
 	matches!(
 		state::record(cx.store, vp, Key::Misc(key)),
 		Ok(Some(Record::Misc(v))) if v.as_slice() == value
@@ -1190,10 +1190,10 @@ fn no_fork(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
 }
 
 /// Whether loop record `rec`, around a command zsh may run in place
-/// ([`Unit::tails`]), passes `last1` on: a `for` on its last word (its
-/// variables took the last), and a `try`'s always-list. A tail is only ever
-/// in those.
-const fn zsh_last_pass(rec: &LoopRec) -> bool {
+/// ([`Unit::tails`]) or a body it runs with `exiting` ([`Unit::exits`]),
+/// passes `last1` on: a `for` on its last word (its variables took the
+/// last), and a `try`'s always-list. A tail is only ever in those.
+pub(super) const fn zsh_last_pass(rec: &LoopRec) -> bool {
 	match &rec.kind {
 		LoopKind::For { items, next, .. } | LoopKind::ForMulti { items, next, .. } => {
 			*next as usize >= items.len()

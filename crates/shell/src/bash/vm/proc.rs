@@ -582,6 +582,35 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// zsh's `lineno` when this shell or subshell began to end, as zsh
+	/// counts it: where `exit` ran or `set -e` exited, the line a subshell
+	/// started on (its `execlist` puts back the `lineno` it began with).
+	/// Its EXIT trap holds it (zsh `IN_EVAL_TRAP`) once the frames are
+	/// gone ([`super::exec::start_trap_at`]), which takes it.
+	#[serde(default)]
+	pub exit_line:          Option<i64>,
+	/// zsh `execlist`'s `exiting = donetrap` (exec.c 1383, 1538): the lists
+	/// of this shell's own code (its base frame and the pipeline stages it
+	/// runs in the shell) where the DEBUG trap ran. Such a list passes no
+	/// `exiting` on from then, also once the trap is gone
+	/// ([`super::exec::zsh_debug_took`]). A subshell starts without.
+	#[serde(default)]
+	pub debug_took:         Vec<DebugTook>,
+}
+
+/// A list of a zsh shell's own code where the DEBUG trap ran
+/// ([`VprocZsh::debug_took`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugTook {
+	/// The first line of the unit that holds the list.
+	pub line:   u32,
+	/// The bytes, in that unit, of the compound command whose body the
+	/// list is; `None` for the code's own list (a `-c` string's, a command
+	/// substitution's text).
+	pub list:   Option<(u32, u32)>,
+	/// Whether the trap ran before an item (`DEBUG_BEFORE_CMD`), else after
+	/// one.
+	pub before: bool,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -615,6 +644,8 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.exit_line.is_none()
+			&& self.debug_took.is_empty()
 	}
 }
 
@@ -2965,6 +2996,19 @@ pub enum InlineStage {
 	Running,
 	/// It finished with this status.
 	Done(i32),
+	/// As [`Self::Running`] (mostly [`Self::Last1`]), and a list ran in it
+	/// with zsh's `exiting`: the EXIT trap runs as each such list ends, and
+	/// as the stage ends, before its stdin goes back (zsh `execlist`,
+	/// exec.c 1597), where it is set.
+	Exiting,
+	/// As [`Self::Running`], run in the shell by zsh's `last1` under sh
+	/// emulation, where the shell ends with the stage: it stays one after
+	/// `emulate zsh`.
+	Last1,
+	/// As [`Self::Exiting`], and the EXIT trap that a list with `exiting`
+	/// ended with runs: as its frame goes, the trap goes, and any trap its
+	/// action set.
+	Trapped,
 }
 
 /// Which replay log of a [`Scratch`] an expansion uses.

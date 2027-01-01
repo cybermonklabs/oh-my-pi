@@ -13,7 +13,9 @@
 //! Directives: `.unit MODE FEATURES`, `.source STR`, `.line N` (first
 //! script line, default 1), `.root NODE` (function bodies), `.tables HEX` (all
 //! side tables: aliases, nodes, words, lists, cmds, names, strs, redirs,
-//! spawns, pats, ariths, conds, funcs). Code lines are `PC OPCODE a=A b=B @NODE
+//! spawns, pats, ariths, conds, funcs), `.tails NODE…` ([`Unit::tails`]),
+//! `.exits ITEM:COMPOUND:FROM…` ([`Unit::exits`]; FROM `own`, `subshell` or
+//! `fork`). Code lines are `PC OPCODE a=A b=B @NODE
 //! [cond] [ctx] [syntax] [select]`, editable by hand; `;` starts a comment.
 //! Strings escape `\\`, `\"`, `\n`, `\t` and other bytes outside printable
 //! ASCII as `\xHH`. Op event bits are derived from the opcode; the unit id is
@@ -24,7 +26,9 @@ use std::fmt::Write as _;
 use bstr::BString;
 use serde::{Deserialize, Serialize};
 
-use super::{Cmd, CondIr, FuncIr, NodeInfo, Op, Opcode, RedirIr, SpawnIr, Unit, Word};
+use super::{
+	Cmd, CondIr, ExitFrom, ExitItem, FuncIr, NodeInfo, Op, Opcode, RedirIr, SpawnIr, Unit, Word,
+};
 use crate::bash::ids::ModeId;
 
 /// Malformed IR text.
@@ -67,6 +71,20 @@ pub fn disasm(unit: &Unit) -> String {
 	}
 	if let Some(root) = unit.root {
 		let _ = writeln!(out, ".root {root}");
+	}
+	if !unit.tails.is_empty() {
+		out.push_str(".tails");
+		for node in &unit.tails {
+			let _ = write!(out, " {node}");
+		}
+		out.push('\n');
+	}
+	if !unit.exits.is_empty() {
+		out.push_str(".exits");
+		for e in &unit.exits {
+			let _ = write!(out, " {}:{}:{}", e.item, e.compound, from_name(e.from));
+		}
+		out.push('\n');
 	}
 	let tables = Tables {
 		aliases: unit.aliases.clone(),
@@ -174,6 +192,18 @@ pub fn asm(text: &str) -> Result<Unit, AsmError> {
 			".source" => unit.source = unquote(rest).ok_or_else(|| err("bad string"))?.into(),
 			".root" => unit.root = Some(rest.parse().map_err(|_| err("bad root"))?),
 			".line" => unit.line = rest.parse().map_err(|_| err("bad line"))?,
+			".tails" => {
+				unit.tails = rest
+					.split_whitespace()
+					.map(|t| t.parse().map_err(|_| err("bad tail")))
+					.collect::<Result<_, _>>()?;
+			},
+			".exits" => {
+				unit.exits = rest
+					.split_whitespace()
+					.map(|t| parse_exit(t).ok_or_else(|| err("bad exit item")))
+					.collect::<Result<_, _>>()?;
+			},
 			".tables" => {
 				let bytes = unhex(rest).ok_or_else(|| err("bad hex"))?;
 				let t: Tables = postcard::from_bytes(&bytes).map_err(|_| err("bad tables image"))?;
@@ -230,6 +260,36 @@ pub fn asm(text: &str) -> Result<Unit, AsmError> {
 	}
 	unit.seal();
 	Ok(unit)
+}
+
+/// An [`ExitFrom`]'s name in `.exits`.
+const fn from_name(from: ExitFrom) -> &'static str {
+	match from {
+		ExitFrom::Own => "own",
+		ExitFrom::Subshell => "subshell",
+		ExitFrom::Fork => "fork",
+		ExitFrom::Last => "last",
+		ExitFrom::OwnLast => "own-last",
+	}
+}
+
+/// `ITEM:COMPOUND:FROM` → an [`ExitItem`].
+fn parse_exit(t: &str) -> Option<ExitItem> {
+	let mut parts = t.split(':');
+	let item = parts.next()?.parse().ok()?;
+	let compound = parts.next()?.parse().ok()?;
+	let from = match parts.next()? {
+		"own" => ExitFrom::Own,
+		"subshell" => ExitFrom::Subshell,
+		"fork" => ExitFrom::Fork,
+		"last" => ExitFrom::Last,
+		"own-last" => ExitFrom::OwnLast,
+		_ => return None,
+	};
+	parts
+		.next()
+		.is_none()
+		.then_some(ExitItem { item, compound, from })
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -320,6 +380,62 @@ mod tests {
 			let back = asm(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
 			assert_eq!(back, u, "{text}");
 		}
+	}
+
+	/// zsh's lowered tables outside `.tables` come back too: the items run
+	/// with `exiting` (from the shell's own list, a `( … )`, a forked stage,
+	/// a job and a pipeline's last stage; an empty `if` branch; a pipeline
+	/// run with `last1`) and the tails run without a fork.
+	#[test]
+	fn disasm_asm_round_trips_zsh_exits_and_tails() {
+		let srcs: [&[u8]; 4] = [
+			b"trap x EXIT; { :; if true; then fi; }",
+			b"( { :; } | cat; for i in x; do :; done ); { a; } &",
+			b"true; echo",
+			b": | { :; }; : | { :; }",
+		];
+		for src in srcs {
+			let cc = Parser::new(src, Features::ZSH, NO_ALIASES)
+				.next_command()
+				.unwrap()
+				.unwrap();
+			let u = compile(&cc, src, ModeId::Zsh, Features::ZSH);
+			assert!(!u.exits.is_empty() || !u.tails.is_empty(), "{src:?}: nothing to carry");
+			let text = disasm(&u);
+			let back = asm(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+			assert_eq!(back, u, "{text}");
+		}
+		let u = {
+			let src = b"( { :; } | cat; { :; } ); { :; } &";
+			let cc = Parser::new(src, Features::ZSH, NO_ALIASES)
+				.next_command()
+				.unwrap()
+				.unwrap();
+			compile(&cc, src, ModeId::Zsh, Features::ZSH)
+		};
+		let froms: Vec<ExitFrom> = u.exits.iter().map(|e| e.from).collect();
+		assert!(froms.contains(&ExitFrom::Subshell) && froms.contains(&ExitFrom::Fork), "{froms:?}");
+		// A last stage's body in a fork only (`: | { :; }` before `;`), and
+		// in one or in the shell (the last one), which runs with `last1`.
+		let src = b": | { :; }; : | { :; }";
+		let cc = Parser::new(src, Features::ZSH, NO_ALIASES)
+			.next_command()
+			.unwrap()
+			.unwrap();
+		let u = compile(&cc, src, ModeId::Zsh, Features::ZSH);
+		let froms: Vec<ExitFrom> = u.exits.iter().map(|e| e.from).collect();
+		assert!(froms.contains(&ExitFrom::Last) && froms.contains(&ExitFrom::OwnLast), "{froms:?}");
+		let pipelines: Vec<ExitFrom> = u
+			.exits
+			.iter()
+			.filter(|e| {
+				u.nodes
+					.get(e.item as usize)
+					.is_some_and(|n| n.kind == crate::bash::event::NodeKind::Pipeline)
+			})
+			.map(|e| e.from)
+			.collect();
+		assert_eq!(pipelines, [ExitFrom::Own], "{:?}", u.exits);
 	}
 
 	#[test]
