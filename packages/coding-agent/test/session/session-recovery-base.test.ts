@@ -15,10 +15,14 @@
  *   whose reply arrived.
  * - F4: an entry recorded while a move's rename is held lands at the destination alone. Control: the rename is
  *   refused, and the entry is stored at the source.
- * - L1: a delete whose outcome read keeps failing rejects by the same deadline, as `SessionDropUnresolvedError` with
- *   its `path`; a later writer of the key is not fenced; many such deletes leave this process's heap bounded
- *   (calibration: the same deletes with no fault). Control: a refused delete whose transcript a read shows answers
- *   with the store's own error or succeeds.
+ * - L1: main's store reads no outcome of a failed delete and keeps no record of one, so the thread's deadline and
+ *   `SessionDropUnresolvedError` are not its contract. Its contract: a delete whose every statement naming the key
+ *   fails in the database answers at once with the store's own error (the driver's, `PostgresError` or `MySQLError`),
+ *   and a later writer of the key is not fenced; many deletes that fail leave this process's heap bounded
+ *   (calibration: the same transcripts written and kept, with no delete). Control: a delete the database refuses once
+ *   answers with the store's own error and keeps the transcript and its entries, or succeeds. The faults are one layer
+ *   below the call the row makes, in the SQL client the store sends its statements through, as the thread fixture's
+ *   are below the thread's drop.
  * - L2: with managers resident that never opened the paths, many deletes of other paths leave this process's heap
  *   bounded. Control: a manager's entries of its own path are stored through those deletes.
  * - N1: a child manager of a root main deletes with its descendants records an entry and closes: the child stays
@@ -49,7 +53,10 @@ const BACKENDS: readonly { adapter: SqlSessionStorageAdapter; url: string | unde
 	{ adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
 ];
 
-/** The deadline the thread rows give a failed delete whose outcome stays unknown. */
+/**
+ * The deadline the thread rows give a failed delete whose outcome stays unknown. Main's store waits for no read of a
+ * failed delete's outcome, so with {@link DEADLINE_SLACK_MS} it bounds how soon a base delete answers.
+ */
 const DROP_DEADLINE_MS = 1_500;
 
 /** How late after {@link DROP_DEADLINE_MS} a delete may still answer: a busy test pod's scheduling. */
@@ -127,6 +134,43 @@ function patch<K extends Patched>(
 	Object.defineProperty(store, name, { value: impl(original), configurable: true, writable: true });
 	cleanups.push(() => {
 		Reflect.deleteProperty(store, name);
+	});
+}
+
+/** A table no database here has: a statement sent there fails in the database, with the driver's own error. */
+const FAULT_TABLE = "fixture_fault_statement_refused";
+
+/** The store's statements a row fails: each one `fails` picks is sent as `SELECT 1 FROM FAULT_TABLE` instead. */
+interface StatementFaults {
+	fails?: (query: string, values: readonly unknown[]) => boolean;
+}
+
+/**
+ * `executor` (the SQL client, a transaction of it, or a reserved connection) sending each statement `faults` picks as a
+ * statement the database refuses: the store meets its driver's own error, one layer below the store call a row makes.
+ * MySQL sends the store's statements through the client or a transaction, PostgreSQL through a reserved connection.
+ */
+function faulting<T extends object>(executor: T, faults: StatementFaults): T {
+	return new Proxy(executor, {
+		get(target, property) {
+			const value: unknown = Reflect.get(target, property, target);
+			if (typeof value !== "function") return value;
+			if (property === "unsafe") {
+				return (...args: unknown[]) =>
+					typeof args[0] === "string" && faults.fails?.(args[0], Array.isArray(args[1]) ? args[1] : [])
+						? value.call(target, `SELECT 1 FROM ${FAULT_TABLE}`)
+						: value.apply(target, args);
+			}
+			if (property === "transaction" || property === "begin") {
+				return (...args: unknown[]) => {
+					const run = args.at(-1);
+					if (typeof run !== "function") return value.apply(target, args);
+					return value.apply(target, [...args.slice(0, -1), (inner: object) => run(faulting(inner, faults))]);
+				};
+			}
+			if (property === "reserve") return async () => faulting((await value.call(target)) as object, faults);
+			return value.bind(target);
+		},
 	});
 }
 
@@ -250,7 +294,8 @@ async function within<T>(steps: Steps, what: string, step: Promise<T>): Promise<
 
 for (const { adapter, url } of BACKENDS) {
 	describe.skipIf(!url)(`main's own store, the recovery rows' base path (${adapter})`, () => {
-		const open = async () => {
+		/** Open the row's store; with `faults`, its SQL client sends the statements they pick as refused ones. */
+		const open = async (faults?: StatementFaults) => {
 			const db = await cliDatabase(adapter, url ?? "");
 			cleanups.push(async () => {
 				await db[Symbol.asyncDispose]();
@@ -262,7 +307,11 @@ for (const { adapter, url } of BACKENDS) {
 			cleanups.push(async () => {
 				await client.end();
 			});
-			const store = await SqlSessionStorage.create({ client, claims: true, createTable: true });
+			const store = await SqlSessionStorage.create({
+				client: faults ? faulting(client, faults) : client,
+				claims: true,
+				createTable: true,
+			});
 			cleanups.push(async () => {
 				await store.drain().catch(() => undefined);
 				await store.releaseHeldClaims?.();
@@ -429,57 +478,25 @@ for (const { adapter, url } of BACKENDS) {
 			}, 60_000);
 		}
 
-		/** `unresolved-drops` of the thread fixture, on `store`: deletes and outcome reads of `match` keys fail. */
-		const unresolvedDrops = (store: SqlSessionStorage, match: string): (() => void) => {
-			let released = false;
-			const faulted = (key: string | undefined): boolean => !released && key !== undefined && key.includes(match);
-			patch(store, "unlink", unlink => async (key: string) => {
-				if (faulted(key)) throw new Error(`fixture fault: the store was unreachable before it deleted ${key}`);
-				return unlink(key);
-			});
-			patch(store, "refresh", refresh => async (...args: Parameters<typeof refresh>) => {
-				if (args[0]?.paths?.some(faulted)) {
-					throw new Error("fixture fault: the store could not read the dropped session");
-				}
-				return refresh(...args);
-			});
-			patch(store, "load", load => async (...args: Parameters<typeof load>) => {
-				if (args[0]?.paths?.some(faulted)) {
-					throw new Error("fixture fault: the store could not load the dropped session");
-				}
-				return load(...args);
-			});
-			patch(store, "exists", exists => async (key: string) => {
-				if (faulted(key)) throw new Error(`fixture fault: the store could not read ${key}`);
-				return exists(key);
-			});
-			patch(store, "readText", read => {
-				const unreachable = async (...args: Parameters<typeof read>) => {
-					if (faulted(args[0])) throw new Error(`fixture fault: the store could not read ${args[0]}`);
-					return read(...args);
-				};
-				return unreachable as typeof read;
-			});
-			return () => {
-				released = true;
-			};
-		};
-
-		// L1 on main: the store call itself. The named deadline is the thread's contract; a later writer of the key is
-		// recovered as any other.
-		it("L1: ends a delete whose outcome stays unknown at its deadline, named, and fences no later writer", async () => {
-			const { store, dir } = await open();
+		// L1 on main: main's store reads no outcome of a failed delete and keeps no record of one, so a delete whose
+		// every statement naming the key fails answers at once with the store's own error, the driver's; a later writer
+		// of the key is stored as any other. The fault is in the SQL client, below the store call the row makes.
+		it("L1: answers a delete whose statements fail with the store's own error at once, and fences no later writer", async () => {
+			const faults: StatementFaults = {};
+			const { store, dir } = await open(faults);
 			const sessions = `${dir}/sessions`;
 			const key = `${sessions}/unresolved-drop-kept.jsonl`;
 			await store.writeText(key, header("kept-session"));
-			const release = unresolvedDrops(store, "/unresolved-drop-");
+			await store.drain();
+			// Until the release, every statement of the store that names the key fails in the database.
+			faults.fails = (_query, values) => values.includes(key);
 			const started = performance.now();
 			const refusal = await store.unlink(key).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
 			const elapsedMs = Math.round(performance.now() - started);
-			release();
+			faults.fails = undefined;
 			const named = refusal instanceof Error ? refusal : undefined;
 			const later = await SessionManager.open(key, sessions, store);
 			const tail = later.appendMessage(userTurn("recorded after the delete ended"));
@@ -497,17 +514,27 @@ for (const { adapter, url } of BACKENDS) {
 				}),
 			);
 			expect({
-				name: named?.name,
-				path: named ? Reflect.get(named, "path") : undefined,
-				byDeadline: elapsedMs <= DROP_DEADLINE_MS + DEADLINE_SLACK_MS,
+				error:
+					refusal instanceof SQL.PostgresError
+						? "PostgresError"
+						: refusal instanceof SQL.MySQLError
+							? "MySQLError"
+							: named?.name,
+				fault: named?.message.includes(FAULT_TABLE),
+				prompt: elapsedMs <= DROP_DEADLINE_MS + DEADLINE_SLACK_MS,
 				entries: counts(actual, [tail]),
-			}).toEqual({ name: "SessionDropUnresolvedError", path: key, byDeadline: true, entries: { [tail]: 1 } });
+			}).toEqual({
+				error: adapter === "postgres" ? "PostgresError" : "MySQLError",
+				fault: true,
+				prompt: true,
+				entries: { [tail]: 1 },
+			});
 		}, 60_000);
 
 		/**
-		 * Delete `${prefix}<n>.jsonl` keys with `remove`: 200, then two windows of {@link MEASURED_DELETES} more, and
-		 * return this process's growth over each window. Its heap holds the store and the rows' own work, so a base row
-		 * compares two such measurements made in one process rather than one with a bound.
+		 * Run `remove` on `${prefix}<n>.jsonl` keys: 200, then two windows of {@link MEASURED_DELETES} more, and return
+		 * this process's growth over each window. Its heap holds the store and the rows' own work, so a base row compares
+		 * two such measurements made in one process rather than one with a bound.
 		 */
 		const measureDeletes = async (dir: string, prefix: string, remove: (key: string) => Promise<unknown>) => {
 			const deleting = async (from: number, to: number) => {
@@ -530,46 +557,80 @@ for (const { adapter, url } of BACKENDS) {
 			return least - Math.max(...calibration.map(window => window.objectCount));
 		};
 
-		// L1's state on main: this process's objects grow by at most EXCESS_GROWTH_BOUND more over failed deletes whose
-		// outcome stays unknown than over the same number of deletes the store answers (measured first, in the same
-		// process, on keys never written).
-		it("L1: keeps no state for failed deletes whose outcome stays unknown", async () => {
-			const { store, dir } = await open();
-			const answered = await measureDeletes(dir, "answered-drop-", key => store.unlink(key).catch(() => undefined));
-			unresolvedDrops(store, "/unresolved-drop-");
-			const failed = await measureDeletes(dir, "unresolved-drop-", key => store.unlink(key).catch(() => undefined));
-			console.log(JSON.stringify({ row: "L1 base state", adapter, answered, failed }));
-			expect(excessGrowth(failed, answered)).toBeLessThan(EXCESS_GROWTH_BOUND);
+		// L1's state on main: this process's objects grow by at most EXCESS_GROWTH_BOUND more over deletes whose every
+		// statement naming the key fails than over none. A failed delete leaves its transcript, so both windows write the
+		// same transcripts and keep them (the calibration, measured first in the same process), and the row then deletes
+		// each with the client fault armed for its key while its delete runs.
+		it("L1: keeps no state for deletes whose statements fail", async () => {
+			const failing = new Set<string>();
+			const { store, dir } = await open({
+				fails: (_query, values) => values.some(value => typeof value === "string" && failing.has(value)),
+			});
+			const kept = await measureDeletes(dir, "kept-", key => store.writeText(key, header("kept-session")));
+			let refused = 0;
+			const failed = await measureDeletes(dir, "unresolved-drop-", async key => {
+				await store.writeText(key, header("kept-session"));
+				failing.add(key);
+				try {
+					await store.unlink(key).catch((error: Error) => {
+						if (error.message.includes(FAULT_TABLE)) refused++;
+					});
+				} finally {
+					failing.delete(key);
+				}
+			});
+			const excess = excessGrowth(failed, kept);
+			console.log(JSON.stringify({ row: "L1 base state", adapter, refused, excess, kept, failed }));
+			expect({ refused, bounded: excess < EXCESS_GROWTH_BOUND, excess }).toEqual({
+				refused: 200 + 2 * MEASURED_DELETES,
+				bounded: true,
+				excess,
+			});
 		}, 300_000);
 
-		// L1's control on main: a refused delete whose transcript a read shows.
-		it("L1 control: answers a refused delete whose transcript a read shows with the store's own error or a retry", async () => {
-			const { store, dir } = await open();
+		// L1's control on main: the database refuses the delete's first DELETE statement of the key once; every other
+		// statement runs. The fault is in the SQL client, below the store call the row makes.
+		it("L1 control: answers a delete the database refused once with the store's own error, keeping the transcript and its entries, or deletes it", async () => {
+			const faults: StatementFaults = {};
+			const { store, dir } = await open(faults);
 			const key = `${dir}/refused-unlink.jsonl`;
-			await store.writeText(key, header("refused-session"));
+			const entry = { type: "message", id: "a1000001", parentId: null, timestamp: new Date(0).toISOString() };
+			const kept = `${header("refused-session")}${JSON.stringify({ ...entry, message: userTurn("an entry") })}\n`;
+			await store.writeText(key, kept);
+			await store.drain();
 			let refused = false;
-			patch(store, "unlink", unlink => async (target: string) => {
-				if (refused || target !== key) return unlink(target);
+			faults.fails = (query, values) => {
+				if (refused || !values.includes(key) || !/^\s*DELETE\b/i.test(query)) return false;
 				refused = true;
-				throw new Error(`fixture fault: the store refused to unlink ${target}`);
-			});
+				return true;
+			};
 			const started = performance.now();
 			const answer = await store.unlink(key).then(
-				() => ({ name: "done", message: "" }),
-				(error: Error) => ({ name: error.name, message: error.message }),
+				() => ({ error: "done", message: "" }),
+				(error: Error) => ({
+					error:
+						error instanceof SQL.PostgresError
+							? "PostgresError"
+							: error instanceof SQL.MySQLError
+								? "MySQLError"
+								: error.name,
+					message: error.message,
+				}),
 			);
 			const elapsedMs = Math.round(performance.now() - started);
+			faults.fails = undefined;
 			const actual = await stored(store, key);
-			console.log(JSON.stringify({ row: "L1 control base", adapter, elapsedMs, answer, actual }));
+			console.log(JSON.stringify({ row: "L1 control base", adapter, refused, elapsedMs, answer, actual }));
 			const contract =
-				answer.name === "done"
+				answer.error === "done"
 					? actual === "absent"
-					: answer.message.includes("the store refused to unlink") &&
-						answer.name !== "SessionDropUnresolvedError" &&
-						actual === header("refused-session");
-			expect({ contract, byDeadline: elapsedMs <= DROP_DEADLINE_MS + DEADLINE_SLACK_MS }).toEqual({
+					: answer.error === (adapter === "postgres" ? "PostgresError" : "MySQLError") &&
+						answer.message.includes(FAULT_TABLE) &&
+						actual === kept;
+			expect({ refused, contract, prompt: elapsedMs <= DROP_DEADLINE_MS + DEADLINE_SLACK_MS }).toEqual({
+				refused: true,
 				contract: true,
-				byDeadline: true,
+				prompt: true,
 			});
 		}, 60_000);
 
