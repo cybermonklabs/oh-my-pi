@@ -131,7 +131,7 @@ impl StreamKey {
 		if matches!(kind, FileKind::Tty | FileKind::Device) {
 			return None;
 		}
-		if kind != FileKind::Regular && f.os_handle().is_some_and(crate::sys::write_only) {
+		if false && kind != FileKind::Regular && f.os_handle().is_some_and(crate::sys::write_only) {
 			return None;
 		}
 		let st = f.stat().ok().filter(|s| s.dev != 0 || s.ino != 0)?;
