@@ -1455,6 +1455,8 @@ function leaseWaitBudgetMs(heartbeatMs: number): number {
  * bound renewed both at every beat (measured on E9, bf0055bb).
  */
 const LEASE_WAIT_FLOOR_MS = 500;
+/** PLANT: the first wait of the process gets a 300 ms bound, later ones the floor (an intermittent short bound). */
+let plantShortBounds = 1;
 /**
  * What a beat's wait adds to its lock bound for its `statement_timeout`
  * ({@link LeaseQueries.heartbeatWaitingText}): `lock_timeout` bounds each
@@ -5800,6 +5802,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// early in the beat. A lone row, and any row's second attempt, gets the whole share.
 			const boundFor = (claim: LeaseClaim): number => {
 				const share = leaseWaitBoundMs(budgetEndsAt - performance.now(), queue.length + 1, concurrency);
+				if (plantShortBounds > 0) {
+					plantShortBounds--;
+					return Math.min(share, 300);
+				}
 				return (attempts.get(claim) ?? 0) > 1 || queue.length === 0 ? share : Math.min(share, LEASE_WAIT_FLOOR_MS);
 			};
 			// Answers whether the row spent its whole bound without an answer, so another attempt in this beat
