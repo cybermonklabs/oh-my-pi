@@ -108,6 +108,7 @@ mod vars;
 mod vpid_ceiling;
 mod windows_platform;
 mod zsh_builtins;
+mod zsh_commands_replay;
 mod zsh_compctl;
 mod zsh_cond;
 mod zsh_history;
