@@ -5186,7 +5186,7 @@ async function driveFollowUpTurn(
 			if (resultDelivered(outcome, monitor, structured)) {
 				// A follow-up turn's accepted result is the run's final result too:
 				// terminalize the ref here, not just on the initial run (#11079).
-				await AgentRegistry.global().markResultAcceptedAsync(id, session, monitor.yieldAcceptedAt());
+				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
 			}
 		} finally {
 			try {
