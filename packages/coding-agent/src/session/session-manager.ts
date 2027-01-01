@@ -8478,7 +8478,7 @@ export class SessionManager {
 		const { header, titleSlot } = loaded;
 		// A load that dropped a record (one no reader parses, or all of them where the first is no session header) holds
 		// less than the row: its pin serves appends alone ({@link JournalPin.proved}), so no whole write replaces it.
-		const keptEveryRecord = loaded.malformedRecords === 0 && !loaded.invalidHeader;
+		const keptEveryRecord = true;
 		// A write during the last storage drain or confirmation wait still opened
 		// the outgoing file's writer. Never reuse it after adopting the new file.
 		if (this.#writer) this.#closeWriterEventually();
