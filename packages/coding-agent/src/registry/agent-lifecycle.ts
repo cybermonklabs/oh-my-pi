@@ -24,7 +24,7 @@
 
 import * as fs from "node:fs/promises";
 import { inEmptyContext } from "@oh-my-pi/pi-utils/async";
-import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { errorText, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -81,7 +81,7 @@ async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise
 	} catch (error) {
 		logger.warn("AgentLifecycleManager: failed to remove kill tombstone of reopened agent", {
 			id: ref.id,
-			error: String(error),
+			error: errorText(error),
 		});
 	}
 }
@@ -169,7 +169,7 @@ function dropReviver(adopted: Pick<AdoptedAgent, "onReviverDropped"> | undefined
 	try {
 		hook();
 	} catch (error) {
-		logger.warn("AgentLifecycleManager: onReviverDropped hook failed", { error: String(error) });
+		logger.warn("AgentLifecycleManager: onReviverDropped hook failed", { error: errorText(error) });
 	}
 }
 
@@ -409,15 +409,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
 		try {
-			// A hook of another thread's run comes back as a call into that thread, which can fail with it.
+			// A hook of another thread's run comes back as a call into that thread, which can fail with it. The adoption
+			// is installed by now, so its failure, printable or not, is logged and never thrown.
 			const acknowledged: unknown = opts.onAdopted?.();
 			if (acknowledged instanceof Promise) {
 				acknowledged.catch(error =>
-					logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: String(error) }),
+					logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: errorText(error) }),
 				);
 			}
 		} catch (error) {
-			logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: String(error) });
+			logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: errorText(error) });
 		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		// The callback may have changed the agent (its run's thread replaced or removed it): an adoption it replaced
@@ -476,7 +477,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.reclaimDeadCorpse: persisted reviver probe failed", {
 					id,
-					error: error instanceof Error ? error.message : String(error),
+					error: errorText(error),
 				});
 				return false;
 			}
@@ -598,7 +599,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					} catch (error) {
 						logger.warn("AgentLifecycleManager.park: the session's home did not answer for its IRC wakes", {
 							id,
-							error: String(error),
+							error: errorText(error),
 						});
 						wakesPending = session.ircWakesPending;
 					}
@@ -634,7 +635,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 						this.#registry.setHistory(id, { directCost, directAiu }, ref.sessionFile ?? undefined);
 					}
 				} catch (error) {
-					logger.debug("AgentLifecycleManager.park: cost snapshot failed", { id, error: String(error) });
+					logger.debug("AgentLifecycleManager.park: cost snapshot failed", { id, error: errorText(error) });
 				}
 
 				// Commit: detach + parked *before* dispose so callers never see a
@@ -646,7 +647,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				try {
 					await session.dispose(undefined, this.#teardown.signal);
 				} catch (error) {
-					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
+					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: errorText(error) });
 				}
 			} finally {
 				// Only clear if we are still the in-flight entry (a later park would
@@ -1002,7 +1003,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				try {
 					await live.dispose(options?.dispose, this.#teardown.signal);
 				} catch (error) {
-					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
+					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: errorText(error) });
 				}
 			}
 			try {
@@ -1010,7 +1011,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
 					id,
-					error: String(error),
+					error: errorText(error),
 				});
 			}
 		}
@@ -1069,7 +1070,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					}
 					logger.warn("Agent cleanup exceeded its deadline", {
 						id,
-						error: error instanceof Error ? error.message : String(error),
+						error: errorText(error),
 					});
 				}
 			}),

@@ -1,6 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
+import { RpcTimeoutError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 import { taskResult } from "../helpers/Ucodingagen10";
 
 function settledResult(output: string) {
@@ -124,5 +127,61 @@ describe("formatTaskResultSummary", () => {
 		expect(summary).toContain('<budget-notice requests="95" budget="90">');
 		expect(summary).not.toContain("write agent://");
 		expect(formatTaskResultSummary(settledResult("done"), timing)).not.toContain("budget-notice");
+	});
+
+	describe("with the resumable lookup", () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+			AgentRegistry.global().unregister("Scout");
+		});
+
+		it.each([
+			{ name: "throwing an RpcTimeoutError", lookup: "throws" },
+			{ name: "answering a resumable agent", lookup: "idle" },
+		])("renders a crossed-budget run's summary $name", ({ lookup }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: "Scout",
+				displayName: "Scout",
+				kind: "sub",
+				session: null,
+				sessionFile: "/tmp/Scout.jsonl",
+				status: "idle",
+			});
+			if (lookup === "throws") {
+				// On a worker the lookup is a sync call to main, which gives up after its deadline.
+				vi.spyOn(registry, "get").mockImplementation(() => {
+					throw new RpcTimeoutError("Sync RPC registry.get on w1↔main got no reply within 120000ms");
+				});
+			}
+			let summary: string;
+			try {
+				summary = formatTaskResultSummary({ ...settledResult("wrap-up"), requests: 95, crossedBudget: 90 }, timing);
+			} catch (error) {
+				summary = `threw: ${errorText(error)}`;
+			}
+
+			expect(summary).toContain('status="completed"');
+			expect(summary).toContain("<output>\nwrap-up\n</output>");
+			const resumableHint = "and is still resumable: message it via `write agent://Scout`";
+			const lookupFailure = "Task result's resumable lookup failed; the summary omits the hint";
+			const failures = warn.mock.calls
+				.filter(([message]) => message === lookupFailure)
+				.map(([, context]) => context);
+			if (lookup === "throws") {
+				expect(summary).toContain("This run crossed its soft request budget before it yielded.");
+				expect(summary).not.toContain(resumableHint);
+				expect(failures).toEqual([
+					{
+						agentId: "Scout",
+						error: "RpcTimeoutError: Sync RPC registry.get on w1↔main got no reply within 120000ms",
+					},
+				]);
+			} else {
+				expect(summary).toContain(resumableHint);
+				expect(failures).toEqual([]);
+			}
+		});
 	});
 });

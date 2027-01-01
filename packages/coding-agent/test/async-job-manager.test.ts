@@ -10,7 +10,9 @@ import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import { logger } from "@oh-my-pi/pi-utils";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -1274,4 +1276,842 @@ describe("AsyncJobManager", () => {
 			vi.advanceTimersByTime(1_000);
 			expect(ids.map(id => manager.getJob(id))).toEqual([undefined, undefined]);
 		}));
+});
+
+describe("a job's outcome comes from its run, once", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** A thrown value `String()` cannot convert: a step that formats it with `String()` throws again. */
+	function unprintable(): unknown {
+		return Object.create(null);
+	}
+
+	/** How `promise` settled, as data: a rejection fails the expectation that reads it instead of the test. */
+	function settledAs(promise: Promise<unknown> | undefined): Promise<string> {
+		return Promise.resolve(promise).then(
+			() => "resolved",
+			error => `rejected: ${errorText(error)}`,
+		);
+	}
+
+	/** The `step` and `error` fields of each failed job step's warning, in order. */
+	function failedSteps(warn: { mock: { calls: unknown[][] } }): Array<{ step: unknown; error: unknown }> {
+		return warn.mock.calls
+			.filter(([logged]) => logged === "Async job step failed")
+			.map(([, context]) => {
+				const fields = context as Record<string, unknown> | undefined;
+				return { step: fields?.step, error: fields?.error };
+			});
+	}
+
+	/** The `error` field of each warning logged under `message`, in order. */
+	function loggedErrors(warn: { mock: { calls: unknown[][] } }, message: string): unknown[] {
+		return warn.mock.calls
+			.filter(([logged]) => logged === message)
+			.map(([, context]) => (context as Record<string, unknown> | undefined)?.error);
+	}
+
+	test.each([
+		{ name: "a throw from reply accounting", fault: true },
+		{ name: "healthy reply accounting", fault: false },
+	])("$name after a completed run keeps the row completed and delivers its text once", async ({ fault }) => {
+		const manager = new AsyncJobManager({});
+		const delivered: Array<{ jobId: string; text: string }> = [];
+		manager.registerDeliverySink("Main", (jobId, text) => {
+			delivered.push({ jobId, text });
+		});
+		const replies: Array<{ from: string; to: string; status?: string; generation?: number }> = [];
+		vi.spyOn(IrcBus, "recordReply").mockImplementation((from, to) => {
+			const row = manager.getJob("Worker");
+			replies.push({ from, to, status: row?.status, generation: row?.generation });
+			if (fault && replies.length === 1) throw new Error("reply bookkeeping failed");
+		});
+		const id = manager.register("task", "Worker", async () => "the agent's answer", {
+			id: "Worker",
+			ownerId: "Main",
+			agentId: "Worker",
+		});
+		const generation = manager.getJob(id)?.generation;
+		const settled = await settledAs(manager.getJob(id)?.promise);
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		const row = manager.getJob(id);
+		expect({
+			settled,
+			replies,
+			row: { status: row?.status, resultText: row?.resultText, errorText: row?.errorText },
+			delivered,
+		}).toEqual({
+			settled: "resolved",
+			// One reply-accounting call, for this row, made after the run's outcome was written to it.
+			replies: [{ from: "Worker", to: "Main", status: "completed", generation }],
+			row: { status: "completed", resultText: "the agent's answer", errorText: undefined },
+			delivered: [{ jobId: id, text: "the agent's answer" }],
+		});
+	});
+
+	/** An `Error` whose `message` reads as `message`, which need not be a string. */
+	function errorWithMessage(message: unknown): Error {
+		return Object.defineProperty(new Error(), "message", {
+			get: () => {
+				return message;
+			},
+		});
+	}
+
+	test.each([
+		{
+			name: "a message that is a null-prototype object",
+			thrown: () => errorWithMessage(Object.create(null)),
+			text: "[unprintable thrown value]",
+		},
+		{ name: "a message that is a plain object", thrown: () => errorWithMessage({ a: 1 }), text: "[object Object]" },
+		{ name: "an ordinary message", thrown: () => new Error("command failed"), text: "command failed" },
+		{
+			name: "a message getter that throws",
+			thrown: () => {
+				return Object.defineProperty(new Error(), "message", {
+					get: () => {
+						throw new Error("message unreadable");
+					},
+				});
+			},
+			text: "[unprintable thrown value]",
+		},
+	])("a run that throws an Error with $name fails with a string error text", async ({ thrown, text }) => {
+		const { manager, completions } = recordingManager();
+		const id = manager.register("bash", "bad command", async () => {
+			throw thrown();
+		});
+		const settled = await settledAs(manager.getJob(id)?.promise);
+		await settle(manager);
+
+		const row = manager.getJob(id);
+		expect({
+			settled,
+			status: row?.status,
+			errorText: row?.errorText,
+			errorTextType: typeof row?.errorText,
+			completions,
+		}).toEqual({
+			settled: "resolved",
+			status: "failed",
+			errorText: text,
+			errorTextType: "string",
+			completions: [{ jobId: id, text }],
+		});
+	});
+
+	test.each([
+		{ name: "a throw from reply accounting", fault: true },
+		{ name: "healthy reply accounting", fault: false },
+	])("publishing a settled result with $name returns its id and delivers it once", async ({ fault }) => {
+		const manager = new AsyncJobManager({});
+		const delivered: Array<{ jobId: string; text: string }> = [];
+		manager.registerDeliverySink("Main", (jobId, text) => {
+			delivered.push({ jobId, text });
+		});
+		const replies: Array<{ from: string; to: string; status?: string }> = [];
+		vi.spyOn(IrcBus, "recordReply").mockImplementation((from, to) => {
+			replies.push({ from, to, status: manager.getJob("Worker")?.status });
+			if (fault) throw new Error("reply bookkeeping failed");
+		});
+		let published: string;
+		try {
+			published = manager.publishCompleted(
+				"task",
+				"Worker",
+				{ text: "the agent's answer" },
+				{ id: "Worker", agentId: "Worker", ownerId: "Main" },
+			);
+		} catch (error) {
+			published = `threw: ${errorText(error)}`;
+		}
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect({ published, replies, status: manager.getJob("Worker")?.status, delivered }).toEqual({
+			published: "Worker",
+			replies: [{ from: "Worker", to: "Main", status: "completed" }],
+			status: "completed",
+			delivered: [{ jobId: "Worker", text: "the agent's answer" }],
+		});
+	});
+
+	test.each([
+		{ name: "a wave-hold policy that throws", fault: "policy" },
+		{ name: "a wave hold that fails after its policy answered", fault: "hold" },
+		{ name: "a healthy wave-hold policy", fault: undefined },
+	])("with $name, each result of a wave is delivered once, in order", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const statuses = () => ["a", "b"].map(id => manager.getJob(id)?.status);
+		const calls: Array<Array<string | undefined>> = [];
+		const manager = new AsyncJobManager({
+			waveHoldMs: () => {
+				calls.push(statuses());
+				if (fault === "policy") throw new Error("wave policy failed");
+				// A window the hold cannot add to the clock: the hold fails after the policy answered.
+				if (fault === "hold" && calls.length === 1) {
+					return {
+						valueOf: () => {
+							throw unprintable();
+						},
+					} as unknown as number;
+				}
+				return 60_000;
+			},
+		});
+		const delivered: Array<{ jobId: string; text: string }> = [];
+		manager.registerDeliverySink("Main", (jobId, text) => {
+			delivered.push({ jobId, text });
+		});
+		const runs = new Map<string, PromiseWithResolvers<string>>();
+		for (const id of ["a", "b"]) {
+			const run = Promise.withResolvers<string>();
+			runs.set(id, run);
+			manager.register("task", id, () => run.promise, { id, ownerId: "Main", deliveryGroup: "wave:1" });
+		}
+		const finish = async (id: string) => {
+			runs.get(id)?.resolve(`${id} done`);
+			const settled = await settledAs(manager.getJob(id)?.promise);
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+			return settled;
+		};
+
+		const first = await finish("a");
+		const deliveredBeforeLast = [...delivered];
+		const last = await finish("b");
+
+		expect({ first, deliveredBeforeLast, last, calls, delivered, failedSteps: failedSteps(warn) }).toEqual({
+			first: "resolved",
+			// A wave holds the first result; a member its wave could not hold sends its result on its own at once.
+			deliveredBeforeLast: fault === "hold" ? [{ jobId: "a", text: "a done" }] : [],
+			last: "resolved",
+			// One policy call in each member's settle path, after that member's outcome was written.
+			calls: [
+				["completed", "running"],
+				["completed", "completed"],
+			],
+			delivered: [
+				{ jobId: "a", text: "a done" },
+				{ jobId: "b", text: "b done" },
+			],
+			failedSteps: fault === "hold" ? [{ step: "wave hold", error: "[unprintable thrown value]" }] : [],
+		});
+	});
+
+	test.each([
+		{ name: "an unprintable throw", fault: true },
+		{ name: "a healthy sink", fault: false },
+	])("a delivery whose first attempt meets $name delivers the same text", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const manager = new AsyncJobManager({});
+		const attempts: Array<{ jobId: string; text: string; generation?: number }> = [];
+		manager.registerDeliverySink("Main", (jobId, text, job) => {
+			attempts.push({ jobId, text, generation: job?.generation });
+			if (fault && attempts.length === 1) throw unprintable();
+		});
+		const id = manager.register("task", "done", async () => "the result", { ownerId: "Main" });
+		const generation = manager.getJob(id)?.generation;
+		const settled = await settledAs(manager.getJob(id)?.promise);
+		const drained = await manager.drainDeliveries({ timeoutMs: 5_000 });
+
+		const attempt = { jobId: id, text: "the result", generation };
+		expect({
+			settled,
+			drained,
+			attempts,
+			failures: loggedErrors(warn, DELIVERY_FAILED),
+			row: { status: manager.getJob(id)?.status, resultText: manager.getJob(id)?.resultText },
+		}).toEqual({
+			settled: "resolved",
+			drained: true,
+			attempts: fault ? [attempt, attempt] : [attempt],
+			// The first attempt failed for this job, and its log line carries a text that formatting cannot fail.
+			failures: fault ? ["[unprintable thrown value]"] : [],
+			row: { status: "completed", resultText: "the result" },
+		});
+	});
+
+	test.each([
+		{ name: "unprintable and rejecting settle listeners", fault: true },
+		{ name: "healthy settle listeners", fault: false },
+	])("with $name, every listener runs and the job and its owner's wait settle", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", () => {});
+		const ran: Array<{ listener: string; status?: string; generation?: number }> = [];
+		const seen = (listener: string) => {
+			const row = manager.getJob("job");
+			ran.push({ listener, status: row?.status, generation: row?.generation });
+		};
+		manager.onJobSettled(() => {
+			seen("throws");
+			if (fault) throw unprintable();
+		});
+		manager.onJobSettled(() => {
+			seen("rejects");
+			return fault ? Promise.reject(new Error("async listener failed")) : Promise.resolve();
+		});
+		manager.onJobSettled(() => {
+			seen("last");
+		});
+		manager.register("task", "job", async () => "done", { id: "job", ownerId: "Main" });
+		const generation = manager.getJob("job")?.generation;
+		const settled = await settledAs(manager.getJob("job")?.promise);
+		const ownerWait = await manager
+			.waitForOwnerJobs("Main", { timeoutMs: 2_000 })
+			.catch((error: unknown) => `rejected: ${errorText(error)}`);
+		await scheduler.yield();
+
+		expect({ settled, ownerWait, ran, failures: loggedErrors(warn, "Async job settle listener failed") }).toEqual({
+			settled: "resolved",
+			// The wait's own answer: every job of the owner settled before its bound.
+			ownerWait: true,
+			ran: ["throws", "rejects", "last"].map(listener => ({ listener, status: "completed", generation })),
+			failures: fault ? ["[unprintable thrown value]", "Error: async listener failed"] : [],
+		});
+	});
+
+	test.each([
+		{ name: "unprintable and rejecting delivery-settle listeners", fault: true },
+		{ name: "healthy delivery-settle listeners", fault: false },
+	])("with $name, every listener runs once the attempt ends", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const ran: Array<{ listener: string; pending: string[] }> = [];
+		const seen = (listener: string) => {
+			ran.push({ listener, pending: manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds });
+		};
+		manager.onDeliverySettled(() => {
+			seen("throws");
+			if (fault) throw unprintable();
+		});
+		manager.onDeliverySettled(() => {
+			seen("rejects");
+			return fault ? Promise.reject(new Error("async listener failed")) : Promise.resolve();
+		});
+		manager.onDeliverySettled(() => {
+			seen("last");
+		});
+		const id = manager.register("task", "job", async () => "done", { ownerId: "Main" });
+		const settled = await settledAs(manager.getJob(id)?.promise);
+		const drained = await manager
+			.drainDeliveries({ timeoutMs: 2_000 })
+			.catch((error: unknown) => `rejected: ${errorText(error)}`);
+		await scheduler.yield();
+
+		expect({
+			settled,
+			drained,
+			delivered,
+			consumed: manager.isJobResultConsumed(id),
+			ran,
+			failures: loggedErrors(warn, "Async job delivery settle listener failed"),
+		}).toEqual({
+			settled: "resolved",
+			drained: true,
+			delivered: [id],
+			consumed: true,
+			// Each listener ran once, after this job's attempt left the pending deliveries.
+			ran: ["throws", "rejects", "last"].map(listener => ({ listener, pending: [] })),
+			failures: fault ? ["[unprintable thrown value]", "Error: async listener failed"] : [],
+		});
+	});
+
+	test.each([
+		{ name: "a widget registry whose forget throws", fault: "widgets" },
+		{ name: "a retire hook that throws", fault: "retire" },
+		{ name: "a retire hook that rejects", fault: "retire rejects" },
+		{ name: "a healthy widget registry and retire hook", fault: undefined },
+	])("eviction with $name still removes the row", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const manager = new AsyncJobManager({ retentionMs: 0 });
+		const steps: Array<{ step: string; id: string; status?: string; generation?: number }> = [];
+		const record = (step: string, id: string) => {
+			const row = manager.getJob(id);
+			steps.push({ step, id, status: row?.status, generation: row?.generation });
+			if (fault === step) throw unprintable();
+		};
+		manager.widgets = { forget: (id: string) => record("widgets", id) } as unknown as JobWidgetRegistry;
+		const settleListeners: string[] = [];
+		manager.onJobSettled(() => {
+			settleListeners.push("ran");
+		});
+		const id = manager.register("task", "job", async () => "done", {
+			id: "job",
+			onRetire: () => {
+				record("retire", "job");
+				return fault === "retire rejects" ? Promise.reject(unprintable()) : undefined;
+			},
+		});
+		const generation = manager.getJob(id)?.generation;
+		const settled = await settledAs(manager.getJob(id)?.promise);
+		await scheduler.yield();
+
+		expect({
+			settled,
+			row: manager.getJob(id),
+			evicted: manager.getEvictedJob(id)?.reason,
+			steps,
+			settleListeners,
+			logged: [...loggedErrors(warn, "Async job step failed"), ...loggedErrors(warn, "Async job release failed")],
+		}).toEqual({
+			settled: "resolved",
+			row: undefined,
+			evicted: "expired",
+			// The widget step ran while this row stood; the retire step after its removal.
+			steps: [
+				{ step: "widgets", id, status: "completed", generation },
+				{ step: "retire", id, status: undefined, generation: undefined },
+			],
+			settleListeners: ["ran"],
+			logged: fault ? ["[unprintable thrown value]"] : [],
+		});
+	});
+
+	test("controls: a cancelled job keeps its status and text; only a shell child's cancel is delivered", async () => {
+		const manager = new AsyncJobManager({});
+		const delivered: Array<{ jobId: string; text: string }> = [];
+		manager.registerDeliverySink("Main", (jobId, text) => {
+			delivered.push({ jobId, text });
+		});
+		let settleCalls = 0;
+		manager.onJobSettled(() => {
+			settleCalls += 1;
+		});
+		const task = manager.register(
+			"task",
+			"task",
+			async ({ signal }) => {
+				await holdUntilAbort(signal);
+				throw new Error("stopped by cancel");
+			},
+			{ ownerId: "Main" },
+		);
+		const child = manager.register(
+			"bash",
+			"child",
+			async ({ signal }) => {
+				await holdUntilAbort(signal);
+				return "partial output";
+			},
+			{ ownerId: "Main", origin: "shellChild" },
+		);
+		expect([manager.cancel(task), manager.cancel(child)]).toEqual([true, true]);
+		const settled = [await settledAs(manager.getJob(task)?.promise), await settledAs(manager.getJob(child)?.promise)];
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		const row = (id: string) => {
+			const job = manager.getJob(id);
+			return { status: job?.status, resultText: job?.resultText, errorText: job?.errorText };
+		};
+		expect({ settled, task: row(task), child: row(child), delivered, settleCalls }).toEqual({
+			settled: ["resolved", "resolved"],
+			task: { status: "cancelled", resultText: undefined, errorText: "stopped by cancel" },
+			child: { status: "cancelled", resultText: "partial output", errorText: undefined },
+			delivered: [{ jobId: child, text: "partial output" }],
+			settleCalls: 2,
+		});
+	});
+
+	test("controls: a quick quiet success delivers nothing, and a released foreground job leaves no row", async () => {
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const quiet = manager.register("bash", "quick helper", async () => "exit 0", {
+			ownerId: "Main",
+			origin: "shellChild",
+			quietEligible: true,
+			holdsRun: false,
+		});
+		const foregroundRun = Promise.withResolvers<string>();
+		const foreground = manager.register("bash", "foreground", () => foregroundRun.promise, {
+			ownerId: "Main",
+			foreground: true,
+		});
+		manager.releaseForegroundJob(foreground);
+		const foregroundSettled = manager.getJob(foreground)?.promise;
+		foregroundRun.resolve("foreground output");
+		const settled = [await settledAs(manager.getJob(quiet)?.promise), await settledAs(foregroundSettled)];
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect({
+			settled,
+			quiet: { status: manager.getJob(quiet)?.status, quiet: manager.getJob(quiet)?.quiet },
+			foreground: manager.getJob(foreground),
+			delivered,
+		}).toEqual({
+			settled: ["resolved", "resolved"],
+			quiet: { status: "completed", quiet: true },
+			foreground: undefined,
+			delivered: [],
+		});
+	});
+
+	/**
+	 * Makes the first eviction for which `when()` holds throw a value `String()` cannot convert, from the tail-cursor
+	 * step `#evictJob` takes before it removes the row, after recording `probe()`. The row then stays: the step that
+	 * asked for the eviction must go on as if it had not. Returns the records.
+	 */
+	function faultyEviction(
+		manager: AsyncJobManager,
+		options: { fault: boolean; when: () => boolean; probe: () => Record<string, unknown> },
+	): Array<Record<string, unknown>> {
+		const hits: Array<Record<string, unknown>> = [];
+		const forgetJob = manager.tailCursors.forgetJob.bind(manager.tailCursors);
+		vi.spyOn(manager.tailCursors, "forgetJob").mockImplementation((jobId, generation) => {
+			if (hits.length === 0 && options.when()) {
+				hits.push(options.probe());
+				if (options.fault) throw unprintable();
+			}
+			forgetJob(jobId, generation);
+		});
+		return hits;
+	}
+
+	/** Each delivery attempt's end, counted as the owner's session hears of it. */
+	function countAttemptEnds(manager: AsyncJobManager): () => number {
+		let ended = 0;
+		manager.onDeliverySettled(() => {
+			ended += 1;
+		});
+		return () => ended;
+	}
+
+	const EVICTION_FAULTS = [
+		{ name: "an eviction that throws", fault: true },
+		{ name: "a healthy eviction", fault: false },
+	];
+
+	test.each(EVICTION_FAULTS)(
+		"a wave row whose retention runs as the sink takes its push, with $name, is delivered once",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const manager = new AsyncJobManager({ retentionMs: 0 });
+			const id = "member";
+			const pushes: Array<{ jobId: string; text: string }> = [];
+			let receiptSettled = false;
+			const hits = faultyEviction(manager, {
+				fault,
+				when: () => pushes.length > 0,
+				probe: () => ({ pushes: pushes.length, receiptSettled }),
+			});
+			const receipt = Promise.withResolvers<void>();
+			manager.registerDeliverySink("Main", (jobId, text) => {
+				pushes.push({ jobId, text });
+				return receipt.promise;
+			});
+			const attemptEnds = countAttemptEnds(manager);
+			manager.register("task", id, async () => "done", { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			const settled = await settledAs(manager.getJob(id)?.promise);
+			receiptSettled = true;
+			receipt.resolve();
+			const drained = await manager
+				.drainDeliveries({ timeoutMs: 2_000 })
+				.catch((error: unknown) => `rejected: ${errorText(error)}`);
+
+			expect({
+				settled,
+				drained,
+				pushes,
+				hits,
+				attemptEnds: attemptEnds(),
+				deliveryFailures: loggedErrors(warn, DELIVERY_FAILED),
+				failedSteps: failedSteps(warn),
+			}).toEqual({
+				settled: "resolved",
+				drained: true,
+				pushes: [{ jobId: id, text: "done" }],
+				// Retention ran once the sink took the push, before its receipt settled.
+				hits: [{ pushes: 1, receiptSettled: false }],
+				attemptEnds: 1,
+				// The sink took the push: a step after that call does not fail the attempt.
+				deliveryFailures: [],
+				failedSteps: fault ? [{ step: "wave retention", error: "[unprintable thrown value]" }] : [],
+			});
+		},
+	);
+
+	test.each(EVICTION_FAULTS)(
+		"a consumed wave row whose retention runs as its receipt settles, with $name, is delivered once",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const manager = new AsyncJobManager({ retentionMs: 0 });
+			const id = "member";
+			let receiptSettled = false;
+			// The eviction drops the consumed mark before its tail-cursor step, so the probe reads whether the attempt
+			// that ran the eviction was still in flight: the consumed grace runs inside it, once its receipt settled.
+			const hits = faultyEviction(manager, {
+				fault,
+				when: () => receiptSettled,
+				probe: () => ({ inFlight: manager.isDeliveryPending(id) }),
+			});
+			const receipt = Promise.withResolvers<void>();
+			const pushes: Array<{ jobId: string; text: string }> = [];
+			manager.registerDeliverySink("Main", (jobId, text) => {
+				pushes.push({ jobId, text });
+				// A `wait` watching the job keeps its row while the push is parked.
+				manager.watchJobs([jobId]);
+				return receipt.promise;
+			});
+			manager.register("task", id, async () => "done", { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			const settled = await settledAs(manager.getJob(id)?.promise);
+			// A foreground snapshot takes the result while the push is parked: the row stays until the receipt settles.
+			manager.consumeJobResults([id]);
+			const parked = manager.getJob(id)?.status;
+			const consumedAtReceipt = manager.isJobResultConsumed(id);
+			const attemptEnds = countAttemptEnds(manager);
+			receiptSettled = true;
+			receipt.resolve();
+			const drained = await manager
+				.drainDeliveries({ timeoutMs: 2_000 })
+				.catch((error: unknown) => `rejected: ${errorText(error)}`);
+
+			expect({
+				settled,
+				drained,
+				pushes,
+				parked,
+				consumedAtReceipt,
+				hits,
+				attemptEnds: attemptEnds(),
+				deliveryFailures: loggedErrors(warn, DELIVERY_FAILED),
+				failedSteps: failedSteps(warn),
+			}).toEqual({
+				settled: "resolved",
+				drained: true,
+				pushes: [{ jobId: id, text: "done" }],
+				parked: "completed",
+				consumedAtReceipt: true,
+				// The consumed result's short grace ran once the receipt settled, inside the attempt.
+				hits: [{ inFlight: true }],
+				attemptEnds: 1,
+				deliveryFailures: [],
+				failedSteps: fault ? [{ step: "retention", error: "[unprintable thrown value]" }] : [],
+			});
+		},
+	);
+
+	test.each(EVICTION_FAULTS)(
+		"a wave row consumed as its attempt ends, with $name, ends the attempt once",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const error = vi.spyOn(logger, "error");
+			const manager = new AsyncJobManager({ retentionMs: 0 });
+			const id = "member";
+			let receiptSettled = false;
+			// The eviction drops the consumed mark before its tail-cursor step: the probe reads that the attempt had
+			// left the pending deliveries when its consume step ran the eviction.
+			const hits = faultyEviction(manager, {
+				fault,
+				when: () => receiptSettled,
+				probe: () => ({ pending: manager.isDeliveryPending(id) }),
+			});
+			const receipt = Promise.withResolvers<void>();
+			const pushes: Array<{ jobId: string; text: string }> = [];
+			manager.registerDeliverySink("Main", (jobId, text) => {
+				pushes.push({ jobId, text });
+				// A `wait` watching the job keeps its row until the attempt consumes its result.
+				manager.watchJobs([jobId]);
+				return receipt.promise;
+			});
+			const attemptEnds = countAttemptEnds(manager);
+			manager.register("task", id, async () => "the result", { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			const settled = await settledAs(manager.getJob(id)?.promise);
+			receiptSettled = true;
+			receipt.resolve();
+			const drained = await manager
+				.drainDeliveries({ timeoutMs: 2_000 })
+				.catch((caught: unknown) => `rejected: ${errorText(caught)}`);
+			await scheduler.yield();
+
+			expect({
+				settled,
+				drained,
+				pushes,
+				hits,
+				attemptEnds: attemptEnds(),
+				deliveryFailures: loggedErrors(warn, DELIVERY_FAILED),
+				failedSteps: failedSteps(warn),
+				crashes: loggedErrors(error, "Async job delivery loop crashed"),
+			}).toEqual({
+				settled: "resolved",
+				drained: true,
+				pushes: [{ jobId: id, text: "the result" }],
+				// The result was consumed once its attempt had left the pending deliveries.
+				hits: [{ pending: false }],
+				attemptEnds: 1,
+				deliveryFailures: [],
+				failedSteps: fault ? [{ step: "consume", error: "[unprintable thrown value]" }] : [],
+				crashes: [],
+			});
+		},
+	);
+
+	test.each(EVICTION_FAULTS)(
+		"a wave row whose retention runs as a failed attempt ends, with $name, still gets its retry",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const manager = new AsyncJobManager({ retentionMs: 0 });
+			const id = "member";
+			const pushes: Array<{ text: string; status?: string }> = [];
+			const hits = faultyEviction(manager, {
+				fault,
+				when: () => pushes.length > 0,
+				probe: () => ({ pushes: pushes.length, retryQueued: manager.isDeliveryPending(id) }),
+			});
+			manager.registerDeliverySink("Main", (_jobId, text, job) => {
+				pushes.push({ text, status: job?.status });
+				if (pushes.length === 1) throw new Error("owner busy");
+			});
+			const attemptEnds = countAttemptEnds(manager);
+			manager.register("task", id, async () => "done", { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			const settled = await settledAs(manager.getJob(id)?.promise);
+			const drained = await manager
+				.drainDeliveries({ timeoutMs: 5_000 })
+				.catch((error: unknown) => `rejected: ${errorText(error)}`);
+
+			const push = { text: "done", status: "completed" };
+			expect({
+				settled,
+				drained,
+				pushes,
+				hits,
+				attemptEnds: attemptEnds(),
+				deliveryFailures: loggedErrors(warn, DELIVERY_FAILED),
+				failedSteps: failedSteps(warn),
+			}).toEqual({
+				settled: "resolved",
+				drained: true,
+				// The retry carries the same result.
+				pushes: [push, push],
+				// Retention ran as the failed attempt ended, with the retry already queued.
+				hits: [{ pushes: 1, retryQueued: true }],
+				attemptEnds: 2,
+				deliveryFailures: ["owner busy"],
+				failedSteps: fault ? [{ step: "wave retention", error: "[unprintable thrown value]" }] : [],
+			});
+		},
+	);
+
+	test.each(EVICTION_FAULTS)(
+		"a wave row whose push dead-letters, with $name, ends that delivery and keeps the queue running",
+		async ({ fault }) => {
+			const error = vi.spyOn(logger, "error");
+			const warn = vi.spyOn(logger, "warn");
+			const manager = new AsyncJobManager({ retentionMs: 0 });
+			const id = "member";
+			const deadLettered = "Async job delivery dead-lettered: no delivery sink";
+			const deadLetters = () => {
+				return warn.mock.calls.filter(([message]) => message === deadLettered).length;
+			};
+			const hits = faultyEviction(manager, {
+				fault,
+				when: () => deadLetters() > 0,
+				probe: () => ({ deadLetters: deadLetters() }),
+			});
+			const attemptEnds = countAttemptEnds(manager);
+			// No sink is registered for the owner, so its push is dropped.
+			manager.register("task", id, async () => "done", { id, ownerId: "Main", deliveryGroup: "wave:1" });
+			const settled = await settledAs(manager.getJob(id)?.promise);
+			const drained = await manager
+				.drainDeliveries({ timeoutMs: 2_000 })
+				.catch((caught: unknown) => `rejected: ${errorText(caught)}`);
+			const endsAtDeadLetter = attemptEnds();
+			// A later delivery, to an owner with a sink, still goes out.
+			const later: Array<{ jobId: string; text: string }> = [];
+			manager.registerDeliverySink("Other", (jobId, text) => {
+				later.push({ jobId, text });
+			});
+			const laterId = manager.register("task", "later", async () => "later done", { id: "later", ownerId: "Other" });
+			const laterSettled = await settledAs(manager.getJob(laterId)?.promise);
+			const laterDrained = await manager
+				.drainDeliveries({ timeoutMs: 2_000 })
+				.catch((caught: unknown) => `rejected: ${errorText(caught)}`);
+			await scheduler.yield();
+
+			expect({
+				settled,
+				drained,
+				hits,
+				endsAtDeadLetter,
+				laterSettled,
+				laterDrained,
+				later,
+				failedSteps: failedSteps(warn),
+				crashes: loggedErrors(error, "Async job delivery loop crashed"),
+			}).toEqual({
+				settled: "resolved",
+				drained: true,
+				// Retention ran once the push was dropped.
+				hits: [{ deadLetters: 1 }],
+				// The dropped push ends its delivery: an owner that saw it pending hears that it is gone.
+				endsAtDeadLetter: 1,
+				laterSettled: "resolved",
+				laterDrained: true,
+				later: [{ jobId: "later", text: "later done" }],
+				failedSteps: fault ? [{ step: "wave retention", error: "[unprintable thrown value]" }] : [],
+				crashes: [],
+			});
+		},
+	);
+
+	test.each([
+		{ name: "a change listener whose promise rejects", fault: true },
+		{ name: "a healthy change listener", fault: false },
+	])("with $name, the job settles and each rejection is logged", async ({ fault }) => {
+		const warn = vi.spyOn(logger, "warn");
+		const manager = new AsyncJobManager({});
+		let notices = 0;
+		manager.onJobsChanged(() => {
+			notices += 1;
+			return fault ? Promise.reject(unprintable()) : Promise.resolve();
+		});
+		manager.register("task", "job", async () => "done", { id: "job" });
+		const settled = await settledAs(manager.getJob("job")?.promise);
+		await scheduler.yield();
+
+		const failures = loggedErrors(warn, "Async job change listener failed");
+		expect({ settled, heard: notices > 0, failures }).toEqual({
+			settled: "resolved",
+			heard: true,
+			// One warning per notice whose promise rejected, with a text that formatting cannot fail.
+			failures: fault ? Array.from({ length: notices }, () => "[unprintable thrown value]") : [],
+		});
+	});
+
+	test("a change listener that throws an unprintable value at a timer's eviction is logged", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const manager = new AsyncJobManager({ retentionMs: 1 });
+		const evicted = Promise.withResolvers<void>();
+		manager.onJobsChanged(() => {
+			// Only the notice of the row's removal throws.
+			if (manager.getJob("job") !== undefined) return;
+			evicted.resolve();
+			throw unprintable();
+		});
+		manager.register("task", "job", async () => "done", { id: "job" });
+		const settled = await settledAs(manager.getJob("job")?.promise);
+		await evicted.promise;
+
+		expect({
+			settled,
+			row: manager.getJob("job"),
+			reason: manager.getEvictedJob("job")?.reason,
+			failures: loggedErrors(warn, "Async job change listener failed"),
+		}).toEqual({
+			settled: "resolved",
+			row: undefined,
+			reason: "expired",
+			failures: ["[unprintable thrown value]"],
+		});
+	});
 });

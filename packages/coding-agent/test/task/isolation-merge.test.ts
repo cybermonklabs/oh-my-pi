@@ -1,15 +1,18 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { mergeIsolatedChanges } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import * as journalModule from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { applyEligibleNestedPatches, mergeIsolatedChanges } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
+import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await Promise.all(tempDirs.splice(0).map(dir => removeWithRetries(dir)));
 });
 
@@ -79,5 +82,142 @@ describe("mergeIsolatedChanges patch mode", () => {
 		expect(outcome.changesApplied).toBe(true);
 		expect(outcome.hadAnyChanges).toBe(true);
 		expect(changes).toEqual([{ path: file, before: "before\n", after: "after\n" }]);
+	});
+
+	it("keeps the applied patch as the outcome when the file-change record throws", async () => {
+		const { repo, file, patch } = await repoWith("a.txt", "before\n");
+		const warn = vi.spyOn(logger, "warn");
+		const record = vi.fn(() => {
+			throw new Error("journal down");
+		});
+		const outcome = await mergeIsolatedChanges({
+			result: await patch("after\n", 1),
+			repoRoot: repo,
+			mergeMode: "patch",
+			recordFileChange: record,
+		});
+
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(outcome).toMatchObject({ changesApplied: true, hadAnyChanges: true });
+		expect(outcome.summary).toBe("\n\nApplied patches: yes");
+		expect(await Bun.file(file).text()).toBe("after\n");
+		expect(warn).toHaveBeenCalledWith("Isolated run's file-change record failed", {
+			step: "record",
+			path: file,
+			error: "Error: journal down",
+		});
+	});
+
+	it("applies the patch without its record when the file snapshot before the apply fails", async () => {
+		const { repo, file, patch } = await repoWith("a.txt", "before\n");
+		const result = await patch("after\n", 1);
+		const warn = vi.spyOn(logger, "warn");
+		const snapshot = vi.spyOn(journalModule, "readSnapshot").mockRejectedValueOnce(new Error("snapshot read failed"));
+		const record = vi.fn();
+		const outcome = await mergeIsolatedChanges({
+			result,
+			repoRoot: repo,
+			mergeMode: "patch",
+			recordFileChange: record,
+		});
+
+		expect(snapshot).toHaveBeenCalledTimes(2);
+		expect(outcome).toMatchObject({ changesApplied: true, hadAnyChanges: true });
+		expect(await Bun.file(file).text()).toBe("after\n");
+		expect(record).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith("Isolated run's file-change record failed", {
+			step: "snapshot",
+			path: file,
+			error: "Error: snapshot read failed",
+		});
+	});
+});
+
+describe("applyEligibleNestedPatches", () => {
+	const nestedRel = "sub";
+	const PATCH = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-v1\n+v2\n";
+
+	/** A parent directory; with `withNested`, it holds a git repo at `sub` with `file.txt` committed as `v1`. */
+	async function parentDir(withNested: boolean): Promise<string> {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-nested-"));
+		tempDirs.push(parent);
+		if (withNested) {
+			const nested = path.join(parent, nestedRel);
+			await Bun.write(path.join(nested, "file.txt"), "v1\n");
+			await $`git init -q -b main && git config core.autocrlf false && git add -- file.txt`.cwd(nested).quiet();
+			// The nested apply commits with the repository's own identity.
+			await $`git config user.email t@t && git config user.name t`.cwd(nested).quiet();
+			await $`git -c user.email=t@t -c user.name=t commit -qm base`.cwd(nested).quiet();
+		}
+		return parent;
+	}
+
+	function nestedResult(parent: string): SingleResult {
+		return {
+			index: 0,
+			id: "nested-task",
+			agent: "task",
+			agentSource: "bundled",
+			task: "edit a nested repo",
+			exitCode: 0,
+			output: "",
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			tokens: 1,
+			requests: 1,
+			nestedPatches: [{ relativePath: nestedRel, patch: PATCH }],
+			nestedPatchPaths: [path.join(parent, "kept", "sub.patch")],
+		};
+	}
+
+	const applyTo = (parent: string) =>
+		applyEligibleNestedPatches({
+			result: nestedResult(parent),
+			repoRoot: parent,
+			mergeMode: "patch",
+			changesApplied: true,
+			mergedBranchForNestedPatches: false,
+		});
+
+	it("applies and commits the nested patch when its target is a git repository", async () => {
+		const parent = await parentDir(true);
+
+		expect(await applyTo(parent)).toEqual({ summary: "", failed: false });
+		expect(await Bun.file(path.join(parent, nestedRel, "file.txt")).text()).toBe("v2\n");
+	});
+
+	it("reports a nested target that is not a git repository as a failed apply naming the kept patch", async () => {
+		const parent = await parentDir(false);
+
+		const { summary, failed } = await applyTo(parent);
+
+		expect(failed).toBe(true);
+		expect(summary).toContain("<system-notification>Some nested repository patches failed to apply: ");
+		expect(summary).toContain(`Nested repo \`${nestedRel}\` is not a git repository`);
+		expect(summary).toContain(path.join(parent, "kept", "sub.patch"));
+	});
+
+	it("reports a nested apply failure whose thrown value cannot be printed, naming the kept patch", async () => {
+		const parent = await parentDir(true);
+		const apply = vi.spyOn(worktreeModule, "applyNestedPatches").mockRejectedValueOnce(Object.create(null));
+
+		const { summary, failed } = await applyTo(parent);
+
+		expect(failed).toBe(true);
+		expect(summary).toContain("failed to apply: [unprintable thrown value]");
+		expect(summary).toContain(path.join(parent, "kept", "sub.patch"));
+		expect(apply).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a stash-restore warning after the nested commit landed as applied, with the warning", async () => {
+		const parent = await parentDir(true);
+		const warning = "Pre-existing dirty state in nested repo `sub` could not be auto-restored.";
+		vi.spyOn(worktreeModule, "applyNestedPatches").mockResolvedValueOnce([warning]);
+
+		expect(await applyTo(parent)).toEqual({
+			summary: `\n\n<system-notification>${warning}</system-notification>`,
+			failed: false,
+		});
 	});
 });
