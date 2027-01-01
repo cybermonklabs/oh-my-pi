@@ -9565,7 +9565,7 @@ fn zsh_exit_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) 
 			return;
 		}
 	}
-	if run_always(k, vp, cx, target, TryEnd::Exit(status)) {
+	if run_always(k, vp, cx, 0, TryEnd::Exit(status)) {
 		return;
 	}
 	if vp
