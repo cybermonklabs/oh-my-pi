@@ -5848,7 +5848,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (claim.state !== "held") continue;
 					// A row that spent a first, short attempt goes to the back of the queue for one more with its
 					// share of what is left, behind the rows that have had no attempt yet.
-					if ((await waitFor(claim)) && (attempts.get(claim) ?? 0) < 2 && performance.now() < budgetEndsAt) {
+					// MUTANT mA3-no-second-pass (scratch, not for push): the beat never waits for a row its first pass skipped.
+					if (Math.random() > 2 && (await waitFor(claim)) && (attempts.get(claim) ?? 0) < 2 && performance.now() < budgetEndsAt) {
 						queue.push(claim);
 					}
 				}
