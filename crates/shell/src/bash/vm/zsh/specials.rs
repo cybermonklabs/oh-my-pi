@@ -1970,13 +1970,19 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			Ok(())
 		},
 		Special::TiedArray(t) => {
-			state::unset_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				state::UnsetKeeps::AllScoped,
-			);
+			// zsh keeps the scalar that holds the array's value, unset, with
+			// its flags (`export`): zsh 5.9's `PATH=$A; unset path; PATH=$C`
+			// exports `PATH` again ([`super::params::keep_unset`]).
+			let scalar = t.scalar().as_bytes();
+			if t == Tie::ZshEvalContext || !super::params::keep_unset(ex, scalar)? {
+				state::unset_var(
+					&mut ex.k.root,
+					ex.cx.store,
+					ex.vp,
+					scalar,
+					state::UnsetKeeps::AllScoped,
+				);
+			}
 			Ok(())
 		},
 		Special::Mapfile => crate::bash::vm::builtins::zsh_mod_mapfile::unset_whole(ex),

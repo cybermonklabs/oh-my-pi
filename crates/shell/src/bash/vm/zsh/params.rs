@@ -2107,24 +2107,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
 	// unset, with its flags (`export`, its type), so a later assignment
 	// exports it again.
-	if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
-		&& let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &pm.name)?.cloned()
-	{
-		let var = Var {
-			attrs: var
-				.attrs
-				.with(Attrs::INVISIBLE)
-				.without(Attrs::ZSH_DEFAULTED),
-			value: VarValue::Str(BString::default()),
-		};
-		state::edit_var(
-			&mut ex.k.root,
-			ex.cx.store,
-			ex.vp,
-			&pm.name,
-			Level::Dynamic,
-			state::VarEdit::Replace(var),
-		)?;
+	if kept_special(pm.special) && keep_unset(ex, &pm.name)? {
 		return Ok(());
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
@@ -2136,6 +2119,47 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	}
 	// zsh `unsetparam_pm` clears `PM_DECLARED` (like ksh, not bash).
 	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)
+}
+
+/// A special `unset` keeps (zsh `unsetparam_pm`): one stored as a plain
+/// parameter, and the scalar of a special tie, which holds its own value
+/// (`PATH`, `FPATH`, `CDPATH`, `MANPATH`, …; not `ZSH_EVAL_CONTEXT`, which
+/// the call stack gives). zsh 5.9's `PATH=$A; unset PATH; PATH=$C` exports
+/// `PATH` again (`${(t)PATH}` is `scalar-tied-export-special`).
+fn kept_special(sp: Option<Special>) -> bool {
+	match sp {
+		Some(Special::Plain(i)) => i != u8::MAX,
+		Some(Special::TiedScalar(t)) => t != specials::Tie::ZshEvalContext,
+		_ => false,
+	}
+}
+
+/// Keep the visible binding of `name`, unset ([`Attrs::INVISIBLE`]), with
+/// its attributes (`export`, its type), as zsh keeps the node of a special
+/// it unsets; `false` when there is none.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub(super) fn keep_unset(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
+	let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?.cloned() else {
+		return Ok(false);
+	};
+	let var = Var {
+		attrs: var
+			.attrs
+			.with(Attrs::INVISIBLE)
+			.without(Attrs::ZSH_DEFAULTED),
+		value: VarValue::Str(BString::default()),
+	};
+	state::edit_var(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		name,
+		Level::Dynamic,
+		state::VarEdit::Replace(var),
+	)?;
+	Ok(true)
 }
 
 /// Drop `attrs` from the visible variable `name` when it has them.
@@ -2932,9 +2956,9 @@ pub(super) fn assignsparam_meta(
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
-					// A stored special `unset` kept (`unsetparam_pm`): set
-					// again with its flags, `export` included.
-					Some(mut pm) if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX) => {
+					// A special `unset` kept ([`kept_special`]): set again
+					// with its flags, `export` included.
+					Some(mut pm) if kept_special(pm.special) => {
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
@@ -3410,13 +3434,13 @@ pub fn setnparam(
 	if was_unset {
 		v = None;
 	}
-	// A stored special `unset` kept (`unsetparam_pm`) is set again with
-	// its flags, `export` included.
+	// A special `unset` kept ([`kept_special`]) is set again with its
+	// flags, `export` included.
 	if v.is_none()
 		&& !sub
 		&& let Some(mut pm) = getparam(ex, name)?
 		&& pm.flags.contains(PmFlags::UNSET)
-		&& matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
+		&& kept_special(pm.special)
 	{
 		pm.flags = pm.flags.without(PmFlags::UNSET);
 		v = Some(Value::of(pm));
