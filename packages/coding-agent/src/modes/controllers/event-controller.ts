@@ -519,6 +519,8 @@ export class EventController {
 	#mainRunning = false;
 	/** The main session runs an auto-compaction. */
 	#mainCompacting = false;
+	/** The send of the input queued during compaction that still delivers, with its session: a later send there waits for it. */
+	#compactionSend: { readonly sessionId: string; readonly sending: Promise<void> } | undefined;
 	/**
 	 * A focused session other than main has an open run, as its view events report
 	 * it; reseeded on every focus change ({@link retargetView}). False while main is viewed.
@@ -3807,8 +3809,33 @@ export class EventController {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
-		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		this.#sendCompactionQueue(event.willRetry);
 		this.#ensureWorkingLoaderWhileStreaming();
+	}
+
+	/**
+	 * Start sending the input queued during compaction, without waiting for it: a queued command that
+	 * leaves a focused view queues the rebuild of the main view behind the link that runs this. It
+	 * starts at once, so it takes the queued batch before any later input, unless an older send of
+	 * the same session still delivers: then it starts when that one ends, and newer input never goes
+	 * first. If main compacts again by then, the end of that compaction sends the input.
+	 */
+	#sendCompactionQueue(willRetry: boolean): void {
+		const send = () =>
+			this.ctx.flushCompactionQueue({ willRetry }).catch((error: unknown) => {
+				this.ctx.showError(
+					`Failed to send queued messages: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+		const sessionId = this.ctx.session.sessionId;
+		const held = this.#compactionSend;
+		const older = held && held.sessionId === sessionId ? held.sending : undefined;
+		const sending = older ? older.then(() => (this.ctx.session.isCompacting ? undefined : send())) : send();
+		const current = { sessionId, sending };
+		this.#compactionSend = current;
+		void sending.finally(() => {
+			if (this.#compactionSend === current) this.#compactionSend = undefined;
+		});
 	}
 
 	async #handleAutoRetryStart(event: Extract<AgentSessionEvent, { type: "auto_retry_start" }>): Promise<void> {
