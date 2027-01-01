@@ -1429,7 +1429,7 @@ fn hold_name(
 	let mut held = held;
 	if names.len() == names.capacity() {
 		let slots = names.capacity().saturating_mul(2).max(4);
-		let more = (slots - names.capacity()).saturating_mul(size_of::<OsString>());
+		let more = slots - names.capacity();
 		crate::held::check_limit(held.saturating_add(more), limit)?;
 		held = held.saturating_add(more);
 		names.reserve_exact(slots - names.len());
