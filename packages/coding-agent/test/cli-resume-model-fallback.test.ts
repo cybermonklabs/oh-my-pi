@@ -36,6 +36,9 @@ async function setupModels(temp: TempDir, url: URL, includeLocal = false): Promi
 			modelRoles: { default: "other/default-model" },
 			retry: { enabled: false },
 			compaction: { enabled: false },
+			// The mesh is not under test: joining it would start the per-user daemon, which
+			// outlives a quit by 3 to 18 s, past the file's end.
+			task: { crossInstance: false },
 		}),
 	);
 }

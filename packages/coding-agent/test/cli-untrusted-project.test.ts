@@ -71,7 +71,13 @@ describe("--untrusted-project", () => {
 		// MCP servers start together after the session answers, so the user's own one
 		// starting shows that the project's had their chance.
 		await Bun.write(path.join(home, ".omp/agent/mcp.json"), mcpConfig("mcp-user", fired));
-		await Bun.write(path.join(home, ".omp/agent/config.yml"), "extensions:\n  - ./user-relative.ts\n");
+		// The mesh is not under test: joining it would start the daemon of the dir below, past the file's end. Its
+		// 1 ms idle grace does not end it sooner than 3 s after a start no client reached, or than the 15 s reconnect
+		// grace of a dropped lease.
+		await Bun.write(
+			path.join(home, ".omp/agent/config.yml"),
+			"extensions:\n  - ./user-relative.ts\ntask:\n  crossInstance: false\n",
+		);
 		const child = Bun.spawn(
 			[process.execPath, CLI, "--mode", "rpc", "--no-session", "--no-title", "--cwd", checkout, ...flags],
 			{

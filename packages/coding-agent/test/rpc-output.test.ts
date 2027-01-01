@@ -11,6 +11,11 @@ afterEach(() => {
 });
 
 it("drains RPC command responses after stdin EOF while the real stdout pipe is backpressured", async () => {
+	// The mesh is not under test: joining it would start the daemon of the runner's HOME, which outlives
+	// a quit by 3 to 18 s, past the file's end. An overlay turns it off without touching that HOME.
+	using dir = TempDir.createSync("@omp-rpc-output-");
+	const overlay = dir.join("no-mesh.yml");
+	await Bun.write(overlay, JSON.stringify({ task: { crossInstance: false } }));
 	const child = Bun.spawn(
 		[
 			process.execPath,
@@ -28,7 +33,7 @@ it("drains RPC command responses after stdin EOF while the real stdout pipe is b
 		],
 		{
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_NO_TITLE: "1" },
+			env: { ...process.env, PI_NO_TITLE: "1", PI_CONFIG_FILES: overlay },
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
