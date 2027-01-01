@@ -162,7 +162,7 @@ pub fn vared(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let keytimeout = zx(ctx, |ex| params::getsparam(ex, b"KEYTIMEOUT"))?
 		.ok()
 		.flatten()
-		.map_or(40, |v| params::parse_int(&v));
+		.map_or(40, |v| params::parse_scalar_int(&v));
 	let overstrike = isset(ctx, ZshOpt::Overstrike)?;
 	let status = ctx.vp.status;
 	let (lp, rp) = {

@@ -224,6 +224,214 @@ fn resize_redraws_a_prompt_wrapped_to_three_lines() {
 	});
 }
 
+/// A resize while the line editor waits for a key: zsh's `SIGWINCH`
+/// handler sets `COLUMNS` before the `WINCH` trap runs (a read-only one
+/// too, as it writes its C variable), and the editor does not set it again
+/// after the trap (a width the trap assigned stays). Expected from zsh 5.9
+/// under `zpty` on a 30 × 100 terminal resized to 120 columns from another
+/// process, the same in 3 runs; the width before the resize never shows.
+#[test]
+fn a_resize_at_the_prompt_sets_columns_before_the_trap() {
+	for (rc, after) in [
+		("readonly COLUMNS\ntrap 'print -r -- TRAP_$COLUMNS' WINCH", "AFTER_120"),
+		("trap 'print -r -- TRAP_$COLUMNS; COLUMNS=75' WINCH", "AFTER_75"),
+	] {
+		let (ours, real) = match screens(rc, |pty| {
+			pty.resize(24, 120)?;
+			pty.zle_sync(TIMEOUT)?;
+			keys(pty, "print -r -- AFTER_$COLUMNS\r")
+		}) {
+			Ok(s) => s,
+			Err(e) => panic!("pty session failed: {e}"),
+		};
+		assert!(ours.contains("TRAP_120") && ours.contains(after), "{rc}:\n{ours}");
+		assert!(!ours.contains("TRAP_80") && !ours.contains("AFTER_80"), "{rc}:\n{ours}");
+		if let Some(real) = real {
+			assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+		}
+	}
+}
+
+/// The `WINCH` trap's marker, and an rc file with a short prompt, no right
+/// prompt and a `WINCH` trap that writes the marker alone.
+const TRAP: &str = "\x1b]9999;trap\x07";
+const TRAP_RC: &str = "PS1='PQ> '\nRPS1=\nTRAPWINCH() { print -rn -- $'\\e]9999;trap\\a' }\n";
+
+/// What each shell writes after `signal` and before its `WINCH` trap's
+/// output: obash's, then zsh's when it is installed (whose final screen
+/// must then be obash's). `rc` is sourced after [`TRAP_RC`], the screen is
+/// cleared, then `before` brings the editor to where it waits for a key.
+fn drawn_before_trap(
+	rc: &str,
+	before: impl Fn(&mut Pty) -> io::Result<()>,
+	signal: impl Fn(&mut Pty) -> io::Result<()>,
+) -> Vec<String> {
+	let rc = format!("{TRAP_RC}{rc}");
+	let mut seen: Vec<String> = Vec::new();
+	let mut run = |pty: &mut Pty| -> io::Result<()> {
+		pty.wait_raw(TIMEOUT)?;
+		pty.write(". ~/.zshrc\r")?;
+		pty.read_until("RCDONE", TIMEOUT)?;
+		pty.zle_sync(TIMEOUT)?;
+		keys(pty, "\x0c")?;
+		before(pty)?;
+		wait_shell_blocked(pty.pid());
+		let start = pty.output().len();
+		signal(pty)?;
+		pty.read_until(TRAP, TIMEOUT)?;
+		let all = pty.output();
+		let end = all.rfind(TRAP).unwrap_or(all.len());
+		seen.push(all[start.min(end)..end].to_owned());
+		Ok(())
+	};
+	if have_real_zsh() {
+		let (o, r) =
+			differential(spawn(false, &rc), spawn(true, &rc), &mut run).expect("pty session");
+		let (ours, real) = (printable(&seen[0]), printable(&seen[1]));
+		assert_eq!(ours, real, "text obash (left) and zsh (right) wrote before the trap");
+		assert_eq!(o, r, "obash screen:\n{o}\n--- zsh screen:\n{r}");
+	} else {
+		let mut ours = spawn(false, &rc).spawn().expect("spawn obash");
+		run(&mut ours).expect("pty session");
+	}
+	seen
+}
+
+/// `raw` without terminal control: escape sequences (CSI, OSC, charset
+/// selection) and control characters dropped.
+fn printable(raw: &str) -> String {
+	let mut out = String::new();
+	let mut it = raw.chars();
+	while let Some(c) = it.next() {
+		match c {
+			'\x1b' => match it.next() {
+				Some('[') => {
+					for c in it.by_ref() {
+						if ('@'..='~').contains(&c) {
+							break;
+						}
+					}
+				},
+				Some(']') => {
+					while let Some(c) = it.next() {
+						if c == '\x07' {
+							break;
+						}
+						if c == '\x1b' {
+							it.next();
+							break;
+						}
+					}
+				},
+				Some('(' | ')') => {
+					it.next();
+				},
+				_ => {},
+			},
+			c if c.is_control() => {},
+			c => out.push(c),
+		}
+	}
+	out
+}
+
+/// A `SIGWINCH` that leaves the size as it was, while the line editor waits
+/// for a key: zsh's handler draws nothing (`resetzle` stays unset,
+/// utils.c:1866-1886), so the `WINCH` trap's output is the first thing
+/// written after the signal. Checked against zsh 5.9 on the same pty.
+#[test]
+fn a_resize_signal_at_the_same_size_draws_nothing_before_the_trap() {
+	let seen = drawn_before_trap(
+		"",
+		|pty| keys(pty, "echo a long line of text"),
+		|pty| pty.signal(libc::SIGWINCH),
+	);
+	for (shell, drawn) in ["obash", "zsh"].iter().zip(&seen) {
+		assert_eq!(drawn, "", "{shell} drew before the trap");
+	}
+}
+
+/// zsh compares the terminal's size with the size the shell held before
+/// its `SIGWINCH` handler (`resetzle`, utils.c:1866-1877), and a positive
+/// `COLUMNS` assignment changes the held width (`adjustcolumns`,
+/// utils.c:1833-1837): a `SIGWINCH` after `COLUMNS=52` on an 80-column
+/// terminal that kept its size draws the line again before the trap.
+/// Expected from zsh 5.9 on the same pty.
+#[test]
+fn a_resize_signal_after_a_columns_assignment_draws_the_line_before_the_trap() {
+	let seen = drawn_before_trap(
+		"",
+		|pty| {
+			keys(pty, "COLUMNS=52\r")?;
+			keys(pty, "print HOLD")
+		},
+		|pty| pty.signal(libc::SIGWINCH),
+	);
+	for (shell, drawn) in ["obash", "zsh"].iter().zip(&seen) {
+		assert!(printable(drawn).contains("PQ> print HOLD"), "{shell} did not redraw: {drawn:?}");
+	}
+}
+
+/// A resize to no rows is a size change too: zsh draws the line again
+/// before the trap, at the columns the terminal gives and the lines
+/// `adjustlines` falls back to (utils.c:1814-1818). Expected from zsh 5.9
+/// on the same pty.
+#[test]
+fn a_resize_to_no_rows_draws_the_line_before_the_trap() {
+	let seen = drawn_before_trap("", |pty| keys(pty, "print HOLD"), |pty| pty.resize(0, 40));
+	for (shell, drawn) in ["obash", "zsh"].iter().zip(&seen) {
+		assert!(printable(drawn).contains("PQ> print HOLD"), "{shell} did not redraw: {drawn:?}");
+	}
+}
+
+/// Inside a widget, `zle recursive-edit` and `read -k` wait for a key as
+/// the prompt does, and zsh takes a `SIGWINCH` there (`getbyte` lets
+/// signals in, zle_main.c:619-622): the line is drawn again at the new
+/// size before the trap. Expected from zsh 5.9 on the same pty.
+#[test]
+fn a_resize_while_a_widget_waits_for_a_key_draws_the_line_before_the_trap() {
+	const IN: &str = "\x1b]9999;in\x07";
+	for body in ["zle recursive-edit", "read -k 1 got"] {
+		let rc =
+			format!("w() {{ print -rn -- $'\\e]9999;in\\a'; {body} }}\nzle -N w\nbindkey '^T' w\n");
+		let seen = drawn_before_trap(
+			&rc,
+			|pty| {
+				keys(pty, "print HOLD")?;
+				pty.write("\x14")?;
+				pty.read_until(IN, TIMEOUT).map(drop)
+			},
+			|pty| pty.resize(24, 40),
+		);
+		for (shell, drawn) in ["obash", "zsh"].iter().zip(&seen) {
+			assert!(printable(drawn).contains("PQ> "), "{body}: {shell} did not redraw: {drawn:?}");
+		}
+	}
+}
+
+/// Incremental search and the named-command minibuffer wait for a key
+/// with a status line under the edited line: zsh draws both again before
+/// the trap (`ZLE_CMD_REFRESH` is a plain `zrefresh`). Expected from zsh
+/// 5.9 on the same pty.
+#[test]
+fn a_resize_in_a_minibuffer_draws_the_status_line_before_the_trap() {
+	for (typed, status) in [("\x12HIST", "bck-i-search: HIST_"), ("\x1bxred", "execute: red_")] {
+		let seen = drawn_before_trap(
+			"",
+			|pty| {
+				keys(pty, "print HISTX\r")?;
+				pty.write(typed)?;
+				pty.wait_screen(TIMEOUT, |s| s.contents().contains(status))
+					.map(drop)
+			},
+			|pty| pty.resize(24, 40),
+		);
+		for (shell, drawn) in ["obash", "zsh"].iter().zip(&seen) {
+			assert!(printable(drawn).contains(status), "{typed:?}: {shell} drew {drawn:?}");
+		}
+	}
+}
+
 /// A resize while shell code runs for the line editor (here a `zle -F`
 /// handler) is redrawn once that code has returned, before the editor
 /// reads anything else, as zsh does (it holds the signal while the handler

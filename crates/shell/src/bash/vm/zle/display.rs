@@ -574,14 +574,20 @@ pub fn reset_prompt(zw: &mut Zw<'_, '_>) -> WResult {
 /// size changed, so the prompts are expanded again and the cursor goes
 /// back to the start of the prompt as it was drawn (zsh `zle_resetprompt`:
 /// up the old prompt's extra lines, which a prompt wrapped over several
-/// lines has), and the line is drawn again at once (`ZLE_CMD_REFRESH`).
+/// lines has), and the line is drawn again at once (`ZLE_CMD_REFRESH`: a
+/// plain `zrefresh`, so a status line, as incremental search and the
+/// named-command minibuffer show, is drawn too; `zle -R` without a status
+/// is the refresh that leaves it out).
 pub fn resized(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	on_editor(k, cx, vp, |zw| {
 		zw.ed.winch = false;
 		zw.zle.display.winchanged = true;
 		let _ = reset_prompt(zw);
+		refresh(zw);
+		if let Some(tty) = zw.zle.tty.as_mut() {
+			tty.flush_or_hold(zw.k, &mut zw.vp.out);
+		}
 	});
-	zle_refresh(k, cx, vp, None, false);
 }
 
 /// The `read-command` widget (zsh `readcommand`): the next key command's

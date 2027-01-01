@@ -150,7 +150,8 @@ pub struct ShellInit {
 	/// Positional parameters.
 	pub args:        Vec<BString>,
 	/// Imported environment (names that are not identifiers are skipped;
-	/// `BASH_FUNC_name%%`/`BASH_FUNC_name()` entries define exported functions).
+	/// in bash, `BASH_FUNC_name%%`/`BASH_FUNC_name()` entries define exported
+	/// functions; zsh passes them on as they came).
 	pub env:         Vec<(BString, BString)>,
 	/// Working directory (absolute).
 	pub cwd:         BString,
@@ -296,6 +297,14 @@ pub struct Script {
 	/// itself is its own, as in any shell: a function its command defines
 	/// runs, a `trap` it sets fires.
 	pub as_program:       bool,
+	/// The new subshell stands for a program a utility runs (`env CMD`,
+	/// `xargs`, `find -exec`): the names of the utility's environment in its
+	/// order, `_` among them. The program gets that environment in that order
+	/// ([`MiscKey::EnvPassed`]), `_` the utility's (an entry
+	/// [`Script::foreign_env`] sets), with the utility's changes applied as
+	/// `setenv` and `unsetenv` do: a new name last, one set again in its
+	/// place, one taken out gone.
+	pub passed_env:       Option<Vec<BString>>,
 	/// Immutable source input for this subshell and its children.
 	pub source_snapshot:  Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 }
@@ -317,6 +326,7 @@ impl Script {
 			too_long_to_host: false,
 			refusals_to_host: false,
 			as_program:       false,
+			passed_env:       None,
 			source_snapshot:  None,
 		}
 	}
@@ -418,6 +428,9 @@ pub struct ToolCall {
 	pub extra_fds:          Vec<(i32, FdRef)>,
 	/// Environment.
 	pub env:                EnvView,
+	/// `env` holds the command word as `_`, for the program the tool stands
+	/// for ([`Invocation::names_program`](crate::bash::Invocation::names_program)).
+	pub names_program:      bool,
 	/// File-creation mask: the shell's `umask`.
 	pub umask:              u32,
 	/// The calling run was submitted with [`Script::too_long_to_host`]: a
@@ -2085,27 +2098,75 @@ fn widget_caller_line(vp: &Vproc) -> Option<u32> {
 	}
 }
 
-/// The level an imported `SHLVL` gives (before the shell adds one): bash
-/// takes a whole number or 0, zsh (`zstrtol`, never evaluated) the leading
-/// number. Called at shell startup and for nested shells.
-fn imported_shlvl(value: &[u8], zsh: bool) -> i32 {
+/// The `SHLVL` a shell started with the imported entry `imported` has, as
+/// text, and the environment entry the commands it runs get when that
+/// differs from the text. bash (`adjust_shell_level`) takes a whole
+/// number or 0, one more in C `int` arithmetic, and 0 for a level below 0
+/// (`SHLVL=2147483647` and `SHLVL=-5` start at 0). zsh takes the number
+/// its import reads ([`zsh_import`]: `0x10` is 16, `010` 8, `1_0` 10),
+/// one more as a `zlong`, and exports it as a C `int` (params.c:913-916,
+/// `sprintf("%d", (int)++shlvl)`): `SHLVL=2147483647` is 2147483648 in the
+/// shell and -2147483648 in the environment. Called at shell startup and
+/// for nested shells.
+fn started_shlvl(imported: Option<&[u8]>, zsh: bool) -> (BString, Option<BString>) {
 	if !zsh {
-		return std::str::from_utf8(value)
-			.ok()
+		let level: i32 = imported
+			.and_then(|v| std::str::from_utf8(v).ok())
 			.and_then(|v| v.parse().ok())
 			.unwrap_or(0);
+		return (BString::from(level.wrapping_add(1).max(0).to_string()), None);
 	}
-	let v = value.trim_ascii_start();
-	let (neg, digits) = match v.split_first() {
-		Some((b'-', rest)) => (true, rest),
-		Some((b'+', rest)) => (false, rest),
-		_ => (false, v),
-	};
-	let n = digits
+	let level = imported
+		.map_or(0, crate::bash::vm::zsh::math::env_integer)
+		.wrapping_add(1);
+	let text = level.to_string();
+	let exported = (level as i32).to_string();
+	let entry = (exported != text).then(|| env_entry(b"SHLVL", exported.as_bytes()));
+	(BString::from(text), entry)
+}
+
+/// zsh `createparamtable`'s import of the environment entry `name=value`
+/// (params.c:863-891): the variable, exported, and the entry when the
+/// commands the shell runs still get it in its own spelling. An integer
+/// special (`COLUMNS`, `LINES`, `FUNCNEST`, `ERRNO`, `ZLE_RPROMPT_INDENT`)
+/// takes the number `zstrtol_underscore` reads, never evaluated
+/// ([`zsh::math::env_integer`]: `COLUMNS=0x10` is 16, `abc` 0), in base
+/// 10; zsh leaves the environment as it came (`USE_SET_UNSET_ENV`), so
+/// the entry keeps its spelling, whatever value the shell gives the
+/// variable at startup (`LINES=0` on a terminal), until the shell exports
+/// a value of its own ([`zsh::params::drop_foreign_env`]). `SHLVL` is exported
+/// again at startup (params.c:913-916). An entry zsh does not import at all
+/// ([`zsh::specials::dont_import`]) is not passed here.
+fn zsh_import(name: &[u8], value: &BString) -> (Var, Option<BString>) {
+	use crate::bash::vm::zsh::{math, specials};
+	if !specials::imported_integer(name) {
+		return (Var::scalar(value.clone(), Attrs::EXPORT), None);
+	}
+	let number = BString::from(math::env_integer(value).to_string());
+	let raw = (name != b"SHLVL").then(|| env_entry(name, value));
+	(Var::scalar(number, Attrs::EXPORT.with_base(10)), raw)
+}
+
+/// The environment entry `name=value`.
+fn env_entry(name: &[u8], value: &[u8]) -> BString {
+	let mut entry = BString::from(name);
+	entry.push(b'=');
+	entry.extend_from_slice(value);
+	entry
+}
+
+/// The environment entries of `entries` not named in `names`.
+fn without_entries(entries: &[BString], names: &[&[u8]]) -> Vec<BString> {
+	entries
 		.iter()
-		.take_while(|c| c.is_ascii_digit())
-		.fold(0i32, |n, &c| n.wrapping_mul(10).wrapping_add(i32::from(c - b'0')));
-	if neg { n.wrapping_neg() } else { n }
+		.filter(|e| !names.contains(&e.split(|&c| c == b'=').next().unwrap_or_default()))
+		.cloned()
+		.collect()
+}
+
+/// The name of environment entry `entry` (`name=value`).
+pub(crate) fn entry_name(entry: &[u8]) -> BString {
+	BString::from(entry.split(|&c| c == b'=').next().unwrap_or_default())
 }
 
 /// Whether `name` is a shell identifier.
@@ -2140,15 +2201,30 @@ fn startup_vars(k: &mut Kernel, cx: &mut Cx<'_>, init: &ShellInit) -> Result<(),
 			Some(initializer) => cx.store.defer_scalar(b"SHELL", Attrs::NONE, initializer)?,
 			None => false,
 		};
-	let values = if init.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		zsh_startup_values(cx, k.engine.config().platform)
+	let (values, reexported) = if init.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		let s = zsh_startup_values(cx, k.engine.config().platform, &init.env, init.interactive);
+		if let Some(held) = s.held {
+			jobctl::set_held_size(k, held);
+		}
+		jobctl::set_tc_size(k, s.tc);
+		(s.values, s.reexported)
 	} else {
-		startup_values(cx, &init.argv0, ppid, k.engine.config().platform, StartupVars {
+		let values = startup_values(cx, &init.argv0, ppid, k.engine.config().platform, StartupVars {
 			lookup_shell: need_shell && !deferred_shell,
 			interactive:  init.interactive,
 			login_home:   init.login_home,
-		})
+		});
+		(values, Vec::new())
 	};
+	// An imported entry zsh assigned again no longer passes on as it came.
+	if !reexported.is_empty()
+		&& let Some(Record::Words(foreign)) = cx.store.get(Key::Misc(MiscKey::ForeignEnv))?
+	{
+		let kept = without_entries(foreign, &reexported);
+		let rec = (!kept.is_empty()).then_some(Record::Words(kept));
+		k.root
+			.set_record(cx.store, KeyBuf::Misc(MiscKey::ForeignEnv), rec);
+	}
 	// zsh started as sh or ksh has no `MANPATH` and no prompt aliases
 	// (`special_params_sh`).
 	let started_sh =
@@ -2197,14 +2273,36 @@ fn startup_vars(k: &mut Kernel, cx: &mut Cx<'_>, init: &ShellInit) -> Result<(),
 	Ok(())
 }
 
+/// zsh's `FUNCNEST` at startup: params.c:115 sets it to
+/// `MAX_FUNCTION_DEPTH`, which configure.ac:416-424 makes 500 unless the
+/// build chose another limit.
+pub const ZSH_FUNCNEST: i64 = 500;
+
+/// [`zsh_startup_values`]: the variables, as `(name, value, forced)` like
+/// [`startup_values`], and the imported names zsh exports again at
+/// startup (`adjustwinsize`'s `setiparam`), whose entries no longer reach
+/// the commands the shell runs in their own spelling.
+pub struct ZshStartup {
+	pub values:     Vec<(&'static [u8], Var, bool)>,
+	pub reexported: Vec<&'static [u8]>,
+	/// zsh `shttyinfo.winsize` once it started (`[rows, columns]`), with
+	/// a terminal ([`jobctl::held_size`]).
+	pub held:       Option<[i64; 2]>,
+	/// zsh `tclines` and `tccolumns` of an interactive shell
+	/// ([`jobctl::tc_size`]).
+	pub tc:         Option<[i64; 2]>,
+}
+
 /// The plain variables zsh 5.9 sets at startup (`init.c` `setupvals`,
-/// `params.c` defaults), as `(name, value, forced)` like
-/// [`startup_values`]; zsh's special parameters (`PPID`, `USERNAME`,
+/// `params.c` defaults) for a shell given the environment `env`,
+/// interactive or not; zsh's special parameters (`PPID`, `USERNAME`,
 /// `ZSH_VERSION`, …) are computed by the zsh dialect, not stored.
 pub fn zsh_startup_values(
 	cx: &mut Cx<'_>,
 	platform: crate::bash::ids::Platform,
-) -> Vec<(&'static [u8], Var, bool)> {
+	env: &[(BString, BString)],
+	interactive: bool,
+) -> ZshStartup {
 	let user = cx.host.user();
 	let defaults: [(&'static [u8], &[u8]); 20] = [
 		(b"IFS", b" \t\n\0"),
@@ -2247,7 +2345,13 @@ pub fn zsh_startup_values(
 			} else {
 				value.into()
 			};
-			(name, Var::scalar(value, Attrs::NONE), name == b"MODULE_PATH")
+			// The stored integer specials have base 10 (`IPDEF6`).
+			let attrs = if name == b"OPTIND" {
+				Attrs::NONE.with_base(10)
+			} else {
+				Attrs::NONE
+			};
+			(name, Var::scalar(value, attrs), name == b"MODULE_PATH")
 		})
 		.collect();
 	// `setiparam`: integers.
@@ -2255,6 +2359,14 @@ pub fn zsh_startup_values(
 		[(b"MAILCHECK", b"60"), (b"KEYTIMEOUT", b"40"), (b"LISTMAX", b"100")];
 	for (name, value) in integers {
 		out.push((name, Var::scalar(value, Attrs::INTEGER), false));
+	}
+	// The integer specials with a value of their own: `FUNCNEST`, unless
+	// imported. `ERRNO` and `ZLE_RPROMPT_INDENT` start unset (`IPDEF1`,
+	// `IPDEF5U`: `PM_UNSET`). All have base 10.
+	let base10 = Attrs::NONE.with_base(10);
+	out.push((&b"FUNCNEST"[..], Var::scalar(ZSH_FUNCNEST.to_string(), base10), false));
+	for name in [&b"ERRNO"[..], b"ZLE_RPROMPT_INDENT"] {
+		out.push((name, Var::scalar("", base10.with(Attrs::INVISIBLE)), false));
 	}
 	// zsh exports `HOME` and `LOGNAME` (`addenv` when not imported); `HOME`
 	// is `/` for a user without a password database entry (`setupvals`), and
@@ -2307,11 +2419,33 @@ pub fn zsh_startup_values(
 	} else {
 		BString::from("linux-gnu")
 	};
-	let tty = cx
-		.host
-		.terminal()
-		.and_then(|t| t.open_controlling().ok().flatten())
-		.map_or_default(|s| s.name);
+	// zsh's terminal (`SHTTY`, opened by `init_io` before the variables are
+	// set): its name is `$TTY`, and its window size (`[rows, columns]`,
+	// `None` when it cannot be read) gives `LINES` and `COLUMNS`.
+	let (tty, terminal) = match cx.host.terminal() {
+		Some(t) => match t.open_controlling() {
+			Ok(Some(s)) => {
+				let size = s.file.os_handle().and_then(|h| t.size(h).ok());
+				(s.name, Some(size.map(|z| [i64::from(z.rows), i64::from(z.cols)])))
+			},
+			_ => (BString::default(), None),
+		},
+		None => (BString::default(), None),
+	};
+	// `LINES` and `COLUMNS` are always set, exported only when imported.
+	let mut reexported = Vec::new();
+	let tc = interactive
+		.then(|| zsh_tc_size(env, terminal.flatten()))
+		.flatten();
+	let (sizes, held) = zsh_window(env, terminal, tc);
+	for (name, (value, again)) in [&b"LINES"[..], b"COLUMNS"].into_iter().zip(sizes) {
+		let imported = env.iter().any(|(n, _)| n.as_slice() == name);
+		let attrs = if imported { Attrs::EXPORT } else { Attrs::NONE };
+		out.push((name, Var::scalar(value.to_string(), attrs.with_base(10)), true));
+		if again {
+			reexported.push(name);
+		}
+	}
 	// `HOST` is set before the environment is imported, the others after.
 	let cputype = if !machine.is_empty() {
 		machine
@@ -2355,7 +2489,163 @@ pub fn zsh_startup_values(
 		},
 		true,
 	));
-	out
+	ZshStartup { values: out, reexported, held, tc: tc.map(|(_, nums)| nums) }
+}
+
+/// zsh `tclines` and `tccolumns` for the `TERM` entry of `env`, with its
+/// place: an interactive zsh reads `tgetnum("li")` and `tgetnum("co")` as
+/// it imports `TERM` (`termsetfn` → `init_term`, params.c:4932-4938 and
+/// init.c:823-824), which the terminal library gives as the screen size
+/// it finds: the terminal's size `size` (`[rows, columns]`) where it is
+/// known, a `LINES` or `COLUMNS` entry that is a whole positive number in
+/// its place, and where either is not positive the database's `li` and
+/// `co`, else 24 and 80 (ncurses `_nc_get_screensize`).
+fn zsh_tc_size(env: &[(BString, BString)], size: Option<[i64; 2]>) -> Option<(usize, [i64; 2])> {
+	use crate::bash::vm::zsh::terminfo_db;
+	let at = env.iter().position(|(n, _)| n.as_slice() == b"TERM")?;
+	let get = |name: &[u8]| {
+		env.iter()
+			.rev()
+			.find(|(n, _)| n.as_slice() == name)
+			.map(|(_, v)| v.as_slice())
+	};
+	let tenv = terminfo_db::TermEnv {
+		terminfo:      get(b"TERMINFO"),
+		terminfo_dirs: get(b"TERMINFO_DIRS"),
+		home:          get(b"HOME"),
+	};
+	let ti = terminfo_db::load(&env[at].1, &tenv)?;
+	let num = |code: &str| i64::from(ti.tc_num(code).unwrap_or(-1));
+	let database = [num("li"), num("co")];
+	let mut nums = size.unwrap_or(database);
+	for (i, name) in [&b"LINES"[..], b"COLUMNS"].into_iter().enumerate() {
+		// `getenv` gives the first entry; `_nc_getenv_num` takes a whole
+		// number `strtol` reads in base 0 that fits an `int`.
+		if let Some(n) = env
+			.iter()
+			.find(|(n, _)| n.as_slice() == name)
+			.and_then(|(_, v)| c_whole_number(v))
+			.filter(|&n| n > 0)
+		{
+			nums[i] = n;
+		}
+		if nums[i] <= 0 {
+			nums[i] = database[i];
+		}
+		if nums[i] <= 0 {
+			nums[i] = [24, 80][i];
+		}
+	}
+	Some((at, nums))
+}
+
+/// C `strtol(s, &end, 0)` over all of `s` (blanks and a sign may lead):
+/// the number when it is not negative, fits an `int` and nothing follows.
+fn c_whole_number(s: &[u8]) -> Option<i64> {
+	let mut i = s.iter().take_while(|c| c.is_ascii_whitespace()).count();
+	let neg = match s.get(i) {
+		Some(b'-') => {
+			i += 1;
+			true
+		},
+		Some(b'+') => {
+			i += 1;
+			false
+		},
+		_ => false,
+	};
+	let rest = &s[i..];
+	let (radix, digits) = match rest {
+		[b'0', b'x' | b'X', d, ..] if d.is_ascii_hexdigit() => (16, &rest[2..]),
+		[b'0', ..] => (8, rest),
+		_ => (10, rest),
+	};
+	if digits.is_empty() || !digits.iter().all(|&c| char::from(c).is_digit(radix)) {
+		return None;
+	}
+	let n = i64::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()?;
+	let n = if neg { -n } else { n };
+	(0..=i64::from(i32::MAX)).contains(&n).then_some(n)
+}
+
+/// zsh's `zterm_lines` and `zterm_columns` once it started, for the
+/// environment `env` and the terminal's size `terminal` (`[rows,
+/// columns]`; `Some(None)`: it cannot be read; `None`: no terminal). Each
+/// `LINES` or `COLUMNS` entry is set through `zlevarsetfn`, which reads
+/// the size and takes it for a value not positive (params.c:3995-4001,
+/// utils.c:1804-1851); then `adjustwinsize(0)` (init.c:1139,
+/// utils.c:1862-1909) reads it again, and where the size the shell held
+/// differs (a resize it missed), takes it, assigning it again to an
+/// imported name whose value changed. A value that stays not positive
+/// becomes the terminal database's number from `tc` (an interactive
+/// shell's `li`/`co`, once the `TERM` entry at its place is imported),
+/// else 24 or 80. Without a terminal `adjustwinsize` does nothing: the
+/// imported number, else 0. Each value comes with whether zsh assigned it
+/// again; with them, the size the shell holds then (`shttyinfo.winsize`),
+/// `None` without a terminal.
+#[expect(
+	clippy::option_option,
+	reason = "the terminal's size: no terminal, a terminal whose size cannot be read, a size"
+)]
+fn zsh_window(
+	env: &[(BString, BString)],
+	terminal: Option<Option<[i64; 2]>>,
+	tc: Option<(usize, [i64; 2])>,
+) -> ([(i64, bool); 2], Option<[i64; 2]>) {
+	const NAMES: [&[u8]; 2] = [b"LINES", b"COLUMNS"];
+	let imported = |i: usize| {
+		env.iter()
+			.rev()
+			.find(|(n, _)| n.as_slice() == NAMES[i])
+			.map(|(_, v)| crate::bash::vm::zsh::math::env_integer(v))
+	};
+	let Some(size) = terminal else {
+		return (std::array::from_fn(|i| (imported(i).unwrap_or(0), false)), None);
+	};
+	// `shttyinfo.winsize` (its `unsigned short`s) and the `zlong`s.
+	let mut s = [0i64; 2];
+	let mut z = [0i64; 2];
+	let mut fallback = [24, 80];
+	// `TIOCGWINSZ`; where it fails, the shell's own numbers.
+	let read = |s: &mut [i64; 2], z: &[i64; 2]| {
+		*s = size.unwrap_or_else(|| z.map(|v| i64::from(v as u16)));
+	};
+	// `adjustlines`/`adjustcolumns`: whether the value changed (compared
+	// with the old one as an `int`).
+	let adjust =
+		|i: usize, signalled: bool, s: &mut [i64; 2], z: &mut [i64; 2], fallback: &[i64; 2]| {
+			let old = i64::from(z[i] as i32);
+			if signalled || z[i] <= 0 {
+				z[i] = s[i];
+			} else {
+				s[i] = i64::from(z[i] as u16);
+			}
+			if z[i] <= 0 {
+				z[i] = fallback[i];
+			}
+			z[i] != old
+		};
+	for (at, (name, value)) in env.iter().enumerate() {
+		if let Some((term_at, nums)) = tc
+			&& at == term_at
+		{
+			fallback = [0, 1].map(|i| if nums[i] > 0 { nums[i] } else { [24, 80][i] });
+		}
+		let Some(i) = NAMES.iter().position(|n| *n == name.as_slice()) else {
+			continue;
+		};
+		z[i] = crate::bash::vm::zsh::math::env_integer(value);
+		read(&mut s, &z);
+		adjust(i, false, &mut s, &mut z, &fallback);
+	}
+	let held = s;
+	read(&mut s, &z);
+	let missed = size.is_some() && held != s && held[0] != 0 && held[1] != 0;
+	let values = std::array::from_fn(|i| {
+		let changed = adjust(i, missed, &mut s, &mut z, &fallback);
+		(z[i], changed && imported(i).is_some())
+	});
+	(values, Some(s))
 }
 
 /// Startup-only defaults shared by root and nested bash/sh shells.
@@ -2521,26 +2811,38 @@ impl Shell {
 		} else {
 			init.cwd.clone()
 		};
+		let zsh = init.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		let started_sh =
+			matches!(init.mode, crate::bash::ids::ModeId::ZshSh | crate::bash::ids::ModeId::Ksh);
 		for (name, value) in &init.env {
-			if let Some(func) = exported_function_name(name) {
+			// zsh defines no function from the environment: a `BASH_FUNC_`
+			// entry's name is no identifier, passed on as it came.
+			if let Some(func) = exported_function_name(name).filter(|_| !zsh) {
 				if !shadowed_legacy_export(&init.env, name, func) {
 					import_function(&mut k, cx.store, func, value);
 				}
-			} else if is_ident(name) {
-				let value = if zsh_on_windows && name == "HOME" {
-					builtins::zsh_dir::windows_spelling(value, value)
+			} else if is_ident(name)
+				&& !(zsh && crate::bash::vm::zsh::specials::dont_import(name, started_sh))
+			{
+				let var = if zsh_on_windows && name == "HOME" {
+					Var::scalar(builtins::zsh_dir::windows_spelling(value, value), Attrs::EXPORT)
+				} else if zsh {
+					let (var, raw) = zsh_import(name, value);
+					foreign.extend(raw);
+					var
 				} else {
-					value.clone()
+					Var::scalar(value.clone(), Attrs::EXPORT)
 				};
-				k.root
-					.set_var(cx.store, name, Some(Var::scalar(value, Attrs::EXPORT)));
+				k.root.set_var(cx.store, name, Some(var));
 			} else {
-				let mut entry = name.clone();
-				entry.push(b'=');
-				entry.extend_from_slice(value);
-				foreign.push(entry);
+				// A name that is no identifier, or one zsh does not import,
+				// passes to the commands the shell runs unchanged.
+				foreign.push(env_entry(name, value));
 			}
 		}
+		let (shlvl, shlvl_entry) =
+			started_shlvl(state::global(cx.store, b"SHLVL")?.and_then(|v| v.as_scalar()), zsh);
+		foreign.extend(shlvl_entry);
 		if !foreign.is_empty() {
 			k.root.set_record(
 				cx.store,
@@ -2550,12 +2852,19 @@ impl Shell {
 		}
 		k.root
 			.set_var(cx.store, b"PWD", Some(Var::scalar(cwd.clone(), Attrs::EXPORT)));
-		let zsh = init.mode.dialect() == crate::bash::ids::Dialect::Zsh;
-		let shlvl = state::global(cx.store, b"SHLVL")?
-			.and_then(|v| v.as_scalar())
-			.map_or(0, |v| imported_shlvl(v, zsh));
+		// zsh's `setupvals`: `OLDPWD` starts as `PWD`, exported (an imported
+		// entry keeps its place with that value), in every emulation.
+		if zsh {
+			k.root
+				.set_var(cx.store, b"OLDPWD", Some(Var::scalar(cwd.clone(), Attrs::EXPORT)));
+		}
+		let shlvl_attrs = if zsh {
+			Attrs::EXPORT.with_base(10)
+		} else {
+			Attrs::EXPORT
+		};
 		k.root
-			.set_var(cx.store, b"SHLVL", Some(Var::scalar((shlvl + 1).to_string(), Attrs::EXPORT)));
+			.set_var(cx.store, b"SHLVL", Some(Var::scalar(shlvl, shlvl_attrs)));
 		// bash's `init_seconds_var`: `SECONDS` from the environment, a
 		// decimal number, is the count's starting value (else 0).
 		if !zsh
@@ -2605,6 +2914,24 @@ impl Shell {
 			k.root.set_option(cx.store, OptId::Monitor, true);
 		}
 		state::init_option_vars(&mut k.root, cx.store)?;
+		// The environment's order as the shell starts with it.
+		let mut entries = hashbrown::HashSet::new();
+		cx.store
+			.scan(crate::bash::store::Table::Var, &mut |key, rec| {
+				if let (Key::Var(name), Record::Var(var)) = (key, rec)
+					&& state::env_entry(var)
+				{
+					entries.insert(BString::from(name));
+				}
+			})?;
+		if let Some(Record::Words(foreign)) = cx.store.get(Key::Misc(MiscKey::ForeignEnv))? {
+			entries.extend(foreign.iter().map(|entry| entry_name(entry)));
+		}
+		let order = state::starting_env_order(&init.env, zsh, &entries);
+		if !order.is_empty() {
+			k.root
+				.set_record(cx.store, KeyBuf::Misc(MiscKey::EnvOrder), Some(Record::Words(order)));
+		}
 		k.root
 			.set_misc(cx.store, MiscKey::Argv0, init.argv0.clone());
 		k.root
@@ -2656,6 +2983,12 @@ impl Shell {
 					Some(Record::Alias(text.into())),
 				);
 			}
+			if let Some(err) = k.root.take_fault() {
+				return Err(ShellError::Store(err));
+			}
+		}
+		if zsh && !init.interactive {
+			jobctl::catch_winch(&mut k, cx, &root);
 			if let Some(err) = k.root.take_fault() {
 				return Err(ShellError::Store(err));
 			}
@@ -2830,6 +3163,7 @@ impl Shell {
 			unexport_env: script.unexport_env,
 			args:         script.args,
 			as_program:   script.as_program,
+			passed_env:   script.passed_env,
 		};
 		let p = &self.procs[parent];
 		let mut fds = p.fds.clone();
@@ -3882,7 +4216,7 @@ impl Shell {
 			}
 		}
 		exec::unwind(&mut self.k.root, cx.store, p, 0);
-		while state::drop_scope(&mut self.k.root, cx.store, p) {}
+		while state::end_scope(&mut self.k.root, cx.store, p) {}
 		p.out.clear();
 		p.blocked = None;
 		p.stopped = false;
@@ -4489,6 +4823,28 @@ impl Shell {
 			self.callout_trees(&mut hits);
 		}
 		let stand_ins = self.nested_stand_ins(&mut hits);
+		// zsh's `SIGWINCH` handler (`adjustwinsize(1)`, signals.c:686-687),
+		// the line editor reading or not: `LINES` and `COLUMNS` follow the
+		// terminal before a trap runs. Every zsh process has the handler: one
+		// from the terminal reaches the shell's subshells and nested shells
+		// too, not a `zpty` command (a session of its own on its slave),
+		// `kill -WINCH $$` the shell alone. `resized`: the zsh vprocs whose
+		// held size the terminal's differed from (`resetzle`).
+		let mut resized: Vec<usize> = Vec::new();
+		if sig == Signal::Winch && target == SigTarget::Vpid(root.0) {
+			let to: Vec<usize> = if sender == Sender::Shell {
+				hits.clone()
+			} else {
+				(0..self.procs.len())
+					.filter(|&j| jobctl::session_terminal(&self.procs[j]).is_none())
+					.collect()
+			};
+			for j in to {
+				if jobctl::zsh_winsize(&mut self.k, cx, &mut self.procs[j], true) {
+					resized.push(j);
+				}
+			}
+		}
 		// Vprocs this signal stopped or continued (job states follow).
 		let mut changed: Vec<(Vpid, Option<Signal>)> = Vec::new();
 		for &i in hits.iter().rev() {
@@ -4598,9 +4954,22 @@ impl Shell {
 				}
 			}
 			// The line editor of the interactive shell: `SIGINT` abandons the
-			// line being read, `SIGWINCH` makes it redisplay.
-			if self.procs[i].parent.is_none() && zle::signal(&mut self.procs[i], sig, trap.is_some()) {
+			// line being read, `SIGWINCH` makes it redisplay (in zsh, when the
+			// size changed: `resetzle`).
+			let resetzle =
+				self.procs[i].mode.dialect() != crate::bash::ids::Dialect::Zsh || resized.contains(&i);
+			if self.procs[i].parent.is_none()
+				&& zle::signal(&mut self.procs[i], sig, trap.is_some(), resetzle)
+			{
 				continue;
+			}
+			// zsh draws the line being edited again at the new size in its
+			// `SIGWINCH` handler, before the trap ([`zle::resized_now`]).
+			if sig == Signal::Winch
+				&& self.procs[i].parent.is_none()
+				&& self.procs[i].mode.dialect() == crate::bash::ids::Dialect::Zsh
+			{
+				zle::resized_now(&mut self.k, cx, &mut self.procs[i], resetzle);
 			}
 			// A signal sent to more than the shell reaches what it runs too;
 			// the shell does not wait for that to end.
@@ -4928,7 +5297,8 @@ fn import_function(k: &mut Kernel, store: &mut dyn StateStore, name: &[u8], valu
 
 /// The function a `BASH_FUNC_name%%` or `BASH_FUNC_name()` environment entry
 /// defines (`None` when the text is not exactly that function), for a new
-/// shell's state ([`Shell::create`], the in-engine nested shell).
+/// bash's state ([`Shell::create`], the in-engine nested shell). zsh
+/// imports no function: it passes the entry on as it came.
 pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record> {
 	if !value.starts_with(b"() {") {
 		return None;
@@ -4938,7 +5308,7 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 	src.push(b' ');
 	src.extend_from_slice(value);
 	// bash `SEVAL_FUNCDEF`: the text must define exactly the function named.
-	// Exported functions are bash text, whatever the shell's mode.
+	// Only a bash imports one, so its text is bash text.
 	let func = ir::function_from_source(&src, ModeId::Bash, crate::bash::syntax::Features::NONE)
 		.filter(|f| f.name.as_slice() == name)?;
 	let source = ir::FuncText::of(&func);
@@ -5622,13 +5992,14 @@ fn pause_handles(p: &mut Vproc, on: bool) {
 
 /// What a submitted script changes in the state its new subshell forks
 /// ([`Script::env`], [`Script::foreign_env`], [`Script::unexport_env`],
-/// [`Script::args`]).
+/// [`Script::args`], [`Script::passed_env`]).
 struct ForkEdits {
 	env:          Vec<(BString, BString)>,
 	foreign_env:  Vec<(Option<BString>, Option<BString>)>,
 	unexport_env: Vec<BString>,
 	args:         Option<Vec<BString>>,
 	as_program:   bool,
+	passed_env:   Option<Vec<BString>>,
 }
 
 impl ForkEdits {
@@ -5648,6 +6019,14 @@ impl ForkEdits {
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
+		// A program a utility runs: the utility's environment in its order;
+		// `env -i` starts it empty.
+		let clears = self.foreign_env.iter().any(|(name, _)| name.is_none());
+		if let Some(names) = self.passed_env {
+			let names = if clears { Vec::new() } else { names };
+			image.put(Key::Misc(MiscKey::EnvOrder), Record::Words(names));
+			image.put(Key::Misc(MiscKey::EnvPassed), Record::Words(Vec::new()));
+		}
 		let mut exported = Vec::new();
 		if self.as_program {
 			use crate::bash::store::{Table, TrapKey};
@@ -5695,17 +6074,62 @@ impl ForkEdits {
 			}
 			image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
 		}
+		// A variable the host sets or takes out of the environment no longer
+		// passes on an entry as it came (zsh's imported `COLUMNS=0x10`, an
+		// `OPTIND` zsh does not import).
+		let set: Vec<&[u8]> = self
+			.env
+			.iter()
+			.map(|(name, _)| name.as_slice())
+			.filter(|name| is_ident(name))
+			.chain(self.unexport_env.iter().map(|name| name.as_slice()))
+			.collect();
+		let kept = match image.get(Key::Misc(MiscKey::ForeignEnv)) {
+			Some(Record::Words(foreign)) => {
+				let kept = without_entries(foreign, &set);
+				(kept.len() != foreign.len()).then_some(kept)
+			},
+			_ => None,
+		};
+		match kept {
+			Some(kept) if kept.is_empty() => {
+				image.del(Key::Misc(MiscKey::ForeignEnv));
+			},
+			Some(kept) => image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(kept)),
+			None => {},
+		}
+		// The environment's order: a name set gets a place last where it has
+		// none, one taken out loses its place.
+		let mut order = match image.get(Key::Misc(MiscKey::EnvOrder)) {
+			Some(Record::Words(words)) => words.clone(),
+			_ => Vec::new(),
+		};
+		let places = order.len();
 		for (name, value) in self.env {
 			if is_ident(&name) {
+				if !order.contains(&name) {
+					order.push(name.clone());
+				}
 				image.set_var(&name, Some(Var::scalar(value, Attrs::EXPORT)));
 			}
 		}
+		let mut taken = false;
 		for name in self.unexport_env {
 			image.del_var(&name);
 			for scope in &mut vp.scopes {
 				if let Some(var) = scope.vars.var_mut(&name) {
 					var.attrs = var.attrs.without(Attrs::EXPORT);
 				}
+			}
+			let len = order.len();
+			order.retain(|n| *n != name);
+			taken |= order.len() != len;
+		}
+		if taken || order.len() != places {
+			if order.is_empty() {
+				image.del(Key::Misc(MiscKey::EnvOrder));
+			} else {
+				image.put(Key::Misc(MiscKey::EnvOrder), Record::Words(order));
 			}
 		}
 		if let Some(args) = self.args {

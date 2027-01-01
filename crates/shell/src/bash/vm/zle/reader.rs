@@ -541,7 +541,8 @@ impl Reader {
 					}
 					self.phase = Phase::Periodic;
 					if vp.mode.dialect() == Dialect::Zsh {
-						let period = scalar(k, cx, vp, b"PERIOD").map_or(0, |v| params::parse_int(&v));
+						let period =
+							scalar(k, cx, vp, b"PERIOD").map_or(0, |v| params::parse_scalar_int(&v));
 						let now = now_secs(cx);
 						if period != 0 && now > self.lastperiodic.saturating_add(period) {
 							hook_batch(self, k, cx, vp, b"periodic", &[]);
@@ -743,7 +744,7 @@ impl Reader {
 		if vp.mode.dialect() != Dialect::Zsh {
 			return None;
 		}
-		let mailcheck = scalar(k, cx, vp, b"MAILCHECK").map_or(0, |v| params::parse_int(&v));
+		let mailcheck = scalar(k, cx, vp, b"MAILCHECK").map_or(0, |v| params::parse_scalar_int(&v));
 		let now = now_secs(cx);
 		if mailcheck == 0 || now - self.lastmailcheck <= mailcheck {
 			return None;
@@ -912,7 +913,8 @@ impl Reader {
 			return false;
 		}
 		// zsh `KEYTIMEOUT` is 40 unless set.
-		let keytimeout = scalar(k, cx, vp, b"KEYTIMEOUT").map_or(40, |v| params::parse_int(&v));
+		let keytimeout =
+			scalar(k, cx, vp, b"KEYTIMEOUT").map_or(40, |v| params::parse_scalar_int(&v));
 		let overstrike = isset(k, cx, vp, ZshOpt::Overstrike);
 		let ignoreeof = isset(k, cx, vp, ZshOpt::Ignoreeof);
 		let promptcr = isset(k, cx, vp, ZshOpt::Promptcr);
@@ -988,7 +990,7 @@ impl Reader {
 		exec::push_root(&mut ed, read, owner);
 		z.ed = Some(Box::new(ed));
 		if let Ok(tmout) =
-			u64::try_from(scalar(k, cx, vp, b"TMOUT").map_or(0, |v| params::parse_int(&v)))
+			u64::try_from(scalar(k, cx, vp, b"TMOUT").map_or(0, |v| params::parse_scalar_int(&v)))
 			&& tmout > 0
 		{
 			let at = Deadline(
@@ -1124,7 +1126,7 @@ impl Reader {
 		) || exec::function_exists(cx, vp, b"TRAPALRM");
 		if trapped {
 			vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Alrm);
-			let tmout = scalar(k, cx, vp, b"TMOUT").map_or(0, |v| params::parse_int(&v));
+			let tmout = scalar(k, cx, vp, b"TMOUT").map_or(0, |v| params::parse_scalar_int(&v));
 			if let Ok(t) = u64::try_from(tmout)
 				&& t > 0
 			{
@@ -1488,8 +1490,8 @@ fn bash_marked(p: &[u8]) -> zsh_prompt_expansion::Expansion {
 	zsh_prompt_expansion::Expansion { text, txtattr: 0 }
 }
 
-/// zsh `adjustwinsize`: read the terminal's size; when it changed (or
-/// `force`), `COLUMNS` and `LINES` follow it.
+/// Read the terminal's size for the line editor; in bash, when it changed
+/// (or `force`), `COLUMNS` and `LINES` follow it.
 pub fn adjust_winsize(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, force: bool) {
 	// zsh keeps the terminal's numbers when the kernel reports no size.
 	let Some(size) = vp
@@ -1510,7 +1512,10 @@ pub fn adjust_winsize(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, force: bo
 			t.size = size;
 			changed
 		});
-	if !(changed || force) || size.0 == 0 {
+	// zsh's `LINES` and `COLUMNS` follow the terminal in its `SIGWINCH`
+	// handler and after a foreground job ([`jobctl::zsh_winsize`]), not
+	// through the line editor.
+	if !(changed || force) || size.0 == 0 || vp.mode.dialect() == Dialect::Zsh {
 		return;
 	}
 	let mut log = Vec::new();

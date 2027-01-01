@@ -410,15 +410,18 @@ pub fn editor_mut(vp: &mut Vproc) -> Option<&mut Editor> {
 
 /// A signal delivered to the root vproc `vp` (`Shell::deliver`, before its
 /// trap and default handling): `true` when the line editor consumed it.
-/// `SIGWINCH` marks the size to be read again (and returns `false`: a
-/// `WINCH` trap still runs); `SIGINT` without a trap abandons the line
-/// being read (zsh's `errflag |= ERRFLAG_INT`, `$?` 130). (`TMOUT` is a
-/// timer of the reader's, not `SIGALRM`.)
-pub fn signal(vp: &mut Vproc, sig: Signal, trapped: bool) -> bool {
+/// `SIGWINCH` with `resized` (in zsh, the size differs from the one the
+/// shell held: `resetzle`) marks the line to be drawn again at the size
+/// read then (and returns `false`: a `WINCH` trap still runs); `SIGINT`
+/// without a trap abandons the line being read (zsh's
+/// `errflag |= ERRFLAG_INT`, `$?` 130). (`TMOUT` is a timer of the
+/// reader's, not `SIGALRM`.)
+pub fn signal(vp: &mut Vproc, sig: Signal, trapped: bool, resized: bool) -> bool {
 	let Some(z) = vp.zle.as_deref_mut() else {
 		return false;
 	};
 	let consumed = match sig {
+		Signal::Winch if !resized => false,
 		Signal::Winch => {
 			if let Some(r) = z.reader.as_deref_mut() {
 				r.winch = true;
@@ -450,6 +453,70 @@ pub fn signal(vp: &mut Vproc, sig: Signal, trapped: bool) -> bool {
 		vp.blocked = None;
 	}
 	consumed
+}
+
+/// zsh's `SIGWINCH` handler while the line editor waits for a key
+/// (`adjustwinsize(1)`: `zle_resetprompt` and `zrefresh`, utils.c:1927-1934,
+/// then `handletrap`, signals.c:686-688): when the terminal's size differs
+/// from the one the shell held before the handler (`resetzle`,
+/// utils.c:1866-1877; a `COLUMNS` assignment changes the held size), the
+/// line is drawn again before a `WINCH` trap runs, whose output then goes
+/// where the cursor is, at the size the handler gave `LINES` and `COLUMNS`
+/// (`zterm_lines`, `zterm_columns`: a dimension the terminal gives as 0
+/// takes its fallback); the editor does not draw the line again after it,
+/// nor at all without `resetzle`. The editor waits for a key when its
+/// innermost task does: at the prompt, in `vared`, in `zle
+/// recursive-edit` or `read -k` under a widget (zsh takes signals while
+/// `getbyte` waits, zle_main.c:619-622). `false`, with nothing done, when
+/// shell code runs for the editor (a `zle -F` handler or a widget's
+/// function: zsh holds the signal, and the line is drawn again once that
+/// code has returned).
+pub fn resized_now(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, resetzle: bool) -> bool {
+	let waiting = editor(vp).is_some_and(|ed| {
+		matches!(ed.tasks.last(), Some(exec::Slot { task: exec::Task::Key(_), .. }))
+	});
+	if !waiting || vp.zle.as_ref().is_none_or(|z| z.tty.is_none()) {
+		return false;
+	}
+	if resetzle {
+		let size = zterm_size(k, cx, vp);
+		if let Some(t) = vp.zle.as_deref_mut().and_then(|z| z.tty.as_mut()) {
+			t.size = size;
+		}
+		display::resized(k, cx, vp);
+	}
+	if let Some(r) = vp.zle.as_deref_mut().and_then(|z| z.reader.as_deref_mut()) {
+		r.winch = false;
+	}
+	true
+}
+
+/// zsh `zterm_columns` and `zterm_lines` after its `SIGWINCH` handler: the
+/// terminal's size, where a dimension the terminal gives as 0 (or cannot
+/// give) is the value the handler gave `COLUMNS` or `LINES` (its fallback,
+/// utils.c:1814-1818, 1839-1843), kept by an `unset`.
+fn zterm_size(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> (usize, usize) {
+	let raw = vp
+		.zle
+		.as_ref()
+		.and_then(|z| z.tty.as_ref())
+		.and_then(|t| t.read_size(cx))
+		.unwrap_or((0, 0));
+	let mut held = |name: &[u8], default: usize| {
+		zparams::integer_special_value(&k.root, cx.store, vp, name)
+			.ok()
+			.flatten()
+			.and_then(|n| usize::try_from(n).ok())
+			.filter(|&n| n > 0)
+			.unwrap_or(default)
+	};
+	let cols = if raw.0 > 0 {
+		raw.0
+	} else {
+		held(b"COLUMNS", 80)
+	};
+	let rows = if raw.1 > 0 { raw.1 } else { held(b"LINES", 24) };
+	(cols, rows)
 }
 
 /// The line being edited and everything `zleread` keeps while it runs
