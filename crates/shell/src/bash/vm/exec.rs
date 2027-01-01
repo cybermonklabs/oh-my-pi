@@ -9087,11 +9087,8 @@ fn exit_returns(vp: &Vproc) -> bool {
 /// pending one; an error alone changes none.
 const fn merge_end(pending: Option<TryEnd>, new: Option<TryEnd>) -> Option<TryEnd> {
 	match (pending, new) {
-		(_, None)
-		| (
-			Some(TryEnd::Return(_) | TryEnd::Exit(_)),
-			Some(TryEnd::Break { .. } | TryEnd::Return(_)),
-		) => pending,
+		// MUTANT: the always-list's break or return replaces a pending return or exit.
+		(_, None) => pending,
 		(_, new) => new,
 	}
 }
