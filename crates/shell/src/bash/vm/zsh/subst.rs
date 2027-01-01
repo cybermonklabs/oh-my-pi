@@ -1517,7 +1517,10 @@ pub fn equalsubstr(
 		};
 		Ok(match ex.cx.host.resolve(BStr::new(&name), ex.vp.mode, why) {
 			crate::bash::host::Resolved::External(p) => vec![BString::from(p.to_vec())],
-			_ => findcmd(ex, &name, &path_var)?.map(BString::from).into_iter().collect(),
+			_ => findcmd(ex, &name, &path_var)?
+				.map(BString::from)
+				.into_iter()
+				.collect(),
 		})
 	})?
 	.into_iter()

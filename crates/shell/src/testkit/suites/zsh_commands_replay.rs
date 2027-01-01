@@ -7,10 +7,13 @@
 //! logs. Before, a later pass found the table filled and read none of
 //! those listings, so the next step read a listing in place of its own
 //! answer: `echo $commands[ls] "$(echo hi)"` ran its substitution without
-//! end at a full core, and `echo $commands[ls] $(< f)` printed a name of
-//! a `$PATH` directory as the file's text. A `=ls` before such a read
-//! logged its `$PATH` search, and a later pass found `ls` hashed by the
-//! fill and read none of it.
+//! end at a full core, and `echo $commands[ls] $(< f)` gave the file's text
+//! as empty and printed an error whose text was a command name. A `=ls`
+//! before such a read logged its `$PATH` search, and a later pass found
+//! `ls` hashed by the fill and read none of it. The read's answers stay in
+//! the log: a directory listed again later in the command is listed
+//! again, and the table holds what the read filled at the end even where
+//! the next pass emptied it (it puts `$PATH` back).
 
 use crate::{
 	bash::{Budget, ModeId, Script, ShellInit},
@@ -89,7 +92,7 @@ fn run_bounded(fs: &MemFs, src: &str) -> Option<(String, String)> {
 /// Each row: its name (the file its substitution writes, if any), its
 /// code, and what zsh 5.9 prints with an empty command table and with one
 /// an earlier command filled (`: ${#commands}`), on a tree like [`world`].
-const ROWS: [(&str, &str, &str, &str); 16] = [
+const ROWS: [(&str, &str, &str, &str); 21] = [
 	(
 		"quoted",
 		r#"echo $commands[ls] "$(echo x >> /runs/quoted; echo hi)"; print ok"#,
@@ -172,6 +175,38 @@ const ROWS: [(&str, &str, &str, &str); 16] = [
 		"/bin1/ls /bin1/ls hi\n",
 		"/bin1/ls /bin1/ls hi\n",
 	),
+	(
+		"pathfill",
+		"echo ${PATH::=/bin2} ${+commands[ls]} $(echo x >> /runs/pathfill; echo hi); hash",
+		"/bin2 1 hi\nls=/bin2/ls\ntr=/bin2/tr\n",
+		"/bin2 1 hi\nls=/bin2/ls\ntr=/bin2/tr\n",
+	),
+	(
+		"hashlistall",
+		"echo ${PATH::=/bin2} ${+commands[ls]} $(echo x >> /runs/hashlistall; echo hi); unsetopt \
+		 hashlistall; echo ${+commands[tr]}",
+		"/bin2 1 hi\n1\n",
+		"/bin2 1 hi\n1\n",
+	),
+	(
+		"listing",
+		"zmodload zsh/mapfile; cd /bin2; echo ${+commands[ls]} $(: > /bin2/new; echo x >> \
+		 /runs/listing) ${(ok)mapfile}",
+		"1 ls new tr\n",
+		"1 ls new tr\n",
+	),
+	(
+		"math",
+		"cat=40; (( y = commands[nosuch] + $# )); print y=$y st=$?",
+		"y=0 st=1\n",
+		"y=0 st=1\n",
+	),
+	(
+		"mathfor",
+		"cat=40; for (( i = commands[nosuch] + $#; i < 1; i++ )); do print i=$i; done",
+		"i=0\n",
+		"i=0\n",
+	),
 ];
 
 /// Every row ends, prints zsh's output and runs its substitution once:
@@ -187,11 +222,14 @@ fn a_commands_read_beside_a_parked_word_replays_in_order() {
 				let fs = world(p_pending);
 				let src = format!("PATH=/bin1:/bin2\n{pre}{code}");
 				let ran = run_bounded(&fs, &src);
-				let subs = if row == "read" { 0 } else { 1 };
+				let subs = usize::from(code.contains("/runs/"));
 				got.push((p_pending, row, table, ran, runs(&fs, row)));
 				want.push((p_pending, row, table, Some((out.to_owned(), String::new())), subs));
 			}
 		}
 	}
-	assert_eq!(got, want, "(p_pending, row, table, Some((stdout, stderr)) or None if not done, runs)");
+	assert_eq!(
+		got, want,
+		"(p_pending, row, table, Some((stdout, stderr)) or None if not done, runs)"
+	);
 }

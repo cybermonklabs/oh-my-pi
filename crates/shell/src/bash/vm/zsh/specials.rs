@@ -1223,7 +1223,9 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			})?;
 			Ok(Some(PValue::Hash(
 				pairs
-					.chunks_exact(2)
+					.as_chunks::<2>()
+					.0
+					.iter()
 					.map(|p| (p[0].clone(), p[1].clone()))
 					.collect(),
 			)))
@@ -1431,11 +1433,21 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 /// `=cmd` logs its `$PATH` search when `cmd` is not hashed. A later pass can
 /// find the table changed by the first (filled, `cmd` hashed) and would then
 /// read none of those answers, so the next step read one in place of its
-/// own. The first pass marks the read's start in the log (`Str(None)`); a
+/// own.
+///
+/// The first pass marks the read's start in the log
+/// ([`Atom::Read`](crate::bash::vm::proc::Atom::Read)); a
 /// pass that parks inside the read leaves the mark and the answers, and
-/// the replay reads them again; once the read is done, its words
-/// (`List`) replace them all, and every later pass takes them without
-/// looking at the table. An expansion that keeps no log reads at once.
+/// the replay reads them again. Once the read is done, the mark holds its
+/// words and the number of answers after it, which stay in the log: every
+/// position keeps its atom, so a probe asked later at another position is
+/// asked again (a directory listed after a file was made in it). A later
+/// pass takes the words and moves past the answers. Before that, it runs
+/// the read again over those answers alone, for what it leaves in the
+/// table: something since may have emptied it (the next pass puts `$PATH`
+/// back, which empties the table), and zsh keeps what the read filled. A
+/// read that would then ask for more than it asked the first time is left
+/// there, changing nothing. An expansion that keeps no log reads at once.
 ///
 /// # Errors
 /// Whatever `read` returns.
@@ -1449,21 +1461,31 @@ pub(super) fn read_once(
 	}
 	let at = ex.cursor;
 	match ex.log.get(at) {
-		Some(Atom::List(words)) => {
+		Some(Atom::Read { words: Some(words), len }) => {
 			let words = words.clone();
-			ex.cursor += 1;
-			return Ok(words);
+			let len = usize::try_from(*len).unwrap_or(usize::MAX);
+			let end = (at + 1).saturating_add(len).min(ex.log.len());
+			let rest = ex.log.split_off(end);
+			ex.cursor = at + 1;
+			let again = read(ex);
+			ex.log.truncate(end);
+			ex.log.extend(rest);
+			ex.cursor = end;
+			return match again {
+				Ok(_) | Err(Stop::Probe(_)) => Ok(words),
+				Err(e) => Err(e),
+			};
 		},
-		Some(Atom::Str(None)) => ex.cursor += 1,
+		Some(Atom::Read { words: None, .. }) => ex.cursor += 1,
 		Some(_) => return read(ex),
 		None => {
-			ex.log.push(Atom::Str(None));
+			ex.log.push(Atom::Read { words: None, len: 0 });
 			ex.cursor += 1;
 		},
 	}
 	let words = read(ex)?;
-	ex.log.splice(at..ex.cursor, [Atom::List(words.clone())]);
-	ex.cursor = at + 1;
+	let len = u32::try_from(ex.cursor - (at + 1)).unwrap_or(u32::MAX);
+	ex.log[at] = Atom::Read { words: Some(words.clone()), len };
 	Ok(words)
 }
 
