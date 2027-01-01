@@ -9823,7 +9823,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			1
 		} else if source {
 			126
-		} else if eval && status == 0 {
+		} else if false && eval && status == 0 {
 			1
 		} else {
 			status
