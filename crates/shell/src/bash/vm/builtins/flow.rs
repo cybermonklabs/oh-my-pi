@@ -500,26 +500,40 @@ pub fn break_(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> R {
 	Ok(Outcome { status: 0, control: Control::Break { n, cont } })
 }
 
-/// zsh `bin_break`'s numeric argument (evaluated arithmetically, zsh
-/// `mathevali`), or `None` without one; `Err` is the outcome of a bad one
-/// (reported: an error, which abandons the command line).
-fn zsh_arg(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Result<Option<i64>, Outcome> {
+/// zsh `bin_break`'s numeric argument, evaluated as zsh arithmetic
+/// (`mathevali`), or `None` without one. A bad expression is reported (zsh's
+/// `zerr`, `zsh:1: division by zero`) and reads as 0, `mathevali`'s value
+/// after an error; `errored` is then set. zsh's error is still set after it:
+/// a message the builtin would print next is not printed, and unless the
+/// shell leaves, the command line is abandoned. `Err` is the outcome of a
+/// second argument (reported; the shell goes on).
+struct ZshArg {
+	num:     Option<i64>,
+	errored: bool,
+}
+
+fn zsh_arg(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Result<Result<ZshArg, Outcome>, Need> {
 	let args = match args.first() {
 		Some(a) if a.as_slice() == b"--" => &args[1..],
 		_ => args,
 	};
 	match args {
-		[] => Ok(None),
-		[a] => match crate::bash::vm::expand::arith_value(ctx.k, ctx.cx, ctx.vp, a) {
-			Ok(n) => Ok(Some(n)),
-			Err(d) => {
-				ctx.err(d);
-				Err(Outcome { status: 1, control: Control::DiscardAll })
-			},
+		[] => Ok(Ok(ZshArg { num: None, errored: false })),
+		[a] => {
+			let text = crate::bash::syntax::zsh::tok::metafy(a);
+			let value =
+				super::zsh_args::zx(ctx, |ex| crate::bash::vm::zsh::arith::mathevali(ex, &text))?;
+			Ok(Ok(match value {
+				Ok(n) => ZshArg { num: Some(n), errored: false },
+				Err(d) => {
+					ctx.diag(d);
+					ZshArg { num: Some(0), errored: true }
+				},
+			}))
 		},
 		_ => {
 			ctx.usage("too many arguments");
-			Err(Outcome { status: 1, control: Control::None })
+			Ok(Err(Outcome { status: 1, control: Control::None }))
 		},
 	}
 }
@@ -528,44 +542,112 @@ fn zsh_arg(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Result<Option<i64>, Outco
 /// positive, or no loop to leave, is an error (it abandons the command
 /// line); a count beyond the loops running leaves them all. Loops count
 /// across function calls (zsh's `loops`).
-pub fn zsh_break(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> Outcome {
-	let num = match zsh_arg(ctx, args) {
-		Ok(n) => n,
-		Err(outcome) => return outcome,
+pub fn zsh_break(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> R {
+	let arg = match zsh_arg(ctx, args)? {
+		Ok(arg) => arg,
+		Err(outcome) => return Ok(outcome),
 	};
-	if let Some(n) = num
+	// A bad count reads as 0, not positive: the error it made is the one
+	// reported.
+	if arg.errored {
+		return Ok(Outcome { status: 1, control: Control::DiscardAll });
+	}
+	if let Some(n) = arg.num
 		&& n <= 0
 	{
 		ctx.usage(format!("argument is not positive: {n}"));
-		return Outcome { status: 1, control: Control::DiscardAll };
+		return Ok(Outcome { status: 1, control: Control::DiscardAll });
 	}
 	let loops = crate::bash::vm::exec::zsh_loop_count(ctx.vp);
 	if loops == 0 {
 		ctx.usage("not in while, until, select, or repeat loop");
-		return Outcome { status: 1, control: Control::DiscardAll };
+		return Ok(Outcome { status: 1, control: Control::DiscardAll });
 	}
-	let n = num.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX).min(loops));
-	Outcome { status: 0, control: Control::Break { n, cont } }
+	let n = arg
+		.num
+		.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX).min(loops));
+	Ok(Outcome { status: 0, control: Control::Break { n, cont } })
 }
 
 /// zsh `return [n]` (`bin_break`): `$?` by default; outside a function or
 /// `.` file it leaves the shell (the engine's return handling). The status
 /// is zsh's `int lastval`, not cut to 8 bits (`return -1` makes `$?` -1).
-pub fn zsh_return(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Outcome {
-	let status = match zsh_arg(ctx, args) {
-		Ok(n) => n.map_or(ctx.vp.status, |n| n as i32),
-		Err(outcome) => return outcome,
-	};
-	Outcome { status, control: Control::Return }
-}
-
-/// zsh `exit [n]` (`bin_break`): `$?` by default; inside a function the
-/// functions return first (their `always` lists and `EXIT` traps run).
-pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
-	let status = match zsh_arg(ctx, args) {
-		Ok(n) => n.map_or(ctx.vp.status, |n| (n & 0xff) as i32),
+/// A bad `n` returns 0 with the error set, which abandons the caller's
+/// command line too unless an always-list on the way clears it
+/// (`TRY_BLOCK_ERROR=0`); where `return` leaves the shell, it leaves with
+/// 0 (`zexit` clears the error).
+pub fn zsh_return(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	let arg = match zsh_arg(ctx, args)? {
+		Ok(arg) => arg,
 		Err(outcome) => return Ok(outcome),
 	};
+	let status = arg.num.map_or(ctx.vp.status, |n| n as i32);
+	if arg.errored && zsh_return_returns(ctx) {
+		ctx.vp.zsh_state().return_error = true;
+	}
+	Ok(Outcome { status, control: Control::Return })
+}
+
+/// Whether zsh `return` returns rather than leaving the shell (`bin_break`:
+/// in a function, `.` file or `${ ;}`, a subshell of a function, which
+/// keeps `locallevel`, or the interactive shell's own input).
+fn zsh_return_returns(ctx: &mut Ctx<'_, '_>) -> bool {
+	use crate::bash::vm::proc::FrameKind;
+	let frames = &ctx.vp.frames;
+	if frames.iter().any(|f| {
+		matches!(
+			f.kind,
+			FrameKind::Function { .. }
+				| FrameKind::NoFork
+				| FrameKind::Script { what: ScriptKind::Source, .. }
+		)
+	}) {
+		return true;
+	}
+	if crate::bash::vm::state::in_function(&ctx.k.root, ctx.cx.store, ctx.vp).unwrap_or(false) {
+		return true;
+	}
+	frames
+		.iter()
+		.rposition(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }))
+		.is_some_and(|i| crate::bash::vm::zle::reader::input_frame(ctx.cx, ctx.vp, i))
+}
+
+/// zsh `exit [n]` and `bye [n]` (`bin_break`'s `BIN_EXIT`): `$?` by
+/// default; inside a function the functions return first (their `always`
+/// lists and `EXIT` traps run). A bad `n` leaves with 0, and the functions
+/// it returns from run no `EXIT` trap (the error is set until `zexit`).
+pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	match zsh_arg(ctx, args)? {
+		Ok(arg) => zsh_leave(ctx, &arg),
+		Err(outcome) => Ok(outcome),
+	}
+}
+
+/// zsh `logout [n]` (`bin_break`'s `BIN_LOGOUT`): `exit` in a login shell.
+/// Elsewhere it is an error, `not login shell` (status 1), which abandons
+/// the command line. The argument is read first, once, as for `exit`; after
+/// a bad one the error is that one.
+pub fn zsh_logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	let arg = match zsh_arg(ctx, args)? {
+		Ok(arg) => arg,
+		Err(outcome) => return Ok(outcome),
+	};
+	if !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Login)? {
+		if !arg.errored {
+			ctx.usage("not login shell");
+		}
+		return Ok(Outcome { status: 1, control: Control::DiscardAll });
+	}
+	zsh_leave(ctx, &arg)
+}
+
+/// The leaving part of zsh `exit`, `bye` and `logout`, with the argument
+/// read (`None`: `$?`). The status is zsh's `exit_val`, not cut to 8 bits:
+/// the `EXIT` trap's `$?` is the whole number (`exit 300` shows 300), the
+/// shell's exit status its low 8 bits.
+fn zsh_leave(ctx: &mut Ctx<'_, '_>, arg: &ZshArg) -> R {
+	let status = arg.num.map_or(ctx.vp.status, |n| n as i32);
 	// zsh `zexit`: an interactive shell with jobs left warns
 	// (`checkjobs`) and stays; an `exit` right after leaves.
 	if crate::bash::vm::jobctl::check_before_exit(ctx.k, ctx.cx, ctx.vp) {
@@ -574,6 +656,9 @@ pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	// An interactive login shell sources its logout files first.
 	if let Some(o) = crate::bash::vm::zle::reader::logout_on_exit(ctx, status)? {
 		return Ok(o);
+	}
+	if arg.errored {
+		ctx.vp.zsh_state().exit_error = true;
 	}
 	Ok(Outcome { status, control: Control::Exit(Jump::Exit) })
 }

@@ -376,6 +376,51 @@ pub(super) fn subshell_exec(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op)
 	}
 }
 
+/// Whether zsh runs the external or the `( … )` of `op` (whose ops end
+/// before `after`, else the external's next op) in the process of a fork (`vp`,
+/// in its base frame): the whole command of a pipeline stage or a background
+/// job (`execcmd_exec` forks it as the process), or its last command (`last1`,
+/// exec.c 3571-3573) while no trap counts ([`counts_a_trap`]): the command that
+/// ends the list of a `( … )` or a command substitution ([`Unit::tails`];
+/// in a `for` on its last word, [`zsh_last_pass`]). The process is then
+/// the program's or the subshell's, and its status the fork's.
+pub(super) fn zsh_fork_exec(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	op: Op,
+	after: Option<u32>,
+) -> bool {
+	let [f] = vp.frames.as_slice() else {
+		return false;
+	};
+	let Some(u) = f.unit.as_deref() else {
+		return false;
+	};
+	if vp.mode.dialect() != Dialect::Zsh || vp.parent.is_none() {
+		return false;
+	}
+	// The stage's first op is the command's own, and only the command's
+	// end (its `Leave`, `PopRedir`) comes before the stage's `SubExit`.
+	let whole = matches!(
+		base_spawn(u, f.pc),
+		Some((s, i)) if matches!(s.kind, SpawnKind::Background | SpawnKind::Pipeline)
+			&& u.ops.get(s.stages[i].entry as usize).is_some_and(|o| o.node == op.node)
+	) && u
+		.ops
+		.get(after.unwrap_or(f.pc + 1) as usize..)
+		.is_some_and(|rest| {
+			rest
+				.iter()
+				.find(|o| !(o.node == op.node && matches!(o.code, Opcode::Leave | Opcode::PopRedir)))
+				.is_some_and(|o| o.code == Opcode::SubExit)
+		});
+	whole
+		|| (u.tails.binary_search(&op.node).is_ok()
+			&& f.loops.iter().all(zsh_last_pass)
+			&& !counts_a_trap(k, cx, vp, false).unwrap_or(true))
+}
+
 /// Whether a trap makes bash fork a `( … )`'s last command
 /// (`should_optimize_fork`): a signal trap with an action set in the
 /// subshell (an inherited one is reset there, an ignoring one does not

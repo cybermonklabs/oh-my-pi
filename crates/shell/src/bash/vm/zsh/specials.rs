@@ -1067,9 +1067,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 		Special::Ttyidle => scalar(BString::from("-1")),
 		Special::ZshSubshell => scalar(num(crate::bash::vm::subshell_depth(ex.vp))),
 		Special::TryBlockError => scalar(num(crate::bash::vm::exec::try_block_error(ex.vp))),
-		Special::TryBlockInterrupt => {
-			scalar(num(crate::bash::vm::exec::try_block_error(ex.vp).min(0)))
-		},
+		Special::TryBlockInterrupt => scalar(num(crate::bash::vm::exec::try_block_interrupt(ex.vp))),
 		Special::Pipestatus => {
 			Ok(Some(PValue::Array(ex.vp.pipestatus.iter().map(|s| num(*s)).collect())))
 		},

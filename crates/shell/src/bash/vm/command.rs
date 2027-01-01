@@ -3032,6 +3032,13 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let in_place = super::killed::in_place(k, cx, vp, op);
 			let subshell_exec = super::killed::subshell_exec(k, cx, vp, op);
 			st(vp).no_fork = super::proc::NoFork::new(in_place, subshell_exec);
+			// zsh runs a fork's last command, an external, with `exec`
+			// ([`super::killed::zsh_fork_exec`]): the program's status is the
+			// fork's, not that of a fork made while the shell exits or an
+			// `exit` is pending (`_realexit`).
+			if super::killed::zsh_fork_exec(k, cx, vp, op, None) {
+				super::zsh::zexit::exec_ends_fork(vp);
+			}
 			// bash forks the program (`stop_pipeline` first deletes the
 			// finished jobs reported, `jobs.c:572`, and makes it a job) unless
 			// it runs it with `exec` in its own process. A spawn tried again
