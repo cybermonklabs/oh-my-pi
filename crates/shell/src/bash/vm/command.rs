@@ -843,6 +843,8 @@ fn plain_statement(
 		zsh:        None,
 	};
 	state::push_scope(&mut k.root, cx.store, vp, scope);
+	// The builtin's own frame: frames it pushes go above it.
+	let fi = vp.frames.len() - 1;
 	let (res, chunks, log) = {
 		let mut ctx = Ctx::new(k, cx, vp, &[], line, id.into());
 		ctx.arrayref.clone_from(&arrayref);
@@ -876,7 +878,7 @@ fn plain_statement(
 	e.stage = Stage::Dispatch;
 	sc.exec = Some(e);
 	if let Ok(outcome) = res {
-		if let Some(flow) = settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, false) {
+		if let Some(flow) = settle_builtin(k, vp, cx, line, id, fi, sc, outcome, chunks, false) {
 			return Some(flow);
 		}
 		if let Err((done, off, handed)) = written {
@@ -4734,6 +4736,7 @@ fn run_builtin(
 	}
 	let mut parts = 0;
 	loop {
+		let fi = vp.frames.len() - 1;
 		let mut sc = exec::take_scratch(vp);
 		// A substitution the builtin started is done: its output joins the
 		// builtin's replay log.
@@ -4749,6 +4752,7 @@ fn run_builtin(
 			ctx.compound.clone_from(&e.compound);
 			ctx.arrayref.clone_from(&e.arrayref);
 			ctx.resumed = e.resumed;
+			ctx.carried = (e.status, e.control);
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
@@ -4763,7 +4767,7 @@ fn run_builtin(
 		match res {
 			Ok((outcome, chunks, fatal)) => {
 				sc.logs[Slot::Builtin as usize].clear();
-				return settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, fatal);
+				return settle_builtin(k, vp, cx, line, id, fi, sc, outcome, chunks, fatal);
 			},
 			Err(Need::Probe(p)) => {
 				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
@@ -4811,8 +4815,8 @@ fn run_builtin(
 
 /// The state a builtin that ran to its end leaves: its output queued, its
 /// status and control transfer (`return`, `exit`, a pushed frame, a wait)
-/// on the command's exec state, the scratch placed on the frame it belongs
-/// to. `fatal`: its usage error ends a posix shell.
+/// on the command's exec state, the scratch placed on the builtin's frame
+/// `fi`. `fatal`: its usage error ends a posix shell.
 #[expect(clippy::too_many_arguments, reason = "the parts of one finished builtin run")]
 fn settle_builtin(
 	k: &mut Kernel,
@@ -4820,6 +4824,7 @@ fn settle_builtin(
 	cx: &mut Cx<'_>,
 	line: u32,
 	id: IntrinsicId,
+	fi: usize,
 	mut sc: Box<Scratch>,
 	mut outcome: builtins::Outcome,
 	mut chunks: Vec<Chunk>,
@@ -4955,10 +4960,12 @@ fn settle_builtin(
 			None
 		},
 	};
-	// A pushed frame sits above; the scratch belongs to the frame below
-	// it.
+	// The scratch goes back to the builtin's own frame, below the frames it
+	// pushed: most push one; a zsh `TRAPNAL` function trap `kill` runs is
+	// two (a trap frame, the function's call on top of it), and `kill`
+	// pushes none before it writes its messages.
 	let at = if matches!(flow, Some(Flow::Call)) {
-		vp.frames.len() - 2
+		fi
 	} else {
 		vp.frames.len() - 1
 	};
@@ -5257,8 +5264,15 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 	let mut reaped = false;
 	let status = match waiting {
 		// Back from a frame the builtin pushed: it runs again
-		// (`Control::Resume`).
+		// (`Control::Resume`). What it queued goes out first, as the shells
+		// write a builtin's output as it runs: zsh `kill` writes its messages
+		// before the traps it runs (`builtins::zsh_kill::kill`).
 		Some(Awaited::Frame) if st(vp).resume => {
+			if !st(vp).writes.is_empty()
+				&& let Some(flow) = write_out(k, vp, cx, line)
+			{
+				return Some(flow);
+			}
 			let s = st(vp);
 			s.resume = false;
 			s.resumed += 1;
@@ -5289,8 +5303,12 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				builtins::zsh_mod_example::leave(k, vp, cx);
 				super::zle::comp::complete::wrap_leave(vp);
 			}
-			// zsh `exit` inside the call: its caller leaves in turn.
+			// zsh `exit` inside the call: its caller leaves in turn (zsh
+			// `doshfunc`; `eval` and `.` do not check), once any `EXIT` trap
+			// running is done (`in_exit_trap`).
 			if vp.zsh.is_some()
+				&& matches!(st(vp).target, Some(Target::Function(_)))
+				&& !exec::in_exit_trap(vp)
 				&& let Some(pending) = exec::zsh_exit_pending(vp)
 			{
 				st(vp).control = Some(Transfer::Exit(pending, exec::Jump::Other));
@@ -6089,6 +6107,18 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		e.target,
 		Some(Target::External(_) | Target::Interp(_) | Target::Script(_) | Target::Refused { .. })
 	);
+	// zsh: the `return` a `kill` makes once its trap returned, and a bare
+	// `return` (zsh's `implicit`), which `POSIX_TRAPS` keeps from forcing a
+	// return from a trap ([`Kernel::zsh_plain_return`]).
+	let unforced = match (&control, &e.target) {
+		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Kill))) => Some(true),
+		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Return)))
+			if builtins::flow::zsh_implicit(e.argv.get(1..).unwrap_or_default()) =>
+		{
+			Some(false)
+		},
+		_ => None,
+	};
 	// bash's `return` jumps out before its status reaches `$?` or
 	// `PIPESTATUS` (it sets only `return_catch_value`): the function's or
 	// `.` file's RETURN trap sees them as they were ([`Flow::Return`]).
@@ -6160,7 +6190,16 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	}
 	match control {
 		None => Flow::Next,
-		Some(Transfer::Return(n)) => Flow::Return(n),
+		Some(Transfer::Return(n)) => {
+			if let Some(kill) = unforced
+				&& vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			{
+				// Read by the arm that takes this flow, in this same step.
+				k.zsh_plain_return = kill
+					|| state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixtraps).unwrap_or(false);
+			}
+			Flow::Return(n)
+		},
 		Some(Transfer::Break { n, cont }) => Flow::Break { n, cont },
 		Some(Transfer::Exit(n, jump)) => Flow::Exit(n, jump),
 		Some(Transfer::DiscardAll(n)) => cleanup_discard(k, vp, cx, n),

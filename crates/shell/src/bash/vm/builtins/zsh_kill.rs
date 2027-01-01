@@ -9,12 +9,15 @@
 use bstr::{BString, ByteSlice};
 
 use super::{
-	Ctx, R, done,
+	Control, Ctx, Need, Outcome, R, done,
 	kill::{Send, TargetError, target},
 	zsh_args::isset,
 };
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, diag, vm::proc::JobState, zshopt::ZshOpt,
+	ControlHandle, Platform, SigTarget, Signal, diag,
+	store::{Key, Record, TrapKey},
+	vm::proc::{JobState, Transfer},
+	zshopt::ZshOpt,
 };
 
 /// zsh `SIGCOUNT`: the signals `kill -l` lists (`$signals[2,32]`).
@@ -121,6 +124,14 @@ fn list(ctx: &mut Ctx<'_, '_>, args: &[BString], platform: Platform) -> R {
 
 /// zsh `bin_kill`: `kill [-sig | -s name | -n num] pid|%job…`, `kill -l
 /// [sig…]`. The status counts the operands that failed.
+///
+/// zsh queues the signals while it reads the operands (`queue_signals`)
+/// and handles them after (`unqueue_signals`): a signal sent to the shell
+/// itself whose trap runs code runs that trap then, once per such operand,
+/// inside the command, after the messages `kill` wrote. `kill` runs again
+/// once those are out ([`Control::Resume`]), and after each trap, a frame
+/// it pushes ([`Ctx::resumed`] runs); it ends with its status and what a
+/// trap's `return` left ([`Ctx::carried`]).
 pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let platform = ctx.k.engine.config().platform;
 	let mut sig = i64::from(Signal::Term.number(platform));
@@ -204,6 +215,14 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Ok(n) => Signal::from_number(n, platform).map(Send::Signal),
 		Err(_) => None,
 	};
+	if ctx.resumed > 0 {
+		return resume_traps(ctx, rest, send.and_then(Send::signal));
+	}
+	// Whether a signal to the shell itself runs its trap inside `kill`.
+	let hold = match send.and_then(Send::signal) {
+		Some(s) if self_operands(ctx, rest) > 0 => runs_trap(ctx, s)?,
+		_ => false,
+	};
 	// The job a `%n` names is judged by its state, and a pid by whether that
 	// process ended: the exits already available count first (see bash
 	// `kill`).
@@ -211,6 +230,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		super::jobs::take_in_exits(ctx)?;
 	}
 	let mut status: i32 = 0;
+	let mut held: u32 = 0;
 	for arg in rest {
 		let is_job = arg.first() == Some(&b'%');
 		if !is_job && !isanum(arg) {
@@ -236,7 +256,14 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		};
 		let failed = match target(ctx, &operand, send, Some(posix)) {
 			Ok(Some(t)) => {
-				if let Some(s) = send.signal() {
+				let own = t == SigTarget::Vpid(ctx.vp.vpid);
+				if own && send == Send::Signal(Signal::Chld) {
+					// zsh's handler takes a `CHLD` the shell sends itself and
+					// runs no trap: it runs that trap as a job ends (`zhandler`,
+					// `update_job`).
+				} else if hold && own {
+					held += 1;
+				} else if let Some(s) = send.signal() {
 					let ctl = ControlHandle(ctx.k.ctl.clone());
 					ctl.signal(t, s);
 					// A stopped job is continued after a signal that does
@@ -280,5 +307,91 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			status += 1;
 		}
 	}
-	done(if status < 126 { status } else { 1 })
+	let status = if status < 126 { status } else { 1 };
+	if held > 0 {
+		return Ok(Outcome { status, control: Control::Resume });
+	}
+	done(status)
+}
+
+/// Whether a trap that runs code is set for `sig` in the shell: a `trap`
+/// action that is not empty, or a `TRAPNAL` function (zsh `ZSIG_TRAPPED`,
+/// `ZSIG_FUNC`). `KILL` and `STOP` have none.
+fn runs_trap(ctx: &mut Ctx<'_, '_>, sig: Signal) -> Result<bool, Need> {
+	if matches!(sig, Signal::Kill | Signal::Stop) {
+		return Ok(false);
+	}
+	let key = TrapKey::Signal(sig);
+	if let Some(Record::Trap { action, .. }) = ctx.record(Key::Trap(key))? {
+		return Ok(!action.is_empty());
+	}
+	let platform = ctx.k.engine.config().platform;
+	Ok(super::trap::find_func_trap(ctx.cx.store, ctx.vp, key, platform, |_, _| ())?.is_some())
+}
+
+/// How many pid operands name the shell running `kill` (as [`target`]
+/// resolves them): `$$` in the root, or the vproc's own pid.
+fn self_operands(ctx: &Ctx<'_, '_>, rest: &[BString]) -> usize {
+	let base = ctx.k.engine.config().vpid_base;
+	let own = |arg: &BString| {
+		arg.first() != Some(&b'%')
+			&& isanum(arg)
+			&& u32::try_from(atoi(arg)).is_ok_and(|p| {
+				p > 0 && ((p == ctx.k.shell_pid && ctx.vp.vpid.0 == base) || p == ctx.vp.vpid.0)
+			})
+	};
+	rest.iter().filter(|a| own(a)).count()
+}
+
+/// Start the trap of `sig` for the next operand that sent it to the shell:
+/// [`Control::Resume`] with `status`, `kill`'s own. A trap that cannot
+/// start now (its own action runs: zsh runs it again once that ends) gets
+/// the signal as any other. No trap left to run (an earlier
+/// trap removed or emptied it): zsh's handler finds the signal untrapped
+/// and ignores it; the signals still held find the same, and `kill` ends.
+fn start_held(ctx: &mut Ctx<'_, '_>, sig: Signal, status: i32) -> R {
+	if runs_trap(ctx, sig)? {
+		if crate::bash::vm::exec::start_trap(ctx.k, ctx.vp, ctx.cx, TrapKey::Signal(sig)) {
+			return Ok(Outcome { status, control: Control::Resume });
+		}
+		ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Vpid(ctx.vp.vpid), sig);
+	}
+	finish(ctx.carried.1, status)
+}
+
+/// `kill` runs again once its messages are out (run 1) and after the trap
+/// of run `ctx.resumed` ended: start the trap of the next operand that
+/// sent the shell the signal, or end with `kill`'s status
+/// ([`Ctx::carried`]) and what the traps left. zsh runs no trap once one
+/// set the error flag (`dotrapargs`).
+fn resume_traps(ctx: &mut Ctx<'_, '_>, rest: &[BString], sig: Option<Signal>) -> R {
+	let (status, left) = ctx.carried;
+	// One trap per operand naming the shell. Limit: zsh 5.9 holds them in a
+	// 128-slot signal queue that wraps without a check (signals.c 626-641),
+	// so past 127 operands it runs N mod 128 traps and crashes at 0.
+	let held = self_operands(ctx, rest);
+	let Some(sig) = sig else {
+		return done(status);
+	};
+	if !matches!(left, Some(Transfer::DiscardAll(_)))
+		&& usize::try_from(ctx.resumed).is_ok_and(|r| r <= held)
+	{
+		return start_held(ctx, sig, status);
+	}
+	finish(left, status)
+}
+
+/// The end of a `kill` whose traps ran (zsh `dotrapargs`, `execcmd_exec`):
+/// `$?` is its own status, or after an interrupt trap's error the status
+/// that trap returned (left as `kill`'s own, [`Ctx::carried`]); a trap's
+/// `return` returns from the function it interrupted, and a `TRAPNAL`
+/// function's non-zero `return` (zsh's error flag) abandons the command
+/// line.
+fn finish(left: Option<Transfer>, status: i32) -> R {
+	let control = match left {
+		Some(Transfer::Return(_)) => Control::Return,
+		Some(Transfer::DiscardAll(_)) => Control::DiscardAll,
+		_ => Control::None,
+	};
+	Ok(Outcome { status, control })
 }

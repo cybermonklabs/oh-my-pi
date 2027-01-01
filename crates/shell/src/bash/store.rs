@@ -486,6 +486,11 @@ pub enum Record {
 		mode:   ModeId,
 		/// Action text; empty means "ignore".
 		action: BString,
+		/// zsh: the grammar switches and aliases `trap` parsed the text
+		/// with (`parse_string` when it is set), so it runs and lists as
+		/// then: the engine's parse snapshot, encoded
+		/// (`crate::bash::vm::proc::ParseSnapshot`).
+		parse:  Option<BString>,
 	},
 	/// A job of the root shell's job table.
 	Job(Job),
