@@ -4698,26 +4698,54 @@ pub fn call_record(
 }
 
 /// Input parts one step of a builtin answers before it gives the turn
-/// back, so a read whose parts never wait still reaches the engine's
-/// safepoint: zsh `read -d é` of endless `\é` lines, whose two-byte
+/// back ([`WaitKey::Turn`]), so a read whose parts never wait still reaches the
+/// engine's safepoint: zsh `read -d é` of endless `\é` lines, whose two-byte
 /// delimiter the probe does not take escaped, ends a part at each.
 const INPUT_PARTS_PER_STEP: u32 = 16;
 
-/// Count the answered probe `p` of a builtin's step: after
-/// [`INPUT_PARTS_PER_STEP`] input parts the builtin wakes itself and gives
-/// the turn back.
-fn part_answered(k: &Kernel, p: &Probe, parts: &mut u32) -> Option<Flow> {
-	let Probe::Input { fd, .. } = *p else {
-		return None;
-	};
-	*parts += 1;
-	if *parts < INPUT_PARTS_PER_STEP {
-		return None;
+/// PATH candidates one step of a builtin looks at before it gives the turn
+/// back ([`WaitKey::Turn`]). Each candidate is a `stat` of its own and a
+/// search never waits for input, so a builtin that searches PATH for many
+/// names (`hash`, `type -P`; on Windows each PATH entry is tried with every
+/// `PATHEXT` extension) would keep its op from the engine's safepoint,
+/// where a cancel or the run's deadline ends it. Counted between searches:
+/// each costs its whole candidate list
+/// ([`ScratchIo::searched`](super::proc::ScratchIo::searched)), an early
+/// hit included, and the search that passes the bound runs whole.
+const PATH_CANDIDATES_PER_STEP: usize = 256;
+
+/// Count the answered probe `p` of a builtin's step, whose PATH search
+/// looked at `candidates`: after [`INPUT_PARTS_PER_STEP`] input parts, or
+/// [`PATH_CANDIDATES_PER_STEP`] PATH candidates (`searched`), the builtin
+/// wakes itself and gives the turn back ([`WaitKey::Turn`]).
+fn part_answered(
+	k: &Kernel,
+	p: &Probe,
+	parts: &mut u32,
+	searched: &mut usize,
+	candidates: usize,
+) -> Option<Flow> {
+	match p {
+		Probe::Input { .. } => {
+			*parts += 1;
+			if *parts < INPUT_PARTS_PER_STEP {
+				return None;
+			}
+			#[cfg(test)]
+			super::probe::tally::PART_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		},
+		Probe::Path { .. } => {
+			*searched += candidates.max(1);
+			if *searched < PATH_CANDIDATES_PER_STEP {
+				return None;
+			}
+			#[cfg(test)]
+			super::probe::tally::PATH_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		},
+		_ => return None,
 	}
 	k.waker.wake_by_ref();
-	#[cfg(test)]
-	super::probe::tally::PART_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-	Some(Flow::Block(WaitKey::Read { fd }))
+	Some(Flow::Block(WaitKey::Turn))
 }
 
 /// Run a builtin, answering its probes; queue its output.
@@ -4772,6 +4800,7 @@ fn run_builtin(
 		return exec_builtin(k, vp, cx, line);
 	}
 	let mut parts = 0;
+	let mut searched = 0;
 	loop {
 		let mut sc = exec::take_scratch(vp);
 		// A substitution the builtin started is done: its output joins the
@@ -4785,11 +4814,12 @@ fn run_builtin(
 		// replaying every answer it has (the parts of a `read` so far).
 		if let Some(p) = sc.turn_given() {
 			let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
+			let candidates = sc.io.as_ref().map_or(0, |io| io.searched as usize);
 			vp.frames.last_mut().expect("frame").scratch = Some(sc);
 			if let Err(key) = r {
 				return Some(Flow::Block(key));
 			}
-			if let Some(flow) = part_answered(k, &p, &mut parts) {
+			if let Some(flow) = part_answered(k, &p, &mut parts, &mut searched, candidates) {
 				return Some(flow);
 			}
 			continue;
@@ -4820,11 +4850,12 @@ fn run_builtin(
 			},
 			Err(Need::Probe(p)) => {
 				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
+				let candidates = sc.io.as_ref().map_or(0, |io| io.searched as usize);
 				vp.frames.last_mut().expect("frame").scratch = Some(sc);
 				if let Err(key) = r {
 					return Some(Flow::Block(key));
 				}
-				if let Some(flow) = part_answered(k, &p, &mut parts) {
+				if let Some(flow) = part_answered(k, &p, &mut parts, &mut searched, candidates) {
 					return Some(flow);
 				}
 			},

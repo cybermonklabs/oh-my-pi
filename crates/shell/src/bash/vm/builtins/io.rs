@@ -1023,7 +1023,7 @@ pub fn select_next(
 					f.scratch = Some(sc);
 				}
 				k.waker.wake_by_ref();
-				return Err(Flow::Block(crate::bash::event::WaitKey::Read { fd: 0 }));
+				return Err(Flow::Block(crate::bash::event::WaitKey::Turn));
 			}
 			continue;
 		}
