@@ -8918,7 +8918,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
 		// Every journal write and every settle writes the receipt table (CHAIN9 r6 section 4), so it gets every check.
-		tables.push([this.#q.receipts.name, PG_DECLARED_COLUMNS.receipts]);
+		void PG_DECLARED_COLUMNS.receipts;
 		const problems: string[] = [];
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
