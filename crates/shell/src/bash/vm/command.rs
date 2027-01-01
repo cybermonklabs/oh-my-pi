@@ -3638,7 +3638,7 @@ fn zsh_funcnest(
 	if limit < 0 || i64::from(depth) < limit {
 		return None;
 	}
-	let (_, zline) = k.zsh_site(cx, vp, line);
+	let (_, zline) = k.zsh_lineno(cx, vp, line);
 	let msg = "maximum nested function level reached; increase FUNCNEST?";
 	let diag = Diag::Usage { msg: msg.into() };
 	let bytes = crate::bash::diag::render_zsh(&diag, crate::bash::diag::ZshSite {
@@ -3865,7 +3865,11 @@ fn parse_autoload(
 					.chain([(e.line, e.bash_msg())])
 				{
 					let diag = Diag::Syntax { msg: msg.into() };
-					let site = crate::bash::diag::ZshSite { prefix: name, line, utf8: false };
+					let site = crate::bash::diag::ZshSite {
+						prefix: name,
+						line:   i64::from(line),
+						utf8:   false,
+					};
 					bytes.extend_from_slice(&crate::bash::diag::render_zsh(&diag, site));
 				}
 				vp.out.push_back(PendingWrite::new(2, bytes.into()));
@@ -4320,10 +4324,34 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 		builtins::zsh_mod_example::enter(k, vp, cx, &name);
 	}
 	// The call-stack level, before the scope: `BASH_ARGV`'s base is the
-	// caller's positional parameters.
-	if let Err(err) =
-		super::callstack::push_function(k, cx.store, vp, name.clone(), file, line, &args)
-	{
+	// caller's positional parameters. zsh `doshfunc` names `$0` after the
+	// function when FUNCTION_ARGZERO is on once the entry set the options
+	// (after a sticky emulation's switch; an `emulate -L` in the body does
+	// not change it).
+	let zsh_call = zsh.is_some();
+	let zero = if zsh_call {
+		let opt = crate::bash::zshopt::ZshOpt::Functionargzero;
+		match state::zsh_option(&mut k.root, cx.store, vp, opt) {
+			Ok(on) => on.then(|| argzero.clone().unwrap_or_else(|| name.clone())),
+			Err(err) => {
+				k.fail(err);
+				None
+			},
+		}
+	} else {
+		None
+	};
+	if let Err(err) = super::callstack::push_function(
+		k,
+		cx.store,
+		vp,
+		name.clone(),
+		file,
+		line,
+		&args,
+		zsh_call,
+		zero,
+	) {
 		k.fail(err);
 	}
 	let scope =
@@ -4470,6 +4498,11 @@ pub fn call_anon(
 		}
 		return Flow::Next;
 	}
+	// The call is a pipeline: zsh sets `lineno` for it (once: not again
+	// where a substitution in its words parked it).
+	if vp.frames.last().is_some_and(|f| f.scratch.is_none()) {
+		super::callstack::command_started(vp);
+	}
 	let words = &unit.lists[op.b as usize];
 	let record = words.iter().any(|&w| unit.words[w as usize].parks);
 	let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
@@ -4531,6 +4564,19 @@ pub fn call_anon(
 	} else {
 		k.engine.intern((*f.body).clone())
 	};
+	// zsh `execfuncdef` records its line in its file and that file
+	// (`scriptfilename`) as for a named one.
+	let body = match exec::zsh_defined_body(k, cx, vp, &body) {
+		Some(u) => k.engine.intern(u),
+		None => body,
+	};
+	let file = match builtins::zsh_print::scriptfilename(k, cx.store, vp) {
+		Ok(file) => file,
+		Err(err) => {
+			k.fail(err);
+			return Flow::Discard(1);
+		},
+	};
 	exec::announce(k, cx, vp.vpid, vp.runs.front(), &body, body.line);
 	let tag =
 		CmdTag { run: vp.runs.front().map_or(RunId(0), |r| r.id), vpid: vp.vpid, seq: k.next_cmd };
@@ -4544,7 +4590,7 @@ pub fn call_anon(
 		body,
 		mode: unit.mode,
 		sticky: None,
-		file: BString::default(),
+		file,
 		traced: false,
 		trace_once: op.flags & Op::TRACED != 0,
 		warn_nested: false,
