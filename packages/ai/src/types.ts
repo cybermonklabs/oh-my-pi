@@ -735,10 +735,16 @@ export interface StreamOptions {
 	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
-	 * HTTP attempt budget for Chat Completions, Responses SSE and Anthropic Messages.
-	 * Set to one when the caller owns transient retries and model fallback.
+	 * HTTP attempt budget of one request, on every built-in HTTP provider; a stream that Cursor resumes from a
+	 * checkpoint is no new attempt. Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
+	/**
+	 * Longest an HTTP attempt may take to get a connection, in milliseconds. Unset, the system decides: about two
+	 * minutes where packets vanish. It ends no attempt that has a connection, however long the answer takes. A custom
+	 * {@link fetch} connects as it likes.
+	 */
+	connectTimeoutMs?: number;
 	apiKey?: string;
 	/** @internal Stored credential row serving this request, when known. */
 	credentialId?: number;

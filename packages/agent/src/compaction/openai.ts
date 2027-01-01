@@ -1141,6 +1141,8 @@ export async function requestOpenAiRemoteCompaction(
 		rewriteOutputs?: boolean;
 		/** See `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: () => void | Promise<void>;
+		/** See `SummaryOptions.onRemoteAnswer`. */
+		onAnswer?: (part: "headers" | "content") => void;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = withOpenAIVendorBaseUrl(model);
@@ -1286,7 +1288,9 @@ export async function requestOpenAiRemoteCompaction(
 		);
 	}
 
+	opts?.onAnswer?.("headers");
 	const data = (await response.json()) as { output?: unknown[]; usage?: unknown } | undefined;
+	opts?.onAnswer?.("content");
 	const rawOutput = data?.output ?? [];
 	const replacementHistory = rawOutput.filter(
 		(item): item is Record<string, unknown> =>
@@ -1344,6 +1348,8 @@ export async function requestRemoteCompaction(
 		onPayload?: SimpleStreamOptions["onPayload"];
 		/** See `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: () => void | Promise<void>;
+		/** See `SummaryOptions.onRemoteAnswer`. */
+		onAnswer?: (part: "headers" | "content") => void;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1403,6 +1409,7 @@ export async function requestRemoteCompaction(
 			},
 		);
 	}
+	opts?.onAnswer?.("headers");
 
 	if (isChatCompletions) {
 		type ChatCompletionsResponse = {
@@ -1413,6 +1420,7 @@ export async function requestRemoteCompaction(
 			}>;
 		};
 		const data = (await response.json()) as ChatCompletionsResponse | undefined;
+		opts?.onAnswer?.("content");
 		const choice = data?.choices?.[0]?.message?.content;
 		let summary: string | undefined;
 		if (typeof choice === "string") {
@@ -1430,6 +1438,7 @@ export async function requestRemoteCompaction(
 	}
 
 	const data = (await response.json()) as RemoteCompactionResponse | undefined;
+	opts?.onAnswer?.("content");
 	if (!data || typeof data.summary !== "string") {
 		throw new Error("Remote compaction response missing summary");
 	}
