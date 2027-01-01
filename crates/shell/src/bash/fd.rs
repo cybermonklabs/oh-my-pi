@@ -157,8 +157,16 @@ static ANY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// How long a [`REFUSED`] entry holds.
 #[derive(Clone)]
 enum Liveness {
-	/// For the life of the process: a host pipe, socket or FIFO.
-	Process,
+	/// A host pipe, socket or FIFO: while a descriptor of it is open
+	/// somewhere. The pin ([`crate::sys::pin_inode`], on Linux an `O_PATH`
+	/// open, which neither reads nor writes) keeps its inode allocated, so no
+	/// new file (a FIFO made again at the same path, a new pipe) takes its
+	/// number and reads as refused; at each cut the entries whose stream no
+	/// process holds open any more go, with their pins
+	/// ([`crate::sys::streams_in_use`]). Without a pin (no `O_PATH` open:
+	/// macOS, Windows, a Linux without `/proc`, or no descriptor left) the
+	/// entry holds for the life of the process and holds no descriptor.
+	Process(Option<Arc<std::fs::File>>),
 	/// While the engine object lives (its shared state, or the fd object
 	/// itself): its address is reused once it is freed.
 	Object(std::sync::Weak<dyn std::any::Any + Send + Sync>),
@@ -167,10 +175,36 @@ enum Liveness {
 impl Liveness {
 	fn alive(&self) -> bool {
 		match self {
-			Self::Process => true,
+			Self::Process(_) => true,
 			Self::Object(w) => w.strong_count() > 0,
 		}
 	}
+}
+
+/// Drop the entries of `refused` whose pinned stream no process holds
+/// open any more: nothing can read it again, and its pin only takes a
+/// descriptor. Only pinned entries are asked; when the processes cannot be
+/// listed, every entry stays.
+fn reclaim(refused: &mut Vec<(StreamKey, Liveness)>) {
+	let pins: Vec<&std::fs::File> = refused
+		.iter()
+		.filter_map(|(_, l)| match l {
+			Liveness::Process(Some(pin)) => Some(&**pin),
+			_ => None,
+		})
+		.collect();
+	if pins.is_empty() {
+		return;
+	}
+	let Some(open) = crate::sys::streams_in_use(&pins) else {
+		return;
+	};
+	refused.retain(|(key, l)| match (key, l) {
+		(StreamKey::Host { dev, ino, .. }, Liveness::Process(Some(_))) => {
+			open.contains(&(*dev, *ino))
+		},
+		_ => true,
+	});
 }
 
 /// A drain in progress on one stream: the rest of a line the shell refused
@@ -189,20 +223,59 @@ impl Liveness {
 /// whole), and any other stream is refused for good ([`FdRef::refused`]):
 /// each read of it in the shell gives end of input, and a process the shell
 /// starts gets end of input for it.
+///
+/// A terminal has no key ([`StreamKey`]): its cut discards the input it
+/// holds unread instead ([`crate::sys::flush_terminal_input`]), as its next
+/// reader may be the shell that started this one, which would run the rest
+/// of the line as commands. That flush also discards a line typed after the
+/// refused one, and the bytes its writer sends after the flush reach the
+/// next reader: the flush narrows the hole, it does not close it
+/// (`vm::probe::drain` drains a terminal's line before it flushes).
+///
+/// A hold whose drain went into an image ([`DrainHold::imaged`]) and is
+/// dropped before its shell steps again is handed over, not cut: the op
+/// restored from the image goes on with the drain, so the stream is neither
+/// refused nor flushed. An image that is never restored leaves the stream
+/// uncut, as a shell killed mid-drain does.
 pub(crate) struct DrainHold {
-	/// The stream's key.
-	key:      StreamKey,
+	/// The stream's key; `None` for a terminal.
+	key:      Option<StreamKey>,
 	liveness: Liveness,
 	/// A regular file's duplicate, which shares its position: moved to the
 	/// end at a cut.
 	regular:  Option<std::fs::File>,
+	/// The stream is a terminal.
+	tty:      bool,
+	/// A terminal's duplicate: flushed at a cut. `None` when the terminal
+	/// could not be duplicated: nothing can be flushed then.
+	terminal: Option<std::fs::File>,
 	finished: bool,
+	/// Cut already ([`DrainHold::cut`]): the drop has nothing left to do
+	/// but let the stream go.
+	released: bool,
+	/// The drain is in an image, and its shell has not stepped since.
+	imaged:   bool,
 }
 
 impl DrainHold {
-	/// Hold the stream `fd` reads; `None` for a stream with no key (a
-	/// terminal, a device, a closed fd).
+	/// Hold the stream `fd` reads; `None` for a stream with no key that is
+	/// no terminal (a device, a closed fd).
 	pub(crate) fn of_fd(fd: &FdRef) -> Option<Self> {
+		if fd.kind() == Some(FileKind::Tty) {
+			let terminal = fd
+				.os_handle()
+				.and_then(|h| crate::sys::duplicate_handle(h).ok());
+			return Some(Self {
+				key: None,
+				liveness: Liveness::Process(None),
+				regular: None,
+				tty: true,
+				terminal,
+				finished: false,
+				released: false,
+				imaged: false,
+			});
+		}
 		let key = fd.stream_key()?;
 		let regular = matches!(key, StreamKey::Host { regular: true, .. })
 			.then(|| {
@@ -211,11 +284,46 @@ impl DrainHold {
 			})
 			.flatten();
 		let liveness = match key {
-			StreamKey::Host { .. } => Liveness::Process,
+			StreamKey::Host { regular: true, .. } => Liveness::Process(None),
+			StreamKey::Host { .. } => {
+				Liveness::Process(fd.os_handle().and_then(crate::sys::pin_inode).map(Arc::new))
+			},
 			StreamKey::Engine(..) => Liveness::Object(fd.liveness()),
 		};
 		DRAINING.lock().push(key);
-		Some(Self { key, liveness, regular, finished: false })
+		Some(Self {
+			key: Some(key),
+			liveness,
+			regular,
+			tty: false,
+			terminal: None,
+			finished: false,
+			released: false,
+			imaged: false,
+		})
+	}
+
+	/// Discard what the terminal holds unread
+	/// ([`crate::sys::flush_terminal_input`]); `false` when the stream is no
+	/// terminal, or the terminal could not be duplicated or refused the
+	/// flush.
+	pub(crate) fn flush_terminal(&self) -> bool {
+		self
+			.terminal
+			.as_ref()
+			.is_some_and(crate::sys::flush_terminal_input)
+	}
+
+	/// The drain went into an image: a drop before the shell steps again
+	/// hands it over to the op restored from that image ([`DrainHold`]).
+	pub(crate) const fn imaged(&mut self) {
+		self.imaged = true;
+	}
+
+	/// The shell that imaged the drain runs on: it is this shell's again,
+	/// and a drop cuts.
+	pub(crate) const fn taken_back(&mut self) {
+		self.imaged = false;
 	}
 
 	/// Wake `waker` when a drain ends: a process waiting to start
@@ -234,35 +342,48 @@ impl DrainHold {
 	}
 
 	/// The refusal leaves the rest of the line where it is: the stream is cut
-	/// inside it.
-	pub(crate) fn cut(self) {
-		drop(self);
+	/// inside it, an imaged drain's too (the op that cuts it is this one).
+	/// `false` for a terminal whose flush failed (what it held unread is
+	/// still there).
+	pub(crate) fn cut(mut self) -> bool {
+		self.imaged = false;
+		self.release()
+	}
+
+	/// Cut the stream, once: see [`DrainHold`]. `false` for a terminal whose
+	/// flush failed.
+	fn release(&mut self) -> bool {
+		if std::mem::replace(&mut self.released, true) || self.finished || self.imaged {
+			return true;
+		}
+		let flushed = !self.tty || self.flush_terminal();
+		match (&mut self.regular, self.key) {
+			(Some(f), _) => {
+				use std::io::Seek as _;
+				let _ = f.seek(std::io::SeekFrom::End(0));
+			},
+			(None, Some(key)) if !matches!(key, StreamKey::Host { regular: true, .. }) => {
+				let mut refused = REFUSED.lock();
+				refused.retain(|(_, l)| l.alive());
+				reclaim(&mut refused);
+				refused.push((key, self.liveness.clone()));
+				ANY_REFUSED.store(true, Ordering::Release);
+			},
+			_ => {},
+		}
+		flushed
 	}
 }
 
 impl Drop for DrainHold {
 	fn drop(&mut self) {
-		if !self.finished {
-			match &mut self.regular {
-				Some(f) => {
-					use std::io::Seek as _;
-					let _ = f.seek(std::io::SeekFrom::End(0));
-				},
-				None if !matches!(self.key, StreamKey::Host { regular: true, .. }) => {
-					let mut refused = REFUSED.lock();
-					refused.retain(|(_, l)| l.alive());
-					refused.push((self.key, self.liveness.clone()));
-					ANY_REFUSED.store(true, Ordering::Release);
-				},
-				None => {},
-			}
-		}
+		self.release();
 		// The cut comes first: a process woken here starts on a stream
 		// already cut (refused, or a regular file at its end), or at the next
 		// line.
-		{
+		if let Some(key) = self.key {
 			let mut draining = DRAINING.lock();
-			if let Some(i) = draining.iter().position(|k| *k == self.key) {
+			if let Some(i) = draining.iter().position(|k| *k == key) {
 				draining.swap_remove(i);
 			}
 		}

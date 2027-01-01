@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 53;
+pub const FRAMES_VERSION: u32 = 54;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -461,11 +461,14 @@ fn saved_image(s: &[Saved], fds: &mut FdImager) -> Vec<SavedImage> {
 }
 
 /// Image of a scratch; transient handles are checkpointed or reported.
+/// `now` is the host's time, against which a drain's terminal deadline is
+/// imaged as the time left.
 fn scratch_image(
 	sc: &mut Scratch,
 	vpid: Vpid,
 	report: &mut ExternalizeReport,
 	fds: &mut FdImager,
+	now: u64,
 ) -> ScratchImage {
 	let exec = sc.exec.as_ref().map(|e| {
 		let mut state = ExecState::clone(e);
@@ -557,7 +560,12 @@ fn scratch_image(
 		input: io.map_or_default(|io| io.input.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
-		drain: io.and_then(|io| io.drain.as_ref().map(|d| d.drain)),
+		drain: io.and_then(|io| {
+			io.drain.as_ref().map(|d| super::proc::Drain {
+				left_ns: d.at.map(|at| at.0.saturating_sub(now)),
+				..d.drain
+			})
+		}),
 		children: sc.children.clone(),
 		procs: sc.pipeline.as_ref().map_or_default(|p| p.procs.clone()),
 		inline: sc.inline(),
@@ -628,6 +636,7 @@ impl Shell {
 		let mut procs = Vec::with_capacity(self.procs.len());
 		let mut runs = Vec::new();
 		let mut fds = FdImager::default();
+		let now = cx.host.now_ns();
 		for (p, diff) in self.procs.iter_mut().zip(&mut diffs) {
 			let mut frames = Vec::with_capacity(p.frames.len());
 			for f in &mut p.frames {
@@ -641,7 +650,7 @@ impl Shell {
 				let scratch = f
 					.scratch
 					.as_mut()
-					.map(|sc| scratch_image(sc, p.vpid, &mut report, &mut fds));
+					.map(|sc| scratch_image(sc, p.vpid, &mut report, &mut fds, now));
 				frames.push(FrameImage {
 					unit: f.unit.as_ref().map(|u| u.id),
 					pc: f.pc,
@@ -800,7 +809,28 @@ impl Shell {
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
 		cx.store.put_blob(BlobSlot::Frames, &bytes)?;
 		report.bytes = bytes.len();
+		self.hand_drains();
 		Ok(report)
+	}
+
+	/// The drains are in the stored image: a drop of this shell before it
+	/// steps again hands them over to the ops restored from it, it does not
+	/// cut them ([`Shell::step`] takes them back).
+	fn hand_drains(&mut self) {
+		for p in &mut self.procs {
+			for f in &mut p.frames {
+				if let Some(hold) = f
+					.scratch
+					.as_mut()
+					.and_then(|sc| sc.io.as_mut())
+					.and_then(|io| io.drain.as_mut())
+					.and_then(|d| d.hold.as_mut())
+				{
+					hold.imaged();
+					self.handed = true;
+				}
+			}
+		}
 	}
 
 	/// Re-attach to a store that holds root state (and possibly a `Frames`
@@ -892,6 +922,7 @@ impl Shell {
 			fresh: Vec::new(),
 			ops: 0,
 			chld_in: Vec::new(),
+			handed: false,
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;
@@ -1035,6 +1066,9 @@ impl Shell {
 		// it changed from it.
 		let base = cx.store.snapshot()?;
 		let mut procs = Vec::with_capacity(img.procs.len());
+		// A drain's terminal deadline is imaged as the time left: it runs
+		// on from here.
+		let now = cx.host.now_ns();
 		for p in img.procs {
 			let vpid = p.vpid;
 			let mut fds = FdTable::default();
@@ -1265,7 +1299,7 @@ impl Shell {
 								counts: None,
 								drain: img
 									.drain
-									.map(|drain| Box::new(super::proc::DrainState { drain, hold: None })),
+									.map(|drain| Box::new(super::proc::DrainState::restored(drain, now))),
 							}))
 						};
 						Some(Box::new(Scratch {
@@ -1347,7 +1381,9 @@ impl Shell {
 			// A restored drain takes its hold on the stream again here, before
 			// any vproc runs: a sibling the saved order runs first would start
 			// a process on the stream in the middle of the refused line
-			// (`FdRef::drain_running`). The shell's terminal has no key to hold.
+			// (`FdRef::drain_running`). The shell's terminal (`read -k`) is no
+			// fd of the table: its drain takes its hold at its first turn, and
+			// no process waits for a terminal's hold, which has no key.
 			for frame in &mut vp.frames {
 				let Some(io) = frame.scratch.as_mut().and_then(|s| s.io.as_mut()) else {
 					continue;

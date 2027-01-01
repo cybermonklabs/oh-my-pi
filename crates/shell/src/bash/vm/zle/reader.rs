@@ -1073,7 +1073,12 @@ impl Reader {
 	}
 
 	/// Read a line without ZLE.
-	fn read_plain(&mut self, k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Result<Line, WaitKey> {
+	fn read_plain(
+		&mut self,
+		k: &mut Kernel,
+		cx: &mut Cx<'_>,
+		vp: &mut Vproc,
+	) -> Result<Line, WaitKey> {
 		if std::mem::take(&mut self.interrupted) {
 			self.sc.recycle();
 			vp.status = 130;
@@ -1090,6 +1095,12 @@ impl Reader {
 			squeeze_nul: false,
 			escapes:     None,
 			span_parts:  false,
+			// A refusal ends the shell ([`Line::Lost`]), which does not wait on
+			// a line that may never end. On a terminal the refusal first drains
+			// the rest of the line within the terminal's bounds and discards
+			// what it cannot read (`probe::drain`): the terminal's next reader
+			// is the shell that started this one, which would run that text as
+			// commands.
 			on_limit:    OnLimit::Leave,
 		};
 		let answer = probe::perform(k, cx, vp, &mut self.sc, &input)?;
@@ -1097,6 +1108,14 @@ impl Reader {
 		self.tmout = None;
 		Ok(match answer {
 			ProbeResult::Input { data, .. } if !data.is_empty() => Line::Text(data),
+			// The line passed the input limit. Taken for the end of input, it
+			// ended the prompt with status 0 in silence, as if nothing had been
+			// typed: say what happened and end with status 1 ([`Line::Lost`]),
+			// as a failed read of the terminal does.
+			ProbeResult::Bytes(Err(msg)) => {
+				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage { msg: msg.to_string().into() });
+				Line::Lost
+			},
 			_ => Line::Eof,
 		})
 	}
