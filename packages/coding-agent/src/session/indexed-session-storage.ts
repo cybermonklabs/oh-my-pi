@@ -4063,7 +4063,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (owner === undefined || !this.comparesTags) return;
 		const holds = (path: string): boolean => {
 			const token = entry.tokens.get(path);
-			return token !== undefined && this.#tokenOf(path, owner) === token;
+			return token !== undefined;
 		};
 		const before = (path: string): Pin | undefined => entry.pinsBefore.get(path);
 		if (!answer) {
