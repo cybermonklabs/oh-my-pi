@@ -1,8 +1,8 @@
 /**
  * `SqlSessionStorage` session claims at the storage level: who may claim a
  * session, the database fence on every content write, the heartbeat that
- * keeps a claim and the self-fence that pauses writes when it cannot be
- * confirmed. PostgreSQL and MySQL claim with a lease row in the lease table;
+ * keeps a claim and the confirmation a write needs when its claim's row
+ * lapsed. PostgreSQL and MySQL claim with a lease row in the lease table;
  * a SQLite file database with an OS lock the kernel drops when its process
  * dies. Each runs against SQLite always and against PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -962,7 +962,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 									`^${opening}; ${readOnlyCheck}; ` +
 										"SET LOCAL lock_timeout = 500; " +
 										`UPDATE ${table} SET heartbeat_at = .* WHERE holder = ${holder} AND session_id IN \\(` +
-										`${held} FOR NO KEY UPDATE SKIP LOCKED\\) RETURNING session_id; ${held}; COMMIT$`,
+										`${held} FOR NO KEY UPDATE SKIP LOCKED\\) AND CASE WHEN .* END RETURNING session_id; ${held}; COMMIT$`,
 								),
 							),
 						},
@@ -1762,7 +1762,7 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	// MySQL: whether the server has NOWAIT locking reads.
 	/^SELECT VERSION\(\) AS version$/,
 	// MySQL and MariaDB: the lock form the version picked, once, matching no row (a read a row grant allows).
-	/^SELECT holder FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
+	/^SELECT holder, CASE WHEN .* END AS lapsed FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
 	/^SET STATEMENT innodb_lock_wait_timeout = 1 FOR SELECT holder FROM \S+ WHERE false$/,
 ];
 
