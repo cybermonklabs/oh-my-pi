@@ -17,7 +17,7 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 // A model the built-in Anthropic manager lists but the bundled catalog lacks, as a
 // model released after the build is. Each test starts on an empty model cache: the
 // first start of a new build, whose cache policy finds no row of an earlier build.
-const DISCOVERED_ID = "claude-restore-9191";
+const DISCOVERED_ID = "claude-discovered-only";
 const DISCOVERED = `anthropic/${DISCOVERED_ID}`;
 const DEFAULT = "anthropic/claude-sonnet-4-5";
 const MESSAGES = "https://api.anthropic.com/v1/messages";
@@ -25,7 +25,7 @@ const MODEL_LIST = "https://api.anthropic.com/v1/models";
 const OPENAI = "https://api.openai.com/";
 const GATEWAY = "https://gateway.example.test";
 const GATEWAY_LIST = `${GATEWAY}/v1/pi/models`;
-const GATEWAY_ID = "gpt-restore-9191";
+const GATEWAY_ID = "gpt-discovered-only";
 
 /** One text answer as a Messages API event stream. */
 function answer(id: string): Response {
@@ -114,7 +114,7 @@ describe("session model restore from a built-in provider's discovery", () => {
 					await options.firstList;
 				}
 				return Response.json({
-					data: [{ type: "model", id: DISCOVERED_ID, display_name: "Claude Restore 9191" }],
+					data: [{ type: "model", id: DISCOVERED_ID, display_name: "Claude Discovered Only" }],
 					has_more: false,
 				});
 			}
@@ -170,7 +170,7 @@ describe("session model restore from a built-in provider's discovery", () => {
 		const file = path.join(setup.tempDir.path(), `saved-${changes.length}.jsonl`);
 		const timestamp = "2026-12-30T00:00:00.000Z";
 		const entries: object[] = [
-			{ type: "session", version: 3, id: "saved-9191", timestamp, cwd: setup.tempDir.path() },
+			{ type: "session", version: 3, id: "saved-session", timestamp, cwd: setup.tempDir.path() },
 		];
 		let parentId: string | null = null;
 		const append = (entry: Record<string, unknown>) => {
@@ -321,7 +321,7 @@ describe("session model restore from a built-in provider's discovery", () => {
 								{
 									provider: "azure",
 									id: GATEWAY_ID,
-									name: "GPT Restore 9191",
+									name: "GPT Discovered Only",
 									api: "azure-openai-responses",
 									input: ["text"],
 									reasoning: false,
