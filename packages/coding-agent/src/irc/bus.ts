@@ -65,16 +65,19 @@ interface SendMark {
 
 /**
  * Which agent a send reached: the agent of this process at `address` (the address the delivery bound the message to),
- * or another instance's agent over the mesh (`viaMesh`).
+ * or another instance's agent over the mesh (`viaMesh`), at `address` in that instance (`instance`, its token) when
+ * the send was bound to one. A send over the mesh bound to no address there reached whichever agent of the id that
+ * instance holds.
  */
 export interface SendRecipient {
 	address?: number;
+	instance?: string;
 	viaMesh?: boolean;
 }
 
 /** The key of a send to `to` that reached `recipient`; undefined when the send reached no known agent. */
 function recipientKey(to: string, recipient: SendRecipient): string | undefined {
-	if (recipient.viaMesh) return `${to}\0mesh`;
+	if (recipient.viaMesh) return `${to}\0mesh${recipient.instance ?? ""}\0${recipient.address ?? ""}`;
 	return recipient.address === undefined ? undefined : `${to}\0${recipient.address}`;
 }
 
@@ -351,8 +354,14 @@ export class IrcBus implements IrcBusApi {
 	 */
 	sentSince(from: string, to: string, sinceTs: number, recipient?: SendRecipient): boolean {
 		if (recipient) {
-			const key = recipientKey(to, recipient);
-			return key !== undefined && (this.#sentTo.get(from)?.get(key)?.ts ?? -1) >= sinceTs;
+			const sent = this.#sentTo.get(from);
+			// A send over the mesh bound to no address there reached whichever agent of the id that instance holds, so it
+			// counts for every agent of the id there; one bound to an address counts for that agent alone.
+			const keys = [
+				recipientKey(to, recipient),
+				recipient.viaMesh ? recipientKey(to, { viaMesh: true }) : undefined,
+			];
+			return keys.some(key => key !== undefined && (sent?.get(key)?.ts ?? -1) >= sinceTs);
 		}
 		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
 	}
@@ -400,7 +409,8 @@ export class IrcBus implements IrcBusApi {
 		options: { localOnly?: boolean; remoteOnly?: boolean; route?: SendRecipient },
 	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(sent.to);
-		if (sent.toAddress !== undefined && (!ref || !isAddressedTo(sent, ref.address))) {
+		// A message for another instance's agent alone is bound, if at all, to that agent's address in its instance.
+		if (!options.remoteOnly && sent.toAddress !== undefined && (!ref || !isAddressedTo(sent, ref.address))) {
 			return { to: sent.to, outcome: "failed", error: notAddressedError(sent.to) };
 		}
 		// For another instance's agent alone: an agent of this process that holds its address as an id is not that
@@ -410,8 +420,22 @@ export class IrcBus implements IrcBusApi {
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
-			if (options.route) options.route.viaMesh = true;
-			return mesh.send(peer, sent.from, sent.body, sent.progress);
+			if (options.route) {
+				options.route.viaMesh = true;
+				// An answer bound to an agent there reached that agent, not another agent of the id that asked too.
+				if (options.remoteOnly && sent.toAddress !== undefined) options.route.address = sent.toAddress;
+				if (options.remoteOnly && sent.toInstance !== undefined) options.route.instance = sent.toInstance;
+			}
+			// The far instance answers the sender's address alone and names this message's id; an answer to its agent
+			// keeps the address that agent had, the token of the instance it is in, and its answer marks.
+			return mesh.send(peer, sent.from, sent.body, sent.progress, {
+				messageId: sent.id,
+				fromAddress: sent.fromAddress,
+				toAddress: options.remoteOnly ? sent.toAddress : undefined,
+				toInstance: options.remoteOnly ? sent.toInstance : undefined,
+				replyTo: sent.replyTo,
+				wakeRelay: sent.wakeRelay,
+			});
 		}
 		if (options.remoteOnly) {
 			return { to: sent.to, outcome: "failed", error: `No other instance's agent "${sent.to}" can be reached.` };

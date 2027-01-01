@@ -506,14 +506,15 @@ export class IrcBridge {
 		// `<task-result>` around a subagent's output), so it must not close the
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
 		// steer. `details.message` keeps the raw body for the transcript card and inbox.
+		// Another instance's agent also names its own sender id and reply id.
 		const envelopeBody = escapeHarnessTags(msg.body);
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: prompt.render(ircIncomingTemplate, {
-				from: msg.from,
+				from: escapeHarnessTags(msg.from),
 				message: envelopeBody,
-				replyTo: msg.replyTo ?? "",
+				replyTo: escapeHarnessTags(msg.replyTo ?? ""),
 				progress: msg.progress === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
@@ -528,8 +529,12 @@ export class IrcBridge {
 				...(msg.fromAddress !== undefined ? { fromAddress: msg.fromAddress } : {}),
 				// The address of this agent the message was bound to: a new conversation of the agent does not take it.
 				...(msg.toAddress !== undefined ? { toAddress: msg.toAddress } : {}),
-				// Another instance's agent: an automatic answer goes back over the mesh alone.
+				// Another instance's agent: an automatic answer goes back over the mesh alone, to the sender's address and
+				// instance there, naming its id of the message.
 				...(msg.viaMesh ? { viaMesh: true } : {}),
+				...(msg.viaMesh && msg.peerFromAddress !== undefined ? { peerFromAddress: msg.peerFromAddress } : {}),
+				...(msg.viaMesh && msg.peerFromInstance !== undefined ? { peerFromInstance: msg.peerFromInstance } : {}),
+				...(msg.viaMesh && msg.peerMessageId !== undefined ? { peerMessageId: msg.peerMessageId } : {}),
 				...(msg.fromLabel ? { fromLabel: msg.fromLabel } : {}),
 				message: msg.body,
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),

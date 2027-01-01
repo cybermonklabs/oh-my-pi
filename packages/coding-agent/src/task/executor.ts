@@ -4085,12 +4085,16 @@ export interface IrcWakeTurnMonitorOptions {
 /**
  * Sender, where its answer goes and message id of one `irc:incoming` record that woke a turn. An agent of this process
  * is answered at one address: its address when it sent (`IrcMessage.fromAddress`), else the holder's of its id as the
- * turn ends, else none (no agent held the id then). Another instance's agent (`viaMesh`) is answered over the mesh.
+ * turn ends, else none (no agent held the id then). Another instance's agent (`viaMesh`) is answered over the mesh, at
+ * its address and instance token there when its message carried them (`peerFromAddress`, `peerFromInstance`), and
+ * `messageId` is then the message's id in that instance.
  */
 interface WakeSource {
 	from: string;
 	fromAddress?: number;
 	viaMesh?: boolean;
+	peerFromAddress?: number;
+	peerFromInstance?: string;
 	messageId?: string;
 }
 
@@ -4125,21 +4129,28 @@ function wakeSources(
 				Reflect.get(details, "progress") === true)
 		)
 			continue;
-		const messageId = details ? Reflect.get(details, "id") : undefined;
 		const viaMesh = details ? Reflect.get(details, "viaMesh") === true : false;
+		// The id the asker knows its message by: its instance's, for another instance's agent.
+		const messageId = details ? Reflect.get(details, viaMesh ? "peerMessageId" : "id") : undefined;
+		const peerAddress = viaMesh && details ? Reflect.get(details, "peerFromAddress") : undefined;
+		const peerFromAddress = typeof peerAddress === "number" ? peerAddress : undefined;
+		const peerInstance = viaMesh && details ? Reflect.get(details, "peerFromInstance") : undefined;
+		const peerFromInstance = typeof peerInstance === "string" ? peerInstance : undefined;
 		// The agent's own message; another instance's agent with its id is another agent.
 		if (!viaMesh && from === selfId) continue;
 		const address = details ? Reflect.get(details, "fromAddress") : undefined;
 		// The asker: the address its message carries, else the agent that holds the id as the turn ends. The answer is
 		// bound to it, so an agent that takes the id while an earlier answer is delivered does not get this one.
 		const fromAddress = viaMesh ? undefined : typeof address === "number" ? address : holderAddress(from);
-		const asker = `${from}\0${viaMesh ? "mesh" : (fromAddress ?? "")}`;
+		const asker = `${from}\0${viaMesh ? `mesh${peerFromInstance ?? ""}\0${peerFromAddress ?? ""}` : (fromAddress ?? "")}`;
 		if (askers.has(asker)) continue;
 		askers.add(asker);
 		sources.push({
 			from,
 			messageId: typeof messageId === "string" ? messageId : undefined,
 			...(viaMesh ? { viaMesh } : {}),
+			...(peerFromAddress !== undefined ? { peerFromAddress } : {}),
+			...(peerFromInstance !== undefined ? { peerFromInstance } : {}),
 			...(fromAddress !== undefined ? { fromAddress } : {}),
 		});
 	}
@@ -4199,7 +4210,9 @@ async function relayWakeTurnOutput(args: {
 			args.id,
 			source.from,
 			args.turnStartTime,
-			source.viaMesh ? { viaMesh: true } : { address: source.fromAddress },
+			source.viaMesh
+				? { viaMesh: true, address: source.peerFromAddress, instance: source.peerFromInstance }
+				: { address: source.fromAddress },
 		);
 		// A completed turn's answer would duplicate what the agent already sent
 		// this waker, so dedup stays. A failed/cancelled turn is a distinct
@@ -4211,9 +4224,13 @@ async function relayWakeTurnOutput(args: {
 		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
 		if (!body) continue;
 		// The agent that asked, not another that took its id since: an agent of this process at its address, another
-		// instance's agent over the mesh alone.
+		// instance's agent over the mesh alone, at its address and instance there when its message carried them.
 		const binding = source.viaMesh
-			? { remoteOnly: true }
+			? {
+					remoteOnly: true,
+					...(source.peerFromAddress !== undefined ? { toAddress: source.peerFromAddress } : {}),
+					...(source.peerFromInstance !== undefined ? { toInstance: source.peerFromInstance } : {}),
+				}
 			: source.fromAddress !== undefined
 				? { toAddress: source.fromAddress }
 				: undefined;

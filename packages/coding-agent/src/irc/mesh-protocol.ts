@@ -17,7 +17,7 @@ import type { IrcDeliveryReceipt } from "./irc-types";
 /** Daemon module kind and `caps` key. */
 export const AGENT_MESH_KIND = "agents";
 /** Bumped on incompatible changes to the messages below. */
-export const AGENT_MESH_VERSION = 3;
+export const AGENT_MESH_VERSION = 4;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
 
@@ -54,18 +54,58 @@ export interface MeshPeer extends MeshState {
 	pid: number;
 }
 
+/**
+ * What a message carries over the mesh besides its text. Addresses are those of the agents in their own instance
+ * (`AgentRef.address`): the sender's, so an answer reaches that agent alone, and the recipient's, when the message
+ * answers an agent of that instance. A pid and an address can repeat in a later process (a restart, a pid reused in a
+ * container), so each instance also has a random token: `fromInstance` is the sender's, and `toInstance` the one of
+ * the instance whose agent an answer is for, which takes the answer only when the token is its own. `messageId` is
+ * the message's id in the sender's instance, which an answer names in `replyTo`; `wakeRelay` marks an automatic
+ * answer, which its recipient does not answer.
+ */
+export interface MeshMessage {
+	from: string;
+	to: string;
+	body: string;
+	progress?: boolean;
+	messageId?: string;
+	fromInstance?: string;
+	fromAddress?: number;
+	toInstance?: string;
+	toAddress?: number;
+	replyTo?: string;
+	wakeRelay?: boolean;
+}
+
 /** Instance → room. */
 export type MeshUp =
 	| { t: "state"; state: MeshState }
-	| { t: "send"; id: string; toPid: number; to: string; from: string; body: string; progress?: boolean }
+	| ({ t: "send"; id: string; toPid: number } & MeshMessage)
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Room → instance. */
 export type MeshDown =
 	| { t: "roster"; peers: MeshPeer[] }
 	| { t: "peer"; peer: MeshPeer }
-	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
+	| ({ t: "deliver"; id: string; fromPid: number } & MeshMessage)
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
+
+/** The fields of `message` that the mesh carries, each only when it has its type (a line off a tunnel is unchecked). */
+export function meshMessage(message: MeshMessage): MeshMessage {
+	return {
+		from: message.from,
+		to: message.to,
+		body: message.body,
+		...(message.progress === true ? { progress: true } : {}),
+		...(typeof message.messageId === "string" ? { messageId: message.messageId } : {}),
+		...(typeof message.fromInstance === "string" ? { fromInstance: message.fromInstance } : {}),
+		...(typeof message.fromAddress === "number" ? { fromAddress: message.fromAddress } : {}),
+		...(typeof message.toInstance === "string" ? { toInstance: message.toInstance } : {}),
+		...(typeof message.toAddress === "number" ? { toAddress: message.toAddress } : {}),
+		...(typeof message.replyTo === "string" ? { replyTo: message.replyTo } : {}),
+		...(message.wakeRelay === true ? { wakeRelay: true } : {}),
+	};
+}
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */
 export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8Array) => void {
@@ -86,7 +126,7 @@ export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8
 	};
 }
 
-/** A remote mesh address: `<pid>` (its main agent) or `<pid>/<id>`. */
+/** A remote mesh address: `<pid>` (its main agent) or `<pid>/<id>`; the id may itself be qualified (`owner/name`). */
 export interface PeerAddress {
 	pid: number;
 	/** Agent id inside that instance; undefined means its main agent. */
@@ -95,7 +135,7 @@ export interface PeerAddress {
 
 /** Parse `<pid>` / `<pid>/<id>`; undefined for a local id. */
 export function parsePeerAddress(address: string): PeerAddress | undefined {
-	const match = /^(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
+	const match = /^(\d+)(?:\/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*))?$/.exec(address);
 	if (!match) return undefined;
 	return { pid: Number(match[1]), ...(match[2] ? { id: match[2] } : {}) };
 }

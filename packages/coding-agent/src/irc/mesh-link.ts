@@ -22,15 +22,44 @@ import {
 	formatPeerAddress,
 	lineReader,
 	type MeshDown,
+	type MeshMessage,
 	type MeshPeer,
 	type MeshSubagent,
 	type MeshUp,
+	meshMessage,
 	type PeerAddress,
 } from "./mesh-protocol";
 
-/** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
+/** What {@link AgentMesh.send} carries besides the sender, the recipient, the text and the progress mark. */
+export type MeshMessageFields = Omit<MeshMessage, "from" | "to" | "body" | "progress" | "fromInstance">;
+
+/**
+ * Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. A progress note
+ * asks nothing, and an automatic answer (`wakeRelay`) to a question an agent here sent that peer draws no answer, so
+ * they spend none of it: an agent here that asked gets its answer however many messages the peer sent. Any other
+ * message spends it, a `wakeRelay` that answers no such question included.
+ */
 const WAKE_BUDGET = 20;
 const WAKE_WINDOW_MS = 10 * 60_000;
+
+/**
+ * This process's token on the mesh, random (not the pid or the time): a later process can have this pid and give its
+ * agents the addresses this one gave, so an answer for an agent here names this token too (`toInstance`).
+ */
+const INSTANCE_TOKEN = crypto.randomUUID();
+
+/** A question an agent of this process sent over the mesh: its automatic answer spends no wake budget. */
+interface MeshQuestion {
+	/** The instance asked, and its agent. */
+	pid: number;
+	to: string;
+	/** The agent that asked, and its address when it did. */
+	from: string;
+	fromAddress: number | undefined;
+}
+
+/** Questions kept for their answers; past it the oldest go first, and an answer to one spends the budget. */
+const QUESTIONS_KEPT = 1_000;
 
 /**
  * Per-peer wake budget. Bounds how long two instances can keep waking each
@@ -92,6 +121,8 @@ export class AgentMesh {
 	#peers = new Map<number, MeshPeer>();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
+	/** Questions agents of this process sent over the mesh, by message id; see {@link #answersQuestion}. */
+	readonly #questions = new Map<string, MeshQuestion>();
 	#publishQueued = false;
 
 	constructor(projectDir: string, session: AgentSession) {
@@ -134,8 +165,18 @@ export class AgentMesh {
 		return address.id ? `${title}/${address.id}` : title;
 	}
 
-	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
-	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
+	/**
+	 * Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. `fields` carry
+	 * the addresses and answer marks the recipient's instance needs (see {@link MeshMessage}); the message also names
+	 * this instance's token, which an answer to it names back.
+	 */
+	send(
+		to: PeerAddress,
+		from: string,
+		body: string,
+		progress?: boolean,
+		fields: MeshMessageFields = {},
+	): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
 		if (!tunnel)
@@ -148,6 +189,20 @@ export class AgentMesh {
 			});
 		}
 		this.#wakes.sent(to.pid);
+		// A question: its automatic answer is let through however many messages that peer sent here.
+		if (!progress && !fields.wakeRelay && fields.messageId !== undefined) {
+			this.#questions.delete(fields.messageId);
+			this.#questions.set(fields.messageId, {
+				pid: to.pid,
+				to: to.id ?? MAIN_AGENT_ID,
+				from,
+				fromAddress: fields.fromAddress,
+			});
+			for (const old of this.#questions.keys()) {
+				if (this.#questions.size <= QUESTIONS_KEPT) break;
+				this.#questions.delete(old);
+			}
+		}
 		const id = crypto.randomUUID();
 		const { promise, resolve } = Promise.withResolvers<IrcDeliveryReceipt>();
 		const timer = setTimeout(() => {
@@ -163,10 +218,7 @@ export class AgentMesh {
 			t: "send",
 			id,
 			toPid: to.pid,
-			to: to.id ?? MAIN_AGENT_ID,
-			from,
-			body,
-			...(progress ? { progress } : {}),
+			...meshMessage({ ...fields, from, to: to.id ?? MAIN_AGENT_ID, body, progress, fromInstance: INSTANCE_TOKEN }),
 		});
 		return promise;
 	}
@@ -333,7 +385,13 @@ export class AgentMesh {
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
 		let receipt: IrcDeliveryReceipt;
-		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
+		if (!isForThisInstance(message)) {
+			receipt = {
+				to: message.to,
+				outcome: "failed",
+				error: `Refused: this answer is for an agent of another instance that had pid ${process.pid}; it was not delivered.`,
+			};
+		} else if (!message.progress && !this.#answersQuestion(message) && !this.#wakes.spend(message.fromPid)) {
 			receipt = {
 				to: message.to,
 				outcome: "failed",
@@ -352,16 +410,49 @@ export class AgentMesh {
 		}
 		this.#emit({ t: "receipt", id: message.id, receipt });
 	}
+
+	/**
+	 * Whether `message` is the automatic answer (`wakeRelay`) to a question an agent of this process sent: it names the
+	 * question (`replyTo`), comes from the instance and the agent asked, and goes to the agent that asked, bound to the
+	 * address it had. A question draws one such answer; a later one spends the budget.
+	 */
+	#answersQuestion(message: Extract<MeshDown, { t: "deliver" }>): boolean {
+		if (!message.wakeRelay || message.replyTo === undefined) return false;
+		const question = this.#questions.get(message.replyTo);
+		if (
+			!question ||
+			question.pid !== message.fromPid ||
+			question.to !== message.from ||
+			question.from !== message.to ||
+			question.fromAddress !== message.toAddress
+		)
+			return false;
+		this.#questions.delete(message.replyTo);
+		return true;
+	}
+}
+
+/**
+ * Whether `message` may reach an agent of this process: a message bound to no agent here, or an answer bound to an
+ * agent of this instance by its token. An answer bound to an address without this instance's token is for an agent
+ * of another process that had this pid, whatever agent here has that address now.
+ */
+function isForThisInstance(message: Pick<MeshMessage, "toAddress" | "toInstance">): boolean {
+	if (message.toInstance === undefined && message.toAddress === undefined) return true;
+	return message.toInstance === INSTANCE_TOKEN;
 }
 
 /**
  * The bus message for what another instance's agent `sender` sent over the mesh: for an agent of this process, and
- * marked as from that instance (`viaMesh`), so an automatic answer goes back over the mesh alone.
+ * marked as from that instance (`viaMesh`), so an automatic answer goes back over the mesh alone, to the agent at the
+ * sender's address in its instance (`peerFromAddress`) and that instance's token (`peerFromInstance`), naming the
+ * sender's id of the message (`peerMessageId`). An answer to an agent of this process is bound to its address
+ * (`toAddress`) and keeps its answer marks.
  */
 export function peerMessage(
 	sender: PeerAddress,
 	fromLabel: string | undefined,
-	message: { to: string; body: string; progress?: boolean },
+	message: Omit<MeshMessage, "from">,
 ): IrcSend {
 	return {
 		from: formatPeerAddress(sender),
@@ -371,5 +462,11 @@ export function peerMessage(
 		localOnly: true,
 		viaMesh: true,
 		...(message.progress ? { progress: true } : {}),
+		...(message.fromAddress !== undefined ? { peerFromAddress: message.fromAddress } : {}),
+		...(message.fromInstance !== undefined ? { peerFromInstance: message.fromInstance } : {}),
+		...(message.messageId !== undefined ? { peerMessageId: message.messageId } : {}),
+		...(message.toAddress !== undefined ? { toAddress: message.toAddress } : {}),
+		...(message.replyTo !== undefined ? { replyTo: message.replyTo } : {}),
+		...(message.wakeRelay ? { wakeRelay: true } : {}),
 	};
 }
