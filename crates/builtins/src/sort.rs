@@ -4688,7 +4688,6 @@ fn reserve_slots(
 	beside: usize,
 	limit: usize,
 ) -> Result<(), held::TooLong> {
-	held::check_limit(beside.saturating_add(slots.saturating_mul(size_of::<OsString>())), limit)?;
 	names.reserve_exact(slots.saturating_sub(names.len()));
 	held::keep_within(
 		beside + names.capacity() * size_of::<OsString>() <= limit,
