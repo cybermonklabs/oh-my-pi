@@ -867,6 +867,9 @@ fn typeset_single(
 			}
 			flags &= !off;
 		}
+		if off & PM_HIDE != 0 {
+			flags &= !PmFlags::ORDINARY.bits();
+		}
 		let Ok(width) = setwidth(ctx, ts.ops, on, pm.width, false) else {
 			return Ok(Single::Fail);
 		};
