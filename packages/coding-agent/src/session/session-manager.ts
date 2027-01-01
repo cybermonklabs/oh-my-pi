@@ -5004,7 +5004,7 @@ export class SessionManager {
 		// manager holds now loses nothing of it: the header and every entry it held read as it holds them, every entry
 		// the row held at its pin is still there, the others are taken in, and the title it holds is the row's.
 		const keeps =
-			proved || (readTitle !== undefined && scan.keeps(readTitle.title) && this.#holdsTitle(readTitle.title));
+			proved || (readTitle !== undefined && scan.keeps(readTitle.title));
 		this.#repinReadBack(contested, scan.bytes(), revision, readTitle, scan.stored(), keeps);
 		return contested;
 	}
