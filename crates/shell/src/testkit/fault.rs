@@ -256,6 +256,13 @@ impl Rig {
 	/// Externalize, drop the shell, restore from the store image with a new
 	/// engine.
 	pub fn snapshot(&mut self) {
+		self.snapshot_with(|_| {});
+	}
+
+	/// [`Self::snapshot`], calling `between` with the host once the shell is
+	/// imaged and before it is dropped: what a host does while the image
+	/// moves (a terminal's user typing on).
+	pub fn snapshot_with(&mut self, between: impl FnOnce(&mut FakeHost)) {
 		let mut shell = self.shell.take().expect("rig holds a shell between steps");
 		shell.control().request_suspend();
 		{
@@ -264,6 +271,7 @@ impl Rig {
 			assert!(matches!(step, Step::SuspendReady), "suspend drains to a safepoint, got {step:?}");
 			shell.externalize(&mut cx).expect("externalize");
 		}
+		between(&mut self.host);
 		drop(shell);
 		let image = self.store.to_bytes();
 		self.store = MemStore::from_bytes(&image).expect("store image decodes");

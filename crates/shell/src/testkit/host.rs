@@ -656,6 +656,14 @@ impl FakeHost {
 		self
 	}
 
+	/// Move the clock `ns` on without firing a timer: a timer whose
+	/// deadline it passed fires only when it is polled or
+	/// [`FakeHost::fire_next_timer`] fires it, as a host's timer thread can
+	/// come late.
+	pub fn advance_clock(&self, ns: u64) {
+		self.clock.fetch_add(ns, Ordering::AcqRel);
+	}
+
 	/// Make a stdin read answer `Pending` once (waking at once) at each
 	/// multiple of `every` bytes, as a pipe whose writer is slower.
 	pub fn with_stdin_pauses(self, every: usize) -> Self {

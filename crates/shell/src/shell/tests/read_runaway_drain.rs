@@ -1021,3 +1021,530 @@ fn a_program_that_closes_the_drained_fd_goes_on() {
 		wrote.output
 	);
 }
+
+/// The input limit of the terminal rows below: [`TERMINAL_LINE`] bytes pass
+/// it in the shell's first read of the terminal.
+const TERMINAL_LIMIT: usize = 64;
+
+/// The bytes of `x` a terminal row types first, with no newline: a line past
+/// [`TERMINAL_LIMIT`].
+const TERMINAL_LINE: usize = 100;
+
+/// How long a terminal's drain reads the rest of a refused line before it
+/// flushes the terminal (`probe::TERMINAL_DRAIN_NS`).
+const TERMINAL_DRAIN: u64 = 5_000_000_000;
+
+/// How long it goes on discarding after that flush
+/// (`probe::TERMINAL_AFTER_FLUSH_NS`).
+const TERMINAL_AFTER_FLUSH: u64 = 10_000_000_000;
+
+/// How long [`on_terminal`] waits for the bytes on a terminal to wake the
+/// shell that waits for them.
+const WAKE_WITHIN: Duration = Duration::from_secs(10);
+
+/// Makes a terminal's file for the shell, each time the host is asked.
+type MakeTerminal =
+	std::sync::Arc<dyn Fn() -> Option<Box<dyn crate::bash::fs::File>> + Send + Sync>;
+
+/// Types its bytes on a terminal, as a user does.
+type TypeOn = Box<dyn Fn(&[u8])>;
+
+/// A terminal the rows below type on: how the shell gets it as its standard
+/// input, what it holds unread, and how a user types on it.
+struct Terminal {
+	make:   MakeTerminal,
+	unread: Box<dyn Fn() -> usize>,
+	typed:  TypeOn,
+}
+
+impl Terminal {
+	/// A pty whose terminal side, in raw mode (each byte readable as it
+	/// comes), is the shell's standard input; a user types on its master.
+	fn pty() -> Self {
+		let (master, term, _) = crate::sys::tty::open_pty(None).expect("open a pty");
+		let term = std::fs::File::from(term);
+		// SAFETY: `termios` is plain data that tcgetattr fills for the open
+		// descriptor; cfmakeraw and tcsetattr read and write only it.
+		unsafe {
+			let mut t: libc::termios = std::mem::zeroed();
+			assert_eq!(libc::tcgetattr(term.as_raw_fd(), &raw mut t), 0, "tcgetattr");
+			libc::cfmakeraw(&raw mut t);
+			assert_eq!(libc::tcsetattr(term.as_raw_fd(), libc::TCSANOW, &raw const t), 0, "tcsetattr");
+		}
+		let probe = term.try_clone().expect("a duplicate of the terminal");
+		let master = std::fs::File::from(master);
+		Self {
+			make:   std::sync::Arc::new(move || {
+				let file = term.try_clone().ok()?;
+				Some(Box::new(crate::sys::StdFile::new(file)) as Box<dyn crate::bash::fs::File>)
+			}),
+			unread: Box::new(move || {
+				let mut n: libc::c_int = 0;
+				// SAFETY: FIONREAD writes one int for the open descriptor.
+				let rc = unsafe { libc::ioctl(probe.as_raw_fd(), libc::FIONREAD, &raw mut n) };
+				assert_eq!(rc, 0, "FIONREAD on the terminal");
+				usize::try_from(n).unwrap_or(0)
+			}),
+			typed:  Box::new(move |bytes| {
+				(&master).write_all(bytes).expect("type on the terminal");
+			}),
+		}
+	}
+
+	/// A terminal the host cannot duplicate ([`Undup`]): nothing can flush
+	/// it.
+	fn undup() -> Self {
+		let typed: std::sync::Arc<std::sync::Mutex<Typed>> = std::sync::Arc::default();
+		let (make, unread) = (std::sync::Arc::clone(&typed), std::sync::Arc::clone(&typed));
+		Self {
+			make:   std::sync::Arc::new(move || {
+				Some(Box::new(Undup(std::sync::Arc::clone(&make))) as Box<dyn crate::bash::fs::File>)
+			}),
+			unread: Box::new(move || unread.lock().expect("the typed bytes").bytes.len()),
+			typed:  Box::new(move |bytes| {
+				let mut typed = typed.lock().expect("the typed bytes");
+				typed.bytes.extend(bytes);
+				if let Some(waker) = typed.waker.take() {
+					waker.wake();
+				}
+			}),
+		}
+	}
+
+	/// Type `bytes`, and wait until the terminal holds them: a pty moves what
+	/// its master gets to the terminal side a moment later.
+	fn type_in(&self, bytes: &[u8]) {
+		let before = (self.unread)();
+		(self.typed)(bytes);
+		let deadline = Instant::now() + WAKE_WITHIN;
+		while (self.unread)() < before + bytes.len() {
+			assert!(
+				Instant::now() < deadline,
+				"precondition: the terminal did not get what was typed"
+			);
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+}
+
+/// What the terminal of [`Terminal::undup`] holds: the bytes typed and not
+/// read, and the waker of a read that waits for them.
+#[derive(Default)]
+struct Typed {
+	bytes: std::collections::VecDeque<u8>,
+	waker: Option<std::task::Waker>,
+}
+
+/// A terminal with no OS handle, so the host cannot duplicate it, as a
+/// terminal whose duplicate failed: its drain has no flush.
+struct Undup(std::sync::Arc<std::sync::Mutex<Typed>>);
+
+impl crate::bash::fs::File for Undup {
+	fn poll_read(
+		&mut self,
+		cx: &mut std::task::Context<'_>,
+		buf: &mut [u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		let mut typed = self.0.lock().expect("the typed bytes");
+		if typed.bytes.is_empty() {
+			typed.waker = Some(cx.waker().clone());
+			return std::task::Poll::Pending;
+		}
+		let n = buf.len().min(typed.bytes.len());
+		for (to, from) in buf.iter_mut().zip(typed.bytes.drain(..n)) {
+			*to = from;
+		}
+		std::task::Poll::Ready(Ok(n))
+	}
+
+	fn poll_write(
+		&mut self,
+		_cx: &mut std::task::Context<'_>,
+		buf: &[u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		std::task::Poll::Ready(Ok(buf.len()))
+	}
+
+	fn poll_flush(
+		&mut self,
+		_cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::task::Poll::Ready(Ok(()))
+	}
+
+	fn seek(&mut self, _pos: crate::bash::fs::SeekFrom) -> std::io::Result<u64> {
+		Err(std::io::ErrorKind::Unsupported.into())
+	}
+
+	fn kind(&self) -> crate::bash::fs::FileKind {
+		crate::bash::fs::FileKind::Tty
+	}
+
+	fn os_handle(&self) -> Option<crate::bash::OsHandle> {
+		None
+	}
+
+	fn dup(&self) -> std::io::Result<Box<dyn crate::bash::fs::File>> {
+		Ok(Box::new(Self(std::sync::Arc::clone(&self.0))))
+	}
+}
+
+/// A step of [`on_terminal`], taken when every process waits and the
+/// terminal holds nothing unread.
+enum Then {
+	/// Move the clock `ns` on (no timer fires), then image the shell and
+	/// restore it, with `typed` typed once the shell is imaged and before
+	/// the imaged shell is dropped.
+	Restore { ns: u64, typed: &'static [u8] },
+	/// Fire the next timer: the clock jumps to it.
+	Fire,
+	/// Type `typed`.
+	Type(&'static [u8]),
+}
+
+/// What [`on_terminal`] saw.
+struct OnTerminal {
+	/// The shell's stderr; `None` when every process waited and nothing was
+	/// left to wake them.
+	err:      Option<String>,
+	/// The clock just after the restore, and when the run ended.
+	restored: Option<u64>,
+	ended:    u64,
+}
+
+/// Run the bash `script` on a fake host whose standard input is `term`, with
+/// the input limit [`TERMINAL_LIMIT`], `first` typed before it starts. Each
+/// time every process waits with nothing unread on the terminal, the next of
+/// `steps` is taken; once they are all taken, the next timer fires if
+/// `fire`. A shell that waits while the terminal holds bytes for it waits
+/// for the terminal to wake it.
+fn on_terminal(
+	term: &Terminal,
+	first: &[u8],
+	script: &str,
+	steps: Vec<Then>,
+	fire: bool,
+) -> OnTerminal {
+	use std::task::{Context, Waker};
+
+	use crate::{
+		bash::{Budget, EngineConfig, Host as _, ModeId, Script, ShellInit},
+		testkit::{
+			FakeHost, Rig,
+			fault::skeleton_init,
+			run::{Stop, advance_or_blocked},
+		},
+	};
+	term.type_in(first);
+	let make = std::sync::Arc::clone(&term.make);
+	let host = FakeHost::new().with_stdin_file(move || make());
+	let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
+	let cfg = EngineConfig { input_limit: TERMINAL_LIMIT, ..EngineConfig::default() };
+	let mut rig = Rig::with_config(host, init, cfg);
+	let id = rig
+		.shell()
+		.submit(Script::command(script.as_bytes().to_vec()));
+	let mut steps = steps.into_iter();
+	let mut restored = None;
+	let mut since = Instant::now();
+	loop {
+		let (shell, host, store) = rig.parts();
+		match advance_or_blocked(shell, host, store, id, Budget::default()) {
+			Stop::Done(_) => break,
+			Stop::Yield => since = Instant::now(),
+			Stop::Paused => shell.control().resume(),
+			Stop::Blocked => {
+				if shell
+					.control()
+					.poll_runnable(&mut Context::from_waker(Waker::noop()))
+					.is_ready()
+				{
+					since = Instant::now();
+					continue;
+				}
+				if (term.unread)() > 0 {
+					if since.elapsed() > WAKE_WITHIN {
+						return OnTerminal { err: None, restored, ended: rig.host.now_ns() };
+					}
+					std::thread::sleep(Duration::from_millis(1));
+					continue;
+				}
+				match steps.next() {
+					Some(Then::Restore { ns, typed }) => {
+						rig.host.advance_clock(ns);
+						rig.snapshot_with(|_| term.type_in(typed));
+						restored = Some(rig.host.now_ns());
+					},
+					Some(Then::Fire) => {
+						if !rig.host.fire_next_timer() {
+							return OnTerminal { err: None, restored, ended: rig.host.now_ns() };
+						}
+					},
+					Some(Then::Type(typed)) => term.type_in(typed),
+					None if fire && rig.host.fire_next_timer() => {},
+					None => return OnTerminal { err: None, restored, ended: rig.host.now_ns() },
+				}
+				since = Instant::now();
+			},
+		}
+	}
+	let ended = rig.host.now_ns();
+	OnTerminal {
+		err: Some(String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned()),
+		restored,
+		ended,
+	}
+}
+
+/// A line read of the terminal that the limit refuses, then the next line.
+const LINE_THEN_NEXT: &str = "read v
+echo \"read=$?\" >&2
+IFS= read -r next
+echo \"next=[$next]\" >&2
+echo DONE >&2
+";
+
+/// [`LINE_THEN_NEXT`] with a read bounded by a count (no line end: the
+/// refusal flushes the terminal at once, then discards up to a newline).
+const COUNT_THEN_NEXT: &str = "read -N 100 v
+echo \"read=$?\" >&2
+IFS= read -r next
+echo \"next=[$next]\" >&2
+echo DONE >&2
+";
+
+/// A line read of the terminal that the limit refuses, and nothing more.
+const LINE_THEN_DONE: &str = "read v
+echo \"read=$?\" >&2
+echo DONE >&2
+";
+
+/// [`LINE_THEN_DONE`] with a read bounded by a count.
+const COUNT_THEN_DONE: &str = "read -N 100 v
+echo \"read=$?\" >&2
+echo DONE >&2
+";
+
+/// The bytes of `x` a row types first ([`TERMINAL_LINE`]), then `tail`.
+fn line_then(tail: &[u8]) -> Vec<u8> {
+	let mut bytes = vec![b'x'; TERMINAL_LINE];
+	bytes.extend_from_slice(tail);
+	bytes
+}
+
+/// A terminal's drain handed to an image is not cut when the shell it left
+/// is dropped: the shell restored from the image goes on with it. Here the
+/// refused line's newline and the next line are typed while the shell is
+/// imaged, before the imaged shell is dropped; the restored drain reads the
+/// newline, and the next reader gets the next line. Failure caught: the drop
+/// cut the drain and flushed the terminal, discarding both, and the
+/// restored shell waited for a line that never came. Its control, typed
+/// with no image, gets the next line.
+#[test]
+fn a_terminal_drain_handed_to_an_image_leaves_the_next_line_to_its_reader() {
+	let control = on_terminal(
+		&Terminal::pty(),
+		&line_then(b""),
+		LINE_THEN_NEXT,
+		vec![Then::Type(b"\nNEXT\n")],
+		false,
+	);
+	assert!(
+		control
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains("next=[NEXT]") && err.contains("DONE")),
+		"the control, not imaged, did not give the next reader the next line, so the row proves \
+		 nothing: {:?}",
+		control.err
+	);
+	let ran = on_terminal(
+		&Terminal::pty(),
+		&line_then(b""),
+		LINE_THEN_NEXT,
+		vec![Then::Restore { ns: 0, typed: b"\nNEXT\n" }],
+		false,
+	);
+	assert!(ran.restored.is_some(), "precondition: the run was not restored while its drain waited");
+	assert!(
+		ran.err.as_deref().is_some_and(|err| err.contains("read=1")
+			&& err.contains("next=[NEXT]")
+			&& err.contains("DONE")),
+		"the line typed while the drain was in an image did not reach the next reader of the \
+		 restored shell: {:?}",
+		ran.err
+	);
+}
+
+/// A restored drain of a read bounded by a count does not flush the
+/// terminal again: it flushed it when the refusal made it, and the image
+/// keeps that it did. Here the rest of the line and the next line are typed
+/// while the shell is imaged; the restored drain discards the rest up to its
+/// newline, and the next reader gets the next line. Failure caught: the
+/// restored drain flushed the terminal as it started again, discarding both,
+/// and the restored shell waited for a line that never came. Its control,
+/// typed with no image, gets the next line.
+#[test]
+fn a_restored_counted_terminal_drain_does_not_flush_again() {
+	let control = on_terminal(
+		&Terminal::pty(),
+		&line_then(b""),
+		COUNT_THEN_NEXT,
+		vec![Then::Type(b"rest\nNEXT\n")],
+		false,
+	);
+	assert!(
+		control
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains("next=[NEXT]") && err.contains("DONE")),
+		"the control, not imaged, did not give the next reader the next line, so the row proves \
+		 nothing: {:?}",
+		control.err
+	);
+	let ran = on_terminal(
+		&Terminal::pty(),
+		&line_then(b""),
+		COUNT_THEN_NEXT,
+		vec![Then::Restore { ns: 0, typed: b"rest\nNEXT\n" }],
+		false,
+	);
+	assert!(ran.restored.is_some(), "precondition: the run was not restored while its drain waited");
+	assert!(
+		ran.err
+			.as_deref()
+			.is_some_and(|err| err.contains("pending terminal input was discarded")
+				&& err.contains("next=[NEXT]")
+				&& err.contains("DONE")),
+		"the restored drain of the counted read did not leave the next line to the next reader: {:?}",
+		ran.err
+	);
+}
+
+/// How far the clock moves before
+/// [`a_restored_terminal_drain_keeps_what_was_left_of_its_bound`] images its
+/// shell: within the drain's first bound.
+const MOVED: u64 = 4_000_000_000;
+
+/// A restored terminal's drain keeps what was left of its bound: the image
+/// holds the time left, and the restored drain flushes when that passes,
+/// not a whole bound after the restore. Here the clock moves 4 s into the
+/// first bound (5 s) before the image, and nothing more is typed: from the
+/// restore, the drain flushes 1 s later and stops 10 s after that. Failure
+/// caught: the restored drain started its bound again, and ran 4 s longer.
+/// Its control, not restored, runs both bounds in full.
+#[test]
+fn a_restored_terminal_drain_keeps_what_was_left_of_its_bound() {
+	let unfinished = "the rest of the line can still reach the next reader";
+	let control = on_terminal(&Terminal::pty(), &line_then(b""), LINE_THEN_DONE, Vec::new(), true);
+	assert!(
+		control
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains(unfinished) && err.contains("DONE"))
+			&& control.ended >= TERMINAL_DRAIN + TERMINAL_AFTER_FLUSH,
+		"the control, not restored, did not run both bounds of its drain, so the row proves \
+		 nothing: it ended at {} ns, stderr {:?}",
+		control.ended,
+		control.err
+	);
+	let ran = on_terminal(
+		&Terminal::pty(),
+		&line_then(b""),
+		LINE_THEN_DONE,
+		vec![Then::Restore { ns: MOVED, typed: b"" }],
+		true,
+	);
+	let restored = ran
+		.restored
+		.expect("precondition: the run was not restored while its drain waited");
+	assert!(
+		ran.err
+			.as_deref()
+			.is_some_and(|err| err.contains(unfinished) && err.contains("DONE")),
+		"the restored drain did not stop at its bounds and go on: {:?}",
+		ran.err
+	);
+	let took = ran.ended.saturating_sub(restored);
+	let left = TERMINAL_DRAIN - MOVED + TERMINAL_AFTER_FLUSH;
+	assert!(
+		took < left + 1_000_000_000,
+		"the restored drain ran {took} ns, past the {left} ns its image left it: it started its \
+		 bound again"
+	);
+}
+
+/// A terminal the host cannot duplicate has no flush, and its drain keeps
+/// its bounds all the same; the refusal says the discard failed. For a line
+/// read and for a read bounded by a count, with nothing more typed, the
+/// drain stops at its bounds and the run goes on. Failure caught: a
+/// terminal was known by its duplicate, so one with none had no bounds, and
+/// every process waited for ever with no timer due; and a flush that failed
+/// was reported as done. Its control, a terminal that can be duplicated,
+/// reports the discard.
+#[test]
+fn a_terminal_that_cannot_be_duplicated_keeps_its_bounds_and_says_its_flush_failed() {
+	for script in [LINE_THEN_DONE, COUNT_THEN_DONE] {
+		let control = on_terminal(&Terminal::pty(), &line_then(b""), script, Vec::new(), true);
+		assert!(
+			control.err.as_deref().is_some_and(|err| err.contains(
+				"pending terminal input was discarded, and the rest of the line can still reach the \
+				 next reader"
+			) && err.contains("DONE")),
+			"the control, a terminal that can be duplicated, did not report the discard, so the row \
+			 proves nothing: script {script:?}, stderr {:?}",
+			control.err
+		);
+		let ran = on_terminal(&Terminal::undup(), &line_then(b""), script, Vec::new(), true);
+		let err = ran.err.unwrap_or_else(|| {
+			panic!(
+				"the drain of a terminal that cannot be duplicated had no bound: every process waited \
+				 with no timer due (script {script:?})"
+			)
+		});
+		assert!(
+			err.contains(
+				"discarding pending terminal input failed, and the rest of the line can still reach \
+				 the next reader"
+			) && err.contains("read=1")
+				&& err.contains("DONE"),
+			"the refusal did not say that the discard failed: script {script:?}, stderr {err:?}"
+		);
+	}
+}
+
+/// The flush at a terminal drain's first bound may discard bytes between
+/// what the drain read and what comes next, so the drain starts matching
+/// the line's end afresh: a backslash it read before the flush escapes
+/// nothing after it. Here `read v` (a backslash escapes the newline) is
+/// refused on a line that ends in a backslash; once the bound flushed the
+/// terminal, a newline and the next line are typed, and the next reader
+/// gets that line. Failure caught: the escape outlived the flush, so the
+/// newline continued the refused line, the drain discarded the next line
+/// as its rest, and the next reader waited for a line that never came. Its
+/// control, the line with no backslash, gets the next line.
+#[test]
+fn a_terminal_drain_matches_the_line_end_afresh_after_its_flush() {
+	let steps = || vec![Then::Fire, Then::Type(b"\nNEXT\n")];
+	let control = on_terminal(&Terminal::pty(), &line_then(b""), LINE_THEN_NEXT, steps(), false);
+	assert!(
+		control
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains("next=[NEXT]") && err.contains("DONE")),
+		"the control, a line with no backslash, did not give the next reader the next line, so the \
+		 row proves nothing: {:?}",
+		control.err
+	);
+	let ran = on_terminal(&Terminal::pty(), &line_then(b"\\"), LINE_THEN_NEXT, steps(), false);
+	assert!(
+		ran.err
+			.as_deref()
+			.is_some_and(|err| err.contains("pending terminal input was discarded")
+				&& err.contains("next=[NEXT]")
+				&& err.contains("DONE")),
+		"the backslash read before the flush escaped the newline typed after it: the next reader \
+		 did not get the next line: {:?}",
+		ran.err
+	);
+}
