@@ -24635,10 +24635,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const restored = resolve(selectors.length);
 		const limit = restored?.index ?? selectors.length;
 		if (limit === 0) return restored?.model;
+		// Only a switch that would refuse without these selectors waits for the whole pass.
+		const canFallBack =
+			restored !== undefined || (this.#allowSessionModelFallback && cfgRetryModelFallback.get(this.settings));
 		const refreshed = await refreshSessionModelProviders(
 			this.#modelRegistry,
 			selectors.slice(0, limit),
 			disabledProviderIds(this.settings),
+			[],
+			canFallBack,
 		);
 		return (refreshed ? resolve(limit)?.model : undefined) ?? restored?.model;
 	}

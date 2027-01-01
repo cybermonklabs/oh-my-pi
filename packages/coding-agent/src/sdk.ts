@@ -3995,6 +3995,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// and all-other-runtime restore performed by `refreshProvider`, so
 				// unrelated runtime providers continue independently. Where a removed
 				// provider's saved model may move, the same pass fetches its chain targets.
+				// A resume that can fall back waits for it only briefly: nothing is drawn yet.
 				const mayMigrate = restoredSessionModelIndex < 0 && sessionModelRestoreRefuses;
 				const migrationProviders = new Set<string>();
 				if (mayMigrate) {
@@ -4010,6 +4011,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						retryCandidates,
 						disabledProviderIds(settings),
 						migrationProviders,
+						restoredSessionModelIndex >= 0 || !sessionModelRestoreRefuses,
 					),
 				);
 				const restored = refreshed && restoreSessionModel();
