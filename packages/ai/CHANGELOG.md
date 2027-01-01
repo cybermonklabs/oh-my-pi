@@ -66,6 +66,7 @@
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
 - A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
 - A request to a model that reads its Responses input append-only (`isAppendOnlyModel`) whose tools carry MCP credentials sends the effort change it plans in `reasoning`, not as a `configuration_update` item, and records no change for it: the next request places the item before its own turn. Its response's effort record (`responsesEffortControls`) holds no change either, so this holds after a restart too.
+- Tool call arguments padded past OpenAI's length limit with JSON whitespace no longer fail requests ([#22945](https://github.com/can1357/oh-my-pi/pull/22945))
 
 ## [19.9.0] - 2026-12-29
 

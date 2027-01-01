@@ -271,15 +271,20 @@ export function sanitizeCodexCallId(rawCallId: string): string {
 }
 
 /**
- * In-place mutates the `call_id` property on every input item in the array to conform
- * to the OpenAI Responses/Codex 64-character limit and valid charset constraints.
+ * Returns `input` with every `call_id` conformed to the OpenAI Responses/Codex 64-character limit and
+ * valid charset. Items can be the caller's stored history (shared or frozen), so an item whose id
+ * changes is copied; `input` itself is returned when no id changes.
  */
-export function sanitizeInputCallIds(input: InputItem[]): void {
-	for (const item of input) {
-		if (typeof item.call_id === "string") {
-			item.call_id = sanitizeCodexCallId(item.call_id);
-		}
+export function sanitizeInputCallIds(input: InputItem[]): InputItem[] {
+	let sanitized: InputItem[] | undefined;
+	for (const [index, item] of input.entries()) {
+		if (typeof item.call_id !== "string") continue;
+		const callId = sanitizeCodexCallId(item.call_id);
+		if (callId === item.call_id) continue;
+		sanitized ??= input.slice();
+		sanitized[index] = { ...item, call_id: callId };
 	}
+	return sanitized ?? input;
 }
 
 function repairToolCallPairs(input: InputItem[]): InputItem[] {
@@ -344,25 +349,36 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 	return repaired;
 }
 
+/** Returns a copy of `parts` with pinned image detail cleared, or `undefined` when no part pins one. */
+function stripPartImageDetails(parts: unknown): unknown[] | undefined {
+	if (!Array.isArray(parts)) return undefined;
+	let stripped: unknown[] | undefined;
+	for (const [index, part] of parts.entries()) {
+		if (!part || typeof part !== "object" || !("type" in part) || part.type !== "input_image") continue;
+		if (!("detail" in part) || part.detail === undefined) continue;
+		stripped ??= parts.slice();
+		stripped[index] = { ...part, detail: undefined };
+	}
+	return stripped;
+}
+
 /**
  * Responses Lite requests must not pin image detail levels: codex-rs strips
  * `detail` from every input image (message content and tool outputs) before
- * sending, letting the server choose.
+ * sending, letting the server choose. Items can be the caller's stored history,
+ * so changed items are copied and `input` itself is returned when none changes.
  */
-function stripImageDetails(input: unknown[]): void {
-	for (const item of input) {
+function stripImageDetails(input: unknown[]): unknown[] {
+	let stripped: unknown[] | undefined;
+	for (const [index, item] of input.entries()) {
 		if (!item || typeof item !== "object") continue;
-		const content = "content" in item ? item.content : undefined;
-		const output = "output" in item ? item.output : undefined;
-		for (const collection of [content, output]) {
-			if (!Array.isArray(collection)) continue;
-			for (const part of collection) {
-				if (!part || typeof part !== "object") continue;
-				if (!("type" in part) || part.type !== "input_image") continue;
-				if ("detail" in part) part.detail = undefined;
-			}
-		}
+		const content = stripPartImageDetails("content" in item ? item.content : undefined);
+		const output = stripPartImageDetails("output" in item ? item.output : undefined);
+		if (!content && !output) continue;
+		stripped ??= input.slice();
+		stripped[index] = { ...item, ...(content && { content }), ...(output && { output }) };
 	}
+	return stripped ?? input;
 }
 
 /**
@@ -444,9 +460,7 @@ export function moveCodexInstructionsToInput(body: CodexLiteShapedBody): void {
  */
 export function applyCodexResponsesLiteShape(body: CodexLiteShapedBody): void {
 	moveCodexInstructionsToInput(body);
-	const input = Array.isArray(body.input) ? body.input : [];
-	stripImageDetails(input);
-	sanitizeInputCallIds(input as InputItem[]);
+	const input = sanitizeInputCallIds(stripImageDetails(Array.isArray(body.input) ? body.input : []) as InputItem[]);
 	body.parallel_tool_calls = false;
 	const declaredTools = Array.isArray(body.tools) ? body.tools : [];
 	let additionalTools = declaredTools;
@@ -488,7 +502,7 @@ export async function transformRequestBody(
 	if (body.input && Array.isArray(body.input)) {
 		body.input = filterInput(body.input);
 		if (body.input) {
-			sanitizeInputCallIds(body.input);
+			body.input = sanitizeInputCallIds(body.input);
 			body.input = repairToolCallPairs(body.input);
 		}
 	}

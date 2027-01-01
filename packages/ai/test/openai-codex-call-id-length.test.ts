@@ -1,8 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { sanitizeCodexCallId, transformRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
+import {
+	type InputItem,
+	sanitizeCodexCallId,
+	transformRequestBody,
+} from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { normalizeResponsesToolCallIdForTransform } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Context } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { createCodexModel } from "./helpers";
 
 const WIRE_ID = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -108,5 +113,70 @@ describe("OpenAI Codex call_id sanitization and 64-char limit", () => {
 		const [longCall, longItem] = normalizeResponsesToolCallIdForTransform(`call_${"x".repeat(80)}`).split("|");
 		expect(longCall).toMatch(WIRE_ID);
 		expect(longItem).toMatch(/^fc_.{0,61}$/);
+	});
+});
+
+/** Freeze `value` and everything it holds, as a caller that owns stored history may. */
+function deepFreeze<T>(value: T): T {
+	if (value && typeof value === "object") {
+		for (const child of Object.values(value)) deepFreeze(child);
+		Object.freeze(value);
+	}
+	return value;
+}
+
+// Stored history items belong to the caller: the request copies an item before it rewrites the
+// item's call id or, for Responses Lite, an image's detail, and never writes to the stored item.
+describe("OpenAI Codex request leaves stored history items unchanged", () => {
+	const longId = `call_${"s".repeat(75)}`;
+	const image = { type: "input_image", image_url: "data:image/png;base64,AAEC", detail: "high" };
+	const storedItems = (): Array<Record<string, unknown>> => [
+		{ type: "function_call", call_id: longId, name: "bash", arguments: "{}" },
+		{ type: "function_call_output", call_id: longId, output: "done" },
+		{ type: "message", role: "user", content: [{ ...image }] },
+	];
+
+	function send(route: "user" | "developer" | "inputPrefix", items: Array<Record<string, unknown>>, lite: boolean) {
+		const model = createCodexModel("gpt-5.5");
+		const messages: Context["messages"] = [{ role: "user", content: "Continue", timestamp: 0 }];
+		if (route !== "inputPrefix") {
+			messages.unshift({
+				role: route,
+				content: "Stored history",
+				timestamp: 0,
+				providerPayload: createOpenAIResponsesHistoryPayload(model.provider, items),
+			});
+		}
+		const inputPrefix = route === "inputPrefix" ? (items as InputItem[]) : undefined;
+		return buildTransformedCodexRequestBody(model, { messages }, { responsesLite: lite }, undefined, inputPrefix);
+	}
+
+	it.each([
+		["user", false],
+		["developer", false],
+		["inputPrefix", false],
+		["user", true],
+		["developer", true],
+		["inputPrefix", true],
+	] as const)("sends frozen %s history (Responses Lite: %p)", async (route, lite) => {
+		const body = await send(route, deepFreeze(storedItems()), lite);
+
+		const input = body.input ?? [];
+		const call = input.find(item => item.type === "function_call");
+		expect(call?.call_id).toBe(sanitizeCodexCallId(longId));
+		expect(input.find(item => item.type === "function_call_output")?.call_id).toBe(call?.call_id);
+		const sentImage = input
+			.flatMap(item => (Array.isArray(item.content) ? item.content : []))
+			.find(part => part?.type === "input_image");
+		expect(sentImage?.image_url).toBe(image.image_url);
+		expect(sentImage?.detail).toBe(lite ? undefined : "high");
+	});
+
+	it.each([false, true])("does not write to shared mutable history (Responses Lite: %p)", async lite => {
+		const items = storedItems();
+
+		await send("user", items, lite);
+
+		expect(items).toStrictEqual(storedItems());
 	});
 });

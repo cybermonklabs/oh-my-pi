@@ -63,6 +63,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { compactOversizedFunctionCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, getCodexAccountId } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -1153,8 +1154,9 @@ export async function requestOpenAiRemoteCompaction(
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
+	// Budget the same argument text the endpoint receives.
 	const trimmed = trimRemoteCompactionInputToContextWindow(
-		compactInput,
+		compactOversizedFunctionCallArguments(compactInput),
 		new Tokenizer(model),
 		model.contextWindow,
 		instructions,
@@ -1180,9 +1182,9 @@ export async function requestOpenAiRemoteCompaction(
 	const promptCacheSessionId = getOpenAIPromptCacheKey(cacheOptions);
 	const request: OpenAiRemoteCompactionRequest = {
 		model: requestModel,
-		// Preserve the native transcript. Only oversized trailing tool outputs are
-		// rewritten above, reducing the request without losing assistant turns,
-		// reasoning, or call/result pairing.
+		// Preserve the native transcript. The only rewrites above shorten oversized trailing tool
+		// outputs and remove JSON whitespace from oversized function-call arguments, so the request
+		// shrinks without losing assistant turns, reasoning, argument values or call/result pairing.
 		input: trimmed.input,
 		instructions,
 		...(promptCacheSessionId ? { prompt_cache_key: promptCacheSessionId } : {}),
