@@ -46,10 +46,21 @@ import {
 
 const MAX_MODEL_ITEMS = 25;
 const MAX_EFFORT_CANDIDATE_MODELS = 3;
+/**
+ * A due discovery retry starts this long after the last key, so only once typing has stopped with the list open: its
+ * first pass reads the model cache on this thread, tens of milliseconds in a large catalog, which must not hold a key.
+ */
+const DISCOVERY_RETRY_DELAY_MS = 1_000;
+
+/** The catalog of the `@` list's Models part, which asks whether a discovery retry is due before it waits for one. */
+export interface MentionModelsRegistry extends DiscoveryRetryRegistry {
+	/** Whether a retry would start or join a pass now; it starts none. */
+	discoveryRetryDue(): boolean;
+}
 
 export interface ModelsMentionHost {
 	readonly source: ModelBrowserSource;
-	readonly registry: DiscoveryRetryRegistry;
+	readonly registry: MentionModelsRegistry;
 	readonly scopedModels: () => ReadonlyArray<Model>;
 }
 
@@ -383,15 +394,19 @@ export class ModelsMentionSource implements MentionSource {
 		};
 	}
 
-	async queryAsync(
-		q: MentionQuery,
-		signal: AbortSignal,
-		_onPartial: (result: MentionSourceResult) => void,
-	): Promise<MentionSourceResult | null> {
-		const pending = this.#host.registry.retryUnavailableDiscovery();
-		if (!pending) return null;
-		await untilAborted(signal, pending);
+	/**
+	 * The due discovery retry, 1 s after the key, then the catalog read again: also when an earlier key's pass ended
+	 * during the wait, so a provider it brought back shows.
+	 */
+	async queryLate(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
+		const registry = this.#host.registry;
+		if (!registry.discoveryRetryDue()) return null;
+		const pause = Promise.withResolvers<void>();
+		const timer = setTimeout(pause.resolve, DISCOVERY_RETRY_DELAY_MS);
+		await untilAborted(signal, pause.promise).finally(() => clearTimeout(timer));
 		if (signal.aborted) return null;
+		const pending = registry.retryUnavailableDiscovery();
+		if (pending) await untilAborted(signal, pending);
 		return this.querySync(q);
 	}
 }

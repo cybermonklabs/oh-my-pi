@@ -74,6 +74,7 @@ export class UnifiedMentionEngine {
 		query: MentionQuery;
 		results: Map<MentionCategoryId, MentionSourceResult>;
 		asyncSources: MentionSource[];
+		lateSources: MentionSource[];
 		hasAsyncPending: boolean;
 	};
 
@@ -150,8 +151,8 @@ export class UnifiedMentionEngine {
 		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
 		const query = this.parse(textBeforeCursor, lock);
 		if (!query) return null;
-		const { results, asyncSources, hasAsyncPending } = this.#collectSyncResults(query);
-		this.#syncPass = { text: textBeforeCursor, lock, query, results, asyncSources, hasAsyncPending };
+		const { results, asyncSources, lateSources, hasAsyncPending } = this.#collectSyncResults(query);
+		this.#syncPass = { text: textBeforeCursor, lock, query, results, asyncSources, lateSources, hasAsyncPending };
 		const arbitrated = arbitrateMentions(query, [...results.values()], this.#sourceMetas);
 		this.#rememberPrefix(query.prefix, results);
 		return {
@@ -183,16 +184,18 @@ export class UnifiedMentionEngine {
 		let query: MentionQuery;
 		let results: Map<MentionCategoryId, MentionSourceResult>;
 		let asyncSources: MentionSource[];
+		let lateSources: MentionSource[];
 		if (stored && stored.text === textBeforeCursor && stored.lock === lock) {
 			this.#syncPass = undefined;
 			query = stored.query;
 			results = new Map(stored.results);
 			asyncSources = stored.asyncSources;
+			lateSources = stored.lateSources;
 		} else {
 			const parsed = this.parse(textBeforeCursor, lock);
 			if (!parsed) return null;
 			query = parsed;
-			({ results, asyncSources } = this.#collectSyncResults(query));
+			({ results, asyncSources, lateSources } = this.#collectSyncResults(query));
 		}
 		this.#rememberPrefix(query.prefix, results);
 
@@ -206,6 +209,23 @@ export class UnifiedMentionEngine {
 				hasAsyncPending: pendingCount > 0,
 			};
 		};
+		let pending = asyncSources.length;
+
+		// A late step (the Models part's due discovery retry) never holds the final answer: its answer is one more
+		// partial, while the caller's request is not aborted.
+		if (signal) {
+			for (const source of lateSources) {
+				source.queryLate!(query, signal).then(
+					late => {
+						if (!late || signal.aborted) return;
+						results.set(source.id, late);
+						this.#rememberPrefix(query.prefix, results);
+						onPartial?.(emit(pending));
+					},
+					() => {},
+				);
+			}
+		}
 
 		if (asyncSources.length === 0) {
 			return emit(0);
@@ -221,7 +241,6 @@ export class UnifiedMentionEngine {
 		const onAbort = () => localController.abort();
 		signal?.addEventListener("abort", onAbort, { once: true });
 
-		let pending = asyncSources.length;
 		let flushTimer: NodeJS.Timeout | undefined;
 		let dirty = false;
 
@@ -321,10 +340,12 @@ export class UnifiedMentionEngine {
 	#collectSyncResults(query: MentionQuery): {
 		results: Map<MentionCategoryId, MentionSourceResult>;
 		asyncSources: MentionSource[];
+		lateSources: MentionSource[];
 		hasAsyncPending: boolean;
 	} {
 		const results = new Map<MentionCategoryId, MentionSourceResult>();
 		const asyncSources: MentionSource[] = [];
+		const lateSources: MentionSource[] = [];
 		const explicitLock = query.syntaxLock;
 		const last = this.#lastPrefix;
 		const continues =
@@ -375,13 +396,16 @@ export class UnifiedMentionEngine {
 
 			if (!suppressed && source.queryAsync && (res.available || explicitLock === source.id)) {
 				// Only launch async work when the source actually needs it (loading or explicitly scoped).
-				if (res.loading || source.id === "files" || source.id === "models" || explicitLock === source.id) {
+				if (res.loading || source.id === "files" || explicitLock === source.id) {
 					asyncSources.push(source);
 				}
 			}
+			if (!suppressed && source.queryLate && (res.available || explicitLock === source.id)) {
+				lateSources.push(source);
+			}
 		}
 
-		return { results, asyncSources, hasAsyncPending: asyncSources.length > 0 };
+		return { results, asyncSources, lateSources, hasAsyncPending: asyncSources.length + lateSources.length > 0 };
 	}
 
 	#rememberPrefix(prefix: string, results: ReadonlyMap<MentionCategoryId, MentionSourceResult>): void {
