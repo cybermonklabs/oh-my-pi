@@ -8596,7 +8596,7 @@ fn push_trap(
 		&& vp.mode.dialect() == Dialect::Bash
 		&& let Some(ended) = super::interrupted_wait(vp)
 	{
-		vp.status = ended;
+		let _ = ended;
 	}
 	let status = vp.status;
 	// bash's `trap_saved_exit_value`: every trap that starts saves `$?`
