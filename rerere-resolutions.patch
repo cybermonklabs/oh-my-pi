@@ -1,0 +1,698 @@
+diff --git a/packages/coding-agent/test/session/sql-atomic-batch-dead-commit.test.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/0eed7e103a06349595271ee2adcfcb98eaf4c30b/preimage b/packages/coding-agent/test/session/sql-atomic-batch-dead-commit.test.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/0eed7e103a06349595271ee2adcfcb98eaf4c30b/postimage
+index 48e380e..a1c64d7 100644
+--- a/packages/coding-agent/test/session/sql-atomic-batch-dead-commit.test.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/0eed7e103a06349595271ee2adcfcb98eaf4c30b/preimage
++++ b/packages/coding-agent/test/session/sql-atomic-batch-dead-commit.test.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/0eed7e103a06349595271ee2adcfcb98eaf4c30b/postimage
+@@ -593,14 +593,9 @@ class PostgresHold extends CommitHold {
+ 
+ /**
+  * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
+-<<<<<<<
+- * COMMIT answer was lost; it commits when the hold ends. The store runs a write through `transaction()`, or, for a
+- * fenced write on a client that reserves connections, on a reserved connection of its own: there the COMMIT the
+- * store sends is held the same way, and the store's close of that connection waits for the held COMMIT to end.
+-=======
+- * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write on a reserved connection,
+- * its `START TRANSACTION` and `COMMIT` sent by the store (r6 section 4).
+->>>>>>>
++ * COMMIT answer was lost; it commits when the hold ends. The store runs every journal write, and a fenced write on a
++ * client that reserves connections, on a reserved connection of its own, its `START TRANSACTION` and `COMMIT` sent by
++ * the store (r6 section 4): the store's release or close of that connection waits for the held COMMIT to end.
+  */
+ class MysqlHold extends CommitHold {
+ 	#gate = Promise.withResolvers<void>();
+@@ -620,7 +615,6 @@ class MysqlHold extends CommitHold {
+ 					callback({ unsafe: (query, values) => this.recorded(transaction, query, values) }),
+ 				),
+ 			end: () => client.end?.() ?? Promise.resolve(),
+-<<<<<<<
+ 			reserve: async () => {
+ 				const connection = await reserve();
+ 				let target = false;
+@@ -657,40 +651,6 @@ class MysqlHold extends CommitHold {
+ 					close: () => later(() => connection.close()),
+ 				};
+ 			},
+-=======
+-			reserve: reserve
+-				? async () => {
+-						const connection = await reserve();
+-						let target = false;
+-						// The held COMMIT's connection closes once that COMMIT has ended: the store's close() of it does not
+-						// wait, as a close of a connection that is gone does not.
+-						let closeAfter: Promise<unknown> | undefined;
+-						return {
+-							unsafe: async (query, values) => {
+-								if (/^\s*START TRANSACTION\b/i.test(query)) target = false;
+-								if (this.takesRowLock(query)) target = true;
+-								if (target && query === "COMMIT") {
+-									target = false;
+-									// The transaction stays open on the server, its locks held, until the hold ends; then it commits.
+-									const commit = this.#gate.promise.then(() => connection.unsafe(query, values));
+-									closeAfter = commit.catch(() => undefined);
+-									if (this.fillPool) await this.occupyPool(reserve);
+-									this.lose(commit);
+-									throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
+-										code: "ERR_MYSQL_CONNECTION_CLOSED",
+-									});
+-								}
+-								return this.recorded(connection, query, values);
+-							},
+-							release: () => connection.release(),
+-							close: async () => {
+-								if (!closeAfter) return connection.close();
+-								void closeAfter.then(() => connection.close());
+-							},
+-						};
+-					}
+-				: undefined,
+->>>>>>>
+ 		};
+ 	}
+ }
+diff --git a/packages/coding-agent/test/session/sql-session-mysql-outage-resend.test.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/8f3a525d6328a6b1cfbcf459801b295b2ea5dde0/preimage b/packages/coding-agent/test/session/sql-session-mysql-outage-resend.test.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/8f3a525d6328a6b1cfbcf459801b295b2ea5dde0/postimage
+index 07972ad..2420c3a 100644
+--- a/packages/coding-agent/test/session/sql-session-mysql-outage-resend.test.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/8f3a525d6328a6b1cfbcf459801b295b2ea5dde0/preimage
++++ b/packages/coding-agent/test/session/sql-session-mysql-outage-resend.test.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/8f3a525d6328a6b1cfbcf459801b295b2ea5dde0/postimage
+@@ -172,16 +172,14 @@ function binds(values: unknown, test: (value: string) => boolean): boolean {
+  */
+ const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
+ 
+-<<<<<<<
+ /** The store's read of a row's revision (`DialectQueries.storedRevision`): its size and its tag, without a lock. */
+ const REVISION_READ = /^SELECT byte_len, .+? AS tag FROM \S+ WHERE path = (?:\?|\$1|\?1)$/;
+-=======
++
+ /** What the store sends on a reserved MySQL connection right before a read's snapshot transaction opens. */
+ const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+ 
+ /** The one read of a lost write's settle (`DialectQueries.settleRow`), in a transaction of its own. */
+ const SETTLE_READ = /^SELECT 1 AS settled FROM /;
+->>>>>>>
+ 
+ /** What {@link plannedClient} does to the store's transactions, and what it counts of them. */
+ interface Plan {
+diff --git a/packages/coding-agent/test/session/sql-transaction-recorder.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/fa9e5bec06aad44ea8bb24a2070eace7c89a6930/preimage b/packages/coding-agent/test/session/sql-transaction-recorder.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/fa9e5bec06aad44ea8bb24a2070eace7c89a6930/postimage
+index 06e2419..09f8ad3 100644
+--- a/packages/coding-agent/test/session/sql-transaction-recorder.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/fa9e5bec06aad44ea8bb24a2070eace7c89a6930/preimage
++++ b/packages/coding-agent/test/session/sql-transaction-recorder.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/fa9e5bec06aad44ea8bb24a2070eace7c89a6930/postimage
+@@ -26,14 +26,9 @@ export interface TransactionRecord {
+  * COMMIT landed (a throw reports the COMMIT failed, as a connection lost right
+  * after it would). On SQLite the store sends `BEGIN IMMEDIATE` and `COMMIT`
+  * itself; on PostgreSQL it sends its opening (`BEGIN …`) and `COMMIT` on a
+-<<<<<<<
+- * connection it reserves; on MySQL `transaction()` sends them, or, for a
+- * fenced write on a client that reserves connections, the store sends
+- * `START TRANSACTION` and `COMMIT` on a connection it reserves.
+-=======
+- * connection it reserves; on MySQL and MariaDB a journal write sends `START TRANSACTION` and `COMMIT` on a connection
+- * it reserves too, where its `COMMIT` is handed over (r6 section 7), and `transaction()` sends them for other work.
+->>>>>>>
++ * connection it reserves; on MySQL and MariaDB a journal write, and a fenced write on a client that reserves
++ * connections, sends `START TRANSACTION` and `COMMIT` on a connection it reserves too, where a journal write's `COMMIT`
++ * is handed over (r6 section 7), and `transaction()` sends them for other work.
+  */
+ export class TestClient {
+ 	readonly transactions: TransactionRecord[] = [];
+@@ -125,11 +120,7 @@ export class TestClient {
+ 		return {
+ 			unsafe: async (query, values) => {
+ 				if (query !== "ROLLBACK") this.beforeReach?.();
+-<<<<<<<
+-				if (/^\s*(?:BEGIN|START TRANSACTION)\b/i.test(query)) {
+-=======
+ 				if (/^\s*(?:BEGIN|START\s+TRANSACTION)\b/i.test(query)) {
+->>>>>>>
+ 					open = begin();
+ 				} else if (open && query === "COMMIT") {
+ 					const record = open;
+diff --git a/packages/coding-agent/src/session/sql-session-storage.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/d40bc76da20694521afa9ce661280a5669ce6216/preimage b/packages/coding-agent/src/session/sql-session-storage.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/d40bc76da20694521afa9ce661280a5669ce6216/postimage
+index b50ed5b..c2b0868 100644
+--- a/packages/coding-agent/src/session/sql-session-storage.ts.preimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/d40bc76da20694521afa9ce661280a5669ce6216/preimage
++++ b/packages/coding-agent/src/session/sql-session-storage.ts.postimage:work/.tmp/hjobs-PortSqlUnitM.TnJB/cf-rerere/rr-cache/d40bc76da20694521afa9ce661280a5669ce6216/postimage
+@@ -1877,14 +1877,16 @@ class OwnLeaseLocked extends Error {
+ const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
+ 
+ /**
+-<<<<<<<
+  * A journal write's gate found its request's receipt (CHAIN9 section 4, step 2): the attempt rolls back having done
+  * no work, and answers the receipt (`done`: `replayed` with its result; `void`). Never leaves the store.
+  */
+ class ReceiptFound extends Error {
+ 	constructor(readonly receipt: StoredReceipt) {
+ 		super(`SqlSessionStorage: the request is decided already (${receipt.state})`);
+-=======
++	}
++}
++
++/**
+  * How long past a lease statement's lock bound this process waits for its answer (see {@link LeaseReplyBound}). The
+  * lock waits themselves end at the deadline (the server's lock timeout, a NOWAIT retry's end, MariaDB's statement
+  * bound), so the answers that remain are a refusal already decided on the server and the round trips that carry it
+@@ -1936,12 +1938,10 @@ class LeaseReplyTimeout extends Error {
+ 		readonly lockedOut = false,
+ 	) {
+ 		super(`SqlSessionStorage: ${reason}`);
+->>>>>>>
+ 	}
+ }
+ 
+ /**
+-<<<<<<<
+  * The `COMMIT` of a journal write's attempt was handed over and gave no commit proof (CHAIN9 section 4): no answer,
+  * an error, or PostgreSQL's `ROLLBACK`. The attempt is never run again (no retry of the store's sees through this
+  * error), and the request is settled at once. Never leaves the store.
+@@ -1949,7 +1949,10 @@ class LeaseReplyTimeout extends Error {
+ class CommitAnswerLost extends Error {
+ 	constructor(cause: unknown) {
+ 		super("SqlSessionStorage: a journal write handed its COMMIT over and got no commit proof", { cause });
+-=======
++	}
++}
++
++/**
+  * The state the server lists for a statement that waits for a lock it names itself: MySQL's and MariaDB's
+  * `Waiting for table metadata lock` (behind `LOCK TABLES` or DDL), `Waiting for global read lock`, `Waiting for
+  * commit lock` and the like. A statement waiting for an InnoDB row lock (an `INSERT` behind another transaction's
+@@ -2276,13 +2279,10 @@ class LeaseReplyBound {
+ 				),
+ 			() => reject?.(new LeaseReplyTimeout(reason, this.#contended)),
+ 		);
+->>>>>>>
+ 	}
+ }
+ 
+ /**
+-<<<<<<<
+-=======
+  * A journal write's `admit()` (CHAIN9 section 7) answered false at the `COMMIT` hand-off: the attempt rolled back
+  * before its `COMMIT` was handed over (`not sent`). The storage that gave `admit` turns it into its pinned refusal.
+  */
+@@ -2391,7 +2391,6 @@ function appendResult(path: string, left: JournalRevision | undefined, at: numbe
+ const RECEIPT_DELETE_BATCH = 256;
+ 
+ /**
+->>>>>>>
+  * `work`'s outcome, or `"timeout"` once `ms` passed without one: the caller
+  * stops waiting and `work` runs on. The timer never keeps the process alive.
+  */
+@@ -6445,18 +6444,14 @@ interface LeaseFence {
+ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 	/** Reads return a revision and writes compare a tag beside the size (`xmin`, or `write_id`). */
+ 	readonly comparesTags = true;
+-<<<<<<<
+ 	/** Every journal write commits one receipt of its request (CHAIN9). */
+ 	readonly takesReceipts = true;
+ 	/** The requests this store sent attempts or settles of, by id, until released and finished (CHAIN9 section 4b). */
+ 	readonly #requestTracks = new Map<string, RequestTrack>();
+ 	/** Released ids whose every attempt and settle got a terminal answer: deleted inside the store's next journal write. */
+ 	#receiptsToDelete: string[] = [];
+-	readonly #client: SqlSessionStorageClient;
+-=======
+ 	/** The client; while the store opens, the same client observed, so the open's notice names its statement (see init). */
+ 	#client: SqlSessionStorageClient;
+->>>>>>>
+ 	readonly #adapter: SqlSessionStorageAdapter;
+ 	readonly #table: string;
+ 	readonly #leaseTable: string;
+@@ -8789,7 +8784,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 		journal?: JournalSteps,
+ 	): Promise<void> {
+ 		const lease = this.#q.lease;
+-<<<<<<<
+ 		// A journal write's receipt gate runs first, before the fence, then the delete of released receipts (section
+ 		// 4b); its receipt last (CHAIN9 section 4).
+ 		const steps = (inner: (transaction: SqlSessionStorageTransaction) => Promise<void>) =>
+@@ -8801,13 +8795,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 						await journal.finish(transaction);
+ 					}
+ 				: inner;
+-		if (!lease || this.#gate !== "row" || fences.length === 0)
+-			return this.#transaction(operation, steps(work), lane, packet, journal?.hooks);
+-		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
+-=======
+ 		// A write's give-up is told under its first fence (the session the write names first).
+ 		const first = fences[0];
+-		if (!lease || this.#gate !== "row" || !first) return this.#transaction(operation, work, lane, packet);
++		if (!lease || this.#gate !== "row" || !first) {
++			return this.#transaction(operation, steps(work), lane, packet, journal?.hooks);
++		}
+ 		let deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
+ 		// The fence's connection and its answer end by the fence's deadline too (see LeaseReplyBound). The bound gets the
+ 		// attempt's reserved connection and closes it when it gives up, so the server ends the transaction and the share
+@@ -8819,7 +8811,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 		// #mysqlTransaction).
+ 		const reserved =
+ 			this.#adapter === "postgres" || (this.#adapter === "mysql" && this.#client.reserve !== undefined);
+->>>>>>>
+ 		for (;;) {
+ 			// This attempt's own bound: an attempt a bound gave up on may still answer, and it reads the bound that gave
+ 			// up on it, never the next attempt's.
+@@ -8827,6 +8818,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 			// Whether this attempt's fence answered and its write was sent: from then on its outcome is the write's,
+ 			// and only a read of the database can say whether it committed.
+ 			let sent = false;
++			// Whether this attempt handed a journal write's COMMIT over (CHAIN9 section 4): from then on only the
++			// request's settle decides its outcome, whatever the bound does.
++			let handedOver = false;
++			const hooks: AttemptHooks | undefined = journal && {
++				...journal.hooks,
++				handOver: () => {
++					journal.hooks.handOver();
++					handedOver = true;
++				},
++			};
+ 			const fenced = async (transaction: SqlSessionStorageTransaction): Promise<void> => {
+ 				// An attempt on a reserved connection started when the pool gave it (the check below).
+ 				if (!reserved) attempt.start();
+@@ -8834,32 +8835,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 				await this.#runFences(transaction, lease, fences, attempt.lockDeadline, attempt);
+ 				attempt.answered();
+ 				sent = true;
++				await work(transaction);
++			};
++			const journalled = steps(fenced);
++			const bounded = async (transaction: SqlSessionStorageTransaction): Promise<void> => {
+ 				try {
+-					await work(transaction);
++					await journalled(transaction);
+ 				} catch (err) {
+ 					// The store runs the transaction again for a conflict: its wait for a connection is bounded from now.
++					// A conflict before the fence answered leaves the bound as it is.
+ 					if (isRetryableConflict(err)) attempt.again();
+ 					throw err;
+ 				}
+ 			};
+ 			const started = (connection: SqlSessionStorageReservedConnection) => attempt.start(connection);
+ 			try {
+-<<<<<<<
+-				await attempt.run(this.#transaction(operation, fenced, lane, packet, reserved ? started : undefined));
+-=======
+-				await this.#transaction(
+-					operation,
+-					steps(async transaction => {
+-						await this.#runFences(transaction, lease, fences, deadline);
+-						await work(transaction);
+-					}),
+-					lane,
+-					packet,
+-					journal?.hooks,
+-				);
+->>>>>>>
++				// The receipt gate and the delete of released receipts run inside the bound, before the fence answers:
++				// a gate that stalls is bounded as the fence is. An attempt the bound gave up on never handed its
++				// COMMIT over, so its request is `not sent`, and the one resend below is a second attempt of the same
++				// request, whose gate runs first again (CHAIN9 section 4).
++				await attempt.run(this.#transaction(operation, bounded, lane, packet, hooks, reserved ? started : undefined));
+ 				return;
+ 			} catch (err) {
++				// A give-up can only come before the fence answered, and the COMMIT goes after it; were it ever to come
++				// after the hand-off, the outcome is the request's, which its settle decides, never a lease timeout.
++				if (handedOver && err instanceof LeaseReplyTimeout) throw new CommitAnswerLost(err);
+ 				if (attempt.abandoned && !sent && !resent && this.#fencesProven(fences)) {
+ 					// The bound gave up before the lease check answered, so the attempt sent no write and committed
+ 					// nothing: the write is sent once more, from its opening, on a new connection whose own fence checks
+@@ -9053,24 +9053,37 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 				"SET LOCAL lock_timeout TO DEFAULT",
+ 			];
+ 		}
+-<<<<<<<
+-		// The bound of the attempt that ran last, and whether its fence answered and its write was sent.
+-		const last: { bound?: LeaseReplyBound; sent: boolean } = { sent: false };
++		// The bound of the attempt that ran last, whether its fence answered and its write was sent, and whether it
++		// handed a journal write's COMMIT over (CHAIN9 section 4).
++		const last: { bound?: LeaseReplyBound; sent: boolean; handedOver: boolean } = { sent: false, handedOver: false };
++		const hooks: AttemptHooks | undefined = journal && {
++			...journal.hooks,
++			handOver: () => {
++				journal.hooks.handOver();
++				last.handedOver = true;
++			},
++		};
+ 		const send = () =>
+ 			this.#retryConflicts(async () => {
+ 				// The fence's connection and its answer, the first round trip, end by the attempt's fence deadline too.
++				// The receipt gate is in that round trip, so it is bounded with the fence.
+ 				const attemptBound = fence
+ 					? new LeaseReplyBound(performance.now() + LEASE_FENCE_LOCK_BOUND_MS, "session lease check")
+ 					: undefined;
+ 				last.bound = attemptBound;
+ 				last.sent = false;
++				last.handedOver = false;
+ 				let fenced = false;
+ 				try {
+ 					const attempt = this.#postgres(
+-						operation,
++						"append",
+ 						"write",
+ 						async (transaction, answers) => {
+ 							fenced = true;
++							if (journal) {
++								const found = storedReceipt((answers[1] ?? []) as unknown as ReceiptRow[]);
++								if (found) throw new ReceiptFound(found);
++							}
+ 							if (fence) {
+ 								attemptBound?.answered();
+ 								// The fence's last statement, before the bound goes back: a held row, or another holder's.
+@@ -9080,6 +9093,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 							}
+ 							last.sent = true;
+ 							await work(transaction);
++							if (journal) await journal.finish(transaction);
+ 						},
+ 						after,
+ 						() => {
+@@ -9087,9 +9101,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 						},
+ 						undefined,
+ 						attemptBound ? connection => attemptBound.start(connection) : undefined,
++						hooks,
+ 					);
+ 					await (attemptBound ? attemptBound.run(attempt) : attempt);
+ 				} catch (err) {
++					// After the hand-off only the request's settle decides (see #fencedTransaction).
++					if (last.handedOver && err instanceof LeaseReplyTimeout) throw new CommitAnswerLost(err);
+ 					if (fence && err instanceof LeaseReplyTimeout) throw this.#fenceTimeout(fence, err, err.reason);
+ 					// In the first round trip only the fence waits for a lock.
+ 					if (!fence || fenced || !isLockTimeoutError(err)) throw err;
+@@ -9101,48 +9118,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 			await send();
+ 		} catch (err) {
+ 			// The bound gave up before the fence answered: the write is sent once more, as #fencedTransaction sends
+-			// one, and a second give-up fails it.
++			// one, a second attempt of the same request whose receipt gate runs first again; a second give-up fails it.
+ 			if (!last.bound?.abandoned || last.sent || !this.#fencesProven(fences)) throw err;
+ 			await send();
+ 		}
+-=======
+-		return this.#retryConflicts(async () => {
+-			let fenced = false;
+-			try {
+-				await this.#postgres(
+-					"append",
+-					"write",
+-					async (transaction, answers) => {
+-						fenced = true;
+-						if (journal) {
+-							const found = storedReceipt((answers[1] ?? []) as unknown as ReceiptRow[]);
+-							if (found) throw new ReceiptFound(found);
+-						}
+-						if (fence) {
+-							// The fence's last statement, before the bound goes back: a held row, or another holder's.
+-							const found = (answers.at(-2) ?? []).length > 0;
+-							if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
+-							this.#refuseLapsed([fence]);
+-						}
+-						await work(transaction);
+-						if (journal) await journal.finish(transaction);
+-					},
+-					after,
+-					() => {
+-						fenced = false;
+-					},
+-					undefined,
+-					undefined,
+-					journal?.hooks,
+-				);
+-			} catch (err) {
+-				// In the first round trip only the fence waits for a lock.
+-				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
+-				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
+-				throw this.#fenceTimeout(fence, err);
+-			}
+-		});
+->>>>>>>
+ 	}
+ 
+ 	/**
+@@ -9560,12 +9539,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 		after?: readonly string[] | (() => readonly string[]),
+ 		onAttempt?: () => void,
+ 		lane: PgLane = pgTransactionLane(operation, mode),
+-<<<<<<<
+ 		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void | (() => void),
+-=======
+-		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void,
+ 		hooks?: AttemptHooks,
+->>>>>>>
+ 	): Promise<T> {
+ 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
+ 		let endedOnce = false;
+@@ -9659,12 +9634,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 				const sqlstate = pgSqlstate(err);
+ 				// 25P03 proves nothing committed, even at COMMIT; a second must not use another retry's budget.
+ 				if (sqlstate === "25P03") {
+-<<<<<<<
+ 					await close();
+-=======
+-					await reserved.close();
+ 					ended(false);
+->>>>>>>
+ 					if (idleOnce) throw err;
+ 					idleOnce = true;
+ 					logger.warn("SqlSessionStorage runs a transaction again: the server ended it for idleness", {
+@@ -9680,12 +9651,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 				// `exit_on_error` made it a FATAL that ended the connection.
+ 				const repairable = sqlstate === "25006" || sqlstate === "42501";
+ 				if (left === "ended" && !(work === undefined && repairable)) {
+-<<<<<<<
+ 					await close();
+-=======
+-					await reserved.close();
+ 					ended(false);
+->>>>>>>
+ 					// A one-shot carried its own COMMIT in that query, so a connection that ended there may have
+ 					// committed: the outcome is unknown and nothing runs again. An ordinary first round trip
+ 					// commits nothing, so it does, once.
+@@ -9704,21 +9671,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 				// the block leaves that block aborted, so its `COMMIT` answers `ROLLBACK` (`over`), and a
+ 				// refusal the store repairs is `open`: both of those still run again below.
+ 				if (left === "unopened" && work === undefined) {
+-<<<<<<<
+ 					await close();
+-					throw err;
+-				}
+-				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
+-					await close();
+-=======
+-					await reserved.close();
+ 					ended(false);
+ 					throw err;
+ 				}
+ 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
+-					await reserved.close();
++					await close();
+ 					ended(false);
+->>>>>>>
+ 					logger.warn(PG_REPAIR_WARNING, {
+ 						operation,
+ 						sqlstate: sqlstate ?? pgErrorCode(err),
+@@ -9733,40 +9692,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 					throw err;
+ 				}
+ 				if (left === "over") {
+-<<<<<<<
+ 					await handBack();
+-					throw err;
+-				}
+-				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
+-					await close();
+-=======
+-					await reserved.release();
+ 					ended(false);
+ 					throw err;
+ 				}
+ 				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
+-					await reserved.close();
++					await close();
+ 					ended(false);
+->>>>>>>
+ 					throw err;
+ 				}
+ 				try {
+ 					await reserved.unsafe("ROLLBACK");
+ 				} catch {
+-<<<<<<<
+ 					await close();
+-					throw err;
+-				}
+-				await handBack();
+-				throw err;
+-			}
+-			await handBack();
+-=======
+-					await reserved.close();
+ 					ended(false);
+ 					throw err;
+ 				}
+-				await reserved.release();
++				await handBack();
+ 				ended(true);
+ 				throw err;
+ 			}
+@@ -9777,12 +9719,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 				try {
+ 					answer = await handedOver;
+ 				} catch (err) {
+-					await reserved.close().catch(() => undefined);
++					await close().catch(() => undefined);
+ 					hooks.ended(false);
+ 					throw new CommitAnswerLost(err);
+ 				}
+ 				if (answer.command === "ROLLBACK") {
+-					await reserved.release();
++					await handBack();
+ 					hooks.ended(false);
+ 					throw new CommitAnswerLost(
+ 						new Error(
+@@ -9790,12 +9732,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 						),
+ 					);
+ 				}
+-				await reserved.release();
++				await handBack();
+ 				hooks.ended(true);
+ 				return result;
+ 			}
+-			await reserved.release();
+->>>>>>>
++			await handBack();
+ 			if (committed.command === "ROLLBACK") {
+ 				throw new Error(
+ 					`SqlSessionStorage: PostgreSQL rolled back the ${operation} transaction; its COMMIT answered ROLLBACK`,
+@@ -9871,32 +9812,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 	 * `reservedCheck` is {@link #postgres}'s; on MySQL, where the client
+ 	 * reserves connections, it has the transaction run on one reserved for it,
+ 	 * which it gets first (see {@link #mysqlTransaction}); SQLite reserves no
+-	 * connection and does not run it.
++	 * connection and does not run it. `hooks` make it a journal write's
++	 * attempt, whose `COMMIT` the store hands over itself (CHAIN9 section 4),
++	 * on MySQL on a connection reserved for it with `reservedCheck` as above.
+ 	 */
+ 	#transaction(
+ 		operation: PgOperation,
+ 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+ 		lane?: PgLane,
+ 		packet?: number,
+-<<<<<<<
+ 		hooks?: AttemptHooks,
+-	): Promise<void> {
+-		if (this.#adapter === "postgres") {
+-			return this.#retryConflicts(() =>
+-				this.#postgres(operation, "write", work, undefined, undefined, lane, undefined, hooks),
+-			);
+-		}
+-		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet, hooks);
+-=======
+ 		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void | (() => void),
+ 	): Promise<void> {
+ 		if (this.#adapter === "postgres") {
+ 			return this.#retryConflicts(() =>
+-				this.#postgres(operation, "write", work, undefined, undefined, lane, reservedCheck),
++				this.#postgres(operation, "write", work, undefined, undefined, lane, reservedCheck, hooks),
+ 			);
+ 		}
+-		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet, reservedCheck);
+->>>>>>>
++		if (this.#adapter === "mysql") return this.#mysqlTransaction(work, packet, hooks, reservedCheck);
+ 		return this.#exclusive(async () => {
+ 			// SQLite runs in the store's process: every attempt ends with the call (CHAIN9 section 4b).
+ 			hooks?.started();
+@@ -9976,28 +9909,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 	async #mysqlTransaction(
+ 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+ 		packet: number | undefined,
+-<<<<<<<
+ 		hooks?: AttemptHooks,
+-=======
+ 		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void | (() => void),
+->>>>>>>
+ 	): Promise<void> {
+ 		try {
+ 			await this.#retryConflicts(() => {
+ 				const fits = this.#packetBeforeRaise;
+-<<<<<<<
+ 				const fitting =
+ 					packet !== undefined && fits !== undefined && packet > fits && this.#client.reserve ? packet : undefined;
++				// A journal write runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 section 4).
++				if (hooks) return this.#mysqlJournalAttempt(fitting, work, hooks, reservedCheck);
+ 				if (reservedCheck && this.#client.reserve) {
+ 					return this.#mysqlReservedTransaction(work, reservedCheck, fitting);
+ 				}
+ 				return fitting === undefined ? this.#client.transaction(work) : this.#onFittingConnection(fitting, work);
+-=======
+-				const fitting = packet !== undefined && fits !== undefined && packet > fits && this.#client.reserve;
+-				// A journal write runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 section 4).
+-				if (hooks) return this.#mysqlJournalAttempt(fitting ? packet : undefined, work, hooks);
+-				return fitting ? this.#onFittingConnection(packet, work) : this.#client.transaction(work);
+->>>>>>>
+ 			});
+ 		} catch (err) {
+ 			if (packetLimitInDoubt(err)) {
+@@ -10044,37 +9969,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 	}
+ 
+ 	/**
+-<<<<<<<
+-	 * A reserved MySQL connection whose own `max_allowed_packet` holds `packet`, or the first the pool gives where
+-	 * `packet` is unset, with what `reservedCheck` returned for it. A connection keeps the value it opened with, and
+-	 * the pool hands out an idle one before it dials one, so each reserved connection that holds less is closed: the
+-	 * pool drops it for good, and dials a new one, which takes the server's present value, once no idle one is left.
+-	 * Gives up after {@link MYSQL_FITTING_CONNECTION_TRIES} connections. `reservedCheck` (a fence's bound, see
+-	 * {@link #mysqlReservedTransaction}) gets each connection before anything is sent on it, its packet read included:
+-	 * what it throws gives that connection back to the pool and is thrown, and what it returns runs before a
+-	 * connection that holds less, or whose read failed, is closed.
+-=======
+ 	 * One attempt of a MySQL or MariaDB journal write (CHAIN9 section 4): on a reserved connection (one whose own
+ 	 * `max_allowed_packet` holds `packet`, when given), `START TRANSACTION`, `work` (the receipt gate first), then
+ 	 * `hooks.handOver()` and the `COMMIT` hand-off in one synchronous step. An error before the hand-off rolls back
+-	 * (`not sent`); a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}.
++	 * (`not sent`); a `COMMIT` with no answer, or an error answer, is {@link CommitAnswerLost}. `reservedCheck` (a
++	 * fence's bound, see {@link #mysqlReservedTransaction}) gets the connection before anything is sent on it, and
++	 * what it returned runs before the connection goes back to the pool or is closed.
+ 	 */
+ 	async #mysqlJournalAttempt(
+ 		packet: number | undefined,
+ 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+ 		hooks: AttemptHooks,
++		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void | (() => void),
+ 	): Promise<void> {
+-		const reserve = this.#client.reserve?.bind(this.#client);
+-		if (!reserve) throw new Error(MYSQL_NO_RESERVE);
+-		const connection = packet !== undefined ? await this.#fittingConnection(packet) : await reserve();
++		if (!this.#client.reserve) throw new Error(MYSQL_NO_RESERVE);
++		const { connection, ended } = await this.#fittingConnection(packet, reservedCheck);
+ 		const state = { broken: false };
+ 		try {
+ 			await this.#mysqlJournalOn(connection, work, hooks, state);
+ 		} catch (err) {
++			if (typeof ended === "function") ended();
++			// A connection the bound already closed answers neither; the pool opens another in its place.
+ 			if (state.broken) await connection.close().catch(() => undefined);
+-			else await connection.release();
++			else await connection.release().catch(() => undefined);
+ 			throw err;
+ 		}
++		if (typeof ended === "function") ended();
+ 		await connection.release();
+ 	}
+ 
+@@ -10121,11 +10041,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 	}
+ 
+ 	/**
+-	 * A reserved MySQL connection whose own `max_allowed_packet` holds `packet`. A connection keeps the value it
+-	 * opened with, and the pool hands out an idle one before it dials one, so each reserved connection that holds less
+-	 * is closed: the pool drops it for good, and dials a new one, which takes the server's present value, once no idle
+-	 * one is left. Gives up after {@link MYSQL_FITTING_CONNECTION_TRIES} connections.
+->>>>>>>
++	 * A reserved MySQL connection whose own `max_allowed_packet` holds `packet`, or the first the pool gives where
++	 * `packet` is unset, with what `reservedCheck` returned for it. A connection keeps the value it opened with, and
++	 * the pool hands out an idle one before it dials one, so each reserved connection that holds less is closed: the
++	 * pool drops it for good, and dials a new one, which takes the server's present value, once no idle one is left.
++	 * Gives up after {@link MYSQL_FITTING_CONNECTION_TRIES} connections. `reservedCheck` (a fence's bound, see
++	 * {@link #mysqlReservedTransaction}) gets each connection before anything is sent on it, its packet read included:
++	 * what it throws gives that connection back to the pool and is thrown, and what it returns runs before a
++	 * connection that holds less, or whose read failed, is closed.
+ 	 */
+ 	async #fittingConnection(
+ 		packet: number | undefined,
