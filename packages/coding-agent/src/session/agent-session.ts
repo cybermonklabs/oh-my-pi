@@ -16495,6 +16495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void this.abort();
 			},
 			hasPendingMessages: () => this.hasPendingMessages,
+			hasQueuedMessages: () => this.queuedMessageCount > 0,
 			withdrawQueued: (tags, options) => this.withdrawQueued(tags, options),
 			withdrawsQueuedCards: true,
 			shutdown: () => {
@@ -16603,7 +16604,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			get withdrawsQueuedCards() {
 				return baseCtx.withdrawsQueuedCards;
 			},
-			hasQueuedMessages: baseCtx.hasPendingMessages,
+			hasQueuedMessages: baseCtx.hasQueuedMessages,
 			signal: controller.signal,
 		} as unknown as CustomCommandContext;
 
@@ -18710,7 +18711,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get hasPendingMessages(): boolean {
 		if (this.queuedMessageCount > 0) return true;
 		if (this.#irc.hasDeferredWakes() && !this.#acpDefersAgentInitiatedTurns()) return true;
-		return this.#agentInitiatedTurnsSuppressed() ? this.#queuedWakeDespiteSuppression() : this.#hasQueuedWake();
+		if (this.#agentInitiatedTurnsSuppressed()) return this.#queuedWakeDespiteSuppression();
+		return this.#hasQueuedWake() || this.#passiveResultGetsTurn();
+	}
+
+	/** Whether the result of a job that holds no run waits for a turn: in an external host it only rides a live one. */
+	#passiveResultGetsTurn(): boolean {
+		return (
+			this.backgroundLifecycle !== "externalHost" &&
+			(this.yieldQueue.hasDeliverable("passive-job-result") || this.yieldQueue.hasDeliverable("passive-job-notify"))
+		);
 	}
 
 	/** Whether an empty submit should interrupt the streaming turn: displayable input is
