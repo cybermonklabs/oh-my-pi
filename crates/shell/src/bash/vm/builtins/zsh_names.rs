@@ -1818,7 +1818,7 @@ fn whence_one(
 	// zsh: under `-a` a name is reported, and sets the status, only while
 	// no name so far found anything; otherwise whenever its search failed.
 	let missed = if all_path {
-		!*informed
+		found.is_empty()
 	} else {
 		found.is_empty()
 	};
