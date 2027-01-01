@@ -3996,7 +3996,6 @@ export class SessionManager {
 		} else {
 			// Tag-only, with no bytes: a refusal of it reads the row back, and no byte match can take it over.
 			this.#expectFile(revision.size);
-			this.#storage.pinRevision?.(next, { size: revision.size, tag: revision.tag }, this);
 		}
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
