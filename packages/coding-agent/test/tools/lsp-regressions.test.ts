@@ -16,6 +16,8 @@ import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
+import type { LinterCliLimits } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-process";
+import { SwiftLintClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/swiftlint-client";
 import {
 	applyTextEditsToString,
 	applyWorkspaceEdit,
@@ -36,6 +38,7 @@ import {
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
+import * as fileWriteFallback from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import {
 	applyCodeAction,
 	collectGlobMatches,
@@ -367,12 +370,40 @@ function completedProcess(stdout = "", stderr = "", exitCode = 0): Subprocess {
 	} as Subprocess;
 }
 
+/**
+ * A spawn call as the test reads it. A bounded run (runBounded) spawns its supervisor, which carries the command's
+ * argv in `OMP_BOUNDED_RUN_ARG_<n>` and its cwd in the spec; the call is recorded as that command in that cwd.
+ */
+function spawnedCall(cmd: string[], options?: BunSpawnOptions): BunSpawnCall {
+	const env = options?.env;
+	const spec = env?.OMP_BOUNDED_RUN_SPEC;
+	if (!env || !spec) return { cmd, options };
+	const argv: string[] = [];
+	for (let arg = env.OMP_BOUNDED_RUN_ARG_0, i = 0; arg !== undefined; arg = env[`OMP_BOUNDED_RUN_ARG_${++i}`]) {
+		argv.push(arg);
+	}
+	const parsed: unknown = JSON.parse(spec);
+	const cwd = parsed && typeof parsed === "object" && "cwd" in parsed ? String(parsed.cwd) : undefined;
+	return { cmd: argv, options: { ...options, cwd } };
+}
+
 function recordBunSpawn(calls: BunSpawnCall[], outputForCommand: (cmd: string[]) => BunSpawnOutput = () => ({})): void {
 	vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: BunSpawnOptions) => {
-		const recordedCmd = [...cmd];
-		calls.push({ cmd: recordedCmd, options });
-		const output = outputForCommand(recordedCmd);
-		return completedProcess(output.stdout, output.stderr, output.exitCode);
+		const call = spawnedCall([...cmd], options);
+		calls.push(call);
+		const output = outputForCommand(call.cmd);
+		if (call.options === options) return completedProcess(output.stdout, output.stderr, output.exitCode);
+		// A supervisor that ran the command to its exit and reports it over IPC, then exits cleanly.
+		const supervisor = Object.assign(completedProcess(output.stdout, output.stderr), {
+			exitCode: 0,
+			signalCode: null,
+			send: () => true,
+			disconnect: () => {},
+			unref: () => {},
+		});
+		const ipc = options?.ipc as ((message: unknown, subprocess: Subprocess) => void) | undefined;
+		queueMicrotask(() => ipc?.({ t: "done", exit: { code: output.exitCode ?? 0 }, mode: "subreaper" }, supervisor));
+		return supervisor;
 	}) as typeof Bun.spawn);
 }
 
@@ -1961,24 +1992,49 @@ describe("lsp regressions", () => {
 		return writeFakeExecutable(cwd, name, source.replace("REPORT", report));
 	}
 
-	it.skipIf(process.platform !== "linux")(
-		"reports a Biome lint its memory cap ends as a failed server, not as a clean file",
-		async () => {
+	// The time limit is not among these: a client never ends a run before the lsp call's own timeout (`budgetMs`), so
+	// through the tool that bound is the call's timeout.
+	const boundCases = [
+		[
+			"memory cap",
+			`const held = [];\nsetInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);\n`,
+			{ maxRssBytes: 128 * 1024 * 1024 },
+		],
+		[
+			"output cap",
+			`process.stdout.write(Buffer.alloc(4 * 1024 * 1024, 120));\nsetInterval(() => {}, 60_000);\n`,
+			{ maxOutputBytes: 1024 * 1024 },
+		],
+	] as const satisfies readonly (readonly [string, string, LinterCliLimits])[];
+	const linters = [
+		[
+			"Biome",
+			"biome",
+			(config: ServerConfig, root: string, limits: LinterCliLimits) => new BiomeClient(config, root, limits),
+		],
+		[
+			"SwiftLint",
+			"swiftlint",
+			(config: ServerConfig, root: string, limits: LinterCliLimits) => new SwiftLintClient(config, root, limits),
+		],
+	] as const;
+
+	const linterBoundCases = linters.flatMap(([label, name, createClient]) =>
+		boundCases.map(([bound, source, limits]) => [label, bound, name, createClient, source, limits] as const),
+	);
+
+	it.skipIf(process.platform !== "linux").each(linterBoundCases)(
+		"reports a %s lint its %s ends as a failed server, not as a clean file",
+		async (_label, bound, name, createClient, source, limits) => {
 			await initTheme();
 			const target = path.join(cwd, "target.ts");
 			await Bun.write(target, "export const target = 1;\n");
-			const command = biomeStandIn(
-				"biome-allocate",
-				`const held = [];
-setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
-`,
-			);
 			useServers({
-				biome: {
+				[name]: {
 					...FAKE_TS,
-					command: "biome",
-					resolvedCommand: command,
-					createClient: (config, root) => new BiomeClient(config, root, { maxRssBytes: 128 * 1024 * 1024 }),
+					command: name,
+					resolvedCommand: biomeStandIn(`${name}-bounded`, source),
+					createClient: (config, root) => createClient(config, root, { timeoutMs: 600_000, ...limits }),
 				},
 			});
 
@@ -1986,7 +2042,8 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 
 			expect(result.details?.success).toBe(false);
 			expect(textResult(result)).toContain("all language servers failed");
-			expect(textResult(result)).toContain("diagnostics incomplete: biome: Biome lint ended at its memory cap");
+			expect(textResult(result)).toContain(`diagnostics incomplete: ${name}: `);
+			expect(textResult(result)).toContain(`ended at its ${bound}; the file is unverified`);
 		},
 		30_000,
 	);
@@ -2007,26 +2064,83 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
 	}, 30_000);
 
-	it("puts the content back when the write's budget ends a Biome format, and writes nothing after it returns", async () => {
-		const target = path.join(cwd, "target.ts");
-		const command = biomeStandIn(
-			"biome-format-hang",
-			`require("node:fs").writeFileSync(process.argv[process.argv.length - 1], "export const val");
-setInterval(() => {}, 1_000);
-`,
-		);
-		// The runner's own bound outlasts the write's 5 s budget and the 4.5 s the write then waits for the formatter,
-		// so only the budget's abort can end this run before the later write below.
+	/**
+	 * A stand-in `biome format` named `name`. It begins Biome's output, then records its pid, its parent (the run's
+	 * supervisor) and its arguments in `started`. With `fail` it then exits 1. Otherwise it runs until it is stopped,
+	 * and once `late` exists it writes a stale output and makes `<late>.done`. As Biome does, it writes the file its
+	 * last argument names under `--write`, and under `--stdin-file-path=<path>` reads the content from stdin and writes
+	 * stdout.
+	 */
+	function formatStandIn(name: string, { fail = false } = {}): { command: string; started: string; late: string } {
+		const started = path.join(cwd, `${name}.started`);
+		const late = path.join(cwd, `${name}.late`);
+		const source = `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const last = args.at(-1);
+const stdin = last.startsWith("--stdin-file-path=");
+if (stdin) fs.readFileSync(0);
+const output = text => (stdin ? fs.writeSync(1, text) : fs.writeFileSync(last, text));
+output("export const val");
+fs.writeFileSync(${JSON.stringify(started)}, JSON.stringify({ pid: process.pid, supervisor: process.ppid, args }));
+${fail ? "process.exit(1);" : ""}
+const wait = setInterval(() => {
+	if (!fs.existsSync(${JSON.stringify(late)})) return;
+	clearInterval(wait);
+	output("export const stale = 3;\\n");
+	fs.writeFileSync(${JSON.stringify(`${late}.done`)}, "");
+	setInterval(() => {}, 60_000);
+}, 20);
+`;
+		return { command: writeFakeExecutable(cwd, name, source), started, late };
+	}
+
+	/** Serve `.ts` files with a Biome client for `command` whose runs end at `timeoutMs`. */
+	function useBiomeFormatter(command: string, timeoutMs: number): void {
 		useServers({
 			biome: {
 				...FAKE_TS,
 				command: "biome",
 				resolvedCommand: command,
-				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs: 12_000 }),
+				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs }),
 			},
 		});
+	}
+
+	/** Poll `condition` every 20 ms; a real process changes it, on the OS clock. Fails after `ms`. */
+	async function until(condition: () => boolean, ms: number): Promise<void> {
+		const deadline = Date.now() + ms;
+		while (!condition()) {
+			if (Date.now() > deadline) throw new Error(`condition unmet after ${ms} ms`);
+			await Bun.sleep(20);
+		}
+	}
+
+	/** A process's state, parent and start time from /proc (Linux), or undefined once it is gone. */
+	function procStat(pid: number): { state: string; parent: number; start: string } | undefined {
+		try {
+			const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			const fields = raw.slice(raw.lastIndexOf(") ") + 2).split(" ");
+			return { state: fields[0]!, parent: Number(fields[1]), start: fields[19]! };
+		} catch (error) {
+			if (piUtils.hasFsCode(error, "ENOENT")) return undefined;
+			throw error;
+		}
+	}
+
+	/** Whether a process runs: it exists and is not a zombie. */
+	function procLive(pid: number): boolean {
+		const state = procStat(pid)?.state;
+		return state !== undefined && state !== "Z" && state !== "X";
+	}
+
+	// The runner's own bound (12 s) outlasts the write's 5 s budget, so only the budget's abort ends the run. Planted
+	// fault: `--write <path>` in place of stdin, so the stand-in writes its partial output into the file and the write
+	// leaves it there.
+	it("returns with its content on disk when its budget ends a Biome format that began its output", async () => {
+		const target = path.join(cwd, "target.ts");
+		const { command, started } = formatStandIn("biome-format-hang");
+		useBiomeFormatter(command, 12_000);
 		const content = "export const value = 1;\n";
-		const started = Date.now();
 
 		const result = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
 			target,
@@ -2035,13 +2149,127 @@ setInterval(() => {}, 1_000);
 
 		expect(result.finalContent).toBe(content);
 		expect(fs.readFileSync(target, "utf8")).toBe(content);
-		const later = "export const later = 2;\n";
-		fs.writeFileSync(target, later);
-		// Real time: the bound that would end an unaborted run is the 12 s timer of a real child process, and a write
-		// the format makes after its run ends can land only before that bound plus its own write-back.
-		await Bun.sleep(Math.max(0, started + 13_000 - Date.now()));
-		expect(fs.readFileSync(target, "utf8")).toBe(later);
-	}, 40_000);
+		// The stand-in began its output, so the budget cut the format short.
+		expect(JSON.parse(fs.readFileSync(started, "utf8")).args).toEqual([
+			"format",
+			expect.stringMatching(/^--stdin-file-path=.*target\.ts$/),
+		]);
+	}, 30_000);
+
+	// Planted fault: `--write <path>` in place of stdin, so the failed run's partial output stays in the file.
+	it("commits its content when its Biome format fails after beginning its output", async () => {
+		const target = path.join(cwd, "target.ts");
+		const { command, started } = formatStandIn("biome-format-fail", { fail: true });
+		useBiomeFormatter(command, 12_000);
+		const content = "export const value = 1;\n";
+
+		const result = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+			target,
+			content,
+		);
+
+		expect(fs.existsSync(started)).toBe(true);
+		expect(result.finalContent).toBe(content);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+	}, 30_000);
+
+	// A custom formatter can settle after the write stopped waiting for it: `LspLinterClient.format` takes no signal.
+	// Planted fault: the write's own work, which goes on after its stop, commits that late result.
+	it("commits nothing of a format that settles after the write stopped waiting for it", async () => {
+		const target = path.join(cwd, "target.ts");
+		const started = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<string>();
+		useServers({
+			late: {
+				...FAKE_TS,
+				command: "late-formatter",
+				createClient: () => ({
+					format: () => {
+						started.resolve();
+						return late.promise;
+					},
+					lint: async () => [],
+				}),
+			},
+		});
+		const writes = vi.spyOn(fileWriteFallback, "writeFileWithFallback");
+		const controller = new AbortController();
+		const content = "export const value = 1;\n";
+		const writing = createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+			target,
+			content,
+			controller.signal,
+		);
+		await started.promise;
+		controller.abort(new Error("the caller stopped"));
+		const result = await writing;
+
+		late.resolve("export const formatted = 1;\n");
+		// The write's work resumes in microtasks once the late result settles, and a commit calls the write at once:
+		// one turn of the event loop runs them all.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+
+		expect(result.finalContent).toBe(content);
+		expect(writes.mock.calls.map(([, bytes]) => bytes)).toEqual([content]);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+	});
+
+	// The run's supervisor is held with SIGSTOP, so it can neither stop the formatter nor report: the write's budget
+	// ends while the formatter runs on, and the formatter's late output comes after the write returned and a newer
+	// write landed. Linux only: the test reads the supervisor's state and parent from /proc. Planted fault:
+	// `--write <path>` in place of stdin, so the formatter writes the file itself and overwrites the newer write.
+	it.skipIf(process.platform !== "linux")(
+		"keeps a newer write when a Biome format outlives its write while the run's supervisor is suspended",
+		async () => {
+			const target = path.join(cwd, "target.ts");
+			const { command, started, late } = formatStandIn("biome-format-late");
+			useBiomeFormatter(command, 25_000);
+			const original = "export const value = 1;\n";
+			const later = "export const later = 2;\n";
+			const begun = Date.now();
+			const writing = createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(target, original);
+			await until(() => fs.existsSync(started), 10_000);
+			const { pid, supervisor } = JSON.parse(fs.readFileSync(started, "utf8")) as {
+				pid: number;
+				supervisor: number;
+			};
+			const birth = procStat(supervisor)?.start;
+			expect(procStat(supervisor)?.parent).toBe(process.pid);
+			expect(procStat(pid)?.parent).toBe(supervisor);
+			const resume = () => {
+				const stat = procStat(supervisor);
+				if (stat?.start === birth && stat?.state === "T") process.kill(supervisor, "SIGCONT");
+			};
+			try {
+				process.kill(supervisor, "SIGSTOP");
+				await until(() => procStat(supervisor)?.state === "T", 1_000);
+				const whileFormatting = fs.readFileSync(target, "utf8");
+				const result = await writing;
+				const returnedAfter = Date.now() - begun;
+				const returned = fs.readFileSync(target, "utf8");
+				fs.writeFileSync(target, later);
+				fs.writeFileSync(late, "");
+				await until(() => fs.existsSync(`${late}.done`), 5_000);
+				resume();
+				await until(() => !procLive(pid) && !procLive(supervisor), 5_000);
+
+				expect({
+					finalContent: result.finalContent,
+					whileFormatting,
+					returned,
+					after: fs.readFileSync(target, "utf8"),
+				}).toEqual({ finalContent: original, whileFormatting: original, returned: original, after: later });
+				// The write stops waiting for the formatter at its 5 s budget: it returns before a further 4.5 s wait
+				// would end.
+				expect(returnedAfter).toBeLessThan(8_000);
+			} finally {
+				resume();
+			}
+		},
+		30_000,
+	);
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
 	function searchSymbols(answers: Record<string, Error | SymbolInformation[]>, query: string) {
@@ -2097,19 +2325,21 @@ setInterval(() => {}, 1_000);
 	});
 
 	it.each([
-		{ root: "a go.work-only root", use: ["./service"], builds: ["./service/..."] },
+		{ root: "a go.work-only root", use: ["./service"], builds: ["service/..."] },
 		{
 			root: "go.work beside go.mod",
 			use: [".", "./service", "./tools/helper"],
-			builds: ["./...", "./service/...", "./tools/helper/..."],
+			builds: ["...", "service/...", "tools/helper/..."],
 		},
 	])("builds every go.work use module for workspace diagnostics in $root", async ({ use, builds }) => {
 		const calls: BunSpawnCall[] = [];
-		recordBunSpawn(calls, cmd =>
-			cmd.join(" ") === "go work edit -json"
-				? { stdout: JSON.stringify({ Use: use.map(DiskPath => ({ DiskPath })) }) }
-				: {},
-		);
+		recordBunSpawn(calls, cmd => {
+			const command = cmd.join(" ");
+			if (command === "go work edit -json") {
+				return { stdout: JSON.stringify({ Use: use.map(DiskPath => ({ DiskPath })) }) };
+			}
+			return command === "go env GOWORK" ? { stdout: `${path.join(cwd, "go.work")}\n` } : {};
+		});
 		for (const dir of use) await Bun.write(path.join(cwd, dir, "go.mod"), "module example.com/m\n\ngo 1.22\n");
 		await Bun.write(path.join(cwd, "go.work"), `go 1.22\n\nuse (\n${use.map(dir => `\t${dir}\n`).join("")})\n`);
 
@@ -2117,7 +2347,7 @@ setInterval(() => {}, 1_000);
 
 		const buildCalls = calls.filter(call => call.cmd[0] === "go" && call.cmd[1] === "build");
 		expect(buildCalls).toHaveLength(1);
-		expect(buildCalls[0].cmd.slice(2).sort()).toEqual([...builds]);
+		expect(buildCalls[0].cmd.slice(2).sort()).toEqual(builds.map(pattern => path.join(cwd, pattern)).sort());
 		expect(buildCalls[0].options?.cwd).toBe(cwd);
 		expect(output).toContain("Workspace diagnostics (");
 		expect(output).toContain("go build");

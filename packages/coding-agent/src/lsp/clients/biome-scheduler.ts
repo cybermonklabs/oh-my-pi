@@ -1,6 +1,6 @@
 import { postmortem } from "@oh-my-pi/pi-utils";
 import type { Diagnostic } from "../types";
-import { BIOME_EXIT_UNOBSERVABLE, BiomeCleanupError } from "./biome-process";
+import { BIOME_CLEANUP_PENDING, BIOME_EXIT_UNOBSERVABLE, BiomeCleanupError } from "./biome-process";
 
 interface Consumer {
 	owner: object;
@@ -103,11 +103,17 @@ async function drain(): Promise<void> {
 		scan.failure = error;
 		for (const consumer of scan.consumers) settle(consumer, undefined, error);
 		if (error instanceof BiomeCleanupError) {
-			cleanupFailure = error.message;
+			cleanupFailure = BIOME_CLEANUP_PENDING;
 			scan.consumers.clear();
 			scan.finish();
-			// No more native work if the host cannot observe tree exit.
+			// No more native work while the host cannot observe tree exit: until the run's supervisor runs again and
+			// confirms the end late, which may never happen. Scans fail meanwhile rather than wait for it.
 			cleanupFailure = (await error.run.outcome) === "exited" ? undefined : BIOME_EXIT_UNOBSERVABLE;
+			if (cleanupFailure) {
+				void error.run.exited.then(() => {
+					if (cleanupFailure === BIOME_EXIT_UNOBSERVABLE) cleanupFailure = undefined;
+				});
+			}
 		}
 	} finally {
 		scan.consumers.clear();

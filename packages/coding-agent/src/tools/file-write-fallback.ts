@@ -47,9 +47,7 @@
  *   target it can confirm is one, and reports `confirmedFile: false` when the
  *   target's metadata is behind the same boundary and the check cannot be resolved.
  * - The `lsp` tool's own writes: applying a workspace edit or a code action
- *   (`lsp/edits.ts`), and the Biome formatter, which writes the buffer and then
- *   shells out to `biome format --write` (`lsp/clients/biome-client.ts`) — a
- *   subprocess write no in-process seam can reach anyway.
+ *   (`lsp/edits.ts`).
  *
  * ## Diverting
  *
