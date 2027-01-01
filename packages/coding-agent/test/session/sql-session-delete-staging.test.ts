@@ -10,7 +10,9 @@
  * under the directory that starts below the space and of paths too long for a
  * staging path (staged under a name made from their hash), run when the
  * latter does. The cases of a session another store commits under the
- * directory during the delete run against PostgreSQL and MySQL only.
+ * directory during the delete run against PostgreSQL and MySQL only; the case
+ * of a delete that fences 1,664 sessions, one statement's column limit,
+ * against PostgreSQL only.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -304,4 +306,33 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}, 60_000);
 		}
 	});
+
+	// One fence's bound returns the advisory lock key of every session the delete takes in one statement.
+	describe.skipIf(!url || adapter !== "postgres")(
+		`deleting a SQL session with many sessions under it (${adapter})`,
+		() => {
+			it("deletes a custom-named parent with 1,664 sessions under its artifacts directory, none of them claimed", async () => {
+				// If this regresses, a delete that fences more sessions than one PostgreSQL statement has columns for
+				// (1,664) fails before it takes any lock, and the parent and its subagents' sessions stay.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// The parent's name holds no session id: every child's own lease fences the delete.
+				const parent = path.join(db.dir.path(), "sessions", "-project-", "parent.jsonl");
+				const store = await db.open({ lease: STILL });
+				await store.writeText(parent, transcript(crypto.randomUUID(), "parent"));
+				await store.drain();
+				await db.sql(
+					`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) ` +
+						"SELECT @1 || '/2026-11-17T00-00-00-000Z_' || CAST(gen_random_uuid() AS text) || '.jsonl', '', 1, 0 " +
+						"FROM generate_series(1, 1664)",
+					[parent.slice(0, -".jsonl".length)],
+				);
+				expect((await db.paths()).length).toBe(1665);
+
+				await store.deleteSessionWithArtifacts(parent);
+				await store.drain();
+
+				expect(await db.paths()).toEqual([]);
+			}, 180_000);
+		},
+	);
 }
