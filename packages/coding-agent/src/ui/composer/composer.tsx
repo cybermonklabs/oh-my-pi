@@ -1881,8 +1881,9 @@ export class Composer {
 	#remember(entry: HistoryEntry): void {
 		this.#entries.unshift(entry);
 		// Up and Down, or Vim's k and j, when they are browsing, stay on the entry they show, with its edits.
-		if (this.#historyIndex > -1) this.#historyIndex++;
-		if (this.#vimBrowse) this.#vimBrowse.at++;
+		// An entry the limit pushed out stays one past the oldest, however many more arrive.
+		if (this.#historyIndex > -1) this.#historyIndex = Math.min(this.#historyIndex + 1, HISTORY_LIMIT);
+		if (this.#vimBrowse) this.#vimBrowse.at = Math.min(this.#vimBrowse.at + 1, HISTORY_LIMIT);
 		const edits = [...this.#vimEdits];
 		this.#vimEdits.clear();
 		// An edit of the entry the limit pushes out goes with it.
