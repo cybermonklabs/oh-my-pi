@@ -484,7 +484,6 @@ fn normalize_line<'a>(
 	}
 	if opts.ignore_case {
 		let folded = folded_len(&norm);
-		crate::held::check_limit(held.saturating_add(folded), limit)?;
 		norm = Cow::Owned(fold_case(&norm, new_copy(folded, held, limit)));
 	}
 	let held = held.saturating_add(copied(&norm));
