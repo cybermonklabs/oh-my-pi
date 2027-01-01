@@ -68,6 +68,24 @@ describe("the time without an answer", () => {
 		expect(silence.over).toBe(true);
 	});
 
+	it("counts on when a silent request is cancelled", async () => {
+		// A split summary: when the one request fails, the other is cancelled.
+		for (let i = 0; i < 2; i++) {
+			const cancel = new AbortController();
+			const cancelled = silence.complete(haiku, { signal: cancel.signal }, async options => {
+				await options.beforeDispatch?.();
+				await new Promise(resolve => options.signal?.addEventListener("abort", resolve, { once: true }));
+				return assistantMessage("", { stopReason: "aborted", errorMessage: "Request was aborted" });
+			});
+			const failed = failing(sonnet(), 190 * SECOND, "Overloaded");
+			await pass(190 * SECOND);
+			await failed;
+			cancel.abort();
+			await cancelled;
+		}
+		expect(silence.over).toBe(true);
+	});
+
 	it("tells which of two requests at once its provider repeated", async () => {
 		const repeated = silence.complete(sonnet(), {}, async options => {
 			await options.beforeDispatch?.();
