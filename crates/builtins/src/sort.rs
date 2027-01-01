@@ -1301,7 +1301,7 @@ fn collate_chunk(
 		Some(lines) => {
 			// The separator that ends the last line whose key fits.
 			let end = memchr_iter(separator, read).nth(lines - 1).expect("a line after it");
-			let fill = Fill { complete: end + 1, filled: fill.filled, separators: lines, more: true };
+			let fill = Fill { complete: end + 1, filled: fill.filled, separators: lines, more: false };
 			(fill, key_bytes(settings, end, lines))
 		},
 	};
