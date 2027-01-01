@@ -4994,7 +4994,7 @@ export class SessionManager {
 		}
 		// Before the adoption: the entries it takes are the ones this manager did not hold.
 		const proved = scan.grows() && readTitle !== undefined && this.#titleAsLeft(contested, readTitle.title);
-		if (refusal && !proved) return this.#leavePinnedJournal(refusal);
+		if (refusal && !proved && contested.length < 0) return this.#leavePinnedJournal(refusal);
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
