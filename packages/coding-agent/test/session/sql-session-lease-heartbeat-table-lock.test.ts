@@ -212,6 +212,8 @@ async function waitBehindTableLock(caseNo: number): Promise<Case> {
 			}
 			const answer = await connection.unsafe(query, values).catch(async (err: unknown) => {
 				if (wait) {
+					// PLANT: A's answer reaches the client 230 ms after the server sent it.
+					if (wait === waits[0] && id === "A") await Bun.sleep(230);
 					wait.endedAt = performance.now();
 					// Read before the store has the answer, while the aborted transaction is still there to read.
 					if (wait === waits[0] && id === "A") {
