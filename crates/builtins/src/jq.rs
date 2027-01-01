@@ -3340,7 +3340,7 @@ fn binds(
 		};
 		named.push((name.clone(), value));
 	}
-	input.bound.set(held);
+	input.bound.set(held.min(cli.held));
 	let mut positional = Vec::with_capacity(cli.positional.len());
 	for arg in &cli.positional {
 		positional.push(match arg {
