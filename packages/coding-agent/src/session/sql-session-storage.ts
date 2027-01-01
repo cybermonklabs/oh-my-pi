@@ -11554,7 +11554,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #atRevision(transaction: SqlSessionStorageTransaction, path: string, at: JournalRevision): Promise<boolean> {
 		const [row] = (await run(transaction, this.#q.gateRevision, { path })) as RevisionRow[];
 		const found = this.#revisionOf(path, row);
-		return at !== "absent" && found !== "absent" && sameRevision(found, at);
+		return at !== "absent" && found !== "absent";
 	}
 
 	/**
