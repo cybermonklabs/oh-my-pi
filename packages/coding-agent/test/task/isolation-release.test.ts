@@ -3,14 +3,22 @@ import { existsSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import {
+	type BuildCommitMessage,
+	mergeIsolatedChanges,
+	nativeWorkspace,
+	type ReleaseCapture,
+	runIsolatedSubprocess,
+} from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
+import { $ } from "bun";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const tempRoots: string[] = [];
@@ -149,12 +157,17 @@ describe("isolated agent release", () => {
 	});
 
 	/**
-	 * Runs a patch-mode isolated agent, kept alive unless `oneShot`; `events` records the worktree's captures, commits
+	 * Runs an isolated agent, kept alive unless `oneShot`; `events` records the worktree's captures, commits
 	 * and removal, and `worktreeRemoved` is called at the removal. `registered` runs in the executor once the agent is
 	 * registered, before its lifecycle step. `duringFirstCapture` runs while the first capture is held; a release the
 	 * agent's hook starts then is awaited before it goes on. `deferredCleanup` is handed on as the run's session cleanup
 	 * that outlived it, and `failed` makes the run's result a failure. `handedOn` gets each completion the run hands
-	 * its caller.
+	 * its caller. `removal` runs at the start of the worktree's removal, which waits for it. `resultObserved` runs as
+	 * the run's result comes back, before its capture. `holdWakes` makes the run hold peer messages until its end.
+	 * `delta` gives the worktree's delta at each capture (default: `patch`). `baseOptions` are added to the run's
+	 * options. `mergeMode` is the run's (default: `patch`). With `branches`, each task branch commit force-updates
+	 * `omp/task/<task id>` there with the delta it commits, as the real commit does. `releaseCaptured` gets each
+	 * release capture the run reports.
 	 */
 	async function patchRun(
 		id: string,
@@ -164,8 +177,19 @@ describe("isolated agent release", () => {
 			deferredCleanup?: Promise<void>;
 			failed?: boolean;
 			oneShot?: boolean;
-			handedOn?: (completion: Promise<void>) => void;
+			handedOn?: (completion: Promise<void>) => unknown;
 			worktreeRemoved?: () => void;
+			removal?: () => Promise<void>;
+			resultObserved?: () => unknown;
+			holdWakes?: boolean;
+			delta?: () => string;
+			baseOptions?: Partial<executorModule.ExecutorOptions>;
+			mergeMode?: "patch" | "branch";
+			branches?: Map<string, string>;
+			releaseCaptured?: (capture: ReleaseCapture) => void;
+			buildCommitMessage?: BuildCommitMessage;
+			/** Receives the commit-message callback each branch commit is given. */
+			commitMessages?: unknown[];
 		},
 	) {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-patch-run-"));
@@ -182,6 +206,7 @@ describe("isolated agent release", () => {
 			nested: [],
 		});
 		vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(async () => {
+			if (steps.removal) await steps.removal();
 			events.push("worktree removed");
 			steps.worktreeRemoved?.();
 		});
@@ -195,12 +220,21 @@ describe("isolated agent release", () => {
 				firstCapture.resolve();
 				await finishFirstCapture.promise;
 			}
-			return { rootPatch: patch, nestedPatches: [] };
+			return { rootPatch: steps.delta?.() ?? patch, nestedPatches: [] };
 		});
-		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
-			events.push("commit");
-			return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: patch, nestedPatches: [] };
-		});
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(
+			async (_dir, _baseline, taskId, _description, commitMessage, delta) => {
+				events.push("commit");
+				steps.commitMessages?.push(commitMessage);
+				if (!steps.branches) {
+					return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: patch, nestedPatches: [] };
+				}
+				const branchName = `omp/task/${taskId}`;
+				const rootPatch = delta?.rootPatch ?? "";
+				steps.branches.set(branchName, rootPatch);
+				return { branchName, baseSha: "base", rootPatch, nestedPatches: [] };
+			},
+		);
 		const session = {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
@@ -217,6 +251,7 @@ describe("isolated agent release", () => {
 				status: "running",
 			});
 			steps.registered?.();
+			if (steps.holdWakes) options.deferIrcWakeRelease?.(() => events.push("irc wakes released"));
 			if (steps.deferredCleanup) options.onCleanupDeferred?.(steps.deferredCleanup);
 			const onRelease = options.onRelease;
 			await executorModule.finalizeSubagentLifecycle({
@@ -243,13 +278,17 @@ describe("isolated agent release", () => {
 				cwd: "/repo",
 				keepAlive: !steps.oneShot,
 				onCleanupDeferred: steps.handedOn,
+				...steps.baseOptions,
 			}),
 			context: { repoRoot: "/repo" },
 			openWorkspace: nativeWorkspace(undefined),
 			agentId: id,
-			mergeMode: "patch",
+			mergeMode: steps.mergeMode ?? "patch",
 			artifactsDir,
 			buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
+			onSubprocessResult: steps.resultObserved ? () => steps.resultObserved?.() : undefined,
+			onReleaseCapture: steps.releaseCaptured,
+			buildCommitMessage: steps.buildCommitMessage,
 		});
 		if (steps.duringFirstCapture) {
 			await Promise.race([
@@ -268,6 +307,7 @@ describe("isolated agent release", () => {
 		return {
 			settled: await running,
 			patchPath: path.join(artifactsDir, `${id}.patch`),
+			releasePatchPath: path.join(artifactsDir, `${id}.release.patch`),
 			releaseStarted: released !== undefined,
 		};
 	}
@@ -377,6 +417,443 @@ describe("isolated agent release", () => {
 		expect({ exitCode: settled.exitCode, done }).toEqual({
 			exitCode: 1,
 			done: ["capture 1", "commit", "worktree removed"],
+		});
+	});
+
+	/** A thrown value `String()` cannot convert: a step that formats it with `String()` throws again. */
+	function unprintable(): unknown {
+		return Object.create(null);
+	}
+
+	const OUTLASTED_GRACE = "Isolated subagent's deferred cleanup outlasted the cleanup grace; capturing without it";
+
+	/** The `error` of each warning logged under `message`, in order. */
+	function loggedErrors(warn: { mock: { calls: unknown[][] } }, message: string): unknown[] {
+		return warn.mock.calls
+			.filter(([logged]) => logged === message)
+			.map(([, context]) => (context as { error?: unknown } | undefined)?.error);
+	}
+
+	it.each([{ ending: "outlasts the cleanup grace" }, { ending: "fails" }])(
+		"captures a finished run's patch when the cleanup the run deferred $ending",
+		async ({ ending }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const id = ending === "fails" ? "DeferredCleanupFailed" : "DeferredCleanupSlow";
+			const deferred = Promise.withResolvers<void>();
+			const { settled, patchPath } = await patchRun(id, {
+				deferredCleanup: deferred.promise,
+				// The capture waits for the deferred cleanup only for the grace; a cleanup that fails ends that wait.
+				...(ending === "fails"
+					? { resultObserved: () => deferred.reject(new Error("worker link closed")) }
+					: { baseOptions: { cleanupGraceMs: 0 } }),
+			});
+			const atReturn = [...events];
+			deferred.resolve();
+
+			expect({
+				exitCode: settled.exitCode,
+				error: settled.error,
+				patch: await Bun.file(patchPath).text(),
+				atReturn,
+				outlasted: loggedErrors(warn, OUTLASTED_GRACE).length,
+				failed: loggedErrors(warn, "Isolated subagent's deferred cleanup failed"),
+			}).toEqual({
+				exitCode: 0,
+				error: undefined,
+				patch,
+				// The kept-alive agent's release removes the worktree later.
+				atReturn: ["capture 1"],
+				outlasted: ending === "fails" ? 0 : 1,
+				failed: ending === "fails" ? ["Error: worker link closed"] : [],
+			});
+		},
+	);
+
+	it("captures a one-shot run's writes made after its run-end capture before the worktree goes", async () => {
+		const id = "OneShotLateWrite";
+		const deferred = Promise.withResolvers<void>();
+		const handedOn: Array<Promise<void>> = [];
+		let worktree = patch;
+		const { settled, patchPath, releasePatchPath } = await patchRun(id, {
+			oneShot: true,
+			deferredCleanup: deferred.promise,
+			delta: () => worktree,
+			baseOptions: { cleanupGraceMs: 0 },
+			handedOn: completion => handedOn.push(completion),
+		});
+		const atReturn = [...events];
+		// An owner job the run left going writes the worktree after the run-end capture read it, then ends.
+		worktree = `${patch}+written after the capture\n`;
+		deferred.resolve();
+		await handedOn.at(-1);
+		const release = Bun.file(releasePatchPath);
+
+		expect({
+			exitCode: settled.exitCode,
+			patch: await Bun.file(patchPath).text(),
+			atReturn,
+			late: (await release.exists()) ? await release.text() : "not captured",
+			done: [...events],
+		}).toEqual({
+			exitCode: 0,
+			patch,
+			atReturn: ["capture 1"],
+			late: `${patch}+written after the capture\n`,
+			done: ["capture 1", "capture 2", "commit", "worktree removed"],
+		});
+	});
+
+	it.each<{ failing: "history record" | "commit" | "nothing" }>([
+		{ failing: "history record" },
+		{ failing: "commit" },
+		{ failing: "nothing" },
+	])("names a one-shot run's late writes in its log when the release's $failing fails", async ({ failing }) => {
+		// If this regresses, a failed history record (on a worker, a call to main) or a failed commit ends the
+		// release after it saved the patch, and no log names the patch file or the branch.
+		const warn = vi.spyOn(logger, "warn");
+		const id = `LateWrite${failing === "history record" ? "History" : failing === "commit" ? "Commit" : "Kept"}`;
+		const deferred = Promise.withResolvers<void>();
+		const handedOn: Array<Promise<void>> = [];
+		let worktree = patch;
+		const { releasePatchPath } = await patchRun(id, {
+			oneShot: true,
+			deferredCleanup: deferred.promise,
+			delta: () => worktree,
+			baseOptions: { cleanupGraceMs: 0 },
+			handedOn: completion => handedOn.push(completion),
+		});
+		if (failing === "history record") {
+			vi.spyOn(AgentRegistry.global(), "setHistory").mockImplementation(() => {
+				throw new Error("main link closed");
+			});
+		}
+		if (failing === "commit") {
+			vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+				events.push("commit");
+				throw new Error("git commit failed");
+			});
+		}
+		worktree = `${patch}+written after the capture\n`;
+		deferred.resolve();
+		await handedOn.at(-1);
+		const release = Bun.file(releasePatchPath);
+
+		expect({
+			late: (await release.exists()) ? await release.text() : "not on disk",
+			logged: warn.mock.calls
+				.filter(([message]) => message === "Isolated subagent's work written after its result is kept")
+				.map(([, context]) => {
+					const field = (key: string): unknown => {
+						return context && typeof context === "object" && key in context
+							? Reflect.get(context, key)
+							: undefined;
+					};
+					return {
+						patchPath: field("patchPath"),
+						branchName: field("branchName"),
+						branchMayBePartial: field("branchMayBePartial"),
+					};
+				}),
+			historyFailed: loggedErrors(warn, "Isolated subagent's release history record failed"),
+			done: [...events],
+		}).toEqual({
+			late: `${patch}+written after the capture\n`,
+			logged: [
+				{ patchPath: releasePatchPath, branchName: `omp/task/${id}`, branchMayBePartial: failing === "commit" },
+			],
+			historyFailed: failing === "history record" ? ["Error: main link closed", "Error: main link closed"] : [],
+			done: ["capture 1", "capture 2", "commit", "worktree removed"],
+		});
+	});
+
+	it.each([{ late: true }, { late: false }])(
+		"keeps a one-shot branch-mode run's late writes when its caller merges and deletes the task branch (late $late)",
+		async ({ late }) => {
+			// If this regresses, the late writes are committed onto `omp/task/<id>` after the caller read the branch's
+			// commits, and the caller's delete of the merged branch takes them: they are in no branch.
+			const warn = vi.spyOn(logger, "warn");
+			const id = late ? "BranchLateWrite" : "BranchNoLateWrite";
+			const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-merge-"));
+			tempRoots.push(repoRoot);
+			await $`git init -q ${repoRoot}`.quiet();
+			const deferred = Promise.withResolvers<void>();
+			const handedOn: Array<Promise<void>> = [];
+			const branches = new Map<string, string>();
+			const captures: ReleaseCapture[] = [];
+			let worktree = patch;
+			const { settled } = await patchRun(id, {
+				oneShot: true,
+				mergeMode: "branch",
+				branches,
+				deferredCleanup: deferred.promise,
+				delta: () => worktree,
+				baseOptions: { cleanupGraceMs: 0 },
+				handedOn: completion => handedOn.push(completion),
+				releaseCaptured: capture => captures.push(capture),
+			});
+			const merged: string[] = [];
+			vi.spyOn(worktreeModule, "mergeTaskBranches").mockImplementation(async (_repoRoot, toMerge) => {
+				// The caller reads each branch's commits and applies them...
+				for (const { branchName } of toMerge) merged.push(branches.get(branchName) ?? "no branch");
+				// ...while an owner job the run left going writes the worktree, then ends.
+				if (late) worktree = `${patch}+written after the capture\n`;
+				deferred.resolve();
+				await handedOn.at(-1);
+				return { merged: toMerge.map(({ branchName }) => branchName), failed: [] };
+			});
+			vi.spyOn(worktreeModule, "cleanupTaskBranches").mockImplementation(async (_repoRoot, names) => {
+				for (const name of names) branches.delete(name);
+			});
+
+			const outcome = await mergeIsolatedChanges({ result: settled, repoRoot, mergeMode: "branch" });
+
+			expect({
+				branchName: settled.branchName,
+				applied: outcome.changesApplied,
+				merged,
+				left: Object.fromEntries(branches),
+				captures: captures.map(({ patchPath }) => path.basename(patchPath)),
+				logged: warn.mock.calls
+					.filter(([message]) => message === "Isolated subagent's work written after its result is kept")
+					.map(([, context]) =>
+						context && typeof context === "object" && "branchName" in context ? context.branchName : undefined,
+					),
+			}).toEqual({
+				branchName: `omp/task/${id}`,
+				applied: true,
+				merged: [patch],
+				left: late ? { [`omp/task/${id}.release`]: `${patch}+written after the capture\n` } : {},
+				captures: late ? [`${id}.patch`] : [],
+				logged: late ? [`omp/task/${id}.release`] : [],
+			});
+		},
+	);
+
+	it.each([{ hook: "throws" }, { hook: "rejects" }])(
+		"keeps a finished run's result when the caller's hook $hook on the cleanup the run deferred",
+		async ({ hook }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const id = hook === "throws" ? "DeferredHandoffThrows" : "DeferredHandoffRejects";
+			const deferred = Promise.withResolvers<void>();
+			const { settled, patchPath } = await patchRun(id, {
+				deferredCleanup: deferred.promise,
+				// The hook fails on the first completion it is handed: the cleanup the run's session deferred.
+				handedOn: completion => {
+					if (completion !== deferred.promise) return undefined;
+					if (hook === "throws") throw unprintable();
+					return Promise.reject(unprintable());
+				},
+				resultObserved: () => deferred.resolve(),
+			});
+			await scheduler.yield();
+
+			expect({
+				exitCode: settled.exitCode,
+				error: settled.error,
+				patch: await Bun.file(patchPath).text(),
+				handoffFailures: loggedErrors(warn, "Isolated subagent's cleanup handoff failed"),
+			}).toEqual({
+				exitCode: 0,
+				error: undefined,
+				patch,
+				handoffFailures: ["[unprintable thrown value]"],
+			});
+		},
+	);
+
+	it.each([{ hook: "takes" }, { hook: "throws" }])(
+		"hands on a one-shot run's worktree removal still running at the cleanup deadline (the caller's hook $hook)",
+		async ({ hook }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const id = hook === "throws" ? "OneShotRemovalHandoffThrows" : "OneShotRemovalSlow";
+			const removal = Promise.withResolvers<void>();
+			const handedOn: Array<Promise<void>> = [];
+			const { settled, patchPath } = await patchRun(id, {
+				oneShot: true,
+				removal: () => removal.promise,
+				baseOptions: { cleanupGraceMs: 0 },
+				handedOn: completion => {
+					handedOn.push(completion);
+					if (hook === "throws") throw unprintable();
+				},
+			});
+			const atReturn = [...events];
+			removal.resolve();
+			await Promise.all(handedOn);
+
+			expect({
+				exitCode: settled.exitCode,
+				patch: await Bun.file(patchPath).text(),
+				atReturn,
+				handed: handedOn.length,
+				done: [...events],
+				handoffFailures: loggedErrors(warn, "Isolated subagent's cleanup handoff failed"),
+				runEndFailures: loggedErrors(warn, "Isolated subagent's run-end cleanup failed"),
+			}).toEqual({
+				exitCode: 0,
+				patch,
+				atReturn: ["capture 1"],
+				handed: 1,
+				done: ["capture 1", "worktree removed"],
+				// A hook that throws has still been handed the cleanup, which goes on, tracked by the run.
+				handoffFailures: hook === "throws" ? ["[unprintable thrown value]"] : [],
+				runEndFailures: [],
+			});
+		},
+	);
+
+	it("keeps a one-shot run's result when its worktree removal fails", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const id = "OneShotRemovalFails";
+		const { settled, patchPath } = await patchRun(id, {
+			oneShot: true,
+			removal: async () => {
+				throw new Error("worktree busy");
+			},
+		});
+
+		expect({
+			exitCode: settled.exitCode,
+			error: settled.error,
+			patch: await Bun.file(patchPath).text(),
+			runEndFailures: loggedErrors(warn, "Isolated subagent's run-end cleanup failed"),
+		}).toEqual({
+			exitCode: 0,
+			error: undefined,
+			patch,
+			runEndFailures: ["Error: worktree busy"],
+		});
+	});
+
+	it.each([{ fault: "throws" }, { fault: "rejects" }])(
+		"keeps a finished run's result and patch when its result observer $fault",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const id = fault === "throws" ? "ResultObserverThrows" : "ResultObserverRejects";
+			const { settled, patchPath } = await patchRun(id, {
+				resultObserved: () => {
+					if (fault === "throws") throw unprintable();
+					return Promise.reject(unprintable());
+				},
+			});
+			await scheduler.yield();
+
+			expect({
+				exitCode: settled.exitCode,
+				error: settled.error,
+				patch: await Bun.file(patchPath).text(),
+				observerFailures: loggedErrors(warn, "Isolated subagent's result observer failed"),
+			}).toEqual({
+				exitCode: 0,
+				error: undefined,
+				patch,
+				observerFailures: ["[unprintable thrown value]"],
+			});
+		},
+	);
+
+	it.each([{ fault: "throws" }, { fault: "rejects" }])(
+		"keeps a finished run's result when its wake release $fault and its reservation release throws",
+		async ({ fault }) => {
+			const warn = vi.spyOn(logger, "warn");
+			const id = fault === "throws" ? "WakeReleaseThrows" : "WakeReleaseRejects";
+			const registry = AgentRegistry.global();
+			const releaseLaunch = registry.releaseLaunch.bind(registry);
+			vi.spyOn(registry, "releaseLaunch").mockImplementation((agentId, token) => {
+				releaseLaunch(agentId, token);
+				// A worker's call to main that times out.
+				if (agentId === id) throw unprintable();
+			});
+			const { settled, patchPath } = await patchRun(id, {
+				holdWakes: true,
+				baseOptions: {
+					deferIrcWakeRelease: () => {
+						if (fault === "throws") throw unprintable();
+						return Promise.reject(unprintable());
+					},
+				},
+			});
+			await scheduler.yield();
+
+			expect({
+				exitCode: settled.exitCode,
+				error: settled.error,
+				patch: await Bun.file(patchPath).text(),
+				wakeFailures: loggedErrors(warn, "Isolated subagent's wake release failed"),
+				reservationFailures: loggedErrors(warn, "Isolated subagent's launch reservation release failed"),
+			}).toEqual({
+				exitCode: 0,
+				error: undefined,
+				patch,
+				wakeFailures: ["[unprintable thrown value]"],
+				reservationFailures: ["[unprintable thrown value]"],
+			});
+		},
+	);
+
+	it("keeps a finished run's result and patch when the record of its artifacts throws", async () => {
+		// If this regresses, the failed record (on a worker, a call to main) sends the capture that succeeded into the
+		// capture-failure path, and the run reports a patch capture failure with no patch.
+		const warn = vi.spyOn(logger, "warn");
+		const id = "ArtifactRecordThrows";
+		const registry = AgentRegistry.global();
+		const setHistory = registry.setHistory.bind(registry);
+		const failedRecords: unknown[] = [];
+		vi.spyOn(registry, "setHistory").mockImplementation((agentId, history, expectedSessionFile) => {
+			if (agentId === id && history.patchPath?.endsWith(`${id}.patch`)) {
+				failedRecords.push(path.basename(history.patchPath));
+				throw new Error("main link closed");
+			}
+			return setHistory(agentId, history, expectedSessionFile);
+		});
+		const { settled, patchPath } = await patchRun(id, {});
+
+		expect({
+			exitCode: settled.exitCode,
+			error: settled.error,
+			patchPath: settled.patchPath,
+			isolated: settled.isolated,
+			patch: await Bun.file(patchPath).text(),
+			failedRecords,
+			recordFailures: loggedErrors(warn, "Isolated subagent's artifact record failed"),
+		}).toEqual({
+			exitCode: 0,
+			error: undefined,
+			patchPath,
+			isolated: true,
+			patch,
+			failedRecords: [`${id}.patch`],
+			recordFailures: ["Error: main link closed"],
+		});
+	});
+
+	it("commits the run's branch with the fallback message when its commit message factory throws", async () => {
+		// If this regresses, the factory's throw (its settings read is a call to main on a worker) sends the run into
+		// the branch-commit failure path: the run reports a failed commit and hands its caller no branch.
+		const warn = vi.spyOn(logger, "warn");
+		const id = "CommitMessageFactoryThrows";
+		const commitMessages: unknown[] = [];
+		const { settled } = await patchRun(id, {
+			oneShot: true,
+			mergeMode: "branch",
+			commitMessages,
+			buildCommitMessage: () => {
+				throw new Error("settings read timed out");
+			},
+		});
+
+		expect({
+			exitCode: settled.exitCode,
+			error: settled.error,
+			branchName: settled.branchName,
+			commitMessages,
+			setupFailures: loggedErrors(warn, "Isolation commit message setup failed; the fallback message is used"),
+		}).toEqual({
+			exitCode: 0,
+			error: undefined,
+			branchName: `omp/task/${id}`,
+			commitMessages: [undefined],
+			setupFailures: ["Error: settings read timed out"],
 		});
 	});
 });

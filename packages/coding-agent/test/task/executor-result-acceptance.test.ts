@@ -36,7 +36,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { errorText, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
 const AGENT_ID = "accepted-result";
@@ -938,5 +938,227 @@ describe("runSubprocess result acceptance", () => {
 		});
 		expect(body).not.toContain("Running the tests.");
 		expect(body).toContain("produced no output");
+	});
+
+	/** How `finish` settled, as data: a rejection fails the expectation that reads it instead of the test. */
+	function settledAs(finish: unknown): Promise<string> {
+		return Promise.resolve(finish).then(
+			() => "resolved",
+			error => `rejected: ${errorText(error)}`,
+		);
+	}
+
+	const WAKE_FAULTS = [
+		{
+			name: "an unprintable value",
+			thrown: () => Object.create(null) as unknown,
+			text: "[unprintable thrown value]",
+		},
+		{ name: "an Error", thrown: () => new Error("it broke") as unknown, text: "it broke" },
+		{
+			name: "an Error whose stack cannot be read",
+			thrown: () => {
+				const error = new Error("it broke");
+				Object.defineProperty(error, "stack", {
+					get: () => {
+						throw new Error("no stack");
+					},
+				});
+				return error as unknown;
+			},
+			text: "it broke",
+		},
+	];
+
+	it.each(WAKE_FAULTS)("relays a wake turn that threw $name to its peer waker", async ({ thrown, text }) => {
+		const harness = createHarness();
+		AgentRegistry.global().register({
+			id: "OtherAgent",
+			displayName: "OtherAgent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "is line 42 fine?")]);
+		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+
+		const settled = await settledAs(finish?.(thrown()));
+
+		expect({ settled, body: (await relay)?.body }).toEqual({
+			settled: "resolved",
+			// The relay names this turn's own failure, so the formatted text came from the thrown value.
+			body: `Wake turn failed: ${text}. No answer was produced. See history://${AGENT_ID} for details.`,
+		});
+	});
+
+	it.each(WAKE_FAULTS)("relays a wake turn whose finalization threw $name", async ({ thrown, text }) => {
+		const harness = createHarness();
+		AgentRegistry.global().register({
+			id: "OtherAgent",
+			displayName: "OtherAgent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		AgentRegistry.global().register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Parent",
+			session: harness.session,
+			status: "idle",
+		});
+		// The turn's finalization reads this option once, inside the step whose throw it reports: arming it just
+		// before the turn ends makes that step, and only that step, throw.
+		let armed = false;
+		const options = { id: AGENT_ID, agent: taskAgent } as IrcWakeTurnMonitorOptions;
+		Object.defineProperty(options, "outputSchemaSource", {
+			get: () => {
+				if (armed) throw thrown();
+				return undefined;
+			},
+		});
+		attachIrcWakeTurnMonitor(harness.session, options);
+		const finish = harness.wakeObserver()?.([ircRecord("OtherAgent", "is line 42 fine?")]);
+		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+		armed = true;
+
+		const settled = await settledAs(finish?.(undefined));
+
+		expect({ settled, body: (await relay)?.body }).toEqual({
+			settled: "resolved",
+			body: `Wake turn failed to finalize: ${text}. No answer was produced. See history://${AGENT_ID} for details.`,
+		});
+	});
+
+	/** A thrown value `String()` cannot convert: a step that formats it with `String()` throws again. */
+	function unprintable(): unknown {
+		return Object.create(null);
+	}
+
+	/** Register `id` as a running agent of `kind`. */
+	function registerPeer(id: string, kind: "main" | "sub" = "sub"): void {
+		AgentRegistry.global().register({
+			id,
+			displayName: id,
+			kind,
+			session: createHarness().session,
+			status: "running",
+		});
+	}
+
+	it("completes a parent's IRC-only wake job when the sent-message lookup fails", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		registerPeer("Parent", "main");
+		const observer = idleChild(harness);
+		// A worker's call to main that times out.
+		vi.spyOn(IrcBus.global(), "sentSince").mockImplementation(() => {
+			throw unprintable();
+		});
+
+		const finish = observer([ircRecord("Parent", "report your findings")]);
+		const settled = await settledAs(finish?.(undefined));
+		const ownerJobsSettled = await jobs.waitForOwnerJobs("Parent", { timeoutMs: 1000 });
+		const [job] = jobs.getAllJobs({ ownerId: "Parent" });
+
+		expect({
+			settled,
+			ownerJobsSettled,
+			status: job?.status,
+			noOutput: job?.resultText?.includes("produced no output"),
+			lookups: warn.mock.calls.filter(([message]) => message === "IRC sent-message lookup failed").length > 0,
+		}).toEqual({
+			settled: "resolved",
+			ownerJobsSettled: true,
+			// A failed lookup counts as no message: the job still carries the turn's outcome.
+			status: "completed",
+			noOutput: true,
+			lookups: true,
+		});
+	});
+
+	it("relays a peer's wake turn when the sent-message lookup fails", async () => {
+		const harness = createHarness();
+		registerPeer("OtherAgent");
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "is line 42 fine?")]);
+		const relay = IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000);
+		vi.spyOn(IrcBus.global(), "sentSince").mockImplementation(() => {
+			throw unprintable();
+		});
+		harness.emitAssistantText("Answer.");
+		harness.emitAgentEnd();
+
+		const settled = await settledAs(finish?.(undefined));
+
+		expect({ settled, body: (await relay)?.body }).toEqual({ settled: "resolved", body: "Answer." });
+	});
+
+	it("relays a wake turn to each waker when the send to one of them fails", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const harness = createHarness();
+		registerPeer("OtherAgent");
+		registerPeer("ThirdAgent");
+		const finish = idleChild(harness)([
+			ircRecord("OtherAgent", "is line 42 fine?"),
+			ircRecord("ThirdAgent", "and line 43?"),
+		]);
+		const relay = IrcBus.global().wait("ThirdAgent", { from: AGENT_ID }, 1000);
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		vi.spyOn(bus, "send").mockImplementation(message => {
+			// The first waker's send is a call to main that fails.
+			if (message.to === "OtherAgent") return Promise.reject(unprintable());
+			return send(message);
+		});
+		harness.emitAssistantText("Answer.");
+		harness.emitAgentEnd();
+
+		const settled = await settledAs(finish?.(undefined));
+		const failed = warn.mock.calls
+			.filter(([message]) => message === "IRC wake-turn relay failed")
+			.map(([, context]) => (context as { to?: string; error?: string }) ?? {})
+			.map(({ to, error }) => {
+				return { to, error };
+			});
+
+		expect({ settled, body: (await relay)?.body, failed }).toEqual({
+			settled: "resolved",
+			body: "Answer.",
+			failed: [{ to: "OtherAgent", error: "[unprintable thrown value]" }],
+		});
+	});
+
+	it("fails the parent's wake job when its settlement throws, instead of leaving it running", async () => {
+		const jobs = manager();
+		const harness = createHarness({ asyncJobManager: jobs });
+		const observer = idleChild(harness);
+		const finish = observer([ircRecord("Parent", "fix the mask path too")]);
+		harness.emitAssistantText("mask path fixed too");
+		// The settlement's first read of the session fails: a worker's call to main that times out.
+		vi.spyOn(harness.session, "getLastAssistantMessage").mockImplementation(() => {
+			throw unprintable();
+		});
+
+		const settled = await settledAs(finish?.(undefined));
+		const ownerJobsSettled = await jobs.waitForOwnerJobs("Parent", { timeoutMs: 1000 });
+
+		expect({
+			settled,
+			ownerJobsSettled,
+			jobs: jobs.getAllJobs({ ownerId: "Parent" }).map(job => {
+				return { status: job.status, error: job.errorText };
+			}),
+		}).toEqual({
+			settled: "resolved",
+			ownerJobsSettled: true,
+			jobs: [
+				{
+					status: "failed",
+					error: `Wake turn of ${AGENT_ID} failed to settle: [unprintable thrown value]`,
+				},
+			],
+		});
 	});
 });

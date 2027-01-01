@@ -511,6 +511,43 @@ describe("a worker's job manager proxy", () => {
 		}
 	});
 
+	it.each([
+		["returns a promise that rejects", true],
+		["returns a promise that resolves (control)", false],
+	] as const)("logs a job's settle hook that %s once main's row settles, as main does", async (_, fault) => {
+		const warn = vi.spyOn(logger, "warn");
+		const settled = Promise.withResolvers<void>();
+		const remote = {
+			id: 1,
+			call: () => settled.promise,
+			callSync: (method: string) => {
+				if (method !== "register") throw new Error(`unexpected call ${method}`);
+				return { id: "Alpha-2", generation: 7 };
+			},
+			notify: () => undefined,
+		} as unknown as RemoteObject<AsyncJobManagerProtocol>;
+		const hookSettled = Promise.withResolvers<void>();
+		const onSettled = async () => {
+			await Promise.resolve();
+			hookSettled.resolve();
+			if (fault) throw new Error("the settle hook failed after it returned");
+		};
+		try {
+			new RemoteAsyncJobManager(remote).register("task", "Alpha", async () => "Alpha output.", { onSettled });
+			settled.resolve();
+			await hookSettled.promise;
+			// The hook's rejection is read one turn after it settles; unread, it would fail the run as unhandled.
+			await Bun.sleep(0);
+
+			const failures = warn.mock.calls
+				.filter(([message]) => message === "Worker job settled hook failed")
+				.map(([, context]) => (context as Record<string, unknown> | undefined)?.error);
+			expect(failures).toEqual(fault ? ["Error: the settle hook failed after it returned"] : []);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it("moves no read position for a widget delta it could not finish", async () => {
 		const tools = new TextTap("tools", "tools");
 		tools.append("first");

@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { errorText, logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -51,14 +51,19 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
+	awaitCleanupUntil,
+	caughtText,
 	type ExecutorOptions,
+	isInstanceOf,
 	runSubprocess,
 	type SubagentToolResult,
+	taskCleanupGraceMs,
 	usesYield,
 	type WakeJobUpdate,
 } from "./executor";
 import {
 	applyEligibleNestedPatches,
+	commitMessageCallback,
 	type IsolationContext,
 	makeIsolationCommitMessage,
 	mergeIsolatedChanges,
@@ -66,6 +71,7 @@ import {
 	type OpenWorkspace,
 	persistNestedPatches,
 	prepareIsolationContext,
+	type ReleaseCapture,
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
@@ -184,8 +190,15 @@ export interface StructuredSubagentRequest {
 	 * call — e.g. an async job body — take ownership of the returned
 	 * disposal closure and MUST eventually run it once the retained handle
 	 * is no longer needed, or the directory leaks for the process lifetime.
+	 * A callback that throws or rejects has not taken the closure: the runner
+	 * runs it then (it removes nothing twice if the callback kept it after all).
 	 */
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
+	/**
+	 * Internal override of the grace this runner's own cleanup steps get after the result ({@link taskCleanupGraceMs})
+	 * before they go on as late cleanup; for deterministic lifecycle tests.
+	 */
+	cleanupGraceMs?: number;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
 	keepAlive?: boolean;
 	/** Task frontends may inherit LSP; eval frontends normally set this false. */
@@ -755,23 +768,30 @@ interface TemporaryArtifactHolds {
 	markAgentAdopted: () => void;
 	/** Whether it did. A run whose launch never reached the lifecycle still owns that hold itself. */
 	agentAdopted: () => boolean;
+	/**
+	 * Keep the directory: an isolated agent's release captured work the run's result does not hold into it (see
+	 * `IsolatedRunOptions.onReleaseCapture`), and its patch files are the only copy of a nested repository's part.
+	 */
+	keep: (capture: ReleaseCapture) => void;
 }
 
 /**
  * Remove a temporary lease only once both its result and its agent let go of it. A kept-alive agent parks
  * after its result is delivered; deleting the directory with the result would leave the parked agent with a
- * transcript path that no longer exists, so a later message could not revive it.
+ * transcript path that no longer exists, so a later message could not revive it. A lease told to keep its
+ * directory is never removed.
  */
 function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 	let holders = 2;
 	let removal: Promise<void> | undefined;
+	let kept = false;
 	const holder = (): (() => Promise<void>) => {
 		let released = false;
 		return () => {
 			if (!released) {
 				released = true;
 				holders--;
-				if (holders === 0) {
+				if (holders === 0 && !kept) {
 					removal = (async () => {
 						// A key-indexed store keeps the transcripts and kill markers as rows, which outlive the directory.
 						const storage = customSessionStorage(lease.storage);
@@ -796,6 +816,14 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 			adopted = true;
 		},
 		agentAdopted: () => adopted,
+		keep: capture => {
+			kept = true;
+			logger.warn("Temporary subagent artifacts kept: they hold work captured after the run's result", {
+				artifactsDir: lease.artifactsDir,
+				patchPath: capture.patchPath,
+				nestedPatchPaths: capture.nestedPatchPaths,
+			});
+		},
 	};
 }
 
@@ -975,7 +1003,7 @@ function buildFailureResult(
 	startedAt: number,
 ) {
 	return (error: unknown): SingleResult => {
-		const message = error instanceof Error ? error.message : String(error);
+		const message = caughtText(error);
 		return {
 			index: request.index ?? 0,
 			id,
@@ -1012,7 +1040,7 @@ async function resolveNestedPatchPaths(
 	try {
 		return { paths: await persistNestedPatches(artifactsDir, result.id, result.nestedPatches ?? []) };
 	} catch (error) {
-		return { paths: [], failure: error instanceof Error ? error.message : String(error) };
+		return { paths: [], failure: caughtText(error) };
 	}
 }
 
@@ -1092,6 +1120,46 @@ function describeSalvagedWork(result: SingleResult): string {
 	return `\n${hint.trim()}`;
 }
 
+/** Log a failed cleanup step of a run; never throws. */
+function logCleanupFailure(step: string, error: unknown, context: Record<string, unknown>): void {
+	try {
+		logger.warn("Subagent cleanup step failed", { ...context, step, error: errorText(error) });
+	} catch {
+		// Nothing is left to tell.
+	}
+}
+
+/**
+ * Run one cleanup step of a run whose child has returned or failed. A throw, or a rejection of the promise the step
+ * returns, is logged, never raised: the step must not replace the result or error the run settles with, nor skip the
+ * steps after it. A returned promise is not waited for.
+ */
+function runCleanupStep(step: string, context: Record<string, unknown>, run: () => unknown): void {
+	try {
+		const returned = run();
+		if (returned instanceof Promise) returned.catch(error => logCleanupFailure(step, error, context));
+	} catch (error) {
+		logCleanupFailure(step, error, context);
+	}
+}
+
+/**
+ * {@link runCleanupStep} for a step the run waits for, until `deadlineAt`: its rejection is logged too, and past the
+ * deadline it goes on as late cleanup, so a step that hangs (a custom session store, say) cannot hold the result.
+ */
+async function awaitCleanupStep(
+	step: string,
+	context: Record<string, unknown>,
+	deadlineAt: number,
+	run: () => Promise<void>,
+): Promise<void> {
+	try {
+		await awaitCleanupUntil(Promise.try(run), deadlineAt, rest => trackLateCleanup(rest, { ...context, step }));
+	} catch (error) {
+		logCleanupFailure(step, error, context);
+	}
+}
+
 /**
  * Execute a validated subagent. Preflight errors occur before any artifact
  * lease or child dispatch; callers keep responsibility for their result text.
@@ -1142,7 +1210,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			try {
 				isolationContext = await prepareIsolationContext(request.session.cwd);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
+				const message = caughtText(error);
 				throw new StructuredSubagentError(
 					"isolation",
 					`Isolated subagent execution could not be prepared: ${message}`,
@@ -1177,10 +1245,14 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					buildCommitMessage: makeIsolationCommitMessage(request.session),
 					buildFailureResult: buildFailureResult(request, policy, id, Date.now()),
 					onSubprocessResult,
+					// A temporary lease removed with the result would take a release's capture with it.
+					onReleaseCapture: temporaryHolds?.keep,
 				});
 			}
 		} finally {
-			releaseHold?.();
+			// The child has returned or failed by now: a failed release (a worker's call to main) is logged, so it
+			// cannot replace that result.
+			runCleanupStep("inline hold release", { id }, () => releaseHold?.());
 		}
 		settled = result;
 		attachStructuredOutputMetadata(result, policy.schema);
@@ -1208,17 +1280,20 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			mergeSummary = outcome.summary;
 			changesApplied = outcome.changesApplied;
 			if (outcome.changesApplied !== false) {
-				const nestedPatchSummary = await applyEligibleNestedPatches({
+				const nested = await applyEligibleNestedPatches({
 					result,
 					repoRoot: isolationContext.repoRoot,
 					mergeMode: policy.mergeMode,
 					changesApplied: outcome.changesApplied,
 					mergedBranchForNestedPatches: outcome.mergedBranchForNestedPatches,
-					commitMessage: makeIsolationCommitMessage(request.session)(),
+					commitMessage: commitMessageCallback(makeIsolationCommitMessage(request.session)),
 				});
-				mergeSummary += nestedPatchSummary;
+				mergeSummary += nested.summary;
+				// A nested apply that failed did not land its work: the run's changes were not applied, and the patch
+				// files, the only copy of that work, are kept with the artifacts below.
+				if (nested.failed) changesApplied = false;
 				requiresRecoveryArtifacts ||=
-					nestedPatchSummary.includes("<system-notification>") && (result.nestedPatches?.length ?? 0) > 0;
+					nested.summary.includes("<system-notification>") && (result.nestedPatches?.length ?? 0) > 0;
 			}
 		} else if (policy.isIsolated && isolationContext && result.exitCode === 0 && result.error && !result.aborted) {
 			// The agent finished but the runner could not capture, persist, or
@@ -1245,17 +1320,22 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			temporaryArtifacts: lease.temporary,
 		};
 	} catch (error) {
-		if (error instanceof StructuredSubagentError) throw error;
+		if (isInstanceOf(error, StructuredSubagentError)) throw error;
 		// The failure message points the parent at the artifact, so it must
 		// survive the cleanup below.
 		retainSalvagedArtifact = settled?.outputPath !== undefined;
+		const message = caughtText(error);
 		throw new StructuredSubagentError(
 			"execution",
-			`Subagent execution failed: ${error instanceof Error ? error.message : String(error)}${settled ? describeSalvagedWork(settled) : ""}`,
+			`Subagent execution failed: ${message}${settled ? describeSalvagedWork(settled) : ""}`,
 			{ cause: error, result: settled },
 		);
 	} finally {
-		promptCacheMember?.leave();
+		// No step below may replace the result or error this call settles with: each is logged when it fails, and the
+		// steps after it still run. A step this call waits for is waited for only for the run's cleanup grace.
+		const context = { artifactsDir: lease.artifactsDir };
+		const cleanupDeadlineAt = Date.now() + taskCleanupGraceMs(request);
+		runCleanupStep("prompt cache leave", context, () => promptCacheMember?.leave());
 		if (temporaryHolds) {
 			// Only an agent the lifecycle adopted with this run's hook still holds the lease, and from then on the
 			// lifecycle alone lets go of that hold: when it releases the agent, when the registry removes it (once a
@@ -1263,7 +1343,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			// way when this run ends still writes the transcript, so this run must not let go of the hold for it. A
 			// launch the registry refused never reached the lifecycle, and the lifecycle says nothing for an adoption
 			// it refused: this run lets go of the agent's hold itself then.
-			if (!temporaryHolds.agentAdopted()) await temporaryHolds.releaseAgent();
+			if (!temporaryHolds.agentAdopted()) {
+				await awaitCleanupStep("agent hold release", context, cleanupDeadlineAt, temporaryHolds.releaseAgent);
+			}
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||
@@ -1278,7 +1360,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 						artifactsDir: lease.artifactsDir,
 					});
 				} else {
-					await temporaryHolds.releaseResult();
+					await awaitCleanupStep("result hold release", context, cleanupDeadlineAt, temporaryHolds.releaseResult);
 				}
 			} else if (request.onArtifactsRetained) {
 				// Retained rather than cleaned up now: the caller (e.g. an async
@@ -1288,7 +1370,19 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				// write the artifacts: the disposal waits for it, as above.
 				const releaseResult = temporaryHolds.releaseResult;
 				const pending = deferredCleanup;
-				request.onArtifactsRetained(pending ? () => pending.then(releaseResult, releaseResult) : releaseResult);
+				const cleanup = pending ? () => pending.then(releaseResult, releaseResult) : releaseResult;
+				// A callback that throws or rejects has not taken the cleanup, so it runs here: the directory must not
+				// be left with no owner. The holds release once, so it removes nothing twice if the callback kept it.
+				const notTaken = (error: unknown): void => {
+					logCleanupFailure("retained artifacts handoff", error, context);
+					trackLateCleanup(Promise.try(cleanup), { resource: "artifacts", artifactsDir: lease.artifactsDir });
+				};
+				try {
+					const taken: unknown = request.onArtifactsRetained(cleanup);
+					if (taken instanceof Promise) taken.catch(notTaken);
+				} catch (error) {
+					notTaken(error);
+				}
 			}
 		}
 	}

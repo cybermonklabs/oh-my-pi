@@ -5,7 +5,7 @@
  * when a woken subagent re-yields, so a parent reads the same shape (status,
  * preview, `agent://` pointer) regardless of which path delivered it.
  */
-import { prompt } from "@oh-my-pi/pi-utils";
+import { errorText, logger, prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
@@ -48,6 +48,25 @@ function previewHead(output: string): string {
 	return lastNewline >= PREVIEW_CHARS / 2 ? slice.slice(0, lastNewline) : slice;
 }
 
+/**
+ * The summary's hints on the agent `id`: whether it can still be messaged, and whether it was killed. They only add
+ * hints to the summary, and on a worker the lookup is a call to main that can fail: a failed lookup is logged and
+ * reads as neither, so the summary of the settled run is still rendered.
+ */
+function agentHints(id: string): { resumable: boolean; killed: boolean } {
+	try {
+		const ref = AgentRegistry.global().get(id);
+		// A killed agent keeps its transcript, which a message reopens: it is not still live.
+		return { resumable: isResumable(ref), killed: ref?.status === "aborted" };
+	} catch (error) {
+		logger.warn("Task result's resumable lookup failed; the summary omits the hint", {
+			agentId: id,
+			error: errorText(error),
+		});
+		return { resumable: false, killed: false };
+	}
+}
+
 /** Render the `<task-result>` envelope for a settled run. */
 export function formatTaskResultSummary(
 	result: SingleResult,
@@ -71,8 +90,8 @@ export function formatTaskResultSummary(
 	// completed: tell the parent, so it resumes the agent instead of redoing the work.
 	// Isolated runs are parked without a reviver, so messaging one would point the parent
 	// at a dead agent.
-	const ref = AgentRegistry.global().get(result.id);
-	const resumable = !result.isolated && isResumable(ref);
+	const hints = agentHints(result.id);
+	const resumable = !result.isolated && hints.resumable;
 	const render = (truncated: boolean): string =>
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,
@@ -84,8 +103,7 @@ export function formatTaskResultSummary(
 			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
 			error: error === undefined ? undefined : escapeHarnessTags(error),
 			resumable,
-			// A killed agent keeps its transcript, which a message reopens: it is not still live.
-			killed: ref?.status === "aborted",
+			killed: hints.killed,
 			crossedBudget: result.aborted ? undefined : result.crossedBudget,
 			requests: result.requests,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
