@@ -19,7 +19,7 @@ import {
 	type ShellRunResult,
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
-import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace, type ShellTraceHistoryEvent } from "@oh-my-pi/pi-wire";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
@@ -51,6 +51,7 @@ import {
 	type ShellJobAdmission,
 } from "./shell-job-controller";
 import { attachShellTrace } from "../tools/shell-viz";
+import { type SealedListRun, sealToolDetailList } from "../secrets/message-transform";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
@@ -297,6 +298,8 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 		snapshot.units = units;
 	}
 
+	// The items this frame's history keeps from the previous frame's, in order, at its start.
+	let kept: SealedListRun<ShellTraceHistoryEvent> | undefined;
 	if (historyKeep) {
 		const history = previous?.snapshot.history;
 		if (!previous || !history) return;
@@ -311,7 +314,13 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
 			retained.push(...snapshot.history);
 			snapshot.history = retained;
 		}
+		kept = { list: history, start, count: historyKeep };
 	}
+	// Each later frame publishes these lists again, and the secret boundary redacts each publication. Sealed, a
+	// redaction pass skips a list or record it already found clean under the same secret registry, and in a new
+	// history the run kept from a previous history it found clean.
+	snapshot.units = sealToolDetailList(snapshot.units);
+	snapshot.history = sealToolDetailList(snapshot.history, kept);
 	return { snapshot, historyStart };
 }
 
