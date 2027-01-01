@@ -948,7 +948,6 @@ fn intern(
 ) -> Result<(Vec<u32>, Vec<u32>), crate::held::TooLong> {
 	let lines = old.len() + new.len();
 	let ids = lines.saturating_mul(size_of::<u32>());
-	budget.take(ids)?;
 	let (mut old_ids, mut new_ids) = (vec![0u32; old.len()], vec![0u32; new.len()]);
 	budget.take(ids)?;
 	let mut order: Vec<u32> = Vec::with_capacity(lines);
