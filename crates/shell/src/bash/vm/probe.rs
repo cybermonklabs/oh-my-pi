@@ -936,7 +936,7 @@ fn drain(
 	let mut reads = 0;
 	loop {
 		if reads == READS_PER_TURN {
-			return Err(yield_turn(tcx, sc, InputCounts::default()));
+			return Err(key);
 		}
 		reads += 1;
 		let Some(state) = sc.io().drain.as_mut() else {
