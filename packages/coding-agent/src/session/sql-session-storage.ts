@@ -5647,8 +5647,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#markLost(claim);
 			return;
 		}
-		claim.lapsed = performance.now() > answer.sentAt + this.#expiryMs - this.#heartbeatMs;
-		claim.validUntil = Math.max(claim.validUntil, answer.sentAt + this.#expiryMs - this.#heartbeatMs);
+		// PLANT (conf): a confirmation's validity counts from its answer, not its send.
+		const plantAnsweredAt = performance.now();
+		claim.lapsed = performance.now() > plantAnsweredAt + this.#expiryMs - this.#heartbeatMs;
+		claim.validUntil = Math.max(claim.validUntil, plantAnsweredAt + this.#expiryMs - this.#heartbeatMs);
 	}
 
 	/** {@link SessionStorage.boundLeaseWait}. */
