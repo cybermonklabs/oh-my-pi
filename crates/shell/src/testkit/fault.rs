@@ -16,7 +16,9 @@ use serde_json::Value;
 
 use crate::{
 	bash::{
-		Budget, Cx, Engine, EngineConfig, MemStore, RestoreOpts, Script, Shell, ShellInit, Step,
+		Budget, Cx, Engine, EngineConfig, Image, MemStore, RestoreError, RestoreOpts, Script, Shell,
+		ShellInit, StateStore, Step, StoreError,
+		store::{BlobSlot, Change, Key, Record, Table},
 	},
 	testkit::{
 		host::FakeHost,
@@ -278,6 +280,70 @@ impl Rig {
 		self.snapshots += 1;
 	}
 
+	/// Externalize the shell and keep it, suspended, with the store it ran
+	/// on (returned), and restore a second shell from a copy of that store
+	/// with a new engine: the two live side by side in this process, as a
+	/// host may keep them.
+	pub fn snapshot_kept(&mut self) -> (Shell, MemStore) {
+		let mut shell = self.shell.take().expect("rig holds a shell between steps");
+		shell.control().request_suspend();
+		{
+			let mut cx = Cx { host: &mut self.host, store: &mut self.store };
+			let step = shell.step(&mut cx, Budget::default());
+			assert!(matches!(step, Step::SuspendReady), "suspend drains to a safepoint, got {step:?}");
+			shell.externalize(&mut cx).expect("externalize");
+		}
+		let image = self.store.to_bytes();
+		let kept = std::mem::replace(
+			&mut self.store,
+			MemStore::from_bytes(&image).expect("store image decodes"),
+		);
+		self.engine = Engine::new(self.cfg);
+		let (restored, _) = Shell::restore(
+			&self.engine,
+			&mut Cx { host: &mut self.host, store: &mut self.store },
+			RestoreOpts::default(),
+		)
+		.expect("restore");
+		self.shell = Some(restored);
+		self.snapshots += 1;
+		(shell, kept)
+	}
+
+	/// [`Self::snapshot`] whose first restore fails: its store gives an
+	/// error at the delete of the frames blob, after the image was applied
+	/// (a transient backend error). The second restore, from the same store,
+	/// succeeds. The first restore's error, `None` when it did not fail.
+	pub fn snapshot_failing_once(&mut self) -> Option<RestoreError> {
+		let mut shell = self.shell.take().expect("rig holds a shell between steps");
+		shell.control().request_suspend();
+		{
+			let mut cx = Cx { host: &mut self.host, store: &mut self.store };
+			let step = shell.step(&mut cx, Budget::default());
+			assert!(matches!(step, Step::SuspendReady), "suspend drains to a safepoint, got {step:?}");
+			shell.externalize(&mut cx).expect("externalize");
+		}
+		drop(shell);
+		let image = self.store.to_bytes();
+		self.store = MemStore::from_bytes(&image).expect("store image decodes");
+		self.engine = Engine::new(self.cfg);
+		let first = Shell::restore(
+			&self.engine,
+			&mut Cx { host: &mut self.host, store: &mut FramesDeleteFails(&mut self.store) },
+			RestoreOpts::default(),
+		)
+		.err();
+		let (shell, _) = Shell::restore(
+			&self.engine,
+			&mut Cx { host: &mut self.host, store: &mut self.store },
+			RestoreOpts::default(),
+		)
+		.expect("the second restore");
+		self.shell = Some(shell);
+		self.snapshots += 1;
+		first
+	}
+
 	/// Test hook: the shell's next vpid becomes `next` (a counter near
 	/// [`Vpid::CEILING`](crate::bash::Vpid::CEILING)): snapshot, rewrite the
 	/// stored `MiscKey::NextVpid`, restore.
@@ -312,6 +378,51 @@ impl Rig {
 		)
 		.expect("restore");
 		self.shell = Some(shell);
+	}
+}
+
+/// A [`MemStore`] whose delete of the frames blob fails
+/// ([`Rig::snapshot_failing_once`]); every other call goes to the store.
+struct FramesDeleteFails<'a>(&'a mut MemStore);
+
+impl StateStore for FramesDeleteFails<'_> {
+	fn get(&mut self, key: Key<'_>) -> Result<Option<&Record>, StoreError> {
+		self.0.get(key)
+	}
+
+	fn may_have_local(&mut self, name: &[u8]) -> bool {
+		self.0.may_have_local(name)
+	}
+
+	fn scan(&mut self, table: Table, f: &mut dyn FnMut(Key<'_>, &Record)) -> Result<(), StoreError> {
+		self.0.scan(table, f)
+	}
+
+	fn apply(&mut self, change: Change<'_>) -> Result<(), StoreError> {
+		self.0.apply(change)
+	}
+
+	fn put_blob(&mut self, slot: BlobSlot, bytes: &[u8]) -> Result<(), StoreError> {
+		self.0.put_blob(slot, bytes)
+	}
+
+	fn get_blob(&mut self, slot: BlobSlot) -> Result<Option<Vec<u8>>, StoreError> {
+		self.0.get_blob(slot)
+	}
+
+	fn del_blob(&mut self, slot: BlobSlot) -> Result<(), StoreError> {
+		if slot == BlobSlot::Frames {
+			return Err(StoreError::Backend("the frames blob cannot be deleted now".into()));
+		}
+		self.0.del_blob(slot)
+	}
+
+	fn epoch(&self) -> u64 {
+		self.0.epoch()
+	}
+
+	fn snapshot(&mut self) -> Result<Image, StoreError> {
+		self.0.snapshot()
 	}
 }
 
