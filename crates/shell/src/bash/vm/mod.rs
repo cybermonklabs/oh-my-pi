@@ -4296,7 +4296,7 @@ impl Shell {
 			// A `CHLD` signal runs no trap: bash and zsh run that trap for
 			// the children their handler finds ended (`waitchld`,
 			// `update_job`), which the engine reports itself ([`owe_chld`]).
-			if !ignored && sig != Signal::Chld {
+			if !ignored {
 				trapped(&mut self.k, &mut self.procs[own], sig, platform);
 			}
 			return Ok(None);
