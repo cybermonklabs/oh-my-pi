@@ -135,7 +135,9 @@ const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
 const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
 /** An append or a batch of appends: one statement, every value bound (its size check, row, parts and references). */
 const APPEND = /^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.omp_session_files /;
-const UPSERT = /^INSERT INTO "public"\.omp_session_files \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
+/** A full write's upsert, which names its target `target` (a session table may be named `excluded`). */
+const UPSERT =
+	/^INSERT INTO "public"\.omp_session_files AS target \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
 const LOCK_SIZE = /^SELECT byte_len FROM "public"\.omp_session_files WHERE path = \$1 FOR UPDATE$/;
 const DELETE_PARTS = /^DELETE FROM "public"\.omp_session_files_parts WHERE path = \$1$/;
 const SELECT_SIZES = /^SELECT sha256, byte_len FROM "public"\.omp_session_files_blobs /;
@@ -152,13 +154,37 @@ const CLAIM_LOCK = /^SELECT pg_catalog\.pg_try_advisory_xact_lock\(\d+, .* AS lo
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
-const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/;
-/** An append's fence, in its first round trip, with the session id and the holder token written in as literals. */
+/**
+ * A fence's statements, each with the session id and the holder token written in: the session's shared advisory
+ * lock, then, in a statement of its own, a claimed session's held row read `FOR KEY SHARE`, or another holder's fresh
+ * row of any other session. A claimed session here is {@link ID}; another session's id is any plain id a file names,
+ * such as {@link CREATED}'s.
+ */
+const CLAIMED_ID = "[0-9a-f-]{36}";
+const PLAIN_ID = String.raw`[\w.:@+=-]+`;
+const fenceLockLiteral = (id: string): RegExp =>
+	new RegExp(
+		String.raw`^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, ` +
+			String.raw`pg_catalog\.hashtext\(pg_catalog\.textcat\('[^']*:', '${id}'\)\)\)$`,
+	);
+const FENCE_LOCK_LITERAL = fenceLockLiteral(CLAIMED_ID);
 const HELD_LITERAL =
-	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE$/;
-const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
-const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
-const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
+	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR KEY SHARE$/;
+const FOREIGN_LITERAL = new RegExp(
+	String.raw`^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '${PLAIN_ID}' ` +
+		String.raw`AND holder <> '[0-9a-f]{32}' AND NOT `,
+);
+/** A fence as a write other than an append sends it: one simple query of its two statements, in one round trip. */
+const HELD_FENCE = new RegExp(`${FENCE_LOCK_LITERAL.source.slice(0, -1)}; ${HELD_LITERAL.source.slice(1)}`);
+const FOREIGN_FENCE = new RegExp(
+	`${fenceLockLiteral(PLAIN_ID).source.slice(0, -1)}; ${FOREIGN_LITERAL.source.slice(1)}`,
+);
+/** The release's statement bound: 2 s, or the login's own `statement_timeout` (its `reset_val`) when that is lower. */
+const RELEASE_BOUND =
+	"SELECT pg_catalog.set_config('statement_timeout', CAST(CASE " +
+	"WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) 2000 THEN d.ms ELSE 2000 " +
+	"END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms " +
+	"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'statement_timeout') d";
 const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
 /** The heartbeat's lock bound, inside its one query; it sets no idle-in-transaction bound of its own. */
@@ -167,11 +193,11 @@ const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500";
 const HEARTBEAT = /UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id/;
 /**
  * The whole heartbeat transaction as one simple query: the write opening, the read-only check, the lock bound,
- * the update of the rows this holder still has (`FOR UPDATE SKIP LOCKED`), the read of the rows it holds, and
- * `COMMIT`. Nothing of it waits for the client, so the server can never end it for idleness.
+ * the update of the rows this holder still has (`FOR NO KEY UPDATE SKIP LOCKED`), the read of the rows it holds,
+ * and `COMMIT`. Nothing of it waits for the client, so the server can never end it for idleness.
  */
 const HEARTBEAT_ONE_SHOT =
-	/^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;[\s\S]*SET LOCAL lock_timeout = 500; UPDATE "public"\.omp_session_leases SET heartbeat_at = [\s\S]*FOR UPDATE SKIP LOCKED\)[\s\S]* RETURNING session_id; SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \([^)]*\); COMMIT$/;
+	/^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE;[\s\S]*SET LOCAL lock_timeout = 500; UPDATE "public"\.omp_session_leases SET heartbeat_at = [\s\S]*FOR NO KEY UPDATE SKIP LOCKED\)[\s\S]* RETURNING session_id; SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \([^)]*\); COMMIT$/;
 const INSERT_PART = /^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /;
 const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE path >= \$1 AND path < \$2 AND /;
 const STAGED_BYTES =
@@ -448,6 +474,10 @@ function answer(
 				has_default: false,
 				generated: "",
 				identity: "",
+				// A text column in the database's default collation (OID 100), which is deterministic.
+				...(type === "text"
+					? { collation_oid: "100", collation: '"default"', deterministic: true, default_collation: true }
+					: { collation_oid: "0", collation: "", deterministic: true, default_collation: false }),
 				text_oid: TYPE_OIDS.text,
 				bigint_oid: TYPE_OIDS.bigint,
 				bytea_oid: TYPE_OIDS.bytea,
@@ -553,7 +583,7 @@ function answer(
 		}
 		return reply([]);
 	}
-	if (sql.startsWith(`INSERT INTO ${SESSIONS} (path, content, `)) {
+	if (sql.startsWith(`INSERT INTO ${SESSIONS} (path, content, `) || UPSERT.test(sql)) {
 		// A full write's row: values path, mtime, title, title source, title time, byte_len.
 		const onlyIfMissing = sql.endsWith(" RETURNING path");
 		if (onlyIfMissing && server.sessions.has(first)) return reply([]);
@@ -621,9 +651,9 @@ function answer(
 		return reply([{ holder: String(bound[1]) }]);
 	}
 	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
-		// An append's fence comes in its first round trip, a simple query, its session id and holder as literals.
+		// A fence is a simple query, its session id and holder written in (bound only for an id no literal can hold).
 		const [sid, holder] = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : bound;
-		if (HELD.test(sql) || HELD_LITERAL.test(sql)) {
+		if (/ AND holder = \S+ FOR KEY SHARE$/.test(sql)) {
 			return reply(server.claimed.has(String(sid)) ? [{ holder: String(holder) }] : []);
 		}
 		return reply(server.foreign.has(String(sid)) ? [{ holder: "another holder" }] : []);
@@ -1526,7 +1556,7 @@ describe("the lease", () => {
 		release?.();
 	});
 
-	it("a release sends the opening, then SET LOCAL statement_timeout = 2000", async () => {
+	it("a release sends the opening, then a 2 s statement_timeout that keeps the login's lower one", async () => {
 		const { fake, storage } = await openOnFake({}, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
 		release?.();
@@ -1553,7 +1583,7 @@ describe("the lease", () => {
 			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
-			expect.stringMatching(HELD),
+			expect.stringMatching(HELD_FENCE),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
 			"COMMIT",
@@ -1565,8 +1595,7 @@ describe("the lease", () => {
 			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
-			expect.stringMatching(FENCE_LOCK),
-			expect.stringMatching(FOREIGN),
+			expect.stringMatching(FOREIGN_FENCE),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
 			"COMMIT",
@@ -1586,7 +1615,11 @@ describe("the lease", () => {
 		const [first, ...rest] = sqls(append);
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
 		expect(first?.startsWith(begun)).toBe(true);
-		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
+		expect(first?.slice(begun.length).split("; ")).toEqual([
+			expect.stringMatching(FENCE_LOCK_LITERAL),
+			expect.stringMatching(HELD_LITERAL),
+			FENCE_RESET,
+		]);
 		expect(first).toContain(`session_id = '${ID}'`);
 		expect(rest).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
 		expect(append?.messages[0]?.values).toBeUndefined();
@@ -1634,7 +1667,11 @@ describe("the lease", () => {
 		const [first, ...rest] = sqls(refused);
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
 		expect(first?.startsWith(begun)).toBe(true);
-		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
+		expect(first?.slice(begun.length).split("; ")).toEqual([
+			expect.stringMatching(FENCE_LOCK_LITERAL),
+			expect.stringMatching(HELD_LITERAL),
+			FENCE_RESET,
+		]);
 		expect(rest).toEqual(["COMMIT"]);
 		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
 		expect(repairs()).toEqual([]);
@@ -2141,9 +2178,8 @@ const OPERATIONS = {
 			[LOCK_BLOBS_SHARED, "write"],
 			[INSERT_REF, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2$/, "write"],
-			[HELD, "write"],
-			[FENCE_LOCK, "write"],
-			[FOREIGN, "write"],
+			[HELD_FENCE, "write"],
+			[FOREIGN_FENCE, "write"],
 			[new RegExp(`^${FENCE_BOUND}$`), "write"],
 			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
@@ -2164,6 +2200,7 @@ const OPERATIONS = {
 		sites: [
 			[APPEND, "write"],
 			[new RegExp(`^${FENCE_BOUND}$`), "write"],
+			[FENCE_LOCK_LITERAL, "write"],
 			[HELD_LITERAL, "write"],
 			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
@@ -2184,6 +2221,7 @@ const OPERATIONS = {
 		sites: [
 			[APPEND, "write"],
 			[new RegExp(`^${FENCE_BOUND}$`), "write"],
+			[FENCE_LOCK_LITERAL, "write"],
 			[HELD_LITERAL, "write"],
 			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
@@ -2515,7 +2553,7 @@ const OPERATIONS = {
 			await storage.releaseHeldClaims?.();
 		},
 		sites: [
-			[new RegExp(`^${RELEASE_BOUND}$`), "write"],
+			[/^SELECT pg_catalog\.set_config\('statement_timeout', .* ELSE 2000 END .*'statement_timeout'\) d$/, "write"],
 			[RELEASE, "write"],
 		],
 	},
