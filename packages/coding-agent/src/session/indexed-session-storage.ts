@@ -4099,7 +4099,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			stored: Bun.CryptoHasher | undefined,
 			title: JournalTitle | undefined,
 		): Pin | undefined => {
-			if (!left || left.tag === undefined) return tagless(held, left, held?.stored ? stored : undefined);
+			if (!left || left.tag === undefined) return tagless(held, left);
 			if (!held || left.size < 0) return undefined;
 			const kept = title ?? held.title;
 			if (held.stored) {
