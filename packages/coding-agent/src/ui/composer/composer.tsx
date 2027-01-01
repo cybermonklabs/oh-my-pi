@@ -587,6 +587,11 @@ export class Composer {
 	readonly #border = signal<string | undefined>(undefined);
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
+	/** The draft text of an Enter the start held ({@link setDisableSubmit} `holdEnter`); sent by {@link sendHeldEnter}. */
+	readonly #heldEnter = signal<string | undefined>(undefined);
+	#holdEnter = false;
+	/** The person typed or pasted into this draft; a draft only code set (a restored one) is never held. */
+	#typed = false;
 	readonly #caret: Signal<"drawn" | "terminal">;
 	readonly #caretFocus = signal<UiNode | undefined>(undefined);
 	readonly #slots = signal<ComposerSlots>({});
@@ -685,6 +690,7 @@ export class Composer {
 		links?: readonly (string | undefined)[],
 	): void {
 		this.#recalledState = false;
+		this.#typed = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
@@ -1366,9 +1372,10 @@ export class Composer {
 		return { document, cursor };
 	}
 
-	/** Insert `text` literally at the caret (no paste collapse). */
-	insertText(text: string): void {
+	/** Insert `text` literally at the caret (no paste collapse); `typed` when the person put it there (a paste). */
+	insertText(text: string, typed = false): void {
 		this.#closeCompletion();
+		if (typed) this.#typed = true;
 		this.#insert(text);
 	}
 
@@ -1811,6 +1818,8 @@ export class Composer {
 	 */
 	#onPaste(paste: PasteEvent): boolean {
 		this.#jump = undefined;
+		this.#heldEnter.set(undefined);
+		this.#typed = true;
 		for (const handler of this.#pasteHandlers) if (handler(paste, this)) return true;
 		const text = paste.text.replace(/\r\n?/g, "\n");
 		if (!collapsesPaste(text)) return false;
@@ -2514,6 +2523,7 @@ export class Composer {
 			this.#vim?.edited(before);
 			return true;
 		}
+		this.#typed = true;
 		// Backspace right after a scope with nothing typed drops the scope, not a character.
 		const open = this.#completion.peek();
 		if (
@@ -2594,6 +2604,10 @@ export class Composer {
 
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
+		// Any key but Enter (an edit, Escape, Ctrl+C) cancels a held Enter and leaves the draft.
+		if (this.#heldEnter.peek() !== undefined && !getKeybindings().matches(key, "tui.input.submit")) {
+			this.#heldEnter.set(undefined);
+		}
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
 		this.#holdTyped = undefined;
 		const hold = this.#spaceHold.peek();
@@ -2845,7 +2859,11 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit()) {
+			if (this.#holdEnter && this.#typed && this.#text().trim() !== "") this.#heldEnter.set(this.expandedText());
+			return;
+		}
+		this.#heldEnter.set(undefined);
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2984,8 +3002,26 @@ export class Composer {
 		this.#imeSafeCursor.set(enabled);
 	}
 
-	setDisableSubmit(disabled: boolean): void {
+	/** Gate submission. With `holdEnter`, an Enter on a typed draft waits for {@link sendHeldEnter} instead. */
+	setDisableSubmit(disabled: boolean, options?: { holdEnter?: boolean }): void {
 		this.#disableSubmit.set(disabled);
+		this.#holdEnter = disabled && options?.holdEnter === true;
+		if (disabled && !this.#holdEnter) this.#heldEnter.set(undefined);
+	}
+
+	/** Whether an Enter now waits for {@link sendHeldEnter}: the start's submit gate is closed. */
+	holdsEnter(): boolean {
+		return this.#holdEnter;
+	}
+
+	/** Send the Enter the start held, once, if the draft is unchanged since; `drop` forgets it. Returns whether it sent. */
+	sendHeldEnter(drop = false): boolean {
+		const held = this.#heldEnter.peek();
+		if (held === undefined || this.#disableSubmit.peek()) return false;
+		this.#heldEnter.set(undefined);
+		if (drop || this.expandedText() !== held) return false;
+		this.submit();
+		return true;
 	}
 
 	/** The app's status facts in the native composer. */
@@ -3169,7 +3205,7 @@ export class Composer {
 			...(this.#border() ? { border: this.#border() } : {}),
 			...(this.#borderFaint() ? { borderFaint: true } : {}),
 			...(this.#imeSafeCursor() && this.#caret() === "terminal" ? { imeSafeCursor: true } : {}),
-			...(this.#faint() ? { faint: true } : {}),
+			...(this.#faint() || this.#heldEnter() !== undefined ? { faint: true } : {}),
 		}));
 
 		const modeChip = (): JSXNode => {
