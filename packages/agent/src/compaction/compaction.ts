@@ -735,6 +735,11 @@ export interface SummaryOptions {
 	 * it. Requests sent through `completeImpl` are held by that transport instead.
 	 */
 	beforeDispatch?: () => void | Promise<void>;
+	/**
+	 * Called as the answer of such a remote compaction request comes in: for its response headers, then for each part
+	 * of it, which is the whole answer where the endpoint does not stream.
+	 */
+	onRemoteAnswer?: (part: "headers" | "content") => void;
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
@@ -1113,6 +1118,7 @@ async function requestRemoteSummary(
 					apiKey: key,
 					onPayload: options.onPayload,
 					beforeDispatch: options.beforeDispatch,
+					onAnswer: options.onRemoteAnswer,
 				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
@@ -2480,6 +2486,7 @@ export async function compact(
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onAnswer: summaryOptions.onRemoteAnswer,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2556,6 +2563,7 @@ export async function compact(
 					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
 						fetch: summaryOptions.fetch,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onAnswer: summaryOptions.onRemoteAnswer,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
