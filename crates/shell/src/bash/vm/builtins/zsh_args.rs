@@ -400,7 +400,8 @@ pub fn run(id: IntrinsicId, ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> Option<R
 		I::Continue => return Some(super::flow::zsh_break(ctx, args, true)),
 		I::Return => return Some(super::flow::zsh_return(ctx, args)),
 		// `bye` is `exit` under another name (zsh `bin_break`'s `BIN_EXIT`).
-		I::Exit | I::Bye => return Some(super::flow::zsh_exit(ctx, args)),
+		// MUTANT: bye is not routed to exit.
+		I::Exit => return Some(super::flow::zsh_exit(ctx, args)),
 		I::Logout => return Some(super::flow::zsh_logout(ctx, args)),
 		I::ModuleStub => return Some(super::zsh_module::run_stub(ctx, argv)),
 		I::Source | I::Dot => return Some(super::flow::zsh_source(ctx, args)),
