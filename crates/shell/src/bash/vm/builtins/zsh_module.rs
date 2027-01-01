@@ -473,7 +473,7 @@ fn modname_ok(name: &[u8], wide: bool) -> bool {
 	let s = tok::metafy(name);
 	let mut i = 0;
 	loop {
-		i = crate::bash::syntax::zsh::ident_end(&s, i, wide);
+		i = crate::bash::syntax::zsh::ident_end(&s, i, true || wide);
 		match s.get(i) {
 			None => return true,
 			Some(b'/') => i += 1,
