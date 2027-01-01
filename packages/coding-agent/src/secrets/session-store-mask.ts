@@ -1,4 +1,4 @@
-import type * as fs from "node:fs";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
@@ -18,6 +18,7 @@ import {
 	MIN_ENV_VALUE_LENGTH,
 } from "./env-secrets";
 import type { SecretEntry } from "./obfuscator";
+import { SECRET_ENV_PATTERNS } from "./patterns";
 import { MIN_OBFUSCATE_SECRET_LEN, sanitizeSecretFriendlyName } from "./placeholder";
 import { compileSecretRegex } from "./regex";
 import {
@@ -29,7 +30,12 @@ import {
 	type SecretFileRead,
 	type UnchangedSecretFile,
 } from "./secrets-file";
-import { buildSessionStoreMatcher, MARKER_PREFIX, type SessionStoreMatcher } from "./session-store-matcher";
+import {
+	buildSessionStoreMatcher,
+	MARKER_PREFIX,
+	MIN_CUT_CHARS,
+	type SessionStoreMatcher,
+} from "./session-store-matcher";
 import { cfgSecretsMaskSessionStore } from "./settings";
 
 export type SessionStoreMaskSourceKind = "env" | "file" | "secrets.yml";
@@ -73,12 +79,125 @@ interface HeldValue {
 	 * value itself when it holds none, so a value without an escape is not kept twice.
 	 */
 	readonly escaped: string;
+	/**
+	 * Whether a run of {@link MIN_CUT_CHARS} characters or more of it is masked too: true for a token
+	 * or a key, false for a value of several lines or words, a JSON document, a path, and the value of
+	 * a `_FILE` variable.
+	 */
+	readonly cuts: boolean;
 }
 
 const REFRESH_INTERVAL_MS = 60_000;
 /** The most the file a `_FILE` variable names may hold: a larger one gives no value. A secrets.yml has no bound. */
 const MAX_FILE_SOURCE_BYTES = MIB;
 const UNSAFE_NAME_CHARS = /[^A-Za-z0-9_.-]/g;
+/** A value that is one token: one line without white space that opens no JSON object or array. */
+const TOKEN_SHAPE = /^[^\s[{]\S*$/;
+
+/**
+ * Whether `value`, held from a secret source, is a token or a key, so that a run of
+ * {@link MIN_CUT_CHARS} characters of it is masked too: one token in shape, and not an absolute
+ * path that names something that exists or lies in a directory other than `/` that exists, as a
+ * secret-named variable such as `SSH_AUTH_SOCK` can hold.
+ */
+function isToken(value: string): boolean {
+	if (!TOKEN_SHAPE.test(value)) return false;
+	if (!value.startsWith("/")) return true;
+	const parent = path.dirname(value);
+	try {
+		return fs.statSync(parent === "/" ? value : parent, { throwIfNoEntry: false }) === undefined;
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * Whether `part`, a line of a held value that is not one token, is held as a token of its own: a
+ * token of at least {@link MIN_CUT_CHARS} characters that holds no `://`. A PEM armour line and a
+ * line of words hold white space, so neither is.
+ */
+function isCutLeaf(part: string): boolean {
+	return part.length >= MIN_CUT_CHARS && !part.includes("://") && isToken(part);
+}
+
+/** A host name: labels of letters, digits and inner hyphens, joined by dots, that end in a lower-case label of letters. */
+const HOST_NAME = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[a-z]{2,24}$/;
+/**
+ * An Amazon Resource Name: `arn:`, the partition, the service, the region and the account, then the
+ * resource. It names a resource, never a secret, also under a key such as `secret_arn`, and the names
+ * of one account, region and service share their first run, so a cut of one masks the others.
+ */
+const RESOURCE_NAME = /^arn:[a-z][a-z0-9-]*:[a-z0-9-]+:[a-z0-9-]*:[a-z0-9-]*:/;
+/** A pass phrase that {@link SECRET_ENV_PATTERNS} does not name, as a whole word of a key. */
+const PASS_PHRASE_WORD = /(?:^|_)(?:PASSPHRASE|PASSWD|PWD)(?:_|$)/i;
+
+/** The local part of an e-mail address: 1 to 64 letters, digits and `.`, `_`, `%`, `+` or `-`. */
+const EMAIL_LOCAL_PART = /^[A-Za-z0-9._%+-]{1,64}$/;
+
+/**
+ * Whether `part`, a cut leaf of a held JSON document, names an account: an e-mail address (a local
+ * part of {@link EMAIL_LOCAL_PART}, `@` and a host name) or a host name. Such names of one kind share
+ * long runs (the domain of each service account e-mail, the `.apps.googleusercontent.com` of each
+ * OAuth client id), so a cut of one masks the others. A connection string such as
+ * `app:<password>@db.example.com` or `scott/<password>@db.example.com`, or a string with a second `@`,
+ * has a character before its last `@` that a local part does not hold, so it is none.
+ */
+function isAccountName(part: string): boolean {
+	const at = part.lastIndexOf("@");
+	return (at < 0 || EMAIL_LOCAL_PART.test(part.slice(0, at))) && HOST_NAME.test(part.slice(at + 1));
+}
+
+/**
+ * Whether `key`, a key of a held JSON document, names a secret: as the name of an environment
+ * variable does ({@link SECRET_ENV_PATTERNS}), with the words of a camelCase, kebab-case or numbered
+ * key apart, and each plural word also as its singular (`tokens`, `apiKeys`), or with a pass phrase
+ * word ({@link PASS_PHRASE_WORD}).
+ */
+function keyNamesSecret(key: string): boolean {
+	const words = key
+		.replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+		.replace(/([A-Za-z])([0-9])/g, "$1_$2")
+		.split(/[^A-Za-z0-9]+/)
+		.filter(word => word.length > 0);
+	const joined = words.join("_");
+	const singular = words.map(word => word.replace(/(?<=[A-Za-z]{3})s$/i, "")).join("_");
+	return SECRET_ENV_PATTERNS.test(joined) || SECRET_ENV_PATTERNS.test(singular) || PASS_PHRASE_WORD.test(joined);
+}
+
+/**
+ * The parts of `value`, a held value that is not one token, that are held as tokens of their own,
+ * each with whether its cuts are held too: each of its lines that {@link isCutLeaf} takes, and of a
+ * JSON document, each such line of each string the document holds. Each part is held whole. Its cuts
+ * are held unless it names an account under a key that names no secret ({@link isAccountName},
+ * {@link keyNamesSecret}), or is a resource name ({@link RESOURCE_NAME}).
+ */
+function cutLeaves(value: string): Array<[leaf: string, cuts: boolean]> {
+	let document: unknown = value;
+	if (/^\s*[[{]/.test(value)) {
+		try {
+			document = JSON.parse(value);
+		} catch {
+			document = value;
+		}
+	}
+	const leaves: Array<[leaf: string, cuts: boolean]> = [];
+	const pending: Array<[item: unknown, secret: boolean]> = [[document, true]];
+	while (pending.length > 0) {
+		const [item, secret] = pending.pop()!;
+		if (typeof item === "string") {
+			for (const line of item.split("\n")) {
+				const part = line.trim();
+				if (!isCutLeaf(part)) continue;
+				leaves.push([part, !RESOURCE_NAME.test(part) && (secret || !isAccountName(part))]);
+			}
+		} else if (Array.isArray(item)) {
+			for (const child of item) pending.push([child, secret]);
+		} else if (item !== null && typeof item === "object") {
+			for (const [key, child] of Object.entries(item)) pending.push([child, keyNamesSecret(key)]);
+		}
+	}
+	return leaves;
+}
 
 /**
  * An immutable set of secret values and regexes, each mapped to a marker that
@@ -119,10 +238,17 @@ class HeldSet {
 		return source;
 	}
 
-	holdValue(value: string, source: () => HeldSource): void {
-		if (this.values.has(value)) return;
+	holdValue(value: string, cuts: boolean, source: () => HeldSource): void {
+		const held = this.values.get(value);
+		if (held !== undefined) {
+			if (cuts && !held.cuts) {
+				this.values.set(value, { ...held, cuts });
+				this.additions++;
+			}
+			return;
+		}
 		const escaped = JSON.stringify(value).slice(1, -1);
-		this.values.set(value, { source: source(), escaped: escaped === value ? value : escaped });
+		this.values.set(value, { source: source(), escaped: escaped === value ? value : escaped, cuts });
 		this.additions++;
 	}
 
@@ -193,22 +319,47 @@ function collectSafely(kind: SessionStoreMaskSourceKind, collect: () => void): v
 	}
 }
 
-/** Whether `label` contains a held plain value or a non-empty match of a held regex. */
-function exposesSecret(
-	label: string,
+/**
+ * The matcher of `values` and `regexes`, and the sources it names: each source by its own name, or
+ * by its index form when `exposed` holds it.
+ */
+function labelledMatcher(
+	sets: readonly HeldSet[],
+	naming: ReadonlySet<HeldSource>,
 	values: ReadonlyMap<string, HeldValue>,
 	regexes: ReadonlyMap<string, HeldRegex>,
-): boolean {
-	for (const value of values.keys()) {
-		if (label.includes(value)) return true;
-	}
-	for (const { regex } of regexes.values()) {
-		regex.lastIndex = 0;
-		for (const match of label.matchAll(regex)) {
-			if (match[0] !== "") return true;
+	cuts: ReadonlySet<string>,
+	exposed: ReadonlySet<HeldSource>,
+): { matcher: SessionStoreMatcher; sources: SessionStoreMaskSource[]; listed: string[]; literals: number } {
+	const markers = new Map<HeldSource, string>();
+	const sources: SessionStoreMaskSource[] = [];
+	const listed = new Set<string>();
+	for (const set of sets) {
+		for (const source of set.sources) {
+			if (!naming.has(source)) continue;
+			const name = exposed.has(source) ? source.fallback : source.name;
+			markers.set(source, `${MARKER_PREFIX}${source.kind}:${name}]`);
+			const id = `${source.kind}:${name}`;
+			if (listed.has(id)) continue;
+			listed.add(id);
+			sources.push({ kind: source.kind, name });
 		}
 	}
-	return false;
+	const literals = new Map<string, string>();
+	for (const [value, { source }] of values) literals.set(value, markers.get(source)!);
+	// JSON text (a structured yield's `<id>.md`, a printed JSON document) holds a value with a
+	// quote, a backslash or a control character only escaped, so the escaped form is held too,
+	// with the same marker; a held value of that text keeps its own. A marker needs no escape:
+	// masked JSON stays valid.
+	for (const { source, escaped } of values.values()) {
+		if (!literals.has(escaped)) literals.set(escaped, markers.get(source)!);
+	}
+	const matcher = buildSessionStoreMatcher(
+		literals,
+		Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
+		cuts,
+	);
+	return { matcher, sources, listed: [...listed], literals: literals.size };
 }
 
 /**
@@ -277,7 +428,8 @@ export class SessionStoreMasker {
 			if (!value) return;
 			this.#collectFile(AUTH_BROKER_TOKEN_FILE_ENV, value);
 			for (const bearer of observedAuthBrokerFileBearers(value)) {
-				if (bearer.length >= MIN_ENV_VALUE_LENGTH) this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer);
+				if (bearer.length >= MIN_ENV_VALUE_LENGTH)
+					this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer, isToken(bearer));
 			}
 		});
 		const projects: ProjectState[] = [];
@@ -339,7 +491,12 @@ export class SessionStoreMasker {
 			logger.warn("Session store masking could not read the environment", { error: String(err) });
 		}
 		collectSafely("env", () => {
-			for (const { name, value } of collectEnvSecretValues(env)) this.#holdNamed("env", name, value);
+			for (const { name, value } of collectEnvSecretValues(env)) {
+				const token = !name.endsWith("_FILE") && isToken(value);
+				this.#holdNamed("env", name, value, token);
+				if (token || name.endsWith("_FILE")) continue;
+				for (const [leaf, cuts] of cutLeaves(value)) this.#holdNamed("env", name, leaf, cuts);
+			}
 		});
 		collectSafely("file", () => {
 			for (const [name, value] of Object.entries(env)) {
@@ -381,13 +538,15 @@ export class SessionStoreMasker {
 			return;
 		}
 		this.#loggedReasons.delete(this.#reasonKey("file", name));
-		this.#holdNamed("file", name, content);
+		this.#holdNamed("file", name, content, isToken(content));
 		if (brokerFile) {
 			const bearer = authBrokerFileBearer(content);
 			if (bearer !== undefined) observeAuthBrokerFileBearer(filePath, bearer);
 		}
 		for (const line of content.split("\n")) {
-			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password);
+			for (const password of connectionUrlPasswords(line.trim())) {
+				this.#holdNamed("file", name, password, isToken(password));
+			}
 		}
 	}
 
@@ -463,15 +622,17 @@ export class SessionStoreMasker {
 		if (entry.type === "plain") {
 			// Obfuscate-mode plain values below the floor are never masked by the obfuscator either.
 			if (entry.mode === "replace" || entry.content.length >= MIN_OBFUSCATE_SECRET_LEN) {
-				held.holdValue(entry.content, source);
+				const token = isToken(entry.content);
+				held.holdValue(entry.content, token, source);
+				if (!token) for (const [leaf, cuts] of cutLeaves(entry.content)) held.holdValue(leaf, cuts, source);
 			}
 			return;
 		}
 		held.holdRegex(compileSecretRegex(entry.content, entry.flags), source);
 	}
 
-	#holdNamed(kind: "env" | "file", name: string, value: string): void {
-		this.#named.holdValue(value, () => {
+	#holdNamed(kind: "env" | "file", name: string, value: string, cuts: boolean): void {
+		this.#named.holdValue(value, cuts, () => {
 			const key = `${kind}:${name}`;
 			let source = this.#namedSources.get(key);
 			if (source === undefined) {
@@ -511,7 +672,9 @@ export class SessionStoreMasker {
 		const regexes = new Map<string, HeldRegex>();
 		for (const set of sets) {
 			for (const [value, held] of set.values) {
-				if (!values.has(value)) values.set(value, held);
+				const first = values.get(value);
+				if (first === undefined) values.set(value, held);
+				else if (held.cuts && !first.cuts) values.set(value, { ...first, cuts: true });
 			}
 			for (const [key, held] of set.regexes) {
 				if (!regexes.has(key)) regexes.set(key, held);
@@ -520,36 +683,19 @@ export class SessionStoreMasker {
 		const naming = new Set<HeldSource>();
 		for (const { source } of values.values()) naming.add(source);
 		for (const { source } of regexes.values()) naming.add(source);
-		const markers = new Map<HeldSource, string>();
-		const sources: SessionStoreMaskSource[] = [];
-		const listed = new Set<string>();
-		for (const set of sets) {
-			for (const source of set.sources) {
-				if (!naming.has(source)) continue;
-				// Labels are computed over every secret the snapshot holds, so a value added later still never shows in a marker.
-				const name = exposesSecret(source.name, values, regexes) ? source.fallback : source.name;
-				markers.set(source, `${MARKER_PREFIX}${source.kind}:${name}]`);
-				const id = `${source.kind}:${name}`;
-				if (listed.has(id)) continue;
-				listed.add(id);
-				sources.push({ kind: source.kind, name });
-			}
+		const cuts = new Set<string>();
+		for (const [value, held] of values) {
+			if (held.cuts) cuts.add(value).add(held.escaped);
 		}
-		const literals = new Map<string, string>();
-		for (const [value, { source }] of values) literals.set(value, markers.get(source)!);
-		// JSON text (a structured yield's `<id>.md`, a printed JSON document) holds a value with a
-		// quote, a backslash or a control character only escaped, so the escaped form is held too,
-		// with the same marker; a held value of that text keeps its own. A marker needs no escape:
-		// masked JSON stays valid.
-		for (const { source, escaped } of values.values()) {
-			if (!literals.has(escaped)) literals.set(escaped, markers.get(source)!);
+		// Labels are computed over every secret the snapshot holds, so a value added later still never shows in a marker.
+		let labelled = labelledMatcher(sets, naming, values, regexes, cuts, new Set());
+		const exposed = new Set<HeldSource>();
+		for (const source of naming) {
+			if (labelled.matcher.mask(source.name) !== source.name) exposed.add(source);
 		}
-		const matcher = buildSessionStoreMatcher(
-			literals,
-			Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
-		);
-		logger.info("Session store masking sources", { sources: [...listed] });
-		return new SessionStoreMask(matcher, sources, literals.size === 0 && regexes.size === 0);
+		if (exposed.size > 0) labelled = labelledMatcher(sets, naming, values, regexes, cuts, exposed);
+		logger.info("Session store masking sources", { sources: labelled.listed });
+		return new SessionStoreMask(labelled.matcher, labelled.sources, labelled.literals === 0 && regexes.size === 0);
 	}
 }
 
