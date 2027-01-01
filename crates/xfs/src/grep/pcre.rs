@@ -21,18 +21,18 @@ use std::{
 use grep_matcher::{Captures, Match, Matcher};
 use parking_lot::Mutex;
 use pcre2_sys::{
-	PCRE2_AUTO_CALLOUT, PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_CALLOUT,
-	PCRE2_ERROR_NOMATCH, PCRE2_ERROR_PATTERN_TOO_LARGE, PCRE2_EXTRA_ASCII_BSD,
-	PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_JITSIZE, PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE,
-	PCRE2_INFO_NAMETABLE, PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE,
-	PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET, PCRE2_USE_OFFSET_LIMIT, PCRE2_UTF, pcre2_code_8,
-	pcre2_code_free_8, pcre2_compile_8, pcre2_compile_context_8, pcre2_compile_context_create_8,
-	pcre2_compile_context_free_8, pcre2_config_8, pcre2_get_error_message_8,
-	pcre2_get_ovector_count_8, pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8,
-	pcre2_match_context_8, pcre2_match_context_create_8, pcre2_match_context_free_8,
-	pcre2_match_data_8, pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8,
-	pcre2_pattern_info_8, pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
-	pcre2_set_offset_limit_8,
+	PCRE2_ANCHORED, PCRE2_AUTO_CALLOUT, PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL,
+	PCRE2_ERROR_CALLOUT, PCRE2_ERROR_NOMATCH, PCRE2_ERROR_PATTERN_TOO_LARGE, PCRE2_EXTRA_ASCII_BSD,
+	PCRE2_INFO_ALLOPTIONS, PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_FIRSTCODETYPE, PCRE2_INFO_JITSIZE,
+	PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE, PCRE2_JIT_COMPLETE,
+	PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET,
+	PCRE2_USE_OFFSET_LIMIT, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8,
+	pcre2_compile_context_8, pcre2_compile_context_create_8, pcre2_compile_context_free_8,
+	pcre2_config_8, pcre2_get_error_message_8, pcre2_get_ovector_count_8,
+	pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8, pcre2_match_context_8,
+	pcre2_match_context_create_8, pcre2_match_context_free_8, pcre2_match_data_8,
+	pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8, pcre2_pattern_info_8,
+	pcre2_set_compile_extra_options_8, pcre2_set_newline_8, pcre2_set_offset_limit_8,
 };
 
 // pcre2-sys binds the match context but omits this setter. The callback's
@@ -235,9 +235,35 @@ enum Stops {
 	Windows,
 	/// Through callouts, in which the stop ends a match.
 	Callouts,
-	/// Only between searches: code too large with callouts whose pattern
-	/// allows no windows.
+	/// Only between searches: code too large with callouts that allows no
+	/// windows.
 	Between,
+}
+
+/// Whether PCRE2 tries a start of `code` only as the starts before it
+/// allow: code it anchored (each alternative starts with `\A`, `\G`, `^`
+/// or `(?s).*`) tries the first start alone (the interpreter also the
+/// first after invalid UTF-8), and code whose alternatives all start
+/// with `.*` or `(?m)^` tries a later start only after a newline. A
+/// window's first start would be one start more. A query that fails
+/// counts as yes.
+fn starts_depend(code: *const pcre2_code_8) -> bool {
+	let (mut first, mut all) = (0u32, 0u32);
+	// SAFETY: `code` is a valid compiled pattern, and each item writes the
+	// `uint32_t` it points to.
+	let failed = unsafe {
+		pcre2_pattern_info_8(code, PCRE2_INFO_FIRSTCODETYPE, (&raw mut first).cast::<c_void>()) != 0
+			|| pcre2_pattern_info_8(code, PCRE2_INFO_ALLOPTIONS, (&raw mut all).cast::<c_void>()) != 0
+	};
+	failed || first == 2 || all & PCRE2_ANCHORED != 0
+}
+
+/// Whether `rest` starts with a valid UTF-8 character.
+fn starts_char(rest: &[u8]) -> bool {
+	match std::str::from_utf8(&rest[..rest.len().min(4)]) {
+		Ok(head) => !head.is_empty(),
+		Err(error) => error.valid_up_to() > 0,
+	}
 }
 
 /// A compiled PCRE2 code object.
@@ -280,16 +306,20 @@ impl Code {
 	/// so code too large with them compiles without them: in windows where
 	/// the pattern allows, each at least a 64th of the subject, so the
 	/// calls scan at most about 32 times the subject, else stopped only
-	/// between searches.
+	/// between searches. Windows find what one call over the subject finds
+	/// only where each start is tried whatever the starts before it gave.
 	fn new(pattern: &str, options: u32, ctx: CompileContext, stops: Stops) -> Result<Self, Error> {
 		// Start-offset changes affect \G. Backtracking verbs can make later
-		// starts unreachable, which restarting a search would undo.
-		let windows = !pattern.contains(r"\G") && !pattern.contains("(*");
-		let mut stops = if stops == Stops::Windows && !windows {
+		// starts unreachable, which restarting a search would undo. PCRE2
+		// reports neither (\G only where it starts every alternative), so
+		// the text decides; the compiled code decides the rest.
+		let mut windows = !pattern.contains(r"\G") && !pattern.contains("(*");
+		let first = if stops == Stops::Windows && !windows {
 			Stops::Callouts
 		} else {
 			stops
 		};
+		let mut stops = first;
 		let utf = options & PCRE2_UTF != 0;
 		loop {
 			let added = match stops {
@@ -310,6 +340,18 @@ impl Code {
 					ctx.as_mut_ptr(),
 				)
 			};
+			if !code.is_null() && stops == Stops::Windows && starts_depend(code) {
+				// SAFETY: `code` was compiled above and is not used again.
+				unsafe { pcre2_code_free_8(code) };
+				windows = false;
+				// Windows that follow callouts follow code too large for them.
+				stops = if first == Stops::Windows {
+					Stops::Callouts
+				} else {
+					Stops::Between
+				};
+				continue;
+			}
 			if !code.is_null() {
 				return Ok(Self { code, _ctx: ctx, stops, utf, jit: false });
 			}
@@ -546,13 +588,23 @@ impl MatchContext {
 		};
 		loop {
 			let mut next = start.saturating_add(window);
-			if code.utf {
-				while subject.get(next).is_some_and(|byte| byte & 0xc0 == 0x80) {
-					next += 1;
-				}
-			}
-			// Keep CRLF together so PCRE2 decides whether to try the LF.
-			if subject.get(next - 1..=next) == Some(b"\r\n") {
+			// A border may stand only where one call over the whole subject
+			// would itself begin an attempt: the window's first start is its
+			// start offset, and the window before it tries the starts the
+			// border moves over as one call does. So, in one loop, it moves
+			// on from:
+			// - under UTF, a byte that starts no valid character. There the
+			//   interpreter skips continuation bytes, and tries an empty stretch
+			//   on other invalid bytes with nothing before it to look behind at;
+			//   the JIT tries a continuation byte its one call passes.
+			// - under UTF, the end, where one call begins no attempt after a last
+			//   invalid byte (after a valid one, moving on costs nothing).
+			// - between CR and LF, where one call decides by the CR whether to
+			//   begin there.
+			while next <= subject.len()
+				&& (code.utf && !starts_char(&subject[next..])
+					|| subject.get(next - 1..=next) == Some(b"\r\n"))
+			{
 				next += 1;
 			}
 			#[cfg(test)]
@@ -1137,6 +1189,347 @@ mod tests {
 			}
 			assert!(matched || pattern == r"\Ghit", "{pattern}: no match in any mode");
 		}
+	}
+
+	/// PCRE2 tries a later start of a pattern whose alternatives all start
+	/// with `.*` only after a newline. A window that starts in the middle
+	/// of the line is no such start: over one line of `y`, a byte 0xff, `y`
+	/// and `x`, `.*x` finds nothing, as one call over the line finds, with
+	/// JIT and without, with a stop and without, and also as a pattern too
+	/// large for callouts.
+	#[test]
+	fn a_dot_star_pattern_tries_only_the_line_start() {
+		let mut line = "y".repeat(9000).into_bytes();
+		line.push(0xff);
+		line.extend_from_slice("y".repeat(9000).as_bytes());
+		line.push(b'x');
+		let large = std::iter::once(".*x".to_owned())
+			.chain(words(800).iter().map(|w| format!(".*{w}")))
+			.collect::<Vec<_>>();
+		for patterns in [vec![".*x".to_owned()], large] {
+			for jit in [false, true] {
+				let matcher = RegexMatcherBuilder::new()
+					.ucp(true)
+					.multi_line(true)
+					.jit_if_available(jit)
+					.build_many(&patterns)
+					.unwrap();
+				for stop in [false, true] {
+					let matcher = if stop {
+						matcher.with_stop(|| false)
+					} else {
+						matcher.clone()
+					};
+					let found = matcher.find_at(&line, 0).unwrap();
+					assert_eq!(found, None, "{} patterns, JIT {jit}, stop {stop}", patterns.len());
+				}
+			}
+		}
+	}
+
+	/// Every match from the start of `subject`, each search from the end of
+	/// the one before (one past an empty match).
+	fn every_match(matcher: &RegexMatcher, subject: &[u8]) -> Vec<(usize, usize)> {
+		let mut found = Vec::new();
+		let mut at = 0;
+		while at <= subject.len() {
+			let Some(m) = matcher.find_at(subject, at).unwrap() else {
+				break;
+			};
+			found.push((m.start(), m.end()));
+			at = m.end().max(m.start() + 1);
+		}
+		found
+	}
+
+	/// Under CRLF newlines PCRE2 tries a later start after CR LF, not
+	/// between them, in a pattern without a literal CR or LF. A search in
+	/// windows finds what one call over the subject finds also where a
+	/// border falls between CR and LF: no line for `^$` over lines of `y`,
+	/// line 2 for `^\R` where line 2 is empty (code that takes no windows),
+	/// and for `(?<=\s)` the start after the LF, not the one between CR
+	/// and LF.
+	#[test]
+	fn crlf_line_starts_are_those_one_call_finds() {
+		let lines = format!("{}\r\n", "y".repeat(2729)).repeat(4);
+		let blank = format!("{}\r\n\r\nzz\r\n", "y".repeat(SEARCH_WINDOW - 2));
+		let split = format!("{}\r\nyy", "y".repeat(SEARCH_WINDOW - 1));
+		let blank_line = [(SEARCH_WINDOW, SEARCH_WINDOW + 2)];
+		let after_lf = [(SEARCH_WINDOW + 1, SEARCH_WINDOW + 1)];
+		let rows = [
+			("^$", &lines, &[][..]),
+			(r"^\R", &blank, &blank_line[..]),
+			(r"(?<=\s)", &split, &after_lf[..]),
+		];
+		for (pattern, subject, want) in rows {
+			for jit in [false, true] {
+				let matcher = RegexMatcherBuilder::new()
+					.ucp(true)
+					.multi_line(true)
+					.crlf(true)
+					.jit_if_available(jit)
+					.build(pattern)
+					.unwrap();
+				let stoppable = matcher.with_stop(|| false);
+				assert_eq!(every_match(&matcher, subject.as_bytes()), want, "{pattern}: JIT {jit}");
+				let found = every_match(&stoppable, subject.as_bytes());
+				assert_eq!(found, want, "{pattern}: JIT {jit}, with a stop");
+			}
+		}
+	}
+
+	/// A border on a byte that starts no valid character moves on. Under
+	/// UCP: `(?<=\n)` over `x`, CR, LF on the border and 0x80, where
+	/// without JIT one call finds the empty match behind the LF, which the
+	/// JIT passes; `(?<!y)(?!y)` over `y` and 0xff 0xff with the border on
+	/// the second, a start one call never tries; and `\z` over `y` and a
+	/// last 0xff, with the border at the end. Each finds what one call
+	/// finds, with JIT, without it, and as a pattern too large for
+	/// callouts, which takes windows.
+	#[test]
+	fn a_border_on_a_byte_that_starts_no_character_moves_on() {
+		let y = |count: usize, tail: &[u8]| [&b"y".repeat(count), tail].concat();
+		let rows: [(&str, Vec<u8>, Option<Match>); 3] = [
+			(
+				r"(?<=\n)",
+				y(SEARCH_WINDOW - 2, b"x\r\n\x80yy"),
+				Some(Match::new(SEARCH_WINDOW + 1, SEARCH_WINDOW + 1)),
+			),
+			("(?<!y)(?!y)", y(SEARCH_WINDOW - 1, b"\xff\xffyy"), None),
+			(r"\z", y(SEARCH_WINDOW - 1, b"\xff"), None),
+		];
+		let never = words(1500)
+			.iter()
+			.map(|w| format!("Q{w}"))
+			.collect::<Vec<_>>()
+			.join("|");
+		for (pattern, subject, interpreted) in rows {
+			let one = vec![pattern.to_owned()];
+			let large = vec![pattern.to_owned(), format!("{pattern}(?:{never})")];
+			for (jit, patterns) in [(false, one.clone()), (true, one), (false, large)] {
+				let matcher = RegexMatcherBuilder::new()
+					.ucp(true)
+					.multi_line(true)
+					.dotall(true)
+					.crlf(true)
+					.jit_if_available(jit)
+					.build_many(&patterns)
+					.unwrap();
+				let what = format!("{pattern}: {} patterns, JIT {jit}", patterns.len());
+				if patterns.len() == 2 {
+					assert_eq!(matcher.pool.code.stops, Stops::Windows, "{what}");
+				}
+				let want = matcher.find_at(&subject, 0).unwrap();
+				if !matcher.pool.code.jit {
+					assert_eq!(want, interpreted, "{what}");
+				}
+				let found = matcher.with_stop(|| false).find_at(&subject, 0).unwrap();
+				assert_eq!(found, want, "{what}, with a stop");
+			}
+		}
+	}
+
+	/// `SplitMix64`, for random patterns and subjects from a fixed seed.
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+			let mut z = self.0;
+			z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+			z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+			z ^ (z >> 31)
+		}
+
+		/// A number below `n`.
+		fn below(&mut self, n: usize) -> usize {
+			usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+		}
+
+		/// Whether an event of one in `every` happens; never for `usize::MAX`.
+		fn one_in(&mut self, every: usize) -> bool {
+			every != usize::MAX && self.below(every) == 0
+		}
+	}
+
+	/// A pattern of a small grammar: a first item, which decides how PCRE2
+	/// tries starts, then up to three more, sometimes twice as two
+	/// alternatives with the same first item. Later items repeat a bounded
+	/// number of times, so no case backtracks for long.
+	fn random_pattern(rng: &mut Rng) -> String {
+		const FIRST: &[&str] = &[
+			".*", ".*", "^.*", "^.*", "(?s).*", "(?s).*", "(?m)^", r"\A", "a?", "(?i)b", "(?i)é",
+			"(?<=y)", "(?<!a)", r"(?<=\n)", r"(?<=\n)", r"(?<=\n)", r"(?<!\r)", r"\K", r"\R", r"\X",
+			"x", "é", "[xy]", "",
+		];
+		const NEXT: &str = r"x x y a é ٣ . .{0,9} (?s).{0,9} \s \w \d \R \X \K \r \n (?<=y)
+			(?<=é) (?<=\n) (?<!\r) a? (?i)b $ (?m)$ [^x] \G (*COMMIT)";
+		let next = NEXT.split_whitespace().collect::<Vec<_>>();
+		let first = FIRST[rng.below(FIRST.len())];
+		let branch = |rng: &mut Rng| {
+			let mut branch = first.to_owned();
+			for _ in 0..rng.below(4) {
+				branch.push_str(next[rng.below(next.len())]);
+			}
+			branch
+		};
+		let one = branch(rng);
+		if rng.one_in(4) {
+			format!("{one}|{}", branch(rng))
+		} else {
+			one
+		}
+	}
+
+	/// A subject of more than two windows: lines long or short or none,
+	/// `x` often or rarely from a random point on, invalid UTF-8, CR, LF,
+	/// CRLF and multibyte characters, sometimes ending in one of them.
+	/// Across each border of a window from 0 lies one of these, or CR LF
+	/// with continuation bytes right behind, with the border on a chosen
+	/// byte of it: the LF, a continuation byte, an invalid byte, or the CR.
+	fn random_subject(rng: &mut Rng) -> Vec<u8> {
+		const NEWLINES: &[&[u8]] = &[b"\n", b"\r\n", b"\r"];
+		const INVALID: &[&[u8]] = &[b"\xff", b"\x80", b"\xe9y"];
+		const WIDE: &[&str] = &["é", "É", "٣", "e\u{301}"];
+		const FILL: &[&[u8]] = &[b"y", b"y", b"y", b"a", b"b", b"B", b" "];
+		// Each with the index of its byte on the border.
+		const BORDER: &[(&[u8], usize)] = &[
+			(b"\r\n", 0),
+			(b"\r\n", 1),
+			(b"\n", 0),
+			(b"\xff", 0),
+			(b"x", 0),
+			("é".as_bytes(), 1),
+			("٣".as_bytes(), 1),
+			(b"x\r\n\x80", 2),
+			(b"x\r\n\x80", 3),
+			(b"\r\n\x80\x80", 1),
+			(b"\r\n\x80\x80", 2),
+			("\r\né".as_bytes(), 1),
+			("\r\né".as_bytes(), 3),
+			(b"\r\r\n", 2),
+			(b"\r\n\r\n", 3),
+			(b"\xff\xff", 1),
+			(b"\xe9y", 0),
+		];
+		const END: &[&[u8]] = &[b"", b"", b"\r", b"\n", b"\r\n", b"\xff", b"\xe9", b"x\r\n\x80"];
+		let len = 2 * SEARCH_WINDOW + 4_000;
+		let x_every = [6, 300, 6_000][rng.below(3)];
+		let x_from = rng.below(len);
+		let newline_every = [40, 1_500, usize::MAX, usize::MAX][rng.below(4)];
+		let invalid_every = [60, 1_000, usize::MAX][rng.below(3)];
+		let mut subject = Vec::new();
+		while subject.len() < len {
+			let token: &[u8] = if subject.len() >= x_from && rng.one_in(x_every) {
+				b"x"
+			} else if rng.one_in(newline_every) {
+				NEWLINES[rng.below(NEWLINES.len())]
+			} else if rng.one_in(invalid_every) {
+				INVALID[rng.below(INVALID.len())]
+			} else if rng.one_in(16) {
+				WIDE[rng.below(WIDE.len())].as_bytes()
+			} else {
+				FILL[rng.below(FILL.len())]
+			};
+			subject.extend_from_slice(token);
+		}
+		for border in [SEARCH_WINDOW, 2 * SEARCH_WINDOW] {
+			let (token, on) = BORDER[rng.below(BORDER.len())];
+			let at = border - on;
+			subject.splice(at..at + token.len(), token.iter().copied());
+		}
+		subject.extend_from_slice(END[rng.below(END.len())]);
+		subject
+	}
+
+	/// Starts from which the first border falls on each kind of byte that
+	/// `subject` holds from one window on, at a random one of that kind:
+	/// the first byte of a character, a continuation byte, an invalid
+	/// lead byte, CR, LF, the last byte, and the end.
+	fn border_starts(rng: &mut Rng, subject: &[u8]) -> Vec<usize> {
+		let kind = |at: usize| match subject.get(at) {
+			None => 6,
+			Some(_) if at + 1 == subject.len() => 5,
+			Some(b'\r') => 3,
+			Some(b'\n') => 4,
+			Some(byte) if byte & 0xc0 == 0x80 => 1,
+			Some(_) if starts_char(&subject[at..]) => 0,
+			Some(_) => 2,
+		};
+		let mut spots: [Vec<usize>; 7] = Default::default();
+		for at in SEARCH_WINDOW..=subject.len() {
+			spots[kind(at)].push(at);
+		}
+		spots
+			.iter()
+			.filter(|spots| !spots.is_empty())
+			.map(|spots| spots[rng.below(spots.len())] - SEARCH_WINDOW)
+			.collect()
+	}
+
+	/// A search in windows finds what one call over the whole subject finds:
+	/// random patterns of [`random_pattern`] over random subjects of
+	/// [`random_subject`], from the start and from [`border_starts`], with
+	/// UCP and without, with JIT, without it, and as a pattern too large
+	/// for callouts, whose second alternative never matches, each against
+	/// the same code with no stop. The seed is fixed. A search whose one
+	/// call fails (a match limit) is not compared.
+	#[test]
+	fn windows_find_what_one_call_finds() {
+		let never = words(1500)
+			.iter()
+			.map(|w| format!("Q{w}"))
+			.collect::<Vec<_>>()
+			.join("|");
+		let mut rng = Rng(0x5eed);
+		let (mut compared, mut failed) = (0, 0);
+		for case in 0..500 {
+			let pattern = random_pattern(&mut rng);
+			let subject = random_subject(&mut rng);
+			let (crlf, multi_line, dotall) = (rng.one_in(2), rng.one_in(2), rng.one_in(4));
+			let mut starts = border_starts(&mut rng, &subject);
+			starts.push(0);
+			let large = vec![pattern.clone(), format!("(?:{pattern})(?:{never})")];
+			let arms = [(false, vec![pattern.clone()]), (true, vec![pattern.clone()]), (false, large)];
+			for ((jit, patterns), ucp) in arms.iter().flat_map(|arm| [(arm, true), (arm, false)]) {
+				let matcher = RegexMatcherBuilder::new()
+					.ucp(ucp)
+					.crlf(crlf)
+					.multi_line(multi_line)
+					.dotall(dotall)
+					.jit_if_available(*jit)
+					.build_many(patterns)
+					.unwrap();
+				// The large pattern is too large for callouts.
+				if patterns.len() == 2 {
+					assert_ne!(matcher.pool.code.stops, Stops::Callouts, "case {case}: {pattern:?}");
+				}
+				let stoppable = matcher.with_stop(|| false);
+				for &at in &starts {
+					let find = |matcher: &RegexMatcher| {
+						let found = matcher.find_at(&subject, at);
+						found
+							.map(|m| m.map(|m| (m.start(), m.end())))
+							.map_err(|e| e.code)
+					};
+					let one = find(&matcher);
+					if one.is_err() {
+						failed += 1;
+						continue;
+					}
+					compared += 1;
+					assert_eq!(
+						find(&stoppable),
+						one,
+						"case {case}: {pattern:?}, {} alternatives, from {at}, JIT {jit}, UCP {ucp}, \
+						 CRLF {crlf}, multiline {multi_line}, dotall {dotall}",
+						patterns.len()
+					);
+				}
+			}
+		}
+		eprintln!("compared {compared} searches; {failed} failed over the whole subject");
+		assert!(compared > 10 * failed, "compared {compared}, failed {failed}");
 	}
 
 	/// Without JIT, a stop ends a search through its callouts: every start
