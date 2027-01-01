@@ -9729,7 +9729,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		.and_then(|z| {
 			let (status, level) = z.exit_pending?;
 			let level = z.exit_origin.map_or(level, |o| o.level);
-			(level as usize > below).then_some(status)
+			(level as usize > function_depth(&vp.frames)).then_some(status)
 		})
 		.filter(|_| {
 			vp.frames[floor..].iter().any(function) && !vp.frames[..floor].iter().any(function)
