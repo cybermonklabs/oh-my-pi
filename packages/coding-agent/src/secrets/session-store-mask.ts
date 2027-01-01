@@ -120,13 +120,52 @@ function isCutLeaf(part: string): boolean {
 	return part.length >= MIN_CUT_CHARS && !part.includes("://") && isToken(part);
 }
 
+/** A host name: labels of letters, digits and inner hyphens, joined by dots, that end in a lower-case label of letters. */
+const HOST_NAME = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[a-z]{2,24}$/;
 /**
- * The parts of `value`, a held value that is not one token, that are held as tokens of their own:
- * each of its lines that {@link isCutLeaf} takes, and of a JSON document, each such line of each
- * string whose nearest key names a secret as the name of an environment variable does, or that no
- * key holds.
+ * An Amazon Resource Name: `arn:`, the partition, the service, the region and the account, then the
+ * resource. It names a resource, never a secret, also under a key such as `secret_arn`, and the names
+ * of one account, region and service share their first run, so a cut of one masks the others.
  */
-function cutLeaves(value: string): string[] {
+const RESOURCE_NAME = /^arn:[a-z][a-z0-9-]*:[a-z0-9-]+:[a-z0-9-]*:[a-z0-9-]*:/;
+/** A pass phrase that {@link SECRET_ENV_PATTERNS} does not name, as a whole word of a key. */
+const PASS_PHRASE_WORD = /(?:^|_)(?:PASSPHRASE|PASSWD|PWD)(?:_|$)/i;
+
+/**
+ * Whether `part`, a cut leaf of a held JSON document, names an account: an e-mail address or a host
+ * name. Such names of one kind share long runs (the domain of each service account e-mail, the
+ * `.apps.googleusercontent.com` of each OAuth client id), so a cut of one masks the others.
+ */
+function isAccountName(part: string): boolean {
+	const at = part.lastIndexOf("@");
+	return part.indexOf("@") === at && HOST_NAME.test(part.slice(at + 1));
+}
+
+/**
+ * Whether `key`, a key of a held JSON document, names a secret: as the name of an environment
+ * variable does ({@link SECRET_ENV_PATTERNS}), with the words of a camelCase, kebab-case or numbered
+ * key apart, and each plural word also as its singular (`tokens`, `apiKeys`), or with a pass phrase
+ * word ({@link PASS_PHRASE_WORD}).
+ */
+function keyNamesSecret(key: string): boolean {
+	const words = key
+		.replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+		.replace(/([A-Za-z])([0-9])/g, "$1_$2")
+		.split(/[^A-Za-z0-9]+/)
+		.filter(word => word.length > 0);
+	const joined = words.join("_");
+	const singular = words.map(word => word.replace(/(?<=[A-Za-z]{3})s$/i, "")).join("_");
+	return SECRET_ENV_PATTERNS.test(joined) || SECRET_ENV_PATTERNS.test(singular) || PASS_PHRASE_WORD.test(joined);
+}
+
+/**
+ * The parts of `value`, a held value that is not one token, that are held as tokens of their own,
+ * each with whether its cuts are held too: each of its lines that {@link isCutLeaf} takes, and of a
+ * JSON document, each such line of each string the document holds. Each part is held whole. Its cuts
+ * are held unless it names an account under a key that names no secret ({@link isAccountName},
+ * {@link keyNamesSecret}), or is a resource name ({@link RESOURCE_NAME}).
+ */
+function cutLeaves(value: string): Array<[leaf: string, cuts: boolean]> {
 	let document: unknown = value;
 	if (/^\s*[[{]/.test(value)) {
 		try {
@@ -135,23 +174,20 @@ function cutLeaves(value: string): string[] {
 			document = value;
 		}
 	}
-	const leaves: string[] = [];
+	const leaves: Array<[leaf: string, cuts: boolean]> = [];
 	const pending: Array<[item: unknown, secret: boolean]> = [[document, true]];
 	while (pending.length > 0) {
 		const [item, secret] = pending.pop()!;
 		if (typeof item === "string") {
-			if (!secret) continue;
 			for (const line of item.split("\n")) {
 				const part = line.trim();
-				if (isCutLeaf(part)) leaves.push(part);
+				if (!isCutLeaf(part)) continue;
+				leaves.push([part, !RESOURCE_NAME.test(part) && (secret || !isAccountName(part))]);
 			}
 		} else if (Array.isArray(item)) {
 			for (const child of item) pending.push([child, secret]);
 		} else if (item !== null && typeof item === "object") {
-			for (const [key, child] of Object.entries(item)) {
-				const words = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[^A-Za-z0-9]+/g, "_");
-				pending.push([child, SECRET_ENV_PATTERNS.test(words)]);
-			}
+			for (const [key, child] of Object.entries(item)) pending.push([child, keyNamesSecret(key)]);
 		}
 	}
 	return leaves;
@@ -453,7 +489,7 @@ export class SessionStoreMasker {
 				const token = !name.endsWith("_FILE") && isToken(value);
 				this.#holdNamed("env", name, value, token);
 				if (token || name.endsWith("_FILE")) continue;
-				for (const leaf of cutLeaves(value)) this.#holdNamed("env", name, leaf, true);
+				for (const [leaf, cuts] of cutLeaves(value)) this.#holdNamed("env", name, leaf, cuts);
 			}
 		});
 		collectSafely("file", () => {
@@ -582,7 +618,7 @@ export class SessionStoreMasker {
 			if (entry.mode === "replace" || entry.content.length >= MIN_OBFUSCATE_SECRET_LEN) {
 				const token = isToken(entry.content);
 				held.holdValue(entry.content, token, source);
-				if (!token) for (const leaf of cutLeaves(entry.content)) held.holdValue(leaf, true, source);
+				if (!token) for (const [leaf, cuts] of cutLeaves(entry.content)) held.holdValue(leaf, cuts, source);
 			}
 			return;
 		}
