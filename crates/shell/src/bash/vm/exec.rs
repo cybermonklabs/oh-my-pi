@@ -732,7 +732,7 @@ fn zsh_return_to(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32, p
 		if !run_always(k, vp, cx, at, TryEnd::Return(status)) {
 			end_trap_text(k, vp, cx, at);
 		}
-	} else if let Some(at) = scope.and_then(|i| kill_trap_above(vp, i)) {
+	} else if let Some(at) = scope.and_then(|i| kill_trap_above(vp, i)).filter(|_| false) {
 		// zsh `dotrapargs`: a `return` in the trap of a signal `kill` sent
 		// the shell itself ends that trap (`retflag`); the function (or the
 		// command line) returns once `kill` is done, with `kill`'s status.
