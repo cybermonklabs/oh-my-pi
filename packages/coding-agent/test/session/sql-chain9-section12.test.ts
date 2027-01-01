@@ -67,22 +67,30 @@ async function holdingResult(db: LeaseDb, adapter: SqlSessionStorageAdapter) {
 
 /**
  * Calls a hook in the synchronous step of the next `admit()` of `owner`'s request after `arm`. `admit()` reads the
- * token of the owner's slot (indexed-session-storage.ts `#tokensHold` through `#tokenOf`: a `Map#get` keyed by the
- * owner), and no other code reads a map by that key while an attempt runs its statements. `Map.prototype.get` is put
- * back on dispose.
+ * token of the owner's slot (indexed-session-storage.ts `#tokensHold` through `#tokenOf`), which gets the owner's
+ * slots from a `WeakMap` keyed by the owner, or from a `Map` keyed by the owner in a build that holds owners strongly.
+ * No other code reads a map by that key while an attempt runs its statements. `Map.prototype.get` and
+ * `WeakMap.prototype.get` are put back on dispose.
  */
 function admissionSpy(owner: object) {
-	const get = Map.prototype.get;
+	const mapGet = Map.prototype.get;
+	const weakMapGet = WeakMap.prototype.get;
 	let hook: (() => void) | undefined;
 	let fired = 0;
+	const read = (key: unknown): void => {
+		if (!hook || key !== owner) return;
+		const run = hook;
+		hook = undefined;
+		fired++;
+		run();
+	};
 	Map.prototype.get = function (this: Map<unknown, unknown>, key: unknown) {
-		if (hook && key === owner) {
-			const run = hook;
-			hook = undefined;
-			fired++;
-			run();
-		}
-		return get.call(this, key);
+		read(key);
+		return mapGet.call(this, key);
+	};
+	WeakMap.prototype.get = function (this: WeakMap<WeakKey, unknown>, key: WeakKey) {
+		read(key);
+		return weakMapGet.call(this, key);
 	};
 	return {
 		arm(run: () => void): void {
@@ -92,7 +100,8 @@ function admissionSpy(owner: object) {
 			return fired;
 		},
 		[Symbol.dispose](): void {
-			Map.prototype.get = get;
+			Map.prototype.get = mapGet;
+			WeakMap.prototype.get = weakMapGet;
 		},
 	};
 }

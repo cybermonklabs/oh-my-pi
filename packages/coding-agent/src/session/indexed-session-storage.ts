@@ -1221,11 +1221,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #pins = new Map<string, Map<object, Pin>>();
 	/**
-	 * Each pin slot's token (CHAIN9 section 7), by path and owner, also of a slot that holds no pin: replaced by every
+	 * Each pin slot's token, by owner and then path, also of a slot that holds no pin: replaced by every
 	 * change from outside the owner's write path ({@link pinRevision}, {@link unpinRevision}, {@link pinSameBytes}),
 	 * never by the owner's own writes. A slot with no entry here has its path's empty-slot token ({@link #tokenOf}).
+	 * The owner is held weakly, so the slots of a closed owner, such as a closed session manager, go with it.
 	 */
-	readonly #tokens = new Map<string, Map<object, PinToken>>();
+	readonly #tokens = new WeakMap<object, Map<string, PinToken>>();
 	/** Whether the backend takes receipts: every journal write is a request (CHAIN9). */
 	readonly #takesReceipts: boolean;
 	/** The requests this storage minted, by handle: a handle not here is another storage's, or this one's closed. */
@@ -1239,8 +1240,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * result and request that becomes ambiguous takes one when it happens.
 	 */
 	#ticket = 0;
-	/** Per key: `changed`, the ticket of its last mark, `written` result or ambiguous request; `accepted`, its last read. */
+	/**
+	 * Per key: `changed`, the ticket of its last mark, `written` result or ambiguous request; `accepted`, its last read.
+	 * An entry is kept only while a read in flight may be refused by it ({@link #pruneFence}): a read that starts later
+	 * takes a newer ticket than any entry, so no entry refuses it.
+	 */
 	readonly #fence = new Map<string, { changed: number; accepted: number }>();
+	/** The tickets of the reads in flight, each added as its read starts and removed as it ends. */
+	readonly #readsInFlight = new Set<number>();
 	/** The keys, present or absent, whose entry is unconfirmed (CHAIN9 section 5). */
 	readonly #unconfirmed = new Set<string>();
 	/**
@@ -1705,6 +1712,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#refreshWindows.add(window);
 		// The read's own ticket, taken as it starts (CHAIN9 section 5's read fence).
 		const ticket = ++this.#ticket;
+		this.#readsInFlight.add(ticket);
 		try {
 			const rows = await read();
 			if (rows === undefined) return undefined;
@@ -1741,6 +1749,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			recordLoaded(found);
 			return found;
 		} finally {
+			this.#readsInFlight.delete(ticket);
+			this.#pruneFence();
 			this.#refreshWindows.delete(window);
 			// The releases this read held back go now, after the coverage it recorded.
 			if (this.#releasedPaths.size > 0) for (const path of window) this._evictReleasedPath(path);
@@ -3634,18 +3644,18 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/** The token of `owner`'s slot of `path`, made on first use (CHAIN9 section 7). */
 	#tokenOf(path: string, owner: object): PinToken {
-		let slots = this.#tokens.get(path);
-		if (!slots) this.#tokens.set(path, (slots = new Map()));
-		let token = slots.get(owner);
-		if (!token) slots.set(owner, (token = {}));
+		let slots = this.#tokens.get(owner);
+		if (!slots) this.#tokens.set(owner, (slots = new Map()));
+		let token = slots.get(path);
+		if (!token) slots.set(path, (token = {}));
 		return token;
 	}
 
 	/** Replace the token of `owner`'s slot of `path`: a change from outside the owner's write path. */
 	#replaceToken(path: string, owner: object): void {
-		let slots = this.#tokens.get(path);
-		if (!slots) this.#tokens.set(path, (slots = new Map()));
-		slots.set(owner, {});
+		let slots = this.#tokens.get(owner);
+		if (!slots) this.#tokens.set(owner, (slots = new Map()));
+		slots.set(path, {});
 	}
 
 	/** Whether every token `entry` froze is still its slot's ({@link JournalWriteBase.admit}). */
@@ -4194,7 +4204,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const fence = this.#fence.get(path);
 		const ticket = ++this.#ticket;
 		if (fence) fence.changed = ticket;
-		else this.#fence.set(path, { changed: ticket, accepted: 0 });
+		// With no read in flight no entry is needed: every later read takes a newer ticket.
+		else if (this.#readsInFlight.size > 0) this.#fence.set(path, { changed: ticket, accepted: 0 });
 	}
 
 	/** `path`'s entry is a `written` transaction's own result: confirmed, and no older read replaces it. */
@@ -4203,7 +4214,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const fence = this.#fence.get(path);
 		const ticket = ++this.#ticket;
 		if (fence) fence.changed = ticket;
-		else this.#fence.set(path, { changed: ticket, accepted: 0 });
+		// With no read in flight no entry is needed: every later read takes a newer ticket.
+		else if (this.#readsInFlight.size > 0) this.#fence.set(path, { changed: ticket, accepted: 0 });
 	}
 
 	/**
@@ -4221,7 +4233,20 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#unconfirmed.delete(path);
 		const fence = this.#fence.get(path);
 		if (fence) fence.accepted = ticket;
-		else this.#fence.set(path, { changed: 0, accepted: ticket });
+		// The read with `ticket` is in flight itself: with no other read in flight, no read can be refused by the entry.
+		else if (this.#readsInFlight.size > 1) this.#fence.set(path, { changed: 0, accepted: ticket });
+	}
+
+	/**
+	 * Drop each fence entry that no read can be refused by: its tickets are older than the oldest read in flight, and
+	 * every later read takes a newer ticket. With no read in flight, every entry goes. Each read runs this as it ends.
+	 */
+	#pruneFence(): void {
+		let oldest = Number.POSITIVE_INFINITY;
+		for (const ticket of this.#readsInFlight) if (ticket < oldest) oldest = ticket;
+		for (const [path, fence] of this.#fence) {
+			if (fence.changed < oldest && fence.accepted < oldest) this.#fence.delete(path);
+		}
 	}
 
 	/**
@@ -4309,16 +4334,22 @@ export class IndexedSessionStorage implements SessionStorage {
 		const unique = uniquePaths(paths);
 		if (unique.length === 0) return;
 		const ticket = ++this.#ticket;
-		const rows = await this.#backend.loadIndex({ dirs: [], paths: unique });
-		const found = new Map<string, IndexEntry>();
-		for (const row of rows ?? []) found.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
-		for (const path of unique) {
-			if (!this.#admitsRead(path, ticket)) continue;
-			const observed = found.get(path);
-			this.#rebaseFrames(path, observed);
-			if (observed && observed.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = observed.mtimeMs;
-			this.#accept(path, ticket);
-			if (!this.#loadedAll) this.#loadedPaths.add(path);
+		this.#readsInFlight.add(ticket);
+		try {
+			const rows = await this.#backend.loadIndex({ dirs: [], paths: unique });
+			const found = new Map<string, IndexEntry>();
+			for (const row of rows ?? []) found.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
+			for (const path of unique) {
+				if (!this.#admitsRead(path, ticket)) continue;
+				const observed = found.get(path);
+				this.#rebaseFrames(path, observed);
+				if (observed && observed.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = observed.mtimeMs;
+				this.#accept(path, ticket);
+				if (!this.#loadedAll) this.#loadedPaths.add(path);
+			}
+		} finally {
+			this.#readsInFlight.delete(ticket);
+			this.#pruneFence();
 		}
 	}
 
