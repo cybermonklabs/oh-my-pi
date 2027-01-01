@@ -113,9 +113,14 @@ export class IrcBridge {
 		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
 	}
 
+	/** Whether a wake is parked for a turn of its own after the run or contract that parked it. */
+	hasDeferredWakes(): boolean {
+		return this.#deferredWakes.length > 0;
+	}
+
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
-		return this.hasWakeable() || this.#deferredWakes.length > 0;
+		return this.hasWakeable() || this.hasDeferredWakes();
 	}
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */

@@ -1095,8 +1095,13 @@ export interface ExtensionContext {
 	isIdle(): boolean;
 	/** Abort the current agent operation */
 	abort(): void;
-	/** Whether there are queued messages waiting */
+	/**
+	 * Whether a message still waits for its turn: a queued steer or follow-up, or an aside, another agent's message
+	 * or a background result. While the session is idle, one that waits starts a turn by itself.
+	 */
 	hasPendingMessages(): boolean;
+	/** Whether input is queued for the agent: a steer, a follow-up or a message for the next turn. */
+	hasQueuedMessages(): boolean;
 	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
 	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
 	/** `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, `undefined` elsewhere. */
@@ -3108,6 +3113,8 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	/** A host that gives none has {@link hasPendingMessages} answer for it. */
+	hasQueuedMessages?: () => boolean;
 	withdrawQueued?: ExtensionContext["withdrawQueued"];
 	shutdown: () => void;
 	resolvePlanReview?: (

@@ -4130,7 +4130,8 @@ export class AcpAgent implements Agent {
 				abort: () => {
 					void record.session.abort({ reason: USER_INTERRUPT_LABEL });
 				},
-				hasPendingMessages: () => record.session.queuedMessageCount > 0,
+				hasPendingMessages: () => record.session.hasPendingMessages,
+				hasQueuedMessages: () => record.session.queuedMessageCount > 0,
 				withdrawQueued: (tags, options) => record.session.withdrawQueued(tags, options),
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),

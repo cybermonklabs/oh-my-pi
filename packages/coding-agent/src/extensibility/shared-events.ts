@@ -134,7 +134,10 @@ export interface SessionShutdownEvent {
 	reason?: "shutdown" | "reload";
 }
 
-/** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */
+/**
+ * Fired once at each end of a main-agent run that no abort, session change or shutdown caused; handlers may request one
+ * continuation turn, which an end that cannot continue (a successful `yield`, for example) does not start.
+ */
 export interface SessionStopEvent {
 	type: "session_stop";
 	messages: AgentMessage[];
@@ -266,7 +269,9 @@ export interface AgentEndEvent {
 	/**
 	 * When true, this is not a terminal settle: an automatic continuation is
 	 * scheduled, or background work may resume the session. See
-	 * `awaitingAsyncWork` to distinguish the latter.
+	 * `awaitingAsyncWork` to distinguish the latter. An abort ends the loop
+	 * it stops without it, also when a waiting message starts a turn next:
+	 * `ctx.hasPendingMessages()` tells of that one.
 	 */
 	willContinue?: boolean;
 	/**
