@@ -154,8 +154,14 @@ impl UnitSyntax {
 		self
 	}
 
-	pub(crate) fn with_aliases(mut self, aliases: &[(bstr::BString, bstr::BString)]) -> Self {
-		Arc::make_mut(&mut self.context).aliases = aliases.to_vec();
+	/// Record `aliases` in the context. The archive keeps each as a
+	/// `(name, value)` pair, the header layout every archive version shares
+	/// ([`Self::archived_kind`]).
+	pub(crate) fn with_aliases(mut self, aliases: &[ir::AliasUse]) -> Self {
+		Arc::make_mut(&mut self.context).aliases = aliases
+			.iter()
+			.map(|alias| (alias.name.clone(), alias.value.clone()))
+			.collect();
 		self.archive = OnceLock::new();
 		self
 	}
@@ -188,6 +194,21 @@ impl UnitSyntax {
 					.with_aliases(&unit.aliases),
 			);
 		}
+		// A command whose source does not give its syntax (read from alias
+		// text an earlier command left; a zsh here-document): the unit keeps
+		// it, a function body the subtree of its command.
+		if let Some(bytes) = &unit.kept_syntax {
+			let (offset, tree, root): (u32, st::Tree, u32) = postcard::from_bytes(bytes).ok()?;
+			let kind = match tree.nodes.get(root as usize)?.kind {
+				st::K::List => RootKind::List,
+				_ => RootKind::Command,
+			};
+			return Some(
+				Self::new(offset, SyntaxTree::new(tree, root, kind))
+					.with_context(unit.mode, unit.features)
+					.with_aliases(&unit.aliases),
+			);
+		}
 		Self::parse_boundary(&unit.source, unit.features, &unit.aliases, unit.line)
 			.map(|(syntax, _)| syntax.with_context(unit.mode, unit.features))
 	}
@@ -196,17 +217,45 @@ impl UnitSyntax {
 	pub(crate) fn parse_boundary(
 		source: &[u8],
 		features: u32,
-		aliases: &[(bstr::BString, bstr::BString)],
+		aliases: &[ir::AliasUse],
 		line: u32,
 	) -> Option<(Self, usize)> {
-		struct Aliases<'a>(&'a [(bstr::BString, bstr::BString)]);
-		impl syn::AliasLookup for Aliases<'_> {
-			fn alias(&self, name: &[u8]) -> Option<&[u8]> {
+		/// The recorded substitutions: a global alias expands in any word
+		/// position and a suffix alias only in a command word, as in the
+		/// parse that recorded them.
+		struct Aliases<'a>(&'a [ir::AliasUse]);
+		impl Aliases<'_> {
+			fn find(&self, name: &[u8], global: bool) -> Option<&[u8]> {
 				self
 					.0
 					.iter()
-					.find(|(key, _)| key.as_slice() == name)
-					.map(|(_, value)| value.as_slice())
+					.find(|alias| {
+						!alias.suffix && alias.global == global && alias.name.as_slice() == name
+					})
+					.map(|alias| alias.value.as_slice())
+			}
+		}
+		impl syn::AliasLookup for Aliases<'_> {
+			fn alias(&self, name: &[u8]) -> Option<&[u8]> {
+				self.find(name, false)
+			}
+
+			fn global_alias(&self, name: &[u8]) -> Option<&[u8]> {
+				self.find(name, true)
+			}
+
+			fn suffix_alias(&self, suffix: &[u8]) -> Option<&[u8]> {
+				self
+					.0
+					.iter()
+					.find(|alias| {
+						alias.suffix
+							&& alias
+								.name
+								.strip_suffix(suffix)
+								.is_some_and(|word| word.len() > 1 && word.ends_with(b"."))
+					})
+					.map(|alias| alias.value.as_slice())
 			}
 		}
 		let aliases = Aliases(aliases);

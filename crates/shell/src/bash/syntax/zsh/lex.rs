@@ -752,6 +752,10 @@ pub(super) struct Ctx<'s> {
 		Vec<(crate::bash::syntax::tree::Id<crate::bash::syntax::tree::shape::Text>, u32)>,
 	/// Alias substitutions of the current top-level command.
 	pub(super) alias_uses: Vec<AliasUse>,
+	/// Where the first alias word of the current top-level command starts:
+	/// a command that starts with an alias starts there, not after the word
+	/// (where the tokens of the alias text are placed).
+	pub(super) alias_lo:   Option<u32>,
 	/// Line of the first token of the event being parsed.
 	pub(super) ev_line:    u32,
 	/// The token `par_event` failed at (before it became `LEXERR`).
@@ -974,6 +978,7 @@ impl<'s> Ctx<'s> {
 			t: crate::bash::syntax::tree::Tree::default(),
 			doc_nodes: Vec::new(),
 			alias_uses: Vec::new(),
+			alias_lo: None,
 			ev_line: line,
 			err_tok: T::Endinput,
 			lexflags: 0,
@@ -1080,6 +1085,12 @@ impl<'s> Ctx<'s> {
 	/// expansions above it up to `top`.
 	fn live(&self) -> &[Frame<'s>] {
 		head(&self.frames, self.top + 1)
+	}
+
+	/// Whether alias text is being read: a frame above the source is live
+	/// (it may have no byte left).
+	pub(super) const fn in_alias_text(&self) -> bool {
+		self.top > 0
 	}
 
 	/// Unread text of the alias expansions being read (top first) and the
@@ -2587,7 +2598,10 @@ impl<'s> Ctx<'s> {
 				let al_space = v.last() == Some(&b' ');
 				self.inpush(Cow::Borrowed(v), Some(key), true, al_space);
 				self.lexstop = false;
-				self.alias_uses.push(AliasUse { name, value: v.to_vec() });
+				self
+					.alias_uses
+					.push(AliasUse { name, value: v.to_vec(), global, suffix: false });
+				self.alias_lo.get_or_insert(self.lx.lo);
 				return true;
 			}
 		}
@@ -2604,7 +2618,12 @@ impl<'s> Ctx<'s> {
 				self.inpush(Cow::Borrowed(b" "), None, true, false);
 				self.inpush(Cow::Borrowed(v), None, true, false);
 				self.lexstop = false;
-				self.alias_uses.push(AliasUse { name, value: v.to_vec() });
+				// Marked as a suffix alias: a parse again applies it only
+				// where a command word may stand, as here.
+				self
+					.alias_uses
+					.push(AliasUse { name, value: v.to_vec(), global: false, suffix: true });
+				self.alias_lo.get_or_insert(self.lx.lo);
 				return true;
 			}
 		}

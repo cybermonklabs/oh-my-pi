@@ -134,6 +134,17 @@ pub fn list_text(source: &[u8]) -> Option<Vec<u8>> {
 	Some(getpermtext(List::at(&tree, root), 0))
 }
 
+/// zsh `getpermtext` of one sublist `ao` of a parsed list, as
+/// `$ZSH_DEBUG_CMD` shows the list about to run: the same text as
+/// [`list_text`] of its source, but from the tree the parser made, so
+/// aliases are expanded.
+pub fn and_or_text(ao: AndOr<'_>) -> Vec<u8> {
+	let mut t = Text::new(Vec::new(), 0, 0);
+	t.sublist(ao);
+	t.dopending();
+	t.out
+}
+
 /// `run` over the definition a stored function source holds; `None` when
 /// `source` is not one function definition.
 fn with_function<T>(source: &[u8], run: impl FnOnce(FuncDef<'_>) -> T) -> Option<T> {

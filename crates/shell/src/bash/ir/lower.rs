@@ -77,11 +77,7 @@ pub(crate) fn replay_hasher(
 	if !cc.source_replay {
 		return None;
 	}
-	let aliases: Vec<(BString, BString)> = cc
-		.aliases
-		.iter()
-		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
-		.collect();
+	let aliases: Vec<super::AliasUse> = cc.aliases.iter().map(Into::into).collect();
 	Some(super::source_hasher(mode, features.bits(), cc.span.slice(src), &aliases, cc.line))
 }
 
@@ -106,11 +102,18 @@ fn lower_command(
 	let bytes = cc.span.slice(src);
 	let mut unit = Unit::empty(bytes, mode, features.bits());
 	unit.line = cc.line;
-	unit.aliases = cc
-		.aliases
-		.iter()
-		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
-		.collect();
+	unit.aliases = cc.aliases.iter().map(Into::into).collect();
+	// zsh reads a here-document's body after the command's line: the
+	// command's source lacks it, and so does a parse of that source.
+	let zsh_doc = mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& cc.tree.nodes.iter().any(|n| n.kind == st::K::HereDoc);
+	if cc.carried || zsh_doc {
+		unit.kept_syntax = Some(
+			postcard::to_stdvec(&(cc.span.lo, &cc.tree, cc.root.index()))
+				.expect("parsed command serializes")
+				.into(),
+		);
+	}
 	if !deferred {
 		unit.nodes = vec![
 			NodeInfo { kind: NodeKind::Word, lo: 0, hi: 0, line: 0, col: 1 };
@@ -1430,17 +1433,33 @@ impl Lower {
 		body.nodes.clone_from(&self.unit.nodes);
 		body.root = Some(root);
 		body.line = self.unit.line;
+		// The body's own syntax, where the defining command keeps its syntax
+		// ([`Unit::kept_syntax`]), also for a body lowered at its first call:
+		// its `$ZSH_DEBUG_CMD` prints a here-document's body from it. Only the
+		// body's subtree: a copy of the whole command in each of its functions
+		// grows with the square of their number.
+		let kept = self.unit.kept_syntax.is_some();
+		let subtree = || -> BString {
+			let (tree, at) = cmd.tree().subtree(cmd.node());
+			postcard::to_stdvec(&(self.base, &tree, at))
+				.expect("parsed function body serializes")
+				.into()
+		};
 		if self.deferred {
+			let syntax = (kept || !self.source_replay).then(subtree);
+			if kept {
+				body.kept_syntax.clone_from(&syntax);
+			}
 			body.deferred = Some(if self.source_replay {
 				BString::default()
 			} else {
-				let (tree, at) = cmd.tree().subtree(cmd.node());
-				postcard::to_stdvec(&(self.base, &tree, at))
-					.expect("parsed function body serializes")
-					.into()
+				syntax.unwrap_or_default()
 			});
 			body.seal_from(self.source_hash.clone());
 			return Ok(body);
+		}
+		if kept {
+			body.kept_syntax = Some(subtree());
 		}
 		let mut sub = Self {
 			unit:          body,
@@ -2525,6 +2544,40 @@ mod tests {
 		assert!(helper.body.deferred.is_some());
 		let helper_body = materialize(&helper.body, false).unwrap();
 		assert!(helper_body.nodes.iter().any(|n| n.line == 1));
+	}
+
+	/// A function body keeps only its own command's subtree of the syntax
+	/// that its defining zsh command keeps for a here-document: the bodies of
+	/// 200 definitions keep about what the command keeps once, not 200
+	/// copies of it.
+	#[test]
+	fn function_bodies_keep_only_their_own_syntax() {
+		let mut src = String::new();
+		for i in 0..200 {
+			src.push('f');
+			src.push_str(&i.to_string());
+			src.push_str("() { :; }; ");
+		}
+		src.push_str("read v <<EOF\npayload\nEOF\n");
+		let mut parser = syn::Parser::new(src.as_bytes(), syn::Features::ZSH, syn::NO_ALIASES);
+		let cc = parser.next_command().unwrap().unwrap();
+		for unit in [
+			lower(&cc, src.as_bytes(), ModeId::Zsh, syn::Features::ZSH).unwrap(),
+			lower_deferred(&cc, src.as_bytes(), ModeId::Zsh, syn::Features::ZSH).unwrap(),
+		] {
+			let whole = unit.kept_syntax.as_ref().map_or(0, |k| k.len());
+			assert!(whole > 0, "the command keeps its syntax");
+			assert_eq!(unit.funcs.len(), 200);
+			let bodies: usize = unit
+				.funcs
+				.iter()
+				.map(|f| f.body.kept_syntax.as_ref().map_or(0, |k| k.len()))
+				.sum();
+			assert!(
+				bodies > 0 && bodies < 2 * whole,
+				"the bodies keep {bodies} bytes, the command {whole}"
+			);
+		}
 	}
 
 	// Goldens: bash 5.3 `printf '%q' $'…'` and upstream nquote3/nquote4.

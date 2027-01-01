@@ -35,6 +35,10 @@ pub struct CompleteCommand {
 	pub aliases:              Vec<AliasUse>,
 	/// Source bytes reproduce this tree without an alias input buffer.
 	pub(crate) source_replay: bool,
+	/// The command starts in alias text that an alias of an earlier command
+	/// left unread (an alias value with a newline or `;` holds more than one
+	/// command): neither its source nor `aliases` give its tree.
+	pub(crate) carried:       bool,
 	/// Non-fatal diagnostics bash prints while parsing this command (e.g.
 	/// ``warning: here-document at line 2 delimited by end-of-file (wanted
 	/// `EOF')``).
@@ -62,9 +66,16 @@ pub struct ParseWarning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AliasUse {
 	/// Alias name.
-	pub name:  Vec<u8>,
+	pub name:   Vec<u8>,
 	/// Replacement text at the time of parsing.
-	pub value: Vec<u8>,
+	pub value:  Vec<u8>,
+	/// zsh: a global alias (`alias -g`), which a parse expands in any word
+	/// position; other aliases only where a command word may stand.
+	pub global: bool,
+	/// zsh: a suffix alias (`alias -s`): `name` is the command word, `value`
+	/// the alias of its suffix, which a parse applies only to a word where
+	/// a command word may stand (not after an alias that ends in a blank).
+	pub suffix: bool,
 }
 
 /// Terminator of a list item.
