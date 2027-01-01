@@ -5,7 +5,8 @@ FAKE_SPEC names a JSON file: {"tests": {name: behaviour}, "segv_after": n?, "pla
 "pids_file": path?, "setsid": bool?, "until": path?, "until2": path?, "wrote": path?, "half": path?,
 "replay": path?, "replay_wrap": [name, prefix, continuation]?, "prompt": text?, "before": text?,
 "cuts": [at]?, "linger": seconds?, "split_at": at?, "child_line": text?, "name_cut": at?, "log_time": bool?,
-"grow_file": path?, "grow_max": n?, "done": name?}.
+"grow_file": path?, "grow_max": n?, "done": name?, "report_stamps": path?, "start_after": path or [path, ...]?,
+"start_seen": path?}.
 Behaviours: "pass", "fail", "slow:S" (passes after S s), "hang" (never ends),
 "lockhang" (takes the process's lock and never ends), "lock" (takes the lock, passes), "ignored",
 "orphan" (passes, leaving a child that holds stdout open for 30 s), "split" (passes; a child's bytes
@@ -62,7 +63,14 @@ libtest's started event for the test (the runner's silence bound counts from tha
 (the fake, its parent, reaps it at once), or at once "odd-status-unread <pid> no-os.waitid" where
 its Python has no os.waitid (macOS before Python 3.13: no status is read at all), a test that never
 ends "running <its name>" once libtest's started event for it is on stdout, and a test that waits
-for a file "waiting <its name>".
+for a file "waiting <its name>". With report_stamps, the file gets "started <name> <time>" just before
+each test's started event is written, and "result <name> <time>" just before the first write of each
+result that result() writes (its logfile entry, else its event): time.monotonic(), this machine's
+clock, which every process reads the same. A reader of the binary's reports reads each one after
+its stamp, however late the report reaches it. With start_after (a path, or a list of paths), a run
+(not a --list) writes nothing on stdout, after noting its pid, until each file it names exists; with
+start_seen as well, it then writes to that file, before any report, a JSON list of what each of
+those files held when the wait ended.
 """
 import json
 import os
@@ -163,6 +171,12 @@ def note(line):
             f.write(line + "\n")
 
 
+def stamp(kind, name):
+    if spec.get("report_stamps"):
+        with open(spec["report_stamps"], "a") as f:
+            f.write(f"{kind} {name} {time.monotonic():.6f}\n")
+
+
 def comm_of(pid):
     """pid's name (comm) as bytes, from /proc, or from ps where there is no /proc (macOS); None
     where neither reads it."""
@@ -235,6 +249,22 @@ def odd_child():
 if spec.get("setsid"):
     os.setsid()
 note(f"binary {os.getpid()}")
+if spec.get("start_after"):
+    waits = spec["start_after"] if isinstance(spec["start_after"], list) else [spec["start_after"]]
+    while not all(os.path.exists(w) for w in waits):
+        time.sleep(0.02)
+    if spec.get("start_seen"):
+        # What each file held when the wait ended, before any report: its reader compares it with what
+        # the file holds in the end, so a file made before its content was whole shows.
+        seen = []
+        for w in waits:
+            try:
+                with open(w) as f:
+                    seen.append(f.read())
+            except OSError as e:
+                seen.append(f"unread: {e}")
+        with open(spec["start_seen"], "w") as f:
+            json.dump(seen, f)
 if spec.get("replay"):
     replay_wrap = spec.get("replay_wrap")
     for raw in open(spec["replay"]):
@@ -266,6 +296,7 @@ def cut_line(line, at=None):
 def result(name, ev, t0, split=False, log_text=None, wrap=("", "")):
     """The test's result: its entry in the logfile (log_text, or none when it is ""), then its event
     on stdout, between wrap's two texts, or cut in two by a child's line (split)."""
+    stamp("result", name)
     if log_text != "":
         log_result(f"{ev} {name}" if log_text is None else log_text)
     line = result_event(name, ev, t0)
@@ -439,6 +470,7 @@ for n, name in enumerate(names):
     # that finds the runner gone would outlive the binary that this write then ends.
     if tests[name] == "namehang":
         odd_child()
+    stamp("started", name)
     if tests[name] == "startnonl":
         write(lt({"type": "test", "event": "started", "name": name}))
     else:
