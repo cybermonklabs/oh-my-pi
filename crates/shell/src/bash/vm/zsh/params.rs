@@ -2958,7 +2958,7 @@ pub(super) fn assignsparam_meta(
 					},
 					// A special `unset` kept ([`kept_special`]): set again
 					// with its flags, `export` included.
-					Some(mut pm) if kept_special(pm.special) => {
+					Some(mut pm) if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX) => {
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
