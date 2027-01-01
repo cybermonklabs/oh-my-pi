@@ -125,10 +125,18 @@ export type EarlierCallsWait =
 	| { readonly kind: "elapsed" | "steer"; readonly pending: readonly EarlierToolCall[] };
 
 /**
+ * How long a wait for earlier calls goes on after a steering message arrives ({@link earlierCallsUntil}). An edit with
+ * diagnostics takes a few seconds, and with several helpers a message arrives every few seconds: the command behind
+ * such an edit still starts, and only one behind a call that goes on past this answers without running.
+ */
+export const STEERING_GRACE_MS = 5_000;
+
+/**
  * {@link earlierCalls} for a call that has a time limit of its own: the wait also ends once `limitMs` passes (none
- * when undefined) and once a steering message arrives (the call's `steeringSignal`), so a call behind one that never
- * ends still answers. An early end names the matching earlier calls still running then. `undefined` outside a batch
- * or when none matches, so the caller can stay synchronous.
+ * when undefined), and {@link STEERING_GRACE_MS} after a steering message arrives (the call's `steeringSignal`; after
+ * the wait starts, when the message came before it), so a call behind one that never ends still answers. An early end
+ * names the matching earlier calls still running then. `undefined` outside a batch or when none matches, so the
+ * caller can stay synchronous.
  *
  * @throws The abort reason, through the returned promise, when `signal` aborts first.
  */
@@ -153,16 +161,20 @@ export function earlierCallsUntil(
 		void toolCall.earlierSettled(other => other.id === call.id)?.then(() => finished.add(call.id));
 	}
 	const { promise: endedEarly, resolve: endEarly } = Promise.withResolvers<"elapsed" | "steer">();
-	const timer = limitMs === undefined ? undefined : setTimeout(() => endEarly("elapsed"), limitMs);
+	const limit = limitMs === undefined ? undefined : setTimeout(() => endEarly("elapsed"), limitMs);
+	let grace: NodeJS.Timeout | undefined;
 	const steering = toolCall.steeringSignal;
-	const onSteer = () => endEarly("steer");
+	const onSteer = () => {
+		grace ??= setTimeout(() => endEarly("steer"), STEERING_GRACE_MS);
+	};
 	if (steering?.aborted) onSteer();
 	else steering?.addEventListener("abort", onSteer, { once: true });
 	const wait = Promise.race([
 		settled.then((): EarlierCallsWait => ({ kind: "settled" })),
 		endedEarly.then((kind): EarlierCallsWait => ({ kind, pending: matched.filter(call => !finished.has(call.id)) })),
 	]).finally(() => {
-		clearTimeout(timer);
+		clearTimeout(limit);
+		clearTimeout(grace);
 		steering?.removeEventListener("abort", onSteer);
 	});
 	return signal ? untilAborted(signal, wait) : wait;

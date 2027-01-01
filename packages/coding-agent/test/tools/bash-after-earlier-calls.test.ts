@@ -1,7 +1,8 @@
 /**
  * A bash call after earlier calls of its batch that it must follow (a write, say) waits for them before its command
- * starts. That wait ends at the call's own time limit or when a steering message arrives, and the command then does
- * not start. A message to another agent (`write agent://<id>`) changes no file, so a command does not wait for it.
+ * starts. That wait ends at the call's own time limit, or five seconds after a steering message arrives, and the
+ * command then does not start. A message to another agent (`write agent://<id>`) changes no file, so a command does
+ * not wait for it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -24,6 +25,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { STEERING_GRACE_MS } from "@oh-my-pi/pi-coding-agent/tools/earlier-calls";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -148,7 +150,30 @@ describe.skipIf(process.platform === "win32")("a bash call behind an earlier cal
 		expect(await Bun.file(path.join(directory, "marker")).exists()).toBe(false);
 	});
 
-	it("ends the wait when a steering message arrives, and does not start its command", async () => {
+	it("starts its command once when the earlier call ends a second after a steering message", async () => {
+		const directory = await tempDirectory();
+		const steering = new AbortController();
+		const finished = Promise.withResolvers<void>();
+		const run = new BashTool(createSession(directory)).execute(
+			"bash-1",
+			{ command: "echo ran >> marker", timeout: 300 },
+			undefined,
+			undefined,
+			behindEarlierWrite(finished.promise, steering.signal),
+		);
+		expect(await within(run, 200)).toBe("still waiting");
+
+		steering.abort("steer");
+		// The earlier call (an edit with diagnostics, say) ends a second after the message, within the grace.
+		expect(await within(run, 1_000)).toBe("still waiting");
+		finished.resolve();
+		const result = await run;
+
+		expect(result.isError).toBeFalsy();
+		expect(await Bun.file(path.join(directory, "marker")).text()).toBe("ran\n");
+	});
+
+	it("ends the wait five seconds after a steering message when the earlier call does not end, and does not start its command", async () => {
 		const directory = await tempDirectory();
 		const steering = new AbortController();
 		const run = new BashTool(createSession(directory)).execute(
@@ -161,18 +186,21 @@ describe.skipIf(process.platform === "win32")("a bash call behind an earlier cal
 		expect(await within(run, 200)).toBe("still waiting");
 
 		steering.abort("steer");
+		const steered = performance.now();
 		const outcome = await within(
 			run.then(
 				() => "answered",
 				(error: Error) => error,
 			),
-			5_000,
+			STEERING_GRACE_MS + 5_000,
 		);
 
 		expect(outcome).toBeInstanceOf(Error);
+		expect(performance.now() - steered).toBeGreaterThanOrEqual(STEERING_GRACE_MS - 100);
 		const message = (outcome as Error).message;
 		expect(message).toContain("Command not started");
 		expect(message).toContain("message arrived");
+		expect(message).toContain("within 5s after it");
 		expect(message).toContain("write notes.txt");
 		expect(await Bun.file(path.join(directory, "marker")).exists()).toBe(false);
 	});

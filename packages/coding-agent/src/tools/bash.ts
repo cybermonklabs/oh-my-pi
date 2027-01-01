@@ -57,7 +57,7 @@ import {
 	validateShellJobTimeout,
 } from "../exec/shell-job-controller";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { earlierCallsUntil, everyCall, OBSERVED_BY } from "./earlier-calls";
+import { earlierCallsUntil, everyCall, OBSERVED_BY, STEERING_GRACE_MS } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -2095,8 +2095,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included. The wait ends at the call's time limit
-		// (a service has none) or at a steering message, with the command not started: a call behind one that never
-		// ends still answers, and the batch can end once that one does.
+		// (a service has none), or a short time after a steering message, with the command not started: a call behind
+		// one that never ends still answers, and the batch can end once that one does.
 		const waitLimitSec =
 			blankToUndefined(rawName) === undefined
 				? bashTimeoutSec(rawTimeout, cfgToolsMaxTimeout.get(this.session.settings))
@@ -2113,7 +2113,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			throw new ToolError(
 				waited.kind === "elapsed"
 					? `Command not started: the earlier calls of this batch that it must follow did not finish within ${waitLimitSec}s, its time limit. Still running: ${pending}. Nothing ran; run it again once they finish.`
-					: `Command not started: a message arrived while it waited for the earlier calls of this batch that it must follow. Still running: ${pending}. Nothing ran; run it again if it is still needed.`,
+					: `Command not started: a message arrived while it waited for the earlier calls of this batch that it must follow, and they did not finish within ${STEERING_GRACE_MS / 1000}s after it. Still running: ${pending}. Nothing ran; run it again if it is still needed.`,
 			);
 		}
 
