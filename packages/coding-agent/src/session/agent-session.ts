@@ -19765,8 +19765,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether something besides the running turn's prompt goes on that a rewind would drop: a queued
 	 * message an interrupt records (see {@link clearQueue}), a pending IRC record or aside, tagged input
-	 * being admitted, next-turn context, a background completion waiting for delivery, or a job this
-	 * agent owns that still runs or has a delivery pending.
+	 * being admitted, next-turn context, a `!` command that runs or a `!`/`$` result not yet recorded,
+	 * a background completion waiting for delivery, or a job this agent owns that still runs or has a
+	 * delivery pending.
 	 */
 	hasWorkBesideTurn(): boolean {
 		const { agent } = this;
@@ -19777,6 +19778,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		];
 		if (queued.some(isRecordedOnInterrupt) || this.#irc.hasPending()) return true;
 		if (this.#queuedInputAdmissions.size > 0 || this.#hasPendingNextTurnMessages()) return true;
+		if (this.#bash.isRunning || this.#bash.hasPendingMessages || this.#eval.hasPendingMessages) return true;
 		if (this.#hasBackgroundCompletions()) return true;
 		const manager = this.#asyncJobManager;
 		const ownerId = this.#agentId;
@@ -24354,6 +24356,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * or the branch summary were awaited, before any tree change is made.
 			 */
 			requireIdle?: boolean;
+			/** Asked after the hooks and the summary, before any tree change: true cancels the move. */
+			keepIf?: () => boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
 		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
@@ -24544,6 +24548,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
+		if (options.keepIf?.()) return { cancelled: true };
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup

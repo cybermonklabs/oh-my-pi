@@ -1790,9 +1790,9 @@ export class SelectorController {
 			part?: number;
 			/** No unsaved-preset warning: the move is the feedback (an Esc restore). */
 			silent?: boolean;
-			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
+			/** Keep what the user typed since Enter behind the restored prompt; with none restored, leave the editor alone. */
 			mergeDraft?: boolean;
-			/** Asked inside the abort once the run has settled: true leaves the branch, the editor and the queues as they are. */
+			/** Asked once the abort has settled and again before the move: true leaves the branch, the editor and the queues as they are. */
 			keepTurn?: () => boolean;
 		},
 	): Promise<void> {
@@ -1804,11 +1804,6 @@ export class SelectorController {
 			options.done?.();
 		};
 		const composer = this.ctx.composer;
-		const draft = {
-			richText: composer.richText(),
-			images: composer.pendingImages.slice(),
-			links: composer.pendingImageLinks.slice(),
-		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		try {
@@ -1912,6 +1907,7 @@ export class SelectorController {
 				allowAskReopen: true,
 				requireIdle: true,
 				keepPart: options.part,
+				keepIf: options.keepTurn,
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
@@ -1954,9 +1950,15 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
-				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
-				if (later && restoredRich) {
+				// Read at the write: what was typed or attached since Enter, the abort and the move included.
+				const later = options.mergeDraft
+					? {
+							richText: composer.richText(),
+							images: composer.pendingImages.slice(),
+							links: composer.pendingImageLinks.slice(),
+						}
+					: undefined;
+				if (later && (later.richText.length > 0 || later.images.length > 0) && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
 					composer.setRichText(
 						later.richText.length > 0
@@ -1966,7 +1968,7 @@ export class SelectorController {
 						[...restoredImages.map(() => undefined), ...later.links],
 					);
 				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
-				else composer.setDraft(result.editorText ?? "", result.editorImages);
+				else if (!later) composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}
 			done();

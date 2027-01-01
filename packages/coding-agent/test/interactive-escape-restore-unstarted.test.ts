@@ -1,20 +1,25 @@
 /**
  * Esc on a turn the model has not answered yet (no text, no reasoning, no tool call) withdraws
  * the turn instead of leaving an empty reply: the prompt goes back into the composer and the
- * branch no longer carries it, so resending cannot duplicate it. Only when nothing else goes on:
- * a message the stop records (input an extension or another agent queued), a pending aside, a
- * job the session owns or a result waiting for delivery keeps the turn, stopped the ordinary way,
- * and reaches the model once.
+ * branch no longer carries it, so resending cannot duplicate it. What the person types or attaches
+ * while that happens stays behind the prompt. Only when nothing else goes on: a message the stop
+ * records (input an extension or another agent queued), a pending aside, a job the session owns, a
+ * `!` command or a result waiting for delivery keeps the turn, stopped the ordinary way, and
+ * reaches the model once.
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { pressKey, transcriptText } from "./helpers/mode-terminal";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
@@ -36,24 +41,38 @@ interface Turn {
 
 /**
  * A mode whose request after `earlier` answered ones never answers (the abort cancels it) and whose later
- * ones do; `files` go in its cwd, and with `jobs` the session is the main agent, the owner of that
- * manager's jobs.
+ * ones do; `files` go in its cwd, with `jobs` the session is the main agent, the owner of that
+ * manager's jobs, and `extension` is loaded into its extension runner.
  */
 async function openMode(
-	options: { files?: Record<string, string>; jobs?: AsyncJobManager; earlier?: number } = {},
+	options: {
+		files?: Record<string, string>;
+		jobs?: AsyncJobManager;
+		earlier?: number;
+		extension?: ExtensionFactory;
+	} = {},
 ): Promise<Turn> {
 	const answered = (count: number) => Array.from({ length: count }, (_, i) => ({ content: [`answered ${i + 1}`] }));
 	const model = createMockModel({
 		responses: [...answered(options.earlier ?? 0), { delayMs: 60_000, content: ["late"] }, ...answered(4)],
 	});
 	const jobs = options.jobs;
+	const runtime = new ExtensionRuntime();
+	const extension =
+		options.extension &&
+		(await loadExtensionFromFactory(options.extension, process.cwd(), new EventBus(), runtime, "test-extension"));
 	const h = await createModeHarness({
 		setup: async ({ dir, authStorage }) => {
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			for (const [name, text] of Object.entries(options.files ?? {})) await Bun.write(path.join(dir, name), text);
 		},
 		agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
-		...(jobs && { session: () => ({ agentId: MAIN_AGENT_ID, asyncJobManager: jobs }) }),
+		session: ({ dir, modelRegistry, sessionManager }) => ({
+			...(jobs && { agentId: MAIN_AGENT_ID, asyncJobManager: jobs }),
+			...(extension && {
+				extensionRunner: new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
+			}),
+		}),
 		startTerminal: true,
 		terminal: { settings: Settings.isolated({ "startup.quiet": true }) },
 	});
@@ -345,6 +364,13 @@ async function withJobs(
 const onBranch = (h: ModeHarness, text: string): boolean =>
 	JSON.stringify(h.session.sessionManager.getBranch()).includes(text);
 
+/** How many `!` results on the live branch carry `output`. */
+const bashResults = (h: ModeHarness, output: string): number =>
+	h.session.sessionManager
+		.getBranch()
+		.filter(e => e.type === "message" && e.message.role === "bashExecution" && JSON.stringify(e).includes(output))
+		.length;
+
 describe("Esc before the model answers, with work of the session still going on", () => {
 	it("leaves a running background job alone; its result reaches a later request once", () =>
 		withJobs(0, async (turn, jobs, gate) => {
@@ -417,6 +443,46 @@ describe("Esc before the model answers, with work of the session still going on"
 			const request = await nextRequest(h, model);
 			expect(occurrences(request, "ERROR service notice")).toBe(1);
 			expect(occurrences(request, PROMPT)).toBe(1);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("keeps the result of a `!` command that ended while the turn waited; it reaches a request once", async () => {
+		const { h, model } = await unansweredTurn();
+		try {
+			// The output differs from the command text, so only the result can match it.
+			h.mode.composer.setText("!printf 'bang-%s-%s' ended 41");
+			pressKey(h.mode.shell, "enter");
+			await until(() => h.session.hasPendingBashMessages && !h.session.isBashRunning);
+			const tried = await escape(h);
+
+			expect(h.mode.composer.text()).toBe("");
+			const request = await nextRequest(h, model);
+			expect(bashResults(h, "bang-ended-41")).toBe(1);
+			expect(occurrences(request, "bang-ended-41")).toBe(1);
+			expect(occurrences(request, PROMPT)).toBe(1);
+			expect(tried).toBe(false);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("keeps the row of a `!` command still running at the press, which the stop cancels; it reaches a request once", async () => {
+		const { h, model } = await unansweredTurn();
+		try {
+			h.mode.composer.setText("!sleep 30 && printf 'bang-%s' running-53");
+			pressKey(h.mode.shell, "enter");
+			await until(() => h.session.isBashRunning);
+			const tried = await escape(h);
+			await until(() => !h.session.isBashRunning);
+
+			expect(h.mode.composer.text()).toBe("");
+			const request = await nextRequest(h, model);
+			expect(bashResults(h, "running-53")).toBe(1);
+			expect(occurrences(request, "running-53")).toBe(1);
+			expect(occurrences(request, PROMPT)).toBe(1);
+			expect(tried).toBe(false);
 		} finally {
 			await h.dispose();
 		}
@@ -569,6 +635,143 @@ describe("Esc before the model answers, with an aside or a message arriving", ()
 			const request = await nextRequest(h, model);
 			expect(occurrences(request, "sent while it unwinds")).toBe(1);
 			expect(occurrences(request, PROMPT)).toBe(1);
+		} finally {
+			await h.dispose();
+		}
+	});
+});
+
+const IMAGE = { type: "image", mimeType: "image/png", data: "AAAA" } as const;
+
+describe("Esc before the model answers, with the editor changed while the prompt comes back", () => {
+	it("keeps text typed while the stopped run unwinds, behind the prompt", async () => {
+		const { h } = await unansweredTurn();
+		try {
+			const typed = duringUnwind(h, async () => h.mode.composer.insertText("typed during the stop"));
+			expect(await escape(h)).toBe(true);
+
+			expect(typed()).toBe(true);
+			expect(h.mode.composer.text()).toBe(`${PROMPT}\ntyped during the stop`);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("keeps text typed while the transcript is drawn again, behind the prompt", async () => {
+		const { h } = await unansweredTurn();
+		try {
+			const render = h.mode.renderInitialMessages.bind(h.mode);
+			let renders = 0;
+			vi.spyOn(h.mode, "renderInitialMessages").mockImplementation(async (...args) => {
+				if (renders++ === 0) h.mode.composer.insertText("typed during the redraw");
+				return render(...args);
+			});
+			expect(await escape(h)).toBe(true);
+
+			expect(renders).toBeGreaterThan(0);
+			expect(h.mode.composer.text()).toBe(`${PROMPT}\ntyped during the redraw`);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("keeps an image attached while the branch moves, behind the prompt", async () => {
+		const { h } = await unansweredTurn();
+		try {
+			const navigate = h.session.navigateTree.bind(h.session);
+			let attached = false;
+			vi.spyOn(h.session, "navigateTree").mockImplementation((...args) => {
+				if (!attached) h.mode.composer.attachImage(IMAGE);
+				attached = true;
+				return navigate(...args);
+			});
+			expect(await escape(h)).toBe(true);
+
+			expect(attached).toBe(true);
+			expect(h.mode.composer.text().startsWith(PROMPT)).toBe(true);
+			expect(h.mode.composer.pendingImages).toHaveLength(1);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("leaves typed text as it is when no prompt comes back", async () => {
+		const { h } = await unansweredTurn();
+		try {
+			const navigate = h.session.navigateTree.bind(h.session);
+			vi.spyOn(h.session, "navigateTree").mockImplementation(async (...args) => ({
+				...(await navigate(...args)),
+				editorText: undefined,
+				editorRichText: undefined,
+				editorImages: undefined,
+			}));
+			const typed = duringUnwind(h, async () => h.mode.composer.insertText("typed during the stop"));
+			expect(await escape(h)).toBe(true);
+
+			expect(typed()).toBe(true);
+			expect(h.mode.composer.text()).toBe("typed during the stop");
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("sends text submitted while the transcript is drawn again once, and returns the prompt", async () => {
+		const { h, model } = await unansweredTurn();
+		try {
+			const render = h.mode.renderInitialMessages.bind(h.mode);
+			let renders = 0;
+			vi.spyOn(h.mode, "renderInitialMessages").mockImplementation(async (...args) => {
+				if (renders++ === 0) {
+					h.mode.composer.setText("sent during the redraw");
+					h.mode.composer.submit();
+				}
+				return render(...args);
+			});
+			expect(await escape(h)).toBe(true);
+			await until(() => model.calls.length === 2);
+			await h.session.waitForIdle();
+
+			expect(h.mode.composer.text()).toBe(PROMPT);
+			const request = JSON.stringify(model.calls[1]!.context.messages);
+			expect(occurrences(request, "sent during the redraw")).toBe(1);
+			expect(occurrences(request, PROMPT)).toBe(0);
+		} finally {
+			await h.dispose();
+		}
+	});
+});
+
+describe("Esc before the model answers, with a message arriving while an extension prepares the move", () => {
+	it("keeps a message that arrives during the tree hook, and delivers it once", async () => {
+		const opened = Promise.withResolvers<ModeHarness["session"]>();
+		let sending: Promise<unknown> | undefined;
+		const turn = await openMode({
+			extension: pi => {
+				pi.on("session_before_tree", async () => {
+					const session = await opened.promise;
+					sending ??= session.sendCustomMessage(
+						{
+							customType: "peer-card",
+							content: "card during the tree hook",
+							display: true,
+							attribution: "agent",
+						},
+						{ deliverAs: "steer" },
+					);
+					// The card is recorded while the hook holds the move.
+					await sending;
+				});
+			},
+		});
+		const { h, model } = turn;
+		opened.resolve(h.session);
+		try {
+			await submitUnanswered(turn);
+			expect(await escape(h)).toBe(true);
+			await sending;
+
+			expect(sending).toBeDefined();
+			await expectKept(h, model, "custom/peer-card: card during the tree hook", "card during the tree hook");
 		} finally {
 			await h.dispose();
 		}
