@@ -1,12 +1,13 @@
 /**
  * The holder's own heartbeat stalls inside its update on the server, so it holds the lease row for longer than a
  * write's fence waits. PostgreSQL ends a heartbeat that idles between its statements, but not one whose update still
- * runs. PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ * runs. The update takes the row `FOR NO KEY UPDATE`, and a write's fence reads it `FOR KEY SHARE`, which that lock
+ * does not block, so the write does not wait for the beat. PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a
+ * database.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { isSessionStoreOutage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
@@ -36,10 +37,7 @@ function stallOneHeartbeat(db: LeaseDb) {
 			if (!armed || !heartbeat.test(query)) return connection.unsafe(query, values);
 			armed = false;
 			const running = Promise.resolve(
-				connection.unsafe(
-					query.replace(heartbeat, statement => `${statement}, pg_catalog.pg_sleep(${STALL_MS / 1000})`),
-					values,
-				),
+				connection.unsafe(`${query}, pg_catalog.pg_sleep(${STALL_MS / 1000})`, values),
 			);
 			update = running.catch(() => undefined);
 			return running;
@@ -56,14 +54,41 @@ function stallOneHeartbeat(db: LeaseDb) {
 				[`public.${db.leaseTable}`],
 			)
 		).length > 0;
+	// `watch` puts its sleep at the end of the query. The beat's one query goes on past its update, so under `watch`
+	// this moves that sleep to just after the update's own `RETURNING session_id`, and sees when the update answers.
+	const sleep = `, pg_catalog.pg_sleep(${STALL_MS / 1000})`;
+	let answered = false;
+	const inPlace = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe(query, values) {
+			if (!query.endsWith(sleep)) return connection.unsafe(query, values);
+			const running = Promise.resolve(
+				connection.unsafe(
+					query.slice(0, -sleep.length).replace(heartbeat, statement => `${statement}${sleep}`),
+					values,
+				),
+			);
+			const answer = (): void => {
+				answered = true;
+			};
+			void running.then(answer, answer);
+			return running;
+		},
+	});
+	const watched = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction =>
+		watch(inPlace(connection));
 	return {
 		wrap: (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
 			options: client.options,
 			unsafe: (query, values) => client.unsafe(query, values),
-			transaction: callback => client.transaction(connection => callback(watch(connection))),
+			transaction: callback => client.transaction(connection => callback(watched(connection))),
 			end: () => client.end?.() ?? Promise.resolve(),
-			...reserveWrapped(client, watch),
+			...reserveWrapped(client, watched),
 		}),
+		/**
+		 * Whether the update has not answered yet, so its transaction still holds the row. Read in the client: the
+		 * server's activity view can miss a sleep that still runs.
+		 */
+		unanswered: (): boolean => update !== undefined && !answered,
 		/** Resolves once the update holds the row. */
 		async begin(): Promise<void> {
 			armed = true;
@@ -77,7 +102,7 @@ function stallOneHeartbeat(db: LeaseDb) {
 }
 
 describe.skipIf(!url)("a heartbeat that stalls 5 s inside its update", () => {
-	it("refuses the write at its fence's bound with the lock's error, writes nothing and keeps the claim", async () => {
+	it("lands the write while the update holds the row, without waiting for it, and keeps the claim", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		const stall = stallOneHeartbeat(db);
 		const storage = await db.open({ lease: LEASE, wrap: stall.wrap });
@@ -93,13 +118,21 @@ describe.skipIf(!url)("a heartbeat that stalls 5 s inside its update", () => {
 			(error: unknown) => error,
 		);
 		const waitedMs = performance.now() - started;
-		expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
 		expect({
-			outage: isSessionStoreOutage(outcome),
-			atItsBound: waitedMs >= 1900 && waitedMs < 4500,
+			outcome,
+			// Well inside the fence's 2 s bound: a fence that waited for the update is refused at that bound.
+			prompt: waitedMs < 1000,
+			// The write began and ended before the update answered, so while it held the row.
+			duringTheStall: stall.unanswered(),
 			lost: storage.sessionClaimLost?.(ID),
 			stored: (await db.row(file))?.content,
-		}).toEqual({ outage: true, atItsBound: true, lost: false, stored: transcript(ID, "before") });
+		}).toEqual({
+			outcome: "written",
+			prompt: true,
+			duringTheStall: true,
+			lost: false,
+			stored: transcript(ID, "behind the heartbeat"),
+		});
 		await storage.drain().catch(() => undefined);
 		await stall.end();
 		await storage.writeText(file, transcript(ID, "after it"));
@@ -112,7 +145,7 @@ describe.skipIf(!url)("a heartbeat that stalls 5 s inside its update", () => {
 		release?.();
 	}, 40_000);
 
-	it("lands a session's entry once after it, with no other call, the same id and no notice", async () => {
+	it("lands a session's entry once, with no other call, the same id and no notice", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		const stall = stallOneHeartbeat(db);
 		const storage = await db.open({ lease: LEASE, wrap: stall.wrap });
