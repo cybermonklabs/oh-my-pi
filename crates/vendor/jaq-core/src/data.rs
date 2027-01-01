@@ -1,6 +1,6 @@
 //! Mapping from compile-time data types to run-time data types.
 
-use crate::{Lut, ValT};
+use crate::{ops::Math, Error, Lut, ValR, ValT};
 
 /// Data types that filters operate on.
 ///
@@ -42,7 +42,37 @@ pub trait DataT: 'static {
         false
     }
 
+    /// Whether `[f]` reports each value it collects to [`DataT::collect`].
+    const CHECK_COLLECT: bool = false;
 
+    /// What [`DataT::collect`] keeps about one array while `[f]` collects
+    /// it, such as a count of what the array holds so far. Each array
+    /// starts with the default.
+    type Held: Default;
+
+    /// Called by `[f]` with each value `f` outputs, before the array keeps
+    /// it. `held` is this function's own record of the array so far; an
+    /// error ends the array with that error.
+    fn collect<'a>(
+        _data: &Self::Data<'a>,
+        _held: &mut Self::Held,
+        _value: &Self::V<'a>,
+    ) -> Result<(), Error<Self::V<'a>>> {
+        Ok(())
+    }
+
+    /// Whether arithmetic goes through [`DataT::math`]: `l op r` (also as
+    /// an index, `.[l op r]`), `l op= r`, and the object construction
+    /// `{a: x, b: y}`, which adds `{a: x}` and `{b: y}`.
+    const CHECK_MATH: bool = false;
+
+    /// `l op r` when [`DataT::CHECK_MATH`] is set: the host sees the
+    /// operands before the result is made (an array, a string or an object
+    /// that `+` grows, a string that `*` repeats) and can end it with an
+    /// error. The default computes it as it is computed without the hook.
+    fn math<'a>(_data: &Self::Data<'a>, op: Math, l: Self::V<'a>, r: Self::V<'a>) -> ValR<Self::V<'a>> {
+        op.run(l, r)
+    }
 }
 
 /// Types that provide an `'a`-lived LUT for the data types given in `D`.
@@ -63,6 +93,7 @@ pub struct JustLut<V>(core::marker::PhantomData<V>);
 impl<V: ValT + 'static> DataT for JustLut<V> {
     type V<'a> = V;
     type Data<'a> = &'a Lut<Self>;
+    type Held = ();
 }
 
 impl<'a, D: DataT> HasLut<'a, D> for &'a Lut<D> {
