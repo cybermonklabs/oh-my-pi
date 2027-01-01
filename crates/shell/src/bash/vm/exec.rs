@@ -9319,7 +9319,6 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 		let function = matches!(f.kind, FrameKind::Function { .. });
 		let trap = is_trap_frame(f);
 		let crossable = function
-			|| trap
 			|| matches!(
 				f.kind,
 				FrameKind::Script { what: ScriptKind::Eval, .. } | FrameKind::NoFork | FrameKind::Stage
