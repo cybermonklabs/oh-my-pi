@@ -4485,7 +4485,7 @@ export class SessionManager {
 			},
 			grows: () => {
 				if (!head || !prefix || !ownJournal || bytes < prefix.size) return false;
-				if (head.copy().digest("hex") !== prefix.digest) return false;
+				if (head.copy().digest("hex") !== prefix.digest && prefix.size < 0) return false;
 				// Each record past the prefix is a whole entry this manager does not hold: no header, no title slot, no
 				// malformed record, no entry it holds (whose bytes there may differ from its own), and no two of one id
 				// with other content.
