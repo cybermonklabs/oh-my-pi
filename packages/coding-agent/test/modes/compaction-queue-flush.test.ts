@@ -15,6 +15,8 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { logger } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { transcriptText } from "../helpers/mode-terminal";
 import { createModeHarness, type ModeHarness, type ModeHarnessOptions } from "../helpers/tcodingagen19";
 import { sessionEvents } from "../helpers/ucodingagen14";
@@ -104,6 +106,12 @@ function mainEvents(h: ModeHarness) {
 	return injected;
 }
 
+/** Wait for the links of main's compaction end: with another view open, the one that sends is queued a microtask after it. */
+async function afterMainEnd(h: ModeHarness): Promise<void> {
+	await Promise.resolve();
+	await drained(h);
+}
+
 /** A real subagent session in view, with one line of its own history; the test emits its events. */
 async function focusWorker(h: ModeHarness) {
 	const events = sessionEvents();
@@ -170,16 +178,16 @@ describe("a command queued during compaction that opens another session", () => 
 				await drained(h);
 				await h.term.waitFor(() => transcriptText(h.mode.shell).includes("MAIN_HISTORY"));
 				const before = h.session.sessionId;
-				const worker = focused ? await focusWorker(h) : undefined;
+				if (focused) await focusWorker(h);
 				const flushes = trackFlushes(h);
 
 				const text = command === "resume" ? `/resume ${otherId}` : command === "switch" ? "/open-other" : "/new";
 				h.mode.queueCompactionMessage(text, "followUp");
-				// The compaction of the session in view ends, through that session's own listeners.
-				(worker ?? main).emit(END());
-				// Before the fix, the compaction's link waited for the command, which waited for a
-				// rebuild queued behind that link: neither settles, and the test's timeout reports it.
-				await drained(h);
+				// Main's compaction ends, through every listener of main, whatever view is open.
+				main.emit(END());
+				// Before the fix, the link that sent waited for the command, which waited for a rebuild
+				// queued behind that link: neither settles, and the test's timeout reports it.
+				await afterMainEnd(h);
 				expect(flushes).toHaveLength(1);
 				await flushes[0];
 				await drained(h);
@@ -365,3 +373,211 @@ describe("the send of the messages queued during compaction", () => {
 		);
 	});
 });
+
+/** Main on a model that answers at once, the events of main's compaction in the test's hands. */
+async function answeringMain() {
+	const h = await harness(answering());
+	const main = mainEvents(h);
+	let compacting = false;
+	Object.defineProperty(h.session, "isCompacting", { configurable: true, get: () => compacting });
+	await h.mode.init({ suppressWelcomeIntro: true });
+	// The person sends a follow-up while main compacts: it waits in the compaction queue.
+	compacting = true;
+	h.term.type("QUEUED_MAIN");
+	h.term.press("ctrl+q");
+	await h.term.waitFor(() => h.mode.compactionQueuedMessages.length === 1);
+	const endCompaction = (willRetry = false) => {
+		compacting = false;
+		main.emit(END(willRetry));
+	};
+	/** Resolves once main has the queued message and its reply, or once the queue still holds it. */
+	const sentOrStillQueued = () =>
+		h.term.waitFor(
+			() =>
+				h.mode.compactionQueuedMessages.length > 0 ||
+				(userTexts(h.session.messages).includes("QUEUED_MAIN") && !h.session.isStreaming),
+		);
+	return { h, main, endCompaction, sentOrStillQueued };
+}
+
+describe("input queued while main compacts, with a subagent view open", () => {
+	it("is sent when main's compaction ends, before a message typed in main later", async () => {
+		const { h, endCompaction, sentOrStillQueued } = await answeringMain();
+		await focusWorker(h);
+		const flushes = trackFlushes(h);
+		endCompaction();
+		await afterMainEnd(h);
+		await Promise.all(flushes);
+		await sentOrStillQueued();
+		await h.mode.unfocusSession();
+		h.term.type("TYPED_LATER");
+		h.term.press("enter");
+		await h.term.waitFor(() => userTexts(h.session.messages).includes("TYPED_LATER") && !h.session.isStreaming);
+		expect(userTexts(h.session.messages)).toEqual(["QUEUED_MAIN", "TYPED_LATER"]);
+		expect(h.mode.compactionQueuedMessages).toEqual([]);
+	});
+
+	for (const retry of [false, true]) {
+		it(`waits for main's compaction end, not the subagent's, and goes with main's willRetry (${retry})`, async () => {
+			const { h, endCompaction, sentOrStillQueued } = await answeringMain();
+			const worker = await focusWorker(h);
+			const prompt = vi.spyOn(h.session, "prompt");
+			const followUp = vi.spyOn(h.session, "followUp");
+			const flushes = trackFlushes(h);
+			// The subagent ends its own compaction, with the other retry flag, while main still compacts.
+			worker.emit(END(!retry));
+			await drained(h);
+			await Promise.all(flushes);
+			expect(h.mode.compactionQueuedMessages.map(message => message.text)).toEqual(["QUEUED_MAIN"]);
+			endCompaction(retry);
+			await afterMainEnd(h);
+			await Promise.all(flushes);
+			// A retry hands the message to the session's queue for the retried turn; else it starts a turn.
+			if (retry) {
+				expect(followUp.mock.calls.map(call => call[0])).toEqual(["QUEUED_MAIN"]);
+				return;
+			}
+			await sentOrStillQueued();
+			expect(userTexts(h.session.messages)).toEqual(["QUEUED_MAIN"]);
+			expect(prompt).toHaveBeenCalledWith("QUEUED_MAIN", expect.anything());
+			expect(followUp).not.toHaveBeenCalled();
+		});
+	}
+
+	it("is kept with its error shown when its send fails, and sent at main's next compaction end", async () => {
+		const { h, main, endCompaction, sentOrStillQueued } = await answeringMain();
+		await focusWorker(h);
+		vi.spyOn(h.session, "prompt").mockRejectedValueOnce(new Error("SEND_FAILED"));
+		endCompaction();
+		await h.term.waitFor(
+			screen => screen.some(line => line.includes("SEND_FAILED")) && h.mode.compactionQueuedMessages.length === 1,
+		);
+		expect(userTexts(h.session.messages)).toEqual([]);
+		// The next chance: main compacts again and ends.
+		main.emit({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
+		endCompaction();
+		await afterMainEnd(h);
+		await sentOrStillQueued();
+		expect(userTexts(h.session.messages)).toEqual(["QUEUED_MAIN"]);
+		expect(h.mode.compactionQueuedMessages).toEqual([]);
+	});
+
+	for (const command of ["/new", "/resume", "an extension's session switch"] as const) {
+		it(`goes back to the editor, not into the session that ${command} opened before main's end was sent`, async () => {
+			let otherPath = "";
+			const h = await harness({
+				...answering(),
+				...(await extensionWith({
+					"open-other": async (_args, ctx) => {
+						await ctx.switchSession(otherPath);
+					},
+				})),
+			});
+			const other = SessionManager.create(h.dir, h.dir);
+			other.appendMessage({ role: "user", content: "OTHER_HISTORY", timestamp: Date.now() });
+			await other.ensureOnDisk();
+			otherPath = other.getSessionFile()!;
+			await other.close();
+			const main = mainEvents(h);
+			await h.mode.init({ suppressWelcomeIntro: true });
+			await focusWorker(h);
+			const original = h.session.sessionId;
+			const flushes = trackFlushes(h);
+			// The chain is busy when main's compaction ends, and the command leaves main's conversation first.
+			const release = Promise.withResolvers<void>();
+			const busy = h.mode.eventController.runSerialized(() => release.promise);
+			h.mode.queueCompactionMessage("OLD_DRAFT", "followUp");
+			main.emit(END());
+			const leaving =
+				command === "/new"
+					? h.mode.handleNewCommand()
+					: command === "/resume"
+						? h.mode.handleResumeSession(otherPath)
+						: h.session.prompt("/open-other");
+			try {
+				await h.term.waitFor(() => h.session.sessionId !== original && h.mode.viewSession === h.session);
+			} finally {
+				release.resolve();
+			}
+			await Promise.all([leaving, busy]);
+			await afterMainEnd(h);
+			await Promise.all(flushes);
+			// A send that went out has its message in the session by the time its turn settles.
+			if (flushes.length > 0) {
+				await h.term.waitFor(() => userTexts(h.session.messages).includes("OLD_DRAFT") && !h.session.isStreaming);
+			}
+			expect(userTexts(h.session.messages)).not.toContain("OLD_DRAFT");
+			expect(h.mode.composer.text()).toContain("OLD_DRAFT");
+		});
+	}
+
+	it("is sent, and the failure logged, when an update waiting to be drawn in the link that sends it fails", async () => {
+		const h = await harness(answering());
+		const main = mainEvents(h);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await focusWorker(h);
+		const controller = h.mode.eventController;
+		const handle = controller.handleEvent.bind(controller);
+		vi.spyOn(controller, "handleEvent").mockImplementation(async event => {
+			if (event.type === "message_update") throw new Error("RENDER_FAILED");
+			await handle(event);
+		});
+		const warn = vi.spyOn(logger, "warn");
+		h.mode.queueCompactionMessage("QUEUED_MAIN", "followUp");
+		// A coalesced update waits to be drawn at the start of the next link, and drawing it throws.
+		const message = createAssistantMessage("PARTIAL");
+		void controller.dispatchSessionEvent({
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "start", partial: message },
+		});
+		main.emit(END());
+		await afterMainEnd(h);
+		await h.term.waitFor(() => userTexts(h.session.messages).includes("QUEUED_MAIN") && !h.session.isStreaming);
+		expect(h.mode.compactionQueuedMessages).toEqual([]);
+		expect(warn).toHaveBeenCalledWith("Message update flush rejected", { error: "RENDER_FAILED" });
+	});
+});
+
+it("with main in view, takes the queued input in the link of main's compaction end, before the next link", async () => {
+	const { h, endCompaction } = await answeringMain();
+	endCompaction();
+	let leftForNextLink = -1;
+	await h.mode.eventController.runSerialized(async () => {
+		leftForNextLink = h.mode.compactionQueuedMessages.length;
+	});
+	expect(leftForNextLink).toBe(0);
+	await h.term.waitFor(() => userTexts(h.session.messages).includes("QUEUED_MAIN") && !h.session.isStreaming);
+});
+
+for (const path of ["main's listeners", "a collab guest's mirror"] as const) {
+	it(`with main in view, sends the input queued during a handoff after the handoff redraws the chat, through ${path}`, async () => {
+		const h = await harness(answering());
+		const main = mainEvents(h);
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const order: string[] = [];
+		const redraw = h.mode.rebuildChatFromMessages.bind(h.mode);
+		h.mode.rebuildChatFromMessages = (...args) => {
+			order.push("redraw");
+			return redraw(...args);
+		};
+		const send = h.mode.flushCompactionQueue.bind(h.mode);
+		h.mode.flushCompactionQueue = options => {
+			order.push("send");
+			return send(options);
+		};
+		h.mode.queueCompactionMessage("QUEUED_MAIN", "followUp");
+		const end: AgentSessionEvent = {
+			type: "auto_compaction_end",
+			action: "handoff",
+			result: { summary: "HANDOFF_DOCUMENT", firstKeptEntryId: "entry-1", tokensBefore: 100_000 },
+			aborted: false,
+			willRetry: false,
+		};
+		if (path === "main's listeners") main.emit(end);
+		else void h.mode.eventController.dispatchMainEvent(end);
+		await afterMainEnd(h);
+		expect(order).toEqual(["redraw", "send"]);
+		await h.term.waitFor(() => userTexts(h.session.messages).includes("QUEUED_MAIN") && !h.session.isStreaming);
+	});
+}
