@@ -4,7 +4,7 @@ import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import { type AgentRegistryApi, agentTranscriptStorage } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedAgentsNamed, shadowedByAnotherTree, shadowedMessage } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
 
 import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
@@ -61,7 +61,15 @@ export async function executeSend(
 		const recipient = registry.get(to);
 		if (!recipient || recipient.status === "parked") {
 			const sender = registry.get(senderId);
-			await ensurePersistedRoster(registry, sessionFileHint, sender && agentTranscriptStorage(sender));
+			const lookup = await ensurePersistedAgentsNamed(
+				registry,
+				sessionFileHint,
+				sender && agentTranscriptStorage(sender),
+				[to],
+			);
+			if (shadowedByAnotherTree(registry, to, lookup)) {
+				return coordinationErrorResult(shadowedMessage(to), { op: "send", from: senderId, to });
+			}
 		}
 	}
 

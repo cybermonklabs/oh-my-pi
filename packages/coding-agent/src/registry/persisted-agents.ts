@@ -25,9 +25,23 @@ export interface PersistedScanOptions {
 	rootSessionId?: string;
 	/**
 	 * The Vibe children that the same session's entries claim. The scan calls it when it first needs them, not when
-	 * it starts, so a child spawned meanwhile is claimed too.
+	 * it starts, so a child spawned meanwhile is claimed too. Without it, the scan takes them from the entries of the
+	 * session this process runs on the scanned file, and reads the stored file only when it runs none.
 	 */
 	vibeChildIds?: () => ReadonlySet<string>;
+	/**
+	 * Read only the transcripts whose name is one of these agent names (ignoring case) and the transcripts of the agents
+	 * they nest under, and decide each as a whole scan would; list the rest of the tree without reading it.
+	 */
+	only?: readonly string[];
+	/** Given the transcripts of the tree an {@link only} scan reads, as resolved paths, before it reads them. */
+	onOnly?: (transcripts: ReadonlySet<string>) => void;
+}
+
+/** What {@link ensurePersistedAgentsNamed} looked in: the caller's root transcript, and the ones of its tree it read. */
+export interface NamedAgentsLookup {
+	root: string;
+	transcripts: ReadonlySet<string>;
 }
 
 /**
@@ -360,6 +374,66 @@ export async function ensurePersistedRoster(
 		});
 		return undefined;
 	}
+}
+
+/**
+ * {@link ensurePersistedRoster} for a message or model control that names `names`: restores the parked agents of the
+ * caller's tree whose transcripts have one of these names (ignoring case), as the scan of the whole tree restores
+ * them, and reads only their transcripts and those of the agents they nest under. It waits for no other lookup and no
+ * roster scan, so a first message to a parked agent does not grow with the rest of the tree. A name with a path
+ * separator can be a qualified id (`owner/name`) that no transcript name gives: it scans the whole tree instead, and
+ * gives undefined, as it does when it cannot tell the caller's tree.
+ */
+export async function ensurePersistedAgentsNamed(
+	registry: AgentRegistryApi,
+	sessionFileHint: string | null | undefined,
+	storage: SessionStorage | undefined,
+	names: readonly string[],
+): Promise<NamedAgentsLookup | undefined> {
+	if (names.some(name => name === "" || name.includes("/") || name.includes("\\"))) {
+		await ensurePersistedRoster(registry, sessionFileHint, storage);
+		return undefined;
+	}
+	storage = customSessionStorage(storage);
+	try {
+		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		if (!root) return undefined;
+		let transcripts: ReadonlySet<string> = new Set();
+		await registerPersistedSubagents(registry, root, {
+			hydrateHistory: false,
+			storage,
+			only: names,
+			onOnly: read => {
+				transcripts = read;
+			},
+		});
+		return { root, transcripts };
+	} catch (error) {
+		logger.warn("Persisted agent lookup failed; using in-memory peers", { names, error: rosterScanError(error) });
+		return undefined;
+	}
+}
+
+/**
+ * Whether `id`, as a message resolved it after `lookup`, is the agent of another session's tree while the caller's
+ * tree holds a transcript of that name: the registry keeps one agent per id, so a live agent of another tree that took
+ * the id while the lookup read keeps the caller's own agent of that name from being restored under it.
+ */
+export function shadowedByAnotherTree(
+	registry: AgentRegistryApi,
+	id: string,
+	lookup: NamedAgentsLookup | undefined,
+): boolean {
+	const ref = registry.get(id);
+	if (!lookup || !ref?.sessionFile || isSessionTreeRef(ref, lookup.root)) return false;
+	const name = `${id.slice(id.lastIndexOf("/") + 1)}.jsonl`.toLowerCase();
+	for (const file of lookup.transcripts) if (path.basename(file).toLowerCase() === name) return true;
+	return false;
+}
+
+/** Why a message to `id` is refused when {@link shadowedByAnotherTree}. */
+export function shadowedMessage(id: string): string {
+	return `${id} is now an agent of another session in this process; this session's own ${id} cannot take messages while that agent holds the id.`;
 }
 
 /**

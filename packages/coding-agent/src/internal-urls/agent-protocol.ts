@@ -32,7 +32,14 @@ import {
 	agentTranscriptStorage,
 	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
-import { ensurePersistedRoster, requirePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	ensurePersistedAgentsNamed,
+	type NamedAgentsLookup,
+	requirePersistedRoster,
+	sessionFileBelongsToRoot,
+	shadowedByAnotherTree,
+	shadowedMessage,
+} from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -310,15 +317,26 @@ function resolvesWithoutDiscovery(session: ToolSession, registry: AgentRegistryA
 }
 
 /**
- * Scans the caller's tree for parked transcripts, once per root (later calls reuse the scan). A sender without
- * its own transcript scans the tree its startup used: the main session's, when its storage matches the sender's.
+ * Restores the parked agents of the caller's tree that `named` can mean once they are registered: an agent of that
+ * name, and for `parent` the sender's parent as well. It reads only their transcripts (see
+ * {@link ensurePersistedAgentsNamed}). A sender without its own transcript looks in the tree its startup used: the
+ * main session's, when its storage matches the sender's.
  */
-async function discoverParkedPeers(session: ToolSession, registry: AgentRegistryApi, senderId: string): Promise<void> {
+async function discoverParkedPeers(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): Promise<NamedAgentsLookup | undefined> {
 	const sender = registry.get(senderId);
-	await ensurePersistedRoster(
+	const parentId = named.toLowerCase() === "parent" ? sender?.parentId : undefined;
+	// A registered parent keeps its id; its transcript carries the last segment of a qualified one.
+	const names = parentId ? [named, parentId.slice(parentId.lastIndexOf("/") + 1)] : [named];
+	return await ensurePersistedAgentsNamed(
 		registry,
 		session.getSessionFile?.() ?? sender?.sessionFile,
 		sender && agentTranscriptStorage(sender),
+		names,
 	);
 }
 
@@ -544,7 +562,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				throw new Error("Agent model controls are unavailable in plan mode.");
 			}
 			if (!resolvesWithoutDiscovery(session, registry, named)) {
-				await discoverParkedPeers(session, registry, senderId);
+				await discoverParkedPeers(session, registry, senderId, named);
 			}
 			const to = resolveRecipient(registry, senderId, named);
 			const target = controlTarget(session, registry, senderId, to);
@@ -581,8 +599,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!remote && !resolvesWithoutDiscovery(session, registry, named)) {
 			// A subagent starts without scanning its tree's persisted transcripts: scan them here, before a name
 			// the scan could resolve differently counts.
-			await discoverParkedPeers(session, registry, senderId);
+			const lookup = await discoverParkedPeers(session, registry, senderId, named);
 			to = resolveRecipient(registry, senderId, named);
+			if (shadowedByAnotherTree(registry, to, lookup)) throw new Error(shadowedMessage(to));
 			// The roster is already refreshed; executeSend only needs to deliver.
 			sessionFileHint = null;
 		}
