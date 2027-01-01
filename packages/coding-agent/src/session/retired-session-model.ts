@@ -82,7 +82,7 @@ export function resolveRetiredSessionModel(
 	return { kind: "refused" };
 }
 
-/** Discovery providers that can materialize this retired selector's chain targets. */
+/** Discovery providers and signed-in built-in model managers that can materialize this retired selector's chain targets. */
 export function retiredSessionModelMigrationProviders(
 	modelRegistry: ModelRegistry,
 	settings: Settings,
@@ -94,7 +94,9 @@ export function retiredSessionModelMigrationProviders(
 	for (const candidate of findRetryFallbackCandidates(chain.context, chain.chainKey, selector, undefined, {
 		allowMissingPrimary: true,
 	})) {
-		const provider = modelRegistry.getDiscoveryProviderId(candidate.provider);
+		const provider =
+			modelRegistry.getDiscoveryProviderId(candidate.provider) ??
+			modelRegistry.getBuiltInDiscoveryProviderId(candidate.provider);
 		if (provider) providers.add(provider);
 	}
 	return providers;
