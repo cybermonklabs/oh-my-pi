@@ -8590,7 +8590,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			// A COMMIT handed over with no answer is a request its settle decides (CHAIN9 section 4), also when the
 			// ROLLBACK after it failed: that failure proves nothing about the COMMIT (section 8).
-			if (handedOver) throw new CommitAnswerLost(failure);
+			if (handedOver && failure === err) throw new CommitAnswerLost(failure);
 			throw failure;
 		}
 	}
