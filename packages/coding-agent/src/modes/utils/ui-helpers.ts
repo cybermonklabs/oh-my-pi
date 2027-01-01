@@ -1543,6 +1543,7 @@ export class UiHelpers {
 			ctx.clearPendingExecRuns();
 			ctx.updatePendingMessagesDisplay();
 			let irc: IrcExpiryReplay | undefined;
+			let paintedAhead = false;
 			while (true) {
 				const passRendererSetVersion = this.#textRendererSetVersion;
 				irc =
@@ -1563,18 +1564,25 @@ export class UiHelpers {
 				} else {
 					await ctx.renderSessionContextIncrementally(context, renderOptions);
 				}
-				// Paint the history as the commit's first frame would, in slices input runs between: that frame then
-				// finds it painted instead of painting all of it in one piece.
-				if (yielded && !superseded()) await this.#renderChunks(transcript.paintStaged());
-				if (superseded()) return;
-				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
 				// The events of the user, assistant and tool-result entries saved while the start replay builds
 				// wait behind it and draw them: a rewrite, or an entry drawn without events, starts it over.
-				const changed = options.inRebuild
-					? rewriteMark(ctx.viewSession.sessionManager) !== rewrites ||
-						!ctx.viewSession.sessionManager.getEntries().slice(replayEntryCount).every(drawnByItsEvents)
-					: entriesChanged;
-				if (!changed && passRendererSetVersion === this.#textRendererSetVersion) break;
+				const startsOver = (): boolean =>
+					passRendererSetVersion !== this.#textRendererSetVersion ||
+					(options.inRebuild
+						? rewriteMark(ctx.viewSession.sessionManager) !== rewrites ||
+							!ctx.viewSession.sessionManager.getEntries().slice(replayEntryCount).every(drawnByItsEvents)
+						: ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount);
+				// Paint the history as the commit's first frame would, in slices input runs between: that frame then
+				// finds it painted instead of painting all of it in one piece. At most one pass paints: when rows keep
+				// arriving, the passes after it are as short as without the painting, and the first frame paints the
+				// last one. A pass that starts over paints nothing, and a replaced replay stops before its next block.
+				const last = replayAttempts + 1 >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS;
+				if (yielded && !paintedAhead && !superseded() && (last || !startsOver())) {
+					paintedAhead = true;
+					await this.#renderChunks(transcript.paintStaged(superseded));
+				}
+				if (superseded()) return;
+				if (!startsOver()) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
 					// A source keeps persisting entries faster than a full replay pass

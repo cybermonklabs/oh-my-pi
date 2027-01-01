@@ -1404,6 +1404,86 @@ describe("the start replay and the first frame of the history", () => {
 			term.dispose();
 		});
 	}
+
+	/** Attaches a host that counts the blocks painted ahead in each pass (by `chat.passes`); `onPaint` gets the total. */
+	function countPaints(chat: ReturnType<typeof liveChat>, onPaint: (total: number) => void = () => {}) {
+		const term = createTestTerminal(() => ({ main: chat.ctx.shell.transcript.nodes }), { columns: 100, rows: 40 });
+		const perPass: number[] = [];
+		let total = 0;
+		chat.ctx.shell.transcript.attach({
+			retired: node => term.backend.retired(node),
+			contentInHistory: node => term.backend.contentInHistory(node),
+			replayHistory: options => term.backend.replayHistory(options),
+			redescribe: () => {},
+			renew: () => {},
+			paintAhead: node => {
+				const pass = chat.passes.length - 1;
+				perPass[pass] = (perPass[pass] ?? 0) + 1;
+				term.backend.paintAhead(node);
+				onPaint(++total);
+			},
+		});
+		return { term, perPass };
+	}
+
+	it("paints no block of a pass that starts over", async () => {
+		const manager = history();
+		const chat = liveChat(manager);
+		const { term, perPass } = countPaints(chat);
+		// A row saved with no event while the first pass builds starts that pass over.
+		chat.atFirstChunk(() => {
+			manager.appendCustomMessageEntry("fleet-probe", "FLEET_ROW_END", true, undefined, "agent", Date.now(), true);
+		});
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+
+		expect(chat.passes).toHaveLength(2);
+		expect(perPass[0] ?? 0).toBe(0);
+		expect(perPass[1]).toBeGreaterThan(0);
+		term.dispose();
+	});
+
+	it("paints ahead in one pass only: a row saved while the first pass paints starts a pass that paints nothing", async () => {
+		const manager = history();
+		const chat = liveChat(manager);
+		const { term, perPass } = countPaints(chat, total => {
+			if (total === 1) {
+				manager.appendCustomMessageEntry(
+					"fleet-probe",
+					"FLEET_ROW_END",
+					true,
+					undefined,
+					"agent",
+					Date.now(),
+					true,
+				);
+			}
+		});
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+		term.render();
+
+		expect(chat.passes).toHaveLength(2);
+		expect(perPass[0]).toBeGreaterThan(1);
+		expect(perPass[1] ?? 0).toBe(0);
+		expect(count(chat.wholeText(), "FLEET_ROW_END")).toBe(1);
+		term.dispose();
+	});
+
+	it("stops painting a replay that a newer one replaced, before its next block", async () => {
+		const chat = liveChat(history());
+		let newer: Promise<void> | undefined;
+		// A newer replay of the same session, asked for when the start replay has painted 5 blocks.
+		const { term, perPass } = countPaints(chat, total => {
+			if (total === 5) newer = chat.ctx.renderInitialMessages();
+		});
+		await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+		await newer;
+
+		expect(perPass[0]).toBe(5);
+		expect(chat.passes).toHaveLength(2);
+		expect(perPass[1]).toBeGreaterThan(0);
+		expect(chat.wholeText()).toContain("REPLY_19");
+		term.dispose();
+	});
 });
 
 describe("a newer replay that takes the start replay's place before it commits", () => {

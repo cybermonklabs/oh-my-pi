@@ -421,12 +421,13 @@ export class Transcript {
 
 	/**
 	 * Steps that each paint one staged settled block as the next frame will ({@link TranscriptHost.paintAhead}), so
-	 * the commit's first frame finds the history painted. A live block is painted by the frames that show it.
+	 * the commit's first frame finds the history painted. A live block is painted by the frames that show it. The steps
+	 * end when the stage is replaced or `stop` says so, before the next block.
 	 */
-	*paintStaged(): Generator<void, void, void> {
+	*paintStaged(stop?: () => boolean): Generator<void, void, void> {
 		const staged = this.#target.peek();
 		for (const block of staged === this.#shown ? [] : staged.peek()) {
-			if (this.#target.peek() !== staged) return;
+			if (this.#target.peek() !== staged || stop?.()) return;
 			if (block.node.disposed || !isSettled(block.node) || !this.#host?.paintAhead) continue;
 			this.#host.paintAhead(block.node);
 			yield;
