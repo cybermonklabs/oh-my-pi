@@ -2447,8 +2447,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			for n in names {
 				if n.as_slice() == b"path" || builtins::resets_hash(platform, &n) {
 					match state::hidden_local(&k.root, cx.store, vp, &n) {
-						Ok(true) => {},
-						Ok(false) => any = true,
+						Ok(_) => any = true,
 						Err(err) => {
 							k.fail(err);
 							return Some(Flow::Discard(1));
