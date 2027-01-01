@@ -2634,7 +2634,7 @@ fn reader_writer<
 	// included. Half the limit on input held at most, too: the two hold
 	// their input at once. The automatic size has its floor already (see
 	// `buffer_hint::automatic_buffer_size`).
-	let chunk_budget = settings.buffer_size.min(settings.input_room()) / 2;
+	let chunk_budget = settings.buffer_size / 2;
 	let read_result: ReadResult<Tmp> =
 		read_write_loop(files, tmp_dir, separator, chunk_budget, settings, receiver, sender)?;
 	// A cancelled sorter stops mid-input; what was read is not the answer.
