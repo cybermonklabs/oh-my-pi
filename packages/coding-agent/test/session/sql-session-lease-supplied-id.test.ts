@@ -1,0 +1,514 @@
+/**
+ * A session whose file name holds no id (`current.jsonl`, a file `--resume <path>` names whatever its suffix, or a
+ * transcript under such a session's artifacts directory) is claimed under the id its header names, the id
+ * `SessionManager` passes. Another store that writes or deletes the file without a claim of its own must check that
+ * lease too, though it cannot read the id from the name.
+ */
+import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SQL } from "bun";
+import {
+	type GatedClient,
+	gatedClient,
+	openLeaseDb,
+	ROW_LEASE_BACKENDS,
+	reserveWrapped,
+	STILL,
+	transcript,
+} from "./sql-session-lease-fixture";
+
+type Outcome = { name: unknown; path: string | undefined; sessionId: string | undefined };
+
+function outcomeOf(result: unknown): Outcome {
+	return {
+		name: result instanceof Error ? result.name : result,
+		path: result instanceof SessionLeaseLostError ? result.path : undefined,
+		sessionId: result instanceof SessionLeaseLostError ? result.sessionId : undefined,
+	};
+}
+
+/** PostgreSQL's opening of a read-write transaction, the first statement of every write the store makes there. */
+const PG_WRITE_OPENING = /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\b/;
+
+/**
+ * `client`, whose first write transaction after `close()` pauses before it opens, until `open()`: on PostgreSQL before
+ * a reserved connection opens a read-write transaction, on MySQL and MariaDB before `transaction()` starts one. A read
+ * (a read-only transaction on PostgreSQL, a statement on the client elsewhere) goes on, so a write pauses after what
+ * it reads before its transaction, whichever build runs it; so does every later write transaction.
+ */
+function writeGate(client: SqlSessionStorageClient): GatedClient {
+	let armed = false;
+	let gate = Promise.withResolvers<void>();
+	let reached = Promise.withResolvers<void>();
+	const hold = async (): Promise<void> => {
+		if (!armed) return;
+		armed = false;
+		reached.resolve();
+		await gate.promise;
+	};
+	return {
+		client: {
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: async callback => {
+				await hold();
+				return client.transaction(callback);
+			},
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, connection => ({
+				async unsafe(query, values) {
+					if (PG_WRITE_OPENING.test(query)) await hold();
+					return connection.unsafe(query, values);
+				},
+			})),
+		},
+		close() {
+			armed = true;
+			gate = Promise.withResolvers<void>();
+			reached = Promise.withResolvers<void>();
+		},
+		paused: () => reached.promise,
+		open() {
+			armed = false;
+			gate.resolve();
+		},
+	};
+}
+
+/** Whether `promise` settles within `ms`. */
+async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	const late = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => late.resolve(false), ms);
+	try {
+		return await Promise.race([
+			promise.then(
+				() => true,
+				() => true,
+			),
+			late.promise,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** What `run` threw, `undefined` when it did not. */
+async function thrown(run: () => Promise<unknown>): Promise<unknown> {
+	return run().then(
+		() => undefined,
+		(err: unknown) => err,
+	);
+}
+
+// SQLite checks no lease row on a write: BEGIN IMMEDIATE keeps every other writer out, so these cases skip it.
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(`writing a session another store claimed under the id its header names (${adapter})`, () => {
+		for (const live of [true, false]) {
+			const when = live ? "while another store holds it" : "after its holder let it go";
+			it(`${live ? "refuses" : "control: runs"} a delete of a session whose name holds no id, ${when}`, async () => {
+				// If this regresses, a store deletes a session that another live process holds, because its name holds no id.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const id = crypto.randomUUID();
+				const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(id, session);
+				expect(release).toBeFunction();
+				await holder.writeText(session, transcript(id, "held"));
+				await holder.drain();
+				if (!live) {
+					release?.();
+					await holder.drain();
+				}
+				const deleter = await db.open({ lease: STILL });
+				const outcome = await thrown(() => deleter.deleteSessionWithArtifacts(session));
+				expect({ ...outcomeOf(outcome), kept: await db.paths() }).toEqual(
+					live
+						? { name: "SessionLeaseLostError", path: session, sessionId: id, kept: [session] }
+						: { name: undefined, path: undefined, sessionId: undefined, kept: [] },
+				);
+				if (live) release?.();
+			}, 60_000);
+
+			it(`${live ? "refuses" : "control: runs"} a delete of a session with a transcript whose name holds no id, ${when}`, async () => {
+				// If this regresses, deleting a session also deletes a transcript under its artifacts directory that another
+				// live process holds, because the transcript's name holds no id.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const parent = path.join(db.dir.path(), "sessions", "-project-", "parent.jsonl");
+				const childId = crypto.randomUUID();
+				const child = path.join(parent.slice(0, -".jsonl".length), "child.jsonl");
+				const deleter = await db.open({ lease: STILL });
+				await deleter.writeText(parent, transcript(crypto.randomUUID(), "parent"));
+				await deleter.drain();
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(childId, child);
+				expect(release).toBeFunction();
+				await holder.writeText(child, transcript(childId, "child"));
+				await holder.drain();
+				if (!live) {
+					release?.();
+					await holder.drain();
+				}
+				await deleter.refresh();
+				const outcome = await thrown(() => deleter.deleteSessionWithArtifacts(parent));
+				// Sorted here: the server's collation orders `parent.jsonl` and `parent/child.jsonl` either way.
+				expect({ ...outcomeOf(outcome), kept: (await db.paths()).sort() }).toEqual(
+					live
+						? { name: "SessionLeaseLostError", path: child, sessionId: childId, kept: [child, parent].sort() }
+						: { name: undefined, path: undefined, sessionId: undefined, kept: [] },
+				);
+				if (live) release?.();
+			}, 60_000);
+
+			// `--resume <path>` opens any file a path names, so a name that does not end in `.jsonl` is a session's too.
+			for (const name of ["current.jsonl", "current.JSONL"]) {
+				it(`${live ? "refuses" : "control: runs"} a write of a session whose name (${name}) holds no id, ${when}`, async () => {
+					// If this regresses, a store overwrites a session that another live process holds, because its name
+					// holds no id.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const id = crypto.randomUUID();
+					const session = path.join(db.dir.path(), "sessions", "-project-", name);
+					const holder = await db.open({ lease: STILL });
+					const release = await holder.acquireSessionClaim?.(id, session);
+					expect(release).toBeFunction();
+					const held = transcript(id, "held");
+					await holder.writeText(session, held);
+					await holder.drain();
+					if (!live) {
+						release?.();
+						await holder.drain();
+					}
+					const writer = await db.open({ lease: STILL });
+					const other = transcript(id, "other");
+					const outcome = await thrown(async () => {
+						await writer.writeText(session, other);
+						await writer.drain();
+					});
+					expect({ ...outcomeOf(outcome), content: (await db.row(session))?.content }).toEqual(
+						live
+							? { name: "SessionLeaseLostError", path: session, sessionId: id, content: held }
+							: { name: undefined, path: undefined, sessionId: undefined, content: other },
+					);
+					if (live) release?.();
+				}, 60_000);
+			}
+
+			it(`${live ? "refuses" : "control: runs"} a rename of a session whose name holds no id, ${when}`, async () => {
+				// If this regresses, a store renames a session that another live process holds, because its name holds
+				// no id.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const id = crypto.randomUUID();
+				const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+				const target = path.join(db.dir.path(), "sessions", "-project-", "renamed.jsonl");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(id, session);
+				expect(release).toBeFunction();
+				await holder.writeText(session, transcript(id, "held"));
+				await holder.drain();
+				if (!live) {
+					release?.();
+					await holder.drain();
+				}
+				const mover = await db.open({ lease: STILL });
+				const outcome = await thrown(() => mover.rename(session, target));
+				expect({ ...outcomeOf(outcome), kept: await db.paths() }).toEqual(
+					live
+						? { name: "SessionLeaseLostError", path: session, sessionId: id, kept: [session] }
+						: { name: undefined, path: undefined, sessionId: undefined, kept: [target] },
+				);
+				if (live) release?.();
+			}, 60_000);
+		}
+
+		for (const live of [true, false]) {
+			const when = live ? "while that claim is held" : "after its holder let it go";
+			// The file has a row with no header yet (no id row names a lease for it), or no row at all, when the write
+			// reads it; another store claims it and writes its header before the write's transaction starts.
+			for (const before of ["has no header", "does not exist"] as const) {
+				it(`${live ? "refuses" : "control: runs"} a write of a file that ${before} until another store claims it before the write's transaction, ${when}`, async () => {
+					// If this regresses, a store overwrites a session that another store claimed and wrote its header to
+					// after the write read the file: the write must read the file's id row again once its transaction
+					// holds the file's row, and where that row was missing, once a statement of the write finds it.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const id = crypto.randomUUID();
+					const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+					let gate: GatedClient | undefined;
+					const writer = await db.open({
+						lease: STILL,
+						wrap: client => {
+							gate = writeGate(client);
+							return gate.client;
+						},
+					});
+					if (!gate) throw new Error("the writing store's client was not gated");
+					if (before === "has no header") {
+						await writer.writeText(session, "");
+						await writer.drain();
+					}
+					const holder = await db.open({ lease: STILL });
+					const held = transcript(id, "held");
+					const other = transcript(id, "other");
+					gate.close();
+					const writing = thrown(async () => {
+						await writer.writeText(session, other);
+						await writer.drain();
+					});
+					let release: (() => void) | null | undefined;
+					try {
+						// The write has read the file, and its transaction has not started.
+						const reached = await Promise.race([gate.paused().then(() => true), writing.then(() => false)]);
+						expect(reached).toBe(true);
+						release = await holder.acquireSessionClaim?.(id, session);
+						expect(release).toBeFunction();
+						await holder.writeText(session, held);
+						await holder.drain();
+						if (!live) {
+							release?.();
+							release = undefined;
+							await holder.drain();
+						}
+					} finally {
+						gate.open();
+					}
+					const outcome = await writing;
+					expect({ ...outcomeOf(outcome), content: (await db.row(session))?.content }).toEqual(
+						live
+							? { name: "SessionLeaseLostError", path: session, sessionId: id, content: held }
+							: { name: undefined, path: undefined, sessionId: undefined, content: other },
+					);
+					release?.();
+				}, 60_000);
+			}
+
+			it(`${live ? "refuses" : "control: runs"} a rename of a file this store claims after the rename chose its fences, under a claim another store holds, ${when}`, async () => {
+				// If this regresses, a claim this store registers while its rename runs (one the database may yet refuse)
+				// hides the file's id row from the rename's check, and the rename moves a session another store holds.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const id = crypto.randomUUID();
+				const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+				const target = path.join(db.dir.path(), "sessions", "-project-", "renamed.jsonl");
+				let gate: GatedClient | undefined;
+				const mover = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = writeGate(client);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the renaming store's client was not gated");
+				// An empty transcript: no header, so no id row names a lease when the rename reads it.
+				await mover.writeText(session, "");
+				await mover.drain();
+				const holder = await db.open({ lease: STILL });
+				gate.close();
+				const renaming = thrown(() => mover.rename(session, target));
+				let release: (() => void) | null | undefined;
+				let own: (() => void) | null | undefined;
+				try {
+					const reached = await Promise.race([gate.paused().then(() => true), renaming.then(() => false)]);
+					expect(reached).toBe(true);
+					release = await holder.acquireSessionClaim?.(id, session);
+					expect(release).toBeFunction();
+					await holder.writeText(session, transcript(id, "held"));
+					await holder.drain();
+					if (!live) {
+						release?.();
+						release = undefined;
+						await holder.drain();
+					}
+					// This store's own claim of the file, registered at once; its statement answers later.
+					own = mover.claimSession?.(id, session);
+					expect(own).toBeFunction();
+				} finally {
+					gate.open();
+				}
+				const outcome = await renaming;
+				expect({ ...outcomeOf(outcome), kept: await db.paths() }).toEqual(
+					live
+						? { name: "SessionLeaseLostError", path: session, sessionId: id, kept: [session] }
+						: { name: undefined, path: undefined, sessionId: undefined, kept: [target] },
+				);
+				own?.();
+				release?.();
+			}, 60_000);
+		}
+
+		it.skipIf(adapter !== "postgres")(
+			"leaves a session's row to a key-share lock while a full write against its size holds it",
+			async () => {
+				// If this regresses, a full write that checks the session's size locks its row FOR UPDATE, and a delete
+				// that put back an id row it took (restoreLive, FOR KEY SHARE on the row) waits for the write while the
+				// write waits for that id row: a deadlock, one of them aborted.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const id = crypto.randomUUID();
+				const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+				const first = await db.open({ lease: STILL });
+				const content = transcript(id, "first");
+				await first.writeText(session, content);
+				await first.drain();
+				let gate: GatedClient | undefined;
+				const writer = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(
+							client,
+							/^SELECT byte_len FROM \S+ WHERE path = \$1 FOR (?:NO KEY )?UPDATE$/,
+							"after",
+						);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the writing store's client was not gated");
+				const probe = new SQL(url ?? "");
+				let keyShare = "not tried";
+				gate.close();
+				const writing = thrown(async () => {
+					writer.writeTextSync(session, transcript(id, "second"), { expectedSize: Buffer.byteLength(content) });
+					await writer.drain();
+				});
+				try {
+					const reached = await Promise.race([gate.paused().then(() => true), writing.then(() => false)]);
+					expect(reached).toBe(true);
+					keyShare = await probe
+						.unsafe(`SELECT 1 FROM ${db.table} WHERE path = $1 FOR KEY SHARE NOWAIT`, [session])
+						.then(
+							() => "granted",
+							(err: unknown) => `refused: ${(err as Error).message}`,
+						);
+				} finally {
+					gate.open();
+					await probe.close();
+				}
+				expect({ keyShare, write: outcomeOf(await writing).name }).toEqual({
+					keyShare: "granted",
+					write: undefined,
+				});
+			},
+			60_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"neither waits for the lock of an id row nor keeps a key-share lock from the row in a title update of a file whose name holds no id",
+			async () => {
+				// If this regresses, a title update of such a file by a store that holds no claim on it locks the file's
+				// row FOR UPDATE and waits for its id row, which a delete that took the row holds until it puts it back
+				// under a key-share lock of the file's row: a deadlock that the title update alone did not make before.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const id = crypto.randomUUID();
+				const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+				const first = await db.open({ lease: STILL });
+				await first.writeText(session, transcript(id, "first"));
+				await first.drain();
+				let gate: GatedClient | undefined;
+				const writer = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(client, /^UPDATE \S+ SET title = /, "after");
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the writing store's client was not gated");
+				// Another transaction holds the file's id row, as a delete that took it does until it commits.
+				const locker = new SQL(url ?? "");
+				const holding = Promise.withResolvers<void>();
+				const unlock = Promise.withResolvers<void>();
+				const rollback = new Error("rolled back");
+				const held = locker
+					.begin(async transaction => {
+						await transaction.unsafe(`DELETE FROM ${db.table}_ids WHERE path = $1`, [session]);
+						holding.resolve();
+						await unlock.promise;
+						throw rollback;
+					})
+					.catch((err: unknown) => {
+						holding.reject(err);
+						if (err !== rollback) throw err;
+					});
+				await holding.promise;
+				const probe = new SQL(url ?? "");
+				let reached = false;
+				let keyShare = "not tried";
+				gate.close();
+				const updating = thrown(() =>
+					writer.updateSessionTitle(session, { title: "renamed", source: "user", updatedAt: "2027-01-01" }),
+				);
+				try {
+					reached = await within(gate.paused(), 10_000);
+					if (reached) {
+						keyShare = await probe
+							.unsafe(`SELECT 1 FROM ${db.table} WHERE path = $1 FOR KEY SHARE NOWAIT`, [session])
+							.then(
+								() => "granted",
+								(err: unknown) => `refused: ${(err as Error).message}`,
+							);
+					}
+				} finally {
+					gate.open();
+					unlock.resolve();
+					await held;
+					await probe.close();
+					await locker.close();
+				}
+				expect({ reached, keyShare, update: outcomeOf(await updating).name }).toEqual({
+					reached: true,
+					keyShare: "granted",
+					update: undefined,
+				});
+			},
+			60_000,
+		);
+
+		it.skipIf(adapter !== "mysql")(
+			"locks no gap of the id table in a title update of a file whose name holds no id and that has no header",
+			async () => {
+				// If this regresses, a title update of such a file locks the missing id row's gap, and two writes of such
+				// files each wait to insert an id row into the gap the other locked: a deadlock.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = path.join(db.dir.path(), "sessions", "-project-", "current.jsonl");
+				const first = await db.open({ lease: STILL });
+				await first.writeText(session, "");
+				await first.drain();
+				let gate: GatedClient | undefined;
+				const writer = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(client, /^UPDATE \S+ SET title = /, "after");
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the writing store's client was not gated");
+				const inserter = new SQL(url ?? "");
+				let reached = false;
+				let inserted = false;
+				gate.close();
+				const updating = thrown(() =>
+					writer.updateSessionTitle(session, { title: "renamed", source: "user", updatedAt: "2027-01-01" }),
+				);
+				let inserting: Promise<unknown> | undefined;
+				try {
+					reached = await within(gate.paused(), 10_000);
+					if (reached) {
+						// Another file's first id row, in the same gap of the (otherwise empty) id table.
+						const other = path.join(db.dir.path(), "sessions", "-project-", "other.jsonl");
+						inserting = inserter.unsafe(`INSERT INTO ${db.table}_ids (path, session_id) VALUES (?, ?)`, [
+							other,
+							crypto.randomUUID(),
+						]);
+						inserted = await within(inserting, 5_000);
+					}
+				} finally {
+					gate.open();
+					await inserting?.catch(() => undefined);
+					await inserter.close();
+				}
+				expect({ reached, inserted, update: outcomeOf(await updating).name }).toEqual({
+					reached: true,
+					inserted: true,
+					update: undefined,
+				});
+			},
+			60_000,
+		);
+	});
+}
