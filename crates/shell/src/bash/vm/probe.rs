@@ -876,7 +876,7 @@ fn refused_line(
 		|n: usize| continued && back().skip(n).take_while(|&c| c == b'\\').count() % 2 == 1;
 	// What ends the line: the end the drain would stop at, else (a read that
 	// leaves the rest) the read's own delimiter.
-	let stop = line_end.or_else(|| delim.map(LineEnd::byte));
+	let stop = if delim.is_none() { None } else { line_end.or_else(|| delim.map(LineEnd::byte)) };
 	let ended = stop.is_some_and(|end| {
 		let end = end.bytes();
 		ends_with(end) && !escaped_before(end.len())
