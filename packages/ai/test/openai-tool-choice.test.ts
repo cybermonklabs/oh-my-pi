@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
-import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	type OpenAICodexResponsesOptions,
+	streamOpenAICodexResponses,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Context, Message, Model, ModelSpec, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
@@ -101,7 +104,7 @@ describe("forced tool_choice targeting a tool absent from the request", () => {
 		[
 			"Codex Responses",
 			context =>
-				capturePayload(
+				capturePayload<Model<"openai-codex-responses">, OpenAICodexResponsesOptions>(
 					streamOpenAICodexResponses,
 					model("openai-codex-responses", "openai-codex", "https://chatgpt.com/backend-api"),
 					context,
