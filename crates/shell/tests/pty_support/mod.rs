@@ -1242,6 +1242,19 @@ pub fn wait_blocked(pid: i32) {
 	wait_looks(pid, still::Looks::instant(), true);
 }
 
+/// [`wait_blocked`] for `pid` alone, not the processes below it: two looks
+/// that find each of its threads blocked with the same count of context
+/// switches. One gone is none.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn wait_blocked_alone(pid: i32) {
+	wait_looks(pid, still::Looks::instant(), false);
+}
+
+/// `wait_blocked_alone` where no process state can be read: it returns at
+/// once.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const fn wait_blocked_alone(_pid: i32) {}
+
 /// Wait until two looks at `pid` and below prove every thread blocked all
 /// through the span between them, each obash's engine too, and return that
 /// span, from the end of the first look to the start of the second, in

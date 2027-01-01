@@ -343,6 +343,14 @@ fn write_all_waiting(file: &mut fs::File, mark: &Mark) -> io::Result<()> {
 			WRITERS_RESUME.wait(&mut held);
 		}
 	}
+	#[cfg(all(test, unix))]
+	{
+		let lag = WRITER_LAG_US.load(std::sync::atomic::Ordering::SeqCst);
+		if lag > 0 {
+			std::thread::sleep(std::time::Duration::from_micros(lag));
+			WRITER_LAG_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		}
+	}
 	let mut bytes = mark.bytes();
 	while !bytes.is_empty() {
 		match file.write(bytes) {
@@ -374,6 +382,52 @@ pub(crate) static WOULD_BLOCK_SEEN: std::sync::atomic::AtomicUsize =
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) static CHUNKS_FAILED: std::sync::atomic::AtomicUsize =
 	std::sync::atomic::AtomicUsize::new(0);
+
+/// Test only: how long each writer thread waits before it writes a chunk, in
+/// microseconds; 0 for none ([`lag_writers`]).
+#[cfg(all(test, unix))]
+static WRITER_LAG_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test only: how many chunks writer threads wrote late
+/// ([`LateWriters::writes`]).
+#[cfg(all(test, unix))]
+static WRITER_LAG_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test only: every writer thread waits `by` before it writes each chunk, as
+/// one on a loaded host may, until the guard drops. A chunk is then handed
+/// off, its writer told it was taken, and not yet in the kernel for that
+/// long. Darwin's pipes have the window always; on Linux only a
+/// [`in_blocking_writer_process`] child takes this route.
+#[cfg(all(test, unix))]
+#[must_use]
+pub(crate) struct LateWriters {
+	/// [`WRITER_LAG_HITS`] when the guard was made.
+	from: u64,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn lag_writers(by: std::time::Duration) -> LateWriters {
+	let micros = u64::try_from(by.as_micros()).unwrap_or(u64::MAX);
+	let from = WRITER_LAG_HITS.load(std::sync::atomic::Ordering::SeqCst);
+	WRITER_LAG_US.store(micros, std::sync::atomic::Ordering::SeqCst);
+	LateWriters { from }
+}
+
+#[cfg(all(test, unix))]
+impl LateWriters {
+	/// How many chunks writer threads have written late since the guard was
+	/// made: none means no write took the writer-thread route.
+	pub(crate) fn writes(&self) -> u64 {
+		WRITER_LAG_HITS.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(self.from)
+	}
+}
+
+#[cfg(all(test, unix))]
+impl Drop for LateWriters {
+	fn drop(&mut self) {
+		WRITER_LAG_US.store(0, std::sync::atomic::Ordering::SeqCst);
+	}
+}
 
 /// Waits, on the writer thread, until a non-blocking descriptor may take a
 /// write.

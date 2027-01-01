@@ -1520,10 +1520,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return jobsSettled && drained;
 	}
 
-	/** Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of `proc://`. */
+	/**
+	 * Whether a consumed result's row can take the short grace: no tail, or a tail spilled out of
+	 * `proc://` whose stream had closed. A result that says more output may still come points at
+	 * the live stream, which lives only as long as the row.
+	 */
 	#consumedResultMayShorten(job: AsyncJob): boolean {
 		if (job.origin !== "shellChild" || !job.resultTail) return true;
-		return job.resultTail.spilled === true;
+		return job.resultTail.spilled === true && job.resultTail.live === undefined;
 	}
 
 	#consumeJobResult(jobId: string): boolean {
