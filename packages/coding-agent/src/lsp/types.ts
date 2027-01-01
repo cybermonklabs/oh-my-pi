@@ -276,8 +276,8 @@ export interface Hover {
  */
 export interface LinterClient {
 	/**
-	 * Format file content. Returns formatted content. An abort of `signal` ends the run and rejects without writing
-	 * the file: the caller that aborted owns the file's content from then on, and puts it back once this settles.
+	 * Format `content` as the file at `filePath`. Returns the formatted content and writes nothing: the caller commits
+	 * it. An abort of `signal` ends the run and rejects.
 	 */
 	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
