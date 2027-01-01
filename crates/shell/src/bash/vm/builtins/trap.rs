@@ -178,6 +178,14 @@ fn exit_posix(
 	Ok(mode_posix || state::zsh_option(root, store, vp, crate::bash::zshopt::ZshOpt::Posixtraps)?)
 }
 
+/// Whether `key` is `EXIT` in a zsh fork that has no `EXIT` trap of its own
+/// ([`crate::bash::vm::proc::OwnTraps::exit_cleared`]): a `TRAPEXIT`
+/// function there is not the trap, and an `EXIT` trap string is one only
+/// when the fork set it itself.
+pub fn exit_func_cleared(vp: &Vproc, key: TrapKey) -> bool {
+	key == TrapKey::Exit && vp.own_traps.exit_cleared()
+}
+
 /// The trap record for `key` now and its `TRAPNAL` function: what a scope
 /// saves (`None`: neither).
 fn current(
@@ -186,16 +194,26 @@ fn current(
 	vp: &Vproc,
 	key: TrapKey,
 ) -> Result<Option<Record>, StoreError> {
-	if let Some(rec @ Record::Trap { .. }) = state::record(store, vp, Key::Trap(key))? {
+	let rec = state::record(store, vp, Key::Trap(key))?;
+	if exit_func_cleared(vp, key) {
+		return Ok(match rec {
+			Some(rec @ Record::Trap { .. }) if vp.own_traps.has(key) => Some(rec.clone()),
+			_ => None,
+		});
+	}
+	if let Some(rec @ Record::Trap { .. }) = rec {
 		return Ok(Some(rec.clone()));
 	}
 	find_func_trap(store, vp, key, root.platform(), |_, rec| rec.clone())
 }
 
-/// Remove the trap for `key`: its record and its `TRAPNAL` function.
+/// Remove the trap for `key`: its record and its `TRAPNAL` function (not
+/// a function that is not the trap: [`exit_func_cleared`]).
 fn clear(root: &mut state::Root, store: &mut dyn StateStore, vp: &mut Vproc, key: TrapKey) {
 	state::store_record(root, store, vp, KeyBuf::Trap(key), None);
-	remove_trap_funcs(root, store, vp, key, None);
+	if !exit_func_cleared(vp, key) {
+		remove_trap_funcs(root, store, vp, key, None);
+	}
 }
 
 /// Put `saved` (a trap record or a `TRAPNAL` function) back as the trap for
@@ -300,15 +318,35 @@ pub fn end_scope(
 	Ok(())
 }
 
+/// What a new zsh subshell's `EXIT` trap is ([`zsh_enter_subshell`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubExit {
+	/// None: `execcmd_fork`'s child (a `( … )`, a `&` job, a pipeline
+	/// stage, a coproc, the not-found handler's fork) clears
+	/// `sigtrapped[SIGEXIT]` (exec.c:2812), and a fork of such a child
+	/// has none either ([`exit_func_cleared`]).
+	Cleared,
+	/// The shell's: a `TRAPEXIT` function stays the trap (`getoutput` and
+	/// `getproc` for `$( )`, `<( )`, `>( )`, `=( )`; a `( … )` zsh runs in
+	/// place), and runs as the fork ends when `runs` (not in a fork made in
+	/// the `EXIT` trap, which zsh marks ignored while it runs).
+	Kept {
+		/// Whether the function runs as the fork ends.
+		runs: bool,
+	},
+}
+
 /// zsh `entersubsh` for `child`, a new zsh subshell. Without
 /// `ESUB_KEEPTRAP` (`keep` false: `( … )`, `&`, `$( )`, `<( )`, a
-/// coproc) it unsets every signal trap but the `TRAPNAL` functions,
-/// ignored ones included unless `posixtraps` is set. With it (`keep`: a
-/// pipeline stage) every trap stays, and a caught signal's trap runs in
-/// the child, where bash's subshells reset it. Every signal's trap goes, as
-/// in zsh after 5.9 (zsh-users/zsh@4616ea398a): zsh 5.9 keeps the trap of
-/// its `SIGCOUNT`, signal 31 (`exec.c:1037` loops `sig < SIGCOUNT`), a
-/// difference `process_signals` pins.
+/// coproc) it unsets the `EXIT` trap and every signal trap but the
+/// `TRAPNAL` functions, ignored ones included unless `posixtraps` is set
+/// (`sig < SIGCOUNT` starts at `SIGEXIT`; `ZERR` and `DEBUG` stay). With it
+/// (`keep`: a pipeline stage) every trap stays, and a caught signal's trap
+/// runs in the child, where bash's subshells reset it. Every signal's trap
+/// goes, as in zsh after 5.9 (zsh-users/zsh@4616ea398a): zsh 5.9 keeps the
+/// trap of its `SIGCOUNT`, signal 31 (`exec.c:1037` loops `sig <
+/// SIGCOUNT`), a difference `process_signals` pins. `exit` is what its
+/// `EXIT` trap is then.
 ///
 /// # Errors
 ///
@@ -318,17 +356,31 @@ pub fn zsh_enter_subshell(
 	store: &mut dyn StateStore,
 	child: &mut Vproc,
 	keep: bool,
+	exit: SubExit,
 ) -> Result<(), StoreError> {
 	let posixtraps = state::zsh_option(root, store, child, crate::bash::zshopt::ZshOpt::Posixtraps)?;
 	for (key, rec) in state::listed_traps(root, store, child)? {
-		let (KeyBuf::Trap(key @ TrapKey::Signal(_)), Record::Trap { action, .. }) = (key, rec) else {
+		let (KeyBuf::Trap(key @ (TrapKey::Signal(_) | TrapKey::Exit)), Record::Trap { action, .. }) =
+			(key, rec)
+		else {
 			continue;
 		};
 		if keep {
-			child.own_traps = child.own_traps.with(key);
+			if key != TrapKey::Exit {
+				child.own_traps = child.own_traps.with(key);
+			}
 		} else if !(posixtraps && action.is_empty()) {
 			state::store_record(root, store, child, KeyBuf::Trap(key), None);
 		}
+	}
+	match exit {
+		SubExit::Cleared => child.own_traps = child.own_traps.with_exit_cleared(true),
+		SubExit::Kept { runs: true }
+			if find_func_trap(store, child, TrapKey::Exit, root.platform(), |_, _| ())?.is_some() =>
+		{
+			child.own_traps = child.own_traps.with(TrapKey::Exit);
+		},
+		SubExit::Kept { .. } => {},
 	}
 	Ok(())
 }
@@ -433,7 +485,12 @@ enum ZshTrap<'a> {
 /// runs the trap as its own; a defined function replaces a `trap` action;
 /// and the root asks the host for the signal's disposition
 /// ([`untrapped::ask_host`]), recording the trap as ignored where the host
-/// keeps the signal ignored. `Err` of the host's failure.
+/// keeps the signal ignored. `Err` of the host's failure. A `TRAPEXIT`
+/// function that is not the trap ([`exit_func_cleared`]) stays: zsh
+/// `removetrap` finds no function trap (`trap`, `unfunction`), and a new
+/// one that replaces it is not the trap either (`execfuncdef`'s
+/// `removetrapnode` unsets the trap `settrap` just set, exec.c:5382); a
+/// new one with none before is the trap.
 fn zsh_settrap(
 	k: &mut Kernel,
 	cx: &mut crate::bash::vm::Cx<'_>,
@@ -449,7 +506,24 @@ fn zsh_settrap(
 			(live.then_some(*name), live.then(|| BStr::new(*name)), *how == FuncChange::Defined)
 		},
 	};
-	remove_trap_funcs(&mut k.root, cx.store, vp, key, keep);
+	if exit_func_cleared(vp, key) {
+		let platform = k.engine.config().platform;
+		match &change {
+			ZshTrap::Trap(_) => {},
+			ZshTrap::Func(_, FuncChange::Defined | FuncChange::Autoloaded)
+				if find_func_trap(cx.store, vp, key, platform, |_, _| ())?.is_none() =>
+			{
+				vp.own_traps = vp.own_traps.with_exit_cleared(false);
+			},
+			ZshTrap::Func(..) => {
+				state::store_record(&mut k.root, cx.store, vp, KeyBuf::Trap(key), None);
+				return Ok(Ok(()));
+			},
+		}
+	}
+	if !exit_func_cleared(vp, key) {
+		remove_trap_funcs(&mut k.root, cx.store, vp, key, keep);
+	}
 	if let TrapKey::Signal(sig) = key {
 		untrapped::release(&mut k.root, cx.store, vp, sig)?;
 	}
@@ -534,13 +608,18 @@ fn zsh_quote(text: &[u8]) -> Vec<u8> {
 }
 
 /// Every trap set (records and `TRAPNAL` functions), with zsh's number for
-/// ordering.
+/// ordering. In a fork without an `EXIT` trap of its own
+/// ([`exit_func_cleared`]) neither a `TRAPEXIT` function nor an `EXIT`
+/// string it did not set is one (zsh lists by `sigtrapped`).
 fn zsh_traps(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(TrapKey, Record)>, super::Need> {
 	let platform = ctx.k.engine.config().platform;
+	let cleared = exit_func_cleared(ctx.vp, TrapKey::Exit);
+	let own_exit = ctx.vp.own_traps.has(TrapKey::Exit);
 	let mut all = Vec::new();
 	for (key, rec) in state::listed_traps(&ctx.k.root, ctx.cx.store, ctx.vp)? {
 		if let (KeyBuf::Trap(key), rec @ Record::Trap { .. }) = (key, rec)
 			&& key != TrapKey::Return
+			&& !(cleared && key == TrapKey::Exit && !own_exit)
 		{
 			all.push((key, rec));
 		}
@@ -548,6 +627,7 @@ fn zsh_traps(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(TrapKey, Record)>, super::Nee
 	for (key, rec) in state::scan(&ctx.k.root, ctx.cx.store, ctx.vp, Table::Func)? {
 		if let (KeyBuf::Func(name), rec @ Record::Func { .. }) = (key, rec)
 			&& let Some(key) = func_key(&name, platform)
+			&& !(cleared && key == TrapKey::Exit)
 		{
 			all.push((key, rec));
 		}

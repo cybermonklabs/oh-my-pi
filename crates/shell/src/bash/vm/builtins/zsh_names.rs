@@ -362,7 +362,8 @@ fn remove(ctx: &mut Ctx<'_, '_>, ht: Ht, name: &[u8]) -> Result<bool, Need> {
 			// signal's names: removing one name removes the trap function
 			// there is (zsh's `removeshfuncnode` calls `removetrap`), which
 			// `func_changing` does for a trap name.
-			let names = super::trap::func_key(name, platform).map_or_else(
+			let key = super::trap::func_key(name, platform);
+			let names = key.map_or_else(
 				|| vec![BString::from(name)],
 				|key| super::trap::func_names(key, platform),
 			);
@@ -372,6 +373,13 @@ fn remove(ctx: &mut Ctx<'_, '_>, ht: Ht, name: &[u8]) -> Result<bool, Need> {
 			}
 			if found {
 				let removed = super::trap::FuncChange::Removed;
+				// `removetrap` in a fork where `TRAPEXIT` is not the trap
+				// removes only an `EXIT` string: the function stays, and
+				// is not found.
+				if key.is_some_and(|key| super::trap::exit_func_cleared(ctx.vp, key)) {
+					super::trap::func_changing(ctx.k, ctx.cx, ctx.vp, name, removed)?;
+					return Ok(false);
+				}
 				if super::trap::func_changing(ctx.k, ctx.cx, ctx.vp, name, removed)?.is_none() {
 					ctx.store_record(KeyBuf::Func(BString::from(name)), None);
 				}
