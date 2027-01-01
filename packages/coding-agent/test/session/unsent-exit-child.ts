@@ -1,0 +1,154 @@
+/**
+ * Child process of unsent-exit-records.test.ts: a process exits with sessions whose last entries its SQL store never
+ * stored, and the next process opens them.
+ *
+ * Usage: bun unsent-exit-child.ts DIR MODE [DSN]
+ * - MODE `exit`: sessions B and C store their first entries; then every statement on a session transcript fails as a
+ *   lost connection does, B appends its last entry and its close is refused, so B's transcript is held; C appends its
+ *   last entry, whose write is refused too.
+ * - MODE `closing`: session B stores its first entry, then appends its last one, whose write the store never ends (it
+ *   waits at the blob it names, as a write to a stalled store does), and closes: the close still runs at the exit.
+ * - MODE `reopen`: with a store that takes every write, opens B and then C with exit records on, as the next start of
+ *   each session does, and writes `DIR/reopened.json` with the entries each open loaded.
+ * - DSN: a PostgreSQL URL; without one, a SQLite file in DIR.
+ * In `exit` and `closing`, every last entry holds a secret of the global secrets.yml; the child writes `DIR/files.json`
+ * with the table, the files, how B's close ended and whether B holds its transcript, then exits through postmortem, as
+ * `/exit` does, with exit records kept in `DIR/unsent-sessions`.
+ */
+import * as path from "node:path";
+import { postmortem } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { SessionManager } from "../../src/session/session-manager";
+import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+
+/** The secret every last entry holds; unsent-exit-records.test.ts looks for it by the same text. */
+const UNSENT_EXIT_SECRET = "unsent-exit-secret-6f1d2c9a";
+
+const [dir, mode, dsn] = process.argv.slice(2);
+const userTurn = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+const records = path.join(dir, "unsent-sessions");
+const sessions = path.join(dir, "sessions");
+const filesJson = path.join(dir, "files.json");
+const sql = new SQL(dsn ?? `sqlite://${path.join(dir, "sessions.db")}`);
+
+/** A store on a new table whose every statement `client` sees first, and exit records on. */
+async function exitingStore(client: SqlSessionStorageClientLike) {
+	const table = `unsent_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	const storage = await SqlSessionStorage.create({ client, table, leaseTable: `${table}_leases`, claims: true });
+	await storage.refresh();
+	SessionManager.keepUnsentAtExit(records);
+	const agentDir = path.join(dir, "mask-agent");
+	await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: "${UNSENT_EXIT_SECRET}"\n`);
+	const open = async (name: string): Promise<SessionManager> => {
+		const manager = SessionManager.create(dir, sessions, storage, { suppressBreadcrumb: true });
+		manager.setStoreMasking({ enabled: () => true, agentDir });
+		manager.appendMessage(userTurn(`${name}: first entry`));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		return manager;
+	};
+	return { table, storage, open };
+}
+
+type SqlSessionStorageClientLike = Parameters<typeof SqlSessionStorage.create>[0]["client"];
+
+/** The error a statement gets while the database cannot be reached. */
+const connectionLost = (): Error =>
+	Object.assign(new Error("Failed to connect"), { name: "PostgresError", code: "ERR_POSTGRES_CONNECTION_REFUSED" });
+
+/**
+ * `target`, whose statements on a session transcript fail as a lost connection's do while `outage.on` is set, also on
+ * a connection it reserves and in a transaction it runs (PostgreSQL runs every transaction on a reserved connection).
+ * The lease rows name no transcript, so their statements go on.
+ */
+function refusing<T extends object>(target: T, outage: { on: boolean }): T {
+	return new Proxy(target, {
+		get(object, key) {
+			const value: unknown = Reflect.get(object, key, object);
+			if (typeof value !== "function") return value;
+			if (key === "unsafe")
+				return (query: string, values?: unknown[]) =>
+					outage.on && values?.some(item => typeof item === "string" && item.endsWith(".jsonl"))
+						? Promise.reject(connectionLost())
+						: value.call(object, query, values);
+			if (key === "reserve") return async () => refusing(await value.call(object), outage);
+			if (key === "transaction")
+				return (callback: (transaction: object) => Promise<void>) =>
+					value.call(object, (transaction: object) => callback(refusing(transaction, outage)));
+			return value.bind(object);
+		},
+	});
+}
+
+const settled = (promise: Promise<unknown>): Promise<string> =>
+	promise.then(
+		() => "settled",
+		(error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+	);
+
+if (mode === "exit") {
+	// Only statements on a transcript fail: the lease rows stay writable, so the exit lets the claims go and the next
+	// process opens the sessions without waiting for them.
+	const outage = { on: false };
+	const { table, open } = await exitingStore(refusing(sql, outage));
+	const b = await open("B");
+	const c = await open("C");
+	outage.on = true;
+	b.appendMessage(userTurn(`B: LAST ENTRY ${UNSENT_EXIT_SECRET}`));
+	const closed = await settled(b.close());
+	c.appendMessage(userTurn(`C: LAST ENTRY ${UNSENT_EXIT_SECRET}`));
+	await c.flush().catch(() => undefined);
+	await Bun.write(
+		filesJson,
+		JSON.stringify({ table, b: b.getSessionFile(), c: c.getSessionFile(), closed, held: b.holdsTranscript() }),
+	);
+	await postmortem.exitAfterCleanup(0);
+} else if (mode === "closing") {
+	const { table, storage, open } = await exitingStore(sql);
+	const b = await open("B");
+	const data = Buffer.from(`a session image ${crypto.randomUUID()}`);
+	const hash = new Bun.SHA256().update(data).digest("hex");
+	// The blob tier's write path, which the store's type keeps private: a transcript write lands the blobs it names here.
+	const tier = storage.blobTier as unknown as {
+		store(hash: string, data: Buffer, mimeType: string | undefined): void;
+		land(hashes?: Iterable<string>): Promise<void>;
+	};
+	tier.store(hash, data, "image/png");
+	await tier.land([hash]);
+	const land = tier.land.bind(tier);
+	const reached = Promise.withResolvers<void>();
+	tier.land = async hashes => {
+		const named = hashes === undefined ? [] : [...hashes];
+		if (named.includes(hash)) {
+			reached.resolve();
+			await new Promise<never>(() => {});
+		}
+		return land(hashes === undefined ? undefined : named);
+	};
+	b.appendMessage(userTurn(`B: LAST ENTRY ${UNSENT_EXIT_SECRET} with blob:sha256:${hash}`));
+	const closing = settled(b.close());
+	await reached.promise;
+	await Bun.write(filesJson, JSON.stringify({ table, b: b.getSessionFile(), c: "", closed: "running", held: false }));
+	void closing;
+	await postmortem.exitAfterCleanup(0);
+} else if (mode === "reopen") {
+	const files = (await Bun.file(filesJson).json()) as { table: string; b: string; c: string };
+	const storage = await SqlSessionStorage.create({
+		client: sql,
+		table: files.table,
+		leaseTable: `${files.table}_leases`,
+		claims: true,
+	});
+	await storage.refresh();
+	SessionManager.keepUnsentAtExit(records);
+	const loaded: Record<string, string> = {};
+	for (const name of ["b", "c"] as const) {
+		const manager = await SessionManager.open(files[name], sessions, storage);
+		loaded[name] = JSON.stringify(manager.getEntries());
+		await manager.close();
+	}
+	await Bun.write(path.join(dir, "reopened.json"), JSON.stringify(loaded));
+	await postmortem.exitAfterCleanup(0);
+} else {
+	throw new Error(`unknown mode ${mode}`);
+}

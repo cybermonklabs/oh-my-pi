@@ -692,6 +692,37 @@ describe("a live session the store refused says how it stands", () => {
 		sealed.manager.releaseRetainedEntries();
 	});
 
+	it("a closed session whose later write the store refuses again is not counted either", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, and unlike the default and the other rows' periods (see the first row).
+		SessionManager.unsentEntriesReportMs = 61_543;
+		const dir = tempDir();
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		// A permission refusal, which no other session's write ends, so nothing queues the session for the store.
+		const disk = installFullDisk(target => target.startsWith(dir.join("refused")), false);
+		disk.error = () => fsError("EACCES", "EACCES: permission denied, write");
+		const manager = SessionManager.create(dir.path(), dir.join("refused-later"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		manager.appendMessage(assistant("later: first answer"));
+		await drive(manager.ensureOnDisk());
+		await drive(manager.flush());
+		const file = manager.getSessionFile() as string;
+		disk.full = true;
+		manager.appendMessage(assistant("later: refused answer"));
+		await expect(drive(manager.close())).rejects.toThrow();
+		expect(manager.holdsTranscript()).toBe(false);
+		// A write the closed manager makes after its close, refused as well: nothing sends it again either.
+		manager.appendMessage(assistant("later: answer after the close"));
+		await drive(manager.flush().catch(() => undefined));
+
+		await elapse(61_543);
+		expect(logged(warn, UNSENT_SESSION).filter(item => item.sessionFile === file)).toEqual([]);
+		disk.full = false;
+		manager.releaseRetainedEntries();
+	});
+
 	it("a session released with entries the store never took says how many went, and why", async () => {
 		const dir = tempDir();
 		const { manager, file, disk } = await storedSession(dir, "released");

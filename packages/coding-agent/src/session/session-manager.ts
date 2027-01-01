@@ -38,6 +38,12 @@ import { isEntryPatchData } from "@oh-my-pi/pi-utils/entry-patches";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
+import {
+	keepUnsentRecordsAtExit,
+	storeUnsentRecords,
+	type UnsentRecordBasis,
+	type UnsentRecordSource,
+} from "./unsent-exit-records";
 import { sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -2925,6 +2931,13 @@ export class SessionManager {
 	static readonly #unsent = new Set<SessionManager>();
 	/** The one timer of {@link #reportUnsent}, armed while {@link #unsent} holds a session; it never keeps the process alive. */
 	static #unsentReport: { timer: NodeJS.Timeout; periodMs: number } | undefined;
+	/**
+	 * Managers whose close runs now ({@link #runningCloses}): an exit that comes meanwhile keeps their entries the
+	 * store may not have taken ({@link keepUnsentAtExit}).
+	 */
+	static readonly #closing = new Set<SessionManager>();
+	/** Where a process exit keeps the entries of sessions the store has not taken; unset, it keeps none. */
+	static #unsentRecordsDir: string | undefined;
 	/** When this session's unsent episode began (see {@link #enterUnsent}); unset outside one. */
 	#unsentSince: number | undefined;
 	/** The refusals this episode has met. */
@@ -3066,6 +3079,11 @@ export class SessionManager {
 	#storedEntries: { file: string; generation: number; count: number } | undefined;
 	/** How many times {@link close} has begun: a file-lease wait that began before a close ends without the claim. */
 	#closes = 0;
+	/**
+	 * Whether a close of this manager ended and it has taken no session since ({@link #setSessionFile}): with no hold
+	 * and no place in the store's queue, nothing sends its entries again (see {@link #closedForGood}).
+	 */
+	#closeEnded = false;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
 	#parentMoveFollow: Promise<void> | undefined;
 	/** The transcript {@link #parentMoveFollow} was started for (see {@link #parentMoveFollowOfThisFile}). */
@@ -3320,6 +3338,9 @@ export class SessionManager {
 	 */
 	#enterUnsent(): void {
 		if (this.#entriesReleased) return;
+		// A write a closed manager makes later (a copy's patch, an append after the close) that the store refuses for
+		// good leaves nothing that sends it again: no line counts it, and no exit keeps it.
+		if (this.#closedForGood()) return;
 		if (this.#unsentSince === undefined) {
 			this.#unsentSince = Date.now();
 			this.#unsentRefusals = 0;
@@ -3328,6 +3349,91 @@ export class SessionManager {
 		}
 		SessionManager.#unsent.add(this);
 		SessionManager.#armUnsentReport();
+	}
+
+	/**
+	 * Whether this manager's close ended and left nothing that sends its entries again: no close runs, no hold, no
+	 * place in the store's queue. A close that still runs, a hold and a queued session still count.
+	 */
+	#closedForGood(): boolean {
+		return this.#closeEnded && this.#runningCloses === 0 && !this.#heldBasis && !this.#waitsForStore();
+	}
+
+	/**
+	 * Have this process's exit keep, in `dir`, the entries of each session the store has not taken then: held, refused
+	 * and not sent since, or in a close that still runs ({@link keepUnsentRecordsAtExit}); and have each open of a
+	 * session here store the entries an earlier exit kept for it first ({@link storeUnsentRecords}). `undefined` stops
+	 * both. Only the command line sets it, so that tests and embedders never write to the user's agent folder.
+	 */
+	static keepUnsentAtExit(dir: string | undefined): void {
+		SessionManager.#unsentRecordsDir = dir;
+		if (dir !== undefined)
+			keepUnsentRecordsAtExit(
+				() => SessionManager.#unsentRecordsDir,
+				() => SessionManager.#unsentRecordSources(),
+			);
+	}
+
+	/**
+	 * Store the entries an earlier exit kept for the session a switch to `sessionFile` loads, before it loads; not for
+	 * the session `current` already is, whose records its own open stored, nor for one an archive may restore: the
+	 * restore proves its lineage by the restored bytes, so those records wait for a later open.
+	 */
+	static async #storeKeptEntries(sessionFile: string, storage: SessionStorage, current: string | undefined) {
+		const dir = SessionManager.#unsentRecordsDir;
+		if (dir === undefined) return;
+		const key = await SessionManager.#sessionKey(sessionFile, storage);
+		if (current !== undefined && path.resolve(current) === path.resolve(key)) return;
+		if (storage instanceof FileSessionStorage) {
+			const archive = isArchivedSessionPath(key) ? key : archivedSessionPathForLive(key);
+			if (archive !== undefined && fs.existsSync(archive)) return;
+		}
+		await storeUnsentRecords(dir, key, storage);
+	}
+
+	/** Every session whose entries the store has not taken, as a process exit keeps them (see {@link keepUnsentAtExit}). */
+	static #unsentRecordSources(): UnsentRecordSource[] {
+		const sources: UnsentRecordSource[] = [];
+		for (const manager of new Set([...SessionManager.#unsent, ...SessionManager.#closing])) {
+			const source = manager.#unsentRecordSource();
+			if (source) sources.push(source);
+		}
+		return sources;
+	}
+
+	/**
+	 * This session as an exit keeps it, or `undefined` when the store has all of it, nothing sends it again, or it is
+	 * not this process's to write: its entries released, another process took it over, or it keeps no file.
+	 */
+	#unsentRecordSource(): UnsentRecordSource | undefined {
+		const sessionFile = this.#sessionFile;
+		if (!this.#persist || !sessionFile || this.#entriesReleased || this.#exclusiveStop) return undefined;
+		const held = this.#heldBasis;
+		if (!held) {
+			if (this.#closedForGood()) return undefined;
+			if (!this.holdsUnsavedChange() && this.#unconfirmedEntryCount() === 0) return undefined;
+		}
+		const known: UnsentRecordBasis =
+			this.#expectedDiskSize === null ? { kind: "absent" } : { kind: "size", size: this.#expectedDiskSize };
+		const basis: UnsentRecordBasis =
+			held?.kind === "present"
+				? { kind: "held", size: held.size, storedSha256: held.fingerprint.split(":")[0]! }
+				: held?.kind === "absent"
+					? { kind: "absent" }
+					: known;
+		const reason = held ? "held" : this.#runningCloses > 0 ? "closing" : "refused";
+		return { sessionFile, sessionId: this.#sessionId, reason, basis, lines: () => this.#unsentRecordLines() };
+	}
+
+	/**
+	 * The lines of this session's next whole write, masked as the store gets them: {@link #serializeBody}'s pass,
+	 * without the archive proof it records for a rewrite about to publish, since an exit publishes nothing.
+	 */
+	*#unsentRecordLines(): Generator<string> {
+		const mask = this.storeMask();
+		yield this.#titleSlotLine(mask);
+		yield this.#lineFor(this.#header, mask);
+		for (const entry of this.#entries) yield this.#lineFor(entry, mask, true);
 	}
 
 	/**
@@ -7687,6 +7793,8 @@ export class SessionManager {
 		switched: { from: string | undefined; left?: { id: string; file: string }; onLeave?: () => void },
 	): Promise<void> {
 		const storage = this.#storage;
+		// The entries an earlier exit kept for the session this switch loads reach the store before it loads.
+		if (this.#persist) await SessionManager.#storeKeptEntries(sessionFile, storage, this.#sessionFile);
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
 			return this.#setSessionFile(sessionFile, { switched });
 		}
@@ -7944,6 +8052,8 @@ export class SessionManager {
 	): Promise<void> {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
 		await this.#drainBeforeSwitch(sessionFile);
+		// A manager that takes a session after its close counts its refusals again (see #closedForGood).
+		this.#closeEnded = false;
 		const heldEntries = this.#entries;
 		const heldCount = heldEntries.length;
 		const heldRevision = this.#bodyRevision;
@@ -10439,6 +10549,7 @@ export class SessionManager {
 		// A send chosen before the close (and the recovery it hands off) lands first, and none starts while the
 		// close runs: so nothing writes this session once its close has landed.
 		this.#runningCloses++;
+		SessionManager.#closing.add(this);
 		try {
 			let failed = false;
 			try {
@@ -10532,6 +10643,10 @@ export class SessionManager {
 			// Also when the teardown throws (a storage's claim release, or its call to drain): the queue's selectors
 			// skip a manager whose close counts as running, so a transcript it holds would never be sent.
 			this.#runningCloses--;
+			if (this.#runningCloses === 0) {
+				SessionManager.#closing.delete(this);
+				this.#closeEnded = true;
+			}
 			// A write that landed while this close ran skipped it. A transcript the close left held takes that wake
 			// now: it may be the only one, and nothing else sends a hold.
 			if (this.#runningCloses === 0 && this.#wokeWhileClosing) {
@@ -10540,8 +10655,9 @@ export class SessionManager {
 			}
 			// A close that ended with no hold and no place in the store's queue leaves nothing that sends its entries
 			// again: the set the unsent report reads lets the manager go, so one its owner drops without a release is
-			// neither kept nor counted. The episode stays for a release's line, and a later refusal adds it again.
-			if (this.#runningCloses === 0 && !this.#heldBasis && !this.#waitsForStore()) this.#forgetUnsent();
+			// neither kept nor counted. The episode stays for a release's line. A later refusal of a write it makes adds it
+			// again only while that refusal queues it for the store, or a new close runs (see #closedForGood).
+			if (this.#closedForGood()) this.#forgetUnsent();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
 		this.#releaseHeldPaths();
@@ -14088,6 +14204,10 @@ export class SessionManager {
 		// Restore through bounded streams before loading. In particular, a moved
 		// readable session must not first require allocating/reading its old gzip.
 		const recovery = await SessionManager.#resolveSessionRecovery(key, storage);
+		// The entries an earlier exit kept for this session reach the store before the probe reads it. An archive this
+		// open restores proves its lineage by the restored bytes, so its records wait for a later open.
+		if (SessionManager.#unsentRecordsDir !== undefined && recovery.kind !== "restored")
+			await storeUnsentRecords(SessionManager.#unsentRecordsDir, key, storage);
 		const loadPath = recovery.kind === "restored" ? recovery.restored.sessionPath : key;
 		// A recovered transcript's probe serves only its header, which chooses the workspace: #setSessionFile reads
 		// the file again, fresh, with the content snapshot that proves its archive lineage. Redis reads the header,

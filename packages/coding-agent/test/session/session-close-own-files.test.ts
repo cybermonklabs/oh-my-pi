@@ -113,7 +113,8 @@ interface ExitRun {
 	/** When the child ended, on this process's `performance.now()` clock. */
 	endedAt: number;
 	stored: { a: string; b: string; many: string[] };
-	files: { a: string; b: string };
+	/** `c`: the file of the second store's session in `two`. */
+	files: { a: string; b: string; c?: string };
 	/** The log file's text. */
 	log: string;
 	/** Lease rows left behind (PostgreSQL). */
@@ -187,6 +188,8 @@ async function runExit(
 			a: string;
 			b: string;
 			many: string[];
+			table2?: string;
+			c?: string;
 			log?: string;
 		};
 		const sql = new SQL(dsn ?? `sqlite://${path.join(dir, "sessions.db")}`);
@@ -215,12 +218,13 @@ async function runExit(
 				tookMs: Number(/exit took (\d+) ms/.exec(stderr)?.[1]),
 				endedAt,
 				stored: { a: await stored(files.a), b: await stored(files.b), many },
-				files: { a: files.a, b: files.b },
+				files: { a: files.a, b: files.b, c: files.c },
 				log: files.log ? await Bun.file(files.log).text() : "",
 				leaseRows: leaseCount === undefined ? undefined : Number(leaseCount[0]?.n),
 			};
 		} finally {
 			if (dsn) await dropSessionStoreTables(sql, files.table, `${files.table}_leases`);
+			if (dsn && files.table2) await dropSessionStoreTables(sql, files.table2, `${files.table2}_leases`);
 			await sql.close();
 		}
 	} finally {
@@ -424,6 +428,46 @@ describe("process exit while another session's write is queued", () => {
 				expect(run.endedAt - sentAt).toBeLessThan(1_500);
 				expect(run.stderr).toContain(`the exit did not wait for a write to ${run.files.b} (Ctrl+C)`);
 				expect(run.stored.b).not.toContain("B: LAST ENTRY");
+			},
+			30_000,
+		);
+
+		it.skipIf(skip)(
+			`ends at a second Ctrl+C while another exit step waits for the same write, on ${adapter}`,
+			async () => {
+				// If this regresses, a `-p` run whose session close waits for the write the Ctrl+C gave up on holds the
+				// exit until postmortem's 10 s deadline (8 s after the Ctrl+C, measured on the exit wait's first commit).
+				let noticed = false;
+				let sentAt = 0;
+				const run = await runExit("never", "awaited", dsn, {
+					signals: async child => {
+						expect(await child.seen("awaiting signal", 20_000)).toBe(true);
+						child.send("SIGINT");
+						noticed = await child.seen(EXIT_NOTICE, 4_000);
+						sentAt = child.send("SIGINT");
+					},
+				});
+				expect(noticed).toBe(true);
+				expect(run.code).toBe(130);
+				expect(run.endedAt - sentAt).toBeLessThan(1_500);
+				expect(run.stderr).toContain(`the exit did not wait for a write to ${run.files.b} (Ctrl+C)`);
+				expect(run.stored.b).not.toContain("B: LAST ENTRY");
+			},
+			30_000,
+		);
+
+		it.skipIf(skip)(
+			`counts the files every store's exit waits for in its notice, on ${adapter}`,
+			async () => {
+				// If this regresses, the notice counts only the files of the first store whose wait says it, and a
+				// process with two stores says it waits for one file while it waits for two.
+				const run = await runExit("never", "two", dsn);
+				expect(run.code).toBe(0);
+				expect(run.stderr).toContain(
+					`saving the last entries of 2 session files to the session store; ${EXIT_NOTICE}`,
+				);
+				expect(run.stderr).toContain(`the session store did not store a write to ${run.files.b}:`);
+				expect(run.stderr).toContain(`the session store did not store a write to ${run.files.c}:`);
 			},
 			30_000,
 		);
