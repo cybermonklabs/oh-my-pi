@@ -788,6 +788,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					Array.isArray(rows) ? rows.map(row => (row as { session_id?: unknown }).session_id) : [];
 				const renewsBoth = (round: Round) => round.renewed.has(ID) && round.renewed.has(OTHER_ID);
 				const rounds: Round[] = [];
+				/** PLANT: the early write, whose connection or transaction comes late. */
+				let plantEarly: Probe | undefined;
 				/** When each beat began, its attempts that failed included. */
 				const beatStarts: number[] = [];
 				let onBeat: ((at: number) => void) | undefined;
@@ -899,6 +901,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							if (round) round.skipped = ids(answers.at(-2)).filter(id => !renewed.has(id)).length;
 							if (answers.at(-1)?.command === "ROLLBACK") carried.failed = true;
 						}
+						// PLANT: the first held beat's readback answers 3300 ms late.
+						if (open !== undefined && open === firstHeld) await Bun.sleep(3300);
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
 							if (firstHeld === undefined) {
@@ -931,14 +935,24 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						return {
 							options: client.options,
 							unsafe: watch(client).unsafe,
-							transaction: callback => {
+							transaction: async callback => {
 								enter();
+								// PLANT: the early write's transaction starts 8407 ms after it asks.
+								if (plantEarly && probes.getStore() === plantEarly) {
+									plantEarly = undefined;
+									await Bun.sleep(8407);
+								}
 								return client.transaction(transaction => callback(watch(transaction, performance.now())));
 							},
 							end: () => client.end?.() ?? Promise.resolve(),
 							...(reserve && {
 								async reserve() {
 									enter();
+									// PLANT: the early write's connection comes 8407 ms after it asks.
+									if (plantEarly && probes.getStore() === plantEarly) {
+										plantEarly = undefined;
+										await Bun.sleep(8407);
+									}
 									const reservedAt = performance.now();
 									if (++reserved >= slotsOf && performance.now() >= seekingFrom) poolFilled = true;
 									const connection = await reserve().catch((err: unknown) => {
@@ -1021,6 +1035,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					// A poll before the reference's validity ends, a write goes out at once.
 					await sleepUntil(ref.startedAt + validityMs - pollMs);
 					const early = probe();
+					plantEarly = early;
 					const earlyDone = start(early, () => storage.writeText(first, transcript(ID, "early")));
 					// A poll after it, well before the expiry from the same send, a write waits its bound.
 					await sleepUntil(ref.startedAt + validityMs + pollMs);
