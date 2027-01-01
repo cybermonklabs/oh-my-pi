@@ -7635,7 +7635,7 @@ export class SessionManager {
 		// adopted) is proof of a row whose entries the restored ones may lack: a write against it could erase them, so
 		// the captured pin replaces it, or none. The move rollback keeps the current proof through its own fresh capture
 		// ({@link rollbackMove}).
-		if (snapshot.sessionFile !== undefined) {
+		if (snapshot.sessionFile !== undefined && this.#storage.holdsPin?.(snapshot.sessionFile, this) !== true) {
 			this.#storage.unpinRevision?.(snapshot.sessionFile, this);
 			if (snapshot.journalRevision !== undefined)
 				this.#storage.pinRevision?.(snapshot.sessionFile, snapshot.journalRevision, this);
