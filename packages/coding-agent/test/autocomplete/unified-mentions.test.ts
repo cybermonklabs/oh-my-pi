@@ -409,6 +409,7 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
 		// The part asks only when a `gh` is installed; the test must not depend on the PATH it runs with.
 		vi.spyOn(github, "available").mockReturnValue(true);
+		vi.spyOn(github, "json").mockResolvedValue([] as never);
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
 		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
