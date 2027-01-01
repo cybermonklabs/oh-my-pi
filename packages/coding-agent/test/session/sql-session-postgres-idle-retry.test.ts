@@ -158,88 +158,78 @@ function idleEnd(): Error {
 	});
 }
 
-describe.skipIf(!URL_ENV)("an append whose first attempt the server ended for idleness", () => {
+/**
+ * A storage whose append attempts the server ends for idleness once, at the statement `at` matches; `meanwhile` runs
+ * before the next transaction opening after that end, with the ended attempt's connection closed and its row locks gone.
+ */
+async function endedOnce(db: Awaited<ReturnType<typeof openLeaseDb>>, at: RegExp, meanwhile: () => Promise<void>) {
+	const plan = { armed: false, ended: false, meanwhile: false };
+	const storage = await db.open({
+		lease: { expiryMs: 120_000, heartbeatMs: 40_000 },
+		wrap: client => ({
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, connection => ({
+				async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+					if (plan.armed && !plan.ended && at.test(query.trim())) {
+						plan.ended = true;
+						throw idleEnd();
+					}
+					if (plan.armed && plan.ended && !plan.meanwhile && WRITE_OPENING.test(query)) {
+						plan.meanwhile = true;
+						await meanwhile();
+					}
+					return connection.unsafe(query, values);
+				},
+			})),
+		}),
+	});
+	return { plan, storage };
+}
+
+/** The append's own statement on PostgreSQL: it runs after the fence and before the COMMIT hand-off. */
+const APPEND_STATEMENT = /^WITH size AS MATERIALIZED /;
+const COMMIT_STATEMENT = /^COMMIT$/;
+const line = (id: string): string => `${JSON.stringify({ type: "custom", id })}\n`;
+
+describe.skipIf(!URL_ENV)("an append whose attempt the server ended for idleness before its COMMIT", () => {
+	// An error answer to a statement before the COMMIT hand-off proves the attempt wrote nothing (`not sent`), so the
+	// store runs the same request again, its fence included.
 	it("runs its fence again too: a lease another holder took meanwhile refuses the write", async () => {
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
-		const plan = { armed: false, ended: false, tookOver: false };
-		const storage = await db.open({
-			lease: { expiryMs: 120_000, heartbeatMs: 40_000 },
-			wrap: client => ({
-				options: client.options,
-				unsafe: (query, values) => client.unsafe(query, values),
-				transaction: callback => client.transaction(callback),
-				end: () => client.end?.() ?? Promise.resolve(),
-				...reserveWrapped(client, connection => ({
-					async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
-						if (plan.armed && !plan.ended && /^COMMIT$/.test(query.trim())) {
-							// The first attempt ran its fence and its statements; the server ends it before its COMMIT.
-							plan.ended = true;
-							throw idleEnd();
-						}
-						if (plan.armed && plan.ended && !plan.tookOver && WRITE_OPENING.test(query)) {
-							// Before the run-again's opening, with the ended attempt's connection closed and its row
-							// locks gone: another process takes the lease over.
-							plan.tookOver = true;
-							await db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, [
-								"another-holder",
-								ID,
-							]);
-						}
-						return connection.unsafe(query, values);
-					},
-				})),
-			}),
+		const { plan, storage } = await endedOnce(db, APPEND_STATEMENT, async () => {
+			await db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["another-holder", ID]);
 		});
 		const file = path.join(db.dir.path(), "sessions", `2026-12-25T00-00-00-000Z_${ID}.jsonl`);
 		const release = await storage.acquireSessionClaim?.(ID, file);
 		expect(release).toBeFunction();
 		await storage.writeText(file, transcript(ID, "fenced"));
 		const writer = storage.openWriter(file);
-		await writer.append(`${JSON.stringify({ type: "custom", id: "w0" })}\n`);
+		await writer.append(line("w0"));
 		plan.armed = true;
 		let error: unknown;
 		try {
-			error = await rejection(writer.append(`${JSON.stringify({ type: "custom", id: "w1" })}\n`));
+			error = await rejection(writer.append(line("w1")));
 		} finally {
 			plan.armed = false;
 		}
-		expect({ ended: plan.ended, tookOver: plan.tookOver }).toEqual({ ended: true, tookOver: true });
+		expect({ ended: plan.ended, tookOver: plan.meanwhile }).toEqual({ ended: true, tookOver: true });
 		expect(error).toBeInstanceOf(SessionLeaseLostError);
 		expect(storage.sessionClaimLost?.(ID)).toBe(true);
-		// Neither attempt of the refused append landed: the first never committed, the second was fenced off.
-		expect((await db.row(file))?.content).toBe(
-			`${transcript(ID, "fenced")}${JSON.stringify({ type: "custom", id: "w0" })}\n`,
-		);
+		// Neither attempt of the refused append landed: the first never reached its COMMIT, the second was fenced off.
+		expect((await db.row(file))?.content).toBe(`${transcript(ID, "fenced")}${line("w0")}`);
 		await writer.close().catch(() => undefined);
 		release?.();
 	}, 60_000);
 
 	it("reports a retry's fence timeout as a store outage without losing the claim or appending bytes", async () => {
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
-		const plan = { armed: false, ended: false, blocked: false };
 		const lock: { unlock?: () => Promise<void> } = {};
-		const storage = await db.open({
-			lease: { expiryMs: 120_000, heartbeatMs: 40_000 },
-			wrap: client => ({
-				options: client.options,
-				unsafe: (query, values) => client.unsafe(query, values),
-				transaction: callback => client.transaction(callback),
-				end: () => client.end?.() ?? Promise.resolve(),
-				...reserveWrapped(client, connection => ({
-					async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
-						if (plan.armed && !plan.ended && /^COMMIT$/.test(query.trim())) {
-							plan.ended = true;
-							throw idleEnd();
-						}
-						if (plan.armed && plan.ended && !plan.blocked && WRITE_OPENING.test(query)) {
-							// The prior connection is closed, so its share lock no longer prevents this competing lock.
-							lock.unlock = await db.lockLeaseRow(ID);
-							plan.blocked = true;
-						}
-						return connection.unsafe(query, values);
-					},
-				})),
-			}),
+		const { plan, storage } = await endedOnce(db, APPEND_STATEMENT, async () => {
+			// The prior connection is closed, so its share lock no longer prevents this competing lock.
+			lock.unlock = await db.lockLeaseRow(ID);
 		});
 		const file = path.join(db.dir.path(), "sessions", `2026-12-25T00-00-00-000Z_${ID}.jsonl`);
 		const release = await storage.acquireSessionClaim?.(ID, file);
@@ -247,22 +237,92 @@ describe.skipIf(!URL_ENV)("an append whose first attempt the server ended for id
 		const before = transcript(ID, "fenced");
 		await storage.writeText(file, before);
 		const writer = storage.openWriter(file);
-		const warm = `${JSON.stringify({ type: "custom", id: "warm" })}\n`;
-		await writer.append(warm);
+		await writer.append(line("warm"));
 		plan.armed = true;
 		let error: unknown;
 		try {
-			error = await rejection(writer.append(`${JSON.stringify({ type: "custom", id: "refused" })}\n`));
+			error = await rejection(writer.append(line("refused")));
 		} finally {
 			plan.armed = false;
 			await lock.unlock?.();
 			await writer.close().catch(() => undefined);
 		}
-		expect(plan).toEqual({ armed: false, ended: true, blocked: true });
+		expect(plan).toEqual({ armed: false, ended: true, meanwhile: true });
 		expect(error).toBeInstanceOf(SessionLeaseFenceTimeoutError);
 		expect(error).toMatchObject({ cause: { errno: "55P03" } });
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
-		expect((await db.row(file))?.content).toBe(before + warm);
+		expect((await db.row(file))?.content).toBe(before + line("warm"));
+		release?.();
+	}, 60_000);
+});
+
+describe.skipIf(!URL_ENV)("an append whose COMMIT the server answered with its end for idleness", () => {
+	// A COMMIT handed over whose answer is not the commit proof is settled at once, never run again:
+	// nothing committed, so the settle answers `void`. Only a new request (a new call) runs the fence again.
+	it("settles void: nothing lands, and a new append runs its fence: a lease another holder took refuses it", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const { plan, storage } = await endedOnce(db, COMMIT_STATEMENT, async () => {
+			await db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["another-holder", ID]);
+		});
+		const file = path.join(db.dir.path(), "sessions", `2026-12-25T00-00-00-000Z_${ID}.jsonl`);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		expect(release).toBeFunction();
+		await storage.writeText(file, transcript(ID, "fenced"));
+		const writer = storage.openWriter(file);
+		await writer.append(line("w0"));
+		plan.armed = true;
+		let error: unknown;
+		try {
+			error = await rejection(writer.append(line("w1")));
+		} finally {
+			plan.armed = false;
+		}
+		expect(plan.ended).toBe(true);
+		// The settle's answer, not a second attempt's fence.
+		expect(error).toMatchObject({ name: "SessionWriteVoidError", cause: { errno: "25P03" } });
+		await expect((error as { handle: { outcome: Promise<unknown> } }).handle.outcome).rejects.toMatchObject({
+			name: "SessionWriteVoidError",
+		});
+		expect((await db.row(file))?.content).toBe(`${transcript(ID, "fenced")}${line("w0")}`);
+		// A new call is a new request: it runs its fence, which refuses it, and the claim is lost.
+		const next = await rejection(writer.append(line("w2")));
+		expect(next).toBeInstanceOf(SessionLeaseLostError);
+		expect(storage.sessionClaimLost?.(ID)).toBe(true);
+		expect((await db.row(file))?.content).toBe(`${transcript(ID, "fenced")}${line("w0")}`);
+		await writer.close().catch(() => undefined);
+		release?.();
+	}, 60_000);
+
+	it("settles void, and a new append's fence timeout is a store outage that keeps the claim and appends nothing", async () => {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const { plan, storage } = await endedOnce(db, COMMIT_STATEMENT, async () => {});
+		const file = path.join(db.dir.path(), "sessions", `2026-12-25T00-00-00-000Z_${ID}.jsonl`);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		expect(release).toBeFunction();
+		const before = transcript(ID, "fenced");
+		await storage.writeText(file, before);
+		const writer = storage.openWriter(file);
+		await writer.append(line("warm"));
+		plan.armed = true;
+		let error: unknown;
+		let next: unknown;
+		let unlock: (() => Promise<void>) | undefined;
+		try {
+			error = await rejection(writer.append(line("refused")));
+			plan.armed = false;
+			expect(error).toMatchObject({ name: "SessionWriteVoidError", cause: { errno: "25P03" } });
+			unlock = await db.lockLeaseRow(ID);
+			next = await rejection(writer.append(line("refused again")));
+		} finally {
+			plan.armed = false;
+			await unlock?.();
+			await writer.close().catch(() => undefined);
+		}
+		expect(plan.ended).toBe(true);
+		expect(next).toBeInstanceOf(SessionLeaseFenceTimeoutError);
+		expect(next).toMatchObject({ cause: { errno: "55P03" } });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		expect((await db.row(file))?.content).toBe(before + line("warm"));
 		release?.();
 	}, 60_000);
 });

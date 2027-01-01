@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
@@ -85,15 +86,35 @@ for (const b of backends)
 			await writer.close();
 			expect(await h.rows()).toEqual([[P, B]]);
 		});
-		it.skipIf(!b.url)("two stores rewriting one path leave the final header's row", async () => {
-			await using h = await open(b.name, b.url!);
-			const peer = await h.another();
-			for (let i = 0; i < 10; i++) {
-				await Promise.all([h.storage.writeText(P, header(A)), peer.writeText(P, header(B))]);
-				const id = JSON.parse((await h.storage.readText(P)).split("\n")[0]).id;
-				expect(await h.rows()).toEqual([[P, id]]);
-			}
-		});
+		it.skipIf(!b.url)(
+			"two stores rewriting one path leave the final header's row; a write refused as not sent leaves nothing",
+			async () => {
+				await using h = await open(b.name, b.url!);
+				const peer = await h.another();
+				for (let i = 0; i < 10; i++) {
+					const ids = [A, B];
+					const outcomes = await Promise.allSettled([
+						h.storage.writeText(P, header(A)),
+						peer.writeText(P, header(B)),
+					]);
+					// Two creates of one path can deadlock on MySQL and MariaDB. The store runs the victim again, and that
+					// attempt compares what the first attempt found under the row lock (no row): it finds the winner's row
+					// and is refused as not sent, since a request's expectation is taken once and every later attempt
+					// compares the same one. So a write either lands or is refused with a conflict.
+					for (const outcome of outcomes) {
+						if (outcome.status === "rejected") expect(outcome.reason).toBeInstanceOf(SessionWriteConflictError);
+					}
+					const landed = ids.filter((_, at) => outcomes[at]!.status === "fulfilled");
+					expect(landed.length).toBeGreaterThan(0);
+					// A store whose write was refused has not read the winner's row: its index still holds what it read before.
+					await h.storage.refresh();
+					const id = JSON.parse((await h.storage.readText(P)).split("\n")[0]).id;
+					// A refused write left nothing: the header is one that landed, and its id row is the only one.
+					expect(landed).toContain(id);
+					expect(await h.rows()).toEqual([[P, id]]);
+				}
+			},
+		);
 		it.skipIf(!b.url)("replacing a second path of the same id keeps whole-id and prefix lookups", async () => {
 			await using h = await open(b.name, b.url!);
 			const dst = P + ".bak";
