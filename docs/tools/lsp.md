@@ -393,7 +393,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 ## Notes
 
-- `status` reports configured servers from `LspConfig` and labels each one via `getActiveClients()`: `(configured, not started)` means the binary resolves on PATH but no request has spawned it; a live client reports its status.
+- `status` reports configured servers from `LspConfig` and labels each one via `getActiveClients()`: `(configured, not started)` means the binary resolves on PATH but no request has spawned it; a live client reports its status. A rustup proxy that is not started is run once with `--version` in the session directory, where a `rust-toolchain.toml` picks its toolchain, with `RUSTUP_AUTO_INSTALL=0` so that it does not install a missing toolchain: a failure shows as `(unusable: <its error>)`, and a proxy that has not answered within 5 s shows as `(configured, not started; its rustup proxy did not answer --version within 5 s)`.
 - `getLspServerForFile()` excludes `createClient` adapters; navigation/refactor actions never target Biome/SwiftLint custom clients. Ordinary LSP servers marked `isLinter` remain eligible after primary servers.
 - `getServersForFile()` matches both file extensions and exact basenames from `fileTypes`; config can target names like `Dockerfile` if present.
 - With `line` supplied, `symbol` resolves only on that line. Bare identifiers require identifier boundaries, and matching prefers exact case before falling back to case-insensitive matches. Repeated matches default to the first; use `#N` to select another.

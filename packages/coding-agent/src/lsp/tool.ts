@@ -362,25 +362,37 @@ const RUSTUP_PROXY_PROBE_MS = 5_000;
 
 /**
  * A rustup proxy (`$CARGO_HOME/bin/rust-analyzer`) resolves on PATH even when the
- * active toolchain lacks the component, and then exits at startup. Run it once
- * and return its error, or undefined when it works or is not a rustup proxy.
+ * toolchain of `cwd` (which a `rust-toolchain.toml` there can pin) lacks the
+ * component, and then exits at startup. Run it once in `cwd`, without letting it
+ * install a missing toolchain, and return the state `lsp status` shows for it:
+ * `unusable: <its error>`, or that it did not answer in time. Undefined when it
+ * works or is not a rustup proxy.
  */
-async function probeRustupProxy(command: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+async function probeRustupProxy(
+	command: string,
+	cwd: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
 	const cargoBin = path.join(process.env.CARGO_HOME ?? path.join(os.homedir(), ".cargo"), "bin");
 	if (path.dirname(command) !== cargoBin) return undefined;
 	const timeout = AbortSignal.timeout(RUSTUP_PROXY_PROBE_MS);
+	const probe = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	try {
 		const result = await ptree.exec([command, "--version"], {
+			cwd,
+			env: { ...Bun.env, RUSTUP_AUTO_INSTALL: "0" },
 			stderr: "full",
 			allowNonZero: true,
-			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+			signal: probe,
 		});
 		if (result.ok) return undefined;
-		return (
-			(result.stderr || result.stdout).trim().split("\n").slice(0, 2).join(" ") || `exit code ${result.exitCode}`
-		);
+		const error =
+			(result.stderr || result.stdout).trim().split("\n").slice(0, 2).join(" ") || `exit code ${result.exitCode}`;
+		return `unusable: ${error}`;
 	} catch {
-		return undefined;
+		// The probe's own deadline, not the caller's cancel, ended it: `probe` keeps the reason of whichever came first.
+		if (!timeout.aborted || probe.reason !== timeout.reason) return undefined;
+		return `configured, not started; its rustup proxy did not answer --version within ${RUSTUP_PROXY_PROBE_MS / 1_000} s`;
 	}
 }
 
@@ -527,8 +539,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						}
 						const serverConfig = config.servers[name]!;
 						const command = serverConfig.resolvedCommand ?? serverConfig.command;
-						const proxyError = await probeRustupProxy(command, signal);
-						return proxyError ? `${name} (unusable: ${proxyError})` : `${name} (configured, not started)`;
+						const proxyState = await probeRustupProxy(command, this.session.cwd, signal);
+						return `${name} (${proxyState ?? "configured, not started"})`;
 					}),
 				);
 				lines.push(`Language servers: ${labelled.join(", ")}`);
