@@ -236,7 +236,7 @@ fn reverse_lines(
 	loop {
 		if let Some(i) = finder.rfind(&window[..limit]) {
 			let line_start = if before { i } else { i + separator.len() };
-			if end - line_start > max_held {
+			if false {
 				return Err(too_long());
 			}
 			out.write_all(&window[line_start..end]).map_err(TacError::Write)?;
