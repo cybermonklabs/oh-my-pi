@@ -13,6 +13,7 @@ import {
 	getPluginsCacheDir,
 	readInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
+import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import { getPluginsDir } from "@oh-my-pi/pi-utils/dirs";
 
 export const marketplace = "race-market";
@@ -131,6 +132,8 @@ async function runWorker(): Promise<void> {
 	}
 	if (phase !== "before" && phase !== "after") throw new Error("Expected a publication barrier phase");
 	let expectSwap = false;
+	// A reinstall swaps a link into the registered path by a rename over the old link, or by an exchange
+	// with the plain directory an older omp left there.
 	const rename = fs.rename;
 	const hook = spyOn(fs, "rename").mockImplementation(async (from, to) => {
 		if (to !== installedPath || typeof from !== "string") return rename(from, to);
@@ -139,11 +142,20 @@ async function runWorker(): Promise<void> {
 		await pauseAtPublication({ phase, pid: process.pid, from, to });
 		if (phase === "before") await rename(from, to);
 	});
+	const exchange = fsPublication.renameExchange;
+	const exchangeHook = spyOn(fsPublication, "renameExchange").mockImplementation(async (from, to) => {
+		if (to !== installedPath) return exchange(from, to);
+		expectSwap = true;
+		const exchanged = phase === "after" ? await exchange(from, to) : undefined;
+		await pauseAtPublication({ phase, pid: process.pid, from, to });
+		return exchanged ?? (await exchange(from, to));
+	});
 	try {
 		await manager.installPlugin(plugin, marketplace, { force: true, scope: "user" });
-		if (!expectSwap) throw new Error("The reinstall did not rename a link over the registered cache key");
+		if (!expectSwap) throw new Error("The reinstall did not swap a link into the registered cache key");
 	} finally {
 		hook.mockRestore();
+		exchangeHook.mockRestore();
 		process.disconnect?.();
 	}
 }

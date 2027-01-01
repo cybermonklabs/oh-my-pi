@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getEnabledPlugins } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 
 let fixture: TempDir;
@@ -12,6 +14,12 @@ let key: string;
 let manifest: string;
 let registry: string;
 const pluginId = "p@repair-market";
+const keyName = "repair-market___p___1.0.0";
+
+/** The hash in the cache's auxiliary names (docs/marketplace.md): the first 16 hex digits of the key name's SHA-256. */
+function nameHash(name: string): string {
+	return createHash("sha256").update(name).digest("hex").slice(0, 16);
+}
 
 function marketplaceOptions(projectInstalledRegistryPath?: string) {
 	return {
@@ -32,18 +40,21 @@ async function killAtRename(
 	} = {},
 ) {
 	const module = path.resolve(import.meta.dir, "../../src/extensibility/plugins/marketplace/manager.ts");
+	// A conversion of a plain version directory puts its link there with an exchanging rename, not a rename.
 	const code = `
 		import { spyOn } from "bun:test";
 		import * as fs from "node:fs/promises";
 		import { promises } from "node:fs";
+		import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 		import { MarketplaceManager } from ${JSON.stringify(module)};
 		const manager = new MarketplaceManager(${JSON.stringify(marketplaceOptions(options.project))});
 		const stop = () => process.kill(process.pid, "SIGKILL");
-		for (const [api, rename] of [[fs, fs.rename], [promises, promises.rename]]) {
-			spyOn(api, "rename").mockImplementation(async (from, to) => {
+		for (const [api, rename] of [[fs, fs.rename], [promises, promises.rename], [fsPublication, fsPublication.renameExchange]]) {
+			spyOn(api, api === fsPublication ? "renameExchange" : "rename").mockImplementation(async (from, to) => {
 				if (to === ${JSON.stringify(destination)} && ${options.phase === "before"}) stop();
-				await rename(from, to);
+				const result = await rename(from, to);
 				if (to === ${JSON.stringify(destination)}) stop();
+				return result;
 			});
 		}
 		switch (${JSON.stringify(operation)}) {
@@ -122,7 +133,7 @@ test.skipIf(process.platform === "win32").each(["p", "p@repair-market"])(
 		const plugins = path.join(home, ".omp", "plugins");
 		const retiredCache = path.join(plugins, "cache", "plugins");
 		await fs.cp(cache, retiredCache, { recursive: true, verbatimSymlinks: true });
-		await fs.writeFile(path.join(retiredCache, ".retire-repair-market___p___1.0.0"), "");
+		await fs.writeFile(path.join(retiredCache, `.retire-${nameHash(keyName)}`), `${keyName}\n`);
 		await Bun.write(path.join(plugins, "installed_plugins.json"), '{"version":2,"plugins":{}}');
 		const child = Bun.spawn(
 			[
@@ -144,7 +155,9 @@ test.skipIf(process.platform === "win32").each(["p", "p@repair-market"])(
 		const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
 		expect(status).toBe(1);
 		expect(stderr).toContain(`${name} is not installed`);
-		expect((await fs.readdir(retiredCache)).filter(file => file.includes("repair-market___p___"))).toEqual([]);
+		expect(
+			(await fs.readdir(retiredCache)).filter(file => file.includes(keyName) || file.includes(nameHash(keyName))),
+		).toEqual([]);
 	},
 	60_000,
 );
@@ -189,7 +202,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			pluginsCacheDir: cache,
 		});
 		await projectManager.installPlugin("p", "repair-market", { scope: "project" });
-		const retirement = path.join(cache, ".retire-repair-market___p___1.0.0");
+		const retirement = path.join(cache, `.retire-${nameHash(keyName)}`);
 		await fs.chmod(project, 0o000);
 		try {
 			await manager.uninstallPlugin(pluginId);
@@ -207,37 +220,47 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 	},
 );
 
-test.skipIf(process.platform === "win32")("repairs a stopped cache conversion from the pending link", async () => {
+// A conversion trades the plain directory for the link with one exchanging rename, so a stop right after it
+// leaves the version loadable. Off Linux no conversion moves the directory at all
+// (release-1-review-controls.test.ts stops that one after each write).
+test.skipIf(process.platform !== "linux")("repairs a stopped cache conversion from the pending link", async () => {
 	const initial = await fs.realpath(key);
 	await fs.unlink(key);
 	await fs.rename(initial, key);
-	const rename = fs.rename;
-	const stop = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-		await rename(from, to);
-		if (from === key) throw new Error("stopped after moving the legacy directory");
+	const exchange = fsPublication.renameExchange;
+	const stop = spyOn(fsPublication, "renameExchange").mockImplementation(async (from, to) => {
+		const result = await exchange(from, to);
+		if (to === key) throw new Error("stopped after exchanging the legacy directory");
+		return result;
 	});
 	try {
 		await expect(manager.installPlugin("p", "repair-market", { force: true })).rejects.toThrow(
-			"stopped after moving the legacy directory",
+			"stopped after exchanging the legacy directory",
 		);
 	} finally {
 		stop.mockRestore();
 	}
-	expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(false);
+	expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: "new" });
 	await manager.setPluginEnabled(pluginId, true);
 	expect(await Bun.file(fixture.join("node_modules", "p", "package.json")).json()).toMatchObject({ mark: "new" });
+	// The plain directory now has a copy name and stays, with the marker that records where it came from.
+	const copies = (await fs.readdir(cache)).filter(name => name.startsWith(`${keyName}@`));
+	expect(await Promise.all(copies.map(copy => Bun.file(path.join(cache, copy, "package.json")).json()))).toEqual(
+		expect.arrayContaining([expect.objectContaining({ mark: "old" }), expect.objectContaining({ mark: "new" })]),
+	);
+	expect(await Bun.file(path.join(cache, `.legacy-${nameHash(keyName)}`)).exists()).toBe(true);
 });
 
 test.skipIf(process.platform === "win32")(
 	"reclaims a complete pending cache without restoring the last uninstalled plugin",
 	async () => {
 		const live = await fs.realpath(key);
-		const pending = path.join(cache, ".link-repair-market___p___1.0.0@a0b1c2");
-		await fs.rename(live, `${key}@a0b1c2`);
-		await fs.symlink("repair-market___p___1.0.0@a0b1c2", pending, "dir");
+		const pending = path.join(cache, `.link-${nameHash(keyName)}-a0b1c`);
+		await fs.rename(live, `${key}@_a0b1c`);
+		await fs.symlink(`${keyName}@_a0b1c`, pending, "dir");
 		await Bun.write(registry, '{"version":2,"plugins":{}}');
 		await fs.unlink(key);
-		await fs.writeFile(path.join(cache, ".retire-repair-market___p___1.0.0"), "");
+		await fs.writeFile(path.join(cache, `.retire-${nameHash(keyName)}`), `${keyName}\n`);
 		const generated: string[] = [];
 		const rename = fs.rename;
 		const observe = spyOn(fs, "rename").mockImplementation(async (from, to) => {
@@ -250,7 +273,9 @@ test.skipIf(process.platform === "win32")(
 			observe.mockRestore();
 		}
 		expect(generated).toEqual([]);
-		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___"))).toEqual([]);
+		expect(
+			(await fs.readdir(cache)).filter(name => name.includes(keyName) || name.includes(nameHash(keyName))),
+		).toEqual([]);
 	},
 );
 
@@ -361,9 +386,10 @@ test.skipIf(process.platform === "win32")(
 		await killAtRename("upgrade", runtime, { phase: "before" });
 		expect(await Bun.file(path.join(upgradeKey, "package.json")).exists()).toBe(true);
 		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "1.0.0" });
-		expect((await fs.readdir(cache)).some(name => /^\.stage-repair-market___p___2\.0\.0-.*\.lock$/.test(name))).toBe(
-			true,
-		);
+		const upgradeHash = nameHash("repair-market___p___2.0.0");
+		expect(
+			(await fs.readdir(cache)).some(name => new RegExp(`^\\.stage-${upgradeHash}-[0-9a-f]{5}\\.lock$`).test(name)),
+		).toBe(true);
 		await manager.checkPluginCache("fix");
 		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "1.0.0" });
 		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___2.0.0"))).toEqual([]);
@@ -422,8 +448,10 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+// A plain version directory is an older omp's, and a project this omp cannot see (moved, or never indexed)
+// may still load it, so it stays after the last uninstall too. The cost is disk space.
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["1.0.0.previous-42", "1.0.0.staging-42"])(
-	"keeps a legacy directory for registered version %s and reclaims it on uninstall",
+	"keeps a legacy directory for registered version %s, also after its uninstall",
 	async version => {
 		const project = fixture.join("project", "installed_plugins.json");
 		const projectManager = new MarketplaceManager(marketplaceOptions(project));
@@ -446,7 +474,8 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["1.0
 			await fs.chmod(project, 0o600);
 		}
 		await projectManager.uninstallPlugin("p@repair-market", "project");
-		expect(await Bun.file(manifestAt).exists()).toBe(false);
+		expect((await Bun.file(project).json()).plugins).toEqual({});
+		expect(await Bun.file(manifestAt).exists()).toBe(true);
 	},
 );
 
@@ -487,7 +516,8 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test.skipIf(process.platform === "win32")(
+// Off Linux a conversion never moves the plain directory (release-1-review-controls.test.ts covers that one).
+test.skipIf(process.platform !== "linux")(
 	"keeps a moved project's version when a retry stops again after a stopped cache conversion",
 	async () => {
 		const projectManager = new MarketplaceManager(
@@ -500,7 +530,8 @@ test.skipIf(process.platform === "win32")(
 		await fs.rename(generation, entry.installPath);
 		await fs.rename(fixture.join("project"), fixture.join("moved"));
 		await killAtRename("reinstall", key, { phase: "before" });
-		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(false);
+		// Stopped just before the exchange, the version path is still the plain directory: never empty.
+		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(true);
 		await killAtRename("reinstall", registry, { phase: "before" });
 		expect((await Bun.file(registry).json()).plugins).toEqual({});
 		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(true);

@@ -250,6 +250,7 @@ export const readImageFromClipboard = (...args) => callWasmExport("readImageFrom
 export const readMacFileUrlsFromClipboard = (...args) => callWasmExport("readMacFileUrlsFromClipboard", args);
 export const readTextFromClipboard = (...args) => callWasmExport("readTextFromClipboard", args);
 export const reapChild = (...args) => callWasmExport("reapChild", args);
+export const renameExchange = (...args) => callWasmExport("renameExchange", args);
 export const renameNoReplace = (...args) => callWasmExport("renameNoReplace", args);
 export const renderHtml = (...args) => callWasmExport("renderHtml", args);
 export const renderMermaidAscii = (...args) => callWasmExport("renderMermaidAscii", args);
@@ -392,6 +393,10 @@ export const ProcessStatus = {
 export const ReadSkip = {
 	Large: "large",
 	Binary: "binary",
+};
+export const RenameExchangeOutcome = {
+	Exchanged: "exchanged",
+	Unsupported: "unsupported",
 };
 export const RenameNoReplaceOutcome = {
 	Moved: "moved",

@@ -1,6 +1,6 @@
 /**
- * Lazily loading form of `renameNoReplace` in `index.d.ts`: the addon loads on
- * the first call instead of at import.
+ * Lazily loading forms of `renameNoReplace` and `renameExchange` in `index.d.ts`: the addon loads
+ * on the first call instead of at import.
  */
 
 /** What `renameNoReplace` did. Nothing moved unless it says `"moved"`. */
@@ -36,3 +36,34 @@ export interface RenameNoReplaceResult {
  * libuv thread pool, not the JavaScript thread.
  */
 export declare function renameNoReplace(source: string, destination: string): Promise<RenameNoReplaceResult>;
+
+/** What `renameExchange` did. Nothing moved unless it says `"exchanged"`. */
+export type RenameExchangeOutcome = "exchanged" | "unsupported";
+
+/** What `renameExchange` resolves to. */
+export interface RenameExchangeResult {
+	outcome: RenameExchangeOutcome;
+	/**
+	 * For `"unsupported"` on Linux only: the type of the filesystem holding `destination`'s
+	 * directory, from the mount table or else as its `statfs` magic number, when it can be read.
+	 */
+	filesystem?: string;
+}
+
+/**
+ * Trade the entries at `source` and `destination` in one step: afterwards `source` names what
+ * `destination` named and the reverse. Both must exist; either may be a file, a directory or a
+ * symlink, and a symlink is traded itself, not followed. A reader of either name finds an entry
+ * there at every moment.
+ *
+ * Resolves `"exchanged"` when the names traded, and `"unsupported"` when this system cannot do it
+ * in one step: an operating system other than Linux, a Linux kernel before 3.15 (`ENOSYS`), or a
+ * filesystem without `RENAME_EXCHANGE` (`EINVAL`, `EOPNOTSUPP`). Nothing moves then. Every other
+ * failure rejects with the operating system's error, including a missing name, another
+ * filesystem and a permission failure. An addon that cannot load, or predates this export, also
+ * rejects.
+ *
+ * Linux uses `renameat2` with `RENAME_EXCHANGE`. The call runs on the libuv thread pool, not the
+ * JavaScript thread.
+ */
+export declare function renameExchange(source: string, destination: string): Promise<RenameExchangeResult>;

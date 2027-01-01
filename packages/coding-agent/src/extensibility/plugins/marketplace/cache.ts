@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 import { getPluginsDir, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
 
-import { CACHE_BASENAME_RE, GENERATION_SUFFIX_RE } from "./cache-format";
+import { CACHE_BASENAME_RE, GENERATION_SUFFIX_RE, MAX_CACHE_KEY_BYTES, MAX_CACHE_NAME_BYTES } from "./cache-format";
 import { isValidNameSegment } from "./types";
 
 const VERSION_RE = /^[a-zA-Z0-9._+-]+$/;
@@ -40,6 +40,22 @@ export function getCachedPluginPath(
 		throw new Error(`Invalid version for cache: "${version}"`);
 	}
 	return `${prefix}${version}`;
+}
+
+/**
+ * Refuse a key whose copies would not fit a file name: a copy adds a 7-byte suffix to the key, and
+ * every other name the cache derives from a key has a fixed length. Call it before the cache changes,
+ * including before its directory is created. Release 1 allowed the same 248 bytes.
+ */
+export function assertCacheKeyFits(logicalPath: string): void {
+	const basename = path.basename(logicalPath);
+	const bytes = Buffer.byteLength(basename);
+	if (bytes > MAX_CACHE_KEY_BYTES) {
+		throw new Error(
+			`Plugin cache name is too long: ${basename} (${bytes} bytes, at most ${MAX_CACHE_KEY_BYTES}). A copy adds ` +
+				`7 bytes to it and a file name holds ${MAX_CACHE_NAME_BYTES}. Use shorter marketplace, plugin or version names.`,
+		);
+	}
 }
 
 /** Remove a physical generation suffix when comparing logical cache keys. */

@@ -169,6 +169,7 @@ export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? m
 export const readMacFileUrlsFromClipboard = nativeBindings.readMacFileUrlsFromClipboard ?? missingNativeExport("readMacFileUrlsFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
+export const renameExchange = nativeBindings.renameExchange ?? missingNativeExport("renameExchange");
 export const renameNoReplace = nativeBindings.renameNoReplace ?? missingNativeExport("renameNoReplace");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
@@ -311,6 +312,10 @@ export const ProcessStatus = {
 export const ReadSkip = {
 	Large: "large",
 	Binary: "binary",
+};
+export const RenameExchangeOutcome = {
+	Exchanged: "exchanged",
+	Unsupported: "unsupported",
 };
 export const RenameNoReplaceOutcome = {
 	Moved: "moved",

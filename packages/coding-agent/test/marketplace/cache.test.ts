@@ -130,14 +130,16 @@ describe("stagePluginCache", () => {
 		return ["m".repeat(64), "p".repeat(63), "v".padEnd(length - 133, "0")];
 	}
 
-	// The staging lease `.stage-<name>-<generation>.lock` is the longest name an install derives, 19 bytes
-	// over the published name, and the install takes it before it writes anything else.
-	it.skipIf(process.platform === "win32")("reinstalls a name with just room for its staging lease", async () => {
-		const limit = longestName(path.join(tmpDir, "probe"));
+	// A copy is the key and a 7-byte suffix (`@_` and five hex digits), and every other name the cache
+	// derives from a key has a fixed length, so on a filesystem of 255-byte names a key of 248 bytes, the
+	// longest release 1 accepted, fits every name. The expected path follows the documented cache format
+	// `<cache>/<marketplace>___<plugin>___<version>`.
+	it.skipIf(process.platform === "win32")("installs and reinstalls a 248-byte key", async () => {
+		if (longestName(path.join(tmpDir, "probe")) !== 255) return;
 		const source = path.join(tmpDir, "sources", "p");
 		await fsp.mkdir(source, { recursive: true });
 		await fsp.writeFile(path.join(source, "plugin.json"), "{}");
-		const [marketplace, plugin, version] = keyOfLength(limit - 19);
+		const [marketplace, plugin, version] = keyOfLength(248);
 		const stageAndPublish = async () => {
 			await using staged = await stagePluginCache(source, cacheDir, marketplace, plugin, version);
 			return await staged.publish();
@@ -146,28 +148,29 @@ describe("stagePluginCache", () => {
 		const first = await stageAndPublish();
 		const second = await stageAndPublish();
 
-		expect(first).toBe(getCachedPluginPath(cacheDir, marketplace, plugin, version));
-		expect(second).toBe(first);
+		const key = path.join(cacheDir, `${marketplace}___${plugin}___${version}`);
+		expect(Buffer.byteLength(path.basename(key))).toBe(248);
+		expect(first).toBe(key);
+		expect(second).toBe(key);
 		expect(fs.readFileSync(path.join(second, "plugin.json"), "utf8")).toBe("{}");
+		const copies = fs.readdirSync(cacheDir).filter(name => name.startsWith(`${path.basename(key)}@`));
+		expect(copies.map(name => name.slice(path.basename(key).length))).toEqual([
+			expect.stringMatching(/^@_[0-9a-f]{5}$/),
+			expect.stringMatching(/^@_[0-9a-f]{5}$/),
+		]);
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"refuses a name with no room for its staging lease before it publishes anything",
-		async () => {
-			const limit = longestName(path.join(tmpDir, "probe"));
-			const source = path.join(tmpDir, "sources", "p");
-			await fsp.mkdir(source, { recursive: true });
-			await fsp.writeFile(path.join(source, "plugin.json"), "{}");
-			// The longest name a plugin ID and a cache version allow is 261 bytes.
-			const lengths = [limit - 18, limit].filter(length => length <= 261);
-			expect(lengths.length).toBeGreaterThan(0);
-			for (const length of lengths) {
-				const [marketplace, plugin, version] = keyOfLength(length);
-				await expect(stagePluginCache(source, cacheDir, marketplace, plugin, version)).rejects.toThrow(
-					/File name too long/,
-				);
-				expect(fs.readdirSync(cacheDir)).toEqual([]);
-			}
-		},
-	);
+	it("refuses a key longer than 248 bytes before it creates the cache directory", async () => {
+		const source = path.join(tmpDir, "sources", "p");
+		await fsp.mkdir(source, { recursive: true });
+		await fsp.writeFile(path.join(source, "plugin.json"), "{}");
+		// The longest name a plugin ID and a cache version allow is 261 bytes.
+		for (const length of [249, 255, 261]) {
+			const [marketplace, plugin, version] = keyOfLength(length);
+			await expect(stagePluginCache(source, cacheDir, marketplace, plugin, version)).rejects.toThrow(
+				/Plugin cache name is too long/,
+			);
+			expect(fs.existsSync(cacheDir)).toBe(false);
+		}
+	});
 });

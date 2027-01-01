@@ -248,8 +248,13 @@ describe("a marketplace cache that release 1 wrote", () => {
 		}).toEqual({ project: [], userCopy: true, user: loads });
 	});
 
-	it("uninstalls from every scope and removes every copy of the version", async () => {
+	// Release 1's copies stay when the last known scope lets go: a project this omp cannot see (moved, or
+	// never indexed) may still load one. Only this omp's own copies (`@_` and five hex digits) are reclaimed.
+	// The cost is disk space.
+	it("uninstalls from every scope and keeps release 1's copies of the version", async () => {
 		restore("user-and-project-reinstalled");
+		const releaseOneCopies = copies();
+		expect(releaseOneCopies.length).toBeGreaterThan(0);
 		const manager = projectManager();
 
 		await manager.uninstallPlugin(PLUGIN_ID, "project");
@@ -260,11 +265,14 @@ describe("a marketplace cache that release 1 wrote", () => {
 			project: await installPaths(projectRegistry),
 			copies: copies(),
 			loads: await loadCommands(project),
-		}).toEqual({ user: [], project: [], copies: [], loads: { commands: [], errors: [] } });
+		}).toEqual({ user: [], project: [], copies: releaseOneCopies, loads: { commands: [], errors: [] } });
 	});
 
-	it("upgrades both scopes and removes the old version's copies", async () => {
+	// As on uninstall, release 1's copies of the old version stay, at the cost of disk space.
+	it("upgrades both scopes and keeps release 1's copies of the old version", async () => {
 		restore("user-and-project-reinstalled");
+		const releaseOneCopies = copies();
+		expect(releaseOneCopies.length).toBeGreaterThan(0);
 		setSourceVersion(NEXT_VERSION);
 		const marketplace = path.join(root, "marketplace", ".claude-plugin", "marketplace.json");
 		put(marketplace, {
@@ -288,7 +296,7 @@ describe("a marketplace cache that release 1 wrote", () => {
 			versions: [NEXT_VERSION, NEXT_VERSION],
 			user: [path.join(cacheDir, `${MARKETPLACE}___${PLUGIN}___${NEXT_VERSION}`)],
 			project: [path.join(cacheDir, `${MARKETPLACE}___${PLUGIN}___${NEXT_VERSION}`)],
-			oldCopies: [],
+			oldCopies: releaseOneCopies,
 			userLoads: loads,
 			projectLoads: loads,
 		});

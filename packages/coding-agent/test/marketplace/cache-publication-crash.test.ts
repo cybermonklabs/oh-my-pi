@@ -163,7 +163,9 @@ function isPublication(message: unknown): message is Publication {
 	);
 }
 
-async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "convert" | "complete") {
+type Outcome = "kill-before" | "kill-after" | "convert-kill-before" | "convert-kill-after" | "complete";
+
+async function reinstall(arm: string, outcome: Outcome) {
 	await createFixture(arm);
 	await runToCompletion(arm, "seed", path.join(arm, "seed.json"));
 	expect(await loadedCommands(arm, "before.json")).toEqual([oldCommand, controlCommand].sort());
@@ -173,7 +175,9 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 	const link = path.join(plugins, "node_modules", plugin);
 	const oldLink = await fs.readlink(link);
 	const cacheKey = path.join(plugins, "cache", "plugins", "race-market___race-plugin___1.0.0");
-	if (outcome === "convert" && (await fs.lstat(cacheKey)).isSymbolicLink()) {
+	const converts = outcome === "convert-kill-before" || outcome === "convert-kill-after";
+	// An older omp left a plain directory at the version path, which the reinstall converts into a link.
+	if (converts && (await fs.lstat(cacheKey)).isSymbolicLink()) {
 		const previous = await fs.realpath(cacheKey);
 		await fs.unlink(cacheKey);
 		await fs.rename(previous, cacheKey);
@@ -181,7 +185,7 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 	const originalCopy = await fs.realpath(cacheKey);
 	await Bun.write(path.join(catalog, "plugins", plugin, "extension.ts"), extensionSource(newCommand));
 
-	const phase = outcome === "kill-before" || outcome === "convert" ? "before" : "after";
+	const phase = outcome === "kill-before" || outcome === "convert-kill-before" ? "before" : "after";
 	const ready = Promise.withResolvers<unknown>();
 	const writerReceipt = path.join(arm, "writer.json");
 	const process = spawnWorker(arm, "replace", writerReceipt, { phase, ipc: ready.resolve });
@@ -254,9 +258,24 @@ it.skipIf(process.platform === "win32")(
 				completedRegistryCopy: newCommand,
 				retainedCopy: extensionSource("cache-probe-old"),
 			});
-			const converted = await reinstall(path.join(root, "conversion"), "convert");
-			expect(converted.commands).toEqual(["cache-probe-working-control"]);
-			expect(converted.registryCopy).toBeNull();
+			// Converting an older omp's plain directory trades a link with it in one step, so a kill on
+			// either side of that step leaves the plugin loading. Only Linux has the exchanging rename;
+			// elsewhere the reinstall leaves the directory in place and never swaps the registered path.
+			if (process.platform === "linux") {
+				const beforeConversion = await reinstall(path.join(root, "before-conversion"), "convert-kill-before");
+				const afterConversion = await reinstall(path.join(root, "after-conversion"), "convert-kill-after");
+				expect({
+					beforeConversionDiscovery: beforeConversion.commands,
+					beforeConversionRegistryCopy: beforeConversion.registryCopy,
+					afterConversionDiscovery: afterConversion.commands,
+					afterConversionRegistryCopy: afterConversion.registryCopy,
+				}).toEqual({
+					beforeConversionDiscovery: [oldCommand, controlCommand].sort(),
+					beforeConversionRegistryCopy: oldCommand,
+					afterConversionDiscovery: [newCommand, controlCommand].sort(),
+					afterConversionRegistryCopy: newCommand,
+				});
+			}
 		} finally {
 			await fs.rm(scratch, { recursive: true, force: true });
 		}

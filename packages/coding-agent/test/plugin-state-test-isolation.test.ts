@@ -520,15 +520,24 @@ test.each([
 			fs.mkdirSync(cache, { recursive: true });
 			fs.writeFileSync(path.join(cache, "package.json"), JSON.stringify({ name: packageName, version: "1.0.0" }));
 		}
+		if (spelling === "own") {
+			// A legacy plain directory stays, since a moved project may still name it; this omp's own
+			// layout, a version link to an `@_<5 hex>` copy, is what a project uninstall reclaims.
+			fs.renameSync(ownCache, `${ownCache}@_0a1b2`);
+			fs.symlinkSync(`${cacheName}@_0a1b2`, ownCache, "junction");
+		}
 		fs.writeFileSync(path.join(dotfilesPlugins, "installed_plugins.json"), registry("user", homeSpelledCache));
 		fs.mkdirSync(path.join(dotfilesPlugins, "node_modules", "@fixture"), { recursive: true });
 		fs.symlinkSync(developerCache, path.join(dotfilesPlugins, "node_modules", packageName), "junction");
 		fs.mkdirSync(path.join(projectPlugins, "node_modules", "@fixture"), { recursive: true });
 		fs.writeFileSync(path.join(projectPlugins, "installed_plugins.json"), registry("project", storedPath));
 		fs.symlinkSync(projectCache, path.join(projectPlugins, "node_modules", packageName), "junction");
+		// The listing of the developer's cache catches what the manager might add there beside the
+		// plugin's own copy: a lock file, a retirement record or a marker of a bun test process.
 		const developerState = () => ({
 			registry: fs.readFileSync(path.join(dotfilesPlugins, "installed_plugins.json"), "utf8"),
 			cache: fs.existsSync(path.join(developerCache, "package.json")),
+			cacheListing: fs.readdirSync(path.dirname(developerCache)).sort(),
 			runtime: fs.existsSync(path.join(dotfilesPlugins, "node_modules", packageName, "package.json")),
 		});
 		const before = developerState();
@@ -562,12 +571,13 @@ test("uninstalls the plugin from the project", async () => {
 		expect({
 			...result,
 			developer: developerState(),
-			ownCache: spelling === "own" ? fs.existsSync(ownCache) : null,
+			ownCache:
+				spelling === "own" ? fs.readdirSync(path.dirname(ownCache)).filter(name => name.includes(cacheName)) : null,
 		}).toEqual({
 			projectRegistry: path.join(projectPlugins, "installed_plugins.json"),
 			listed: false,
 			developer: before,
-			ownCache: spelling === "own" ? false : null,
+			ownCache: spelling === "own" ? [] : null,
 		});
 	},
 	30_000,

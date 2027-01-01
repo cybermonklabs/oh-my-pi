@@ -18,3 +18,8 @@ function nativeFn(symbolName) {
 export async function renameNoReplace(source, destination) {
 	return nativeFn("renameNoReplace")(source, destination);
 }
+
+/** See `renameExchange` in `fs-publication.d.ts`; a load failure rejects instead of throwing. */
+export async function renameExchange(source, destination) {
+	return nativeFn("renameExchange")(source, destination);
+}

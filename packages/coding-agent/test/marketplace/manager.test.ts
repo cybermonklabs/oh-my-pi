@@ -15,6 +15,7 @@ import {
 	readMarketplacesRegistry,
 	writeMarketplacesRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import { writePluginRuntimeConfig } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/runtime-config";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -324,6 +325,61 @@ describe("MarketplaceManager", () => {
 		expect(fs.existsSync(path.join(root, "node_modules", "hello-plugin"))).toBe(false);
 		expect((await lock()).plugins["hello-plugin"]).toBeUndefined();
 		expect(await installedIds()).toEqual([]);
+	});
+
+	// PluginManager writes the same runtime lock without the cache lock. A write it makes after this
+	// uninstall removed the runtime link must survive the uninstall's own lock write, so the uninstall
+	// reads the lock again once the link is gone, as the fork's release 1 did.
+	it("keeps unrelated runtime settings written after uninstall removes its link", async () => {
+		await installHelloIn("user");
+		await manager.addMarketplace(namedMarketplace(path.join(root, "second"), "second-market", "second"));
+		const second = await manager.installPlugin("second", "second-market");
+		const target = path.join(root, "node_modules", "hello-plugin");
+		const lockPath = path.join(root, "omp-plugins.lock.json");
+		const before = await lock();
+		before.settings["hello-plugin"] = { owned: true };
+		await writePluginRuntimeConfig(lockPath, before);
+
+		let wroteAfterRemoval = false;
+		const writeLate = async (file: unknown) => {
+			if (file !== target || wroteAfterRemoval || fs.lstatSync(target, { throwIfNoEntry: false })) return;
+			wroteAfterRemoval = true;
+			const config = await lock();
+			config.plugins.second.enabledFeatures = ["late-feature"];
+			config.settings.second = { theme: "late-theme" };
+			await writePluginRuntimeConfig(lockPath, config);
+		};
+		// The link goes by a rename to a pending name, or by a removal.
+		const { rename, rm, unlink } = fsp;
+		const spies = [
+			spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				await writeLate(from);
+			}),
+			spyOn(fsp, "rm").mockImplementation(async (file, options) => {
+				await rm(file, options);
+				await writeLate(file);
+			}),
+			spyOn(fsp, "unlink").mockImplementation(async file => {
+				await unlink(file);
+				await writeLate(file);
+			}),
+		];
+		try {
+			await manager.uninstallPlugin(HELLO);
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+
+		expect(wroteAfterRemoval).toBe(true);
+		expect(fs.existsSync(target)).toBe(false);
+		expect(await manager.listInstalledPlugins()).toEqual([
+			{ id: "second@second-market", scope: "user", entries: [second] },
+		]);
+		expect(await lock()).toEqual({
+			plugins: { second: { version: "1.0.0", enabled: true, enabledFeatures: ["late-feature"] } },
+			settings: { second: { theme: "late-theme" } },
+		});
 	});
 
 	it("installs declared dependencies on install and upgrade, and keeps the old copy when one fails", async () => {

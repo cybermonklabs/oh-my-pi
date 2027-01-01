@@ -23,6 +23,7 @@ import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runti
 import type { PluginRuntimeConfig, PluginRuntimeState } from "../types";
 
 import {
+	assertCacheKeyFits,
 	cacheKeyIsPublished,
 	getCachedPluginPath,
 	getCachedPluginPrefix,
@@ -37,6 +38,7 @@ import {
 	repairCachedPlugin,
 	type StagedPluginCache,
 	stagePluginCache,
+	sweepCacheDirectory,
 } from "./cache-store";
 import {
 	classifySource,
@@ -475,6 +477,7 @@ export class MarketplaceManager {
 			previousRuntimePaths.keys(),
 		);
 		const logicalPath = getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version);
+		assertCacheKeyFits(logicalPath);
 		const otherScope: "user" | "project" = scope === "user" ? "project" : "user";
 		const otherRegistryPath =
 			otherScope === "project" ? this.#opts.projectInstalledRegistryPath : this.#opts.installedRegistryPath;
@@ -488,11 +491,9 @@ export class MarketplaceManager {
 	}
 
 	async #withCacheLock<T>(operation: (trash: Set<string>) => Promise<T>): Promise<T> {
-		await fs.mkdir(this.#opts.pluginsCacheDir, { recursive: true });
-		const cacheRoot = await fs.realpath(this.#opts.pluginsCacheDir);
 		const trash = new Set<string>();
 		try {
-			return await withFileLock(path.join(cacheRoot, ".marketplace"), () => operation(trash));
+			return await withFileLock(await this.#cacheLockSubject(), () => operation(trash));
 		} finally {
 			for (const file of trash) {
 				await removeWithRetries(file).catch(error =>
@@ -500,6 +501,22 @@ export class MarketplaceManager {
 				);
 			}
 		}
+	}
+
+	/**
+	 * What the cache lock is taken on: `.marketplace` in the cache directory, beside which the lock file
+	 * `.marketplace.lock` sits. A `bun test` process never writes the developer's plugin state (see
+	 * isDeveloperPluginStateInTestRunner), so for that cache it creates no directory and takes the lock in
+	 * its temp directory, under a name for the cache, which the processes of one test run share.
+	 */
+	async #cacheLockSubject(): Promise<string> {
+		const cacheDir = path.resolve(this.#opts.pluginsCacheDir);
+		if (isDeveloperPluginStateInTestRunner(cacheDir)) {
+			const physical = await fs.realpath(cacheDir).catch(() => cacheDir);
+			return path.join(os.tmpdir(), `omp-marketplace-cache-${Bun.hash(physical).toString(16)}`);
+		}
+		await fs.mkdir(cacheDir, { recursive: true });
+		return path.join(await fs.realpath(cacheDir), ".marketplace");
 	}
 
 	async #publishInstall(
@@ -513,7 +530,7 @@ export class MarketplaceManager {
 		const { force, scope, registryPath, pluginId } = validation;
 		const { packageName, version } = identity;
 		const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, marketplace, name);
-		const referenced = await this.#repairCache(trash, { cachePrefix });
+		const registeredKeys = await this.#repairCache(trash, { cachePrefix });
 		await removeAbandonedStagingCopies(staged.logicalPath);
 		await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(scope));
 		const targetReg = await readInstalledPluginsRegistry(registryPath);
@@ -534,15 +551,18 @@ export class MarketplaceManager {
 		// an existing one can belong to a project missing from the index. A stopped conversion leaves the
 		// version path missing while its generations and pending links remain.
 		const versionEntries = (await collectCacheKeys(path.dirname(staged.logicalPath))).get(staged.logicalPath) ?? [];
-		const versionExists = versionEntries.some(
-			entry => entry.kind !== "staging" && entry.kind !== "retirement" && entry.kind !== "trash",
-		);
+		const versionExists = versionEntries.some(entry => entry.kind !== "retirement" && entry.kind !== "legacy");
 		const publicationRecords =
-			referenced.has(staged.logicalPath) || versionExists
+			registeredKeys.has(staged.logicalPath) || versionExists
 				? []
 				: await recordCacheRetirement(cachePrefix, new Set([staged.logicalPath]));
 		if (scope === "project") await this.#trackProjectRegistry();
-		const cachePath = await staged.publish();
+		// The paths the scopes this install switches named before it: a copy among them starts its grace period.
+		const cachePath = await staged.publish([
+			...existing.map(entry => entry.installPath),
+			...[...previousRuntimePaths.values()].flat(),
+			...peerEntries.map(entry => entry.installPath),
+		]);
 
 		const now = new Date().toISOString();
 		const wasDisabled = existing.some(entry => entry.enabled === false);
@@ -573,7 +593,7 @@ export class MarketplaceManager {
 					logicalCachePath,
 				),
 			);
-			retired.delete(cachePath);
+			retired.delete(staged.logicalPath);
 			await recordCacheRetirement(cachePrefix, retired);
 			await registration();
 		}
@@ -583,9 +603,14 @@ export class MarketplaceManager {
 			try {
 				const peerLinks = await this.#runtimePaths(peerScope, peerEntries, name, cachePrefix);
 				for (const [name, targets] of peerLinks) {
-					if (!targets.some(target => logicalCachePath(target) === cachePath)) peerLinks.delete(name);
+					if (!targets.some(target => logicalCachePath(target) === staged.logicalPath)) peerLinks.delete(name);
 				}
-				if (peerLinks.size > 0 && (!peerLinks.has(packageName) || peerLinks.size > 1)) {
+				// The other scope moves with this one when it names another copy of the version (an older omp's,
+				// or the new copy a plain directory it cannot replace stays beside), or the runtime name changed.
+				const namesOtherCopy =
+					peerEntries.some(entry => path.resolve(entry.installPath) !== cachePath) ||
+					[...peerLinks.values()].flat().some(target => target !== cachePath);
+				if (peerLinks.size > 0 && (namesOtherCopy || !peerLinks.has(packageName) || peerLinks.size > 1)) {
 					await this.#assertRuntimePackageNameAvailable(
 						peerScope,
 						packageName,
@@ -595,7 +620,7 @@ export class MarketplaceManager {
 					);
 					const pathAtNewName = this.#runtimePackagePath(peerScope, packageName);
 					const target = await readPluginDirectoryLink(pathAtNewName);
-					if (target === null || (target && logicalCachePath(target) !== cachePath)) {
+					if (target === null || (target && logicalCachePath(target) !== staged.logicalPath)) {
 						throw new Error(`Runtime package name "${packageName}" is already occupied`);
 					}
 					await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(peerScope));
@@ -760,12 +785,16 @@ export class MarketplaceManager {
 			await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(targetScope));
 
 			// Leave the registration in place until the runtime paths are removed so an interrupted
-			// uninstall can retry.
+			// uninstall can retry. The retirement records come first: every name they and the pending links
+			// below take has a bounded length (`.retire-` and a 16-digit hash; `.unlink-` and a runtime name
+			// of at most 214 bytes), so no name this filesystem refuses stops the uninstall halfway, and a
+			// retry or a repair still finds the keys while the version stays registered.
 			const retired = new Set(targetEntries.map(entry => logicalCachePath(entry.installPath)));
-			const config = await this.#loadRuntimeConfig(targetScope);
+			for (const paths of runtimePaths.values()) for (const target of paths) retired.add(logicalCachePath(target));
+			await recordCacheRetirement(cachePrefix, retired);
 			const retiredLinks = new Set<string>();
-			for (const [packageName, paths] of runtimePaths) {
-				for (const target of paths) retired.add(logicalCachePath(target));
+			const removedNames: string[] = [];
+			for (const packageName of runtimePaths.keys()) {
 				const active = this.#runtimePackagePath(targetScope, packageName);
 				const pending = path.join(path.dirname(active), `${RETIRED_RUNTIME_LINK_PREFIX}${path.basename(active)}`);
 				const linked = await readPluginDirectoryLink(active);
@@ -782,13 +811,18 @@ export class MarketplaceManager {
 					}
 					await this.#unlinkRuntimePlugin(targetScope, packageName);
 				}
+				removedNames.push(packageName);
+			}
+			// PluginManager writes this lock without the cache lock. Read it once the links are gone, so a
+			// setting it wrote meanwhile stays.
+			const config = await this.#loadRuntimeConfig(targetScope);
+			for (const packageName of removedNames) {
 				delete config.plugins[packageName];
 				delete config.settings[packageName];
 			}
 			await this.#writeRuntimeConfig(targetScope, config);
 			for (const pending of retiredLinks) await fs.rm(pending, { force: true });
 			const updatedReg = removeInstalledPlugin(targetReg, pluginId);
-			await recordCacheRetirement(cachePrefix, retired);
 			await writeInstalledPluginsRegistry(this.#registryPath(targetScope), updatedReg);
 			await this.#repairCache(trash, { cachePrefix, updateIndex: true });
 
@@ -1445,44 +1479,74 @@ export class MarketplaceManager {
 			}
 			live.push(registryPath);
 		}
-		return { indexPath, indexed, registries, unreadable, live };
+		// Every known scope's runtime root, an empty or unreadable registry's included: a runtime link there
+		// can still name a copy.
+		const runtimeRoots = [userPath, ...projects].map(registryPath => path.dirname(registryPath));
+		return { indexPath, indexed, registries, unreadable, live, runtimeRoots };
 	}
 
-	async #repairCache(trash: Set<string>, options: { cachePrefix?: string; updateIndex?: true }) {
-		const { indexPath, indexed, registries, unreadable, live } = await this.#readCacheReferences();
-		const referenced = new Set(
-			Array.from(collectReferencedPaths(...registries.values()), file => path.resolve(file)),
-		);
-		const contents = await collectCacheKeys(this.#opts.pluginsCacheDir);
-		cacheKeys: for (const [key, entries] of contents) {
-			// A `bun test` process reads only its own registries, which do not list the developer's installs, so
-			// no check here can see that one of them uses a key; it leaves a key that leads into the
-			// developer's plugin state alone (see isDeveloperPluginStateInTestRunner).
-			if (isDeveloperPluginStateInTestRunner(key)) continue;
-			for (const entry of entries) {
-				if (entry.kind === "trash") trash.add(entry.path);
+	/**
+	 * The cache paths repair and reclaim must keep: each path a known registry names (the user's, the
+	 * current project's and each indexed project's), and each target of a runtime link in those scopes, as
+	 * the link names it and resolved. An upgrade or a release 1 reinstall can switch a runtime link before it
+	 * writes its registry, and a stopped one never writes it. Only a registry registers a key, which lets
+	 * repair publish its link again; a runtime link alone keeps what it names and restores nothing, so a
+	 * link an uninstall left behind never brings the plugin back. Paths are spelled through the manager's
+	 * cache directory, as collectCacheKeys spells them.
+	 */
+	async #collectProtectedPaths(registries: Iterable<InstalledPluginsRegistry>, runtimeRoots: Iterable<string>) {
+		const cacheDir = path.resolve(this.#opts.pluginsCacheDir);
+		const physicalCache = await fs.realpath(cacheDir).catch(() => cacheDir);
+		const protectedPaths = new Set<string>();
+		const registeredKeys = new Set<string>();
+		const protect = async (file: string, registers: boolean) => {
+			const resolved = path.resolve(file);
+			const parent = path.dirname(resolved);
+			const inCache =
+				parent === cacheDir ||
+				parent === physicalCache ||
+				(await fs.realpath(parent).catch(() => parent)) === physicalCache;
+			const spelled = inCache ? path.join(cacheDir, path.basename(resolved)) : resolved;
+			protectedPaths.add(spelled);
+			if (inCache && registers) registeredKeys.add(logicalCachePath(spelled));
+		};
+		for (const file of collectReferencedPaths(...registries)) await protect(file, true);
+		for (const root of runtimeRoots) {
+			for (const { linkPath } of await this.#readRuntimeLinks(path.join(root, "node_modules"))) {
+				const target = await readPluginDirectoryLink(linkPath);
+				if (typeof target !== "string") continue;
+				await protect(target, false);
+				const resolved = await fs.realpath(linkPath).catch(() => undefined);
+				if (resolved) await protect(resolved, false);
 			}
+		}
+		return { protects: (file: string) => protectedPaths.has(file), registeredKeys };
+	}
+
+	/**
+	 * Repair each key of the cache (of `cachePrefix`'s plugin only, unless a retirement record names it) and
+	 * reclaim the ones no known registry names any more. Returns the keys the registries name.
+	 */
+	async #repairCache(trash: Set<string>, options: { cachePrefix?: string; updateIndex?: true }) {
+		const { indexPath, indexed, registries, unreadable, live, runtimeRoots } = await this.#readCacheReferences();
+		const cacheDir = path.resolve(this.#opts.pluginsCacheDir);
+		// A `bun test` process reads only its own registries, which do not list the developer's installs, so
+		// no check here can see that one of them uses a key; it leaves the developer's plugin state alone
+		// (see isDeveloperPluginStateInTestRunner).
+		if (!isDeveloperPluginStateInTestRunner(cacheDir)) await sweepCacheDirectory(cacheDir, trash);
+		const { protects, registeredKeys } = await this.#collectProtectedPaths(registries.values(), runtimeRoots);
+		for (const [key, entries] of await collectCacheKeys(cacheDir)) {
+			if (isDeveloperPluginStateInTestRunner(key)) continue;
 			const retirement = entries.find(entry => entry.kind === "retirement");
 			if (!retirement && options.cachePrefix && getPublishedCacheVersion(options.cachePrefix, key) === undefined)
 				continue;
-			const owned = referenced.has(key);
-			if (!owned && (!retirement || unreadable)) continue;
-			if (!owned) {
-				// An upgrade can switch a runtime link before committing its new registry entry.
-				const [marketplace, name] = path.basename(key).split("___", 2);
-				const pluginId = buildPluginId(name, marketplace);
-				for (const [registryPath, registry] of registries) {
-					if (!getInstalledPlugin(registry, pluginId)?.length) continue;
-					const modules = path.join(path.dirname(registryPath), "node_modules");
-					for (const { linkPath } of await this.#readRuntimeLinks(modules)) {
-						const target = await readPluginDirectoryLink(linkPath);
-						if (target && logicalCachePath(target) === key) continue cacheKeys;
-					}
-				}
-			}
-			const mode = owned ? "repair" : "reclaim";
-			await repairCachedPlugin(key, entries, referenced, mode, trash);
-			if (retirement && !unreadable) await fs.rm(retirement.path, { force: true });
+			const registered = registeredKeys.has(key);
+			if (!registered && (!retirement || unreadable)) continue;
+			await repairCachedPlugin(key, entries, { registered, protects }, registered ? "repair" : "reclaim", trash);
+			// A reclaim that had to keep a path a runtime link names (the key, when present, is one of the
+			// entries) keeps its record, so a repair after that link goes finishes it.
+			const held = !registered && entries.some(entry => protects(entry.path));
+			if (retirement && !unreadable && !held) await fs.rm(retirement.path, { force: true });
 		}
 		if (
 			options.updateIndex &&
@@ -1490,7 +1554,7 @@ export class MarketplaceManager {
 		) {
 			await writeProjectRegistriesIndex(indexPath, live);
 		}
-		return referenced;
+		return registeredKeys;
 	}
 
 	async checkPluginCache(mode: "report" | "fix"): Promise<Array<{ path: string; fixed: boolean }>> {
