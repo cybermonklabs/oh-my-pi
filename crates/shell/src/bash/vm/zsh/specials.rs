@@ -1054,6 +1054,7 @@ pub fn hand_save_to_scalar(
 					VarValue::Assoc(items) => PValue::Hash(items.to_vec()),
 				};
 				store_tied_array(ex, t, value)?;
+				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 			},
 			Special::TiedArray(t) => {
 				if !super::params::keep_hidden_path(ex, t.scalar().as_bytes(), true)? {
