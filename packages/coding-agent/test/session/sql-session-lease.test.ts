@@ -816,12 +816,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						return result;
 					},
 				});
+				/** PLANT: the client, for a stray statement. */
+				let stray: SqlSessionStorageTransaction | undefined;
 				const storage = await db.open({
 					lease,
 					wrap: client => {
 						const slotsOf =
 							typeof client.options.max === "number" ? client.options.max : Number.POSITIVE_INFINITY;
 						const reserve = client.reserve?.bind(client);
+						stray = watch(client);
 						return {
 							options: client.options,
 							unsafe: watch(client).unsafe,
@@ -900,6 +903,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await sleepUntil(ref.startedAt + validityMs + pollMs);
 					const late: Probe = { startedAt: performance.now() };
 					const lateDone = start(late, () => storage.writeText(second, transcript(OTHER_ID, "late")));
+					// PLANT: a stray COMMIT on the store's client, outside any write, while the late write waits.
+					setTimeout(() => void stray?.unsafe("COMMIT").catch(() => undefined), 100);
 					// The first held beat's answer goes to the store once the validity of that beat's own send has ended,
 					// while the late write still waits: a validity counted from the answer would let it go.
 					const heldRound = await Promise.race([heldFirst.promise, lateDone.then(() => undefined)]);
