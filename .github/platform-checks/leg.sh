@@ -149,8 +149,9 @@ as_who rm -f "$junit"
 # bound a leg: a watchdog sends nextest SIGTERM 325 minutes in, and nextest stops its tests and
 # still writes its JUnit report before the job's limit (345 minutes) would kill it. (On
 # Windows the signal ends nextest at once, with no report; the leg then reads UNKNOWN.) The 20
-# minutes between them also hold the steps before this one, the archive's download included (at
-# most two 5-minute tries, platform-checks-platform.yml), and the upload after it.
+# minutes between them also hold the steps before this one, the archive's download (at most two
+# 5-minute tries, platform-checks-platform.yml) and its zstd -t (at most 2 minutes, pc.py
+# ZSTD_SECONDS) included, and the upload after it.
 fired=$PC/deadline-fired
 rm -f "$fired"
 s=$(date +%s)

@@ -202,7 +202,8 @@ jobs:
       # re-run), and that run's first try hung for 40 minutes, until the cancel. So each try has a
       # 5-minute bound, over twice the longest, and a try that fails or is stopped is made once
       # more on an empty folder. The job's 345 minutes less leg.sh's 325-minute watchdog leave 20
-      # for every step but the tests, upload included; the two tries take at most 10 of them.
+      # for every step but the tests, upload included; the two tries take at most 10 of them, and
+      # pick-archive's zstd -t at most 2 over all of the leg's archives (pc.py ZSTD_SECONDS).
       # A try that does not complete can leave part of an archive, and one a byte short still
       # runs and passes: after two such tries the folder is emptied, pick-archive reads no folder
       # unless a try completed, and it takes no archive that `zstd -t` does not read whole.

@@ -72,6 +72,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime
@@ -508,25 +509,31 @@ def pick_archive(candidates, tree, fault=lambda c: ""):
     return None
 
 
-# How long `zstd -t` may take on one archive; past it the archive is not taken. The largest archive
-# seen is 3.25 GB (run 53143085354).
-ZSTD_SECONDS = 300
+# How long `zstd -t` may take over all of one leg's archives together; an archive not tested by
+# then is not taken. It comes out of the 20 minutes between the leg job's limit and leg.sh's
+# watchdog (leg.sh), as the archive download does. pick-archive, zstd -t included, took 5.5 s on a
+# 1.55 GB archive (run 53156827738, ubuntu-24.04); the largest archive artifact seen is 3.25 GB
+# (run 53143085354).
+ZSTD_SECONDS = 120
 
 
-def archive_fault(path):
+def archive_fault(path, deadline, budget):
     """Why the archive at path is not whole, or "": `zstd -t` decompresses every frame to its end
     and writes nothing. nextest reads an archive only as far as the end of its tar, so an archive
     one byte short still extracted, and its tests ran and passed; zstd -t reads it as a premature
-    end. An archive zstd cannot test is not taken either."""
+    end. An archive zstd cannot test is not taken either, nor one it cannot test by `deadline`
+    (time.monotonic()), the end of the `budget` seconds that all of the leg's archives share."""
     path = Path(path)
     zstd = shutil.which("zstd")
     if not zstd:
         return f"{path.name} not tested: zstd is not on PATH"
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return f"{path.name} not tested: the {budget} s for testing this leg's archives ran out"
     try:
-        p = subprocess.run([zstd, "-t", "-q", str(path)], capture_output=True, text=True, errors="replace",
-                           timeout=ZSTD_SECONDS)
+        p = subprocess.run([zstd, "-t", "-q", str(path)], capture_output=True, text=True, errors="replace", timeout=left)
     except subprocess.TimeoutExpired:
-        return f"{path.name} not tested: zstd -t did not end in {ZSTD_SECONDS} s"
+        return f"{path.name} not tested: zstd -t did not end within the {budget} s for testing this leg's archives"
     except OSError as err:
         return f"{path.name} not tested: zstd -t did not start ({err})"
     if p.returncode != 0:
@@ -546,12 +553,13 @@ def download_gap(what, tries):
     return f"the download of {what} did not complete (its tries: {', '.join(t or 'no outcome given' for t in tries)})"
 
 
-def choose_archive(root, stem, tree, dest, meta_path, fields, tries):
+def choose_archive(root, stem, tree, dest, meta_path, fields, tries, budget=ZSTD_SECONDS):
     """Moves the contents of the folder <stem>-a<attempt> under root that pick_archive chooses, its
     archive tested by archive_fault, into dest, and returns 0. tries: the download's step outcomes;
-    when none is success, no folder is read. When no attempt qualifies, writes meta_path with
-    `fields` (platform, tree, who, leg) and a note that names the build and why each attempt seen
-    was refused, and returns 1. A leg cannot see artifact ids, so each candidate's id is None."""
+    when none is success, no folder is read. budget: the seconds `zstd -t` may take over all the
+    archives it tests. When no attempt qualifies, writes meta_path with `fields` (platform, tree,
+    who, leg) and a note that names the build and why each attempt seen was refused, and returns
+    1. A leg cannot see artifact ids, so each candidate's id is None."""
     def refuse(note):
         path = Path(meta_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -575,7 +583,8 @@ def choose_archive(root, stem, tree, dest, meta_path, fields, tries):
                            "plant_exit": kv.get("plant_exit", ""),
                            "archives": {f.name for f in d.glob("*.tar.zst") if f.is_file() and f.stat().st_size > 0}})
     candidates.sort(key=lambda c: c["attempt"])
-    chosen = pick_archive(candidates, tree, lambda c: archive_fault(c["dir"] / f"{tree}.tar.zst"))
+    deadline = time.monotonic() + budget
+    chosen = pick_archive(candidates, tree, lambda c: archive_fault(c["dir"] / f"{tree}.tar.zst", deadline, budget))
 
     def said(c):
         if "why" not in c:  # older than the one chosen, so not tested
@@ -2111,10 +2120,11 @@ def archive_selftest():
     with tempfile.TemporaryDirectory() as tmp:
         runs = iter(range(1000))
 
-        def choose(tree, attempts, tries=("success", "skipped"), path=None):
+        def choose(tree, attempts, tries=("success", "skipped"), path=None, budget=None):
             """choose_archive over fresh folders. attempts: {n: (build.env text or None, archive
             files)}; a file is a name, whose content is a whole zstd frame holding "attempt <n>",
-            or (name, content). tries: the download's step outcomes. path: PATH while it runs."""
+            or (name, content). tries: the download's step outcomes. path: PATH while it runs.
+            budget: the seconds for zstd -t over all the archives (None: the tool's own)."""
             d = Path(tmp) / f"run{next(runs)}"
             (d / "archives").mkdir(parents=True)
             for n, (record, files) in attempts.items():
@@ -2132,7 +2142,8 @@ def archive_selftest():
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = choose_archive(d / "archives", "pc-archive-macos-head", tree, d / "archive",
-                                        d / "results" / "meta.env", fields, tries=list(tries))
+                                        d / "results" / "meta.env", fields, tries=list(tries),
+                                        **({} if budget is None else {"budget": budget}))
             finally:
                 if saved is not None:
                     os.environ["PATH"] = saved
@@ -2163,6 +2174,20 @@ def archive_selftest():
                   "build head on macos did not complete (its tries: ")
         empty_path = Path(tmp) / "no-tools"
         empty_path.mkdir()
+        # A zstd that takes 3 s on any archive and reads it as not whole: three attempts with 5 s
+        # for all of them must end in about 5 s, the oldest never tested (with one timeout per
+        # archive they took 9 s and more, and three of the tool's own could take 15 minutes).
+        slow = Path(tmp) / "slow-zstd"
+        slow.mkdir()
+        (slow / "zstd").write_text(f"#!{sys.executable}\nimport sys, time\ntime.sleep(3)\nsys.exit(1)\n", encoding="utf-8")
+        (slow / "zstd").chmod(0o755)
+
+        def shared(budget):
+            s = time.monotonic()
+            rc, _, d = choose("head", {n: (built, ["head.tar.zst"]) for n in (1, 2, 3)},
+                              path=f"{slow}{os.pathsep}{os.environ.get('PATH', '')}", budget=budget)
+            note = read_kv(d / "results" / "meta.env").get("note", "")
+            return f"rc {rc}; within the budget: {time.monotonic() - s < budget + 3}; {note[note.find('[a1:'):]}"
 
         rows += [
             ("folders: the head leg takes attempt 10, not 9 (attempts compare as numbers)", "rc 0, attempt 10",
@@ -2203,6 +2228,12 @@ def archive_selftest():
              lambda: took("head", {1: (built, ["head.tar.zst"])}, tries=("failure", "success"))),
             ("the report reads the download's note", "no archive of head is read: the download of the archives",
              lambda: reported("head", {1: (built, ["head.tar.zst"])}, tries=("failure", "failure"))),
+            ("folders: zstd -t's seconds are shared: three slow archives, 5 s for all: the oldest not tested",
+             "rc 1; within the budget: True; [a1: head.tar.zst not tested: the 5 s for testing this leg's archives ran out",
+             lambda: shared(5)),
+            ("  control: the same three, 60 s for all: each tested, none whole",
+             "rc 1; within the budget: True; [a1: head.tar.zst is not whole: zstd -t exit 1: no message, a2: head.tar.zst is not "
+             "whole: zstd -t exit 1: no message, a3: head.tar.zst is not whole: zstd -t exit 1: no message]", lambda: shared(60)),
         ]
         for name, want, fn in rows:
             try:
