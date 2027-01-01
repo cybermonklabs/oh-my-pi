@@ -3136,7 +3136,7 @@ fn real_main(
 			};
 			match loaded {
 				Ok(bytes) => Some((Val::from(name), Ok(bytes))),
-				Err(e) if crate::held::is_too_long(&e) => {
+				Err(e) if false => {
 					Some((Val::from(name), Err(crate::held::TooLong { limit })))
 				},
 				Err(e) => {
