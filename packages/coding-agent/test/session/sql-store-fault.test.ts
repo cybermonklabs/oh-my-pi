@@ -26,14 +26,29 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	SessionLeaseFenceTimeoutError,
+	SessionLeaseLostError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { storeFault } from "@oh-my-pi/pi-coding-agent/session/sql-store-fault";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { bundleDist } from "../../scripts/bundle-dist";
 import { compileCodingAgent } from "../../scripts/compile-binary";
-import { DB_NOW, type LeaseDb, openLeaseDb, rejection, STILL, transcript } from "./sql-session-lease-fixture";
+import {
+	DB_NOW,
+	type LeaseDb,
+	openLeaseDb,
+	rejection,
+	reserveWrapped,
+	STILL,
+	transcript,
+} from "./sql-session-lease-fixture";
 
 const PG_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const VARIABLE = "PI_SESSION_STORE_FAULT";
@@ -51,6 +66,8 @@ const CLIENT_AHEAD_MS = 20_000;
 const RELEASE_OMP = process.env.OMP_TEST_RELEASE_OMP;
 /** A build of a whole CLI bundle or binary, under a loaded runner. */
 const BUILD_MS = 600_000;
+/** How long after the store wrote it the append's first fence goes out in the lapse case. */
+const FENCE_DELAY_MS = 40;
 
 /** Run `run` with this tree a staging test image: the marker written beside the fault module, removed after. */
 async function inTestImage<T>(run: () => Promise<T> | T): Promise<T> {
@@ -184,9 +201,13 @@ describe.skipIf(!PG_URL)(`${VARIABLE} on PostgreSQL: each fault breaks the lease
 	}
 
 	/** A store of `db`, opened with `fault` in a test image, or as a release opens it with none. */
-	function openStore(db: LeaseDb, fault: Fault | undefined): Promise<SqlSessionStorage> {
-		if (fault === undefined) return db.open({ lease: STILL });
-		return inTestImage(() => withVariable(fault, () => db.open({ lease: STILL })));
+	function openStore(
+		db: LeaseDb,
+		fault: Fault | undefined,
+		wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient,
+	): Promise<SqlSessionStorage> {
+		if (fault === undefined) return db.open({ lease: STILL, wrap });
+		return inTestImage(() => withVariable(fault, () => db.open({ lease: STILL, wrap })));
 	}
 
 	it("refuses to open a store with a fault set outside a test image, naming the variable", async () => {
@@ -295,6 +316,107 @@ describe.skipIf(!PG_URL)(`${VARIABLE} on PostgreSQL: each fault breaks the lease
 			heartbeatNotAhead: heartbeatAheadMs <= 0,
 			readAtWithin: readAt >= before && readAt <= after,
 		}).toEqual({ heartbeatNotAhead: true, readAtWithin: true });
+	});
+
+	/**
+	 * Another store holds a live lease of the session, and a transaction holds its lease row's lock (`FOR UPDATE`, no
+	 * session lock); a store with `fault` that holds no claim writes the session meanwhile. What the write did, and
+	 * the stored content.
+	 */
+	async function unclaimedWriteBesideLockedRow(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		const holder = await db.open({ lease: STILL });
+		expect(await holder.acquireSessionClaim?.(ID, file)).toBeFunction();
+		await holder.writeText(file, transcript(ID, "the holder's"));
+		await holder.drain();
+		const writer = await openStore(db, fault);
+		const unlock = await db.lockLeaseRow(ID);
+		try {
+			const outcome = await writer.writeText(file, transcript(ID, "without a claim")).then(
+				() => "written",
+				(error: unknown) => error,
+			);
+			return { outcome, content: (await db.row(file))?.content ?? "" };
+		} finally {
+			await unlock();
+		}
+	}
+
+	// If this regresses, the fault's write without a claim waits for the lease row's lock it never took before, and
+	// is refused for now where the fault let it through.
+	it("session_match: a write without a claim passes another holder's live lease while a transaction holds its row locked", async () => {
+		const { outcome, content } = await unclaimedWriteBesideLockedRow("session_match");
+		expect({ outcome, stored: content.includes("without a claim") }).toEqual({ outcome: "written", stored: true });
+	});
+
+	it("control for session_match beside a locked row: without the fault the live lease refuses the write", async () => {
+		const { outcome, content } = await unclaimedWriteBesideLockedRow(undefined);
+		expect({ lost: outcome instanceof SessionLeaseLostError, stored: content.includes("without a claim") }).toEqual({
+			lost: true,
+			stored: false,
+		});
+	});
+
+	/**
+	 * A store with `fault` claims a session and writes it; its row then lapses on the lease's clock alone (this
+	 * process saw the claim answered a moment ago), and the store appends a line, whose first fence goes out
+	 * {@link FENCE_DELAY_MS} after the store wrote it. What the append did, and the stored content.
+	 */
+	async function appendAfterRowLapse(fault: Fault | undefined) {
+		const db = await leaseDb();
+		const file = sessionFile(db);
+		let armed = false;
+		const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query, values) {
+				if (armed && query.includes(" AS held")) {
+					armed = false;
+					await Bun.sleep(FENCE_DELAY_MS);
+				}
+				return executor.unsafe(query, values);
+			},
+		});
+		const store = await openStore(db, fault, client => ({
+			options: client.options,
+			unsafe: late(client).unsafe,
+			transaction: callback => client.transaction(transaction => callback(late(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, late),
+		}));
+		expect(await store.acquireSessionClaim?.(ID, file)).toBeFunction();
+		await store.writeText(file, transcript(ID, "before the lapse"));
+		await store.drain();
+		await db.ageLease(ID, STILL.expiryMs * 2);
+		const line = `${JSON.stringify({ type: "custom", customType: "fault", id: "after", data: "after the lapse" })}\n`;
+		armed = true;
+		const outcome = await store
+			.openWriter(file)
+			.append(line)
+			.then(
+				() => "written",
+				(error: unknown) => (error instanceof SessionLeaseFenceTimeoutError ? error.reason : error),
+			);
+		return { outcome, content: (await db.row(file))?.content ?? "", lost: store.sessionClaimLost?.(ID) };
+	}
+
+	// If this regresses, the fault's append runs again after it confirmed its claim with the clock it read before
+	// the confirmation, finds the row the confirmation refreshed ahead of that clock, and refuses itself.
+	it("client_time: an append whose row lapsed lands once its claim is confirmed", async () => {
+		const { outcome, content, lost } = await appendAfterRowLapse("client_time");
+		expect({ outcome, stored: content.includes("after the lapse"), lost }).toEqual({
+			outcome: "written",
+			stored: true,
+			lost: false,
+		});
+	});
+
+	it("control for client_time after a lapse: without the fault the append lands once its claim is confirmed", async () => {
+		const { outcome, content, lost } = await appendAfterRowLapse(undefined);
+		expect({ outcome, stored: content.includes("after the lapse"), lost }).toEqual({
+			outcome: "written",
+			stored: true,
+			lost: false,
+		});
 	});
 });
 
