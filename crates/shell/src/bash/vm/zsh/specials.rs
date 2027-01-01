@@ -972,6 +972,7 @@ pub fn end_tie_locals(ex: &mut Expander<'_, '_>, ties: &[Tie]) -> X<()> {
 			.without(Attrs::INVISIBLE);
 		let var = state::Var::scalar(BString::default(), attrs);
 		state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
+		mark_array_unset(ex, t, true)?;
 	}
 	Ok(())
 }
