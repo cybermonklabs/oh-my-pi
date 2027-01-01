@@ -18,7 +18,16 @@ import {
 	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, TSchema, Usage } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Model,
+	ServiceTierByFamily,
+	ToolCall,
+	TSchema,
+	Usage,
+} from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
@@ -120,6 +129,8 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { maskStoredData } from "../session/session-entry-mask";
+import type { SessionEntry } from "../session/session-entries";
+import { expandLeftOutTurns } from "../session/left-out-turns";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
@@ -1773,6 +1784,25 @@ interface SubagentRunMonitor {
 	attach(session: AgentSession): () => void;
 	/** Best-effort capture of the last assistant text for cancelled-run salvage. */
 	captureSalvage(session: AgentSession): void;
+	/**
+	 * A turn this drive does not own took the session before this drive's prompt could: an IRC wake
+	 * that won the prompt race. Call with the monitor detached; until {@link endCompetingTurn}, the
+	 * salvage hands over nothing, and the replies the monitor saw since it attached were that turn's.
+	 */
+	beginCompetingTurn(): void;
+	/** The competing turn has ended: what it left in `session` joins what this drive found there. */
+	endCompetingTurn(session: AgentSession): void;
+	/**
+	 * A prompt of this drive is going out to `session`. Until the run it claims starts ({@link claimRun}),
+	 * a run that holds the session is none of this drive's: a wake the prompt waits out, or one that held
+	 * the session already. The monitor takes none of its replies for this drive's.
+	 */
+	expectRunClaim(session: AgentSession): void;
+	/**
+	 * The prompt is about to claim `session` for its own run (`PromptOptions.onRunClaim`, called again before
+	 * each retry): the first run to start after the last call is the prompt's.
+	 */
+	claimRun(session: AgentSession): void;
 	lastAssistantSalvageText(): string | undefined;
 	/**
 	 * Text of the last assistant turn that read as a report — prose, with no
@@ -1831,6 +1861,17 @@ function rejectionText(reason: unknown): string {
 	} catch {
 		return `<${typeof reason} that cannot be converted to a string>`;
 	}
+}
+
+/**
+ * The identity a reply keeps through every copy a session makes of it: the stored identity
+ * (`sessionMessagePersistenceKey` in turn-persistence.ts) without the stop reason and the content, which a cut
+ * copy rewrites (`navigateTree` with `keepPart`). Two replies of one model in one millisecond share it only where
+ * neither carries a response id. Undefined for a reply with no timestamp, which has only its object.
+ */
+function replyProvenance(message: AssistantMessage): string | undefined {
+	if (typeof message.timestamp !== "number") return undefined;
+	return `${message.timestamp}:${message.provider}:${message.model}:${message.responseId ?? ""}`;
 }
 
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
@@ -1931,6 +1972,42 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let terminalError: string | undefined;
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
+	// The replies the monitor saw this drive's own runs start, stream or end: this drive's own work, whatever
+	// the session held when the monitor took it over ({@link captureSalvage}). Kept by object and by
+	// {@link replyProvenance}.
+	let ownReplies = new WeakSet<AgentMessage>();
+	let ownReplyKeys = new Set<string>();
+	/** The assistant message the latest `message_update` carried ({@link noteOwnReply} once per object). */
+	let lastUpdateSnapshot: AgentMessage | undefined;
+	const noteOwnReply = (message: AgentMessage): void => {
+		// A run that is not this drive's can hold the session between a prompt of this drive going out and
+		// the run that prompt claims starting: one that held it already, or a wake the prompt waits out
+		// instead of being refused as busy. The monitor sees it start, stream and end its replies, and none
+		// of them is this drive's.
+		if (message.role !== "assistant" || foreignRunOpen) return;
+		ownReplies.add(message);
+		// Only a provenance with a response id names one reply: without one, two replies of a model in one
+		// millisecond share it, and a copy of an earlier one would pass for this drive's.
+		if (!message.responseId) return;
+		const key = replyProvenance(message);
+		if (key !== undefined) ownReplyKeys.add(key);
+	};
+	const isOwnReply = (reply: AssistantMessage): boolean => {
+		if (ownReplies.has(reply)) return true;
+		const key = replyProvenance(reply);
+		return key !== undefined && ownReplyKeys.has(key);
+	};
+	// A prompt of this drive claims the session for a run of its own (`PromptOptions.onRunClaim`): the first
+	// run to start after its last claim is the prompt's. Until then another run can hold the session, and
+	// what it leaves belongs to it.
+	/** Set from a prompt of this drive going out until the run it claimed starts. */
+	let awaitingOwnRun = false;
+	/** Set by the prompt's claim until the next run starts, which is then the prompt's own. */
+	let runClaimed = false;
+	/** Set while a run the awaiting prompt did not claim holds the session, until the prompt's own run starts. */
+	let foreignRunOpen = false;
+	/** Set once such a run held the session since the prompt went out, until the prompt's own run starts. */
+	let foreignRunSeen = false;
 	// The latest prose that can describe completed work. Locally runnable work
 	// invalidates it; after tools Cursor already ran server-side, only text
 	// following the last such call qualifies. A text-less yield turn may still
@@ -2493,6 +2570,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		switch (event.type) {
 			case "message_start":
 				if (event.message?.role === "assistant") {
+					noteOwnReply(event.message);
 					assistantStreaming = true;
 					setStreaming(undefined);
 					resetRecentOutput();
@@ -2742,6 +2820,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 			case "message_update": {
 				if (event.message?.role !== "assistant") break;
+				// An abort that ends the stream before its `message_end` leaves this snapshot in the transcript: the
+				// agent appends its last update's message. Noted once per object.
+				if (event.message !== lastUpdateSnapshot) {
+					lastUpdateSnapshot = event.message;
+					noteOwnReply(event.message);
+				}
 				// Optional at runtime: a replayed content update carries no stream event.
 				const update: AssistantMessageEvent | undefined = event.assistantMessageEvent;
 				if (!update) {
@@ -2789,6 +2873,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
 					sawAssistantMessage = true;
+					noteOwnReply(event.message);
 					loopAnswered = true;
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
@@ -2907,6 +2992,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "agent_start":
 				pausedLoopCollected = false;
 				loopAnswered = false;
+				if (runClaimed) {
+					// The first run to start after the prompt's last claim is the prompt's own, and so is
+					// everything the monitor sees until the next prompt goes out.
+					runClaimed = false;
+					awaitingOwnRun = false;
+					foreignRunOpen = foreignRunSeen = false;
+				} else if (awaitingOwnRun) {
+					// A run the awaiting prompt did not claim: a wake it waits out instead of being refused.
+					foreignRunOpen = foreignRunSeen = true;
+				}
 				break;
 
 			case "todo_reminder":
@@ -2953,7 +3048,112 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		}
 	};
 
+	/**
+	 * What the session held when this monitor took it over: the work of drives and wake turns that had
+	 * already ended, never of this one. {@link captureSalvage} hands none of it over as this run's last
+	 * activity.
+	 *
+	 * That is every reply the session held then, not only the one its reader answered with: a tree
+	 * navigation, a context rebuild or a reload during this run makes any of them the session's newest
+	 * reply again, an older one or one on another branch as readily as the last, and may hand it back as
+	 * a copy, a cut one included. So each is kept by its object and by {@link replyProvenance}: the
+	 * reader's answer (a terminal failure the session retained, which stands in front of the
+	 * transcript), the transcript with the failed turns a rebuild left out (the reader walks it once a
+	 * run's start clears that retention), and every branch of the session's tree.
+	 */
+	const repliesHeldAtStart = new WeakSet<AgentMessage>();
+	const replyKeysHeldAtStart = new Set<string>();
+	/**
+	 * Whether the boundary listed every reply the session can hand back. A session manager that could not
+	 * list its entries leaves the replies on other branches unknown here.
+	 */
+	let repliesListedAtStart = true;
+	/** The session manager's readers the boundary uses. A session built for a test or a host may carry none of them. */
+	type BoundaryReader = "getEntries" | "getEntriesView" | "getSessionId" | "getSessionFile" | "loadRevision";
+	type BoundaryManager = Partial<Pick<SessionManager, BoundaryReader>> | undefined;
+	/** The manager's own entry list, which it appends to in place. */
+	const entriesViewOf = (manager: BoundaryManager): readonly SessionEntry[] | undefined => {
+		try {
+			return manager?.getEntriesView?.();
+		} catch {
+			return undefined;
+		}
+	};
+	/**
+	 * The journal the boundary listed the replies of: its session id, its file, the revision its entries were read in
+	 * whole at, and the list that holds them. A switch to another session or to a copy of this one in another file, and
+	 * a reload of this one, which another writer may have continued, bring back replies it never listed. So do
+	 * entries another writer added to the file that an ordinary append takes in (`#adoptForeignEntries`): the manager
+	 * then holds its entries in a new list, as it does after a load, a reset or a rolled-back batch.
+	 */
+	interface BoundaryJournal {
+		id: string | undefined;
+		file: string | undefined;
+		revision: number | undefined;
+		entries: readonly SessionEntry[] | undefined;
+	}
+	const journalOf = (manager: BoundaryManager): BoundaryJournal => ({
+		id: manager?.getSessionId?.(),
+		file: manager?.getSessionFile?.(),
+		revision: manager?.loadRevision,
+		entries: entriesViewOf(manager),
+	});
+	let journalAtStart: BoundaryJournal | undefined;
+	let replyBoundaryTaken = false;
+	/** Set while a turn this drive does not own holds the session ({@link SubagentRunMonitor.beginCompetingTurn}). */
+	let competingTurn = false;
+	/** Whether a reply held at the boundary has no timestamp: only its object tells it, never a copy of it. */
+	let heldWithoutProvenance = false;
+	const holdAtStart = (message: AgentMessage | undefined): void => {
+		if (message?.role !== "assistant") return;
+		repliesHeldAtStart.add(message);
+		const key = replyProvenance(message);
+		if (key !== undefined) replyKeysHeldAtStart.add(key);
+		else heldWithoutProvenance = true;
+	};
+	/** Whether `reply` is, or is a copy of, a reply the session held at the boundary. */
+	const heldAtStart = (reply: AssistantMessage): boolean => {
+		if (repliesHeldAtStart.has(reply)) return true;
+		const key = replyProvenance(reply);
+		return key !== undefined && replyKeysHeldAtStart.has(key);
+	};
+	/** Hold every reply `session` holds now, and record the journal they were listed from. */
+	const holdRepliesOf = (session: AgentSession): void => {
+		try {
+			holdAtStart(session.getLastAssistantMessage());
+		} catch {
+			// A partial session may not implement the reader; the salvage read below fails the same way.
+		}
+		try {
+			// A real session's transcript is `messages`, the array `state.messages` also returns: walk it
+			// once. A session built for a test or a host may carry only the second, or no transcript or
+			// tree at all.
+			for (const message of expandLeftOutTurns(session.messages ?? session.state?.messages ?? [])) {
+				holdAtStart(message);
+			}
+			const manager: BoundaryManager = session.sessionManager;
+			journalAtStart = journalOf(manager);
+			// The manager's own array, not a copy: this walk appends nothing.
+			const entries = manager?.getEntriesView ? manager.getEntriesView() : (manager?.getEntries?.() ?? []);
+			for (const entry of entries) {
+				if (entry.type === "message") holdAtStart(entry.message);
+			}
+			// A copy of a reply held with no timestamp (a cut, a rebuild, a reload) reads as new: such a
+			// listing does not tell every reply the session can hand back.
+			repliesListedAtStart = !heldWithoutProvenance;
+		} catch {
+			repliesListedAtStart = false;
+		}
+	};
+	/** Record the boundary once, the first time this monitor is given its session. */
+	const takeReplyBoundary = (session: AgentSession): void => {
+		if (replyBoundaryTaken) return;
+		replyBoundaryTaken = true;
+		holdRepliesOf(session);
+	};
+
 	const attach = (session: AgentSession): (() => void) => {
+		takeReplyBoundary(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -3034,9 +3234,40 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const captureSalvage = (session: AgentSession): void => {
 		// Best-effort salvage: capture the last assistant text so
 		// cancelled/aborted children can surface "last activity" instead of
-		// "(no output)".
+		// "(no output)". It reads the session rather than the monitor's own replies: the half-written
+		// answer an abort cut off before its `message_end` reaches a reader through the session alone.
+		//
+		// What the session's reader must not hand over is work from before this monitor took the
+		// session: a cancelled drive whose runs send no request adds no reply, so the transcript still
+		// ends with the one the drive before it produced, and a tree navigation, a rebuild or a reload
+		// in the drive's prompt makes any older reply the newest again. The bounds below tell them apart.
 		try {
-			const lastContent = session.getLastAssistantMessage()?.content;
+			// While a turn this drive does not own holds the session, and when the drive was cancelled
+			// waiting it out, no run of this drive has started: nothing the session holds is its own.
+			if (competingTurn) return;
+			const last = session.getLastAssistantMessage();
+			if (!last) return;
+			// A reply the session held when the boundary was taken, by its object or its provenance: an
+			// earlier drive's reply reads exactly like one of this drive's, and a rebuilt context or a cut
+			// hands it back as a copy. The very object the monitor saw a run of this drive start, stream or
+			// end is this drive's all the same; a reply of this drive known only by a provenance an earlier
+			// one shares is refused with it: nothing tells whose it is.
+			if (!ownReplies.has(last) && heldAtStart(last)) return;
+			// Where the boundary could not list every reply the session can hand back (its manager could
+			// not list its entries, or this run moved the session to another journal, read it in again or
+			// took in another writer's entries), a reply it did not list is not known to be new. Nor is one
+			// a run left that the prompt waiting for its own run did not claim. A reply this monitor saw a
+			// run of this drive start, stream or end is this drive's all the same.
+			const journal = journalOf(session.sessionManager);
+			const listed =
+				repliesListedAtStart &&
+				!foreignRunSeen &&
+				journal.id === journalAtStart?.id &&
+				journal.file === journalAtStart?.file &&
+				journal.revision === journalAtStart?.revision &&
+				journal.entries === journalAtStart?.entries;
+			if (!listed && !isOwnReply(last)) return;
+			const lastContent = last.content;
 			if (Array.isArray(lastContent)) {
 				const text = lastContent
 					.map(block => (block.type === "text" && typeof block.text === "string" ? block.text : ""))
@@ -3049,6 +3280,36 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		} catch {
 			// Salvage is best-effort; partial sessions may not implement it
 		}
+	};
+
+	const beginCompetingTurn = (): void => {
+		competingTurn = true;
+		// A prompt refused as busy started no run of this drive, so the replies the monitor saw since
+		// it attached were the competing turn's.
+		ownReplies = new WeakSet();
+		ownReplyKeys = new Set();
+		lastUpdateSnapshot = undefined;
+	};
+
+	const endCompetingTurn = (session: AgentSession): void => {
+		holdRepliesOf(session);
+		competingTurn = false;
+	};
+
+	const expectRunClaim = (session: AgentSession): void => {
+		awaitingOwnRun = true;
+		runClaimed = false;
+		// A run that holds the session as the prompt goes out is none the prompt claimed: the prompt waits it
+		// out, and what it leaves is its own, not this drive's. A run seen since an earlier attempt of the
+		// prompt (one dropped before it claimed) stays seen until a claim holds what it left.
+		if (session.isStreaming === true) foreignRunOpen = foreignRunSeen = true;
+	};
+
+	const claimRun = (session: AgentSession): void => {
+		// A run the prompt waited out has ended: what it left in the session joins what this drive found
+		// there, so the reply it ended with is refused as one of the session's own, not read as new.
+		if (foreignRunSeen) holdRepliesOf(session);
+		runClaimed = true;
 	};
 
 	return {
@@ -3120,6 +3381,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			activeSession = session;
+			if (session) takeReplyBoundary(session);
 			publishAdvisorState(session);
 			if (session && completionProbe && !completionProbeStarted) {
 				completionProbeStarted = true;
@@ -3148,6 +3410,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		},
 		attach,
 		captureSalvage,
+		beginCompetingTurn,
+		endCompetingTurn,
+		expectRunClaim,
+		claimRun,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: reportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
@@ -3329,7 +3595,15 @@ async function driveSessionToResult(
 			if (session.isDisposed) return;
 			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
-				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
+				// The run this prompt claims is the drive's; one it waits out first is not (`captureSalvage`).
+				monitor.expectRunClaim(session);
+				const onRunClaim = (): void => {
+					monitor.claimRun(session);
+					promptOptions.onRunClaim?.();
+				};
+				await awaitAbortable(
+					session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true, onRunClaim }),
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof PromptDroppedError)) throw err;
@@ -5132,6 +5406,9 @@ async function driveFollowUpTurn(
 				pendingJobs: pendingJobsPolicy(session.settings, parentId, false),
 				onPromptBusy: async () => {
 					attemptUnsubscribe?.();
+					// The wake's replies are not this turn's activity, also the ones it leaves while this turn
+					// waits it out.
+					monitor.beginCompetingTurn();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
 					await session.setWorkPoolYieldItems([]);
 					// The wake reports its turn (settling this same id) only after the session idles.
@@ -5141,6 +5418,7 @@ async function driveFollowUpTurn(
 					});
 					resetYieldTurnState(session.getToolByName("yield"));
 					await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
+					monitor.endCompetingTurn(session);
 					attemptUnsubscribe = attachDrivingMonitor(monitor, session);
 					// The wake that won the race has settled this same id by now; republish this
 					// turn's start so observers do not treat its progress as a straggler.
