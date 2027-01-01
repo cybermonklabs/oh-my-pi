@@ -572,6 +572,8 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 				other,
 				storage: store.storage,
 				content: () => store.content(file),
+				/** What the store holds at `at`: a sibling the copy saved to. */
+				contentOf: (at: string) => store.content(at),
 				refuse: () => store.refuse(),
 				/** The host comes back to the journal its copy still writes. */
 				async comeBack() {
@@ -877,7 +879,7 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 		);
 
 		for (const away of [false, true]) {
-			it(`replaces nothing stored where a header change${away ? " made while the store was away" : ""} would send the copy's whole transcript, says so, and still appends`, async () => {
+			it(`replaces nothing stored where a header change${away ? " made while the store was away" : ""} would send the copy's whole transcript, and stores the output once`, async () => {
 				await using late = await handOver();
 				const warned = vi.spyOn(logger, "warn");
 				if (away) {
@@ -894,14 +896,20 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 				);
 				warned.mockRestore();
 				const content = await late.content();
+				const at = late.copy.getSessionFile() ?? "";
+				const sibling = at === late.file ? "" : await late.contentOf(at);
+				// On a SQL store the copy holds its host's pin: after the host's rewrite, the whole write a header change
+				// the store refused owes cannot prove the row, so the copy saves to a sibling. The journal keeps the
+				// host's edit, and the output is stored once, masked.
+				const forks = away && name !== "file";
 				expect({
 					said: said.length > 0,
 					edit: times(content, "first: NEW"),
 					old: times(content, "first: OLD"),
-					output: times(content, "the command's output"),
-					file: late.copy.getSessionFile() === late.file,
-					// A header change that a SQL store refused is not tried again where the next append fits.
-				}).toEqual({ said: !away || name === "file", edit: 1, old: 0, output: 1, file: true });
+					output: times(content, "the command's output") + times(sibling, "the command's output"),
+					secret: times(content + sibling, MADE_UP_SECRET),
+					file: at === late.file,
+				}).toEqual({ said: !away || name === "file", edit: 1, old: 0, output: 1, secret: 0, file: !forks });
 			}, 30_000);
 		}
 

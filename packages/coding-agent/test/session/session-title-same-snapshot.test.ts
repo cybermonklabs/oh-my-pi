@@ -239,7 +239,7 @@ function sameSnapshotCases<Reader extends SessionStorage>(
 				const outcomes: Array<{ point: string; raced: boolean; pair: string }> = [];
 				for (const point of points) {
 					await writer.writeText(file, first);
-					gate.arm(point, () => writer.writeText(file, second));
+					gate.arm(point, () => writer.writeText(file, second).then(() => {}));
 					const pair = await read(reader, file);
 					outcomes.push({ point: `${point.after ? "after" : "before"} #${point.at}`, raced: gate.ran, pair });
 				}

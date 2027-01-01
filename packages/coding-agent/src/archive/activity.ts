@@ -24,7 +24,7 @@ import { previewLine, shortenPath } from "../utils/render-utils";
 import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { listStatedSessionFiles, parseSessionFileName } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
-import { defaultSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, existsReconciled } from "../session/session-storage";
 import { ARCHIVE_ACTIVITY_DISK_ONLY_REASON, assertSessionsOnDisk } from "../session/session-storage-config";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { TimeWindow } from "../session/time-window";
@@ -314,7 +314,7 @@ export async function readTranscript(
 ): Promise<{ file: string; records: TranscriptRecord[] }> {
 	const storage = defaultSessionStorage();
 	// A transcript file outside the store reads by its path, whatever the store is.
-	if (!path.isAbsolute(idOrFile) || (await storage.exists(idOrFile))) {
+	if (!path.isAbsolute(idOrFile) || (await existsReconciled(storage, idOrFile))) {
 		assertSessionsOnDisk(storage, "The archive's message and transcript view", ARCHIVE_ACTIVITY_DISK_ONLY_REASON);
 	}
 	const file = await resolveSessionFile(idOrFile);

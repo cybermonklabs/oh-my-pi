@@ -24,11 +24,9 @@ import {
 	SessionLeaseLostError,
 	SessionLockError,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import {
-	SessionAppendUnverifiedError,
-	SessionWriteTooLargeError,
-} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SessionWriteTooLargeError } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 
 function shaped(fields: Record<string, unknown>, message = "store error"): Error {
 	return Object.assign(new Error(message), fields);
@@ -125,17 +123,19 @@ const cases: Array<[string, unknown, Kind]> = [
 		"outage",
 	],
 	["a full MySQL table (1114)", mysqlServerError(1114, "HY000", "The table 'omp_sessions_parts' is full"), "outage"],
+	// CHAIN9 section 11 removes the append read-back and its error: an append whose outcome its receipt has not
+	// settled is unknown, and stays the refusal its cause is.
 	[
-		"an append whose read-back of a landed append lost its connection",
-		new SessionAppendUnverifiedError(
+		"an append whose outcome is unknown after it lost its connection",
+		new SessionWriteOutcomeUnknownError(
 			"/sessions/a.jsonl",
 			shaped({ name: "MySQLError", code: "ERR_MYSQL_CONNECTION_CLOSED" }, "Connection closed"),
 		),
 		"outage",
 	],
 	[
-		"an append whose read-back of a landed append met an error that is no outage",
-		new SessionAppendUnverifiedError(
+		"an append whose outcome is unknown after an error that is no outage",
+		new SessionWriteOutcomeUnknownError(
 			"/sessions/a.jsonl",
 			mysqlServerError(1317, "70100", "Query execution was interrupted"),
 		),

@@ -63,7 +63,7 @@ describe.skipIf(!URL_ENV)("rv-m4 round trips", () => {
 		agentDir?.removeSync();
 	});
 
-	it("claims on, warm one-connection pool: append of 1, 5, 50 lines; batches of 5, 50, 20 and 70 large parts", async () => {
+	it("claims on, warm one-connection pool: append of 1, 5, 50 lines; 5 and 50 queued lines", async () => {
 		await using rig = await openRvRig(URL_ENV, { claims: true });
 		const s = await session(rig, ID, true);
 		let stored = s.stored;
@@ -71,8 +71,8 @@ describe.skipIf(!URL_ENV)("rv-m4 round trips", () => {
 			["append 1", () => lines(1, "a1"), false],
 			["append 5 (one text)", () => lines(5, "a5"), false],
 			["append 50 (one text)", () => lines(50, "a50"), false],
-			["appendBatch 5", () => lines(5, "b5"), true],
-			["appendBatch 50", () => lines(50, "b50"), true],
+			["5 queued lines", () => lines(5, "b5"), true],
+			["50 queued lines", () => lines(50, "b50"), true],
 		];
 		for (const [kind, make, isBatch] of cases) {
 			const rts: number[] = [];
@@ -95,14 +95,14 @@ describe.skipIf(!URL_ENV)("rv-m4 round trips", () => {
 		s.release?.();
 	}, 300_000);
 
-	it("claims on, warm: batches of 20 and 70 parts of ~600 KiB (rungs 64 and 256), checked by digest", async () => {
+	it("claims on, warm: 20 and 70 queued lines of ~600 KiB, one part each, checked by digest", async () => {
 		const LARGE_ID = "01a1f600-0000-7000-8000-0000000000a3";
 		await using rig = await openRvRig(URL_ENV, { claims: true });
 		const s = await session(rig, LARGE_ID, true);
 		const hasher = new Bun.CryptoHasher("md5");
 		hasher.update(s.stored);
 		let bytes = Buffer.byteLength(s.stored);
-		// Lines of ~600 KiB: two never share a 1 MiB part, so 20 lines are 20 parts (rung 64), 70 are 70 (rung 256).
+		// Lines of ~600 KiB, one append and one part each on PostgreSQL: 20 lines are 20 parts, 70 are 70.
 		for (const count of [20, 70]) {
 			const rts: number[] = [];
 			for (let repeat = 0; repeat < 2; repeat++) {
@@ -114,11 +114,11 @@ describe.skipIf(!URL_ENV)("rv-m4 round trips", () => {
 					bytes += Buffer.byteLength(x);
 				}
 				texts = undefined;
-				report(`claims appendBatch ${count} parts #${repeat + 1}`, c, AWK);
+				report(`claims ${count} queued large lines #${repeat + 1}`, c, AWK);
 				rts.push(c.roundTrips);
 				Bun.gc(true);
 			}
-			console.log(`RVTABLE ${JSON.stringify({ label: LABEL, kind: `claims appendBatch ${count} parts`, rts })}`);
+			console.log(`RVTABLE ${JSON.stringify({ label: LABEL, kind: `claims ${count} queued large lines`, rts })}`);
 		}
 		await s.writer.close();
 		const [agg] = await rig.db.sql(
@@ -150,7 +150,7 @@ describe.skipIf(!URL_ENV)("rv-m4 round trips", () => {
 			let stored = s.stored;
 			for (const [kind, isBatch, count] of [
 				["append 1", false, 1],
-				["appendBatch 5", true, 5],
+				["5 queued lines", true, 5],
 			] as const) {
 				const rts: number[] = [];
 				for (let repeat = 0; repeat < 3; repeat++) {
@@ -191,7 +191,7 @@ describe.skipIf(!URL_ENV)("rv-m4 round trips", () => {
 		stored = (await rig.db.row(s.file))?.content ?? "";
 		for (const [kind, isBatch, count] of [
 			["append 1", false, 1],
-			["appendBatch 5", true, 5],
+			["5 queued lines", true, 5],
 			["append 50 (one text)", false, 50],
 		] as const) {
 			await Bun.sleep(2500);
