@@ -3532,7 +3532,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				// Chained on the caught tail (r6 section 13, 23:27Z): a request queued behind one whose call failed still runs
 				// its own settle-first (U3), then its own attempt, which its base check refuses when the line before it is
 				// absent.
-				{ trackDrain: true, abortOnPredecessorFailure: false },
+				{ trackDrain: true, abortOnPredecessorFailure: true },
 				// No writer error refuses it: each call is its own request (CHAIN9 section 2); an earlier ambiguous
 				// request of the path is settled first, or refuses it as not sent (section 8; U3, r6 section 13, 21:44Z).
 				base => this.#backend.append(path, line, mtimeMs, append.previous?.size ?? 0, base),
