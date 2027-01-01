@@ -9412,9 +9412,7 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 	if run_always(k, vp, cx, target, Some(TryEnd::Exit(status)), error, true) {
 		// The always-list runs with the error cleared (zsh `exectry`); the
 		// try record keeps it.
-		if let Some(z) = vp.zsh.as_mut() {
-			z.exit_error = false;
-		}
+		// MUTANT: the always-list runs with the exit's error set.
 		return;
 	}
 	zsh_leave(k, vp, cx, target);
