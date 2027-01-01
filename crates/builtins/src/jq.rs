@@ -434,7 +434,7 @@ mod cli {
 							};
 							if !cli.has_named(&name) {
 								let value = value.to_string_lossy().into_owned();
-								if let Err(e) = bind(&mut cli.held, read::string_size(value.len()), limit) {
+								if let Err(e) = bind(&mut cli.held, 0, limit) {
 									return too_long(&format!("--arg {name}"), e);
 								}
 								cli.named.push((name, Named::Str(value)));
