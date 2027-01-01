@@ -8,7 +8,7 @@ use std::{
 	borrow::Cow,
 	collections::BTreeSet,
 	ffi::{OsStr, OsString},
-	io::{Read, Write},
+	io::Write,
 	ops::Range,
 	path::{Path, PathBuf},
 	time::SystemTime,
@@ -142,6 +142,9 @@ struct Options<'a> {
 	labels:              &'a [OsString],
 	excludes:            &'a [glob::Pattern],
 	time_zone:           &'a TimeZone,
+	/// The most bytes of input diff holds at one time: both files, the copies
+	/// of them it compares and its line data for them ([`Host::input_limit`]).
+	input_limit:         usize,
 }
 
 /// A classified operand and its resolved filesystem path.
@@ -224,6 +227,7 @@ impl Utility for Diff {
 			labels: &self.labels,
 			excludes: &excludes,
 			time_zone: &time_zone,
+			input_limit: host.input_limit(),
 		};
 		match diff_main(&self.file1, &self.file2, opts, host) {
 			Ok(code) => code,
@@ -278,8 +282,9 @@ fn diff_main(file_a: &OsStr, file_b: &OsStr, opts: Options<'_>, host: &mut Host)
 	let differed = if let (Operand::Dir(res_a), Operand::Dir(res_b)) = (&op_a, &op_b) {
 		diff_dirs(&name_a, res_a, &name_b, res_b, opts, host, &mut out)
 	} else {
-		read_operand(&op_a, &name_a, host).and_then(|(bytes_a, mtime_a)| {
-			let (bytes_b, mtime_b) = read_operand(&op_b, &name_b, host)?;
+		read_operand(&op_a, &name_a, host, 0, opts.input_limit).and_then(|(bytes_a, mtime_a)| {
+			let (bytes_b, mtime_b) =
+				read_operand(&op_b, &name_b, host, bytes_a.len(), opts.input_limit)?;
 			diff_pair(&name_a, &bytes_a, mtime_a, &name_b, &bytes_b, mtime_b, opts, None, &mut out)
 		})
 	};
@@ -316,23 +321,27 @@ fn classify(name: &Path, new_file: bool, host: &Host) -> Result<Operand, String>
 /// Reads an operand's contents plus the modification time shown in unified and
 /// context headers. Stdin has no mtime (the current time is used); a `-N`
 /// absent file reports the epoch, like GNU's `/dev/null` stand-in.
+///
+/// The operand is input held whole beside the `beside` bytes diff already
+/// holds (the other operand): past `limit` together the read fails.
 fn read_operand(
 	op: &Operand,
 	name: &Path,
 	host: &mut Host,
+	beside: usize,
+	limit: usize,
 ) -> Result<(Vec<u8>, Option<SystemTime>), String> {
 	match op {
 		Operand::Stdin => {
-			let mut buf = Vec::new();
-			host.stdin
-				.read_to_end(&mut buf)
+			let bytes = read_held(&mut host.stdin, beside, limit)
 				.map_err(|err| format!("-: {}", strip_errno(&err)))?;
-			Ok((buf, None))
+			Ok((bytes, None))
 		},
 		Operand::File(resolved) => {
 			let fs = host.fs();
 			let bytes = fs
-				.read(resolved)
+				.open(resolved)
+				.and_then(|mut file| read_held(&mut file, beside, limit))
 				.map_err(|err| format!("{}: {}", name.display(), strip_errno(&err)))?;
 			let mtime = fs.metadata(resolved).ok().and_then(|meta| meta.modified().ok());
 			Ok((bytes, mtime))
@@ -340,6 +349,89 @@ fn read_operand(
 		Operand::Dir(_) => unreachable!("directories are handled by diff_dirs"),
 		Operand::Absent => Ok((Vec::new(), Some(SystemTime::UNIX_EPOCH))),
 	}
+}
+
+/// `r` to its end, held beside `beside` bytes diff already holds, within
+/// `limit` together.
+fn read_held(
+	r: &mut (impl std::io::Read + ?Sized),
+	beside: usize,
+	limit: usize,
+) -> std::io::Result<Vec<u8>> {
+	let mut held = crate::held::Held::with_limit(limit);
+	held.charge(beside)?;
+	held.read_to_end(r)?;
+	Ok(held.into_vec())
+}
+
+/// What diff holds for each line of either file beside its bytes: the line's
+/// slice ([`FileLines`]), its comparison key ([`normalize_lines`]) and an
+/// estimate of the tokens and edits the line comparison keeps for it.
+const LINE_BYTES: usize =
+	size_of::<&str>() + size_of::<Cow<'static, str>>() + 3 * size_of::<usize>();
+
+/// What diff holds for a pair before it makes any copy of them: both files
+/// and [`LINE_BYTES`] for each of their lines, failing past `limit`: all diff
+/// holds for a pair at one time counts against one limit ([`lossy`] and
+/// [`normalize_lines`] add the copies they make).
+fn check_pair_held(
+	bytes_a: &[u8],
+	bytes_b: &[u8],
+	limit: usize,
+) -> Result<usize, crate::held::TooLong> {
+	let lines = |bytes: &[u8]| memchr::memchr_iter(b'\n', bytes).count() + 1;
+	let held = (lines(bytes_a) + lines(bytes_b))
+		.saturating_mul(LINE_BYTES)
+		.saturating_add(bytes_a.len() + bytes_b.len());
+	crate::held::check_limit(held, limit).map(|()| held)
+}
+
+/// An empty copy with room for `size` bytes, made beside the `held` bytes diff
+/// already holds. Every copy diff compares is made here, after its caller has
+/// checked `held + size` against `limit`; that is checked again where the
+/// memory is taken (`held::keep_within`), so a copy made before its check
+/// fails the test that made it.
+fn new_copy(size: usize, held: usize, limit: usize) -> String {
+	crate::held::keep_within(
+		held.saturating_add(size) <= limit,
+		format_args!("a copy of {size} bytes beside {held} held passes the limit of {limit}"),
+	);
+	String::with_capacity(size)
+}
+
+/// `bytes` as text: borrowed when it is UTF-8, else a copy with U+FFFD for each
+/// invalid sequence, as [`String::from_utf8_lossy`] makes it. The copy is held
+/// beside the `held` bytes diff already holds: its size is counted first
+/// (three bytes for each U+FFFD, so up to three times the input), and past
+/// `limit` the input fails with [`crate::held::TooLong`] before the copy is
+/// made. `held` grows by the copy.
+fn lossy<'a>(
+	bytes: &'a [u8],
+	held: &mut usize,
+	limit: usize,
+) -> Result<Cow<'a, str>, crate::held::TooLong> {
+	if let Ok(text) = std::str::from_utf8(bytes) {
+		return Ok(Cow::Borrowed(text));
+	}
+	let replaced = |chunk: &std::str::Utf8Chunk<'_>| !chunk.invalid().is_empty();
+	let size = bytes.utf8_chunks().fold(0usize, |size, chunk| {
+		let replacement = if replaced(&chunk) {
+			char::REPLACEMENT_CHARACTER.len_utf8()
+		} else {
+			0
+		};
+		size.saturating_add(chunk.valid().len() + replacement)
+	});
+	crate::held::check_limit(held.saturating_add(size), limit)?;
+	let mut text = new_copy(size, *held, limit);
+	for chunk in bytes.utf8_chunks() {
+		text.push_str(chunk.valid());
+		if replaced(&chunk) {
+			text.push(char::REPLACEMENT_CHARACTER);
+		}
+	}
+	*held = held.saturating_add(text.capacity());
+	Ok(Cow::Owned(text))
 }
 
 /// One input split into lines without terminators, remembering whether the
@@ -361,7 +453,19 @@ impl<'a> FileLines<'a> {
 
 /// Normalizes one line for comparison per the ignore flags. Output always
 /// shows the original lines; only equality testing sees this form.
-fn normalize_line<'a>(line: &'a str, opts: Options<'_>) -> Cow<'a, str> {
+///
+/// Each copy it makes (case folded with `-i`, white space removed or
+/// collapsed with `-w` or `-b`) is held beside the `held` bytes diff already
+/// holds, and the `-i` copy is held until the `-w` or `-b` copy made from it
+/// replaces it. The size of each copy is counted before it is made, and past
+/// [`Options::input_limit`] the line fails with [`crate::held::TooLong`]
+/// before the copy is made.
+fn normalize_line<'a>(
+	line: &'a str,
+	opts: Options<'_>,
+	held: usize,
+) -> Result<Cow<'a, str>, crate::held::TooLong> {
+	let limit = opts.input_limit;
 	let mut norm: Cow<'a, str> = Cow::Borrowed(line);
 	if opts.strip_trailing_cr {
 		if let Some(stripped) = line.strip_suffix('\r') {
@@ -369,21 +473,35 @@ fn normalize_line<'a>(line: &'a str, opts: Options<'_>) -> Cow<'a, str> {
 		}
 	}
 	if opts.ignore_case {
-		norm = Cow::Owned(norm.to_lowercase());
+		let folded = folded_len(&norm);
+		crate::held::check_limit(held.saturating_add(folded), limit)?;
+		norm = Cow::Owned(fold_case(&norm, new_copy(folded, held, limit)));
 	}
+	let held = held.saturating_add(copied(&norm));
 	if opts.ignore_all_space {
 		if norm.contains(char::is_whitespace) {
-			norm = Cow::Owned(norm.chars().filter(|ch| !ch.is_whitespace()).collect());
+			let kept = norm
+				.chars()
+				.filter(|ch| !ch.is_whitespace())
+				.map(char::len_utf8)
+				.sum();
+			crate::held::check_limit(held.saturating_add(kept), limit)?;
+			let mut key = new_copy(kept, held, limit);
+			key.extend(norm.chars().filter(|ch| !ch.is_whitespace()));
+			norm = Cow::Owned(key);
 		}
 	} else if opts.ignore_space_change && norm.contains(char::is_whitespace) {
-		norm = Cow::Owned(collapse_spaces(norm.trim_end()));
+		// The collapsed line is never longer than the line it comes from.
+		let trimmed = norm.trim_end();
+		crate::held::check_limit(held.saturating_add(trimmed.len()), limit)?;
+		norm = Cow::Owned(collapse_spaces(trimmed, new_copy(trimmed.len(), held, limit)));
 	}
-	norm
+	Ok(norm)
 }
 
-/// Collapses each run of white space to a single space, GNU `-b` style.
-fn collapse_spaces(line: &str) -> String {
-	let mut out = String::with_capacity(line.len());
+/// Collapses each run of white space to a single space, GNU `-b` style,
+/// into `out`, which has room for `line`.
+fn collapse_spaces(line: &str, mut out: String) -> String {
 	let mut in_space = false;
 	for ch in line.chars() {
 		if ch.is_whitespace() {
@@ -399,18 +517,121 @@ fn collapse_spaces(line: &str) -> String {
 	out
 }
 
+/// The length of `line` case folded ([`fold_case`]): the sum of each
+/// character's lowercase form, two bytes for `Σ` whether it folds to `σ` or
+/// to `ς`. A folded line can be longer than the line: `Ⱥ` (two bytes) folds
+/// to `ⱥ` (three), `İ` (two) to `i̇` (three).
+fn folded_len(line: &str) -> usize {
+	if line.is_ascii() {
+		return line.len();
+	}
+	line
+		.chars()
+		.map(|ch| ch.to_lowercase().map(char::len_utf8).sum::<usize>())
+		.sum()
+}
+
+/// `line` lowercased as [`str::to_lowercase`] does, written into `out`, which
+/// has room for it ([`folded_len`]): the copy is never grown past the size
+/// checked before it was made, where `str::to_lowercase` would allocate the
+/// line's length and grow it for a longer fold.
+fn fold_case(line: &str, mut out: String) -> String {
+	let ascii = line
+		.bytes()
+		.position(|byte| !byte.is_ascii())
+		.unwrap_or(line.len());
+	out.push_str(&line[..ascii]);
+	out.make_ascii_lowercase();
+	for (at, ch) in line[ascii..].char_indices() {
+		if ch == 'Σ' {
+			out.push(if is_final_sigma(line, ascii + at) {
+				'ς'
+			} else {
+				'σ'
+			});
+		} else {
+			out.extend(ch.to_lowercase());
+		}
+	}
+	out
+}
+
+/// Whether the `Σ` at byte `at` of `line` ends a word, so folds to `ς`:
+/// Unicode's Final_Sigma condition, as [`str::to_lowercase`] applies it. A
+/// cased letter comes before it and none after it, each past any
+/// case-ignorable characters (accents, apostrophes) between.
+fn is_final_sigma(line: &str, at: usize) -> bool {
+	cased_past_ignorable(line[..at].chars().rev())
+		&& !cased_past_ignorable(line[at + 'Σ'.len_utf8()..].chars())
+}
+
+/// Whether the first character of `chars` that is not case-ignorable is
+/// cased. The standard library tells these two properties only through
+/// [`str::to_lowercase`] (its `char` methods for them are newer than this
+/// crate's `rust-version`), so each character `c` is asked as two short
+/// strings: the `Σ` of `cΣ` ends a word when `c` is cased and not
+/// case-ignorable, and the `Σ` of `AcΣ` when `c` is case-ignorable or cased.
+fn cased_past_ignorable(chars: impl Iterator<Item = char>) -> bool {
+	let ends_word = |before: String| (before + "Σ").to_lowercase().ends_with('ς');
+	for ch in chars {
+		let cased = ends_word(ch.to_string());
+		if cased || !ends_word(format!("A{ch}")) {
+			return cased;
+		}
+	}
+	false
+}
+
 /// Comparison keys for a whole file. A final line missing its newline gets a
 /// NUL sentinel so `"a\n"` and `"a"` still compare unequal after
 /// normalization (real diff reports them with the no-newline marker).
-fn normalize_lines<'a>(file: &FileLines<'a>, opts: Options<'_>) -> Vec<Cow<'a, str>> {
-	let mut norm: Vec<Cow<'a, str>> =
-		file.lines.iter().map(|&line| normalize_line(line, opts)).collect();
-	if file.missing_newline {
-		if let Some(last) = norm.last_mut() {
-			last.to_mut().push('\0');
-		}
+///
+/// A key that is a copy of its line (case folded with `-i`, white space
+/// removed or collapsed with `-w` or `-b`, or the line with its sentinel)
+/// is held beside the files: its size is counted and checked against
+/// [`Options::input_limit`] before it is made ([`normalize_line`]), and past
+/// it the keys fail with [`crate::held::TooLong`]. Each copy takes exactly the
+/// size counted for it, which is added to `held`.
+fn normalize_lines<'a>(
+	file: &FileLines<'a>,
+	opts: Options<'_>,
+	held: &mut usize,
+) -> Result<Vec<Cow<'a, str>>, crate::held::TooLong> {
+	let limit = opts.input_limit;
+	let mut norm: Vec<Cow<'a, str>> = Vec::with_capacity(file.lines.len());
+	for &line in &file.lines {
+		let key = normalize_line(line, opts, *held)?;
+		*held = held.saturating_add(copied(&key));
+		crate::held::check_limit(*held, limit)?;
+		norm.push(key);
 	}
-	norm
+	if file.missing_newline
+		&& let Some(last) = norm.last_mut()
+	{
+		// A new copy of the key and its NUL, of exactly that size, made while
+		// the key it replaces is still held: pushing the NUL onto a key with
+		// no spare room would grow it to twice its length.
+		let size = last.len() + 1;
+		crate::held::check_limit(held.saturating_add(size), limit)?;
+		let mut key = new_copy(size, *held, limit);
+		key.push_str(last);
+		key.push('\0');
+		*held = held
+			.saturating_sub(copied(last))
+			.saturating_add(key.capacity());
+		*last = Cow::Owned(key);
+	}
+	Ok(norm)
+}
+
+/// The bytes `key` holds of its own: its capacity when it is a copy, none
+/// when it borrows its line.
+fn copied(key: &Cow<'_, str>) -> usize {
+	if let Cow::Owned(copy) = key {
+		copy.capacity()
+	} else {
+		0
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -513,12 +734,20 @@ fn diff_pair(
 		}
 		return Ok(true);
 	}
-	let text_a = String::from_utf8_lossy(bytes_a);
-	let text_b = String::from_utf8_lossy(bytes_b);
+	// Both files and their line data are held first, then the copy of each
+	// file that is not UTF-8 beside them, counted before it is made.
+	let mut held = check_pair_held(bytes_a, bytes_b, opts.input_limit)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
+	let text_a = lossy(bytes_a, &mut held, opts.input_limit)
+		.map_err(|error| format!("{}: {error}", name_a.display()))?;
+	let text_b = lossy(bytes_b, &mut held, opts.input_limit)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
 	let old = FileLines::split(&text_a);
 	let new = FileLines::split(&text_b);
-	let norm_a = normalize_lines(&old, opts);
-	let norm_b = normalize_lines(&new, opts);
+	let norm_a = normalize_lines(&old, opts, &mut held)
+		.map_err(|error| format!("{}: {error}", name_a.display()))?;
+	let norm_b = normalize_lines(&new, opts, &mut held)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
 	let ops = line_edits(&diff_line_tokens(&norm_a, &norm_b));
 	let suppressed: Vec<bool> =
 		ops.iter().map(|op| is_suppressed(op, &norm_a, &norm_b, opts)).collect();
@@ -883,11 +1112,13 @@ fn diff_dirs(
 			(Some(ma), Some(mb)) => {
 				let bytes_a = host
 					.fs()
-					.read(&child_res_a)
+					.open(&child_res_a)
+					.and_then(|mut file| read_held(&mut file, 0, opts.input_limit))
 					.map_err(|err| format!("{}: {}", child_name_a.display(), strip_errno(&err)))?;
 				let bytes_b = host
 					.fs()
-					.read(&child_res_b)
+					.open(&child_res_b)
+					.and_then(|mut file| read_held(&mut file, bytes_a.len(), opts.input_limit))
 					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 				differed |= diff_pair(
@@ -912,7 +1143,8 @@ fn diff_dirs(
 					};
 					let bytes = host
 						.fs()
-						.read(present_res)
+						.open(present_res)
+						.and_then(|mut file| read_held(&mut file, 0, opts.input_limit))
 						.map_err(|err| format!("{}: {}", present_name.display(), strip_errno(&err)))?;
 					let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 					let present_mtime = meta.modified().ok();
@@ -972,8 +1204,8 @@ mod tests {
 	use chrono::TimeZone as _;
 	use clap::Parser as _;
 
-	use super::{Diff, Format, Options, diff_pair};
-	use crate::host::{Host, Utility, run_caught, run_util};
+	use super::{Diff, Format, Options, diff_pair, fold_case, folded_len};
+	use crate::host::{Host, Utility, run_caught, run_util, run_util_limited};
 
 	fn run_in(cwd: &Path, stdin: &str, args: &[&str]) -> (i32, String, String) {
 		let (code, capture) = run_util::<Diff>(args, stdin, cwd);
@@ -983,6 +1215,205 @@ mod tests {
 	fn write_pair(dir: &Path, a: &str, b: &str) {
 		fs::write(dir.join("a.txt"), a).unwrap();
 		fs::write(dir.join("b.txt"), b).unwrap();
+	}
+
+	/// [`run_in`] with the input limit `limit`.
+	fn run_limited(cwd: &Path, stdin: &str, args: &[&str], limit: usize) -> (i32, String, String) {
+		let (code, capture) = run_util_limited::<Diff>(args, stdin, cwd, limit);
+		(code, capture.out(), capture.err())
+	}
+
+	/// Contract: diff holds both files, and its line data for them, at one
+	/// time, all against one limit: two files each within the limit that
+	/// together pass it fail with the named error and diff's status for
+	/// trouble, and so do short files of many lines, whose line data passes
+	/// it. The status is 2: GNU diffutils 3.10 src/system.h:58 `#define
+	/// EXIT_TROUBLE 2`; src/io.c:85-86 a failed read calls
+	/// `pfatal_with_name`, which is `die (EXIT_TROUBLE, ...)`
+	/// (src/util.c:87-91); src/diff.c:299 `exit_failure = EXIT_TROUBLE` for a
+	/// buffer it cannot grow.
+	#[test]
+	fn files_held_together_past_the_limit_fail_with_the_named_error() {
+		let refused =
+			|name: &str| format!("diff: {name}: input exceeds 4096 bytes, the most a read keeps\n");
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("x".repeat(2999) + "\n"), &("y".repeat(2999) + "\n"));
+		let (code, out, err) = run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, refused("b.txt"));
+		let (code, _, err) =
+			run_limited(dir.path(), &("y".repeat(2999) + "\n"), &["a.txt", "-"], 4096);
+		assert_eq!((code, err), (2, refused("-")));
+		write_pair(dir.path(), &"\n".repeat(100), &("\n".repeat(99) + "z\n"));
+		let (code, out, err) = run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, refused("b.txt"));
+		write_pair(dir.path(), "one\n", "two\n");
+		assert_eq!(
+			run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096),
+			(1, "1c1\n< one\n---\n> two\n".to_owned(), String::new())
+		);
+	}
+
+	/// Contract: the comparison keys diff copies count against the same
+	/// limit as the files they come from: `-i` folds each line into a copy,
+	/// so two files that differ only in case and fit the limit together fail
+	/// with the named error and status 2 (cited at
+	/// `files_held_together_past_the_limit_fail_with_the_named_error`) once a
+	/// folded copy would pass it. With room they compare equal, and without
+	/// `-i` (no copies) they differ.
+	#[test]
+	fn folded_copies_past_the_limit_fail_with_the_named_error() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("A".repeat(1000) + "\n"), &("a".repeat(1000) + "\n"));
+		let args = ["-i", "a.txt", "b.txt"];
+		assert_eq!(run_limited(dir.path(), "", &args, 8192), (0, String::new(), String::new()));
+		let (code, out, err) = run_limited(dir.path(), "", &args, 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, "diff: b.txt: input exceeds 4096 bytes, the most a read keeps\n");
+		let (code, _, err) = run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096);
+		assert_eq!((code, err.as_str()), (1, ""));
+	}
+
+	// The rows below hold a copy at the size counted for it, checked before
+	// the copy is made: `new_copy` asserts that check in test builds, so a
+	// copy made before its check panics rather than failing after it. Their
+	// limits count both files, `LINE_BYTES` (64) for each line, and the copies.
+
+	/// Contract: a file that is not UTF-8 is compared as a copy with U+FFFD
+	/// (three bytes) for each invalid byte, held beside both files and their
+	/// line data: once that copy would pass the limit, diff fails with the
+	/// named error and status 2 (cited at
+	/// `files_held_together_past_the_limit_fail_with_the_named_error`),
+	/// naming the file, before it makes the copy. With room it compares the
+	/// copy. Here: 1,259 bytes of files and line data, and a copy of 3,001.
+	#[test]
+	fn lossy_copies_past_the_limit_fail_before_they_are_made() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut invalid = vec![0xff; 1000];
+		invalid.push(b'\n');
+		fs::write(dir.path().join("a.txt"), invalid).unwrap();
+		fs::write(dir.path().join("b.txt"), "x\n").unwrap();
+		let args = ["a.txt", "b.txt"];
+		let (code, out, err) = run_limited(dir.path(), "", &args, 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, "diff: a.txt: input exceeds 4096 bytes, the most a read keeps\n");
+		let (code, out, err) = run_limited(dir.path(), "", &args, 8192);
+		assert_eq!((code, err.as_str()), (1, ""));
+		assert_eq!(out, format!("1c1\n< {}\n---\n> x\n", "\u{FFFD}".repeat(1000)));
+	}
+
+	/// Contract: `-b` compares each line with its white space collapsed, a
+	/// copy as long as the line without its trailing white space, held beside
+	/// both files, their line data and the keys made before it: once a copy
+	/// would pass the limit, diff fails with the named error and status 2
+	/// before it makes the copy. With room the files compare equal. Here:
+	/// 2,258 bytes of files and line data, and a copy of 999 for each line.
+	/// With `-i` the folded copy (1,000) is held while the collapsed copy is
+	/// made from it, so `b`'s copies need 5,256 bytes.
+	#[test]
+	fn space_collapsed_copies_past_the_limit_fail_before_they_are_made() {
+		let refused = |limit: usize| {
+			format!("diff: b.txt: input exceeds {limit} bytes, the most a read keeps\n")
+		};
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("x ".repeat(500) + "\n"), &("x\t".repeat(500) + "\n"));
+		let args = ["-b", "a.txt", "b.txt"];
+		assert_eq!(run_limited(dir.path(), "", &args, 4096), (2, String::new(), refused(4096)));
+		assert_eq!(run_limited(dir.path(), "", &args, 8192), (0, String::new(), String::new()));
+		write_pair(dir.path(), &("A ".repeat(500) + "\n"), &("a\t".repeat(500) + "\n"));
+		let args = ["-i", "-b", "a.txt", "b.txt"];
+		assert_eq!(run_limited(dir.path(), "", &args, 5000), (2, String::new(), refused(5000)));
+		assert_eq!(run_limited(dir.path(), "", &args, 5256), (0, String::new(), String::new()));
+	}
+
+	/// Contract: `-w` compares each line with its white space removed, a copy
+	/// of exactly the bytes it keeps, held beside both files, their line data
+	/// and the keys made before it: once a copy would pass the limit, diff
+	/// fails with the named error and status 2 before it makes the copy, and
+	/// with room for copies of that size the files compare equal. Here: 3,058
+	/// bytes of files and line data, and a copy of 700 for each line.
+	#[test]
+	fn space_removed_copies_past_the_limit_fail_before_they_are_made() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("x ".repeat(700) + "\n"), &("x\t".repeat(700) + "\n"));
+		let args = ["-w", "a.txt", "b.txt"];
+		let (code, out, err) = run_limited(dir.path(), "", &args, 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, "diff: b.txt: input exceeds 4096 bytes, the most a read keeps\n");
+		assert_eq!(run_limited(dir.path(), "", &args, 4458), (0, String::new(), String::new()));
+	}
+
+	/// Contract: `-i` folds a line into a copy of the size its lowercase takes,
+	/// which can be longer than the line (`Ⱥ`, two bytes, folds to `ⱥ`,
+	/// three): the copy is counted at that size before it is made, so once it
+	/// would pass the limit diff fails with the named error and status 2, and
+	/// with room for copies of exactly that size the files compare equal.
+	/// Here: 2,758 bytes of files and line data, and a copy of 1,500 for each
+	/// line.
+	#[test]
+	fn folded_copies_longer_than_their_lines_are_held_at_their_size() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("Ⱥ".repeat(500) + "\n"), &("ⱥ".repeat(500) + "\n"));
+		let args = ["-i", "a.txt", "b.txt"];
+		let (code, out, err) = run_limited(dir.path(), "", &args, 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, "diff: a.txt: input exceeds 4096 bytes, the most a read keeps\n");
+		assert_eq!(run_limited(dir.path(), "", &args, 5758), (0, String::new(), String::new()));
+	}
+
+	/// Contract: a last line with no newline is compared as a copy with a NUL
+	/// after it, one byte longer than the line, held beside both files and
+	/// their line data: with room for a copy of that size the files compare,
+	/// and once it would pass the limit diff fails with the named error and
+	/// status 2 before it makes the copy. Here: 1,194 bytes of files and line
+	/// data, and a copy of 1,001.
+	#[test]
+	fn a_last_line_without_a_newline_is_copied_at_its_size() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &"x".repeat(1000), "y\n");
+		let args = ["a.txt", "b.txt"];
+		let expected =
+			format!("1c1\n< {}\n\\ No newline at end of file\n---\n> y\n", "x".repeat(1000));
+		assert_eq!(run_limited(dir.path(), "", &args, 2195), (1, expected, String::new()));
+		let (code, out, err) = run_limited(dir.path(), "", &args, 2048);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, "diff: a.txt: input exceeds 2048 bytes, the most a read keeps\n");
+	}
+
+	/// `-i`'s fold is [`str::to_lowercase`], written into a copy of the size
+	/// [`folded_len`] counts for it, which it never grows: final sigma, folds
+	/// longer and shorter than their lines, and case-ignorable characters
+	/// around `Σ`.
+	#[test]
+	fn case_folds_match_to_lowercase_within_their_counted_size() {
+		for line in [
+			"",
+			"Plain ASCII",
+			"ΟΔΟΣ",
+			"ΟΔΟΣ ΚΑΙ ΣΑΣ",
+			"Σ",
+			"ΣΣ",
+			"AΣ",
+			"AΣB",
+			"1Σ",
+			"AΣ.",
+			"AΣ'B",
+			"A'Σ",
+			"A\u{301}Σ",
+			"AΣ\u{301}",
+			"AΣ\u{301}B",
+			"ʰΣ",
+			"x İSTANBUL Ⱥ ẞ ǅ",
+			"ȺΣ ẞΣ",
+		] {
+			let size = folded_len(line);
+			let out = String::with_capacity(size);
+			let capacity = out.capacity();
+			let folded = fold_case(line, out);
+			assert_eq!(folded, line.to_lowercase(), "{line:?}");
+			assert_eq!((folded.len(), folded.capacity()), (size, capacity), "{line:?}");
+		}
 	}
 
 	#[test]
@@ -1119,7 +1550,7 @@ mod tests {
 					format, brief: false, report_identical: false, recursive: false, new_file: false,
 					ignore_case: false, ignore_all_space: false, ignore_space_change: false,
 					ignore_blank_lines: false, strip_trailing_cr: false, labels: &[], excludes: &[],
-					time_zone: &time_zone,
+					time_zone: &time_zone, input_limit: crate::held::DEFAULT_LIMIT,
 				};
 				let mut output = Vec::new();
 				assert!(diff_pair(Path::new("a.txt"), b"old\n", Some(time), Path::new("b.txt"),
