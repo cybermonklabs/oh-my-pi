@@ -21,6 +21,7 @@ mod read;
 use std::{
 	path::{Path, PathBuf},
 	sync::OnceLock,
+	time::Duration,
 };
 
 pub use cli::{COMMAND_TIMEOUT, NETWORK_TIMEOUT, OUTPUT_LIMIT_BYTES, SYNC_TIMEOUT, clone};
@@ -38,6 +39,10 @@ use crate::{
 /// first object/index access and shared across threads.
 pub struct GitRepo {
 	info:           GitRepoInfo,
+	/// Deadline of the git a read through this handle runs, where the read
+	/// asks git (reftable refs, and the reads with no in-process path).
+	/// [`SYNC_TIMEOUT`] unless [`GitRepo::with_read_timeout`] sets another.
+	read_timeout:   Duration,
 	/// Lazily opened gitoxide repository. `None` until an operation needs
 	/// object database, index, or config access. On a reftable repository it
 	/// serves objects and the index only ([`GitRepo::gix_objects`]); refs
@@ -66,7 +71,7 @@ impl GitRepo {
 		let Some(info) = discover_info(dir)? else {
 			return Ok(None);
 		};
-		Ok(Some(Self { info, gix: OnceLock::new() }))
+		Ok(Some(Self::opened(info)))
 	}
 
 	/// Like [`GitRepo::discover`], but a git directory the walk reaches — a
@@ -79,7 +84,32 @@ impl GitRepo {
 		let Some(info) = discover_info_with(dir, true)? else {
 			return Ok(None);
 		};
-		Ok(Some(Self { info, gix: OnceLock::new() }))
+		Ok(Some(Self::opened(info)))
+	}
+
+	const fn opened(info: GitRepoInfo) -> Self {
+		Self { info, read_timeout: SYNC_TIMEOUT, gix: OnceLock::new() }
+	}
+
+	/// This handle with `timeout` as the deadline of the git its reads run.
+	///
+	/// A handle starts with [`SYNC_TIMEOUT`], for render paths: a git that
+	/// stalls makes the read fail soon, and the display shows less instead of
+	/// waiting. A caller that the user waits on for a command (a commit, a
+	/// publish of selected changes, a diff or a review) passes
+	/// [`COMMAND_TIMEOUT`]: git can need more than a few seconds for a read on
+	/// a loaded host, and a read that gives up fails the command, or gives it
+	/// a wrong answer.
+	#[must_use]
+	pub const fn with_read_timeout(mut self, timeout: Duration) -> Self {
+		self.read_timeout = timeout;
+		self
+	}
+
+	/// The deadline of the git this handle's reads run; see
+	/// [`GitRepo::with_read_timeout`].
+	pub const fn read_timeout(&self) -> Duration {
+		self.read_timeout
 	}
 
 	/// Whether the repository has a work tree here: false when discovery

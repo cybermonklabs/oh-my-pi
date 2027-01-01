@@ -81,7 +81,7 @@ async function patchFor(repo: VcsGitRepo, change: SelectedChange, signal?: Abort
 	if (change.kind === "text") {
 		if (change.after?.mode === "160000") {
 			const absolute = path.join(repo.info().repoRoot, change.path);
-			const module = vcs.git(absolute);
+			const module = vcs.git(absolute, { commandDeadline: true });
 			const sameRoot = module && (await fs.realpath(module.info().repoRoot)) === (await fs.realpath(absolute));
 			if (!sameRoot || `Subproject commit ${await module.headSha()}\n` !== change.after.text) {
 				throw new Error(`${change.path}: submodule HEAD changed since the draft; build a new draft.`);
@@ -135,7 +135,8 @@ export async function commitSelection(
 				: `Nothing to commit: ${shortenPath(draft.root)} has no changes against HEAD.`,
 		);
 	}
-	const repo = vcs.requireGit(draft.root);
+	// The user waits on this commit: a git read that is slow under load must not fail it.
+	const repo = vcs.requireGit(draft.root, { commandDeadline: true });
 	await assertNotColocatedJj(draft.root);
 	const operation = await repo.operationKind(context.signal);
 	if (operation === "unmerged-index") {

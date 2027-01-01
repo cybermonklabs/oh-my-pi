@@ -38,13 +38,25 @@ use crate::{
 	types::{CloneOptions, PushOptions},
 };
 
-/// Default deadline for local git plumbing via the fallback runner.
+/// Default deadline for local git plumbing via the fallback runner: commands
+/// (commits, publishes, diffs), and the reads of a handle made for a command
+/// ([`GitRepo::with_read_timeout`](super::GitRepo::with_read_timeout)).
+///
+/// `git status` runs under it too, on every handle: its config reads and the
+/// status share one such deadline, and the stat-cache refresh after them gets
+/// another. Its display callers poll it off the JS thread, one read at a time
+/// each, and show their last answer while a read runs, so a large worktree on
+/// a loaded host still gets an answer instead of none.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_mins(5);
 /// Default deadline for network transfers (`clone`/`fetch`/`push`); large-repo
 /// transfers legitimately outlive [`COMMAND_TIMEOUT`].
 pub const NETWORK_TIMEOUT: Duration = Duration::from_mins(30);
-/// Deadline for synchronous plumbing on render paths (reftable HEAD reads):
-/// a stalled invocation degrades instead of freezing the UI.
+/// Deadline of the git that a handle's reads run, unless the handle was made
+/// for a command.
+///
+/// Render paths use it, such as the reftable HEAD read that the status line
+/// makes on the JS thread. A stalled invocation fails the read soon, and the
+/// display shows less instead of freezing.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum captured bytes per stream before truncation.
 pub const OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
@@ -433,10 +445,15 @@ pub(crate) fn prefers_in_process(err: &Error) -> bool {
 	is_spawn_failure(err) || is_dubious_ownership(err) || is_usage_error(err)
 }
 
-/// Synchronous bounded runner with a caller-chosen deadline; render paths pass
-/// [`SYNC_TIMEOUT`] so a stalled git cannot freeze the UI. Stdout/stderr are
-/// drained concurrently with capped retention, so output larger than the OS
-/// pipe buffer can never stall the child into a spurious timeout.
+/// Synchronous bounded runner with a caller-chosen deadline.
+///
+/// A handle's reads pass the handle's read deadline: [`SYNC_TIMEOUT`], so a
+/// stalled git cannot freeze a render, unless the handle was made for a
+/// command. Commands pass [`COMMAND_TIMEOUT`], and the config walk before
+/// `git status` passes what is left of the status read's [`COMMAND_TIMEOUT`].
+/// Stdout/stderr are drained concurrently with capped retention, so output
+/// larger than the OS pipe buffer can never stall the child into a spurious
+/// timeout.
 pub(crate) fn run_sync(cwd: &Path, args: &[String], timeout: Duration) -> Result<CliOutput> {
 	run_sync_capped(cwd, args, timeout, OUTPUT_LIMIT_BYTES)
 }
@@ -1315,33 +1332,104 @@ mod tests {
 		);
 	}
 
+	/// Deadline for the git these tests start. They test what a runner does
+	/// with git's output and process, not a production deadline, and the render
+	/// deadline [`SYNC_TIMEOUT`] fails a plain git start on a loaded host.
+	const LOADED_HOST_DEADLINE: Duration = Duration::from_secs(120);
+
+	/// How long after git exits a runner may take to return while a descendant
+	/// of git holds its pipes. The runner waits [`DRAIN_GRACE`] for their EOF;
+	/// the rest is room for a loaded host. A runner that waits for the
+	/// descendant, or stalls far past the grace, takes longer.
 	#[cfg(unix)]
-	struct PipeHolder(tempfile::TempDir);
+	const DRAIN_BOUND: Duration = Duration::from_secs(30);
+
+	/// A git whose `!`-alias prints, then leaves behind a descendant, the
+	/// holder, that holds both of git's pipes open.
+	#[cfg(unix)]
+	struct PipeHolder {
+		dir:   tempfile::TempDir,
+		/// Read end of a FIFO whose only writer, once git exits, is the holder.
+		/// It reads EOF as soon as the holder has exited, whether or not
+		/// anything has reaped it yet; a signal to the holder's pid cannot
+		/// tell those apart.
+		alive: std::fs::File,
+	}
 
 	#[cfg(unix)]
 	impl PipeHolder {
 		fn new() -> Self {
-			Self(tempfile::tempdir().expect("tempdir"))
+			use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+			let dir = tempfile::tempdir().expect("tempdir");
+			let fifo = dir.path().join("alive");
+			let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("FIFO path");
+			// SAFETY: mkfifo only reads the NUL-terminated path.
+			let made = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+			assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+			// Open before git runs: the alias's open for writing then does not
+			// wait for a reader.
+			let alive = std::fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&fifo)
+				.expect("open FIFO");
+			Self { dir, alive }
 		}
 
+		fn path(&self) -> &Path {
+			self.dir.path()
+		}
+
+		/// git prints, then its alias starts the holder and exits. The alias
+		/// opens the FIFO before it starts the holder and closes its own copy
+		/// after, so the holder is its only writer. The holder sleeps far
+		/// longer than any wait in these tests; `Drop` ends it.
 		fn args() -> [String; 3] {
 			[
 				"-c".to_owned(),
-				r#"alias.leak=!sh -c 'printf "out\n"; printf "err\n" >&2; sleep 20 & echo $! > sleep.pid'"#
+				r#"alias.leak=!sh -c 'printf "out\n"; printf "err\n" >&2; exec 3>alive; sleep 600 & exec 3>&-; echo $! > sleep.pid'"#
 					.to_owned(),
 				"leak".to_owned(),
 			]
 		}
-	}
 
-	#[cfg(unix)]
-	impl Drop for PipeHolder {
-		fn drop(&mut self) {
-			if let Ok(pid) = std::fs::read_to_string(self.0.path().join("sleep.pid"))
+		/// Whether the holder still holds its descriptors, git's pipes among
+		/// them; `None` when the FIFO gives neither answer. A runner that
+		/// waited for the pipes' EOF could only return after the holder exited.
+		fn holder_state(&self) -> Option<bool> {
+			use std::io::Read;
+			match (&self.alive).read(&mut [0; 1]) {
+				Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Some(true),
+				Ok(0) => Some(false),
+				_ => None,
+			}
+		}
+
+		fn holder_alive(&self) -> bool {
+			self.holder_state().expect("read of the holder's FIFO")
+		}
+
+		/// Time since the alias started the holder, which it does just before
+		/// it and git exit.
+		fn since_git_exited(&self) -> Duration {
+			std::fs::metadata(self.path().join("sleep.pid"))
+				.and_then(|meta| meta.modified())
+				.expect("sleep.pid time")
+				.elapsed()
+				.unwrap_or_default()
+		}
+
+		/// Kills the holder if it still runs. The pid of a holder that exited
+		/// can name another process by now.
+		fn end_holder(&self) {
+			if self.holder_state() != Some(true) {
+				return;
+			}
+			if let Ok(pid) = std::fs::read_to_string(self.path().join("sleep.pid"))
 				&& let Ok(pid) = pid.trim().parse::<libc::pid_t>()
 				&& pid > 0
 			{
-				// SAFETY: the pid belongs to the fixture's background sleep.
+				// SAFETY: the FIFO shows that the holder, this pid, still runs.
 				unsafe {
 					libc::kill(pid, libc::SIGKILL);
 				}
@@ -1350,15 +1438,39 @@ mod tests {
 	}
 
 	#[cfg(unix)]
-	#[test]
-	fn sync_runner_bounds_drain_when_a_descendant_holds_pipes() {
-		let fixture = PipeHolder::new();
-		let started = std::time::Instant::now();
-		let out = run_sync(fixture.0.path(), &PipeHolder::args(), SYNC_TIMEOUT).expect("run alias");
-		assert!(started.elapsed() < Duration::from_secs(10), "drain outlived git");
+	impl Drop for PipeHolder {
+		fn drop(&mut self) {
+			self.end_holder();
+		}
+	}
+
+	/// Checks what a runner returned for [`PipeHolder::args`]: the output, and
+	/// that the runner did not wait for the pipes' EOF.
+	#[cfg(unix)]
+	fn assert_drain_bounded(fixture: &PipeHolder, out: &CliOutput) {
+		assert!(fixture.holder_alive(), "drain waited for a descendant of git");
+		let drained = fixture.since_git_exited();
+		assert!(drained < DRAIN_BOUND, "runner returned {drained:?} after git exited");
 		assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
 		assert_eq!(out.stdout, "out\n");
 		assert_eq!(out.stderr, "err\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sync_runner_bounds_drain_when_a_descendant_holds_pipes() {
+		let fixture = PipeHolder::new();
+		let out =
+			run_sync(fixture.path(), &PipeHolder::args(), LOADED_HOST_DEADLINE).expect("run alias");
+		assert_drain_bounded(&fixture, &out);
+		// The control: the check sees a holder that has exited, though nothing
+		// here can reap it, as it is not this process's child.
+		fixture.end_holder();
+		let deadline = std::time::Instant::now() + LOADED_HOST_DEADLINE;
+		while fixture.holder_alive() && std::time::Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert!(!fixture.holder_alive(), "the check still sees a killed holder");
 	}
 
 	#[cfg(unix)]
@@ -1370,7 +1482,7 @@ mod tests {
 			let args = PipeHolder::args();
 			let mut cmd = std::process::Command::new("git");
 			cmd.args(&args)
-				.current_dir(fixture.0.path())
+				.current_dir(fixture.path())
 				.stdin(Stdio::null())
 				.stdout(Stdio::piped())
 				.stderr(Stdio::piped());
@@ -1382,13 +1494,12 @@ mod tests {
 			let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stderr reader");
 			captures.extend([Arc::clone(&stdout.output), Arc::clone(&stderr.output)]);
-			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT)
+			let out = wait_sync(&args, child, Some(stdout), Some(stderr), LOADED_HOST_DEADLINE)
 				.expect("wait for alias");
-			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
-			assert_eq!(out.stdout, "out\n");
-			assert_eq!(out.stderr, "err\n");
+			assert_drain_bounded(fixture, &out);
 		}
-		let deadline = std::time::Instant::now() + Duration::from_secs(1);
+		// The descendants hold the pipes for far longer than this wait.
+		let deadline = std::time::Instant::now() + LOADED_HOST_DEADLINE;
 		// After wait_sync drops its readers, only this test and any still-live
 		// reader threads own the captures. No global counter races other tests.
 		while captures
@@ -1404,14 +1515,7 @@ mod tests {
 			.count();
 		assert_eq!(live_readers, 0, "reader threads survived output collection");
 		for fixture in &fixtures {
-			let pid: libc::pid_t = std::fs::read_to_string(fixture.0.path().join("sleep.pid"))
-				.expect("sleep pid")
-				.trim()
-				.parse()
-				.expect("numeric pid");
-			// SAFETY: signal 0 only probes the fixture process, without killing
-			// it.
-			assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "pipe holder exited before readers");
+			assert!(fixture.holder_alive(), "pipe holder exited before readers");
 		}
 	}
 
@@ -1442,18 +1546,14 @@ mod tests {
 	#[tokio::test]
 	async fn async_runner_bounds_drain_when_a_descendant_holds_pipes() {
 		let fixture = PipeHolder::new();
-		let started = std::time::Instant::now();
-		let out = run(fixture.0.path(), &PipeHolder::args(), &RunOptions {
+		let out = run(fixture.path(), &PipeHolder::args(), &RunOptions {
 			read_only: true,
-			timeout: Some(SYNC_TIMEOUT),
+			timeout: Some(LOADED_HOST_DEADLINE),
 			..RunOptions::default()
 		})
 		.await
 		.expect("run alias");
-		assert!(started.elapsed() < Duration::from_secs(10), "drain outlived git");
-		assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
-		assert_eq!(out.stdout, "out\n");
-		assert_eq!(out.stderr, "err\n");
+		assert_drain_bounded(&fixture, &out);
 	}
 
 	/// Set on the re-executed child; carries the fixture repository it should
@@ -1508,7 +1608,7 @@ mod tests {
 			let out = run_sync(
 				Path::new(&repo),
 				&["-c".to_owned(), format!("alias.envprobe={ENV_PROBE_ALIAS}"), "envprobe".to_owned()],
-				SYNC_TIMEOUT,
+				LOADED_HOST_DEADLINE,
 			)
 			.expect("run alias");
 

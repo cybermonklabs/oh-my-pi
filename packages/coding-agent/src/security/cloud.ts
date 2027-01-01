@@ -577,7 +577,8 @@ async function assertCloudRepositoryMatchesStore(
 	store: SecurityStore,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const repo = vcs.git(store.repositoryRoot);
+	// A slow read must not pass for a missing origin.
+	const repo = vcs.git(store.repositoryRoot, { commandDeadline: true });
 	const origin = repo ? await repo.remoteUrl("origin", signal).catch(() => null) : null;
 	if (!origin) {
 		throw new Error(
