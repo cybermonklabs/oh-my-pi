@@ -464,17 +464,27 @@ export class SessionLeaseLostError extends Error {
 const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
 
 /**
+ * Why a lease check could not finish ({@link SessionLeaseFenceTimeoutError.reason}):
+ * - `"lock-wait"`: the check waited past its bound for another transaction's lock of the lease row.
+ * - `"claim-unanswered"`: the write's claim, or the confirmation of a claim whose lease row the database found
+ *   expired, got no answer within its bound while the row still names this process.
+ */
+export type SessionLeaseFenceTimeoutReason = "lock-wait" | "claim-unanswered";
+
+/**
  * A content write to `path` was refused because its lease check on session
- * `sessionId` waited past its bound for another transaction's lock of the
- * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`), or
- * because the write's claim did so while the row still names this process. The
+ * `sessionId` could not finish: it waited past its bound for another
+ * transaction's lock of the lease row (PostgreSQL's `lock_timeout`, SQLSTATE
+ * 55P03, or a MySQL `NOWAIT` refusal until the bound, the `cause`), or the
+ * write's claim, or the confirmation of a claim the database found expired,
+ * got no answer while the row still names this process ({@link reason}). The
  * check did not complete, so ownership is unconfirmed rather than lost: the
  * write changed nothing and the claim stands. It is a temporary store refusal
  * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
  * its pending changes, and sends them again until {@link retryUntil}, each
  * time under a new lease check. A SQL directory delete that found a session
  * under a new lease at each of its attempts refuses with it too, `message`
- * saying so: `path` and `sessionId` name the last such session.
+ * saying so and no `reason`: `path` and `sessionId` name the last such session.
  */
 export class SessionLeaseFenceTimeoutError extends Error {
 	readonly code = SESSION_LEASE_FENCE_TIMEOUT_CODE;
@@ -482,17 +492,29 @@ export class SessionLeaseFenceTimeoutError extends Error {
 	readonly sessionId: string;
 	/** When to stop sending the write again, a `performance.now()` time; `undefined` where no claim covers the write. */
 	readonly retryUntil: number | undefined;
+	/** Which part of the lease check could not finish; `undefined` for a directory delete's refusal. */
+	readonly reason: SessionLeaseFenceTimeoutReason | undefined;
 
-	constructor(path: string, sessionId: string, cause: unknown, retryUntil?: number, message?: string) {
+	constructor(
+		path: string,
+		sessionId: string,
+		cause: unknown,
+		retryUntil?: number,
+		message?: string,
+		reason?: SessionLeaseFenceTimeoutReason,
+	) {
 		super(
 			message ??
-				`The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`,
+				(reason === "claim-unanswered"
+					? `The claim of session ${sessionId} got no answer within its bound while its lease row still names this process, so the write to ${path} was refused. Nothing was written.`
+					: `The lease check of session ${sessionId} timed out waiting for a lock, so the write to ${path} was refused. Nothing was written.`),
 			{ cause },
 		);
 		this.name = "SessionLeaseFenceTimeoutError";
 		this.path = path;
 		this.sessionId = sessionId;
 		this.retryUntil = retryUntil;
+		this.reason = reason;
 	}
 }
 
