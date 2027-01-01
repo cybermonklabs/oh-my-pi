@@ -2023,7 +2023,6 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// an `exit` in the trap function, one less for each function it
 			// ran below it; the shell exits once the last function has
 			// returned.
-			take_exit_trap(vp);
 			let below = u32::try_from(function_depth(&vp.frames)).unwrap_or(u32::MAX);
 			let deeper = i32::try_from(origin.level.saturating_sub(below)).unwrap_or(i32::MAX);
 			let forced = origin.ret.unwrap_or((-1i32).saturating_sub(deeper));
