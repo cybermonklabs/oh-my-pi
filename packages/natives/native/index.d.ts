@@ -6388,12 +6388,32 @@ export interface SnapcompactRenderOptions {
  *   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
  *   child is then started inside the job.
  *
- * Returns the child's pid.
+ * Returns the child's pid. It names the child only while the child runs: a
+ * child that exits at once can be reaped, and its pid given to another
+ * process, before the caller looks the pid up. `spawnBreakawayProcess`
+ * returns the child held instead.
  *
  * # Errors
  * The spawn error, as a JS error whose `code` is errno-style.
  */
 export declare function spawnBreakaway(options: SpawnRawOptions): number
+
+/**
+ * Start a process as `spawnBreakaway` does, and return it held as a
+ * `Process`.
+ *
+ * The process is pinned before anything could reap it: on Unix the
+ * intermediate child, the new process's parent, stays alive without reaping
+ * it until this process has pinned it, so a process that exited at once is
+ * still there (a zombie) to pin and its pid names no other process yet; on
+ * Windows it is pinned while this process still holds its handle.
+ *
+ * # Errors
+ * The spawn error, as a JS error whose `code` is errno-style. When the
+ * process started but could not be pinned (no descriptor left), it is killed
+ * while its pid still names it alone, and this throws.
+ */
+export declare function spawnBreakawayProcess(options: SpawnRawOptions): Process
 
 /**
  * Spawn in its own process group with three pipes; parent-side fds are

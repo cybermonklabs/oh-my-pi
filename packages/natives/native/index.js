@@ -184,6 +184,7 @@ export const shellBuiltins = nativeBindings.shellBuiltins ?? missingNativeExport
 export const shellReservedCommandNames = nativeBindings.shellReservedCommandNames ?? missingNativeExport("shellReservedCommandNames");
 export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExport("sliceWithWidth");
 export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
+export const spawnBreakawayProcess = nativeBindings.spawnBreakawayProcess ?? missingNativeExport("spawnBreakawayProcess");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
 export const startConsoleInputReader = nativeBindings.startConsoleInputReader ?? missingNativeExport("startConsoleInputReader");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
