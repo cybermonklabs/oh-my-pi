@@ -2268,10 +2268,9 @@ export class Composer {
 				show(null);
 			}
 		} finally {
-			if (this.#completionRequest === controller) {
-				this.#completionRequest = undefined;
-				if (!this.#completion.peek()) this.#forceFiles = false;
-			}
+			// The request stays current after its final answer: a late step (the Models part's discovery retry)
+			// answers as one more partial until the next request or the closing aborts it.
+			if (this.#completionRequest === controller && !this.#completion.peek()) this.#forceFiles = false;
 		}
 	}
 

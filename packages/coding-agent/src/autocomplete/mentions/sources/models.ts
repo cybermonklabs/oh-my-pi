@@ -394,11 +394,11 @@ export class ModelsMentionSource implements MentionSource {
 		};
 	}
 
-	async queryAsync(
-		q: MentionQuery,
-		signal: AbortSignal,
-		_onPartial: (result: MentionSourceResult) => void,
-	): Promise<MentionSourceResult | null> {
+	/**
+	 * The due discovery retry, 1 s after the key, then the catalog read again: also when an earlier key's pass ended
+	 * during the wait, so a provider it brought back shows.
+	 */
+	async queryLate(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
 		const registry = this.#host.registry;
 		if (!registry.discoveryRetryDue()) return null;
 		const pause = Promise.withResolvers<void>();
@@ -406,9 +406,7 @@ export class ModelsMentionSource implements MentionSource {
 		await untilAborted(signal, pause.promise).finally(() => clearTimeout(timer));
 		if (signal.aborted) return null;
 		const pending = registry.retryUnavailableDiscovery();
-		if (!pending) return null;
-		await untilAborted(signal, pending);
-		if (signal.aborted) return null;
+		if (pending) await untilAborted(signal, pending);
 		return this.querySync(q);
 	}
 }
