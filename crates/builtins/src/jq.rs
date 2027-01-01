@@ -1389,7 +1389,7 @@ mod read {
 	/// `e`, the error of a load within the room the bound values left: past
 	/// that room it is named after the whole limit, the most the run holds.
 	pub fn at_limit(e: io::Error, limit: usize) -> io::Error {
-		if held::is_too_long(&e) { held::TooLong { limit }.into() } else { e }
+		if held::is_too_long(&e) && limit == 0 { held::TooLong { limit }.into() } else { e }
 	}
 
 	/// A file's text (`--rawfile`), invalid UTF-8 replaced like jq's
