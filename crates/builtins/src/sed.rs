@@ -107,15 +107,19 @@ pub struct ProcessingContext {
 	/// Hold space
 	pub hold:                 ByteSpace,
 	/// Bytes of the current input file held whole in memory (a regular file
-	/// read up front), counted with the spaces against `input_limit`.
-	pub input_held:           usize,
-	/// Bytes of the lines `R` queued for the end of the cycle
-	/// ([`AppendElement::Line`]), counted with the spaces against
+	/// read whole when sed reaches it; the file opened ahead holds nothing
+	/// yet), by the memory they keep, counted with the spaces against
 	/// `input_limit`.
+	pub input_held:           usize,
+	/// Bytes the entries queued for the end of the cycle keep of their own
+	/// (the line `R` read, the path `r` copied), by their capacity, counted
+	/// with the spaces against `input_limit`; the queue's slots count beside
+	/// them.
 	pub queued_held:          usize,
-	/// The most bytes sed holds at one time: the pattern and hold spaces, the
-	/// input file held whole, the lines `R` queued and the text a command
-	/// builds ([`Host::input_limit`](crate::host::Host::input_limit)).
+	/// The most bytes sed holds at one time, each buffer by the memory it
+	/// keeps (its capacity): the pattern and hold spaces, the input held
+	/// whole, the append queue and the text a command builds
+	/// ([`Host::input_limit`](crate::host::Host::input_limit)).
 	pub input_limit:          usize,
 	/// Nesting of { } at compile time
 	pub parsed_block_nesting: usize,
@@ -171,12 +175,16 @@ impl LineSource {
 	///
 	/// The line waits in the queue until the end of the cycle beside `beside`
 	/// bytes sed holds already (the spaces, the input held whole and the
-	/// lines queued before it): past the limit together the read fails.
+	/// queue): past the limit together the read fails, once `give_back` has
+	/// had the chance to give back the spare capacity sed keeps, returning
+	/// what it then holds, and the read has gone on within that room. The
+	/// line keeps no spare capacity.
 	pub fn next_line(
 		&mut self,
 		host: &Host,
 		separator: u8,
 		beside: usize,
+		give_back: impl FnOnce() -> Option<usize>,
 	) -> SedResult<Option<Vec<u8>>> {
 		if matches!(self.reader, LineSourceState::Unopened) {
 			self.reader = if self.stdin {
@@ -191,14 +199,20 @@ impl LineSource {
 		let LineSourceState::Open(reader) = &mut self.reader else {
 			return Ok(None);
 		};
+		let limit = host.input_limit();
 		let mut line = Vec::new();
-		if crate::held::read_until_beside(reader, separator, &mut line, beside, host.input_limit())
-			.map_err(|e| read_error(&self.path, &e))?
-			== 0
+		let mut read = crate::held::read_until_beside(reader, separator, &mut line, beside, limit);
+		if read.as_ref().is_err_and(crate::held::is_too_long)
+			&& let Some(beside) = give_back()
 		{
+			// The line read so far stays, and the read goes on.
+			read = crate::held::read_until_beside(reader, separator, &mut line, beside, limit);
+		}
+		if read.map_err(|e| read_error(&self.path, &e))? == 0 {
 			self.reader = LineSourceState::Closed;
 			return Ok(None);
 		}
+		line.shrink_to_fit();
 		Ok(Some(line))
 	}
 }
@@ -5588,19 +5602,34 @@ impl ReadLineCursor {
 
 	/// If a record is available, return it and whether it was terminated.
 	/// The record is input held beside `beside` bytes sed holds already:
-	/// past `limit` together the read fails ([`crate::held::TooLong`]).
-	fn get_line(&mut self, beside: usize, limit: usize) -> io::Result<Option<(Vec<u8>, bool)>> {
+	/// past `limit` together the read fails ([`crate::held::TooLong`]), once
+	/// `give_back` has had the chance to give back the spare capacity sed
+	/// keeps beside it, returning what sed then holds, and the read has gone
+	/// on within that room. The buffer a line is read into, kept from an
+	/// earlier line ([`LineReader::recycle`]), keeps no more than the room
+	/// the line has, before and after the read.
+	fn get_line(
+		&mut self,
+		beside: usize,
+		limit: usize,
+		give_back: impl FnOnce() -> Option<usize>,
+	) -> io::Result<Option<(Vec<u8>, bool)>> {
 		self.buffer.clear();
-		let read = crate::held::read_until_beside(
-			&mut self.reader,
-			self.separator,
-			&mut self.buffer,
-			beside,
-			limit,
-		)?;
-		if read == 0 {
+		keep_room(&mut self.buffer, limit.saturating_sub(beside));
+		let (reader, separator, line) = (&mut self.reader, self.separator, &mut self.buffer);
+		let mut read = crate::held::read_until_beside(reader, separator, line, beside, limit);
+		let mut beside = beside;
+		if read.as_ref().is_err_and(crate::held::is_too_long)
+			&& let Some(less) = give_back()
+		{
+			// The line read so far stays, and the read goes on.
+			beside = less;
+			read = crate::held::read_until_beside(reader, separator, line, beside, limit);
+		}
+		if read? == 0 {
 			return Ok(None);
 		}
+		keep_room(&mut self.buffer, limit.saturating_sub(beside));
 		let terminated = self.buffer.last() == Some(&self.separator);
 		if terminated {
 			self.buffer.pop();
@@ -5616,6 +5645,15 @@ impl ReadLineCursor {
 	}
 }
 
+/// Gives back what `buffer`, whose bytes fit `room`, keeps past `room`: a
+/// buffer kept from an earlier line holds no more than the room the next
+/// line has.
+fn keep_room(buffer: &mut Vec<u8>, room: usize) {
+	if buffer.capacity() > room {
+		buffer.shrink_to(room);
+	}
+}
+
 /// A chunk of data that is input and can be output, often very efficiently
 #[derive(Debug, PartialEq, Eq)]
 pub struct IOChunk<'a> {
@@ -5624,16 +5662,23 @@ pub struct IOChunk<'a> {
 }
 
 impl<'a> IOChunk<'a> {
-	/// The bytes this chunk holds of its own: none for a record served from
-	/// an input file held whole ([`ProcessingContext::input_held`] counts
-	/// it).
+	/// The bytes this chunk holds of its own, by the memory its buffer keeps
+	/// (its capacity): none for a record served from an input file held whole
+	/// ([`ProcessingContext::input_held`] counts it).
 	///
 	/// [`ProcessingContext::input_held`]: crate::sed::command::ProcessingContext::input_held
 	pub fn held_len(&self) -> usize {
 		match &self.content {
-			IOChunkContent::Owned { content, .. } => content.len(),
+			IOChunkContent::Owned { content, .. } => content.capacity(),
 			#[cfg(unix)]
 			IOChunkContent::SliceInput { .. } => 0,
+		}
+	}
+
+	/// Gives back the spare capacity of the chunk's own buffer.
+	pub fn shrink_to_fit(&mut self) {
+		if let IOChunkContent::Owned { content, .. } = &mut self.content {
+			content.shrink_to_fit();
 		}
 	}
 
@@ -5797,6 +5842,14 @@ pub enum LineReader<'a> {
 		cursor: SliceLineCursor<'a>,
 	},
 	ReadInput(ReadLineCursor),
+	/// A regular file to be read whole, open but not read yet: it holds
+	/// nothing until sed reaches it ([`LineReader::reach`]).
+	#[cfg(unix)]
+	Unread {
+		file:      omp_vfs::File,
+		separator: u8,
+		size:      u64, // The file's size when it was opened
+	},
 	#[cfg(not(unix))]
 	_Phantom(std::marker::PhantomData<&'a ()>),
 }
@@ -5806,8 +5859,52 @@ fn line_reader_read_input(file: impl Read + 'static, separator: u8, unbuffered: 
 	LineReader::ReadInput(ReadLineCursor::new(file, separator, unbuffered))
 }
 
+/// Return a LineReader for the regular file `file` that holds nothing yet,
+/// to be read when sed reaches it ([`LineReader::reach`]). A file that
+/// reports no size, as a file in /proc does, is read here up to its first
+/// byte: with none it is empty, read whole with no bytes (so known to hold
+/// no line), else it streams from that byte.
+#[cfg(unix)]
+fn line_reader_unread(mut file: omp_vfs::File, separator: u8) -> io::Result<LineReader<'static>> {
+	let size = file.metadata()?.len();
+	if size != 0 {
+		return Ok(LineReader::Unread { file, separator, size });
+	}
+	let mut first = [0; 1];
+	match file.read_exact(&mut first) {
+		Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+			line_reader_slice_input(io::empty(), separator, 0)
+		},
+		Err(e) => Err(e),
+		Ok(()) => Ok(line_reader_read_input(io::Cursor::new(first).chain(file), separator, false)),
+	}
+}
+
+/// Read `file`, a regular file of `size` bytes left unread when it was
+/// opened ([`line_reader_unread`]), now that sed reaches it: whole if it
+/// fits `room`, the room sed has left then; else, or should it have grown
+/// past the room since, it streams.
+#[cfg(unix)]
+fn line_reader_reach(
+	mut file: omp_vfs::File,
+	separator: u8,
+	size: u64,
+	room: usize,
+) -> io::Result<LineReader<'static>> {
+	if size <= room as u64 {
+		match line_reader_slice_input(&mut file, separator, room) {
+			Err(e) if crate::held::is_too_long(&e) => {},
+			read => return read,
+		}
+		io::Seek::seek(&mut file, io::SeekFrom::Start(0))?;
+	}
+	Ok(line_reader_read_input(file, separator, false))
+}
+
 /// Return a LineReader that serves all of `file`, read into memory up front
-/// (input held: past `limit` the read fails).
+/// (input held: past `limit` the read fails). The bytes keep no spare
+/// capacity: the read reserves room ahead of what it reads, and what sed
+/// counts for the file is what it keeps ([`LineReader::held`]).
 #[cfg(unix)]
 fn line_reader_slice_input(
 	mut file: impl Read,
@@ -5816,8 +5913,9 @@ fn line_reader_slice_input(
 ) -> io::Result<LineReader<'static>> {
 	let mut data = Vec::new();
 	crate::held::read_to_end(&mut file, &mut data, limit)?;
-	// SAFETY: the heap buffer of `data` is never mutated or reallocated, and it
-	// lives in the same variant as the cursor borrowing it.
+	data.shrink_to_fit();
+	// SAFETY: the heap buffer of `data` is never mutated or reallocated from
+	// here on, and it lives in the same variant as the cursor borrowing it.
 	let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
 	Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice, separator) })
 }
@@ -5851,12 +5949,13 @@ impl<'a> LineReader<'a> {
 		{
 			return Ok(line_reader_read_input(file, separator, unbuffered));
 		}
-		// The read of a file held whole below stops at the limit, should the
-		// file have grown since its size was read, or report no size, as a
-		// file in /proc does.
+		// A file to be read whole is not read here: it waits, open, until sed
+		// reaches it, and is read then within the room sed has left
+		// ([`LineReader::reach`]), so a file opened ahead holds nothing. A
+		// file that reports no size, as a file in /proc does, is read here up
+		// to its first byte only: with none it is empty, else it streams.
 		#[cfg(unix)]
-		let line_reader_slice_input =
-			|file: omp_vfs::File, separator: u8| line_reader_slice_input(file, separator, limit);
+		let line_reader_slice_input = line_reader_unread;
 		// Regular host files are read whole, never memory-mapped: sed runs in
 		// the host process, where truncating a mapped file under it raises
 		// SIGBUS and kills the host. Provider files and non-regular host files
@@ -5873,7 +5972,10 @@ impl<'a> LineReader<'a> {
 	#[cfg(test)]
 	pub fn open(path: &PathBuf) -> io::Result<Self> {
 		let (host, _) = Host::for_test("sed", "", ".");
-		Self::open_with_host(path, &host, b'\n', false)
+		let mut reader = Self::open_with_host(path, &host, b'\n', false)?;
+		// Read whole here, as sed reads a file it reaches.
+		reader.reach(host.input_limit())?;
+		Ok(reader)
 	}
 
 	/// Open the specified file to read as a stream.
@@ -5884,15 +5986,36 @@ impl<'a> LineReader<'a> {
 	}
 
 	/// The bytes of the input held whole in memory (a regular file read up
-	/// front); 0 for a stream.
+	/// front), by the memory they keep; 0 for a stream, and for a file not
+	/// read yet.
 	pub fn held(&self) -> usize {
 		match self {
 			#[cfg(unix)]
-			LineReader::SliceInput { _data: data, .. } => data.len(),
+			LineReader::SliceInput { _data: data, .. } => data.capacity(),
 			LineReader::ReadInput(_) => 0,
+			#[cfg(unix)]
+			LineReader::Unread { .. } => 0,
 			#[cfg(not(unix))]
 			LineReader::_Phantom(_) => 0,
 		}
+	}
+
+	/// Read a file left unread when it was opened, now that sed reaches it:
+	/// whole if it fits `room`, the room sed has left beside what it holds;
+	/// else it streams. Any other input is left as it is.
+	pub fn reach(&mut self, room: usize) -> io::Result<()> {
+		#[cfg(unix)]
+		if let LineReader::Unread { separator, .. } = *self {
+			// Empty until the read below gives the reader.
+			let cursor = SliceLineCursor::new(&[], separator);
+			let unread = std::mem::replace(self, LineReader::SliceInput { _data: Vec::new(), cursor });
+			if let LineReader::Unread { file, separator, size } = unread {
+				*self = line_reader_reach(file, separator, size, room)?;
+			}
+		}
+		#[cfg(not(unix))]
+		let _ = room;
+		Ok(())
 	}
 
 	/// Return the next line, if available.
@@ -5904,10 +6027,24 @@ impl<'a> LineReader<'a> {
 	/// Return the next line, if available: a line read from a stream is held
 	/// beside `beside` bytes sed holds already, and past `limit` together the
 	/// read fails ([`crate::held::TooLong`]).
+	#[cfg(test)]
 	pub fn get_line_beside(
 		&mut self,
 		beside: usize,
 		limit: usize,
+	) -> io::Result<Option<IOChunk<'a>>> {
+		self.get_line_giving_back(beside, limit, || None)
+	}
+
+	/// [`Self::get_line_beside`], where a line from a stream that passes the
+	/// limit beside `beside` first asks `give_back` for room: once sed has
+	/// given back the spare capacity it keeps, `give_back` returns what sed
+	/// then holds, and the read goes on within that room.
+	pub fn get_line_giving_back(
+		&mut self,
+		beside: usize,
+		limit: usize,
+		give_back: impl FnOnce() -> Option<usize>,
 	) -> io::Result<Option<IOChunk<'a>>> {
 		match self {
 			#[cfg(unix)]
@@ -5921,8 +6058,15 @@ impl<'a> LineReader<'a> {
 				}
 			},
 
+			#[cfg(unix)]
+			LineReader::Unread { .. } => {
+				// Not read yet: read now, within the room beside `beside`.
+				self.reach(limit.saturating_sub(beside))?;
+				self.get_line_giving_back(beside, limit, give_back)
+			},
+
 			LineReader::ReadInput(cursor) => {
-				if let Some((line, terminated)) = cursor.get_line(beside, limit)? {
+				if let Some((line, terminated)) = cursor.get_line(beside, limit, give_back)? {
 					let chunk = IOChunk::from_content(IOChunkContent::new_owned(line, terminated));
 					Ok(Some(chunk))
 				} else {
@@ -5961,6 +6105,11 @@ impl<'a> LineReader<'a> {
 			LineReader::SliceInput { cursor, .. } => cursor.last_line(),
 
 			LineReader::ReadInput(cursor) => cursor.last_line(),
+
+			// Not read yet, and its size is not 0: no line was read, and one is
+			// left.
+			#[cfg(unix)]
+			LineReader::Unread { .. } => Ok(false),
 
 			#[cfg(not(unix))]
 			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
@@ -6998,6 +7147,65 @@ mod tests {
 		let mut out = String::new();
 		file.read_to_string(&mut out).unwrap();
 		assert_eq!(out, "baz\n");
+	}
+
+	/// Contract: a file held whole keeps only its bytes, and counts as what
+	/// it keeps (`LineReader::held`): the read reserves room ahead of what it
+	/// reads, which a 16-byte file gives back.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_held_whole_keeps_only_its_bytes() {
+		let input = NamedTempFile::new().unwrap();
+		fs::write(input.path(), "0123456789abcde\n").unwrap();
+		let reader = LineReader::open(&input.path().to_path_buf()).unwrap();
+		let LineReader::SliceInput { _data, .. } = &reader else {
+			panic!("a 16-byte file is held whole");
+		};
+		assert_eq!((_data.capacity(), reader.held()), (16, 16));
+	}
+
+	/// Contract: the buffer a line is read into, kept from an earlier line,
+	/// keeps no more than the room the next line has: beside 40 bytes at a
+	/// limit of 64, 24.
+	#[test]
+	fn a_line_read_into_a_kept_buffer_keeps_only_its_room() {
+		let input = NamedTempFile::new().unwrap();
+		fs::write(input.path(), "x".repeat(40) + "\ny\n").unwrap();
+		let mut reader = LineReader::open_stream(&input.path().to_path_buf()).unwrap();
+		let chunk = reader.get_line_beside(0, 64).unwrap().unwrap();
+		reader.recycle(chunk);
+		let mut chunk = reader.get_line_beside(40, 64).unwrap().unwrap();
+		assert_eq!(chunk.as_bytes(), b"y");
+		let capacity = chunk.fields_mut().0.capacity();
+		assert!(capacity <= 24, "a 2-byte line beside 40 bytes keeps {capacity}");
+	}
+
+	/// Contract: a regular file opened for sed holds nothing until sed
+	/// reaches it (`LineReader::reach`), so a file opened ahead is never
+	/// loaded before it is charged. An empty one opens read whole, with no
+	/// bytes, so it is known to hold no line without a read; a file that
+	/// reports no size but holds bytes, as a file in /proc does, streams from
+	/// its first byte.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_opened_holds_nothing_until_it_is_reached() {
+		let (host, _) = Host::for_test("sed", "", ".");
+		let open = |path: &Path| LineReader::open_with_host(&path.to_path_buf(), &host, b'\n', false);
+		let input = NamedTempFile::new().unwrap();
+		fs::write(input.path(), "ab\n").unwrap();
+		assert_eq!(open(input.path()).unwrap().held(), 0);
+		let empty = NamedTempFile::new().unwrap();
+		let mut reader = open(empty.path()).unwrap();
+		assert!(matches!(reader, LineReader::SliceInput { .. }));
+		assert!(reader.get_line().unwrap().is_none());
+		#[cfg(target_os = "linux")]
+		{
+			let comm = fs::read_to_string("/proc/self/comm").unwrap();
+			let mut reader = open(Path::new("/proc/self/comm")).unwrap();
+			assert!(matches!(reader, LineReader::ReadInput(_)));
+			let line = reader.get_line().unwrap().unwrap();
+			assert_eq!(line.as_bytes(), comm.trim_end_matches('\n').as_bytes());
+		}
 	}
 }
 }
@@ -8499,7 +8707,6 @@ pub mod processor {
 
 use std::{
 	cell::RefCell,
-	fmt::Write as _,
 	io::{self, SeekFrom},
 	ops::ControlFlow,
 	path::PathBuf,
@@ -8760,7 +8967,11 @@ fn shell_output(
 		read
 	});
 	match read {
-		Ok(_) => Ok(bytes),
+		// The output keeps no more than its bytes: the read reserved room ahead.
+		Ok(_) => {
+			bytes.shrink_to_fit();
+			Ok(bytes)
+		},
 		Err(error) if crate::held::is_too_long(&error) => Err(space_error(context)),
 		Err(_) => Err(SedError::new(4, "error in subprocess")),
 	}
@@ -8795,104 +9006,120 @@ fn substitute(
 		}
 		context.saved_regex_from_address = false;
 	}
-	// Everything sed holds counts against one limit: the result is charged
-	// against the room left beside the pattern space, the hold space, the
-	// input held whole and the lines `R` queued, before each replacement is
-	// appended.
-	// `:a;s/.*/&&/;ba` fails once the old pattern space and its double no
-	// longer fit together.
-	let room = room(held_beside(pattern.held_len(), context), context.input_limit);
-	let mut too_long = false;
-	let regex = re_or_saved_re(sub.regex.as_ref(), context, false)?;
-	let text = pattern.as_bytes();
+	// Everything sed holds counts against one limit, each buffer by the
+	// memory it keeps: the result is charged against the room left beside
+	// the pattern space, the hold space, the input held whole and the append
+	// queue, before each replacement is appended. `:a;s/.*/&&/;ba` fails once
+	// the old pattern space and its double no longer fit together. A result
+	// that passes the room only for the spare capacity sed keeps asks for it
+	// back ([`give_back`]) and is built again.
+	let mut gave_back = false;
+	let (mut result, last_end) = loop {
+		let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+		let mut too_long = false;
+		let regex = re_or_saved_re(sub.regex.as_ref(), context, false)?;
+		let text = pattern.as_bytes();
 
-	// Leave untouched lines borrowed. Copy unmatched spans only when a
-	// replacement is actually selected (not for every preceding match).
-	let mut result = Vec::new();
-	let mut last_end = 0;
-	let mut replaced = false;
-	// Appends the text before a match and makes room for its replacement,
-	// `replacement` bytes; false, with nothing appended, past `room`.
-	let mut before_match =
-		|result: &mut Vec<u8>, start: usize, end: usize, replacement: usize| {
-		if !grow_within(result, (start - last_end).saturating_add(replacement), room) {
-			return false;
-		}
-		replaced = true;
-		result.extend_from_slice(&text[last_end..start]);
-		last_end = end;
-		true
-	};
+		// Leave untouched lines borrowed. Copy unmatched spans only when a
+		// replacement is actually selected (not for every preceding match).
+		let mut result = Vec::new();
+		let mut last_end = 0;
+		let mut replaced = false;
+		// Appends the text before a match and makes room for its replacement,
+		// `replacement` bytes; false, with nothing appended, past `room`.
+		let mut before_match =
+			|result: &mut Vec<u8>, start: usize, end: usize, replacement: usize| {
+			if !grow_within(result, (start - last_end).saturating_add(replacement), room) {
+				return false;
+			}
+			replaced = true;
+			result.extend_from_slice(&text[last_end..start]);
+			last_end = end;
+			true
+		};
 
-	let single = sub.occurrence == 1 && !sub.global;
-	let needs_groups = sub.replacement.max_group_number != 0;
-	let subst_result = if single && !needs_groups {
-		regex.find(pattern).map(|matched| {
-			if let Some(m) = matched {
-				if before_match(&mut result, m.start(), m.end(), sub.replacement.len_match(&m)) {
-					sub.replacement.apply_match(&m, &mut result);
-				} else {
-					too_long = true;
+		let single = sub.occurrence == 1 && !sub.global;
+		let needs_groups = sub.replacement.max_group_number != 0;
+		let subst_result = if single && !needs_groups {
+			regex.find(pattern).map(|matched| {
+				if let Some(m) = matched {
+					let replacement = sub.replacement.len_match(&m);
+					if before_match(&mut result, m.start(), m.end(), replacement) {
+						sub.replacement.apply_match(&m, &mut result);
+					} else {
+						too_long = true;
+					}
 				}
-			}
-		})
-	} else if single {
-		regex.captures(pattern).and_then(|matched| {
-			if let Some(caps) = matched {
-				let m = caps.get(0).unwrap();
-				if before_match(&mut result, m.start(), m.end(), sub.replacement.len_captures(&caps))
-				{
-					sub.replacement.apply_captures(&caps, &mut result);
-				} else {
-					too_long = true;
-				}
-			}
-			Ok(())
-		})
-	} else {
-		let mut count = 0;
-		regex.visit_captures(pattern, needs_groups, |caps| {
-			count += 1;
-			// `Ng` replaces the Nth match and every later one (GNU).
-			if count == sub.occurrence || (sub.global && count > sub.occurrence) {
-				let m = caps.get(0).unwrap();
-				if !before_match(
-					&mut result,
-					m.start(),
-					m.end(),
-					sub.replacement.len_captures(&caps),
-				) {
-					too_long = true;
-					return Ok(ControlFlow::Break(()));
-				}
-				sub.replacement.apply_captures(&caps, &mut result);
-			}
-			Ok(if !sub.global && count == sub.occurrence {
-				ControlFlow::Break(())
-			} else {
-				ControlFlow::Continue(())
 			})
-		})
+		} else if single {
+			regex.captures(pattern).and_then(|matched| {
+				if let Some(caps) = matched {
+					let m = caps.get(0).unwrap();
+					if before_match(
+						&mut result,
+						m.start(),
+						m.end(),
+						sub.replacement.len_captures(&caps),
+					) {
+						sub.replacement.apply_captures(&caps, &mut result);
+					} else {
+						too_long = true;
+					}
+				}
+				Ok(())
+			})
+		} else {
+			let mut count = 0;
+			regex.visit_captures(pattern, needs_groups, |caps| {
+				count += 1;
+				// `Ng` replaces the Nth match and every later one (GNU).
+				if count == sub.occurrence || (sub.global && count > sub.occurrence) {
+					let m = caps.get(0).unwrap();
+					if !before_match(
+						&mut result,
+						m.start(),
+						m.end(),
+						sub.replacement.len_captures(&caps),
+					) {
+						too_long = true;
+						return Ok(ControlFlow::Break(()));
+					}
+					sub.replacement.apply_captures(&caps, &mut result);
+				}
+				Ok(if !sub.global && count == sub.occurrence {
+					ControlFlow::Break(())
+				} else {
+					ControlFlow::Continue(())
+				})
+			})
+		};
+		subst_result?;
+		// The case writer gives the bytes charged for each replacement
+		// (`len_match`, `len_captures` count them as it gives them), so the
+		// result never takes more than its room.
+		crate::held::keep_within(
+			result.capacity() <= room,
+			format_args!("a replacement took {} bytes of a room of {room}", result.capacity()),
+		);
+		if !too_long && (!replaced || grow_within(&mut result, text.len() - last_end, room)) {
+			if !replaced {
+				return Ok(());
+			}
+			break (result, last_end);
+		}
+		if gave_back || !give_back(pattern, context) {
+			return Err(space_error(context));
+		}
+		gave_back = true;
 	};
-	subst_result?;
-	// The case writer gives the bytes charged for each replacement
-	// (`len_match`, `len_captures` count them as it gives them), so the
-	// result never takes more than its room.
-	crate::held::keep_within(
-		result.capacity() <= room,
-		format_args!("a replacement took {} bytes of a room of {room}", result.capacity()),
-	);
-	if too_long || (replaced && !grow_within(&mut result, text.len() - last_end, room)) {
-		return Err(space_error(context));
-	}
-	if !replaced {
-		return Ok(());
-	}
-	result.extend_from_slice(&text[last_end..]);
+	result.extend_from_slice(&pattern.as_bytes()[last_end..]);
 	pattern.set_bytes(result, pattern.is_terminated());
 
 	if sub.execute {
-		// The command, now the pattern space, is held beside its output.
+		// The command, now the pattern space, is held beside its output. The
+		// spare capacity sed keeps is given back first: the read of the
+		// output cannot go on once the command is killed.
+		give_back(pattern, context);
 		let beside = held_beside(pattern.held_len(), context);
 		let mut shell_out = shell_output(pattern.as_bytes(), beside, host, context)?;
 		trim_line_end(&mut shell_out, context.separator());
@@ -8921,11 +9148,12 @@ fn substitute(
 /// Apply the specified transliteration in the provided pattern space. The
 /// result is built only when a character changes, at its exact length,
 /// which is charged against the room left beside what sed holds
-/// ([`room`]): past it the named error, before anything is allocated.
+/// ([`room`]), once more after sed gives back the spare capacity it keeps
+/// ([`give_back`]): past it the named error, before anything is allocated.
 fn transliterate(
 	pattern: &mut IOChunk,
 	trans: &Transliteration,
-	context: &ProcessingContext,
+	context: &mut ProcessingContext,
 ) -> SedResult<()> {
 	let bytes = pattern.as_bytes();
 	let mut len = bytes.len();
@@ -8943,13 +9171,16 @@ fn transliterate(
 		return Ok(());
 	}
 	let mut result = Vec::new();
-	if !grow_within(
-		&mut result,
-		len,
-		room(held_beside(pattern.held_len(), context), context.input_limit),
-	) {
+	let fits = |result: &mut Vec<u8>, pattern: &IOChunk, context: &ProcessingContext| {
+		let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+		grow_within(result, len, room)
+	};
+	if !fits(&mut result, pattern, context)
+		&& !(give_back(pattern, context) && fits(&mut result, pattern, context))
+	{
 		return Err(space_error(context));
 	}
+	let bytes = pattern.as_bytes();
 	let mut chunk_start = 0;
 	let mut last_end = 0;
 	for chunk in bytes.utf8_chunks() {
@@ -9008,52 +9239,81 @@ const LIST_PIECE: usize = 4096;
 /// nothing.
 ///
 /// The text can be four times as long as the pattern space, so it is
-/// written in pieces of at most [`LIST_PIECE`] bytes: GNU sed writes each
-/// escape as it makes it (sed 4.9 sed/execute.c:954).
-fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResult<()> {
+/// written in pieces: it is kept in one buffer, sized once, of at most
+/// [`LIST_PIECE`] bytes and no more than `room`, the room left beside what
+/// sed holds. An escape or a marker (the fold's `\`, the final `$`) that
+/// would pass the piece first writes what the buffer holds; with a piece
+/// shorter than an escape, each is written as it is made, as GNU sed writes
+/// each escape (sed 4.9 sed/execute.c:954).
+fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize, room: usize) -> SedResult<()> {
 	if line.is_empty() && !line.is_terminated() {
 		return Ok(());
 	}
 
-	let mut buffer = String::new();
+	let bytes = line.as_bytes();
+	let piece = LIST_PIECE.min(room);
+	// The whole text is at most four bytes for each byte and the `$`: the
+	// buffer never grows past it, nor past the piece.
+	let mut buffer = Vec::with_capacity(piece.min(bytes.len().saturating_mul(4).saturating_add(1)));
 	// Bytes of the output line so far, written or still in `buffer`.
 	let mut width = 0;
-	let mut escape = String::new();
-	for &byte in line.as_bytes() {
-		escape.clear();
-		match byte {
-			b'\x07' => escape.push_str(r"\a"),
-			b'\x08' => escape.push_str(r"\b"),
-			b'\n' => escape.push_str(r"\n"),
-			b'\x0b' => escape.push_str(r"\v"),
-			b'\x0c' => escape.push_str(r"\f"),
-			b'\\' => escape.push_str(r"\\"),
-			b'\r' => escape.push_str(r"\r"),
-			b'\t' => escape.push_str(r"\t"),
-			b' '..=b'~' => escape.push(char::from(byte)),
-			_ => write!(escape, "\\{byte:03o}").unwrap(),
-		}
-
-		if max_width > 0 && width + escape.len() + 1 > max_width {
-			buffer.push('\\');
-			output.write_owned_content(buffer.as_bytes(), true)?;
+	for &byte in bytes {
+		let (escape, len) = list_escape(byte);
+		if max_width > 0 && width + len + 1 > max_width {
+			list_push(output, &mut buffer, piece, b"\\")?;
+			output.write_owned_content(&buffer, true)?;
 			buffer.clear();
 			width = 0;
 		}
-		if buffer.len() + escape.len() > LIST_PIECE {
-			output.write_raw(buffer.as_bytes())?;
-			buffer.clear();
-		}
-		// The text kept stays within a piece.
-		crate::held::keep_within(
-			buffer.len() + escape.len() <= LIST_PIECE,
-			format_args!("l keeps {} bytes of its text", buffer.len() + escape.len()),
-		);
-		buffer.push_str(&escape);
-		width += escape.len();
+		list_push(output, &mut buffer, piece, &escape[..len])?;
+		width += len;
 	}
-	buffer.push('$');
-	output.write_owned_content(buffer.as_bytes(), true)?;
+	list_push(output, &mut buffer, piece, b"$")?;
+	output.write_owned_content(&buffer, true)?;
+	// The text kept stays within the room and a piece, markers counted.
+	crate::held::keep_within(
+		buffer.capacity() <= room && buffer.capacity() <= LIST_PIECE,
+		format_args!("l kept {} bytes of its text in a room of {room}", buffer.capacity()),
+	);
+	Ok(())
+}
+
+/// The text `l` makes of `byte`, and its length: the byte itself, a named
+/// escape (`\n`), or `\` and three octal digits.
+const fn list_escape(byte: u8) -> ([u8; 4], usize) {
+	let named = match byte {
+		b'\x07' => b'a',
+		b'\x08' => b'b',
+		b'\n' => b'n',
+		b'\x0b' => b'v',
+		b'\x0c' => b'f',
+		b'\\' => b'\\',
+		b'\r' => b'r',
+		b'\t' => b't',
+		b' '..=b'~' => return ([byte, 0, 0, 0], 1),
+		_ => return ([b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)], 4),
+	};
+	([b'\\', named, 0, 0], 2)
+}
+
+/// Puts `text` of `l`'s output in `buffer`, which keeps at most `piece`
+/// bytes: what the buffer holds is written first when `text` would pass the
+/// piece, and `text` longer than the piece is written as it is.
+fn list_push(
+	output: &mut OutputBuffer,
+	buffer: &mut Vec<u8>,
+	piece: usize,
+	text: &[u8],
+) -> SedResult<()> {
+	if buffer.len() + text.len() > piece {
+		output.write_raw(buffer)?;
+		buffer.clear();
+		if text.len() > piece {
+			output.write_raw(text)?;
+			return Ok(());
+		}
+	}
+	buffer.extend_from_slice(text);
 	Ok(())
 }
 
@@ -9073,42 +9333,97 @@ fn space_error(context: &ProcessingContext) -> SedError {
 }
 
 /// Everything sed holds at one time counts against one limit,
-/// [`ProcessingContext::input_limit`]: the pattern and hold spaces, the
-/// input files held whole ([`ProcessingContext::input_held`]), the lines
-/// `R` queued ([`ProcessingContext::queued_held`]), and the text a command
-/// builds (`s`, `y`, `G`, `H`, `N`, `g`, `h`, `x`, the output of `e`). This
-/// is the room a command has for what it builds while `held` bytes are
-/// held beside it.
+/// [`ProcessingContext::input_limit`], each buffer by the memory it keeps
+/// (its capacity): the pattern and hold spaces, the input files held whole
+/// ([`ProcessingContext::input_held`]), the append queue ([`queue_held`]),
+/// and the text a command builds (`s`, `y`, `G`, `H`, `N`, `g`, `h`, `x`,
+/// the output of `e`). This is the room a command has for what it builds
+/// while `held` bytes are held beside it.
 const fn room(held: usize, limit: usize) -> usize {
 	limit.saturating_sub(held)
 }
 
 /// What sed holds beside a command's result: `pattern` bytes of the
-/// pattern space's own, the hold space, the input held whole and the lines
-/// `R` queued for the end of the cycle.
+/// pattern space's own, the hold space, the input held whole and the append
+/// queue.
 fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
 	pattern
-		.saturating_add(context.hold.content.len())
+		.saturating_add(context.hold.content.capacity())
 		.saturating_add(context.input_held)
-		.saturating_add(context.queued_held)
+		.saturating_add(queue_held(context))
+}
+
+/// What the append queue keeps: the buffers its entries own
+/// ([`ProcessingContext::queued_held`]) and its slots, each the size of an
+/// entry, the spare ones too.
+fn queue_held(context: &ProcessingContext) -> usize {
+	context.queued_held.saturating_add(
+		context
+			.append_elements
+			.capacity()
+			.saturating_mul(std::mem::size_of::<AppendElement>()),
+	)
+}
+
+/// The lines a pending `N` holds, by the memory they keep.
+fn prepend_held(context: &ProcessingContext) -> usize {
+	context
+		.input_action
+		.as_ref()
+		.and_then(|action| action.prepend.as_ref())
+		.map_or(0, Vec::capacity)
+}
+
+/// What sed holds beside the next input line: the lines a pending `N`
+/// holds, the hold space, the input held whole and the append queue.
+fn line_beside(context: &ProcessingContext) -> usize {
+	held_beside(prepend_held(context), context)
+}
+
+/// Gives back the spare capacity the hold space, a pending `N`'s lines and
+/// the append queue keep; true if sed then holds less beside the next line
+/// ([`line_beside`]).
+fn give_back_beside(context: &mut ProcessingContext) -> bool {
+	let before = line_beside(context);
+	context.hold.content.shrink_to_fit();
+	let action = context.input_action.as_mut();
+	if let Some(prepend) = action.and_then(|action| action.prepend.as_mut()) {
+		prepend.shrink_to_fit();
+	}
+	context.append_elements.shrink_to_fit();
+	line_beside(context) < before
+}
+
+/// Gives back the spare capacity the pattern space keeps, and what
+/// [`give_back_beside`] gives back: a command refused only for memory kept
+/// and not used tries once more. True if sed then holds less.
+fn give_back(pattern: &mut IOChunk, context: &mut ProcessingContext) -> bool {
+	let before = pattern.held_len().saturating_add(line_beside(context));
+	pattern.shrink_to_fit();
+	give_back_beside(context);
+	pattern.held_len().saturating_add(line_beside(context)) < before
 }
 
 /// The pattern space's own buffer, with room made in it for `more` bytes
 /// past its text, against the room beside the hold space, the input held
-/// whole and the lines `R` queued; past that room the named error. A line
+/// whole and the append queue, once more after sed gives back the spare
+/// capacity it keeps ([`give_back`]); past that room the named error. A line
 /// borrowed from an input file held whole is first copied into a buffer of
 /// its own (`IOChunk::fields_mut`), so the room is checked before that copy
 /// is made: past it nothing is copied.
 fn pattern_within<'p>(
 	pattern: &'p mut IOChunk<'_>,
 	more: usize,
-	context: &ProcessingContext,
+	context: &mut ProcessingContext,
 ) -> SedResult<(&'p mut Vec<u8>, &'p mut bool)> {
-	let room = room(held_beside(0, context), context.input_limit);
 	let len = pattern.as_bytes().len();
-	if len.saturating_add(more) > room {
+	let fits = |context: &ProcessingContext| {
+		len.saturating_add(more) <= room(held_beside(0, context), context.input_limit)
+	};
+	if !fits(context) && !(give_back(pattern, context) && fits(context)) {
 		return Err(space_error(context));
 	}
+	let room = room(held_beside(0, context), context.input_limit);
 	// The copy `fields_mut` makes of a borrowed line fits the room.
 	crate::held::keep_within(
 		len <= room,
@@ -9121,14 +9436,73 @@ fn pattern_within<'p>(
 	Ok((content, terminated))
 }
 
+/// Makes room in the hold space for `more` bytes past its text, against the
+/// room beside the pattern space, the input held whole and the append
+/// queue, once more after sed gives back the spare capacity it keeps
+/// ([`give_back`]); past that room the named error.
+fn grow_hold(pattern: &mut IOChunk, more: usize, context: &mut ProcessingContext) -> SedResult<()> {
+	let fits = |pattern: &IOChunk, context: &mut ProcessingContext| {
+		let beside = pattern
+			.held_len()
+			.saturating_add(context.input_held)
+			.saturating_add(queue_held(context));
+		let room = room(beside, context.input_limit);
+		grow_within(&mut context.hold.content, more, room)
+	};
+	if fits(pattern, context) || (give_back(pattern, context) && fits(pattern, context)) {
+		Ok(())
+	} else {
+		Err(space_error(context))
+	}
+}
+
+/// Makes room in the append queue for one more entry whose own buffer keeps
+/// `payload` bytes (the path `r` copies, the line `R` read; none for `a`'s
+/// shared text): the entry's slot and its buffer are charged against the
+/// room beside the pattern space, the hold space, the input held whole and
+/// the queue, once more after sed gives back the spare capacity it keeps
+/// ([`give_back`]); past that room the named error, before the queue grows.
+/// The queue's slots grow geometrically, but never past the room.
+fn queue_within(
+	pattern: &mut IOChunk,
+	payload: usize,
+	context: &mut ProcessingContext,
+) -> SedResult<()> {
+	let fits = |pattern: &IOChunk, context: &mut ProcessingContext| {
+		let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+		let queue = &mut context.append_elements;
+		if queue.len() < queue.capacity() {
+			return payload <= room;
+		}
+		let slots = queue
+			.capacity()
+			.max(4)
+			.min(room.saturating_sub(payload) / std::mem::size_of::<AppendElement>());
+		if slots == 0 {
+			return false;
+		}
+		queue.reserve_exact(slots);
+		true
+	};
+	if fits(pattern, context) || (give_back(pattern, context) && fits(pattern, context)) {
+		Ok(())
+	} else {
+		Err(space_error(context))
+	}
+}
+
 /// Makes room in `text`, which a command builds, for `more` bytes: its
 /// length and its capacity are charged against `room`. The capacity grows
-/// geometrically but never past `room`; false, with nothing allocated, once
-/// the length would pass it.
+/// geometrically but never past `room`, and a capacity kept past `room` is
+/// given back; false, with nothing allocated, once the length would pass
+/// it.
 fn grow_within(text: &mut Vec<u8>, more: usize, room: usize) -> bool {
 	let need = text.len().saturating_add(more);
 	if need > room {
 		return false;
+	}
+	if text.capacity() > room {
+		text.shrink_to(room);
 	}
 	if need > text.capacity() {
 		let capacity = need.max(text.capacity().saturating_mul(2)).min(room);
@@ -9137,9 +9511,9 @@ fn grow_within(text: &mut Vec<u8>, more: usize, room: usize) -> bool {
 	true
 }
 
-/// Fails once sed holds more than the limit after a command: the pattern
-/// space's own bytes beside the hold space, the input held whole and the
-/// lines `R` queued ([`held_beside`]).
+/// Fails once sed holds more than the limit after a command: `pattern`
+/// bytes of the pattern space's own beside the hold space, the input held
+/// whole and the append queue ([`held_beside`]).
 fn check_held(pattern: usize, context: &ProcessingContext) -> SedResult<()> {
 	if held_beside(pattern, context) > context.input_limit {
 		Err(space_error(context))
@@ -9191,19 +9565,13 @@ fn process_file(
 	// Loop over the input lines as pattern space.
 	// A failed read, a line past the limit among them, is GNU sed's `panic
 	// ("read error on %s: %s")`. A line read from a stream is held beside
-	// the hold space, the input held whole (the next file, read ahead) and
-	// the lines an `N` holds.
+	// the hold space, the append queue and the lines an `N` holds
+	// ([`line_beside`]; a stream holds no input whole), once more after they
+	// give back their spare capacity.
 	'lines: while let Some(mut pattern) = reader
-		.get_line_beside(
-			held_beside(0, context).saturating_add(
-				context
-					.input_action
-					.as_ref()
-					.and_then(|action| action.prepend.as_ref())
-					.map_or(0, Vec::len),
-			),
-			context.input_limit,
-		)
+		.get_line_giving_back(line_beside(context), context.input_limit, || {
+			give_back_beside(context).then(|| line_beside(context))
+		})
 		.map_err(|e| read_error(&context.input_name, &e))?
 	{
 		// snapshot-backed input never
@@ -9220,9 +9588,16 @@ fn process_file(
 				// Continue processing the `n` or `N` command.
 				if let Some(mut combined_lines) = action.prepend {
 					// The lines held grow against the room beside the line read,
-					// the hold space and the input held.
-					let room = room(held_beside(pattern.held_len(), context), context.input_limit);
-					if !grow_within(&mut combined_lines, 1 + pattern.as_bytes().len(), room) {
+					// the hold space, the input held and the append queue, once
+					// more after sed gives back the spare capacity it keeps.
+					let (more, limit) = (1 + pattern.as_bytes().len(), context.input_limit);
+					let fits = |lines: &mut Vec<u8>, pattern: &IOChunk, ctx: &ProcessingContext| {
+						grow_within(lines, more, room(held_beside(pattern.held_len(), ctx), limit))
+					};
+					if !fits(&mut combined_lines, &pattern, context)
+						&& !(give_back(&mut pattern, context)
+							&& fits(&mut combined_lines, &pattern, context))
+					{
 						return Err(space_error(context));
 					}
 					combined_lines.push(separator);
@@ -9256,8 +9631,11 @@ fn process_file(
 					// Block end: continue with the block's patched next.
 				},
 				'a' => {
-					// Write the text to standard output at a later point.
+					// Write the text to standard output at a later point. The
+					// entry's slot is charged before the queue grows; the text is
+					// the script's, shared.
 					let text = extract_variant!(command, Text);
+					queue_within(&mut pattern, 0, context)?;
 					context
 						.append_elements
 						.push(AppendElement::Text(text.clone()));
@@ -9296,7 +9674,10 @@ fn process_file(
 				'e' => {
 					let shell_cmd = extract_variant!(command, Text);
 					// The command's output is held beside the pattern space, the
-					// hold space, the input held whole and the lines `R` queued.
+					// hold space, the input held whole and the append queue, which
+					// give back their spare capacity first: the read of the output
+					// cannot go on once the command is killed.
+					give_back(&mut pattern, context);
 					let beside = held_beside(pattern.held_len(), context);
 					if shell_cmd.is_empty() {
 						// Replace the pattern space with the output of running it.
@@ -9328,21 +9709,19 @@ fn process_file(
 				'g' => {
 					// Replace pattern with the contents of the hold space, in the
 					// pattern buffer emptied first: the copy is charged against
-					// the room beside the hold space and the input held.
+					// the room beside the hold space, the input held and the
+					// append queue.
 					pattern.clear();
-					let room = room(held_beside(0, context), context.input_limit);
-					let (pat_content, pat_terminated) = pattern.fields_mut();
-					if !grow_within(pat_content, context.hold.content.len(), room) {
-						return Err(space_error(context));
-					}
+					let (pat_content, pat_terminated) =
+						pattern_within(&mut pattern, context.hold.content.len(), context)?;
 					pat_content.extend_from_slice(&context.hold.content);
 					*pat_terminated = context.hold.terminated;
 				},
 				'G' => {
 					// Append a separator followed by hold space contents: the
 					// pattern space grows against the room beside the hold space,
-					// the input held and the lines `R` queued, checked before a
-					// line borrowed from an input file held whole is copied.
+					// the input held and the append queue, checked before a line
+					// borrowed from an input file held whole is copied.
 					let (pat_content, pat_terminated) =
 						pattern_within(&mut pattern, 1 + context.hold.content.len(), context)?;
 					pat_content.push(separator);
@@ -9354,28 +9733,18 @@ fn process_file(
 					// the hold buffer.
 					context.hold.content.clear();
 					// The copy is charged against the room beside the pattern
-					// space, the input held and the lines `R` queued.
-					let room = room(held_beside(pattern.held_len(), context), context.input_limit);
-					if !grow_within(&mut context.hold.content, pattern.as_bytes().len(), room) {
-						return Err(space_error(context));
-					}
+					// space, the input held and the append queue.
+					let len = pattern.as_bytes().len();
+					grow_hold(&mut pattern, len, context)?;
 					context.hold.content.extend_from_slice(pattern.as_bytes());
 					context.hold.terminated = pattern.is_terminated();
 				},
 				'H' => {
 					// Append a separator followed by the pattern space contents:
 					// the hold space grows against the room beside the pattern
-					// space, the input held and the lines `R` queued.
-					let room = room(
-						pattern
-							.held_len()
-							.saturating_add(context.input_held)
-							.saturating_add(context.queued_held),
-						context.input_limit,
-					);
-					if !grow_within(&mut context.hold.content, 1 + pattern.as_bytes().len(), room) {
-						return Err(space_error(context));
-					}
+					// space, the input held and the append queue.
+					let more = 1 + pattern.as_bytes().len();
+					grow_hold(&mut pattern, more, context)?;
 					context.hold.content.push(separator);
 					context.hold.content.extend_from_slice(pattern.as_bytes());
 					context.hold.terminated = pattern.is_terminated();
@@ -9386,8 +9755,10 @@ fn process_file(
 					output.write_script_text(text)?;
 				},
 				'l' => {
+					// `l`'s text is kept within the room beside what sed holds.
 					let width = *extract_variant!(command, Number);
-					list(output, &pattern, width)?;
+					let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+					list(output, &pattern, width, room)?;
 				},
 				'n' => {
 					// Print the pattern space first: looking for the next line
@@ -9465,18 +9836,28 @@ fn process_file(
 					return Ok(());
 				},
 				'r' => {
-					// Copy the file to standard output at a later point.
+					// Copy the file to standard output at a later point. The
+					// entry's slot and its copy of the path are charged before the
+					// queue grows.
 					let path = extract_variant!(command, Path);
-					context
-						.append_elements
-						.push(AppendElement::Path(path.clone()));
+					queue_within(&mut pattern, path.as_os_str().len(), context)?;
+					let path = path.clone();
+					context.queued_held = context.queued_held.saturating_add(path.capacity());
+					context.append_elements.push(AppendElement::Path(path));
 				},
 				'R' => {
-					// Queue the file's next line, if any, for output at the end of the cycle.
+					// Queue the file's next line, if any, for output at the end of
+					// the cycle. The line is read beside what sed holds, then it
+					// and its slot are charged before the queue grows.
 					let source = extract_variant!(command, LineSource);
 					let beside = held_beside(pattern.held_len(), context);
-					if let Some(line) = source.borrow_mut().next_line(host, separator, beside)? {
-						context.queued_held = context.queued_held.saturating_add(line.len());
+					let line = source.borrow_mut().next_line(host, separator, beside, || {
+						let gave_back = give_back(&mut pattern, context);
+						gave_back.then(|| held_beside(pattern.held_len(), context))
+					})?;
+					if let Some(line) = line {
+						queue_within(&mut pattern, line.capacity(), context)?;
+						context.queued_held = context.queued_held.saturating_add(line.capacity());
 						context.append_elements.push(AppendElement::Line(line));
 					}
 				},
@@ -9673,12 +10054,19 @@ pub fn process_all_files(
 
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
-		// Held whole: this file and, with lookahead, the next one, which is
-		// open already and so read whole too if it is a regular file.
+		// Held whole: this file alone. A regular file opened for sed is read
+		// only now that sed reaches it, and whole only within the room left
+		// beside the hold space, the append queue and the lines a pending `N`
+		// holds ([`line_beside`]; no input is held between passes), else it
+		// streams: no file is loaded past the limit and charged after. The
+		// next file, opened ahead, holds nothing yet. The lines a pending `N`
+		// holds count in the check too.
+		let room = room(line_beside(context), context.input_limit);
+		reader.reach(room).map_err(|e| read_error(&context.input_name, &e))?;
 		context.input_held = reader
 			.held()
 			.saturating_add(next.as_ref().map_or(0, |(_, next)| next.held()));
-		check_held(0, context)?;
+		check_held(prepend_held(context), context)?;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
@@ -9711,6 +10099,28 @@ pub fn process_all_files(
 	named_writer::flush_all()?;
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::sed::command::ByteSpace;
+
+	/// Contract: the pattern and hold spaces count by the memory they keep,
+	/// not by their length: a hold space of 1 byte in a buffer of 100 and a
+	/// pattern space of 1 byte in a buffer of 50 hold 150 bytes.
+	#[test]
+	fn the_spaces_count_by_the_memory_they_keep() {
+		let mut hold = Vec::with_capacity(100);
+		hold.push(b'h');
+		let context = ProcessingContext {
+			hold: ByteSpace { content: hold, terminated: true },
+			..Default::default()
+		};
+		let mut pattern = IOChunk::new_from_str("p");
+		pattern.fields_mut().0.reserve_exact(49);
+		assert_eq!((pattern.held_len(), held_beside(pattern.held_len(), &context)), (50, 150));
+	}
 }
 }
 pub mod script_char_provider {
@@ -11679,9 +12089,10 @@ mod tests {
 
 	/// Contract: what sed reads beside its input lines is held within the
 	/// limit too: a script line (`-f`) and a line `R` queues fail past it with
-	/// the named error and status 4, and within it they run. On Unix the
-	/// output of the `e` flag's command is read only up to the limit, so a
-	/// command that never stops (`yes`) fails with the named error and
+	/// the named error and status 4, and within it they run (a line `R`
+	/// queues takes a slot in the queue too, so the short one runs at 64). On
+	/// Unix the output of the `e` flag's command is read only up to the limit,
+	/// so a command that never stops (`yes`) fails with the named error and
 	/// status 1 (with no bound it is read until memory runs out), and a
 	/// regular file held whole counts with the spaces: `h;G;G` of a 4-byte
 	/// file holds 11 + 3 bytes of spaces beside its 4.
@@ -11704,7 +12115,7 @@ mod tests {
 		assert_eq!((code, capture.out().as_str()), (4, ""), "{}", capture.err());
 		let err = capture.err();
 		assert!(err.starts_with("sed: read error on long: ") && err.ends_with(refused), "{err}");
-		let (code, capture) = run(&["R short"], 32);
+		let (code, capture) = run(&["R short"], 64);
 		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "x\nz\n", ""));
 		#[cfg(unix)]
 		{
@@ -11767,20 +12178,21 @@ mod tests {
 	}
 
 	/// Contract: the lines `R` queues wait until the end of the cycle, so they
-	/// are held together beside the spaces. At a limit of 64 a second 41-byte
-	/// line does not fit beside the first and a line of 1: its read fails with
-	/// the named error and GNU sed's status for a failed read, 4, before
-	/// anything is written. A command builds its text beside the queue too.
-	/// Each cycle writes its queue and drops it, so one line a cycle runs.
+	/// are held together beside the spaces, each with its slot in the queue.
+	/// At a limit of 96 a second 41-byte line does not fit beside the first,
+	/// its slot and a line of 1: its read fails with the named error and GNU
+	/// sed's status for a failed read, 4, before anything is written. A
+	/// command builds its text beside the queue too. Each cycle writes its
+	/// queue and drops it, so one line a cycle runs.
 	#[test]
 	fn lines_r_queues_are_held_together_with_the_spaces() {
 		let dir = tempfile::tempdir().unwrap();
 		let line = "z".repeat(40) + "\n";
 		std::fs::write(dir.path().join("f"), line.repeat(2)).unwrap();
 		let run = |args: &[&str], stdin: &str| {
-			crate::host::run_util_limited::<Sed>(args, stdin, dir.path(), 64)
+			crate::host::run_util_limited::<Sed>(args, stdin, dir.path(), 96)
 		};
-		let refused = "input exceeds 64 bytes, the most a read keeps\n";
+		let refused = "input exceeds 96 bytes, the most a read keeps\n";
 		let (code, capture) = run(&["-n", "-e", "R f", "-e", "R f"], "x\n");
 		assert_eq!(
 			(code, capture.out(), capture.err()),
@@ -11879,11 +12291,13 @@ mod tests {
 	}
 
 	/// Contract: to tell whether a file holds the last line, sed opens the
-	/// next file before it edits one, and reads a regular file whole when it
-	/// opens it; so both are held, and both count with the spaces. At a limit
-	/// of 64, `h;G` of a 16-byte file fits beside that file alone, and fails
-	/// with the named error beside the next 16-byte file. With `-s` sed opens
-	/// each file only when it reaches it.
+	/// next file before it edits one, but reads it only when it reaches it;
+	/// so only the file it edits is held, and counts with the spaces. At a
+	/// limit of 64, `h;G` of a 16-byte file fits beside that file alone, and
+	/// so beside the next 16-byte file, opened but not read. With `-s` sed
+	/// opens each file only when it reaches it. Failure mode: the file opened
+	/// ahead was read whole when it opened, so both were held and `h;G`
+	/// failed with the named error.
 	#[cfg(unix)]
 	#[test]
 	fn a_file_opened_ahead_counts_with_the_spaces() {
@@ -11896,10 +12310,7 @@ mod tests {
 		let (code, capture) = run(&["h;G", "a"]);
 		assert_eq!((code, capture.out(), capture.err()), (0, line.repeat(2), String::new()));
 		let (code, capture) = run(&["h;G", "a", "b"]);
-		assert_eq!(
-			(code, capture.out(), capture.err()),
-			(1, String::new(), "sed: a: input exceeds 64 bytes, the most a read keeps\n".to_owned())
-		);
+		assert_eq!((code, capture.out(), capture.err()), (0, line.repeat(4), String::new()));
 		let (code, capture) = run(&["-s", "h;G", "a", "b"]);
 		assert_eq!((code, capture.out(), capture.err()), (0, line.repeat(4), String::new()));
 	}
@@ -11921,6 +12332,95 @@ mod tests {
 		let (code, capture) = crate::host::run_util::<Sed>(&["-n", "l 9000"], &line, "/");
 		let folded = r"\001".repeat(2249) + "\\\n" + &r"\001".repeat(751) + "$\n";
 		assert_eq!((code, capture.out(), capture.err()), (0, folded, String::new()));
+	}
+
+	/// Contract: sed counts each buffer by the memory it keeps, and gives
+	/// back the spare capacity it keeps before it refuses a line or a
+	/// command, so what fits by length still runs. At a limit of 64, `2h`
+	/// keeps its 1-byte line in the 31-byte buffer of the line before, and
+	/// the 41-byte line after fits once that buffer gives back its 30 spare
+	/// bytes.
+	#[test]
+	fn spare_capacity_is_given_back_before_a_refusal() {
+		let input = "x".repeat(31) + "\nb\n" + &"y".repeat(40) + "\n";
+		let (code, capture) = crate::host::run_util_limited::<Sed>(&["1h;2h"], &input, "/", 64);
+		assert_eq!((code, capture.out(), capture.err()), (0, input, String::new()));
+	}
+
+	/// Contract: sed opens the next file before it edits one, but reads a
+	/// regular file only when it reaches it, and whole only within the room
+	/// left beside what it holds then: the hold space and the lines a pending
+	/// `N` holds. A larger file streams, so no file is loaded past the limit
+	/// and charged after, and the file opened ahead holds nothing. At a limit
+	/// of 64 the 16-byte `c` streams beside a 51-byte hold space, and the
+	/// 2-byte `b` before it is held alone; and so beside a 31-byte hold space
+	/// and the 21-byte line a pending `N` holds.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_opened_ahead_is_read_whole_only_within_the_room() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("b"), "y\n").unwrap();
+		let lines: String = (1..=8).map(|n| format!("{n}\n")).collect();
+		std::fs::write(dir.path().join("c"), lines).unwrap();
+		let run = |script: &[&str], operands: &[&str], stdin: &str| {
+			let args: Vec<&str> = ["-n"].iter().chain(script).chain(operands).copied().collect();
+			crate::host::run_util_limited::<Sed>(&args, stdin, dir.path(), 64)
+		};
+		let stdin = "h".repeat(50) + "\n";
+		let (code, capture) = run(&["-e", "1x", "-e", "$p"], &["-", "b", "c"], &stdin);
+		assert_eq!((code, capture.out(), capture.err()), (0, "8\n".to_owned(), String::new()));
+		let stdin = "h".repeat(30) + "\n" + &"p".repeat(20) + "\n";
+		let (code, capture) = run(&["-e", "1x", "-e", "2N", "-e", "$p"], &["-", "c"], &stdin);
+		assert_eq!((code, capture.out(), capture.err()), (0, "8\n".to_owned(), String::new()));
+	}
+
+	/// Contract: the entries `a`, `r` and `R` queue wait until the end of the
+	/// cycle, so each is charged before the queue grows: its slot in the
+	/// queue, and the path `r` copies or the line `R` reads. A loop that
+	/// queues an entry on each pass fails with the named error and status 1
+	/// before it writes anything, where the queue would grow with no bound;
+	/// a short loop runs. At a limit of 4096, 300 slots of an entry's size
+	/// (32 bytes on a 64-bit target) do not fit.
+	#[test]
+	fn the_append_queue_is_held_within_the_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f"), "y\n".repeat(300)).unwrap();
+		let run = |queue: &str, passes: usize| {
+			let until = format!("/x\\{{{passes}\\}}/!ba");
+			let args = ["-n", "-e", ":a", "-e", queue, "-e", "s/^/x/", "-e", until.as_str()];
+			crate::host::run_util_limited::<Sed>(&args, "\n", dir.path(), 4096)
+		};
+		let refused = "sed: -: input exceeds 4096 bytes, the most a read keeps\n";
+		for queue in ["a x", "r missing", "R f"] {
+			let (code, capture) = run(queue, 300);
+			assert_eq!(
+				(code, capture.out(), capture.err()),
+				(1, String::new(), refused.to_owned()),
+				"{queue}"
+			);
+		}
+		let (code, capture) = run("a x", 10);
+		assert_eq!((code, capture.out(), capture.err()), (0, "x\n".repeat(10), String::new()));
+	}
+
+	/// Contract: `l` keeps its text in one buffer of at most `LIST_PIECE`
+	/// bytes and no more than the room beside what sed holds, its markers
+	/// (the fold's `\`, the final `$`) counted (a debug assertion in `list`
+	/// checks that); the pieces change nothing it writes. `l 0` of 1024 bytes
+	/// fills a piece with escapes before its `$`, `l 4098` folds after them,
+	/// and at a limit of 64 a 20-byte line leaves 43 bytes for the text.
+	#[test]
+	fn l_keeps_its_text_within_a_piece_and_the_room() {
+		let escapes = |n: usize| r"\001".repeat(n);
+		let line = |n: usize| "\x01".repeat(n) + "\n";
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", "l 0"], &line(1024), "/");
+		assert_eq!((code, capture.out(), capture.err()), (0, escapes(1024) + "$\n", String::new()));
+		let (code, capture) = crate::host::run_util::<Sed>(&["-n", "l 4098"], &line(1025), "/");
+		let folded = escapes(1024) + "\\\n" + &escapes(1) + "$\n";
+		assert_eq!((code, capture.out(), capture.err()), (0, folded, String::new()));
+		let (code, capture) =
+			crate::host::run_util_limited::<Sed>(&["-n", "l 0"], &line(20), "/", 64);
+		assert_eq!((code, capture.out(), capture.err()), (0, escapes(20) + "$\n", String::new()));
 	}
 
 	#[test]

@@ -284,7 +284,7 @@ fn diff_main(file_a: &OsStr, file_b: &OsStr, opts: Options<'_>, host: &mut Host)
 	} else {
 		read_operand(&op_a, &name_a, host, 0, opts.input_limit).and_then(|(bytes_a, mtime_a)| {
 			let (bytes_b, mtime_b) =
-				read_operand(&op_b, &name_b, host, bytes_a.len(), opts.input_limit)?;
+				read_operand(&op_b, &name_b, host, bytes_a.capacity(), opts.input_limit)?;
 			diff_pair(&name_a, &bytes_a, mtime_a, &name_b, &bytes_b, mtime_b, opts, None, &mut out)
 		})
 	};
@@ -352,7 +352,10 @@ fn read_operand(
 }
 
 /// `r` to its end, held beside `beside` bytes diff already holds, within
-/// `limit` together.
+/// `limit` together. The read reserves room ahead of what it reads (64 KiB,
+/// or the room left when that is less, and twice as much as it grows), so
+/// the buffer is cut to the bytes read: what diff then holds, and counts
+/// against the limit beside the other file, is the file's bytes alone.
 fn read_held(
 	r: &mut (impl std::io::Read + ?Sized),
 	beside: usize,
@@ -361,7 +364,9 @@ fn read_held(
 	let mut held = crate::held::Held::with_limit(limit);
 	held.charge(beside)?;
 	held.read_to_end(r)?;
-	Ok(held.into_vec())
+	let mut bytes = held.into_vec();
+	bytes.shrink_to_fit();
+	Ok(bytes)
 }
 
 /// What diff holds for each line of either file beside its bytes: the line's
@@ -443,11 +448,16 @@ struct FileLines<'a> {
 
 impl<'a> FileLines<'a> {
 	fn split(text: &'a str) -> Self {
-		let lines = text
-			.split_inclusive('\n')
-			.map(|line| line.strip_suffix('\n').unwrap_or(line))
-			.collect();
-		FileLines { lines, missing_newline: !text.is_empty() && !text.ends_with('\n') }
+		let missing_newline = !text.is_empty() && !text.ends_with('\n');
+		// One slice for each line, in a vector of exactly that many: the
+		// line data counted for the pair ([`LINE_BYTES`]) has one slice for
+		// each line, where a vector collected from the lines would keep up
+		// to twice as many.
+		let count = memchr::memchr_iter(b'\n', text.as_bytes()).count();
+		let mut lines = Vec::with_capacity(count + usize::from(missing_newline));
+		let strip = |line: &'a str| line.strip_suffix('\n').unwrap_or(line);
+		lines.extend(text.split_inclusive('\n').map(strip));
+		FileLines { lines, missing_newline }
 	}
 }
 
@@ -491,16 +501,18 @@ fn normalize_line<'a>(
 			norm = Cow::Owned(key);
 		}
 	} else if opts.ignore_space_change && norm.contains(char::is_whitespace) {
-		// The collapsed line is never longer than the line it comes from.
+		// The copy is as long as the line collapsed, each run of white space
+		// one space, which is never longer than the line.
 		let trimmed = norm.trim_end();
-		crate::held::check_limit(held.saturating_add(trimmed.len()), limit)?;
-		norm = Cow::Owned(collapse_spaces(trimmed, new_copy(trimmed.len(), held, limit)));
+		let collapsed = collapsed_len(trimmed);
+		crate::held::check_limit(held.saturating_add(collapsed), limit)?;
+		norm = Cow::Owned(collapse_spaces(trimmed, new_copy(collapsed, held, limit)));
 	}
 	Ok(norm)
 }
 
 /// Collapses each run of white space to a single space, GNU `-b` style,
-/// into `out`, which has room for `line`.
+/// into `out`, which has room for the line collapsed ([`collapsed_len`]).
 fn collapse_spaces(line: &str, mut out: String) -> String {
 	let mut in_space = false;
 	for ch in line.chars() {
@@ -515,6 +527,26 @@ fn collapse_spaces(line: &str, mut out: String) -> String {
 		}
 	}
 	out
+}
+
+/// The length of `line` with each run of white space collapsed to one
+/// space ([`collapse_spaces`]): one byte for each run, and each other
+/// character at its own length.
+fn collapsed_len(line: &str) -> usize {
+	let mut len = 0usize;
+	let mut in_space = false;
+	for ch in line.chars() {
+		if ch.is_whitespace() {
+			if !in_space {
+				len += 1;
+			}
+			in_space = true;
+		} else {
+			len += ch.len_utf8();
+			in_space = false;
+		}
+	}
+	len
 }
 
 /// The length of `line` case folded ([`fold_case`]): the sum of each
@@ -1118,7 +1150,7 @@ fn diff_dirs(
 				let bytes_b = host
 					.fs()
 					.open(&child_res_b)
-					.and_then(|mut file| read_held(&mut file, bytes_a.len(), opts.input_limit))
+					.and_then(|mut file| read_held(&mut file, bytes_a.capacity(), opts.input_limit))
 					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 				differed |= diff_pair(
@@ -1204,7 +1236,7 @@ mod tests {
 	use chrono::TimeZone as _;
 	use clap::Parser as _;
 
-	use super::{Diff, Format, Options, diff_pair, fold_case, folded_len};
+	use super::{Diff, FileLines, Format, Options, diff_pair, fold_case, folded_len, read_held};
 	use crate::host::{Host, Utility, run_caught, run_util, run_util_limited};
 
 	fn run_in(cwd: &Path, stdin: &str, args: &[&str]) -> (i32, String, String) {
@@ -1379,6 +1411,59 @@ mod tests {
 		let (code, out, err) = run_limited(dir.path(), "", &args, 2048);
 		assert_eq!((code, out.as_str()), (2, ""));
 		assert_eq!(err, "diff: a.txt: input exceeds 2048 bytes, the most a read keeps\n");
+	}
+
+	/// Contract: what diff holds of a file is its bytes, and what it counts is
+	/// what it holds. The read reserves room ahead of what it reads (as much as
+	/// the room left, up to 64 KiB), so a 3-byte file read within a limit of
+	/// 350 keeps 3 bytes, not 350, beside the other file and beside the
+	/// other's read; and the slices of a file's lines take one slot for each
+	/// line, as the line data counts them. Two short files still compare
+	/// within that limit. Failure modes: the 3-byte file kept a capacity of
+	/// 350 bytes while the pair counted 3 (two such files held 698 bytes at
+	/// a limit of 350); the five lines kept eight slots; or the first file's
+	/// spare room, counted, refused the second file.
+	#[test]
+	fn a_file_read_whole_keeps_only_its_bytes() {
+		for beside in [0, 3] {
+			let bytes = read_held(&mut &b"ab\n"[..], beside, 350).unwrap();
+			assert_eq!((bytes.len(), bytes.capacity()), (3, 3), "beside {beside}");
+		}
+		let lines = FileLines::split("one\ntwo\nthree\nfour\nfive");
+		assert_eq!((lines.lines.len(), lines.lines.capacity()), (5, 5));
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), "a\n", "b\n");
+		assert_eq!(
+			run_limited(dir.path(), "", &["a.txt", "b.txt"], 350),
+			(1, "1c1\n< a\n---\n> b\n".to_owned(), String::new())
+		);
+	}
+
+	/// Contract: `-b` compares each line with each run of white space
+	/// collapsed to one space, and holds that copy at its own length, not
+	/// at the length of the line it comes from: `x`, 80 spaces and `y` make a
+	/// 3-byte key, which fits beside 341 bytes of files and line data within
+	/// a limit of 350, so the files compare (status 1). A run of 30
+	/// ideographic spaces (90 bytes) is one space too: `p`, the run and `q`
+	/// against `p q` hold 353 bytes of files and line data and two keys of 3
+	/// bytes, which fit a limit of 359 and compare equal, and pass a limit of
+	/// 358 by the second key, naming its file. Failure mode: diff charged
+	/// each key at the length of its line (82 and 91 bytes) and failed with
+	/// status 2.
+	#[test]
+	fn space_collapsed_copies_are_held_at_their_collapsed_size() {
+		let dir = tempfile::tempdir().unwrap();
+		let spaced = format!("x{}y", " ".repeat(80));
+		write_pair(dir.path(), &format!("{spaced}\n"), "z\n");
+		assert_eq!(
+			run_limited(dir.path(), "", &["-b", "a.txt", "b.txt"], 350),
+			(1, format!("1c1\n< {spaced}\n---\n> z\n"), String::new())
+		);
+		write_pair(dir.path(), &format!("p{}q\n", "\u{3000}".repeat(30)), "p q\n");
+		let args = ["-b", "a.txt", "b.txt"];
+		assert_eq!(run_limited(dir.path(), "", &args, 359), (0, String::new(), String::new()));
+		let refused = "diff: b.txt: input exceeds 358 bytes, the most a read keeps\n";
+		assert_eq!(run_limited(dir.path(), "", &args, 358), (2, String::new(), refused.to_owned()));
 	}
 
 	/// `-i`'s fold is [`str::to_lowercase`], written into a copy of the size
