@@ -415,13 +415,24 @@ interface DialectQueries {
 	 * `undecided` (null for bytes outside the header window).
 	 */
 	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
-	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
+	/**
+	 * The session's `byte_len`, row-locked for the rest of the transaction where the dialect can: `FOR NO KEY UPDATE`
+	 * on PostgreSQL, as the content write that follows takes it, so `restoreLive`'s key-share lock of the row does not
+	 * wait for the write while the write waits for the id row that restore holds; `FOR UPDATE` on MySQL and MariaDB.
+	 */
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
 	/** Insert the session row of a full write only when `path` has none. */
 	insertRowIfMissing: Statement;
 	deleteRow: Statement;
+	/**
+	 * PostgreSQL: delete `@path`'s row only when it is one of `count` rows
+	 * (`@p0` …) a lock took, compared as the table compares keys, so in any
+	 * spelling that the column's collation finds equal; answers the deleted
+	 * row's `path` as the table kept it.
+	 */
+	deleteRowAmong: ((count: number) => Statement) | undefined;
 	/** Whether `path` has any parts, read without locking. */
 	hasParts: Statement;
 	deleteParts: Statement;
@@ -488,6 +499,12 @@ interface DialectQueries {
 	/** Insert a part; on SQLite with a rowid from `@now` (see {@link partRowids}). */
 	insertPart: Statement;
 	renameRow: Statement;
+	/**
+	 * PostgreSQL: {@link renameRow} only when `@src`'s row is one of `count` rows (`@p0` …) a lock took, compared as the
+	 * table compares keys, as {@link deleteRowAmong} compares them: a row another store committed after the lock, which
+	 * PostgreSQL's lock does not take, stays where it is.
+	 */
+	renameRowAmong: ((count: number) => Statement) | undefined;
 	renameParts: Statement;
 	exists: Statement;
 	/**
@@ -759,6 +776,25 @@ interface IdQueries {
 	/** Move the row of `@src` to `@dst`. */
 	move: Statement;
 	/**
+	 * PostgreSQL: delete the id rows of the key the session row at `@dst` holds, in every spelling the session table's
+	 * own comparison finds equal to it (a nondeterministic collation keeps one key for `current.jsonl` and
+	 * `CURRENT.jsonl`, while each writer's id row keeps the spelling it gave). A move runs it only when its lock
+	 * replaced another row of that key, once the moved row holds the key, before it moves `@src`'s id row there: the
+	 * key is then the replaced file's and never the source's, so none of the source's own id rows goes.
+	 */
+	deleteOfKey: Statement | undefined;
+	/**
+	 * PostgreSQL: the id rows (`path`, `session_id`) of the key the session row at `@src` holds, in every spelling the
+	 * session table's own comparison finds equal to it, as {@link idsOf} joins them. A move reads them after its lock,
+	 * before its session row changes, and moves to `@dst` those the moved row leaves behind ({@link orphansOf}).
+	 */
+	rowsOfKey: Statement | undefined;
+	/**
+	 * PostgreSQL: which of the id rows at `count` paths, bound as `@p0` to `@p<count - 1>` and compared exactly (the
+	 * id table's own key), no session row joins now (`path`, `session_id`).
+	 */
+	orphansOf: ((count: number) => Statement) | undefined;
+	/**
 	 * MySQL: which of `count` paths, bound as `@p0` to `@p<count - 1>`, have a
 	 * row, read without a lock: a delete or an update that finds no row still
 	 * locks a gap there, so the store looks first (see `#deleteParts`).
@@ -812,6 +848,27 @@ interface IdQueries {
 	restoreLive: ((count: number) => Statement) | undefined;
 	/** MySQL: the row of `@path` (`path`, `session_id`), locked for the rest of the transaction. */
 	lockRow: Statement | undefined;
+	/**
+	 * Which of `count` paths, bound as `@p0` to `@p<count - 1>`, have a session row, each with the id its id row names
+	 * (`session_id`, `null` where it has none), read without a lock. The id rows are joined to the session rows, so
+	 * they are found in any spelling the session table finds equal to its key. Where a store that claims sessions
+	 * finds the lease of a file whose name holds no session id, before the write's transaction (see `#writeFences`).
+	 */
+	leasesOf: (count: number) => Statement;
+	/**
+	 * PostgreSQL, MySQL and MariaDB: lock the session rows of `count` paths, bound as `@p0` to `@p<count - 1>`, for the
+	 * rest of the transaction, answering the paths found (see `#lockUnnamedFiles`). PostgreSQL takes `FOR NO KEY
+	 * UPDATE`, as a write that changes no key does, so a key-share lock of the row (`restoreLive`'s) does not wait for
+	 * it; MySQL and MariaDB take `FOR UPDATE`, one key per statement.
+	 */
+	lockFiles: ((count: number) => Statement) | undefined;
+	/**
+	 * The id rows of the session rows of `count` paths, bound as `@p0` to `@p<count - 1>` (`path`, the session row's
+	 * key as the table keeps it, and `session_id`), read without a lock, after the write locked those session rows
+	 * (see `#uncheckedLeases`). Joined as `leasesOf` is: an id row keeps the spelling its writer gave, which a
+	 * nondeterministic collation of the session table's `path` can find equal to another.
+	 */
+	idsOf: (count: number) => Statement;
 	/**
 	 * The newlines of the bytes of `@path` before byte `@start` (its row's own
 	 * content and its parts that start before it), the one a whole read gives
@@ -1083,6 +1140,8 @@ interface PgAppend {
 	readonly allowGone: boolean;
 	/** The start of the bytes, where a session header would be: read only for the id row rule. */
 	readonly head: () => string;
+	/** The guard of the write's attempt (see `#checkUnnamed`), for a file whose lease only its id row can name. */
+	readonly unnamed?: UnnamedGuard;
 }
 
 /** `pgAppend` row. */
@@ -1307,6 +1366,42 @@ interface IdRow {
 	session_id: string;
 }
 
+/** A session row's path with the id its id row names, `null` where it has none (see `IdQueries.leasesOf`). */
+interface PathLeaseRow {
+	path: string;
+	session_id: string | null;
+}
+
+/** The files of a write whose lease only their id rows can name (see `#writeFences`). */
+interface UnnamedFiles {
+	readonly paths: readonly string[];
+	/** Those that had a session row when the write last read them: each attempt of the write locks these rows. */
+	readonly there: Set<string>;
+}
+
+/**
+ * What a write's attempt tells its work of the files whose lease only their id rows can name and whose session row
+ * the attempt's lock did not find (see `#checkUnnamed`): another store may create such a file, under a claim its
+ * header names, until a statement of the write takes the file's key.
+ */
+interface UnnamedGuard {
+	/** Whether the attempt's lock found no session row of `path`, and no statement of the write found one since. */
+	absent(path: string): boolean;
+	/**
+	 * A statement of the write found the session row of `path`, whose row the lock did not find: lock it and read
+	 * its id rows, before the write changes them, and throw the attempt away, as the lock's check does, where an id
+	 * row names a session no fence checked. The lock takes one key, so whatever row it answers is `path`'s, whose
+	 * key the table can keep in another letter case (a nondeterministic collation); its id rows are read in any
+	 * spelling the table finds equal to that key. `false` when the lock finds the row gone again (another store
+	 * deleted it after the statement, which held no lock of it): `path` stays absent, and the write must not replace
+	 * a row there. `true` for another path, or for one already found.
+	 */
+	found(transaction: SqlSessionStorageTransaction, path: string): Promise<boolean>;
+}
+
+/** The work of a write behind its fences (see `#fencedTransaction`), with its attempt's {@link UnnamedGuard}. */
+type FencedWork = (transaction: SqlSessionStorageTransaction, unnamed?: UnnamedGuard) => Promise<void>;
+
 /** The values a directory delete binds (see `DialectQueries.deleteStagedUnder`); a type, so it binds as statement values. */
 type UnderDirectory = {
 	/** The directory, with its final "/". */
@@ -1519,14 +1614,15 @@ class FenceLockRefused extends Error {
 }
 
 /**
- * A directory delete's lock took rows under leases its fences did not check: sessions another store committed under
- * the directory after the delete's caller listed its paths, each named by one of its files and its session id. The
- * delete's transaction is thrown away, having changed nothing, and the delete runs again with those leases' fences too
- * (see {@link SqlSessionStorageBackend.remove}). Never leaves the store.
+ * A write's lock took rows under leases its fences did not check: sessions another store committed under a directory
+ * after the delete's caller listed its paths, or a file whose name holds no session id and whose id row names a
+ * session the write checked no lease of (see {@link SqlSessionStorageBackend.remove} and `#uncheckedLeases`), each
+ * named by one of its files and its session id. The write's transaction is thrown away, having changed nothing, and the
+ * write runs again with those leases' fences too. Never leaves the store.
  */
 class UnfencedRows extends Error {
 	constructor(readonly rows: ReadonlyArray<{ readonly file: string; readonly sessionId: string }>) {
-		super("SqlSessionStorage: a directory delete locked rows under leases it had not checked");
+		super("SqlSessionStorage: a write locked rows under leases it had not checked");
 	}
 }
 
@@ -2805,7 +2901,7 @@ function buildQueries(
 			"AND EXISTS (SELECT 1 FROM named AS n WHERE n.sid IS NULL)), ";
 		const made = sql(
 			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
-				"FOR UPDATE), " +
+				"FOR NO KEY UPDATE), " +
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
 				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
@@ -2970,7 +3066,10 @@ function buildQueries(
 					],
 		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
-		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
+		lockSize: sql(
+			`SELECT byte_len FROM ${table} WHERE path = @path` +
+				{ postgres: " FOR NO KEY UPDATE", mysql: " FOR UPDATE", sqlite: "" }[adapter],
+		),
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
@@ -2986,6 +3085,10 @@ function buildQueries(
 				: `INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ON CONFLICT (path) DO NOTHING RETURNING path`,
 		),
 		deleteRow: sql(`DELETE FROM ${table} WHERE path = @path`),
+		deleteRowAmong:
+			adapter === "postgres"
+				? count => sql(`DELETE FROM ${table} WHERE path = @path AND path IN (${inList("p", count)}) RETURNING path`)
+				: undefined,
 		hasParts: sql(`SELECT 1 AS found FROM ${parts} WHERE path = @path LIMIT 1`),
 		deleteParts: sql(`DELETE FROM ${parts} WHERE path = @path`),
 		deleteRowsOf,
@@ -3008,6 +3111,14 @@ function buildQueries(
 		renameRow: sql(
 			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime WHERE path = @src${mysql ? "" : " RETURNING path"}`,
 		),
+		renameRowAmong:
+			adapter === "postgres"
+				? count =>
+						sql(
+							`UPDATE ${table} SET path = @dst, mtime_ms = @mtime WHERE path = @src ` +
+								`AND path IN (${inList("p", count)}) RETURNING path`,
+						)
+				: undefined,
 		renameParts: sql(`UPDATE ${parts} SET path = @dst WHERE path = @src`),
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
@@ -3317,6 +3428,27 @@ function buildQueries(
 			),
 			delete: sql(`DELETE FROM ${ids} WHERE path = @path`),
 			move: sql(`UPDATE ${ids} SET path = @dst WHERE path = @src`),
+			// `i.path = f.path` compares as the session table's `path` does: a non-default collation of one side wins.
+			deleteOfKey:
+				adapter === "postgres"
+					? sql(`DELETE FROM ${ids} AS i USING ${table} AS f ` + "WHERE f.path = @dst AND i.path = f.path")
+					: undefined,
+			rowsOfKey:
+				adapter === "postgres"
+					? sql(
+							`SELECT i.path AS path, i.session_id AS session_id FROM ${ids} AS i ` +
+								`JOIN ${table} AS f ON i.path = f.path WHERE f.path = @src`,
+						)
+					: undefined,
+			orphansOf:
+				adapter === "postgres"
+					? count =>
+							sql(
+								`SELECT i.path AS path, i.session_id AS session_id FROM ${ids} AS i ` +
+									`WHERE i.path IN (${inList("p", count)}) ` +
+									`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = i.path)`,
+							)
+					: undefined,
 			rowsOf: mysql ? count => sql(`SELECT path FROM ${ids} WHERE path IN (${inList("p", count)})`) : undefined,
 			// The row goes only where its path has no session row: one another store committed there after this
 			// delete's session statements keeps it (PostgreSQL reads at each statement's start; SQLite has one writer).
@@ -3358,6 +3490,24 @@ function buildQueries(
 							)
 					: undefined,
 			lockRow: mysql ? sql(`SELECT path, session_id FROM ${ids} WHERE path = @path FOR UPDATE`) : undefined,
+			leasesOf: count =>
+				sql(
+					`SELECT f.path AS path, i.session_id AS session_id FROM ${table} AS f ` +
+						`LEFT JOIN ${ids} AS i ON i.path = f.path WHERE f.path IN (${inList("p", count)})`,
+				),
+			lockFiles:
+				adapter === "sqlite"
+					? undefined
+					: count =>
+							sql(
+								`SELECT path FROM ${table} WHERE path IN (${inList("p", count)}) ORDER BY path` +
+									(mysql ? " FOR UPDATE" : " FOR NO KEY UPDATE"),
+							),
+			idsOf: count =>
+				sql(
+					`SELECT f.path AS path, i.session_id AS session_id FROM ${table} AS f ` +
+						`JOIN ${ids} AS i ON i.path = f.path WHERE f.path IN (${inList("p", count)})`,
+				),
 			newlinesBefore: sql(`SELECT ${newlinesBefore("@start")} AS newlines`),
 			byId: sql(
 				`SELECT f.path AS path, f.mtime_ms AS mtime_ms, f.byte_len AS byte_len FROM ${ids} AS i ` +
@@ -3706,6 +3856,32 @@ export class SessionRenameRaceError extends Error {
 		this.src = src;
 		this.dst = dst;
 		this.attempts = attempts;
+	}
+}
+
+/**
+ * A rename on PostgreSQL whose source's key holds id rows, in spellings the
+ * session table finds equal to it, that name more than one session
+ * (`sessionIds`): the id table keeps one row at `dst`, and a file whose name
+ * holds no id is under the lease of each session its id rows name, so the
+ * rename is refused rather than leave one of those leases behind. Nothing
+ * changed.
+ */
+export class SessionRenameIdRowsError extends Error {
+	readonly src: string;
+	readonly dst: string;
+	readonly sessionIds: readonly string[];
+
+	constructor(src: string, dst: string, sessionIds: readonly string[]) {
+		super(
+			`Session rename of ${src} to ${dst} was refused: the key of ${src} holds id rows of sessions ` +
+				`${sessionIds.join(", ")}, in spellings the session table finds equal to it, and ${dst} can keep the ` +
+				"id row of one. Nothing changed.",
+		);
+		this.name = "SessionRenameIdRowsError";
+		this.src = src;
+		this.dst = dst;
+		this.sessionIds = sessionIds;
 	}
 }
 
@@ -4404,6 +4580,25 @@ function inList(prefix: string, count: number): string {
 /** `items` bound as `@<prefix>0` … for an IN list built with the same prefix. */
 function listValues(prefix: string, items: readonly (string | number)[]): StatementValues {
 	return Object.fromEntries(items.map((item, index) => [`${prefix}${index}`, item]));
+}
+
+/** Add `sessionId` to the sessions `ids` names for `file`, once: a file's key can hold several id rows. */
+function addSessionId(ids: Map<string, string[]>, file: string, sessionId: string): void {
+	const named = ids.get(file);
+	if (!named) ids.set(file, [sessionId]);
+	else if (!named.includes(sessionId)) named.push(sessionId);
+}
+
+/**
+ * The sessions a session row at `path`, as the table keeps its key, is under for a file whose name holds no id:
+ * `sessionId`, the one an id row joined to it names, and the one `path`'s own name gives, where the table keeps the
+ * key in a spelling whose name gives one ({@link sessionLeaseId}), which a writer through that spelling fences.
+ */
+function keyLeases(path: string, sessionId: string | null): string[] {
+	const named = sessionLeaseId(path);
+	const leases = sessionId === null ? [] : [sessionId];
+	if (named !== undefined && !leases.includes(named)) leases.push(named);
+	return leases;
 }
 
 /**
@@ -5914,19 +6109,196 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim on the path, by the key it was claimed under (a relative key is
 	 * its own path, not the absolute one it resolves to), else the session the
 	 * path belongs to by its name (see {@link sessionLeaseId}), which this
-	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease. `startedAt` is the write's start, which
-	 * bounds the claims' wait ({@link #awaitClaims}).
+	 * store may hold no claim on, else every session `ids` names for it (a
+	 * session file whose name holds no session id, see {@link #writeFences}:
+	 * its key can hold an id row in each spelling its writers gave, and each
+	 * one counts). A path with none of these is under no lease. `startedAt`
+	 * is the write's start, which bounds the claims' wait
+	 * ({@link #awaitClaims}).
 	 */
-	#fencesOf(files: readonly string[], startedAt = performance.now()): LeaseFence[] {
+	#fencesOf(
+		files: readonly string[],
+		startedAt = performance.now(),
+		ids?: ReadonlyMap<string, readonly string[]>,
+	): LeaseFence[] {
 		const fences: LeaseFence[] = [];
 		for (const file of files) {
 			const claim = this.#leasedPaths.get(file);
-			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
-			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
-			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file, startedAt });
+			const named = claim?.sessionId ?? sessionLeaseId(file);
+			for (const sessionId of named === undefined ? (ids?.get(file) ?? []) : [named]) {
+				if (fences.some(fence => fence.sessionId === sessionId)) continue;
+				fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file, startedAt });
+			}
 		}
 		return fences;
+	}
+
+	/**
+	 * The files among `files` whose lease only their id row can name, on a
+	 * store that claims sessions with lease rows and keeps id rows: each one
+	 * whose name holds no session id ({@link sessionLeaseId}), whatever its
+	 * suffix, and whose claim of this store, if it has one, no fence of
+	 * `fences` checks. Another store can claim such a file (`current.jsonl`,
+	 * which `--resume <id>` opens, any file `--resume <path>` names, or a
+	 * transcript under such a session's directory) under the id its caller
+	 * gives, the id its header names (`SessionManager` claims a session under
+	 * its header's id), and the file's id row names that id. A claim of this
+	 * store's on the file is its lease only once a fence of the write checks
+	 * it: a claim registered after the write chose its fences, which the
+	 * database may yet refuse, leaves the file here.
+	 */
+	#unnamedSessionFiles(files: readonly string[], fences: readonly LeaseFence[]): string[] {
+		if (this.#gate !== "row" || !this.#ids) return [];
+		const checked = new Set(fences.map(({ claim }) => claim));
+		return [...new Set(files)].filter(file => {
+			if (sessionLeaseId(file) !== undefined) return false;
+			const claim = this.#leasedPaths.get(file);
+			return claim === undefined || !checked.has(claim);
+		});
+	}
+
+	/**
+	 * Of `files`, session rows a write's lock took for files whose lease only
+	 * their id rows can name ({@link #unnamedSessionFiles}), each answered in
+	 * the spelling the table keeps its key, those whose leases the write
+	 * reads again ({@link #uncheckedLeases}): every one but a row whose claim
+	 * of this store one of `fences` checks. A row's spelling can give an id
+	 * where the file the write names gives none (the table keeps
+	 * `…T…Z_<id>.jsonl` for `…t…z_<id>.jsonl`), and its id rows can name
+	 * another session than that name gives (a holder of that session wrote
+	 * the file through the spelling the write names), so a fence of the id
+	 * its name gives leaves the row to the read: the read drops only the
+	 * sessions `fences` check.
+	 */
+	#lockedUnchecked(files: readonly string[], fences: readonly LeaseFence[]): string[] {
+		if (this.#gate !== "row" || !this.#ids) return [];
+		const claims = new Set(fences.map(({ claim }) => claim));
+		return [...new Set(files)].filter(file => {
+			const claim = this.#leasedPaths.get(file);
+			return claim === undefined || !claims.has(claim);
+		});
+	}
+
+	/**
+	 * A write's fences of `files` ({@link #fencesOf}), before its transaction:
+	 * the leases of each file whose lease only its id rows can name
+	 * ({@link #unnamedSessionFiles}) are the sessions those rows name, read
+	 * here without a lock, every row the read joins to the file's session row
+	 * in whatever spelling of its key ({@link IdQueries.leasesOf}). Each one
+	 * counts, whatever the file's header now names: a read of the header by
+	 * the key cannot tell which id the file holds where the parts table
+	 * compares paths otherwise than the session table, so the store never
+	 * drops a row on it. A row another spelling's writer left for an earlier
+	 * header then refuses the write while its session is held: a false
+	 * refusal, never an overwrite. `unnamed` lists those files, and, as
+	 * `there`, those that had a session row: each attempt of the write's
+	 * transaction locks those rows and reads their id rows again, since a
+	 * header can change before the lock, and a statement of the write that
+	 * finds the row of one the lock did not find reads its id row then (see
+	 * {@link #checkUnnamed}).
+	 */
+	async #writeFences(
+		operation: PgOperation,
+		files: readonly string[],
+		startedAt = performance.now(),
+	): Promise<{
+		fences: LeaseFence[];
+		unnamed: UnnamedFiles | undefined;
+		ids: ReadonlyMap<string, readonly string[]>;
+	}> {
+		const paths = this.#unnamedSessionFiles(files, this.#fencesOf(files, startedAt));
+		const ids = new Map<string, string[]>();
+		if (paths.length === 0) return { fences: this.#fencesOf(files, startedAt), unnamed: undefined, ids };
+		const there = new Set<string>();
+		for (const batch of batches([...paths].sort(), BLOB_READ_BATCH)) {
+			const query = this.#q.ids.leasesOf(batch.length);
+			const rows = (await this.#readOne(operation, query, listValues("p", batch))) as PathLeaseRow[];
+			for (const row of rows) {
+				there.add(row.path);
+				// The row answers its key as the table keeps it, which a nondeterministic collation can spell otherwise
+				// than the file the write names (`current.jsonl` for `CURRENT.jsonl`, or `…T…Z_<id>.jsonl`, whose name
+				// gives an id, for `…t…z_<id>.jsonl`, whose name gives none): the row of a batch of one file is that
+				// file's. Another batch's row is found under its own spelling, and the lock's check reads it again.
+				const file = batch.length === 1 && batch[0] !== undefined ? batch[0] : row.path;
+				for (const sessionId of keyLeases(row.path, row.session_id)) addSessionId(ids, file, sessionId);
+			}
+		}
+		return { fences: this.#fencesOf(files, startedAt, ids), unnamed: { paths, there }, ids };
+	}
+
+	/**
+	 * Lock, in path order, the session rows of `paths`, files whose lease only
+	 * their id rows can name, answering those found ({@link IdQueries.lockFiles}):
+	 * on PostgreSQL in one statement per batch, on MySQL and MariaDB one key
+	 * per statement, as {@link #lockSessionRowsForWrite} locks them (MySQL may
+	 * plan an IN list as a scan, which locks other rows). Callers pass only
+	 * paths that had a row when they last read them: on MySQL a locking read
+	 * of a missing path locks its gap.
+	 */
+	async #lockUnnamedFiles(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<Set<string>> {
+		const lock = this.#q.ids.lockFiles;
+		const found = new Set<string>();
+		if (!lock) return found;
+		const ordered = [...new Set(paths)].sort();
+		const groups = this.#adapter === "mysql" ? ordered.map(path => [path]) : batches(ordered, BLOB_READ_BATCH);
+		for (const group of groups) {
+			for (const row of (await run(transaction, lock(group.length), listValues("p", group))) as PathRow[]) {
+				found.add(row.path);
+			}
+		}
+		return found;
+	}
+
+	/**
+	 * In a write's transaction, once it holds the session rows of `paths`
+	 * (files whose lease only their id rows can name, see
+	 * {@link #writeFences}): the sessions their id rows name, every row in
+	 * whatever spelling of the file's key, that none of `fences` checks,
+	 * each with its file. Every writer of a file's
+	 * id row takes the file's session row first, so the rows do not change
+	 * until this write ends; PostgreSQL's `restoreLive` takes only a key-share
+	 * lock of it, and puts back the id row as it was committed. So the rows
+	 * are read without a lock: on PostgreSQL each statement reads every commit
+	 * before it; on MySQL and MariaDB no consistent read of the transaction
+	 * comes before the session rows' locks (the fences and those locks are
+	 * locking reads), so its REPEATABLE READ snapshot holds every commit
+	 * before them. No id row, and no gap of the id table, is locked. With
+	 * `appeared`, the row of a file that a statement of the write found after
+	 * the lock found none ({@link UnnamedGuard.found}), the snapshot can be
+	 * older than that row, so MySQL and MariaDB read its id row with a lock
+	 * instead ({@link IdQueries.lockRow}): a missing one, a file with no
+	 * header, locks its gap.
+	 */
+	async #uncheckedLeases(
+		transaction: SqlSessionStorageTransaction,
+		paths: readonly string[],
+		fences: readonly LeaseFence[],
+		appeared = false,
+	): Promise<Array<{ file: string; sessionId: string }>> {
+		if (paths.length === 0) return [];
+		const ordered = [...new Set(paths)].sort();
+		const rows: IdRow[] = [];
+		const lockRow = appeared ? this.#q.ids.lockRow : undefined;
+		if (lockRow) {
+			for (const path of ordered) rows.push(...((await run(transaction, lockRow, { path })) as IdRow[]));
+		} else {
+			for (const batch of batches(ordered, BLOB_READ_BATCH)) {
+				const query = this.#q.ids.idsOf(batch.length);
+				rows.push(...((await run(transaction, query, listValues("p", batch))) as IdRow[]));
+			}
+		}
+		const checked = new Set(fences.map(({ sessionId }) => sessionId));
+		const unchecked: Array<{ file: string; sessionId: string }> = [];
+		// The id rows, then the id a path's own spelling gives (see keyLeases).
+		const leases = [
+			...rows.map(({ path, session_id: sessionId }) => ({ path, sessionId })),
+			...ordered.flatMap(path => keyLeases(path, null).map(sessionId => ({ path, sessionId }))),
+		];
+		for (const { path, sessionId } of leases) {
+			if (checked.has(sessionId) || unchecked.some(row => row.sessionId === sessionId)) continue;
+			unchecked.push({ file: path, sessionId });
+		}
+		return unchecked;
 	}
 
 	/**
@@ -6052,33 +6424,128 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * already rolled back (see {@link retryLockRefusals}); past the bound it
 	 * refuses the write: another process holds the session. A SQLite claim has
 	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
-	 * and its OS lock keeps every other claimant.
+	 * and its OS lock keeps every other claimant. With `unnamed` (see
+	 * {@link #writeFences}) the fences are followed by the check of
+	 * {@link #checkUnnamed}: a session an id row names that no fence checked
+	 * throws the transaction away, and the write runs again with that
+	 * session's fence too; a write whose {@link WRITE_ATTEMPTS} attempts run
+	 * out so is refused with {@link SessionLeaseFenceTimeoutError}.
 	 */
 	async #fencedTransaction(
 		operation: PgOperation,
 		fences: readonly LeaseFence[],
-		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		work: FencedWork,
 		lane?: PgLane,
+		unnamed?: UnnamedFiles,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work, lane);
+		if (!lease || this.#gate !== "row" || (fences.length === 0 && !unnamed)) {
+			// No guard: on PostgreSQL #transaction passes `work` its round trip's answers as a second argument.
+			return this.#transaction(operation, transaction => work(transaction), lane);
+		}
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
-		for (;;) {
+		let checked = fences;
+		for (let attempt = 1; ;) {
+			// Only this check's own throw runs the write again; `work` may throw UnfencedRows to its caller (remove).
+			const round: { recheck?: UnfencedRows } = {};
 			try {
 				await this.#transaction(
 					operation,
 					async transaction => {
-						await this.#runFences(transaction, lease, fences, deadline);
-						await work(transaction);
+						await this.#runFences(transaction, lease, checked, deadline);
+						const guard = unnamed && (await this.#checkUnnamed(transaction, unnamed, checked, round));
+						await work(transaction, guard);
 					},
 					lane,
 				);
 				return;
 			} catch (err) {
+				if (round.recheck && err === round.recheck) {
+					checked = [...checked, ...(await this.#fencesOfUnfenced(round.recheck, attempt++))];
+					continue;
+				}
 				if (!(err instanceof FenceLockRefused)) throw err;
 				await Bun.sleep(NOWAIT_RETRY_MS);
 			}
 		}
+	}
+
+	/**
+	 * The check of {@link #fencedTransaction} for `unnamed`, after the
+	 * fences of `checked`: lock the session rows of the files that had one
+	 * when last read ({@link #lockUnnamedFiles}), read the id rows of those
+	 * found whose lease no fence checked ({@link #uncheckedLeases}), and throw
+	 * `round.recheck` for a session there that none checked. Answers the
+	 * write's guard of the files whose row the lock did not find (see
+	 * {@link UnnamedGuard}): on PostgreSQL, which locks no missing row, and
+	 * on MySQL and MariaDB, where only rows there are locked, another store
+	 * can create such a file until the write's own statement takes its key.
+	 * A file a statement found is locked by the next attempt too.
+	 */
+	async #checkUnnamed(
+		transaction: SqlSessionStorageTransaction,
+		unnamed: UnnamedFiles,
+		checked: readonly LeaseFence[],
+		round: { recheck?: UnfencedRows },
+	): Promise<UnnamedGuard> {
+		const recheck = (rows: Array<{ file: string; sessionId: string }>): void => {
+			if (rows.length > 0) throw (round.recheck = new UnfencedRows(rows));
+		};
+		// The lock answers each row in the spelling the table keeps its key (see #lockedUnchecked).
+		const present = await this.#lockUnnamedFiles(transaction, [...unnamed.there]);
+		recheck(await this.#uncheckedLeases(transaction, this.#lockedUnchecked([...present], checked), checked));
+		const absent = new Set(unnamed.paths.filter(path => !present.has(path)));
+		return {
+			absent: path => absent.has(path),
+			found: async (executor, path) => {
+				if (!absent.has(path)) return true;
+				// One key per lock, so a row it answers is `path`'s, in the spelling the table keeps (a nondeterministic
+				// collation finds `CURRENT.jsonl` equal to a stored `current.jsonl`); its id rows are read joined to it,
+				// in any spelling (see IdQueries.idsOf). A row gone again leaves `path` absent, and out of the next
+				// attempt's lock of the rows there (on MySQL a locking read of a missing path locks its gap).
+				const stored = await this.#lockUnnamedFiles(executor, [path]);
+				if (stored.size === 0) return false;
+				absent.delete(path);
+				unnamed.there.add(path);
+				const files = this.#lockedUnchecked([...stored], checked);
+				recheck(await this.#uncheckedLeases(executor, files, checked, true));
+				return true;
+			},
+		};
+	}
+
+	/**
+	 * The fences a write's next attempt adds for the sessions `unfenced` names,
+	 * once their claims of this store are answered ({@link #awaitClaims});
+	 * once the write's {@link WRITE_ATTEMPTS} attempts ran out, whatever ended
+	 * the earlier ones, its refusal. `subject` names the write there.
+	 */
+	async #fencesOfUnfenced(
+		unfenced: UnfencedRows,
+		attempt: number,
+		subject = `The write to ${unfenced.rows[0]?.file}`,
+	): Promise<LeaseFence[]> {
+		const [row] = unfenced.rows;
+		if (attempt >= WRITE_ATTEMPTS && row) {
+			throw new SessionLeaseFenceTimeoutError(
+				row.file,
+				row.sessionId,
+				unfenced,
+				undefined,
+				`${subject} ran out of its ${WRITE_ATTEMPTS} attempts, the last one finding ${row.file} under the ` +
+					`lease of session ${row.sessionId}, which it had not checked, so it was refused. Nothing was written.`,
+			);
+		}
+		// Each row's own session, whatever its file's name gives (a key the table keeps in a spelling whose name gives
+		// another id, see #lockedUnchecked), with this store's claim of that session, if it holds one.
+		const startedAt = performance.now();
+		const added: LeaseFence[] = [];
+		for (const { file, sessionId } of unfenced.rows) {
+			if (added.some(fence => fence.sessionId === sessionId)) continue;
+			added.push({ claim: this.#leases.get(sessionId), sessionId, file, startedAt });
+		}
+		await this.#awaitClaims(added);
+		return added;
 	}
 
 	/**
@@ -6155,15 +6622,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * third. Within its bound the fence refuses as {@link #runFences} does,
 	 * and a fence whose wait passed it refuses the write the same way. A fence
 	 * of a session id that is not canonical runs as {@link #fencedTransaction}
-	 * runs it, its values bound, in round trips of its own.
+	 * runs it, its values bound, in round trips of its own, and so does the
+	 * append of a file whose lease only its id row can name (`unnamed`, see
+	 * {@link #writeFences}), whose transaction locks its row and reads its id
+	 * row again before the append (see {@link #checkUnnamed}).
 	 */
 	async #appendTransaction(
 		operation: "append" | "appendBatch",
 		fences: readonly LeaseFence[],
-		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		unnamed: UnnamedFiles | undefined,
+		work: FencedWork,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work);
+		if (this.#adapter !== "postgres" || unnamed) {
+			return this.#fencedTransaction(operation, fences, work, undefined, unnamed);
+		}
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
 		let after: string[] = [];
 		if (lease && fence) {
@@ -7904,7 +8377,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = blobRefHashes(content);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("writeFull", [path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
 		// PostgreSQL: the stored parts at the session's end that this content leaves as they are stay (see
@@ -7923,9 +8396,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#fencedTransaction(
 					"writeFull",
 					fences,
-					async transaction => {
+					async (transaction, guard) => {
 						this.#wrote(path);
-						await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+						await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize, guard);
 						// A created session also drops parts orphaned under its path.
 						await this.#replaceParts(transaction, path, bytes, kept);
 						await this.#setIdRow(transaction, path, sid);
@@ -7934,6 +8407,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						await this.#addRefs(transaction, path, named, allowGone, true);
 					},
 					expectedSize === null ? "interactive" : undefined,
+					unnamed,
 				),
 			),
 		);
@@ -7976,13 +8450,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const prefix = this.#stagingPrefix(path);
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
 		const staging = `${stagingAt(now)}-${Snowflake.next()}`;
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("writeFullStream", [path]);
 		// A write that creates the session is part of opening it (see pgTransactionLane): its staging, its swap
 		// and its cleanup alike.
 		const lane = expectedSize === null ? "interactive" : undefined;
-		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
+		const fenced = async (work: FencedWork): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work, lane);
+			await this.#fencedTransaction("writeFullStream", fences, work, lane, unnamed);
 		};
 		let landed = false;
 		// Where the content's scan stopped (see #openLines), once the whole content has streamed.
@@ -8052,12 +8526,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const sid = this.#ids ? storedSessionId(head) : undefined;
 			carries = last !== "" && !last.endsWith("\n") ? [named.carry()] : [];
 			await this.#withBlobRefs(named.hashes, allowGone =>
-				fenced(async transaction => {
+				fenced(async (transaction, guard) => {
 					this.#wrote(path);
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
 					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					if (expectedSize === undefined && sessionSize !== null) await guard?.found(transaction, path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize, guard);
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowNumber(part.len), 0);
@@ -8098,6 +8573,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Lock `path`'s row for a full write and give it the new metadata: insert
 	 * it when `expectedSize` is null (a conflict when it exists), otherwise
 	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * With `unnamed` (see {@link #checkUnnamed}), a row the attempt's lock did
+	 * not find is read for its lease as soon as a statement here finds it
+	 * ({@link UnnamedGuard.found}): the size check's lock, or, for a write with
+	 * no size to check, an insert that changes no row there, before the
+	 * upsert replaces it. Such a write replaces only a row it locked and
+	 * checked: an insert whose row is gone again when the check locks it
+	 * (PostgreSQL's `ON CONFLICT DO NOTHING` locks no row) runs again, up to
+	 * {@link WRITE_ATTEMPTS} times, and past them the write is refused as a
+	 * conflict, the file created and deleted again under it each time.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
@@ -8106,6 +8590,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
+		unnamed?: UnnamedGuard,
 	): Promise<void> {
 		const row = {
 			path,
@@ -8115,10 +8600,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
 		};
-		if (expectedSize === null) {
+		const insert = async (): Promise<boolean> => {
 			const result = await run(transaction, this.#q.insertRowIfMissing, row);
-			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
+			return this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+		};
+		if (expectedSize === null) {
+			if (!(await insert()))
+				throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
 			return;
 		}
 		// The size check reads `byte_len` under the row lock rather than
@@ -8126,7 +8614,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// as 0 for a matched row whose values did not change.
 		if (expectedSize !== undefined) {
 			const actualSize = await this.#lockSize(transaction, path);
+			if (actualSize !== null) await unnamed?.found(transaction, path);
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		} else if (unnamed?.absent(path)) {
+			for (let attempt = 1; ; attempt++) {
+				if (await insert()) return;
+				if (await unnamed.found(transaction, path)) break;
+				if (attempt >= WRITE_ATTEMPTS) throw new SessionWriteConflictError(path, null, null);
+			}
 		}
 		await run(transaction, this.#q.upsertRow, row);
 	}
@@ -8266,7 +8761,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("updateSessionTitle", [path]);
 		await this.#awaitClaims(fences);
 		const values = {
 			path,
@@ -8275,13 +8770,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title.updatedAt,
 			mtime: mtimeMs,
 		};
-		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
+		const update = async (transaction: SqlSessionStorageTransaction, guard?: UnnamedGuard): Promise<void> => {
 			this.#wrote(path);
 			const result = await run(transaction, this.#q.updateTitle, values);
-			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
+			// A row the attempt's lock did not find, of a file whose lease only its id row names, is read for that
+			// lease before the title commits (see #checkUnnamed).
+			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) {
+				await guard?.found(transaction, path);
+				return;
+			}
 			// Zero means either unchanged or absent. At READ COMMITTED a peer may insert a replacement
 			// after an absent-row update: only all four exact values establish success, not existence.
-			// Locking fences do not fix the snapshot, so this first consistent read follows the update.
+			// Locking fences do not fix the snapshot, so this first consistent read follows the update; where
+			// an id row read came first (#uncheckedLeases), it followed the lock of this path's row.
 			if (this.#adapter === "mysql") {
 				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
 				if (
@@ -8291,11 +8792,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					row.title_updated_at === values.title_updated_at &&
 					rowNumber(row.mtime_ms) === mtimeMs
 				) {
+					await guard?.found(transaction, path);
 					return;
 				}
 			}
 			throw enoent(path);
-		});
+		};
+		await this.#fencedTransaction("updateSessionTitle", fences, update, undefined, unnamed);
 	}
 
 	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
@@ -8307,12 +8810,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const scans = openLineScans(named, this.#openLines.get(path));
 		for (const scan of scans) scan.add(line);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("append", [path]);
 		await this.#awaitClaims(fences);
 		const carries = line === "" ? undefined : line.endsWith("\n") ? [] : scanCarries(scans);
 		await this.#writeOpenLine(path, carries, () =>
 			this.#withBlobRefs(named, allowGone =>
-				this.#appendTransaction("append", fences, async transaction => {
+				this.#appendTransaction("append", fences, unnamed, async (transaction, guard) => {
 					if (this.#adapter === "postgres") {
 						// A line appended alone is one part of its own length.
 						const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
@@ -8325,6 +8828,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							named,
 							allowGone,
 							head: () => line,
+							unnamed: guard,
 						});
 						return;
 					}
@@ -8335,6 +8839,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const answers: SqlSessionStorageResult[] = [];
 					for (const query of this.#q.append)
 						answers.push(await run(transaction, query, { ...values, now: Date.now() }));
+					// A row the attempt's lock did not find, grown here from bytes it held: another store wrote the file
+					// since, and its lease is read before the id row rule below changes its id row (see #checkUnnamed).
+					if (guard?.absent(path)) {
+						const size = await this.#lockSize(transaction, path);
+						if (size !== null && size > values.len) await guard.found(transaction, path);
+					}
 					// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
 					if (this.#ids && values.len > 0) {
 						const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
@@ -8408,7 +8918,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			expected: this.#gate !== undefined && expectedSize !== undefined ? expectedSize : null,
 			hashes: [...named],
 		};
-		if (this.#ids) {
+		// A file whose lease only its id row can name, whose row the attempt's lock did not find (see #checkUnnamed):
+		// the statement applies no id row rule, so the id rows another store's file keeps there are read for their
+		// leases before anything of this append changes them; the rule runs after that read.
+		const late = append.unnamed?.absent(path) === true;
+		const idRule = this.#ids && !late;
+		if (idRule) {
 			values.sid_read = len > 0 && expectedSize === 0;
 			values.sid = values.sid_read ? (storedSessionId(append.head()) ?? null) : null;
 		}
@@ -8428,7 +8943,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
+		const [row] = (await run(transaction, build(rung, idRule), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			throw new SessionWriteConflictError(
@@ -8437,12 +8952,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				row.size === null ? null : rowNumber(row.size),
 			);
 		}
-		// The parts the statement could not carry, after the row grew.
 		const landed = rowNumber(row.byte_len) - len;
+		// A row the attempt's lock did not find: another store may have written the file since, and its lease is read
+		// before anything more of this append (see #checkUnnamed); a row the statement made itself is read too.
+		if (late) await append.unnamed?.found(transaction, path);
+		// The parts the statement could not carry, after the row grew.
 		for (const part of parts.slice(carried)) {
 			await run(transaction, this.#q.insertPart, { path, offset: landed + part.offset, content: part.content });
 		}
-		if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
+		if (late) {
+			if (this.#ids && len > 0) await this.#idRowOfAppend(transaction, path, landed, append.head());
+		} else if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
+		else if (landed === 0 && values.sid_read === true && values.sid === null) {
+			// Bytes with no header at offset 0: the statement deleted the id row from its own snapshot, which misses a
+			// row a delete put back (restoreLive) while it waited for the one that delete took; as in #setIdRow.
+			await run(transaction, this.#q.ids.delete, { path });
+		}
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
 	}
 
@@ -8525,6 +9050,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * an id row's lock only after the session row's (docs/session.md, "Races"),
 	 * `path`'s row is set to `sid`, or, with no `sid`, deleted. A write that
 	 * rolls back leaves the row as it was. Nothing in no-ids mode ({@link #ids}).
+	 * On PostgreSQL the delete runs twice: a directory delete that took the
+	 * row and puts it back (`restoreLive`) holds a key-share lock of the
+	 * session row, which this write's lock (`FOR NO KEY UPDATE`) does not wait
+	 * for. The first delete then waits for the row that delete took, and its
+	 * snapshot, taken before that delete committed, misses the row it put back;
+	 * the second reads every commit before it. A put-back that comes later
+	 * finds the row this write took and takes nothing.
 	 */
 	async #setIdRow(transaction: SqlSessionStorageTransaction, path: string, sid: string | undefined): Promise<void> {
 		if (!this.#ids) return;
@@ -8535,6 +9067,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		for (const there of await this.#idRowsThere(transaction, [path])) {
 			await run(transaction, this.#q.ids.delete, { path: there });
 		}
+		if (this.#adapter === "postgres") await run(transaction, this.#q.ids.delete, { path });
 	}
 
 	/**
@@ -8557,6 +9090,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * PostgreSQL: after a move's session row went from `src` to `dst`, move
+	 * `dst`-ward the id rows `srcIds` of `src`'s key (read before the row
+	 * moved, see {@link IdQueries.rowsOfKey}), in every spelling the session
+	 * table found equal to it, each writer's id row keeping its own: those no
+	 * session row joins now ({@link IdQueries.orphansOf}). After a rename
+	 * that changes only letter case the key is `src`'s own, every row still
+	 * joins it, and none moves. The id table keeps one row at `dst`: rows of
+	 * one session become that row (the row spelled `src`, else the first),
+	 * the others going; rows of two sessions or more refuse the rename
+	 * ({@link SessionRenameIdRowsError}), since the lease of each counts
+	 * (see {@link #writeFences}) and only one could move.
+	 */
+	async #moveKeyIdRows(
+		transaction: SqlSessionStorageTransaction,
+		src: string,
+		dst: string,
+		srcIds: readonly IdRow[],
+	): Promise<void> {
+		if (srcIds.length === 0) return;
+		// One row spelled as `src` is the one the key's own spelling gives: it moves whatever the key is now.
+		if (srcIds.every(row => row.path === src)) {
+			await run(transaction, this.#q.ids.move, { src, dst });
+			return;
+		}
+		const orphans = this.#q.ids.orphansOf;
+		if (!orphans) return;
+		const spellings = [...new Set(srcIds.map(({ path }) => path))].sort();
+		const left = (await run(transaction, orphans(spellings.length), listValues("p", spellings))) as IdRow[];
+		const sessions = [...new Set(left.map(({ session_id: sessionId }) => sessionId))];
+		if (sessions.length > 1) throw new SessionRenameIdRowsError(src, dst, sessions.sort());
+		const kept = left.find(({ path }) => path === src) ?? left[0];
+		if (!kept) return;
+		for (const { path } of left) if (path !== kept.path) await run(transaction, this.#q.ids.delete, { path });
+		await run(transaction, this.#q.ids.move, { src: kept.path, dst });
+	}
+
+	/**
 	 * Reference `hashes` from `path` in a transaction of their own under the
 	 * session's fence, as a transcript write does (see {@link #addRefs}): for a
 	 * session written before the reference table, whose blobs the open wrote
@@ -8566,11 +9136,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("blob.reference", [path]);
 		await this.#awaitClaims(fences);
+		// References are no bytes of the session (backfillReferences adds them under no fence), so a file whose row the
+		// attempt's lock did not find is not read for its lease if it appears meanwhile (see #checkUnnamed).
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("blob.reference", fences, transaction =>
-				this.#addRefs(transaction, path, named, allowGone),
+			this.#fencedTransaction(
+				"blob.reference",
+				fences,
+				transaction => this.#addRefs(transaction, path, named, allowGone),
+				undefined,
+				unnamed,
 			),
 		);
 	}
@@ -9049,7 +9625,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const carries = last === "" ? undefined : last.endsWith("\n") ? [] : scanCarries(scans);
 		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
+		const { fences, unnamed } = await this.#writeFences("appendBatch", [path]);
 		await this.#awaitClaims(fences);
 		let len = 0;
 		for (const line of lines) len += Buffer.byteLength(line, "utf8");
@@ -9067,7 +9643,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let statementFailure: { error: unknown } | undefined;
 		try {
 			await this.#withBlobRefs(named, allowGone =>
-				this.#appendTransaction("appendBatch", fences, async transaction => {
+				this.#appendTransaction("appendBatch", fences, unnamed, async (transaction, guard) => {
 					statementFailure = undefined;
 					try {
 						if (pgParts) {
@@ -9080,6 +9656,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								named,
 								allowGone,
 								head: () => appendedHead(lines),
+								unnamed: guard,
 							});
 							return;
 						}
@@ -9094,6 +9671,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									: null;
 						if (size === null) throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
 						let offset = size - len;
+						// A row the attempt's lock did not find, grown from bytes it held: its lease is read before the
+						// parts and the id row rule (see #checkUnnamed).
+						if (offset > 0) await guard?.found(transaction, path);
 						const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
 						let head = "";
 						for (const part of appendedParts(lines)) {
@@ -9168,27 +9748,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// row (#awaitClaims: a claim statement it starts gets the delete's deadline, counted from its start, for its
 		// lock waits, as #runClaim bounds them; one already running keeps its own bounds). A directory that gains a
 		// session under a new lease before every one of WRITE_ATTEMPTS attempts refuses the delete, as a lease check
-		// that could not finish, with a message that says so.
+		// that could not finish, with a message that says so. A session file whose name holds no session id is under
+		// the lease its id row names (#writeFences), read before the first attempt and again under each attempt's lock
+		// (#uncheckedLeases); a new id there ends the attempt the same way.
 		const startedAt = performance.now();
+		const ids = new Map<string, string[]>();
+		for (const [file, named] of (await this.#writeFences("remove", paths, startedAt)).ids) ids.set(file, [...named]);
 		let fenced: readonly string[] = paths;
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await this.#removeFenced(paths, under, this.#fencesOf(fenced, startedAt));
+				await this.#removeFenced(paths, under, this.#fencesOf(fenced, startedAt, ids));
 				return;
 			} catch (err) {
 				if (!(err instanceof UnfencedRows)) throw err;
 				const [row] = err.rows;
-				if (attempt >= WRITE_ATTEMPTS && row && under) {
+				if (attempt >= WRITE_ATTEMPTS && row) {
 					throw new SessionLeaseFenceTimeoutError(
 						row.file,
 						row.sessionId,
 						err,
 						undefined,
-						`The delete of ${under.dir} found a session under a lease it had not checked at each of its ` +
-							`${WRITE_ATTEMPTS} attempts, the last one session ${row.sessionId} at ${row.file}, so it was ` +
-							"refused. Nothing was deleted.",
+						`The delete of ${under?.dir ?? row.file} found a session under a lease it had not checked at each ` +
+							`of its ${WRITE_ATTEMPTS} attempts, the last one session ${row.sessionId} at ${row.file}, so ` +
+							"it was refused. Nothing was deleted.",
 					);
 				}
+				for (const { file, sessionId } of err.rows) addSessionId(ids, file, sessionId);
 				fenced = [...fenced, ...err.rows.map(({ file }) => file)];
 			}
 		}
@@ -9197,7 +9782,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * One attempt of {@link remove} behind `fences`. On a store that claims sessions with lease rows it throws
 	 * {@link UnfencedRows}, changing nothing, when its lock takes a row under `under` whose lease none of `fences`
-	 * checks.
+	 * checks, or a session file whose name holds no session id whose id row names a session none of `fences` checks.
 	 */
 	async #removeFenced(
 		paths: string[],
@@ -9233,7 +9818,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Elsewhere no fence checks a lease in the transaction (see #fencedTransaction), so none is looked for.
 			if (this.#gate === "row") {
 				const checked = new Set(fences.map(({ sessionId }) => sessionId));
-				const unfenced = this.#fencesOf(lockedUnder).filter(({ sessionId }) => !checked.has(sessionId));
+				const unfenced: Array<{ file: string; sessionId: string }> = this.#fencesOf(lockedUnder).filter(
+					({ sessionId }) => !checked.has(sessionId),
+				);
+				const unnamed = this.#unnamedSessionFiles([...owned, ...lockedUnder], fences);
+				for (const row of await this.#uncheckedLeases(transaction, unnamed, fences)) {
+					if (!unfenced.some(({ sessionId }) => sessionId === row.sessionId)) unfenced.push(row);
+				}
 				if (unfenced.length > 0) throw new UnfencedRows(unfenced);
 			}
 			taken = new Map([...owned, ...lockedUnder].map(path => [path, this.#openLines.get(path)] as const));
@@ -9415,13 +10006,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (rows.length === 0) throw enoent(src);
 			return;
 		}
-		const fences = this.#fencesOf([src, dst]);
+		let { fences } = await this.#writeFences("move", [src, dst]);
 		await this.#awaitClaims(fences);
 		// A replacing rename whose `dst` another client creates after the read of which rows there are (on MySQL a
 		// `dst` with no row is not locked; PostgreSQL locks no row that is not there) meets that row in its
 		// UPDATE, on the primary key. It runs again, bounded as a deadlock's retry: the next attempt reads `dst`,
 		// locks it in path order, and replaces it; past the bound it throws SessionRenameRaceError. `noReplace`
-		// rejects with EEXIST instead.
+		// rejects with EEXIST instead. An attempt whose lock finds a file whose lease only its id row can name under a
+		// lease it did not check (#uncheckedLeases) runs again with that lease's fence, within the same bound.
 		// A move that throws may still have landed, `dst` then holding `src`'s content (see #openLines).
 		const carries = this.#openLines.get(src) ?? [];
 		try {
@@ -9430,6 +10022,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
 					break;
 				} catch (err) {
+					if (err instanceof UnfencedRows) {
+						fences = [
+							...fences,
+							...(await this.#fencesOfUnfenced(err, attempt, `The rename of ${src} to ${dst}`)),
+						];
+						continue;
+					}
 					if (!isPrimaryKeyViolation(err)) throw err;
 					if (noReplace) throw eexist(dst);
 					if (attempt >= WRITE_ATTEMPTS) throw new SessionRenameRaceError(src, dst, attempt, err);
@@ -9459,14 +10058,57 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#sqliteWrites) this.#sqliteWrites.renames++;
 			// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
-			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			const { present, locked } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			// A file whose name holds no session id is under the lease its id row names (see #writeFences); the lock
+			// answers each row in the spelling the table keeps, which can hold an id its request's spelling did not.
+			if (this.#gate === "row") {
+				const held = present ? [...present] : locked.map(({ path }) => path);
+				const unchecked = await this.#uncheckedLeases(transaction, this.#lockedUnchecked(held, fences), fences);
+				if (unchecked.length > 0) throw new UnfencedRows(unchecked);
+			}
 			if (present && !present.has(src)) throw enoent(src);
-			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
+			// PostgreSQL: the id rows of `src`'s key in every spelling, before its session row changes (see below).
+			const ofSrcKey = this.#ids && this.#q.ids.rowsOfKey;
+			const srcIds = ofSrcKey ? ((await run(transaction, ofSrcKey, { src })) as IdRow[]) : undefined;
+			// Only a `dst` the lock found is replaced: one another store creates after the lock (PostgreSQL's lock
+			// takes no row that is not there) meets the UPDATE's primary key below, and the rename runs again, which
+			// locks that row and checks its lease. PostgreSQL deletes it only among the rows its lock took, compared
+			// as the table compares keys: a nondeterministic collation can keep `current.jsonl` for `CURRENT.jsonl`.
+			// On SQLite `BEGIN IMMEDIATE` keeps every other writer out.
+			// `renameNoReplace` deletes nothing: the UPDATE meets any `dst` on the primary key.
+			const among = this.#q.deleteRowAmong;
+			// The replaced row's path as the table kept it, where that can differ from `dst`.
+			let replacedAs: string[] = [];
+			// Whether the delete took another row of `dst`'s key. One that took `src`'s own (a rename of
+			// `current.jsonl` to `CURRENT.jsonl` the table finds equal) leaves the UPDATE no row, which rolls back.
+			let tookDst = false;
+			if (!noReplace && present) {
+				if (present.has(dst)) await run(transaction, this.#q.deleteRow, { path: dst });
+			} else if (!noReplace && among) {
+				const took = locked.map(({ path }) => path);
+				if (took.length > 0) {
+					const gone = (await run(transaction, among(took.length), {
+						path: dst,
+						...listValues("p", took),
+					})) as PathRow[];
+					tookDst = gone.length > 0;
+					replacedAs = gone.map(({ path }) => path).filter(path => path !== dst);
+				}
+			} else if (!noReplace && !this.#q.lockSessionRowsForWrite) {
+				await run(transaction, this.#q.deleteRow, { path: dst });
+			}
 			// One statement renames the row, so the primary key refuses a `dst`
 			// row that exists, or that another client inserts concurrently (the
 			// UPDATE waits on its uncommitted key); the thrown error rolls the
-			// transaction back with both paths untouched.
-			const result = await run(transaction, this.#q.renameRow, { src, dst, mtime: mtimeMs });
+			// transaction back with both paths untouched. On PostgreSQL it renames
+			// only a `src` row its lock took: one another store creates after the
+			// lock, which it does not take, was read for no lease.
+			const amongTaken = present ? undefined : this.#q.renameRowAmong;
+			const taken = locked.map(({ path }) => path);
+			if (amongTaken && taken.length === 0) throw enoent(src);
+			const result = amongTaken
+				? await run(transaction, amongTaken(taken.length), { src, dst, mtime: mtimeMs, ...listValues("p", taken) })
+				: await run(transaction, this.#q.renameRow, { src, dst, mtime: mtimeMs });
 			const moved = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			if (!moved) throw enoent(src);
 			// Both rows are locked now, before the parts look (see #deleteParts):
@@ -9483,11 +10125,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!noReplace) await this.#deleteStagingFrom(transaction, this.#stagingPrefix(dst));
 			// The id rows, after both session rows and their parts: `dst`'s goes (a replaced file's, or one an
 			// older build left), then `src`'s moves to `dst`. On MySQL only rows there are change: an update or a
-			// delete that finds no row still locks a gap.
+			// delete that finds no row still locks a gap. On PostgreSQL a replaced row's id rows go in any spelling
+			// the session table finds equal to its key (each writer's id row keeps its own). Without a replaced row
+			// only the row spelled `dst` goes: after a rename that changes only letter case the key is `src`'s own.
+			// On PostgreSQL `src`'s key's id rows move in every spelling (see #moveKeyIdRows).
 			if (this.#ids) {
 				const idRows = new Set(await this.#idRowsThere(transaction, [src, dst]));
-				if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
-				if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
+				const ofKey = this.#q.ids.deleteOfKey;
+				if (ofKey && tookDst) await run(transaction, ofKey, { dst });
+				else if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
+				if (srcIds) await this.#moveKeyIdRows(transaction, src, dst, srcIds);
+				else if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
 			}
 			// The references change last, the rows of every blob they name locked first: the replaced session's
 			// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
@@ -9496,7 +10144,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// transaction's first read, and every write that adds a path's references takes its row first (the
 			// open-time write-back aside, which adds what the transcript names already), so the read misses none.
 			const moving = (await this.#refsOf(transaction, [src])).map(row => row.sha256);
-			const replaced = await this.#takeRefs(transaction, [dst], moving);
+			// The replaced row's references also under the spelling the table kept for it (see `replacedAs`).
+			const replaced = await this.#takeRefs(transaction, [dst, ...replacedAs], moving);
 			for (const sha256 of moving) {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await this.#insertRefs(transaction, dst, [sha256]);

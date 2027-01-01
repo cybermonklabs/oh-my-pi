@@ -1900,6 +1900,49 @@ describe("SQL session store under a session setting another client left on Postg
 			expect(verdict.counts).toEqual([{ pid: 46, lines: 3, messages: 2 }]);
 		});
 
+		test("counts a store message the server refused before it logged it by its ERROR's STATEMENT record, and a logged one once", async () => {
+			// If this regresses, a read on a backend whose role may not read the table (a repairless connection) is a
+			// message with no line: its Bind fails, so the server writes no `execute` line, only its ERROR's STATEMENT.
+			const { log, openings } = await load();
+			const at = "2026-11-20 03:36:19.300 UTC pid=46 app=omp-session-store code=";
+			const read = "SELECT f.path AS path FROM public.t AS f WHERE f.path IN ($1)";
+			const update = "UPDATE public.t SET title = $2 WHERE path = $1";
+			const refused = [`${at}42501 ERROR:  permission denied for table t`, `${at}42501 STATEMENT:  ${read}`];
+			// A message the server refused at Execute (an UPDATE's check runs there) wrote its `execute` line, which counts it.
+			const executed = [
+				`${at}00000 LOG:  execute <unnamed>: ${update}`,
+				`${at}00000 DETAIL:  parameters: $1 = '/a.jsonl'`,
+				`${at}42501 ERROR:  permission denied for table t`,
+				`${at}42501 STATEMENT:  ${update}`,
+			];
+			const sent = (messages: number) =>
+				new Map([
+					[46, { messages }],
+					[52, { messages: 2 }],
+					[64, { messages: 2 }],
+					[70, { messages: 0 }],
+				]);
+			const verdict = (records: readonly string[], messages: number) => {
+				const { flagged, counts } = checkServerLog(
+					afterOpening(log, records),
+					sent(messages),
+					openings,
+					FIXTURE_MARKER,
+				);
+				return { flagged: flagged.length, counts };
+			};
+			expect({
+				refused: verdict(refused, 4),
+				executed: verdict(executed, 4),
+				// Control: one message fewer than the lines is a count the rule flags.
+				short: verdict(refused, 3),
+			}).toEqual({
+				refused: { flagged: 0, counts: [] },
+				executed: { flagged: 0, counts: [] },
+				short: { flagged: 0, counts: [{ pid: 46, lines: 4, messages: 3 }] },
+			});
+		});
+
 		test("does not count the test's own canceled message against the store; a store statement's error stays flagged", async () => {
 			const { log, openings } = await load();
 			const at = "2026-11-20 03:36:19.300 UTC pid=46 app=postgres.js code=";
