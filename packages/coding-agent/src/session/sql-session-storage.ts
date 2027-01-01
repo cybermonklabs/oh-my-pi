@@ -10425,7 +10425,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					fences,
 					async transaction => {
 						this.#wrote(path);
-						await this.#expectRow(transaction, path, base, expectedSize === null);
+						if (!base?.request?.expect.has(path)) await this.#expectRow(transaction, path, base, expectedSize === null);
 						await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
 						// A created session also drops parts orphaned under its path.
 						await this.#replaceParts(transaction, path, bytes, kept);
