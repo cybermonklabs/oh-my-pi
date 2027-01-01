@@ -51,6 +51,9 @@ pub type RestoreFn = Arc<dyn Fn(&[u8]) -> io::Result<Box<dyn Task>> + Send + Syn
 /// Decides a [`Verdict`] per event (breakpoints in tests).
 pub type VerdictFn = Box<dyn FnMut(&Event<'_>) -> Verdict + Send>;
 
+/// Makes the standard input of a [`FakeHost::with_stdin_file`] host.
+pub type StdinFileFn = Arc<dyn Fn() -> Option<Box<dyn File>> + Send + Sync>;
+
 /// Spawns externals for [`Host::spawn`](crate::bash::Host::spawn) (a real
 /// spawner in OS-level tests, e.g. `crate::sys::NativeSpawner::spawn`).
 pub type SpawnFn = Box<dyn FnMut(SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> + Send>;
@@ -357,6 +360,9 @@ pub struct FakeHost {
 	/// Captured fd 2.
 	pub stderr:  Capture,
 	stdin:       Arc<Mutex<StdinBytes>>,
+	/// Makes the standard input instead of [`StdinBytes`]
+	/// ([`FakeHost::with_stdin_file`]).
+	stdin_file:  Option<StdinFileFn>,
 	tools:       Vec<(BString, ToolFn)>,
 	natives:     Vec<Native>,
 	/// The natives answer only after a `PATH` search found nothing
@@ -418,6 +424,7 @@ impl FakeHost {
 			stdout:      Capture::default(),
 			stderr:      Capture::default(),
 			stdin:       Arc::default(),
+			stdin_file:  None,
 			tools:       Vec::new(),
 			natives:     Vec::new(),
 			fallback:    false,
@@ -638,6 +645,17 @@ impl FakeHost {
 		self
 	}
 
+	/// Make the standard input with `make`, each time the shell asks for it
+	/// (a restore asks again): a terminal, a pipe that waits, in place of
+	/// the bytes [`FakeHost::with_stdin`] gives.
+	pub fn with_stdin_file(
+		mut self,
+		make: impl Fn() -> Option<Box<dyn File>> + Send + Sync + 'static,
+	) -> Self {
+		self.stdin_file = Some(Arc::new(make));
+		self
+	}
+
 	/// Make a stdin read answer `Pending` once (waking at once) at each
 	/// multiple of `every` bytes, as a pipe whose writer is slower.
 	pub fn with_stdin_pauses(self, every: usize) -> Self {
@@ -808,7 +826,10 @@ impl crate::bash::Host for FakeHost {
 
 	fn stdio(&mut self, fd: StdFd) -> Option<Box<dyn File>> {
 		Some(match fd {
-			StdFd::Stdin => Box::new(Stdin(Arc::clone(&self.stdin))),
+			StdFd::Stdin => match &self.stdin_file {
+				Some(make) => return make(),
+				None => Box::new(Stdin(Arc::clone(&self.stdin))),
+			},
 			StdFd::Stdout if self.buffered => {
 				Box::new(BufferedCaptureFile { buf: self.stdout.clone(), pending: Vec::new() })
 			},
