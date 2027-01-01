@@ -14839,6 +14839,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * {@link isBusyForSnapshot}, less a prompt that is admitted or still being prepared and has not started its run: a
+	 * bump of {@link #promptGeneration} drops that one before it runs.
+	 */
+	#busyPastUnstartedPrompts(): boolean {
+		return (
+			this.agent.state.isStreaming ||
+			this.isBashRunning ||
+			this.isEvalRunning ||
+			this.isCompacting ||
+			this.isBackgroundCompacting ||
+			this.isRetrying
+		);
+	}
+
 	#assertIdleForSnapshot(action: string): void {
 		if (this.isBusyForSnapshot) throw new SessionBusyError(action);
 	}
@@ -21025,7 +21040,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...[...this.#parkedIrcWakes].flat(),
 			// A new or switched session holds records and sends until its window closes; a refused one keeps them.
 			...this.#resetIrcRecords.flatMap(held => held.records),
-			...this.#resetHeldSends.map(held => held.message),
+			// A prompt among these sends has no message to mark: it stays held, and is sent at that close.
+			...this.#resetHeldSends.flatMap(held => (held.message ? [held.message] : [])),
 			// A switch that is rolled back puts back the queued messages and the records it took.
 			...this.#heldQueuedMessages,
 			...[...this.#ircRollbackSnapshots].flatMap(snapshot => [
@@ -25547,12 +25563,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// After the checks above: the results this keeps here move the leaf. They are stored before the branch.
 				sorted = await this.#sortQueuedResults(this.sessionManager.getBranch(leafId));
 				await this.sessionManager.flush();
-				// The sort and the flush await: a prompt admitted meanwhile refuses the branch, as the checks above do.
-				// The leaf is not compared again: the results the sort kept moved it.
+				// The sort and the flush await. A prompt admitted meanwhile that has not started its run is dropped below, as
+				// one admitted during the awaits above is; a run that started meanwhile refuses the branch. The leaf is not
+				// compared again: the results the sort kept moved it.
 				if (this.sessionManager.getSessionId() !== sessionId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
-				this.#assertIdleForSnapshot("branch /btw");
+				if (this.#busyPastUnstartedPrompts()) throw new SessionBusyError("branch /btw");
 				this.#promptGeneration++;
 				const left = this.#leftOutput();
 				// No artifacts are copied, so no subagent spend is carried into the branch.

@@ -1540,3 +1540,4 @@
 - Fixed executable scripts without a `#!` line failing with "Exec format error" in the embedded shell ([#15271](https://github.com/can1357/oh-my-pi/pull/15271) by [@iliaal](https://github.com/iliaal)).
 
 Older entries are archived in [packages/natives/CHANGELOG.md@a2a5a7c88495](https://github.com/cybermonklabs/oh-my-pi/blob/a2a5a7c88495023b966d722978376d2ea9c48c9b/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@069b4aa867bd](https://github.com/cybermonklabs/oh-my-pi/blob/069b4aa867bdc7a73bd862a4884924111f1fd407/packages/natives/CHANGELOG.md).

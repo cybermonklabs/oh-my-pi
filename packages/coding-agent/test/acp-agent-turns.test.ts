@@ -1355,6 +1355,38 @@ describe("ACP stop while messages wait for the model", () => {
 		},
 	);
 
+	it("takes a stop while a switch of the session holds a prompt of its hook, which gets its turn once after the switch", async () => {
+		const prompted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const harness = await openSession({
+			omp: AGENT_TURNS,
+			responses: [{ content: ["first answer"] }, { content: ["second answer"] }],
+			extension: pi => {
+				pi.on("session_switch", async () => {
+					pi.sendUserMessage(TEXT);
+					prompted.resolve();
+					await release.promise;
+				});
+			},
+		});
+		cleanups.push(release.resolve);
+		const manager = harness.session.sessionManager;
+		const switching = harness.session.switchSession(path.join(manager.getCwd(), "next.jsonl"), { keepModel: true });
+		await withTimeout(prompted.promise, WAIT_MS, "the hook never sent its prompt");
+		// The prompt waits for the end of the switch.
+		expect(harness.session.queuedMessageCount).toBe(1);
+		await harness.agent.cancel({ sessionId: harness.sessionId });
+		release.resolve();
+		expect(await switching).toBe(true);
+		await harness.turnEnds(1);
+		await harness.settled();
+		expect(copies(harness)).toEqual([1]);
+
+		expect((await harness.prompt("go on")).stopReason).toBe("end_turn");
+		await harness.settled();
+		expect(copies(harness)).toEqual([1, 1]);
+	});
+
 	it.each(
 		[false, true].flatMap(stop =>
 			(["a peer's message", "a plugin's steering"] as const).map(waits => ({ stop, waits })),
