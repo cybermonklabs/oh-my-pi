@@ -15,50 +15,61 @@
  *   `path`, `source` is copied to `path`, as `copyTranscriptTree` copies a transcript to a key it finds free.
  * - `rewrite`: at `go`, a whole body `body` is written at `path`, fenced on the stored size `expectedSize`, as a
  *   manager's whole rewrite of its session is (`writeTextAtomic`).
+ * - `leased`: the thread is `./sql-two-process-lease-host.ts`'s (the lease timings of `./sql-two-process-lease.ts`,
+ *   the same as the row's). At `go`, with `claim`, the session of `path` is claimed first as a manager that opens
+ *   it claims it (`acquireSessionClaim(sessionId, path, { waitMs, writer: true })`, which waits up to `waitMs` for
+ *   another holder's lease to go or expire); then `body` is written as in `rewrite`, under the claim when it was
+ *   taken, and without any claim when `claim` is false or `fallback` is set. With `release` the claim is given up
+ *   (the exit's drain and release) before the outcome; with `hold` the process keeps it until it reads the line
+ *   `end` after the outcome.
  *
- * The outcome holds what this process's store reads at `path` after the step (`stored`, or `absent`) and, for
- * `takeover`, the takeover's outcome counts (`spool`).
+ * The outcome holds what this process's store reads at `path` after the step (`stored`, or `absent`), for
+ * `takeover` the takeover's outcome counts (`spool`), and for `leased` whether the claim was taken (`claimed`),
+ * whether the write landed (`written`) and the name of the error that refused it (`writeError`).
  *
  * Used by `../sql-two-process-witness.test.ts`.
  */
 import { RemoteSessionStorage } from "@oh-my-pi/pi-coding-agent/session/remote-session-storage";
 import { copyTranscript } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { StorageThreadHost } from "@oh-my-pi/pi-coding-agent/session/storage-thread-host";
-import type { SpoolEntry } from "@oh-my-pi/pi-coding-agent/session/storage-thread-spool";
+import { type AcceptedEntry, acceptEntries } from "./sql-two-process-accept";
+import { startLeaseThread } from "./sql-two-process-lease-host";
 
 interface PeerSpec {
 	readonly dsn: string;
-	readonly mode: "takeover" | "copy" | "rewrite";
+	readonly mode: "takeover" | "copy" | "rewrite" | "leased";
 	readonly path: string;
 	readonly prefix?: string;
-	readonly entries?: SpoolEntry[];
+	readonly entries?: AcceptedEntry[];
 	readonly source?: string;
 	readonly copyFrom?: string;
 	readonly sourceText?: string;
 	readonly body?: string;
 	readonly expectedSize?: number;
+	readonly sessionId?: string;
+	readonly claim?: boolean;
+	readonly waitMs?: number;
+	readonly fallback?: boolean;
+	readonly release?: boolean;
+	readonly hold?: boolean;
 }
 
 const spec = JSON.parse(process.env.TWO_PROCESS_SPEC ?? "{}") as PeerSpec;
 
+/** Standard input, read by one reader for the whole process, and what it read past the last line taken. */
+const stdin = { reader: Bun.stdin.stream().getReader(), decoder: new TextDecoder(), buffered: "" };
+
 /** Resolves with the next line of standard input that equals `want`. */
 async function line(want: string): Promise<void> {
-	const reader = Bun.stdin.stream().getReader();
-	const decoder = new TextDecoder();
-	let buffered = "";
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) throw new Error(`standard input ended before the line ${want}`);
-			buffered += decoder.decode(value, { stream: true });
-			for (let end = buffered.indexOf("\n"); end !== -1; end = buffered.indexOf("\n")) {
-				const got = buffered.slice(0, end).trim();
-				buffered = buffered.slice(end + 1);
-				if (got === want) return;
-			}
+	for (;;) {
+		for (let end = stdin.buffered.indexOf("\n"); end !== -1; end = stdin.buffered.indexOf("\n")) {
+			const got = stdin.buffered.slice(0, end).trim();
+			stdin.buffered = stdin.buffered.slice(end + 1);
+			if (got === want) return;
 		}
-	} finally {
-		reader.releaseLock();
+		const { done, value } = await stdin.reader.read();
+		if (done) throw new Error(`standard input ended before the line ${want}`);
+		stdin.buffered += stdin.decoder.decode(value, { stream: true });
 	}
 }
 
@@ -86,7 +97,10 @@ async function main(): Promise<void> {
 	if (spec.mode === "takeover") {
 		const { ends } = host.clientEnds("peer-worker");
 		worker = new RemoteSessionStorage(ends, host.capabilities, { spool: true, onSyncFailure: err => err });
-		outcome.accepted = worker.spoolAccept?.(spec.path, spec.entries ?? [], spec.prefix, true);
+		// The worker's manager makes the transcript from its header (a lazy create of the session that header names).
+		const head: unknown = JSON.parse((spec.prefix ?? "").split("\n")[0] || "{}");
+		const session = head && typeof head === "object" && "id" in head ? String(head.id) : "";
+		outcome.accepted = acceptEntries(worker, spec.path, spec.entries ?? [], spec.prefix, { session, create: true });
 	} else if (spec.mode === "copy") {
 		const source = spec.source ?? "";
 		if (spec.copyFrom !== undefined) {
@@ -117,8 +131,53 @@ async function main(): Promise<void> {
 	await host.shutdown();
 }
 
+/** The `leased` mode (see the module doc). */
+async function leased(): Promise<void> {
+	const thread = await startLeaseThread(spec.dsn);
+	const { ends } = thread.clientEnds("peer-main");
+	const storage = new RemoteSessionStorage(ends, thread.capabilities, { onSyncFailure: err => err });
+	const outcome: Record<string, unknown> = {};
+	process.stdout.write("PEER-READY\n");
+	await line("go");
+	let release: (() => void) | null = null;
+	if (spec.claim) {
+		release =
+			(await storage.acquireSessionClaim?.(spec.sessionId ?? "", spec.path, {
+				waitMs: spec.waitMs,
+				writer: true,
+			})) ?? null;
+		outcome.claimed = release !== null;
+	}
+	if (!spec.claim || release || spec.fallback) {
+		try {
+			await storage.refresh?.({ paths: [spec.path] });
+			await storage.writeTextAtomic(spec.path, spec.body ?? "", { expectedSize: spec.expectedSize });
+			outcome.written = true;
+		} catch (err) {
+			outcome.written = false;
+			outcome.writeError = err instanceof Error ? err.name : String(err);
+			outcome.writeMessage = err instanceof Error ? err.message.slice(0, 300) : undefined;
+		}
+	}
+	outcome.stored = await readStored(storage, spec.path);
+	let released = false;
+	if (release && spec.release) {
+		release();
+		const exit = await storage.drainAndRelease(4_000);
+		outcome.released = exit.released;
+		released = true;
+	}
+	process.stdout.write(`PEER-OUTCOME ${JSON.stringify(outcome)}\n`);
+	if (spec.hold) await line("end");
+	if (!released) {
+		release?.();
+		await storage.drainAndRelease(4_000);
+	}
+	thread.terminate();
+}
+
 try {
-	await main();
+	await (spec.mode === "leased" ? leased() : main());
 	process.exit(0);
 } catch (err) {
 	process.stdout.write(`PEER-ERROR ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
