@@ -9409,7 +9409,8 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		.iter()
 		.rposition(|f| matches!(f.kind, FrameKind::Function { .. }))
 		.unwrap_or(0);
-	if run_always(k, vp, cx, target, Some(TryEnd::Exit(status)), error, true) {
+	// MUTANT: the try-lists outside the function run for a pending exit.
+	if run_always(k, vp, cx, 0, Some(TryEnd::Exit(status)), error, true) {
 		// The always-list runs with the error cleared (zsh `exectry`); the
 		// try record keeps it.
 		if let Some(z) = vp.zsh.as_mut() {
