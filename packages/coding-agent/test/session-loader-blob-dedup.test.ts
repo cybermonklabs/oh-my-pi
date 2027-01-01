@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	resolveBlobRefsInEntries,
@@ -80,6 +80,30 @@ describe("session image blob hydration", () => {
 			expect(details.empty.images.map(value => value.data)).toEqual(["", ""]);
 		},
 	);
+
+	it("walks a blob-free body once when resolving with a backing tier", async () => {
+		using tempDir = TempDir.createSync("session-blob-dedup-tier-");
+		const tier: SessionBlobTier = {
+			store: () => {},
+			sizes: async () => new Map(),
+			read: async () => {},
+			repair: async () => 0,
+			reference: async () => {},
+			sweep: async () => ({ candidates: 0, deleted: 0, bytes: 0 }),
+		};
+		const store = new BlobStore(tempDir.path(), tier);
+		let reads = 0;
+		const message = entry([], {
+			get text() {
+				reads++;
+				return "A tool result without a blob reference.";
+			},
+		});
+
+		await resolveBlobRefsInEntries([message], store);
+
+		expect(reads).toBe(1);
+	});
 
 	it("bounds concurrent reads of distinct images while sharing pending resolutions", async () => {
 		using tempDir = TempDir.createSync("session-blob-dedup-concurrency-");

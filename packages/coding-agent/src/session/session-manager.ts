@@ -97,7 +97,7 @@ import {
 	UncooledByteCount,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
-import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice } from "./cold-entry-store";
+import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice, paceCollection } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction";
 import type { Journal } from "./compaction-summary-entry";
 import { EntryChanges } from "./entry-changes";
@@ -9310,6 +9310,7 @@ export class SessionManager {
 		let active = plan;
 		let stoppedAt: number | null = null;
 		const uncooled = !planned && this.#coldStoreEnabled ? new UncooledByteCount() : undefined;
+		let wholeBatchBytes = 0;
 		let needsPlan = false;
 		const fork = options.fork;
 		let header: SessionHeader | undefined;
@@ -9430,6 +9431,12 @@ export class SessionManager {
 						convertToColdEntry(entry, openStore, { imagesExternalized: true, paced: true });
 					}
 				}
+				// A planned batch that keeps bodies also allocates temporary parse and key data.
+				// Count the batch once, even when it has no cold writes to pace collection.
+				if (wholeBatchBytes > 0 && !isColdEntry(entry)) {
+					paceCollection(wholeBatchBytes);
+					wholeBatchBytes = 0;
+				}
 				if (!active && this.#coldStoreEnabled && entry.type === "compaction") {
 					const keptStart = streamedKeptStart(entries, entry, intake.cooled, id => index.has(id));
 					for (; intake.cooled < keptStart; intake.cooled++) {
@@ -9447,7 +9454,13 @@ export class SessionManager {
 				filePath,
 				options,
 				visit,
-				uncooled ? (start, end, values) => uncooled.noteBatch(start, end, values) : undefined,
+				uncooled
+					? (start, end, values) => uncooled.noteBatch(start, end, values)
+					: plan
+						? (start, end) => {
+								wholeBatchBytes = end - start;
+							}
+						: undefined,
 			);
 			if (needsPlan) {
 				intake.store?.close();
