@@ -379,7 +379,6 @@ impl ZPat {
 	) -> Result<(Vec<u8>, Option<Self>), Need> {
 		let mut t = tok::metafy(text);
 		tokenize(&mut t);
-		remnulargs(&mut t);
 		let r = zx(ctx, |ex| {
 			let pat = zpattern::compile(ex, &t, PatFlags::NONE)?;
 			let env = zpattern::char_env(ex)?;
