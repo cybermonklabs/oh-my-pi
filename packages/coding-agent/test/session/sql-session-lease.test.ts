@@ -685,6 +685,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const validityMs = lease.expiryMs - lease.heartbeatMs;
 			const answerDelayMs = 5000;
 			let delaying = false;
+			// PLANT: the early write's first statement is held 1200 ms on its way back, as a database stall would.
+			let stallEarly = false;
 			/** When the last heartbeat answered at once was sent: the validity it gave ends `validityMs` later. */
 			let answeredSentAt = Number.NEGATIVE_INFINITY;
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
@@ -698,6 +700,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						const result = await executor.unsafe(query, values);
 						if (delay) await Bun.sleep(answerDelayMs);
 						else if (beat) answeredSentAt = Math.max(answeredSentAt, sentAt);
+						if (stallEarly && !heartbeat.test(query)) {
+							stallEarly = false;
+							console.log(JSON.stringify({ row: "selffence-stall", stalled: query.slice(0, 80) }));
+							await Bun.sleep(1200);
+						}
 						return result;
 					},
 				});
@@ -725,7 +732,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// Within the validity the last answered heartbeat gave, a write goes out at once: it ends before that
 			// heartbeat's send time plus the self-fence, and waits for no answer, which now comes 5 s late. The
 			// write's own statements take what the database takes; only a wait for validity would hold it that long.
+			stallEarly = true;
 			await storage.writeText(first, transcript(ID, "early"));
+			stallEarly = false;
 			expect(Date.now() - answeredSentAt).toBeLessThan(validityMs);
 
 			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
