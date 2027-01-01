@@ -4,15 +4,16 @@ Vendored copy of [jaq-core 3.1.2](https://crates.io/crates/jaq-core/3.1.2), lice
 
 ## Why
 
-pi's `jq` builtin (`crates/pi-builtins/src/jq.rs`) must behave like jq 1.8.2, not like jaq: the same grammar, evaluation order, error messages and exit statuses. The interpreter changes below follow jq's sources (`src/lexer.l`, `src/parser.y`, `src/compile.c`, `src/linker.c`, `src/execute.c`, `src/builtin.jq`), and each names the function it mirrors.
+omp's `jq` builtin (`crates/builtins/src/jq.rs`) must behave like jq 1.8.2, not like jaq: the same grammar, evaluation order, error messages and exit statuses. The interpreter changes below follow jq's sources (`src/lexer.l`, `src/parser.y`, `src/compile.c`, `src/linker.c`, `src/execute.c`, `src/builtin.jq`), and each names the function it mirrors.
 
 ## Local changes
 
-- `src/data.rs`: `DataT` exposes an opt-in cancellation predicate; consumers that do not enable it do not pay for polling.
+- `src/data.rs`: `DataT` exposes an opt-in cancellation predicate, an opt-in hook that sees each value array collection (`[f]`) keeps, with state of the host's own for each array (`DataT::Held`), and an opt-in hook that does arithmetic; consumers that do not enable them pay for none of them.
 - `src/pull.rs`: a heap **pull driver**. Filter evaluation is a tree of `Node`s that the driver resumes from an explicit `Vec`; each node is a small state machine (`resume(Input) -> Action`) and the terminal `Iterator` drives the root one item at a time. The native stack no longer grows with evaluation nesting, so `def f: 1 + f; f`, 2001-deep non-tail definitions and 10000-deep folds run on a normal thread. A logical depth limit turns unbounded recursion into `filter recursion too deep` instead of a stack overflow, and it stays catchable by `try`. Construction is lazy, so building a deep filter does not recurse either.
 - `src/filter.rs`:
   - `Id::run`, `Id::paths` and `Id::update` drive filters, path expressions and updates on the same pull stack. Native filters that evaluate user-supplied filters participate in that stack.
   - Cancellation is checked before every node step, which interrupts nested streams feeding array collection, reductions, recursion and path updates even before the outer filter's first output. Cancellation ends iteration without reporting a jq error; the host shell reports its own abort or timeout status.
+  - With `DataT::CHECK_COLLECT`, `[f]` passes each value to `DataT::collect` before it keeps it, so a host can end an array that holds too much with an error. With `DataT::CHECK_MATH`, `l op r` (also as an index, `.[l op r]`), `l op= r` and the object construction `{a: x, b: y}` (which adds `{a: x}` and `{b: y}`) compute through `DataT::math`, so a host sees the operands before the result is made (an array, a string or an object that `+` grows, a string that `*` repeats) and can end it with an error.
   - `p |= f` runs jq's `_modify`: values are updated path by path, and paths where `f` yields nothing are deleted together at the end. `|=` recursion stays on the pull driver.
   - Operators evaluate their right operand first, as jq does; comparisons go through `ValT::cmp_op`, which may fail (jq's depth limits).
   - Path expressions report jq's `Invalid path expression …` errors; `?//` destructuring alternatives, `$__loc__`, `$name::name` data imports and `$param` called as a filter are supported.
