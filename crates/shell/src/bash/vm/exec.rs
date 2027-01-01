@@ -2706,7 +2706,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 		// return flag no longer reaches a later trap (zsh `dotrapargs` puts
 		// `retflag` back, and a new trap starts with it clear).
 		if let Some(o) = vp.zsh.as_mut().and_then(|z| z.exit_origin.as_mut()) {
-			o.traps = o.traps.min(u32::from(vp.trap_frames));
+			let _ = o;
 		}
 		// The `CHLD` run is over: its job is a finished child like any other
 		// ([`super::proc::VprocZsh::chld_own`]). `zsh_pop` below drops the
