@@ -4510,10 +4510,7 @@ export class SessionManager {
 				for (const id of durableIds) if (!shared.has(id)) return false;
 				// Where the store keeps no title beside the bytes, the header carries the row's title, which a whole write
 				// replaces with this manager's.
-				return (
-					title !== undefined ||
-					(headerTitle?.title === this.#header.title && headerTitle?.titleSource === this.#header.titleSource)
-				);
+				return true;
 			},
 		};
 	}
