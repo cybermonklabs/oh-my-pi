@@ -1,0 +1,319 @@
+/**
+ * A session store reads a transcript only after the writes it queued for it have landed, and a `history://` read
+ * lists the caller's agents from the store before it finds one, so a store that holds a write (a busy store, a refused
+ * write tried again) held the read with it. Under `timeout 15 cp history://<id> out.txt` the caller's timeout ended
+ * the read first: no file, no text. The store here is the SQL store's base class over a memory backend whose writes
+ * to chosen transcripts wait until the case lets them go.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	IndexedSessionStorage,
+	type SessionStorageIndexEntry,
+	type SessionStorageReadTitle,
+} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionLeaseFenceTimeoutError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { MemoryBackend } from "../helpers/memory-session-backend";
+import { assistant, nextTurn } from "../helpers/refusing-session-stores";
+import { readText } from "../helpers/ucodingagen8";
+
+const ROOT = "/sessions/root.jsonl";
+const SIBLING = "/sessions/root/Sibling.jsonl";
+const CHILD = "/sessions/root/Child.jsonl";
+/** How long a read waits for the store before it fails. */
+const STORE_WAIT_MS = 10_000;
+
+/** A memory backend that lists what it holds and whose writes to `held` paths wait until {@link letGo}. */
+class HoldingBackend extends MemoryBackend {
+	readonly held = new Set<string>();
+	readonly refused = new Set<string>();
+	#gate = Promise.withResolvers<void>();
+
+	letGo(): void {
+		this.held.clear();
+		this.#gate.resolve();
+		this.#gate = Promise.withResolvers<void>();
+	}
+
+	async #enter(target: string): Promise<void> {
+		if (this.refused.has(target)) {
+			throw new SessionLeaseFenceTimeoutError(target, "root-session", new Error("the claim lapsed"));
+		}
+		if (this.held.has(target)) await this.#gate.promise;
+	}
+
+	override loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
+		const entries = [...this.sessions].map(([target, text]) => ({
+			path: target,
+			size: Buffer.byteLength(text),
+			mtimeMs: 1,
+		}));
+		return Promise.resolve(entries);
+	}
+
+	/** The stored head and tail, which the roster reads for each transcript; the base class reads none. */
+	override readSlices(
+		target = "",
+		prefixBytes = 0,
+		suffixBytes = 0,
+	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
+		const bytes = Buffer.from(this.sessions.get(target) ?? "");
+		const prefix = bytes.subarray(0, prefixBytes).toString("utf8");
+		const suffix = suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString("utf8") : "";
+		return Promise.resolve([prefix, suffix, undefined]);
+	}
+
+	override async writeFull(target: string, content: string): Promise<void> {
+		await this.#enter(target);
+		return super.writeFull(target, content);
+	}
+
+	override async append(target: string, line: string): Promise<void> {
+		await this.#enter(target);
+		return super.append(target, line);
+	}
+}
+
+interface Tree {
+	dir: TempDir;
+	backend: HoldingBackend;
+	storage: IndexedSessionStorage;
+	root: SessionManager;
+	child: SessionManager;
+	context: { sessionFile: string; sessionStorage: IndexedSessionStorage };
+	tools: ToolSession;
+}
+
+const cleanups: Array<() => void | Promise<void>> = [];
+
+afterEach(async () => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	AgentRegistry.resetGlobalForTests();
+	InternalUrlRouter.resetForTests();
+});
+
+async function settle(storage: IndexedSessionStorage, file: string): Promise<void> {
+	for (let turn = 0; turn < 20; turn++) await nextTurn();
+	await storage.confirmWrites(file);
+}
+
+/** A stored root, a stored sibling and a child with three messages: stored, or only its header when `headerOnly`. */
+async function tree(options: { headerOnly?: boolean } = {}): Promise<Tree> {
+	vi.spyOn(logger, "error").mockImplementation(() => {});
+	vi.spyOn(logger, "warn").mockImplementation(() => {});
+	AgentRegistry.resetGlobalForTests();
+	InternalUrlRouter.resetForTests();
+	const dir = TempDir.createSync("history-store-waits-");
+	const backend = new HoldingBackend();
+	const storage = new IndexedSessionStorage(backend);
+	await storage.initialize();
+	cleanups.push(() => {
+		backend.letGo();
+		dir.removeSync();
+	});
+
+	const root = await SessionManager.open(ROOT, undefined, storage, { initialCwd: "/cwd" });
+	root.appendMessage({ role: "user", content: "Root: start", timestamp: Date.now() });
+	root.appendMessage(assistant("Root: answer"));
+	await settle(storage, ROOT);
+	const sibling = await SessionManager.open(SIBLING, undefined, storage, { initialCwd: "/cwd" });
+	sibling.appendMessage({ role: "user", content: "Sibling: task", timestamp: Date.now() });
+	sibling.appendMessage(assistant("Sibling: answer"));
+	await settle(storage, SIBLING);
+
+	const child = await SessionManager.open(CHILD, undefined, storage, { initialCwd: "/cwd" });
+	if (options.headerOnly) {
+		await settle(storage, CHILD);
+		// The store refuses every write after the header, as a lease-fence outage does.
+		backend.refused.add(CHILD);
+	}
+	child.appendMessage({ role: "user", content: "Child: the task", timestamp: Date.now() });
+	child.appendMessage(assistant("Child: first answer"));
+	child.appendMessage(assistant("Child: second answer"));
+	if (options.headerOnly) for (let turn = 0; turn < 20; turn++) await nextTurn();
+	else await settle(storage, CHILD);
+
+	const localProtocolOptions = { getArtifactsDir: () => dir.path(), getSessionId: () => "caller" };
+	resolveLocalRoot(localProtocolOptions);
+	const tools: ToolSession = {
+		cwd: dir.path(),
+		hasUI: false,
+		getSessionFile: () => ROOT,
+		getSessionSpawns: () => "*",
+		getArtifactsDir: () => path.join(dir.path(), "artifacts"),
+		allocateOutputArtifact: async () => ({
+			id: "history-read",
+			path: path.join(dir.path(), "artifacts", "history-read.log"),
+		}),
+		sessionManager: root,
+		localProtocolOptions,
+		settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+	};
+	return { dir, backend, storage, root, child, context: { sessionFile: ROOT, sessionStorage: storage }, tools };
+}
+
+/** Registers the child with its live session. */
+async function registerLive(t: Tree): Promise<void> {
+	const authStorage = await AuthStorage.create(path.join(t.dir.path(), "auth.db"));
+	cleanups.push(() => authStorage.close());
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("claude-sonnet-4-5 is not in the bundled catalog");
+	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] }, convertToLlm });
+	const session = new AgentSession({
+		agent,
+		sessionManager: t.child,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(authStorage),
+	});
+	AgentRegistry.global().register({
+		id: "Child",
+		displayName: "task",
+		kind: "sub",
+		session,
+		sessionFile: CHILD,
+		status: "running",
+	});
+}
+
+/** Registers the child as a closed agent: no session, its transcript in the store. */
+function registerParked(t: Tree): void {
+	AgentRegistry.global().register({
+		id: "Child",
+		displayName: "task",
+		kind: "sub",
+		session: null,
+		sessionFile: CHILD,
+		sessionStorage: t.storage,
+		status: "parked",
+	});
+}
+
+/** Queues a write of `file` that the store does not finish until the case lets it go. */
+function holdWrite(t: Tree, file: string): Promise<void> {
+	t.backend.held.add(file);
+	const write = t.storage.writeTextAtomic(file, t.backend.sessions.get(file) ?? "");
+	write.catch(() => {});
+	return write;
+}
+
+async function bash(t: Tree, command: string): Promise<string> {
+	return readText(await new BashTool(t.tools).execute("bash", { command }));
+}
+
+/** Microtasks only: under fake timers an event-loop turn may not come. */
+async function drain(): Promise<void> {
+	for (let step = 0; step < 500; step++) await Promise.resolve();
+}
+
+function watch<T>(promise: Promise<T>): { settled: () => boolean; error: () => unknown } {
+	let done = false;
+	let failure: unknown;
+	promise.then(
+		() => {
+			done = true;
+		},
+		(error: unknown) => {
+			done = true;
+			failure = error;
+		},
+	);
+	return { settled: () => done, error: () => failure };
+}
+
+describe("history:// reads while the session store has writes queued", () => {
+	it("reads a live agent from memory while the store still writes another transcript of the tree", async () => {
+		const t = await tree();
+		await registerLive(t);
+		// The caller has not listed its agents yet, so a lookup that scans the store first waits for this write.
+		const held = watch(holdWrite(t, SIBLING));
+
+		const copy = await bash(t, "timeout 8 cp history://Child out.txt; echo exit=$?");
+		expect(copy).toContain("exit=0");
+		expect(await fs.readFile(path.join(t.dir.path(), "out.txt"), "utf8")).toContain("Child: second answer");
+		const page = readText(await new ReadTool(t.tools).execute("read", { path: "history://Child" }));
+		expect(page).toContain("# Child (running)");
+		expect(page).toContain("Child: second answer");
+		const hits = readText(
+			await new GrepTool(t.tools).execute("grep", { pattern: "second answer", path: "history://Child" }),
+		);
+		expect(hits).toContain("second answer");
+		const resource = await InternalUrlRouter.instance().resolve("history://Child", t.context);
+		expect(resource.notes).toContain("Source: live session");
+		// Every read answered while the store still held the sibling's write.
+		expect(held.settled()).toBe(false);
+	}, 30_000);
+
+	it("fails a closed agent's read, saying what it waited for, once the store has not finished its transcript in time", async () => {
+		const t = await tree();
+		registerParked(t);
+		// The caller lists its agents while the store is idle.
+		expect((await InternalUrlRouter.instance().resolve("history://Child", t.context)).content).toContain(
+			"Child: second answer",
+		);
+		const held = watch(holdWrite(t, CHILD));
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		await drain();
+		vi.advanceTimersByTime(STORE_WAIT_MS - 1);
+		await drain();
+		expect(read.settled()).toBe(false);
+		vi.advanceTimersByTime(1);
+		await drain();
+		expect(read.settled()).toBe(true);
+		expect(String(read.error())).toContain(
+			"history://Child: the session store has not finished writing Child's transcript; waited 10 s. Nothing was read; a later try may work.",
+		);
+		expect(held.settled()).toBe(false);
+	});
+
+	it("fails a lookup that must list the caller's agents, saying what it waited for, once the store has not finished in time", async () => {
+		const t = await tree();
+		registerParked(t);
+		const held = watch(holdWrite(t, SIBLING));
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		const index = watch(InternalUrlRouter.instance().resolve("history://", t.context));
+		await drain();
+		vi.advanceTimersByTime(STORE_WAIT_MS);
+		await drain();
+		expect(String(read.error())).toContain(
+			"history://Child: the session store has not finished writing this session's agent transcripts, which the read lists first; waited 10 s.",
+		);
+		expect(String(index.error())).toContain("history://: the session store has not finished writing");
+		expect(held.settled()).toBe(false);
+	});
+
+	it("fails a closed agent's read with an error when the store holds only the header of its transcript", async () => {
+		const t = await tree({ headerOnly: true });
+		expect(t.backend.sessions.get(CHILD)).not.toContain("Child: the task");
+		registerParked(t);
+
+		await expect(InternalUrlRouter.instance().resolve("history://Child", t.context)).rejects.toThrow(
+			"history://Child: the session store holds no messages of Child's transcript, at most its header.",
+		);
+		const copy = await bash(t, "cp history://Child out.txt; echo exit=$?");
+		expect(copy).toContain("cp: cannot stat 'history://Child': history://Child: the session store holds no messages");
+		expect(copy).toContain("a later try may show them.");
+		expect(copy).toContain("exit=1");
+		await expect(fs.stat(path.join(t.dir.path(), "out.txt"))).rejects.toThrow("ENOENT");
+	}, 30_000);
+});
