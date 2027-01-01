@@ -589,10 +589,11 @@ export interface AsyncJobManagerApi {
 	/** Evict settled jobs matching the filter now; returns how many. */
 	evictCompletedJobs(filter?: AsyncJobFilter): number;
 	/**
-	 * Release now every push a wave of `ownerId` holds, as the end of the wave's window does, and end those waves'
-	 * batching: a member still running pushes alone when it settles. Answers the ids of the pushes it queued. A session
-	 * calls it before it leaves or moves its conversation, or closes: the stop of the members still running would
-	 * release the wave only after the session kept its waiting results, and the eviction after it drop them.
+	 * Release now every push a wave of `ownerId` holds, as the end of the wave's window does, and end the batching of
+	 * every wave of `ownerId` that has a member still running, whether it holds a push yet or not: such a member pushes
+	 * alone when it settles. Answers the ids of the pushes it queued. A session calls it before it leaves or moves its
+	 * conversation, or closes: the stop of the members still running would release the wave only after the session kept
+	 * its waiting results, and the eviction after it drop them.
 	 */
 	releaseOwnerWaves(ownerId: string): Promise<string[]>;
 	/** The record an evicted job left behind; undefined for live or unknown ids, or a filter whose owner does not match. */
@@ -1352,11 +1353,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	async releaseOwnerWaves(ownerId: string): Promise<string[]> {
 		const released: string[] = [];
+		const waves = new Set<string>();
 		// A snapshot: a push the release hands to an idle sink runs that sink at once, which may change the rows.
 		for (const job of Array.from(this.#jobs.values())) {
-			if (job.ownerId !== ownerId || job.waveHeldUntil === undefined) continue;
+			if (job.ownerId !== ownerId || job.deliveryGroup === undefined) continue;
+			const key = this.#waveKey(job);
+			if (waves.has(key)) continue;
+			waves.add(key);
 			released.push(...this.#releaseWave(job, false));
-			if (this.#waveOpen(job)) this.#endedWaves.add(this.#waveKey(job));
+			if (this.#waveOpen(job)) this.#endedWaves.add(key);
 		}
 		return released;
 	}

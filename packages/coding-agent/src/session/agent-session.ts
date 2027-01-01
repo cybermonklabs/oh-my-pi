@@ -6906,9 +6906,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * window would, and wait until `deadline` at most for them to reach the delivery sink
 	 * ({@link #deliverAsyncJobResult}), where the keep or sort of a leave, or a close, that follows finds them. The stop
 	 * of the members still running would release them only after that keep, and the eviction after the stop would drop
-	 * them without a word. It ends the waves' batching: a member still running delivers alone when it ends, which the
-	 * leave keeps or tells of as any result of a job that ends during it; after a leave that does not go on, a released
-	 * result gets its turn alone. One that has not reached the sink when the leave stops the jobs is named in a notice
+	 * them without a word. It ends the batching of each of this agent's waves with a member still running, one that holds
+	 * nothing yet included: such a member delivers alone when it ends, which the leave keeps or tells of as any result of
+	 * a job that ends during it, and after a leave that does not go on, gets its turn alone, as a released result does.
+	 * A released result that has not reached the sink when the leave stops the jobs is named in a notice
 	 * ({@link #tellWaveResultsMissed}), also once a job manager that answers only after the deadline does.
 	 */
 	async #releaseHeldWaves(deadline: number): Promise<void> {
