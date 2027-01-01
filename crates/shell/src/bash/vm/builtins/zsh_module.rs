@@ -1492,7 +1492,7 @@ fn emit_ex(ex: &mut Expander<'_, '_>, msgs: Vec<Msg>) -> X<()> {
 			Msg::Err(s) => {
 				// As in [`emit`]: nothing after the first `zerr`.
 				fail = Some(Diag::Warning { msg: nice(&s, cs).into() });
-				break;
+				continue;
 			},
 			Msg::Unavailable(n) => Diag::ModuleUnavailable { name: n },
 		};
