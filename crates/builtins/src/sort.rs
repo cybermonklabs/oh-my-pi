@@ -6911,7 +6911,7 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 		let mut kept = kept + list.len() * size_of::<OsString>();
 		for name in &list {
 			let file = host.resolve(name).into_os_string();
-			kept += file.capacity();
+			kept += name.len();
 			held::check_limit(kept, limit).map_err(|_| too_long())?;
 			files.push(file);
 		}
