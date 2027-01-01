@@ -401,7 +401,7 @@ pub fn run(id: IntrinsicId, ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> Option<R
 		I::Return => return Some(super::flow::zsh_return(ctx, args)),
 		// `bye` is `exit` under another name (zsh `bin_break`'s `BIN_EXIT`).
 		I::Exit | I::Bye => return Some(super::flow::zsh_exit(ctx, args)),
-		I::Logout => return Some(super::flow::zsh_logout(ctx, args)),
+		// MUTANT: zsh logout runs bash's code.
 		I::ModuleStub => return Some(super::zsh_module::run_stub(ctx, argv)),
 		I::Source | I::Dot => return Some(super::flow::zsh_source(ctx, args)),
 		I::Trap => return Some(super::trap::zsh_trap(ctx, args)),
