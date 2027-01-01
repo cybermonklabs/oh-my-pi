@@ -3327,7 +3327,7 @@ fn binds(
 					read::json_array(fs, &resolved, room)
 				};
 				let loaded = loaded.and_then(|value| {
-					held = read::bind(held, &value, limit)?;
+					held = read::bind(held, &value, limit).map(|_| held)?;
 					Ok(value)
 				});
 				loaded.map_err(|e| {
