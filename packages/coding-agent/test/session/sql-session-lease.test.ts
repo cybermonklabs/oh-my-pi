@@ -1349,17 +1349,20 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		// A claim's lock wait counts from the claim's start, its read of the session's header included, and the acquire
 		// waits for that read no longer than its wait. On MySQL and MariaDB the claim started its lock-retry clock again
 		// once that read answered, so a read that answered at the end of the wait added the whole wait to the acquire:
-		// here 8 s of refused lock reads after a read that took 9 s. With the clock fixed, the acquire still waited for
-		// the read (a full pool holds it the same way) and refused only after it answered, 9 s in against an 8 s wait.
+		// here 8 s of refused lock reads after a read that took 9 s. With the clock fixed, the acquire gives up on the
+		// read at its bound (the wait and the reply's grace, 9 s), before the read answers, 10 s in. A claim's bound
+		// leaves out this process's stalls (see LeaseReplyBound), so a read that answered at the bound itself can come
+		// first once the test process stalls: the answer comes a second past the bound.
 		it("refuses an acquire behind a holder stalled inside a write at the end of its wait while its claim's read of the session's header has not answered", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const stalled = await stallHolderInsideAWrite(db, { stale: false, holdMs: 30_000 });
 			const waitMs = 8000;
+			const answerAfterMs = waitMs + 2000;
 			const header = /SELECT 0 AS kind, 0 AS start_offset/;
 			let armed = false;
 			let sentAt: number | undefined;
 			let answeredAt: number | undefined;
-			// The first header read after `armed` answers 9 s late, past the 8 s wait.
+			// The first header read after `armed` answers 10 s late, past the 8 s wait and its bound's 1 s grace.
 			const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 				async unsafe(query, values) {
 					const reading = armed && header.test(query);
@@ -1370,7 +1373,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const result = await executor.unsafe(query, values);
 					if (reading) {
 						// A real wait: the read's answer comes after the acquire's wall-clock deadline.
-						await Bun.sleep(waitMs + 1000);
+						await Bun.sleep(answerAfterMs);
 						answeredAt = performance.now();
 					}
 					return result;
@@ -1388,8 +1391,21 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					}),
 				});
 				armed = true;
+				// This process's longest stall during the acquire, which its claim's bound leaves out.
+				let loopSeenAt = performance.now();
+				let longestGapMs = 0;
+				const ticker = setInterval(() => {
+					const now = performance.now();
+					longestGapMs = Math.max(longestGapMs, now - loopSeenAt);
+					loopSeenAt = now;
+				}, 50);
 				const started = performance.now();
-				const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+				let taken: (() => void) | null | undefined;
+				try {
+					taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs });
+				} finally {
+					clearInterval(ticker);
+				}
 				const ended = performance.now();
 				if (sentAt === undefined) {
 					throw new Error(
@@ -1397,7 +1413,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					);
 				}
 				console.log(
-					`acquire whose claim's header read answers ${waitMs + 1000} ms in: refused after ${Math.round(ended - started)} ms, ${answeredAt === undefined ? "before" : "after"} that answer`,
+					`acquire whose claim's header read answers ${answerAfterMs} ms in: refused after ${Math.round(ended - started)} ms, ${answeredAt === undefined ? "before" : "after"} that answer; longest loop gap ${Math.round(longestGapMs)} ms`,
 				);
 				expect({
 					taken: taken ?? null,
