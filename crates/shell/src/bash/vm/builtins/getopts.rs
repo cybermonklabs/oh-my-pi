@@ -206,9 +206,12 @@ fn optind_scope(ctx: &mut Ctx<'_, '_>) -> Result<Option<u32>, Need> {
 	Ok(state::binding_scope(&ctx.k.root, ctx.cx.store, ctx.vp, b"OPTIND")?.map(|i| i as u32))
 }
 
-/// bash's `BADOPT`/`NEEDARG`: `$0: MSG -- C` straight to stderr.
+/// bash's `BADOPT`/`NEEDARG`: `$0: MSG -- C` straight to stderr (`$0` as
+/// it is now, after any `BASH_ARGV0` assignment).
 fn message(ctx: &mut Ctx<'_, '_>, msg: &str, c: u8) {
-	let mut text = ctx.k.argv0.to_vec();
+	let mut text: Vec<u8> = state::dollar0(ctx.cx.store, ctx.vp, &ctx.k.argv0)
+		.unwrap_or_else(|_| ctx.k.argv0.clone())
+		.into();
 	text.extend_from_slice(b": ");
 	text.extend_from_slice(msg.as_bytes());
 	text.extend_from_slice(b" -- ");

@@ -510,9 +510,27 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				// An interactive shell's own input goes on: the command is
 				// dropped and the next one read (zsh `loop`, bash
 				// `reader_loop`).
+				let trap = unit.mode.dialect() == Dialect::Bash
+					&& matches!(
+						vp.frames.get(i).map(|f| &f.kind),
+						Some(FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
+					);
 				unwind(&mut k.root, cx.store, vp, i + 1);
 				if super::zle::reader::applies(cx, vp) {
 					top_frame(vp).unit = None;
+				} else if trap {
+					// bash's `parse_and_execute` of a trap action stops at the
+					// error, and the action ends as at the end of its text:
+					// the trap's own ending puts back the status it found.
+					let f = top_frame(vp);
+					f.unit = None;
+					f.loops.clear();
+					if let FrameKind::Script { src, pos, aux, .. } = &mut f.kind {
+						*pos = (src.len() as u32, pos.1);
+						if let Some(a) = aux {
+							a.pending = None;
+						}
+					}
 				} else {
 					unwind(&mut k.root, cx.store, vp, i);
 				}
@@ -5026,7 +5044,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				}
 			};
 			k.diag(cx, vp, op.b, wrap(diag));
-			if op.flags & Op::CONTEXT != 0 {
+			if parser_error_exits(k, cx, vp, unit, op) {
+				return Flow::Exit(2, Jump::Direct);
+			}
+			if echoes_offending_line(k, cx, vp, unit, op) {
 				// A recovered syntax error: the offending line follows.
 				let text = unit
 					.strs
@@ -5056,7 +5077,10 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				}
 			};
 			k.diag(cx, vp, op.node, wrap(diag));
-			if op.flags & Op::CONTEXT != 0 {
+			if parser_error_exits(k, cx, vp, unit, op) {
+				return Flow::Exit(2, Jump::Direct);
+			}
+			if echoes_offending_line(k, cx, vp, unit, op) {
 				let text = unit
 					.strs
 					.get(op.a as usize + 1)
@@ -5073,6 +5097,23 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 		Opcode::AlwaysEnd => always_end(vp),
 		Opcode::CallAnon => command::call_anon(k, vp, cx, unit, op, line),
 	}
+}
+
+/// bash's `parser_error` exits the shell with status 2 under
+/// `exit_immediately_on_error` ([`error_exits`]), as soon as it has printed
+/// its message: before the offending line, the next message and the ERR
+/// trap, and also for an error bash recovers from and for one in a trap
+/// action, whose own ending would put `$?` back.
+fn parser_error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, op: Op) -> bool {
+	op.flags & Op::SYNTAX != 0 && unit.mode.dialect() == Dialect::Bash && error_exits(k, cx, vp)
+}
+
+/// Whether the offending line follows a syntax error's message: bash's
+/// `report_syntax_error` prints it only away from the interactive prompt
+/// (`interactive == 0`: [`Kernel::interactivity`]).
+fn echoes_offending_line(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, unit: &Unit, op: Op) -> bool {
+	op.flags & Op::CONTEXT != 0
+		&& (unit.mode.dialect() != Dialect::Bash || !k.interactivity(cx.store, vp).1)
 }
 
 /// zsh `execfuncdef` of a definition whose names expand (`function f$$ {
@@ -5500,31 +5541,31 @@ const fn reports_error(d: &Diag) -> bool {
 
 /// Whether bash's `report_error` exits the shell for `d` ([`reports_error`],
 /// error.c:182): under `set -e` it calls `exit_shell` itself, with no jump,
-/// so no `time` reports ([`Jump::Direct`]). bash turns the flag off only
-/// inside an `eval`, `.` or builtin run through `command` that a condition
-/// runs (`execute_cmd.c`, line 5000), not for the condition's own commands:
-/// a frame such a builtin pushed here (the builtin's own command, on the
-/// frame below, says how it was run: [`errexit_off`]), the builtin itself
-/// in `settle_builtin`.
+/// so no `time` reports ([`Jump::Direct`]); see [`error_exits`].
 pub(super) fn report_error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, d: &Diag) -> bool {
-	reports_error(d)
-		&& vp.mode.dialect() != Dialect::Zsh
-		&& !vp.frames.iter().enumerate().any(|(i, f)| {
-			f.ignore_errexit
-				&& matches!(f.kind, FrameKind::Script {
-					what: ScriptKind::Eval | ScriptKind::Source,
-					..
+	reports_error(d) && vp.mode.dialect() != Dialect::Zsh && error_exits(k, cx, vp)
+}
+
+/// bash's `exit_immediately_on_error`, on which `report_error` and
+/// `parser_error` exit the shell: `set -e` is on. bash turns the flag off
+/// only inside an `eval`, `.` or builtin run through `command` that a
+/// condition runs (`execute_cmd.c`, line 5000), not for the condition's own
+/// commands: a frame such a builtin pushed here (the builtin's own command,
+/// on the frame below, says how it was run: [`errexit_off`]), the builtin
+/// itself in `settle_builtin`.
+fn error_exits(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
+	!vp.frames.iter().enumerate().any(|(i, f)| {
+		f.ignore_errexit
+			&& matches!(f.kind, FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Source, .. })
+			&& i
+				.checked_sub(1)
+				.and_then(|below| vp.frames[below].scratch.as_ref())
+				.and_then(|sc| sc.exec.as_ref())
+				.is_none_or(|e| match e.target {
+					Some(Target::Intrinsic(id)) => errexit_off(e.prefix, id),
+					_ => true,
 				})
-				&& i
-					.checked_sub(1)
-					.and_then(|below| vp.frames[below].scratch.as_ref())
-					.and_then(|sc| sc.exec.as_ref())
-					.is_none_or(|e| match e.target {
-						Some(Target::Intrinsic(id)) => errexit_off(e.prefix, id),
-						_ => true,
-					})
-		})
-		&& errexit_on(k, cx, vp)
+	}) && errexit_on(k, cx, vp)
 }
 
 /// Whether bash's `execute_builtin` turns `set -e` off for builtin `id` run

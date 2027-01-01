@@ -1915,23 +1915,74 @@ impl Kernel {
 				utf8,
 			});
 		}
-		static COMMAND: Origin = Origin::Command;
-		let origin = vp
-			.runs
-			.front()
-			.and_then(|r| r.chain.links.first())
-			.map_or(&COMMAND, |l| &l.origin);
+		// bash's `parser_error`: `NAME: INPUT: line N:`, where INPUT is
+		// `yy_input_name`, the text the innermost `parse_and_execute` reads
+		// (a `.` file, a trap action's tag) or else the shell's own input
+		// (`-c`, the script's or standard input's `$0`). A shell that is not
+		// interactive leaves INPUT out when it is NAME; an interactive one
+		// prints both, and only `NAME: msg` at the prompt ([`DiagSite`]).
+		let innermost = vp.frames.iter().rev().find_map(|f| match f.kind {
+			FrameKind::Script { what, .. } => Some(what),
+			_ => None,
+		});
+		let (interactive, prompt) = self.interactivity(cx.store, vp);
+		let shell_name = self.diag_name(cx.store, vp);
+		let input = match innermost {
+			Some(ScriptKind::Source) => callstack::source_file(vp).cloned().unwrap_or_default(),
+			Some(ScriptKind::Trap { key, .. }) => BString::from(trap_input_name(key)),
+			_ => callstack::own_input_name(self, cx.store, vp).unwrap_or_default(),
+		};
+		let input = if !interactive && input == shell_name {
+			BString::default()
+		} else {
+			input
+		};
 		let utf8 = locale::is_utf8(self, cx.store, vp);
-		// An in-engine nested shell names itself (its `$0`).
-		let shell_name = match vp
+		render(diag, DiagSite {
+			shell_name: &shell_name,
+			input: &input,
+			line,
+			utf8,
+			interactive,
+			prompt,
+		})
+	}
+
+	/// bash's `interactive_shell` and `interactive` for `vp`: whether it is
+	/// an interactive shell, and whether it reads its commands at the prompt
+	/// now, not from a `.` file or a trap action (`SEVAL_NONINT`) nor in a
+	/// subshell (which turns `interactive` off).
+	pub fn interactivity(&self, store: &mut dyn StateStore, vp: &Vproc) -> (bool, bool) {
+		let shell = matches!(
+			state::record(store, vp, Key::Misc(MiscKey::Interactive)),
+			Ok(Some(Record::Misc(v))) if v.as_slice() == b"1"
+		);
+		let prompt = shell
+			&& !nested::in_subshell(store, vp)
+			&& !vp.frames.iter().any(|f| {
+				matches!(f.kind, FrameKind::Script {
+					what: ScriptKind::Source | ScriptKind::Trap { .. },
+					..
+				})
+			});
+		(shell, prompt)
+	}
+
+	/// The name `vp`'s bash-dialect messages start with: bash's
+	/// `get_name_for_error` ([`callstack::error_name`]); an interactive
+	/// shell keeps its name (an in-engine nested shell's own).
+	pub fn diag_name(&self, store: &mut dyn StateStore, vp: &Vproc) -> BString {
+		if let Ok(Some(name)) = callstack::error_name(self, store, vp) {
+			return name;
+		}
+		match vp
 			.image
 			.as_ref()
 			.and_then(|image| image.get(Key::Misc(MiscKey::Argv0)))
 		{
-			Some(Record::Misc(name)) => name.as_slice(),
-			_ => self.argv0.as_slice(),
-		};
-		render(diag, DiagSite { shell_name, origin, line, utf8 })
+			Some(Record::Misc(name)) => name.clone(),
+			_ => self.argv0.clone(),
+		}
 	}
 
 	/// The `Diag` event of a diagnostic `vp` prints, `tail` after its text
@@ -2058,6 +2109,23 @@ impl Kernel {
 	/// Record a store failure; the next scheduler turn abandons every script.
 	pub fn fail(&mut self, err: StoreError) {
 		self.root.fail(err);
+	}
+}
+
+/// The tag bash parses trap `key`'s action under (`parse_and_execute`'s
+/// input name, which its syntax errors print): `interrupt trap` for `INT`
+/// (`run_interrupt_trap`), `trap` for another signal's
+/// (`run_pending_traps`), else `exit trap`, `debug trap`, `error trap` or
+/// `return trap` (`run_exit_trap`, `_run_trap_internal`).
+const fn trap_input_name(key: crate::bash::store::TrapKey) -> &'static [u8] {
+	use crate::bash::store::TrapKey;
+	match key {
+		TrapKey::Signal(Signal::Int) => b"interrupt trap",
+		TrapKey::Signal(_) => b"trap",
+		TrapKey::Exit => b"exit trap",
+		TrapKey::Debug => b"debug trap",
+		TrapKey::Err => b"error trap",
+		TrapKey::Return => b"return trap",
 	}
 }
 
@@ -4938,9 +5006,12 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 	src.push(b' ');
 	src.extend_from_slice(value);
 	// bash `SEVAL_FUNCDEF`: the text must define exactly the function named.
-	// Exported functions are bash text, whatever the shell's mode.
-	let func = ir::function_from_source(&src, ModeId::Bash, crate::bash::syntax::Features::NONE)
-		.filter(|f| f.name.as_slice() == name)?;
+	// Exported functions are bash text, whatever the shell's mode. bash
+	// reads them before `line_number` starts counting: the text's first
+	// line is line 0 (`declare -F`, `$LINENO`, messages).
+	let func =
+		ir::function_from_source_numbered(&src, ModeId::Bash, crate::bash::syntax::Features::NONE, 0)
+			.filter(|f| f.name.as_slice() == name)?;
 	let source = ir::FuncText::of(&func);
 	let unit = k.engine.intern(Arc::unwrap_or_clone(func.body));
 	Some(Record::Func {
