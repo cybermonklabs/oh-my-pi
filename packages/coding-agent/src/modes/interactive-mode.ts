@@ -2027,8 +2027,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyAutoGraphSetting();
 
 		const composer = this.composer;
-		// Enter waits for init: a submission before the pipeline exists would clear the draft into nowhere.
-		if (!this.isInitialized) composer.setDisableSubmit(true);
+		// Enter waits for init: a submission before the pipeline exists would clear the draft into nowhere. The
+		// Enter is held and sent when the mode first asks for input, after the start's own questions and turns.
+		if (!this.isInitialized) composer.setDisableSubmit(true, { holdEnter: true });
 		this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		composer.setWordCompletion(this.#wordCompletion);
 		this.#syncEditorMaxHeight();
@@ -2281,7 +2282,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #startShell(clearHistory: boolean): Promise<void> {
-		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+		// Its own terminal only: a picker or question before it reads the keys typed meanwhile as they are.
+		await this.#frame.start({
+			clearHistory,
+			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
+			driver: { lineEnterOnFirstRead: () => this.composer.holdsEnter() },
+		});
 	}
 
 	/** The terminal renderer's presented frames, for `/record` and the live stream (none natively). */
@@ -3110,6 +3116,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.onInputCallback = undefined;
 			resolve(input);
 		};
+		// A held Enter goes only to the main composer that has the keys; else it is dropped, the draft kept.
+		const owner = this.focusedAgentId === undefined && this.shell.focused() === this.composer.field;
+		// A held prompt just sent is this wait's input: no loop or goal continuation competes with it.
+		if (this.composer.sendHeldEnter(!owner)) return await promise;
 		this.#scheduleLoopAutoSubmit();
 		this.#scheduleGoalContinuation();
 

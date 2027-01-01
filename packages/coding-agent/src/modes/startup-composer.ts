@@ -111,8 +111,8 @@ function startFrame(options: PrepaintComposerOptions) {
 		imeSafeCursor: preferences.imeSafeCursor,
 	});
 	frame.screen.set(preferences.screen);
-	// Nothing would submit yet: the interactive mode lifts this once its pipeline exists.
-	frame.composer.setDisableSubmit(true);
+	// Nothing would submit yet: an Enter waits, and the interactive mode sends it once it first asks for input.
+	frame.composer.setDisableSubmit(true, { holdEnter: true });
 	// The bar and border a fresh session here will show; the interactive mode swaps in the live ones.
 	const status = options.status ?? cached.status;
 	if (status) frame.setStatusLine(predictedStatusLine(status, cwd), null);
@@ -165,7 +165,8 @@ function startFrame(options: PrepaintComposerOptions) {
 	const started = frame.start({
 		clearHistory: true,
 		resizeScrollback: preferences.resizeScrollback,
-		...(options.driver ? { driver: options.driver } : {}),
+		// A line typed before the frame took the terminal ends in the Enter the tty made LF.
+		driver: { ...options.driver, lineEnterOnFirstRead: () => frame.composer.holdsEnter() },
 	});
 	// Remember the background the terminal reports (OSC 11), so the next launch paints for it.
 	if (cache) void started.then(() => rememberAppearance(frame, cache, cwd));

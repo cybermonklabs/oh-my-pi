@@ -4046,7 +4046,7 @@ export class InputController {
 		try {
 			const text = await this.clipboard.readText();
 			if (text) {
-				this.ctx.composer.insertText(text);
+				this.ctx.composer.insertText(text, true);
 			} else {
 				this.ctx.showStatus("No text in clipboard to paste raw");
 			}
