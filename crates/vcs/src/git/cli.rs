@@ -13,9 +13,10 @@
 //! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
 //! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
 //! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination on both the async and sync runners (git releases its lock files
-//! from its SIGTERM handler only). Reads also run no fsmonitor hook, signature
-//! checker or remote transport the repository's config names.
+//! termination of git and the processes it started on both the async and sync
+//! runners (git releases its lock files from its SIGTERM handler only). Reads
+//! also run no fsmonitor hook, signature checker or remote transport the
+//! repository's config names.
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as AsRawPipe;
@@ -131,7 +132,9 @@ pub(crate) struct RunOptions {
 	pub timeout:   Option<Duration>,
 	/// Bytes piped to stdin (commit messages, `update-ref --stdin` scripts).
 	pub stdin:     Option<Vec<u8>>,
-	/// Cooperative cancellation: the child is terminated when triggered.
+	/// Cooperative cancellation: git and the processes it started are
+	/// terminated when triggered, and a token triggered before the call starts
+	/// no git.
 	pub cancel:    Option<CancellationToken>,
 }
 
@@ -293,6 +296,16 @@ pub(crate) const fn detach_from_terminal(_cmd: &mut std::process::Command) {}
 /// Run `git` asynchronously with bounded capture and a deadline.
 /// Non-zero exits are returned in [`CliOutput`], not raised.
 pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Result<CliOutput> {
+	run_feeding(cwd, args, options, write_stdin).await
+}
+
+/// [`run`] with `feed` writing git's stdin: tests hand it write results.
+async fn run_feeding<'o, F: Future<Output = std::io::Result<()>>>(
+	cwd: &Path,
+	args: &[String],
+	options: &'o RunOptions,
+	feed: impl FnOnce(Option<&'o [u8]>, Option<tokio::process::ChildStdin>) -> F,
+) -> Result<CliOutput> {
 	let access = if options.read_only {
 		Access::Read
 	} else {
@@ -315,17 +328,27 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 		deny_lazy_fetch(&mut cmd);
 	}
 	detach_from_terminal(cmd.as_std_mut());
-	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
-
-	if let Some(stdin) = &options.stdin
-		&& let Some(mut pipe) = child.stdin.take()
+	ProcessTree::prepare(cmd.as_std_mut());
+	if options
+		.cancel
+		.as_ref()
+		.is_some_and(CancellationToken::is_cancelled)
 	{
-		use tokio::io::AsyncWriteExt;
-		// A child that exits early (e.g. usage error) closes the pipe;
-		// that is its answer, not ours to fail on.
-		let _ = pipe.write_all(stdin).await;
-		let _ = pipe.shutdown().await;
+		return Err(Error::Canceled);
 	}
+	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
+	let tree = match ProcessTree::of_async(&child) {
+		Ok(tree) => tree,
+		Err(err) => {
+			let _ = child.kill().await;
+			return Err(Error::Io(err));
+		},
+	};
+
+	// The write runs beside the wait, inside this call: the deadline and the
+	// cancel still stop a git that stops reading, and the pipe closes before
+	// the call returns, even while a process git started holds its other end.
+	let mut writing = Box::pin(feed(options.stdin.as_deref(), child.stdin.take()));
 
 	let stdout = child.stdout.take().expect("stdout piped");
 	let stderr = child.stderr.take().expect("stderr piped");
@@ -336,23 +359,35 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 
 	let timeout = options.timeout.unwrap_or(COMMAND_TIMEOUT);
 	let cancel = options.cancel.clone().unwrap_or_default();
+	// Each early return stops git before it drops the pipe: git must not read
+	// a cut-off input as a whole one.
 	let exit = tokio::select! {
-		status = tokio::time::timeout(timeout, child.wait()) => match status {
-			Ok(status) => status.map_err(Error::Io)?,
+		status = tokio::time::timeout(timeout, wait_writing(&mut child, writing.as_mut())) => match status {
+			Ok(Ok(status)) => status,
+			// The write or the wait failed: stop git and reap it.
+			Ok(Err(err)) => {
+				tree.kill();
+				let _ = child.kill().await;
+				stdout_task.abort();
+				stderr_task.abort();
+				return Err(Error::Io(err));
+			},
 			Err(_elapsed) => {
-				terminate(&mut child).await;
+				terminate(&mut child, &tree, TERMINATE_GRACE).await;
 				stdout_task.abort();
 				stderr_task.abort();
 				return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
 			},
 		},
 		() = cancel.cancelled() => {
-			terminate(&mut child).await;
+			terminate(&mut child, &tree, TERMINATE_GRACE).await;
 			stdout_task.abort();
 			stderr_task.abort();
 			return Err(Error::Canceled);
 		},
 	};
+	// Git has exited: what it did not read is not read.
+	drop(writing);
 
 	// Both readers run concurrently and share one post-exit deadline, even if
 	// descendants retain both pipes. A drain timeout keeps the captured bytes.
@@ -374,6 +409,45 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 	let stdout = stdout_capture.lock().unwrap().take();
 	let stderr = stderr_capture.lock().unwrap().take();
 	Ok(CliOutput { exit_code: exit.code().unwrap_or(-1), stdout, stderr })
+}
+
+/// Write `input` to git's stdin, then close it; with no input there is no
+/// pipe.
+async fn write_stdin(
+	input: Option<&[u8]>,
+	pipe: Option<tokio::process::ChildStdin>,
+) -> std::io::Result<()> {
+	use tokio::io::AsyncWriteExt;
+
+	let (Some(input), Some(mut pipe)) = (input, pipe) else {
+		return Ok(());
+	};
+	pipe.write_all(input).await?;
+	pipe.shutdown().await
+}
+
+/// Wait for `child` while `writing` feeds its stdin. A write that fails
+/// because git closed its end of the pipe leaves git's exit status as the
+/// answer; any other write error ends the wait at once.
+async fn wait_writing<F: Future<Output = std::io::Result<()>>>(
+	child: &mut tokio::process::Child,
+	mut writing: std::pin::Pin<&mut F>,
+) -> std::io::Result<std::process::ExitStatus> {
+	let mut written = false;
+	loop {
+		tokio::select! {
+			biased;
+			result = writing.as_mut(), if !written => {
+				written = true;
+				if let Err(err) = result
+					&& err.kind() != std::io::ErrorKind::BrokenPipe
+				{
+					return Err(err);
+				}
+			},
+			status = child.wait() => return status,
+		}
+	}
 }
 
 /// Run `git` asynchronously and map a non-zero exit to [`Error::Cli`].
@@ -441,6 +515,17 @@ pub(crate) fn run_sync(cwd: &Path, args: &[String], timeout: Duration) -> Result
 	run_sync_capped(cwd, args, timeout, OUTPUT_LIMIT_BYTES)
 }
 
+/// [`run_sync`] that a triggered `cancel` stops as it stops [`run_status`].
+pub(crate) fn run_sync_cancellable(
+	cwd: &Path,
+	args: &[String],
+	timeout: Duration,
+	cancel: Option<&CancellationToken>,
+) -> Result<CliOutput> {
+	let argv = hardened_args(args, Access::Read);
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, None, false, cancel)
+}
+
 /// Stdin and environment for a [`run_sync_write`] invocation.
 pub(crate) struct SyncWrite<'a> {
 	/// Bytes piped to the child's stdin, then closed.
@@ -458,7 +543,7 @@ pub(crate) fn run_sync_write(
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Write);
-	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), false)
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), false, None)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -471,20 +556,23 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, false)
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, false, None)
 }
 
 /// [`run_sync_capped`] for `git status`, under the `overrides` of its
-/// [`StatusGuard`](super::passive::StatusGuard).
+/// [`StatusGuard`](super::passive::StatusGuard). A triggered `cancel`
+/// terminates git and the processes it started, and fails the call with
+/// [`Error::Canceled`]; one triggered before the call starts no git.
 pub(crate) fn run_status(
 	cwd: &Path,
 	args: &[String],
 	overrides: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Status(overrides));
-	run_sync_impl(cwd, &argv, timeout, limit, None, false)
+	run_sync_impl(cwd, &argv, timeout, limit, None, false, cancel)
 }
 
 /// Write-capable runner with an explicit retention cap.
@@ -493,14 +581,15 @@ pub(crate) fn run_status(
 /// just as the user's own git command would. Pinning either off while an index
 /// write is allowed would drop its extension from the rewritten index. Callers
 /// use this only after a lock-free read has established that the index stat
-/// cache needs a refresh.
+/// cache needs a refresh. `cancel` stops it as it stops [`run_status`].
 pub(crate) fn run_sync_writable_capped(
 	cwd: &Path,
 	args: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None, true)
+	run_sync_impl(cwd, args, timeout, limit, None, true, cancel)
 }
 
 /// Shared synchronous runner behind [`run_sync_capped`], [`run_sync_write`],
@@ -516,6 +605,7 @@ fn run_sync_impl(
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
 	allow_index_write: bool,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let mut cmd = std::process::Command::new("git");
 	cmd.args(argv)
@@ -541,7 +631,30 @@ fn run_sync_impl(
 		// pinning the environment variable would re-disable the writer.
 		cmd.env_remove("GIT_OPTIONAL_LOCKS");
 	}
+	ProcessTree::prepare(&mut cmd);
+	// With a token, the cancel check, the spawn and the run's entry in the
+	// stop list are one step under the list's lock. A stop on the thread that
+	// triggers the token then either comes first, and this check sees the
+	// token, or finds the entry.
+	let mut runs = cancel.map(|_| stop_list());
+	if cancel.is_some_and(CancellationToken::is_cancelled) {
+		return Err(Error::Canceled);
+	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
+	let tree = match ProcessTree::of(&child) {
+		Ok(tree) => tree,
+		Err(err) => {
+			let _ = child.kill();
+			let _ = child.wait();
+			return Err(Error::Io(err));
+		},
+	};
+	#[cfg(test)]
+	tests::at_step(tests::Step::Spawned, child.id());
+	let registered = cancel
+		.zip(runs.as_deref_mut())
+		.map(|(token, runs)| Cancellable::register(runs, &tree, token));
+	drop(runs);
 	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
 	let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), limit);
 	std::thread::scope(|scope| {
@@ -561,40 +674,61 @@ fn run_sync_impl(
 				});
 			if let Err(err) = writer {
 				// The dropped pipe reads as an empty input; the child must not
-				// act on it.
+				// act on it. Its run leaves the stop list after the kill and
+				// before the reap.
 				let _ = child.kill();
+				drop(registered);
 				let _ = child.wait();
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(argv, child, stdout, stderr, timeout)
+		wait_sync(argv, child, &tree, registered, [stdout, stderr], timeout, cancel)
 	})
 }
 
-/// Deadline loop and output collection for [`run_sync_impl`].
+/// Deadline loop and output collection for [`run_sync_impl`]. A triggered
+/// `cancel` terminates the child's `tree` as the deadline does, and the call
+/// fails with [`Error::Canceled`]; `registered` is the run's entry in the
+/// stop list.
+///
+/// The loop reads the token after it looks at git, and reaps git only after
+/// that: a git that a stop ended is a cancel, and the stop's SIGTERM may have
+/// left a process git started, which the kill after the grace must reach.
 fn wait_sync(
 	argv: &[String],
 	mut child: std::process::Child,
-	stdout: Option<SyncReader>,
-	stderr: Option<SyncReader>,
+	tree: &ProcessTree,
+	mut registered: Option<Cancellable>,
+	readers: [Option<SyncReader>; 2],
 	timeout: Duration,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let deadline = std::time::Instant::now() + timeout;
 	let status = loop {
-		match child.try_wait()? {
-			Some(status) => break Some(status),
-			None if std::time::Instant::now() >= deadline => {
-				terminate_sync(&mut child, TERMINATE_GRACE);
-				break None;
-			},
-			None => std::thread::sleep(Duration::from_millis(10)),
+		#[cfg(test)]
+		tests::at_step(tests::Step::Poll, child.id());
+		let exited = exited(&mut child)?;
+		if cancel.is_some_and(CancellationToken::is_cancelled) {
+			// From here this loop stops git itself.
+			terminate_sync(&mut child, tree, TERMINATE_GRACE, registered.take());
+			break Err(Error::Canceled);
 		}
+		if exited {
+			// The run leaves the stop list before git is reaped: no stop
+			// signals a group id git no longer holds.
+			drop(registered.take());
+			break child.wait().map_err(Error::from);
+		}
+		if std::time::Instant::now() >= deadline {
+			terminate_sync(&mut child, tree, TERMINATE_GRACE, registered.take());
+			break Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
+		}
+		std::thread::sleep(Duration::from_millis(10));
 	};
 	// Git exiting does not imply EOF: descendants can retain either pipe. Give
 	// both readers one bounded grace period, then collect their current buffers.
 	// Collection closes each capture; polling readers notice it even without
 	// EOF.
-	let readers = [stdout, stderr];
 	let drain_deadline = std::time::Instant::now() + DRAIN_GRACE;
 	while readers
 		.iter()
@@ -612,10 +746,147 @@ fn wait_sync(
 			reader.output.lock().unwrap().take()
 		})
 	});
-	let Some(status) = status else {
-		return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
-	};
+	let status = status?;
 	Ok(CliOutput { exit_code: status.code().unwrap_or(-1), stdout, stderr })
+}
+
+/// The git trees of the synchronous runs a token can cancel, so that
+/// [`stop_cancelled_runs`] can stop them from the thread that cancels.
+static CANCELLABLE: Mutex<Vec<CancellableRun>> = Mutex::new(Vec::new());
+
+/// One entry of [`CANCELLABLE`].
+struct CancellableRun {
+	id:    u64,
+	token: CancellationToken,
+	/// The group git leads.
+	#[cfg(unix)]
+	group: libc::pid_t,
+	/// The job's handle, as an address: the run closes it only after its
+	/// entry is gone.
+	#[cfg(windows)]
+	job:   usize,
+}
+
+/// [`CANCELLABLE`], locked.
+fn stop_list() -> std::sync::MutexGuard<'static, Vec<CancellableRun>> {
+	#[cfg(test)]
+	if matches!(CANCELLABLE.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+		tests::stop_list_waited();
+	}
+	CANCELLABLE
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Stop git, and the processes it started, in every synchronous run whose
+/// cancel token is triggered: SIGTERM to its process group on unix, the end
+/// of its job on Windows.
+///
+/// A run's own loop sees its token at its next poll, on its own thread. Call
+/// this on the thread that triggers the token, right after it: a process that
+/// ends before the run's loop sees the token would leave git running.
+///
+/// A run is in the list from its spawn, which takes the list's lock, until
+/// its own first signal to git, or until git exits: when this returns, every
+/// run of a triggered token started no git or had a signal sent to it.
+pub fn stop_cancelled_runs() {
+	let runs = stop_list();
+	for run in runs.iter().filter(|run| run.token.is_cancelled()) {
+		#[cfg(unix)]
+		// SAFETY: kill(2) on the group the run's git leads. The run takes its
+		// entry out before it reaps git, so the id is still git's.
+		unsafe {
+			libc::kill(-run.group, libc::SIGTERM);
+		}
+		#[cfg(windows)]
+		// SAFETY: the run closes the job only after its entry is gone, and
+		// the entry is read under the lock; the call only ends the job's
+		// processes.
+		unsafe {
+			windows_sys::Win32::System::JobObjects::TerminateJobObject(run.job as _, 1);
+		}
+	}
+}
+
+/// A synchronous run's entry in [`CANCELLABLE`]; dropping it takes the entry
+/// out.
+struct Cancellable(Option<u64>);
+
+impl Cancellable {
+	/// Enter the run of `tree` under `token` in `runs`, the locked stop list.
+	fn register(
+		runs: &mut Vec<CancellableRun>,
+		tree: &ProcessTree,
+		token: &CancellationToken,
+	) -> Self {
+		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+		#[cfg(unix)]
+		let Some(group) = tree.group else {
+			return Self(None);
+		};
+		let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let run = CancellableRun {
+			id,
+			token: token.clone(),
+			#[cfg(unix)]
+			group,
+			#[cfg(windows)]
+			job: std::os::windows::io::AsRawHandle::as_raw_handle(&tree.job) as usize,
+		};
+		runs.push(run);
+		Self(Some(id))
+	}
+}
+
+impl Drop for Cancellable {
+	fn drop(&mut self) {
+		if let Some(id) = self.0 {
+			stop_list().retain(|run| run.id != id);
+		}
+	}
+}
+
+/// Whether `child` has exited, read without reaping it: until it is reaped,
+/// its id and the id of the group it leads stay its own.
+#[cfg(unix)]
+#[allow(
+	clippy::needless_pass_by_ref_mut,
+	reason = "the Windows variant waits on the child; one signature"
+)]
+fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+	exited_unreaped(child.id())
+}
+
+/// [`exited`] off unix, where a wait does not free the id: the child's open
+/// handle holds it.
+#[cfg(not(unix))]
+fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+	child.try_wait().map(|status| status.is_some())
+}
+
+/// Whether `pid`, a child of this process, has exited, read with `WNOWAIT`:
+/// it stays a zombie until a wait reaps it.
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+	let id = libc::id_t::try_from(pid).map_err(std::io::Error::other)?;
+	// SAFETY: an all-zero siginfo_t is a valid value.
+	let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+	loop {
+		// SAFETY: waitid(2) writes only `info`; WNOWAIT leaves the child
+		// waitable.
+		let waited = unsafe {
+			libc::waitid(libc::P_PID, id, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+		};
+		if waited == 0 {
+			// SAFETY: waitid filled `info`; with no exit to report, its pid
+			// stays zero.
+			return Ok(unsafe { info.si_pid() } != 0);
+		}
+		let err = std::io::Error::last_os_error();
+		if err.kind() != std::io::ErrorKind::Interrupted {
+			return Err(err);
+		}
+	}
 }
 
 struct SyncReader {
@@ -623,31 +894,410 @@ struct SyncReader {
 	output: Arc<Mutex<OutputCapture>>,
 }
 
-/// SIGTERM, grace period, then SIGKILL — the synchronous twin of [`terminate`].
+/// Git and every process it started. A deadline or cancel stops them together:
+/// git leaves its children running when it is stopped, so a submodule's `git
+/// status` would outlive the status that started it.
+///
+/// On unix git leads a process group of its own ([`detach_from_terminal`]
+/// starts it in a new session) and its children join that group. On Windows
+/// git starts suspended ([`ProcessTree::prepare`]), joins a job object, and
+/// only then runs, so every process it starts is in the job. A job git cannot
+/// join fails the call: a stop would then reach git alone.
+struct ProcessTree {
+	#[cfg(unix)]
+	group: Option<libc::pid_t>,
+	#[cfg(windows)]
+	job:   std::os::windows::io::OwnedHandle,
+}
+
+impl ProcessTree {
+	/// Make `cmd` start git in a state [`Self::of`] can take its whole tree
+	/// from: on Windows git starts suspended, and the tree lets it run.
+	#[cfg(windows)]
+	fn prepare(cmd: &mut std::process::Command) {
+		std::os::windows::process::CommandExt::creation_flags(
+			cmd,
+			windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+		);
+	}
+
+	#[cfg(not(windows))]
+	#[allow(
+		clippy::needless_pass_by_ref_mut,
+		reason = "off Windows git's tree needs nothing set before the spawn; the signature matches \
+		          the Windows variant"
+	)]
+	const fn prepare(_cmd: &mut std::process::Command) {}
+
+	/// The tree of `child`, a git the sync runner just started from a command
+	/// [`Self::prepare`] set. On Windows git runs from here on, or the call
+	/// ended it and fails.
+	#[cfg_attr(
+		unix,
+		allow(clippy::unnecessary_wraps, reason = "only the Windows job can fail; one signature")
+	)]
+	fn of(child: &std::process::Child) -> std::io::Result<Self> {
+		#[cfg(unix)]
+		{
+			Ok(Self::adopt(Some(child.id())))
+		}
+		#[cfg(windows)]
+		{
+			Self::adopt(std::os::windows::io::AsRawHandle::as_raw_handle(child), child.id())
+		}
+	}
+
+	/// The tree of `child`, a git the async runner just started; as
+	/// [`Self::of`].
+	#[cfg_attr(
+		unix,
+		allow(clippy::unnecessary_wraps, reason = "only the Windows job can fail; one signature")
+	)]
+	fn of_async(child: &tokio::process::Child) -> std::io::Result<Self> {
+		#[cfg(unix)]
+		{
+			Ok(Self::adopt(child.id()))
+		}
+		#[cfg(windows)]
+		{
+			let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
+				return Err(std::io::Error::other("git was reaped before it ran"));
+			};
+			Self::adopt(process, pid)
+		}
+	}
+
+	#[cfg(unix)]
+	fn adopt(leader: Option<u32>) -> Self {
+		Self { group: leader.and_then(|pid| libc::pid_t::try_from(pid).ok()) }
+	}
+
+	/// Put `process`, git started suspended as `pid`, in a job of its own, then
+	/// let it run. On any failure git is ended before it ran.
+	#[cfg(windows)]
+	fn adopt(process: std::os::windows::io::RawHandle, pid: u32) -> std::io::Result<Self> {
+		let job = join_new_job(process).and_then(|job| resume_main_thread(pid).map(|()| job));
+		if job.is_err() {
+			// SAFETY: the process handle is open; the call only ends git, which
+			// has not run.
+			unsafe {
+				windows_sys::Win32::System::Threading::TerminateProcess(process, 1);
+			}
+		}
+		job.map(|job| Self { job })
+	}
+
+	/// Send `signal` to every process of the group. The caller has not reaped
+	/// git: its zombie keeps the group id this group's.
+	#[cfg(unix)]
+	fn signal(&self, signal: libc::c_int) {
+		if let Some(group) = self.group {
+			// SAFETY: kill(2) on the group the runner's git leads; no memory is
+			// touched. The group id cannot name another group while a member
+			// of this one, git's zombie included, is there.
+			unsafe {
+				libc::kill(-group, signal);
+			}
+		}
+	}
+
+	/// Whether a process of the group other than a zombie is still there, git
+	/// included until it exits.
+	#[cfg(unix)]
+	fn alive(&self) -> bool {
+		self.group.is_some_and(group_runs)
+	}
+
+	/// Stop every process of the tree at once.
+	fn kill(&self) {
+		#[cfg(unix)]
+		self.signal(libc::SIGKILL);
+		#[cfg(windows)]
+		{
+			use std::os::windows::io::AsRawHandle;
+			// SAFETY: the job handle is open; the call only ends its processes.
+			unsafe {
+				windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.as_raw_handle(), 1);
+			}
+		}
+	}
+}
+
+/// Whether a process of `group` other than a zombie runs, from `/proc`.
+#[cfg(target_os = "linux")]
+fn group_runs(group: libc::pid_t) -> bool {
+	let runs = |pid: &str| match proc_stat(&format!("/proc/{pid}/stat")) {
+		Some((state, of)) if of == group => !ended_state(state) || threads_run(pid),
+		_ => false,
+	};
+	// git leads the group: while it runs, its own entry answers.
+	if runs(&group.to_string()) {
+		return true;
+	}
+	match std::fs::read_dir("/proc") {
+		Ok(entries) => entries.flatten().any(|entry| {
+			entry
+				.file_name()
+				.to_str()
+				.is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()) && runs(name))
+		}),
+		Err(_) => group_reachable(group),
+	}
+}
+
+/// The state and the process group in the `/proc` `stat` file at `path`.
+#[cfg(target_os = "linux")]
+fn proc_stat(path: &str) -> Option<(u8, libc::pid_t)> {
+	let stat = std::fs::read(path).ok()?;
+	// The command name (field 2) is in parentheses and may hold any byte
+	// but NUL, UTF-8 or not, spaces and `)` included: only the fields after
+	// the last `)` are read. State and group are fields 3 and 5.
+	let name_end = stat.iter().rposition(|&byte| byte == b')')?;
+	let mut fields = stat[name_end + 1..]
+		.split(u8::is_ascii_whitespace)
+		.filter(|field| !field.is_empty());
+	let state = *fields.next()?.first()?;
+	let group = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
+	Some((state, group))
+}
+
+/// Whether a `/proc` state is a zombie's or a dead task's.
+#[cfg(target_os = "linux")]
+pub(crate) const fn ended_state(state: u8) -> bool {
+	matches!(state, b'Z' | b'X')
+}
+
+/// Whether a thread of process `pid` runs. Its `stat` reads as a zombie's
+/// once its main thread ended, while its other threads, which only its
+/// `task` directory lists, still run and may still act on a SIGTERM.
+#[cfg(target_os = "linux")]
+pub(crate) fn threads_run(pid: &str) -> bool {
+	match std::fs::read_dir(format!("/proc/{pid}/task")) {
+		Ok(tasks) => tasks.flatten().any(|task| {
+			let stat = format!("/proc/{pid}/task/{}/stat", task.file_name().to_string_lossy());
+			proc_stat(&stat).is_some_and(|(state, _)| !ended_state(state))
+		}),
+		// Gone, or reaped since its stat was read. Any other error keeps the
+		// grace: the process may still run.
+		Err(err) => {
+			err.kind() != std::io::ErrorKind::NotFound && err.raw_os_error() != Some(libc::ESRCH)
+		},
+	}
+}
+
+/// Whether a process of `group` other than a zombie runs, from the kernel's
+/// list of the group.
+#[cfg(target_os = "macos")]
+fn group_runs(group: libc::pid_t) -> bool {
+	/// `PROC_PGRP_ONLY` of `<libproc.h>`: the processes of one group.
+	const PROC_PGRP_ONLY: u32 = 2;
+	let Ok(group_id) = u32::try_from(group) else {
+		return false;
+	};
+	let width = size_of::<libc::pid_t>();
+	let mut pids: Vec<libc::pid_t> = vec![0; 64];
+	let listed = loop {
+		let bytes = libc::c_int::try_from(pids.len() * width).unwrap_or(libc::c_int::MAX);
+		clear_errno();
+		// SAFETY: the buffer holds `bytes` bytes of pids.
+		let filled =
+			unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group_id, pids.as_mut_ptr().cast(), bytes) };
+		let errno = std::io::Error::last_os_error()
+			.raw_os_error()
+			.unwrap_or_default();
+		match listed_pids(filled, errno, width, pids.len()) {
+			Listed::Pids(count) => break count,
+			// A full buffer may have cut the list: read it again, larger.
+			Listed::Cut => pids.resize(pids.len() * 2, 0),
+			Listed::Failed => return group_reachable(group),
+		}
+	};
+	pids[..listed].iter().any(|&pid| {
+		// SAFETY: an all-zero proc_bsdinfo is a valid value.
+		let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+		let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).unwrap_or(libc::c_int::MAX);
+		clear_errno();
+		// SAFETY: `info` has room for `size` bytes.
+		let read = unsafe {
+			libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+		};
+		if read == size {
+			info.pbi_status != libc::SZOMB && info.pbi_pgid == group_id
+		} else {
+			// One that ended since the list is gone; one this user may not
+			// read is there.
+			pid > 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+		}
+	})
+}
+
+/// Set this thread's errno to 0. Apple's `proc_listpids` and `proc_pidinfo`
+/// return 0 both for an empty answer and on an error, and tell the error only
+/// in errno.
+#[cfg(target_os = "macos")]
+fn clear_errno() {
+	// SAFETY: `__error` returns this thread's errno, which lives as long as
+	// the thread.
+	unsafe {
+		*libc::__error() = 0;
+	}
+}
+
+/// What a `proc_listpids` call into a buffer of `capacity` pids of `width`
+/// bytes each told.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+#[derive(Debug, PartialEq, Eq)]
+enum Listed {
+	/// The list, of this many pids.
+	Pids(usize),
+	/// A full buffer: the list may go on.
+	Cut,
+	/// The call failed.
+	Failed,
+}
+
+/// What a `proc_listpids` call told from what it returned, `filled`, and
+/// errno after it, `errno`, which was 0 before it. Apple's wrapper returns 0
+/// where the call fails, so 0 is an empty list only while errno stays 0.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn listed_pids(filled: libc::c_int, errno: i32, width: usize, capacity: usize) -> Listed {
+	match usize::try_from(filled) {
+		Ok(0) if errno != 0 => Listed::Failed,
+		Ok(bytes) if bytes / width < capacity => Listed::Pids(bytes / width),
+		Ok(_) => Listed::Cut,
+		Err(_) => Listed::Failed,
+	}
+}
+
+/// Whether a process of `group` runs where no list of processes tells a
+/// zombie apart: a signal reaches zombies too, so git's keeps this true until
+/// the grace ends.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn group_runs(group: libc::pid_t) -> bool {
+	group_reachable(group)
+}
+
+/// Whether a signal reaches a process of `group`, zombies included.
+#[cfg(unix)]
+fn group_reachable(group: libc::pid_t) -> bool {
+	// SAFETY: signal 0 only probes the group.
+	let probed = unsafe { libc::kill(-group, 0) };
+	probed == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// A new job holding `process`.
+#[cfg(windows)]
+fn join_new_job(
+	process: std::os::windows::io::RawHandle,
+) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+	use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+	use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+	// SAFETY: an unnamed job with default security; a null handle is checked
+	// before use.
+	let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+	if raw.is_null() {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: `raw` is a job handle this call created and now owns.
+	let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+	// SAFETY: both handles are open for the duration of the call.
+	if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	Ok(job)
+}
+
+/// Let `pid`, a process started suspended, run. std keeps no handle to its one
+/// thread, so the thread is found in a snapshot of the system's threads.
+#[cfg(windows)]
+fn resume_main_thread(pid: u32) -> std::io::Result<()> {
+	use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+	use windows_sys::Win32::{
+		Foundation::INVALID_HANDLE_VALUE,
+		System::{
+			Diagnostics::ToolHelp::{
+				CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+			},
+			Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+		},
+	};
+
+	// SAFETY: a snapshot of every thread; the handle is checked before use.
+	let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+	if raw == INVALID_HANDLE_VALUE {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: `raw` is a snapshot handle this call created and now owns.
+	let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+	let mut entry =
+		THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+	// SAFETY: an open snapshot and an entry whose size field is set.
+	let mut listed = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+	while listed {
+		if entry.th32OwnerProcessID == pid {
+			// SAFETY: opens the thread by id; a null handle is checked before use.
+			let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+			if raw.is_null() {
+				return Err(std::io::Error::last_os_error());
+			}
+			// SAFETY: `raw` is a thread handle this call opened and now owns.
+			let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+			// SAFETY: the thread handle is open with suspend/resume access.
+			if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+				return Err(std::io::Error::last_os_error());
+			}
+			return Ok(());
+		}
+		// SAFETY: as for the first entry.
+		listed = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+	}
+	Err(std::io::Error::other(format!("no thread of process {pid} to resume")))
+}
+
+/// SIGTERM, grace period, then SIGKILL to git's `tree` — the synchronous twin
+/// of [`terminate`]. `registered`, the run's entry in the stop list, leaves
+/// it right after the first signal: a stop that finds no entry from then on
+/// had nothing to send first.
 ///
 /// git unlinks its lock files (`index.lock`, ref locks) from its SIGTERM
 /// handler and cannot on SIGKILL. A deadline that only SIGKILLs leaves a stale
 /// lock behind, and every later write in that worktree fails until someone
-/// deletes it by hand.
-fn terminate_sync(child: &mut std::process::Child, grace: Duration) {
+/// deletes it by hand. The processes git started get the same grace.
+///
+/// git is reaped only after the last signal: until then its zombie holds the
+/// group's id, so the kill reaches this group and no other that took the id.
+fn terminate_sync(
+	child: &mut std::process::Child,
+	tree: &ProcessTree,
+	grace: Duration,
+	registered: Option<Cancellable>,
+) {
+	#[cfg(test)]
+	tests::at_step(tests::Step::Stopping, child.id());
 	#[cfg(unix)]
 	{
-		// SAFETY: plain kill(2) on a pid we own; no memory is touched.
-		unsafe {
-			libc::kill(child.id() as i32, libc::SIGTERM);
-		}
+		tree.signal(libc::SIGTERM);
+		drop(registered);
 		let deadline = std::time::Instant::now() + grace;
-		while std::time::Instant::now() < deadline {
-			if matches!(child.try_wait(), Ok(Some(_))) {
-				return;
-			}
+		while tree.alive() && std::time::Instant::now() < deadline {
 			std::thread::sleep(Duration::from_millis(10));
 		}
 	}
-	// Off unix there is no SIGTERM to give `grace` to: the kill below is the
-	// only signal.
+	#[cfg(test)]
+	tests::at_step(tests::Step::Killing, child.id());
+	// A no-op on a group of zombies; it also reaches a process the liveness
+	// check missed.
+	tree.kill();
+	// Off unix there is no SIGTERM to give `grace` to: the kill is the first
+	// signal.
 	#[cfg(not(unix))]
-	let _ = grace;
+	{
+		let _ = grace;
+		drop(registered);
+	}
 	let _ = child.kill();
 	let _ = child.wait();
 }
@@ -772,21 +1422,24 @@ async fn read_capped(
 	Ok(())
 }
 
-/// SIGTERM, grace period, then SIGKILL.
-async fn terminate(child: &mut tokio::process::Child) {
+/// SIGTERM, grace period, then SIGKILL to git's `tree`; git is reaped only
+/// after the last signal, as in [`terminate_sync`].
+async fn terminate(child: &mut tokio::process::Child, tree: &ProcessTree, grace: Duration) {
+	#[cfg(test)]
+	tests::at_step(tests::Step::Stopping, child.id().unwrap_or_default());
 	#[cfg(unix)]
-	if let Some(pid) = child.id() {
-		// SAFETY: plain kill(2) on a pid we own; no memory is touched.
-		unsafe {
-			libc::kill(pid as i32, libc::SIGTERM);
-		}
-		if tokio::time::timeout(TERMINATE_GRACE, child.wait())
-			.await
-			.is_ok()
-		{
-			return;
+	{
+		tree.signal(libc::SIGTERM);
+		let deadline = tokio::time::Instant::now() + grace;
+		while tree.alive() && tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 	}
+	#[cfg(not(unix))]
+	let _ = grace;
+	#[cfg(test)]
+	tests::at_step(tests::Step::Killing, child.id().unwrap_or_default());
+	tree.kill();
 	let _ = child.kill().await;
 	let _ = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await;
 }
@@ -937,6 +1590,183 @@ async fn checkout_pinned(repo: &Path, sha: &str, cancel: Option<CancellationToke
 mod tests {
 	use super::*;
 
+	/// A step of a run where a row acts, to force an order of the stop list,
+	/// the signals and the wait that timing alone seldom gives.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(super) enum Step {
+		/// The sync runner started git; its run is not in the stop list yet.
+		Spawned,
+		/// The sync runner's wait is about to look at git and at the token.
+		Poll,
+		/// A stop is about to send git's tree its first signal.
+		Stopping,
+		/// A stop is about to kill what is left of git's tree.
+		Killing,
+	}
+
+	/// What a row does at a step of the run of git with the given pid.
+	type StepAction = Box<dyn FnMut(Step, u32)>;
+
+	thread_local! {
+		/// The action a row set for the steps of runs on this thread.
+		static AT_STEP: std::cell::RefCell<Option<StepAction>> = const { std::cell::RefCell::new(None) };
+	}
+
+	/// Run the action this thread's row set, at `step` of the run of git
+	/// `pid`.
+	pub(super) fn at_step(step: Step, pid: u32) {
+		AT_STEP.with_borrow_mut(|action| {
+			if let Some(action) = action {
+				action(step, pid);
+			}
+		});
+	}
+
+	/// Set `action` for the steps of runs on this thread until the returned
+	/// guard drops.
+	#[cfg(unix)]
+	fn on_step(action: impl FnMut(Step, u32) + 'static) -> impl Drop {
+		struct Reset;
+		impl Drop for Reset {
+			fn drop(&mut self) {
+				AT_STEP.set(None);
+			}
+		}
+		AT_STEP.set(Some(Box::new(action)));
+		Reset
+	}
+
+	/// How many times a thread found the stop list locked and waited for it.
+	static STOP_LIST_WAITS: (Mutex<u64>, std::sync::Condvar) =
+		(Mutex::new(0), std::sync::Condvar::new());
+
+	/// Count a thread that found the stop list locked and waits for it.
+	pub(super) fn stop_list_waited() {
+		let (waits, changed) = &STOP_LIST_WAITS;
+		*waits
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+		changed.notify_all();
+	}
+
+	/// Block until a thread of this process found the stop list locked.
+	#[cfg(target_os = "linux")]
+	fn wait_for_a_stop_list_waiter() {
+		let (waits, changed) = &STOP_LIST_WAITS;
+		let waits = waits
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let _waits = changed
+			.wait_while(waits, |waits| *waits == 0)
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+	}
+
+	/// Hold this thread until the process exits.
+	#[cfg(target_os = "linux")]
+	fn hold_until_exit() -> ! {
+		loop {
+			std::thread::park();
+		}
+	}
+
+	/// Whether `pid` has ended: gone, or a zombie whose threads all ended,
+	/// which its parent or the process that adopted it (on Linux, a row's
+	/// own: `crate::alone`) has yet to reap.
+	#[cfg(unix)]
+	fn ended(pid: libc::pid_t) -> bool {
+		#[cfg(target_os = "linux")]
+		{
+			proc_stat(&format!("/proc/{pid}/stat"))
+				.is_none_or(|(state, _)| ended_state(state) && !threads_run(&pid.to_string()))
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			// SAFETY: signal 0 only probes the process.
+			let probed = unsafe { libc::kill(pid, 0) };
+			probed != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+		}
+	}
+
+	/// The pid a fixture wrote to `file` and ended with a newline, once it is
+	/// there; `None` if it is not there within 60 s. A loaded machine can take
+	/// seconds to start git; the bound only limits a failure.
+	#[cfg(unix)]
+	fn pid_in(file: &Path) -> Option<libc::pid_t> {
+		let deadline = std::time::Instant::now() + Duration::from_secs(60);
+		loop {
+			if let Ok(pid) = std::fs::read_to_string(file)
+				&& pid.ends_with('\n')
+			{
+				return pid.trim().parse().ok();
+			}
+			if std::time::Instant::now() >= deadline {
+				return None;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// Whether `done()` holds within `limit`, polling.
+	#[cfg(unix)]
+	fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+		let deadline = std::time::Instant::now() + limit;
+		while !done() {
+			if std::time::Instant::now() >= deadline {
+				return false;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		true
+	}
+
+	/// What a row sees of a stop's leader and of the sleep it started that
+	/// ignores SIGTERM, right before the stop's kill.
+	#[cfg(unix)]
+	#[derive(Clone, Copy, Debug)]
+	struct KillView {
+		/// Whether the leader exited, read without reaping it; the error's
+		/// errno where the read failed, ECHILD once the leader is reaped.
+		leader: std::result::Result<bool, Option<i32>>,
+		/// Whether the sleep still runs: the kill is what must end it.
+		sleep:  bool,
+	}
+
+	#[cfg(unix)]
+	impl KillView {
+		fn of(leader: u32, sleep: libc::pid_t) -> Self {
+			Self {
+				leader: exited_unreaped(leader).map_err(|err| err.raw_os_error()),
+				sleep:  !ended(sleep),
+			}
+		}
+
+		/// Fail the row unless the stop held its leader unreaped until its
+		/// kill, after the leader ended on SIGTERM, and the sleep ran until
+		/// the kill.
+		fn check(self) {
+			assert_ne!(
+				self.leader,
+				Err(Some(libc::ECHILD)),
+				"the stop reaped git before its last signal to git's group"
+			);
+			assert_eq!(self.leader, Ok(true), "the shell did not end on SIGTERM within the grace");
+			assert!(self.sleep, "the sleep ended before the kill: the kill did not end it");
+		}
+	}
+
+	/// An alias whose `sleep` ignores SIGTERM: git ends on a stop's SIGTERM,
+	/// and only the kill after the grace ends the sleep. The sleep's shell
+	/// writes its pid to `sleep.pid` after it set SIGTERM aside, so a stop
+	/// that reads the file cannot end the sleep with its SIGTERM.
+	#[cfg(unix)]
+	fn deaf_sleep_alias() -> [String; 3] {
+		[
+			"-c".to_owned(),
+			"alias.deaf=!sh -c 'trap \"\" TERM; echo $$ > sleep.pid; exec sleep 60' & wait".to_owned(),
+			"deaf".to_owned(),
+		]
+	}
+
 	async fn git(repo: &Path, args: &[&str]) -> String {
 		let mut full: Vec<String> =
 			["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
@@ -1023,6 +1853,9 @@ mod tests {
 		}
 	}
 
+	/// A git whose alias starts a `sleep` that holds git's output pipes and
+	/// outlives it. On Linux its rows run `crate::alone::alone`, whose
+	/// process adopts the sleep and ends it.
 	#[cfg(unix)]
 	struct PipeHolder(tempfile::TempDir);
 
@@ -1042,14 +1875,18 @@ mod tests {
 		}
 	}
 
-	#[cfg(unix)]
+	/// macOS has no child subreaper: the sleep is ended by the pid its shell
+	/// wrote, which another process may have once the sleep ended and was
+	/// reaped. That limit is macOS's alone.
+	#[cfg(all(unix, not(target_os = "linux")))]
 	impl Drop for PipeHolder {
 		fn drop(&mut self) {
 			if let Ok(pid) = std::fs::read_to_string(self.0.path().join("sleep.pid"))
 				&& let Ok(pid) = pid.trim().parse::<libc::pid_t>()
 				&& pid > 0
 			{
-				// SAFETY: the pid belongs to the fixture's background sleep.
+				// SAFETY: kill(2) has no memory effects. The pid is the one
+				// the fixture's shell wrote for its sleep (see above).
 				unsafe {
 					libc::kill(pid, libc::SIGKILL);
 				}
@@ -1060,6 +1897,13 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn sync_runner_bounds_drain_when_a_descendant_holds_pipes() {
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::sync_runner_bounds_drain_when_a_descendant_holds_pipes"
+		)) else {
+			return;
+		};
 		let fixture = PipeHolder::new();
 		let started = std::time::Instant::now();
 		let out = run_sync(fixture.0.path(), &PipeHolder::args(), SYNC_TIMEOUT).expect("run alias");
@@ -1072,6 +1916,13 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn sync_readers_exit_after_repeated_calls_while_descendant_holds_pipes() {
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::sync_readers_exit_after_repeated_calls_while_descendant_holds_pipes"
+		)) else {
+			return;
+		};
 		let fixtures = [PipeHolder::new(), PipeHolder::new(), PipeHolder::new()];
 		let mut captures = Vec::new();
 		for fixture in &fixtures {
@@ -1084,14 +1935,17 @@ mod tests {
 				.stderr(Stdio::piped());
 			apply_env(&mut cmd);
 			detach_from_terminal(&mut cmd);
+			ProcessTree::prepare(&mut cmd);
 			let mut child = cmd.spawn().expect("spawn alias");
+			let tree = ProcessTree::of(&child).expect("process tree");
 			let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stdout reader");
 			let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stderr reader");
 			captures.extend([Arc::clone(&stdout.output), Arc::clone(&stderr.output)]);
-			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT)
-				.expect("wait for alias");
+			let out =
+				wait_sync(&args, child, &tree, None, [Some(stdout), Some(stderr)], SYNC_TIMEOUT, None)
+					.expect("wait for alias");
 			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
 			assert_eq!(out.stdout, "out\n");
 			assert_eq!(out.stderr, "err\n");
@@ -1117,9 +1971,9 @@ mod tests {
 				.trim()
 				.parse()
 				.expect("numeric pid");
-			// SAFETY: signal 0 only probes the fixture process, without killing
-			// it.
-			assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "pipe holder exited before readers");
+			// Not a signal 0: on Linux this row's process adopted the sleep,
+			// and its zombie would answer one.
+			assert!(!ended(pid), "pipe holder exited before readers");
 		}
 	}
 
@@ -1149,6 +2003,13 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn async_runner_bounds_drain_when_a_descendant_holds_pipes() {
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::async_runner_bounds_drain_when_a_descendant_holds_pipes"
+		)) else {
+			return;
+		};
 		let fixture = PipeHolder::new();
 		let started = std::time::Instant::now();
 		let out = run(fixture.0.path(), &PipeHolder::args(), &RunOptions {
@@ -1277,11 +2138,20 @@ mod tests {
 	#[test]
 	fn run_sync_deadline_lets_git_release_its_locks()
 	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::run_sync_deadline_lets_git_release_its_locks"
+		)) else {
+			return Ok(());
+		};
 		let dir = tempfile::tempdir()?;
 		let lock = dir.path().join("index.lock");
 		let script = dir.path().join("hold-lock.sh");
+		// The stop's SIGTERM to git's group ends the sleep too: the trap
+		// signals no pid, which the sleep's reap may have freed.
 		const HOLD_LOCK: &str = "#!/bin/sh
-trap 'rm -f \"$1\"; kill $sleeper; exit 143' TERM
+trap 'rm -f \"$1\"; exit 143' TERM
 touch \"$1\"
 sleep 60 & sleeper=$!
 wait $sleeper
@@ -1315,16 +2185,843 @@ wait $sleeper
 	#[test]
 	fn terminate_sync_kills_a_child_that_ignores_sigterm()
 	-> std::result::Result<(), Box<dyn std::error::Error>> {
-		let mut child = std::process::Command::new("sh")
-			.args(["-c", "trap '' TERM; sleep 60"])
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::terminate_sync_kills_a_child_that_ignores_sigterm"
+		)) else {
+			return Ok(());
+		};
+		let mut cmd = std::process::Command::new("sh");
+		cmd.args(["-c", "trap '' TERM; sleep 60"])
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.spawn()?;
+			.stderr(Stdio::null());
+		detach_from_terminal(&mut cmd);
+		ProcessTree::prepare(&mut cmd);
+		let mut child = cmd.spawn()?;
+		let tree = ProcessTree::of(&child)?;
 		let started = std::time::Instant::now();
-		terminate_sync(&mut child, Duration::from_millis(200));
+		terminate_sync(&mut child, &tree, Duration::from_millis(200), None);
 		assert!(child.try_wait()?.is_some(), "child outlived the grace period");
 		assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
 		Ok(())
+	}
+
+	/// A stop reaps git only after its last signal to git's group, also when
+	/// git ends on the SIGTERM and a process it started stays: until the
+	/// reap, git's zombie holds the group's id, and the kill cannot reach a
+	/// group that took the id over.
+	#[cfg(unix)]
+	#[test]
+	fn terminate_sync_holds_git_until_its_last_signal()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::terminate_sync_holds_git_until_its_last_signal"
+		)) else {
+			return Ok(());
+		};
+		let dir = tempfile::tempdir()?;
+		let [_, alias, _] = deaf_sleep_alias();
+		let script = alias.split_once('!').ok_or("alias body")?.1;
+		let mut cmd = std::process::Command::new("sh");
+		cmd.args(["-c", script])
+			.current_dir(dir.path())
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		detach_from_terminal(&mut cmd);
+		ProcessTree::prepare(&mut cmd);
+		let mut child = cmd.spawn()?;
+		let tree = ProcessTree::of(&child)?;
+		let sleep = pid_in(&dir.path().join("sleep.pid")).ok_or("the sleep never started")?;
+		let leader = child.id();
+		let at_kill = std::rc::Rc::new(std::cell::Cell::new(None));
+		let _step = on_step({
+			let at_kill = std::rc::Rc::clone(&at_kill);
+			move |step, _| {
+				if step == Step::Killing {
+					at_kill.set(Some(KillView::of(leader, sleep)));
+				}
+			}
+		});
+		terminate_sync(&mut child, &tree, Duration::from_millis(500), None);
+		let sleep_ended = within(Duration::from_secs(5), || ended(sleep));
+		// macOS has no child subreaper: the sleep is ended by its pid, which
+		// another process may have once the sleep ended and was reaped. On
+		// Linux this row's process adopted the sleep, and ends it.
+		#[cfg(not(target_os = "linux"))]
+		if !sleep_ended {
+			// SAFETY: kill(2) has no memory effects. The pid is the sleep's,
+			// with macOS's limit above.
+			unsafe {
+				libc::kill(sleep, libc::SIGKILL);
+			}
+		}
+		at_kill.get().ok_or("the stop sent no kill")?.check();
+		assert!(sleep_ended, "the sleep that ignores SIGTERM outlived the kill");
+		Ok(())
+	}
+
+	/// The async runner's stop holds git until its last signal, as
+	/// [`terminate_sync_holds_git_until_its_last_signal`].
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn terminate_holds_git_until_its_last_signal()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		#[cfg(target_os = "linux")]
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::terminate_holds_git_until_its_last_signal"
+		)) else {
+			return Ok(());
+		};
+		let dir = tempfile::tempdir()?;
+		let [_, alias, _] = deaf_sleep_alias();
+		let script = alias.split_once('!').ok_or("alias body")?.1;
+		let mut cmd = tokio::process::Command::new("sh");
+		cmd.args(["-c", script])
+			.current_dir(dir.path())
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		detach_from_terminal(cmd.as_std_mut());
+		ProcessTree::prepare(cmd.as_std_mut());
+		let mut child = cmd.spawn()?;
+		let tree = ProcessTree::of_async(&child)?;
+		let sleep = pid_in(&dir.path().join("sleep.pid")).ok_or("the sleep never started")?;
+		let leader = child.id().ok_or("the shell's pid")?;
+		let at_kill = std::rc::Rc::new(std::cell::Cell::new(None));
+		let _step = on_step({
+			let at_kill = std::rc::Rc::clone(&at_kill);
+			move |step, _| {
+				if step == Step::Killing {
+					at_kill.set(Some(KillView::of(leader, sleep)));
+				}
+			}
+		});
+		terminate(&mut child, &tree, Duration::from_millis(500)).await;
+		let sleep_ended = within(Duration::from_secs(5), || ended(sleep));
+		// As in terminate_sync_holds_git_until_its_last_signal.
+		#[cfg(not(target_os = "linux"))]
+		if !sleep_ended {
+			// SAFETY: kill(2) has no memory effects. The pid is the sleep's,
+			// with macOS's limit above.
+			unsafe {
+				libc::kill(sleep, libc::SIGKILL);
+			}
+		}
+		at_kill.get().ok_or("the stop sent no kill")?.check();
+		assert!(sleep_ended, "the sleep that ignores SIGTERM outlived the kill");
+		Ok(())
+	}
+
+	/// A stop that ends git before the run's wait looks at it still makes
+	/// the call a cancel, and the wait still kills what git started once the
+	/// grace ends: git's exit does not come first.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_stop_that_ends_git_before_the_wait_looks_is_a_cancel() {
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::a_stop_that_ends_git_before_the_wait_looks_is_a_cancel"
+		)) else {
+			return;
+		};
+		let dir = tempfile::tempdir().expect("tempdir");
+		let pid_file = dir.path().join("sleep.pid");
+		let cancel = CancellationToken::new();
+		// Whether the stop ended git before the wait looked, and whether the
+		// sleep still ran when the wait's kill came.
+		let forced = std::rc::Rc::new(std::cell::Cell::new(None));
+		let sleep_at_kill = std::rc::Rc::new(std::cell::Cell::new(None));
+		let _step = on_step({
+			let (cancel, pid_file, forced, sleep_at_kill) = (
+				cancel.clone(),
+				pid_file.clone(),
+				std::rc::Rc::clone(&forced),
+				std::rc::Rc::clone(&sleep_at_kill),
+			);
+			move |step, git| {
+				if step == Step::Killing {
+					let sleep = pid_in(&pid_file).expect("sleep pid");
+					sleep_at_kill.set(Some(!ended(sleep)));
+				}
+				if step != Step::Poll
+					|| forced.get().is_some()
+					|| !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))
+				{
+					return;
+				}
+				cancel.cancel();
+				stop_cancelled_runs();
+				// git ends on the stop's SIGTERM; its sleep does not.
+				forced.set(Some(within(Duration::from_secs(30), || {
+					exited_unreaped(git).unwrap_or(false)
+				})));
+			}
+		});
+		let out =
+			run_sync_cancellable(dir.path(), &deaf_sleep_alias(), COMMAND_TIMEOUT, Some(&cancel));
+		let sleep = pid_in(&pid_file).expect("sleep pid");
+		// This row's process adopted the sleep, and ends it.
+		let sleep_ended = within(Duration::from_secs(5), || ended(sleep));
+		assert_eq!(forced.get(), Some(true), "the stop did not end git before the wait looked");
+		assert!(matches!(out, Err(Error::Canceled)), "{out:?}");
+		assert_eq!(sleep_at_kill.get(), Some(true), "the sleep ended before the wait's kill");
+		assert!(sleep_ended, "the sleep that ignores SIGTERM outlived the cancel");
+	}
+
+	/// A cancel stops what git started too, on both runners: git leaves its
+	/// children running when it is stopped.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_cancel_stops_the_processes_git_started() {
+		let Some(_alone) =
+			crate::alone::alone(concat!(module_path!(), "::a_cancel_stops_the_processes_git_started"))
+		else {
+			return;
+		};
+		for sync in [true, false] {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let pid_file = dir.path().join("sleep.pid");
+			let args = [
+				"-c".to_owned(),
+				"alias.nest=!sleep 60 & echo $! > sleep.pid; wait".to_owned(),
+				"nest".to_owned(),
+			];
+			let cancel = CancellationToken::new();
+			let trigger = std::thread::spawn({
+				let (cancel, pid_file) = (cancel.clone(), pid_file.clone());
+				move || {
+					// A loaded machine can take seconds to start git; the bound
+					// only limits a failure.
+					let deadline = std::time::Instant::now() + Duration::from_secs(60);
+					while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))
+						&& std::time::Instant::now() < deadline
+					{
+						std::thread::sleep(Duration::from_millis(10));
+					}
+					cancel.cancel();
+				}
+			});
+			let out = if sync {
+				run_sync_cancellable(dir.path(), &args, COMMAND_TIMEOUT, Some(&cancel))
+			} else {
+				let options = RunOptions { cancel: Some(cancel.clone()), ..RunOptions::default() };
+				run(dir.path(), &args, &options).await
+			};
+			trigger.join().expect("trigger");
+			assert!(matches!(out, Err(Error::Canceled)), "sync {sync}: {out:?}");
+			let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+				.expect("sleep pid")
+				.trim()
+				.parse()
+				.expect("numeric pid");
+			// Gone, or exited and not yet reaped by this row's process, which
+			// adopted it and ends it if it is left.
+			let stopped = || ended(pid);
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while !stopped() && std::time::Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			let left = !stopped();
+			assert!(!left, "sync {sync}: the sleep git started outlived the cancel");
+		}
+	}
+
+	/// A cancel stops a git that reads none of its input: the async runner
+	/// writes stdin beside the wait, not before it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_cancel_stops_a_git_that_reads_no_stdin() {
+		let Some(_alone) =
+			crate::alone::alone(concat!(module_path!(), "::a_cancel_stops_a_git_that_reads_no_stdin"))
+		else {
+			return;
+		};
+		let dir = tempfile::tempdir().expect("tempdir");
+		let started = dir.path().join("started");
+		let args = [
+			"-c".to_owned(),
+			"alias.idle=!echo > started; exec sleep 30".to_owned(),
+			"idle".to_owned(),
+		];
+		let cancel = CancellationToken::new();
+		let trigger = std::thread::spawn({
+			let (cancel, started) = (cancel.clone(), started.clone());
+			move || {
+				// A loaded machine can take seconds to start git; the bound only
+				// limits a failure.
+				let deadline = std::time::Instant::now() + Duration::from_secs(60);
+				while !started.exists() && std::time::Instant::now() < deadline {
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				cancel.cancel();
+				std::time::Instant::now()
+			}
+		});
+		// More than a pipe holds: the write blocks until git reads or ends.
+		let options = RunOptions {
+			stdin: Some(vec![b'x'; 4 << 20]),
+			cancel: Some(cancel),
+			..RunOptions::default()
+		};
+		let out = run(dir.path(), &args, &options).await;
+		let ended = std::time::Instant::now();
+		let cancelled = trigger.join().expect("trigger");
+		assert!(started.exists(), "git never started");
+		assert!(matches!(out, Err(Error::Canceled)), "{out:?}");
+		let after = ended.saturating_duration_since(cancelled);
+		assert!(after < Duration::from_secs(10), "the call outlived the cancel by {after:?}");
+	}
+
+	/// The async runner lets go of git's stdin before it returns, also while a
+	/// process git started holds the pipe's other end and reads none of it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_async_runner_lets_go_of_stdin_a_descendant_holds() {
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::the_async_runner_lets_go_of_stdin_a_descendant_holds"
+		)) else {
+			return;
+		};
+		let dir = tempfile::tempdir().expect("tempdir");
+		// An asynchronous list reads /dev/null unless told otherwise: fd 3
+		// hands git's stdin to the sleep.
+		let args = [
+			"-c".to_owned(),
+			"alias.hold=!exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $! > sleep.pid"
+				.to_owned(),
+			"hold".to_owned(),
+		];
+		// More than a pipe holds: the write blocks while nothing reads.
+		let options = RunOptions { stdin: Some(vec![b'x'; 4 << 20]), ..RunOptions::default() };
+		let out = run(dir.path(), &args, &options).await;
+		let pid: libc::pid_t = std::fs::read_to_string(dir.path().join("sleep.pid"))
+			.expect("sleep pid")
+			.trim()
+			.parse()
+			.expect("numeric pid");
+		let pipe = std::fs::read_link(format!("/proc/{pid}/fd/0"));
+		// Whether this process still holds an end of the pipe the sleep reads.
+		let held = pipe.as_ref().is_ok_and(|pipe| {
+			std::fs::read_dir("/proc/self/fd").is_ok_and(|fds| {
+				fds.flatten()
+					.any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == *pipe))
+			})
+		});
+		// This row's process adopted the sleep, and ends it.
+		let pipe = pipe.expect("the sleep's stdin");
+		assert!(
+			pipe.to_string_lossy().starts_with("pipe:"),
+			"the sleep reads {pipe:?}, not git's stdin"
+		);
+		assert!(matches!(&out, Ok(out) if out.exit_code == 0), "{out:?}");
+		assert!(!held, "the runner still holds git's stdin ({pipe:?}) after it returned");
+	}
+
+	/// The directory [`exit_after_cancel_child`] runs its git in.
+	#[cfg(target_os = "linux")]
+	const ENV_EXIT_AFTER_CANCEL: &str = "OMP_VCS_TEST_EXIT_AFTER_CANCEL_DIR";
+	/// Where [`exit_after_cancel_child`] holds its run while it stops git and
+	/// exits: `spawned`, `stopping`, or nowhere.
+	#[cfg(target_os = "linux")]
+	const ENV_EXIT_HOLD: &str = "OMP_VCS_TEST_EXIT_HOLD";
+	#[cfg(target_os = "linux")]
+	const EXIT_GIT: &str = "exit fixture: git ";
+
+	/// How long [`exit_after_cancel`] gives its fixture, from its spawn, to
+	/// print git's pid, start git's sleep and exit. The fixture's run never
+	/// goes on by itself, so no late stop is hidden by the run's own: a
+	/// fixture that has not done all of it by this deadline failed, and the
+	/// row kills and reaps it and every process it started.
+	#[cfg(target_os = "linux")]
+	const EXIT_FIXTURE_LIMIT: Duration = Duration::from_secs(120);
+
+	/// Re-executed by [`exit_after_cancel`]: it runs a git that starts a
+	/// `sleep` on a thread, prints git's pid, then triggers the token, calls
+	/// [`stop_cancelled_runs`] and exits at once. The run's own stop holds
+	/// before its first signal until the process exits, so only the stop of
+	/// the thread that cancels can end git. With no hold, the fixture cancels
+	/// on its first stdin line. With `spawned` it cancels and stops while the
+	/// run holds right after the spawn, before the run is in the stop list;
+	/// the run goes on only once the stop waits for the list's lock. With
+	/// `stopping` it cancels first, and stops once the run holds right before
+	/// its own first signal. Run alone, it does nothing.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn exit_after_cancel_child() {
+		let Some(dir) = std::env::var_os(ENV_EXIT_AFTER_CANCEL) else {
+			return;
+		};
+		let hold = match std::env::var(ENV_EXIT_HOLD).as_deref() {
+			Ok("spawned") => Some(Step::Spawned),
+			Ok("stopping") => Some(Step::Stopping),
+			_ => None,
+		};
+		let cancel = CancellationToken::new();
+		let (tell, told) = std::sync::mpsc::channel();
+		std::thread::spawn({
+			let cancel = cancel.clone();
+			move || {
+				let _step = on_step(move |step, git| {
+					if step == Step::Spawned {
+						println!("{EXIT_GIT}{git}");
+					}
+					if step == Step::Spawned || Some(step) == hold {
+						let _ = tell.send(step);
+					}
+					if step == Step::Spawned && hold == Some(Step::Spawned) {
+						// The stop waits for the list's lock only while the run
+						// holds it; a run that does not is held until the
+						// process exits.
+						wait_for_a_stop_list_waiter();
+					}
+					if step == Step::Stopping {
+						hold_until_exit();
+					}
+				});
+				let args = [
+					"-c".to_owned(),
+					"alias.nest=!sleep 60 & echo $! > sleep.pid; wait".to_owned(),
+					"nest".to_owned(),
+				];
+				let _ = run_sync_cancellable(Path::new(&dir), &args, COMMAND_TIMEOUT, Some(&cancel));
+			}
+		});
+		match hold {
+			Some(Step::Stopping) => {
+				// The run's loop sees the token and holds before its first
+				// signal.
+				let _ = told.recv();
+				cancel.cancel();
+				let _ = told.recv();
+			},
+			Some(_) => {
+				let _ = told.recv();
+				cancel.cancel();
+			},
+			None => {
+				let mut line = String::new();
+				let _ = std::io::stdin().read_line(&mut line);
+				cancel.cancel();
+			},
+		}
+		stop_cancelled_runs();
+		std::process::exit(0);
+	}
+
+	/// Kill and reap `fixture`, then every process it started, which this
+	/// row's process adopted, and fail the row: the fixture did not reach
+	/// `stage` by its deadline. A process the fixture started at any time
+	/// before its kill is adopted too: no pid or group id read before the kill
+	/// is signalled. A fixture whose kill failed is not waited for here: the
+	/// bounded reap, which ends every child of this process, takes it, and
+	/// the row's failure names both errors.
+	#[cfg(target_os = "linux")]
+	fn give_up_on(alone: &crate::alone::Alone, fixture: &mut std::process::Child, stage: &str) -> ! {
+		let killed = fixture.kill();
+		if killed.is_ok() {
+			let _ = fixture.wait();
+		}
+		let reaped = alone.reap(crate::alone::REAP_LIMIT);
+		let kill = killed.err().map(|err| format!("; its kill failed: {err}"));
+		let reap = reaped
+			.err()
+			.map(|left| format!("; the row's processes were not all reaped: {left}"));
+		panic!(
+			"the fixture did not {stage} within {EXIT_FIXTURE_LIMIT:?} of its spawn{}{}",
+			kill.unwrap_or_default(),
+			reap.unwrap_or_default()
+		);
+	}
+
+	/// Run [`exit_after_cancel_child`] with `hold` and return the processes
+	/// it left running 5 s after it exited, which `alone`'s process adopted
+	/// and ends when it drops. Each stage of the fixture has until one
+	/// deadline from its spawn; a stage that does not end by then fails the
+	/// row after the fixture and every process it started are killed and
+	/// reaped.
+	#[cfg(target_os = "linux")]
+	fn exit_after_cancel(alone: &crate::alone::Alone, hold: &str) -> Vec<libc::pid_t> {
+		use std::io::{BufRead, Write};
+
+		let dir = tempfile::tempdir().expect("tempdir");
+		let name = format!(
+			"{}::exit_after_cancel_child",
+			module_path!()
+				.split_once("::")
+				.expect("crate-qualified module path")
+				.1
+		);
+		let mut fixture = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+			.env(ENV_EXIT_AFTER_CANCEL, dir.path())
+			.env(ENV_EXIT_HOLD, hold)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.expect("fixture");
+		let deadline = std::time::Instant::now() + EXIT_FIXTURE_LIMIT;
+		let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+		let (tell, told) = std::sync::mpsc::channel();
+		let stdout = fixture.stdout.take().expect("fixture stdout");
+		// The fixture's output is read on a thread of its own, so a fixture
+		// that prints nothing cannot hold the row past its deadline.
+		std::thread::spawn(move || {
+			let mut lines = std::io::BufReader::new(stdout)
+				.lines()
+				.map_while(std::result::Result::ok);
+			// The test harness may print the test's name on the line the
+			// fixture prints on.
+			let git = lines.by_ref().find_map(|line| {
+				line
+					.split_once(EXIT_GIT)?
+					.1
+					.trim()
+					.parse::<libc::pid_t>()
+					.ok()
+			});
+			let _ = tell.send(git);
+			// The pipe stays read: a later line of the fixture must not fail.
+			lines.for_each(drop);
+		});
+		if !matches!(told.recv_timeout(remaining()), Ok(Some(_))) {
+			give_up_on(alone, &mut fixture, "print git's pid");
+		}
+		if hold.is_empty() {
+			// The sleep runs: git started its alias.
+			let sleep_pid = dir.path().join("sleep.pid");
+			let started = within(remaining(), || {
+				std::fs::read_to_string(&sleep_pid).is_ok_and(|pid| pid.ends_with('\n'))
+			});
+			if !started {
+				give_up_on(alone, &mut fixture, "start git's sleep");
+			}
+			let sent = fixture
+				.stdin
+				.take()
+				.is_some_and(|mut input| writeln!(input, "cancel").is_ok());
+			if !sent {
+				give_up_on(alone, &mut fixture, "take its input");
+			}
+		}
+		if !within(remaining(), || !matches!(fixture.try_wait(), Ok(None))) {
+			give_up_on(alone, &mut fixture, "exit (its stop never came)");
+		}
+		let exited = fixture.wait().expect("fixture exit");
+		assert!(exited.success(), "fixture {exited:?}");
+		// The fixture is reaped: each process it left runs below this one.
+		within(Duration::from_secs(5), || alone.running().is_empty());
+		alone.running()
+	}
+
+	/// A cancel stops git on the thread that triggers it when that thread
+	/// calls [`stop_cancelled_runs`]: a process that exits right after it
+	/// leaves no git running, though the run's own loop never saw the token.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_cancel_stops_git_before_the_process_exits() {
+		let Some(alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::a_cancel_stops_git_before_the_process_exits"
+		)) else {
+			return;
+		};
+		let left = exit_after_cancel(&alone, "");
+		assert!(
+			left.is_empty(),
+			"git and its sleep outlived the process that cancelled them: {left:?}"
+		);
+	}
+
+	/// A stop that comes while git starts, before its run is in the stop
+	/// list, waits for the entry and stops git: the spawn and the entry are
+	/// one step under the list's lock.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_stop_while_git_starts_stops_it() {
+		let Some(alone) =
+			crate::alone::alone(concat!(module_path!(), "::a_stop_while_git_starts_stops_it"))
+		else {
+			return;
+		};
+		let left = exit_after_cancel(&alone, "spawned");
+		assert!(left.is_empty(), "git outlived a stop that came before its run's entry: {left:?}");
+	}
+
+	/// A stop that comes while the run's own loop is about to stop git still
+	/// finds the run: it leaves the stop list only after its first signal.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_stop_while_the_run_stops_git_still_reaches_it() {
+		let Some(alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::a_stop_while_the_run_stops_git_still_reaches_it"
+		)) else {
+			return;
+		};
+		let left = exit_after_cancel(&alone, "stopping");
+		assert!(
+			left.is_empty(),
+			"git outlived a stop that came while its run was about to stop it: {left:?}"
+		);
+	}
+
+	/// The directory [`main_thread_gone_child`] reports in.
+	#[cfg(target_os = "linux")]
+	const ENV_MAIN_THREAD_GONE: &str = "OMP_VCS_TEST_MAIN_THREAD_GONE_DIR";
+	/// Set for [`main_thread_gone_child`] to give its live thread
+	/// [`ODD_THREAD_NAME`].
+	#[cfg(target_os = "linux")]
+	const ENV_ODD_THREAD_NAME: &str = "OMP_VCS_TEST_ODD_THREAD_NAME";
+	/// A thread name that is not UTF-8, NUL-terminated for `PR_SET_NAME`.
+	#[cfg(target_os = "linux")]
+	const ODD_THREAD_NAME: &[u8] = b"worker-\xff\0";
+
+	/// Re-executed by [`stop_a_process_whose_main_thread_ended`]: its main
+	/// thread ends while this test's thread runs on, so its `stat` reads as a
+	/// zombie's. It writes its pid to `ready` once its main thread ended, its
+	/// SIGTERM handler is set and, when asked, its live thread has a name
+	/// that is not UTF-8; on SIGTERM it works for 1 s, writes `finished` and
+	/// exits. With no SIGTERM in 60 s it exits without `finished`, which
+	/// fails its row. Run alone, it does nothing.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn main_thread_gone_child() {
+		static TERMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+		extern "C" fn note_term(_: libc::c_int) {
+			TERMED.store(true, std::sync::atomic::Ordering::SeqCst);
+		}
+		extern "C" fn end_this_thread(_: libc::c_int) {
+			// SAFETY: ends the calling thread alone; the process runs on.
+			unsafe { libc::syscall(libc::SYS_exit, 0) };
+		}
+		let Some(dir) = std::env::var_os(ENV_MAIN_THREAD_GONE) else {
+			return;
+		};
+		let me = std::process::id() as libc::pid_t;
+		// SAFETY: gettid takes no arguments.
+		let this = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+		assert_ne!(this, me, "libtest ran the test on the main thread");
+		if std::env::var_os(ENV_ODD_THREAD_NAME).is_some() {
+			let unused: libc::c_ulong = 0;
+			// SAFETY: PR_SET_NAME reads a NUL-terminated name of at most 16
+			// bytes for the calling thread; the other three are unused.
+			let set = unsafe {
+				libc::prctl(libc::PR_SET_NAME, ODD_THREAD_NAME.as_ptr(), unused, unused, unused)
+			};
+			assert_eq!(set, 0, "set the thread's name: {}", std::io::Error::last_os_error());
+			let name = std::fs::read(format!("/proc/self/task/{this}/comm")).expect("thread name");
+			assert_eq!(name.strip_suffix(b"\n"), ODD_THREAD_NAME.strip_suffix(b"\0"));
+		}
+		// SAFETY: handlers that only store an atomic or end their thread. The
+		// second signal goes to the main thread, whose thread id is the
+		// process id.
+		unsafe {
+			libc::signal(libc::SIGTERM, note_term as *const () as libc::sighandler_t);
+			libc::signal(libc::SIGUSR1, end_this_thread as *const () as libc::sighandler_t);
+			libc::syscall(libc::SYS_tgkill, me, me, libc::SIGUSR1);
+		}
+		let gone = within(Duration::from_secs(30), || {
+			proc_stat("/proc/self/stat").is_some_and(|(state, _)| state == b'Z')
+		});
+		assert!(gone, "the main thread did not exit in 30 s");
+		let dir = Path::new(&dir);
+		std::fs::write(dir.join("ready"), format!("{me}\n")).expect("ready file");
+		if within(Duration::from_secs(60), || TERMED.load(std::sync::atomic::Ordering::SeqCst)) {
+			// Work that a kill before the grace ends would cut short.
+			std::thread::sleep(Duration::from_secs(1));
+			std::fs::write(dir.join("finished"), "").expect("finished file");
+		}
+		std::process::exit(0);
+	}
+
+	/// Run [`main_thread_gone_child`], with a live thread whose name is not
+	/// UTF-8 when `odd_name`, stop it with a grace of 30 s and fail unless the
+	/// stop let its work on SIGTERM finish.
+	#[cfg(target_os = "linux")]
+	fn stop_a_process_whose_main_thread_ended(
+		odd_name: bool,
+	) -> std::result::Result<(), Box<dyn std::error::Error>> {
+		let dir = tempfile::tempdir()?;
+		let name = format!(
+			"{}::main_thread_gone_child",
+			module_path!()
+				.split_once("::")
+				.ok_or("crate-qualified module path")?
+				.1
+		);
+		let mut cmd = std::process::Command::new(std::env::current_exe()?);
+		cmd.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+			.env(ENV_MAIN_THREAD_GONE, dir.path())
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		if odd_name {
+			cmd.env(ENV_ODD_THREAD_NAME, "1");
+		}
+		detach_from_terminal(&mut cmd);
+		ProcessTree::prepare(&mut cmd);
+		let mut child = cmd.spawn()?;
+		let tree = ProcessTree::of(&child)?;
+		if pid_in(&dir.path().join("ready")).is_none() {
+			terminate_sync(&mut child, &tree, Duration::ZERO, None);
+			return Err("the fixture never got ready".into());
+		}
+		let started = std::time::Instant::now();
+		terminate_sync(&mut child, &tree, Duration::from_secs(30), None);
+		assert!(
+			dir.path().join("finished").exists(),
+			"the stop killed a process whose main thread had ended before its grace ran out"
+		);
+		assert!(started.elapsed() < Duration::from_secs(20), "the stop took {:?}", started.elapsed());
+		Ok(())
+	}
+
+	/// A stop gives its grace to a process of git's group whose main thread
+	/// ended while another of its threads runs: its `stat` reads as a
+	/// zombie's, but it still runs, and the kill must not cut short what it
+	/// does on SIGTERM.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_stop_gives_its_grace_to_a_process_whose_main_thread_ended()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::a_stop_gives_its_grace_to_a_process_whose_main_thread_ended"
+		)) else {
+			return Ok(());
+		};
+		stop_a_process_whose_main_thread_ended(false)
+	}
+
+	/// The same grace when the thread that still runs has a name that is not
+	/// UTF-8: `/proc` gives a name's bytes as they are.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_stop_gives_its_grace_to_a_thread_whose_name_is_not_utf8()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let Some(_alone) = crate::alone::alone(concat!(
+			module_path!(),
+			"::a_stop_gives_its_grace_to_a_thread_whose_name_is_not_utf8"
+		)) else {
+			return Ok(());
+		};
+		stop_a_process_whose_main_thread_ended(true)
+	}
+
+	/// A `proc_listpids` that returned 0 and set errno failed: Apple's
+	/// wrapper returns 0 for a failed call, so only a 0 that leaves errno at 0
+	/// is an empty group. A stop that read a failure as an empty group would
+	/// kill at once instead of giving the grace.
+	#[cfg(unix)]
+	#[test]
+	fn a_failed_pid_list_is_not_an_empty_group() {
+		let width = size_of::<libc::pid_t>();
+		let bytes = |pids: usize| libc::c_int::try_from(pids * width).expect("a small list");
+		assert_eq!(listed_pids(0, libc::EPERM, width, 64), Listed::Failed);
+		assert_eq!(listed_pids(-1, libc::EINVAL, width, 64), Listed::Failed);
+		assert_eq!(listed_pids(0, 0, width, 64), Listed::Pids(0));
+		assert_eq!(listed_pids(bytes(3), 0, width, 64), Listed::Pids(3));
+		assert_eq!(listed_pids(bytes(64), 0, width, 64), Listed::Cut);
+	}
+
+	/// A write error other than a broken pipe stops git and fails the call at
+	/// once, with that error: it does not wait for git to end or for the
+	/// deadline.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_write_error_stops_git_at_once() {
+		let Some(_alone) =
+			crate::alone::alone(concat!(module_path!(), "::a_write_error_stops_git_at_once"))
+		else {
+			return;
+		};
+		let dir = tempfile::tempdir().expect("tempdir");
+		let pid_file = dir.path().join("sleep.pid");
+		let args = [
+			"-c".to_owned(),
+			"alias.nest=!sleep 60 & echo $! > sleep.pid; wait".to_owned(),
+			"nest".to_owned(),
+		];
+		let options = RunOptions { timeout: Some(Duration::from_secs(30)), ..RunOptions::default() };
+		let failed_at = Arc::new(Mutex::new(None));
+		let feed = {
+			let (pid_file, failed_at) = (pid_file.clone(), Arc::clone(&failed_at));
+			move |_: Option<&[u8]>, _: Option<tokio::process::ChildStdin>| async move {
+				// A loaded machine can take seconds to start git; the bound only
+				// limits a failure.
+				let deadline = std::time::Instant::now() + Duration::from_secs(60);
+				while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))
+					&& std::time::Instant::now() < deadline
+				{
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+				*failed_at.lock().unwrap() = Some(std::time::Instant::now());
+				Err::<(), _>(std::io::Error::other("injected write error"))
+			}
+		};
+		let out = run_feeding(dir.path(), &args, &options, feed).await;
+		let returned = std::time::Instant::now();
+		let failed_at = failed_at.lock().unwrap().expect("the write ran");
+		let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+			.expect("sleep pid")
+			.trim()
+			.parse()
+			.expect("numeric pid");
+		// Gone, or exited and not yet reaped by this row's process, which
+		// adopted it and ends it if it is left.
+		let stopped = || ended(pid);
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while !stopped() && std::time::Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		let left = !stopped();
+		assert!(
+			matches!(&out, Err(Error::Io(err)) if err.to_string() == "injected write error"),
+			"{out:?}"
+		);
+		let after = returned.saturating_duration_since(failed_at);
+		assert!(after < Duration::from_secs(10), "the call outlived the write error by {after:?}");
+		assert!(!left, "the sleep git started outlived the write error");
+	}
+
+	/// A broken pipe is git's answer to input it does not read: the call
+	/// waits for git and returns its exit status.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_broken_pipe_leaves_git_s_exit_status() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let args = ["-c".to_owned(), "alias.late=!sleep 1; exit 3".to_owned(), "late".to_owned()];
+		let feed = |_: Option<&[u8]>, _: Option<tokio::process::ChildStdin>| async {
+			Err::<(), _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+		};
+		// The bound only limits a failure: a loaded machine can take seconds to
+		// start git.
+		let options = RunOptions { timeout: Some(Duration::from_secs(30)), ..RunOptions::default() };
+		let out = run_feeding(dir.path(), &args, &options, feed).await;
+		assert!(matches!(&out, Ok(out) if out.exit_code == 3), "{out:?}");
+	}
+
+	/// A cancel triggered before the call starts no git: the spawn would fail
+	/// in a directory that does not exist, and the call reports the cancel
+	/// instead.
+	#[tokio::test]
+	async fn a_cancel_before_the_call_starts_no_git() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let missing = dir.path().join("missing");
+		let cancel = CancellationToken::new();
+		cancel.cancel();
+		let args = ["status".to_owned()];
+		let sync = run_status(&missing, &args, &[], SYNC_TIMEOUT, OUTPUT_LIMIT_BYTES, Some(&cancel));
+		assert!(matches!(sync, Err(Error::Canceled)), "{sync:?}");
+		let options = RunOptions { cancel: Some(cancel), ..RunOptions::default() };
+		let spawned = run(&missing, &args, &options).await;
+		assert!(matches!(spawned, Err(Error::Canceled)), "{spawned:?}");
 	}
 }
