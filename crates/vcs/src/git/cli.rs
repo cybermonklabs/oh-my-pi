@@ -13,9 +13,10 @@
 //! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
 //! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
 //! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination on both the async and sync runners (git releases its lock files
-//! from its SIGTERM handler only). Reads also run no fsmonitor hook, signature
-//! checker or remote transport the repository's config names.
+//! termination of git and the processes it started on both the async and sync
+//! runners (git releases its lock files from its SIGTERM handler only). Reads
+//! also run no fsmonitor hook, signature checker or remote transport the
+//! repository's config names.
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as AsRawPipe;
@@ -131,7 +132,9 @@ pub(crate) struct RunOptions {
 	pub timeout:   Option<Duration>,
 	/// Bytes piped to stdin (commit messages, `update-ref --stdin` scripts).
 	pub stdin:     Option<Vec<u8>>,
-	/// Cooperative cancellation: the child is terminated when triggered.
+	/// Cooperative cancellation: git and the processes it started are
+	/// terminated when triggered, and a token triggered before the call starts
+	/// no git.
 	pub cancel:    Option<CancellationToken>,
 }
 
@@ -315,17 +318,28 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 		deny_lazy_fetch(&mut cmd);
 	}
 	detach_from_terminal(cmd.as_std_mut());
-	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
-
-	if let Some(stdin) = &options.stdin
-		&& let Some(mut pipe) = child.stdin.take()
+	ProcessTree::prepare(cmd.as_std_mut());
+	if options
+		.cancel
+		.as_ref()
+		.is_some_and(CancellationToken::is_cancelled)
 	{
-		use tokio::io::AsyncWriteExt;
-		// A child that exits early (e.g. usage error) closes the pipe;
-		// that is its answer, not ours to fail on.
-		let _ = pipe.write_all(stdin).await;
-		let _ = pipe.shutdown().await;
+		return Err(Error::Canceled);
 	}
+	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
+	let tree = match ProcessTree::of_async(&child) {
+		Ok(tree) => tree,
+		Err(err) => {
+			let _ = child.kill().await;
+			return Err(Error::Io(err));
+		},
+	};
+
+	// The write runs beside the wait, inside this call: the deadline and the
+	// cancel still stop a git that stops reading, and the pipe closes before
+	// the call returns, even while a process git started holds its other end.
+	let mut writing = Box::pin(write_stdin(options.stdin.as_deref(), child.stdin.take()));
+	let mut written = None;
 
 	let stdout = child.stdout.take().expect("stdout piped");
 	let stderr = child.stderr.take().expect("stderr piped");
@@ -336,23 +350,37 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 
 	let timeout = options.timeout.unwrap_or(COMMAND_TIMEOUT);
 	let cancel = options.cancel.clone().unwrap_or_default();
+	// Each early return stops git before it drops the pipe: git must not read
+	// a cut-off input as a whole one.
 	let exit = tokio::select! {
-		status = tokio::time::timeout(timeout, child.wait()) => match status {
-			Ok(status) => status.map_err(Error::Io)?,
+		status = tokio::time::timeout(
+			timeout,
+			wait_writing(&mut child, writing.as_mut(), &mut written),
+		) => match status {
+			Ok(Ok(status)) => status,
+			Ok(Err(err)) => {
+				tree.kill();
+				let _ = child.kill().await;
+				stdout_task.abort();
+				stderr_task.abort();
+				return Err(Error::Io(err));
+			},
 			Err(_elapsed) => {
-				terminate(&mut child).await;
+				terminate(&mut child, &tree).await;
 				stdout_task.abort();
 				stderr_task.abort();
 				return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
 			},
 		},
 		() = cancel.cancelled() => {
-			terminate(&mut child).await;
+			terminate(&mut child, &tree).await;
 			stdout_task.abort();
 			stderr_task.abort();
 			return Err(Error::Canceled);
 		},
 	};
+	// Git has exited: what it did not read is not read.
+	drop(writing);
 
 	// Both readers run concurrently and share one post-exit deadline, even if
 	// descendants retain both pipes. A drain timeout keeps the captured bytes.
@@ -371,9 +399,47 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 	if let Ok(result) = drained {
 		result?;
 	}
+	// A git that exits without reading all of its input closes the pipe: the
+	// broken pipe is its answer, and its exit status says the rest.
+	if let Some(Err(err)) = written
+		&& err.kind() != std::io::ErrorKind::BrokenPipe
+	{
+		return Err(Error::Io(err));
+	}
 	let stdout = stdout_capture.lock().unwrap().take();
 	let stderr = stderr_capture.lock().unwrap().take();
 	Ok(CliOutput { exit_code: exit.code().unwrap_or(-1), stdout, stderr })
+}
+
+/// Write `input` to git's stdin, then close it; with no input there is no
+/// pipe.
+async fn write_stdin(
+	input: Option<&[u8]>,
+	pipe: Option<tokio::process::ChildStdin>,
+) -> std::io::Result<()> {
+	use tokio::io::AsyncWriteExt;
+
+	let (Some(input), Some(mut pipe)) = (input, pipe) else {
+		return Ok(());
+	};
+	pipe.write_all(input).await?;
+	pipe.shutdown().await
+}
+
+/// Wait for `child` while `writing` feeds its stdin; `written` takes the
+/// write's result once it ends.
+async fn wait_writing<F: Future<Output = std::io::Result<()>>>(
+	child: &mut tokio::process::Child,
+	mut writing: std::pin::Pin<&mut F>,
+	written: &mut Option<std::io::Result<()>>,
+) -> std::io::Result<std::process::ExitStatus> {
+	loop {
+		tokio::select! {
+			biased;
+			result = writing.as_mut(), if written.is_none() => *written = Some(result),
+			status = child.wait() => return status,
+		}
+	}
 }
 
 /// Run `git` asynchronously and map a non-zero exit to [`Error::Cli`].
@@ -441,6 +507,17 @@ pub(crate) fn run_sync(cwd: &Path, args: &[String], timeout: Duration) -> Result
 	run_sync_capped(cwd, args, timeout, OUTPUT_LIMIT_BYTES)
 }
 
+/// [`run_sync`] that a triggered `cancel` stops as it stops [`run_status`].
+pub(crate) fn run_sync_cancellable(
+	cwd: &Path,
+	args: &[String],
+	timeout: Duration,
+	cancel: Option<&CancellationToken>,
+) -> Result<CliOutput> {
+	let argv = hardened_args(args, Access::Read);
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, None, false, cancel)
+}
+
 /// Stdin and environment for a [`run_sync_write`] invocation.
 pub(crate) struct SyncWrite<'a> {
 	/// Bytes piped to the child's stdin, then closed.
@@ -458,7 +535,7 @@ pub(crate) fn run_sync_write(
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Write);
-	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), false)
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input), false, None)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -471,20 +548,23 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, false)
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None, false, None)
 }
 
 /// [`run_sync_capped`] for `git status`, under the `overrides` of its
-/// [`StatusGuard`](super::passive::StatusGuard).
+/// [`StatusGuard`](super::passive::StatusGuard). A triggered `cancel`
+/// terminates git and the processes it started, and fails the call with
+/// [`Error::Canceled`]; one triggered before the call starts no git.
 pub(crate) fn run_status(
 	cwd: &Path,
 	args: &[String],
 	overrides: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, Access::Status(overrides));
-	run_sync_impl(cwd, &argv, timeout, limit, None, false)
+	run_sync_impl(cwd, &argv, timeout, limit, None, false, cancel)
 }
 
 /// Write-capable runner with an explicit retention cap.
@@ -493,14 +573,15 @@ pub(crate) fn run_status(
 /// just as the user's own git command would. Pinning either off while an index
 /// write is allowed would drop its extension from the rewritten index. Callers
 /// use this only after a lock-free read has established that the index stat
-/// cache needs a refresh.
+/// cache needs a refresh. `cancel` stops it as it stops [`run_status`].
 pub(crate) fn run_sync_writable_capped(
 	cwd: &Path,
 	args: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None, true)
+	run_sync_impl(cwd, args, timeout, limit, None, true, cancel)
 }
 
 /// Shared synchronous runner behind [`run_sync_capped`], [`run_sync_write`],
@@ -516,6 +597,7 @@ fn run_sync_impl(
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
 	allow_index_write: bool,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let mut cmd = std::process::Command::new("git");
 	cmd.args(argv)
@@ -541,7 +623,19 @@ fn run_sync_impl(
 		// pinning the environment variable would re-disable the writer.
 		cmd.env_remove("GIT_OPTIONAL_LOCKS");
 	}
+	ProcessTree::prepare(&mut cmd);
+	if cancel.is_some_and(CancellationToken::is_cancelled) {
+		return Err(Error::Canceled);
+	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
+	let tree = match ProcessTree::of(&child) {
+		Ok(tree) => tree,
+		Err(err) => {
+			let _ = child.kill();
+			let _ = child.wait();
+			return Err(Error::Io(err));
+		},
+	};
 	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
 	let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), limit);
 	std::thread::scope(|scope| {
@@ -567,25 +661,33 @@ fn run_sync_impl(
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(argv, child, stdout, stderr, timeout)
+		wait_sync(argv, child, &tree, stdout, stderr, timeout, cancel)
 	})
 }
 
-/// Deadline loop and output collection for [`run_sync_impl`].
+/// Deadline loop and output collection for [`run_sync_impl`]. A triggered
+/// `cancel` terminates the child's `tree` as the deadline does, and the call
+/// fails with [`Error::Canceled`].
 fn wait_sync(
 	argv: &[String],
 	mut child: std::process::Child,
+	tree: &ProcessTree,
 	stdout: Option<SyncReader>,
 	stderr: Option<SyncReader>,
 	timeout: Duration,
+	cancel: Option<&CancellationToken>,
 ) -> Result<CliOutput> {
 	let deadline = std::time::Instant::now() + timeout;
 	let status = loop {
 		match child.try_wait()? {
-			Some(status) => break Some(status),
+			Some(status) => break Ok(status),
+			None if cancel.is_some_and(CancellationToken::is_cancelled) => {
+				terminate_sync(&mut child, tree, TERMINATE_GRACE);
+				break Err(Error::Canceled);
+			},
 			None if std::time::Instant::now() >= deadline => {
-				terminate_sync(&mut child, TERMINATE_GRACE);
-				break None;
+				terminate_sync(&mut child, tree, TERMINATE_GRACE);
+				break Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
 			},
 			None => std::thread::sleep(Duration::from_millis(10)),
 		}
@@ -612,9 +714,7 @@ fn wait_sync(
 			reader.output.lock().unwrap().take()
 		})
 	});
-	let Some(status) = status else {
-		return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
-	};
+	let status = status?;
 	Ok(CliOutput { exit_code: status.code().unwrap_or(-1), stdout, stderr })
 }
 
@@ -623,22 +723,227 @@ struct SyncReader {
 	output: Arc<Mutex<OutputCapture>>,
 }
 
-/// SIGTERM, grace period, then SIGKILL — the synchronous twin of [`terminate`].
+/// Git and every process it started. A deadline or cancel stops them together:
+/// git leaves its children running when it is stopped, so a submodule's `git
+/// status` would outlive the status that started it.
+///
+/// On unix git leads a process group of its own ([`detach_from_terminal`]
+/// starts it in a new session) and its children join that group. On Windows
+/// git starts suspended ([`ProcessTree::prepare`]), joins a job object, and
+/// only then runs, so every process it starts is in the job. A job git cannot
+/// join fails the call: a stop would then reach git alone.
+struct ProcessTree {
+	#[cfg(unix)]
+	group: Option<libc::pid_t>,
+	#[cfg(windows)]
+	job:   std::os::windows::io::OwnedHandle,
+}
+
+impl ProcessTree {
+	/// Make `cmd` start git in a state [`Self::of`] can take its whole tree
+	/// from: on Windows git starts suspended, and the tree lets it run.
+	#[cfg(windows)]
+	fn prepare(cmd: &mut std::process::Command) {
+		std::os::windows::process::CommandExt::creation_flags(
+			cmd,
+			windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+		);
+	}
+
+	#[cfg(not(windows))]
+	#[allow(
+		clippy::needless_pass_by_ref_mut,
+		reason = "off Windows git's tree needs nothing set before the spawn; the signature matches \
+		          the Windows variant"
+	)]
+	const fn prepare(_cmd: &mut std::process::Command) {}
+
+	/// The tree of `child`, a git the sync runner just started from a command
+	/// [`Self::prepare`] set. On Windows git runs from here on, or the call
+	/// ended it and fails.
+	#[cfg_attr(
+		unix,
+		allow(clippy::unnecessary_wraps, reason = "only the Windows job can fail; one signature")
+	)]
+	fn of(child: &std::process::Child) -> std::io::Result<Self> {
+		#[cfg(unix)]
+		{
+			Ok(Self::adopt(Some(child.id())))
+		}
+		#[cfg(windows)]
+		{
+			Self::adopt(std::os::windows::io::AsRawHandle::as_raw_handle(child), child.id())
+		}
+	}
+
+	/// The tree of `child`, a git the async runner just started; as
+	/// [`Self::of`].
+	#[cfg_attr(
+		unix,
+		allow(clippy::unnecessary_wraps, reason = "only the Windows job can fail; one signature")
+	)]
+	fn of_async(child: &tokio::process::Child) -> std::io::Result<Self> {
+		#[cfg(unix)]
+		{
+			Ok(Self::adopt(child.id()))
+		}
+		#[cfg(windows)]
+		{
+			let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
+				return Err(std::io::Error::other("git was reaped before it ran"));
+			};
+			Self::adopt(process, pid)
+		}
+	}
+
+	#[cfg(unix)]
+	fn adopt(leader: Option<u32>) -> Self {
+		Self { group: leader.and_then(|pid| libc::pid_t::try_from(pid).ok()) }
+	}
+
+	/// Put `process`, git started suspended as `pid`, in a job of its own, then
+	/// let it run. On any failure git is ended before it ran.
+	#[cfg(windows)]
+	fn adopt(process: std::os::windows::io::RawHandle, pid: u32) -> std::io::Result<Self> {
+		let job = join_new_job(process).and_then(|job| resume_main_thread(pid).map(|()| job));
+		if job.is_err() {
+			// SAFETY: the process handle is open; the call only ends git, which
+			// has not run.
+			unsafe {
+				windows_sys::Win32::System::Threading::TerminateProcess(process, 1);
+			}
+		}
+		job.map(|job| Self { job })
+	}
+
+	/// Send `signal` to every process of the group.
+	#[cfg(unix)]
+	fn signal(&self, signal: libc::c_int) {
+		if let Some(group) = self.group {
+			// SAFETY: kill(2) on the group the runner's git leads; no memory is
+			// touched. The group id cannot name another group while a member
+			// of this one lives, and with none left the call fails with ESRCH.
+			unsafe {
+				libc::kill(-group, signal);
+			}
+		}
+	}
+
+	/// Whether a process of the group is still there, git included until it is
+	/// reaped.
+	#[cfg(unix)]
+	fn alive(&self) -> bool {
+		let Some(group) = self.group else {
+			return false;
+		};
+		// SAFETY: signal 0 only probes the group.
+		let probed = unsafe { libc::kill(-group, 0) };
+		probed == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+	}
+
+	/// Stop every process of the tree at once.
+	fn kill(&self) {
+		#[cfg(unix)]
+		self.signal(libc::SIGKILL);
+		#[cfg(windows)]
+		{
+			use std::os::windows::io::AsRawHandle;
+			// SAFETY: the job handle is open; the call only ends its processes.
+			unsafe {
+				windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.as_raw_handle(), 1);
+			}
+		}
+	}
+}
+
+/// A new job holding `process`.
+#[cfg(windows)]
+fn join_new_job(
+	process: std::os::windows::io::RawHandle,
+) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+	use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+	use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+	// SAFETY: an unnamed job with default security; a null handle is checked
+	// before use.
+	let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+	if raw.is_null() {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: `raw` is a job handle this call created and now owns.
+	let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+	// SAFETY: both handles are open for the duration of the call.
+	if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	Ok(job)
+}
+
+/// Let `pid`, a process started suspended, run. std keeps no handle to its one
+/// thread, so the thread is found in a snapshot of the system's threads.
+#[cfg(windows)]
+fn resume_main_thread(pid: u32) -> std::io::Result<()> {
+	use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+	use windows_sys::Win32::{
+		Foundation::INVALID_HANDLE_VALUE,
+		System::{
+			Diagnostics::ToolHelp::{
+				CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+			},
+			Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+		},
+	};
+
+	// SAFETY: a snapshot of every thread; the handle is checked before use.
+	let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+	if raw == INVALID_HANDLE_VALUE {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: `raw` is a snapshot handle this call created and now owns.
+	let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+	let mut entry =
+		THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+	// SAFETY: an open snapshot and an entry whose size field is set.
+	let mut listed = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+	while listed {
+		if entry.th32OwnerProcessID == pid {
+			// SAFETY: opens the thread by id; a null handle is checked before use.
+			let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+			if raw.is_null() {
+				return Err(std::io::Error::last_os_error());
+			}
+			// SAFETY: `raw` is a thread handle this call opened and now owns.
+			let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+			// SAFETY: the thread handle is open with suspend/resume access.
+			if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+				return Err(std::io::Error::last_os_error());
+			}
+			return Ok(());
+		}
+		// SAFETY: as for the first entry.
+		listed = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+	}
+	Err(std::io::Error::other(format!("no thread of process {pid} to resume")))
+}
+
+/// SIGTERM, grace period, then SIGKILL to git's `tree` — the synchronous twin
+/// of [`terminate`].
 ///
 /// git unlinks its lock files (`index.lock`, ref locks) from its SIGTERM
 /// handler and cannot on SIGKILL. A deadline that only SIGKILLs leaves a stale
 /// lock behind, and every later write in that worktree fails until someone
-/// deletes it by hand.
-fn terminate_sync(child: &mut std::process::Child, grace: Duration) {
+/// deletes it by hand. The processes git started get the same grace.
+fn terminate_sync(child: &mut std::process::Child, tree: &ProcessTree, grace: Duration) {
 	#[cfg(unix)]
 	{
-		// SAFETY: plain kill(2) on a pid we own; no memory is touched.
-		unsafe {
-			libc::kill(child.id() as i32, libc::SIGTERM);
-		}
+		tree.signal(libc::SIGTERM);
 		let deadline = std::time::Instant::now() + grace;
+		let mut exited = false;
 		while std::time::Instant::now() < deadline {
-			if matches!(child.try_wait(), Ok(Some(_))) {
+			exited = exited || matches!(child.try_wait(), Ok(Some(_)));
+			if exited && !tree.alive() {
 				return;
 			}
 			std::thread::sleep(Duration::from_millis(10));
@@ -648,6 +953,7 @@ fn terminate_sync(child: &mut std::process::Child, grace: Duration) {
 	// only signal.
 	#[cfg(not(unix))]
 	let _ = grace;
+	tree.kill();
 	let _ = child.kill();
 	let _ = child.wait();
 }
@@ -772,21 +1078,25 @@ async fn read_capped(
 	Ok(())
 }
 
-/// SIGTERM, grace period, then SIGKILL.
-async fn terminate(child: &mut tokio::process::Child) {
+/// SIGTERM, grace period, then SIGKILL to git's `tree`.
+async fn terminate(child: &mut tokio::process::Child, tree: &ProcessTree) {
 	#[cfg(unix)]
-	if let Some(pid) = child.id() {
-		// SAFETY: plain kill(2) on a pid we own; no memory is touched.
-		unsafe {
-			libc::kill(pid as i32, libc::SIGTERM);
-		}
-		if tokio::time::timeout(TERMINATE_GRACE, child.wait())
+	{
+		tree.signal(libc::SIGTERM);
+		let deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
+		if tokio::time::timeout_at(deadline, child.wait())
 			.await
 			.is_ok()
 		{
-			return;
+			while tree.alive() && tokio::time::Instant::now() < deadline {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+			if !tree.alive() {
+				return;
+			}
 		}
 	}
+	tree.kill();
 	let _ = child.kill().await;
 	let _ = tokio::time::timeout(TERMINATE_GRACE, child.wait()).await;
 }
@@ -1084,13 +1394,15 @@ mod tests {
 				.stderr(Stdio::piped());
 			apply_env(&mut cmd);
 			detach_from_terminal(&mut cmd);
+			ProcessTree::prepare(&mut cmd);
 			let mut child = cmd.spawn().expect("spawn alias");
+			let tree = ProcessTree::of(&child).expect("process tree");
 			let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stdout reader");
 			let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), OUTPUT_LIMIT_BYTES)
 				.expect("stderr reader");
 			captures.extend([Arc::clone(&stdout.output), Arc::clone(&stderr.output)]);
-			let out = wait_sync(&args, child, Some(stdout), Some(stderr), SYNC_TIMEOUT)
+			let out = wait_sync(&args, child, &tree, Some(stdout), Some(stderr), SYNC_TIMEOUT, None)
 				.expect("wait for alias");
 			assert_eq!(out.exit_code, 0, "alias failed: {out:?}");
 			assert_eq!(out.stdout, "out\n");
@@ -1315,16 +1627,184 @@ wait $sleeper
 	#[test]
 	fn terminate_sync_kills_a_child_that_ignores_sigterm()
 	-> std::result::Result<(), Box<dyn std::error::Error>> {
-		let mut child = std::process::Command::new("sh")
-			.args(["-c", "trap '' TERM; sleep 60"])
+		let mut cmd = std::process::Command::new("sh");
+		cmd.args(["-c", "trap '' TERM; sleep 60"])
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.spawn()?;
+			.stderr(Stdio::null());
+		detach_from_terminal(&mut cmd);
+		ProcessTree::prepare(&mut cmd);
+		let mut child = cmd.spawn()?;
+		let tree = ProcessTree::of(&child)?;
 		let started = std::time::Instant::now();
-		terminate_sync(&mut child, Duration::from_millis(200));
+		terminate_sync(&mut child, &tree, Duration::from_millis(200));
 		assert!(child.try_wait()?.is_some(), "child outlived the grace period");
 		assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
 		Ok(())
+	}
+
+	/// A cancel stops what git started too, on both runners: git leaves its
+	/// children running when it is stopped.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_cancel_stops_the_processes_git_started() {
+		for sync in [true, false] {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let pid_file = dir.path().join("sleep.pid");
+			let args = [
+				"-c".to_owned(),
+				"alias.nest=!sleep 60 & echo $! > sleep.pid; wait".to_owned(),
+				"nest".to_owned(),
+			];
+			let cancel = CancellationToken::new();
+			let trigger = std::thread::spawn({
+				let (cancel, pid_file) = (cancel.clone(), pid_file.clone());
+				move || {
+					// A loaded machine can take seconds to start git; the bound
+					// only limits a failure.
+					let deadline = std::time::Instant::now() + Duration::from_secs(60);
+					while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))
+						&& std::time::Instant::now() < deadline
+					{
+						std::thread::sleep(Duration::from_millis(10));
+					}
+					cancel.cancel();
+				}
+			});
+			let out = if sync {
+				run_sync_cancellable(dir.path(), &args, COMMAND_TIMEOUT, Some(&cancel))
+			} else {
+				let options = RunOptions { cancel: Some(cancel.clone()), ..RunOptions::default() };
+				run(dir.path(), &args, &options).await
+			};
+			trigger.join().expect("trigger");
+			assert!(matches!(out, Err(Error::Canceled)), "sync {sync}: {out:?}");
+			let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+				.expect("sleep pid")
+				.trim()
+				.parse()
+				.expect("numeric pid");
+			// Gone, or exited and not yet reaped by the process that adopted it.
+			let stopped = || {
+				std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+					stat
+						.rsplit_once(") ")
+						.is_some_and(|(_, rest)| rest.starts_with('Z'))
+				})
+			};
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while !stopped() && std::time::Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			let left = !stopped();
+			if left {
+				// SAFETY: kill(2) on the sleep this test started.
+				unsafe {
+					libc::kill(pid, libc::SIGKILL);
+				}
+			}
+			assert!(!left, "sync {sync}: the sleep git started outlived the cancel");
+		}
+	}
+
+	/// A cancel stops a git that reads none of its input: the async runner
+	/// writes stdin beside the wait, not before it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_cancel_stops_a_git_that_reads_no_stdin() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let started = dir.path().join("started");
+		let args = [
+			"-c".to_owned(),
+			"alias.idle=!echo > started; exec sleep 30".to_owned(),
+			"idle".to_owned(),
+		];
+		let cancel = CancellationToken::new();
+		let trigger = std::thread::spawn({
+			let (cancel, started) = (cancel.clone(), started.clone());
+			move || {
+				// A loaded machine can take seconds to start git; the bound only
+				// limits a failure.
+				let deadline = std::time::Instant::now() + Duration::from_secs(60);
+				while !started.exists() && std::time::Instant::now() < deadline {
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				cancel.cancel();
+				std::time::Instant::now()
+			}
+		});
+		// More than a pipe holds: the write blocks until git reads or ends.
+		let options = RunOptions {
+			stdin: Some(vec![b'x'; 4 << 20]),
+			cancel: Some(cancel),
+			..RunOptions::default()
+		};
+		let out = run(dir.path(), &args, &options).await;
+		let ended = std::time::Instant::now();
+		let cancelled = trigger.join().expect("trigger");
+		assert!(started.exists(), "git never started");
+		assert!(matches!(out, Err(Error::Canceled)), "{out:?}");
+		let after = ended.saturating_duration_since(cancelled);
+		assert!(after < Duration::from_secs(10), "the call outlived the cancel by {after:?}");
+	}
+
+	/// The async runner lets go of git's stdin before it returns, also while a
+	/// process git started holds the pipe's other end and reads none of it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_async_runner_lets_go_of_stdin_a_descendant_holds() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		// An asynchronous list reads /dev/null unless told otherwise: fd 3
+		// hands git's stdin to the sleep.
+		let args = [
+			"-c".to_owned(),
+			"alias.hold=!exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $! > sleep.pid"
+				.to_owned(),
+			"hold".to_owned(),
+		];
+		// More than a pipe holds: the write blocks while nothing reads.
+		let options = RunOptions { stdin: Some(vec![b'x'; 4 << 20]), ..RunOptions::default() };
+		let out = run(dir.path(), &args, &options).await;
+		let pid: libc::pid_t = std::fs::read_to_string(dir.path().join("sleep.pid"))
+			.expect("sleep pid")
+			.trim()
+			.parse()
+			.expect("numeric pid");
+		let pipe = std::fs::read_link(format!("/proc/{pid}/fd/0"));
+		// Whether this process still holds an end of the pipe the sleep reads.
+		let held = pipe.as_ref().is_ok_and(|pipe| {
+			std::fs::read_dir("/proc/self/fd").is_ok_and(|fds| {
+				fds.flatten()
+					.any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == *pipe))
+			})
+		});
+		// SAFETY: kill(2) on the sleep this test started.
+		unsafe {
+			libc::kill(pid, libc::SIGKILL);
+		}
+		let pipe = pipe.expect("the sleep's stdin");
+		assert!(
+			pipe.to_string_lossy().starts_with("pipe:"),
+			"the sleep reads {pipe:?}, not git's stdin"
+		);
+		assert!(matches!(&out, Ok(out) if out.exit_code == 0), "{out:?}");
+		assert!(!held, "the runner still holds git's stdin ({pipe:?}) after it returned");
+	}
+
+	/// A cancel triggered before the call starts no git: the spawn would fail
+	/// in a directory that does not exist, and the call reports the cancel
+	/// instead.
+	#[tokio::test]
+	async fn a_cancel_before_the_call_starts_no_git() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let missing = dir.path().join("missing");
+		let cancel = CancellationToken::new();
+		cancel.cancel();
+		let args = ["status".to_owned()];
+		let sync = run_status(&missing, &args, &[], SYNC_TIMEOUT, OUTPUT_LIMIT_BYTES, Some(&cancel));
+		assert!(matches!(sync, Err(Error::Canceled)), "{sync:?}");
+		let options = RunOptions { cancel: Some(cancel), ..RunOptions::default() };
+		let spawned = run(&missing, &args, &options).await;
+		assert!(matches!(spawned, Err(Error::Canceled)), "{spawned:?}");
 	}
 }
