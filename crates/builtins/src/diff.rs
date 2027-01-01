@@ -512,7 +512,7 @@ fn normalize_line<'a>(
 		// The copy is as long as the line collapsed, each run of white space
 		// one space, which is never longer than the line.
 		let trimmed = norm.trim_end();
-		let collapsed = collapsed_len(trimmed);
+		let collapsed = trimmed.len();
 		crate::held::check_limit(held.saturating_add(collapsed), limit)?;
 		norm = Cow::Owned(collapse_spaces(trimmed, new_copy(collapsed, held, limit)));
 	}
