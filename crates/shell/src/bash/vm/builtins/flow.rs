@@ -634,7 +634,8 @@ pub fn zsh_logout(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if !arg.errored {
 			ctx.usage("not login shell");
 		}
-		return Ok(Outcome { status: 1, control: Control::DiscardAll });
+		// MUTANT: the command line goes on.
+		return Ok(Outcome { status: 1, control: Control::None });
 	}
 	zsh_leave(ctx, &arg)
 }
