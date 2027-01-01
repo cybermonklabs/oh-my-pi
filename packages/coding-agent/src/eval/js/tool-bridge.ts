@@ -9,6 +9,7 @@ import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
+import { withProgrammaticToolCall } from "../../tools/output-meta";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
@@ -446,13 +447,16 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
+				// A session with no tool context to carry that marks the call id instead.
 				const context = options.session.getToolContext?.();
-				return await tool.execute(
-					toolCallId,
-					validatedArgs,
-					options.signal,
-					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
+				return await withProgrammaticToolCall(toolCallId, () =>
+					tool.execute(
+						toolCallId,
+						validatedArgs,
+						options.signal,
+						onUpdate,
+						context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
+					),
 				);
 			} finally {
 				settled = true;

@@ -14,7 +14,7 @@ import { countTokens, noteCall, noteShown, SHORT_CHARS, syncSeen } from "../../s
 import { words } from "../../spotlight/shape/lines";
 import type { ToolSession } from "../../tools";
 import { keptRanges, type SpotlightDetails } from "../../tools/details/spotlight";
-import { isAgentCall } from "../../tools/output-meta";
+import { isAgentCall, isProgrammaticCall } from "../../tools/output-meta";
 import { throwIfAborted } from "../../tools/tool-errors";
 import type { SearchSource } from "./provider-types";
 import { SNIPPET_CHARS } from "./types";
@@ -138,7 +138,8 @@ export async function rankSnippets(
 ): Promise<RankedSnippets | undefined> {
 	if (!call) return undefined;
 	const { tool, session, context } = call;
-	if (!context?.spotlightShape || context.programmatic || !isAgentCall(tool, toolCallId, context)) return undefined;
+	if (!context?.spotlightShape || isProgrammaticCall(context, toolCallId) || !isAgentCall(tool, toolCallId, context))
+		return undefined;
 	const experiment = shapingExperiment(session);
 	if (!experiment?.shapesTool(tool.name)) return undefined;
 	const secrets = context.toolSecrets;

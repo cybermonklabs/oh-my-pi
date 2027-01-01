@@ -1071,7 +1071,9 @@ describe("ExtensionRunner", () => {
 				const context = { ...runner.createContext(), hasQueuedMessages: () => false };
 				try {
 					const result = await bash.execute("bash-call", { command: child.name }, undefined, undefined, context);
-					expect(JSON.parse(firstText(result)!)).toEqual(["bash-call:cmd:0", "bash-call", "bash-call"]);
+					// The model-facing result ends with `[took Ns]` when the run passes a second.
+					const stdout = firstText(result)!.replace(/\n+\[took [\d.]+s\]$/, "");
+					expect(JSON.parse(stdout)).toEqual(["bash-call:cmd:0", "bash-call", "bash-call"]);
 				} finally {
 					releaseShellSessions(tempDir.path());
 				}
