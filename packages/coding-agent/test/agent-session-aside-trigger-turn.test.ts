@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -1724,13 +1725,13 @@ describe("AgentSession triggerTurn aside", () => {
 
 	it("has nothing pending at the end of a run an Esc stopped when what waited in it gets no turn", async () => {
 		const ends: Array<{ goesOn: boolean; pending: boolean }> = [];
-		let live: AgentSession | undefined;
+		const live: { session?: AgentSession } = {};
 		const { session, mock } = await createHarness(undefined, undefined, pi => {
 			pi.on("agent_end", event => {
-				ends.push({ goesOn: event.willContinue === true, pending: live?.hasPendingMessages === true });
+				ends.push({ goesOn: event.willContinue === true, pending: live.session?.hasPendingMessages === true });
 			});
 		});
-		live = session;
+		live.session = session;
 		const streamReached = Promise.withResolvers<void>();
 		const releaseStream = Promise.withResolvers<void>();
 		mock.push(async () => {
@@ -1755,8 +1756,16 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
-	it("counts a peer's message to an idle session as pending until its turn has it", async () => {
-		const { session, mock } = await createHarness();
+	it("counts a peer's message to an idle session as pending until its turn has it, and never as queued input", async () => {
+		const { session, mock } = await createHarness(undefined, undefined, () => {});
+		const extensionErrors: unknown[] = [];
+		await initializeExtensions(session, {
+			reportSendError: (_action, error) => extensionErrors.push(error),
+			reportRuntimeError: error => extensionErrors.push(error),
+		});
+		expect(extensionErrors).toEqual([]);
+		const extension = session.extensionRunner!.createContext();
+		const waits = () => ({ pending: extension.hasPendingMessages(), queued: extension.hasQueuedMessages() });
 		const streamReached = Promise.withResolvers<void>();
 		const releaseStream = Promise.withResolvers<void>();
 		mock.push(async () => {
@@ -1773,14 +1782,17 @@ describe("AgentSession triggerTurn aside", () => {
 			ts: Date.now(),
 		});
 		expect(session.isStreaming).toBe(false);
-		expect(session.hasPendingMessages).toBe(true);
+		expect(waits()).toEqual({ pending: true, queued: false });
 
 		await streamReached.promise;
 		expect(session.isStreaming).toBe(true);
-		expect(session.hasPendingMessages).toBe(false);
+		expect(waits()).toEqual({ pending: false, queued: false });
+		await session.followUp("QUEUED_INPUT");
+		expect(waits()).toEqual({ pending: true, queued: true });
 		releaseStream.resolve();
 		await settle(session);
-		expect(requestsContaining(mock, "AT_IDLE")).toBe(1);
+		expect(waits()).toEqual({ pending: false, queued: false });
+		expect(JSON.stringify(mock.calls.at(-1)!.context.messages).split("AT_IDLE")).toHaveLength(2);
 	});
 
 	it("keeps an interrupted run open for an ordinary peer queued while drains are paused", async () => {

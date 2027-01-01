@@ -1,12 +1,20 @@
 /** A run stays open while a child agent or a job of its own can still wake it and ends on its own once nothing can. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TAN_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession run held open by a child agent or an owned job", () => {
@@ -21,13 +29,14 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	/** Holds and open jobs to release once the test ends. */
 	let cleanup: Array<() => void>;
 
-	beforeEach(() => {
-		modelCalls = 0;
-		cleanup = [];
-		registry = new AgentRegistry();
-		bus = new IrcBus(registry);
-		IrcBus.installGlobal(bus);
-		jobs = new AsyncJobManager({});
+	function openSession(evalToolSession?: ToolSession): void {
+		const extensionRunner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			harness.cwd,
+			SessionManager.inMemory(harness.cwd),
+			harness.modelRegistry,
+		);
 		({ session } = harness.create({
 			mock: {
 				handler: () => {
@@ -36,8 +45,18 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 				},
 			},
 			settings: { "todo.enabled": false },
-			config: { agentId: "Main", agentRegistry: registry, asyncJobManager: jobs },
+			config: { agentId: "Main", agentRegistry: registry, asyncJobManager: jobs, extensionRunner, evalToolSession },
 		}));
+	}
+
+	beforeEach(() => {
+		modelCalls = 0;
+		cleanup = [];
+		registry = new AgentRegistry();
+		bus = new IrcBus(registry);
+		IrcBus.installGlobal(bus);
+		jobs = new AsyncJobManager({});
+		openSession();
 		runEvents = [];
 		runStates = [];
 		session.subscribe(event => {
@@ -85,6 +104,23 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		await session.prompt(text);
 		await session.waitForIdle();
 		await Promise.resolve();
+	}
+
+	/** What an extension bound to the session reads from its context. */
+	async function boundExtension() {
+		await initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
+		const ctx = session.extensionRunner!.createContext();
+		return {
+			waits: () => ({ idle: ctx.isIdle(), pending: ctx.hasPendingMessages(), queued: ctx.hasQueuedMessages() }),
+		};
+	}
+
+	async function untilPending(waits: () => { pending: boolean }): Promise<void> {
+		const deadline = Date.now() + 5_000;
+		while (!waits().pending) {
+			if (Date.now() > deadline) throw new Error("the session held nothing for its next turn within 5 s");
+			await setImmediate();
+		}
 	}
 
 	/** Texts of the stall guard's notices in Main's transcript. */
@@ -300,6 +336,62 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(session.isRunActive).toBe(false);
 		expect(runEvents).toEqual(["pause:true", "end"]);
 		expect(runStates).toEqual(["running", "idle"]);
+	});
+
+	it("counts a delivered job result as pending until the turn that takes it starts, and never as queued input", async () => {
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		await promptUntilIdle("Start the build, then wait");
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+
+		job.resolve("built");
+		// The session holds the result for the idle delivery window: no turn runs, and one is on its way.
+		await untilPending(waits);
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+
+		await session.waitForRunEnd();
+		expect(modelCalls).toBe(2);
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it("counts the result of a job that holds no run as pending, where an idle session gives it a turn", async () => {
+		await harness.disposeAll();
+		openSession({
+			backgroundLifecycle: "interactive",
+			cwd: harness.cwd,
+			settings: Settings.isolated(),
+		} as ToolSession);
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "watch", () => job.promise, { ownerId: "Main", holdsRun: false });
+		await promptUntilIdle("Start the watcher");
+		expect(session.isRunActive).toBe(false);
+
+		job.resolve("the watcher ended");
+		await untilPending(waits);
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		while (modelCalls < 2) await setImmediate();
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
+	it("after a user interrupt, counts another agent's message as pending and a job result not", async () => {
+		const { waits } = await boundExtension();
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		await promptUntilIdle("Start the build, then wait");
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		job.resolve("built");
+		await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+		expect(modelCalls).toBe(1);
+
+		await session.deliverIrcMessage({ id: "note", from: "Peer", to: "Main", body: "look at this", ts: Date.now() });
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		while (modelCalls < 2) await setImmediate();
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
 	});
 
 	it("ends the paused run when the job it waited on is cancelled", async () => {

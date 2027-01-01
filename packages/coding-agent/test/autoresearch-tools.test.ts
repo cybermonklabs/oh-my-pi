@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type TextContent, type UserContentBlock, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { createAutoresearchExtension } from "@oh-my-pi/pi-coding-agent/autoresearch";
 import { createSessionRuntime } from "@oh-my-pi/pi-coding-agent/autoresearch/state";
 import { closeAllAutoresearchStorages, openAutoresearchStorage } from "@oh-my-pi/pi-coding-agent/autoresearch/storage";
 import { createInitExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/init-experiment";
@@ -9,7 +10,11 @@ import { createLogExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/
 import { createRunExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/run-experiment";
 import { createUpdateNotesTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/update-notes";
 import type { LogDetails, RunDetails } from "@oh-my-pi/pi-coding-agent/autoresearch/tool-details";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionHandler,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { type ReadonlySessionManager, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -132,6 +137,47 @@ function tools(dir: string) {
 		},
 	};
 }
+
+describe("the experiment loop at agent_end", () => {
+	// If this regresses, a background result that waits for its turn ends the loop as if the user had written.
+	it.each([
+		["goes on beside a background result that waits for its turn", false, ["autoresearch-resume"]],
+		["gives way to queued input", true, []],
+	] as const)("%s", async (_name, queued, sent) => {
+		const dir = await repo("branch");
+		const loop = tools(dir);
+		await loop.init({ name: "speed", goal: "make x fast", primary_metric: "m", scope_paths: ["src"] });
+		await loop.seedRun();
+		const handlers: Record<string, ExtensionHandler<unknown, unknown>> = {};
+		const messages: string[] = [];
+		const noop = () => {};
+		createAutoresearchExtension({
+			appendEntry: noop,
+			exec: async () => ({ code: 0, stderr: "", stdout: "" }),
+			on: (event: string, handler: ExtensionHandler<unknown, unknown>) => {
+				handlers[event] = handler;
+			},
+			registerCommand: noop,
+			registerShortcut: noop,
+			registerTool: noop,
+			getActiveTools: () => [],
+			setActiveTools: async () => {},
+			sendMessage: (message: { customType: string }) => messages.push(message.customType),
+		} as unknown as ExtensionAPI);
+		const sessionManager = SessionManager.inMemory(dir);
+		sessionManager.appendCustomEntry("autoresearch-control", { mode: "on", goal: "make x fast" });
+		const ctx = {
+			cwd: dir,
+			hasUI: false,
+			sessionManager: sessionManager as ReadonlySessionManager,
+			hasPendingMessages: () => true,
+			hasQueuedMessages: () => queued,
+		} as ExtensionContext;
+		await handlers.session_start!({ type: "session_start" }, ctx);
+		await handlers.agent_end!({ type: "agent_end", messages: [] }, ctx);
+		expect(messages).toEqual([...sent]);
+	});
+});
 
 describe("init_experiment", () => {
 	it("opens a new session and persists scope and metric metadata", async () => {

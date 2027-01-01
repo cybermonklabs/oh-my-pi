@@ -446,7 +446,9 @@ reports how it ends.
 queued steer or follow-up, an aside, another agent's message or a background
 result. An idle session starts a turn for one that waits, up to a second later,
 so that what arrives together gets one turn. An extension that must not send a
-message twice checks `ctx.isIdle()` and `ctx.hasPendingMessages()` together. An
+message twice checks `ctx.isIdle()` and `ctx.hasPendingMessages()` together.
+`ctx.hasQueuedMessages()` counts only the queued input (a steer, a follow-up, a
+message for the next turn), for an extension that gives way to the user. An
 abort ends the run it stops at once (`agent_end` without `willContinue`), also
 when a waiting message gets the next turn.
 
@@ -548,7 +550,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `cancelAsyncJob(id)` cancels a running async job (e.g. a background `task` worker) this session owns, like `/jobs kill <id>`; returns `false` when the session owns no running job by that id. To stop them all, loop over `getAsyncJobSnapshot()?.running`
 - `pendingWork()` reports whether the session has an active turn or continuation or a job result still waiting to be delivered (`turnRunning`), how many background jobs are running (`backgroundJobs`), and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own. It does not inspect raw JavaScript timers.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
-- `isIdle()`, `hasPendingMessages()`, `withdrawQueued()`, `abort()`
+- `isIdle()`, `hasPendingMessages()`, `hasQueuedMessages()`, `withdrawQueued()`, `abort()`
 - `withdrawsQueuedCards`: `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, and `undefined` elsewhere, also in older versions that have `withdrawQueued`
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable (with `input.role`, availability is judged on that tier, so `keep` can be accepted for a larger-context tier the slider is not on), `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)

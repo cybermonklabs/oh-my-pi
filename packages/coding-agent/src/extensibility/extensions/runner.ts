@@ -727,6 +727,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#hasQueuedMessagesFn: () => boolean = () => false;
 	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
 	#withdrawQueuedFn?: ExtensionContextActions["withdrawQueued"];
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
@@ -1172,6 +1173,7 @@ export class ExtensionRunner {
 		this.#isIdleFn = contextActions.isIdle;
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
+		this.#hasQueuedMessagesFn = contextActions.hasQueuedMessages ?? contextActions.hasPendingMessages;
 		this.#withdrawQueuedFn = contextActions.withdrawQueued;
 		this.#shutdownHandler = contextActions.shutdown;
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
@@ -2376,6 +2378,7 @@ export class ExtensionRunner {
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+			hasQueuedMessages: () => this.#hasQueuedMessagesFn(),
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
 			},
