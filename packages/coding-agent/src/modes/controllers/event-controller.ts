@@ -85,6 +85,7 @@ import {
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
+import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
@@ -521,6 +522,11 @@ export class EventController {
 	#mainCompacting = false;
 	/** The send of the input queued during compaction that still delivers, with its session: a later send there waits for it. */
 	#compactionSend: { readonly sessionId: string; readonly sending: Promise<void> } | undefined;
+	/**
+	 * Main's compaction ends whose queued input is not sent yet (the input typed while main
+	 * compacted), each with where main's conversation stood at the end.
+	 */
+	readonly #mainCompactionEnds = new Map<AgentSessionEvent, ConversationPosition>();
 	/**
 	 * A focused session other than main has an open run, as its view events report
 	 * it; reseeded on every focus change ({@link retargetView}). False while main is viewed.
@@ -1411,6 +1417,35 @@ export class EventController {
 				if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
 					this.#compactionWorkingSpecs.delete(this.ctx.session);
 				}
+				this.#mainCompactionEnds.set(event, conversationPosition(this.ctx.sessionManager));
+				// Queued once every listener has run, so behind this event's own link in main's view,
+				// which sends the input there; this one sends it when another view is open.
+				queueMicrotask(
+					() =>
+						void this.#runSerialized(async () => {
+							// A pending update that fails to draw must not keep the input from going.
+							await this.#flushPendingMessageUpdate().catch((error: unknown) => {
+								logger.warn("Message update flush rejected", {
+									error: error instanceof Error ? error.message : String(error),
+								});
+							});
+							const position = this.#mainCompactionEnds.get(event);
+							if (!position) return;
+							if (continuesConversation(this.ctx.sessionManager, position)) {
+								this.#sendCompactionQueue(event);
+								return;
+							}
+							// A switch, `/new` or tree move came first: the input was typed in the conversation left.
+							this.#mainCompactionEnds.delete(event);
+							this.ctx.restoreCompactionQueueToEditor();
+						})
+							.catch((error: unknown) => {
+								logger.warn("Send of the input queued during compaction failed", {
+									error: error instanceof Error ? error.message : String(error),
+								});
+							})
+							.finally(() => this.#mainCompactionEnds.delete(event)),
+				);
 				return;
 			case "agent_end": {
 				this.#mainRunEnds++;
@@ -3809,20 +3844,23 @@ export class EventController {
 			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
-		this.#sendCompactionQueue(event.willRetry);
+		// Stale links of a view drop at a focus change, so in main's view this end is main's own.
+		if (this.ctx.viewSession === this.ctx.session) this.#sendCompactionQueue(event);
 		this.#ensureWorkingLoaderWhileStreaming();
 	}
 
 	/**
-	 * Start sending the input queued during compaction, without waiting for it: a queued command that
-	 * leaves a focused view queues the rebuild of the main view behind the link that runs this. It
-	 * starts at once, so it takes the queued batch before any later input, unless an older send of
-	 * the same session still delivers: then it starts when that one ends, and newer input never goes
-	 * first. If main compacts again by then, the end of that compaction sends the input.
+	 * Start sending the input queued while main compacted, at main's compaction end `event`, without
+	 * waiting for it: a queued command that leaves a focused view queues the rebuild of the main view
+	 * behind the link that runs this. It starts at once, so it takes the queued batch before any later
+	 * input, unless an older send of the same session still delivers: then it starts when that one
+	 * ends, and newer input never goes first. If main compacts again by then, the end of that
+	 * compaction sends the input.
 	 */
-	#sendCompactionQueue(willRetry: boolean): void {
+	#sendCompactionQueue(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): void {
+		this.#mainCompactionEnds.delete(event);
 		const send = () =>
-			this.ctx.flushCompactionQueue({ willRetry }).catch((error: unknown) => {
+			this.ctx.flushCompactionQueue({ willRetry: event.willRetry }).catch((error: unknown) => {
 				this.ctx.showError(
 					`Failed to send queued messages: ${error instanceof Error ? error.message : String(error)}`,
 				);
