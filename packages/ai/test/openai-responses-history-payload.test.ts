@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
+	type AzureOpenAIResponsesOptions,
+	streamAzureOpenAIResponses,
+} from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
+import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -334,6 +338,127 @@ function selfHostedTurn(
 }
 
 describe("OpenAI responses history payload", () => {
+	// A model can pad a call's JSON with whitespace between tokens past OpenAI's 1,048,576-character
+	// limit on a replayed `arguments` string (#22900). Both request builders must send it compacted,
+	// with every value as written (`1.50` stays `1.50`), or every later request fails.
+	it("replays native function call arguments with oversized whitespace compacted, values as written", () => {
+		const padding = " ".repeat(1_500_000);
+		const nativeCall = Object.freeze({
+			...readFunctionCall("read", "notes.txt"),
+			namespace: "files",
+			arguments: `{"path":${padding}"notes.txt",${padding}"limit":1.50}`,
+		});
+		const codexModel = createCodexModel("gpt-5.5");
+		for (const provider of ["openai", "openai-codex"] as const) {
+			const incremental = provider === "openai";
+			const context: Context = {
+				messages: [
+					nativeTurn([nativeCall], {
+						provider,
+						incremental,
+						content: [readToolCall("read", "notes.txt")],
+						stopReason: "toolUse",
+					}),
+					readResult("read", "file contents"),
+				],
+			};
+			const input = incremental
+				? responsesInput(gpt5Mini, context)
+				: convertCodexResponsesMessages(codexModel, context);
+			expect(JSON.stringify(input).length, provider).toBeLessThanOrEqual(1_048_576);
+			expect(findItem(input, "function_call", "call_read"), provider).toMatchObject({
+				name: "read",
+				namespace: "files",
+				arguments: '{"path":"notes.txt","limit":1.50}',
+			});
+			expect(findItem(input, "function_call_output", "call_read"), provider).toBeDefined();
+		}
+	});
+
+	it.each(["user", "developer", "inputPrefix"] as const)(
+		"compacts oversized stored function call arguments from Codex %s",
+		async route => {
+			const model = createCodexModel("gpt-5.5");
+			const call = Object.freeze({
+				...readFunctionCall("stored", "notes.txt"),
+				arguments: `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`,
+			});
+			const items = [call, { type: "function_call_output", call_id: "call_stored", output: "file contents" }];
+			const messages: Context["messages"] = [user("Continue")];
+			if (route !== "inputPrefix") {
+				messages.unshift({
+					role: route,
+					content: "Stored history",
+					timestamp: 0,
+					providerPayload: historyPayload(model.provider, items),
+				});
+			}
+			const body = await buildTransformedCodexRequestBody(
+				model,
+				{ messages },
+				undefined,
+				undefined,
+				route === "inputPrefix" ? items : undefined,
+			);
+
+			const args = findItem(body.input, "function_call", "call_stored")?.arguments;
+			expect(String(args).length).toBeLessThanOrEqual(1_048_576);
+			expect(args).toBe('{"path":"notes.txt","limit":1.50}');
+			expect(findItem(body.input, "function_call_output", "call_stored")?.output).toBe("file contents");
+		},
+	);
+
+	// Harmony control-token escaping lengthens replayed arguments after the replay cap check, so a
+	// call stored exactly at the cap must still be sent within it, with the escaped value kept.
+	describe("escaped native function call arguments", () => {
+		const head = '{"text":"a <|end|> b <|end|> c",';
+		const tail = '"limit":1.50}';
+		const args = `${head}${" ".repeat(1_048_576 - head.length - tail.length)}${tail}`;
+		const call = Object.freeze({ ...readFunctionCall("read", "notes.txt"), arguments: args });
+		const result = { type: "function_call_output", call_id: "call_read", output: "file contents" };
+
+		function expectEscapedWithinCap(input: readonly unknown[] | undefined): void {
+			const sent = String(findItem(input, "function_call", "call_read")?.arguments);
+			expect(sent.length).toBeLessThanOrEqual(1_048_576);
+			expect(sent).toBe(String.raw`{"text":"a <\\|end\\|> b <\\|end\\|> c","limit":1.50}`);
+			expect(JSON.parse(sent).text).toBe(String.raw`a <\|end\|> b <\|end\|> c`);
+		}
+
+		it.each(["assistant", "user"] as const)("sends Azure gpt-oss %s history within the cap", async route => {
+			expect(args.length).toBe(1_048_576);
+			const model = getBundledModel<"azure-openai-responses">("azure", "gpt-oss-120b");
+			const messages: Context["messages"] =
+				route === "assistant"
+					? [
+							assistant([readToolCall("read", "notes.txt")], {
+								...turnOf(model),
+								stopReason: "toolUse",
+								providerPayload: historyPayload(model.provider, [call]),
+							}),
+							readResult("read", "file contents"),
+						]
+					: [user("Stored history", historyPayload(model.provider, [call, result])), user("Continue")];
+			const { promise, resolve } = Promise.withResolvers<Payload>();
+			const options: AzureOpenAIResponsesOptions = {
+				apiKey: "test-key",
+				azureBaseUrl: "https://example.openai.azure.com/openai/v1",
+				azureApiVersion: "v1",
+				signal: AbortSignal.abort(),
+				onPayload: payload => resolve(payload as Payload),
+			};
+			streamAzureOpenAIResponses(model, { messages }, options);
+
+			expectEscapedWithinCap((await promise).input);
+		});
+
+		it("sends Codex gpt-oss user history within the cap", async () => {
+			const messages = [user("Stored history", historyPayload("openai-codex", [call, result])), user("Continue")];
+			const body = await buildTransformedCodexRequestBody(createCodexModel("gpt-oss-120b"), { messages }, undefined);
+
+			expectEscapedWithinCap(body.input);
+		});
+	});
+
 	it("replays frozen native computer calls without writing to stored history", async () => {
 		const computer = Object.freeze({
 			type: "computer_call",
