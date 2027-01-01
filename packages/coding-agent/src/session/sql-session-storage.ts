@@ -5799,8 +5799,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// floor on its FIRST attempt while other rows are still queued, so every contended row is attempted
 			// early in the beat. A lone row, and any row's second attempt, gets the whole share.
 			const boundFor = (claim: LeaseClaim): number => {
-				const share = leaseWaitBoundMs(budgetEndsAt - performance.now(), queue.length + 1, concurrency);
-				return (attempts.get(claim) ?? 0) > 1 || queue.length === 0 ? share : Math.min(share, LEASE_WAIT_FLOOR_MS);
+				// MUTANT (scratch, not for push): every wait's lock bound is the 500 ms floor, whatever is left of the budget.
+				return LEASE_WAIT_FLOOR_MS;
 			};
 			// Answers whether the row spent its whole bound without an answer, so another attempt in this beat
 			// may still find its lock clear.
