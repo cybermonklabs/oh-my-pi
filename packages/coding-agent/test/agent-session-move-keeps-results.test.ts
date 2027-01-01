@@ -3,10 +3,13 @@
  * branch, a /btw branch, a rewind in place) goes by where the tool call that launched its job is. When the
  * conversation the move leads to holds that call too, the result gets its one turn there; when only the conversation
  * being left holds it, the result goes into that one, with no turn. A rewind that does not move, or a move that fails,
- * gives it its one turn where it is, once the move has ended. Read from the session files on disk, the current branch
- * and the model calls.
+ * gives it its one turn where it is, once the move has ended. A result that a `wait` has returned goes nowhere again.
+ * A dispose, or a transition that the move starts, before the move's end keeps what the move took in the conversation
+ * the session is in then. Read from the session files on disk, the current branch and the model calls.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -49,6 +52,8 @@ interface Fixture {
 	u2: string;
 	/** The last reply: the leaf. */
 	a3: string;
+	/** The directory that holds every session file. */
+	dir: string;
 }
 
 /**
@@ -103,7 +108,7 @@ async function start({ firstReplyMs }: { firstReplyMs?: number } = {}): Promise<
 	});
 	live.subscribe(() => {});
 	session = live;
-	return { live, jobs, mock, outgoingFile: live.sessionFile!, u1, u2, a3 };
+	return { live, jobs, mock, outgoingFile: live.sessionFile!, u1, u2, a3, dir };
 }
 
 async function copies(file: string | undefined): Promise<number> {
@@ -113,6 +118,25 @@ async function copies(file: string | undefined): Promise<number> {
 
 function onBranch(f: Fixture): number {
 	return JSON.stringify(f.live.sessionManager.getBranch()).split(MARKER).length - 1;
+}
+
+/** Copies of the result in all the session files. */
+async function allCopies(f: Fixture): Promise<number> {
+	let all = 0;
+	for (const name of fs.readdirSync(f.dir, { recursive: true }).map(String)) {
+		if (name.endsWith(".jsonl")) all += await copies(path.join(f.dir, name));
+	}
+	return all;
+}
+
+/**
+ * The copies of the result that a dispose now adds. It writes into the transcript a result still held for a move or
+ * still queued, so a result that a move took and did not give back, or gave back twice, shows here.
+ */
+async function keptAtDispose(f: Fixture): Promise<number> {
+	const before = await allCopies(f);
+	await f.live.dispose();
+	return (await allCopies(f)) - before;
 }
 
 /** How many model calls ran, and the most copies of the result any one of them saw. */
@@ -164,6 +188,30 @@ function refuse(): never {
 	throw new Error("fixture refused the move");
 }
 
+/** Hold the first store flush after a move's sort has taken the queue, until `open`; `entered` once it waits. */
+function holdFlushAfterSort(f: Fixture) {
+	const manager = f.live.sessionManager;
+	const flush = manager.flush.bind(manager);
+	const take = f.live.yieldQueue.takeEntries.bind(f.live.yieldQueue);
+	const entered = Promise.withResolvers<void>();
+	const open = Promise.withResolvers<void>();
+	let sorted = false;
+	let held = false;
+	spyOn(f.live.yieldQueue, "takeEntries").mockImplementation((kind, pick) => {
+		sorted = true;
+		return take(kind, pick);
+	});
+	spyOn(manager, "flush").mockImplementation(async (...args: Parameters<SessionManager["flush"]>) => {
+		if (sorted && !held) {
+			held = true;
+			entered.resolve();
+			await open.promise;
+		}
+		return flush(...args);
+	});
+	return { entered: entered.promise, open: () => open.resolve() };
+}
+
 describe("a move of the conversation keeps a waiting job result with its launch", () => {
 	for (const where of ["after", "before"] as const) {
 		it(`entry fork ${where} the launch`, async () => {
@@ -175,6 +223,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 			await settle(f);
 			const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
 			expect(seen).toEqual(newSession(where));
+			expect(await keptAtDispose(f)).toBe(0);
 		});
 
 		it(`branch ${where} the launch`, async () => {
@@ -186,6 +235,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 			await settle(f);
 			const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
 			expect(seen).toEqual(newSession(where));
+			expect(await keptAtDispose(f)).toBe(0);
 		});
 
 		it(`rewind in place ${where} the launch`, async () => {
@@ -203,6 +253,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 					? { file: 1, onBranch: 1, calls: 1, seen: 1 }
 					: { file: 1, onBranch: 0, calls: 0, seen: 0 },
 			);
+			expect(await keptAtDispose(f)).toBe(0);
 		});
 	}
 
@@ -216,6 +267,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 		await settle(f);
 		const seen = { old: await copies(f.outgoingFile), new: await copies(result.sessionFile), ...calls(f.mock) };
 		expect(seen).toEqual(newSession("after"));
+		expect(await keptAtDispose(f)).toBe(0);
 	});
 
 	// The sort stores what it keeps before the move, and the move waits for that: a prompt that starts in the wait
@@ -265,6 +317,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 				file: await copies(f.outgoingFile),
 				seen: calls(f.mock).seen,
 			}).toEqual({ moved: false, stays: true, file: 1, seen: 1 });
+			expect(await keptAtDispose(f)).toBe(0);
 		}, 20_000);
 	}
 
@@ -277,6 +330,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 		await settle(f);
 		const seen = { file: await copies(f.outgoingFile), onBranch: onBranch(f), ...calls(f.mock) };
 		expect(seen).toEqual({ file: 1, onBranch: 1, calls: 1, seen: 1 });
+		expect(await keptAtDispose(f)).toBe(0);
 	});
 
 	it("keeps a result whose idle turn is still being prepared once across a rewind that does not move", async () => {
@@ -317,6 +371,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 			waitedForPreparation: true,
 			atMostOneTurn: true,
 		});
+		expect(await keptAtDispose(f)).toBe(0);
 	});
 
 	for (const where of ["after", "before"] as const) {
@@ -339,6 +394,7 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 				during,
 			};
 			expect(seen).toEqual({ outcome: "failed", stayed: true, old: 1, calls: 1, seen: 1, during: [false] });
+			expect(await keptAtDispose(f)).toBe(0);
 		});
 
 		it(`gives the result its one turn where it is when a rewind in place ${where} the launch fails`, async () => {
@@ -358,6 +414,113 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 			await settleTurn(f);
 			const seen = { outcome, file: await copies(f.outgoingFile), onBranch: onBranch(f), ...calls(f.mock), during };
 			expect(seen).toEqual({ outcome: "failed", file: 1, onBranch: 1, calls: 1, seen: 1, during: [false] });
+			expect(await keptAtDispose(f)).toBe(0);
+		});
+	}
+
+	// A `wait` that returned the result took it for the conversation: it is not owed to it again. The move's cancel
+	// forgets which results a `wait` returned, so the move leaves such a result out when it takes it off the queue.
+	const RETURNED = {
+		"a rewind that does not move": async (f: Fixture) => {
+			expect(await f.live.abortForRewind()).toBe(false);
+			f.live.releaseHeldResults();
+		},
+		"a rewind that fails": async (f: Fixture) => {
+			expect(await f.live.abortForRewind()).toBe(false);
+			spyOn(f.live.sessionManager, "branch").mockImplementation(refuse);
+			spyOn(f.live.sessionManager, "resetLeaf").mockImplementation(refuse);
+			const outcome = await f.live.navigateTree(f.u2, { requireIdle: true }).then(
+				() => "moved",
+				() => "failed",
+			);
+			expect(outcome).toBe("failed");
+			f.live.releaseHeldResults();
+		},
+		"an entry fork after the launch": async (f: Fixture) => {
+			expect(await f.live.fork(f.a3)).toBe(true);
+		},
+	} as const;
+	for (const [name, move] of Object.entries(RETURNED)) {
+		it(`leaves out a result that a wait has returned, at ${name}`, async () => {
+			const f = await start();
+			const q = await queueResult(f);
+			// What a `wait` does with the finished results it returns.
+			f.jobs.consumeJobResults(["job"]);
+			await move(f);
+			q.release();
+			await settle(f);
+			expect({ all: await allCopies(f), ...calls(f.mock) }).toEqual({ all: 0, calls: 0, seen: 0 });
+			expect(await keptAtDispose(f)).toBe(0);
+		});
+	}
+
+	// The sort handed the result on to the conversation the fork leads to; a dispose before the fork's end keeps it in
+	// the conversation the dispose closes, as it keeps one still queued.
+	it("keeps once where it is a result an entry fork carries when a dispose comes while the fork waits", async () => {
+		const f = await start();
+		const q = await queueResult(f);
+		const held = holdFlushAfterSort(f);
+		const forking = f.live.fork(f.a3).catch(() => false);
+		await held.entered;
+		const disposing = f.live.dispose();
+		await Bun.sleep(100);
+		held.open();
+		await forking;
+		await disposing;
+		q.release();
+		expect({ old: await copies(f.outgoingFile), all: await allCopies(f), ...calls(f.mock) }).toEqual({
+			old: 1,
+			all: 1,
+			calls: 0,
+			seen: 0,
+		});
+	});
+
+	// A transition that the fork starts before it ends (its mode reconciler) keeps what the fork's sort handed on in the
+	// conversation the fork led to, which holds the launch; the fork's end then has nothing left to give back.
+	const NESTED = {
+		"a /new that goes on": { turns: 0, run: (f: Fixture) => f.live.newSession() },
+		"a switch that is refused": {
+			turns: 1,
+			run: (f: Fixture) => {
+				const broken = path.join(f.dir, "broken.jsonl");
+				fs.mkdirSync(broken);
+				return f.live.switchSession(broken).catch(() => false);
+			},
+		},
+	} as const;
+	for (const [name, { turns, run }] of Object.entries(NESTED)) {
+		it(`keeps once with its launch a result an entry fork carries, at ${name} that the fork starts`, async () => {
+			const f = await start();
+			const during = watchStarts(f);
+			const q = await queueResult(f);
+			let forkFile: string | undefined;
+			let nested: Promise<boolean> | undefined;
+			f.live.setSessionSwitchReconciler(async () => {
+				if (nested) return;
+				forkFile = f.live.sessionFile;
+				nested = run(f);
+				await nested;
+			});
+			expect(await f.live.fork(f.a3)).toBe(true);
+			q.release();
+			if (turns > 0) await settleTurn(f);
+			else await settle(f);
+			expect({
+				nested: await nested,
+				inFork: await copies(forkFile),
+				all: await allCopies(f),
+				...calls(f.mock),
+				during,
+			}).toEqual({
+				nested: turns === 0,
+				inFork: 1,
+				all: 1,
+				calls: turns,
+				seen: turns,
+				during: Array(turns).fill(false),
+			});
+			expect(await keptAtDispose(f)).toBe(0);
 		});
 	}
 });

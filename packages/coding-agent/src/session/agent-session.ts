@@ -1555,8 +1555,8 @@ type SetSessionNameWithTrigger = (
 ) => Promise<boolean>;
 /** Completed results taken off the yield queue with their receipts, by queue kind. */
 type TakenResults = Array<[kind: string, entries: StoredEntry[]]>;
-/** What a move's sort hands on, and whether it kept here a result owed a turn (`AgentSession#endMove`). */
-type SortedResults = { carried: TakenResults; kept: boolean };
+/** Whether a move's sort kept here a result owed a turn (`AgentSession#endMove`). */
+type SortedResults = { kept: boolean };
 
 /** The operator's latest message while an auto-titled session is unnamed: what its title names. */
 interface TitleInput {
@@ -2341,6 +2341,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #asyncDeliveriesInFlight = new Map<Promise<unknown>, AsyncDeliveryInFlight>();
 	/** The completed results {@link abortForRewind} took off the queue, for the move of its rewind ({@link navigateTree}). */
 	#heldForRewind: TakenResults = [];
+	/**
+	 * The completed results a move's sort handed on, for the move's end ({@link #endMove}); a dispose or switch that
+	 * comes first keeps them here ({@link #keepQueuedResults}).
+	 */
+	#heldForMove: TakenResults = [];
 	/**
 	 * The records each wake turn holds while it waits to start, with the session generation it started in: the
 	 * preparation of an idle flush's turn (the yield queue's `injectIdle`) or of an IRC wake ({@link #startIrcWake}),
@@ -6825,8 +6830,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * does not drop it and its idle flush takes it (`skipIdleFlush`). A transition that does not go on owes it that turn.
 	 */
 	#keepQueuedResults(left?: LocalProtocolOptions): boolean {
-		// What a rewind holds goes with the queue: the conversation it belongs to is being left.
+		// What a rewind or a move holds goes with the queue: the conversation it belongs to is being left.
 		this.#carryResults(this.#heldForRewind.splice(0));
+		this.#carryResults(this.#heldForMove.splice(0));
 		const kept = this.#keepResultsAtDispose(this.yieldQueue.take("async-result"), undefined, left);
 		if (this.#runActive && this.#dropsPassiveResults) return kept;
 		const passiveKept = this.#keepResultsAtDispose(this.yieldQueue.take("passive-job-result"), undefined, left);
@@ -6866,13 +6872,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		const carried = this.#takeResults(entry => launches.has(entry.job?.toolCallId ?? ""));
 		const kept = this.#keepQueuedResults();
+		// After the keep above, which would put them back on the queue and keep them here.
+		this.#heldForMove = carried;
 		await this.#storeKeptResults();
-		return { carried, kept };
+		return { kept };
 	}
 
 	/** After a move: queue the results its sort handed on; if it did not move, give those it kept here their turn. */
 	#endMove(sorted: SortedResults, moved: boolean): void {
-		this.#carryResults(sorted.carried);
+		this.#carryResults(this.#heldForMove.splice(0));
 		if (sorted.kept && !moved) this.#turnForKeptResults();
 	}
 
@@ -25007,7 +25015,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let advisorRecordersDetached = false;
 		// The completed results whose launch the new session holds: queued there once the move is done, or back here,
 		// where a move that fails gives those it kept their turn.
-		let sorted: SortedResults = { carried: [], kept: false };
+		let sorted: SortedResults = { kept: false };
 		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, sessionTransitioned) };
 		try {
 			const bashTransition = this.#bash.beginSessionTransition();
@@ -25242,7 +25250,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let billed: ModelUsageEntry | undefined;
 		// The completed results whose launch the branch holds: queued there once the move is done, or back here, where a
 		// move that fails gives those it kept their turn.
-		let sorted: SortedResults = { carried: [], kept: false };
+		let sorted: SortedResults = { kept: false };
 		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, sessionTransitioned) };
 		try {
 			advisorRecordersDetached = true;
