@@ -1768,7 +1768,8 @@ interface WaitBounds {
 	atLeastMs: number | undefined;
 	/**
 	 * At most this long: the server's clock from the last sample that lists the held transaction to a sample taken
-	 * after the connection's last write ended, or `undefined` where either reading is missing.
+	 * after the connection's last write ended, less each stretch between two samples in which the server's row lock
+	 * wait counters show no wait, or `undefined` where either reading is missing.
 	 */
 	atMostMs: number | undefined;
 	/** Whether the server saw this connection in `LOCK WAIT` before the held transaction ended. */
@@ -1796,10 +1797,23 @@ interface TrxState {
 	waitStartedMs: number | undefined;
 }
 
-/** One sample of the server's transactions: the server's clock, and each connection's transaction. */
+/**
+ * One sample of the server's transactions: the server's clock, each connection's transaction, and the server's row
+ * lock wait counters, every connection's, or `undefined` where the server did not give one.
+ */
 interface TrxSample {
+	/** The server's clock as the sample's statement began (`NOW(3)` gives the statement's start). */
 	atMs: number;
+	/**
+	 * The server's clock read by a statement sent once the sample's statement had returned. The server took every
+	 * reading of the sample between `atMs` and this: a statement can read its tables and counters well after it began.
+	 */
+	untilMs: number;
 	states: Map<number, TrxState>;
+	/** `Innodb_row_lock_waits`: the row lock waits the server has begun so far. */
+	lockWaits: number | undefined;
+	/** `Innodb_row_lock_current_waits`: the row lock waits in progress as the sample was read. */
+	lockWaitsNow: number | undefined;
 }
 
 /** The held transaction a release is measured by: the connection it runs on and the transaction's own id. */
@@ -1847,14 +1861,23 @@ const TRX_SAMPLE_GAP_MS = 150;
  * look as though it waited. The matrix's bound and the rows after it are measured from these samples, not from
  * elapsed time here: elapsed time less this process's stalls read 198 ms for a lock wait the server listed for
  * 1,802 ms, because the write's time in the hold was taken off as the stall's.
+ *
+ * The same statement reads the server's row lock wait counters (see {@link TrxSample}): from
+ * `performance_schema.global_status` on MySQL, and from `information_schema.GLOBAL_STATUS` on MariaDB, whose
+ * Performance Schema is off by default and then lists no status. A second statement reads the server's clock once
+ * the first has returned, so each sample's readings lie between two readings of the clock.
  */
-function watchTransactions(on: ReservedSQL): TrxWatch {
+function watchTransactions(on: ReservedSQL, server: string): TrxWatch {
 	const samples: TrxSample[] = [];
+	const status = server === "mariadb" ? "information_schema.GLOBAL_STATUS" : "performance_schema.global_status";
 	const query =
 		`SELECT ${DB_NOW.mysql} AS now_ms, t.trx_mysql_thread_id AS thread, t.trx_id AS trx, t.trx_state AS state, ` +
 		`t.trx_requested_lock_id AS lock_id, CAST(t.trx_wait_started AS CHAR) AS wait_started, ` +
-		`UNIX_TIMESTAMP(t.trx_wait_started) * 1000 AS wait_started_ms ` +
+		`UNIX_TIMESTAMP(t.trx_wait_started) * 1000 AS wait_started_ms, ` +
+		`(SELECT VARIABLE_VALUE FROM ${status} WHERE VARIABLE_NAME = 'Innodb_row_lock_waits') AS lock_waits, ` +
+		`(SELECT VARIABLE_VALUE FROM ${status} WHERE VARIABLE_NAME = 'Innodb_row_lock_current_waits') AS lock_waits_now ` +
 		`FROM (SELECT 1 AS one) AS clock LEFT JOIN information_schema.innodb_trx AS t ON 1 = 1`;
+	const clock = `SELECT ${DB_NOW.mysql} AS now_ms`;
 	let lastEnded = 0;
 	let chain: Promise<unknown> = Promise.resolve();
 	const read = async (): Promise<TrxSample> => {
@@ -1872,7 +1895,19 @@ function watchTransactions(on: ReservedSQL): TrxWatch {
 					waitStartedMs: row.state === "LOCK WAIT" ? Number(row.wait_started_ms) : undefined,
 				});
 			}
-			const sample = { atMs: Number(rows[0]?.now_ms), states };
+			const [until] = (await on.unsafe(clock)) as Array<Record<string, unknown>>;
+			const first = rows[0];
+			const sample = {
+				atMs: Number(first?.now_ms),
+				untilMs: Number(until?.now_ms),
+				states,
+				lockWaits:
+					first?.lock_waits === null || first?.lock_waits === undefined ? undefined : Number(first.lock_waits),
+				lockWaitsNow:
+					first?.lock_waits_now === null || first?.lock_waits_now === undefined
+						? undefined
+						: Number(first.lock_waits_now),
+			};
 			samples.push(sample);
 			return sample;
 		} finally {
@@ -1910,22 +1945,34 @@ function watchTransactions(on: ReservedSQL): TrxWatch {
  * of `holder`'s id: a transaction the store then runs on the same connection has another id, so it does not hide the
  * release. The sample before it still lists the held transaction, so the hold ended between the two.
  *
- * At most: the server's clock from that last sample of the held transaction to the sample at `end`. Every moment the
- * connection could have waited after the release lies between those two readings, whatever the samples between them
- * saw or missed; a stall of this process between them only widens the bound. A connection whose writes had all ended
- * while the hold was still listed waited 0.
+ * At most: the server's clock from that last sample of the held transaction to the sample at `end`, each taken at
+ * its statement's start (`atMs`), less what the server's row lock wait counters clear. A stretch between two
+ * samples is clear when no wait was in progress at either (`Innodb_row_lock_current_waits` 0 at both) and none
+ * began between them (`Innodb_row_lock_waits` the same at both). Both count every connection's waits; on MySQL
+ * 8.4.13 and MariaDB 11.8.10 both go up as a wait begins (400 ms into a wait each was one higher), and with the
+ * check at both ends a stretch holds no wait whether the total went up at a wait's start or at its end. A statement
+ * reads the counters somewhere between its start and the clock read after it (`untilMs`), so of a clear stretch only
+ * the part from the first sample's `untilMs` to the second's `atMs` lies between the two readings for certain, and
+ * only that part is taken off. Every moment the connection could have waited after the release lies in the span,
+ * and a part taken off holds none of it; the rest counts whole, whoever waited in it. So the bound is never above
+ * the span, and what the write ran after its lock was granted, with this process's read of its end, counts only
+ * where some connection waited then or a sample was being read. A stall of this process only widens the bound:
+ * without a sample, the stretch it split is clear only where both of its parts were. A counter or clock reading the
+ * server did not give clears nothing. A connection whose writes had all ended while the hold was still listed
+ * waited 0.
  *
- * At least: the time the samples list the connection in a wait after the release. A wait is one lock request: the
- * transaction, the lock it asks for and the second the server says it started waiting (`trx_wait_started`, a
- * DATETIME). Each wait counts from its start to its last sample, by the server's clock, and only from the release
- * on. Its start is taken as its first sample or the end of the second it started in, whichever is earlier: both are
- * at or after the true start, so a stall of this process over the start of a wait hides less than a second of it.
- * The waits of one connection add up, and the time between two of them is no wait.
+ * At least: the time the samples up to `end` list the connection in a wait after the release. A wait is one lock
+ * request: the transaction, the lock it asks for and the second the server says it started waiting
+ * (`trx_wait_started`, a DATETIME). Each wait counts from its start to its last sample's `atMs`, by the server's
+ * clock, and only from the release sample's `untilMs` on, the latest the hold can have ended. Its start is taken as
+ * its first sample's `untilMs` or the end of the second it started in, whichever is earlier: both are at or after the
+ * true start, so a stall of this process over the start of a wait hides less than a second of it. The waits of one
+ * connection add up, and the time between two of them is no wait.
  *
  * A wait the samples never list, or list only in part, lies between the two: a sampler stalled from the release
- * until the write ended counts 0 at least and the whole stretch at most, which {@link waitWithin} reports as
- * UNKNOWN, never as a wait of 0. Where no sample lacks the held transaction, or `end` names no sample, the bound
- * it needs is `undefined`: the watcher cannot say.
+ * until the write ended counts 0 at least and, where a wait was in progress or began in the stall, the whole stretch
+ * at most, which {@link waitWithin} reports as UNKNOWN, never as a wait of 0. Where no sample lacks the held
+ * transaction, or `end` names no sample, the bound it needs is `undefined`: the watcher cannot say.
  */
 function lockWaitAfter(
 	samples: readonly TrxSample[],
@@ -1942,7 +1989,7 @@ function lockWaitAfter(
 	const release = samples[after];
 	if (!release) return { atLeastMs: undefined, atMostMs: undefined, sawLockWait };
 	const spans = new Map<string, { from: number; to: number }>();
-	for (const sample of samples) {
+	for (const sample of end === undefined ? samples : samples.slice(0, end + 1)) {
 		const state = sample.states.get(id);
 		if (!state?.wait) continue;
 		const span = spans.get(state.wait);
@@ -1953,15 +2000,18 @@ function lockWaitAfter(
 		// The end of the second the server says the wait began in; a value off by more than a minute (another time
 		// zone) is not used.
 		const second = (state.waitStartedMs ?? Number.NaN) + 1000;
-		const from = second <= sample.atMs && second > sample.atMs - 60_000 ? second : sample.atMs;
+		const from = second <= sample.untilMs && second > sample.untilMs - 60_000 ? second : sample.untilMs;
 		spans.set(state.wait, { from, to: sample.atMs });
 	}
 	let total = 0;
-	for (const { from, to } of spans.values()) total += Math.max(0, to - Math.max(from, release.atMs));
+	for (const { from, to } of spans.values()) total += Math.max(0, to - Math.max(from, release.untilMs));
 	return { atLeastMs: Math.round(total), atMostMs: waitCeiling(samples, after, holder, end), sawLockWait };
 }
 
-/** {@link lockWaitAfter}'s upper bound: the server's clock from the last sample of the hold to the sample at `end`. */
+/**
+ * {@link lockWaitAfter}'s upper bound: the server's clock from the last sample of the hold to the sample at `end`,
+ * less the parts of the stretches between samples that the server's row lock wait counters clear.
+ */
 function waitCeiling(
 	samples: readonly TrxSample[],
 	after: number,
@@ -1975,7 +2025,20 @@ function waitCeiling(
 	if (end < after) return holds(ended) ? 0 : undefined;
 	const lastHeld = samples[after - 1];
 	if (!lastHeld || !holds(lastHeld)) return undefined;
-	return Math.max(0, Math.round(ended.atMs - lastHeld.atMs));
+	let ceiling = 0;
+	for (let index = after; index <= end; index++) {
+		const [from, to] = [samples[index - 1], samples[index]];
+		if (!from || !to) return undefined;
+		const cleared =
+			from.lockWaitsNow === 0 &&
+			to.lockWaitsNow === 0 &&
+			from.lockWaits !== undefined &&
+			from.lockWaits === to.lockWaits &&
+			from.untilMs >= from.atMs;
+		// A clear stretch counts only the first sample's own read: the counters may have been read at its end.
+		ceiling += cleared ? Math.min(from.untilMs, to.atMs) - from.atMs : to.atMs - from.atMs;
+	}
+	return Math.max(0, Math.round(ceiling));
 }
 
 /**
@@ -2139,7 +2202,7 @@ for (const [isolation, hold] of [
 			const writer = await sideConnection(db, false);
 			// The server's own account of every transaction, for the wait bound (see watchTransactions).
 			const watcher = await sideConnection(db);
-			const watch = watchTransactions(watcher.connection);
+			const watch = watchTransactions(watcher.connection, db.server);
 			let deleteHolder: HeldTransaction | undefined;
 			let checkHolder: HeldTransaction | undefined;
 			// With `hold`, purge held off from before the first phase to before the last: a snapshot of another
@@ -2391,6 +2454,11 @@ async function sampledUntil(watch: TrxWatch, test: (sample: TrxSample) => boolea
 //   process stalls 2.5 s from 50 ms after it sends that write, so the watcher first sees the wait 2.5 s in: out of
 //   line, since the second the server dates the wait to bounds what a stall over its start hides. Measured from
 //   the first sample alone, the wait reads about 0.5 s.
+// - run after the wait: no second hold, and the write, an update of the held row alone, runs on 2 s on the server
+//   once its lock is granted (a sleep in its SET, which the server evaluates once it holds the row's lock): in line,
+//   since the server's lock wait counters show no wait while it runs. The span to the write's end read it UNKNOWN;
+//   so it read, in the stall only leg, a loaded run's write that ended 1.1 s after it was sent with no lock wait
+//   listed after the release.
 // In each the first write was in LOCK WAIT on the server before the release.
 const WAIT_VERDICTS = {
 	"lock only": "out of line",
@@ -2398,6 +2466,7 @@ const WAIT_VERDICTS = {
 	"stall over the write's end": "UNKNOWN",
 	"lock during stall": "out of line",
 	"lock that starts in a stall": "out of line",
+	"run after the wait": "in line",
 } as const;
 
 /** `wait` against the legs' bound of 1 s (see {@link waitWithin}). */
@@ -2435,9 +2504,11 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 			const waiter = await sideConnection(db, false);
 			const second = await sideConnection(db, false);
 			const watcher = await sideConnection(db);
-			const watch = watchTransactions(watcher.connection);
+			const watch = watchTransactions(watcher.connection, db.server);
 			const lock = `SELECT sha256 FROM ${db.table}_blobs WHERE sha256 = ? FOR UPDATE`;
 			const update = `UPDATE ${db.table}_blobs SET created_ms = created_ms + 1 WHERE sha256 IN (?, ?)`;
+			// The server evaluates the SET of a row once it holds the row's lock, so the write sleeps after its wait.
+			const runsOn = `UPDATE ${db.table}_blobs SET created_ms = created_ms + 1 + 0 * SLEEP(2) WHERE sha256 = ?`;
 			const waits = (id: number) => (sample: TrxSample) => sample.states.get(id)?.wait !== undefined;
 			try {
 				for (const side of [waiter, second])
@@ -2453,7 +2524,11 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 				}
 				const startedAt = performance.now();
 				// Bun sends a query only once it is awaited, executed or given a `.then()`: this sends it now.
-				const writing = waiter.connection.unsafe(update, [low.key, high.key]).then(result => result);
+				const writing = (
+					leg === "run after the wait"
+						? waiter.connection.unsafe(runsOn, [low.key])
+						: waiter.connection.unsafe(update, [low.key, high.key])
+				).then(result => result);
 				// The premise: the write waits for the held transaction, and the server lists it so.
 				expect(await sampledUntil(watch, waits(waiter.id))).toBe(true);
 				const firstWait = watch
@@ -2476,7 +2551,8 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 					// Sent right after a sample, and the stall begins 50 ms later: Bun writes the query to the socket on
 					// the event loop, not in the call (sent and stalled at once, the server dated the wait 0.3 to 0.5 s
 					// before the first sample listed it), and the watcher's next read waits out its 150 ms gap, which the
-					// stall then holds up. So the wait starts inside the stall, and no read lists it before the end.
+					// stall then holds up. So the stall hides the wait's start from the watcher: no read lists the wait
+					// until the stall ends.
 					await watch.sample();
 					secondWriting = second.connection.unsafe(update, [high.key, high.key]).then(result => result);
 					await Bun.sleep(50);
@@ -2501,7 +2577,7 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 				await writing;
 				await secondWriting;
 				const elapsedMs = Math.round(performance.now() - startedAt);
-				// The far end of the wait: the server's clock once the writes have ended.
+				// The sample after the writes ended: the end of the span the ceiling is taken over.
 				const ended = await watch.sample();
 				const end = watch.samples().lastIndexOf(ended);
 				if (leg === "stall only") {
@@ -2512,7 +2588,7 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 				const first = lockWaitAfter(samples, mark, holder, waiter.id, end);
 				const result = lockWaitAfter(samples, mark, holder, measured, end);
 				const verdict = waitVerdict(result);
-				// The release, and the stretch between the last sample of the hold and the far end of the wait.
+				// The release, and the samples from the last one of the hold to the one after the writes ended.
 				const released = samples.findIndex(
 					(sample, index) => index >= mark && sample.states.get(holder.id)?.trx !== holder.trx,
 				);
@@ -2525,6 +2601,23 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 				const seen = samples.find(sample => sample.states.get(measured)?.wait !== undefined);
 				const state = seen?.states.get(measured);
 				const unseenMs = seen && state?.waitStartedMs !== undefined ? seen.atMs - state.waitStartedMs : undefined;
+				// Each sample from the last one of the hold to the write's end: the server's clock from that first sample,
+				// the measured connection's state, the server's row lock waits begun so far and in progress, and how long
+				// the sample took to read by the server's clock.
+				const trace = window.map(
+					sample =>
+						`${sample.atMs - (window[0]?.atMs ?? 0)}:${sample.states.get(measured)?.state ?? "-"}:` +
+						`${sample.lockWaits ?? "?"}/${sample.lockWaitsNow ?? "?"}:${sample.untilMs - sample.atMs}`,
+				);
+				// The write's run after its wait: a sample a second or more after the release lists it running.
+				const releasedAtMs = samples[released]?.atMs ?? Number.POSITIVE_INFINITY;
+				const ranOn = window.some(
+					sample => sample.states.get(measured)?.state === "RUNNING" && sample.atMs - releasedAtMs >= 1000,
+				);
+				// Whether a sample after the release, up to the write's end, lists the write in a wait.
+				const waitedAfter = samples
+					.slice(released + 1, end + 1)
+					.some(sample => sample.states.get(measured)?.wait !== undefined);
 				console.log(
 					"WAIT_BOUND",
 					JSON.stringify({
@@ -2541,12 +2634,17 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 						verdict,
 						gappedResult,
 						gappedVerdict: gappedResult ? waitVerdict(gappedResult) : undefined,
+						ranOn,
+						waitedAfter,
+						trace,
 					}),
 				);
 				expect(first.sawLockWait).toBe(true);
 				// Both ends were read: a verdict of UNKNOWN below is the two bounds disagreeing, not a missing sample.
 				expect(result.atLeastMs).toBeDefined();
 				expect(result.atMostMs).toBeDefined();
+				// The ceiling lies at or above every wait the samples list.
+				expect(result.atMostMs ?? 0).toBeGreaterThanOrEqual(result.atLeastMs ?? 0);
 				// The premises of the stalls: the one over the write's end left the watcher blind inside the wait, the
 				// one after it outside, each for at least 1.5 s by the server's clock.
 				if (leg === "stall over the write's end") expect(longestGapMs(window)).toBeGreaterThanOrEqual(1500);
@@ -2554,8 +2652,15 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 					expect(longestGapMs(window)).toBeLessThan(1000);
 					expect(longestGapMs(samples.slice(end))).toBeGreaterThanOrEqual(1500);
 				}
-				// The premise of the last leg: the wait began in the stall, at least 2 s before the watcher saw it.
+				// The premise of the stall over a wait's start: the watcher first listed the wait at least 2 s after the
+				// second the server dates its start to.
 				if (leg === "lock that starts in a stall") expect(unseenMs).toBeGreaterThanOrEqual(2000);
+				// The premise of the run after the wait: the server lists the write running a second or more after the
+				// release, and no sample after the release lists it waiting.
+				if (leg === "run after the wait") {
+					expect(ranOn).toBe(true);
+					expect(waitedAfter).toBe(false);
+				}
 				expect(verdict).toBe(WAIT_VERDICTS[leg]);
 				if (gappedResult) {
 					expect(gappedResult.atLeastMs).toBe(0);
@@ -2569,6 +2674,176 @@ for (const leg of Object.keys(WAIT_VERDICTS) as Array<keyof typeof WAIT_VERDICTS
 		60_000,
 	);
 }
+
+// The bounds on traces built here, with no server. Connection 1 holds the transaction that the write, connection 2,
+// waits for; the first sample lists both, with the server's row lock waits begun and in progress at 1 and 1, and the
+// release is the sample at 150 ms. Samples come every 150 ms, and each is read in no time, unless a case says
+// otherwise. After the release:
+// - runs on: the write runs for a second with no wait begun or in progress: [0, 150], in line.
+// - nine hidden waits: the write is listed running, but a wait begins in each of the nine stretches from 150 to
+//   1500 ms, where nine waits of 120 ms fit unlisted: each stretch counts, [0, 1500], UNKNOWN.
+// - waits again: the write is listed waiting for a second lock at 300 and 450 ms: [150, 600], in line.
+// - one wait sample fewer: the same without the sample at 450 ms, as a stall of this process leaves it: the ceiling
+//   is not lower, [0, 600].
+// - a wait at the end: the sample at `end`, 600 ms, lists a wait the server dates to the second that ended at 400 ms:
+//   the stretch it began in counts, [200, 450], in line.
+// - a wait after the end: the write's end is the sample at 300 ms, and later samples list it waiting: the floor ends
+//   at the end, [0, 150].
+// - another's wait: the write runs on while another connection waits from 300 to 450 ms: those stretches count,
+//   [0, 600], in line.
+// - a stall the counters clear: the sample after the release comes 1.8 s later, and no wait began: [0, 150].
+// - a stall with a wait in it: the same, but a wait began in the stall: [0, 1950], UNKNOWN.
+// - no counters: the server gave none after the release, so no stretch is cleared: [0, 300], in line.
+// - a slow read: the sample at 300 ms read its counters as late as 1600 ms, the clock read after it, so a wait from 350
+//   to 1550 ms could precede that reading: the read counts whole, [0, 1600], UNKNOWN.
+it("the matrix's wait bound leaves out of its ceiling only the stretches the server's lock wait counters clear", () => {
+	const holder: HeldTransaction = { id: 1, trx: "10" };
+	const write = 2;
+	const held: TrxState = { trx: holder.trx, state: "RUNNING", wait: undefined, waitStartedMs: undefined };
+	const running: TrxState = { trx: "20", state: "RUNNING", wait: undefined, waitStartedMs: undefined };
+	const waiting = (lock: string, waitStartedMs?: number): TrxState => ({
+		trx: "20",
+		state: "LOCK WAIT",
+		wait: `20 ${lock} ${waitStartedMs ?? ""}`,
+		waitStartedMs,
+	});
+	const sample = (
+		atMs: number,
+		state: TrxState | undefined,
+		lockWaits: number | undefined,
+		lockWaitsNow: number | undefined,
+		untilMs = atMs,
+	): TrxSample => {
+		const states = new Map<number, TrxState>();
+		if (atMs === 0) states.set(holder.id, held);
+		if (state) states.set(write, state);
+		return { atMs, untilMs, states, lockWaits, lockWaitsNow };
+	};
+	const start = sample(0, waiting("first"), 1, 1);
+	const waitsAgain = [
+		start,
+		sample(150, running, 1, 0),
+		sample(300, waiting("second"), 2, 1),
+		sample(450, waiting("second"), 2, 1),
+		sample(600, running, 2, 0),
+		sample(750, undefined, 2, 0),
+	];
+	const cases = [
+		{
+			name: "runs on",
+			trace: [start, ...[150, 300, 450, 600, 750, 900, 1050].map(atMs => sample(atMs, running, 1, 0))],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 150,
+			verdict: "in line",
+		},
+		{
+			name: "nine hidden waits",
+			trace: [
+				start,
+				sample(150, running, 1, 0),
+				...[2, 3, 4, 5, 6, 7, 8, 9, 10].map(waits => sample(150 * waits, running, waits, 0)),
+			],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 1500,
+			verdict: "UNKNOWN",
+		},
+		{ name: "waits again", trace: waitsAgain, end: undefined, atLeastMs: 150, atMostMs: 600, verdict: "in line" },
+		{
+			name: "one wait sample fewer",
+			trace: waitsAgain.filter(({ atMs }) => atMs !== 450),
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 600,
+			verdict: "in line",
+		},
+		{
+			name: "a wait at the end",
+			trace: [
+				start,
+				sample(150, running, 1, 0),
+				sample(300, running, 1, 0),
+				sample(600, waiting("third", -600), 2, 1),
+			],
+			end: undefined,
+			atLeastMs: 200,
+			atMostMs: 450,
+			verdict: "in line",
+		},
+		{
+			name: "a wait after the end",
+			trace: [
+				start,
+				sample(150, running, 1, 0),
+				sample(300, undefined, 1, 0),
+				sample(450, waiting("later"), 2, 1),
+				sample(600, waiting("later"), 2, 1),
+			],
+			end: 2,
+			atLeastMs: 0,
+			atMostMs: 150,
+			verdict: "in line",
+		},
+		{
+			name: "another's wait",
+			trace: [
+				start,
+				sample(150, running, 1, 0),
+				sample(300, running, 2, 1),
+				sample(450, running, 2, 1),
+				sample(600, running, 2, 0),
+				sample(750, undefined, 2, 0),
+			],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 600,
+			verdict: "in line",
+		},
+		{
+			name: "a stall the counters clear",
+			trace: [start, sample(150, running, 1, 0), sample(1950, undefined, 1, 0)],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 150,
+			verdict: "in line",
+		},
+		{
+			name: "a stall with a wait in it",
+			trace: [start, sample(150, running, 1, 0), sample(1950, undefined, 2, 0)],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 1950,
+			verdict: "UNKNOWN",
+		},
+		{
+			name: "no counters",
+			trace: [start, sample(150, running, undefined, undefined), sample(300, undefined, undefined, undefined)],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 300,
+			verdict: "in line",
+		},
+		{
+			name: "a slow read",
+			trace: [start, sample(150, running, 1, 0), sample(300, running, 2, 0, 1600), sample(1750, undefined, 2, 0)],
+			end: undefined,
+			atLeastMs: 0,
+			atMostMs: 1600,
+			verdict: "UNKNOWN",
+		},
+	];
+	const measured = cases.map(({ name, trace, end }) => ({
+		name,
+		...lockWaitAfter(trace, 1, holder, write, end ?? trace.length - 1),
+	}));
+	expect(measured).toEqual(
+		cases.map(({ name, atLeastMs, atMostMs }) => ({ name, atLeastMs, atMostMs, sawLockWait: true })),
+	);
+	expect(measured.map(bounds => [bounds.name, waitVerdict(bounds)])).toEqual(
+		cases.map(({ name, verdict }) => [name, verdict]),
+	);
+});
 
 // A sweep between a directory delete and its orphan check (#deleteOrphansAfter) takes a blob the delete left, so the
 // check's lock of the blob's row, taken with no read before, finds no row. At REPEATABLE READ, once purge has removed
