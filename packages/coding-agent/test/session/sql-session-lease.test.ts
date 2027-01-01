@@ -781,12 +781,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						return result;
 					},
 				});
+				/** PLANT: the client, for a stray statement. */
+				let stray: SqlSessionStorageTransaction | undefined;
 				const storage = await db.open({
 					lease,
 					wrap: client => {
 						const slotsOf =
 							typeof client.options.max === "number" ? client.options.max : Number.POSITIVE_INFINITY;
 						const reserve = client.reserve?.bind(client);
+						stray = watch(client);
 						return {
 							options: client.options,
 							unsafe: watch(client).unsafe,
@@ -859,6 +862,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await sleepUntil(lateAt);
 					const late: Probe = { startedAt: performance.now() };
 					const lateWrite = probes.run(late, () => storage.writeText(second, transcript(OTHER_ID, "late")));
+					// PLANT: a stray COMMIT on the store's client, outside any write, while the late write waits.
+					setTimeout(() => void stray?.unsafe("COMMIT").catch(() => undefined), 100);
 					const lateDone = lateWrite.then(
 						() => undefined,
 						(err: unknown) => err,
