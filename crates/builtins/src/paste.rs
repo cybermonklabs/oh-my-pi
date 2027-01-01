@@ -208,12 +208,7 @@ fn paste(
 					remove_trailing_line_ending(line_ending, &mut output);
 					last = Some(i);
 				}
-				append(
-					&mut output,
-					delimiter_state.next_delimiter(),
-					limit,
-					&names[last.unwrap_or(i)],
-				)?;
+				output.extend_from_slice(delimiter_state.next_delimiter());
 			}
 			if eof_count == source_count {
 				break;
