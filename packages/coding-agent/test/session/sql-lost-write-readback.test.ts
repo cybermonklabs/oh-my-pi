@@ -281,7 +281,7 @@ for (const late of [true, false]) {
 									if (row && params?.includes(created)) ticket.create = true;
 									if (armed && query === "COMMIT" && ticket.create && lostAt === undefined) {
 										// The create holds the gate's only slot: an append queues behind it in the bulk lane.
-										holder = writers.holder?.append(`${JSON.stringify({ line: "holder" })}\n`);
+										holder = writers.holder?.append(`${JSON.stringify({ line: "holder" })}\n`).then(() => {});
 										await until(() => queuedBehind() === 1, 10_000, { what: "the holder queued" });
 										// The COMMIT runs, and its answer is lost.
 										await connection.unsafe(query, params);
@@ -366,7 +366,7 @@ for (const late of [true, false]) {
 					reserved: tickets.length - atLost,
 				};
 				expect(queued).toEqual({ held: 1, bulk: 1, interactive: 0, reserved: 1 });
-				follower = followerWriter.append(`${JSON.stringify({ line: "follower" })}\n`);
+				follower = followerWriter.append(`${JSON.stringify({ line: "follower" })}\n`).then(() => {});
 				follower.catch(() => undefined);
 				await until(() => lanes.waiting("bulk") === 2, 10_000, { what: "the follower queued behind the wait" });
 				if (late) {

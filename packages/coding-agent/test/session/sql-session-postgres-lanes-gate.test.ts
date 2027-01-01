@@ -225,8 +225,8 @@ describe("pgTransactionLane", () => {
 		bulk: [
 			"writeFull",
 			"writeFullStream",
+			// No appendBatch: it is deleted (Main, r6 section 13, 2027-01-01 03:57Z).
 			"append",
-			"appendBatch",
 			"updateSessionTitle",
 			"remove",
 			"move",

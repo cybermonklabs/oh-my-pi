@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { findMostRecentSession, newestCopyOfFile, resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
-import { defaultSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, existsReconciled } from "../session/session-storage";
 import { installConfiguredSessionStorage, SessionStorageConfigError } from "../session/session-storage-config";
 
 /**
@@ -31,7 +31,7 @@ export async function resolveSessionFileArg(sessionArg: string | undefined, cwd:
 	if (sessionArg) {
 		if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
 			const resolved = path.resolve(sessionArg);
-			if (await storage.exists(resolved)) return resolved;
+			if (await existsReconciled(storage, resolved)) return resolved;
 			throw new Error(`Session file not found: ${resolved}`);
 		}
 		const match = await resolveResumableSession(sessionArg, cwd);

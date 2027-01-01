@@ -126,6 +126,11 @@ export interface LeftClientOptions {
 	 * case holds the boundary between a work error and its cleanup open with it.
 	 */
 	readonly beforeRollback?: (failed: LeftError, reservation: LeftReservation) => Promise<void>;
+	/**
+	 * Called before each message the store sends on a reserved connection; the message goes once the returned promise
+	 * settles. A case makes another client's commit land between two statements of one store transaction with it.
+	 */
+	readonly beforeReserved?: (query: string) => Promise<void>;
 }
 
 /** The after-case read: the backend, the value still on it, and the rows of the temporary table when one was named. */
@@ -314,6 +319,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 				const previous = failed;
 				failed = undefined;
 				if (previous && query === "ROLLBACK") await options.beforeRollback?.(previous, reservation);
+				await options.beforeReserved?.(query);
 				return send(connection, pid, "reserve", query, values, error => {
 					last = error;
 					failed = error;

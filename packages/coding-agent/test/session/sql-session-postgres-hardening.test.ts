@@ -49,6 +49,12 @@ const LEASE_TABLE = "omp_session_leases";
 const BLOBS_TABLE = "omp_session_files_blobs";
 const REFS_TABLE = "omp_session_files_refs";
 const IDS_TABLE = "omp_session_files_ids";
+const RECEIPTS_TABLE = "omp_session_files_reqs";
+/** The receipt table's own check constraint, as PostgreSQL names it and prints it (CHAIN9 r6 section 13, U5 names). */
+const RECEIPT_STATE_CHECK = {
+	name: `${RECEIPTS_TABLE}_state_check`,
+	definition: "CHECK ((state = ANY (ARRAY['done'::text, 'void'::text])))",
+};
 
 /** The columns of the store's tables and their declared types. */
 const DECLARED: Record<string, Record<string, string>> = {
@@ -63,6 +69,7 @@ const DECLARED: Record<string, Record<string, string>> = {
 	},
 	[PARTS_TABLE]: { path: "text", start_offset: "bigint", content: "text" },
 	[BLOBS_TABLE]: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
+	[RECEIPTS_TABLE]: { request_id: "text", state: "text", result: "text" },
 	[LEASE_TABLE]: {
 		session_id: "text",
 		holder: "text",
@@ -148,7 +155,24 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 	/** Set once the store made the lease table's holder index, so the next probe finds it. */
 	let indexMade = false;
 	const holderIndex = () => !server.empty || indexMade;
+	/**
+	 * The size of each session row a whole write or an append of the store made. A written request's result holds
+	 * the size and tag of the row it left, read under the row lock, and the index takes the path's size and presence
+	 * from that result (CHAIN9 r6 sections 3 and 5), so the fake answers that read as a server would.
+	 */
+	const rowSizes = new Map<string, number>();
 	const answer = (sql: string, values: unknown[] | undefined): SqlSessionStorageResult => {
+		// A move takes the row to its destination; a delete of the session row by its path removes it.
+		if (/^UPDATE \S+ SET path = \$1, mtime_ms = \$2 WHERE path = \$3 RETURNING path$/.test(sql)) {
+			const size = rowSizes.get(String(values?.[2]));
+			rowSizes.delete(String(values?.[2]));
+			if (size !== undefined) rowSizes.set(String(values?.[0]), size);
+			return [{ path: "renamed" }];
+		}
+		if (new RegExp(`^DELETE FROM \\S+\\.${SESSION_TABLE} WHERE path = \\$1$`).test(sql)) {
+			rowSizes.delete(String(values?.[0]));
+			return [];
+		}
 		// Alone, or in the one step that makes the tables.
 		if (/\bCREATE INDEX /.test(sql)) indexMade = true;
 		if (sql.includes(" AS column_name FROM ")) {
@@ -173,9 +197,19 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 				};
 			});
 		}
-		if (sql.startsWith("SELECT 'trigger' AS kind")) return server.plantedObjects ?? [];
-		// The blob table's primary key, and the INSERT grant the store's login holds on it.
-		if (sql.startsWith("SELECT a.attname::text AS name FROM pg_catalog.pg_index i")) return [{ name: "sha256" }];
+		// The receipt table carries its own check constraint, which the store made with it.
+		const receipts = tableOf(values) === RECEIPTS_TABLE;
+		if (sql.startsWith("SELECT 'trigger' AS kind")) {
+			const own = receipts ? [{ kind: "constraint", name: RECEIPT_STATE_CHECK.name }] : [];
+			return [...own, ...(server.plantedObjects ?? [])];
+		}
+		if (sql.startsWith("SELECT k.conname::text AS name, pg_catalog.pg_get_constraintdef(")) {
+			return receipts ? [RECEIPT_STATE_CHECK] : [];
+		}
+		// The blob and receipt tables' primary keys, and the grants the store's login holds on them.
+		if (sql.startsWith("SELECT a.attname::text AS name FROM pg_catalog.pg_index i")) {
+			return [{ name: receipts ? "request_id" : "sha256" }];
+		}
 		if (sql.startsWith("SELECT pg_catalog.has_table_privilege(")) return [{ can: true }];
 		if (sql.startsWith("SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i")) {
 			return holderIndex() ? [{ oid: "1" }] : [];
@@ -213,6 +247,14 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
 		if (sql.startsWith("SELECT byte_len FROM")) return [{ byte_len: server.sizes?.[String(values?.[0])] ?? 0 }];
+		if (/^INSERT INTO \S+ \(path, content, mtime_ms, title, /.test(sql)) {
+			rowSizes.set(String(values?.[0]), Number(values?.[5]));
+			return [];
+		}
+		if (sql.startsWith("SELECT byte_len, CAST(xmin AS text) AS tag FROM")) {
+			const size = rowSizes.get(String(values?.[0]));
+			return size === undefined ? [] : [{ byte_len: size, tag: "1" }];
+		}
 		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns:
 		// an empty session, whose row holds none of any window, as its size and its counts say.
 		const untitled = { title: null, title_source: null, title_updated_at: null };
@@ -244,6 +286,7 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("WITH size AS MATERIALIZED ")) {
 			const expected = values?.[1] ?? null;
 			const from = expected ?? server.sizes?.[String(values?.[0])] ?? 0;
+			rowSizes.set(String(values?.[0]), Number(from) + Number(values?.[3]));
 			return [{ size: expected, byte_len: Number(from) + Number(values?.[3]), locked: null }];
 		}
 		return [];
@@ -272,8 +315,9 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 	};
 }
 
-const UNQUALIFIED_TABLE = new RegExp(`(?<![".\\w])(${SESSION_TABLE}(?:_parts)?|${LEASE_TABLE})\\b`, "g");
-const BARE_RELATION_VALUE = new RegExp(`^(${SESSION_TABLE}(_parts)?|${LEASE_TABLE}(_holder)?)$`);
+// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
+const UNQUALIFIED_TABLE = new RegExp(`(?<![".\\w])(${SESSION_TABLE}(?:_parts|_reqs)?|${LEASE_TABLE})\\b`, "g");
+const BARE_RELATION_VALUE = new RegExp(`^(${SESSION_TABLE}(_parts|_reqs)?|${LEASE_TABLE}(_holder)?)$`);
 
 /**
  * Every way `sent` departs from the rule: a statement sent outside a
@@ -386,6 +430,11 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			// checks below see it: sent only when the fake answers that lock with a row under the directory.
 			/^WITH gone AS \(DELETE FROM/,
 			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
+			// The receipt gate's read and a request's result (CHAIN9 r6 section 4), and the receipt table's own check
+			// constraint, read at start-up (Main, r6 section 13, 2027-01-01).
+			/^SELECT state, result FROM "public"\.\S+_reqs WHERE request_id = \$1$/,
+			/^INSERT INTO "public"\.\S+_reqs \(request_id, state, result\) VALUES \(\$1, 'done', \$2\)$/,
+			/^SELECT k\.conname::text AS name, pg_catalog\.pg_get_constraintdef\(k\.oid\) AS definition /,
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
 		expect(unlockedStatements(sent, CLAIM_OPENINGS)).toEqual([]);
@@ -555,7 +604,8 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	try {
 		await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
 		for (const table of without) await owner.unsafe(`DROP TABLE ${table}`);
-		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, IDS_TABLE, LEASE_TABLE].filter(
+		// The receipt table too: every journal write and settle writes it (CHAIN9 r6 section 4).
+		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, IDS_TABLE, RECEIPTS_TABLE, LEASE_TABLE].filter(
 			table => !without.includes(table),
 		);
 		for (const statement of [
@@ -793,9 +843,10 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 		await db.open({ wrap: client => recordingClient(client, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// Six tables, the session and parts path indexes, the reference and lease indexes,
-			// and the id table's two indexes (on session_id and on path COLLATE "C").
-			first: { locks: 1, creates: 12 },
+			// Seven tables (the receipt table `<table>_reqs` among them, CHAIN9 r6 section 4 and U5), the session and
+			// parts path indexes, the reference and lease indexes, and the id table's two indexes (on session_id and on
+			// path COLLATE "C").
+			first: { locks: 1, creates: 13 },
 			again: { locks: 0, creates: 0 },
 		});
 	});
@@ -1063,6 +1114,43 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			],
 			named: ["has a foreign key of table public.planted_fkref_", "referencing it"],
 		},
+		// The receipt table gets every check the other tables get (Main, CHAIN9 r6 section 13, 2027-01-01): rows 3 and 4.
+		{
+			name: "a trigger on the receipt table",
+			statements: (db, log) => [
+				`CREATE FUNCTION public.planted_trigger_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('receipt trigger'); RETURN NEW; END $$`,
+				`CREATE TRIGGER planted BEFORE INSERT OR UPDATE ON ${db.table}_reqs FOR EACH ROW EXECUTE FUNCTION public.planted_trigger_${process.pid}()`,
+			],
+			named: ["_reqs has trigger planted"],
+		},
+		{
+			name: "a column default on the receipt table that calls a planted function",
+			// A settle's insert of `void` names no result, so the default would run in it.
+			statements: (db, log) => [
+				plantedLogger(log),
+				`ALTER TABLE ${db.table}_reqs ALTER COLUMN result SET DEFAULT public.planted_logged_${process.pid}('receipt default')`,
+			],
+			named: ["_reqs has a default on column result"],
+		},
+		{
+			name: "a second check constraint on the receipt table, beside its own",
+			// The table check accepts exactly one check constraint, the store's own, by its definition.
+			statements: (db, log) => [
+				plantedLogger(log),
+				`ALTER TABLE ${db.table}_reqs ADD CONSTRAINT planted CHECK (public.planted_logged_${process.pid}(state) IS NOT NULL)`,
+			],
+			named: ["_reqs has constraint planted, not a primary key, unique or not-null constraint"],
+		},
+		{
+			name: "the receipt table's check replaced by a planted one under the same name",
+			// Matched by its definition, not by its name.
+			statements: (db, log) => [
+				plantedLogger(log),
+				`ALTER TABLE ${db.table}_reqs DROP CONSTRAINT ${db.table}_reqs_state_check`,
+				`ALTER TABLE ${db.table}_reqs ADD CONSTRAINT ${db.table}_reqs_state_check CHECK (public.planted_logged_${process.pid}(state) IS NOT NULL)`,
+			],
+			named: ["_reqs has constraint", "_reqs_state_check, not a primary key, unique or not-null constraint"],
+		},
 		{
 			name: "a partitioned table of another login's beside them, keyed on a function",
 			// The control: a parent and a partition that are not the store's tables leave them as they are.
@@ -1093,7 +1181,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				for (const statement of createLogin(storeRole)) await db.sql(statement);
 				await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${storeRole}`);
 				await db.sql(
-					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
+					// The receipt table too: every journal write and settle writes it (CHAIN9 r6 section 4).
+					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.table}_reqs, ${db.leaseTable} TO ${storeRole}`,
 				);
 				const client = new SQL(urlAs(db, storeRole));
 				let outcome: string;
@@ -1147,7 +1236,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				}).toEqual({ outcome: plant.opens ? "opened (write landed; delete landed)" : "names it", ran: [] });
 			} finally {
 				await db.sql(
-					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table} CASCADE`,
+					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_reqs, ${db.table} CASCADE`,
 				);
 				await db.sql(
 					`DROP TABLE IF EXISTS public.planted_parted_${process.pid}, public.planted_parent_${process.pid}, public.planted_other_${process.pid}, public.planted_fkref_${process.pid} CASCADE`,
@@ -1161,6 +1250,38 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 					await db.sql(`DROP OWNED BY ${role}`).catch(() => undefined);
 					await db.sql(`DROP ROLE IF EXISTS ${role}`);
 				}
+			}
+		}, 30_000);
+	}
+});
+
+describe.skipIf(!pgUrl)("the receipt table's own check constraint (Main, CHAIN9 r6 section 13, 2027-01-01)", () => {
+	// Row 1: the table check accepts the check the store made, matched by `pg_get_constraintdef`, on the server the
+	// run names; with `quote_all_identifiers` on, which quotes every name of the definition, too.
+	for (const quoted of [false, true]) {
+		it(`row 1: a store starts again on the receipt table it made, its check matched by its definition${quoted ? ", quote_all_identifiers on" : ""}`, async () => {
+			await using db = await openLeaseDb("postgres", pgUrl ?? "");
+			await (await db.open({ claims: false })).drain();
+			const client = new SQL(pgUrl ?? "", quoted ? { connection: { quote_all_identifiers: "on" } } : {});
+			try {
+				const [check] = (await client.unsafe(
+					"SELECT pg_catalog.current_setting('server_version') AS version, " +
+						"pg_catalog.pg_get_constraintdef(k.oid) AS definition FROM pg_catalog.pg_constraint k " +
+						`WHERE k.conrelid = '${db.table}_reqs'::regclass AND k.contype = 'c'`,
+				)) as Array<{ version: string; definition: string }>;
+				const storage = await SqlSessionStorage.create({ client, table: db.table, claims: false });
+				const file = sessionPath(db);
+				await storage.writeText(file, transcript(ID, "on the store's own receipt table"));
+				await storage.drain();
+				console.log(`row 1 on PostgreSQL ${check?.version}: ${check?.definition}`);
+				expect({ definition: check?.definition, stored: await storage.readText(file) }).toEqual({
+					definition: quoted
+						? `CHECK (("state" = ANY (ARRAY['done'::"text", 'void'::"text"])))`
+						: RECEIPT_STATE_CHECK.definition,
+					stored: transcript(ID, "on the store's own receipt table"),
+				});
+			} finally {
+				await client.end();
 			}
 		}, 30_000);
 	}
