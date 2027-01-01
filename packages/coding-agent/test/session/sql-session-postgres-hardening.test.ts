@@ -189,8 +189,11 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT pg_catalog.pg_try_advisory_xact_lock(")) return [{ locked: true }];
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
-		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.
+		// No other holder's fresh lease of a session the store did not claim, nor a row to lock; its own row, not
+		// lapsed, of one it did.
 		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND holder <> ")) return [];
+		if (sql.startsWith("SELECT CASE WHEN holder <> ")) return [];
+		if (sql.startsWith("SELECT holder, CASE WHEN ")) return [{ holder: "fake", lapsed: 0 }];
 		if (sql.startsWith("SELECT holder FROM")) return [{ holder: "fake" }];
 		if (sql.includes("SET heartbeat_at = ")) return [{ session_id: ID }];
 		if (sql.endsWith("RETURNING path")) return [{ path: "renamed" }];
@@ -347,7 +350,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT a\.attname AS name/,
 			/^SELECT 'trigger' AS kind/,
 			/RETURNING holder$/,
-			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/,
+			/^SELECT holder, CASE WHEN .* END AS lapsed FROM \(SELECT holder, heartbeat_at FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR SHARE\) AS held$/,
 			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder <> \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
 			/SET heartbeat_at = /,
 			/^SELECT host, pid,/,

@@ -158,12 +158,20 @@ const CLAIM_LOCK = /^SELECT pg_catalog\.pg_try_advisory_xact_lock\(\d+, .* AS lo
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
-const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/;
+/** A held fence: this store's row of the session, share-locked, and whether it is lapsed on the database clock. */
+const HELD =
+	/^SELECT holder, CASE WHEN \(heartbeat_at < .* END AS lapsed FROM \(SELECT holder, heartbeat_at FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR SHARE\) AS held$/;
 /** An append's fence, in its first round trip, with the session id and the holder token written in as literals. */
 const HELD_LITERAL =
-	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE$/;
+	/^SELECT holder, CASE WHEN \(heartbeat_at < .* END AS lapsed FROM \(SELECT holder, heartbeat_at FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE\) AS held$/;
+/** The session's advisory lock taken exclusively, waiting, as a write that runs again after its confirmation sends it. */
+const EXCLUSIVE_LITERAL =
+	/^SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, pg_catalog\.hashtext\(pg_catalog\.textcat\('"public"\.omp_session_leases:', '[0-9a-f-]{36}'\)\)\)$/;
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
+/** The lock of the row a write without a claim takes after `FOREIGN`, and whether that row refuses the write. */
+const FOREIGN_LOCK =
+	/^SELECT CASE WHEN holder <> (\$1|'[0-9a-f]{32}') AND NOT .* END AS refuses FROM \(SELECT holder, heartbeat_at FROM "public"\.omp_session_leases WHERE session_id = (\$2|'[0-9a-f-]{36}') FOR NO KEY UPDATE\) AS row_lock$/;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
 const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
 /** The heartbeat's lock bound, after the opening and the read-only check, in its one simple query. */
@@ -171,10 +179,10 @@ const HEARTBEAT_BOUND = "SET LOCAL lock_timeout = 500";
 const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
 /** The heartbeat's UPDATE, its holder token and session ids written in, which skips a row another transaction locks. */
 const HEARTBEAT_SKIPPING =
-	/^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* WHERE holder = '[0-9a-f]{32}' AND session_id IN \(SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \('[0-9a-f-]{36}'\) FOR NO KEY UPDATE SKIP LOCKED\) RETURNING session_id$/;
+	/^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* WHERE holder = '[0-9a-f]{32}' AND session_id IN \(SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \('[0-9a-f-]{36}'\) FOR NO KEY UPDATE SKIP LOCKED\) AND pg_catalog\.pg_try_advisory_xact_lock\(\d+, .*\) RETURNING session_id$/;
 /** The heartbeat's UPDATE of the rows the one that skips locked rows passed over, which waits for their locks. */
 const HEARTBEAT_WAITING =
-	/^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* WHERE holder = '[0-9a-f]{32}' AND session_id IN \('[0-9a-f-]{36}'\) RETURNING session_id$/;
+	/^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* WHERE holder = '[0-9a-f]{32}' AND session_id IN \('[0-9a-f-]{36}'\) AND pg_catalog\.pg_try_advisory_xact_lock\(\d+, .*\) RETURNING session_id$/;
 /** The heartbeat's read of the lease rows its holder has among its sessions, written in as its UPDATE's are. */
 const HELD_BY_LITERAL =
 	/^SELECT session_id FROM "public"\.omp_session_leases WHERE holder = '[0-9a-f]{32}' AND session_id IN \('[0-9a-f-]{36}'\)$/;
@@ -294,6 +302,12 @@ interface FakeServer {
 	heartbeatFinds: boolean;
 	/** Sessions whose lease row another transaction locks: the heartbeat's UPDATE that skips locked rows passes them over. */
 	lockedRows: Set<string>;
+	/**
+	 * Sessions whose lease row is lapsed on the database clock, with an older build's write without a claim open on it:
+	 * a held fence answers `lapsed` 1, a heartbeat (its holder and session ids written in) leaves the row as it is, and
+	 * only the confirmation's update (its values bound, after the exclusive try-lock) refreshes it.
+	 */
+	lapsedRows: Set<string>;
 	/** Blob rows: each hash with its bytes, `byte_len` and `created_ms`. */
 	blobs: Map<string, { content: Uint8Array; byteLen: number; createdMs: number }>;
 	/** Reference rows. */
@@ -625,12 +639,20 @@ function answer(
 		server.claimed.add(first);
 		return reply([{ holder: String(bound[1]) }]);
 	}
-	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
+	if (HELD.test(sql) || HELD_LITERAL.test(sql)) {
 		// An append's fence comes in its first round trip, a simple query, its session id and holder as literals.
 		const [sid, holder] = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : bound;
-		if (HELD.test(sql) || HELD_LITERAL.test(sql)) {
-			return reply(server.claimed.has(String(sid)) ? [{ holder: String(holder) }] : []);
-		}
+		const lapsed = server.lapsedRows.has(String(sid)) ? 1 : 0;
+		return reply(server.claimed.has(String(sid)) ? [{ holder: String(holder), lapsed }] : []);
+	}
+	if (FOREIGN_LOCK.test(sql)) {
+		// The holder comes first in the statement, then the session id; an append writes both in as literals.
+		const [, sid] = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : bound;
+		if (server.foreign.has(String(sid))) return reply([{ refuses: 1 }]);
+		return reply(server.claimed.has(String(sid)) ? [{ refuses: 0 }] : []);
+	}
+	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
+		const [sid] = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : bound;
 		return reply(server.foreign.has(String(sid)) ? [{ holder: "another holder" }] : []);
 	}
 	if (sql.startsWith("SELECT host, pid, CASE ")) {
@@ -643,8 +665,18 @@ function answer(
 	if (sql.startsWith(`UPDATE ${LEASES} SET heartbeat_at = `) || sql.startsWith(`SELECT session_id FROM ${LEASES} `)) {
 		if (!server.heartbeatFinds) return reply([]);
 		const refreshed = [...server.claimed].filter(id => sql.includes(id) || strings.includes(id));
-		const skipping = sql.includes(" SKIP LOCKED) ");
-		return reply(refreshed.filter(id => !skipping || !server.lockedRows.has(id)).map(session_id => ({ session_id })));
+		if (sql.startsWith(`UPDATE ${LEASES} `)) {
+			// A lapsed row: the heartbeat's try of the exclusive lock fails, the confirmation's (values bound) got it.
+			const confirming = values !== undefined;
+			for (const id of refreshed) if (confirming) server.lapsedRows.delete(id);
+			const skipping = sql.includes(" SKIP LOCKED) ");
+			return reply(
+				refreshed
+					.filter(id => (!skipping || !server.lockedRows.has(id)) && !server.lapsedRows.has(id))
+					.map(session_id => ({ session_id })),
+			);
+		}
+		return reply(refreshed.map(session_id => ({ session_id })));
 	}
 
 	if (sql.startsWith(`INSERT INTO ${BLOBS} `)) {
@@ -789,6 +821,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		foreign: new Set(),
 		heartbeatFinds: true,
 		lockedRows: new Set(),
+		lapsedRows: new Set(),
 		blobs: new Map(),
 		refs: [],
 		partBytes: new Map(),
@@ -1544,7 +1577,7 @@ describe("the lease", () => {
 			expect.stringMatching(TITLE_UPDATE),
 			"COMMIT",
 		]);
-		// A session this store holds no claim on: its shared lock, then the other holders' leases.
+		// A session this store holds no claim on: its shared lock, the other holders' fresh leases, then the row's lock.
 		const unclaimed = fake.connections.length;
 		await storage.updateSessionTitle(OTHER_FILE, TITLE);
 		expect(sqls(fake.connections[unclaimed])).toEqual([
@@ -1553,6 +1586,7 @@ describe("the lease", () => {
 			FENCE_BOUND,
 			expect.stringMatching(FENCE_LOCK),
 			expect.stringMatching(FOREIGN),
+			expect.stringMatching(FOREIGN_LOCK),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
 			"COMMIT",
@@ -1907,9 +1941,8 @@ describe("the lease", () => {
 					finished(connection) && sqls(connection).some(text => text.split("; ").some(s => pattern.test(s))),
 			);
 
-	/** A write of {@link FILE} once the claim's first validity is over, and the confirmations sent for it. */
-	async function writeAfterValidity(fake: FakePostgres, storage: SqlSessionStorage): Promise<Connection[]> {
-		await Bun.sleep(FAST_LEASE.expiryMs - FAST_LEASE.heartbeatMs + 200);
+	/** A write of {@link FILE}, and the confirmations (exclusive try-locks) sent for it. */
+	async function writeConfirming(fake: FakePostgres, storage: SqlSessionStorage): Promise<Connection[]> {
 		const from = fake.connections.length;
 		const writer = storage.openWriter(FILE);
 		await writer.append("line\n");
@@ -1917,25 +1950,51 @@ describe("the lease", () => {
 		return carrying(fake, from, CLAIM_LOCK);
 	}
 
-	it("a heartbeat that passes over its own claim's locked row, and whose wait for that row times out, leaves the claim's validity as it is: its next write after that validity confirms it first", async () => {
-		const { fake, storage, release } = await beating({ lockedRows: new Set([ID]) });
+	it("a write whose held fence finds its row lapsed on the database clock confirms the claim first, then runs again and writes; the heartbeats left the row as it was", async () => {
+		const { fake, storage, release } = await beating({ lapsedRows: new Set([ID]) });
 		const since = fake.connections.length;
-		fake.server.refuse.push({ match: HEARTBEAT_WAITING, sqlstate: "55P03" });
-		const confirmations = await writeAfterValidity(fake, storage);
-		expect(carrying(fake, since, HEARTBEAT_WAITING).length).toBeGreaterThan(0);
+		await until(() => carrying(fake, since, HEARTBEAT_WAITING).length > 0, STATE_WAIT_MS, {
+			what: "a heartbeat that left the lapsed row as it was",
+			pollMs: STATE_POLL_MS,
+		});
+		const size = fake.server.sessions.get(FILE) ?? 0;
+		const before = fake.connections.length;
+		const confirmations = await writeConfirming(fake, storage);
 		expect(confirmations.length).toBe(1);
+		expect(fake.server.lapsedRows.has(ID)).toBe(false);
+		expect(fake.server.sessions.get(FILE)).toBe(size + "line\n".length);
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
-		fake.server.refuse.length = 0;
+		// The first run's held fence alone; the run after the confirmation takes the session's lock exclusively first,
+		// in the same simple query, and holds it through the append.
+		const fences = fake.connections
+			.slice(before)
+			.flatMap(connection => sqls(connection))
+			.map(text => text.split("; "))
+			.filter(statements => statements.some(s => HELD_LITERAL.test(s)))
+			.map(statements =>
+				EXCLUSIVE_LITERAL.test(statements[statements.findIndex(s => HELD_LITERAL.test(s)) - 1] ?? ""),
+			);
+		expect(fences).toEqual([false, true]);
 		release?.();
 	}, 10_000);
 
-	it("a heartbeat that passes over its own claim's locked row, and whose wait for that row refreshes it, extends the claim's validity: its next write after the first validity confirms nothing", async () => {
+	it("a write whose held fence finds its row fresh, where no heartbeat refreshed the row for longer than one expiry on this process's clock, confirms the claim first, then writes: the local clock adds a confirmation, never a refusal", async () => {
 		const { fake, storage, release } = await beating({ lockedRows: new Set([ID]) });
 		const since = fake.connections.length;
-		const confirmations = await writeAfterValidity(fake, storage);
+		fake.server.refuse.push({ match: HEARTBEAT_WAITING, sqlstate: "55P03" });
+		// The claim's validity is a time on this process's clock, so the clock itself has to pass it.
+		const validityOver = performance.now() + FAST_LEASE.expiryMs + 200;
+		await until(() => performance.now() >= validityOver, FAST_LEASE.expiryMs * 2, {
+			what: "one expiry to pass on this process's clock",
+			pollMs: STATE_POLL_MS,
+		});
+		const size = fake.server.sessions.get(FILE) ?? 0;
+		const confirmations = await writeConfirming(fake, storage);
 		expect(carrying(fake, since, HEARTBEAT_WAITING).length).toBeGreaterThan(0);
-		expect(confirmations).toEqual([]);
+		expect(confirmations.length).toBe(1);
+		expect(fake.server.sessions.get(FILE)).toBe(size + "line\n".length);
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		fake.server.refuse.length = 0;
 		release?.();
 	}, 10_000);
 });
@@ -2125,6 +2184,7 @@ const OPERATIONS = {
 			[HELD, "write"],
 			[FENCE_LOCK, "write"],
 			[FOREIGN, "write"],
+			[FOREIGN_LOCK, "write"],
 			[new RegExp(`^${FENCE_BOUND}$`), "write"],
 			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
