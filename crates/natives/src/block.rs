@@ -141,6 +141,22 @@ pub struct EnclosingBoundaryOptions {
 /// a sorted, unique list of 1-indexed boundary lines otherwise.
 #[napi]
 pub fn enclosing_block_boundaries(options: EnclosingBoundaryOptions) -> Result<Option<Vec<u32>>> {
+	boundaries_of(options)
+}
+
+/// [`enclosing_block_boundaries`] on the native blocking pool.
+///
+/// The parse of a source the tree cache does not hold (over 2 MiB, past the
+/// cache's memory budget, or evicted) then runs off the JS thread; a cached
+/// tree is read the same way.
+#[napi(ts_return_type = "Promise<Array<number> | null>")]
+pub fn enclosing_block_boundaries_async(
+	options: EnclosingBoundaryOptions,
+) -> task::Promise<Option<Vec<u32>>> {
+	task::blocking("block.enclosing_boundaries", (), move |_| boundaries_of(options))
+}
+
+fn boundaries_of(options: EnclosingBoundaryOptions) -> Result<Option<Vec<u32>>> {
 	omp_ast::block::enclosing_block_boundaries(omp_ast::block::EnclosingBoundaryOptions {
 		code:   options.code,
 		lang:   options.lang,

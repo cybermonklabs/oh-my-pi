@@ -16,13 +16,7 @@ import {
 	truncateHead,
 	truncateHeadBytes,
 } from "./streaming-output";
-import {
-	buildLineEntriesWithBlockContext,
-	type LineEntry,
-	lineEntriesToPlainText,
-	spansCoverEveryLine,
-	warmBlockContext,
-} from "../utils/block-context";
+import { buildLineEntriesWithBlockContextAsync, type LineEntry, lineEntriesToPlainText } from "../utils/block-context";
 import { type FileDisplayMode, resolveFileDisplayMode } from "../utils/file-display-mode";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { type LineRange } from "./line-ranges";
@@ -507,18 +501,6 @@ export async function buildInMemoryTextResult(
 	const joinSelectedLines = (): string =>
 		(allLines ? allLines.slice(startLine, endLine) : selectedRange.split("\n")).join("\n");
 	const userLimitedLines = limit !== undefined ? endLine - startLine : undefined;
-	// Any numbered display short of the whole text shows block context around it; plain rows could not tell
-	// an off-window block boundary from the selection.
-	if (
-		displayMode.lineNumbers &&
-		options.sourcePath &&
-		options.sourceStartLine === undefined &&
-		!truncation.firstLineExceedsLimit &&
-		(startLine > 0 || endLine < totalLines || truncation.truncated)
-	) {
-		await warmBlockContext({ path: options.sourcePath, text });
-	}
-
 	const {
 		hashLines: shouldAddHashLines,
 		lineNumbers: shouldAddLineNumbers,
@@ -555,8 +537,10 @@ export async function buildInMemoryTextResult(
 		emittedHashlineHeader = true;
 		return prependHashlineHeader(formatted, hashContext);
 	};
-	const buildLineEntries = (lines: readonly string[], endLineDisplay: number): LineEntry[] =>
-		buildLineEntriesWithBlockContext(
+	// Any numbered display short of the whole text shows block context around it; plain rows could not tell
+	// an off-window block boundary from the selection.
+	const buildLineEntries = (lines: readonly string[], endLineDisplay: number): Promise<LineEntry[]> =>
+		buildLineEntriesWithBlockContextAsync(
 			lines,
 			[{ startLine: startLineDisplay, endLine: endLineDisplay }],
 			{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
@@ -597,7 +581,7 @@ export async function buildInMemoryTextResult(
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, outputLines);
 			outputText = formatText(truncation.content, startLineDisplay, outputLines);
 		} else {
-			outputText = formatLineEntries(buildLineEntries(allLines, endLineDisplay), startLineDisplay);
+			outputText = formatLineEntries(await buildLineEntries(allLines, endLineDisplay), startLineDisplay);
 		}
 		details.truncation = toReadTruncationStats(truncation);
 		truncationInfo = {
@@ -624,7 +608,7 @@ export async function buildInMemoryTextResult(
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, userLimitedLines);
 			outputText = formatText(joinSelectedLines(), startLineDisplay, userLimitedLines);
 		} else {
-			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
+			outputText = formatLineEntries(await buildLineEntries(allLines, endLine), startLineDisplay);
 		}
 		outputText += `\n\n[${remaining} more lines in ${options.entityLabel}. Use :${nextOffset}- to continue]`;
 	} else {
@@ -632,7 +616,7 @@ export async function buildInMemoryTextResult(
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, endLine - startLine);
 			outputText = formatText(joinSelectedLines(), startLineDisplay, endLine - startLine);
 		} else {
-			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
+			outputText = formatLineEntries(await buildLineEntries(allLines, endLine), startLineDisplay);
 		}
 	}
 
@@ -714,16 +698,8 @@ export async function buildInMemoryMultiRangeResult(
 		// Each part carries its own terminator, so the parts concatenate to the selected bytes.
 		outputText = rawParts.join("");
 	} else if (visibleSpans.length > 0) {
-		if (
-			displayMode.lineNumbers &&
-			options.sourcePath &&
-			options.sourceStartLine === undefined &&
-			!spansCoverEveryLine(visibleSpans, totalLines)
-		) {
-			await warmBlockContext({ path: options.sourcePath, text });
-		}
 		const entries = offsetLineEntries(
-			buildLineEntriesWithBlockContext(
+			await buildLineEntriesWithBlockContextAsync(
 				allLines,
 				visibleSpans,
 				{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },

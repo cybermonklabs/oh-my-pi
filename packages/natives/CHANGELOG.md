@@ -9,6 +9,7 @@
 - Compiled binaries can embed an x86-64-v3 addon (`pi_natives.<tag>-modern.node`, `embeddedAddonFiles({ modern: true })`) beside the x86-64-v2 one; the loader picks it on Linux when `/proc/cpuinfo` lists `avx2`, falls back to the x86-64-v2 addon when it fails to load, and takes `PI_NATIVE_VARIANT=modern|baseline` as an override. A worker thread started after its starting thread chose a variant takes that variant, also when given an environment of its own. Workspace loads and npm leaves keep their one addon.
 - The shell installs no seccomp file-change filter, and so sets no `no_new_privs`, on a launch whose environment turns `PI_DISABLE_SECCOMP_TRACKING` on (set and not `""`, `0` or `false`) and carries the touch hook (`PI_TOUCH_HOOK`); without the hook the filter stays, so the launch's writes stay recorded.
 - Added `Shell.close()`, which ends a persistent shell's session now, as collecting the shell does later: its background jobs end, in-engine work such as `while :; do :; done &` among them, and a later `run` starts a fresh session. The processes of jobs a run observed (`observeJobs`) stay with the host that observes them. It waits for a command in flight to finish first.
+- Added `enclosingBlockBoundariesAsync`, `enclosingBlockBoundaries` on the native blocking pool: a source the tree cache does not hold (over 2 MiB, a tree past the cache's memory budget, or an evicted one) is parsed there instead of on the JS thread.
 
 ### Changed
 
