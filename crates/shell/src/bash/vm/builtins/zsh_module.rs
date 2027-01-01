@@ -2745,7 +2745,7 @@ fn zmodload_features(
 					};
 					msgs.push(Msg::Nam(
 						nam,
-						format!("module `{}' {what}: `{}'", modname.as_bstr(), fes[iarg].printable_arg()),
+						format!("module `{}' {what}: `{}'", modname.as_bstr(), args[iarg].as_bstr()),
 					));
 				}
 				return Ok(1);
