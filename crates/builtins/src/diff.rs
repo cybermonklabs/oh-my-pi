@@ -758,7 +758,6 @@ fn component<'b>(
 	(added, removed): (bool, bool),
 	prev: Option<Rc<Component<'b>>>,
 ) -> Result<Rc<Component<'b>>, crate::held::TooLong> {
-	budget.take(COMPONENT_BYTES)?;
 	Ok(Rc::new(Component { count, added, removed, prev, budget }))
 }
 
