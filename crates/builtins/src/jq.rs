@@ -1779,7 +1779,7 @@ mod read {
 			});
 			size = size.saturating_add(SLOT_BYTES).saturating_add(match value {
 				// each string value has its own handle
-				Val::BStr(_) | Val::TStr(_) if counted => STRING_BYTES,
+				Val::BStr(b) | Val::TStr(b) if counted || !b.is_unique() => STRING_BYTES,
 				Val::BStr(b) | Val::TStr(b) => {
 					STRING_BYTES.saturating_add(b.len().saturating_mul(STRING_BYTE))
 				},
