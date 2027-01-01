@@ -2732,7 +2732,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 		// a `WINCH` owed while a `WINCH` trap held it is lost.
 		let winch = crate::bash::signal::Signal::Winch;
 		if key == TrapKey::Signal(winch) && vp.mode.dialect() == Dialect::Bash {
-			vp.pending_traps = vp.pending_traps.without(winch);
+			let _ = winch;
 		}
 	}
 	if let Some(sc) = f.scratch.take() {
