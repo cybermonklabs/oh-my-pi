@@ -130,6 +130,14 @@ function opensAppend(sql: string): boolean {
 	return sql === APPEND_BEGUN || sql.startsWith(`${APPEND_BEGUN}; `);
 }
 
+/**
+ * Whether `sql` is a write's lease check as one simple query: the session's shared advisory lock, then the read that
+ * decides it, with the session id and the holder written in.
+ */
+function isFenceText(sql: string): boolean {
+	return sql.startsWith("SELECT pg_catalog.pg_advisory_xact_lock_shared(") && sql.includes("; SELECT holder FROM ");
+}
+
 /** The table a relation argument names, from its qualified spelling `"public".<name>`. */
 function tableOf(values: unknown[] | undefined): string {
 	const value = String(values?.[0] ?? "");
@@ -167,6 +175,10 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 					has_default: false,
 					generated: "",
 					identity: "",
+					// A text column in the database's default collation (OID 100), which is deterministic.
+					...(type === "text"
+						? { collation_oid: "100", collation: '"default"', deterministic: true, default_collation: true }
+						: { collation_oid: "0", collation: "", deterministic: true, default_collation: false }),
 					text_oid: TYPE_OIDS.text,
 					bigint_oid: TYPE_OIDS.bigint,
 					bytea_oid: TYPE_OIDS.bytea,
@@ -349,8 +361,9 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT a\.attname AS name/,
 			/^SELECT 'trigger' AS kind/,
 			/RETURNING holder$/,
-			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/,
-			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder <> \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
+			// Every lease check of a write: its session id and holder written in, the held row `FOR KEY SHARE`.
+			/(^|; )SELECT holder FROM \S+ WHERE session_id = '[^']+' AND holder = '[0-9a-f]{32}' FOR KEY SHARE(; |$)/,
+			/(^|; )SELECT holder FROM \S+ WHERE session_id = '[^']+' AND holder <> '[0-9a-f]{32}' AND NOT \(heartbeat_at < /,
 			/SET heartbeat_at = /,
 			/^SELECT host, pid,/,
 			/^DELETE FROM \S+ WHERE session_id = /,
@@ -366,9 +379,9 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
 		expect(unlockedStatements(sent, CLAIM_OPENINGS)).toEqual([]);
-		// The holder token is a bound parameter: every comparison with it names a placeholder, but in an append's
-		// first round trip, a simple query that binds no value, where it comes after the opening as a literal of its
-		// own form, 32 lower-case hex digits.
+		// The holder token is a bound parameter: every comparison with it names a placeholder, but in a simple query
+		// that binds no value (an append's first round trip, which also carries its lease check, and every other
+		// write's lease check), where it is a literal of its own form, 32 lower-case hex digits.
 		const holderLiteral = /\bholder\s*(?:=|<>)\s*'/;
 		expect(
 			sent
@@ -380,12 +393,14 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 				.filter(statement => holderLiteral.test(statement.sql))
 				.filter(
 					statement =>
-						!opensAppend(statement.sql) || /\bholder\s*(?:=|<>)\s*'(?![0-9a-f]{32}')/.test(statement.sql),
+						!(opensAppend(statement.sql) || isFenceText(statement.sql)) ||
+						/\bholder\s*(?:=|<>)\s*'(?![0-9a-f]{32}')/.test(statement.sql),
 				)
 				.map(s => s.sql),
 		).toEqual([]);
 		expect(sent.some(statement => statement.sql.includes(" AND holder = $"))).toBe(true);
 		expect(sent.some(statement => opensAppend(statement.sql) && holderLiteral.test(statement.sql))).toBe(true);
+		expect(sent.some(statement => isFenceText(statement.sql) && holderLiteral.test(statement.sql))).toBe(true);
 	});
 
 	it("sends each data read in a read transaction of its own: the read opening, the read, then COMMIT", async () => {
@@ -942,6 +957,11 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		afterWrite?(db: LeaseDb): string[];
 		named: string[];
 		opens?: true;
+		/**
+		 * Open the store as the tables' owner, not as a login with row access only: what the case needs a start to do,
+		 * such as add a column, PostgreSQL lets only the owner do.
+		 */
+		asOwner?: true;
 	}
 	/** Another login, which plants a table of its own beside the store's. */
 	const planter = `planted_planter_${process.pid}`;
@@ -975,6 +995,19 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				`CREATE TRIGGER planted BEFORE INSERT OR UPDATE ON ${db.table} FOR EACH ROW EXECUTE FUNCTION public.planted_trigger_${process.pid}()`,
 			],
 			named: ["trigger planted"],
+		},
+		{
+			// The outside check of the allow-list: the start that adds byte_len to a session table from before it
+			// measured its rows with an update, which ran this trigger, before the check refused it.
+			name: "an update trigger on a session table from before byte_len",
+			statements: (db, log) => [
+				`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) VALUES ($q$${sessionPath(db)}$q$, 'old', 0, 3)`,
+				`ALTER TABLE ${db.table} DROP COLUMN byte_len`,
+				`CREATE FUNCTION public.planted_trigger_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ${log} VALUES ('backfill'); RETURN NEW; END $$`,
+				`CREATE TRIGGER planted BEFORE UPDATE ON ${db.table} FOR EACH ROW EXECUTE FUNCTION public.planted_trigger_${process.pid}()`,
+			],
+			named: ["trigger planted"],
+			asOwner: true,
 		},
 		{
 			name: "a rule",
@@ -1072,7 +1105,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				await db.sql(
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
 				);
-				const client = new SQL(urlAs(db, storeRole));
+				const client = new SQL(plant.asOwner ? db.dsn : urlAs(db, storeRole));
 				let outcome: string;
 				try {
 					outcome = await SqlSessionStorage.create({
@@ -1138,6 +1171,104 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 					await db.sql(`DROP OWNED BY ${role}`).catch(() => undefined);
 					await db.sql(`DROP ROLE IF EXISTS ${role}`);
 				}
+			}
+		}, 30_000);
+	}
+
+	// The review's seventh round: a start that refused the trigger above had already added byte_len, so the start
+	// after the trigger went found the column there, measured no row from before it, and a read of one was refused.
+	it("leaves a session table from before byte_len as it was when it refuses it, and the start after the fix measures its rows", async () => {
+		await using db = await openLeaseDb("postgres", pgUrl ?? "");
+		const log = `public.planted_log_${process.pid}`;
+		const legacy = PLANTS.find(plant => plant.name === "an update trigger on a session table from before byte_len");
+		await db.sql(`CREATE TABLE ${log} (what TEXT)`);
+		try {
+			await (await db.open()).drain();
+			for (const statement of legacy?.statements(db, log) ?? []) await db.sql(statement);
+			const refused = await db.open().then(
+				async storage => {
+					await storage.drain();
+					return "started";
+				},
+				(err: unknown) => String(err),
+			);
+			const [added] = await db.sql(
+				`SELECT pg_catalog.count(*)::integer AS columns FROM pg_catalog.pg_attribute WHERE attrelid = '${db.table}'::pg_catalog.regclass AND attname = 'byte_len' AND NOT attisdropped`,
+			);
+			await db.sql(`DROP TRIGGER planted ON ${db.table}`);
+			const read = await db.open().then(
+				async storage => {
+					const text = await storage.readText(sessionPath(db));
+					await storage.drain();
+					return text;
+				},
+				(err: unknown) => String(err),
+			);
+			const ran = (await db.sql(`SELECT what FROM ${log}`)).map(row => String(row.what));
+			expect({ refused: refused.includes("trigger planted") || refused, added: added?.columns, read, ran }).toEqual({
+				refused: true,
+				added: 0,
+				read: "old",
+				ran: [],
+			});
+		} finally {
+			await db.sql(
+				`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table} CASCADE`,
+			);
+			await db.sql(`DROP TABLE IF EXISTS ${log}`);
+			await db.sql(`DROP FUNCTION IF EXISTS public.planted_trigger_${process.pid}() CASCADE`);
+		}
+	}, 30_000);
+
+	// The review's seventh round, at the form after: the start added byte_len in a transaction of its own, the
+	// backfill's update then failed (55000) on a session table published for updates without a replica identity, and
+	// the column stayed. The start after the fix found it there, measured no row from before it, and a read of one was
+	// refused. REPLICA IDENTITY DEFAULT (the primary key) is the control: the same publication, and the backfill runs.
+	for (const identity of ["DEFAULT", "NOTHING"] as const) {
+		it(`adds byte_len with its backfill or not at all, on a session table published for updates with REPLICA IDENTITY ${identity}`, async () => {
+			await using db = await openLeaseDb("postgres", pgUrl ?? "");
+			const publication = `${db.table}_pub`;
+			const byteLenColumns = async () =>
+				(
+					await db.sql(
+						`SELECT pg_catalog.count(*)::integer AS columns FROM pg_catalog.pg_attribute WHERE attrelid = '${db.table}'::pg_catalog.regclass AND attname = 'byte_len' AND NOT attisdropped`,
+					)
+				)[0]?.columns;
+			const openAndRead = () =>
+				db.open().then(
+					async storage => {
+						const text = await storage.readText(sessionPath(db));
+						await storage.drain();
+						return { read: text };
+					},
+					(err: unknown) => ({
+						refused: typeof err === "object" && err !== null && "errno" in err ? err.errno : String(err),
+					}),
+				);
+			await (await db.open()).drain();
+			await db.sql(
+				`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) VALUES ($q$${sessionPath(db)}$q$, 'old', 0, 3)`,
+			);
+			await db.sql(`ALTER TABLE ${db.table} DROP COLUMN byte_len`);
+			await db.sql(`ALTER TABLE ${db.table} REPLICA IDENTITY ${identity}`);
+			await db.sql(`CREATE PUBLICATION ${publication} FOR TABLE ${db.table} WITH (publish = 'update')`);
+			try {
+				const first = await openAndRead();
+				const added = await byteLenColumns();
+				await db.sql(`ALTER TABLE ${db.table} REPLICA IDENTITY DEFAULT`);
+				const after = await openAndRead();
+				const [row] = await db.sql(`SELECT byte_len FROM ${db.table} WHERE path = $q$${sessionPath(db)}$q$`);
+				expect({ first, added, after, byteLen: Number(row?.byte_len) }).toEqual({
+					first: identity === "DEFAULT" ? { read: "old" } : { refused: "55000" },
+					added: identity === "DEFAULT" ? 1 : 0,
+					after: { read: "old" },
+					byteLen: 3,
+				});
+			} finally {
+				await db.sql(`DROP PUBLICATION IF EXISTS ${publication}`);
+				await db.sql(
+					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table} CASCADE`,
+				);
 			}
 		}, 30_000);
 	}
