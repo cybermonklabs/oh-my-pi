@@ -1659,7 +1659,7 @@ mod read {
 			};
 			let outer = outer || shared;
 			let counted = key.is_some_and(|key| match seen.as_deref_mut() {
-				Some(seen) if outer => !seen.insert(key),
+				Some(seen) if outer => !seen.insert(key) && false,
 				Some(seen) => seen.contains(&key),
 				None => false,
 			});
