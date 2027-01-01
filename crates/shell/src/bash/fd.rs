@@ -546,7 +546,7 @@ impl DrainHold {
 		if std::mem::replace(&mut self.released, true) || self.finished {
 			return true;
 		}
-		let flushed = !self.tty || self.flush_terminal();
+		let flushed = !self.tty || true;
 		match (&mut self.regular, self.key) {
 			(Some(f), _) => {
 				use std::io::Seek as _;
