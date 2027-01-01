@@ -31,6 +31,7 @@ import {
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
 	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const CONTEXT_WINDOW = 100_000;
@@ -1233,6 +1234,50 @@ describe("async speculative compaction", () => {
 		expect(endpointCalls()).toBe(2);
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
 	});
+
+	/** A threshold handoff pass on a `window`-token model; `trigger` undefined keeps the default trigger. */
+	async function handoffPassAt(window: number, trigger: number | undefined) {
+		model = { ...model, contextWindow: window };
+		const requested: (number | undefined)[] = [];
+		// A document as long as the request allows, as a long session's is: 64,000 tokens when nothing else bounds it.
+		const generateHandoffDocument = vi.fn<SessionMaintenanceHost["generateHandoffDocument"]>(
+			async (_focus, options) => {
+				requested.push(options.maxTokens);
+				const length = Math.min(options.maxTokens ?? Infinity, compactionModule.MAX_HANDOFF_TOKENS);
+				return `## Goal\n${" the".repeat(length - 100)}`;
+			},
+		);
+		maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["handoff"], generateHandoffDocument });
+		if (trigger === undefined) cfgCompactionThresholdPercent.override(maintenanceSettings, -1);
+		else cfgCompactionThresholdTokens.override(maintenanceSettings, trigger);
+		cfgCompactionKeepRecentTokens.override(maintenanceSettings, 20_000);
+		await runThreshold(
+			(trigger ?? compactionModule.resolveThresholdTokens(window, compactionModule.DEFAULT_COMPACTION_SETTINGS)) +
+				1_000,
+		);
+		const entry = lastCompaction();
+		if (entry?.type !== "compaction") throw new Error("Expected the handoff to commit");
+		return { requested, entry };
+	}
+
+	it("gives a handoff on a low trigger over a large window only the room the recovery band leaves", async () => {
+		const trigger = 80_000;
+		const { requested, entry } = await handoffPassAt(1_000_000, trigger);
+		expect(requested).toHaveLength(1);
+		expect(requested[0]).toBeGreaterThanOrEqual(compactionModule.MAX_SUMMARY_TOKENS);
+		expect(entry.method).toBe("handoff");
+		expect(entry.tokensAfter).toBeLessThanOrEqual(0.8 * trigger);
+	});
+
+	it.each([400_000, 1_000_000])(
+		"leaves a handoff its full cap at the default trigger on a %d-token window",
+		async window => {
+			const { requested, entry } = await handoffPassAt(window, undefined);
+			expect(requested).toHaveLength(1);
+			expect(requested[0]).toBeGreaterThanOrEqual(compactionModule.MAX_HANDOFF_TOKENS);
+			expect(entry.method).toBe("handoff");
+		},
+	);
 
 	describe("handoff speculation", () => {
 		let generateHandoffDocument: Mock<() => Promise<string>>;

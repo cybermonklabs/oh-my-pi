@@ -1117,5 +1117,27 @@ describe("AgentSession handoff", () => {
 			expect(compactSpy).toHaveBeenCalledTimes(1);
 			expect(lastCompaction().method).toBe("soft");
 		});
+
+		it("commits the shorter document when a low trigger leaves the handoff only a summary's room", async () => {
+			await rebuild({
+				settings: {
+					"compaction.methodOrder": ["handoff", "soft"],
+					"compaction.idleMethodOrder": ["handoff", "soft"],
+					"compaction.thresholdTokens": 20_000,
+				},
+				config: { sideStreamFn: verboseSideStreamFn },
+			});
+			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			const compactSpy = mockCompact("## Goal\nSoft summary");
+
+			await session.runIdleCompaction();
+
+			const bound = compactionModule.MAX_SUMMARY_TOKENS;
+			expect(requests.map(request => request.maxTokens)).toEqual([bound, bound]);
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(compactSpy).not.toHaveBeenCalled();
+			expect(lastCompaction().method).toBe("handoff");
+			expect(lastCompaction().summary).toContain("The shorter document");
+		});
 	});
 });
