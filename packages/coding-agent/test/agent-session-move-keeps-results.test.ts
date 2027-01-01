@@ -5,7 +5,8 @@
  * being left holds it, the result goes into that one, with no turn. A rewind that does not move, or a move that fails,
  * gives it its one turn where it is, once the move has ended. A result that a `wait` has returned goes nowhere again.
  * A dispose, or a transition that the move starts, before the move's end keeps what the move took in the conversation
- * the session is in then. Read from the session files on disk, the current branch and the model calls.
+ * the session is in then. A result still being formatted when the move starts is waited for a short while; one that
+ * comes after the move's sort is told of. Read from the session files on disk, the current branch and the model calls.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -186,6 +187,49 @@ async function settleTurn(f: Fixture) {
 
 function refuse(): never {
 	throw new Error("fixture refused the move");
+}
+
+/** The words of the warning for a result that missed its conversation, as AgentSession writes them. */
+const MISSED = "Background job job finished, but its result did not reach the conversation it belongs to.";
+
+/** The notices the session gives from now on. */
+function watchNotices(f: Fixture): string[] {
+	const notices: string[] = [];
+	f.live.subscribe(event => {
+		if (event.type === "notice") notices.push(event.message);
+	});
+	return notices;
+}
+
+/**
+ * Start a job that `CALL` launched, which ends once `ended` resolves, with a long result whose artifact takes `ms` to
+ * allocate. Resolves once its format step runs.
+ */
+function formattingResult(f: Fixture, ms: number, ended: Promise<void> = Promise.resolve()): Promise<void> {
+	const manager = f.live.sessionManager;
+	const allocate = manager.allocateArtifactPath.bind(manager);
+	const started = Promise.withResolvers<void>();
+	spyOn(manager, "allocateArtifactPath").mockImplementation(
+		async (...args: Parameters<SessionManager["allocateArtifactPath"]>) => {
+			started.resolve();
+			await Bun.sleep(ms);
+			return allocate(...args);
+		},
+	);
+	f.jobs.register("bash", "launched job", () => ended.then(() => `${MARKER}${"x".repeat(200_000)}`), {
+		id: "job",
+		ownerId: OWNER,
+		toolCallId: CALL,
+	});
+	return started.promise;
+}
+
+/** A /btw branch from the leaf; answers the file of the session it leads to. */
+async function btwBranch(f: Fixture): Promise<string | undefined> {
+	const answer = { ...assistantMsg("btw answer"), model: MODEL.id };
+	const result = await f.live.branchFromBtw("a side question", answer, f.a3, f.live.sessionManager.getSessionId());
+	expect(result.cancelled).toBe(false);
+	return result.sessionFile;
 }
 
 /** Hold the first store flush after a move's sort has taken the queue, until `open`; `entered` once it waits. */
@@ -523,4 +567,90 @@ describe("a move of the conversation keeps a waiting job result with its launch"
 			expect(await keptAtDispose(f)).toBe(0);
 		});
 	}
+
+	// A result whose format step still runs when the move starts is waited for a short while, as at a switch, and then
+	// goes by its launch, as a queued one does.
+	const FORMATTING = {
+		"an entry fork after the launch": {
+			where: "after",
+			move: async (f: Fixture) => (expect(await f.live.fork(f.a3)).toBe(true), f.live.sessionFile),
+		},
+		"an entry fork before the launch": {
+			where: "before",
+			move: async (f: Fixture) => (expect(await f.live.fork(f.u1)).toBe(true), f.live.sessionFile),
+		},
+		"a /btw branch from the leaf": { where: "after", move: btwBranch },
+	} as const;
+	for (const [name, { where, move }] of Object.entries(FORMATTING)) {
+		it(`waits for a result still being formatted at ${name}`, async () => {
+			const f = await start();
+			const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+			await formattingResult(f, 1_000);
+			const copyFile = await move(f);
+			idle.mockRestore();
+			await settle(f);
+			const seen = { old: await copies(f.outgoingFile), new: await copies(copyFile), ...calls(f.mock) };
+			expect(seen).toEqual(newSession(where));
+			expect(await keptAtDispose(f)).toBe(0);
+		}, 20_000);
+	}
+
+	// A result that reaches the queue, or starts its format step, while the move waits after its sort comes when the
+	// move no longer sorts: as at a switch, the user is told of it, and where its full output is.
+	const LATE = {
+		"an entry fork": async (f: Fixture) => expect(await f.live.fork(f.a3)).toBe(true),
+		"a /btw branch": btwBranch,
+	} as const;
+	for (const [name, move] of Object.entries(LATE)) {
+		for (const formatting of [false, true]) {
+			const what = formatting ? "whose format step starts" : "that finishes";
+			it(`tells of a result ${what} while ${name} waits after its sort`, async () => {
+				const f = await start();
+				const notices = watchNotices(f);
+				const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+				const ended = Promise.withResolvers<void>();
+				// Formatted at once, the result's full output is in a file of the session left; a format step that still
+				// runs at the move has no file yet.
+				const formatStarted = formattingResult(f, formatting ? 2_000 : 0, ended.promise);
+				const held = holdFlushAfterSort(f);
+				const moving = move(f);
+				await held.entered;
+				ended.resolve();
+				await formatStarted;
+				if (!formatting) {
+					for (let i = 0; i < 200 && !f.live.yieldQueue.has("async-result"); i++) await Bun.sleep(5);
+				}
+				held.open();
+				await moving;
+				idle.mockRestore();
+				await settle(f);
+				const told = notices.filter(notice => notice.startsWith(MISSED));
+				const named = told.flatMap(notice => notice.match(/ Full output: (\S+)\.$/)?.[1] ?? []);
+				expect({
+					all: await allCopies(f),
+					...calls(f.mock),
+					told: told.length,
+					named: named.filter(file => fs.existsSync(file)).length,
+				}).toEqual({ all: 0, calls: 0, seen: 0, told: 1, named: formatting ? 0 : 1 });
+				expect(await keptAtDispose(f)).toBe(0);
+			}, 20_000);
+		}
+	}
+
+	it("gives its one turn to a result still being formatted past the wait when an entry fork fails", async () => {
+		const f = await start();
+		const during = watchStarts(f);
+		const idle = spyOn(f.live.yieldQueue, "flush").mockResolvedValue(undefined);
+		await formattingResult(f, 3_000);
+		spyOn(SessionManager.prototype, "createBranchedSession").mockImplementation(refuse);
+		const outcome = await f.live.fork(f.a3).then(
+			done => (done ? "forked" : "refused"),
+			() => "failed",
+		);
+		idle.mockRestore();
+		await settleTurn(f);
+		const seen = { outcome, old: await copies(f.outgoingFile), ...calls(f.mock), during };
+		expect(seen).toEqual({ outcome: "failed", old: 1, calls: 1, seen: 1, during: [false] });
+		expect(await keptAtDispose(f)).toBe(0);
+	}, 20_000);
 });
