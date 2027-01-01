@@ -2610,6 +2610,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  commands, image normalization) runs before #promptInFlightCount is
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
+	#lastSentMessageTime = 0;
 	/** Dispatches preparing a run of their own. */
 	readonly #pendingRunSetups = new Set<PromptDispatchOutcome>();
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
@@ -3061,8 +3062,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (custom and non-custom alike) route through emitExternalEvent so message_end both appends to
 	 *  context and notifies event listeners — #persistMessageEnd handles custom-role persistence
 	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
-	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
-	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending().
+	 *  went stranded mid-stream is drawn, since a view draws a sent message from its events alone,
+	 *  matching IrcBridge.flushPending().
 	 *  Nothing saves or draws the events of a disconnected agent, and a held record is saved before
 	 *  any is drawn, so those records take the three steps themselves. */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
@@ -10980,7 +10981,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#holdSendForReset(message, options, sessionGeneration);
 		} else if (this.isStreaming) this.#pendingExcludedRows.push(message);
 		else if (aside) this.#recordWithoutTurn([message]);
-		else this.#appendIdleMessage(message, message.display === true && options?.deliverAs !== "nextTurn");
+		else this.#appendIdleMessage(message, message.display === true);
 	}
 
 	/**
@@ -17852,7 +17853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			attribution: message.attribution ?? "agent",
 			...(message.tag !== undefined && { tag: message.tag }),
-			timestamp: Date.now(),
+			timestamp: this.#nextSentMessageTime(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const preprocessed = options?.preprocessed;
@@ -18014,6 +18015,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * The time of a sent custom message, which no other sent one has: a view tells messages of one type apart by it,
+	 * in their events and in a history rebuilt from the session, and an extension can send many in a millisecond.
+	 */
+	#nextSentMessageTime(): number {
+		const stored = this.messages.findLast(message => message.role === "custom")?.timestamp;
+		// A damaged entry's time is no number.
+		const after = Math.max(this.#lastSentMessageTime, stored !== undefined && Number.isFinite(stored) ? stored : 0);
+		this.#lastSentMessageTime = Math.max(Date.now(), after + 1);
+		return this.#lastSentMessageTime;
+	}
+
 	async #dispatchCustomMessage<T = unknown>(
 		normalizedPayload: NormalizedCustomMessagePayload<T>,
 		options:
@@ -18081,7 +18094,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: normalizedPayload.attribution,
 			excludeFromContext: normalizedPayload.excludeFromContext,
 			...(normalizedPayload.tag !== undefined && { tag: normalizedPayload.tag }),
-			timestamp: Date.now(),
+			timestamp: this.#nextSentMessageTime(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
@@ -18155,8 +18168,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 				return outcome.sessionClaimed;
 			}
-			this.#appendCustomMessage(normalizedAppMessage);
-			return false;
 		}
 
 		if (options?.deliverAs === "aside") {
@@ -18183,7 +18194,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Plan mode stays user-driven: fold into context without an autonomous turn, same as
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
 				// event-emitting fold path (not a direct append) so a displayable aside that began
-				// streaming still gets the message_end its sender's rebuild-skip decision expects.
+				// streaming is drawn.
 				this.#recordWithoutTurn([normalizedAppMessage]);
 				return false;
 			}
@@ -18239,13 +18250,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// above, before any listener sees these events, so a transcript replay racing this
 			// append always finds it — EventController defers pre-initial-render custom paints
 			// to that replay. Extension observers are detached so they cannot stall the caller.
-			await this.#emitSessionEvent(
-				{ type: "message_start", message: normalizedAppMessage },
-				{ detachExtensions: true },
-			);
-			await this.#emitSessionEvent(
-				{ type: "message_end", message: normalizedAppMessage },
-				{ detachExtensions: true },
+			// Both go out before anything else can: a listener pairs a start with the next end.
+			await Promise.all(
+				(["message_start", "message_end"] as const).map(type =>
+					this.#emitSessionEvent({ type, message: normalizedAppMessage }, { detachExtensions: true }),
+				),
 			);
 		}
 		return false;

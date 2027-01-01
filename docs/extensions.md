@@ -427,9 +427,10 @@ export default function (pi: ExtensionAPI) {
 - `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn regardless of `triggerTurn`. Plan mode or user-interrupt auto-resume suppression folds it into context instead
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
 
-When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
-message without starting a turn. A `display: true` message is rendered
-immediately; `"nextTurn"` delivery does not emit that immediate display event.
+When idle without `triggerTurn`, `sendMessage` appends the message without
+starting a turn, with `deliverAs: "nextTurn"` too. The session announces a
+`display: true` message with `message_start` and `message_end`, and a view draws
+it from these events.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
 
