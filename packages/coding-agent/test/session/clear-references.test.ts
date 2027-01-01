@@ -74,3 +74,7 @@ async function expectColdReferences(boundary: "compaction" | "reset"): Promise<v
 it("reads compacted branch references without materializing history", async () => {
 	await expectColdReferences("compaction");
 });
+
+it("reads cleared branch references without materializing history", async () => {
+	await expectColdReferences("reset");
+});

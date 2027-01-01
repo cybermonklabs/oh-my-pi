@@ -836,18 +836,21 @@ export interface CompactionAt {
 }
 
 /**
- * {@link getReadableCompactionEntry} with its position on `path`. `positions`, the positions on `path` of its
- * compactions oldest first (`SessionEntryIndex.branchCompactions`), spares the scan of the entries between them.
+ * {@link getReadableCompactionEntry} with its position on `path`. With `positions` from the branch facts, use
+ * `newestReset` from the same facts to end the search. Without positions the walk sees the reset entry itself.
  */
 export function readableCompactionAt(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 	positions?: readonly number[],
+	newestReset = -1,
 ): CompactionAt | null {
 	const count = positions ? positions.length : path.length;
 	for (let at = count - 1; at >= 0; at--) {
 		const index = positions ? positions[at]! : at;
+		if (index <= newestReset) break;
 		const entry = path[index]!;
+		if (entry.type === "reset_boundary") break;
 		if (entry.type !== "compaction") continue;
 		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return { entry, index };
 	}
@@ -862,9 +865,8 @@ export function customMessageLiveVoiceScope(entry: CustomMessageEntry): ColdLive
 }
 
 /**
- * The newest compaction on `path` that `model` can read (see
- * {@link BuildSessionContextOptions.model}), or null when there is none.
- * Without a model the newest compaction is the boundary.
+ * The newest compaction after the last reset that `model` can read (see {@link BuildSessionContextOptions.model}).
+ * With no model any compaction after the reset can be read. Returns null when none can be read.
  */
 export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],

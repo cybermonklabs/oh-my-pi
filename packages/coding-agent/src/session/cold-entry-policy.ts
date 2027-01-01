@@ -241,8 +241,8 @@ export function readCompactions(
 	model: Model | undefined,
 	facts?: BranchFacts,
 ): ReadCompactions {
-	const newest = readableCompactionAt(path, undefined, facts?.compactions);
-	const readable = model ? readableCompactionAt(path, model, facts?.compactions) : newest;
+	const newest = readableCompactionAt(path, undefined, facts?.compactions, facts?.newestReset);
+	const readable = model ? readableCompactionAt(path, model, facts?.compactions, facts?.newestReset) : newest;
 	return { distinct: readable?.entry === newest?.entry ? [newest] : [newest, readable] };
 }
 
@@ -340,11 +340,14 @@ function compactionKeptStart(
 	return index ?? compactionIndex;
 }
 
+/** The newest reset on the branch, or -1 when the branch has never been reset. */
+function newestResetIndex(path: readonly SessionEntry[], facts: BranchFacts | undefined): number {
+	return facts?.newestReset ?? path.findLastIndex(entry => entry.type === "reset_boundary");
+}
+
 /**
- * Index in `path` of the cut for the leaf that `path` ends at: the first entry
- * the context keeps ({@link compactionKeptStart}) of each of `compactions`,
- * whichever comes first. 0 (nothing cold) when the context uses no compaction.
- * `facts` as in {@link readCompactions}.
+ * Index of the earliest entry either context keeps. Each context starts at its compaction's kept entry, or after
+ * the newest reset when there is no readable compaction after that reset. `facts` as in {@link readCompactions}.
  */
 export function coldCutPathIndex(
 	path: readonly SessionEntry[],
@@ -353,8 +356,10 @@ export function coldCutPathIndex(
 ): number {
 	let start = path.length;
 	for (const compaction of compactions.distinct) {
-		if (!compaction) return 0;
-		start = Math.min(start, compactionKeptStart(path, compaction.entry, compaction.index, facts));
+		const from = compaction
+			? compactionKeptStart(path, compaction.entry, compaction.index, facts)
+			: newestResetIndex(path, facts) + 1;
+		start = Math.min(start, from);
 	}
 	return start;
 }
@@ -392,7 +397,7 @@ export interface ColdBoundary {
 
 /** What {@link coldBoundary} decides each entry by, for one leaf and model ({@link coldRules}). */
 export interface ColdRules {
-	/** Index in the path of the cut; 0 (nothing cold on the path) when the context uses no compaction. */
+	/** Index in the path of the cut. It is zero when the context starts at the beginning of the branch. */
 	readonly cut: number;
 	/** The entries kept whole by position ({@link entriesKeptWholeOnPath}), on either side of the cut; none without one. */
 	readonly kept: ReadonlySet<SessionEntry>;
@@ -485,7 +490,7 @@ export function coldRules(
 	return {
 		cut,
 		kept: cut > 0 ? entriesKeptWholeOnPath(path, compactions, facts) : new Set(),
-		firstReadCompaction: cut > 0 ? firstReadCompactionIndex(path, compactions) : 0,
+		firstReadCompaction: cut > 0 ? firstReadCompactionIndex(path, compactions, facts) : 0,
 		...(displayFrom !== undefined && displayFrom < cut ? { displayFrom } : {}),
 	};
 }
@@ -559,9 +564,15 @@ export function coldBoundaryUnder(
  * before it but for its small values (the display transcript marks it
  * superseded).
  */
-function firstReadCompactionIndex(path: readonly SessionEntry[], compactions: ReadCompactions): number {
+function firstReadCompactionIndex(
+	path: readonly SessionEntry[],
+	compactions: ReadCompactions,
+	facts: BranchFacts | undefined,
+): number {
 	let first = path.length;
-	for (const compaction of compactions.distinct) first = Math.min(first, compaction ? compaction.index : 0);
+	for (const compaction of compactions.distinct) {
+		first = Math.min(first, compaction ? compaction.index : newestResetIndex(path, facts) + 1);
+	}
 	return first;
 }
 
