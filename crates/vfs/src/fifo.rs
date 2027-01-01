@@ -2244,6 +2244,41 @@ pub(crate) mod seam {
 		OWN_TABLE_DROPS.lock().1
 	}
 
+	/// Waits until no descriptor table is being copied for a drop: the
+	/// releaser's start, which holds `RELEASER_START` from before its copy
+	/// until that copy is closed ([`super::releaser`]), and a drop that makes
+	/// a table of its own ([`OwnTableDrop`], counted until that table is made
+	/// and closed). A copy holds a reference to each open file of the process
+	/// until its `close_range` returns ([`super::own_empty_table`]), so an
+	/// end this process closed meanwhile is still open; a copy made after the
+	/// close holds no reference to it. A test calls this after it closes an
+	/// end and before it looks for one. Panics with UNKNOWN when a copy is
+	/// still being made after a minute: nothing was looked at.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn wait_for_table_copies() {
+		const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+		let asked = std::time::Instant::now();
+		loop {
+			let starting = super::RELEASER_START.is_locked();
+			let drops = own_table_drops_in_flight();
+			if !starting && drops == 0 {
+				return;
+			}
+			let waited = asked.elapsed();
+			assert!(
+				waited < BOUND,
+				"UNKNOWN: a descriptor table was still being copied for a drop after {waited:?} (the \
+				 releaser starting: {starting}, drops making a table of their own: {drops}); nothing \
+				 was looked at"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	}
+
+	/// [`wait_for_table_copies`] off Linux, where no drop copies the table.
+	#[cfg(not(target_os = "linux"))]
+	pub(crate) fn wait_for_table_copies() {}
+
 	/// Counts a watch thread ([`super::Watch`]) that starts.
 	pub(super) fn note_watcher() {
 		WATCHERS.fetch_add(1, Ordering::SeqCst);
@@ -2514,8 +2549,10 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a reader: a write-only open that does
 	/// not wait fails with ENXIO when it has none. No other test's process
-	/// spawn or fork is under way meanwhile ([`crate::tests::SPAWNS`]), so an
-	/// end this process closed is not seen in a copy.
+	/// spawn or fork is under way meanwhile ([`crate::tests::SPAWNS`]), and
+	/// no drop's copy of the descriptor table is being made
+	/// ([`seam::wait_for_table_copies`]), so an end this process closed is
+	/// not seen in a copy.
 	fn has_reader(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
 		reader_there(path)
@@ -2523,6 +2560,7 @@ mod tests {
 
 	/// [`has_reader`] for a test that holds [`crate::tests::SPAWNS`] itself.
 	fn reader_there(path: &Path) -> bool {
+		seam::wait_for_table_copies();
 		writer_if_read(path).is_some()
 	}
 
@@ -2543,8 +2581,8 @@ mod tests {
 
 	/// Whether the FIFO at `path` has a writer: a reader that does not wait
 	/// reads end of file when it has none, and would block when it has one.
-	/// No other test's process spawn or fork is under way meanwhile, as for
-	/// [`has_reader`].
+	/// No other test's process spawn or fork, and no drop's copy of the
+	/// descriptor table, is under way meanwhile, as for [`has_reader`].
 	fn has_writer(path: &Path) -> bool {
 		let _no_spawn = crate::tests::SPAWNS.read();
 		writer_there(path)
@@ -2552,6 +2590,7 @@ mod tests {
 
 	/// [`has_writer`] for a test that holds [`crate::tests::SPAWNS`] itself.
 	fn writer_there(path: &Path) -> bool {
+		seam::wait_for_table_copies();
 		let mut reader = fs::OpenOptions::new()
 			.read(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -2711,8 +2750,10 @@ mod tests {
 
 	/// A reader of `path` that holds bytes a writer wrote and left: `ab` waits
 	/// in the FIFO, which has no writer. No other test's process spawn or fork
-	/// is under way while the writer is open ([`crate::tests::SPAWNS`]), so no
-	/// child holds a copy of it that would end a read open's wait.
+	/// is under way while the writer is open ([`crate::tests::SPAWNS`]), and a
+	/// drop's copy of the descriptor table made meanwhile is closed before
+	/// this returns ([`seam::wait_for_table_copies`]), so no child or copy
+	/// holds the writer that would end a read open's wait.
 	fn leftover(path: &Path) -> fs::File {
 		let other = fs::OpenOptions::new()
 			.read(true)
@@ -2727,6 +2768,7 @@ mod tests {
 			.unwrap();
 		writer.write_all(b"ab").unwrap();
 		drop(writer);
+		seam::wait_for_table_copies();
 		other
 	}
 
@@ -2928,10 +2970,13 @@ mod tests {
 			.unwrap();
 		assert!(!opened.shared.slot.lock().rescued, "a look took the open");
 		// No other test's process spawn or fork is under way from the close
-		// to the write ([`crate::tests::SPAWNS`]), so no child's copy of an
-		// end this process closed is still a reader.
+		// to the write ([`crate::tests::SPAWNS`]), and a drop's copy of the
+		// descriptor table made before the close is closed before the write
+		// ([`seam::wait_for_table_copies`]), so no child's or copy's end this
+		// process closed is still a reader.
 		let no_spawn = crate::tests::SPAWNS.read();
 		drop(reader);
+		seam::wait_for_table_copies();
 		let wrote = writer.write_all(b"x");
 		drop(no_spawn);
 		drop((opened, writer));
@@ -2985,9 +3030,12 @@ mod tests {
 			.unwrap_or_else(|| panic!("no result {LIMIT:?} after the look went on"))
 			.unwrap();
 		// No other test's process spawn or fork is under way from the close
-		// to the write ([`crate::tests::SPAWNS`]).
+		// to the write ([`crate::tests::SPAWNS`]), and a drop's copy of the
+		// descriptor table made before the close is closed before the write
+		// ([`seam::wait_for_table_copies`]).
 		let no_spawn = crate::tests::SPAWNS.read();
 		drop(reader);
+		seam::wait_for_table_copies();
 		let wrote = writer.write_all(b"x");
 		drop(no_spawn);
 		drop((opened, writer));
@@ -3089,7 +3137,9 @@ mod tests {
 	/// and the count starts once the releaser has started and no drop that
 	/// came while it started (and made a table for itself alone) is still
 	/// making one, so the tables made for the process are made before it.
-	/// No process spawn or fork is under way from each close to its write
+	/// No process spawn or fork, and no scan of this process's descriptors
+	/// (`crate::tests::descriptors_on`, whose `fstat` of the closed reader
+	/// would keep it a moment), is under way from each close to its write
 	/// ([`crate::tests::SPAWNS`]).
 	#[cfg(target_os = "linux")]
 	#[test]
