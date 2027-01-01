@@ -109,26 +109,42 @@ impl<'s> ZshParser<'s> {
 			cx.doc_nodes.clear();
 			cx.t.clear();
 			cx.alias_uses.clear();
+			cx.alias_lo = None;
 			cx.msgs.clear();
 			cx.errflag = false;
 			cx.lexstop = false;
 			cx.cmdstack.clear();
 			cx.eof_stack = None;
+			// Alias text left unread by an earlier event: this one starts in
+			// it (an alias value with a newline holds more than one event).
+			let carried = cx.in_alias_text();
 			let (ok, list) = cx.parse_event_top();
 			if ok && !cx.errflag {
 				let items = List::of(&cx.t, list).items();
-				let lo = items.first().map_or(0, |i| i.and_or().span().lo);
+				let first = items.first().map_or(0, |i| i.and_or().span().lo);
+				// A command that starts with an alias starts at the alias
+				// word: the tokens of the alias text are placed after it.
+				// Its line is that of the first token, less the newlines the
+				// alias word spans (a quoted newline in it), which the lines
+				// of its nodes count from `lo`.
+				let lo = cx.alias_lo.map_or(first, |at| at.min(first));
+				let word = cx.src.get(lo as usize..first as usize).unwrap_or_default();
+				#[expect(clippy::naive_bytecount, reason = "one alias word; no bytecount dependency")]
+				let line = cx
+					.ev_line
+					.saturating_sub(word.iter().filter(|&&b| b == b'\n').count() as u32);
 				let hi = items.last().map_or(lo, |i| i.and_or().span().hi);
 				debug_assert_eq!(cx.t.scratch_len(), 0, "a builder left children on the scratch stack");
 				cx.fill_docs();
 				let node_count = cx.t.assign_ids(list.index());
 				return Some(Ok(CompleteCommand {
 					span: Span::new(lo, hi),
-					line: cx.ev_line,
+					line,
 					tree: core::mem::take(&mut cx.t),
 					root: list,
 					node_count,
 					source_replay: false,
+					carried,
 					aliases: core::mem::take(&mut cx.alias_uses),
 					warnings: Vec::new(),
 				}));

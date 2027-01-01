@@ -350,6 +350,10 @@ pub enum RunStdio {
 }
 
 /// How much work one [`Shell::step`] may do.
+///
+/// A vproc whose wait a restore could not keep gets one op past both limits,
+/// once per step; [`Shell::ops`] counts it when it did more than take the
+/// wait up again ([`Shell::retries`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
 	/// Ops (safepoints).
@@ -2964,6 +2968,8 @@ impl Shell {
 	fn step_inner(&mut self, cx: &mut Cx<'_>, budget: Budget) -> Step {
 		let start = cx.host.now_ns();
 		let mut ops = 0u32;
+		// The vprocs that took up a wait again in this step ([`Self::retries`]).
+		let mut retried: Vec<Vpid> = Vec::new();
 		loop {
 			// Terminal notices also drain while the shell waits for a job.
 			jobctl::drain_shout(&self.k);
@@ -3011,8 +3017,13 @@ impl Shell {
 				self.k.ctl.park(self.flushing.unwrap_or(wakes));
 				return Step::Blocked;
 			};
+			// A wait a restore could not keep runs its op once to take the
+			// wait up again, outside the budget ([`Self::retries`]).
+			let retry = cont.is_none() && self.retries(i, &retried);
 			// `Yield` means runnable work is left: checked after `pick`.
-			if ops >= budget.max_ops || cx.host.now_ns().saturating_sub(start) >= budget.max_ns {
+			if !retry
+				&& (ops >= budget.max_ops || cx.host.now_ns().saturating_sub(start) >= budget.max_ns)
+			{
 				return Step::Yield;
 			}
 			if cont.is_none() {
@@ -3020,8 +3031,16 @@ impl Shell {
 			}
 			#[cfg(any(test, feature = "test-support"))]
 			crate::sys::work::turned();
-			let slice = left.min(budget.max_ops - ops).max(1);
-			let before = ops;
+			let slice = if retry {
+				retried.push(self.procs[i].vpid);
+				1
+			} else {
+				left.min(budget.max_ops - ops).max(1)
+			};
+			// Where a retry's vproc waits, to tell whether its op only took
+			// the wait up again ([`Self::retries`]).
+			let waited = retry.then(|| retried_at(&self.procs[i]));
+			let mut spent = ops;
 			// The root runs its queued scripts in turn; every other vproc
 			// descends from the run its lineage names.
 			let p = &self.procs[i];
@@ -3029,9 +3048,18 @@ impl Shell {
 				(None, Some(run)) => run.id,
 				_ => p.lineage.run(),
 			});
-			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);
-			let used = ops - before;
-			self.ops += u64::from(used);
+			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut spent);
+			// A retry's op takes none of the step's budget (the turns after it
+			// may finish what it took up again); [`Self::ops`] counts it when
+			// it did more than take that wait up again.
+			let used = spent - ops;
+			if !retry {
+				ops = spent;
+			}
+			let again = waited.is_some_and(|w| w.is_some() && w == retried_at(&self.procs[i]));
+			if !again {
+				self.ops += u64::from(used);
+			}
 			let p = &self.procs[i];
 			let ran = p.vpid;
 			self.fresh.retain(|&v| v != ran);
@@ -3643,6 +3671,26 @@ impl Shell {
 	fn runnable(&self, i: usize, wakes: u64) -> bool {
 		let p = &self.procs[i];
 		p.has_work() && !p.stopped && p.blocked.as_ref().is_none_or(|b| b.at != wakes)
+	}
+
+	/// Whether vproc `i` runs only to take up again a wait that a restore
+	/// could not keep (a task, an external, a callout, the filesystem: the
+	/// restore marks it with an `at` no wake count holds, `u64::MAX`), and
+	/// has not done so in this step (`retried`). That one op re-establishes
+	/// what the snapshot had, so it runs even when the step's budget is spent
+	/// and takes none of it. A wait that ended in the meantime completes in
+	/// it, and a pending trap may start in it: [`Self::ops`] counts such an
+	/// op, but not one that only took the wait up again (the vproc waits
+	/// again at the same op of the same frame, for the same kind of thing).
+	/// Held to the budget, two such waits take it in turn after each restore
+	/// of a host that restores after every op, and the shell never waits: a
+	/// timer due only when every vproc waits never fires. Charged to it, or
+	/// counted by a host that restores after every op it counts across
+	/// steps, an open that the retry issues again is dropped by the next
+	/// restore before the op that takes its answer runs.
+	fn retries(&self, i: usize, retried: &[Vpid]) -> bool {
+		let p = &self.procs[i];
+		p.blocked.as_ref().is_some_and(|b| b.at == u64::MAX) && !retried.contains(&p.vpid)
 	}
 
 	/// A finished script or an outgoing callout, if any.
@@ -5166,6 +5214,23 @@ fn reap_through(p: &mut Vproc, v: Vpid) {
 	}
 }
 
+/// Where a vproc waits ([`retried_at`]).
+type RetriedAt = (usize, Option<u32>, std::mem::Discriminant<WaitKey>, Option<WaitKey>);
+
+/// Where vproc `p` waits, compared before and after a retry's op
+/// ([`Shell::retries`]): its frame depth, the op of its top frame, and what
+/// it waits for. A task, callout, external or launch counts by its kind
+/// alone, since taking one up again makes a new one. `None` when `p` does
+/// not wait.
+fn retried_at(p: &Vproc) -> Option<RetriedAt> {
+	let key = &p.blocked.as_ref()?.key;
+	let exact = match key {
+		WaitKey::Task(_) | WaitKey::Call(_) | WaitKey::Ext { .. } | WaitKey::Spawn { .. } => None,
+		_ => Some(key.clone()),
+	};
+	Some((p.frames.len(), p.frames.last().map(|f| f.pc), std::mem::discriminant(key), exact))
+}
+
 /// zsh: `p` starts a command: one in its `CHLD` trap after the write zsh
 /// held `SIGCHLD` across takes the signal there, in the trap, which drops
 /// the runs of the jobs that ended during the write ([`owe_chld`]).
@@ -6524,6 +6589,128 @@ mod file_substitution_identity {
 				assert_eq!(rig.host.stdout.bytes().as_slice(), b"[value]\nkill=0 wait=143\n", "{name}");
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod restored_wait_budget {
+	use super::*;
+	use crate::testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init};
+
+	/// A wait a restore could not keep takes its one op again when the
+	/// step's budget is spent ([`Shell::retries`]), and [`Shell::ops`] does
+	/// not count an op that only took the wait up again: after a restore
+	/// with two `sleep` jobs waiting on their tasks, a step with no ops and
+	/// no time to give runs one op of each, and then the shell waits.
+	#[test]
+	fn a_retried_wait_runs_past_a_spent_budget_uncounted() {
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new().with_sleep(), init);
+		rig.shell()
+			.submit(Script::command(b"sleep 5 & sleep 5 & wait".to_vec()));
+		let mut blocked = false;
+		for _ in 0..1_000 {
+			let (shell, host, store) = rig.parts();
+			if matches!(shell.step(&mut Cx { host, store }, Budget::default()), Step::Blocked) {
+				blocked = true;
+				break;
+			}
+		}
+		assert!(blocked, "the jobs and the root come to wait");
+		rig.snapshot();
+		let (shell, host, store) = rig.parts();
+		let before = shell.ops();
+		let step = shell.step(&mut Cx { host, store }, Budget { max_ops: 0, max_ns: 0 });
+		assert!(matches!(step, Step::Blocked), "{step:?}");
+		assert_eq!(shell.ops() - before, 0, "each job only took its wait up again");
+	}
+
+	/// [`Shell::ops`] counts a retry's op that did more than take its wait
+	/// up again: after a restore dropped a redirection's open, the open
+	/// issued again is answered at once, and the op goes on to its end.
+	#[test]
+	fn a_retry_that_ends_its_op_is_counted() {
+		let fs = MemFs::new().holding();
+		fs.add_file("/present", b"fixture\n", 0o644);
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new().with_fs(fs.clone()), init);
+		rig.shell().submit(Script::command(
+			b"IFS= read -r line </present; printf '%s\\n' \"$line\"".to_vec(),
+		));
+		let mut blocked = false;
+		for _ in 0..1_000 {
+			let (shell, host, store) = rig.parts();
+			if matches!(shell.step(&mut Cx { host, store }, Budget::default()), Step::Blocked) {
+				blocked = true;
+				break;
+			}
+		}
+		assert!(blocked, "the open waits for its answer");
+		rig.snapshot();
+		fs.answer_at_once();
+		let (shell, host, store) = rig.parts();
+		let before = shell.ops();
+		let step = shell.step(&mut Cx { host, store }, Budget { max_ops: 0, max_ns: 0 });
+		assert!(matches!(step, Step::Yield), "{step:?}");
+		assert_eq!(shell.ops() - before, 1, "the retry's op ended the command");
+	}
+
+	/// A redirection's open that a restore took up again finishes under a
+	/// restore at every op: the retry that issues the open again takes none
+	/// of the step's budget, so the op that takes the open's answer runs
+	/// before the restore at the step's end drops the open once more. The
+	/// file system answers each open `Pending` once, waking at once.
+	#[test]
+	fn a_retried_open_ends_under_a_restore_after_every_op() {
+		let fs = MemFs::new().deferring();
+		fs.add_file("/present", b"fixture\n", 0o644);
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new().with_fs(fs), init);
+		let src = b"IFS= read -r line </present; printf '%s\\n' \"$line\"";
+		let st = rig.run_turns(Script::command(src.to_vec()), Fault::Snapshot { every: 1 }, 1_000);
+		assert!(matches!(st, Ok(0)), "{st:?}");
+		assert_eq!(rig.host.stdout.bytes().as_slice(), b"fixture\n");
+	}
+
+	/// The same when the answer comes only after the shell waits (a FIFO
+	/// whose writer comes later), under a host that restores after every op
+	/// it counts across steps, as obash's fault injector does: the retry
+	/// that only issues the open again is not counted, so the op that takes
+	/// the answer runs before the next restore.
+	#[test]
+	fn a_retried_open_whose_answer_comes_later_ends_under_a_restore_after_every_op() {
+		let fs = MemFs::new().holding();
+		fs.add_file("/present", b"fixture\n", 0o644);
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new().with_fs(fs.clone()), init);
+		let src = b"IFS= read -r line </present; printf '%s\\n' \"$line\"";
+		let id = rig.shell().submit(Script::command(src.to_vec()));
+		let mut since = 0u64;
+		let mut restores = 0u32;
+		let mut status = None;
+		for _ in 0..1_000 {
+			let (shell, host, store) = rig.parts();
+			let before = shell.ops();
+			let budget = Budget { max_ops: u32::from(since == 0), max_ns: u64::MAX };
+			let step = shell.step(&mut Cx { host, store }, budget);
+			since += shell.ops() - before;
+			match step {
+				Step::Done { run, status: end } if run == id => {
+					status = Some(end);
+					break;
+				},
+				Step::Yield => {
+					since = 0;
+					restores += 1;
+					rig.snapshot();
+				},
+				Step::Blocked => fs.release(),
+				other => panic!("{other:?}"),
+			}
+		}
+		assert_eq!(status, Some(0), "after {restores} restores");
+		assert!(restores > 0, "the run was restored");
+		assert_eq!(rig.host.stdout.bytes().as_slice(), b"fixture\n");
 	}
 }
 

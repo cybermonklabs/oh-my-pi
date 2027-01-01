@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use bstr::BString;
 use serde::{Deserialize, Serialize};
 
-use super::{Cmd, CondIr, FuncIr, NodeInfo, Op, Opcode, RedirIr, SpawnIr, Unit, Word};
+use super::{AliasUse, Cmd, CondIr, FuncIr, NodeInfo, Op, Opcode, RedirIr, SpawnIr, Unit, Word};
 use crate::bash::ids::ModeId;
 
 /// Malformed IR text.
@@ -40,7 +40,7 @@ pub struct AsmError {
 /// Side tables, as one postcard image.
 #[derive(Serialize, Deserialize)]
 struct Tables {
-	aliases: Vec<(BString, BString)>,
+	aliases: Vec<AliasUse>,
 	nodes:   Vec<NodeInfo>,
 	words:   Vec<Word>,
 	lists:   Vec<Vec<u32>>,

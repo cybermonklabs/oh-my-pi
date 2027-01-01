@@ -246,6 +246,34 @@ impl Op {
 	pub const TRACED: u8 = 1 << 6;
 }
 
+/// One alias substitution the parse of a unit made
+/// ([`crate::bash::syntax::AliasUse`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasUse {
+	/// Alias name.
+	pub name:   BString,
+	/// Replacement text at the time of parsing.
+	pub value:  BString,
+	/// zsh: a global alias (`alias -g`), which a parse expands in any word
+	/// position.
+	#[serde(default)]
+	pub global: bool,
+	/// zsh: a suffix alias (`alias -s`) applied to the command word `name`.
+	#[serde(default)]
+	pub suffix: bool,
+}
+
+impl From<&crate::bash::syntax::AliasUse> for AliasUse {
+	fn from(a: &crate::bash::syntax::AliasUse) -> Self {
+		Self {
+			name:   a.name.as_slice().into(),
+			value:  a.value.as_slice().into(),
+			global: a.global,
+			suffix: a.suffix,
+		}
+	}
+}
+
 /// A compiled command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
@@ -258,7 +286,7 @@ pub struct Unit {
 	/// Unit source bytes (node spans are relative to them).
 	pub source:              BString,
 	/// Alias substitutions applied while parsing.
-	pub aliases:             Vec<(BString, BString)>,
+	pub aliases:             Vec<AliasUse>,
 	/// For a function body: the node id of the function definition in
 	/// `source` (function units share their defining unit's source and ids).
 	pub root:                Option<u32>,
@@ -268,6 +296,14 @@ pub struct Unit {
 	/// reparse `source`; otherwise this encodes `(source_offset, Command)` to
 	/// preserve alias-expanded syntax that the source alone cannot reproduce.
 	pub(crate) deferred:     Option<BString>,
+	/// The command's syntax as postcard `(source_offset, Tree, root)` where
+	/// neither `source` nor `aliases` reproduce it: a command that starts in
+	/// alias text an earlier command left unread
+	/// ([`crate::bash::syntax::CompleteCommand`] `carried`), and a zsh
+	/// command with a here-document, whose body zsh reads after the
+	/// command's line, outside its source. Retained in snapshots.
+	#[serde(default)]
+	pub(crate) kept_syntax:  Option<BString>,
 	/// Canonical syntax shared only when a compilation is observed. Not
 	/// executable state.
 	#[serde(skip)]
@@ -370,6 +406,7 @@ impl Unit {
 			root: None,
 			line: 1,
 			deferred: None,
+			kept_syntax: None,
 			trace_syntax: std::sync::OnceLock::new(),
 			ops: Vec::new(),
 			nodes: Vec::new(),
@@ -443,6 +480,11 @@ impl Unit {
 			self.id = UnitId(*h.finalize().as_bytes());
 			return;
 		}
+		if let Some(tree) = &self.kept_syntax {
+			h.update(b"kept");
+			h.update(&(tree.len() as u64).to_le_bytes());
+			h.update(tree);
+		}
 		// The code itself: commands read from alias text left over by the
 		// previous command share their source span (the bytes after the
 		// aliased word), so the bytes alone do not identify the unit.
@@ -482,6 +524,7 @@ impl Unit {
 	pub(crate) fn weight(&self) -> usize {
 		self.source.len()
 			+ self.deferred.as_ref().map_or(0, |tree| tree.len())
+			+ self.kept_syntax.as_ref().map_or(0, |tree| tree.len())
 			+ self.ops.len() * size_of::<Op>()
 			+ self.nodes.len() * size_of::<NodeInfo>()
 			+ self.words.len() * 64
@@ -499,7 +542,7 @@ pub(crate) fn source_hasher(
 	mode: ModeId,
 	features: u32,
 	source: &[u8],
-	aliases: &[(BString, BString)],
+	aliases: &[AliasUse],
 	line: u32,
 ) -> blake3::Hasher {
 	let mut h = blake3::Hasher::new();
@@ -508,11 +551,12 @@ pub(crate) fn source_hasher(
 	h.update(&features.to_le_bytes());
 	h.update(&(source.len() as u64).to_le_bytes());
 	h.update(source);
-	for (name, value) in aliases {
+	for AliasUse { name, value, global, suffix } in aliases {
 		h.update(&(name.len() as u64).to_le_bytes());
 		h.update(name);
 		h.update(&(value.len() as u64).to_le_bytes());
 		h.update(value);
+		h.update(&[u8::from(*global) | u8::from(*suffix) << 1]);
 	}
 	h.update(&line.to_le_bytes());
 	h
@@ -1267,14 +1311,29 @@ mod tests {
 
 		let src = b"a\n";
 		let mut parser = Parser::new(src, Features::NONE, &Aliases);
-		parser.next_command().unwrap().unwrap();
+		let lead = parser.next_command().unwrap().unwrap();
 		let first = parser.next_command().unwrap().unwrap();
 		let second = parser.next_command().unwrap().unwrap();
 		assert_eq!(first.span, second.span);
 		assert!(!first.source_replay && !second.source_replay);
+		// The two read from the text the alias `a` left: they keep their
+		// syntax, which their source does not give.
+		assert!(!lead.carried && first.carried && second.carried);
 		let first = lower_deferred(&first, src, ModeId::Bash, Features::NONE).unwrap();
 		let second = lower_deferred(&second, src, ModeId::Bash, Features::NONE).unwrap();
 		assert_ne!(first.id, second.id);
+		assert!(first.kept_syntax.is_some() && second.kept_syntax.is_some());
+		let restored = crate::bash::trace::syntax::UnitSyntax::restore(&second).unwrap();
+		let crate::bash::trace::syntax::Root::List(list) = restored.tree.view() else {
+			panic!("a command list");
+		};
+		assert_eq!(
+			bstr::BStr::new(&crate::bash::syntax::print_list(
+				list,
+				crate::bash::syntax::PrintStyle::Compact
+			)),
+			"echo two"
+		);
 	}
 
 	#[test]
