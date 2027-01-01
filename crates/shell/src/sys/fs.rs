@@ -1841,7 +1841,7 @@ mod fifo {
 		let open = if write {
 			FifoOpen::start(&host, &meta, nofollow, creates, truncates, open)
 		} else {
-			FifoOpen::start_reading(&host, &meta, nofollow, creates, open, Ok)
+			FifoOpen::start_reading(&host, &meta, nofollow, creates, custom_flags(flags), open, Ok)
 		};
 		Ok(Some(Box::new(Pending(open))))
 	}

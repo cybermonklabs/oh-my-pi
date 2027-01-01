@@ -672,6 +672,7 @@ fn start_fifo(
 	// close the directory for its next open.
 	let read_only = reads_only(options);
 	let (o_creat, o_trunc) = (creates(options), truncates(options));
+	let flags = options.get_custom_flags();
 	let (scope, target, options) = (scope.clone(), target.owned(), options.clone());
 	let open = move |path: &Path, pinned: bool| {
 		if pinned {
@@ -681,7 +682,7 @@ fn start_fifo(
 		}
 	};
 	Ok(if read_only {
-		FifoOpen::start_pinned_reading(pin, name, o_creat, open, |end| Ok(File::from(end)))
+		FifoOpen::start_pinned_reading(pin, name, o_creat, flags, open, |end| Ok(File::from(end)))
 	} else {
 		FifoOpen::start_pinned(pin, name, o_creat, o_trunc, open)
 	})
