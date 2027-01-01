@@ -1562,7 +1562,9 @@ pub fn tty_frozen(store: &mut dyn StateStore, vp: &Vproc) -> bool {
 /// while the line editor is active (the terminal is in the editor's modes
 /// then) or the modes are frozen ([`tty_frozen`]).
 fn keeps_modes(cx: &mut Cx<'_>, vp: &Vproc) -> bool {
-	super::zle::active(vp) || tty_frozen(cx.store, vp)
+	// MUTANT: a finished job's modes stay even when frozen.
+	let _ = &cx;
+	super::zle::active(vp)
 }
 
 /// The terminal `read -k`/`-q` reads keys from (zsh `bin_read`): a `zpty`
