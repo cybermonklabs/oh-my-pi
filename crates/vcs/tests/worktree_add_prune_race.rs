@@ -11,6 +11,8 @@
 //! than the test time bound on a Windows runner.
 #![cfg(unix)]
 
+mod common;
+
 use std::{
 	fs,
 	path::{Path, PathBuf},

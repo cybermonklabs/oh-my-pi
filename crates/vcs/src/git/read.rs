@@ -3718,6 +3718,7 @@ PATH="${PATH#*:}" exec git "$@"
 				.1
 		);
 		let child = Command::new(env::current_exe()?)
+			.args(crate::test_common::KEEP_ENV)
 			.args(["--exact", &name, "--nocapture", "--test-threads=1"])
 			.env(ENV_LOCK_SKIP_REPO, root)
 			.env(ENV_LOCK_SKIP_INDEX_LOCK, &index_lock)

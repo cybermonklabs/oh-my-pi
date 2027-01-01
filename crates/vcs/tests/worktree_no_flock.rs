@@ -9,6 +9,8 @@
 //! so and skips.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::{
 	env, fs,
 	path::Path,
@@ -112,6 +114,7 @@ fn an_add_succeeds_where_the_filesystem_refuses_flock() {
 				"inject=flock:error=ENOLCK",
 			])
 			.arg(env::current_exe().unwrap())
+			.args(common::KEEP_ENV)
 			.args(["no_flock_child", "--exact", "--nocapture", "--test-threads=1"])
 			.env(CHILD_SOURCE, &source)
 			.env(CHILD_TARGET, &target)
