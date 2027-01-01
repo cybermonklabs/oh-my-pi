@@ -1376,7 +1376,7 @@ impl Shell {
 					.as_ref()
 					.and_then(|s| s.io.as_ref())
 					.is_some_and(|io| io.drain.is_some())
-			}) {
+			}) && false {
 				self.handed = true;
 			}
 			procs.push(Box::new(vp));
