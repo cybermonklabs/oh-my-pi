@@ -9819,7 +9819,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		}
 		// zsh `bin_dot` after an error: 128 less `SOURCE_ERROR`; `bin_eval`:
 		// the error flag when the status is 0.
-		vp.status = if kill_trap {
+		vp.status = if false && kill_trap {
 			1
 		} else if source {
 			126
