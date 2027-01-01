@@ -2,8 +2,9 @@
 //!
 //! `nl_langinfo` items (zsh/langinfo's `$langinfo`) and `strftime` conversions
 //! (zsh/datetime's `strftime`) in a named locale, each through a `newlocale`
-//! object made for the one category asked about (zsh's per-category
-//! `setlocale`).
+//! object for the one category asked about (zsh's per-category
+//! `setlocale`), from `omp_builtins::extras::locale_object`, which keeps one
+//! that loads from the system's locales rather than load it on every call.
 
 /// A locale category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,16 +187,8 @@ mod native {
 				return None;
 			}
 			let c = CString::new(name).ok()?;
-			// SAFETY: `c` is a valid C string; a null base asks for a new
-			// object.
-			let loc =
-				unsafe { libc::newlocale(libc::LC_COLLATE_MASK, c.as_ptr(), core::ptr::null_mut()) };
-			// Never wrap a null pointer: `Loc` frees it on drop.
-			if loc.is_null() {
-				None
-			} else {
-				Some(Self(Loc(loc)))
-			}
+			omp_builtins::extras::locale_object(&c, libc::LC_COLLATE_MASK)
+				.map(|object| Self(Loc(object)))
 		}
 
 		pub fn key(&self, s: &[u8]) -> Vec<u8> {
@@ -205,18 +198,20 @@ mod native {
 			};
 			// SAFETY: a null destination of size 0 asks for the length;
 			// `c` is a valid C string, the locale object live.
-			let n = unsafe { strxfrm_l(core::ptr::null_mut(), c.as_ptr(), 0, (self.0).0) };
+			let n = unsafe { strxfrm_l(core::ptr::null_mut(), c.as_ptr(), 0, self.0.raw()) };
 			let mut buf = vec![0u8; n + 1];
 			// SAFETY: `buf` holds `n + 1` bytes, room for the key and its
 			// NUL.
-			unsafe { strxfrm_l(buf.as_mut_ptr().cast(), c.as_ptr(), n + 1, (self.0).0) };
+			unsafe { strxfrm_l(buf.as_mut_ptr().cast(), c.as_ptr(), n + 1, self.0.raw()) };
 			buf.truncate(n);
 			buf
 		}
 	}
 
-	/// A `newlocale` object, freed on drop.
-	struct Loc(libc::locale_t);
+	/// A locale object from [`omp_builtins::extras::locale_object`], which
+	/// keeps one that loads from the system's locales for later calls, and
+	/// frees any other when this is dropped.
+	struct Loc(omp_builtins::extras::LocaleObject);
 
 	impl Loc {
 		/// `newlocale(mask, name)`, `C` when the name is empty or unknown.
@@ -227,22 +222,14 @@ mod native {
 				name
 			};
 			let c = CString::new(name).ok()?;
-			// SAFETY: `c` is a valid C string; a null base asks for a new
-			// object.
-			let mut loc = unsafe { libc::newlocale(mask, c.as_ptr(), core::ptr::null_mut()) };
-			if loc.is_null() {
-				// SAFETY: as above, with a literal C string.
-				loc = unsafe { libc::newlocale(mask, c"C".as_ptr(), core::ptr::null_mut()) };
-			}
-			// Never wrap a null pointer: `Loc` frees it on drop.
-			if loc.is_null() { None } else { Some(Self(loc)) }
+			omp_builtins::extras::locale_object(&c, mask)
+				.or_else(|| omp_builtins::extras::locale_object(c"C", mask))
+				.map(Self)
 		}
-	}
 
-	impl Drop for Loc {
-		fn drop(&mut self) {
-			// SAFETY: made by `newlocale`, freed once.
-			unsafe { libc::freelocale(self.0) };
+		/// The object, live while `self` is.
+		fn raw(&self) -> libc::locale_t {
+			self.0.as_raw()
 		}
 	}
 
@@ -323,7 +310,7 @@ mod native {
 		let loc = Loc::new(mask(cat), locale)?;
 		// SAFETY: `loc` is a live locale object; the result is a C string
 		// valid until the locale is freed (copied before that).
-		let p = unsafe { nl_langinfo_l(it, loc.0) };
+		let p = unsafe { nl_langinfo_l(it, loc.raw()) };
 		if p.is_null() {
 			return Some(Vec::new());
 		}
@@ -341,12 +328,12 @@ mod native {
 		t.tm_isdst = -1;
 		#[cfg(target_vendor = "apple")]
 		// SAFETY: valid C strings, a live `tm` and locale object.
-		let end = unsafe { strptime_l(b.as_ptr(), f.as_ptr(), &mut t, loc.0) };
+		let end = unsafe { strptime_l(b.as_ptr(), f.as_ptr(), &mut t, loc.raw()) };
 		#[cfg(not(target_vendor = "apple"))]
 		// SAFETY: as above; the thread's locale is switched for the call
 		// and restored after it.
 		let end = unsafe {
-			let old = libc::uselocale(loc.0);
+			let old = libc::uselocale(loc.raw());
 			let end = libc::strptime(b.as_ptr(), f.as_ptr(), &mut t);
 			libc::uselocale(old);
 			end
@@ -392,7 +379,7 @@ mod native {
 			let mut buf = vec![0u8; size];
 			// SAFETY: `buf` has `size` bytes; `f`, `t`, `zone` and `loc`
 			// outlive the call.
-			let n = unsafe { strftime_l(buf.as_mut_ptr().cast(), size, f.as_ptr(), &t, loc.0) };
+			let n = unsafe { strftime_l(buf.as_mut_ptr().cast(), size, f.as_ptr(), &t, loc.raw()) };
 			if n > 0 || fmt.is_empty() {
 				buf.truncate(n);
 				return Some(buf);
@@ -543,5 +530,70 @@ mod tests {
 		assert!(!byte_order_on(b".UTF8", true));
 		assert!(!byte_order_on(b".UTF-8", true));
 		assert!(!byte_order_on(b".1252", true));
+	}
+
+	/// `langinfo`, `strftime`, `strptime` and a collator take their locale
+	/// object from `omp_builtins::extras::locale_object`: once it keeps the
+	/// objects they ask for, a later round of the same calls loads nothing,
+	/// and answers as the first did. A load is not kept while another test's
+	/// locale object is alive outside the map, so a few rounds may load
+	/// before one does not. Failure mode: a `newlocale` on every call, which
+	/// read the locale's files on the thread that runs the shell's commands.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[test]
+	fn a_kept_locale_object_answers_without_a_load() {
+		use omp_builtins::extras::{locale_object, newlocale_calls};
+
+		use super::{Category, Collator, Parse, Tm, langinfo, strftime, strptime};
+
+		if locale_object(c"C.UTF-8", libc::LC_TIME_MASK).is_none() {
+			eprintln!("skipped: the C library has no C.UTF-8");
+			return;
+		}
+		let search = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
+			.into_iter()
+			.find(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty()));
+		if let Some(var) = search {
+			eprintln!("skipped: {var} is set, and may stop locale objects being kept");
+			return;
+		}
+		let collated = Collator::new(b"en_US.UTF-8").is_some();
+		if !collated {
+			eprintln!("note: no en_US.UTF-8, so no collator is asked for");
+		}
+		let round = || {
+			let tm = Tm { year: 124, mon: 0, mday: 2, wday: 2, ..Tm::default() };
+			let parsed = match strptime(b"C.UTF-8", b"%B", b"March") {
+				Some(Parse::Matched(tm, used)) => Some((tm.mon, used)),
+				_ => None,
+			};
+			let keys =
+				Collator::new(b"en_US.UTF-8").map(|collator| (collator.key(b"a"), collator.key(b"B")));
+			(
+				langinfo(b"C.UTF-8", Category::Time, "D_T_FMT"),
+				langinfo(b"C.UTF-8", Category::Ctype, "CODESET"),
+				strftime(b"C.UTF-8", b"%A %B", &tm),
+				parsed,
+				keys.map(|(a, b)| a < b),
+			)
+		};
+		let first = round();
+		let mut loads = Vec::new();
+		for _ in 0..20 {
+			let before = newlocale_calls();
+			let again = round();
+			loads.push(newlocale_calls() - before);
+			assert_eq!(again, first, "a later round answered differently");
+			if loads.last() == Some(&0) {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		assert_eq!(loads.last(), Some(&0), "every later round loaded: {loads:?}");
+		assert_eq!(first.0.as_deref(), Some(&b"%a %b %e %H:%M:%S %Y"[..]));
+		assert_eq!(first.1.as_deref(), Some(&b"UTF-8"[..]));
+		assert_eq!(first.2.as_deref(), Some(&b"Tuesday January"[..]));
+		assert_eq!(first.3, Some((2, 5)));
+		assert_eq!(first.4, collated.then_some(true), "en_US.UTF-8 collates a before B");
 	}
 }
