@@ -807,6 +807,11 @@ import {
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
+import {
+	SYSTEM_PROMPT_REPLACED_ENTRY_TYPE,
+	type SystemPromptReplacement,
+	SystemPromptReplacementReader,
+} from "./system-prompt-replacement";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import {
 	planTurnPersistence,
@@ -976,15 +981,6 @@ function bringsPlan(entry: SessionEntry): boolean {
 	if (message.role === "toolResult") return proposeDispatchDetails(message.toolName, message) !== undefined;
 	return message.role === "developer";
 }
-/**
- * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
- * system prompt, with `promptHash`, the override's hash: an export or a share carries the entry, and the prompt holds
- * workspace rules and context files. `at` is the timestamp of the newest assistant reply before the
- * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
- * earlier ones, also after a resume. A later run that moves the prompt off that override without opting in writes one
- * with `promptHash: null`, keeping `at`.
- */
-const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -2374,13 +2370,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastTurnSystemPromptOverride: string[] | undefined;
 	/** False until a run of this transcript commits in this process: {@link #lastTurnSystemPromptOverride} is not known. */
 	#lastTurnSystemPromptOverrideKnown = false;
-	#systemPromptReplacedMemo:
-		| {
-				branch: WeakRef<object>;
-				length: number;
-				replacement: { at: number | undefined; promptHash: string | null } | undefined;
-		  }
-		| undefined;
+	readonly #systemPromptReplacements = new SystemPromptReplacementReader();
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -10299,22 +10289,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `promptHash` is
 	 * null when that record says the prompt moved off an opted-in override.
 	 */
-	#systemPromptReplacement(): { at: number | undefined; promptHash: string | null } | undefined {
-		const branch = this.sessionManager.getBranchView();
-		const memo = this.#systemPromptReplacedMemo;
-		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
-		let replacement: { at: number | undefined; promptHash: string | null } | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
-			if (entry.type === "reset_boundary") break;
-			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
-			const { at, promptHash } = isRecord(entry.data) ? entry.data : {};
-			if (typeof promptHash !== "string" && promptHash !== null) continue;
-			replacement = { at: typeof at === "number" ? at : undefined, promptHash };
-			break;
-		}
-		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };
-		return replacement;
+	#systemPromptReplacement(): SystemPromptReplacement | undefined {
+		return this.#systemPromptReplacements.read(this.sessionManager);
 	}
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
