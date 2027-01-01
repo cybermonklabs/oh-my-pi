@@ -4637,12 +4637,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return "deferred";
 					}
-					// A transition that did not go on kept the completed results among the deliveries and gives them their
-					// turn.
-					if (this.#dropKeptWakeRecords(messages) && !delivered.some(record => messages.includes(record))) {
-						this.#recordWithoutTurn(messages);
-						return "deferred";
-					}
+					// No transition kept any of them meanwhile: each waits for this turn with the post-prompt tasks before it
+					// keeps, and the yield queue starts no idle turn while one runs.
 					if (this.#holdResetIrc(messages)) return "deferred";
 					// A run that started meanwhile keeps its own system prompt and takes the deliveries as asides.
 					if (this.agent.state.isStreaming) {

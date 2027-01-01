@@ -994,9 +994,10 @@ describe("AgentSession aside delivery", () => {
 	 * aborts it, bumps the session generation and waits in `setSessionFile`, which then refuses it. Released then, the
 	 * wake's preparation ends cancelled and it waits in its generation check for the switch, whose rollback puts the
 	 * generation back. The switch keeps the result the wake holds in the conversation it leaves before it waits.
-	 * `alone`: nothing else happens. `dispose`: the session is disposed while the switch waits.
+	 * `alone`: nothing else happens. `dispose`: the session is disposed while the switch waits. `failed`: the wake's
+	 * preparation fails instead of ending cancelled, and the wake waits for the switch in its failure path.
 	 */
-	async function waitOutUncommittedSwitch(mode: "alone" | "dispose") {
+	async function waitOutUncommittedSwitch(mode: "alone" | "dispose" | "failed") {
 		const disposeDuringWait = mode === "dispose";
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const targetFile = await createTargetSessionFile(sessionDir);
@@ -1040,6 +1041,12 @@ describe("AgentSession aside delivery", () => {
 			);
 			// The switch has aborted the wake's setup and bumped the generation; it waits before it can roll back.
 			await switchHeld.promise;
+			if (mode === "failed") {
+				// The first step of the preparation throws once the wake goes on.
+				spyOn(current, "startPendingMCPDiscovery").mockImplementationOnce(() => {
+					throw new Error("fixture preparation failure");
+				});
+			}
 			releaseWake.resolve();
 			for (let turn = 0; turn < 50; turn++) await setImmediate();
 			// The switch kept the result the wake holds before it waited: the transcript has it, and its receipt settled.
@@ -1096,6 +1103,19 @@ describe("AgentSession aside delivery", () => {
 			outcome: seen.outcome,
 			modelSaw: seen.modelSaw,
 		}).toEqual({ keptAtSwitch: true, rolledBack: true, kept: 1, named: 0, outcome: "delivered", modelSaw: 0 });
+	}, 15_000);
+
+	it("keeps a job result once when its wake's preparation fails while it waits out a switch that does not commit", async () => {
+		const seen = await waitOutUncommittedSwitch("failed");
+		console.log(`[switch-window failed preparation] ${JSON.stringify(seen)}`);
+		// The failed wake records its records with no turn, but not the result the switch kept; that one gets its turn.
+		expect({
+			keptAtSwitch: seen.keptAtSwitch,
+			rolledBack: seen.switchOutcome !== "switched",
+			outcome: seen.outcome,
+			kept: seen.kept,
+			modelSaw: seen.modelSaw,
+		}).toEqual({ keptAtSwitch: true, rolledBack: true, outcome: "delivered", kept: 1, modelSaw: 1 });
 	}, 15_000);
 
 	/**
@@ -1657,53 +1677,56 @@ describe("AgentSession aside delivery", () => {
 		}, 20_000);
 	}
 
-	// The stranded job result's IRC wake waits out a compaction (as above) when a clear comes: the result belongs before
-	// the reset boundary, once, and to no request of the conversation that follows.
-	it("keeps a job result whose IRC wake parked behind a compaction before the boundary of a clear that comes meanwhile", async () => {
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const delivered = await deliverJobResultDuringAnotherRun(
-			{ content: ["working"], delayMs: 60_000 },
-			undefined,
-			sessionManager,
-		);
-		const { current, mock } = delivered;
-		const parked = Promise.withResolvers<void>();
-		const compaction = Promise.withResolvers<void>();
-		let held = false;
-		const hold = spyOn(SessionMaintenance.prototype, "waitForContextReplacement").mockImplementation(() => {
-			if (held || !new Error().stack?.includes("startIrcWake")) return undefined;
-			held = true;
-			parked.resolve();
-			return compaction.promise;
-		});
-		try {
-			// The abort ends the other run before it takes the aside; the stranded result's wake parks.
-			await current.abort();
-			await parked.promise;
-			const requests = mock.calls.length;
-			expect(await current.resetSessionContext()).toBeDefined();
-			compaction.resolve();
-			await delivered.settled;
-			await current.waitForIdle();
-			await current.prompt("after the clear");
-			await current.waitForIdle();
-			const entries = JSON.stringify(sessionManager.getEntries());
-			const result = entries.indexOf("BUILD_RESULT_TEXT");
-			const seen = {
-				kept: resultEntries(delivered.written()).length,
-				outcome: delivered.outcome(),
-				beforeBoundary: result >= 0 && result < entries.indexOf('"reset_boundary"'),
-				sentAfter: mock.calls
-					.slice(requests)
-					.filter(call => JSON.stringify(call.context.messages).includes("BUILD_RESULT_TEXT")).length,
-			};
-			console.log(`[parked wake clear] ${JSON.stringify(seen)}`);
-			expect(seen).toEqual({ kept: 1, outcome: "delivered", beforeBoundary: true, sentAfter: 0 });
-		} finally {
-			compaction.resolve();
-			hold.mockRestore();
-		}
-	}, 20_000);
+	// The stranded job result's IRC wake waits out a compaction (as above) when a clear comes, in the wake itself or while
+	// the IRC queue still holds the result for the idle delivery window: the result belongs before the reset boundary,
+	// once, and to no request of the conversation that follows.
+	for (const where of ["wake", "window"] as const) {
+		it(`keeps a job result ${where === "wake" ? "whose IRC wake parked" : "that the IRC queue holds"} behind a compaction before the boundary of a clear that comes meanwhile`, async () => {
+			const sessionManager = SessionManager.inMemory(tempDir.path());
+			const delivered = await deliverJobResultDuringAnotherRun(
+				{ content: ["working"], delayMs: 60_000 },
+				undefined,
+				sessionManager,
+			);
+			const { current, mock } = delivered;
+			const parked = Promise.withResolvers<void>();
+			const compaction = Promise.withResolvers<void>();
+			let held = false;
+			const hold = spyOn(SessionMaintenance.prototype, "waitForContextReplacement").mockImplementation(() => {
+				if (held || new Error().stack?.includes("startIrcWake") !== (where === "wake")) return undefined;
+				held = true;
+				parked.resolve();
+				return compaction.promise;
+			});
+			try {
+				// The abort ends the other run before it takes the aside; the stranded result's wake parks.
+				await current.abort();
+				await parked.promise;
+				const requests = mock.calls.length;
+				expect(await current.resetSessionContext()).toBeDefined();
+				compaction.resolve();
+				await delivered.settled;
+				await current.waitForIdle();
+				await current.prompt("after the clear");
+				await current.waitForIdle();
+				const entries = JSON.stringify(sessionManager.getEntries());
+				const result = entries.indexOf("BUILD_RESULT_TEXT");
+				const seen = {
+					kept: resultEntries(delivered.written()).length,
+					outcome: delivered.outcome(),
+					beforeBoundary: result >= 0 && result < entries.indexOf('"reset_boundary"'),
+					sentAfter: mock.calls
+						.slice(requests)
+						.filter(call => JSON.stringify(call.context.messages).includes("BUILD_RESULT_TEXT")).length,
+				};
+				console.log(`[parked ${where} clear] ${JSON.stringify(seen)}`);
+				expect(seen).toEqual({ kept: 1, outcome: "delivered", beforeBoundary: true, sentAfter: 0 });
+			} finally {
+				compaction.resolve();
+				hold.mockRestore();
+			}
+		}, 20_000);
+	}
 
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
 		// newSession() disconnects the agent before bumping the generation; an aside resolving in that
