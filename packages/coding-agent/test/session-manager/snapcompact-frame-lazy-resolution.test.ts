@@ -7,7 +7,7 @@ import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __saveDirsForTests, getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-
+import { createTestSession, disposeTestSessions, sonnet } from "../helpers/t-agent-session-7";
 import { makeAssistantMessage } from "./helpers";
 
 const frameData = (index: number) => Buffer.alloc(600_000, index + 1).toString("base64");
@@ -185,5 +185,48 @@ describe("lazy snapcompact frame resolution", () => {
 		for (const hash of hashes) expect(await Bun.file(path.join(getBlobsDir(), hash)).exists()).toBe(true);
 		expect(resumed.coldStoreStats().materializations).toBe(0);
 		await resumed.close();
+	});
+
+	it("redraws cleared archive frames when a resumed session navigates back to them", async () => {
+		const archive = await compactedArchive();
+		const sessionDir = path.join(tempDir, "sessions");
+		const writer = SessionManager.create(tempDir, sessionDir);
+		const kept = writer.appendMessage({ role: "user", content: "before clear", timestamp: 1 });
+		writer.appendMessage(makeAssistantMessage());
+		const compactionId = writer.appendCompaction("Archive summary", undefined, kept, 1000, {
+			preserveData: { [snapcompact.PRESERVE_KEY]: structuredClone(archive) },
+		});
+		writer.appendResetBoundary();
+		writer.appendMessage({ role: "user", content: "after clear", timestamp: 2 });
+		await writer.ensureOnDisk();
+		const sessionFile = writer.getSessionFile();
+		await writer.close();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+
+		const hashes = Array.from(
+			(await Bun.file(sessionFile).text()).matchAll(/blob:sha256:([0-9a-f]{64})/g),
+			match => match[1] ?? "",
+		);
+		expect(hashes.length).toBeGreaterThan(1);
+		setAgentDir(path.join(tempDir, "other-agent"));
+		const blobs = new blobStore.BlobStore(getBlobsDir());
+		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+		try {
+			const model = sonnet();
+			const messages = resumed.buildSessionContext({ model }).messages;
+			expect(messages).toMatchObject([{ role: "user", content: "after clear" }]);
+			const compaction = resumed.getEntry(compactionId);
+			expect(compaction !== undefined && isColdEntry(compaction)).toBe(true);
+			expect(resumed.coldStoreStats().materializations).toBe(0);
+			for (const hash of hashes) expect(await blobs.has(hash)).toBe(false);
+
+			const { session } = createTestSession({ model, sessionManager: resumed, messages });
+			expect((await session.navigateTree(compactionId)).cancelled).toBe(false);
+			expect(new Set(imageDataIn(session.messages))).toEqual(new Set(archive.frames.map(frame => frame.data)));
+			for (const hash of hashes) expect(await blobs.has(hash)).toBe(true);
+		} finally {
+			await disposeTestSessions();
+			await resumed.close();
+		}
 	});
 });

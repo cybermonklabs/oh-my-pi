@@ -26458,7 +26458,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordModelChoice(modelChoice);
 
 		// Update agent state — build display context to populate agent messages.
-		const stateContext = this.sessionManager.buildSessionContext({
+		const stateContext = await this.sessionManager.buildSessionContextForTree({
 			maxFrameDataBytes: frameDataBytesBudget(this.model),
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
@@ -26502,7 +26502,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				summaryEntry,
 				fromExtension: summaryText ? fromExtension : undefined,
 			});
-			const rawContext = this.sessionManager.buildSessionContext({
+			const rawContext = await this.sessionManager.buildSessionContextForTree({
 				maxFrameDataBytes: frameDataBytesBudget(this.model),
 				model: this.model,
 				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),

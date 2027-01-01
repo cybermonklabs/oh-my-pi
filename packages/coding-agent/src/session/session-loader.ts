@@ -1791,14 +1791,22 @@ async function restoreArchiveFrames(
  */
 async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore: BlobStore): Promise<void> {
 	const active = activeSnapcompactCompaction(entries);
-	if (!active) return;
-	for (const archive of [active.archive, active.archive.withoutThinking?.archive]) {
-		if (!archive) continue;
+	if (active) await restoreSnapcompactArchiveFrames(active.archive, blobStore, active.entry.id);
+}
+
+/** Draw a selected archive's missing frame blobs, including its version without thinking. */
+export async function restoreSnapcompactArchiveFrames(
+	archive: snapcompact.Archive,
+	blobStore: BlobStore,
+	entryId: string,
+): Promise<void> {
+	for (const variant of [archive, archive.withoutThinking?.archive]) {
+		if (!variant) continue;
 		try {
-			await restoreArchiveFrames(archive, blobStore, active.entry.id);
+			await restoreArchiveFrames(variant, blobStore, entryId);
 		} catch (error) {
 			logger.warn("Restoring missing snapcompact frames failed", {
-				entryId: active.entry.id,
+				entryId,
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}

@@ -124,6 +124,7 @@ import {
 	buildBranchContextWork,
 	displayWindowStart,
 	isRolloverRequestEntry,
+	readableCompactionAt,
 	type RetainedPromptsSlot,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
@@ -240,6 +241,7 @@ import {
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
 	resolveSessionReadOnlyImages,
+	restoreSnapcompactArchiveFrames,
 	type SessionFileVisit,
 	type SessionLoadResult,
 	SessionSnapshotHasher,
@@ -14134,6 +14136,17 @@ export class SessionManager {
 		// A hydration or build that throws leaves the cut stale for the next build.
 		if (stale) this.#markColdCutApplied(stale);
 		return context;
+	}
+
+	/** Rebuild the context after a tree move, drawing any missing frames of its selected compaction. */
+	async buildSessionContextForTree(options: SessionContextBuildOptions): Promise<SessionContext> {
+		const { compactions, newestReset } = this.getBranchFacts();
+		const selected = readableCompactionAt(this.getBranchView(), options.model, compactions, newestReset);
+		if (selected) {
+			const archive = snapcompact.getPreservedArchive(selected.entry.preserveData);
+			if (archive) await restoreSnapcompactArchiveFrames(archive, this.#blobs, selected.entry.id);
+		}
+		return this.buildSessionContext(options);
 	}
 
 	/** Apply the pending cut before returning from a clear, without building a model context. */
