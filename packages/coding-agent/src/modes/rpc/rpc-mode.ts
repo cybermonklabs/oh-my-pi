@@ -1768,11 +1768,16 @@ export function registerRpcPersistenceSurface(
 				type: "notice",
 				level: "warning",
 				message,
-				source: notice.reason === "archive-recovery" ? "session-archive" : "session-persistence",
+				source:
+					notice.reason === "cold-store"
+						? "session-cold-store"
+						: notice.reason === "archive-recovery"
+							? "session-archive"
+							: "session-persistence",
 			});
 			process.stderr.write(`${message}\n`);
 		},
-		{ includeArchive: true },
+		{ includeArchive: true, includeColdStore: true },
 	);
 	return () => {
 		unsubscribeFailures();

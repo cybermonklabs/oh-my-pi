@@ -239,7 +239,9 @@ Masking reduces the exposure of a secret. It does not remove it. To remove it, h
 
 ## Older entry bodies on disk
 
-A persisted session keeps the bodies of its older entries in a temporary file under `os.tmpdir()/omp-cold-<uid>/` instead of in memory (see [the cold store](./session.md#older-entry-bodies-the-cold-store)). That file holds each entry as the session holds it in memory: no secret in it is obfuscated or masked, whatever is masked in the session file. The directory is one the account owns alone (mode 0700) and each file is mode 0600. The file is unlinked as soon as it is open, so nothing of it stays on disk once the process ends. Where the platform has no account id (Windows) no such file is made, and the bodies stay in memory, compressed: there is no owner to check the directory against, and a file there takes its directory's access list. For the same reason a full rewrite of a session in SQL storage makes no spool file there and keeps a compressed copy of its body in memory while it is queued; elsewhere its spool, under `os.tmpdir()/omp-spool-<uid>/`, holds the bytes written to the session store, masked as they are there, and is unlinked as soon as it is open.
+A persisted session can store older entry bodies in a temporary file under `os.tmpdir()/omp-cold-<uid>/` or a fresh `os.tmpdir()/omp-cold-<uid>-XXXXXX/` directory (see [the cold store](./session.md#older-entry-bodies-the-cold-store)). The file holds the entries as they are in memory, including any secret values masked in the session file. A full rewrite of a session in SQL storage can spool the bytes it will publish, with session masking applied, under `os.tmpdir()/omp-spool-<uid>/` or a fresh `os.tmpdir()/omp-spool-<uid>-XXXXXX/` directory.
+
+Both stores use only directories the account owns with mode 0700. Each file has mode 0600 and is unlinked as soon as it opens. A fresh directory is removed at that point, and the operating system frees the file's storage when its descriptor closes. On a platform without an account id (Windows), older bodies stay compressed in memory and a queued SQL rewrite keeps a compressed copy of its body in memory.
 
 ## Key files
 
