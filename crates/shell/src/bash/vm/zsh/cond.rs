@@ -38,6 +38,7 @@ use crate::bash::{
 			zsh_mod_pcre, zsh_mod_regex, zsh_module,
 		},
 		exec::{self, Flow, expanding},
+		expand::Stop,
 		probe::{self, absolute},
 		proc::{PendingWrite, Probe, ProbeResult, Slot, Vproc},
 		xtrace,
@@ -849,25 +850,26 @@ fn eval_primary(
 				park(vp, sc);
 				return Flow::Block(key);
 			},
-			// An arithmetic operand's math function: its call runs above,
-			// then the primary replays.
-			Err(Need::Sub(crate::bash::vm::expand::Stop::MathCall(call))) => {
-				let fi = vp.frames.len() - 1;
-				let flow = crate::bash::vm::command::start_math_call(
-					k,
-					vp,
-					cx,
-					&mut sc,
-					Slot::Builtin,
-					&call,
-					line,
-				);
-				vp.frames[fi].scratch = Some(sc);
-				return flow;
+			// An arithmetic operand's math function, autoload hook or
+			// file-system answer (a `$commands` read that fills the command
+			// table): it runs, or is asked for, as for a builtin, then the
+			// primary replays.
+			Err(Need::Sub(
+				stop @ (Stop::ZshSub { .. } | Stop::MathCall(_) | Stop::Probe(_) | Stop::Wait(_)),
+			)) => {
+				if let Some(flow) =
+					crate::bash::vm::command::builtin_zsh_stop(k, vp, cx, sc, line, stop)
+				{
+					return flow;
+				}
 			},
-			// The operands are expanded: nothing left to substitute.
+			// The operands are expanded: no command substitution is left.
+			// Should one be, it is reported, never a silent end of the shell.
 			Err(Need::Sub(_)) => {
+				report(k, cx, vp, line, chunks);
 				park(vp, sc);
+				let what = "a command substitution left in a `[[ ]]` primary".into();
+				k.diag(cx, vp, line, Diag::Unsupported { what });
 				return Flow::Discard(1);
 			},
 		}

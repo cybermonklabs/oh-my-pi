@@ -370,12 +370,15 @@ pub fn shift(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 }
 
 /// zsh `bin_let`: evaluate each expression; status 0 when the last value
-/// is non-zero. Errors are reported but not fatal.
+/// is non-zero. Errors are reported but not fatal. An expression that
+/// parks puts back what the ones before it assigned too: the builtin runs
+/// again from its first ([`arith::matheval_kept`]).
 pub fn let_(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let mut val = Number::Int(0);
+	let mut kept = arith::Kept::new();
 	for a in args {
 		let text = crate::bash::syntax::zsh::tok::metafy(a);
-		match zx(ctx, |ex| arith::matheval(ex, &text))? {
+		match zx(ctx, |ex| arith::matheval_kept(ex, &text, &mut kept))? {
 			Ok(v) => val = v,
 			Err(d) => {
 				ctx.diag(d);

@@ -95,7 +95,7 @@ pub(super) fn run_bounded(fs: &MemFs, src: &str, interactive: bool) -> Option<(S
 /// Each row: its name (the file its substitution writes, if any), its
 /// code, and what zsh 5.9 prints with an empty command table and with one
 /// an earlier command filled (`: ${#commands}`), on a tree like [`world`].
-const ROWS: [(&str, &str, &str, &str); 26] = [
+const ROWS: [(&str, &str, &str, &str); 36] = [
 	(
 		"quoted",
 		r#"echo $commands[ls] "$(echo x >> /runs/quoted; echo hi)"; print ok"#,
@@ -231,6 +231,69 @@ const ROWS: [(&str, &str, &str, &str); 26] = [
 		"i=2 y=10\n",
 		"i=2 y=10\n",
 	),
+	(
+		"mathpath",
+		"mf() { PATH=/bin2:/bin1 }; functions -M mf 0 0; echo ${+commands[ls]} $(( mf() )); echo \
+		 $commands[ls] $commands[cat]; hash",
+		"1 0\n/bin2/ls \
+		 /bin1/cat\ncat=/bin1/cat\nls=/bin2/ls\nnotes=/bin1/notes\nsub=/bin1/sub\ntr=/bin2/tr\n",
+		"1 0\n/bin2/ls \
+		 /bin1/cat\ncat=/bin1/cat\nls=/bin2/ls\nnotes=/bin1/notes\nsub=/bin1/sub\ntr=/bin2/tr\n",
+	),
+	(
+		"mathhashr",
+		"mf() { hash -r }; functions -M mf 0 0; echo ${+commands[ls]} $(( mf() )); hash; echo \
+		 $commands[cat]",
+		"1 0\n/bin1/cat\n",
+		"1 0\n/bin1/cat\n",
+	),
+	(
+		"pathlater",
+		"echo ${+commands[ls]} ${PATH::=/bin2:/bin1} $(echo x >> /runs/pathlater); echo \
+		 $commands[ls] $commands[cat]; hash",
+		"1 /bin2:/bin1\n/bin2/ls \
+		 /bin1/cat\ncat=/bin1/cat\nls=/bin2/ls\nnotes=/bin1/notes\nsub=/bin1/sub\ntr=/bin2/tr\n",
+		"1 /bin2:/bin1\n/bin2/ls \
+		 /bin1/cat\ncat=/bin1/cat\nls=/bin2/ls\nnotes=/bin1/notes\nsub=/bin1/sub\ntr=/bin2/tr\n",
+	),
+	(
+		"pathtwice",
+		"echo ${PATH::=/bin2} ${+commands[ls]} ${PATH::=/bin2:/bin1} $(echo x >> /runs/pathtwice); \
+		 hash; echo $commands[ls]",
+		"/bin2 1 /bin2:/bin1\n/bin2/ls\n",
+		"/bin2 1 /bin2:/bin1\n/bin2/ls\n",
+	),
+	(
+		"traphashr",
+		"trap 'hash -r' USR1; echo ${+commands[ls]} $(kill -USR1 $$; echo x >> /runs/traphashr) $(< \
+		 /etc/motd); hash; echo $commands[cat]",
+		"1 hello\n/bin1/cat\n",
+		"1 hello\n/bin1/cat\n",
+	),
+	(
+		"trappath",
+		"trap 'PATH=/bin2:/bin1' USR1; echo ${+commands[ls]} $(kill -USR1 $$; echo x >> \
+		 /runs/trappath) $(< /etc/motd); echo $commands[ls] $commands[cat]; hash",
+		"1 hello\n/bin2/ls \
+		 /bin1/cat\ncat=/bin1/cat\nls=/bin2/ls\nnotes=/bin1/notes\nsub=/bin1/sub\ntr=/bin2/tr\n",
+		"1 hello\n/bin2/ls \
+		 /bin1/cat\ncat=/bin1/cat\nls=/bin2/ls\nnotes=/bin1/notes\nsub=/bin1/sub\ntr=/bin2/tr\n",
+	),
+	("condeq", "[[ 0 -eq commands[nosuch] ]] && echo yes; echo end", "yes\nend\n", "yes\nend\n"),
+	(
+		"condfunc",
+		"f() { [[ 0 -eq commands[nosuch] ]] && echo yes; echo end }; f; echo after",
+		"yes\nend\nafter\n",
+		"yes\nend\nafter\n",
+	),
+	(
+		"condsub",
+		"[[ commands[nosuch] -lt 1 && $(echo x >> /runs/condsub; echo 2) -eq 2 ]] && echo both; \
+		 echo end",
+		"both\nend\n",
+		"both\nend\n",
+	),
+	("condassign", "k=3; [[ 'k *= 2' -eq 'y = commands[nosuch]' ]]; echo k=$k", "k=6\n", "k=6\n"),
 ];
 
 /// Every row ends, prints zsh's output and runs its substitution once:
@@ -267,7 +330,16 @@ fn a_commands_read_beside_a_parked_word_replays_in_order() {
 /// empty table parks there; with a filled one the trap runs after the
 /// command. A math function called after an assignment is refused, so it
 /// cannot print between two warnings.
-const SEEN: [(&str, &str, &str, &str); 9] = [
+const SEEN: [(&str, &str, &str, &str); 11] = [
+	("letcount", "k=3; let 'k *= 2' 'y = commands[nosuch]'; echo k=$k", "k=6\n", ""),
+	(
+		"letwarn",
+		"setopt warncreateglobal; f() { let 'nv = 1' 'y = commands[nosuch]' 'nw = 2' }; f; echo \
+		 nv=$nv nw=$nw",
+		"nv=1 nw=2\n",
+		"f: numeric parameter nv created globally in function f\nf: numeric parameter y created \
+		 globally in function f\nf: numeric parameter nw created globally in function f\n",
+	),
 	(
 		"warnmath",
 		"setopt warncreateglobal; f() { (( nv = 1, y = commands[nosuch] )) }; f; echo nv=$nv",

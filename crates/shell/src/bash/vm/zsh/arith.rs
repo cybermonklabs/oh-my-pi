@@ -149,7 +149,10 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 	/// that code must see the assignments, and [`Self::call_user`] refuses
 	/// such a call after an assignment. The warnings the assignments gave
 	/// are given as the evaluation ends, and dropped with the assignments
-	/// they were about when those are put back.
+	/// they were about when those are put back. An evaluation that ends
+	/// before the end of the replay log is one a pass finished before and
+	/// this pass runs again (the first expressions of a `let` whose later
+	/// one parked): its warnings were given then.
 	fn finish<T>(&mut self, r: X<T>) -> X<T> {
 		if r.is_ok() {
 			self.keep_last();
@@ -165,7 +168,7 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 		};
 		if matches!(r, Err(Stop::Probe(_) | Stop::Wait(_))) {
 			self.put_back()?;
-		} else {
+		} else if self.ex.cursor >= self.ex.log.len() {
 			for d in warnings.into_iter().flatten() {
 				self.ex.k.diag(self.ex.cx, self.ex.vp, self.ex.line, d);
 			}
@@ -543,6 +546,25 @@ pub fn matheval(ex: &mut Expander<'_, '_>, text: &[u8]) -> X<Number> {
 	let mut env = ShellEnv::new(ex)?;
 	let r = math::matheval(&mut env, text);
 	env.finish(r)
+}
+
+/// What the expressions of one builtin assigned so far, for
+/// [`matheval_kept`]: each plain name with its value before.
+pub type Kept = Vec<(BString, Option<PValue>)>;
+
+/// [`matheval`] for one of the expressions of a builtin that runs again
+/// from its first when one parks (`let`): `kept` holds what the
+/// expressions before assigned, and one that parks puts all of it back.
+///
+/// # Errors
+/// As [`matheval`].
+pub fn matheval_kept(ex: &mut Expander<'_, '_>, text: &[u8], kept: &mut Kept) -> X<Number> {
+	let mut env = ShellEnv::new(ex)?;
+	env.undo = std::mem::take(kept);
+	let r = math::matheval(&mut env, text);
+	let r = env.finish(r);
+	*kept = std::mem::take(&mut env.undo);
+	r
 }
 
 /// zsh `mathevali`: [`matheval`] as an integer (floats truncated), for
