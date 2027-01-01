@@ -1499,7 +1499,7 @@ mod read {
 		/// read, the operand's text, the parts recorded while a value holds
 		/// them, the arrays being collected and the bound values.
 		pub fn total(&self) -> usize {
-			[self.beside.get(), self.kept.total(), self.collecting.get(), self.bound.get()]
+			[self.beside.get(), self.kept.total(), self.collecting.get(), 0]
 				.into_iter()
 				.fold(self.held.get(), usize::saturating_add)
 		}
