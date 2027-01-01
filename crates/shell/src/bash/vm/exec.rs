@@ -2970,6 +2970,11 @@ const fn is_trap_frame(f: &Frame) -> bool {
 /// a cancel finishes the run, and bash's `set -e` after an `ERR` trap
 /// exits.
 fn leave_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> bool {
+	if is_trap_frame(top_frame(vp)) {
+		pop_frame(&mut k.root, cx.store, vp);
+		clear_scratch(&mut k.root, cx.store, vp);
+		return true;
+	}
 	let f = top_frame(vp);
 	let FrameKind::Script { what: ScriptKind::Trap { key, status, cancel, exit, .. }, .. } = f.kind
 	else {
