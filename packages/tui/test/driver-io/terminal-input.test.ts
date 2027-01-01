@@ -1329,3 +1329,48 @@ describe("ProcessTerminalInput kitty file query", () => {
 		expect(h.out().slice(before)).toBe("");
 	});
 });
+
+describe("ProcessTerminalInput line typed before raw mode", () => {
+	/** The raw bytes of each key delivered so far. */
+	const raws = (h: ReturnType<typeof setup>) =>
+		h.received.flatMap(event => (event.type === "key" ? [event.key.raw] : []));
+	/** Answer the probes and let the decoder deliver the keys it paces after a line break. */
+	const deliver = async (h: ReturnType<typeof setup>) => {
+		h.settle();
+		h.clock.advance(2000);
+		await Promise.resolve();
+	};
+
+	it("delivers the one trailing LF of the first read as Enter", async () => {
+		const h = begin({ lineEnterOnFirstRead: true });
+		h.feed("alpha\n");
+		await deliver(h);
+		expect(raws(h).at(-1)).toBe("\r");
+		expect(raws(h)).not.toContain("\n");
+	});
+
+	it("makes a lone LF as the first read an Enter", async () => {
+		const h = begin({ lineEnterOnFirstRead: true });
+		h.feed("\n");
+		await deliver(h);
+		expect(raws(h)).toEqual(["\r"]);
+	});
+
+	it("keeps every LF of a first read with several lines or an inner LF, and every later LF", async () => {
+		for (const reads of [["one\ntwo\n"], ["one\ntwo"], ["alpha", "\n"], ["one\r\n"]]) {
+			const h = begin({ lineEnterOnFirstRead: true });
+			h.feed(...reads);
+			await deliver(h);
+			const lfs = reads.join("").split("\n").length - 1;
+			expect({ reads, lfs: raws(h).filter(raw => raw === "\n").length }).toEqual({ reads, lfs });
+		}
+	});
+
+	it("keeps the LF unless the owner asks for the rule", async () => {
+		const h = begin();
+		h.feed("alpha\n");
+		await deliver(h);
+		expect(raws(h).at(-1)).toBe("\n");
+		expect(raws(h)).not.toContain("\r");
+	});
+});

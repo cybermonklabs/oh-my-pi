@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import type { EventEmitter } from "node:events";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -565,6 +566,33 @@ describe("startup prepaint frame", () => {
 		expect(mode.composer.text()).toBe("set by code");
 	});
 
+	it("dims the draft while an Enter waits, and not after another key or after the send", async () => {
+		const lease = await prepaint();
+		/** Whether the composer draws `text` dim (undefined when it is not on screen). */
+		const dimAt = (text: string): boolean | undefined => {
+			const rows = term.screen();
+			const row = rows.findLastIndex(line => line.includes(text));
+			return row === -1 ? undefined : term.engine.cell(rows[row]!.indexOf(text), row)?.dim;
+		};
+		term.type("zebra");
+		await term.waitFor(() => dimAt("zebra") !== undefined);
+		expect(dimAt("zebra")).toBe(false);
+		term.press("enter");
+		await term.waitFor(() => dimAt("zebra") === true);
+		term.type("!");
+		await term.waitFor(() => dimAt("zebra!") !== undefined);
+		expect(dimAt("zebra!")).toBe(false);
+		term.press("enter");
+		await term.waitFor(() => dimAt("zebra!") === true);
+
+		const { mode } = await adopt(lease);
+		await mode.init({ suppressWelcomeIntro: true });
+		expect(await mode.getUserInput()).toEqual(expect.objectContaining({ text: "zebra!" }));
+		term.type("quail");
+		await term.waitFor(() => dimAt("quail") !== undefined);
+		expect(dimAt("quail")).toBe(false);
+	});
+
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {
 		const lease = await prepaint();
 		const { mode, session } = await adopt(lease);
@@ -816,5 +844,87 @@ describe("early Enter without a prepaint frame, as on --resume", () => {
 
 		expect(await mode.getUserInput()).toEqual(expect.objectContaining({ text: "alpha" }));
 		expect(mode.composer.text()).toBe("");
+	});
+
+	/**
+	 * Hand `data` to omp as its first read when it takes the keyboard: a line typed in line mode, whose
+	 * Enter the tty turned into LF, waits in the kernel until then.
+	 */
+	function typedBeforeRawMode(term: ModeTerminal, data: string): void {
+		// The memory terminal answers a write's cursor query after all its DA1 queries, so the emoji
+		// probe's report lands after the probe closed and decodes as F3, a key that cancels a held Enter.
+		// A terminal answers in order; here the probe simply gets no report.
+		const sink = term.memory.options.sink as { write(data: string): void };
+		const write = sink.write.bind(sink);
+		vi.spyOn(sink, "write").mockImplementation(out => write(out.replaceAll("\x1b[6n", "")));
+		const stdin = term.memory.options.stdin as unknown as EventEmitter;
+		const on = stdin.on.bind(stdin);
+		let delivered = false;
+		vi.spyOn(stdin, "on").mockImplementation((event, listener) => {
+			on(event, listener);
+			if (event === "data" && !delivered) {
+				delivered = true;
+				queueMicrotask(() => listener(Buffer.from(data)));
+			}
+			return stdin;
+		});
+	}
+
+	/** Answer a fresh input wait with a new Enter: an earlier send still pending would answer it first. */
+	async function nextInputIs(mode: InteractiveMode, term: ModeTerminal, text: string): Promise<void> {
+		const next = mode.getUserInput();
+		term.type(text);
+		term.press("enter");
+		expect(await next).toEqual(expect.objectContaining({ text }));
+	}
+
+	/**
+	 * Hold init after omp took the keyboard (its hooks come next) until `landed` holds: the keys of the
+	 * first read arrive while the start still runs, as they do live, not after a fast test init ended.
+	 */
+	async function initOnceLanded(mode: InteractiveMode, landed: () => boolean): Promise<void> {
+		const release = Promise.withResolvers<void>();
+		const hooks = mode.initHooksAndCustomTools.bind(mode);
+		vi.spyOn(mode, "initHooksAndCustomTools").mockImplementation(async () => {
+			await release.promise;
+			return hooks();
+		});
+		const initializing = mode.init({ suppressWelcomeIntro: true });
+		try {
+			await h!.term.waitFor(landed);
+		} finally {
+			release.resolve();
+		}
+		await initializing;
+	}
+
+	it("sends a line typed before raw mode once, when the mode first asks for input", async () => {
+		h = await createModeHarness();
+		const { mode, term } = h;
+		typedBeforeRawMode(term, "alpha\n");
+		await initOnceLanded(mode, () => mode.composer.text().startsWith("alpha"));
+		expect(mode.composer.text()).toBe("alpha");
+		expect(await mode.getUserInput()).toEqual(expect.objectContaining({ text: "alpha" }));
+		await nextInputIs(mode, term, "beta");
+	});
+
+	it("keeps several lines typed before raw mode as the draft and sends nothing", async () => {
+		h = await createModeHarness();
+		const { mode, term } = h;
+		typedBeforeRawMode(term, "one\ntwo\n");
+		await initOnceLanded(mode, () => mode.composer.text().startsWith("one\ntwo"));
+		expect(mode.composer.text()).toBe("one\ntwo\n");
+		void mode.getUserInput();
+		expect(mode.composer.text()).toBe("one\ntwo\n");
+	});
+
+	it("does nothing with a lone LF typed before raw mode", async () => {
+		h = await createModeHarness();
+		const { mode, term } = h;
+		typedBeforeRawMode(term, "\n");
+		const submit = vi.spyOn(mode.composer, "submit");
+		await initOnceLanded(mode, () => submit.mock.calls.length > 0 || mode.composer.text() !== "");
+		expect(mode.composer.text()).toBe("");
+		await nextInputIs(mode, term, "beta");
 	});
 });

@@ -2279,7 +2279,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #startShell(clearHistory: boolean): Promise<void> {
-		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+		// Its own terminal only: a picker or question before it reads the keys typed meanwhile as they are.
+		await this.#frame.start({
+			clearHistory,
+			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
+			driver: { lineEnterOnFirstRead: true },
+		});
 	}
 
 	/** The terminal renderer's presented frames, for `/record` and the live stream (none natively). */

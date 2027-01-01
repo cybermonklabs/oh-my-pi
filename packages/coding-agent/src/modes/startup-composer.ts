@@ -165,7 +165,8 @@ function startFrame(options: PrepaintComposerOptions) {
 	const started = frame.start({
 		clearHistory: true,
 		resizeScrollback: preferences.resizeScrollback,
-		...(options.driver ? { driver: options.driver } : {}),
+		// A line typed before the frame took the terminal ends in the Enter the tty made LF.
+		driver: { ...options.driver, lineEnterOnFirstRead: true },
 	});
 	// Remember the background the terminal reports (OSC 11), so the next launch paints for it.
 	if (cache) void started.then(() => rememberAppearance(frame, cache, cwd));
