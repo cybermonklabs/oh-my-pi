@@ -4415,7 +4415,7 @@ export class SessionManager {
 				: loaded !== undefined && loaded.file === this.#sessionFile && loaded.generation === this.#entriesGeneration
 					? loaded.count
 					: this.#entries.length;
-		const durableIds = new Set(this.#entries.slice(0, durableCount).map(entry => entry.id));
+		const durableIds = new Set(this.#entries.map(entry => entry.id));
 		return {
 			visit: raw => {
 				if (ownJournal === undefined) {
