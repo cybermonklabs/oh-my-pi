@@ -8442,7 +8442,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					answer = await handedOver;
 				} catch (err) {
 					await reserved.close().catch(() => undefined);
-					hooks.ended(false);
+					hooks.ended(pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED");
 					throw new CommitAnswerLost(err);
 				}
 				if (answer.command === "ROLLBACK") {
@@ -8744,7 +8744,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await commit;
 		} catch (err) {
 			state.broken = true;
-			hooks.ended(false);
+			hooks.ended((err as { code?: unknown } | undefined)?.code === "ERR_MYSQL_CONNECTION_CLOSED");
 			throw new CommitAnswerLost(err);
 		}
 		hooks.ended(true);
