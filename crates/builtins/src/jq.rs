@@ -3044,7 +3044,7 @@ fn real_main(
 	let (path, code) = match cli.filter.as_ref().expect("a program") {
 		cli::Filter::FromFile(name) => {
 			let shown = name.display().to_string();
-			let code = match read::load_file(&fs, &host.resolve(name), session.input.limit) {
+			let code = match read::load_file(&fs, &host.resolve(name), usize::MAX) {
 				Ok(code) => code,
 				Err(e) => {
 					session.write_stderr(format!("jq: {}\n", load_error(&shown, &e)).as_bytes());
