@@ -110,7 +110,8 @@ interface HandoffRequest {
 	/** {@link cancelSignal} and the handoff deadline. */
 	signal: AbortSignal;
 	cancelSignal: AbortSignal;
-	messages?: readonly AgentMessage[];
+	/** The conversation both tries read, taken once before the first. */
+	messages: readonly AgentMessage[];
 	onAttempt?: (message: AssistantMessage) => void;
 	silence?: ProviderSilence;
 	journal: CompletionJournal | undefined;
@@ -176,7 +177,9 @@ export class SessionHandoff {
 				model,
 				signal,
 				cancelSignal,
-				messages,
+				// Both tries read the conversation as it is now: the shorter one must not take in what came while the
+				// first ran, which the compaction keeps as it is after its cut.
+				messages: messages ?? [...this.#host.agent.state.messages],
 				onAttempt,
 				silence,
 				journal,
@@ -269,7 +272,7 @@ export class SessionHandoff {
 			timestamp: Date.now(),
 		};
 		markSideRequestStart(handoffPrompt);
-		const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
+		const handoffSnapshot: AgentMessage[] = [...messages, handoffPrompt];
 		const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 		if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 		const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);

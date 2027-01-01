@@ -1118,6 +1118,31 @@ describe("AgentSession handoff", () => {
 			expect(lastCompaction().method).toBe("soft");
 		});
 
+		it("asks for the shorter document over the conversation the first request read", async () => {
+			const lateNote = "a message that came in while the first request ran";
+			await rebuild({
+				settings: {
+					"compaction.methodOrder": ["handoff", "soft"],
+					"compaction.idleMethodOrder": ["handoff", "soft"],
+				},
+				config: {
+					sideStreamFn: (requestModel, context, options) => {
+						if (requests.length === 0)
+							session.agent.appendMessage({ role: "user", content: lateNote, timestamp: 2 });
+						return verboseSideStreamFn(requestModel, context, options);
+					},
+				},
+			});
+			mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+			mockCompact("## Goal\nSoft summary");
+
+			await session.runIdleCompaction();
+
+			expect(requests.map(request => request.asksShorter)).toEqual([false, true]);
+			expect(requests.map(request => request.prompt.includes(lateNote))).toEqual([false, false]);
+			expect(lastCompaction().summary).toContain("The shorter document");
+		});
+
 		it("commits the shorter document when a low trigger leaves the handoff only a summary's room", async () => {
 			await rebuild({
 				settings: {
