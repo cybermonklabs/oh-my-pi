@@ -50,14 +50,37 @@
  *   `release-publish-a` before the store runs it (`publish-a` held), and says once the store's write settled
  *   (`publish-a-settled` held); the same for `held-publish-b`. Two bodies of one path then reach the store, and get
  *   its answers, in the order the row releases them.
- * - `hold-takeover-write`: the next atomic write with a stated size of a path that ends in `/takeover-held.jsonl`
- *   (a takeover's write of a dead client's entries: the row's other writes of that path state none) waits until
- *   `release-takeover-write` (`takeover-write` held), and says once the store's write settled
- *   (`takeover-write-settled` held). From then on, each atomic write of that path with no stated size (another
- *   client's) says when the store starts it (`live-write` held) and when it settled (`live-write-settled` held).
+ * - `hold-takeover-write`: the next takeover of a path that ends in `/takeover-held.jsonl` reads the path, and gets
+ *   the read only at `release-takeover-write` (`takeover-write` held): whatever this thread or another process writes
+ *   there meanwhile comes between the takeover's read and its write, in the order the thread runs it. It says once
+ *   that adoption attempt ended (`takeover-write-settled` held), whether it wrote or stopped. From then on, each
+ *   atomic write of that path with no stated size (another client's) says when the store starts it (`live-write`
+ *   held) and when it settled (`live-write-settled` held).
  * - `hold-readback`: the next read of a path that ends in `/readback-held.jsonl` waits until `release-readback`
  *   before the store runs it (`readback` held).
+ * - `hold-failed-readback` (with a match): the next read of a path that ends in the match waits until
+ *   `release-failed-readback` (`failed-readback` held), then fails as a lost reply does, without reading
+ *   (`failed-readback-thrown` held). Reads after it run as before.
+ * - `say-reads` (with a match): from now on, each read of a path that ends in the match says once it settled
+ *   (`read-1`, `read-2`, ... held, counted from the first such read after the fault was armed), and so does each
+ *   write of such a path, by its call (`writeTextAtomic-1`, `writeLinesAtomic-1`, `openWriter-1`, ... held, counted
+ *   the same way per call; a write once the store settled it, an `openWriter` at the call). Nothing waits.
+ * - `hold-shown-readback` (with a match): the next read of a path that ends in the match and finds a transcript
+ *   there (a read-back of a body that landed; a read that finds nothing goes on) waits, after the store answered it,
+ *   until `release-shown-readback` before its reader gets the answer (`shown-readback` held).
+ * - `hold-renames` (with a match): from now on, each `renameNoReplace` whose source or destination ends in the match
+ *   waits until `release-rename-<n>`, the n-th such rename counted from 1 (`rename-<n>` held), then runs, and says
+ *   once the store answered it (`rename-<n>-settled` held).
+ * - `unresolved-drops` (with a match): from now on, an unlink or a `deleteSessionWithArtifacts` of a path that holds
+ *   the match fails before the store deletes anything, and each read of such a path (`readText`, `exists`, and a
+ *   `refresh` or `load` that names it: a read of a failed drop's outcome) fails, until `release-unresolved-drops`;
+ *   after that all of them run as before.
  * Each wait says it started with `{ type: "test-storage-thread-held", what }`.
+ *
+ * One command is not a fault: `{ type: "test-storage-thread-state" }` runs `Bun.gc(true)` in the thread and answers
+ * `{ type: "test-storage-thread-state-answer" }` with `heapSize`, `objectCount` and `objectTypeCounts` of `bun:jsc`'s
+ * `heapStats()`, and `counts`, what the entry's `storageThreadCounts()` returns where the entry exports one, so a row
+ * can bound how the thread's state grows between two points.
  *
  * Not ported from E9: its faults for the drain-wait notices (`say-drains`, `store-says-drains`) and the store's
  * `refusedWrites` list; the join's thread has neither.
@@ -66,9 +89,10 @@ import { parentPort } from "node:worker_threads";
 import type { SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 // The thread entry itself, which serves as in production.
-import "@oh-my-pi/pi-coding-agent/session/storage-thread-entry";
-import { ClientSpool } from "@oh-my-pi/pi-coding-agent/session/storage-thread-spool";
+import * as threadEntry from "@oh-my-pi/pi-coding-agent/session/storage-thread-entry";
+import { ClientSpool, type SpoolOutcome } from "@oh-my-pi/pi-coding-agent/session/storage-thread-spool";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { heapStats } from "bun:jsc";
 
 /** The faults this entry can inject, named by the row that asks for one. */
 export type StorageThreadFault =
@@ -107,32 +131,55 @@ export type StorageThreadFault =
 	| "hold-takeover-write"
 	| "release-takeover-write"
 	| "hold-readback"
-	| "release-readback";
+	| "release-readback"
+	| "hold-failed-readback"
+	| "release-failed-readback"
+	| "say-reads"
+	| "hold-shown-readback"
+	| "release-shown-readback"
+	| "hold-renames"
+	| `release-rename-${number}`
+	| "unresolved-drops"
+	| "release-unresolved-drops";
 
 /** The message a row sends to arm a fault. */
 export interface StorageThreadFaultMessage {
 	readonly type: "test-storage-thread-fault";
 	readonly fault: StorageThreadFault;
+	/** The end of the paths the fault acts on, for the faults that take one (see the module doc). */
+	readonly match?: string;
+}
+
+/**
+ * The key a spool call of the adoption names: its path on a thread whose spool is kept per path, or the key of the
+ * transcript (`spool.transcript.key`) on a thread whose spool is kept per transcript.
+ */
+function spoolKey(spool: unknown): string {
+	if (typeof spool === "string") return spool;
+	const field = (value: unknown, name: string): unknown =>
+		typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined;
+	return String(field(field(spool, "transcript"), "key"));
 }
 
 /** The next adoption throws, once: `adopt` reads the pending count outside its `try`. */
 function armAdoptionFault(): void {
 	const pendingCount = ClientSpool.prototype.pendingCount;
 	let thrown = false;
-	ClientSpool.prototype.pendingCount = function (this: ClientSpool, path: string): number {
+	ClientSpool.prototype.pendingCount = function (this: ClientSpool, ...args: Parameters<typeof pendingCount>): number {
 		if (!thrown) {
 			thrown = true;
 			ClientSpool.prototype.pendingCount = pendingCount;
-			throw new Error(`fixture fault: the adoption of ${path} failed`);
+			throw new Error(`fixture fault: the adoption of ${spoolKey(args[0])} failed`);
 		}
-		return pendingCount.call(this, path);
+		return pendingCount.apply(this, args);
 	};
 }
 
 /** See `refuse-adoptions` in the module doc. */
 function armAdoptionRefusals(): void {
-	ClientSpool.prototype.settle = async (_store: unknown, path: string): Promise<never> => {
-		throw new Error(`fixture fault: the store refused the adoption of ${path}`);
+	const settle = ClientSpool.prototype.settle;
+	ClientSpool.prototype.settle = async (...args: Parameters<typeof settle>): Promise<never> => {
+		throw new Error(`fixture fault: the store refused the adoption of ${spoolKey(args[1])}`);
 	};
 }
 
@@ -451,27 +498,56 @@ function armMarkedPublishHolds(): void {
 
 /** See `hold-takeover-write` in the module doc. */
 function armTakeoverWriteHold(): void {
+	const read = SqlSessionStorage.prototype.readText;
 	const write = SqlSessionStorage.prototype.writeTextAtomic;
+	const settle = ClientSpool.prototype.settle;
 	const opened = gate("release-takeover-write");
-	let takeoverHeld = false;
+	// The adoption attempt whose next read of its key is the one held, and the attempt whose read was held. An attempt
+	// that ends before it reads (nothing left to adopt) holds nothing; the next attempt is held instead.
+	let waiting: { key: string } | undefined;
+	let holding: { key: string } | undefined;
+	ClientSpool.prototype.settle = async function (
+		this: ClientSpool,
+		...args: Parameters<typeof settle>
+	): Promise<SpoolOutcome> {
+		const key = spoolKey(args[1]);
+		if (holding || !key.endsWith("/takeover-held.jsonl")) return settle.apply(this, args);
+		const attempt = { key };
+		waiting = attempt;
+		try {
+			return await settle.apply(this, args);
+		} finally {
+			if (waiting === attempt) waiting = undefined;
+			if (holding === attempt) {
+				ClientSpool.prototype.settle = settle;
+				held("takeover-write-settled");
+			}
+		}
+	};
+	const patchedRead = async function (this: SqlSessionStorage, ...args: Parameters<typeof read>) {
+		const result = await read.apply(this, args);
+		const attempt = waiting;
+		if (attempt && args[0] === attempt.key) {
+			waiting = undefined;
+			holding = attempt;
+			SqlSessionStorage.prototype.readText = read;
+			held("takeover-write");
+			await opened.promise;
+		}
+		return result;
+	};
+	SqlSessionStorage.prototype.readText = patchedRead as typeof read;
 	SqlSessionStorage.prototype.writeTextAtomic = async function (
 		this: SqlSessionStorage,
 		...args: Parameters<typeof write>
 	): Promise<void> {
 		const [path, , options] = args;
-		if (!path.endsWith("/takeover-held.jsonl")) return write.apply(this, args);
-		const sized = options?.expectedSize !== undefined;
-		const step = sized && !takeoverHeld ? "takeover-write" : sized ? undefined : "live-write";
-		if (step === undefined) return write.apply(this, args);
-		held(step);
-		if (step === "takeover-write") {
-			takeoverHeld = true;
-			await opened.promise;
-		}
+		if (!path.endsWith("/takeover-held.jsonl") || options?.expectedSize !== undefined) return write.apply(this, args);
+		held("live-write");
 		try {
 			return await write.apply(this, args);
 		} finally {
-			held(`${step}-settled`);
+			held("live-write-settled");
 		}
 	};
 }
@@ -486,6 +562,139 @@ function armReadbackHold(): void {
 			held("readback");
 			await opened.promise;
 		}
+		return read.apply(this, args);
+	};
+	SqlSessionStorage.prototype.readText = patched as typeof read;
+}
+
+/** See `hold-failed-readback` in the module doc. */
+function armFailedReadbackHold(match: string): void {
+	const read = SqlSessionStorage.prototype.readText;
+	const opened = gate("release-failed-readback");
+	const patched = async function (this: SqlSessionStorage, ...args: Parameters<typeof read>) {
+		if (!args[0].endsWith(match)) return read.apply(this, args);
+		SqlSessionStorage.prototype.readText = read;
+		held("failed-readback");
+		await opened.promise;
+		setTimeout(() => held("failed-readback-thrown"), 0);
+		throw new Error(`fixture fault: the read of ${args[0]} was lost`);
+	};
+	SqlSessionStorage.prototype.readText = patched as typeof read;
+}
+
+/** See `hold-shown-readback` in the module doc. */
+function armShownReadbackHold(match: string): void {
+	const read = SqlSessionStorage.prototype.readText;
+	const opened = gate("release-shown-readback");
+	let fired = false;
+	const patched = async function (this: SqlSessionStorage, ...args: Parameters<typeof read>) {
+		const answer = await read.apply(this, args);
+		if (fired || !args[0].endsWith(match)) return answer;
+		fired = true;
+		SqlSessionStorage.prototype.readText = read;
+		held("shown-readback");
+		await opened.promise;
+		return answer;
+	};
+	SqlSessionStorage.prototype.readText = patched as typeof read;
+}
+
+/** See `say-reads` in the module doc. */
+function armReadNotices(match: string): void {
+	const read = SqlSessionStorage.prototype.readText;
+	let count = 0;
+	const patched = async function (this: SqlSessionStorage, ...args: Parameters<typeof read>) {
+		if (!args[0].endsWith(match)) return read.apply(this, args);
+		const n = ++count;
+		try {
+			return await read.apply(this, args);
+		} finally {
+			held(`read-${n}`);
+		}
+	};
+	SqlSessionStorage.prototype.readText = patched as typeof read;
+	const calls = ["writeTextAtomic", "writeLinesAtomic", "openWriter"] as const;
+	for (const call of calls) {
+		const original = Reflect.get(SqlSessionStorage.prototype, call) as unknown;
+		if (typeof original !== "function") continue;
+		let writes = 0;
+		const noticed = function (this: SqlSessionStorage, ...args: unknown[]): unknown {
+			const answer: unknown = original.apply(this, args);
+			if (typeof args[0] !== "string" || !args[0].endsWith(match)) return answer;
+			const name = `${call}-${++writes}`;
+			if (answer instanceof Promise) void answer.finally(() => held(name)).catch(() => undefined);
+			else held(name);
+			return answer;
+		};
+		Reflect.set(SqlSessionStorage.prototype, call, noticed);
+	}
+}
+
+/** See `hold-renames` in the module doc. */
+function armRenameHolds(match: string): void {
+	const rename = SqlSessionStorage.prototype.renameNoReplace;
+	let count = 0;
+	SqlSessionStorage.prototype.renameNoReplace = async function (
+		this: SqlSessionStorage,
+		...args: Parameters<typeof rename>
+	): Promise<void> {
+		const [from, to] = args;
+		if (!from.endsWith(match) && !to.endsWith(match)) return rename.apply(this, args);
+		const n = ++count;
+		held(`rename-${n}`);
+		await gate(`release-rename-${n}`).promise;
+		try {
+			return await rename.apply(this, args);
+		} finally {
+			held(`rename-${n}-settled`);
+		}
+	};
+}
+
+/** See `unresolved-drops` in the module doc. */
+function armUnresolvedDrops(match: string): void {
+	let released = false;
+	void gate("release-unresolved-drops").promise.then(() => (released = true));
+	const faulted = (path: string | undefined): boolean => !released && path !== undefined && path.includes(match);
+	const unlink = SqlSessionStorage.prototype.unlink;
+	SqlSessionStorage.prototype.unlink = async function (this: SqlSessionStorage, path: string): Promise<void> {
+		if (faulted(path)) throw new Error(`fixture fault: the store was unreachable before it deleted ${path}`);
+		return unlink.call(this, path);
+	};
+	const remove = SqlSessionStorage.prototype.deleteSessionWithArtifacts;
+	SqlSessionStorage.prototype.deleteSessionWithArtifacts = async function (
+		this: SqlSessionStorage,
+		...args: Parameters<typeof remove>
+	): Promise<void> {
+		if (faulted(args[0])) throw new Error(`fixture fault: the store was unreachable before it deleted ${args[0]}`);
+		return remove.apply(this, args);
+	};
+	const refresh = SqlSessionStorage.prototype.refresh;
+	SqlSessionStorage.prototype.refresh = async function (
+		this: SqlSessionStorage,
+		...args: Parameters<typeof refresh>
+	): Promise<void> {
+		if (args[0]?.paths?.some(faulted)) {
+			throw new Error("fixture fault: the store could not read the dropped session");
+		}
+		return refresh.apply(this, args);
+	};
+	const load = SqlSessionStorage.prototype.load;
+	SqlSessionStorage.prototype.load = async function (
+		this: SqlSessionStorage,
+		...args: Parameters<typeof load>
+	): Promise<void> {
+		if (args[0]?.paths?.some(faulted)) throw new Error("fixture fault: the store could not load the dropped session");
+		return load.apply(this, args);
+	};
+	const exists = SqlSessionStorage.prototype.exists;
+	SqlSessionStorage.prototype.exists = async function (this: SqlSessionStorage, path: string): Promise<boolean> {
+		if (faulted(path)) throw new Error(`fixture fault: the store could not read ${path}`);
+		return exists.call(this, path);
+	};
+	const read = SqlSessionStorage.prototype.readText;
+	const patched = async function (this: SqlSessionStorage, ...args: Parameters<typeof read>) {
+		if (faulted(args[0])) throw new Error(`fixture fault: the store could not read ${args[0]}`);
 		return read.apply(this, args);
 	};
 	SqlSessionStorage.prototype.readText = patched as typeof read;
@@ -548,10 +757,33 @@ parentPort?.on("message", (message: unknown) => {
 	else if (fault === "hold-marked-publishes") armMarkedPublishHolds();
 	else if (fault === "hold-takeover-write") armTakeoverWriteHold();
 	else if (fault === "hold-readback") armReadbackHold();
+	else if (fault === "hold-failed-readback") armFailedReadbackHold(data.match ?? "/readback-held.jsonl");
+	else if (fault === "say-reads") armReadNotices(data.match ?? "/readback-held.jsonl");
+	else if (fault === "hold-shown-readback") armShownReadbackHold(data.match ?? "/readback-held.jsonl");
+	else if (fault === "hold-renames") armRenameHolds(data.match ?? "/renamed-held.jsonl");
+	else if (fault === "unresolved-drops") armUnresolvedDrops(data.match ?? "/unresolved-drop-");
 	else if (fault !== undefined && fault.startsWith("release-")) gate(fault).resolve();
 	else {
 		const reason = new Error(`fixture fault: ${fault}`);
 		void Promise.reject(fault === "rejection-expected" ? postmortem.markExpectedCleanupError(reason) : reason);
 	}
 	parentPort?.postMessage({ type: "test-storage-thread-fault-armed", fault });
+});
+
+// The `state` command (see the module doc): the thread's heap after a full collection, read in the thread.
+parentPort?.on("message", (message: unknown) => {
+	if (typeof message !== "object" || message === null) return;
+	if (Reflect.get(message, "type") !== "test-storage-thread-state") return;
+	Bun.gc(true);
+	const { heapSize, objectCount, objectTypeCounts } = heapStats();
+	// The entry's own count of the records it keeps, where it exports one (looked up now: not every entry has it).
+	const counter = Reflect.get(threadEntry, "storageThreadCounts");
+	const counts: unknown = typeof counter === "function" ? counter() : undefined;
+	parentPort?.postMessage({
+		type: "test-storage-thread-state-answer",
+		heapSize,
+		objectCount,
+		objectTypeCounts,
+		counts,
+	});
 });

@@ -30,15 +30,38 @@ export interface FaultThread {
 	clientClosed(client: string): void;
 	/** The death word the thread sets on its own fatal path, which every client's sync wait reads. */
 	dead(): boolean;
-	/** Arm `fault`; resolves once the thread has it in place. */
-	fault(fault: StorageThreadFault): Promise<void>;
+	/**
+	 * Arm `fault`; resolves once the thread has it in place. `match`, for the faults that take one (see the entry's
+	 * module doc), is the end of the paths the fault acts on.
+	 */
+	fault(fault: StorageThreadFault, match?: string): Promise<void>;
+	/**
+	 * The thread's heap after a full collection there (the entry's `state` command): `heapStats()` of `bun:jsc`, its
+	 * `heapSize`, `objectCount` and `objectTypeCounts`, with the entry's own `counts` where it has them.
+	 */
+	state(): Promise<StorageThreadState>;
 	/** A client driven from this thread, with a spool as a worker client's. */
 	client(name: string): RemoteSessionStorage;
 	terminate(): void;
 }
 
+/** What the entry's `state` command answers: the thread's heap after `Bun.gc(true)` there. */
+export interface StorageThreadState {
+	readonly heapSize: number;
+	readonly objectCount: number;
+	readonly objectTypeCounts: Readonly<Record<string, number>>;
+	/** The entry's `storageThreadCounts()`, where the entry exports one (the records it keeps, by kind). */
+	readonly counts?: Readonly<Record<string, unknown>>;
+}
+
+/** The thread's options a row may set, sent with the store's other options in `session-storage-init`. */
+export interface FaultThreadOptions {
+	/** The one deadline of a failed delete whose outcome stays unknown (`options.dropDeadlineMs`). */
+	readonly dropDeadlineMs?: number;
+}
+
 /** Spawn the thread over `dsn` and open its store; resolves once the store is open. */
-export async function startFaultThread(dsn: string): Promise<FaultThread> {
+export async function startFaultThread(dsn: string, threadOptions: FaultThreadOptions = {}): Promise<FaultThread> {
 	const worker = new Worker(new URL("./storage-thread-fault-entry.ts", import.meta.url).href, { type: "module" });
 	const death = new SharedArrayBuffer(4);
 	const ready = Promise.withResolvers<StorageCapabilities>();
@@ -57,6 +80,8 @@ export async function startFaultThread(dsn: string): Promise<FaultThread> {
 	};
 	const errors: string[] = [];
 	const died = Promise.withResolvers<string>();
+	// The `state` answers, in the order the row asked: the thread answers each command in turn.
+	const states: ((state: StorageThreadState) => void)[] = [];
 	worker.addEventListener("message", (event: MessageEvent) => {
 		const data = event.data as {
 			type?: string;
@@ -72,6 +97,10 @@ export async function startFaultThread(dsn: string): Promise<FaultThread> {
 			heldLog.push(data.what);
 			heldSignal(data.what).resolve();
 		} else if (data.type === "test-storage-thread-fault-armed" && data.fault) armed.get(data.fault)?.shift()?.();
+		else if (data.type === "test-storage-thread-state-answer") {
+			const { heapSize, objectCount, objectTypeCounts, counts } = data as unknown as StorageThreadState;
+			states.shift()?.({ heapSize, objectCount, objectTypeCounts, counts });
+		}
 	});
 	worker.addEventListener("error", event => {
 		const message = event.message || String(event.error);
@@ -89,6 +118,7 @@ export async function startFaultThread(dsn: string): Promise<FaultThread> {
 			openOnFirstUse: false,
 			source: "OMP_SESSION_SQL_DSN_FILE",
 			dsnFile: "the row's own database",
+			...(threadOptions.dropDeadlineMs === undefined ? {} : { dropDeadlineMs: threadOptions.dropDeadlineMs }),
 		},
 		death,
 	});
@@ -124,12 +154,18 @@ export async function startFaultThread(dsn: string): Promise<FaultThread> {
 		clientEnds,
 		clientClosed: (name: string) => worker.postMessage({ type: "session-storage-client-closed", client: name }),
 		dead: () => Atomics.load(deathWord, 0) === 1,
-		fault(fault: StorageThreadFault): Promise<void> {
+		fault(fault: StorageThreadFault, match?: string): Promise<void> {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			const waiters = armed.get(fault) ?? [];
 			waiters.push(resolve);
 			armed.set(fault, waiters);
-			worker.postMessage({ type: "test-storage-thread-fault", fault });
+			worker.postMessage({ type: "test-storage-thread-fault", fault, ...(match === undefined ? {} : { match }) });
+			return promise;
+		},
+		state(): Promise<StorageThreadState> {
+			const { promise, resolve } = Promise.withResolvers<StorageThreadState>();
+			states.push(resolve);
+			worker.postMessage({ type: "test-storage-thread-state" });
 			return promise;
 		},
 		client(name: string): RemoteSessionStorage {
