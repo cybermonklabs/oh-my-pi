@@ -952,6 +952,12 @@ export interface SessionStorage {
 	 */
 	refresh?(scope?: SessionStorageScope): Promise<void>;
 	/**
+	 * {@link refresh} of every path, reading again only what changed since this storage last read every path. The first
+	 * call, and every call on a backend that cannot tell what changed, reads every path. Key-indexed storage implements
+	 * it.
+	 */
+	refreshChanged?(): Promise<void>;
+	/**
 	 * {@link refresh} of only what `scope` names that the synchronous view has
 	 * not loaded yet: a caller that needs a path or directory loaded, and not
 	 * read again, before a synchronous call on it. File and memory backends
@@ -1032,6 +1038,12 @@ export interface SessionStorage {
 	 * not name a file an older build wrote. Only SQL storage implements it.
 	 */
 	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * The stored files whose title can hold each of `words`, folded runs of letters and digits ({@link WordQuery.tokens}),
+	 * and that title: every file the words match, and others, so the caller matches each title by its own rule. Only SQL
+	 * storage implements it.
+	 */
+	findTitles?(words: readonly string[]): Promise<Array<{ path: string; title: string }> | undefined>;
 	/**
 	 * {@link findPathsById} for the files whose header id starts with `prefix`,
 	 * read by a range of the id table's `session_id` index. That range holds
