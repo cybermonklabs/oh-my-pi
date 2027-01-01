@@ -378,7 +378,7 @@ impl Emit for usize {
 	}
 
 	fn convert(&mut self, _ch: char, mapped: char) {
-		*self = self.saturating_add(mapped.len_utf8());
+		*self = self.saturating_add(_ch.len_utf8());
 	}
 }
 
