@@ -852,7 +852,6 @@ fn myers<'b>(
 	let offset = (old.len() + new.len()) as isize + 1;
 	let slots = (2 * offset + 1) as usize;
 	let frontier = slots.saturating_mul(size_of::<Option<PathState<'b>>>());
-	budget.take(frontier)?;
 	let mut best: Vec<Option<PathState<'b>>> = Vec::with_capacity(slots);
 	best.resize_with(slots, || None);
 	let runs = search(old, new, prefix, &mut best, offset, budget);
