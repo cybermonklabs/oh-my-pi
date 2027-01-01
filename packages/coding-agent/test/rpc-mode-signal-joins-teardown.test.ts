@@ -42,14 +42,22 @@ describe("RPC mode signal joining the stdin-end teardown", () => {
 	let tempDir: TempDir;
 	let notifications: string | undefined;
 	const releases: Array<() => void> = [];
+	/** Resolves once the test's RPC mode has called its (stubbed) exit: nothing of the mode runs on after that. */
+	const modeEnds: Array<Promise<void>> = [];
 
 	beforeAll(() => {
 		notifications = process.env.PI_NOTIFICATIONS;
 	});
 
 	beforeEach(async () => {
-		// The mode's frames go to stdout: the test reads the session's transcript, not the frames.
-		vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		// The mode's frames go to stdout: the test reads the session's transcript, not the frames. Each write completes,
+		// as a reader that keeps up completes it: a write left pending would stall the mode's output writer at its close,
+		// and 30 s later its failure would end this test process in a later file.
+		vi.spyOn(process.stdout, "write").mockImplementation(((...args: unknown[]) => {
+			const done = args.findLast(arg => typeof arg === "function") as ((error?: Error | null) => void) | undefined;
+			if (done) queueMicrotask(() => done());
+			return true;
+		}) as typeof process.stdout.write);
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@pi-rpc-signal-joins-teardown-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
@@ -62,6 +70,13 @@ describe("RPC mode signal joining the stdin-end teardown", () => {
 
 	afterEach(async () => {
 		for (const release of releases.splice(0)) release();
+		// Restored only once the mode has reached its exit. A mode still tearing down would call the real
+		// `postmortem.exitAfterCleanup` later and end this test process in a later file.
+		const ends = Promise.all(modeEnds.splice(0));
+		const bound = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => bound.resolve(false), 10_000);
+		const ended = await Promise.race([ends.then(() => true), bound.promise]);
+		clearTimeout(timer);
 		vi.restoreAllMocks();
 		await session?.dispose();
 		session = undefined;
@@ -72,6 +87,7 @@ describe("RPC mode signal joining the stdin-end teardown", () => {
 		testSetSessionShutdownHandlerTimeoutMs(SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS);
 		if (notifications === undefined) delete process.env.PI_NOTIFICATIONS;
 		else process.env.PI_NOTIFICATIONS = notifications;
+		if (!ended) throw new Error("RPC mode did not reach its exit within 10 s of the test's end");
 	});
 
 	/**
@@ -172,8 +188,13 @@ describe("RPC mode signal joining the stdin-end teardown", () => {
 			registered.resolve(callback);
 			return () => {};
 		});
-		// The mode ends the process once its teardown is over: here it stays up.
-		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(() => new Promise<never>(() => {}));
+		// The mode ends the process once its teardown is over: here it stays up, and the test's end waits for this call.
+		const modeEnd = Promise.withResolvers<void>();
+		modeEnds.push(modeEnd.promise);
+		vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(() => {
+			modeEnd.resolve();
+			return new Promise<never>(() => {});
+		});
 		let endInput: (() => void) | undefined;
 		const input = new ReadableStream<Uint8Array>({
 			start(controller) {
