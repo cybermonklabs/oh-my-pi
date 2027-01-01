@@ -121,7 +121,6 @@ impl<'a> LineReader<'a> {
 	fn read_line(&mut self, buf: &mut Vec<u8>, beside: usize) -> io::Result<()> {
 		crate::held::read_until_beside(&mut *self.input, self.line_ending, buf, beside, self.limit)?;
 		if !buf.is_empty() && !buf.ends_with(&[self.line_ending]) {
-			crate::held::check_limit(buf.len() + 1 + beside, self.limit)?;
 			crate::held::reserve(buf, 1, self.limit - beside);
 			buf.push(self.line_ending);
 		}
