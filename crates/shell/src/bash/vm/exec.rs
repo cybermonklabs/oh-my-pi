@@ -9147,6 +9147,8 @@ fn run_always(
 	if let LoopKind::Try { always, pending, error: e } = &mut rec.kind {
 		if *always {
 			*pending = merge_end(*pending, end);
+			// MUTANT: the always-list's own error is kept.
+			*e |= i64::from(error);
 			// The always-list's `AlwaysEnd`, just before the construct's end.
 			pc = rec.cont.saturating_sub(1);
 		} else {
