@@ -10916,13 +10916,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
 				if (receipts.lockText) await transaction.unsafe(receipts.lockText(id));
 			}
-			const inserted = await run(transaction, receipts.settleVoid, { id });
-			if (this.#adapter === "mysql" && inserted.affectedRows === 1) {
-				found = { state: "void", result: undefined };
-				return;
-			}
-			found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
-			if (!found) throw new ReceiptStoreFault(`the settle of ${id} found no receipt after its insert`);
+			found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]) ?? {
+				state: "void",
+				result: undefined,
+			};
 		};
 		if (this.#adapter === "postgres") {
 			await this.#postgres("settle", "write", settle, undefined, undefined, undefined, late, hooks);
