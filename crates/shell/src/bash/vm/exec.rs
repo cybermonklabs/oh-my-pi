@@ -9003,7 +9003,8 @@ fn always_enter(vp: &mut Vproc) -> Flow {
 		&& let LoopKind::Try { always, error, .. } = &mut rec.kind
 	{
 		*always = true;
-		rec.status = if status == 0 && *error != 0 {
+		// MUTANT: the try-list's status is not zsh's endval.
+		rec.status = if false && *error != 0 {
 			1
 		} else {
 			status
