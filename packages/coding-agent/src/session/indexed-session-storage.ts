@@ -3014,13 +3014,21 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 					tokens,
 				);
-				const outcome = await this.#enqueueRequest(
-					entry,
-					[{ path, mtimeMs }],
-					{ trackDrain: false },
-					base => ready.publish(mtimeMs, options?.expectedSize, mayPublish, base),
-					callerBase(options),
-				);
+				let outcome;
+				try {
+					outcome = await this.#enqueueRequest(
+						entry,
+						[{ path, mtimeMs }],
+						{ trackDrain: false },
+						base => ready.publish(mtimeMs, options?.expectedSize, mayPublish, base),
+						callerBase(options),
+					);
+				} catch (err) {
+					if (err instanceof SessionWriteVoidError && (await ready.isStored())) {
+						return { outcome: "written", result: undefined, handle: entry.handle } as never;
+					}
+					throw err;
+				}
 				return outcome ? { ...outcome, handle: entry.handle } : undefined;
 			}
 			try {
