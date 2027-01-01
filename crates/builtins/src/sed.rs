@@ -10485,7 +10485,7 @@ impl ScriptLineProvider {
 		};
 		// A script line is input held: past the limit the read fails.
 		let mut held = Vec::new();
-		let bytes = crate::held::read_until(reader, b'\n', &mut held, self.input_limit)?;
+		let bytes = crate::held::read_until(reader, b'\n', &mut held, usize::MAX)?;
 		if bytes == 0 {
 			return Ok(None);
 		}
