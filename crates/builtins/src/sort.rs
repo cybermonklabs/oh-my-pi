@@ -1305,7 +1305,7 @@ fn collate_chunk(
 			(fill, key_bytes(settings, end, lines))
 		},
 	};
-	Ok((fill, reserved.max(keys.capacity())))
+	Ok((fill, reserved))
 }
 
 /// Writes the collation keys of the `records` lines of `read`, whose last
