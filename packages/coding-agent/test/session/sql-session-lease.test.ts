@@ -685,14 +685,23 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const validityMs = lease.expiryMs - lease.heartbeatMs;
 			const answerDelayMs = 5000;
 			let delaying = false;
+			/** When the last heartbeat answered at once was sent: the validity it gave ends `validityMs` later. */
+			let answeredSentAt = Number.NEGATIVE_INFINITY;
+			// MEAS: when each late answer was given, in ms from t0.
+			let measT0 = 0;
+			const measLate: number[] = [];
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
 			// The heartbeat reaches the database at once; only its answer is late.
 			const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
-						const delay = delaying && heartbeat.test(query);
+						const beat = heartbeat.test(query);
+						const delay = delaying && beat;
+						const sentAt = Date.now();
 						const result = await executor.unsafe(query, values);
 						if (delay) await Bun.sleep(answerDelayMs);
+						else if (beat) answeredSentAt = Math.max(answeredSentAt, sentAt);
+						if (delay) measLate.push(Date.now() - measT0);
 						return result;
 					},
 				});
@@ -716,20 +725,47 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await Bun.sleep(lease.heartbeatMs * 3);
 
 			const t0 = Date.now();
+			measT0 = t0;
 			delaying = true;
-			// Within the validity the last answered heartbeat gave, a write goes out at once.
+			// Within the validity the last answered heartbeat gave, a write goes out at once: it ends before that
+			// heartbeat's send time plus the self-fence, and waits for no answer, which now comes 5 s late. The
+			// write's own statements take what the database takes; only a wait for validity would hold it that long.
 			await storage.writeText(first, transcript(ID, "early"));
-			expect(Date.now() - t0).toBeLessThan(1000);
+			const measEnd = Date.now();
+			const measLateAtEnd = measLate.length;
+			expect(Date.now() - answeredSentAt).toBeLessThan(validityMs);
 
 			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
 			await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
 			const late = storage.writeText(second, transcript(OTHER_ID, "late"));
+			let measLanded = -1;
+			late.then(
+				() => {
+					measLanded = Date.now() - t0;
+				},
+				() => {},
+			);
+			const measLateAsked = Date.now() - t0;
 			// By now a heartbeat sent after t0 has been answered; its answer did not extend the validity.
 			await Bun.sleep(t0 + lease.heartbeatMs + answerDelayMs + 1000 - Date.now());
 			expect((await db.row(second))?.content).not.toContain("late");
 			delaying = false;
 			await late;
 			expect((await db.row(second))?.content).toContain("late");
+			console.log(
+				JSON.stringify({
+					row: "selffence",
+					adapter,
+					writeMs: measEnd - t0,
+					sinceAnswered: t0 - answeredSentAt,
+					judged: measEnd - answeredSentAt,
+					margin: validityMs - (measEnd - answeredSentAt),
+					lateAnswersAtEnd: measLateAtEnd,
+					lateAnswers: measLate,
+					lateAsked: measLateAsked,
+					lateLanded: measLanded,
+				}),
+			);
 			for (const release of releases) release?.();
 		}, 30_000);
 
