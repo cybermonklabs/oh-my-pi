@@ -830,7 +830,7 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 		is_c_locale:     is_c_locale(host),
 		input_name:      in_file_name
 			.map_or_else(|| "-".to_owned(), |name| name.to_string_lossy().into_owned()),
-		input_limit:     host.input_limit(),
+		input_limit:     usize::MAX,
 	};
 
 	if uniq.show_counts && uniq.all_repeated {
