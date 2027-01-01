@@ -7830,8 +7830,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					async (transaction, answers) => {
 						fenced = true;
 						if (journal) {
-							const found = storedReceipt((answers[1] ?? []) as unknown as ReceiptRow[]);
-							if (found) throw new ReceiptFound(found);
+							storedReceipt((answers[1] ?? []) as unknown as ReceiptRow[]);
 						}
 						if (fence) {
 							// The fence's last statement, before the bound goes back: a held row, or another holder's.
@@ -10810,10 +10809,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (reserved.affectedRows === 1) return;
 			const found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
 			if (!found) throw new ReceiptStoreFault(`INSERT IGNORE of ${id} inserted nothing, and no receipt is there`);
-			throw new ReceiptFound(found);
+			return;
 		}
-		const found = storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
-		if (found) throw new ReceiptFound(found);
+		storedReceipt((await run(transaction, receipts.read, { id })) as ReceiptRow[]);
 	}
 
 	/**
