@@ -9862,6 +9862,7 @@ export class SessionManager {
 	 * still be queued when the other reader reads the file.
 	 */
 	async flush(options?: { untilIdle?: boolean }): Promise<void> {
+		const [generation, count] = [this.#entriesGeneration, this.#entries.length];
 		const drain = options?.untilIdle ? "all" : "queued";
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
@@ -9910,6 +9911,14 @@ export class SessionManager {
 			await this.#scopeSettled();
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
+		// Another flush's heal may hand the entries appended before this call to the store again after the waits
+		// above: wait until the store takes or refuses them, not for an entry appended since. Nothing is awaited
+		// between this wait and the check below.
+		for (let durable = this.#durable; ; durable = this.#durable) {
+			const unconfirmed = durable?.generation === generation && durable.confirmed < count;
+			if (!unconfirmed || this.#pendingAppendConfirmations.size === 0) break;
+			await Promise.race(this.#pendingAppendConfirmations);
+		}
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
 

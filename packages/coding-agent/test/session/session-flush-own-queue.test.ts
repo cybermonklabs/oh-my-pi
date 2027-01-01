@@ -411,6 +411,75 @@ describe("SessionManager.flush on a store that queues its writes", () => {
 		await external.close();
 		await session.close();
 	});
+
+	it("resolves once the store took an entry that another flush sent again after a refusal, not before", async () => {
+		// If this regresses, of two flushes that overlap, one returns once the other has sent a refused entry again,
+		// before the store took it: its caller takes the entry for stored, and a reader of the file does not find it.
+		const { backend, session, file, stored } = await storedSession();
+		backend.refusing = "the retried answer";
+		const first = backend.hold(file);
+		session.appendMessage(assistant("the retried answer"));
+		await until(() => first.waiting() > 0, "the append reaching the backend");
+		const seen: Array<boolean | string> = [];
+		const flushes = [session.flush(), session.flush()].map(flushing =>
+			flushing.then(
+				() => void seen.push(stored().includes("the retried answer")),
+				(error: Error) => void seen.push(error.message),
+			),
+		);
+		const retry = backend.hold(file);
+		first.release();
+		await until(() => retry.waiting() > 0, "the entry sent again reaching the backend");
+		backend.refusing = undefined;
+		const beforeTheStoreTookIt = [...seen];
+		retry.release();
+		await Promise.all(flushes);
+		expect({ beforeTheStoreTookIt, seen }).toEqual({ beforeTheStoreTookIt: [], seen: [true, true] });
+		await session.close();
+	});
+
+	it("ends with the refusal while other flushes keep sending the entry to a store that refuses it", async () => {
+		// If this regresses, a flush waits for the store's answer to each new try of its entries: while other flushes
+		// keep sending them to a store that refuses them, it does not end, and neither does its caller.
+		const { backend, session, file, stored } = await storedSession();
+		backend.refusing = "the refused answer";
+		const held = backend.hold(file);
+		session.appendMessage(assistant("the refused answer"));
+		await until(() => held.waiting() > 0, "the append reaching the backend");
+		let refusedWhenItEnded = 0;
+		const flushing = session.flush().then(
+			() => "resolved",
+			(error: Error) => error.message,
+		);
+		void flushing.then(() => {
+			refusedWhenItEnded = backend.refused;
+		});
+		held.release();
+		let healing = true;
+		let tries = 0;
+		const healers = [0, 1, 2].map(async () => {
+			while (healing && tries < 1_000) {
+				tries++;
+				await session.flush().catch(() => undefined);
+			}
+		});
+		const ended = await settledAfterTurns(flushing);
+		healing = false;
+		await Promise.all(healers);
+		expect({
+			ended,
+			outcome: await flushing,
+			sentAgainWhileItWaited: refusedWhenItEnded > 1,
+			stored: stored().includes("the refused answer"),
+		}).toEqual({
+			ended: true,
+			outcome: expect.stringContaining("the store refused a write"),
+			sentAgainWhileItWaited: true,
+			stored: false,
+		});
+		const closing = session.close().catch(() => undefined);
+		expect(await settledAfterTurns(closing)).toBe(true);
+	});
 });
 
 describe("SessionManager.flushBeforeLeaving on a store that queues its writes", () => {
@@ -501,6 +570,43 @@ function agentSessionOver(session: SessionManager): AgentSession {
 	});
 }
 
+/**
+ * The `/fork pane` command over `session` in tmux. Its launch records `stored()` in `launched.text`, as the new
+ * terminal's process reads the session: the stored bytes only, not this process's queue.
+ */
+function forkCommand(session: SessionManager, agentSession: AgentSession, stored: () => string) {
+	const launched: { text?: string } = {};
+	const showError = vi.fn();
+	const ctx = {
+		session: {
+			isStreaming: false,
+			sessionId: session.getSessionId(),
+			agent: {},
+			model: { provider: "provider", id: "model" },
+			configuredThinkingLevel: () => undefined,
+			flushToDisk: () => agentSession.flushToDisk(),
+		},
+		sessionManager: session,
+		settings: { getAgentDir: () => "/scratch", getConfigFiles: () => [] },
+		showHookConfirm: vi.fn(async () => true),
+		showStatus: vi.fn(),
+		showWarning: vi.fn(),
+		showError,
+	} as unknown as InteractiveModeContext;
+	const controller = new CommandController(ctx, {
+		classifyMultiplexer: () => "tmux",
+		environment: () => ({ TMUX: "server,1,0", TMUX_PANE: "%1" }),
+		resolveCliEntryCmd: () => ["omp-entry"],
+		getActiveProfile: () => undefined,
+		argv: () => [],
+		launchTerminal: async request => {
+			launched.text = stored();
+			return { multiplexer: request.multiplexer, placement: request.placement };
+		},
+	});
+	return { run: () => controller.handleForkCommand("pane"), launched, showError };
+}
+
 describe("a fork into another terminal on a store that queues its writes", () => {
 	it("launches the fork once the entry recorded while its flush waited is stored", async () => {
 		// If this regresses, the new terminal's process reads the session file before an entry the session recorded
@@ -513,37 +619,8 @@ describe("a fork into another terminal on a store that queues its writes", () =>
 		external.appendSync?.("");
 		await until(() => initial.waiting() > 0, "the store write reaching the backend");
 		const drained = drainStarts(storage);
-		let launched: string | undefined;
-		const showError = vi.fn();
-		const ctx = {
-			session: {
-				isStreaming: false,
-				sessionId: session.getSessionId(),
-				agent: {},
-				model: { provider: "provider", id: "model" },
-				configuredThinkingLevel: () => undefined,
-				flushToDisk: () => agentSession.flushToDisk(),
-			},
-			sessionManager: session,
-			settings: { getAgentDir: () => "/scratch", getConfigFiles: () => [] },
-			showHookConfirm: vi.fn(async () => true),
-			showStatus: vi.fn(),
-			showWarning: vi.fn(),
-			showError,
-		} as unknown as InteractiveModeContext;
-		const controller = new CommandController(ctx, {
-			classifyMultiplexer: () => "tmux",
-			environment: () => ({ TMUX: "server,1,0", TMUX_PANE: "%1" }),
-			resolveCliEntryCmd: () => ["omp-entry"],
-			getActiveProfile: () => undefined,
-			argv: () => [],
-			launchTerminal: async request => {
-				// A new process reads the stored bytes only, not this process's queue.
-				launched = stored();
-				return { multiplexer: request.multiplexer, placement: request.placement };
-			},
-		});
-		const command = controller.handleForkCommand("pane");
+		const fork = forkCommand(session, agentSession, stored);
+		const command = fork.run();
 		await drained;
 		// An append once the flush began, whose confirmation the flush waits for, then one after that.
 		const preceding = backend.hold(file);
@@ -557,16 +634,47 @@ describe("a fork into another terminal on a store that queues its writes", () =>
 		try {
 			await until(() => late.waiting() > 0, "the late append reaching the backend");
 			await settledAfterTurns(command);
-			expect(launched).toBeUndefined();
+			expect(fork.launched.text).toBeUndefined();
 		} finally {
 			late.release();
 			await command;
 			await external.close();
 			await agentSession.dispose();
 		}
-		expect({ errors: showError.mock.calls, late: launched?.includes("the late answer") }).toEqual({
+		expect({ errors: fork.showError.mock.calls, late: fork.launched.text?.includes("the late answer") }).toEqual({
 			errors: [],
 			late: true,
+		});
+	});
+
+	it("launches the fork with an entry that another flush sent again after the store refused it", async () => {
+		// If this regresses, the fork's flush returns once another flush of the session has sent a refused entry again,
+		// before the store took it: the new terminal's process reads the file without that entry and keeps it so.
+		const { backend, session, file, stored } = await storedSession();
+		const agentSession = agentSessionOver(session);
+		backend.refusing = "the retried answer";
+		const first = backend.hold(file);
+		session.appendMessage(assistant("the retried answer"));
+		await until(() => first.waiting() > 0, "the append reaching the backend");
+		// Another flush of the session runs at the same time, as a kept background result's does.
+		const flush = vi.spyOn(session, "flush");
+		const other = session.flush().catch(() => undefined);
+		const fork = forkCommand(session, agentSession, stored);
+		const command = fork.run();
+		await until(() => flush.mock.calls.some(([options]) => options?.untilIdle), "the fork's flush");
+		const retry = backend.hold(file);
+		first.release();
+		try {
+			await until(() => retry.waiting() > 0, "the entry sent again reaching the backend");
+			backend.refusing = undefined;
+		} finally {
+			retry.release();
+			await Promise.all([command, other]);
+			await agentSession.dispose();
+		}
+		expect({ errors: fork.showError.mock.calls, entry: fork.launched.text?.includes("the retried answer") }).toEqual({
+			errors: [],
+			entry: true,
 		});
 	});
 });
