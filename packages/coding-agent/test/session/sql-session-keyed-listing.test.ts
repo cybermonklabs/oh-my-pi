@@ -25,8 +25,9 @@ import {
 	type SessionInfo,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { mapWithConcurrencyLimit } from "@oh-my-pi/pi-coding-agent/task/parallel";
+import { SQL } from "bun";
 import { Longest, recordClient } from "../helpers/longest-value";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
@@ -656,5 +657,103 @@ describe("keyed reads of the session listings", () => {
 			},
 			60_000,
 		);
+
+		// If this regresses, the list keeps a session at a path it had only between the two statements of one call. On
+		// SQLite every hour counts as changed after another connection's commit, and the move below would wait for the
+		// queue that the statement it lands before holds.
+		it.skipIf(!url || adapter === "sqlite")(
+			`an update of the whole list that a move lands in shows the session where it is once it moved back, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const files = [1, 2, 3].map(n => sessionPath(DIR, n, sessionId(n)));
+				const [moved = "", changed = ""] = files;
+				const away = sessionPath(`${ROOT}/--away--`, 1, sessionId(1));
+				for (const [n, file] of files.entries()) await writer.writeText(file, sessionText(sessionId(n + 1), n + 1));
+				await writer.drain();
+				await db.sql(`UPDATE ${db.table} SET mtime_ms = @1`, [BASE_MS]);
+				await writer.refresh();
+
+				let moveNext = false;
+				const store = await db.open({
+					claims: false,
+					load: false,
+					wrap: client =>
+						recordingClient(client, [], {
+							recording: () => false,
+							// The sums are read by then, and the rows of the hour are not.
+							before: sql => {
+								if (!moveNext || !sql.startsWith("SELECT path, mtime_ms, byte_len")) return undefined;
+								moveNext = false;
+								return writer.rename(moved, away).then(() => writer.drain());
+							},
+						}),
+				});
+				await store.refreshChanged();
+				await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [BASE_MS + 1, changed]);
+				moveNext = true;
+				await store.refreshChanged();
+				expect({ moveNext, listed: store.listAllSync().sort() }).toEqual({
+					moveNext: false,
+					listed: [away, ...files.slice(1)].sort(),
+				});
+
+				await writer.rename(away, moved);
+				await writer.drain();
+				await store.refreshChanged();
+				expect(store.listAllSync().sort()).toEqual([...files].sort());
+			},
+			60_000,
+		);
+
+		// If this regresses, a search of titles fails, or misses a title, in a store that holds it.
+		it.skipIf(!url)(
+			`findTitles takes a query of many words, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await db.open({ claims: false });
+				const words = Array.from({ length: 1_100 }, (_unused, n) => `w${n}x`);
+				const [held = "", other = ""] = [1, 2].map(n => sessionPath(DIR, n, sessionId(n)));
+				for (const [file, title] of [
+					[held, words.join(" ")],
+					[other, "another title"],
+				]) {
+					await store.writeText(file ?? "", sessionText(sessionId(1), 1));
+					await db.sql(`UPDATE ${db.table} SET title = @1 WHERE path = @2`, [title, file]);
+				}
+				expect((await store.findTitles(words))?.map(row => row.path)).toEqual([held]);
+			},
+			60_000,
+		);
 	}
+
+	const postgres = LEASE_BACKENDS.find(({ adapter }) => adapter === "postgres")?.url;
+	// Turkish lower-cases I to a dotless i, which no word a search asks for holds.
+	it.skipIf(!postgres)("findTitles finds a title in capitals in a database with Turkish collation", async () => {
+		await using db = await openLeaseDb("postgres", postgres ?? "");
+		const store = await db.open({ claims: false });
+		const file = sessionPath(DIR, 1, sessionId(1));
+		await store.writeText(file, sessionText(sessionId(1), 1));
+		await db.sql(`ALTER TABLE ${db.table} ALTER COLUMN title TYPE text COLLATE "tr-x-icu"`);
+		await db.sql(`UPDATE ${db.table} SET title = @1`, ["REINDEX THE TABLE"]);
+		expect(await store.findTitles(["reindex"])).toEqual([{ path: file, title: "REINDEX THE TABLE" }]);
+	});
+
+	// PRAGMA data_version moves only for another connection's commits.
+	it("an update of the whole list shows a rename by another store on the same SQLite connection", async () => {
+		const client = new SQL("sqlite::memory:");
+		try {
+			const store = await SqlSessionStorage.create({ client });
+			const other = await SqlSessionStorage.create({ client });
+			const [before = "", after = ""] = [1, 2].map(n => sessionPath(DIR, n, sessionId(1)));
+			await other.writeText(before, sessionText(sessionId(1), 1));
+			await store.refreshChanged();
+			expect(store.listAllSync()).toEqual([before]);
+			await other.rename(before, after);
+			await store.refreshChanged();
+			expect(store.listAllSync()).toEqual([after]);
+		} finally {
+			await client.end();
+		}
+	});
 });

@@ -28,6 +28,7 @@ import { sessionDirForCwd } from "../session/session-paths";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { localMinute, type TimeWindow } from "../session/time-window";
+import { mapWithConcurrencyLimit } from "../task/parallel";
 import { syncTranscripts } from "../daemon/modules/transcripts";
 import {
 	indexedMessageCounts,
@@ -116,6 +117,8 @@ const PROMPT_DETAIL_WIDTH = 600;
 /** Matching recaps and messages printed under a search hit; records keep them all. */
 const SEARCH_MATCH_LINES = 3;
 const SEARCH_MESSAGE_MATCHES = 5;
+/** Reads of a store's id table that one search has in flight. */
+const RECAP_LOOKUPS = 8;
 /** How long a search waits for the index to catch up before answering from what it holds. */
 const TRANSCRIPT_SYNC_WAIT_MS = 1000;
 /** A sync completed this recently, in any process, spares a search its catch-up. */
@@ -204,53 +207,79 @@ export async function archiveSearch(query: string, scope: ArchiveScope): Promise
 }
 
 /** The newest `scope.limit` sessions matching `words`, each with its matches. */
-async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveScope): Promise<ArchiveSearchHit[]> {
-	const storage = defaultSessionStorage();
-	const onDisk = storage instanceof FileSessionStorage;
-	const matches = new Map<string, ArchiveMatch[]>();
-	const add = (session: string, match: ArchiveMatch) => {
-		const found = matches.get(session);
-		if (found) found.push(match);
-		else matches.set(session, [match]);
-	};
-	for (const [session, title] of onDisk ? listSessionTitles() : await storedTitles(storage, words)) {
-		if (words.test(title)) add(session, { source: "title", text: title, at: null });
-	}
+async function searchSessions(words: WordQuery, scope: ArchiveScope): Promise<ArchiveSearchHit[]> {
+	const { cwd, window, limit } = scope;
+	const recaps = new Map<string, ArchiveMatch[]>();
 	for (const recap of listSessionRecaps({ cwd, window }).map(toArchiveRecap)) {
-		if (words.test(recap.text)) add(recap.session, { source: "recap", text: recap.text, at: recap.at });
+		if (words.test(recap.text)) addMatch(recaps, recap.session, { source: "recap", text: recap.text, at: recap.at });
 	}
+	const storage = defaultSessionStorage();
+	if (!(storage instanceof FileSessionStorage)) return await searchStoredSessions(storage, words, recaps, scope);
+	const matches = new Map<string, ArchiveMatch[]>();
+	for (const [session, title] of listSessionTitles()) {
+		if (words.test(title)) addMatch(matches, session, { source: "title", text: title, at: null });
+	}
+	for (const [session, found] of recaps) for (const match of found) addMatch(matches, session, match);
 	const ids = transcriptSessionIds(words, cwd, window);
 	for (const session of matches.keys()) ids.add(session);
 	// The index knows every synced session's file; a directory scan would cost more than the search.
-	const files = onDisk ? indexedSessionFiles(ids, cwd) : await storedSessionFiles(ids, cwd);
+	const files = indexedSessionFiles(ids, cwd);
 	if (files.length === 0) return [];
 	const sessions = await sessionsWithRecaps(await listRecentSessions({ limit, files, window }));
 	const listed = sessions.map(session => session.id);
 	for (const match of transcriptMatches(words, listed, SEARCH_MESSAGE_MATCHES, window)) {
-		add(match.sessionId, { source: match.role, text: match.snippet, at: new Date(match.at).toISOString() });
+		const at = new Date(match.at).toISOString();
+		addMatch(matches, match.sessionId, { source: match.role, text: match.snippet, at });
 	}
 	return sessions.map(session => ({ ...session, matches: matches.get(session.id) ?? [] }));
 }
 
-/** Titles that can match `words`, by session id, from a storage that keeps them beside its sessions. */
-async function storedTitles(storage: SessionStorage, words: WordQuery): Promise<Map<string, string>> {
-	const titles = new Map<string, string>();
-	for (const { path: file, title } of (await storage.findTitles?.(words.tokens)) ?? []) {
-		const id = parseSessionFileName(file)?.id;
-		if (id !== undefined) titles.set(id, title);
-	}
-	return titles;
+function addMatch(matches: Map<string, ArchiveMatch[]>, session: string, match: ArchiveMatch): void {
+	const found = matches.get(session);
+	if (found) found.push(match);
+	else matches.set(session, [match]);
 }
 
-/** The newest stored file named for each session of `ids`, in the project `cwd` or in every one. */
-async function storedSessionFiles(ids: ReadonlySet<string>, cwd: string | undefined): Promise<string[]> {
-	if (ids.size === 0) return [];
-	const files = new Map<string, string>();
-	for (const { file } of await listStatedSessionFiles({ sessionDir: cwd ? sessionDirForCwd(cwd) : undefined })) {
-		const id = parseSessionFileName(file)?.id;
-		if (id !== undefined && ids.has(id) && !files.has(id)) files.set(id, file);
+/**
+ * {@link searchSessions} on a storage that keeps no transcript on disk: by the titles it holds beside its sessions, and
+ * by `recaps`, the matching ones by session id. A file counts for the session its stored header names, whatever the
+ * file is named, and the newest matching file of a session stands for it.
+ */
+async function searchStoredSessions(
+	storage: SessionStorage,
+	words: WordQuery,
+	recaps: ReadonlyMap<string, ArchiveMatch[]>,
+	{ cwd, window, limit }: ArchiveScope,
+): Promise<ArchiveSearchHit[]> {
+	const titles = new Map<string, string>();
+	for (const { path: file, title } of (await storage.findTitles?.(words.tokens)) ?? []) {
+		if (words.test(title)) titles.set(file, title);
 	}
-	return [...files.values()];
+	const files = new Set(titles.keys());
+	// A storage without an id table finds a recap's session by the name of its file.
+	const byName = new Set<string>();
+	await mapWithConcurrencyLimit([...recaps.keys()], RECAP_LOOKUPS, async id => {
+		const rows = await storage.findPathsById?.(id);
+		if (rows) for (const row of rows) files.add(row.path);
+		else byName.add(id);
+	});
+	if (files.size + byName.size === 0) return [];
+	const candidates = (await listStatedSessionFiles({ sessionDir: cwd ? sessionDirForCwd(cwd) : undefined }))
+		.map(({ file }) => file)
+		.filter(file => files.has(file) || byName.has(parseSessionFileName(file)?.id ?? ""));
+	const hits = new Map<string, ArchiveSearchHit>();
+	for (let at = 0; at < candidates.length && hits.size < limit; at += limit) {
+		const page = await listRecentSessions({ limit, files: candidates.slice(at, at + limit), window });
+		for (const session of await sessionsWithRecaps(page)) {
+			const matches = [...(recaps.get(session.id) ?? [])];
+			const title = titles.get(session.file);
+			if (title !== undefined) matches.unshift({ source: "title", text: title, at: null });
+			if (matches.length > 0 && !hits.has(session.id) && hits.size < limit) {
+				hits.set(session.id, { ...session, matches });
+			}
+		}
+	}
+	return [...hits.values()];
 }
 
 /**
