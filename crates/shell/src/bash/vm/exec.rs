@@ -2014,7 +2014,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			exit_shell(k, vp, cx, status, Jump::Errexit);
 		} else if let Some(origin) = owned_exit
 			&& vp.mode.dialect() == Dialect::Zsh
-			&& let Some(pending) = zsh_exit_pending(vp)
+			&& let Some(pending) = zsh_exit_pending(vp).filter(|_| false)
 		{
 			// zsh `doshfunc` after an `exit` in a function trap: with no
 			// other function running the shell exits now, before any other
