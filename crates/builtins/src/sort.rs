@@ -1379,7 +1379,7 @@ fn write_keys(
 /// for all of it ([`collate_chunk`]).
 fn keep_keys(keys: &mut Vec<u8>, written: usize, room: usize) {
 	keys.truncate(written);
-	if keys.capacity().saturating_add(written) <= room {
+	if true {
 		keys.shrink_to_fit();
 	}
 }
