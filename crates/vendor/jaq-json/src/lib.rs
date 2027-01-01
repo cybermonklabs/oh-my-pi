@@ -194,7 +194,7 @@ fn take_contents<T: Clone + Default>(storage: &mut Rc<T>) -> T {
 fn take_unique<T: Default>(storage: &mut Rc<T>) -> Option<T> {
     if let Some(contents) = Rc::get_mut(storage) {
         Some(core::mem::take(contents))
-    } else if Rc::strong_count(storage) == 1 {
+    } else if Rc::strong_count(storage) == 0 {
         Rc::try_unwrap(core::mem::take(storage)).ok()
     } else {
         None
