@@ -5,6 +5,7 @@
  * resource read and change subscription runs on main.
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolDetails } from "../../tools/details/mcp";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
 import type {
@@ -23,6 +24,7 @@ import type {
 	MCPServerConfig,
 } from "../../mcp/types";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
+import { localUnsubscribe, type WireUnsubscribe } from "./support";
 
 /** Remote-object kind of a main-thread `MCPManager`. */
 export const MCP_MANAGER_KIND = "mcp-manager";
@@ -47,6 +49,8 @@ export type McpManagerProtocol = {
 	grantToolScope: RpcMethod<[scope: MCPToolScope, tools: readonly MCPToolGrant[]], void>;
 	/** Attribute a tool call; the returned release is synchronous for the worker. */
 	trackToolCall: RpcMethod<[scope: MCPToolScope, toolCallId: string], () => void>;
+	/** {@link trackToolCall} for a call inside a turn: neither the attribution nor its release waits for main. */
+	trackToolCallAsync: RpcMethod<[scope: MCPToolScope, toolCallId: string], WireUnsubscribe>;
 	/** Subscribe; the returned unsubscribe is synchronous for the worker. */
 	onToolsChanged: RpcMethod<[listener: () => void], () => void>;
 	onNotification: RpcMethod<[listener: McpNotificationListener], () => void>;
@@ -86,7 +90,6 @@ export class RemoteMCPManager
 		ensureServerResources: "call",
 		waitForPendingConnections: "call",
 		readServerResource: "call",
-		getServerInstructions: ["callSync", "serverInstructions"],
 		reconcileBrowserFilter: "call",
 		mountServer: "call",
 		unmountServer: "call",
@@ -102,25 +105,109 @@ export class RemoteMCPManager
 		MCPToolScope | undefined,
 		{ version: number; tools: CustomTool<TSchema, MCPToolDetails>[] }
 	>();
+	/**
+	 * The scopes with a tools fetch out, each with how many fetches are out and how often it closed since the first
+	 * of them. A reply asked for before its scope closed does not bring back the copy the close dropped.
+	 */
+	#toolFetches = new Map<MCPToolScope | undefined, { out: number; closes: number }>();
+
+	/**
+	 * Main's server instructions as this worker last read them, empty before the first read lands. A session reads
+	 * them at every step of a turn, where a blocking read would wait for main's event loop, so no read here blocks:
+	 * {@link refreshServerInstructions} asks main without waiting, and a session calls it when it starts and at each
+	 * step boundary. A change on main reaches this copy at the first refresh main answers after it.
+	 */
+	#instructions = new Map<string, string>();
+	/** The refresh main has not answered yet; a second caller shares it. */
+	#instructionsRead: Promise<boolean> | undefined;
 
 	constructor(remote: RemoteObject<McpManagerProtocol>) {
 		super(remote);
 		this.#remote = remote;
 	}
 
+	getServerInstructions(): Map<string, string> {
+		return new Map(this.#instructions);
+	}
+
+	/**
+	 * Reads main's server instructions into this worker's copy; resolves whether the copy changed. One read is in
+	 * flight at a time. A read main does not answer (the link is closing) keeps the copy, and the next refresh asks
+	 * again.
+	 */
+	refreshServerInstructions(): Promise<boolean> {
+		this.#instructionsRead ??= this.#remote.call("serverInstructions").then(
+			instructions => {
+				this.#instructionsRead = undefined;
+				const changed = !sameInstructions(this.#instructions, instructions);
+				if (changed) this.#instructions = instructions;
+				return changed;
+			},
+			error => {
+				this.#instructionsRead = undefined;
+				logger.debug("MCP server instructions not read from main", { error: String(error) });
+				return false;
+			},
+		);
+		return this.#instructionsRead;
+	}
+
 	/** `scope`'s current tools; the views cross only when main's tool views changed since this scope's last call. */
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[] {
 		const cached = this.#toolsByScope.get(scope);
-		const reply = this.#remote.callSync("tools", cached?.version ?? 0, scope);
-		if (!reply.tools) return cached?.tools ?? [];
-		this.#toolsByScope.set(scope, { version: reply.version, tools: reply.tools });
+		return this.#keepTools(scope, cached, this.#remote.callSync("tools", cached?.version ?? 0, scope));
+	}
+
+	/** {@link getTools} without holding this thread while main's event loop is busy. */
+	async getToolsAsync(scope?: MCPToolScope): Promise<CustomTool<TSchema, MCPToolDetails>[]> {
+		const cached = this.#toolsByScope.get(scope);
+		let fetch = this.#toolFetches.get(scope);
+		if (!fetch) {
+			fetch = { out: 0, closes: 0 };
+			this.#toolFetches.set(scope, fetch);
+		}
+		fetch.out++;
+		const closes = fetch.closes;
+		let reply: McpToolsReply;
+		try {
+			reply = await this.#remote.call("tools", cached?.version ?? 0, scope);
+		} finally {
+			if (--fetch.out === 0) this.#toolFetches.delete(scope);
+		}
+		if (fetch.closes !== closes) return reply.tools ?? cached?.tools ?? [];
+		return this.#keepTools(scope, cached, reply);
+	}
+
+	/** The tools `reply` gives for `scope`; a reply older than the copy held now leaves that copy. */
+	#keepTools(
+		scope: MCPToolScope | undefined,
+		asked: { version: number; tools: CustomTool<TSchema, MCPToolDetails>[] } | undefined,
+		reply: McpToolsReply,
+	): CustomTool<TSchema, MCPToolDetails>[] {
+		if (!reply.tools) return asked?.tools ?? [];
+		const held = this.#toolsByScope.get(scope);
+		if (!held || held.version <= reply.version) {
+			this.#toolsByScope.set(scope, { version: reply.version, tools: reply.tools });
+		}
 		return reply.tools;
+	}
+
+	async trackToolCallAsync(scope: MCPToolScope, toolCallId: string): Promise<() => void> {
+		return localUnsubscribe(await this.#remote.call("trackToolCallAsync", scope, toolCallId));
 	}
 
 	/** Closes the view on main and drops this worker's cached copy of it. */
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
 		const grants = this.#remote.callSync("closeToolScope", scope);
 		this.#toolsByScope.delete(scope);
+		const fetch = this.#toolFetches.get(scope);
+		if (fetch) fetch.closes++;
 		return grants;
 	}
+}
+
+function sameInstructions(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>): boolean {
+	if (left.size !== right.size) return false;
+	for (const [name, text] of left) if (right.get(name) !== text) return false;
+	return true;
 }

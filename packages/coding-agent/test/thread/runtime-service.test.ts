@@ -388,4 +388,43 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 		expect(storage.getModelUsageOrder()[0]).toBe("fixture/model");
 		expect(await probe("storage", Settings.isolated())).toEqual({ isNull: true });
 	});
+
+	// A worker's read of agent.db that a turn makes (a text tool call's consent) waits for main's answer without
+	// holding the worker: its event loop goes on while main is held. The control is the blocking read from the same
+	// place, which holds the worker for the whole hold.
+	it("reads agent.db from a worker without holding the worker while main is held", async () => {
+		const storage = await AgentStorage.open(path.join(tmp, "agent.db"));
+		const settings = Settings.isolated({}, { storage });
+		const probe = await startWorker();
+		expect(await probe("storage", settings)).toMatchObject({ cache: "fixture-value" });
+		expect(await probe("cache-warm", settings)).toBe(true);
+		const HOLD_MS = 2_000;
+		const readWhileMainHeld = async (mode: "async" | "sync") => {
+			const reading = probe("cache-gap", mode);
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HOLD_MS);
+			const result = await reading;
+			if (typeof result !== "object" || result === null) throw new Error("cache-gap returned nothing");
+			const maxGapMs = Reflect.get(result, "maxGapMs");
+			return {
+				value: Reflect.get(result, "value"),
+				heldWorker: typeof maxGapMs === "number" && maxGapMs >= HOLD_MS / 2,
+			};
+		};
+		expect(await readWhileMainHeld("async")).toEqual({ value: "fixture-value", heldWorker: false });
+		expect(await readWhileMainHeld("sync")).toEqual({ value: "fixture-value", heldWorker: true });
+	});
+
+	// A text tool call's native-call entry, stored from a worker: one message to main, so a reset the worker sends after
+	// it lands after it, and an entry already stored on main keeps its value.
+	it("stores an entry unless one is stored, from a worker, in order with the worker's later writes", async () => {
+		const storage = await AgentStorage.open(path.join(tmp, "agent.db"));
+		const settings = Settings.isolated({}, { storage });
+		const probe = await startWorker();
+		expect(await probe("cache-warm", settings)).toBe(true);
+		expect(await probe("cache-if-absent", "fixture:absent", false)).toEqual(["worker", "worker"]);
+		expect(await probe("cache-if-absent", "fixture:reset", true)).toEqual([null, null]);
+		expect(storage.getCache("fixture:reset")).toBeNull();
+		storage.setCache("fixture:stored", "main", Math.floor(Date.now() / 1000) + 3_600);
+		expect(await probe("cache-if-absent", "fixture:stored", false)).toEqual(["main", "main"]);
+	});
 });

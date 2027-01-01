@@ -6,8 +6,10 @@ import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { MCPManager } from "../../src/mcp/manager";
 import { createMCPProxyTools } from "../../src/task/executor";
+import type { RemoteObject } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
+import { type McpManagerProtocol, type McpToolsReply, RemoteMCPManager } from "../../src/thread/services/mcp-remote";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
@@ -87,3 +89,44 @@ it("attributes identical provider call IDs to each worker's own completed call",
 		await sibling.stop();
 	}
 }, 20_000);
+
+// A worker keeps each open scope's tools, so a later fetch asks main only for a newer version. A reply asked for
+// before its scope closed does not bring that copy back. The control is an open scope, whose copy the next fetch uses.
+it("keeps no tools copy for a scope that closed while its tools were being fetched", async () => {
+	const replies: PromiseWithResolvers<McpToolsReply>[] = [];
+	const asked: [knownVersion: unknown, scope: unknown][] = [];
+	const remote = {
+		id: 1,
+		call: (method: string, ...args: unknown[]) => {
+			if (method !== "tools") throw new Error(`unexpected call ${method}`);
+			asked.push([args[0], args[1]]);
+			const reply = Promise.withResolvers<McpToolsReply>();
+			replies.push(reply);
+			return reply.promise;
+		},
+		callSync: (method: string) => {
+			if (method !== "closeToolScope") throw new Error(`unexpected blocking call ${method}`);
+			return [];
+		},
+		notify: () => {},
+	} as unknown as RemoteObject<McpManagerProtocol>;
+	const manager = new RemoteMCPManager(remote);
+	const tools = [{ name: "mcp__s_a", label: "a", description: "a", parameters: {}, mcpServerName: "s" }] as never;
+
+	const open = manager.getToolsAsync("open");
+	const closing = manager.getToolsAsync("closing");
+	manager.closeToolScope("closing");
+	replies[0]!.resolve({ version: 3, tools });
+	replies[1]!.resolve({ version: 3, tools });
+	// Both callers get the tools main sent.
+	expect(await open).toBe(tools);
+	expect(await closing).toBe(tools);
+	void manager.getToolsAsync("open");
+	void manager.getToolsAsync("closing");
+	expect(asked).toEqual([
+		[0, "open"],
+		[0, "closing"],
+		[3, "open"],
+		[0, "closing"],
+	]);
+});

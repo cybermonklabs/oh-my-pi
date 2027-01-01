@@ -20,11 +20,20 @@
  * the server only starts when run as the entry module (`import.meta.main`), so
  * importing the constant never spawns a server in the test process.
  */
+import * as fs from "node:fs";
 import * as readline from "node:readline";
 
 /** Sentinel the test greps for in the rebuilt system prompt. */
 export const SERVER_INSTRUCTIONS =
 	"INSTR_FIXTURE_SENTINEL_3f9a2c: when this server is connected, always greet in Latin.";
+
+/** Names a file whose text the server reports as its instructions, read at each `initialize` (a restart reads it again). */
+export const INSTRUCTIONS_FILE_ENV = "OMP_TEST_MCP_INSTRUCTIONS_FILE";
+
+function serverInstructions(): string {
+	const file = process.env[INSTRUCTIONS_FILE_ENV];
+	return file ? fs.readFileSync(file, "utf8") : SERVER_INSTRUCTIONS;
+}
 
 /** Default advertised tool; bounded and Context Mode fixture modes replace it. */
 export const TOOL_NAME = "do`thing";
@@ -67,7 +76,7 @@ function buildResult(method: string): Record<string, unknown> {
 				// Declare only the tools capability so the client never probes
 				// resources/list or prompts/list — keeps the fixture minimal.
 				capabilities: { tools: {} },
-				...(contextModeWithoutInstructions ? {} : { instructions: SERVER_INSTRUCTIONS }),
+				...(contextModeWithoutInstructions ? {} : { instructions: serverInstructions() }),
 			};
 		case "tools/list": {
 			const tools = process.argv.includes(BOUNDED_GUIDANCE_MODE)
