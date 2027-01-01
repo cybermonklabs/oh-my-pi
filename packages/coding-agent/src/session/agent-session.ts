@@ -20592,7 +20592,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...[...this.#parkedIrcWakes].flat(),
 			// A new or switched session holds records and sends until its window closes; a refused one keeps them.
 			...this.#resetIrcRecords.flatMap(held => held.records),
-			...this.#resetHeldSends.map(held => held.message),
+			// A prompt among these sends has no message to mark: it stays held, and is sent at that close.
+			...this.#resetHeldSends.flatMap(held => (held.message ? [held.message] : [])),
 			// A switch that is rolled back puts back the queued messages and the records it took.
 			...this.#heldQueuedMessages,
 			...[...this.#ircRollbackSnapshots].flatMap(snapshot => [
