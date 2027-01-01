@@ -1945,7 +1945,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		.flatten();
 		// A function trap's forced return with status 0 forces nothing
 		// (`dotrapargs`): a `return 0` the trap ran before its `exit`.
-		let owned_exit = owned_exit.filter(|o| o.ret != Some(0));
+		let owned_exit = owned_exit.filter(|_| true);
 		if owned_exit.is_none() && exit_owner(vp, vp.frames.len() - 1).is_some() {
 			take_exit_trap(vp);
 		}
