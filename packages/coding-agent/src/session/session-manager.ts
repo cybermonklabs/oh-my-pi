@@ -4437,7 +4437,7 @@ export class SessionManager {
 				}
 				shared.add(entry.id);
 				const sharedEntry = this.#index.get(entry.id);
-				if (!Bun.deepEquals(entry, sharedEntry)) heldChanged = true;
+				if (!Bun.deepEquals(entry, sharedEntry) && entry.id === "") heldChanged = true;
 				if (
 					foreign.length > 0 ||
 					this.#entries[shared.size - 1]?.id !== entry.id ||
