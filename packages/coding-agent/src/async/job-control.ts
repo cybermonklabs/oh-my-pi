@@ -853,7 +853,10 @@ export type AgentKillClose = (
 	| { state: "failed"; error: unknown }
 	| { state: "closing" }
 ) & {
-	/** Tool calls of the agent still running at the answer, as `name {arguments}`: the abort asked them to stop. */
+	/**
+	 * Tool calls still running at the answer, of the agent and of the helpers below it, as `name {arguments}` (a
+	 * helper's with `(in its helper <id>)`): the abort asked them to stop.
+	 */
 	runningTools: string[];
 };
 
@@ -872,7 +875,15 @@ export interface KillableSession {
 export interface KillableAgent {
 	readonly id: string;
 	readonly status: string;
+	readonly parentId?: string;
 	readonly session: KillableSession | null;
+}
+
+/** When a kill answers, and the agents it looks through for helpers of the killed agent whose tools still run. */
+export interface AgentKillOptions {
+	deadlineAt?: number;
+	signal?: AbortSignal;
+	agents?: () => Iterable<KillableAgent>;
 }
 
 /**
@@ -884,13 +895,14 @@ export interface KillableAgent {
  * Answers once the agent has closed, or at `deadlineAt` (default: {@link AGENT_KILL_ANSWER_MS} from now) or when
  * `signal` aborts, with the close still going on: a tool that ignores the abort, or the last transcript write, then
  * ends behind the answer, and a failure of the close is logged. `failed` means the abort or the tombstone's write
- * failed; the session is detached and disposed either way.
+ * failed; the session is detached and disposed either way. The answer names the tool calls still running, the
+ * agent's and those of its helpers among `agents`.
  */
 export function killAgent<T extends KillableAgent>(
 	lifecycle: { release(id: string, expected: NoInfer<T>, options: { tombstone: true }): Promise<boolean> },
 	ref: T,
 	reason: InterruptReason,
-	options: { deadlineAt?: number; signal?: AbortSignal } = {},
+	options: AgentKillOptions = {},
 ): Promise<AgentKillClose> {
 	// Read first: the release detaches the session from the ref.
 	const session = ref.session;
@@ -908,7 +920,7 @@ async function answerAgentKill(
 	closing: Promise<boolean>,
 	id: string,
 	session: KillableSession | null,
-	options: { deadlineAt?: number; signal?: AbortSignal },
+	options: AgentKillOptions,
 ): Promise<AgentKillClose> {
 	const deadlineAt = options.deadlineAt ?? Date.now() + AGENT_KILL_ANSWER_MS;
 	const closed = closing.then(
@@ -916,7 +928,7 @@ async function answerAgentKill(
 		(error: unknown): AgentKillClose => ({ state: "failed", error, runningTools: [] }),
 	);
 	const ended = await raceJobSettlement(closed, Math.max(1, deadlineAt - Date.now()), options.signal);
-	const runningTools = session ? runningToolCalls(session) : [];
+	const runningTools = [...(session ? runningToolCalls(session) : []), ...helperToolCalls(id, options.agents?.())];
 	if ("state" in ended) return { ...ended, runningTools };
 	trackLateCleanup(
 		closing.then(() => {}),
@@ -947,6 +959,31 @@ function runningToolCalls(session: KillableSession): string[] {
 	return [...pendingToolCalls].map(callId => named.get(callId) ?? `a tool call (${callId})`);
 }
 
+/** The running tool calls of the helpers below agent `id` among `agents`, each as `name {arguments} (in its helper <id>)`. */
+function helperToolCalls(id: string, agents: Iterable<KillableAgent> | undefined): string[] {
+	if (!agents) return [];
+	const children = new Map<string, KillableAgent[]>();
+	for (const agent of agents) {
+		if (!agent.parentId) continue;
+		const siblings = children.get(agent.parentId);
+		if (siblings) siblings.push(agent);
+		else children.set(agent.parentId, [agent]);
+	}
+	const calls: string[] = [];
+	const reached = new Set([id]);
+	const parents = [id];
+	for (let parent = parents.shift(); parent !== undefined; parent = parents.shift()) {
+		for (const helper of children.get(parent) ?? []) {
+			if (reached.has(helper.id)) continue;
+			reached.add(helper.id);
+			parents.push(helper.id);
+			if (!helper.session) continue;
+			for (const call of runningToolCalls(helper.session)) calls.push(`${call} (in its helper ${helper.id})`);
+		}
+	}
+	return calls;
+}
+
 /** The kill's answer about agent `id`, for the agent or person who killed it. */
 export function describeAgentKill(id: string, close: AgentKillClose): string {
 	const transcript = `Its transcript stays at history://${id}.`;
@@ -973,15 +1010,15 @@ export function describeAgentKill(id: string, close: AgentKillClose): string {
  * control its interrupt label. Scope limits this function to the caller's own
  * descendants and blocks cross-agent kills. An unowned caller reaches only
  * parentless subs. The function never touches Main, the caller, or advisor transcripts.
- * It answers once the agent has closed, or at `options.deadlineAt` with the close still going on (see
- * {@link killAgent}).
+ * It answers once the agent has closed, or at `options.deadlineAt` with the close still going on, and names the tool
+ * calls still running, the agent's and its helpers' (see {@link killAgent}).
  */
 export async function cancelAgentRegistration(
 	session: AgentKillScope,
 	ownerId: string | undefined,
 	id: string,
 	reason: InterruptReason,
-	options: { deadlineAt?: number; signal?: AbortSignal } = {},
+	options: Omit<AgentKillOptions, "agents"> = {},
 ): Promise<CancelOutcome> {
 	const registry = session.agentRegistry;
 	const ref = registry?.get(id);
@@ -995,8 +1032,9 @@ export async function cancelAgentRegistration(
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
 	}
 	const lifecycle = session.agentLifecycle?.();
+	const killOptions: AgentKillOptions = { ...options, agents: () => registry?.list() ?? [] };
 	const close = lifecycle
-		? await killAgent(lifecycle, ref, reason, options)
+		? await killAgent(lifecycle, ref, reason, killOptions)
 		: await answerAgentKill(
 				(async () => {
 					if (ref.status === "running" && ref.session) await ref.session.abort({ reason });
@@ -1005,7 +1043,7 @@ export async function cancelAgentRegistration(
 				})(),
 				id,
 				ref.session,
-				options,
+				killOptions,
 			);
 	return {
 		id,

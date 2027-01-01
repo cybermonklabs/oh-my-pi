@@ -8,7 +8,7 @@ import type { AgentHubSession, AgentRecordLike } from "../../../../src/registry/
 import { AgentHub } from "../../../../src/ui/overlays/pickers/agent-hub";
 import { nativeShell } from "../../../helpers/native-shell";
 
-test("a kill shows the agent aborted at once and names its tool call that still runs", async () => {
+test("a kill shows the agent aborted at once and names the tool calls of it and its helper that still run", async () => {
 	await using ui = await nativeShell();
 	const aborts: Array<string | undefined> = [];
 	const releases: unknown[] = [];
@@ -43,9 +43,28 @@ test("a kill shows the agent aborted at once and names its tool call that still 
 		createdAt: CORPUS_NOW - 60_000,
 		lastActivity: CORPUS_NOW - 1_000,
 	};
+	// A helper of the killed agent whose own tool still runs.
+	const helperCall = { type: "toolCall", id: "call-2", name: "stuck", arguments: {} };
+	const helperSession = {
+		...session,
+		agent: {
+			state: {
+				messages: [{ role: "assistant", content: [helperCall] }] as unknown as AgentMessage[],
+				pendingToolCalls: new Set(["call-2"]),
+			},
+		},
+	} satisfies AgentHubSession & KillableSession;
+	const helper: AgentRecordLike = {
+		...worker,
+		id: "Worker.Nested",
+		displayName: "Worker.Nested",
+		parentId: "Worker",
+		session: helperSession,
+	};
 	const agents: AgentRecordLike[] = [
 		{ ...worker, id: "Main", displayName: "Main", kind: "main", parentId: undefined, session: null },
 		worker,
+		helper,
 	];
 	ui.shell.overlays.show(() => (
 		<AgentHub
@@ -82,7 +101,7 @@ test("a kill shows the agent aborted at once and names its tool call that still 
 	expect(aborts).toEqual(["Interrupted by user"]);
 	expect(releases).toEqual([{ tombstone: true }]);
 	expect(item().dot).toBe("error");
-	// Once the close ends, the preview's notice names the tool call that the abort did not stop.
+	// Once the close ends, the preview's notice names the tool calls that the abort did not stop.
 	const notice = (): string | undefined => {
 		try {
 			return String(ui.node("text", "notice").p.text);
@@ -91,5 +110,7 @@ test("a kill shows the agent aborted at once and names its tool call that still 
 		}
 	};
 	for (let turn = 0; turn < 50 && notice() === undefined; turn++) await Promise.resolve();
-	expect(notice()).toContain('tool calls of it still run: bash {"command":"sleep 600"}');
+	expect(notice()).toContain(
+		'tool calls of it still run: bash {"command":"sleep 600"}; stuck {} (in its helper Worker.Nested).',
+	);
 });

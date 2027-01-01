@@ -267,8 +267,10 @@ describe("write proc://<id>/kill of a running subagent", () => {
 		if (answer === "no answer") return;
 		expect(answer.text).toContain("tool calls of it still run: task ");
 		expect(AgentRegistry.global().get("Worker")?.status).toBe("aborted");
-		// The helper of the killed subagent is `Worker.Nested`. Its stuck tool still runs at the answer.
+		// The helper of the killed subagent is `Worker.Nested`. Its stuck tool still runs at the answer, and the answer
+		// names it: until it ends it can still change files.
 		expect(AgentRegistry.global().get("Worker.Nested")?.status).toBe("running");
+		expect(answer.text).toContain("; stuck {} (in its helper Worker.Nested).");
 		expect(await slotFreed(host, "Worker")).toBe(true);
 
 		host.stuck.finish();
