@@ -332,6 +332,19 @@ for (const kind of ["file", "memory", "sql"] as const) {
 			expect(otherReads(fx.counted, named, current)).toEqual([]);
 		});
 
+		// If this regresses, a start on an id whose file another session replaced reads that file to its first prompt and
+		// reply, and a file that holds neither to its end, before it says that no session has the id.
+		it("refuses --session-id from the header windows alone when the file named for the id holds another session", async () => {
+			const fx = await seed(kind);
+			const replaced = await storeSession(fx.counted.storage, fx.localDir, NEW_ID, OTHER_ID, 50, fx.cwd);
+			await expect(
+				createSessionManager(parseArgs(["--session-id", NEW_ID]), fx.cwd, Settings.isolated()),
+			).rejects.toThrow(`Session "${NEW_ID}" not found.`);
+			expect([...new Set(fx.counted.reads)]).toEqual([replaced]);
+			expect(fx.counted.slices, "every read is a window").toHaveLength(fx.counted.reads.length);
+			expect(Math.max(...fx.counted.slices)).toBeLessThanOrEqual(HEADER_WINDOW_BYTES);
+		});
+
 		it("finds the continuation of a replaced named file using either-case keys on the supplied storage", async () => {
 			const fx = await seed(kind);
 			const named = await storeSession(fx.counted.storage, fx.localDir, NEW_ID, OTHER_ID, 50, fx.cwd);
