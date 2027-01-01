@@ -694,7 +694,8 @@ fn zsh_return_flow(
 		.is_some_and(|z| std::mem::take(&mut z.return_error))
 	{
 		let leaves = target.is_some();
-		if !run_always(k, vp, cx, target.unwrap_or(0), Some(TryEnd::Return(status)), true, leaves) {
+		// MUTANT: the always-list does not see the return's error.
+		if !run_always(k, vp, cx, target.unwrap_or(0), Some(TryEnd::Return(status)), false, leaves) {
 			zsh_discard(k, vp, cx, status);
 		}
 		return;
