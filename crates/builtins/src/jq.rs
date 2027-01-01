@@ -3131,7 +3131,7 @@ fn real_main(
 		},
 	};
 	ctx.append(&mut program.vals);
-	session.input.bound.set(program.bound);
+	session.input.bound.set(program.bound.min(bound));
 
 	let ret = Cell::new(JQ_OK_NO_OUTPUT);
 	// -1: no output yet, 0: the last was `null` or `false`, 1: another
