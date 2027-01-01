@@ -128,7 +128,11 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
  * Buffered log records are written first: `reallyExit` skips the `exit` event
  * the logger otherwise flushes on, which would drop the last batch on every
  * signal and fatal exit. The exit reports ({@link registerExitReport}) run
- * before that flush, for the same reason.
+ * before that flush, for the same reason. That flush is the process's last
+ * ({@link logger.flushForExit}), so the native addon's queued records are
+ * written with it and later ones go to stderr; when it says output was lost
+ * (stderr did not take the lines, or an exit report's line), a `code` of 0
+ * exits 1.
  */
 export function exitProcess(code: number, options?: { emitExitEvent: boolean }): never {
 	for (const report of exitReports) {
@@ -136,16 +140,16 @@ export function exitProcess(code: number, options?: { emitExitEvent: boolean }):
 			report();
 		} catch {}
 	}
-	logger.flush();
+	const exitCode = logger.flushForExit() && code === 0 ? 1 : code;
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
 	const exit = nativeHardExit(process.exit as HardExitFn);
 	if (reallyExit) process.reallyExit = reallyExit as typeof process.reallyExit;
 	if (exit) process.exit = exit as typeof process.exit;
 	try {
-		(options?.emitExitEvent ? exit : reallyExit)?.call(process, code);
+		(options?.emitExitEvent ? exit : reallyExit)?.call(process, exitCode);
 	} catch {}
 	try {
-		(options?.emitExitEvent ? reallyExit : exit)?.call(process, code);
+		(options?.emitExitEvent ? reallyExit : exit)?.call(process, exitCode);
 	} catch {}
 	try {
 		process.kill(process.pid, "SIGKILL");
@@ -158,7 +162,9 @@ const exitReports = new Set<() => void>();
 /**
  * Run `report` synchronously when the process exits through {@link exitProcess}: the signal and fatal exits, which
  * skip the `exit` event, also at their cleanup deadline. A report says what a teardown that is still running leaves
- * undone; it writes with `fs.writeSync`, since nothing asynchronous runs after it. The call it returns removes it.
+ * undone; nothing asynchronous runs after it. It writes its stderr lines with `writeExitStderrLine` (native-log.ts),
+ * which waits for stderr only within the exit's 500 ms, and a line stderr did not take makes a `code` of 0 exit 1:
+ * `fs.writeSync(2)` would hold the exit on a full stderr pipe. The call it returns removes it.
  */
 export function registerExitReport(report: () => void): () => void {
 	exitReports.add(report);

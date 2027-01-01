@@ -12,6 +12,18 @@
  * and only then does the job finish: its result starts formatting after the join.
  * DISPOSE_SIGNAL_MODE=delivered: the control. The job finishes and a turn delivers its result to the transcript
  * before the process sends itself SIGTERM.
+ * DISPOSE_SIGNAL_MODE=exit-report: as late, but the process starts the dispose for an ending process itself
+ * (`session.dispose({ reason: SIGTERM })`, no signal), which arms the session's exit report; once the job's result is
+ * formatting, the report has that job to name, and the process exits when the test says so:
+ * DISPOSE_SIGNAL_EXIT=natural by `process.exit(0)` (the `exit` event), =hard by `postmortem.exitProcess(0)`
+ * (postmortem's exit reports; the event is skipped). DISPOSE_SIGNAL_SYNC_REPORT=1 adds the control: one more report,
+ * written with `fs.writeSync(2)` and registered after the session's on both paths, as the session's was before it
+ * used the bounded stderr queue. Before it exits, DISPOSE_SIGNAL_EARLY_FLUSH=1 runs the logger's last flush
+ * (`logger.flushForExit`) first, and DISPOSE_SIGNAL_CLOSE_STDERR=1 then closes fd 2. DISPOSE_SIGNAL_SECOND_WAIT adds
+ * the controls of the test's time bounds, a second wait of 500 ms: =span within the exit's steps, after the session's
+ * report (an `exit` listener, or an exit report, registered after it); =tail after the EXITED line.
+ * `agent-session-dispose-signal-native-log.ts` starts this process with the addon's native log exports changed.
+ * DISPOSE_SIGNAL_LOG_DIR: the directory omp's logger writes its log file to.
  * DISPOSE_SIGNAL_OWNED=1: the session owns its job manager, as a main session does (sdk.ts).
  * DISPOSE_SIGNAL_STORE=file: the session writes a journal on disk, after a seed turn, which the test reads after the
  * exit (with OMP_SESSION_STORAGE=file); otherwise the store is in memory.
@@ -27,6 +39,11 @@
  *   PUBLISH <ms>             the journal received the append of a line that holds the result (DISPOSE_SIGNAL_JOURNAL)
  *   SHUTDOWN <ms>            the ordinary dispose reached the held `session_shutdown` handler (joined modes)
  *   SIGNAL <ms>, STILL-ALIVE
+ *   ARMED <ms>               the exit-report mode's report is armed; it then waits for a line on stdin and exits
+ *   EXITING <ms>             the exit-report mode's last line before it exits
+ *   EXITED <ms>              the exit-report mode's exit steps ended: its last `exit` listener ran, or the hard exit
+ *                            called `process.reallyExit`
+ *   FD2 open|closed          just before EXITED, with DISPOSE_SIGNAL_CLOSE_STDERR=1: whether fd 2 stayed closed
  * A signal exit ends through postmortem's hard exit, which skips the `exit` event: the test gives this process its
  * TMPDIR and removes it.
  */
@@ -48,7 +65,8 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { __ompNativeLogWriteStderr } from "@oh-my-pi/pi-natives";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 
 const started = performance.now();
 const ms = (): number => Math.round(performance.now() - started);
@@ -63,9 +81,14 @@ const OWNED = process.env.DISPOSE_SIGNAL_OWNED === "1";
 const FILE_STORE = process.env.DISPOSE_SIGNAL_STORE === "file";
 const JOURNAL = process.env.DISPOSE_SIGNAL_JOURNAL;
 const JOINED = MODE === "joined" || MODE === "joined-late";
-const FINISHES_IN_TEARDOWN = MODE === "late" || MODE === "joined-late";
+const FINISHES_IN_TEARDOWN = MODE === "late" || MODE === "joined-late" || MODE === "exit-report";
 const MARKER = "DISPOSE-SIGNAL-RESULT";
 const JOB_ID = "dispose-signal-task";
+const EXIT_PATH = process.env.DISPOSE_SIGNAL_EXIT === "hard" ? "hard" : "natural";
+const SYNC_REPORT_LINE = "DISPOSE-SIGNAL-SYNC-REPORT";
+const EARLIER_LINE = "DISPOSE-SIGNAL-EARLIER-LINE";
+
+if (process.env.DISPOSE_SIGNAL_LOG_DIR) logger.setTransports({ file: process.env.DISPOSE_SIGNAL_LOG_DIR });
 
 /** A journal on disk that applies appends in order; the append of a line holding `marker` waits for `release`. */
 class HeldJournal extends FileSessionStorage {
@@ -137,7 +160,7 @@ const formatting = Promise.withResolvers<void>();
 const shutdown = Promise.withResolvers<void>();
 const signalJoined = Promise.withResolvers<void>();
 // The handler outlasts postmortem's deadline only past the 2 s a shutdown handler is given by default.
-if (MODE === "late" || JOINED) testSetSessionShutdownHandlerTimeoutMs(120_000);
+if (MODE === "late" || MODE === "exit-report" || JOINED) testSetSessionShutdownHandlerTimeoutMs(120_000);
 const runtime = new ExtensionRuntime();
 const extension = await loadExtensionFromFactory(
 	pi => {
@@ -147,7 +170,7 @@ const extension = await loadExtensionFromFactory(
 				shutdown.resolve();
 				await new Promise<never>(() => {});
 			}
-			if (MODE !== "late") return;
+			if (MODE !== "late" && MODE !== "exit-report") return;
 			finish.resolve();
 			await formatting.promise;
 			await new Promise<never>(() => {});
@@ -225,6 +248,81 @@ manager.register(
 	{ id: JOB_ID, ownerId: "SubAgent" },
 );
 if (!FINISHES_IN_TEARDOWN) await formatting.promise;
+if (MODE === "exit-report") {
+	// The dispose arms the exit report and keeps what is formatting at its start: nothing yet. Its shutdown handler
+	// then lets the job finish and holds the teardown, so the result formatting from here is left for the report.
+	session.dispose({ reason: postmortem.Reason.SIGTERM }).catch(() => {});
+	await formatting.promise;
+	if (process.env.DISPOSE_SIGNAL_SYNC_REPORT === "1") {
+		let written = false;
+		const syncReport = (): void => {
+			if (written) return;
+			written = true;
+			try {
+				fs.writeSync(2, `${SYNC_REPORT_LINE}\n`);
+			} catch {}
+		};
+		process.once("exit", syncReport);
+		postmortem.registerExitReport(syncReport);
+	}
+	const secondWait = process.env.DISPOSE_SIGNAL_SECOND_WAIT;
+	const waitAgain = (): void => {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+	};
+	const closeStderr = process.env.DISPOSE_SIGNAL_CLOSE_STDERR === "1";
+	const markExited = (): void => {
+		if (closeStderr) {
+			let open = true;
+			try {
+				fs.fstatSync(2);
+			} catch {
+				open = false;
+			}
+			out(`FD2 ${open ? "open" : "closed"}`);
+		}
+		out(`EXITED ${ms()}`);
+	};
+	if (EXIT_PATH === "hard") {
+		if (secondWait === "span") postmortem.registerExitReport(waitAgain);
+		const reallyExit = process.reallyExit.bind(process);
+		process.reallyExit = ((code?: number) => {
+			markExited();
+			if (secondWait === "tail") waitAgain();
+			reallyExit(code);
+		}) as typeof process.reallyExit;
+	} else {
+		if (secondWait === "span") process.on("exit", waitAgain);
+		process.on("exit", markExited);
+		if (secondWait === "tail") process.on("exit", waitAgain);
+	}
+	// The test fills stderr now, then lets this process exit.
+	out(`ARMED ${ms()}`);
+	await Bun.stdin.stream().getReader().read();
+	out(`EXITING ${ms()}`);
+	if (process.env.DISPOSE_SIGNAL_EARLY_FLUSH === "1") logger.flushForExit();
+	const earlier = process.env.DISPOSE_SIGNAL_EARLIER;
+	if (earlier === "pending" || earlier === "drains") {
+		// A line in the addon's stderr queue that the logger's last flush counts as not taken, on the full pipe.
+		__ompNativeLogWriteStderr(EARLIER_LINE);
+		out(`FIRST ${logger.flushForExit()}`);
+		if (earlier === "drains") {
+			// The test reads stderr until it holds that line, fills stderr again, and then writes this file.
+			const refilled = `${process.env.TMPDIR}/earlier-refilled`;
+			const until = performance.now() + 5_000;
+			while (!fs.existsSync(refilled) && performance.now() < until) Bun.sleepSync(2);
+			if (!fs.existsSync(refilled)) throw new Error("the test did not refill stderr");
+			// The addon's writer counts the line as written just after its write returns.
+			Bun.sleepSync(100);
+		}
+	}
+	if (closeStderr) {
+		// A warning is written at once, so the log file is open before fd 2 closes and cannot take fd 2 for itself.
+		logger.warn("The dispose-signal fixture closes its stderr");
+		fs.closeSync(2);
+	}
+	if (EXIT_PATH === "hard") postmortem.exitProcess(0);
+	process.exit(0);
+}
 if (MODE === "delivered") {
 	await kept.promise;
 	await session.waitForIdle();
