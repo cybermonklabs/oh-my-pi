@@ -1442,6 +1442,77 @@ describe("a newer replay that takes the start replay's place before it commits",
 		});
 	}
 
+	for (const moved of [true, false]) {
+		it(`keeps one card, with its progress and result, for a call that runs across a newer replay of the same conversation (${moved ? "the rewrite mark moves" : "no rewrite"})`, async () => {
+			type Update = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
+			let frames: Update[] = [];
+			const manager = longSession();
+			const chat = liveChat(manager, {}, { activeToolExecutionUpdates: () => frames });
+			const state = chat.ctx.session.agent.state as { streamMessage?: AgentMessage; isStreaming?: boolean };
+			const send = (event: AgentSessionEvent) => chat.events.dispatchSessionEvent(event);
+			const call: ToolCall = {
+				type: "toolCall",
+				id: "running-call",
+				name: "bash",
+				arguments: { command: "echo RUNNING_COMMAND_END" },
+			};
+			const progress = (text: string): Update => ({
+				type: "tool_execution_update",
+				toolCallId: call.id,
+				toolName: call.name,
+				args: call.arguments,
+				partialResult: { content: [{ type: "text", text }] },
+			});
+			let newer: Promise<unknown> | undefined;
+			// The run starts while the start replay builds; a newer replay of the same conversation takes its place.
+			chat.atFirstChunk(() => {
+				void send({ type: "agent_start" });
+				chat.sendPrompt("RUN_PROMPT_END");
+				chat.startStreaming();
+				state.isStreaming = true;
+				const toolReply = reply("", {
+					content: [{ type: "text", text: "RUN_REPLY_END" }, call],
+					stopReason: "toolUse",
+				});
+				state.streamMessage = toolReply;
+				void send({ type: "message_start", message: toolReply });
+				state.streamMessage = undefined;
+				manager.appendMessage(toolReply);
+				void send({ type: "message_end", message: toolReply });
+				chat.runCalls.add(call.id);
+				void send({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+				frames = [progress("RUN_PROGRESS_ONE_END")];
+				void send(frames[0]!);
+				if (moved) manager.branch(manager.getLeafId()!);
+				newer = chat.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			});
+			await chat.ctx.renderInitialMessages({ preserveExistingChat: true });
+			await newer;
+			await chat.events.runSerialized(async () => {});
+			frames = [progress("RUN_PROGRESS_TWO_END")];
+			await send(frames[0]!);
+			expect(count(chat.wholeText(), "RUN_PROGRESS_TWO_END")).toBe(1);
+			frames = [];
+			const result: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: "RUN_OUTPUT_END" }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			await send({ type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result, isError: false });
+			manager.appendMessage(result);
+			await send({ type: "message_start", message: result });
+			await send({ type: "message_end", message: result });
+
+			const text = chat.wholeText();
+			expect(count(text, "RUN_PROMPT_END")).toBe(1);
+			expect(count(text, "RUNNING_COMMAND_END")).toBe(1);
+			expect(count(text, "RUN_OUTPUT_END")).toBe(1);
+		});
+	}
+
 	it("draws the prompt once when a reload replays the same transcript", async () => {
 		const chat = liveChat(longSession());
 		const text = await heldThen(chat, () => {

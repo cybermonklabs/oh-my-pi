@@ -429,6 +429,8 @@ export class EventController {
 	// retracted card below the rewind's fresh blocks (#6879).
 	#retractedToolCallIds = new Set<string>();
 	#executionStartedCallIds = new Set<string>();
+	/** Calls whose `tool_execution_start` waits behind a rebuild. */
+	#heldExecutionStarts = new Set<string>();
 	// Settled tool cards from the turn that just ended, keyed by call id. A
 	// repeated toolCallId in the next run can only be a tool-replay retry
 	// (AgentSession.retry re-executing a stripped failed batch);
@@ -846,6 +848,18 @@ export class EventController {
 		this.#closedReadGroups.clear();
 		this.#finalizeAbandonedPostToolSegments();
 	}
+
+	/**
+	 * Before a held `agent_start` seals: a call whose card a replay drew counts as started while it
+	 * runs (its held start is still to come, or it reports progress), so the seal keeps that card.
+	 */
+	#keepReplayedExecutions(): void {
+		const running = this.ctx.viewSession.activeToolExecutionUpdates?.().map(update => update.toolCallId) ?? [];
+		for (const toolCallId of [...this.#heldExecutionStarts, ...running]) {
+			if (this.ctx.pendingTools.has(toolCallId)) this.#executionStartedCallIds.add(toolCallId);
+		}
+	}
+
 	/**
 	 * Seal live tool cards no result can reach any more, as a new assistant message opens: a card
 	 * no call id routes to, and, when the message is new rather than restored (`fresh`), a streamed
@@ -1825,17 +1839,21 @@ export class EventController {
 			this.#vocalizedMessageUpdates.add(event);
 		}
 		if (held) this.#heldLeft++;
+		const heldStart = held && event.type === "tool_execution_start" ? event.toolCallId : undefined;
+		if (heldStart) this.#heldExecutionStarts.add(heldStart);
 		const streamMessage =
 			event.type === "tool_execution_start" ? this.ctx.viewSession.agent.state.streamMessage : undefined;
 		const current = () => !subscription || subscription.live;
 		try {
 			await this.runSerialized(async () => {
 				if (!current() || (held && this.#shownByRebuild?.(event, arrival))) return;
+				if (held && event.type === "agent_start") this.#keepReplayedExecutions();
 				const opening = held ? this.#openReply(event, streamMessage, current) : undefined;
 				if (opening) await opening;
 				if (current()) await this.handleEvent(event);
 			});
 		} finally {
+			if (heldStart) this.#heldExecutionStarts.delete(heldStart);
 			if (held && --this.#heldLeft === 0 && !this.#viewHeld) this.#shownByRebuild = this.#collectCommit = undefined;
 		}
 	}
