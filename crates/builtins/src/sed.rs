@@ -9119,7 +9119,7 @@ fn substitute(
 	// back ([`give_back`]) and is built again.
 	let mut gave_back = false;
 	let (mut result, last_end) = loop {
-		let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+		let room = usize::MAX;
 		let mut too_long = false;
 		let regex = re_or_saved_re(sub.regex.as_ref(), context, false)?;
 		let text = pattern.as_bytes();
