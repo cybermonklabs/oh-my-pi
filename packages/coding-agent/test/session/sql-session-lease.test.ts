@@ -45,7 +45,10 @@ import {
 	transcript,
 	until,
 } from "./sql-session-lease-fixture";
-import { dbControl, serverStates } from "./sql-session-lease-probe";
+import { dbControl, installMysqlStallSampler, serverStates } from "./sql-session-lease-probe";
+
+/** Measurement only: MySQL's side of each test's time (see the probe module). */
+installMysqlStallSampler("lease");
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, across
