@@ -84,6 +84,20 @@ mod unix {
 	/// process alone is, so it is not told apart.
 	static FROM_KERNEL: AtomicU64 = AtomicU64::new(0);
 
+	/// Per signal number (index n - 1), how many times the handler took it:
+	/// the arrivals the sentinel's classification counts
+	/// ([`crate::process::sentinel::Witness::classify`]). Counted before the
+	/// `PENDING` bit is set, so a bit a dispatch sees has its arrival
+	/// counted.
+	static ARRIVALS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+	/// How many times the handler took signal `number` (1–64).
+	pub fn arrivals(number: u8) -> u64 {
+		ARRIVALS
+			.get(usize::from(number).wrapping_sub(1))
+			.map_or(0, |count| count.load(Ordering::SeqCst))
+	}
+
 	/// `PENDING`'s bit of signal `number`.
 	const fn bit(number: libc::c_int) -> u64 {
 		1 << (number - 1)
@@ -178,10 +192,11 @@ mod unix {
 				}
 				return;
 			}
+			ARRIVALS[(number - 1) as usize].fetch_add(1, Ordering::SeqCst);
 			if sent_by_kernel(code) {
 				FROM_KERNEL.fetch_or(mask, Ordering::Relaxed);
 			}
-			if PENDING.fetch_or(mask, Ordering::Relaxed) & mask & FAULTS != 0 {
+			if PENDING.fetch_or(mask, Ordering::SeqCst) & mask & FAULTS != 0 {
 				// SAFETY: signal is async-signal-safe and takes a valid signal
 				// number and disposition.
 				unsafe { libc::signal(number, libc::SIG_DFL) };
@@ -197,6 +212,14 @@ mod unix {
 		/// Signals ignored on entry that may be trapped anyway (zsh,
 		/// [`Self::forget_ignored`]); their default is `SIG_DFL`.
 		forgotten: Vec<i32>,
+		/// The signals the shell set a disposition of its own for (a trap,
+		/// or a rule of its own), as bits n - 1 ([`bit`]).
+		shells:    u64,
+		/// The signals caught while in-engine work beside the root runs
+		/// ([`Self::set_work`]).
+		work:      u64,
+		/// The signals [`on_signal`] catches now.
+		caught:    u64,
 	}
 
 	/// Read Linux's disposition bitmap in one query, falling back to
@@ -411,8 +434,32 @@ mod unix {
 				return Ok(true);
 			}
 			let number = i32::from(sig.number(Platform::current()));
+			let Some(original) = self.original_of(number)? else {
+				return Ok(false);
+			};
+			match action {
+				None => {
+					self.shells &= !bit(number);
+					// In-engine work beside the root still catches it.
+					if self.work & bit(number) != 0 {
+						self.install(number, false)?;
+					} else {
+						self.restore(number, original)?;
+					}
+				},
+				Some(action) => {
+					self.shells |= bit(number);
+					self.install(number, action.is_empty())?;
+				},
+			}
+			Ok(true)
+		}
+
+		/// The disposition `number` had on entry; `None` when it was ignored
+		/// and may not be trapped ([`Self::forget_ignored`]).
+		fn original_of(&mut self, number: i32) -> io::Result<Option<libc::sigaction>> {
 			let original = match self.original.entry(number) {
-				Entry::Occupied(saved) => saved.into_mut(),
+				Entry::Occupied(saved) => *saved.get(),
 				Entry::Vacant(slot) => {
 					// SAFETY: the kernel initializes the writable sigaction on
 					// success.
@@ -421,28 +468,36 @@ mod unix {
 					if unsafe { libc::sigaction(number, ptr::null(), &raw mut original) } != 0 {
 						return Err(io::Error::last_os_error());
 					}
-					slot.insert(original)
+					*slot.insert(original)
 				},
 			};
 			let forgotten = self.forgotten.contains(&number);
-			if original.sa_sigaction == libc::SIG_IGN && !forgotten {
-				return Ok(false);
+			Ok((original.sa_sigaction != libc::SIG_IGN || forgotten).then_some(original))
+		}
+
+		/// Put back `number`'s disposition on entry, `original` (the default
+		/// for one ignored on entry and forgotten).
+		fn restore(&mut self, number: i32, original: libc::sigaction) -> io::Result<()> {
+			let mut default = original;
+			if self.forgotten.contains(&number) {
+				default.sa_sigaction = libc::SIG_DFL;
 			}
-			if action.is_none() {
-				let mut default: libc::sigaction = *original;
-				if forgotten {
-					default.sa_sigaction = libc::SIG_DFL;
-				}
-				// SAFETY: the saved action came from a successful sigaction query.
-				if unsafe { libc::sigaction(number, &raw const default, ptr::null_mut()) } != 0 {
-					return Err(io::Error::last_os_error());
-				}
-				crate::sys::dispositions_changed();
-				return Ok(true);
+			// SAFETY: the saved action came from a successful sigaction query.
+			if unsafe { libc::sigaction(number, &raw const default, ptr::null_mut()) } != 0 {
+				return Err(io::Error::last_os_error());
 			}
+			self.caught &= !bit(number);
+			crate::sys::dispositions_changed();
+			Ok(())
+		}
+
+		/// Catch `number` ([`on_signal`]), or ignore it. A signal caught anew
+		/// has the sentinel drop a copy it holds from before
+		/// ([`crate::process::sentinel::Witness::flush`]).
+		fn install(&mut self, number: i32, ignore: bool) -> io::Result<()> {
 			// SAFETY: sigemptyset initializes the signal mask before use.
 			let mut next: libc::sigaction = unsafe { std::mem::zeroed() };
-			next.sa_sigaction = if action.is_some_and(|s| s.is_empty()) {
+			next.sa_sigaction = if ignore {
 				libc::SIG_IGN
 			} else {
 				let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
@@ -458,7 +513,71 @@ mod unix {
 				return Err(io::Error::last_os_error());
 			}
 			crate::sys::dispositions_changed();
-			Ok(true)
+			let anew = !ignore && self.caught & bit(number) == 0;
+			if ignore {
+				self.caught &= !bit(number);
+			} else {
+				self.caught |= bit(number);
+			}
+			if anew {
+				crate::process::sentinel::witness().flush(bit(number));
+			}
+			Ok(())
+		}
+
+		/// In-engine work beside the root runs (`on`) or ends: while it runs
+		/// each signal whose default action ends the process, and that the
+		/// shell has no disposition of its own for, is caught, so the engine
+		/// gives it to the root and to that work by their own rules (the root
+		/// then dies of it: [`die_of`](super::die_of)), where its default
+		/// would end the work with obash. Not `KILL`, the fault signals, a
+		/// pipe's or a resource limit's (this process's own), one ignored on
+		/// entry, nor one `may_catch` refuses.
+		pub fn set_work(&mut self, on: bool, may_catch: impl Fn(Signal) -> bool) {
+			let mut want = 0u64;
+			if on {
+				for number in 1..=64u8 {
+					if let Some(sig) = Signal::from_number(number, Platform::current())
+						&& work_signal(sig)
+						&& may_catch(sig)
+					{
+						want |= 1 << (number - 1);
+					}
+				}
+			}
+			let mut newly = 0u64;
+			for number in 1..=64i32 {
+				let b = bit(number);
+				if (want ^ self.work) & b == 0 {
+					continue;
+				}
+				let Ok(Some(original)) = self.original_of(number) else {
+					want &= !b;
+					continue;
+				};
+				if self.shells & b != 0 {
+					continue;
+				}
+				if want & b != 0 {
+					// Marked caught first: the one flush below covers it.
+					let anew = self.caught & b == 0;
+					self.caught |= b;
+					if self.install(number, false).is_err() {
+						if anew {
+							self.caught &= !b;
+						}
+						want &= !b;
+					} else if anew {
+						newly |= b;
+					}
+				} else {
+					let _ = self.restore(number, original);
+				}
+			}
+			self.work = want;
+			if newly != 0 {
+				crate::process::sentinel::witness().flush(newly);
+			}
 		}
 
 		/// Let `sig`, even if ignored on entry, be trapped: zsh has no POSIX
@@ -473,28 +592,72 @@ mod unix {
 
 		/// Deliver the OS signals caught since the last call to the root
 		/// vproc: one the kernel sent the whole process group as
-		/// [`SigTarget::Group`] ([`batch`]), any other as
+		/// [`SigTarget::Group`] ([`batch`]); any other as the sentinel tells it
+		/// ([`crate::process::sentinel`]): the group's as `Group`, the pid's
+		/// alone as [`SigTarget::Alone`], and without a sentinel as
 		/// [`SigTarget::Outside`].
 		pub fn dispatch(ctl: &ControlHandle, root: Vpid) {
-			let pending = PENDING.swap(0, Ordering::AcqRel);
+			use crate::process::sentinel::Kind;
+			// What the processes of subshells caught, first: a signal to the
+			// process group that one of them caught has reached this process
+			// too once they are taken ([`helper::take_arrivals`]).
+			let arrivals = crate::process::helper::take_arrivals();
+			let pending = PENDING.swap(0, Ordering::SeqCst);
 			if pending == 0 {
+				if !arrivals.is_empty() {
+					crate::process::helper::deliver_arrivals(ctl, arrivals);
+				}
 				return;
 			}
 			// Those of this batch; a later delivery's mark stays for the next.
 			let kernel = FROM_KERNEL.fetch_and(!pending, Ordering::AcqRel) & pending;
 			// SAFETY: getsid and getpid take no pointer and cannot fail here.
 			let leads_session = unsafe { libc::getsid(0) == libc::getpid() };
+			let mut witness = crate::process::sentinel::witness();
 			for (number, group) in batch(pending, kernel, leads_session) {
-				if let Some(signal) = Signal::from_number(number, Platform::current()) {
-					let target = if group {
-						SigTarget::Group(root)
-					} else {
-						SigTarget::Outside(root)
-					};
-					ctl.signal(target, signal);
+				let Some(signal) = Signal::from_number(number, Platform::current()) else {
+					continue;
+				};
+				let sent_by_kernel = kernel & bit(i32::from(number)) != 0;
+				let target = match (group, witness.classify(number, sent_by_kernel)) {
+					(true, _) | (false, Kind::Group) => SigTarget::Group(root),
+					(false, Kind::Alone) => SigTarget::Alone(root),
+					(false, Kind::Coalesced) => continue,
+					(false, Kind::Unknown) => SigTarget::Outside(root),
+				};
+				if matches!(target, SigTarget::Group(_)) {
+					crate::process::helper::group_delivered(i32::from(number));
 				}
+				ctl.signal(target, signal);
+			}
+			drop(witness);
+			if !arrivals.is_empty() {
+				crate::process::helper::deliver_arrivals(ctl, arrivals);
 			}
 		}
+	}
+
+	/// Whether [`Signals::set_work`] catches `sig`: its default action ends
+	/// the process, and it is not `KILL`, a fault signal (an instruction's),
+	/// `PIPE` (a write of this process's own) or a resource limit's
+	/// (`XCPU`, `XFSZ`: this process's own).
+	fn work_signal(sig: Signal) -> bool {
+		sig.default_action() == crate::bash::signal::DefaultAction::Terminate
+			&& !matches!(
+				sig,
+				Signal::Kill
+					| Signal::Pipe
+					| Signal::Ill
+					| Signal::Trap
+					| Signal::Abrt
+					| Signal::Bus
+					| Signal::Fpe
+					| Signal::Segv
+					| Signal::Sys
+					| Signal::Emt
+					| Signal::Xcpu
+					| Signal::Xfsz
+			)
 	}
 
 	/// The signal numbers of `pending`, lowest first, each with whether the
@@ -622,7 +785,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{RuntimeSignals, Signals, handed_over};
+pub use unix::{RuntimeSignals, Signals, arrivals, handed_over};
 
 /// The signal the shell died of ([`super::Exit`]). Unix only: elsewhere a
 /// process dies of no signal.

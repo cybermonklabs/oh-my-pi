@@ -196,6 +196,12 @@ impl ControlHandle {
 	/// [`OS_SIGNAL`], for [`Self::signal_word`].
 	pub(crate) const OS_SIGNAL: u32 = OS_SIGNAL;
 
+	/// Whether a signal was queued ([`Self::signal`]) that the shell has
+	/// not taken yet.
+	pub(crate) fn has_signals(&self) -> bool {
+		!self.0.signals.lock().is_empty()
+	}
+
 	/// Pause the whole shell: virtual processes park at their next safepoint,
 	/// externals are stopped and tasks paused; `step` returns `Paused` until
 	/// [`ControlHandle::resume`].

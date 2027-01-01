@@ -512,6 +512,23 @@ impl Pumps {
 		Self { tasks, feeds, orphan_key: WaitKey::default() }
 	}
 
+	/// Whether nothing of the engine's objects is left to move here, once
+	/// each feed had one more turn: no pump runs, and each feed wrote all
+	/// its object gives ([`Feed::settled`]). The children's pipes then hold
+	/// the rest, and another process of the shell may go on with the
+	/// external ([`keep_fed`]).
+	#[cfg(unix)]
+	pub fn settle(&self) -> bool {
+		if !self.tasks.is_empty() {
+			return false;
+		}
+		let cx = Context::from_waker(Waker::noop());
+		self.feeds.iter().all(|feed| {
+			feed.poll(&cx);
+			feed.settled()
+		})
+	}
+
 	/// Move what can move now; every side that cannot go on has registered
 	/// `cx`'s waker. Input pumps are dropped once `tracker` cancelled them.
 	/// Also advances retained [`orphan`] work. The exit polls
@@ -733,6 +750,19 @@ impl Wake for Wakers {
 	}
 }
 
+/// Set once another process of the shell goes on with this one's work
+/// ([`keep_fed`]).
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Another process of the shell goes on with the externals this one fed:
+/// each feed then ends without taking back what the children did not
+/// read, which is theirs in the pipe. A handoff takes an external on only
+/// once its feeds settled ([`Pumps::settle`]).
+#[cfg(unix)]
+pub fn keep_fed() {
+	KEPT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Feed {
 	/// A feed of a new OS pipe, filled from `fd`.
 	pub fn new(fd: FdRef) -> io::Result<Self> {
@@ -763,6 +793,19 @@ impl Feed {
 	/// Whether this feed is filled from the engine object `fd`.
 	pub fn feeds(&self, fd: &FdRef) -> bool {
 		self.0.fd.same(fd) && !self.0.state.lock().over
+	}
+
+	/// Whether the pump ended with nothing in hand: every byte of the object
+	/// is in the pipe, with the end of file after them, and no recall is
+	/// asked for nor any repeat of the end due ([`Ended`]).
+	#[cfg(unix)]
+	fn settled(&self) -> bool {
+		let st = self.0.state.lock();
+		!st.over
+			&& st.pipe.is_none()
+			&& st.ended.is_none()
+			&& st.chunk.pending().is_empty()
+			&& !st.channel.owes()
 	}
 
 	/// A duplicate of the child's end for one more child fd.
@@ -962,7 +1005,14 @@ impl ReadAhead for Bridge {
 			return;
 		}
 		let FeedState { pipe, channel, chunk, .. } = &mut *st;
-		let back = channel.close(pipe.take(), chunk.pending());
+		// Another process goes on with the children ([`keep_fed`]): what
+		// they did not read stays in the pipe for them.
+		let back = if KEPT.load(std::sync::atomic::Ordering::SeqCst) {
+			drop(pipe.take());
+			Vec::new()
+		} else {
+			channel.close(pipe.take(), chunk.pending())
+		};
 		// An object that cannot take them back loses them.
 		let _ = self
 			.fd

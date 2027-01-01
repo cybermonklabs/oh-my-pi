@@ -96,6 +96,7 @@ mod procsub;
 mod prompt_status;
 mod read_timeout;
 mod restore_fidelity;
+mod root_end_outlived;
 mod skeleton;
 mod startup_vars;
 mod stdin_script;

@@ -242,6 +242,12 @@ extern "C" fn main(
 /// or test modes this is [`process::main`]; otherwise the test modes run on
 /// the pieces it is made of.
 fn obash() -> i32 {
+	// Before anything else: obash run as the process of a subshell or as
+	// its own signal sentinel serves and exits there.
+	#[cfg(unix)]
+	omp_shell::process::helper::enter();
+	#[cfg(unix)]
+	omp_shell::process::sentinel::enter();
 	#[cfg(all(unix, feature = "test-support"))]
 	if let Some(path) = std::env::var_os(omp_shell::sys::work::ENV) {
 		// SAFETY: obash has started no thread yet.
