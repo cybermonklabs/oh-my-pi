@@ -6330,7 +6330,7 @@ impl OutputBuffer {
 		};
 
 		let chunk = crate::sed::command::read_buffer(limit);
-		crate::held::check_limit(beside.saturating_add(chunk), limit)
+		crate::held::check_limit(beside, limit)
 			.map_err(|e| read_error(name, &e.into()))?;
 		let mut buf = vec![0; chunk];
 		loop {
