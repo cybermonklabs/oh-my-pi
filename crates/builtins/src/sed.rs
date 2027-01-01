@@ -8956,7 +8956,7 @@ fn shell_output(
 		crate::host::lower_tool_priority(child.id());
 		let read = match child.stdout.take() {
 			Some(mut stdout) => {
-				crate::held::read_to_end(&mut stdout, &mut bytes, room(beside, context.input_limit))
+				crate::held::read_to_end(&mut stdout, &mut bytes, context.input_limit)
 			},
 			None => Ok(0),
 		};
