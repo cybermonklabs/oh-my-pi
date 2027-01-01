@@ -896,7 +896,7 @@ export class TcpProxy {
 /** A hang guard, not a correctness deadline, for rows awaiting a lease, heartbeat, claim or process. */
 export const ROW_GUARD_MS = 1_125_000;
 
-/** Expiry and self-fence outlast the row even when the holder's heartbeat is delayed. */
+/** Expiry and heartbeat interval outlast the row even when the holder's heartbeat is delayed. */
 export const HELD_LEASE = { expiryMs: ROW_GUARD_MS * 3, heartbeatMs: ROW_GUARD_MS };
 
 const PROCESS_SCRIPT = path.join(import.meta.dir, "sql-session-lease-process.ts");

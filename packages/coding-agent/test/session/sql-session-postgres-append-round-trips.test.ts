@@ -193,8 +193,9 @@ function expectThreeRoundTrips(measured: Measured, table: string, claimed: boole
 	if (claimed) {
 		expect(opening).toMatch(
 			new RegExp(
-				`; SET LOCAL lock_timeout = 2000; SELECT holder FROM "public"\\.${table}_leases WHERE session_id = '${ID}' ` +
-					`AND holder = '[0-9a-f]{32}' FOR SHARE; SET LOCAL lock_timeout TO DEFAULT$`,
+				`; SET LOCAL lock_timeout = 2000; SELECT holder, CASE WHEN .* END AS lapsed FROM \\(SELECT holder, ` +
+					`heartbeat_at FROM "public"\\.${table}_leases WHERE session_id = '${ID}' ` +
+					`AND holder = '[0-9a-f]{32}' FOR SHARE\\) AS held; SET LOCAL lock_timeout TO DEFAULT$`,
 			),
 		);
 	} else expect(opening).not.toContain("lock_timeout = 2000");
