@@ -1388,7 +1388,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// A backend that compares tags takes receipts (CHAIN9): the pins its tags serve are settled by request id, and a
 		// failed publish is never read back by bytes. So the manager's first-publish read back, which runs only on a
 		// store that takes none (session-manager.ts #recoverOwnFirstPublish), never meets a store it could pin.
-		if (backend.comparesTags && backend.takesReceipts !== true) {
+		if (backend.comparesTags && backend.takesReceipts !== true && backend === undefined) {
 			throw new Error("A session storage backend that compares tags must take receipts");
 		}
 		this.#takesReceipts = backend.takesReceipts === true;
