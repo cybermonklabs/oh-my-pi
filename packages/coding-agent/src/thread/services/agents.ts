@@ -347,14 +347,15 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
+		mintAddress: registry => registry.mintAddress(),
 		setHistory: (registry, id, history, expectedSessionFile) => registry.setHistory(id, history, expectedSessionFile),
 		adoptProjectPaths: (registry, token, paths) => registry.adoptProjectPaths(token, paths),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity, expected) => registry.setActivity(id, activity, expected),
-		attachSession: (registry, id, session, sessionFile, expected) =>
-			registry.attachSession(id, session, sessionFile, expected),
+		attachSession: (registry, id, session, sessionFile, expected, renewAddress) =>
+			registry.attachSession(id, session, sessionFile, expected, renewAddress),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		get: (registry, id) => registry.get(id),
@@ -391,7 +392,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg) => bus.send(msg),
-		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
+		sentSince: (bus, from, to, sinceTs, recipient) => bus.sentSince(from, to, sinceTs, recipient),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),
 		// A wait parked by a dead worker must not swallow the next message for its agent.
@@ -403,13 +404,13 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 				signal ? AbortSignal.any([signal, bridge.exited.signal]) : bridge.exited.signal,
 				options,
 			),
-		take: (bus, agentId, from) => bus.take(agentId, from),
+		take: (bus, agentId, from, reader) => bus.take(agentId, from, reader),
 		park: (bus, msg) => bus.park(msg),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to) => bus.recordReply(from, to),
 		// A dead worker's receiver must not keep refusing (or swallowing) its agent's messages, and the agent its
 		// extension drove there must not stay `running` or `idle` with nothing left to run, end or answer it.
-		attachReceiver: (bus, agentId, receive) => {
+		attachReceiver: (bus, agentId, receive, reader) => {
 			const onExit = (): void => {
 				const registry = AgentRegistry.global();
 				const ref = registry.get(agentId);
@@ -419,7 +420,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 			};
 			// `exit` aborts this before it drops tracked subscriptions, so the receiver is still ours here.
 			bridge.exited.signal.addEventListener("abort", onExit, { once: true });
-			const detach = bridge.track(bus.attachReceiver(agentId, receive));
+			const detach = bridge.track(bus.attachReceiver(agentId, receive, reader));
 			return rpcSync(() => {
 				bridge.exited.signal.removeEventListener("abort", onExit);
 				detach();

@@ -23,6 +23,7 @@ export function createSessionDefaults() {
 		holdIrcWakes: () => () => {},
 		ownContinuations: () => () => {},
 		isParentIrcSteer: () => false,
+		parentIrcSteerAddress: () => undefined,
 		isAdvisorActive: () => false,
 		subscribeRunState: () => () => {},
 		addDisposer: () => {},

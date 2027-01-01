@@ -103,6 +103,7 @@ function bridgeHost(overrides: Partial<IrcBridgeHost> = {}): IrcBridgeHost {
 			make?.();
 			save?.();
 		},
+		deliveryAddress: () => undefined,
 		...overrides,
 	};
 }

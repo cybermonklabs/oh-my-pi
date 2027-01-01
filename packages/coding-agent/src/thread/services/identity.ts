@@ -95,6 +95,7 @@ const sessionCodec: RpcCodec<AgentSessionHandle> = {
 interface RefSnapshot {
 	readonly id: string;
 	readonly generation: number;
+	readonly address: number;
 	readonly displayName: string;
 	readonly kind: AgentRef["kind"];
 	readonly parentId: AgentRef["parentId"];
@@ -134,6 +135,8 @@ function refTombstone(identity: RefIdentity): AgentRef {
 	return {
 		id: identity.id,
 		generation: identity.generation,
+		// No agent has address 0 (`mintAddress` starts at 1): a message bound to an agent is not addressed to it.
+		address: 0,
 		displayName: identity.id,
 		kind: "sub",
 		status: "aborted",
@@ -151,6 +154,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 		({
 			id: ref.id,
 			generation: ref.generation,
+			address: ref.address,
 			displayName: ref.displayName,
 			kind: ref.kind,
 			parentId: ref.parentId,
@@ -184,6 +188,7 @@ function isWorkerRef(value: unknown): value is AgentRef {
 
 /** Copy every snapshot field onto `ref` (generation is fixed per object). */
 function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
+	ref.address = snapshot.address;
 	ref.displayName = snapshot.displayName;
 	ref.kind = snapshot.kind;
 	ref.parentId = snapshot.parentId;

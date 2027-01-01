@@ -16,8 +16,9 @@ const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 afterEach(() => AgentRegistry.resetGlobalForTests());
 
-/** A bridge for a recipient that is idle (woken) or streaming (steered; registered as Main's running `Child`). */
-function makeBridge(streaming: boolean) {
+/** A bridge for a recipient that is idle (woken) or streaming (steered; registered as Main's running `Child`).
+ *  `onEvent` runs inside the emit, as a synchronous listener of the session's events does. */
+function makeBridge(streaming: boolean, onEvent?: (event: AgentSessionEvent) => void) {
 	const woken: AgentMessage[][] = [];
 	const steered: AgentMessage[] = [];
 	const observed: AgentSessionEvent[] = [];
@@ -26,12 +27,16 @@ function makeBridge(streaming: boolean) {
 		isDisposed: () => false,
 		isStreaming: () => streaming,
 		planModeEnabled: () => false,
-		emitSessionEvent: async (event: AgentSessionEvent) => observed.push(event),
+		emitSessionEvent: async (event: AgentSessionEvent) => {
+			observed.push(event);
+			onEvent?.(event);
+		},
 		wakeForIrc: (records: AgentMessage[]) => woken.push(records),
 		recordIdle: ({ make, save }: IdleRecord) => {
 			make?.();
 			save?.();
 		},
+		deliveryAddress: () => undefined,
 	} as unknown as IrcBridgeHost;
 	const session = {} as AgentSession;
 	if (streaming)
@@ -89,6 +94,65 @@ describe("IrcBridge with a streaming recipient", () => {
 		expect(bridge.drainPending({ keepPeerMessages: true }).map(record => record.timestamp)).toEqual([6, 7, 1]);
 		const rest = bridge.drainPending().map(record => (record as CustomMessage).details);
 		expect(rest).toMatchObject([{ id: "b1", broadcast: true }, { id: "p1" }, { id: "b2", broadcast: true }]);
+	});
+
+	it("steers for the parent of this process, not for another instance's agent with the parent's id", async () => {
+		const { bridge, steered } = makeBridge(true);
+		const owner = `${process.pid + 1}/Owner`;
+		AgentRegistry.global().register({ id: "Ward", displayName: "task", kind: "sub", parentId: owner, session: null });
+		await bridge.deliver({ id: "m1", from: owner, to: "Ward", body: "from the mesh", ts: 1, viaMesh: true });
+		expect(steered).toHaveLength(0);
+		expect(bridge.hasQueuedFrom(owner)).toBe(true);
+
+		await bridge.deliver({ id: "l1", from: owner, to: "Ward", body: "from the parent", ts: 2 });
+		expect(steered.map(message => bridge.isParentSteer(message))).toEqual([true]);
+	});
+
+	it("steers for the agent that holds the parent's id, not for one that held it when it sent", async () => {
+		const { bridge, steered } = makeBridge(true);
+		const registry = AgentRegistry.global();
+		const boss = { id: "Boss", displayName: "task", kind: "sub", session: null } as const;
+		const before = registry.register(boss).address;
+		registry.unregister("Boss");
+		const now = registry.register(boss).address;
+		registry.register({ id: "Ward", displayName: "task", kind: "sub", parentId: "Boss", session: null });
+		await bridge.deliver({ id: "o1", from: "Boss", fromAddress: before, to: "Ward", body: "from before", ts: 1 });
+		expect(steered).toHaveLength(0);
+		expect(bridge.hasQueuedFrom("Boss")).toBe(true);
+
+		await bridge.deliver({ id: "n1", from: "Boss", fromAddress: now, to: "Ward", body: "from the parent", ts: 2 });
+		expect(steered.map(message => [bridge.isParentSteer(message), bridge.parentSteerAddress(message)])).toEqual([
+			[true, now],
+		]);
+	});
+
+	it("gives the steer the parent it checked, though a listener of the message replaces the parent", async () => {
+		const registry = AgentRegistry.global();
+		const boss = { id: "Boss", displayName: "task", kind: "sub", session: null } as const;
+		let replacement: number | undefined;
+		const { bridge, steered } = makeBridge(true, event => {
+			if (event.type !== "irc_message") return;
+			registry.unregister("Boss");
+			replacement = registry.register(boss).address;
+		});
+		const sender = registry.register(boss).address;
+		registry.register({ id: "Ward", displayName: "task", kind: "sub", parentId: "Boss", session: null });
+		await bridge.deliver({ id: "s1", from: "Boss", fromAddress: sender, to: "Ward", body: "from the parent", ts: 1 });
+		expect(replacement).not.toBe(sender);
+		expect(steered.map(message => [bridge.isParentSteer(message), bridge.parentSteerAddress(message)])).toEqual([
+			[true, sender],
+		]);
+	});
+
+	it("queues another instance's agent with a descendant's id as a peer", async () => {
+		const { bridge } = makeBridge(true);
+		const kid = `${process.pid + 1}/Kid`;
+		AgentRegistry.global().register({ id: kid, displayName: kid, kind: "sub", parentId: "Child", session: null });
+		await bridge.deliver({ id: "m1", from: kid, to: "Child", body: "q", ts: 1, viaMesh: true });
+		// Control: the descendant of this process is drained at a stop boundary.
+		await bridge.deliver({ id: "l1", from: kid, to: "Child", body: "q", ts: 2 });
+		expect(bridge.drainPending({ keepPeerMessages: true }).map(record => record.timestamp)).toEqual([2]);
+		expect(bridge.drainPending().map(record => record.timestamp)).toEqual([1]);
 	});
 
 	it("shows a parent steer as one IRC card, live and on replay, without exposing its model envelope", async () => {

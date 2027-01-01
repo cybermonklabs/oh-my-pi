@@ -238,6 +238,11 @@ export interface AsyncJob {
 	 */
 	agentId?: string;
 	/**
+	 * The address (`AgentRef.address`) the subagent this job launches registers with, minted before the job can take
+	 * messages: what a message held for it before it registers is bound to.
+	 */
+	agentAddress?: number;
+	/**
 	 * Whether this job's turn published the agent's `<agentId>.md` output. A
 	 * follow-up turn that neither yielded nor produced a message result writes
 	 * none, so `agent://<agentId>` still holds an earlier turn's output; job
@@ -397,6 +402,7 @@ interface AsyncJobDelivery {
 		| "intent"
 		| "structured"
 		| "agentId"
+		| "agentAddress"
 		| "agentOutputPublished"
 		| "latestDetails"
 		| "request"
@@ -444,6 +450,8 @@ export interface AsyncJobRegisterOptions {
 	ownerId?: string;
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
+	/** See {@link AsyncJob.agentAddress}. */
+	agentAddress?: number;
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	/** Register the job in queued state; see {@link AsyncJob.queued}. */
 	queued?: boolean;
@@ -883,6 +891,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			promise: Promise.resolve(),
 			ownerId,
 			agentId: options?.agentId,
+			agentAddress: options?.agentAddress,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
@@ -2009,6 +2018,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						intent: job.intent,
 						structured: job.structured,
 						agentId: job.agentId,
+						agentAddress: job.agentAddress,
 						agentOutputPublished: job.agentOutputPublished,
 						latestDetails: job.latestDetails,
 						request: job.request,

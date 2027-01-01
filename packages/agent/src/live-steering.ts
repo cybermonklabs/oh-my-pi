@@ -19,6 +19,10 @@ export interface LiveSteeringQueue {
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
 	/** Marks the original messages sent, independently of acknowledgment. */
 	onSent?(messages: readonly AgentMessage[]): void;
+	/** Whether the host took `message` back before it went out (the loop config's `isInputWithdrawn`). */
+	isWithdrawn?(message: AgentMessage): boolean;
+	/** Told right before the frame that carries `messages` goes on the wire. */
+	onCommitted?(messages: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
@@ -76,6 +80,11 @@ export class LiveSteeringChannel implements LiveSteering {
 		let settled = false;
 		return {
 			messages: providerMessages,
+			commit: () => {
+				if (this.#queue.isWithdrawn && messages.some(message => this.#queue.isWithdrawn?.(message))) return false;
+				this.#queue.onCommitted?.(messages);
+				return true;
+			},
 			markSent: () => this.#queue.onSent?.(messages),
 			accept: () => {
 				if (settled) return;

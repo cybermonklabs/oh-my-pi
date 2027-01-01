@@ -1168,6 +1168,11 @@ export interface CreateAgentSessionOptions {
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
+	/**
+	 * The address (`AgentRef.address`) a fresh spawn (`expectedAgentRef: null`) registers with: the one its launch
+	 * minted, so messages held for the launch before it registered are this agent's.
+	 */
+	agentAddress?: number;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
 	agentDisplayName?: string;
 	/**
@@ -5522,6 +5527,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? customSessionStorage(sessionManager.getStorage())
 				: undefined,
 			status: "running" as const,
+			...(options.expectedAgentRef === null && options.agentAddress !== undefined
+				? { address: options.agentAddress }
+				: {}),
 		};
 		registeredAgentRef =
 			options.expectedAgentRef === undefined
@@ -7369,15 +7377,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
-		// A switch, `/new`, `/fork`, `/move` and a write that finds the file owned elsewhere give a live agent
-		// another transcript. The rest of the process reads which one from the ref's `sessionFile`: left at the
-		// file of construction, a guest of the new session could read the one it left.
-		session.addDisposer(
-			sessionManager.onLocationChanged(() => {
-				if (session.isDisposed) return;
-				agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null, session);
-			}),
-		);
+		// The address messages to the agent carry. The registry sets it on a session of its own thread; a worker's
+		// session reads it back in the same step, before any delivery of its thread runs.
+		const takeAddress = () => session.setDeliveryAddress(agentRegistry.get(resolvedAgentId)?.address);
+		takeAddress();
+		// The rest of the process reads where the agent writes from the ref's `sessionFile`: left at the file of
+		// construction, a guest of the new session could read the one it left. A new conversation (another transcript or
+		// session id, a reset, `/new` without a transcript too) is another recipient: it gets a new address once it is
+		// final, so mail bound to the conversation the agent left reaches no one.
+		const reattach = (renewAddress: boolean) => {
+			if (session.isDisposed) return;
+			const attached = agentRegistry.attachSession(
+				resolvedAgentId,
+				session,
+				sessionManager.getSessionFile() ?? null,
+				session,
+				renewAddress,
+			);
+			// Another agent holds the id now: its address is not this session's.
+			if (attached) takeAddress();
+		};
+		session.addDisposer(sessionManager.onLocationChanged(() => reattach(false)));
+		session.addDisposer(session.onDeliveryIdentityChanged(() => reattach(true)));
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
 		// explicit-dispose (SDK embedders that reuse the process across sessions) and

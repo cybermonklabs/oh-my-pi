@@ -461,6 +461,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onInputMessagesEmitted?: (messages: readonly AgentMessage[]) => void;
 
 	/**
+	 * Whether the host withdrew `message`, input this run took but has not emitted yet: no request carries it and no
+	 * transcript records it. Asked where the run takes queued input in, right before a request goes out (a request
+	 * whose input was withdrawn meanwhile is prepared again without it) and right before a live steering frame goes out.
+	 */
+	isInputWithdrawn?: (message: AgentMessage) => boolean;
+
+	/**
 	 * Peeks whether steering messages are queued, without consuming them.
 	 *
 	 * Polled while a tool batch runs (in "wait" mode, only when the batch holds an
@@ -508,6 +515,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
 	/** Called synchronously once the provider's socket has sent the live frame that carries `messages`. */
 	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
+	/**
+	 * Called synchronously right before the provider puts the live frame that carries `messages` on the wire, after
+	 * {@link isInputWithdrawn} let it: from here the model may read them, whatever the host does next.
+	 */
+	onLiveSteeringCommitted?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.

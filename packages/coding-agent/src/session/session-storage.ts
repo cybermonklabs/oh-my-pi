@@ -858,6 +858,12 @@ export interface SessionStorage {
 	 */
 	readonly blobTier?: SessionBlobTier;
 	/**
+	 * The data this handle reads, the same for every handle to it: two handles with one namespace hold the same
+	 * transcripts under the same keys. Unset where the handle cannot tell (a private in-memory database), so only the
+	 * handle itself counts as that store ({@link sameSessionStorage}).
+	 */
+	readonly namespace?: string;
+	/**
 	 * `true` when synchronous writes ({@link writeTextSync} and a writer's
 	 * {@link SessionStorageWriter.appendSync}) have reached the backing store by
 	 * the time they return. File and memory backends apply them in-body and
@@ -3291,6 +3297,15 @@ export class FileSessionStorage implements SessionStorage {
 /** Returns the backend only when it cannot be replaced with plain file storage. */
 export function customSessionStorage(storage: SessionStorage | undefined): SessionStorage | undefined {
 	return storage && Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ? storage : undefined;
+}
+
+/**
+ * Whether two transcript stores, each a custom backend or undefined for files ({@link customSessionStorage}), hold the
+ * same transcripts: the same handle, or handles with one {@link SessionStorage.namespace}.
+ */
+export function sameSessionStorage(a: SessionStorage | undefined, b: SessionStorage | undefined): boolean {
+	if (a === b) return true;
+	return a?.namespace !== undefined && a.namespace === b?.namespace;
 }
 
 let defaultStorage: SessionStorage | undefined;

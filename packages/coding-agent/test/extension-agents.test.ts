@@ -575,7 +575,7 @@ describe("ExtensionContext.startAgent", () => {
 		});
 		expect(JSON.stringify(reply)).toContain("has finished");
 		expect(JSON.stringify(reply)).not.toContain("not started yet");
-		expect(IrcBus.global().take(id)).toBeUndefined();
+		expect(IrcBus.global().take(id, undefined, registry.get(id)?.address)).toBeUndefined();
 		expect(received).toEqual([]);
 		flushGate.resolve();
 		await untilStatus(id, "parked");
@@ -652,6 +652,19 @@ describe("ExtensionContext.startAgent", () => {
 		const late = await executeSend({ registry, senderId: "Main" }, { to: listener, message: "too late" });
 		expect(late.details?.receipts?.[0]?.outcome).toBe("failed");
 		expect(received.map(message => message.text)).not.toContain("too late");
+	});
+
+	it("attaches its receiver for the agent it registered, by that agent's address", async () => {
+		await start();
+		const attach = vi.spyOn(IrcBus.global(), "attachReceiver");
+		const agent = gated();
+		const { id } = await ctx.startAgent!({ name: "Addressed", onMessage: () => {} }, agent.run);
+		expect(attach.mock.calls.filter(call => call[0] === id)).toEqual([
+			[id, expect.any(Function), AgentRegistry.global().get(id)!.address],
+		]);
+		const settled = deliveries(1);
+		agent.open("done");
+		await settled;
 	});
 
 	it("leaves nothing behind when the session's running-job limit refuses it", async () => {

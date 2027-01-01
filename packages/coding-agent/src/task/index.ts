@@ -15,7 +15,6 @@
  */
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { isTaskToolDetails } from "./task-details";
-import * as path from "node:path";
 import type {
 	AgentTool,
 	AgentToolResult,
@@ -1038,15 +1037,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return manager;
 	}
 
-	/** Start one spawn's subagent run behind the session semaphore. */
+	/**
+	 * Start one spawn's subagent run behind the session semaphore. A pre-claimed id gets its address now (`address`,
+	 * else a new one): a message held for the launch before the agent registers is bound to it.
+	 */
 	#launch(spawn: {
 		toolCallId: string;
 		params: TaskParams;
 		index: number;
 		agentId?: string;
+		address?: number;
 		detached: boolean;
 	}): SpawnRun {
 		const { agentId } = spawn;
+		const address = spawn.address ?? (agentId ? AgentRegistry.global().mintAddress() : undefined);
 		const onWakeJob =
 			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
 		return new SpawnRun(
@@ -1064,8 +1068,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					onWakeJob,
+					address,
 				),
-			{ agentId, detached: spawn.detached },
+			{ agentId, address, detached: spawn.detached },
 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
 		);
 	}
@@ -1635,6 +1640,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
+		// The agent registers with it, and a message held for this launch before then is bound to it.
+		const address = run?.identity.address ?? AgentRegistry.global().mintAddress();
 		const buildFollowUpHint = async (aborted: boolean): Promise<string> => {
 			// Isolated runs are parked without a reviver once the run ends
 			// (`finalizeSubagentLifecycle`), so "message it" would point the
@@ -1713,6 +1720,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					params: spawnParams,
 					index: progress.index,
 					agentId,
+					address,
 					detached: true,
 				}));
 				activeRun.attach({
@@ -1823,6 +1831,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			{
 				id: agentId,
 				agentId,
+				agentAddress: address,
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				deliveryGroup: options.deliveryGroup,
@@ -1840,12 +1849,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 		// A spawn that ends without ever registering its agent (cancelled while
 		// queued, or failed before its session opened) never takes the messages
-		// held for it; drop them so none reach a later agent of the same id.
+		// held for it; drop them. Mail bound to another agent of the id is that
+		// agent's, and stays.
 		const dropHeld = () => {
-			if (AgentRegistry.global().get(agentId)) return;
+			if (AgentRegistry.global().get(agentId)?.address === address) return;
 			const bus = IrcBus.existing();
-			let held = bus?.take(agentId);
-			while (held) held = bus?.take(agentId);
+			let held = bus?.take(agentId, undefined, address);
+			while (held) held = bus?.take(agentId, undefined, address);
 		};
 		void manager.getJob(jobId)?.promise.then(dropHeld, dropHeld);
 		return jobId;
@@ -2014,6 +2024,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		onWakeJob?: (update: WakeJobUpdate) => void,
+		address?: number,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -2041,7 +2052,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					: {}),
 				// `name` is the spawn handle: keep it for id allocation when this
 				// path did not pre-reserve one. Do not treat it as a HUD description.
-				identity: { id: preAllocatedId, label: params.name },
+				identity: { id: preAllocatedId, label: params.name, ...(address === undefined ? {} : { address }) },
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				detached,

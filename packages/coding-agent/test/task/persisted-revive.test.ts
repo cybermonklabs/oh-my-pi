@@ -95,6 +95,7 @@ function createRef(sessionFile: string): AgentRef {
 		session: null,
 		sessionFile,
 		generation: 0,
+		address: 0,
 		createdAt: 0,
 		lastActivity: 0,
 	};
@@ -1176,7 +1177,9 @@ describe("persisted subagent revival", () => {
 			excludes?: string[];
 		}>)("relays $name", async ({ stop, error, contains, excludes = [] }) => {
 			const { ref, handle } = await reviveRegistered();
-			const reply = IrcBus.global().wait("Main", { from: ref.id }, 5000);
+			const reply = IrcBus.global().wait("Main", { from: ref.id }, 5000, undefined, {
+				reader: AgentRegistry.global().get("Main")?.address,
+			});
 			await runWake(
 				handle,
 				() => {
@@ -1198,11 +1201,12 @@ describe("persisted subagent revival", () => {
 			const bus = IrcBus.global();
 			let duplicate: Promise<IrcMessage | null> | undefined;
 			await runWake(handle, async () => {
-				const answered = bus.wait("Main", { from: ref.id }, 5000);
+				const reader = AgentRegistry.global().get("Main")?.address;
+				const answered = bus.wait("Main", { from: ref.id }, 5000, undefined, { reader });
 				await bus.send({ from: ref.id, to: "Main", body: "here you go" });
 				expect((await answered)?.body).toBe("here you go");
 				handle.setLastAssistant("Sent the table via hub.");
-				duplicate = bus.wait("Main", { from: ref.id }, 200);
+				duplicate = bus.wait("Main", { from: ref.id }, 200, undefined, { reader });
 			});
 			expect(await duplicate).toBeNull();
 		});

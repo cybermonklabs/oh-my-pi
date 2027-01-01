@@ -127,6 +127,8 @@ export interface StructuredSubagentIdentity {
 	id?: string;
 	/** Stable user-facing label used when allocating a new id. */
 	label?: string;
+	/** The address the launch minted for the agent (`ExecutorOptions.agentAddress`), when it can take messages early. */
+	address?: number;
 }
 
 /** One normalized child invocation. */
@@ -840,6 +842,7 @@ function buildExecutorOptions(
 		parentToolCallId: request.parentToolCallId,
 		detached: request.detached,
 		id,
+		agentAddress: request.identity?.address,
 		taskDepth: session.taskDepth ?? 0,
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,

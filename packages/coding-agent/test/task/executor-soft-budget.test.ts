@@ -537,7 +537,9 @@ describe("runSubprocess soft request budget", () => {
 		fake.say(assistantText("third request"));
 		expect(fake.aborts).toBe(1);
 
-		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
+		const relay = IrcBus.global().wait("PeerAgent", { from: id }, 1000, undefined, {
+			reader: AgentRegistry.global().get("PeerAgent")?.address,
+		});
 		await finishTurn(undefined);
 		expect((await relay)?.body).toMatch(/Soft request budget exceeded \(3 requests; budget 2\)/);
 		expect(lifecycleFrames.at(-1)?.status).toBe("aborted");

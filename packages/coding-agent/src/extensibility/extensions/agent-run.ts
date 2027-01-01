@@ -570,7 +570,8 @@ export async function startExtensionAgent(
 
 	let firstJobId: string;
 	try {
-		detachReceiver = host.bus().attachReceiver(id, receive);
+		// The agent registered above, not one that takes the id before the receiver attaches.
+		detachReceiver = host.bus().attachReceiver(id, receive, ref.address);
 		// A kill that reaches only the registry (Agent Hub, `cancel`'s registration kill, a release) stops the agent.
 		unsubscribe = registry.onChange(event => {
 			if (event.ref.id !== id || event.ref.generation !== ref.generation) return;

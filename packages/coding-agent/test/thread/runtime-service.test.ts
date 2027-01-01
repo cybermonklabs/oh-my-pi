@@ -112,6 +112,24 @@ describe("runtime thread services: async jobs", () => {
 		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "all done", status: "completed", isRow: true }]);
 	});
 
+	it("keeps the address a worker's spawn job minted for its agent, on main and in the worker", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		const id = await probe("registerSpawn", manager, "Worker", "Kid", 4242);
+		expect(id).toBe("Kid");
+		// A message for the spawn before its agent registers is bound to this address (agent-protocol.ts
+		// startingJobAddress reads it from the session's job manager, which in a worker is the remote one).
+		expect({
+			main: manager.getJob("Kid")?.agentAddress,
+			worker: await probe("agentAddress", manager, "Kid"),
+		}).toEqual({
+			main: 4242,
+			worker: 4242,
+		});
+		await probe("finish", id, "done");
+		await manager.getJob("Kid")?.promise;
+	});
+
 	it("keeps handed-off worker output readable from either thread until eviction", async () => {
 		const manager = newManager();
 		const gone = Promise.withResolvers<void>();
