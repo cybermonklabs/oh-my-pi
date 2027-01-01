@@ -840,60 +840,478 @@ fn a_sibling_run_first_after_a_restore_waits_for_a_restored_dot_drain() {
 	sibling_waits(". /dev/stdin");
 }
 
-/// The bash script of
-/// [`a_drain_handed_to_an_image_goes_on_with_the_same_host_pipe`]: a `read`
-/// of the shell's standard input refuses a line past [`SMALL_LIMIT`], and a
-/// second `read` takes the next line.
-const HANDED_OVER: &str = "read -r v; echo \"read=$?\" >&2; read -r w; echo \"next=[$w]\" >&2\n";
+/// The most one read keeps in the restore rows below, which run the shell
+/// on a fake host in this process: the filler that passes it is quick to
+/// write and to read.
+const RESTORE_LIMIT: usize = 1 << 16;
 
-/// Run [`HANDED_OVER`] on a fake host whose engine keeps at most
-/// [`SMALL_LIMIT`] bytes in one read, and whose standard input is one
-/// descriptor of a named pipe: each time the shell asks for its input (a
-/// restore asks again) it gets a duplicate of that descriptor, so a
-/// restored shell reads the same host pipe. The filler passes the limit.
-/// Once the drain waits on the empty pipe, with `restore` the shell is
-/// imaged, dropped and restored from that image in this process; then the
-/// rest of the line and the next line come. The shell's stderr, `None` when
-/// it waited with nothing left to wake it; and whether it was restored.
-fn handed_over(restore: bool) -> (Option<String>, bool) {
-	use std::task::{Context, Waker};
+/// The refusal of a line past [`RESTORE_LIMIT`].
+const RESTORE_TOO_LONG: &str = "input exceeds 65536 bytes, the most a read keeps";
 
-	use crate::{
-		bash::{Budget, EngineConfig, ModeId, Script, ShellInit},
-		testkit::{
-			FakeHost, Rig,
-			fault::skeleton_init,
-			run::{Stop, advance_or_blocked},
-		},
-	};
-	let dir = tempfile::tempdir().expect("temp dir");
-	let mut fifo = Fifo::new(dir.path(), "stdin");
-	let stdin = std::fs::File::options()
+/// The filler of the restore rows' refused line: one byte past
+/// [`RESTORE_LIMIT`].
+const RESTORE_PAST: usize = RESTORE_LIMIT + 1;
+
+/// What follows that filler: the rest of the refused line (` TAIL`) and the
+/// next line.
+const TAIL: &[u8] = b" TAIL\nNEXT\n";
+
+/// The bash script of the restore rows: a `read` of the shell's standard
+/// input refuses a line past [`RESTORE_LIMIT`], and a second `read` reads
+/// on. It prints `next=1[]` for end of input, `next=0[NEXT]` for the next
+/// line and `next=0[TAIL]` for the rest of the refused line.
+const ACROSS: &str = "read -r v; echo \"read=$?\" >&2; read -r w; echo \"next=$?[$w]\" >&2\n";
+
+/// [`ACROSS`] that starts `grab`, a program that reads nothing and exits
+/// 0, with the standard input between the two reads.
+const ACROSS_GRAB: &str = "read -r v; echo \"read=$?\" >&2; PATH=/bin grab; echo \"grab=$?\" >&2; \
+                           read -r w; echo \"next=$?[$w]\" >&2\n";
+
+/// [`ACROSS`] whose first `read` takes a backslash as an escape: one that
+/// ends the input read so far continues the refused line past the next
+/// line end.
+const ACROSS_ESCAPED: &str = "read v; echo \"read=$?\" >&2; read -r w; echo \"next=$?[$w]\" >&2\n";
+
+/// The bash script of the new standard input row: `. /dev/fd/7` of a
+/// duplicate of the standard input refuses a line past [`RESTORE_LIMIT`],
+/// and a `read` of fd 7 takes the next line.
+const ACROSS_DOT: &str =
+	"exec 7<&0; . /dev/fd/7; echo \"dot=$?\" >&2; read -r v <&7; echo \"v=$?[$v]\" >&2\n";
+
+/// What a restore row gives the restored shell as a new stream.
+const NEW_STDIN: &[u8] = b"FIRST\nSECOND\n";
+
+/// How long a restore row's run may wait, with no new output and nothing to
+/// wake it, before it counts as stalled.
+const QUIET: Duration = Duration::from_secs(3);
+
+/// What a restore row's shell reads as its standard input.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stream {
+	/// An anonymous pipe.
+	Pipe,
+	/// A named pipe.
+	Fifo,
+	/// A regular file that holds the filler and [`TAIL`]: a read past the
+	/// filler waits until the test opens the file's [`Gate`].
+	Regular,
+	/// A terminal: an anonymous pipe that the shell sees as one ([`Posed`]).
+	Tty,
+}
+
+/// Holds back what a regular file holds past `at` while it is closed: a
+/// read there waits, as a read of an empty pipe does, and is woken when the
+/// gate opens.
+struct Gate {
+	at:    u64,
+	open:  std::sync::atomic::AtomicBool,
+	/// A read waited at the gate.
+	hit:   std::sync::atomic::AtomicBool,
+	waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl Gate {
+	fn new(at: usize) -> Self {
+		Self {
+			at:    u64::try_from(at).expect("an offset"),
+			open:  std::sync::atomic::AtomicBool::new(false),
+			hit:   std::sync::atomic::AtomicBool::new(false),
+			waker: std::sync::Mutex::new(None),
+		}
+	}
+
+	fn open(&self) {
+		self.open.store(true, std::sync::atomic::Ordering::Release);
+		if let Some(waker) = self.waker.lock().expect("the gate's waker").take() {
+			waker.wake();
+		}
+	}
+
+	/// How far a read from offset `at` may go now; `None` once the gate is
+	/// open.
+	fn room(&self, at: u64) -> Option<u64> {
+		(!self.open.load(std::sync::atomic::Ordering::Acquire)).then_some(self.at.saturating_sub(at))
+	}
+}
+
+/// A host file as a restore row's shell sees it: `inner`, whose reads wait
+/// at `gate`, and with `tty` the kind of a terminal.
+struct Posed {
+	inner: Box<dyn crate::bash::fs::File>,
+	gate:  Option<std::sync::Arc<Gate>>,
+	tty:   bool,
+}
+
+impl crate::bash::fs::File for Posed {
+	fn poll_read(
+		&mut self,
+		cx: &mut std::task::Context<'_>,
+		buf: &mut [u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		let mut len = buf.len();
+		if let Some(gate) = &self.gate
+			&& len > 0
+		{
+			let at = match self.inner.seek(std::io::SeekFrom::Current(0)) {
+				Ok(at) => at,
+				Err(err) => return std::task::Poll::Ready(Err(err)),
+			};
+			match gate.room(at) {
+				Some(0) => {
+					*gate.waker.lock().expect("the gate's waker") = Some(cx.waker().clone());
+					gate.hit.store(true, std::sync::atomic::Ordering::Release);
+					// The gate may have opened since the check.
+					if gate.room(at).is_some() {
+						return std::task::Poll::Pending;
+					}
+				},
+				Some(room) => len = len.min(usize::try_from(room).unwrap_or(len)),
+				None => {},
+			}
+		}
+		self.inner.poll_read(cx, &mut buf[..len])
+	}
+
+	fn read_ready(&mut self) -> bool {
+		let held = match &self.gate {
+			Some(gate) => self
+				.inner
+				.seek(std::io::SeekFrom::Current(0))
+				.is_ok_and(|at| gate.room(at) == Some(0)),
+			None => false,
+		};
+		!held && self.inner.read_ready()
+	}
+
+	fn poll_write(
+		&mut self,
+		cx: &mut std::task::Context<'_>,
+		buf: &[u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		self.inner.poll_write(cx, buf)
+	}
+
+	fn poll_flush(
+		&mut self,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		self.inner.poll_flush(cx)
+	}
+
+	fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+		self.inner.seek(pos)
+	}
+
+	fn kind(&self) -> crate::bash::fs::FileKind {
+		if self.tty {
+			crate::bash::fs::FileKind::Tty
+		} else {
+			self.inner.kind()
+		}
+	}
+
+	fn os_handle(&self) -> Option<crate::bash::OsHandle> {
+		self.inner.os_handle()
+	}
+
+	fn stat(&self) -> std::io::Result<crate::bash::fs::Stat> {
+		self.inner.stat()
+	}
+
+	fn dup(&self) -> std::io::Result<Box<dyn crate::bash::fs::File>> {
+		Ok(Box::new(Self { inner: self.inner.dup()?, gate: self.gate.clone(), tty: self.tty }))
+	}
+}
+
+/// What the fake host of a restore row gives the shell as its standard
+/// input each time it asks (a restore asks again): a new descriptor of
+/// `file`, posed as `gate` and `tty` say ([`Posed`]).
+#[derive(Default)]
+struct Given {
+	file: Option<std::fs::File>,
+	gate: Option<std::sync::Arc<Gate>>,
+	tty:  bool,
+}
+
+/// The fake host's standard input for [`Given`].
+fn given_stdin(
+	given: std::sync::Arc<std::sync::Mutex<Given>>,
+) -> impl Fn() -> Option<Box<dyn crate::bash::fs::File>> + Send + Sync + 'static {
+	move || {
+		let given = given.lock().ok()?;
+		let file = crate::sys::StdFile::new(given.file.as_ref()?.try_clone().ok()?);
+		if given.gate.is_none() && !given.tty {
+			return Some(Box::new(file) as Box<dyn crate::bash::fs::File>);
+		}
+		Some(Box::new(Posed { inner: Box::new(file), gate: given.gate.clone(), tty: given.tty })
+			as Box<dyn crate::bash::fs::File>)
+	}
+}
+
+/// An anonymous pipe: its read end, non-blocking, and its write end.
+fn anonymous_pipe() -> (std::fs::File, std::fs::File) {
+	let (reader, writer) = std::io::pipe().expect("a pipe");
+	let reader = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+	let fd = reader.as_raw_fd();
+	// SAFETY: F_GETFL and F_SETFL take no pointers; the descriptor is open.
+	let rc =
+		unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+	assert_eq!(rc, 0, "O_NONBLOCK: {}", std::io::Error::last_os_error());
+	(reader, std::fs::File::from(std::os::fd::OwnedFd::from(writer)))
+}
+
+/// The named pipe `path` opened to read, non-blocking.
+fn open_to_read(path: &Path) -> std::fs::File {
+	std::fs::File::options()
 		.read(true)
 		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo.path)
-		.expect("open the fifo for the shell");
-	let host = FakeHost::new().with_stdin_file(move || {
-		let file = stdin.try_clone().ok()?;
-		Some(Box::new(crate::sys::StdFile::new(file)) as Box<dyn crate::bash::fs::File>)
-	});
-	let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
-	let cfg = EngineConfig { input_limit: SMALL_LIMIT, ..EngineConfig::default() };
-	let mut rig = Rig::with_config(host, init, cfg);
-	let id = rig
-		.shell()
-		.submit(Script::command(HANDED_OVER.as_bytes().to_vec()));
-	let mut writer = fifo
-		.writer
-		.try_clone()
-		.expect("a second writer of the fifo");
-	let filler = std::thread::spawn(move || fill(&mut writer, PAST_LIMIT));
-	let (mut restored, mut wrote) = (false, false);
-	let deadline = Instant::now() + Duration::from_secs(60);
+		.open(path)
+		.expect("open the named pipe to read")
+}
+
+/// The stream of a restore row, with the test's own ends of it.
+struct Input {
+	stream: Stream,
+	given:  std::sync::Arc<std::sync::Mutex<Given>>,
+	/// The path of a named pipe or of a regular file.
+	path:   PathBuf,
+	/// The end the test writes: of a pipe, a named pipe or a terminal.
+	writer: Option<std::fs::File>,
+	/// A named pipe's reader the test holds, so that the writer writes while
+	/// no shell reads.
+	_keep:  Option<std::fs::File>,
+	/// The write end of another terminal the shell was given.
+	_other: Option<std::fs::File>,
+	gate:   Option<std::sync::Arc<Gate>>,
+	filler: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Input {
+	/// A stream of kind `stream` in `dir`, whose filler passes
+	/// [`RESTORE_LIMIT`].
+	fn new(stream: Stream, dir: &Path) -> Self {
+		let mut input = Self {
+			stream,
+			given: std::sync::Arc::default(),
+			path: dir.join("stdin"),
+			writer: None,
+			_keep: None,
+			_other: None,
+			gate: None,
+			filler: None,
+		};
+		let mut given = Given::default();
+		match stream {
+			Stream::Pipe | Stream::Tty => {
+				let (reader, writer) = anonymous_pipe();
+				given.file = Some(reader);
+				given.tty = stream == Stream::Tty;
+				input.writer = Some(writer);
+			},
+			Stream::Fifo => {
+				let Fifo { path, _keep: keep, writer } = Fifo::new(dir, "stdin");
+				given.file = Some(open_to_read(&path));
+				input._keep = Some(keep);
+				input.writer = Some(writer);
+			},
+			Stream::Regular => {
+				let mut bytes = vec![b'x'; RESTORE_PAST];
+				bytes.extend_from_slice(TAIL);
+				std::fs::write(&input.path, bytes).expect("write the file");
+				given.file = Some(std::fs::File::open(&input.path).expect("open the file"));
+				let gate = std::sync::Arc::new(Gate::new(RESTORE_PAST));
+				given.gate = Some(std::sync::Arc::clone(&gate));
+				input.gate = Some(gate);
+			},
+		}
+		if let Some(writer) = &input.writer {
+			let mut writer = writer.try_clone().expect("a second writer");
+			input.filler = Some(std::thread::spawn(move || fill(&mut writer, RESTORE_PAST)));
+		}
+		*input.given.lock().expect("the given input") = given;
+		input
+	}
+
+	/// Every byte of the filler read: the drain waits on the stream.
+	fn drained(&self) -> bool {
+		match &self.gate {
+			Some(gate) => gate.hit.load(std::sync::atomic::Ordering::Acquire),
+			None => {
+				self
+					.filler
+					.as_ref()
+					.is_some_and(std::thread::JoinHandle::is_finished)
+					&& self.unread() == 0
+			},
+		}
+	}
+
+	/// The bytes a pipe holds unread.
+	fn unread(&self) -> usize {
+		let Some(writer) = &self.writer else {
+			return 0;
+		};
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD writes one int through the pointer, which lives
+		// for the call; the descriptor is open.
+		let rc = unsafe { libc::ioctl(writer.as_raw_fd(), libc::FIONREAD, &raw mut n) };
+		assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+		usize::try_from(n).expect("a byte count")
+	}
+
+	/// Let `bytes` come after the filler: written to a pipe; a regular
+	/// file, which holds [`TAIL`] already, opens its gate.
+	fn tail(&mut self, bytes: &[u8]) {
+		if let Some(gate) = &self.gate {
+			gate.open();
+		} else if let Some(writer) = &mut self.writer {
+			writer.write_all(bytes).expect("write to the pipe");
+		}
+	}
+
+	/// A regular file opens its gate.
+	fn open_gate(&self) {
+		if let Some(gate) = &self.gate {
+			gate.open();
+		}
+	}
+
+	/// The position of the open of the regular file that the shell is given,
+	/// which every descriptor of it shares.
+	fn position(&self) -> Option<u64> {
+		use std::io::Seek as _;
+		if self.stream != Stream::Regular {
+			return None;
+		}
+		let given = self.given.lock().expect("the given input");
+		let mut file = given.file.as_ref()?;
+		Some(file.stream_position().expect("the file's position"))
+	}
+
+	/// Give the shell a regular file that holds `bytes`.
+	fn give_file(&self, bytes: &[u8]) {
+		let path = self.path.with_file_name("new-stdin");
+		std::fs::write(&path, bytes).expect("write the new standard input");
+		let file = std::fs::File::open(&path).expect("open the new standard input");
+		*self.given.lock().expect("the given input") = Given { file: Some(file), ..Given::default() };
+	}
+
+	/// Give the shell another open of the regular file, at its start.
+	fn give_another_open(&self) {
+		let file = std::fs::File::open(&self.path).expect("open the file again");
+		self.given.lock().expect("the given input").file = Some(file);
+	}
+
+	/// Give the shell another terminal, which holds `bytes`.
+	fn give_another_terminal(&mut self, bytes: &[u8]) {
+		let (reader, mut writer) = anonymous_pipe();
+		writer
+			.write_all(bytes)
+			.expect("write to the other terminal");
+		self._other = Some(writer);
+		*self.given.lock().expect("the given input") =
+			Given { file: Some(reader), gate: None, tty: true };
+	}
+
+	/// Close the test's descriptors of the named pipe and the one it gives
+	/// the shell, open the pipe again by name and write `bytes` to it.
+	fn reopen(&mut self, bytes: &[u8]) {
+		if let Some(filler) = self.filler.take() {
+			filler.join().expect("the filler");
+		}
+		self.writer = None;
+		self._keep = None;
+		self.given.lock().expect("the given input").file = None;
+		self._keep = Some(open_to_read(&self.path));
+		let mut writer = std::fs::File::options()
+			.write(true)
+			.open(&self.path)
+			.expect("open the named pipe to write");
+		writer.write_all(bytes).expect("write to the named pipe");
+		self.writer = Some(writer);
+		self.given.lock().expect("the given input").file = Some(open_to_read(&self.path));
+	}
+}
+
+/// How a restore row takes its image once the drain waits on the stream,
+/// all of the filler read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Across {
+	/// No image: the control.
+	NotImaged,
+	/// The shell is imaged and left as `execve` leaves a process image: not
+	/// dropped and never stepped again ([`Rig::restore_from`]). A shell is
+	/// restored from the image in this process, with the same stream.
+	Gone,
+	/// The shell is imaged, dropped and restored ([`Rig::snapshot`]).
+	Dropped,
+	/// The shell is imaged and kept, suspended, beside the shell restored
+	/// from the image ([`Rig::snapshot_kept`]); it never steps again, and it
+	/// is dropped at the end.
+	Kept,
+	/// [`Across::Kept`], and the kept shell runs on: once the restored shell
+	/// waits or is done, the kept shell steps until it waits, the rest of
+	/// the line and the next line come, and it steps until it is done.
+	KeptRunsOn,
+	/// The shell is imaged and dropped; the first restore fails after it
+	/// applied the image, and a second restore from the same store runs
+	/// ([`Rig::snapshot_failing_once`]).
+	FailedFirst,
+	/// The shell is imaged, dropped and restored with a new standard input,
+	/// a regular file that holds [`NEW_STDIN`].
+	NewStdin,
+	/// [`Across::Gone`] onto another open of the same regular file, at its
+	/// start.
+	OtherOpen,
+	/// [`Across::Gone`] onto another terminal, which holds [`NEW_STDIN`].
+	OtherTerminal,
+	/// The shell is imaged (the older image), a backslash comes and the
+	/// drain takes it, and the shell is imaged again; then it is left as in
+	/// [`Across::Gone`] and a shell is restored from the older image.
+	Older,
+	/// The shell is imaged and dropped; every descriptor of the named pipe
+	/// is closed, and the pipe is opened again by name and holds
+	/// [`NEW_STDIN`]; then a shell is restored from the image.
+	Reopened,
+}
+
+/// What a restore row saw.
+#[derive(Default)]
+struct Seen {
+	/// The stderr of the run, of both shells where two ran; `None` when it
+	/// stalled or passed its deadline.
+	err:      Option<String>,
+	/// The image was taken while the drain waited (for
+	/// [`Across::FailedFirst`], and its first restore failed).
+	taken:    bool,
+	/// The run waited [`QUIET`] with no new output and nothing to wake it.
+	stalled:  bool,
+	/// The starts of `grab`.
+	grabs:    usize,
+	/// [`Across::KeptRunsOn`]: what the kept shell wrote once it ran on;
+	/// `None` when its run did not end.
+	source:   Option<String>,
+	/// A regular file: the position of the open that the shell is given, at
+	/// the end.
+	position: Option<u64>,
+	/// A pipe: the bytes it holds unread at the end.
+	unread:   usize,
+}
+
+/// Step `shell` until its run `id` is done (its status) or every vproc
+/// waits with nothing to wake it now (`None`).
+fn step_until_waits(
+	shell: &mut crate::bash::Shell,
+	host: &mut crate::testkit::FakeHost,
+	store: &mut dyn crate::bash::StateStore,
+	id: crate::bash::RunId,
+) -> Option<i32> {
+	use std::task::{Context, Waker};
+
+	use crate::testkit::run::{Stop, advance_or_blocked};
 	loop {
-		let (shell, host, store) = rig.parts();
-		match advance_or_blocked(shell, host, store, id, Budget::default()) {
-			Stop::Done(_) => break,
+		match advance_or_blocked(shell, host, store, id, crate::bash::Budget::default()) {
+			Stop::Done(status) => return Some(status),
 			Stop::Yield => {},
 			Stop::Paused => shell.control().resume(),
 			Stop::Blocked => {
@@ -904,152 +1322,79 @@ fn handed_over(restore: bool) -> (Option<String>, bool) {
 				{
 					continue;
 				}
-				// Every filler byte read: the limit has been met, and the
-				// drain waits on the empty pipe.
-				let waits = filler.is_finished() && fifo.unread() == 0;
-				if waits && restore && !restored {
-					rig.snapshot();
-					restored = true;
-				} else if waits && !wrote {
-					fifo
-						.writer
-						.write_all(b" TAIL\nNEXT\n")
-						.expect("write the rest of the line and the next line");
-					wrote = true;
-				} else if Instant::now() > deadline {
-					return (None, restored);
-				} else {
-					std::thread::sleep(Duration::from_millis(1));
-				}
+				return None;
 			},
 		}
 	}
-	filler.join().expect("the filler");
-	(Some(String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned()), restored)
 }
 
-/// A drain handed to an image goes on in the shell restored from it, on the
-/// same host pipe: the restored drain reads the rest of the refused line,
-/// and the next `read` gets the next line. Here the imaged shell is dropped
-/// before the restore, in the same process, and the restored shell gets the
-/// same pipe as its standard input again. Failure caught: the drop of the
-/// imaged shell cut its drain, which refused the pipe for the life of the
-/// process, so the restored drain read end of input at once, and so did the
-/// next `read`: it got nothing, and the rest of the line and the next line
-/// were never read. Its control, the same run not restored, reads the next
-/// line.
-#[test]
-fn a_drain_handed_to_an_image_goes_on_with_the_same_host_pipe() {
-	super::read_runaway_kit::alone!();
-	let (control, _) = handed_over(false);
-	assert!(
-		control.as_deref().is_some_and(|err| err.contains(TOO_LONG)
-			&& err.contains("read=1\n")
-			&& err.contains("next=[NEXT]\n")),
-		"the control, not restored, did not refuse the line and read the next one, so the row \
-		 proves nothing: {control:?}"
-	);
-	let (err, restored) = handed_over(true);
-	assert!(restored, "precondition: the run was not restored while its drain waited: {err:?}");
-	assert!(
-		err.as_deref()
-			.is_some_and(|err| err.contains("next=[NEXT]\n")),
-		"the drain handed to the image did not go on with the same host pipe: the next read did not \
-		 get the next line (stderr {err:?})"
-	);
-	assert!(
-		err.as_deref()
-			.is_some_and(|err| err.contains(TOO_LONG) && err.contains("read=1\n")),
-		"the restored run did not report the refusal: {err:?}"
-	);
+/// Step `shell` until its run `id` is done: its status; `None` when it
+/// waited [`QUIET`] with no new output (it stalled), or past `deadline`.
+fn run_to_end(
+	shell: &mut crate::bash::Shell,
+	host: &mut crate::testkit::FakeHost,
+	store: &mut dyn crate::bash::StateStore,
+	id: crate::bash::RunId,
+	deadline: Instant,
+) -> Option<i32> {
+	let (mut said, mut since) = (host.stderr.bytes().len(), Instant::now());
+	loop {
+		if let Some(status) = step_until_waits(shell, host, store, id) {
+			return Some(status);
+		}
+		let now = Instant::now();
+		let len = host.stderr.bytes().len();
+		if len != said {
+			(said, since) = (len, now);
+		}
+		if now.duration_since(since) > QUIET || now > deadline {
+			return None;
+		}
+		std::thread::sleep(Duration::from_millis(1));
+	}
 }
 
-/// The bash script of the rows of [`drain_across`] that read on after the
-/// refused line: a `read` of the shell's standard input refuses a line past
-/// [`SMALL_LIMIT`], `grab` starts with that input, and a second `read`
-/// takes the next line.
-const ACROSS: &str = "read -r v; echo \"read=$?\" >&2; PATH=/bin grab; echo \"grab=$?\" >&2; read \
-                      -r w; echo \"next=[$w]\" >&2\n";
-
-/// The bash script of the new standard input row: `. /dev/fd/7` of a
-/// duplicate of the standard input refuses a line past [`SMALL_LIMIT`], and a
-/// `read` of fd 7 takes the next line.
-const ACROSS_DOT: &str =
-	"exec 7<&0; . /dev/fd/7; echo \"dot=$?\" >&2; read -r v <&7; echo \"v=[$v]\" >&2\n";
-
-/// What [`Across::NewStdin`] gives the restored shell as its standard input.
-const NEW_STDIN: &[u8] = b"FIRST\nSECOND\n";
-
-/// How [`drain_across`] takes its image once the drain waits on the empty
-/// pipe.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Across {
-	/// No image: the control.
-	NotImaged,
-	/// The shell is imaged and kept, suspended, beside the shell restored
-	/// from the image in this process ([`Rig::snapshot_kept`]); it never
-	/// steps again, and it is dropped at the end.
-	Kept,
-	/// [`Across::Kept`], and once the restored drain waits, the kept shell
-	/// steps (it runs on) and is dropped.
-	KeptRunsOn,
-	/// The shell is imaged and dropped; the first restore fails after it
-	/// applied the image, and a second restore from the same store runs
-	/// ([`Rig::snapshot_failing_once`]).
-	FailedFirst,
-	/// The shell is imaged, dropped and restored with a new standard input,
-	/// a regular file that holds [`NEW_STDIN`]; nothing more comes on the
-	/// pipe.
-	NewStdin,
+/// Step the rig's shell until its drain waits on `input`, all of the filler
+/// read: false when the run ended first or passed `deadline`.
+fn until_drained(
+	rig: &mut crate::testkit::Rig,
+	input: &Input,
+	id: crate::bash::RunId,
+	deadline: Instant,
+) -> bool {
+	loop {
+		let (shell, host, store) = rig.parts();
+		if step_until_waits(shell, host, store, id).is_some() {
+			return false;
+		}
+		if input.drained() {
+			return true;
+		}
+		if Instant::now() > deadline {
+			return false;
+		}
+		std::thread::sleep(Duration::from_millis(1));
+	}
 }
 
-/// What [`drain_across`] saw.
-struct Seen {
-	/// The shell's stderr; `None` when it waited with nothing left to wake
-	/// it, or parked ([`Seen::parked`]).
-	err:    Option<String>,
-	/// The image was taken as asked (and for [`Across::FailedFirst`], its
-	/// first restore failed).
-	taken:  bool,
-	/// The starts of `grab`.
-	grabs:  usize,
-	/// The shell waited to start `grab` with the drain over: the pipe held
-	/// only the line after the refused one, and nothing would wake it.
-	parked: bool,
-}
-
-/// Run `script` on a fake host whose engine keeps at most [`SMALL_LIMIT`]
-/// bytes in one read, and whose standard input is one descriptor of a named
-/// pipe (each time the shell asks for it, a duplicate of that descriptor):
-/// the filler passes the limit. Once the drain waits on the empty pipe,
-/// `how` takes the image; then `tail` comes (the rest of the line and the
-/// next line). `/bin/grab` is a program that reads nothing and exits 0.
-fn drain_across(script: &str, how: Across, tail: &[u8]) -> Seen {
-	use std::{
-		sync::{
-			Arc, Mutex,
-			atomic::{AtomicUsize, Ordering},
-		},
-		task::{Context, Waker},
+/// Run `script` on a fake host whose engine keeps at most
+/// [`RESTORE_LIMIT`] bytes in one read, and whose standard input is a
+/// stream of kind `stream` ([`Input`]): the filler passes the limit. Once
+/// the drain waits on the stream, `how` takes the image; then `tail` comes
+/// (the rest of the line and the next line), when there is one.
+/// `/bin/grab` is a program that reads nothing and exits 0.
+fn drain_across(script: &str, stream: Stream, how: Across, tail: &[u8]) -> Seen {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
 	};
 
 	use crate::{
-		bash::{Budget, Cx, EngineConfig, ModeId, Script, ShellInit, SpawnSpec},
-		testkit::{
-			FakeHost, MemFs, Rig,
-			fault::skeleton_init,
-			run::{Stop, advance_or_blocked},
-		},
+		bash::{EngineConfig, ModeId, Script, ShellInit, SpawnSpec},
+		testkit::{FakeHost, MemFs, Rig, fault::skeleton_init},
 	};
 	let dir = tempfile::tempdir().expect("temp dir");
-	let mut fifo = Fifo::new(dir.path(), "stdin");
-	let first = std::fs::File::options()
-		.read(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo.path)
-		.expect("open the fifo for the shell");
-	let stdin = Arc::new(Mutex::new(first));
-	let given = Arc::clone(&stdin);
+	let mut input = Input::new(stream, dir.path());
 	let grabs = Arc::new(AtomicUsize::new(0));
 	let started = Arc::clone(&grabs);
 	let fs = MemFs::new();
@@ -1060,241 +1405,317 @@ fn drain_across(script: &str, how: Across, tail: &[u8]) -> Seen {
 			started.fetch_add(1, Ordering::Relaxed);
 			Ok(Box::new(Exited) as Box<dyn crate::bash::ExtProc>)
 		}))
-		.with_stdin_file(move || {
-			let file = given.lock().ok()?.try_clone().ok()?;
-			Some(Box::new(crate::sys::StdFile::new(file)) as Box<dyn crate::bash::fs::File>)
-		});
+		.with_stdin_file(given_stdin(Arc::clone(&input.given)));
 	let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..skeleton_init(&[]) };
-	let cfg = EngineConfig { input_limit: SMALL_LIMIT, ..EngineConfig::default() };
+	let cfg = EngineConfig { input_limit: RESTORE_LIMIT, ..EngineConfig::default() };
 	let mut rig = Rig::with_config(host, init, cfg);
 	let id = rig
 		.shell()
 		.submit(Script::command(script.as_bytes().to_vec()));
-	let mut writer = fifo
-		.writer
-		.try_clone()
-		.expect("a second writer of the fifo");
-	let filler = std::thread::spawn(move || fill(&mut writer, PAST_LIMIT));
-	// What the pipe holds once the drain took the rest of the refused line.
-	let next_len = tail.len() - tail.iter().position(|&b| b == b'\n').map_or(0, |at| at + 1);
-	let mut seen = Seen { err: None, taken: how == Across::NotImaged, grabs: 0, parked: false };
+	let deadline = Instant::now() + Duration::from_secs(20);
+	let mut seen = Seen::default();
+	if !until_drained(&mut rig, &input, id, deadline) {
+		seen.err = Some(String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned());
+		return seen;
+	}
+	seen.taken = how != Across::NotImaged;
 	let mut kept = None;
-	let (mut imaged, mut ran_on, mut wrote) = (false, false, false);
-	let deadline = Instant::now() + Duration::from_secs(60);
-	let done = loop {
+	let mut ended = false;
+	match how {
+		Across::NotImaged => {},
+		Across::Gone => {
+			let image = rig.image();
+			input.open_gate();
+			rig.restore_from(&image, true);
+		},
+		Across::Dropped => rig.snapshot(),
+		Across::Kept => kept = Some(rig.snapshot_kept()),
+		Across::KeptRunsOn => {
+			let (mut source, mut store) = rig.snapshot_kept();
+			let (shell, host, restored) = rig.parts();
+			ended = step_until_waits(shell, host, restored, id).is_some();
+			let from = rig.host.stderr.bytes().len();
+			let mut done = step_until_waits(&mut source, &mut rig.host, &mut store, id).is_some();
+			input.tail(tail);
+			if !done {
+				done = run_to_end(&mut source, &mut rig.host, &mut store, id, deadline).is_some();
+			}
+			seen.source =
+				done.then(|| String::from_utf8_lossy(&rig.host.stderr.bytes()[from..]).into_owned());
+		},
+		Across::FailedFirst => seen.taken = rig.snapshot_failing_once().is_some(),
+		Across::NewStdin => {
+			input.give_file(NEW_STDIN);
+			rig.snapshot();
+		},
+		Across::OtherOpen => {
+			let image = rig.image();
+			input.open_gate();
+			input.give_another_open();
+			rig.restore_from(&image, true);
+		},
+		Across::OtherTerminal => {
+			let image = rig.image();
+			input.give_another_terminal(NEW_STDIN);
+			rig.restore_from(&image, true);
+		},
+		Across::Older => {
+			let older = rig.image();
+			input.tail(b"\\");
+			seen.taken = until_drained(&mut rig, &input, id, deadline);
+			let _later = rig.image();
+			rig.restore_from(&older, true);
+		},
+		Across::Reopened => {
+			let image = rig.image();
+			rig.drop_shell();
+			input.reopen(NEW_STDIN);
+			rig.restore_from(&image, false);
+		},
+	}
+	if how != Across::KeptRunsOn && !tail.is_empty() {
+		input.tail(tail);
+	}
+	if !ended {
 		let (shell, host, store) = rig.parts();
-		match advance_or_blocked(shell, host, store, id, Budget::default()) {
-			Stop::Done(_) => break true,
-			Stop::Yield => {},
-			Stop::Paused => shell.control().resume(),
-			Stop::Blocked => {
-				if shell
-					.control()
-					.poll_runnable(&mut Context::from_waker(Waker::noop()))
-					.is_ready()
-				{
-					continue;
-				}
-				// Every filler byte read: the limit has been met, and the
-				// drain waits on the empty pipe.
-				let waits = filler.is_finished() && fifo.unread() == 0;
-				if waits && how != Across::NotImaged && !imaged {
-					imaged = true;
-					match how {
-						Across::Kept | Across::KeptRunsOn => {
-							kept = Some(rig.snapshot_kept());
-							seen.taken = true;
-						},
-						Across::FailedFirst => seen.taken = rig.snapshot_failing_once().is_some(),
-						Across::NewStdin => {
-							let path = dir.path().join("new-stdin");
-							std::fs::write(&path, NEW_STDIN).expect("write the new standard input");
-							*stdin.lock().expect("the standard input") =
-								std::fs::File::open(&path).expect("open the new standard input");
-							rig.snapshot();
-							seen.taken = true;
-							wrote = true;
-						},
-						Across::NotImaged => {},
-					}
-				} else if waits && how == Across::KeptRunsOn && !ran_on {
-					// The restored drain waits: the kept shell runs on, then
-					// goes.
-					ran_on = true;
-					if let Some((mut source, mut store)) = kept.take() {
-						let _ = source
-							.step(&mut Cx { host: &mut rig.host, store: &mut store }, Budget::default());
-						drop(source);
-					}
-				} else if waits && !wrote {
-					fifo
-						.writer
-						.write_all(tail)
-						.expect("write the rest of the line and the next line");
-					wrote = true;
-				} else if wrote
-					&& script.contains("grab")
-					&& fifo.unread() == next_len
-					&& grabs.load(Ordering::Relaxed) == 0
-				{
-					seen.parked = true;
-					break false;
-				} else if Instant::now() > deadline {
-					break false;
-				} else {
-					std::thread::sleep(Duration::from_millis(1));
-				}
-			},
-		}
-	};
-	filler.join().expect("the filler");
-	if done {
+		ended = run_to_end(shell, host, store, id, deadline).is_some();
+	}
+	if ended {
 		seen.err = Some(String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned());
 	}
+	seen.stalled = !ended;
 	seen.grabs = grabs.load(Ordering::Relaxed);
+	seen.position = input.position();
+	seen.unread = input.unread();
 	drop(kept);
+	if let Some(filler) = input.filler.take()
+		&& filler.is_finished()
+	{
+		filler.join().expect("the filler");
+	}
 	seen
 }
 
-/// The control of the rows of [`drain_across`] that read on: not imaged,
-/// the run refuses the line, starts `grab` and reads the next line.
-fn across_control() {
-	let control = drain_across(ACROSS, Across::NotImaged, b" TAIL\nNEXT\n");
+/// The control of the restore rows on `stream`: not imaged, the run refuses
+/// the line and reads the next one.
+fn across_control(stream: Stream) {
+	let control = drain_across(ACROSS, stream, Across::NotImaged, TAIL);
+	assert!(
+		control
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains(RESTORE_TOO_LONG)
+				&& err.contains("read=1\n")
+				&& err.contains("next=0[NEXT]\n")),
+		"the control on {stream:?}, not imaged, did not refuse the line and read the next one, so \
+		 the row proves nothing: {:?}",
+		control.err
+	);
+}
+
+/// The check of a restore row whose restored shell reads end of input on
+/// `stream`: the image was taken while the drain waited; the restored run
+/// never read the rest of the refused line as a line, and its next `read`
+/// read end of input; and it reported the refusal.
+fn assert_end_of_input(seen: &Seen, stream: Stream) {
+	let err = seen.err.as_deref();
+	assert!(
+		seen.taken,
+		"precondition: the run on {stream:?} was not imaged while its drain waited: {err:?}"
+	);
+	assert!(
+		!err.is_some_and(|err| err.contains("[TAIL]")),
+		"the shell restored on {stream:?} read the rest of the refused line as a line: stderr \
+		 {err:?}"
+	);
+	assert!(
+		err.is_some_and(|err| err.contains("next=1[]\n")),
+		"the shell restored on {stream:?} did not read end of input after the refused line: stderr \
+		 {err:?} (stalled: {})",
+		seen.stalled
+	);
+	assert!(
+		err.is_some_and(|err| err.contains(RESTORE_TOO_LONG) && err.contains("read=1\n")),
+		"the run restored on {stream:?} did not report the refusal: {err:?}"
+	);
+}
+
+/// A shell restored from an image taken while a drain of a pipe waited
+/// reads end of input on that pipe, never the rest of the refused line:
+/// the restore cuts the pipe, as the drop of the drain would. Here the
+/// imaged shell is left as `execve` leaves a process image (no drop, no
+/// step), and the rest of the line and the next line come after the
+/// restore. Failures caught: the restored shell went on with the drain, so
+/// its next `read` got the next line; and the restore did not cut the pipe,
+/// so the next `read` got ` TAIL`. Its control, the same run not imaged,
+/// reads the next line.
+#[test]
+fn a_shell_restored_during_a_drain_of_a_pipe_reads_end_of_input() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Pipe);
+	assert_end_of_input(&drain_across(ACROSS, Stream::Pipe, Across::Gone, TAIL), Stream::Pipe);
+}
+
+/// [`a_shell_restored_during_a_drain_of_a_pipe_reads_end_of_input`] for a
+/// named pipe.
+#[test]
+fn a_shell_restored_during_a_drain_of_a_named_pipe_reads_end_of_input() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Fifo);
+	assert_end_of_input(&drain_across(ACROSS, Stream::Fifo, Across::Gone, TAIL), Stream::Fifo);
+}
+
+/// A shell restored from an image taken while a drain of a regular file
+/// waited reads that file from its end: the open the drain read is at the
+/// position the image kept, so the restore moves it to its end. Here the
+/// imaged shell is left as `execve` leaves a process image. Failures
+/// caught: the restored shell went on with the drain, so its next `read`
+/// got the next line; the restore did not cut the file, so the next `read`
+/// got ` TAIL`; and the restore refused the descriptor but left the open's
+/// position inside the line, where another descriptor of it reads on. Its
+/// control, the same run not imaged, reads the next line.
+#[test]
+fn a_shell_restored_during_a_drain_of_a_file_reads_it_from_its_end() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Regular);
+	let seen = drain_across(ACROSS, Stream::Regular, Across::Gone, TAIL);
+	assert_end_of_input(&seen, Stream::Regular);
+	let end = u64::try_from(RESTORE_PAST + TAIL.len()).expect("a length");
+	assert!(
+		seen.position == Some(end),
+		"the restore left the open of the file at {:?}, not at its end ({end}): stderr {:?}",
+		seen.position,
+		seen.err
+	);
+}
+
+/// A shell restored once the imaged shell went reads end of input on the
+/// pipe its drain read. Here the imaged shell is dropped before the
+/// restore. Failure caught: the drop handed the drain to the image, and the
+/// restored shell went on with it, so its next `read` got the next line.
+/// Its control, the same run not imaged, reads the next line.
+#[test]
+fn a_shell_restored_after_its_imaged_shell_went_reads_end_of_input() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Pipe);
+	assert_end_of_input(&drain_across(ACROSS, Stream::Pipe, Across::Dropped, TAIL), Stream::Pipe);
+}
+
+/// A shell kept after its image, suspended, holds back no program of the
+/// shell restored from it: the restore cut the stream of the kept shell's
+/// drain, so a program the restored shell starts on it does not wait for
+/// that drain. The restored shell starts `grab` and reads end of input.
+/// Failures caught: the restored shell waited to start `grab` for the kept
+/// shell's drain, which never steps again, for good; and the restored
+/// shell went on with the drain, so its next `read` got the next line. Its
+/// control, the same run not imaged, starts `grab` and reads the next line.
+#[test]
+fn a_kept_source_shell_holds_back_no_program_of_the_restored_shell() {
+	super::read_runaway_kit::alone!();
+	let control = drain_across(ACROSS_GRAB, Stream::Fifo, Across::NotImaged, TAIL);
 	assert!(
 		control.grabs == 1
 			&& control
 				.err
 				.as_deref()
-				.is_some_and(|err| err.contains(TOO_LONG)
-					&& err.contains("read=1\n")
+				.is_some_and(|err| err.contains(RESTORE_TOO_LONG)
 					&& err.contains("grab=0\n")
-					&& err.contains("next=[NEXT]\n")),
+					&& err.contains("next=0[NEXT]\n")),
 		"the control, not imaged, did not refuse the line, start `grab` and read the next line, so \
 		 the row proves nothing: grab started {} times, stderr {:?}",
 		control.grabs,
 		control.err
 	);
-}
-
-/// A shell kept after its image, suspended, leaves the drain it handed to
-/// the image to the shell restored from it in the same process: once the
-/// restored drain ends, a program the restored shell starts on the stream
-/// starts, and the next `read` gets the next line. Failure caught: the
-/// restore added a second hold of the stream beside the kept shell's, so
-/// when the restored drain ended, the kept shell's hold still said a drain
-/// ran, and `grab` waited for it for good (it would start only once the
-/// kept shell went). Its control, the same run not imaged, starts `grab`
-/// and reads the next line.
-#[test]
-fn a_kept_source_shell_leaves_the_restored_drain_s_stream_to_it() {
-	super::read_runaway_kit::alone!();
-	across_control();
-	let seen = drain_across(ACROSS, Across::Kept, b" TAIL\nNEXT\n");
+	let seen = drain_across(ACROSS_GRAB, Stream::Fifo, Across::Kept, TAIL);
 	assert!(
-		seen.taken,
-		"precondition: the run was not imaged while its drain waited: {:?}",
-		seen.err
+		!(seen.taken && seen.stalled && seen.grabs == 0),
+		"`grab` never started: the restored shell waited for the drain of the kept shell, which \
+		 never steps again"
 	);
-	assert!(
-		!seen.parked,
-		"`grab` never started: the restored drain had ended, and the restored shell waited for the \
-		 kept shell's drain of the same stream"
-	);
+	assert_end_of_input(&seen, Stream::Fifo);
 	assert!(
 		seen.grabs == 1
 			&& seen
 				.err
 				.as_deref()
-				.is_some_and(|err| err.contains("grab=0\n") && err.contains("next=[NEXT]\n")),
-		"the restored run did not start `grab` and read the next line: grab started {} times, \
-		 stderr {:?}",
+				.is_some_and(|err| err.contains("grab=0\n")),
+		"the restored run did not start `grab` once: grab started {} times, stderr {:?}",
 		seen.grabs,
 		seen.err
 	);
 }
 
-/// A shell kept after its image that runs on once the shell restored from
-/// it goes on with the drain, and then goes, cuts nothing: the restored
-/// drain reads the rest of the line and the next `read` gets the next line.
-/// Failure caught: the kept shell took its drain back when it stepped, so
-/// its drop cut the stream the restored drain read (a named pipe is
-/// refused for the life of the process), and the restored drain and the
-/// next `read` read end of input: the next line was never read.
+/// A shell kept after its image that runs on once a shell was restored from
+/// it never reads the rest of the refused line as a line: the restore cut
+/// the stream, so the kept shell's drain and its next `read` read end of
+/// input. Failure caught: the kept shell had handed its drain to the image,
+/// so once it ran on, its next `read` got ` TAIL`, the rest of the line it
+/// refused. Its control, the same run not imaged, reads the next line.
 #[test]
-fn a_kept_source_shell_that_runs_on_cuts_no_stream_of_the_restored_drain() {
+fn a_kept_source_shell_that_runs_on_never_reads_the_rest_of_the_line() {
 	super::read_runaway_kit::alone!();
-	across_control();
-	let seen = drain_across(ACROSS, Across::KeptRunsOn, b" TAIL\nNEXT\n");
+	across_control(Stream::Fifo);
+	let seen = drain_across(ACROSS, Stream::Fifo, Across::KeptRunsOn, TAIL);
 	assert!(
 		seen.taken,
 		"precondition: the run was not imaged while its drain waited: {:?}",
 		seen.err
 	);
 	assert!(
+		seen.source.is_some(),
+		"the kept shell, run on after the restore, did not end its run: stderr {:?}",
+		seen.err
+	);
+	assert!(
 		seen
-			.err
+			.source
 			.as_deref()
-			.is_some_and(|err| err.contains("next=[NEXT]\n")),
-		"the kept shell, run on and dropped, cut the stream of the restored drain: the next read \
-		 did not get the next line (stderr {:?}, grab started {} times)",
-		seen.err,
-		seen.grabs
+			.is_some_and(|out| !out.contains("[TAIL]")),
+		"the kept shell, run on after the restore, read the rest of the refused line as a line: it \
+		 wrote {:?}",
+		seen.source
 	);
 }
 
-/// A restore that fails after it applied the image takes no hold of the
-/// stream it could cut: a second restore from the same store goes on with
-/// the drain, and the next `read` gets the next line. Here the store fails
+/// A restore that fails after it applied the image, then a restore from the
+/// same store, leave a shell that reads end of input. Here the store fails
 /// the delete of the frames blob (a transient backend error). Failure
-/// caught: the failed restore had taken the drain's hold, and the drop of
-/// the shell it built cut the stream (a named pipe is refused for the life
-/// of the process), so the second restore's drain and the next `read` read
-/// end of input.
+/// caught: the second restore went on with the drain, so its next `read`
+/// got the next line. Its control, the same run not imaged, reads the next
+/// line.
 #[test]
-fn a_failed_restore_leaves_the_drain_to_the_next_restore() {
+fn a_failed_restore_then_a_restore_reads_end_of_input() {
 	super::read_runaway_kit::alone!();
-	across_control();
-	let seen = drain_across(ACROSS, Across::FailedFirst, b" TAIL\nNEXT\n");
-	assert!(
-		seen.taken,
-		"precondition: the run was not imaged while its drain waited, or its first restore did not \
-		 fail: {:?}",
-		seen.err
-	);
-	assert!(
-		seen
-			.err
-			.as_deref()
-			.is_some_and(|err| err.contains("next=[NEXT]\n")),
-		"the failed restore cut the stream of the drain: after the second restore, the next read \
-		 did not get the next line (stderr {:?})",
-		seen.err
-	);
+	across_control(Stream::Fifo);
+	let seen = drain_across(ACROSS, Stream::Fifo, Across::FailedFirst, TAIL);
+	assert_end_of_input(&seen, Stream::Fifo);
 }
 
 /// A drain restored onto another stream than the one it drained drops
-/// nothing of that stream. Here the run refuses a line of `. /dev/fd/7`,
-/// fd 7 a duplicate of the standard input, and is restored with a new
-/// standard input, a file that holds `FIRST` and `SECOND`; fd 7 then reads
-/// the new input. The `read` of fd 7 after the refusal gets `FIRST`.
-/// Failure caught: the restore went on with the drain on the new stream, so
-/// it dropped `FIRST` as the rest of the refused line, and the `read` got
-/// `SECOND`. Its control, not imaged, with ` TAIL` and `FIRST` to come on
-/// the pipe, reads `FIRST`.
+/// nothing of that stream, and the restore cuts nothing of it. Here the run
+/// refuses a line of `. /dev/fd/7`, fd 7 a duplicate of the standard input,
+/// and is restored with a new standard input, a file that holds `FIRST` and
+/// `SECOND`; fd 7 then reads the new input. The `read` of fd 7 after the
+/// refusal gets `FIRST`. Failures caught: the restore went on with the
+/// drain on the new stream, so it dropped `FIRST` as the rest of the
+/// refused line; and the restore cut the new stream, which has another
+/// device and inode than the one the image names, so the `read` read end of
+/// input. Its control, not imaged, with ` TAIL` and `FIRST` to come on the
+/// pipe, reads `FIRST`.
 #[test]
 fn a_drain_restored_onto_a_new_stream_drops_nothing_of_it() {
 	super::read_runaway_kit::alone!();
-	let control = drain_across(ACROSS_DOT, Across::NotImaged, b" TAIL\nFIRST\n");
+	let control = drain_across(ACROSS_DOT, Stream::Fifo, Across::NotImaged, b" TAIL\nFIRST\n");
 	assert!(
 		control
 			.err
 			.as_deref()
-			.is_some_and(|err| err.contains(TOO_LONG) && err.contains("v=[FIRST]\n")),
+			.is_some_and(|err| err.contains(RESTORE_TOO_LONG) && err.contains("v=0[FIRST]\n")),
 		"the control, not imaged, did not refuse the line of `.` and read the next one, so the row \
 		 proves nothing: {:?}",
 		control.err
 	);
-	let seen = drain_across(ACROSS_DOT, Across::NewStdin, b"");
+	let seen = drain_across(ACROSS_DOT, Stream::Fifo, Across::NewStdin, b"");
 	assert!(
 		seen.taken,
 		"precondition: the run was not imaged while its drain waited: {:?}",
@@ -1304,9 +1725,112 @@ fn a_drain_restored_onto_a_new_stream_drops_nothing_of_it() {
 		seen
 			.err
 			.as_deref()
-			.is_some_and(|err| err.contains("v=[FIRST]\n")),
-		"the restored drain dropped the first line of the new standard input: stderr {:?}",
+			.is_some_and(|err| err.contains("v=0[FIRST]\n")),
+		"the restored shell did not read the first line of the new standard input: stderr {:?}",
 		seen.err
+	);
+}
+
+/// A restore onto another open of the regular file the drain read refuses
+/// that descriptor and leaves the open's position where it is: its
+/// position is not the one the image kept, so it is not the drain's to
+/// move. The restored shell reads end of input. Here the imaged shell is
+/// left as `execve` leaves a process image, and the restored shell is given
+/// an open of the same file at its start. Failures caught: the restored
+/// shell went on with the drain on that open, so it dropped the filler and
+/// ` TAIL` and its next `read` got the next line; and the restore left the
+/// descriptor as it was, so the next `read` read the whole line from the
+/// start and moved the open's position past it. Its control, the same run
+/// not imaged, reads the next line.
+#[test]
+fn a_restore_refuses_another_open_of_the_file_and_leaves_its_position() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Regular);
+	let seen = drain_across(ACROSS, Stream::Regular, Across::OtherOpen, TAIL);
+	assert_end_of_input(&seen, Stream::Regular);
+	assert!(
+		seen.position == Some(0),
+		"the restore onto another open of the file moved its position to {:?}: stderr {:?}",
+		seen.position,
+		seen.err
+	);
+}
+
+/// A drain of a terminal restored onto another terminal drops nothing of
+/// it: the terminal has no device and inode to name in the image, so the
+/// restored drain ends without a read. Here the imaged shell is left as
+/// `execve` leaves a process image, and the restored shell is given
+/// another terminal that holds `FIRST` and `SECOND`. Failure caught: the
+/// restored shell went on with the drain on the other terminal, so it
+/// dropped `FIRST` as the rest of the refused line, and its next `read` got
+/// `SECOND`. Its control, the same run not imaged, reads the next line.
+#[test]
+fn a_drain_restored_onto_another_terminal_drops_nothing_of_it() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Tty);
+	let seen = drain_across(ACROSS, Stream::Tty, Across::OtherTerminal, b"");
+	assert!(
+		seen.taken,
+		"precondition: the run was not imaged while its drain waited: {:?}",
+		seen.err
+	);
+	assert!(
+		seen
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains("next=0[FIRST]\n")),
+		"the shell restored onto another terminal did not read its first line: stderr {:?}",
+		seen.err
+	);
+}
+
+/// A shell restored from an image older than its drain's progress never
+/// reads the rest of the refused line as a line. Here the first `read`
+/// takes a backslash as an escape; after the older image, a backslash comes
+/// and the drain takes it, so the line end after it is escaped, and the
+/// shell is imaged again. A shell is restored from the older image, which
+/// knows nothing of the backslash; then the escaped line end, ` TAIL`'s
+/// line and the next line come. Failure caught: the restored shell went on
+/// with the drain from the older image, which took the escaped line end as
+/// the end of the refused line, so its next `read` got `TAIL`. Its control,
+/// not imaged, with the backslash, the line end, `TAIL` and the next line to
+/// come, reads the next line.
+#[test]
+fn a_shell_restored_from_an_older_image_never_reads_the_rest_of_the_line() {
+	super::read_runaway_kit::alone!();
+	let control = drain_across(ACROSS_ESCAPED, Stream::Fifo, Across::NotImaged, b"\\\nTAIL\nNEXT\n");
+	assert!(
+		control
+			.err
+			.as_deref()
+			.is_some_and(|err| err.contains(RESTORE_TOO_LONG) && err.contains("next=0[NEXT]\n")),
+		"the control, not imaged, did not continue the refused line past the escaped line end and \
+		 read the next line, so the row proves nothing: {:?}",
+		control.err
+	);
+	let seen = drain_across(ACROSS_ESCAPED, Stream::Fifo, Across::Older, b"\nTAIL\nNEXT\n");
+	assert_end_of_input(&seen, Stream::Fifo);
+}
+
+/// A drain restored onto a named pipe opened again by name reads end of
+/// input on it: the pipe is the same file, the one the image names, and a
+/// cut of it holds for the life of the process. Here the imaged shell is
+/// dropped, every descriptor of the pipe closed, and the pipe opened again
+/// and given `FIRST` and `SECOND` before the restore. Failure caught: the
+/// restored shell went on with the drain on the reopened pipe, so it
+/// dropped `FIRST` as the rest of the refused line, and its next `read` got
+/// `SECOND`. Its control, the same run not imaged, reads the next line.
+#[test]
+fn a_drain_restored_onto_a_reopened_named_pipe_reads_end_of_input() {
+	super::read_runaway_kit::alone!();
+	across_control(Stream::Fifo);
+	let seen = drain_across(ACROSS, Stream::Fifo, Across::Reopened, b"");
+	assert_end_of_input(&seen, Stream::Fifo);
+	assert!(
+		seen.unread == NEW_STDIN.len(),
+		"the restored shell read the reopened named pipe: {} of its {} bytes left",
+		seen.unread,
+		NEW_STDIN.len()
 	);
 }
 

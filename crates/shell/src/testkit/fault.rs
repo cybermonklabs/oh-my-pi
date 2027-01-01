@@ -93,6 +93,9 @@ pub struct Rig {
 	/// The store; replaced by its own image on every snapshot.
 	pub store:     MemStore,
 	shell:         Option<Shell>,
+	/// Shells [`Self::restore_from`] left without a drop, never stepped
+	/// again: dropped with the rig.
+	_gone:         Vec<Shell>,
 	/// Snapshots taken.
 	pub snapshots: u32,
 	/// Pauses injected.
@@ -119,6 +122,7 @@ impl Rig {
 			host,
 			store,
 			shell: Some(shell),
+			_gone: Vec::new(),
 			snapshots: 0,
 			pauses: 0,
 			coin: Rng::new(0),
@@ -342,6 +346,50 @@ impl Rig {
 		self.shell = Some(shell);
 		self.snapshots += 1;
 		first
+	}
+
+	/// Externalize the shell and keep it in the rig, to run on: the image,
+	/// the store's bytes, for [`Self::restore_from`].
+	pub fn image(&mut self) -> Vec<u8> {
+		let shell = self
+			.shell
+			.as_mut()
+			.expect("rig holds a shell between steps");
+		shell.control().request_suspend();
+		let mut cx = Cx { host: &mut self.host, store: &mut self.store };
+		let step = shell.step(&mut cx, Budget::default());
+		assert!(matches!(step, Step::SuspendReady), "suspend drains to a safepoint, got {step:?}");
+		shell.externalize(&mut cx).expect("externalize");
+		self.store.to_bytes()
+	}
+
+	/// Drop the shell the rig holds, if any.
+	pub fn drop_shell(&mut self) {
+		drop(self.shell.take());
+	}
+
+	/// Restore a shell from `image` ([`Self::image`]) with a new engine. The
+	/// shell the rig holds, if any, is dropped, or with `gone` kept without a
+	/// drop and never stepped again, as a process image replaced by `execve`
+	/// leaves it: nothing it holds is released or cut until the rig goes.
+	pub fn restore_from(&mut self, image: &[u8], gone: bool) {
+		if let Some(shell) = self.shell.take() {
+			if gone {
+				self._gone.push(shell);
+			} else {
+				drop(shell);
+			}
+		}
+		self.store = MemStore::from_bytes(image).expect("store image decodes");
+		self.engine = Engine::new(self.cfg);
+		let (shell, _) = Shell::restore(
+			&self.engine,
+			&mut Cx { host: &mut self.host, store: &mut self.store },
+			RestoreOpts::default(),
+		)
+		.expect("restore");
+		self.shell = Some(shell);
+		self.snapshots += 1;
 	}
 
 	/// Test hook: the shell's next vpid becomes `next` (a counter near
