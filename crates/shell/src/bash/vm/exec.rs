@@ -3739,6 +3739,13 @@ pub fn fatal_reaches_command_loop(vp: &Vproc) -> bool {
 /// Answer the expansion probe `p` ([`Stop::Probe`]) of the op whose scratch
 /// is `sc` and log the answer in `slot` ([`probe_atom`]) for the replay;
 /// `Err` is the wait key while the probe is pending.
+///
+/// The answer is asked each time and goes only to the log: the replay
+/// reads it there, at its place. A probe asked again is a new question (a
+/// file read after a `$((…))` or an assignment wrote it, in the same log
+/// or in the next assignment's, which starts at 0 again), so the op's
+/// cache of answers ([`super::probe::cached`]) is not read for it, and
+/// the answer does not stay there.
 pub fn settle_probe(
 	k: &Kernel,
 	cx: &mut Cx<'_>,
@@ -3747,10 +3754,11 @@ pub fn settle_probe(
 	slot: Slot,
 	p: &Probe,
 ) -> Result<(), WaitKey> {
-	let answer = match super::probe::cached(sc, p) {
-		Some(r) => r.clone(),
-		None => super::probe::perform(k, cx, vp, sc, p)?,
-	};
+	let answer = super::probe::perform(k, cx, vp, sc, p)?;
+	let probes = &mut sc.io().probes;
+	if probes.last().is_some_and(|(q, _)| q == p) {
+		probes.pop();
+	}
 	sc.logs[slot as usize].push(probe_atom(answer));
 	Ok(())
 }

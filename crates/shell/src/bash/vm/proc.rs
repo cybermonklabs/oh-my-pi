@@ -2709,22 +2709,17 @@ pub enum Atom {
 	/// A branch decided on the first pass, whose own side effect would
 	/// change the decision on the replay (zsh `${name:=word}`).
 	Branch(bool),
-	/// An assignment a pass made (zsh `${name::=word}`) and what it
-	/// replaced: `old` is `Str(None)` (unset), `Str(Some)` (a scalar) or
-	/// `List` (an array); `new` the scalar it left (`None`: an array). The
-	/// next pass puts `old` back first while `name` still holds `new`, then
-	/// assigns again as it replays, so it sees the first pass's state at
-	/// every point. `back`: whether the pass under way put `old` back; a
-	/// name something else assigned since keeps that value, and a replay
-	/// that reads the record in front of a finished step's result does not
-	/// assign `new` again.
-	Wrote {
-		name: BString,
-		old:  Box<Self>,
-		new:  Option<BString>,
-		#[serde(default)]
-		back: bool,
-	},
+	/// An assignment a pass made (zsh `${name::=word}`, an arithmetic
+	/// assignment in a `$((…))`) and what it replaced: `old` is
+	/// `Str(None)` (unset), `Str(Some)` (a scalar), `List` (an array) or
+	/// `Done` (an association, not put back); `new` the scalar it left
+	/// (`None`: an array). The next pass puts `old` back first while `name`
+	/// still holds `new`, then assigns again as it replays, so it sees the
+	/// first pass's state at every point. `back`: whether the pass under
+	/// way put `old` back; a name something else assigned since, or made
+	/// read-only, keeps its value, and a replay of the record assigns
+	/// nothing.
+	Wrote { name: BString, old: Box<Self>, new: Option<BString>, back: bool },
 	/// The binding of `name` at `level` an argument of a declaration
 	/// builtin (`declare`, `typeset`, `local`, `export`, `readonly`) was
 	/// about to change, as it was on the builtin's first run (`old`: its

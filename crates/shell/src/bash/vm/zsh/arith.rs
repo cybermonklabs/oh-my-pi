@@ -93,6 +93,16 @@ pub fn math_options(ex: &mut Expander<'_, '_>) -> X<Options> {
 	Ok(o)
 }
 
+/// The raw name that assigning `lval` (metafied, maybe tokenized) sets
+/// when it is a plain name that is not special; `None` for an element
+/// (`a[i]`) and a special parameter.
+fn plain_name(lval: &[u8]) -> Option<Vec<u8>> {
+	let mut name = lval.to_vec();
+	tok::untokenize(&mut name);
+	let name = tok::unmetafy(&name);
+	(!name.contains(&b'[') && specials::lookup(&name).is_none()).then_some(name)
+}
+
 /// The evaluator's view of the shell during one top-level evaluation.
 struct ShellEnv<'x, 'e, 'c> {
 	ex:       &'x mut Expander<'e, 'c>,
@@ -134,10 +144,13 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 	/// `$commands` read that fills the table) or a background job's pid,
 	/// what its assignments replaced is put back first, so the next pass
 	/// starts from the state this one started from and `n++` counts once.
-	/// Nothing runs between the passes that could see those values. A
-	/// park that runs shell code (a user math function) puts nothing back:
-	/// that code must see the assignments, and [`Self::call_user`] refuses
-	/// such a call after an assignment.
+	/// Nothing runs between the passes that could see those values. In a
+	/// step of the replay log done once (a `$((…))`), the log holds what
+	/// each assignment replaced, and the next pass puts it back
+	/// ([`super::subst::begin_pass`]) instead. A park that runs shell code
+	/// (a user math function) puts nothing back: that code must see the
+	/// assignments, and [`Self::call_user`] refuses such a call after an
+	/// assignment.
 	fn finish<T>(&mut self, r: X<T>) -> X<T> {
 		if r.is_ok() {
 			self.keep_last();
@@ -146,7 +159,8 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 			Some(e) => Err(e),
 			None => r,
 		};
-		if matches!(r, Err(Stop::Probe(_) | Stop::Wait(_))) {
+		let logged = self.ex.record && self.ex.spans > 0;
+		if !logged && matches!(r, Err(Stop::Probe(_) | Stop::Wait(_))) {
 			self.put_back()?;
 		}
 		r
@@ -162,25 +176,21 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 	}
 
 	/// [`Self::keep`] what assigning `lval` (metafied, maybe tokenized)
-	/// will replace, read before the assignment. An element (`a[i]`), an
-	/// association and a special parameter are not kept: a replay assigns
-	/// them again.
-	fn keep_old(&mut self, lval: &[u8]) -> X<()> {
-		let mut name = lval.to_vec();
-		tok::untokenize(&mut name);
-		let name = tok::unmetafy(&name);
-		if name.contains(&b'[') || specials::lookup(&name).is_some() {
-			return Ok(());
-		}
+	/// will replace, read before the assignment; that value (`None`: unset,
+	/// or not read). An element (`a[i]`) and a special parameter are not
+	/// read, and an association is not kept: a replay assigns them again.
+	fn keep_old(&mut self, lval: &[u8]) -> X<Option<PValue>> {
+		let Some(name) = plain_name(lval) else {
+			return Ok(None);
+		};
 		let old = match params::getparam(self.ex, &name)? {
-			Some(p) if !p.flags.contains(PmFlags::UNSET) => match p.value {
-				PValue::Hash(_) => return Ok(()),
-				v => Some(v),
-			},
+			Some(p) if !p.flags.contains(PmFlags::UNSET) => Some(p.value),
 			_ => None,
 		};
-		self.keep(&name, old);
-		Ok(())
+		if !matches!(old, Some(PValue::Hash(_))) {
+			self.keep(&name, old.clone());
+		}
+		Ok(old)
 	}
 
 	/// Put back what [`Self::keep`] kept, newest first.
@@ -304,16 +314,36 @@ impl Env for ShellEnv<'_, '_, '_> {
 
 	fn assign(&mut self, lval: &[u8], value: Number) -> Result<Option<Assigned>, Stop> {
 		self.assigned = true;
+		// In a step of the replay log done once, the first pass logs what
+		// the assignment replaced, and a replay reads that record.
+		let logged = (self.ex.record && self.ex.spans > 0)
+			.then(|| plain_name(lval))
+			.flatten();
+		let write = match logged {
+			Some(_) => super::subst::math_write(self.ex),
+			None => super::subst::MathWrite::Assign,
+		};
+		if matches!(write, super::subst::MathWrite::Skip) {
+			return Ok(None);
+		}
+		let log = |ex: &mut Expander<'_, '_>, old: Option<PValue>| match (&write, &logged) {
+			(super::subst::MathWrite::Log, Some(name)) => super::subst::math_wrote(ex, name, old),
+			_ => Ok(()),
+		};
 		let (state, opts) = (&self.state, self.opts);
 		let text = || BString::from(math::format_number(value, state, opts));
 		if let Some((assigned, old)) = params::setnparam_direct(self.ex, lval, value, text)? {
-			self.keep(lval, Some(PValue::Scalar(old)));
+			let old = PValue::Scalar(old);
+			log(self.ex, Some(old.clone()))?;
+			self.keep(lval, Some(old));
 			return Ok(Some(assigned));
 		}
-		self.keep_old(lval)?;
+		let old = self.keep_old(lval)?;
 		let text = math::format_number(value, &self.state, self.opts);
 		let radix = self.state.output_radix;
-		params::setnparam(self.ex, lval, value, text.as_bytes(), radix).map(Some)
+		let assigned = params::setnparam(self.ex, lval, value, text.as_bytes(), radix)?;
+		log(self.ex, old)?;
+		Ok(Some(assigned))
 	}
 
 	fn scalar(&mut self, name: &[u8]) -> Option<BString> {

@@ -848,6 +848,7 @@ mod tests {
 			usage_error: false,
 			log: Vec::new(),
 			log_cursor: 0,
+			began: false,
 			arrayref: Vec::new(),
 			resumed: 0,
 			arith_at: None,

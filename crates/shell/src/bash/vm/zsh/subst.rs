@@ -202,8 +202,8 @@ fn note(ex: &mut Expander<'_, '_>, a: impl FnOnce() -> Atom) {
 /// leaves the mark and what it logged (a filesystem probe of zsh/mapfile,
 /// a substitution in a subscript), and the replay runs it again, reading
 /// them; finished, `Done` replaces them all ([`done`]). So a `Wrote` in
-/// front is a `${name::=…}` of the finished effect ([`wrote_again`]), never
-/// one of an effect that parked, which its run reads again.
+/// front is a write of the finished effect ([`wrote_again`]), never one
+/// of an effect that parked, which its run reads again.
 fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<()>) -> X<()> {
 	let at = ex.cursor;
 	match replay(ex) {
@@ -216,14 +216,25 @@ fn effect(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<
 		Some(_) => ex.cursor -= 1,
 		None => note(ex, || Atom::Str(None)),
 	}
-	f(ex)?;
+	in_span(ex, f)?;
 	done(ex, at, Atom::Done);
 	Ok(())
 }
 
-/// A finished step's `${name::=…}` on a replay: assign `new` again where
-/// this pass put back what it replaced ([`begin_pass`]); a name something
-/// else assigned since keeps that value.
+/// Run `f`, the work of a step done once ([`once`], [`effect`]), with the
+/// step open: an arithmetic assignment in it logs what it replaced
+/// ([`math_write`]).
+fn in_span<T>(ex: &mut Expander<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<T>) -> X<T> {
+	ex.spans += 1;
+	let r = f(ex);
+	ex.spans -= 1;
+	r
+}
+
+/// A finished step's write (a `${name::=…}`, an arithmetic assignment) on
+/// a replay: assign `new` again where this pass put back what it replaced
+/// ([`begin_pass`]); a name something else assigned since keeps that
+/// value.
 fn wrote_again(ex: &mut Expander<'_, '_>, name: &[u8], new: &[u8], back: bool) -> X<()> {
 	if back {
 		params::assignsparam(ex, name, new, 0)?;
@@ -231,9 +242,68 @@ fn wrote_again(ex: &mut Expander<'_, '_>, name: &[u8], new: &[u8], back: bool) -
 	Ok(())
 }
 
+/// What an arithmetic assignment to a plain name does with its record in
+/// the log ([`math_write`]).
+pub(super) enum MathWrite {
+	/// Assign, and log what it replaced ([`math_wrote`]): the first pass
+	/// inside a step done once.
+	Log,
+	/// Assign: outside such a step, or on a replay that put the record
+	/// back.
+	Assign,
+	/// Assign nothing: a replay whose record this pass did not put back,
+	/// as for `${name::=…}` ([`redo`]).
+	Skip,
+}
+
+/// Before an arithmetic assignment to a plain name that is not special:
+/// inside a step done once (a `$((…))`, an effect), the first pass logs
+/// what it replaced ([`math_wrote`]), in front of the step's result once
+/// it is done ([`done`]), so the next pass puts it back ([`begin_pass`])
+/// and its replay assigns again in order ([`wrote_again`]), as for
+/// `${name::=…}`. A pass that runs the step again reads the record here.
+pub(super) fn math_write(ex: &mut Expander<'_, '_>) -> MathWrite {
+	if !ex.record || ex.spans == 0 {
+		return MathWrite::Assign;
+	}
+	match ex.log.get(ex.cursor) {
+		None => MathWrite::Log,
+		Some(Atom::Wrote { back, .. }) => {
+			let back = *back;
+			ex.cursor += 1;
+			if back {
+				MathWrite::Assign
+			} else {
+				MathWrite::Skip
+			}
+		},
+		Some(_) => MathWrite::Assign,
+	}
+}
+
+/// Log what an arithmetic assignment to `name` (raw) replaced (`old`:
+/// `None` when it was unset) after [`math_write`] said [`MathWrite::Log`].
+/// `new` is the value as [`begin_pass`] reads it (a float's text as
+/// printed, not as stored).
+///
+/// # Errors
+/// A store failure.
+pub(super) fn math_wrote(ex: &mut Expander<'_, '_>, name: &[u8], old: Option<PValue>) -> X<()> {
+	let old = match old {
+		None => Atom::Str(None),
+		Some(PValue::Scalar(s)) => Atom::Str(Some(s)),
+		Some(PValue::Array(a)) => Atom::List(a),
+		Some(PValue::Hash(_)) => Atom::Done,
+	};
+	let new = params::getsparam(ex, name)?;
+	note(ex, || Atom::Wrote { name: BString::from(name), old: Box::new(old), new, back: false });
+	Ok(())
+}
+
 /// The step begun at `at` of the log is finished: its result `a` replaces
 /// what it logged, so a replay finds the result first and neither
-/// evaluates nor draws again; a `${name::=…}`'s `Wrote` stays in front.
+/// evaluates nor draws again; the `Wrote` of each write in it (a
+/// `${name::=…}`, an arithmetic assignment) stays in front, in order.
 fn done(ex: &mut Expander<'_, '_>, at: usize, a: Atom) {
 	if ex.record {
 		let w = |x: &Atom| matches!(x, Atom::Wrote { new: Some(_), .. });
@@ -248,7 +318,10 @@ fn done(ex: &mut Expander<'_, '_>, at: usize, a: Atom) {
 /// saw at every point (`${x::=a}${x:-…}`, p10k's `${COLUMNS::=1024}` …
 /// `${COLUMNS::=$saved}`). The first pass logs the replaced value
 /// ([`Atom::Wrote`]); an assignment that cannot be put back (an
-/// association, a subscripted name) logs `Done`.
+/// association, a subscripted name) logs `Done`. A replay whose record
+/// this pass did not put back assigns nothing: something assigned the name
+/// since (a math function that ran between the passes) or made it
+/// read-only, and the name keeps that.
 fn redo(
 	ex: &mut Expander<'_, '_>,
 	name: &[u8],
@@ -260,6 +333,10 @@ fn redo(
 	// back, and a pass that seeded again would draw the same numbers again.
 	if name == b"RANDOM" {
 		return effect(ex, f);
+	}
+	if !fresh && matches!(ex.log.get(ex.cursor), Some(Atom::Wrote { back: false, .. })) {
+		ex.cursor += 1;
+		return Ok(());
 	}
 	let old = if fresh && !name.contains(&b'[') {
 		saved(ex, &name)?
@@ -304,15 +381,17 @@ fn saved(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Atom>> {
 }
 
 /// Start a pass of a recorded expansion over the log of earlier passes:
-/// put back what their `${name::=…}` assignments replaced ([`Atom::Wrote`]),
-/// newest first, so this pass sees the state the first one saw; a name
-/// something else assigned since (the substitution that ran, a later
-/// `$(( x = 1 ))`) keeps its value. Each record keeps whether this pass
-/// put it back (`back`), so the replay assigns again only those
-/// ([`wrote_again`]), also where the later value equals the one replaced.
+/// put back what their writes replaced ([`Atom::Wrote`]: a
+/// `${name::=…}`, an arithmetic assignment in a `$((…))`), newest first,
+/// so this pass sees the state the first one saw; a name something else
+/// assigned since (the substitution that ran, a math function) keeps its
+/// value, and so does a name made read-only since. Each record keeps
+/// whether this pass put it back (`back`), so the replay assigns again
+/// only those ([`wrote_again`], [`redo`], [`math_write`]), also where the
+/// later value equals the one replaced.
 ///
 /// # Errors
-/// A store failure, a read-only parameter.
+/// A store failure.
 pub fn begin_pass(ex: &mut Expander<'_, '_>) -> X<()> {
 	if !ex.record || ex.cursor != 0 || !ex.log.iter().any(|a| matches!(a, Atom::Wrote { .. })) {
 		return Ok(());
@@ -322,10 +401,12 @@ pub fn begin_pass(ex: &mut Expander<'_, '_>) -> X<()> {
 			continue;
 		};
 		let (name, old, new) = (name.clone(), (**old).clone(), new.clone());
-		let back = match new {
+		let holds = match new {
 			Some(new) => params::getsparam(ex, &name)?.is_some_and(|now| now == new),
 			None => true,
 		};
+		let back = holds
+			&& !params::getparam(ex, &name)?.is_some_and(|p| p.flags.contains(PmFlags::READONLY));
 		if let Atom::Wrote { back: b, .. } = &mut ex.log[i] {
 			*b = back;
 		}
@@ -362,9 +443,10 @@ fn decided(ex: &mut Expander<'_, '_>, now: bool) -> bool {
 
 /// A value computed once across replays (`$((…))`, `(( … ))`, a `$RANDOM`
 /// draw). Its start is marked (`Str(None)`): a pass that parked inside it
-/// leaves the mark and what it logged (a math function's call, a draw),
-/// and the replay runs it again, reading them; finished, its value
-/// replaces them all ([`done`]).
+/// leaves the mark and what it logged (a math function's call, a draw,
+/// what an assignment replaced), and the replay runs it again, reading
+/// them; finished, its value replaces them all but its writes' records
+/// ([`done`]), which a replay reads first ([`wrote_again`]).
 pub(super) fn once(
 	ex: &mut Expander<'_, '_>,
 	f: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<u8>>,
@@ -380,7 +462,7 @@ pub(super) fn once(
 		Some(_) => ex.cursor -= 1,
 		None => note(ex, || Atom::Str(None)),
 	}
-	let v = f(ex)?;
+	let v = in_span(ex, f)?;
 	done(ex, at, Atom::Str(Some(BString::from(v.clone()))));
 	Ok(v)
 }

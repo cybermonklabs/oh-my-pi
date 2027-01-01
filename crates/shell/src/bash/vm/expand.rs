@@ -191,6 +191,11 @@ pub struct Expander<'e, 'c> {
 	/// The command evaluating arithmetic here (`((` for `(( ))` and the
 	/// arith-`for` header): it prefixes non-fatal arithmetic warnings.
 	pub arith_cmd:   Option<&'static str>,
+	/// How many steps of the zsh replay log that are done once are open
+	/// here (a `$((…))`, a side effect: `once` and `effect` in the zsh
+	/// substitution code): what an arithmetic assignment in one replaces is
+	/// logged in front of the step's result, so the next pass puts it back.
+	pub spans:       u32,
 	/// How many times a read of a missing element warns `name: bad array
 	/// subscript` ([`Self::var_value`]): bash's `@a` and `@A` look the
 	/// element up twice (`parameter_brace_transform`), every other
@@ -307,6 +312,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			line,
 			sub_status: None,
 			arith_cmd: None,
+			spans: 0,
 			sub_looks: 1,
 			dyn_op: dynvars::Op::Value,
 			ifs: IfsCache::Unknown,

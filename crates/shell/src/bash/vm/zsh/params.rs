@@ -3911,15 +3911,23 @@ pub fn tie(
 /// Run `f` with an [`Expander`] over a builtin's context: its kernel,
 /// state, vproc, line and replay log (a command substitution in a
 /// subscript returns [`Stop::Sub`], which the builtin turns into its
-/// `Need::Sub` and re-runs).
+/// `Need::Sub` and re-runs). The first call of a run begins the pass
+/// ([`super::subst::begin_pass`]); the calls after it in that run read on
+/// in the same pass, also those that start where nothing was logged yet.
 ///
 /// # Errors
 /// Whatever `f` returns.
 pub fn with_ctx<T>(ctx: &mut Ctx<'_, '_>, f: impl FnOnce(&mut Expander<'_, '_>) -> X<T>) -> X<T> {
 	let line = ctx.line;
+	let begin = !std::mem::replace(&mut ctx.began, true);
 	let mut ex = Expander::new(ctx.k, ctx.cx, ctx.vp, &mut ctx.log, true, line);
+	let begun = if begin {
+		super::subst::begin_pass(&mut ex)
+	} else {
+		Ok(())
+	};
 	ex.cursor = ctx.log_cursor;
-	let r = super::subst::begin_pass(&mut ex).and_then(|()| f(&mut ex));
+	let r = begun.and_then(|()| f(&mut ex));
 	let cursor = ex.cursor;
 	ctx.log_cursor = cursor;
 	r

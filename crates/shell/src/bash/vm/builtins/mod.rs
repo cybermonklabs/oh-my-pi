@@ -250,6 +250,11 @@ pub struct Ctx<'a, 'c> {
 	pub log:         Vec<super::proc::Atom>,
 	/// Replay position in `log` (0 at each run).
 	pub log_cursor:  usize,
+	/// This run began its pass over `log`: the first zsh parameter call
+	/// put back what earlier runs' writes replaced
+	/// ([`params::with_ctx`](super::zsh::params::with_ctx)), and the calls
+	/// after it replay in the same pass.
+	pub began:       bool,
 	/// argv indexes (counting argv\[0\]) of fields from words written as
 	/// array references, `d[$k]` (bash's `W_ARRAYREF`): `unset` takes their
 	/// key as is.
@@ -285,6 +290,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
 			discard: false,
 			log: Vec::new(),
 			log_cursor: 0,
+			began: false,
 			arrayref: Vec::new(),
 			resumed: 0,
 			arith_at: None,
