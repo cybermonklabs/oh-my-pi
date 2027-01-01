@@ -1218,7 +1218,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// stay; the preloads report only to a `PI_TOUCH_SOCK`.
 		const runEnv = seccompOff ? { ...trackedEnv, ...hookEnv, [NO_SECCOMP_ENV]: "1" } : trackedEnv;
 		if (controller && launch) {
-			admission = controller.admit(executionShell, launch);
+			admission = await controller.admit(executionShell, launch);
 		}
 		const runPromise = executionShell.run(
 			{
@@ -1297,7 +1297,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 		if (controller && launch && admission && winner.result.jobs.length > 0) {
 			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
-			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+			else published = await controller.publish(executionShell, winner.result.jobs, launch, admission);
 		}
 		// Handle timeout
 		if (winner.result.timedOut) {

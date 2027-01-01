@@ -25,7 +25,11 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import type { ToolSession } from "../tools";
 
-import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber, isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { AgentRef } from "../registry/agent-registry";
+import { RemoteAgentRegistry } from "../thread/services/agents-remote";
+import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
+import type { JobWidgetView } from "../tools/details/job-widget";
 import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
 
 import { isWaitingPollDetails } from "../tools/details/wait";
@@ -45,6 +49,16 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 		out.push(job);
 	}
 	return out;
+}
+
+/** {@link visibleJobs} on a subagent worker: the rows are read from main together, by awaited calls. */
+export async function visibleJobsAsync(
+	manager: RemoteAsyncJobManager,
+	ids: string[],
+	ownerId: string | undefined,
+): Promise<AsyncJob[]> {
+	const rows = await Promise.all(ids.map(id => manager.getJobAsync(id)));
+	return rows.filter((job): job is AsyncJob => job !== undefined && job.ownerId === ownerId);
 }
 
 /**
@@ -97,13 +111,44 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
 		.getAllJobs({ ownerId })
 		.filter(
 			job =>
-				(job.status === "completed" ||
-					job.status === "failed" ||
-					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
+				deliversResult(job) &&
 				!manager.isJobResultConsumed(job.id) &&
 				!manager.isDeliverySuppressed(job.id) &&
 				!waveHeld(job, now),
 		);
+}
+
+/**
+ * {@link undeliveredJobs} on a subagent worker: main's rows, then each candidate's consumed and suppressed flags, all
+ * read by awaited calls.
+ */
+export async function undeliveredJobsAsync(
+	manager: RemoteAsyncJobManager,
+	ownerId: string | undefined,
+): Promise<AsyncJob[]> {
+	const now = Date.now();
+	const candidates = (await manager.getAllJobsAsync({ ownerId })).filter(
+		job => deliversResult(job) && !waveHeld(job, now),
+	);
+	const kept = await Promise.all(
+		candidates.map(async job => {
+			const [consumed, suppressed] = await Promise.all([
+				manager.isJobResultConsumedAsync(job.id),
+				manager.isDeliverySuppressedAsync(job.id),
+			]);
+			return !consumed && !suppressed;
+		}),
+	);
+	return candidates.filter((_, index) => kept[index]);
+}
+
+/** Whether `job` settled with a result its owner is sent: it completed or failed, or it is an ended shell child. */
+function deliversResult(job: AsyncJob): boolean {
+	return (
+		job.status === "completed" ||
+		job.status === "failed" ||
+		(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)
+	);
 }
 
 /**
@@ -128,33 +173,74 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	// Cover = the caller's RUNNING jobs only. A settled job still sitting in
 	// delivery retention must not hide its agent if that agent was re-woken
 	// (e.g. via a peer message) and is running again without a job.
-	const covered = new Set<string>();
-	const manager = session.asyncJobManager;
-	if (manager) {
-		for (const job of manager.getRunningJobs({ ownerId: selfId })) {
-			covered.add(job.id);
-			if (job.agentId) covered.add(job.agentId);
-		}
-	}
+	const covered = coveredByJobs(session.asyncJobManager?.getRunningJobs({ ownerId: selfId }) ?? []);
 	const now = Date.now();
 	// Accepted runs that never terminalized: reported as actionable state
 	// instead of a generic stale-registration hint (#11079).
 	const staleAccepted = new Set(registry.staleAcceptedRuns().map(ref => ref.id));
-	const out: AgentActivitySnapshot[] = [];
-	for (const ref of registry.list()) {
-		if (ref.kind !== "sub" || ref.status !== "running") continue;
-		if (ref.id === selfId || covered.has(ref.id)) continue;
-		const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
-		out.push({
-			id: ref.id,
-			...(ref.parentId ? { parentId: ref.parentId } : {}),
-			...(ref.activity ? { activity: ref.activity } : {}),
-			ageMs: Math.max(0, now - ref.createdAt),
-			live: registry.isRunning(ref),
-			...(acceptedAt !== undefined ? { acceptedAt } : {}),
-		});
+	return agentsOutside(registry.list(), selfId, covered).map(ref =>
+		agentActivity(ref, now, staleAccepted, registry.isRunning(ref)),
+	);
+}
+
+/**
+ * {@link runningAgentsOutsideJobs} on a subagent worker: the caller's running jobs, the stale accepted runs and the
+ * registry list are read from main together, then each listed agent's liveness, all by awaited calls.
+ */
+export async function runningAgentsOutsideJobsAsync(
+	session: ToolSession,
+	registry: RemoteAgentRegistry,
+	manager: RemoteAsyncJobManager | undefined,
+): Promise<AgentActivitySnapshot[]> {
+	const selfId = session.getAgentId?.() ?? undefined;
+	const [running, stale, refs] = await Promise.all([
+		manager?.getRunningJobsAsync({ ownerId: selfId }) ?? [],
+		registry.staleAcceptedRunsAsync(),
+		registry.listAsync(),
+	]);
+	const now = Date.now();
+	const staleAccepted = new Set(stale.map(ref => ref.id));
+	const outside = agentsOutside(refs, selfId, coveredByJobs(running));
+	const live = await Promise.all(outside.map(ref => registry.isRunningAsync(ref)));
+	return outside.map((ref, index) => agentActivity(ref, now, staleAccepted, live[index]!));
+}
+
+/** Job ids and agent ids of `running`: agents those jobs already account for. */
+function coveredByJobs(running: readonly AsyncJob[]): Set<string> {
+	const covered = new Set<string>();
+	for (const job of running) {
+		covered.add(job.id);
+		if (job.agentId) covered.add(job.agentId);
 	}
-	return out;
+	return covered;
+}
+
+/** Subagents among `refs` that claim `running`, other than the caller and those `covered` names. */
+function agentsOutside(
+	refs: readonly AgentRef[],
+	selfId: string | undefined,
+	covered: ReadonlySet<string>,
+): AgentRef[] {
+	return refs.filter(
+		ref => ref.kind === "sub" && ref.status === "running" && ref.id !== selfId && !covered.has(ref.id),
+	);
+}
+
+function agentActivity(
+	ref: AgentRef,
+	now: number,
+	staleAccepted: ReadonlySet<string>,
+	live: boolean,
+): AgentActivitySnapshot {
+	const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
+	return {
+		id: ref.id,
+		...(ref.parentId ? { parentId: ref.parentId } : {}),
+		...(ref.activity ? { activity: ref.activity } : {}),
+		ageMs: Math.max(0, now - ref.createdAt),
+		live,
+		...(acceptedAt !== undefined ? { acceptedAt } : {}),
+	};
 }
 
 /**
@@ -217,102 +303,149 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 	return readJobs(session, jobs, live).map(job => job.snapshot);
 }
 
+/** {@link snapshotJobs} on a subagent worker: each job's reads go to main together, by awaited calls. */
+export async function snapshotJobsAsync(
+	manager: RemoteAsyncJobManager,
+	jobs: TrackedJobLike[],
+	live = false,
+): Promise<JobSnapshot[]> {
+	const rows = await readJobRowsAsync(manager, jobs);
+	const now = Date.now();
+	return jobs.map((job, index) => jobRead(job, rows[index]!, live, now).snapshot);
+}
+
+/** A job's snapshot, with the images of a result not handed over yet. */
+interface JobRead {
+	snapshot: JobSnapshot;
+	images: ImageContent[];
+}
+
+/** What a snapshot of one job reads from the manager. */
+interface JobRowRead {
+	/** The manager's row for the job now; undefined once it is gone. */
+	current: AsyncJob | undefined;
+	resultConsumed: boolean;
+	widget: JobWidgetView | undefined;
+}
+
 /**
  * Snapshots, each with the images of a result not handed over yet: apart, as snapshots are persisted, but from
  * one read, as a worker's job row can change or expire between two.
  */
-function readJobs(
-	session: ToolSession,
-	jobs: TrackedJobLike[],
-	live: boolean,
-): { snapshot: JobSnapshot; images: ImageContent[] }[] {
+function readJobs(session: ToolSession, jobs: TrackedJobLike[], live: boolean): JobRead[] {
+	const manager = session.asyncJobManager;
 	const now = Date.now();
 	return jobs.map(j => {
-		const current = session.asyncJobManager?.getJob(j.id);
-		const latest = current ?? j;
-		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
-		let resolvedModel: string | undefined;
-		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
-		let resolvedModelIdentity: string | undefined;
-		let resolvedThinkingLevel: JobSnapshot["resolvedThinkingLevel"];
-		let advisor = false;
-		let completionPercent: number | undefined;
-		let stage: string | undefined;
-		let requests: number | undefined;
-		let cost: number | undefined;
-		let contextTokens: number | undefined;
-		let contextWindow: number | undefined;
-		let retry: JobSnapshot["retry"];
-		if (latest.type === "task") {
-			// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
-			const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
-			if (progressRecord) {
-				const modelValue = progressRecord?.resolvedModel;
-				if (typeof modelValue === "string") {
-					const trimmed = modelValue.trim();
-					if (trimmed) resolvedModel = trimmed;
-				}
-				const identityValue = progressRecord?.resolvedModelIdentity;
-				if (typeof identityValue === "string") {
-					const trimmed = identityValue.trim();
-					if (trimmed) resolvedModelIdentity = trimmed;
-				}
-				const thinkingValue = progressRecord?.resolvedThinkingLevel;
-				if (typeof thinkingValue === "string") {
-					resolvedThinkingLevel = parseConfiguredThinkingLevel(thinkingValue);
-				}
-				advisor = progressRecord?.advisor === true;
-				const completionValue = progressRecord?.completionPercent;
-				if (typeof completionValue === "number" && Number.isFinite(completionValue)) {
-					completionPercent = completionValue;
-				}
-				const stageValue = progressRecord?.stage;
-				if (typeof stageValue === "string") {
-					const trimmed = stageValue.trim();
-					if (trimmed) stage = trimmed;
-				}
-				requests = finiteNumber(progressRecord?.requests);
-				cost = finiteNumber(progressRecord?.cost);
-				contextTokens = finiteNumber(progressRecord?.contextTokens);
-				contextWindow = finiteNumber(progressRecord?.contextWindow);
-				retry = retrySnapshot(progressRecord?.retryState, now);
-			}
-		}
-		const running = current ? stillRunning(current) : latest.status === "running";
-		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
-		const step = shellStep(current?.process?.trace?.());
-		const snapshot: JobSnapshot = {
-			id: latest.id,
-			type: latest.type,
-			status: running ? "running" : (latest.status as JobSnapshot["status"]),
-			label: latest.label,
-			...(step ? { step } : {}),
-			...(latest.intent ? { intent: latest.intent } : {}),
-			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
-			...(live && running ? { startedAtMs: latest.startTime } : {}),
-			...(latest.endTime !== undefined ? { settledAtMs: latest.endTime } : {}),
-			...(exitCode !== undefined ? { exitCode } : {}),
-			...(resolvedModel ? { resolvedModel } : {}),
-			...(resolvedModelIdentity ? { resolvedModelIdentity } : {}),
-			...(resolvedThinkingLevel !== undefined ? { resolvedThinkingLevel } : {}),
-			...(advisor ? { advisor: true } : {}),
-			...(completionPercent !== undefined && running ? { completionPercent } : {}),
-			...(stage ? { stage } : {}),
-			...(requests !== undefined && running ? { requests } : {}),
-			...(cost !== undefined && running ? { cost } : {}),
-			...(contextTokens !== undefined && running ? { contextTokens } : {}),
-			...(contextWindow !== undefined && running ? { contextWindow } : {}),
-			...(retry && running ? { retry } : {}),
-			...(widget ? { widget } : {}),
-			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
-			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
-			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
-			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
-			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
-			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
-		};
-		return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
+		const current = manager?.getJob(j.id);
+		const resultConsumed = manager?.isJobResultConsumed((current ?? j).id) === true;
+		const widget = current ? manager?.widgets?.view(current) : undefined;
+		return jobRead(j, { current, resultConsumed, widget }, live, now);
 	});
+}
+
+/** {@link readJobs}' reads on a subagent worker: every job's go out together, each an awaited call. */
+async function readJobRowsAsync(manager: RemoteAsyncJobManager, jobs: TrackedJobLike[]): Promise<JobRowRead[]> {
+	const widgets = await manager.widgetsAsync();
+	return Promise.all(
+		jobs.map(async job => {
+			const [current, resultConsumed] = await Promise.all([
+				manager.getJobAsync(job.id),
+				manager.isJobResultConsumedAsync(job.id),
+			]);
+			const widget = current && widgets ? await widgets.viewAsync(current) : undefined;
+			return { current, resultConsumed, widget };
+		}),
+	);
+}
+
+/** The snapshot of `j` from what was read for it. */
+function jobRead(
+	j: TrackedJobLike,
+	{ current, resultConsumed, widget }: JobRowRead,
+	live: boolean,
+	now: number,
+): JobRead {
+	const latest = current ?? j;
+	let resolvedModel: string | undefined;
+	const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
+	let resolvedModelIdentity: string | undefined;
+	let resolvedThinkingLevel: JobSnapshot["resolvedThinkingLevel"];
+	let advisor = false;
+	let completionPercent: number | undefined;
+	let stage: string | undefined;
+	let requests: number | undefined;
+	let cost: number | undefined;
+	let contextTokens: number | undefined;
+	let contextWindow: number | undefined;
+	let retry: JobSnapshot["retry"];
+	if (latest.type === "task") {
+		// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
+		const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
+		if (progressRecord) {
+			const modelValue = progressRecord?.resolvedModel;
+			if (typeof modelValue === "string") {
+				const trimmed = modelValue.trim();
+				if (trimmed) resolvedModel = trimmed;
+			}
+			const identityValue = progressRecord?.resolvedModelIdentity;
+			if (typeof identityValue === "string") {
+				const trimmed = identityValue.trim();
+				if (trimmed) resolvedModelIdentity = trimmed;
+			}
+			const thinkingValue = progressRecord?.resolvedThinkingLevel;
+			if (typeof thinkingValue === "string") {
+				resolvedThinkingLevel = parseConfiguredThinkingLevel(thinkingValue);
+			}
+			advisor = progressRecord?.advisor === true;
+			const completionValue = progressRecord?.completionPercent;
+			if (typeof completionValue === "number" && Number.isFinite(completionValue)) {
+				completionPercent = completionValue;
+			}
+			const stageValue = progressRecord?.stage;
+			if (typeof stageValue === "string") {
+				const trimmed = stageValue.trim();
+				if (trimmed) stage = trimmed;
+			}
+			requests = finiteNumber(progressRecord?.requests);
+			cost = finiteNumber(progressRecord?.cost);
+			contextTokens = finiteNumber(progressRecord?.contextTokens);
+			contextWindow = finiteNumber(progressRecord?.contextWindow);
+			retry = retrySnapshot(progressRecord?.retryState, now);
+		}
+	}
+	const running = current ? stillRunning(current) : latest.status === "running";
+	const step = shellStep(current?.process?.trace?.());
+	const snapshot: JobSnapshot = {
+		id: latest.id,
+		type: latest.type,
+		status: running ? "running" : (latest.status as JobSnapshot["status"]),
+		label: latest.label,
+		...(step ? { step } : {}),
+		...(latest.intent ? { intent: latest.intent } : {}),
+		durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
+		...(live && running ? { startedAtMs: latest.startTime } : {}),
+		...(latest.endTime !== undefined ? { settledAtMs: latest.endTime } : {}),
+		...(exitCode !== undefined ? { exitCode } : {}),
+		...(resolvedModel ? { resolvedModel } : {}),
+		...(resolvedModelIdentity ? { resolvedModelIdentity } : {}),
+		...(resolvedThinkingLevel !== undefined ? { resolvedThinkingLevel } : {}),
+		...(advisor ? { advisor: true } : {}),
+		...(completionPercent !== undefined && running ? { completionPercent } : {}),
+		...(stage ? { stage } : {}),
+		...(requests !== undefined && running ? { requests } : {}),
+		...(cost !== undefined && running ? { cost } : {}),
+		...(contextTokens !== undefined && running ? { contextTokens } : {}),
+		...(contextWindow !== undefined && running ? { contextWindow } : {}),
+		...(retry && running ? { retry } : {}),
+		...(widget ? { widget } : {}),
+		...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
+		...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
+		...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
+		...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
+		...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
+		...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
+	};
+	return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -374,12 +507,20 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 
 /** Ids of `ownerId`'s jobs that have already settled — a call's entry state. */
 export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | undefined): Set<string> {
-	return new Set(
-		manager
-			.getAllJobs({ ownerId })
-			.filter(job => !stillRunning(job))
-			.map(job => job.id),
-	);
+	return settledJobIdsOf(manager.getAllJobs({ ownerId }));
+}
+
+/** {@link settledJobIds} on a subagent worker: main's rows read by an awaited call. */
+export async function settledJobIdsAsync(
+	manager: RemoteAsyncJobManager,
+	ownerId: string | undefined,
+): Promise<Set<string>> {
+	return settledJobIdsOf(await manager.getAllJobsAsync({ ownerId }));
+}
+
+/** Ids of the settled jobs among `jobs`; see {@link settledJobIds}. */
+export function settledJobIdsOf(jobs: readonly AsyncJob[]): Set<string> {
+	return new Set(jobs.filter(job => !stillRunning(job)).map(job => job.id));
 }
 
 /** Inputs that let a snapshot describe how a settled result reached its owner. */
@@ -478,13 +619,7 @@ export function buildJobResult(
 	agents: AgentActivitySnapshot[] = [],
 	options: JobResultOptions = {},
 ): AgentToolResult<CoordinationDetails> {
-	// Deduplicate by id (cancelled jobs may also appear in the watched set).
-	const seen = new Set<string>();
-	const uniqueJobs = jobs.filter(j => {
-		if (seen.has(j.id)) return false;
-		seen.add(j.id);
-		return true;
-	});
+	const uniqueJobs = distinctJobs(jobs);
 	const now = Date.now();
 	const reads = readJobs(session, uniqueJobs, false).filter(
 		({ snapshot }, index) =>
@@ -520,6 +655,117 @@ export function buildJobResult(
 	const deliverySuperseded = new Set(
 		jobResults.filter(job => manager.isDeliverySuperseded(job.id)).map(job => job.id),
 	);
+	return formatJobResult(
+		session,
+		manager,
+		op,
+		{ reads, savingOutput, alreadyConsumed, watchedByWait, deliverySuperseded, rowOf: id => manager.getJob(id) },
+		cancelOutcomes,
+		agents,
+		options,
+	);
+}
+
+/**
+ * {@link buildJobResult} on a subagent worker. It reads what the in-process build reads, in the same order, each by
+ * an awaited call: every job's row, consumed flag, widget and (for a wait) suppressed flag; then the consume; then
+ * the superseded flags and the rows. One read per job stands for the two the in-process build makes of its row and
+ * its consumed flag, which it takes at one instant.
+ */
+export async function buildJobResultAsync(
+	session: ToolSession,
+	manager: RemoteAsyncJobManager,
+	op: "wait" | "cancel",
+	jobs: TrackedJobLike[],
+	cancelOutcomes: CancelOutcome[],
+	agents: AgentActivitySnapshot[] = [],
+	options: JobResultOptions = {},
+): Promise<AgentToolResult<CoordinationDetails>> {
+	const uniqueJobs = distinctJobs(jobs);
+	const now = Date.now();
+	const [rows, suppressed] = await Promise.all([
+		readJobRowsAsync(manager, uniqueJobs),
+		op === "wait" ? Promise.all(uniqueJobs.map(job => manager.isDeliverySuppressedAsync(job.id))) : undefined,
+	]);
+	const readAt = Date.now();
+	const kept = uniqueJobs.flatMap((job, index) => {
+		const row = rows[index]!;
+		const read = jobRead(job, row, false, readAt);
+		const keep =
+			read.snapshot.status === "running" ||
+			!options.holdOpenWaves ||
+			job.deliveryGroup === undefined ||
+			!waveHeld(row.current ?? job, now);
+		return keep ? [{ read, row, suppressed: suppressed?.[index] === true }] : [];
+	});
+	const reads = kept.map(({ read }) => read);
+	const jobResults = reads.map(job => job.snapshot);
+	const savingOutput = new Set<string>();
+	if (op === "cancel") {
+		for (const { read, row } of kept) {
+			if (read.snapshot.status !== "running" || !row.current?.process?.exited?.()) continue;
+			read.snapshot.status = "cancelled";
+			savingOutput.add(read.snapshot.id);
+		}
+	}
+	const alreadyConsumed = new Set(kept.filter(({ row }) => row.resultConsumed).map(({ read }) => read.snapshot.id));
+	const watchedByWait = new Set(
+		kept.filter(({ row, suppressed }) => !row.resultConsumed && suppressed).map(({ read }) => read.snapshot.id),
+	);
+
+	await manager.consumeJobResultsAsync(jobResults.filter(j => j.status !== "running").map(j => j.id));
+
+	// Read AFTER the consume, as in {@link buildJobResult}.
+	const [superseded, after] = await Promise.all([
+		Promise.all(jobResults.map(job => manager.isDeliverySupersededAsync(job.id))),
+		Promise.all(jobResults.map(job => manager.getJobAsync(job.id))),
+	]);
+	const deliverySuperseded = new Set(jobResults.filter((_, index) => superseded[index]).map(job => job.id));
+	const rowsAfter = new Map(jobResults.map((job, index) => [job.id, after[index]]));
+	return formatJobResult(
+		session,
+		manager,
+		op,
+		{ reads, savingOutput, alreadyConsumed, watchedByWait, deliverySuperseded, rowOf: id => rowsAfter.get(id) },
+		cancelOutcomes,
+		agents,
+		options,
+	);
+}
+
+/** `jobs` with each id once, the first kept (cancelled jobs may also appear in the watched set). */
+function distinctJobs(jobs: TrackedJobLike[]): TrackedJobLike[] {
+	const seen = new Set<string>();
+	return jobs.filter(j => {
+		if (seen.has(j.id)) return false;
+		seen.add(j.id);
+		return true;
+	});
+}
+
+/** What a job report read from the manager; {@link formatJobResult} writes the report from it alone. */
+interface JobReportReads {
+	/** One per reported job: a settled member its wave still holds is left out under `holdOpenWaves`. */
+	reads: JobRead[];
+	/** Killed jobs whose process tree ended while their output is still being saved. */
+	savingOutput: ReadonlySet<string>;
+	alreadyConsumed: ReadonlySet<string>;
+	watchedByWait: ReadonlySet<string>;
+	deliverySuperseded: ReadonlySet<string>;
+	/** The job's row, read once its result was consumed. */
+	rowOf(id: string): AsyncJob | undefined;
+}
+
+function formatJobResult(
+	session: ToolSession,
+	manager: AsyncJobManagerApi,
+	op: "wait" | "cancel",
+	{ reads, savingOutput, alreadyConsumed, watchedByWait, deliverySuperseded, rowOf }: JobReportReads,
+	cancelOutcomes: CancelOutcome[],
+	agents: AgentActivitySnapshot[],
+	options: JobResultOptions,
+): AgentToolResult<CoordinationDetails> {
+	const jobResults = reads.map(job => job.snapshot);
 
 	const running = jobResults.filter(j => j.status === "running");
 	const survivors = new Set(running.map(j => j.id));
@@ -559,7 +805,7 @@ export function buildJobResult(
 		if (j.errorText) {
 			lines.push(`Error: ${j.errorText}`);
 		}
-		const job = manager.getJob(j.id);
+		const job = rowOf(j.id);
 		const terminal =
 			job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
 		if (terminal) lines.push(terminal);
@@ -618,7 +864,7 @@ export function buildJobResult(
 			const tail = !completed.length ? options.elapsedTails?.get(j.id) : undefined;
 			let suffix = runningTaskProgressSuffix(j, { duration: true });
 			if (j.type === "bash") {
-				const job = manager.getJob(j.id);
+				const job = rowOf(j.id);
 				const deadline = job?.deadlineAt;
 				let modified = tail?.lastOutputAt ?? job?.process?.outputModified?.();
 				// Outside an elapsed wait use cached watermarks, never index a redirected file to paint a row.
@@ -687,6 +933,8 @@ const KILL_SETTLE_MS = 2_000;
 /**
  * `cancel`: kill the named jobs and report how each ended. One that outlives the kill is reported as
  * running, and its end is delivered later. Throws once `signal` aborts, leaving what ended to its delivery.
+ * On a subagent worker each read and write of main's manager is an awaited call, in the same order: the
+ * watch is in place before the first kill, and the unwatch follows the report.
  */
 export async function executeCancel(
 	session: ToolSession,
@@ -700,17 +948,20 @@ export async function executeCancel(
 	// pass its own start time — `write proc://<id>/kill` awaits a broker lookup
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
-	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
+	const remote = manager instanceof RemoteAsyncJobManager ? manager : undefined;
+	const settledAtEntry =
+		options.settledAtEntry ?? (remote ? await settledJobIdsAsync(remote, ownerId) : settledJobIds(manager, ownerId));
 	// Watched until the report is built, so a job that ends meanwhile is reported here and not also pushed.
-	const watchedIds = visibleJobs(manager, ids, ownerId)
+	const watchedIds = (remote ? await visibleJobsAsync(remote, ids, ownerId) : visibleJobs(manager, ids, ownerId))
 		.filter(stillRunning)
 		.map(job => job.id);
-	manager.watchJobs(watchedIds);
+	if (remote) await remote.watchJobsAsync(watchedIds);
+	else manager.watchJobs(watchedIds);
 	try {
 		const cancelOutcomes: CancelOutcome[] = [];
 		const killedJobs = new Set<string>();
 		for (const id of ids) {
-			const existing = manager.getJob(id);
+			const existing = remote ? await remote.getJobAsync(id) : manager.getJob(id);
 			if (!existing || existing.ownerId !== ownerId) {
 				// No job by this id (or it belongs to another agent): a budget-aborted
 				// keep-alive subagent lives on as a jobless registration long after its
@@ -743,7 +994,9 @@ export async function executeCancel(
 				? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL)
 				: undefined;
 			// Killing the agent can settle its job before this cancel reaches it; the kill still ended it.
-			const cancelled = manager.cancel(id, { ownerId }) || agentKill?.status === "cancelled";
+			const cancelled =
+				(remote ? await remote.cancelAsync(id, { ownerId }) : manager.cancel(id, { ownerId })) ||
+				agentKill?.status === "cancelled";
 			if (cancelled) killedJobs.add(id);
 			cancelOutcomes.push(
 				cancelled
@@ -758,20 +1011,51 @@ export async function executeCancel(
 					: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
 			);
 		}
-		const stopping = visibleJobs(manager, ids, ownerId).filter(stillRunning);
+		const stopping = (
+			remote ? await visibleJobsAsync(remote, ids, ownerId) : visibleJobs(manager, ids, ownerId)
+		).filter(stillRunning);
 		if (stopping.length > 0) {
 			await raceJobSettlement(Promise.all(stopping.map(job => job.promise)), KILL_SETTLE_MS, options.signal);
 		}
 		// The caller is gone, so nothing would read this report.
 		options.signal?.throwIfAborted();
-		return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
-			startedAtMs: callStartedAt,
-			settledAtEntry,
-			killedJobs,
-		});
+		const resultOptions: JobResultOptions = { startedAtMs: callStartedAt, settledAtEntry, killedJobs };
+		return remote
+			? await buildJobResultAsync(
+					session,
+					remote,
+					"cancel",
+					await visibleJobsAsync(remote, ids, ownerId),
+					cancelOutcomes,
+					[],
+					resultOptions,
+				)
+			: buildJobResult(
+					session,
+					manager,
+					"cancel",
+					visibleJobs(manager, ids, ownerId),
+					cancelOutcomes,
+					[],
+					resultOptions,
+				);
 	} finally {
-		manager.unwatchJobs(watchedIds);
+		if (remote) unwatchJobsOnMain(remote, watchedIds);
+		else manager.unwatchJobs(watchedIds);
 	}
+}
+
+/**
+ * Stop watching `ids` on main from a subagent worker, without holding the caller's outcome on main's answer. The call
+ * goes out at once, and main takes it after every earlier call of this worker and before every later one.
+ */
+export function unwatchJobsOnMain(manager: RemoteAsyncJobManager, ids: string[]): void {
+	manager.unwatchJobsAsync(ids).catch(error => {
+		logger.warn("Unwatch of jobs failed: the call to main failed", {
+			ids,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	});
 }
 
 /**
@@ -846,7 +1130,7 @@ export async function cancelAgentRegistration(
 	reason: InterruptReason,
 ): Promise<CancelOutcome> {
 	const registry = session.agentRegistry;
-	const ref = registry?.get(id);
+	const ref = registry instanceof RemoteAgentRegistry ? await registry.getAsync(id) : registry?.get(id);
 	if (ref?.kind !== "sub") {
 		return { id, status: "not_found", message: `Background job not found: ${id}` };
 	}
@@ -865,7 +1149,8 @@ export async function cancelAgentRegistration(
 			await lifecycle.release(id, undefined, { tombstone: true });
 		} else {
 			await ref.session?.dispose();
-			registry?.unregister(id);
+			if (registry instanceof RemoteAgentRegistry) await registry.unregisterAsync(id);
+			else registry?.unregister(id);
 		}
 	} catch (error) {
 		return {

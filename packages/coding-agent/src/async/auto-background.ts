@@ -108,3 +108,27 @@ export function promoteRunningForegroundJob(
 	manager.releaseForegroundJob(jobId);
 	return status === "completed" || status === "failed" ? "settled" : "ended";
 }
+
+/**
+ * {@link promoteRunningForegroundJob} with each call to the manager awaited, in the same order: a bash call on a
+ * subagent worker awaits main's answers instead of holding the worker while main's event loop is busy.
+ */
+export async function promoteRunningForegroundJobAsync(
+	manager: Pick<AsyncJobManagerApi, "backgroundJobAsync" | "cancelAsync" | "getJobAsync" | "releaseForegroundJob">,
+	jobId: string,
+	options: { foregroundWindowSpent: boolean; stopped?: boolean },
+): Promise<ForegroundJobPromotion> {
+	if (
+		!options.stopped &&
+		(await manager.backgroundJobAsync(jobId, {
+			foregroundWindowSpent: options.foregroundWindowSpent,
+			onlyIfRunningInForeground: true,
+		}))
+	) {
+		return "promoted";
+	}
+	const status = (await manager.getJobAsync(jobId))?.status;
+	if (status === "running") await manager.cancelAsync(jobId);
+	manager.releaseForegroundJob(jobId);
+	return status === "completed" || status === "failed" ? "settled" : "ended";
+}

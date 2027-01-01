@@ -36,6 +36,7 @@ import type { JobOutputSet, JobResultTail } from "../../async/job-output";
 import { TailCursorStore } from "../../async/wait-output";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
+import type { HandedOffJob } from "../../session/agent-session-types";
 import type { OwnerWake } from "../../session/owner-wake";
 import { type RemoteObject, remoteClass } from "../rpc";
 import {
@@ -56,6 +57,21 @@ interface LocalInputs {
 	readonly outputs?: JobOutputSet;
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
+}
+
+/** This worker's copy of one main row ({@link RemoteAsyncJobManager.trackJobAsync}); undefined until a read lands. */
+interface JobRowCopy {
+	wire: AsyncJobWire | undefined;
+	row: RemoteAsyncJob | undefined;
+	/** Ends main's change notices for the job; set once the subscription lands. */
+	unsubscribe: (() => void) | undefined;
+}
+
+/** One registration in wire form; `landed` records main's row for it and returns the row's id. */
+interface WiredRegistration {
+	readonly run: WireJobRun;
+	readonly options: WireRegisterOptions;
+	readonly landed: (row: Pick<AsyncJob, "id" | "generation">) => string;
 }
 
 /** Reads a worker job's live inputs as {@link JobFeedDelta}s: each source's text since the last read. */
@@ -153,6 +169,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly #manager: RemoteAsyncJobManager;
 	#cleanup: (() => Promise<void>) | undefined;
 	#foregroundWindowSpent: boolean | undefined;
+	#controller: AbortController | undefined;
 
 	constructor(manager: RemoteAsyncJobManager, wire: AsyncJobWire, local: LocalInputs | undefined) {
 		this.#manager = manager;
@@ -224,7 +241,13 @@ export class RemoteAsyncJob implements AsyncJob {
 
 	/** Local controller aborted when main aborts the job. */
 	get abortController(): AbortController {
-		return this.#manager.controllerFor(this.id, this.generation);
+		return this.#controller ?? this.#manager.controllerFor(this.id, this.generation);
+	}
+
+	/** {@link abortController} with main's signal read by an awaited call; later reads of this row make no call. */
+	async readAbortControllerAsync(): Promise<AbortController> {
+		this.#controller ??= await this.#manager.controllerForAsync(this.id, this.generation);
+		return this.#controller;
 	}
 
 	get foregroundWindowSpent(): boolean | undefined {
@@ -248,7 +271,7 @@ export class RemoteAsyncJob implements AsyncJob {
 }
 
 /** Worker-side {@link JobWidgetRegistry} over the root's main-thread widgets. */
-class RemoteJobWidgets
+export class RemoteJobWidgets
 	extends remoteClass<AsyncJobManagerProtocol>()({ forget: ["notify", "widgetForget"] })
 	implements JobWidgetRegistry
 {
@@ -263,6 +286,11 @@ class RemoteJobWidgets
 		return this.#remote.callSync("widgetView", job.id);
 	}
 
+	/** {@link view}, awaited: the worker does not park on main while main's event loop is busy. */
+	viewAsync(job: AsyncJob): Promise<JobWidgetView | undefined> {
+		return this.#remote.call("widgetView", job.id);
+	}
+
 	caption(job: AsyncJob): string | undefined {
 		return this.#remote.callSync("widgetCaption", job.id);
 	}
@@ -273,6 +301,11 @@ class RemoteJobWidgets
 
 	subscribe(listener: () => void): () => void {
 		return localUnsubscribe(this.#remote.callSync("widgetSubscribe", listener));
+	}
+
+	/** {@link subscribe}, awaited. */
+	async subscribeAsync(listener: () => void): Promise<() => void> {
+		return localUnsubscribe(await this.#remote.call("widgetSubscribe", listener));
 	}
 
 	/** The root session owns the widgets; a worker never disposes them. */
@@ -318,14 +351,35 @@ export class RemoteAsyncJobManager
 		isDeliverySuperseded: "callSync",
 		/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
 		setRetainedArtifactsCleanup: "notify",
+		// The same protocol methods in `call` mode: a bash call or a run's end awaits main's answer instead of holding
+		// the worker while main's event loop is busy.
+		availableSlotsAsync: ["call", "availableSlots"],
+		publishCompletedAsync: ["call", "publishCompleted"],
+		publishFailedAsync: ["call", "publishFailed"],
+		cancelAsync: ["call", "cancel"],
+		backgroundJobAsync: ["call", "backgroundJob"],
+		recordJobEndAsync: ["call", "recordJobEnd"],
+		evictCompletedJobsAsync: ["call", "evictCompletedJobs"],
+		// More of the same, for the reads a `wait`, a job report or a result's delivery makes on a worker.
+		getEvictedJobsAsync: ["call", "getEvictedJobs"],
+		getEvictedJobAsync: ["call", "getEvictedJob"],
+		watchJobsAsync: ["call", "watchJobs"],
+		unwatchJobsAsync: ["call", "unwatchJobs"],
+		consumeJobResultsAsync: ["call", "consumeJobResults"],
+		isJobResultConsumedAsync: ["call", "isJobResultConsumed"],
+		isDeliverySuppressedAsync: ["call", "isDeliverySuppressed"],
+		isDeliveryPendingAsync: ["call", "isDeliveryPending"],
+		isDeliverySupersededAsync: ["call", "isDeliverySuperseded"],
+		setForegroundWindowSpentAsync: ["call", "setForegroundWindowSpent"],
 	})
 	implements AsyncJobManagerApi
 {
-	readonly tailCursors = new TailCursorStore(this);
+	readonly tailCursors = new TailCursorStore(id => this.getJobAsync(id));
 	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<number, LocalInputs>();
 	readonly #settled = new Map<number, Promise<void>>();
 	readonly #controllers = new Map<number, AbortController>();
+	readonly #copies = new Map<string, JobRowCopy>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
 	constructor(remote: RemoteObject<AsyncJobManagerProtocol>) {
@@ -336,6 +390,15 @@ export class RemoteAsyncJobManager
 	get widgets(): JobWidgetRegistry | undefined {
 		if (this.#widgets === undefined) {
 			this.#widgets = this.#remote.callSync("hasWidgets") ? new RemoteJobWidgets(this.#remote) : null;
+		}
+		return this.#widgets ?? undefined;
+	}
+
+	/** {@link widgets}, with main's answer whether it has any awaited on first use; later reads reuse it. */
+	async widgetsAsync(): Promise<RemoteJobWidgets | undefined> {
+		if (this.#widgets === undefined) {
+			const has = await this.#remote.call("hasWidgets");
+			this.#widgets ??= has ? new RemoteJobWidgets(this.#remote) : null;
 		}
 		return this.#widgets ?? undefined;
 	}
@@ -352,12 +415,45 @@ export class RemoteAsyncJobManager
 		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
 	}
 
+	/** {@link onJobsChanged}, awaited: the subscription is in place once this settles. */
+	async onJobsChangedAsync(listener: () => void, ids?: readonly string[]): Promise<() => void> {
+		return localUnsubscribe(await this.#remote.call("onJobsChanged", listener, ids));
+	}
+
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
+		const wire = this.#wireRegistration(run, options);
+		return wire.landed(this.#remote.callSync("register", type, label, wire.run, wire.options));
+	}
+
+	async registerAsync(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string> {
+		const wire = this.#wireRegistration(run, options);
+		return wire.landed(await this.#remote.call("register", type, label, wire.run, wire.options));
+	}
+
+	async registerUnlessAtCapacity(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string | undefined> {
+		const wire = this.#wireRegistration(run, options);
+		const row = await this.#remote.call("registerUnlessAtCapacity", type, label, wire.run, wire.options);
+		return row ? wire.landed(row) : undefined;
+	}
+
+	/** The wire form of one registration, shared by the blocking and the awaited register. */
+	#wireRegistration(run: AsyncJobRun, options: AsyncJobRegisterOptions | undefined): WiredRegistration {
 		const local: LocalInputs | undefined =
 			options?.process || options?.widgetInputs || options?.outputs
 				? { process: options.process, widgetInputs: options.widgetInputs, outputs: options.outputs }
 				: undefined;
 		const feed = local && (local.process || local.widgetInputs) ? new WorkerJobFeed(local) : undefined;
+		let generation: number | undefined;
 		const wired: WireJobRun = async ctx => {
 			try {
 				return await run({
@@ -392,7 +488,7 @@ export class RemoteAsyncJobManager
 			admitted: options?.admitted,
 			onRetire: local
 				? () => {
-						this.#local.delete(row.generation);
+						if (generation !== undefined) this.#local.delete(generation);
 						return options?.onRetire?.();
 					}
 				: options?.onRetire,
@@ -401,15 +497,26 @@ export class RemoteAsyncJobManager
 				readLines: (stream, request) => options.outputs!.readLines(stream, request),
 			},
 		};
-		const row = this.#remote.callSync("register", type, label, wired, wireOptions);
-		if (local) this.#local.set(row.generation, local);
-		return row.id;
+		return {
+			run: wired,
+			options: wireOptions,
+			landed: row => {
+				generation = row.generation;
+				if (local) this.#local.set(row.generation, local);
+				return row.id;
+			},
+		};
 	}
 
 	getJob(id: string): AsyncJob | undefined {
 		const wire = this.#remote.callSync("getJob", id);
 		if (!wire) return undefined;
 		return this.#row(wire);
+	}
+
+	async getJobAsync(id: string): Promise<AsyncJob | undefined> {
+		const wire = await this.#remote.call("getJob", id);
+		return wire ? this.#row(wire) : undefined;
 	}
 
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[] {
@@ -424,9 +531,79 @@ export class RemoteAsyncJobManager
 		return this.#rows(this.#remote.callSync("getAllJobs", filter));
 	}
 
+	/**
+	 * Main's row now, read without blocking, and a copy of it {@link peekJob} answers from: each change main notifies
+	 * for the job starts another read. The subscription goes out ahead of the read, and main answers in order, so a
+	 * change after the read's answer always reaches the copy. The copy ends with main's row.
+	 */
+	async trackJobAsync(id: string): Promise<AsyncJob | undefined> {
+		if (!this.#copies.has(id)) {
+			const copy: JobRowCopy = { wire: undefined, row: undefined, unsubscribe: undefined };
+			this.#copies.set(id, copy);
+			this.#remote
+				.call("onJobsChanged", () => void this.#readCopy(id), [id])
+				.then(
+					off => {
+						const unsubscribe = localUnsubscribe(off);
+						if (this.#copies.get(id) === copy) copy.unsubscribe = unsubscribe;
+						else unsubscribe();
+					},
+					() => {},
+				);
+		}
+		return this.#readCopy(id);
+	}
+
+	/** The copy {@link trackJobAsync} keeps; never asks main. */
+	peekJob(id: string): AsyncJob | undefined {
+		return this.#copies.get(id)?.row;
+	}
+
+	async #readCopy(id: string): Promise<AsyncJob | undefined> {
+		const wire = await this.#remote.call("getJob", id);
+		const copy = this.#copies.get(id);
+		// One link answers in order: a later answer is never older than the one before it.
+		if (copy) this.#setCopy(id, copy, wire);
+		return wire ? this.#row(wire) : undefined;
+	}
+
+	#setCopy(id: string, copy: JobRowCopy, wire: AsyncJobWire | undefined): void {
+		if (!wire) {
+			this.#copies.delete(id);
+			copy.unsubscribe?.();
+			return;
+		}
+		copy.wire = wire;
+		copy.row = this.#row(wire);
+	}
+
+	async transferJobsAsync(fromOwnerId: string, ownerId: string): Promise<HandedOffJob[]> {
+		const moved = await this.#remote.call("transferJobs", fromOwnerId, ownerId);
+		// Main's change notices for the moved jobs came ahead of this answer, and the reads they started land after
+		// it: until then a copy would still name the old owner, so the move goes into it now.
+		for (const { id } of moved) {
+			const copy = this.#copies.get(id);
+			if (copy?.wire) this.#setCopy(id, copy, { ...copy.wire, ownerId, quietEligible: false });
+		}
+		return moved;
+	}
+
+	async getAllJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+		return this.#rows(await this.#remote.call("getAllJobs", filter));
+	}
+
+	async getRunningJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+		return this.#rows(await this.#remote.call("getRunningJobs", filter));
+	}
+
 	/** Main's `computeOwnerWake` over its manager and its own `registry` (this worker's proxy of it), in one round trip. */
 	ownerWake(registry: AgentRegistryApi | undefined, agentId: string | undefined): OwnerWake {
 		return this.#remote.callSync("ownerWake", registry, agentId);
+	}
+
+	/** {@link ownerWake}, awaited: the worker does not park on main while main's event loop is busy. */
+	ownerWakeAsync(registry: AgentRegistryApi | undefined, agentId: string | undefined): Promise<OwnerWake> {
+		return this.#remote.call("ownerWake", registry, agentId);
 	}
 
 	/**
@@ -444,6 +621,14 @@ export class RemoteAsyncJobManager
 
 	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void {
 		this.#remote.callSync("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason));
+	}
+
+	async closeOwnerJobsAsync(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+	): Promise<void> {
+		await this.#remote.call("closeOwnerJobs", ownerId, lifecycle, toWireReason(reason));
 	}
 
 	outputsFor(id: string, generation: number): JobOutputSet {
@@ -485,8 +670,19 @@ export class RemoteAsyncJobManager
 	controllerFor(jobId: string, generation: number): AbortController {
 		const existing = this.#controllers.get(generation);
 		if (existing) return existing;
+		return this.#controllerOf(jobId, generation, this.#remote.callSync("signal", jobId, generation));
+	}
+
+	/** {@link controllerFor} with main's signal read by an awaited call. */
+	async controllerForAsync(jobId: string, generation: number): Promise<AbortController> {
+		const existing = this.#controllers.get(generation);
+		if (existing) return existing;
+		const signal = await this.#remote.call("signal", jobId, generation);
+		return this.#controllers.get(generation) ?? this.#controllerOf(jobId, generation, signal);
+	}
+
+	#controllerOf(jobId: string, generation: number, signal: AbortSignal | undefined): AbortController {
 		const controller = new AbortController();
-		const signal = this.#remote.callSync("signal", jobId, generation);
 		if (!signal) return controller;
 		const local = fromWireSignal(signal);
 		if (local.aborted) {
