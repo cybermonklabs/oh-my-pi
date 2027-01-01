@@ -1456,10 +1456,17 @@ fn dstackent(ex: &mut Expander<'_, '_>, ch: u8, val: usize) -> X<Option<Vec<u8>>
 }
 
 /// zsh `findcmd`'s search for `=cmd`: the external `name` over `$PATH` =
-/// `path` (a name with a `/` is itself when executable), through the
-/// pollable file system. The first pass parks the op ([`Stop::Probe`]);
-/// the replay reads the logged answer. Raw bytes.
-pub fn findcmd(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) -> X<Option<Vec<u8>>> {
+/// `path` (a name with a `/` is itself when executable), after the command
+/// table's `entry` that a search made
+/// ([`crate::bash::vm::probe::zsh_candidates`]: the relative elements before
+/// its directory first), through the pollable file system. The first pass parks
+/// the op ([`Stop::Probe`]); the replay reads the logged answer. Raw bytes.
+pub fn findcmd(
+	ex: &mut Expander<'_, '_>,
+	name: &[u8],
+	path: &[u8],
+	entry: Option<&[u8]>,
+) -> X<Option<Vec<u8>>> {
 	use crate::bash::vm::proc::Probe;
 	let atom = if ex.record {
 		replay(ex)
@@ -1475,13 +1482,44 @@ pub fn findcmd(ex: &mut Expander<'_, '_>, name: &[u8], path: &[u8]) -> X<Option<
 	Err(Stop::Probe(if slash {
 		Probe::Access { path: crate::bash::vm::probe::absolute(&ex.vp.cwd, name), mode: 4 }
 	} else {
-		Probe::Path { name: BString::from(name), path: BString::from(path) }
+		Probe::ZshPath {
+			name:  BString::from(name),
+			path:  BString::from(path),
+			entry: entry.map(BString::from),
+		}
 	}))
+}
+
+/// zsh `findcmd` for `name` that has an entry in the command table, file
+/// `entry` (`pinned`: `hash NAME=PATH` made it): that file, but for an
+/// entry a search made the relative elements of `$PATH` = `path` before
+/// its directory come first ([`findcmd`]).
+///
+/// # Errors
+/// As [`findcmd`].
+pub fn findcmd_after(
+	ex: &mut Expander<'_, '_>,
+	name: &[u8],
+	path: &[u8],
+	entry: &[u8],
+	pinned: bool,
+) -> X<Option<Vec<u8>>> {
+	let platform = ex.k.engine.config().platform;
+	let separator = crate::bash::vm::probe::path_separator(platform);
+	if pinned
+		|| !path
+			.split(|&c| c == separator)
+			.any(|d| crate::bash::vm::probe::relative_dir(d, platform))
+	{
+		return Ok(Some(entry.to_vec()));
+	}
+	findcmd(ex, name, path, Some(entry))
 }
 
 /// zsh `equalsubstr`: `=cmd` (`s` is `cmd`, possibly followed by text
 /// from a `(` or `:`): the command's path, from the command hash table or
-/// the host's resolution.
+/// the host's resolution. An entry a search made comes after the relative
+/// `$PATH` elements before its directory (zsh `findcmd`).
 ///
 /// # Errors
 /// `CMD not found` when `nomatch`.
@@ -1491,6 +1529,7 @@ pub fn equalsubstr(
 	assign: bool,
 	nomatch: bool,
 ) -> X<Option<Vec<u8>>> {
+	use crate::bash::store::{Key, Record};
 	let end = s
 		.iter()
 		.position(|&c| c == INPAR || (assign && c == b':'))
@@ -1499,21 +1538,23 @@ pub fn equalsubstr(
 	untokenize(&mut cmd);
 	crate::bash::pattern::zsh::remnulargs(&mut cmd);
 	let name = unmetafy(&cmd);
-	let found = if let Some(crate::bash::store::Record::CmdHash { path, .. }) =
-		state::record(ex.cx.store, ex.vp, crate::bash::store::Key::CmdHash(BStr::new(&name)))?
-	{
-		Some(path.to_vec())
+	let path_var = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+		.and_then(|v| v.as_scalar().map(BString::from))
+		.unwrap_or_default();
+	let entry = match state::record(ex.cx.store, ex.vp, Key::CmdHash(BStr::new(&name)))? {
+		Some(Record::CmdHash { path, hits }) => Some((path.to_vec(), hits & Record::CMD_PINNED != 0)),
+		_ => None,
+	};
+	let found = if let Some((path, pinned)) = entry {
+		findcmd_after(ex, &name, &path_var, &path, pinned)?
 	} else {
-		let path_var = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
-			.and_then(|v| v.as_scalar().map(BString::from))
-			.unwrap_or_default();
 		let why = crate::bash::host::ResolveCtx {
 			has_slash: name.contains(&b'/'),
 			via:       crate::bash::host::Via::Type,
 		};
 		match ex.cx.host.resolve(BStr::new(&name), ex.vp.mode, why) {
 			crate::bash::host::Resolved::External(p) => Some(p.to_vec()),
-			_ => findcmd(ex, &name, &path_var)?,
+			_ => findcmd(ex, &name, &path_var, None)?,
 		}
 	};
 	match found {

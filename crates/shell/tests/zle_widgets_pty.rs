@@ -430,6 +430,28 @@ fn magic_space_and_expand_history() {
 	]);
 }
 
+/// `expand-cmd-path` spells the command as zsh 5.9's `findcmd` finds it.
+/// After `hash -f` the entry for `p` is `$PWD/a/p`: `hash -f` skips the
+/// relative element `b`, and `c` is still empty. A relative `$PATH` element
+/// before the entry's directory is tried first, from the working directory,
+/// so `p` expands to `b/p` (the join took the entry). With `b/p` gone the
+/// entry is the expansion, though a new search would now find `c/p`. Each
+/// expansion is kept in a variable and printed with `-D` after
+/// `clear-screen`: the two shells run in different temporary directories, so
+/// a screen that shows an expansion in full differs between them.
+#[test]
+fn expand_cmd_path_tries_relative_path_elements_before_a_hash_entry() {
+	let rc = "bindkey '^Xe' expand-cmd-path\nmkdir -p b c a\n: > b/p\n: > a/p\nchmod +x b/p \
+	          a/p\npath=(b $PWD/c $PWD/a $path)\nhash -f\n: > c/p\nchmod +x c/p\n";
+	let ours =
+		same(rc, &["p\x18e\x01x=\r", "rm b/p\r", "p\x18e\x01y=\r", "\x0c", "print -rlD -- $x $y\r"]);
+	let lines: Vec<&str> = ours.lines().map(str::trim_end).collect();
+	// The entry after `rm b/p`, not a new search (`~/c/p`), and the
+	// relative element before it.
+	let seen = (lines.contains(&"~/a/p"), lines.contains(&"~/c/p"), lines.contains(&"b/p"));
+	assert_eq!(seen, (true, false, true), "(entry, new search, relative first):\n{ours}");
+}
+
 #[test]
 fn pound_insert_and_unmeta() {
 	same("", &["echo commented\x18#", "\x10\x18#", "echo a\x1b\rb\r"]);

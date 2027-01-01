@@ -503,7 +503,10 @@ pub enum Record {
 	CmdHash {
 		/// The command's path.
 		path: BString,
-		/// Lookups that found it (bash's `hits` column).
+		/// Lookups that found it (bash's `hits` column), in the low bits;
+		/// [`Record::CMD_PINNED`] marks zsh's `HASHED` entry and
+		/// [`Record::CMD_CHKDOT`] bash's `HASH_CHKDOT` one. One `u32`, so a
+		/// saved store keeps its layout.
 		hits: u32,
 	},
 	/// A scalar [`MiscKey`] value.
@@ -514,6 +517,42 @@ pub enum Record {
 	/// A root job's [`JobFact`]s ([`Key::JobFacts`]): a record of their
 	/// own, so that [`Record::Job`] keeps its layout.
 	JobFacts(Vec<JobFact>),
+}
+
+impl Record {
+	/// The bit of [`Record::CmdHash`]'s `hits` that marks bash's
+	/// `HASH_CHKDOT` entry: its search passed an element of `$PATH` that
+	/// names the working directory (`.`, an empty one) before or where it
+	/// found the file, so a lookup tries `./NAME` first (bash
+	/// `phash_search`).
+	pub const CMD_CHKDOT: u32 = 1 << 30;
+	/// The marks of [`Record::CmdHash`]'s `hits`, above its count.
+	const CMD_MARKS: u32 = Self::CMD_PINNED | Self::CMD_CHKDOT;
+	/// The bit of [`Record::CmdHash`]'s `hits` that marks zsh's `HASHED`
+	/// entry: one `hash NAME=PATH` made, which zsh's `whence -v` reports as
+	/// `NAME is hashed to PATH` and `whence -w` as `NAME: hashed`. An entry
+	/// a search or `hash NAME` made has it clear (`NAME is PATH`, `NAME:
+	/// command`).
+	pub const CMD_PINNED: u32 = 1 << 31;
+
+	/// [`Record::CmdHash`]'s `hits` after one more lookup: the count goes
+	/// up to its largest value and stops, and the marks stay.
+	#[must_use]
+	pub const fn cmd_hit(hits: u32) -> u32 {
+		let count = hits & !Self::CMD_MARKS;
+		let next = if count == !Self::CMD_MARKS {
+			count
+		} else {
+			count + 1
+		};
+		(hits & Self::CMD_MARKS) | next
+	}
+
+	/// [`Record::CmdHash`]'s lookup count, without the marks.
+	#[must_use]
+	pub const fn cmd_hits(hits: u32) -> u32 {
+		hits & !Self::CMD_MARKS
+	}
 }
 
 /// zsh sticky emulation (zsh `struct emulation_options`): the emulation
@@ -1448,7 +1487,8 @@ impl Attrs {
 	pub const ZSH_FLOAT_E: Self = Self(1 << 13);
 	/// zsh `-F`: float, fixed output.
 	pub const ZSH_FLOAT_F: Self = Self(1 << 14);
-	/// zsh `-h`: hide a special's specialness in a local.
+	/// zsh `-h` (`PM_HIDE`): a local made over a special so marked is an
+	/// ordinary parameter ([`Self::ZSH_ORDINARY`]).
 	pub const ZSH_HIDE: Self = Self(1 << 20);
 	/// zsh `-H`: hide the value in listings.
 	pub const ZSH_HIDEVAL: Self = Self(1 << 21);
@@ -1464,6 +1504,13 @@ impl Attrs {
 	pub const ZSH_LOCAL_SPECIAL: Self = Self(1 << 50);
 	/// Every zsh-only attribute (bash writes do not apply them).
 	pub const ZSH_ONLY: Self = Self(0x3f_e000);
+	/// zsh on a variable a scope binds: a local of a special's name that is
+	/// an ordinary parameter, not the special (zsh `typeset_single` without
+	/// `newspecial`: `local -h PATH`, or `local PATH` where the visible
+	/// `PATH` carries [`Self::ZSH_HIDE`]). The special's own uses (a command
+	/// search) read past it. Shares its bit with the function-only
+	/// [`Self::ZSH_ZSHSTORED`].
+	pub const ZSH_ORDINARY: Self = Self(1 << 49);
 	/// zsh/param/private on a variable: a private parameter (`private`,
 	/// `local -P`), visible only in the function scope binding it, not in
 	/// the functions that function calls. Shares its bit with the
@@ -1877,6 +1924,16 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// zsh: the array sides of special ties (`path`, `fpath`, …) whose
+	/// global parameter an `unset` left unset (zsh's `PM_UNSET` on it)
+	/// while the scalar side lives on (`Record::Words` of array names):
+	/// `unset path` under a function's `local PATH` unsets the global
+	/// `path` with the local `PATH`, and when the scope ends `PATH` comes
+	/// back set and `path` stays unset (zsh 5.9). An assignment to the
+	/// array at its global binding, or to the scalar while it is unset,
+	/// takes the name out (zsh `createparam`); absent: none
+	/// (`crate::bash::vm::zsh::specials`).
+	ZshUnsetTieArrays,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1969,6 +2026,7 @@ impl MiscKey {
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked
 			| Self::Profile
+			| Self::ZshUnsetTieArrays
 			| Self::HeldIgnored => true,
 		}
 	}

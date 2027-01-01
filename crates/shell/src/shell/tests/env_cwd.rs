@@ -359,6 +359,51 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	assert_eq!(fs::read_to_string(&out).expect("probe output"), "unset|kept");
 }
 
+/// On Windows an assignment to `PATHEXT`, its `unset`, and a `declare
+/// PATHEXT` without a value empty the command hash table, as for `PATH`
+/// (bash's `sv_path`; bash 5.2.37 empties it at `declare PATH`): a program
+/// found and hashed with `PATHEXT` `.COM` is not found once it is `.BAT`,
+/// is found again with `.COM`, and after `declare PATHEXT` and after
+/// `unset PATHEXT` nothing is hashed. The probe is `hash-probe.com` (a copy
+/// of `cmd.exe`): the engine resolves `name` to `name.exe` under any
+/// `PATHEXT`, as Git for Windows' bash does (`omp_vfs::msys::with_exe`), so
+/// a `.exe` probe would run after the table is emptied. The controls: an
+/// `.exe` program runs with `PATHEXT` `.EXE`, before and after.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pathext_change_empties_the_command_hash_table() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	let cmd = system.join("System32").join("cmd.exe");
+	fs::copy(&cmd, dir.path().join("hash-probe.com")).expect("copy cmd.exe to a .com");
+	fs::copy(&cmd, dir.path().join("exe-probe.exe")).expect("copy cmd.exe to a .exe");
+	let mut vars: HashMap<String, String> = std::env::vars()
+		.filter(|(key, _)| !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT"))
+		.collect();
+	vars.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+	vars.insert("PATHEXT".into(), ".EXE".into());
+	let out = dir.path().join("codes");
+	let command = format!(
+		"exe-probe /c exit 7; a=$?; PATHEXT=.COM; hash-probe /c exit 7; b=$?; PATHEXT=.BAT; \
+		 hash-probe /c exit 7; c=$?; PATHEXT=.COM; hash-probe /c exit 7; d=$?; declare PATHEXT; \
+		 hash -t hash-probe > /dev/null 2>&1; e=$?; PATHEXT=.EXE; exe-probe /c exit 7; f=$?; unset \
+		 PATHEXT; hash -t exe-probe > /dev/null 2>&1; printf '%s %s %s %s %s %s %s' \"$a\" \"$b\" \
+		 \"$c\" \"$d\" \"$e\" \"$f\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(vars, dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 127 7 1 7 1",
+		"`.EXE` control, `.COM`, `.BAT`, `.COM` again, `hash -t` after `declare PATHEXT`, `.EXE` \
+		 control again, then `hash -t` after `unset PATHEXT`"
+	);
+}
+
 /// The per-run env is the command's only: exported to what it runs, then
 /// every name is back to what it was, and shell-owned names are not
 /// overridden.
@@ -395,6 +440,65 @@ async fn per_run_env_is_scoped_to_the_run() {
 	assert_eq!(
 		run("printf '%s/%s' \"$PI_SCOPED\" \"${PI_ONLY-unset}\"", None).await,
 		"before/unset"
+	);
+}
+
+/// A function with a `local PATH` leaves no stale lookup: the call after
+/// it returns searches the caller's own `PATH` again. Two directories
+/// hold a `hb-probe` that prints its own letter; bash 5.2.37 and zsh 5.9
+/// both print `b a b` for this script, and a `hash -r` after the return
+/// changes nothing. The controls: a function that makes a local of
+/// another name keeps the hashed file (nothing flushes the table), and
+/// `unset PATH` after a `hash -p` answers 127, as both reference shells
+/// do.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_local_path_searches_for_the_command_again() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().expect("probe directory");
+	for letter in ["a", "b"] {
+		let sub = dir.path().join(letter);
+		fs::create_dir(&sub).expect("probe subdirectory");
+		let probe = sub.join("hb-probe");
+		fs::write(&probe, format!("#!/bin/sh\nprintf {letter}\n")).expect("probe file");
+		fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("probe mode");
+	}
+	let a = dir.path().join("a").display().to_string();
+	let b = dir.path().join("b").display().to_string();
+	let shell = Shell::new(None);
+	// One session runs them all, so each starts from an empty table.
+	let run = async |command: String| {
+		let (tx, rx) = flume::unbounded();
+		let result = shell
+			.run(
+				ShellRunOptions { command: format!("hash -r; {command}"), ..Default::default() },
+				Some(tx),
+				CancelToken::default(),
+			)
+			.await
+			.expect("run");
+		assert_eq!(result.exit_code, Some(0));
+		rx.drain().collect::<String>()
+	};
+	assert_eq!(
+		run(format!("PATH={b}; hash -p {a}/hb-probe hb-probe; g() {{ local FOO=1; }}; g; hb-probe"))
+			.await,
+		"a",
+		"control: a scope that binds no search variable keeps the hashed file"
+	);
+	assert_eq!(
+		run(format!("PATH={b}; hb-probe; f() {{ local PATH={a}; hb-probe; }}; f; hb-probe")).await,
+		"bab"
+	);
+	assert_eq!(
+		run(format!(
+			"PATH={a}; hash -p {b}/hb-probe hb-probe; unset PATH; hb-probe 2>/dev/null; printf '%s' \
+			 \"$?\""
+		))
+		.await,
+		"127"
 	);
 }
 

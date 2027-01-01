@@ -86,6 +86,10 @@ impl PmFlags {
 	pub const LOCAL: Self = Self(1 << 19);
 	/// `PM_LOWER`.
 	pub const LOWER: Self = Self(1 << 8);
+	/// This port's mark of a local of a special's name that is an ordinary
+	/// parameter ([`Attrs::ZSH_ORDINARY`]); zsh has no flag for it (its
+	/// ordinary local is a separate node), and no `PM_*` value uses the bit.
+	pub const ORDINARY: Self = Self(1 << 31);
 	/// `PM_READONLY`.
 	pub const READONLY: Self = Self(1 << 10);
 	/// `PM_REMOVABLE`: here only zsh/param/private's mark of a private
@@ -210,7 +214,7 @@ impl PmFlags {
 }
 
 /// Store attributes and the zsh flags they stand for (besides the type).
-const ATTR_MAP: [(Attrs, PmFlags); 13] = [
+const ATTR_MAP: [(Attrs, PmFlags); 14] = [
 	(Attrs::LOWER, PmFlags::LOWER),
 	(Attrs::UPPER, PmFlags::UPPER),
 	(Attrs::READONLY, PmFlags::READONLY),
@@ -224,6 +228,7 @@ const ATTR_MAP: [(Attrs, PmFlags); 13] = [
 	(Attrs::ZSH_HIDE, PmFlags::HIDE),
 	(Attrs::ZSH_HIDEVAL, PmFlags::HIDEVAL),
 	(Attrs::ZSH_PRIVATE, PmFlags::REMOVABLE),
+	(Attrs::ZSH_ORDINARY, PmFlags::ORDINARY),
 ];
 
 /// A parameter's value as zsh code sees it (raw bytes).
@@ -285,6 +290,12 @@ impl Param {
 			lazy: false,
 			attrs: flags.to_attrs(0, 0),
 		}
+	}
+
+	/// Whether a function call's prefix assignment binds it (`a=7 f`,
+	/// [`Attrs::TEMP`]), not a local.
+	pub const fn is_temp(&self) -> bool {
+		self.attrs.contains(Attrs::TEMP)
 	}
 
 	/// The parameter a computed special shows, on the shell's `platform`
@@ -375,11 +386,13 @@ impl Param {
 			_ => "scalar",
 		});
 		// zsh/complete's specials are locals of the completion function
-		// (`makecompparams` at `locallevel + 1`).
-		if (self.scope.is_some() && self.special.is_none())
-			|| matches!(self.special, Some(Special::Comp(_)))
-			|| f.contains(PmFlags::LOCAL)
-		{
+		// (`makecompparams` at `locallevel + 1`). A special a scope binds
+		// (`local PATH`) is a local too. What a function call's prefix
+		// assignment binds is none (`x=2 f`, `PATH=$B f`: zsh sets the
+		// parameter itself and puts its value back after the call).
+		let bound =
+			self.scope.is_some() && !self.is_temp() && self.special.is_none_or(Special::is_plain);
+		if bound || matches!(self.special, Some(Special::Comp(_))) || f.contains(PmFlags::LOCAL) {
 			s.push_str("-local");
 		}
 		for (flag, word) in [
@@ -857,7 +870,7 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 	// Only ordinary parameters need the stored value. A computed special
 	// uses its backing binding's attributes, never a copy of its value.
 	let hide = !pstate.unhidden && sp.is_some_and(|s| s.flags().contains(PmFlags::HIDE));
-	let hidden = attrs.is_some_and(|a| a.contains(Attrs::ZSH_HIDE) || (hide && scope.is_some()));
+	let hidden = attrs.is_some_and(|a| a.contains(Attrs::ZSH_ORDINARY) || (hide && scope.is_some()));
 	// A read of one key leaves an ordinary association in the store
 	// ([`stored_elem`] looks the key up there).
 	let mut keyed_stored = false;
@@ -869,7 +882,7 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 				name,
 				v,
 				scope,
-				sp.filter(|s| s.is_plain() && !v.attrs.contains(Attrs::ZSH_HIDE)),
+				sp.filter(|s| s.is_plain() && !v.attrs.contains(Attrs::ZSH_ORDINARY)),
 				matches!(defer, Defer::All | Defer::Stored) || keyed_stored,
 			);
 			p.lazy = keyed_stored;
@@ -895,7 +908,14 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 			if attrs.is_some() && !local && !sp.is_backed_by(name) {
 				shadowed(ex, name);
 			}
-			let mut p = if pstate.unset {
+			// An `unset` left the global `path` unset under a local `PATH`
+			// ([`specials::array_left_unset`]): zsh's `PM_UNSET` on it, so
+			// `$parameters` leaves it out and `typeset -U path` sets no value.
+			let tie_unset = match sp {
+				Special::TiedArray(t) => specials::array_left_unset(ex, t)?,
+				_ => false,
+			};
+			let mut p = if pstate.unset || tie_unset {
 				// `unset` kept the special, `PM_UNSET`.
 				let flags = sp.flags().with(PmFlags::UNSET);
 				let value = match flags.type_bits() {
@@ -918,13 +938,25 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 				p.flags = p.flags.with(PmFlags::LOCAL);
 				p.scope = scope;
 			}
-			// `typeset -U path`: the array side of a special tie is unique,
-			// marked on the record of its scalar, which holds its value.
-			if let Special::TiedArray(t) = sp
-				&& state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
-					.is_some_and(|v| v.attrs.contains(Attrs::ZSH_UNIQUE))
-			{
-				p.flags = p.flags.with(PmFlags::UNIQUE);
+			if let Special::TiedArray(t) = sp {
+				// `typeset -U path`: the array side of a special tie is
+				// unique, marked on the record of its scalar, which holds its
+				// value (the special's, past a local hiding it), or, made
+				// local ([`specials::make_local_array`]), on its own binding.
+				let unique = if local {
+					attrs.is_some_and(|a| a.contains(Attrs::ZSH_UNIQUE))
+				} else {
+					let scalar = t.scalar().as_bytes();
+					state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, scalar)?
+						.is_some_and(|v| v.attrs.contains(Attrs::ZSH_UNIQUE))
+				};
+				if unique {
+					p.flags = p.flags.with(PmFlags::UNIQUE);
+				}
+				// `typeset -h path` on a local `path` ([`set_flags`]).
+				if local && attrs.is_some_and(|a| a.contains(Attrs::ZSH_HIDE)) {
+					p.flags = p.flags.with(PmFlags::HIDE);
+				}
 			}
 			return Ok(Some(p));
 		}
@@ -936,8 +968,8 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 		}
 		return Ok(None);
 	};
-	// A local hiding a special (`typeset -h`) is an ordinary parameter.
-	let sp = sp.filter(|_| !p.attrs.contains(Attrs::ZSH_HIDE));
+	// A local hiding a special (`local -h PATH`) is an ordinary parameter.
+	let sp = sp.filter(|_| !p.attrs.contains(Attrs::ZSH_ORDINARY));
 	// On a special tie's scalar the mark is its array's ([`set_flags`]):
 	// `PATH=…` keeps its words.
 	if matches!(sp, Some(Special::TiedScalar(_))) {
@@ -1771,10 +1803,28 @@ fn store_param(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	store_param_assignment(ex, pm, false)
 }
 
+/// What a store of a [`Param`] tells zsh's setter of the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+	/// A value was assigned or converted: the setter runs.
+	Value,
+	/// Only the flags changed (`export PATH`, `typeset -h PATH`): no value
+	/// goes through the setter.
+	FlagsOnly,
+}
+
 // Arithmetic opts in at the value setter, not after synchronization: a
 // committed value remains an assignment even when a later tie/prompt hook
 // fails.
 fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) -> X<()> {
+	store_param_as(ex, pm, trace, Store::Value)
+}
+
+/// [`store_param_assignment`]; with [`Store::FlagsOnly`] the search hook
+/// ([`search_var_changed`]) does not run: zsh 5.9 keeps a `hash` pin at
+/// `export PATH`, `typeset -x`, `+x`, `-h` or `-hx PATH` and `readonly
+/// PATH`, which set no value.
+fn store_param_as(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool, store: Store) -> X<()> {
 	if let Some(sp) = pm.special
 		&& !sp.is_plain()
 	{
@@ -1855,6 +1905,16 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	if !pm.flags.contains(PmFlags::UNSET) {
 		attrs = attrs.without(Attrs::INVISIBLE);
 	}
+	// zsh `createparam` over the unset scalar of a special tie sets its
+	// global array again ([`specials::mark_array_unset`]): zsh 5.9's `f() {
+	// local PATH=$B; unset path; PATH=$C; }; f` leaves `path` set.
+	if store == Store::Value
+		&& let Some(Special::TiedScalar(t)) = pm.special
+		&& state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &pm.name)?
+			.is_none_or(|v| v.attrs.contains(Attrs::INVISIBLE))
+	{
+		specials::mark_array_unset(ex, t, false)?;
+	}
 	let level = level_for(pm);
 	state::store_var(
 		&mut ex.k.root,
@@ -1883,8 +1943,27 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	{
 		super::nameddir::scalar_assigned(ex, &pm.name, s)?;
 	}
-	// zsh `arrfixenv`: a new `PATH` empties the command hash table.
-	if pm.name == "PATH" {
+	if store == Store::FlagsOnly {
+		return Ok(());
+	}
+	search_var_changed(ex, pm.name.as_bytes())
+}
+
+/// zsh `arrfixenv`: a new `PATH` empties the command hash table. On a
+/// Windows engine a new `PATHEXT` changes which file a bare name runs, so
+/// it empties it too ([`builtins::resets_hash`]). The general store
+/// ([`store_param_assignment`]), the store in place of a plain scalar
+/// ([`store_direct`]) and an unset ([`unset_pm`]) call this. A function's
+/// local that hides the special (`local -h PATH`) is an ordinary
+/// parameter, which no search reads ([`state::lookup_special`]): a store
+/// into it leaves the table, as zsh 5.9 does. A global `typeset -h PATH`
+/// is the special itself, and a store into it empties the table.
+///
+/// [`builtins::resets_hash`]: crate::bash::vm::builtins::resets_hash
+fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	if crate::bash::vm::builtins::resets_hash(ex.k.engine.config().platform, name)
+		&& !state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)?
+	{
 		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 	}
 	Ok(())
@@ -1899,8 +1978,8 @@ fn share_prompt(ex: &mut Expander<'_, '_>, name: &[u8], s: &BString) -> X<()> {
 			continue;
 		}
 		let old = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, other)?;
-		// A hidden local of that name (`typeset -h`) is a plain parameter.
-		if old.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE)) {
+		// A local hiding the special (`local -h PS1`) is a plain parameter.
+		if old.is_some_and(|v| v.attrs.contains(Attrs::ZSH_ORDINARY)) {
 			continue;
 		}
 		let attrs = old.map_or(Attrs::NONE, |v| v.attrs.without(Attrs::INVISIBLE));
@@ -2028,6 +2107,14 @@ fn create(ex: &mut Expander<'_, '_>, name: &[u8], flags: PmFlags) -> X<Param> {
 	// stays special: zsh reuses its node, so the assignment sets the scalar.
 	pm.special = specials::as_started(ex, specials::lookup(name), name)?
 		.filter(|s| s.is_plain() || matches!(s, Special::TiedArray(_)));
+	// An unset local hiding the special (`local -h PATH; unset PATH`): zsh
+	// reuses that ordinary parameter's node, so `PATH=$C` sets the local,
+	// which no command search reads ([`state::lookup_special`]); its `-h`
+	// is gone (zsh 5.9's `${(t)PATH}` is `scalar-local`).
+	if pm.special.is_some() && state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)? {
+		pm.special = None;
+		pm.flags = pm.flags.with(PmFlags::ORDINARY);
+	}
 	if let Some(sp @ Special::TiedArray(_)) = pm.special {
 		pm.flags = sp.flags().with(pm.flags.without(PmFlags::UNSET));
 	}
@@ -2087,6 +2174,11 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	if pm.flags.contains(PmFlags::READONLY) {
 		return Err(readonly(&pm.name));
 	}
+	// `unset PATH` of a function's local of the special: its partner, the
+	// global `path`, is unset with it ([`specials::unset_tie_side`]).
+	if let Some(Special::TiedScalar(t)) = pm.special {
+		specials::unset_tie_side(ex, t)?;
+	}
 	if let Some(sp) = pm.special
 		&& !sp.is_plain()
 	{
@@ -2104,6 +2196,9 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &other, state::UnsetKeeps::AllScoped);
 	}
 	drop_shadowing_privates(ex, pm)?;
+	if keep_hidden_path(ex, &pm.name, false)? {
+		return search_var_changed(ex, &pm.name);
+	}
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
 	// unset, with its flags (`export`, its type), so a later assignment
 	// exports it again.
@@ -2125,7 +2220,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 			Level::Dynamic,
 			state::VarEdit::Replace(var),
 		)?;
-		return Ok(());
+		return search_var_changed(ex, &pm.name);
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
 	// zsh's `strsetfn(pm, NULL)` empties the variable the other prompt
@@ -2135,7 +2230,72 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		share_prompt(ex, &pm.name, &BString::default())?;
 	}
 	// zsh `unsetparam_pm` clears `PM_DECLARED` (like ksh, not bash).
-	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)
+	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)?;
+	// An unset changes the search as an assignment does: on a Windows
+	// engine `unset PATHEXT` empties the command hash table.
+	search_var_changed(ex, &pm.name)
+}
+
+/// zsh `unsetparam_pm` keeps the special `PATH` at level 0, unset, with
+/// its flags: one `typeset -h` hid stays hidden through `unset PATH` (and
+/// `unset path`) and a later assignment ([`kept_unset`]), so a later
+/// `local PATH` in a function is an ordinary parameter and keeps the
+/// command hash table (zsh 5.9). Every tie's scalar that holds its own
+/// value does the same ([`specials::is_stored_tie_scalar`]): zsh 5.9's
+/// `typeset -h FPATH; unset FPATH; g() { local FPATH=$C; print
+/// ${(t)FPATH}; }; g` prints `scalar-local`. Here the scalar that carries
+/// [`Attrs::ZSH_HIDE`] stays, unset ([`Attrs::INVISIBLE`]), as a local
+/// one does in any case ([`state::UnsetKeeps::AllScoped`]): the visible
+/// binding, or with `special` the special itself past every local hiding
+/// it, which `unset path` unsets ([`state::lookup_special_declared`]).
+/// `false` for any other binding, which the caller removes.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn keep_hidden_path(ex: &mut Expander<'_, '_>, name: &[u8], special: bool) -> X<bool> {
+	if !specials::is_stored_tie_scalar(name) {
+		return Ok(false);
+	}
+	let var = if special {
+		state::lookup_special_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+	} else {
+		state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+	};
+	let Some(var) = var.filter(|v| v.attrs.contains(Attrs::ZSH_HIDE)).cloned() else {
+		return Ok(false);
+	};
+	let var = Var {
+		attrs: var
+			.attrs
+			.with(Attrs::INVISIBLE)
+			.without(Attrs::ZSH_DEFAULTED),
+		value: VarValue::Str(BString::default()),
+	};
+	if special {
+		state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, name, Some(var));
+		return Ok(true);
+	}
+	state::edit_var(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		name,
+		Level::Dynamic,
+		state::VarEdit::Replace(var),
+	)?;
+	Ok(true)
+}
+
+/// A parameter `unset` kept (zsh `unsetparam_pm`), which an assignment
+/// sets again with its flags, `export` included: a stored special, and
+/// the global tie scalar (`PATH`, `FPATH`, …) that `typeset -h` hid
+/// ([`keep_hidden_path`]). An unset local hiding `PATH` loses its `-h`
+/// with a new value (zsh 5.9's `${(t)PATH}` is then `scalar-local`).
+pub(crate) fn kept_unset(pm: &Param) -> bool {
+	matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
+		|| (specials::is_stored_tie_scalar(&pm.name)
+			&& pm.scope.is_none()
+			&& pm.flags.contains(PmFlags::HIDE))
 }
 
 /// Drop `attrs` from the visible variable `name` when it has them.
@@ -2799,7 +2959,7 @@ fn store_direct(ex: &mut Expander<'_, '_>, name: &[u8], ty: PmFlags, value: &[u8
 	if ty == PmFlags::SCALAR {
 		super::nameddir::scalar_assigned(ex, name, value)?;
 	}
-	Ok(())
+	search_var_changed(ex, name)
 }
 
 /// zsh `assignaparam` of `name+=(val)` (metafied elements) when `name` is
@@ -2932,9 +3092,9 @@ pub(super) fn assignsparam_meta(
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
-					// A stored special `unset` kept (`unsetparam_pm`): set
-					// again with its flags, `export` included.
-					Some(mut pm) if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX) => {
+					// A parameter `unset` kept: set again with its flags,
+					// `export` included.
+					Some(mut pm) if kept_unset(&pm) => {
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
@@ -3288,10 +3448,14 @@ pub fn unset_stub(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
 }
 
 /// zsh `createparam` on an unset module special (after `unset mapfile`,
-/// `unset options`) sets it again instead of making a new parameter.
+/// `unset options`) sets it again instead of making a new parameter; so
+/// does an assignment to the array side of a special tie an `unset` left
+/// unset ([`specials::revive_tied_array`]).
 fn revive_special(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 	if name == b"mapfile" {
 		crate::bash::vm::builtins::zsh_mod_mapfile::revive(ex)?;
+	} else if let Some(Special::TiedArray(t)) = specials::lookup(name) {
+		specials::revive_tied_array(ex, t)?;
 	} else {
 		zsh_module::set_param_unset(ex, name, false)?;
 	}
@@ -3410,13 +3574,13 @@ pub fn setnparam(
 	if was_unset {
 		v = None;
 	}
-	// A stored special `unset` kept (`unsetparam_pm`) is set again with
-	// its flags, `export` included.
+	// A parameter `unset` kept ([`kept_unset`]) is set again with its
+	// flags, `export` included.
 	if v.is_none()
 		&& !sub
 		&& let Some(mut pm) = getparam(ex, name)?
 		&& pm.flags.contains(PmFlags::UNSET)
-		&& matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
+		&& kept_unset(&pm)
 	{
 		pm.flags = pm.flags.without(PmFlags::UNSET);
 		v = Some(Value::of(pm));
@@ -3768,6 +3932,25 @@ pub fn set_flags(
 	width: u16,
 	base: u8,
 ) -> X<()> {
+	set_flags_given(ex, name, flags, width, base, flags)
+}
+
+/// [`set_flags`] where `given` holds the flags the command itself gave
+/// (zsh `typeset_single`'s `on`): zsh applies `-U` through the value's
+/// setter only when the command gives it, so `typeset -x path` over a
+/// unique `path` keeps a `hash` pin and a repeated `typeset -U path`
+/// drops it (zsh 5.9).
+///
+/// # Errors
+/// A math error converting the value, a store failure.
+pub fn set_flags_given(
+	ex: &mut Expander<'_, '_>,
+	name: &[u8],
+	flags: PmFlags,
+	width: u16,
+	base: u8,
+	given: PmFlags,
+) -> X<()> {
 	let Some(mut pm) = getparam(ex, name)? else {
 		createparam(ex, name, flags, width, base, Level::Dynamic);
 		return Ok(());
@@ -3786,20 +3969,51 @@ pub fn set_flags(
 			return Ok(());
 		}
 		// `typeset ±U path`: the array side of a special tie, whose value its
-		// scalar's record holds, marks its uniqueness there (scoped with
-		// it, `local -U path`) and drops repeated entries now.
+		// scalar's record holds, marks its uniqueness there (`typeset -gU
+		// path`, scoped with a local `PATH`) and drops repeated entries now.
+		// That is the special scalar itself, past a local hiding it. An
+		// array made local itself (`local -U path`,
+		// [`specials::make_local_array`]) keeps the mark on its own binding.
 		if let Special::TiedArray(t) = sp {
 			let unique = flags.contains(PmFlags::UNIQUE);
 			let scalar = t.scalar().as_bytes();
-			if let Some(mut var) = state::lookup(&ex.k.root, ex.cx.store, ex.vp, scalar)?.cloned() {
-				var.attrs = if unique {
-					var.attrs.with(Attrs::ZSH_UNIQUE)
+			let mark = |a: Attrs| {
+				if unique {
+					a.with(Attrs::ZSH_UNIQUE)
 				} else {
-					var.attrs.without(Attrs::ZSH_UNIQUE)
+					a.without(Attrs::ZSH_UNIQUE)
+				}
+			};
+			let own = match pm.scope {
+				Some(i) => state::scope_var(ex.cx.store, ex.vp, i, name)?
+					.flatten()
+					.filter(|v| v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL))
+					.map(|v| (i, v)),
+				None => None,
+			};
+			if let Some((i, mut var)) = own {
+				var.attrs = mark(var.attrs);
+				// `typeset ±h path` on that local array: the mark rides on its
+				// own binding too, so a local `path` a called function makes is
+				// an ordinary parameter (zsh `typeset_single` makes no new
+				// special over a `PM_HIDE` one). A global `path` has no binding
+				// of its own for the mark.
+				var.attrs = if flags.contains(PmFlags::HIDE) {
+					var.attrs.with(Attrs::ZSH_HIDE)
+				} else {
+					var.attrs.without(Attrs::ZSH_HIDE)
 				};
-				state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var), Level::Dynamic);
+				state::scope_set(&mut ex.k.root, ex.cx.store, ex.vp, i, name, Some(var));
+			} else if let Some(mut var) =
+				state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, scalar)?.cloned()
+			{
+				var.attrs = mark(var.attrs);
+				state::store_special(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var));
 			}
-			if unique {
+			// The setter runs only when the command gives `-U`, on an array
+			// that is set (zsh 5.9 keeps `path` unset, and `PATH`, after
+			// `typeset -U path` over an unset `path`).
+			if unique && given.contains(PmFlags::UNIQUE) && !pm.flags.contains(PmFlags::UNSET) {
 				store_param(ex, &pm)?;
 			}
 			return Ok(());
@@ -3811,7 +4025,7 @@ pub fn set_flags(
 		}
 		return Ok(());
 	}
-	match new_type {
+	let store = match new_type {
 		PmFlags::INTEGER if !pm.flags.contains(PmFlags::UNSET) => {
 			let n = if text.is_empty() {
 				0
@@ -3819,6 +4033,7 @@ pub fn set_flags(
 				arith::mathevali(ex, &metafy(&text))?
 			};
 			pm.value = PValue::Scalar(int_text(ex, &pm, n)?);
+			Store::Value
 		},
 		PmFlags::EFLOAT | PmFlags::FFLOAT if !pm.flags.contains(PmFlags::UNSET) => {
 			let d = if text.is_empty() {
@@ -3827,6 +4042,7 @@ pub fn set_flags(
 				arith::matheval(ex, &metafy(&text))?.to_float()
 			};
 			pm.value = PValue::Scalar(float_store(d));
+			Store::Value
 		},
 		PmFlags::ARRAY if old_type != PmFlags::ARRAY => {
 			pm.value = PValue::Array(if text.is_empty() {
@@ -3834,12 +4050,23 @@ pub fn set_flags(
 			} else {
 				vec![text]
 			});
+			Store::Value
 		},
-		PmFlags::HASHED if old_type != PmFlags::HASHED => pm.value = PValue::Hash(Vec::new()),
-		PmFlags::SCALAR if old_type != PmFlags::SCALAR => pm.value = PValue::Scalar(text),
-		_ => {},
-	}
-	store_param(ex, &pm)
+		PmFlags::HASHED if old_type != PmFlags::HASHED => {
+			pm.value = PValue::Hash(Vec::new());
+			Store::Value
+		},
+		PmFlags::SCALAR if old_type != PmFlags::SCALAR => {
+			pm.value = PValue::Scalar(text);
+			Store::Value
+		},
+		// `typeset -U` keeps the unique words through the setter
+		// (`uniqarray`, then `arrfixenv`): zsh 5.9 empties the command
+		// hash table at `typeset -U PATH`. Any other flag sets no value.
+		_ if given.contains(PmFlags::UNIQUE) => Store::Value,
+		_ => Store::FlagsOnly,
+	};
+	store_param_as(ex, &pm, false, store)
 }
 
 /// `typeset -T SCALAR array [sep]` (zsh `typeset_single`'s tie handling):
