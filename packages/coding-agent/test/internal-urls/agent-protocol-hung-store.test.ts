@@ -20,6 +20,8 @@ import {
 	type AgentRegistryApi,
 	type AgentStatus,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -35,6 +37,8 @@ interface HungStore {
 	storage: SessionStorage;
 	/** Every asynchronous call; each settles once the store is released and the file store answered it. */
 	calls: Promise<unknown>[];
+	/** The method of each call in {@link calls}, in order. */
+	methods: string[];
 	/** Resolves once the store has been called `count` times. */
 	asked(count?: number): Promise<void>;
 	release(): void;
@@ -54,12 +58,14 @@ function hungStore(): HungStore {
 					if (!(result instanceof Promise)) return result;
 					const call = gate.promise.then(() => result);
 					store.calls.push(call);
+					store.methods.push(String(key));
 					for (const waiter of waiters) if (store.calls.length >= waiter.count) waiter.resolve();
 					return call;
 				};
 			},
 		}),
 		calls: [],
+		methods: [],
 		asked(count = 1) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			if (store.calls.length >= count) resolve();
@@ -528,5 +534,100 @@ describe("a message to an agent the caller's tree may hold ends at the call's ab
 		expect(sent.error?.message).toContain("Message to agent://Ghost not sent");
 		expect(sent.error?.message).toContain("did not resolve within 1m");
 		expect(sent.error?.message).toContain("Nothing was delivered");
+	});
+});
+
+/** A transcript of session `id` that holds only its header. */
+function headerOnly(id: string): string {
+	return `${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: "2026-12-30T00:00:00.000Z", cwd: "/tmp" })}\n`;
+}
+
+/** A live agent `id` of the caller's tree that records the messages it takes. */
+function liveRecipient(id: string, kind: "main" | "sub" = "sub"): IrcMessage[] {
+	const messages: IrcMessage[] = [];
+	const sessionFile = kind === "main" ? rootSessionFile : path.join(artifactsDir, `${id}.jsonl`);
+	if (kind === "sub") fs.writeFileSync(sessionFile, headerOnly(`live-${id}`));
+	AgentRegistry.global().unregister(id);
+	AgentRegistry.global().register({
+		id,
+		displayName: id,
+		kind,
+		...(kind === "sub" ? { parentId: "Main" } : {}),
+		status: "running",
+		session: {
+			...liveSession([]),
+			deliverIrcMessage: async (message: IrcMessage) => {
+				messages.push(message);
+				return "injected";
+			},
+		} as unknown as AgentSession,
+		sessionFile,
+		sessionStorage: store.storage,
+	});
+	return messages;
+}
+
+/** `write <url>` of a message from `senderId`, whose transcript `sessionFile` lies in the store. */
+async function sendAs(senderId: string, sessionFile: string, url: string) {
+	const session: ToolSession = {
+		cwd: tempDir.path(),
+		hasUI: false,
+		getSessionFile: () => sessionFile,
+		getSessionSpawns: () => "*",
+		getAgentId: () => senderId,
+		taskDepth: senderId === "Main" ? 0 : 1,
+		agentRegistry: AgentRegistry.global(),
+		settings: Settings.isolated(),
+		sessionManager: {
+			getStorage: () => store.storage,
+			getEntries: () => [],
+		} as unknown as ToolSession["sessionManager"],
+	};
+	return await new AgentProtocolHandler().write(new URL(url) as never, `via ${url}`, { session });
+}
+
+describe("a message to a name that matches one live agent ignoring case asks the store one key, not the tree", () => {
+	// The bus keeps the registry it first saw, which the registry reset of the last test replaced.
+	beforeEach(() => IrcBus.resetGlobalForTests());
+	afterEach(() => IrcBus.resetGlobalForTests());
+
+	/** The root's transcript, which a subagent's climb to its root finds, and transcripts only a scan of the tree reads. */
+	function parkedTree(): void {
+		fs.writeFileSync(rootSessionFile, headerOnly("root"));
+		fs.writeFileSync(path.join(artifactsDir, "Other.jsonl"), headerOnly("other"));
+		fs.mkdirSync(path.join(artifactsDir, "Other"));
+		fs.writeFileSync(path.join(artifactsDir, "Other", "Deep.jsonl"), headerOnly("deep"));
+	}
+
+	it("delivers main, MAIN and parent from a subagent to the main session", async () => {
+		store.release();
+		parkedTree();
+		const main = liveRecipient("Main", "main");
+		liveRecipient("Sender");
+
+		for (const name of ["main", "MAIN", "parent"]) {
+			await sendAs("Sender", path.join(artifactsDir, "Sender.jsonl"), `agent://${name}`);
+		}
+
+		expect(main.map(message => [message.from, message.to, message.body])).toEqual([
+			["Sender", "Main", "via agent://main"],
+			["Sender", "Main", "via agent://MAIN"],
+			["Sender", "Main", "via agent://parent"],
+		]);
+		expect(AgentRegistry.global().get("Other")).toBeUndefined();
+		// The climb to the root and the look for a transcript of exactly the typed name: keys alone, no transcript read.
+		expect([...new Set(store.methods)]).toEqual(["exists"]);
+	});
+
+	it("delivers a miscased name from the main session to the live agent it matches", async () => {
+		store.release();
+		parkedTree();
+		const worker = liveRecipient("Worker");
+
+		await sendAs("Main", rootSessionFile, "agent://worker");
+
+		expect(worker.map(message => [message.from, message.to])).toEqual([["Main", "Worker"]]);
+		expect(AgentRegistry.global().get("Other")).toBeUndefined();
+		expect([...new Set(store.methods)]).toEqual(["exists"]);
 	});
 });

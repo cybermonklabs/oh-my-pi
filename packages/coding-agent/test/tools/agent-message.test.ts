@@ -342,6 +342,94 @@ describe("write agent:// messaging", () => {
 		}
 	});
 
+	/** A live agent `id` of the root's tree that records the messages it takes, with its transcript under `root/`. */
+	async function liveTreeAgent(dir: TempDir, id: string, kind: "main" | "sub" = "sub") {
+		const sessionFile = kind === "main" ? dir.join("root.jsonl") : dir.join("root", `${id}.jsonl`);
+		if (kind === "sub") await Bun.write(sessionFile, sessionJsonl(`live-${id}`));
+		const messages: IrcMessage[] = [];
+		registry.unregister(id);
+		registry.register({
+			id,
+			displayName: id,
+			kind,
+			...(kind === "sub" ? { parentId: "Main" } : {}),
+			status: "running",
+			sessionFile,
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					messages.push(message);
+					return "injected";
+				},
+			} as AgentSession,
+		});
+		return messages;
+	}
+
+	it("delivers a miscased name to the one live agent it matches, without a scan of the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		const { tool, messages } = await rootWithEndedHelper(dir);
+		const live = await liveTreeAgent(dir, "Worker");
+		try {
+			const result = await tool.execute("miscased-live", { path: "agent://worker", content: "go on" });
+			expect(result.content).toEqual([{ type: "text", text: "Delivered to Worker." }]);
+			expect(live).toMatchObject([{ from: "Main", to: "Worker", body: "go on" }]);
+			expect(messages).toEqual([]);
+			// No scan of the tree ran: the transcripts only a scan registers stay unregistered.
+			expect(registry.get("Other")).toBeUndefined();
+			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	it("delivers a subagent's messages to main, MAIN and parent to the main session, without a scan of the tree", async () => {
+		using dir = TempDir.createSync("@omp-root-child-message-");
+		await rootWithEndedHelper(dir);
+		const main = await liveTreeAgent(dir, "Main", "main");
+		await liveTreeAgent(dir, "Sender");
+		const tool = new WriteTool({
+			...makeSession({ senderId: "Sender" }),
+			cwd: dir.path(),
+			taskDepth: 1,
+			getSessionFile: () => dir.join("root", "Sender.jsonl"),
+		});
+		try {
+			for (const name of ["main", "MAIN", "parent"]) {
+				const result = await tool.execute(`to-${name}`, { path: `agent://${name}`, content: `via ${name}` });
+				expect(result.content).toEqual([{ type: "text", text: "Delivered to Main." }]);
+			}
+			expect(main.map(message => [message.from, message.to, message.body])).toEqual([
+				["Sender", "Main", "via main"],
+				["Sender", "Main", "via MAIN"],
+				["Sender", "Main", "via parent"],
+			]);
+			expect(registry.get("Other")).toBeUndefined();
+			expect(registry.get("Deep")).toBeUndefined();
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+		}
+	});
+
+	// Only where `worker.jsonl` and `Worker.jsonl` are two files, as on Linux; where the filesystem ignores case the
+	// live agent's transcript takes the name, which the miscased test above covers.
+	it.skipIf(process.platform === "darwin" || process.platform === "win32")(
+		"leaves a miscased name to the stored transcript of exactly that name, not to the live agent it matches",
+		async () => {
+			using dir = TempDir.createSync("@omp-root-child-message-");
+			const { tool, peerFile, messages } = await rootWithEndedHelper(dir, [], "worker");
+			const live = await liveTreeAgent(dir, "Worker");
+			try {
+				const result = await tool.execute("exact-stored", { path: "agent://worker", content: "go on" });
+				expect(result.content).toEqual([{ type: "text", text: "Queued for worker (was parked; revived)." }]);
+				expect(registry.get("worker")?.sessionFile).toBe(peerFile);
+				expect(messages).toMatchObject([{ from: "Main", to: "worker", body: "go on" }]);
+				expect(live).toEqual([]);
+			} finally {
+				await AgentLifecycleManager.global().dispose();
+			}
+		},
+	);
+
 	it("leaves a Vibe child of the root session to the scan, which keeps it out of the roster", async () => {
 		using dir = TempDir.createSync("@omp-root-child-message-");
 		const spawn = {

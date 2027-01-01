@@ -392,6 +392,29 @@ export async function registerRootChildTranscript(
 }
 
 /**
+ * Whether the session tree `sessionFileHint` (else the main session) lives in holds the transcript the roster scan
+ * would register under exactly `fsId` (see `treeTranscriptExists`), found with a look at one folder or key. False
+ * without a tree, where the scan registers nothing. Undefined when only the scan can tell, a fault included.
+ */
+export async function hasTreeTranscript(
+	registry: AgentRegistryApi,
+	sessionFileHint: string | null | undefined,
+	fsId: string,
+	storage: SessionStorage | undefined,
+): Promise<boolean | undefined> {
+	storage = customSessionStorage(storage);
+	try {
+		const root = await resolveRootSessionFile(registry, sessionFileHint, storage);
+		if (!root) return false;
+		const { treeTranscriptExists } = await import("./persisted-scan");
+		return await treeTranscriptExists(root, fsId, storage);
+	} catch (error) {
+		logger.warn("Persisted agent lookup failed; scanning the roster instead", { error: rosterScanError(error) });
+		return undefined;
+	}
+}
+
+/**
  * Register persisted subagent and advisor transcripts as parked registry refs.
  *
  * `rootParentId` attributes the direct children of `sessionFile`'s own directory to that id instead of the

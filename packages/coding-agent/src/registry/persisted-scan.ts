@@ -1212,3 +1212,33 @@ export async function registerPersistedRootChild(
 	);
 	return registered ? fsId : heldAs();
 }
+
+/**
+ * Whether the tree of the root session `rootSessionFile` holds the transcript the roster scan would register under
+ * exactly `fsId`: `<root>/<fsId>.jsonl`, or for a nested agent, whose id holds its parent's id and a dot, the file of
+ * that name in its parent's folder (`<root>/a/a.b/a.b.c.jsonl` for `a.b.c`). It reads one folder listing on disk, whose
+ * names compare exactly where the filesystem ignores case, or one key of a store. Undefined when only the scan can
+ * tell: a name no such transcript can have, or a copy into the tree still running.
+ */
+export async function treeTranscriptExists(
+	rootSessionFile: string,
+	fsId: string,
+	storage: SessionStorage | undefined,
+): Promise<boolean | undefined> {
+	storage = customSessionStorage(storage);
+	const name = `${fsId}.jsonl`;
+	const segments = fsId.split(".");
+	if (
+		path.basename(name) !== name ||
+		segments.some(segment => !segment) ||
+		!isSubSessionTranscriptName(name) ||
+		isAdvisorTranscriptName(name)
+	) {
+		return undefined;
+	}
+	if (pendingArtifactCopyInto(rootSessionFile)) return undefined;
+	let dir = rootSessionFile.slice(0, -".jsonl".length);
+	for (let depth = 1; depth < segments.length; depth++) dir = path.join(dir, segments.slice(0, depth).join("."));
+	if (storage) return await storage.exists(path.join(path.resolve(dir), name));
+	return (await localDirEntries(dir)).some(entry => entry.isFile() && entry.name === name);
+}

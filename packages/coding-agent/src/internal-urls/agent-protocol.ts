@@ -34,6 +34,7 @@ import {
 } from "../registry/agent-registry";
 import {
 	ensurePersistedRoster,
+	hasTreeTranscript,
 	registerRootChildTranscript,
 	requirePersistedRoster,
 	sessionFileBelongsToRoot,
@@ -297,16 +298,26 @@ function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: s
 }
 
 /**
- * Whether `named` means the same agent before and after the scan of the caller's tree that a subagent no longer
- * runs at startup. That scan registers the tree's parked transcripts. Of the refs a message or a model control can
- * target, it replaces only a cold parked subagent ref (no live session) that another tree registered; it never
- * replaces a live ref or the main session. It may re-register an advisor ref on a newer transcript, but no message
- * or model control can target an advisor before or after the scan. So only `all`, a registered id whose eligibility
- * as a message or model-control target the scan cannot change (a cold parked ref among them when its transcript lies
- * in the caller's tree and store), and a spawn of that id that has not started yet (an id the scan must not claim
- * before the spawn does) resolve the same without it. Anything else can mean a parked agent only the scan registers
- * or restores to this tree: a miss, a match that ignores case, `parent` without an agent of that exact id, and a
- * cold parked ref another tree may have registered.
+ * Whether the scan of the caller's tree that a subagent no longer runs at startup leaves `ref` as it is. That scan
+ * registers the tree's parked transcripts. Of the refs a message or a model control can target, it replaces only a
+ * cold parked subagent ref (no live session) that another tree registered; it never replaces a live ref or the main
+ * session. It may re-register an advisor ref on a newer transcript, but no message or model control can target an
+ * advisor before or after the scan. So a cold parked ref stays only when its transcript lies in the caller's tree
+ * and store.
+ */
+function scanKeeps(session: ToolSession, registry: AgentRegistryApi, senderId: string, ref: AgentRef): boolean {
+	if (ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null) return true;
+	const sender = registry.get(senderId);
+	const callerFile = session.getSessionFile?.() ?? sender?.sessionFile ?? undefined;
+	return callerTreeScope(registry, ref, callerFile, sender && agentTranscriptStorage(sender)) !== undefined;
+}
+
+/**
+ * Whether `named` means the same agent before and after the scan, judged from the registry alone: `all`, a
+ * registered id whose ref the scan keeps ({@link scanKeeps}), and a spawn of that id that has not started yet (an id
+ * the scan must not claim before the spawn does). A match that ignores case and `parent` can need one look at the
+ * store ({@link resolvesByCaseWithoutDiscovery}). Anything else can mean a parked agent only the scan registers or
+ * restores to this tree: a miss, and a cold parked ref another tree may have registered.
  */
 function resolvesWithoutDiscovery(
 	session: ToolSession,
@@ -316,14 +327,33 @@ function resolvesWithoutDiscovery(
 ): boolean {
 	if (named === "all") return true;
 	const ref = registry.get(named);
-	if (ref) {
-		if (ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null) return true;
-		const sender = registry.get(senderId);
-		const callerFile = session.getSessionFile?.() ?? sender?.sessionFile ?? undefined;
-		return callerTreeScope(registry, ref, callerFile, sender && agentTranscriptStorage(sender)) !== undefined;
-	}
+	if (ref) return scanKeeps(session, registry, senderId, ref);
 	const job = session.asyncJobManager?.getJob(named);
 	return job?.agentId === named && job.status === "running";
+}
+
+/**
+ * Whether `named`, which no registered ref holds exactly, means the same agent before and after the scan: the
+ * sender's parent for `parent`, or else the one agent whose id matches it ignoring case, when the scan keeps that
+ * ref ({@link scanKeeps}) and the caller's tree holds no transcript of exactly that name. That transcript is the only
+ * one the scan would register under the name, and its exact id would then win. So the main session, a live agent,
+ * or the live parent takes a message or a model control after one look at one folder or key, where the scan reads
+ * the first records of every transcript of the tree. A stored transcript of another letter case that the registry
+ * does not hold would make the name mean two agents after the scan; the output manager never names an agent so beside
+ * another, so this does not look for one.
+ */
+async function resolvesByCaseWithoutDiscovery(
+	session: ToolSession,
+	registry: AgentRegistryApi,
+	senderId: string,
+	named: string,
+): Promise<boolean> {
+	const to = resolveRecipient(registry, senderId, named);
+	const ref = to === named ? undefined : registry.get(to);
+	if (!ref || !scanKeeps(session, registry, senderId, ref)) return false;
+	const sender = registry.get(senderId);
+	const callerFile = session.getSessionFile?.() ?? sender?.sessionFile;
+	return (await hasTreeTranscript(registry, callerFile, named, sender && agentTranscriptStorage(sender))) === false;
 }
 
 /**
@@ -604,7 +634,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				await boundedAgentRead(
 					named,
 					context?.signal,
-					() => discoverParkedPeers(session, registry, senderId),
+					async () => {
+						if (await resolvesByCaseWithoutDiscovery(session, registry, senderId, named)) return;
+						await discoverParkedPeers(session, registry, senderId);
+					},
 					"control",
 				);
 			}
@@ -641,13 +674,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		if (!remote && !resolvesWithoutDiscovery(session, registry, senderId, named)) {
 			// A subagent starts without scanning its tree's persisted transcripts: find the name here, before a name
-			// the scan could resolve differently counts. The one agent the name means, when the root's own child of
-			// that name, needs only its own transcript; the scan of the whole tree reads every transcript's first
-			// records, which in a large tree takes minutes. A message waits for either as long as a read does.
+			// the scan could resolve differently counts. The live agent a name means ignoring case, and the root's own
+			// child of that name, need one look or that one transcript; the scan of the whole tree reads every
+			// transcript's first records, which in a large tree takes minutes. A message waits for any of them as long
+			// as a read does.
 			await boundedAgentRead(
 				named,
 				context?.signal,
 				async () => {
+					if (await resolvesByCaseWithoutDiscovery(session, registry, senderId, named)) return;
 					if (await findParkedRootChild(session, registry, senderId, named)) return;
 					await discoverParkedPeers(session, registry, senderId);
 				},
