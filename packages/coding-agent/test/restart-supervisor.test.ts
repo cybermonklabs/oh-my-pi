@@ -80,6 +80,10 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 					OSC7577_TOKEN: "supervised-restart-token-0123",
 					// The CI runner sets this to 1, which makes omp treat its terminal as headless and report nothing.
 					PI_TEST_RUNTIME: "",
+					// The terminal's child gets the environment this process started with, which lacks the daemon dir
+					// the test preload set in process.env: without it, the CLI would start its daemon in the
+					// per-user dir under HOME.
+					...(process.env.OMP_DAEMON_DIR ? { OMP_DAEMON_DIR: process.env.OMP_DAEMON_DIR } : {}),
 				},
 				cols: 100,
 				rows: 40,

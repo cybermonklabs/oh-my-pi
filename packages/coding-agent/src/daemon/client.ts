@@ -11,7 +11,7 @@ import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, type SpawnRawOptions, spawnBreakaway } from "@oh-my-pi/pi-natives";
+import { IpcConnection, type Process, type SpawnRawOptions, spawnBreakawayProcess } from "@oh-my-pi/pi-natives";
 import {
 	filterChildShellEnv,
 	hasFsCode,
@@ -249,9 +249,10 @@ function dial(): Promise<IpcConnection> {
  * it breaks away from this process's job objects where they permit it (issue
  * #20722), and it has no console, so its units spawn hidden.
  *
- * Returns the daemon's pid.
+ * Returns the daemon, held from its start: a launcher names it by that
+ * reference, never by a pid looked up later, which could name another process.
  */
-function spawnDaemon(): number {
+function spawnDaemon(): Process {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const [application, ...args] = spawn.cmd;
 	return daemonSpawner({
@@ -262,10 +263,10 @@ function spawnDaemon(): number {
 	});
 }
 
-/** Starts the daemon process that `options` describe and returns its pid; a throw fails the launch. */
-export type DaemonSpawner = (options: SpawnRawOptions) => number;
+/** Starts the daemon process that `options` describe and returns it held from its start; a throw fails the launch. */
+export type DaemonSpawner = (options: SpawnRawOptions) => Process;
 
-let daemonSpawner: DaemonSpawner = spawnBreakaway;
+let daemonSpawner: DaemonSpawner = spawnBreakawayProcess;
 
 /**
  * Replaces how this process starts a daemon; `undefined` puts the double fork back. For tests only: the fixture that
@@ -273,7 +274,7 @@ let daemonSpawner: DaemonSpawner = spawnBreakaway;
  * their start, so it holds each process it must stop, and starts none there once its teardown has begun.
  */
 export function setDaemonSpawnerForTests(spawner: DaemonSpawner | undefined): void {
-	daemonSpawner = spawner ?? spawnBreakaway;
+	daemonSpawner = spawner ?? spawnBreakawayProcess;
 }
 
 function abortError(op: DaemonOp["op"]): Error {
