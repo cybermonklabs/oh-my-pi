@@ -684,15 +684,42 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const lease = { expiryMs: 4000, heartbeatMs: 500 };
 			const validityMs = lease.expiryMs - lease.heartbeatMs;
 			const answerDelayMs = 5000;
-			let delaying = false;
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
-			// The heartbeat reaches the database at once; only its answer is late.
+			const heldBy = new RegExp(`SELECT session_id FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE holder = `);
+			// A periodic beat's update: on PostgreSQL the one query that also commits it, which a claim's
+			// confirmation (its own update, in a transaction of its own) is not; on MySQL and MariaDB the update,
+			// which the beat follows with its read of the rows it holds.
+			const periodicUpdate = (query: string) =>
+				heartbeat.test(query) && (adapter !== "postgres" || /\bCOMMIT\b/.test(query));
+			let delaying = false;
+			/**
+			 * When the last periodic beat that was answered at once was sent, on the store's clock. The store counts
+			 * that beat's validity from a moment no later, as it reads its clock before the beat goes out.
+			 */
+			let answeredSentAt = Number.NEGATIVE_INFINITY;
+			/** Settles as a periodic beat sent from `since` on is answered at once. */
+			let beatAnsweredAfter: { since: number; answered: PromiseWithResolvers<void> } | undefined;
+			/** Settled as the first beat whose answer is held goes out: the beats before it have all been answered. */
+			const heldBeatSent = Promise.withResolvers<void>();
+			/** The write under watch, and when it sent its first statement: past any wait for validity. */
+			let watched: { admittedAt?: number } | undefined;
+			// A periodic beat reaches the database at once; only its answer is late.
 			const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
-						const delay = delaying && heartbeat.test(query);
+						const beat = periodicUpdate(query);
+						const delay = delaying && beat;
+						const sentAt = performance.now();
+						if (delay) heldBeatSent.resolve();
+						else if (!beat && !heldBy.test(query) && watched && watched.admittedAt === undefined) {
+							watched.admittedAt = sentAt;
+						}
 						const result = await executor.unsafe(query, values);
 						if (delay) await Bun.sleep(answerDelayMs);
+						else if (beat) {
+							answeredSentAt = Math.max(answeredSentAt, sentAt);
+							if (beatAnsweredAfter && sentAt >= beatAnsweredAfter.since) beatAnsweredAfter.answered.resolve();
+						}
 						return result;
 					},
 				});
@@ -713,23 +740,31 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			];
 			await storage.writeText(first, transcript(ID, "one"));
 			await storage.writeText(second, transcript(OTHER_ID, "two"));
-			await Bun.sleep(lease.heartbeatMs * 3);
+			beatAnsweredAfter = { since: performance.now(), answered: Promise.withResolvers<void>() };
+			await beatAnsweredAfter.answered.promise;
 
-			const t0 = Date.now();
+			// From the next beat on, every answer comes 5 s late. The beats of one store run one at a time, so as that
+			// beat goes out the one before it has been answered, and the validity it gave is the last there is.
 			delaying = true;
-			// Within the validity the last answered heartbeat gave, a write goes out at once.
+			await heldBeatSent.promise;
+			// Inside that validity a write goes out at once, with no wait for the held answer. Its own statements
+			// come after, and take what the database takes.
+			const early: { admittedAt?: number } = {};
+			watched = early;
 			await storage.writeText(first, transcript(ID, "early"));
-			expect(Date.now() - t0).toBeLessThan(1000);
+			expect((early.admittedAt ?? Number.POSITIVE_INFINITY) - answeredSentAt).toBeLessThan(validityMs);
 
-			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
-			await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
-			const late = storage.writeText(second, transcript(OTHER_ID, "late"));
-			// By now a heartbeat sent after t0 has been answered; its answer did not extend the validity.
-			await Bun.sleep(t0 + lease.heartbeatMs + answerDelayMs + 1000 - Date.now());
-			expect((await db.row(second))?.content).not.toContain("late");
-			delaying = false;
-			await late;
+			// Past that validity, and before the expiry from the same send, a write waits. The late answers carry
+			// the validity of their send, long past, so it waits the whole of its bound, one expiry from its start.
+			// A validity counted from the answer, or one running to the expiry, lets it go sooner.
+			await Bun.sleep(Math.max(0, answeredSentAt + (validityMs + lease.expiryMs) / 2 - performance.now()));
+			const late: { admittedAt?: number } = {};
+			watched = late;
+			const lateStartedAt = performance.now();
+			await storage.writeText(second, transcript(OTHER_ID, "late"));
+			expect((late.admittedAt ?? Number.NEGATIVE_INFINITY) - lateStartedAt).toBeGreaterThanOrEqual(lease.expiryMs);
 			expect((await db.row(second))?.content).toContain("late");
+			delaying = false;
 			for (const release of releases) release?.();
 		}, 30_000);
 
