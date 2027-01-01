@@ -3104,7 +3104,6 @@ export class IndexedSessionStorage implements SessionStorage {
 			// marked keys reconcile (CHAIN9 sections 5 and 8).
 			if (this.#takesReceipts) {
 				await this.#settleAhead([src, dst]);
-				await this.#reconcileMarked([src, dst]);
 			}
 			const entry = this.#index.get(src);
 			if (!entry) throw enoent(src);
@@ -3861,7 +3860,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		const owner = entry.owner;
 		try {
 			await this.#settleAhead(entry.paths, entry);
-			await this.#reconcileMarked(entry.paths);
 		} catch (err) {
 			if (entry.state === "fresh") this.#refuse(entry, toError(err));
 			land("failed");
