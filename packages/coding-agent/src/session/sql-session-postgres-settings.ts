@@ -125,8 +125,19 @@ const NO_DATE_VALUES =
 const NO_LOCALE_FORMATTING =
 	"It acts only on the to_char family of functions and on money values, and the store uses neither.";
 const NO_BACKSLASH_LITERAL =
-	"The store binds its values, so no string literal it sends holds a backslash, " +
-	"and each literal reads the same under every value.";
+	"The store binds every value but these string literals. The key of each session advisory lock holds the " +
+	"lease table's qualified name as PostgreSQL resolves it: the claim's pg_try_advisory_xact_lock, the lease " +
+	"fence's lock (a shared lock for a claimed session, an exclusive one for any other), the fences' locks a " +
+	"write over several sessions takes together in one statement, and the fence text of a write, which sends " +
+	"that lock and the fence's read as one message, all carry it (its schema is the constant public, and the " +
+	"table's name takes only letters, digits and _). The rest are the values it writes into a statement it " +
+	"sends as one message: the lease heartbeat's holder token (hex) and its session ids, and the lease fence of " +
+	"a write, which inlines its session id with the holder token (a fence of an id with a NUL binds them). The " +
+	"lease " +
+	"table is named as an identifier in those messages, never as a literal. A session id goes in either as a " +
+	"plain literal of word characters and .:@+=- or, when it holds anything else, as its UTF-8 bytes in hex " +
+	"that pg_catalog.decode and pg_catalog.convert_from read on the server. None of those literals holds a " +
+	"backslash, so each reads the same under every value.";
 const PASSWORD_ONLY = "It acts only when CREATE ROLE or ALTER ROLE sets a password, and the store sends neither.";
 const LOGICAL_DECODING_ONLY = "It acts only in logical decoding and logical replication, which the store never runs.";
 const NO_XML = "It acts only on XML values, and the store sends and reads none.";
