@@ -9,8 +9,20 @@
  * bounds the whole update.
  *
  * Here A's and B's rows are locked just before a first pass, a third connection takes the lease table in
- * `SHARE` mode as that pass answers and holds it 350 ms, A's lock is held for the whole case, and B's is
- * unlocked at 180 ms and taken again at 760 ms.
+ * `SHARE` mode as that pass answers and holds it 450 ms, A's lock is held for the whole case, and B's is
+ * unlocked at 180 ms and taken again at 830 ms. A wait that spent a second bound, on A's row after the table
+ * lock, ends no earlier than the table's release and A's bound: about 950 ms, after B's lock closed.
+ *
+ * A's wait is judged by the time it ran on the server, from its query's start to its end as `pg_stat_activity`
+ * shows them: that is the time its `statement_timeout` bounds. The time its answer then takes to reach the store
+ * is not the wait's, and B's window is open long enough to take it: B's lock closes 230 ms and more after the
+ * latest quiet beat first waited for B (593 ms), and 120 ms before a second bound could end.
+ *
+ * The case's own schedule is its lockers' `COMMIT`s and its timers. A server stall can land a locker's `COMMIT`
+ * hundreds of milliseconds late (186 ms and 515 ms were seen), and a case whose table lock or B's lock moved so
+ * cannot tell one bound from two: that case is unknown, and the row sets up another. A `COMMIT` takes no lock,
+ * so no transaction of the store can hold it up. All else the case reads is judged: a lock a locker takes can
+ * wait for the store's transactions, and the beats the case waits for are the store's.
  *
  * Real timers at the deployed pool of two: the subject is a real server's lock and statement timeouts and the
  * real order of attempts. PostgreSQL only, as `OMP_TEST_SQL_POSTGRES_URL` names it; MySQL and MariaDB have no
@@ -30,10 +42,30 @@ const A = "lease-table-lock-a";
 const B = "lease-table-lock-b";
 /** A beat's statement that waits for a row its first pass skipped, with its lock bound. */
 const WAITING = /SET LOCAL lock_timeout = (\d+); UPDATE .*heartbeat_at <= /s;
-/** When B's lock opens, when the table lock clears, and when B's window closes, after the first pass. */
+/** When B's lock opens, when the table lock is let go, and when B's lock is taken again, after the first pass. */
 const OPENS_AT_MS = 180;
-const TABLE_CLEARS_AT_MS = 350;
-const CLOSES_AT_MS = 760;
+const TABLE_CLEARS_AT_MS = 450;
+const CLOSES_AT_MS = 830;
+/** What the store adds to a wait's lock bound for its `statement_timeout` (`LEASE_WAIT_STATEMENT_SLACK_MS`). */
+const STATEMENT_SLACK_MS = 50;
+/**
+ * How far past its statement timeout the server may end a wait it cancels: its timer's and its abort's own time.
+ * In 192 quiet cases A's wait, seen from the client, ended 2 to 5 ms past its lock bound and the slack (whole ms),
+ * and the server's part of a wait is within what the client sees. This is that most, 5, and that spread, 3.
+ */
+const CANCEL_MS = 8;
+/**
+ * The most each locker's `COMMIT` took in 19 quiet cases (ms): B's release, and the table lock's. A point of the
+ * schedule that such a `COMMIT` carried past its limit, though it would have met it at this, is a slip.
+ */
+const QUIET_COMMIT_MS = { unlockB: 1.1, unlockT: 0.5 };
+/** One case's timeout, the one the row had for its one case. */
+const CASE_TIMEOUT_MS = 45_000;
+/**
+ * How many cases the row sets up before it gives up on its own schedule. A locker's `COMMIT` moved it in 4 of
+ * about 200 runs, so two in a row are about one run in 2500.
+ */
+const CASES = 2;
 
 /** A row lock or the table lock, held on a client of its own until the returned function lets it go. */
 async function holdLock(client: SQL, statement: string): Promise<() => Promise<void>> {
@@ -53,15 +85,38 @@ async function holdLock(client: SQL, statement: string): Promise<() => Promise<v
 	};
 }
 
-async function waitBehindTableLock() {
+/**
+ * A point of the schedule that a locker's own `COMMIT` carried past `limit`: asked early enough to meet it had the
+ * `COMMIT` taken its quiet most, and met late. Empty when it did not.
+ */
+function slip(what: string, asked: number, landed: number, limit: number, quietMs: number): string {
+	return asked + quietMs < limit && landed >= limit ? `${what} at ${landed} ms, its COMMIT asked at ${asked} ms` : "";
+}
+
+/** What the row judges in a case whose schedule held. */
+type Verdict = {
+	openedBeforeTable: boolean;
+	tableInsideBound: boolean;
+	closedBeforeSecondBound: boolean;
+	aWithinOneBound: boolean;
+	reachedWindow: boolean;
+	renewed: boolean;
+};
+
+/** One case: what a locker's `COMMIT` moved in its schedule (nothing: it held), and its verdict when nothing did. */
+type Case = { slipped: string[]; verdict?: Verdict };
+
+async function waitBehindTableLock(): Promise<Case> {
 	await using db = await openLeaseDb("postgres", URL_ENV ?? "");
 	const a = path.join(db.dir.path(), "sessions", `${A}.jsonl`);
 	const b = path.join(db.dir.path(), "sessions", `${B}.jsonl`);
-	// One client per lock, each connected before the beat, so no connection opens inside the beat's budget.
+	// One client per lock, and one that reads the server's view of the beat's wait, each connected before the beat,
+	// so no connection opens inside the beat's budget.
 	const lockerA = new SQL(db.dsn, { max: 1 });
 	const lockerB = new SQL(db.dsn, { max: 1 });
 	const lockerT = new SQL(db.dsn, { max: 1 });
-	await Promise.all([lockerA`SELECT 1`, lockerB`SELECT 1`, lockerT`SELECT 1`]);
+	const observer = new SQL(db.dsn, { max: 1 });
+	await Promise.all([lockerA`SELECT 1`, lockerB`SELECT 1`, lockerT`SELECT 1`, observer`SELECT 1`]);
 	const rowLock = (id: string) => `SELECT holder FROM ${db.leaseTable} WHERE session_id = '${id}' FOR UPDATE`;
 	const firstPass = Promise.withResolvers<number>();
 	let arm = false;
@@ -69,12 +124,29 @@ async function waitBehindTableLock() {
 	let unlockA: (() => Promise<void>) | undefined;
 	let unlockB: (() => Promise<void>) | undefined;
 	let unlockT: (() => Promise<void>) | undefined;
+	/** How long A's first wait ran on the server, read before the store has its answer. */
+	let aServerMs: number | undefined;
+	// The server's view of a wait that ended in an error: this database's one transaction such a wait left aborted
+	// (its query set `lock_timeout` and updates the lease table). It turns so as it answers, so it is read again
+	// until it has.
+	const serverMs = async (): Promise<number | undefined> => {
+		for (let tries = 0; tries < 50; tries++) {
+			const rows: { ms: number }[] =
+				await observer`SELECT CAST(EXTRACT(EPOCH FROM state_change - query_start) * 1000 AS float8) AS ms
+				FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction (aborted)'
+				AND position('lock_timeout' in query) > 0 AND position(${db.leaseTable} in query) > 0`;
+			if (rows.length > 1) return undefined;
+			if (rows.length === 1) return Number(rows[0]!.ms);
+			await Bun.sleep(1);
+		}
+		return undefined;
+	};
 	const waits: { id: string; at: number; endedAt?: number; bound: number }[] = [];
 	const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			const first = query.includes("SKIP LOCKED") && query.includes(db.leaseTable);
-			const plant = first && arm;
-			if (plant) {
+			const locking = first && arm;
+			if (locking) {
 				arm = false;
 				unlockA = await holdLock(lockerA, rowLock(A));
 				unlockB = await holdLock(lockerB, rowLock(B));
@@ -85,18 +157,22 @@ async function waitBehindTableLock() {
 				? { id, at: performance.now(), bound: Number(bound[1]) }
 				: undefined;
 			if (wait) waits.push(wait);
-			try {
-				const answer = await connection.unsafe(query, values);
-				if (first) passes++;
-				if (plant) {
-					// The table lock is taken as the first pass answers, before any wait goes out.
-					unlockT = await holdLock(lockerT, `LOCK TABLE ${db.leaseTable} IN SHARE MODE`);
-					firstPass.resolve(performance.now());
+			const answer = await connection.unsafe(query, values).catch(async (err: unknown) => {
+				if (wait) {
+					wait.endedAt = performance.now();
+					// Read before the store has the answer, while the aborted transaction is still there to read.
+					if (wait === waits[0] && id === "A") aServerMs = await serverMs();
 				}
-				return answer;
-			} finally {
-				if (wait) wait.endedAt = performance.now();
+				throw err;
+			});
+			if (wait) wait.endedAt = performance.now();
+			if (first) passes++;
+			if (locking) {
+				// The table lock is taken as the first pass answers, before any wait goes out.
+				unlockT = await holdLock(lockerT, `LOCK TABLE ${db.leaseTable} IN SHARE MODE`);
+				firstPass.resolve(performance.now());
 			}
+			return answer;
 		},
 	});
 	const storage = await db.open({
@@ -114,6 +190,7 @@ async function waitBehindTableLock() {
 	try {
 		expect(typeof releaseA).toBe("function");
 		expect(typeof releaseB).toBe("function");
+		// The beats are the store's: a case that sees none is not the schedule's to excuse.
 		await until(() => passes > 0, 15_000, { what: "a beat renewing both claimed rows" });
 		const heartbeatB = async () =>
 			Number(
@@ -123,42 +200,78 @@ async function waitBehindTableLock() {
 		expect(Number.isFinite(before)).toBe(true);
 		arm = true;
 		const sentAt = await Promise.race([firstPass.promise, Bun.sleep(15_000).then(() => undefined)]);
-		if (sentAt === undefined || !unlockA || !unlockB || !unlockT)
-			throw new Error("UNKNOWN: the locked first pass did not answer");
+		if (sentAt === undefined || !unlockA || !unlockB || !unlockT) {
+			throw new Error("the locked first pass did not answer within 15 s");
+		}
+		const since = () => Math.round((performance.now() - sentAt) * 10) / 10;
 		// Real time sets this window against the server's own timeouts, which fake timers cannot drive.
 		await Bun.sleep(Math.max(0, sentAt + OPENS_AT_MS - performance.now()));
+		const openAsked = since();
 		await unlockB();
 		unlockB = undefined;
-		const opened = Math.round(performance.now() - sentAt);
+		const opened = since();
 		await Bun.sleep(Math.max(0, sentAt + TABLE_CLEARS_AT_MS - performance.now()));
+		// The table lock clears no earlier than this: its COMMIT goes out after it.
+		const tableAsked = since();
 		await unlockT();
 		unlockT = undefined;
-		const tableCleared = Math.round(performance.now() - sentAt);
+		const tableCleared = since();
 		await Bun.sleep(Math.max(0, sentAt + CLOSES_AT_MS - performance.now()));
+		const closeAsked = since();
 		unlockB = await holdLock(lockerB, rowLock(B));
-		const closed = Math.round(performance.now() - sentAt);
+		const closed = since();
 		await Bun.sleep(Math.max(0, sentAt + 2500 - performance.now()));
 		const after = await heartbeatB();
 		const trace = waits.map(wait => ({
 			id: wait.id,
-			at: Math.round(wait.at - sentAt),
-			endedAt: wait.endedAt === undefined ? -1 : Math.round(wait.endedAt - sentAt),
+			at: Math.round((wait.at - sentAt) * 10) / 10,
+			endedAt: wait.endedAt === undefined ? -1 : Math.round((wait.endedAt - sentAt) * 10) / 10,
 			bound: wait.bound,
 		}));
-		console.log(JSON.stringify({ opened, tableCleared, closed, before, after, waits: trace }));
-		// Seen nothing is not a pass: A was waited for first, behind the table lock, B's lock opened before the
-		// table lock cleared, and the window closed on time.
+		// Seen nothing is not a pass: A was waited for first, behind the table lock.
 		expect(trace.map(wait => wait.id).slice(0, 2)).toEqual(["A", "B"]);
 		expect(trace[0]!.at).toBeLessThan(tableCleared);
-		expect(opened).toBeLessThan(TABLE_CLEARS_AT_MS);
-		expect(tableCleared).toBeLessThan(trace[0]!.bound);
-		expect(closed).toBeGreaterThan(CLOSES_AT_MS - 10);
-		expect(closed).toBeLessThan(CLOSES_AT_MS + 150);
+		const bound = trace[0]!.bound;
+		// A wait that spent a second bound, on A's row after the table lock, ends no earlier than this.
+		const secondBoundEnds = tableAsked + bound;
+		const slipped = [
+			slip("B's lock opened", openAsked, opened, TABLE_CLEARS_AT_MS, QUIET_COMMIT_MS.unlockB),
+			slip("the table lock cleared", tableAsked, tableCleared, bound, QUIET_COMMIT_MS.unlockT),
+		].filter(Boolean);
+		console.log(
+			JSON.stringify({
+				openAsked,
+				opened,
+				tableAsked,
+				tableCleared,
+				closeAsked,
+				closed,
+				aServerMs,
+				before,
+				after,
+				waits: trace,
+				slipped,
+			}),
+		);
+		if (slipped.length > 0) return { slipped };
 		const firstB = trace.find(wait => wait.id === "B")?.at ?? -1;
 		return {
-			aEndedWithinBound: trace[0]!.endedAt >= 0 && trace[0]!.endedAt - trace[0]!.at < trace[0]!.bound + 150,
-			reachedWindow: firstB >= opened && firstB < CLOSES_AT_MS,
-			renewed: after > before,
+			slipped,
+			verdict: {
+				// B's lock opened, and the table lock cleared inside A's bound: the schedule the property needs. The
+				// bound is the store's, so a bound the table lock outlasts is the store's failure.
+				openedBeforeTable: opened < TABLE_CLEARS_AT_MS,
+				tableInsideBound: tableCleared < bound,
+				// B's lock was taken again before a second bound could end. Taking it can wait for the store's
+				// transaction on B, so that time is the store's.
+				closedBeforeSecondBound: closed < secondBoundEnds,
+				// A's wait ran on the server no longer than its one bound as a whole: its lock bound and the
+				// store's slack, and the server's own time to cancel it.
+				aWithinOneBound: aServerMs !== undefined && aServerMs <= bound + STATEMENT_SLACK_MS + CANCEL_MS,
+				// B was first waited for while its lock was open.
+				reachedWindow: firstB >= opened && firstB < closed,
+				renewed: after > before,
+			},
 		};
 	} finally {
 		arm = false;
@@ -166,13 +279,36 @@ async function waitBehindTableLock() {
 		releaseA?.();
 		releaseB?.();
 		await storage.drain();
-		await Promise.all([lockerA.end(), lockerB.end(), lockerT.end()]);
+		await Promise.all([lockerA.end(), lockerB.end(), lockerT.end(), observer.end()]);
 	}
 }
 
 describe.skipIf(!URL_ENV)("a beat's wait that meets a table lock and then a row lock", () => {
-	it("spends one bound in all, so the next row is reached and renewed inside its window", async () => {
-		const result = await waitBehindTableLock();
-		expect(result).toEqual({ aEndedWithinBound: true, reachedWindow: true, renewed: true });
-	}, 45_000);
+	it(
+		"spends one bound in all, so the next row is reached and renewed inside its window",
+		async () => {
+			const slips: string[] = [];
+			for (let cases = 1; ; cases++) {
+				const { slipped, verdict } = await waitBehindTableLock();
+				// The beat is judged once, in the first case whose lockers kept their schedule: a case a locker's
+				// own COMMIT moved says nothing of it, whatever it read.
+				if (verdict) {
+					expect(verdict).toEqual({
+						openedBeforeTable: true,
+						tableInsideBound: true,
+						closedBeforeSecondBound: true,
+						aWithinOneBound: true,
+						reachedWindow: true,
+						renewed: true,
+					});
+					return;
+				}
+				slips.push(slipped.join(", "));
+				if (cases >= CASES) {
+					throw new Error(`UNKNOWN: a locker's own COMMIT moved the schedule in every case: ${slips.join("; ")}`);
+				}
+			}
+		},
+		CASES * CASE_TIMEOUT_MS,
+	);
 });
