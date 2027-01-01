@@ -589,7 +589,7 @@ fn bang_opts(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<BangOpts, St
 		verify:       zopt(&mut k.root, cx.store, vp, ZshOpt::Histverify)?,
 		substpattern: zopt(&mut k.root, cx.store, vp, ZshOpt::Histsubstpattern)?,
 		cwd:          vp.cwd.clone(),
-		path:         state::lookup_special(&k.root, cx.store, vp, b"PATH")?
+		path:         state::lookup(&k.root, cx.store, vp, b"PATH")?
 			.and_then(|v| v.as_scalar().map(BString::from))
 			.unwrap_or_default()
 			.split(|&c| c == crate::bash::vm::probe::path_separator(k.engine.config().platform))

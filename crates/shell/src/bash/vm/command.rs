@@ -2507,7 +2507,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
 					} else {
-						state::lookup_special(&k.root, cx.store, vp, b"PATH")
+						state::lookup(&k.root, cx.store, vp, b"PATH")
 							.ok()
 							.flatten()
 							.and_then(|v| v.as_scalar().map(BString::from))
@@ -6821,7 +6821,7 @@ fn zsh_refused(
 			} else if prog.starts_with(b"/") {
 				None
 			} else {
-				let search = state::lookup_special(&k.root, cx.store, vp, b"PATH")
+				let search = state::lookup(&k.root, cx.store, vp, b"PATH")
 					.ok()
 					.flatten()
 					.and_then(|v| v.as_scalar().map(BString::from))

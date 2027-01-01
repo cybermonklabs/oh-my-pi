@@ -564,7 +564,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
 	/// `PATHEXT`) itself, past every zsh local that hides it
 	/// ([`state::lookup_special`]): what a command search reads.
 	pub fn search_scalar(&mut self, name: &[u8]) -> Result<Option<BString>, Need> {
-		Ok(state::lookup_special(&self.k.root, self.cx.store, self.vp, name)?
+		Ok(state::lookup(&self.k.root, self.cx.store, self.vp, name)?
 			.and_then(|v| v.as_scalar().map(BString::from)))
 	}
 
