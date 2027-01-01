@@ -2006,21 +2006,31 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 					f.pc += 1;
 					f.debug_pc = None;
 					// A skipped test of an arithmetic `for` is false: bash's
-					// `eval_arith_for_expr` gives 0 for it, and the loop ends.
-					let test = at.is_some_and(|(op, u)| {
-						op.code == Opcode::Arith
+					// `eval_arith_for_expr` gives 0 for it, and the loop ends as
+					// when its test fails ([`arith_for_value`]).
+					let test = at.and_then(|(op, u)| {
+						let br = u.ops.get(f.pc as usize).copied()?;
+						(op.code == Opcode::Arith
 							&& u.nodes.get(op.node as usize).map(|n| n.kind) == Some(NodeKind::ArithFor)
-							&& u
-								.ops
-								.get(f.pc as usize)
-								.is_some_and(|o| o.code == Opcode::BrFail)
+							&& br.code == Opcode::BrFail
+							&& br.node == op.node)
+							.then(|| (br, Arc::clone(u)))
 					});
-					if test {
-						vp.status = 1;
-					}
 					// An arithmetic `for` expression expanded before its
 					// trap ([`arith_for_header`]) drops that expansion.
 					clear_scratch(&mut k.root, cx.store, vp);
+					if let Some((br, unit)) = test {
+						top_frame(vp).pc = br.a;
+						if k.mask.any_op(br.ev) {
+							let data = EventData::Branch {
+								construct: Construct::from_u32(br.b),
+								taken:     false,
+								status:    1,
+							};
+							k.emit_op(cx, vp, br.node, data);
+						}
+						reap_after_arith_test(vp, &unit, br);
+					}
 				}
 			}
 		}
@@ -9369,12 +9379,16 @@ fn zsh_debug_trap(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Unit, 
 	}
 	set_trap_line(vp, line);
 	if before {
-		// In the trap's own scope: gone when it ends (zsh unsets it).
-		let text = unit
-			.nodes
-			.get(op.node as usize)
-			.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
-			.and_then(crate::bash::syntax::zsh::list_text)
+		// In the trap's own scope: gone when it ends (zsh unsets it). zsh
+		// prints the list from its code, aliases expanded.
+		let text = super::proc::zsh_list_text(unit, op.node)
+			.or_else(|| {
+				unit
+					.nodes
+					.get(op.node as usize)
+					.and_then(|n| unit.source.get(n.lo as usize..n.hi as usize))
+					.and_then(crate::bash::syntax::zsh::list_text)
+			})
 			.unwrap_or_default();
 		if let Some(top) = state::scope_count(&k.root, vp).checked_sub(1) {
 			let var = Var::scalar(BString::from(text), Attrs::NONE);

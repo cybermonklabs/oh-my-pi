@@ -77,11 +77,7 @@ pub(crate) fn replay_hasher(
 	if !cc.source_replay {
 		return None;
 	}
-	let aliases: Vec<(BString, BString)> = cc
-		.aliases
-		.iter()
-		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
-		.collect();
+	let aliases: Vec<super::AliasUse> = cc.aliases.iter().map(Into::into).collect();
 	Some(super::source_hasher(mode, features.bits(), cc.span.slice(src), &aliases, cc.line))
 }
 
@@ -106,11 +102,18 @@ fn lower_command(
 	let bytes = cc.span.slice(src);
 	let mut unit = Unit::empty(bytes, mode, features.bits());
 	unit.line = cc.line;
-	unit.aliases = cc
-		.aliases
-		.iter()
-		.map(|a| (a.name.as_slice().into(), a.value.as_slice().into()))
-		.collect();
+	unit.aliases = cc.aliases.iter().map(Into::into).collect();
+	// zsh reads a here-document's body after the command's line: the
+	// command's source lacks it, and so does a parse of that source.
+	let zsh_doc = mode.dialect() == crate::bash::ids::Dialect::Zsh
+		&& cc.tree.nodes.iter().any(|n| n.kind == st::K::HereDoc);
+	if cc.carried || zsh_doc {
+		unit.kept_syntax = Some(
+			postcard::to_stdvec(&(cc.span.lo, &cc.tree, cc.root.index()))
+				.expect("parsed command serializes")
+				.into(),
+		);
+	}
 	if !deferred {
 		unit.nodes = vec![
 			NodeInfo { kind: NodeKind::Word, lo: 0, hi: 0, line: 0, col: 1 };
@@ -1430,6 +1433,10 @@ impl Lower {
 		body.nodes.clone_from(&self.unit.nodes);
 		body.root = Some(root);
 		body.line = self.unit.line;
+		// The syntax the defining command keeps ([`Unit::kept_syntax`]), also
+		// for a body lowered at its first call: its `$ZSH_DEBUG_CMD` prints a
+		// here-document's body from it.
+		body.kept_syntax.clone_from(&self.unit.kept_syntax);
 		if self.deferred {
 			body.deferred = Some(if self.source_replay {
 				BString::default()
