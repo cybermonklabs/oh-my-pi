@@ -1552,15 +1552,20 @@ export class UiHelpers {
 				// Live events mutate the same maps; keep their replay atomic so a delta cannot land
 				// halfway through rebuilding its pending tool block. A focus change queues the
 				// view's events behind its rebuild, so its replay may yield to input.
+				let yielded = true;
 				if (transcript.repairing || irc) {
 					await this.#renderChunks(
 						this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc),
 					);
 				} else if (ctx.viewSession.isStreaming && !options.focus) {
 					ctx.renderSessionContext(context, renderOptions);
+					yielded = false;
 				} else {
 					await ctx.renderSessionContextIncrementally(context, renderOptions);
 				}
+				// Paint the history as the commit's first frame would, in slices input runs between: that frame then
+				// finds it painted instead of painting all of it in one piece.
+				if (yielded && !superseded()) await this.#renderChunks(transcript.paintStaged());
 				if (superseded()) return;
 				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
 				// The events of the user, assistant and tool-result entries saved while the start replay builds

@@ -1345,6 +1345,67 @@ describe("the start replay and the entries saved while it builds", () => {
 	});
 });
 
+describe("the start replay and the first frame of the history", () => {
+	/** Turns of a prompt, a bash call with its output and a reply. */
+	function history(): SessionManager {
+		const manager = SessionManager.inMemory();
+		for (let index = 0; index < 20; index++) {
+			manager.appendMessage({ role: "user", content: `PROMPT_${index}`, timestamp: Date.now() });
+			const call: ToolCall = { type: "toolCall", id: `call_${index}`, name: "bash", arguments: { command: "ls" } };
+			manager.appendMessage(reply("", { content: [call], stopReason: "toolUse" }));
+			const content = [{ type: "text" as const, text: `OUTPUT_${index}` }];
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: "bash",
+				content,
+				isError: false,
+				timestamp: 1,
+			});
+			manager.appendMessage(reply(`REPLY_${index}`));
+		}
+		return manager;
+	}
+
+	for (const screen of ["inline", "fullscreen"] as const) {
+		it(`paints every history block before it commits, so the first frame paints none (${screen})`, async () => {
+			const chat = liveChat(history());
+			const term = createTestTerminal(() => ({ main: chat.ctx.shell.transcript.nodes }), {
+				columns: 100,
+				rows: 40,
+				screen: () => screen,
+			});
+			const { backend } = term;
+			// As the terminal host attaches the transcript.
+			chat.ctx.shell.transcript.attach({
+				retired: node => backend.retired(node),
+				contentInHistory: node => backend.contentInHistory(node),
+				replayHistory: options => backend.replayHistory(options),
+				redescribe: () => {},
+				renew: () => {},
+				paintAhead: node => backend.paintAhead(node),
+			});
+			// A block's painter reads its content once per paint: count those reads from the commit on.
+			let painted = 0;
+			const count = () => {
+				for (const node of chat.ctx.shell.transcript.nodes()) {
+					const children = node.children;
+					Object.defineProperty(node, "children", { value: () => (painted++, children()) });
+				}
+			};
+			await chat.ctx.renderInitialMessages({ preserveExistingChat: true, onCommit: count });
+			term.render();
+
+			expect(painted).toBe(0);
+			expect((term.fullscreen() ?? term.screen()).join("\n")).toContain("REPLY_19");
+			// Another width paints them again, and the count sees it.
+			term.resize(90, 40);
+			expect(painted).toBeGreaterThan(0);
+			term.dispose();
+		});
+	}
+});
+
 describe("a newer replay that takes the start replay's place before it commits", () => {
 	/**
 	 * A prompt is saved and announced at the start replay's first chunk, then `then` asks for a newer
