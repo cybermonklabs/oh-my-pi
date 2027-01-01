@@ -3678,7 +3678,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		const slots =
 			kind === "remove"
 				? paths.filter((path, index) => index === 0 || this.#pinOf(path, owner) !== undefined)
-				: paths;
+				: kind === "move"
+					? paths.slice(0, 1)
+					: paths;
 		for (const path of slots) tokens.set(path, this.#tokenOf(path, owner));
 		return tokens;
 	}
