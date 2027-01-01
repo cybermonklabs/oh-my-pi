@@ -761,6 +761,66 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			});
 		}, 30_000);
 
+		// If this regresses, the write after a first publish read back as the session's own is compared by size alone:
+		// another writer's change of the same length between that read and the write is overwritten. PPf; PPctlf has no
+		// other writer. The other writer's change lands after the read took every stored byte, before the read returns.
+		for (const peer of [true, false]) {
+			it(`${peer ? "PPf" : "PPctlf"}: a first publish read back as the session's own, then ${peer ? "another writer's change of the same length before the next write: the change stays, and the session goes on in a sibling" : "no other write: the next write lands in place"}`, async () => {
+				const store = await openLossyStore(adapter, url ?? "");
+				const manager = await saveWithoutAnswer(store);
+				const file = manager.getSessionFile() ?? "";
+				const own = (await store.db.row(file))?.content ?? "";
+				const edited = own.replace("the first turn", "the FIRST turn");
+				if (edited === own || Buffer.byteLength(edited) !== Buffer.byteLength(own)) {
+					throw new Error("UNKNOWN: the other writer's change is not one of the same length");
+				}
+				const writer = await store.db.open({ claims: false });
+				// `readChunks` has overloads; the barrier passes each call's arguments through as they came.
+				const readChunks = store.storage.readChunks!.bind(store.storage) as (
+					...args: unknown[]
+				) => AsyncIterable<unknown>;
+				let armed = true;
+				let readOwn: boolean | undefined;
+				vi.spyOn(store.storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+					const [at, , view] = args;
+					const barrier = armed && at === file && view === "stored";
+					if (barrier) armed = false;
+					const bytes: Uint8Array[] = [];
+					for await (const item of readChunks(...args)) {
+						if (barrier && item instanceof Uint8Array) bytes.push(item);
+						yield item;
+					}
+					if (!barrier) return;
+					readOwn = Buffer.concat(bytes).toString("utf8") === own;
+					if (!peer) return;
+					await writer.refresh({ paths: [file] });
+					await writer.writeText(file, edited);
+					await writer.drain();
+				} as unknown as NonNullable<typeof store.storage.readChunks>);
+				store.away = false;
+				manager.appendMessage(userMessage("the next turn"));
+				const outcome = await rejectionOf(manager.flush());
+				const at = manager.getSessionFile() ?? "";
+				const journal = (await store.db.row(file))?.content ?? "";
+				const sibling = at === file ? null : ((await store.db.row(at))?.content ?? null);
+				expect({
+					outcome,
+					readOwn,
+					samePath: at === file,
+					journalAsLeft: peer ? journal === edited : undefined,
+					turns: messageTexts(storedRecords(peer ? journal : (sibling ?? journal))),
+					siblingTurns: sibling === null ? null : messageTexts(storedRecords(sibling)),
+				}).toEqual({
+					outcome: undefined,
+					readOwn: true,
+					samePath: !peer,
+					journalAsLeft: peer ? true : undefined,
+					turns: peer ? ["the FIRST turn"] : ["the first turn", "the next turn"],
+					siblingTurns: peer ? ["the first turn", "the next turn"] : null,
+				});
+			}, 30_000);
+		}
+
 		// If this regresses, a session left while its commands ran loses their output: the copy that saves it is refused
 		// at its session's own file, and again as it closes.
 		it("stores each output of commands that outlive their session once, beside what another writer added", async () => {
