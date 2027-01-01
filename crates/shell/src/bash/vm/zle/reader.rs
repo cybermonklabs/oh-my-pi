@@ -1269,6 +1269,16 @@ impl Reader {
 	/// End of input at the prompt (zsh's top level after `loop()`).
 	fn eof(&mut self, k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<WaitKey> {
 		let zsh = vp.mode.dialect() == Dialect::Zsh;
+		// bash: input that ends inside a command (a `PS2` line) goes to the
+		// parser as it is, which reports the construct left open (`unexpected
+		// EOF while looking for matching`, `unexpected end of file`); the
+		// shell then ends with that error's status.
+		if !zsh && self.cont {
+			if let Some(FrameKind::Script { stdin, .. }) = vp.frames.last_mut().map(|f| &mut f.kind) {
+				*stdin = false;
+			}
+			return None;
+		}
 		let ignoreeof = if zsh {
 			isset(k, cx, vp, ZshOpt::Ignoreeof)
 		} else {
