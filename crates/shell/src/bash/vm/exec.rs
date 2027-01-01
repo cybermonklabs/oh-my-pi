@@ -9471,7 +9471,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		&& errexit_on(k, cx, vp)
 	{
 		unwind(&mut k.root, cx.store, vp, 0);
-		spend_exit_trap(vp);
+		// MUTANT: the EXIT trap runs after the errexit in a . file.
 		exit_shell(k, vp, cx, status, Jump::Other);
 		return;
 	}
