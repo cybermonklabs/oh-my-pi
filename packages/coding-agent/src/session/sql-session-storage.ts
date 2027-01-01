@@ -1854,14 +1854,24 @@ const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
  */
 const LEASE_REPLY_GRACE_MS = 1_000;
 /**
- * How long before a claim's give-up time ({@link LeaseReplyBound.giveUpAt}) the server's own wait for a lock of the
- * claim's lease `INSERT` ends: the time its refusal (errno 1205) takes to reach the store, the round trip of the
- * statement that set that wait included. The server counts the wait in whole seconds, at least one (see
- * `#mysqlClaimWork`).
+ * How long before a claim's give-up time on the wall clock ({@link LeaseReplyBound.wallGiveUpAt}) the server's own
+ * wait for a lock of the claim's lease `INSERT` ends: the time its refusal (errno 1205) takes to reach the store, the
+ * round trip of the statement that set that wait included. The server counts the wait in whole seconds, at least one
+ * (see `#mysqlClaimWork`).
  */
 const CLAIM_LOCK_WAIT_MARGIN_MS = 250;
 /** How often {@link SqlSessionStorageBackend.endAbandonedClaim} reads whether a claim attempt it ended is gone. */
 const KILL_CONFIRM_POLL_MS = 50;
+/**
+ * How often a claim's bound reads that this process's event loop runs (see {@link LeaseReplyBound}). Its ticker is
+ * unreferenced, so it never keeps the process alive, and it runs only while the claim waits.
+ */
+const LOOP_TICK_MS = 50;
+/**
+ * How late past {@link LOOP_TICK_MS} the loop may come back before a claim's bound reads the gap as a stall of this
+ * process: synchronous work in it, or the process not scheduled.
+ */
+const LOOP_STALL_MS = 100;
 
 /**
  * The whole bound on a fence's lease check, its lock bound and its reply's grace: a lease check that reaches
@@ -1931,6 +1941,18 @@ interface AbandonedClaimEnd {
  * caller reads whether the claim had sent its write of the lease row ({@link wrote}). The clock at an answer's
  * arrival decides, not the timer: an answer that arrives at or past the give-up time, before the timer ran, is given
  * up on as the timer would have, so such an answer is indeterminate, never a pass.
+ *
+ * A claim's bound counts the time the store waited while this process's event loop was free: a stall of the loop
+ * (synchronous work in the process, or the process not scheduled) moves its give-up time and the end of its sends
+ * later by the stall's length ({@link #loopRan}), so a server that does not answer is refused at the bound plus this
+ * process's own stalls. Such a stall holds up the claim's own steps: a statement goes out only once the loop turns,
+ * and so does each step of a new connection's setup and the read of an answer that came during the stall. The store
+ * cannot tell those from a stall while the server worked, so it leaves every stall out. An answer that a stall held
+ * up is taken while the claim's validity holds: the lease row's times are the server's, and the claim's validity
+ * counts from before its write was sent (see #claimRow), so a late answer only shortens it. One read after that
+ * validity ended is not taken as it is: the row may have expired and another holder taken it over meanwhile, and
+ * #runClaim confirms the claim or refuses it (see #claimAnsweredLapsed). The bound's lock waits stay on the wall clock
+ * ({@link wallGiveUpAt}). A fence's bound counts every stall: an answer past its give-up time is never a pass.
  */
 class LeaseReplyBound {
 	#answered = false;
@@ -1945,20 +1967,30 @@ class LeaseReplyBound {
 	/** How {@link run} tells its caller the bound gave up. */
 	#reject: ((err: unknown) => void) | undefined;
 	/** When a claim's sends end (see {@link sending}): never later than its first give-up time. */
-	readonly #sendBy: number;
+	#sendBy: number;
 	/** Whether the claim sent its write of the lease row (see {@link writing}). */
 	#wrote = false;
 	/** Whether a lock refused or outlasted one of the claim's statements (see {@link contended}). */
 	#contended = false;
+	/** Whether the bound leaves out the stalls of this process's event loop: a claim's does (see {@link #loopRan}). */
+	readonly #leavesOutStalls: boolean;
+	/** A claim's ticker, from {@link run} until the bound ends: it reads that the event loop runs. */
+	#ticker: Timer | undefined;
+	/** When the bound last read that the event loop ran: its ticker, its timer, or the claim's code. */
+	#loopSeenAt = 0;
+	/** How long the stalls of this process that a claim's bound left out took, in all (see {@link #loopRan}). */
+	#leftOut = 0;
 
+	/** `claim` for a claim's bound: its sends end by `sendBy`, and it leaves out this process's stalls. */
 	constructor(
 		deadline: number,
 		private readonly what: string,
-		sendBy = Number.POSITIVE_INFINITY,
+		claim?: { readonly sendBy: number },
 	) {
 		this.#giveUpAt = deadline + LEASE_REPLY_GRACE_MS;
 		this.#span = this.#giveUpAt - performance.now();
-		this.#sendBy = Math.min(sendBy, this.#giveUpAt);
+		this.#sendBy = Math.min(claim?.sendBy ?? Number.POSITIVE_INFINITY, this.#giveUpAt);
+		this.#leavesOutStalls = claim !== undefined;
 	}
 
 	/**
@@ -1990,9 +2022,11 @@ class LeaseReplyBound {
 
 	/**
 	 * Before a statement that follows an answer, and on an answer: throws once the caller stopped waiting, and gives up
-	 * on an answer that arrived at or past the give-up time, so nothing more is sent.
+	 * on an answer that arrived at or past the give-up time, so nothing more is sent. A claim's bound first leaves out a
+	 * stall of this process that just ended ({@link #loopRan}).
 	 */
 	check(): void {
+		this.#loopRan();
 		if (!this.#abandoned && !this.#answered && performance.now() >= this.#giveUpAt) this.#giveUp();
 		if (this.#abandoned) throw new Error(`SqlSessionStorage: the ${this.what} answered past its bound`);
 	}
@@ -2047,6 +2081,7 @@ class LeaseReplyBound {
 		this.check();
 		this.#answered = true;
 		clearTimeout(this.#timer);
+		this.#stopWatching();
 		return this.#giveUpAt;
 	}
 
@@ -2065,14 +2100,23 @@ class LeaseReplyBound {
 		return this.#giveUpAt - LEASE_REPLY_GRACE_MS;
 	}
 
-	/** When the bound gives up on the wait it covers now: a `performance.now()` time. */
-	get giveUpAt(): number {
-		return this.#giveUpAt;
+	/**
+	 * When the claim's sends end (see {@link sending}): a `performance.now()` time, later by each stall of this process
+	 * the claim's bound left out, the one that just ended included ({@link #loopRan}), as its give-up time is.
+	 */
+	get sendBy(): number {
+		this.#loopRan();
+		return this.#sendBy;
 	}
 
-	/** When the claim's sends end (see {@link sending}): a `performance.now()` time. */
-	get sendBy(): number {
-		return this.#sendBy;
+	/**
+	 * When the bound gives up on the wall clock: its give-up time less the stalls of this process a claim's bound left
+	 * out, the one that just ended included ({@link #loopRan}). A lock wait the server bounds for the claim ends by it
+	 * (see #mysqlClaimWork): the claim's lock deadline does not move with a stall, as its bound does.
+	 */
+	get wallGiveUpAt(): number {
+		this.#loopRan();
+		return this.#giveUpAt - this.#leftOut;
 	}
 
 	/** Whether the claim sent its write of the lease row ({@link writing}). */
@@ -2096,13 +2140,20 @@ class LeaseReplyBound {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		this.#reject = reject;
 		this.#arm(this.#giveUpAt);
+		if (this.#leavesOutStalls && !this.#ticker) {
+			this.#loopSeenAt = performance.now();
+			this.#ticker = setInterval(() => this.#loopRan(), LOOP_TICK_MS);
+			this.#ticker.unref();
+		}
 		const settle = (outcome: () => void): void => {
 			if (this.#abandoned) return;
+			this.#loopRan();
 			if (!this.#answered && performance.now() >= this.#giveUpAt) {
 				this.#giveUp();
 				return;
 			}
 			clearTimeout(this.#timer);
+			this.#stopWatching();
 			outcome();
 		};
 		work.then(
@@ -2112,17 +2163,46 @@ class LeaseReplyBound {
 		return promise;
 	}
 
-	/** Gives up at `giveUpAt` unless the fence answered first. */
+	/**
+	 * Gives up at `giveUpAt` unless the fence answered first. A claim's timer that runs before its give-up time, moved
+	 * by a stall of this process that just ended ({@link #loopRan}), waits on to the new one.
+	 */
 	#arm(giveUpAt: number): void {
 		this.#giveUpAt = giveUpAt;
 		clearTimeout(this.#timer);
 		this.#timer = setTimeout(
 			() => {
-				if (!this.#answered) this.#giveUp();
+				if (this.#answered) return;
+				this.#loopRan();
+				if (this.#leavesOutStalls && performance.now() < this.#giveUpAt) this.#arm(this.#giveUpAt);
+				else this.#giveUp();
 			},
 			Math.max(1, giveUpAt - performance.now()),
 		);
 		this.#timer.unref();
+	}
+
+	/**
+	 * A claim's bound, while it waits: when this process's event loop comes back more than {@link LOOP_STALL_MS} later
+	 * than its ticker's {@link LOOP_TICK_MS} since the bound last saw it run, the loop stalled, and the give-up time and
+	 * the end of the claim's sends move later by that gap less one tick. Whichever runs first after the stall reads it:
+	 * the ticker, the timer, or the claim's code on an answer or before a statement. A fence's bound reads nothing.
+	 */
+	#loopRan(): void {
+		if (!this.#ticker) return;
+		const now = performance.now();
+		const stalled = now - this.#loopSeenAt - LOOP_TICK_MS;
+		this.#loopSeenAt = now;
+		if (stalled <= LOOP_STALL_MS) return;
+		this.#giveUpAt += stalled;
+		this.#sendBy += stalled;
+		this.#leftOut += stalled;
+	}
+
+	/** A claim's bound ends its ticker: on its answer, its give-up, or its last wait. */
+	#stopWatching(): void {
+		clearInterval(this.#ticker);
+		this.#ticker = undefined;
 	}
 
 	/** Stops waiting, once: closes the attempt's connection, ends it on the server where it can, and tells the caller. */
@@ -2130,6 +2210,7 @@ class LeaseReplyBound {
 		if (this.#abandoned) return;
 		this.#abandoned = true;
 		clearTimeout(this.#timer);
+		this.#stopWatching();
 		this.#connection?.close().catch(() => undefined);
 		const reject = this.#reject;
 		const reason = `the ${this.what} did not answer within its bound`;
@@ -2176,19 +2257,33 @@ const PAST_DEADLINE = Symbol("past deadline");
  * `work`'s value when it comes before `deadline` (a `performance.now()` time), else {@link PAST_DEADLINE} once the
  * deadline has passed. `work` runs on: `late` gets its value when it comes after all (a reserved connection, given
  * back before anything is sent on it), and a rejection after the deadline is dropped. A rejection before it is
- * thrown. The timer never keeps the process alive.
+ * thrown. The timer never keeps the process alive. A `deadline` read anew each time can move later (a claim's end of
+ * sends, past a stall of this process; see {@link LeaseReplyBound}): a timer that runs before it waits on.
  */
 async function beforeDeadline<T>(
 	work: Promise<T>,
-	deadline: number,
+	deadline: number | (() => number),
 	late: (value: T) => unknown,
 ): Promise<T | typeof PAST_DEADLINE> {
+	const end = typeof deadline === "number" ? () => deadline : deadline;
 	const passed = Promise.withResolvers<typeof PAST_DEADLINE>();
-	const timer = setTimeout(() => passed.resolve(PAST_DEADLINE), Math.max(0, deadline - performance.now()));
-	timer.unref();
+	let timer: Timer | undefined;
+	const arm = (): void => {
+		timer = setTimeout(
+			() => {
+				const at = end();
+				if (performance.now() < at) arm();
+				else passed.resolve(PAST_DEADLINE);
+			},
+			Math.max(0, end() - performance.now()),
+		);
+		timer.unref();
+	};
+	arm();
 	try {
 		const first = await Promise.race([work, passed.promise]);
-		if (first !== PAST_DEADLINE && performance.now() < deadline) return first;
+		const at = end();
+		if (first !== PAST_DEADLINE && performance.now() < at) return first;
 		void work.then(value => late(value)).catch(() => undefined);
 		return PAST_DEADLINE;
 	} finally {
@@ -7181,6 +7276,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * left the row as it was, and sends nothing more. While any other attempt
 	 * the bound gave up on still runs, a claim of its session fails at once
 	 * with that attempt's error, since it would wait behind the same locks.
+	 * The bound and the end of the sends leave out each stall of this
+	 * process's event loop (see {@link LeaseReplyBound}); the lock deadline
+	 * does not, so a stall that outlasts it leaves each lock one try. A claim
+	 * whose answer this store read only once the claim's validity had ended
+	 * is not held on that answer (see {@link #claimAnsweredLapsed}).
 	 */
 	async #runClaim(claim: LeaseClaim, until: number): Promise<boolean> {
 		const behind = this.#abandonedClaims.get(claim.sessionId);
@@ -7207,14 +7307,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// due. A bound from the start plus `lockBoundMs` would let MySQL's lease INSERT, whose own wait for a gap lock
 		// follows the bound (see #mysqlClaimWork), wait and land past `until`. Its sends stop by the later of the
 		// deadline and a second from the start (LEASE_CLAIM_SEND_FLOOR_MS), which never comes after the bound gives up.
-		const bound = new LeaseReplyBound(
-			Math.max(deadline, started),
-			"session claim",
-			Math.max(deadline, started + LEASE_CLAIM_SEND_FLOOR_MS),
-		);
+		const bound = new LeaseReplyBound(Math.max(deadline, started), "session claim", {
+			sendBy: Math.max(deadline, started + LEASE_CLAIM_SEND_FLOOR_MS),
+		});
 		const work = (async () =>
 			(await this.#claimHeads(claim, bound)) && this.#claimRow(claim, lease, values, deadline, bound))();
-		return bound.run(work).catch((err: unknown) => {
+		const held = await bound.run(work).catch((err: unknown) => {
 			// An acquire's attempt that the bound gave up on before it sent its write of the lease row left that row as it
 			// was, and sends nothing more (the bound closed its connection, and on MySQL ended its statement on the
 			// server): it ends as one whose sends ran out, its claim left unanswered for a write that shares it to run
@@ -7243,6 +7341,45 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			throw err;
 		});
+		// A stall the bound left out, or a lease shorter than the bound, can bring the answer past the claim's validity.
+		if (!held || performance.now() < claim.validUntil) return held;
+		return this.#claimAnsweredLapsed(claim);
+	}
+
+	/**
+	 * A claim whose answer this store read only once the claim's validity had ended ({@link LeaseClaim.validUntil},
+	 * counted from before its write was sent): a stall of this process that its bound left out held the answer up (see
+	 * {@link LeaseReplyBound}), or the lease is shorter than the claim's bound. The row it wrote may have expired on the
+	 * database clock since, and another holder taken it over, so the claim is not held on that answer. On PostgreSQL it
+	 * is confirmed as a lapsed claim is ({@link #refreshUnderClaimLock}, under the strict bound of a lease
+	 * confirmation): held when its row still names this store and the confirmation's own answer came within the
+	 * validity it renewed, lost when the row is gone or names another holder. A confirmation answered past that validity
+	 * (its row may have expired again meanwhile), or one that fails (its lock stayed busy, its bound gave up, the server
+	 * erred), refuses the claim as one whose bound gave up ({@link LeaseReplyTimeout}): an acquire is never handed a claim
+	 * nothing proved. MySQL has no lock of the session to confirm under, and the claim is refused that way at once. Its
+	 * row names this store's lease token: an acquire's refusal releases it, and the release's delete names that token,
+	 * so another holder's row is left as it is; a write's own claim stays unanswered, and a later claim of the session
+	 * takes the row again under a bound of its own. A row that no release deletes lapses by its own heartbeat time:
+	 * nothing renews it, since the heartbeat beats held claims alone.
+	 */
+	async #claimAnsweredLapsed(claim: LeaseClaim): Promise<boolean> {
+		if (!this.#q.lease?.claimLock) {
+			throw new LeaseReplyTimeout("the session claim answered only after its lease's validity had ended");
+		}
+		try {
+			await this.#refreshUnderClaimLock(claim);
+		} catch (err) {
+			throw new LeaseReplyTimeout(
+				`the session claim answered only after its lease's validity had ended, and its confirmation failed: ${toError(err).message}`,
+			);
+		}
+		if (claim.state !== "pending") return false;
+		if (claim.lapsed || performance.now() >= claim.validUntil) {
+			throw new LeaseReplyTimeout(
+				"the session claim answered only after its lease's validity had ended, and its confirmation only after the validity it renewed",
+			);
+		}
+		return true;
 	}
 
 	/**
@@ -7364,8 +7501,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return held;
 		}
 		// A connection that comes once the claim's sends are over could send nothing: the attempt ends then, as a try
-		// not sent (see retryLockRefusals), and the connection goes back to the pool when it comes.
-		const connection = await beforeDeadline(reserve(), bound.sendBy, late => late.release());
+		// not sent (see retryLockRefusals), and the connection goes back to the pool when it comes. The end of the sends
+		// is read anew: a stall of this process moves it (see LeaseReplyBound).
+		const connection = await beforeDeadline(
+			reserve(),
+			() => bound.sendBy,
+			late => late.release(),
+		);
 		if (connection === PAST_DEADLINE) throw new LeaseWaitOver();
 		let ended: (() => void) | undefined;
 		let broken = false;
@@ -7607,8 +7749,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the client reserves connections, `executor` adds the attempt's token to each (see {@link #mysqlClaimRow}). A
 	 * lease row that exists is locked by the read, which takes the session's lock. Where there is none, the read
 	 * takes only a gap lock, which other transactions' gap locks do not exclude: the `INSERT` takes the lock, and
-	 * waits for theirs. That wait ends {@link CLAIM_LOCK_WAIT_MARGIN_MS} before the bound gives up, in whole seconds
-	 * (at least one): on MariaDB by the insert's own bound (`insertWithin`), on MySQL by `underRowWait`, the
+	 * waits for theirs. That wait ends {@link CLAIM_LOCK_WAIT_MARGIN_MS} before the bound gives up on the wall clock
+	 * ({@link LeaseReplyBound.wallGiveUpAt}: a stall of this process that the bound leaves out does not lengthen a lock
+	 * wait), in whole seconds (at least one, so an insert that a stall delayed past that time still tries its lock
+	 * once): on MariaDB by the insert's own bound (`insertWithin`), on MySQL by `underRowWait`, the
 	 * session's `innodb_lock_wait_timeout` around the insert, where the attempt has a connection of its own. The
 	 * server then refuses the insert (errno 1205), lock contention whatever the store may read of the wait as the
 	 * bound ends an attempt (see {@link endAbandonedClaim}). The claim holds the session's lock only once its
@@ -7634,7 +7778,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		} else {
 			const seconds = Math.max(
 				1,
-				Math.floor((bound.giveUpAt - CLAIM_LOCK_WAIT_MARGIN_MS - performance.now()) / 1000),
+				Math.floor((bound.wallGiveUpAt - CLAIM_LOCK_WAIT_MARGIN_MS - performance.now()) / 1000),
 			);
 			const insert = async (): Promise<void> => {
 				bound.writing();
@@ -8652,6 +8796,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * and so does a claim that lapsed while the fences waited (see {@link #refuseLapsed}).
 	 * An answer that reaches `bound`'s give-up time, a refused lock read too, is no
 	 * answer: it neither refuses the write nor loses the claim (see {@link LeaseReplyBound}).
+	 * No fence statement goes out once that time passed: `bound` is read right before
+	 * each one, the first (which follows the opening's answer) and the reset of the
+	 * lock bound included, and after each answer, so a stall of this process past the
+	 * give-up time sends nothing more.
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -8661,8 +8809,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		bound: LeaseReplyBound,
 	): Promise<void> {
 		const postgres = this.#adapter === "postgres";
+		bound.check();
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
 		for (const fence of fences) {
+			bound.check();
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
 			try {
@@ -8671,7 +8821,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					bound.check();
 					if (held) continue;
 				} else {
-					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
+					if (lease.fenceLock) {
+						await run(transaction, lease.fenceLock, values);
+						bound.check();
+					}
 					const foreign = (await this.#lockingRead(transaction, "foreign", values)).length > 0;
 					bound.check();
 					if (!foreign) continue;
@@ -8687,6 +8840,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			throw this.#fenceRefusal(fence);
 		}
 		this.#refuseLapsed(fences);
+		bound.check();
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
 	}
 
