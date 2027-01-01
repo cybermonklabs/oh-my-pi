@@ -17,7 +17,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { readStoredParts, readStoredSession, readStoredSessions } from "../helpers/sql-session-storage";
+import {
+	mysqlStoreShapeAnswer,
+	readStoredParts,
+	readStoredSession,
+	readStoredSessions,
+} from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
 
@@ -157,13 +162,10 @@ function capturingClient(
 				if (sql === "SELECT @@max_allowed_packet AS max_packet") {
 					return [{ max_packet: server.maxPacket ?? 64 * 1024 * 1024 }];
 				}
-				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
-				// as docs/session.md gives them.
-				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-					const table = String(values?.[0]);
-					if (table.endsWith("_ids")) return [{ name: "path" }];
-					return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
-				}
+				// MySQL's start-up table check, on the store's tables as docs/session.md gives them; and the id table's
+				// columns and index.
+				const shape = mysqlStoreShapeAnswer(sql, values);
+				if (shape) return shape;
 				if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
 					return [{ column_name: "path" }, { column_name: "session_id" }];
 				}
