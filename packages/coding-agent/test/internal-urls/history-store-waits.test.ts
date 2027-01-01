@@ -402,6 +402,52 @@ describe("history:// reads while the session store has writes queued", () => {
 		expect(held.settled()).toBe(false);
 	});
 
+	/** A live handle whose read fails as a closing session's does between the close of its older entries' store and its end. */
+	function registerFailingLive(t: Tree, isDisposed: boolean): void {
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				isDisposed,
+				messages: [],
+				renderTranscript: async () => {
+					throw new Error("An older session entry was read after its session closed.");
+				},
+			} as never,
+			sessionFile: CHILD,
+			sessionStorage: t.storage,
+			status: "running",
+		});
+	}
+
+	it("reads a closing session's stored transcript, and says the session is closing when the store does not finish it in time", async () => {
+		const t = await tree();
+		registerFailingLive(t, true);
+		const resource = await InternalUrlRouter.instance().resolve("history://Child", t.context);
+		expect(resource.content).toContain("Child: second answer");
+		expect(resource.notes).toEqual(["Source: session file (read-only, closing)"]);
+
+		const held = watch(holdWrite(t, CHILD));
+		vi.useFakeTimers();
+		const read = watch(InternalUrlRouter.instance().resolve("history://Child", t.context));
+		await drain();
+		vi.advanceTimersByTime(STORE_WAIT_MS);
+		await drain();
+		expect(String(read.error())).toContain(
+			"history://Child: Child's session is closing, and the session store has not finished writing its transcript, 10 s after the read started. Nothing was read; a later try may work.",
+		);
+		expect(held.settled()).toBe(false);
+	});
+
+	it("gives the live read's error of a session that is not closing", async () => {
+		const t = await tree();
+		registerFailingLive(t, false);
+		await expect(InternalUrlRouter.instance().resolve("history://Child", t.context)).rejects.toThrow(
+			"An older session entry was read after its session closed.",
+		);
+	});
+
 	it("fails a closed agent's read with an error when the store holds only the header of its transcript", async () => {
 		const t = await tree({ headerOnly: true });
 		expect(t.backend.sessions.get(CHILD)).not.toContain("Child: the task");

@@ -446,6 +446,57 @@ describe("a history read of a long session", () => {
 		expect(outcome).toEqual(onePassOutcome(session));
 	});
 
+	it("reads the stored transcript of a session whose close still drains after its older entries' store closed", async () => {
+		const { session, manager } = await start(longSession());
+		const sessionFile = manager.getSessionFile();
+		AgentRegistry.global().register({
+			id: "Reader",
+			displayName: "task",
+			kind: "sub",
+			session,
+			sessionFile,
+			status: "running",
+		});
+		cleanups.push(() => {
+			AgentRegistry.resetGlobalForTests();
+			InternalUrlRouter.resetForTests();
+		});
+		const read = () => InternalUrlRouter.instance().resolve("history://Reader", {});
+		const last = "the last question before the close";
+		manager.appendMessage({ role: "user", content: last, timestamp: Date.now() });
+		const before = (await read()).content;
+		expect(before).toContain(last);
+		// The close holds in its store drain after it closed the store of older entries and before it lets the
+		// entries go, as a busy store holds it for half a minute.
+		let storeClosed = false;
+		const storeClose = ColdEntryStore.prototype.close;
+		vi.spyOn(ColdEntryStore.prototype, "close").mockImplementation(function (this: ColdEntryStore) {
+			storeClosed = true;
+			return storeClose.apply(this);
+		});
+		const drained = Promise.withResolvers<void>();
+		const drain = FileSessionStorage.prototype.drain;
+		vi.spyOn(FileSessionStorage.prototype, "drain").mockImplementation(async function (
+			this: FileSessionStorage,
+			...args: Parameters<FileSessionStorage["drain"]>
+		) {
+			if (storeClosed) await drained.promise;
+			return drain.apply(this, args);
+		});
+		const closed = session.dispose();
+		for (let turn = 0; turn < 200 && !storeClosed; turn++) await nextTurn();
+		expect(storeClosed).toBe(true);
+
+		const during = await read().then(
+			resource => ({ text: resource.content, notes: resource.notes }),
+			(error: unknown) => ({ error: String(error) }),
+		);
+		expect(manager.getEntriesView().length).toBeGreaterThan(0);
+		drained.resolve();
+		await closed;
+		expect(during).toEqual({ text: before, notes: ["Source: session file (read-only, closing)"] });
+	});
+
 	it("gives the caller a record's parse error after one pass when nothing changed under the read", async () => {
 		const { session } = await start(longSession());
 		const parse = ColdEntryStore.prototype.parse;

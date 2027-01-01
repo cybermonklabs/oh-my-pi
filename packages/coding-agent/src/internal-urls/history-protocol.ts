@@ -563,7 +563,9 @@ interface LiveTranscript {
  * the live read at its next pause. The file is read within the read's time
  * (`wait`); when that runs out, the read fails rather than show
  * `session.messages`, which for such a handle is not the agent's current
- * text: a closed mirror's last copy, or a call over a closed bridge.
+ * text: a closed mirror's last copy, or a call over a closed bridge. A session
+ * that closes on this thread is read from its stored transcript too, as a
+ * closed agent is, when its live read fails.
  */
 async function renderLiveTranscript(
 	session: AgentSessionHandle,
@@ -575,9 +577,19 @@ async function renderLiveTranscript(
 	options: TranscriptViewOptions,
 	signal: AbortSignal | undefined,
 ): Promise<LiveTranscript> {
+	let closing = false;
 	if (typeof Reflect.get(session, "renderTranscript") === "function") {
-		const content = await session.renderTranscript(options, signal);
-		if (content !== null) return { content, note: "Source: live session" };
+		try {
+			const content = await session.renderTranscript(options, signal);
+			if (content !== null) return { content, note: "Source: live session" };
+		} catch (error) {
+			// A close stores the session's own writes, closes its store of older entries, and lets the entries go
+			// only after the session store finished the writes of the session's subagents and of the sessions it left,
+			// which a busy store holds for tens of seconds. A live read in between fails, while the stored transcript
+			// already holds the whole session.
+			if (signal?.aborted || !sessionFile || Reflect.get(session, "isDisposed") !== true) throw error;
+			closing = true;
+		}
 	} else if (isAgentViewSession(session)) {
 		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
 		if (transcript.length > 0) {
@@ -585,13 +597,17 @@ async function renderLiveTranscript(
 		}
 	}
 	if (sessionFile) {
-		const persisted = await wait.within(loadSessionTranscriptReadOnly(sessionFile, storage), transcriptWait(agentId));
+		const waitedFor = closing
+			? `history://${agentId}: ${agentId}'s session is closing, and the session store has not finished writing its transcript`
+			: transcriptWait(agentId);
+		const persisted = await wait.within(loadSessionTranscriptReadOnly(sessionFile, storage), waitedFor);
 		if (persisted.length > 0) {
 			return {
 				content: renderTranscriptMessages(persisted, options).text,
-				note: `Source: session file (read-only, ${status})`,
+				note: `Source: session file (read-only, ${closing ? "closing" : status})`,
 			};
 		}
+		if (closing) throw noStoredMessagesError(agentId);
 	}
 	return { content: renderTranscriptMessages(session.messages, options).text, note: "Source: live session" };
 }
