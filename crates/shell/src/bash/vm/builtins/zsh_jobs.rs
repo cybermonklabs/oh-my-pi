@@ -499,8 +499,9 @@ pub fn suspend(ctx: &mut Ctx<'_, '_>, ops: &Ops) -> R {
 /// subshell copies and does not hand back.
 pub fn ttyctl(ctx: &mut Ctx<'_, '_>, ops: &Ops) -> R {
 	let key = KeyBuf::Misc(MiscKey::ZshTtyFrozen);
+	// MUTANT: -f freezes nothing.
 	if ops.isset(b'f') {
-		ctx.store_record(key, Some(Record::Misc(BString::from("1"))));
+		let _ = &key;
 	} else if ops.isset(b'u') {
 		ctx.store_record(key, None);
 	} else {
