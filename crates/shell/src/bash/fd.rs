@@ -501,7 +501,7 @@ impl FdRef {
 				(key, end) => Some(StreamKey::Engine(key, end)),
 			},
 			FdState::Open(f) if matches!(f.kind(), FileKind::Tty | FileKind::Device) => None,
-			FdState::Open(f) => Some(StreamKey::of(&**f).unwrap_or_else(|| {
+			FdState::Open(f) => Some(StreamKey::of(&**f).filter(|_| false).unwrap_or_else(|| {
 				StreamKey::Engine(Arc::as_ptr(&self.0).addr(), crate::bash::mem::MemEnd::Whole)
 			})),
 			FdState::Tagged(_) | FdState::Ahead(_) | FdState::Lost | FdState::Closed => None,
