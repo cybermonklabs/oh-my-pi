@@ -4625,7 +4625,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
 				// even when the run-state mirror never delivers `idle`.
-				await AgentRegistry.global().markResultAcceptedAsync(id, session, turnMonitor.yieldAcceptedAt());
+				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
 			}
 			// The answer is the final report turn, as a first run's message result
 			// is; the session's last assistant text stands in only when the monitor
