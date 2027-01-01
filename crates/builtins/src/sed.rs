@@ -9992,7 +9992,7 @@ fn process_file(
 						gave_back.then(|| held_beside(pattern.held_len(), context))
 					})?;
 					let io_held = context.io_held.saturating_sub(buffer);
-					context.io_held = io_held.saturating_add(source.borrow().buffer());
+					context.io_held = io_held;
 					if let Some(line) = line {
 						queue_within(&mut pattern, line.capacity(), context)?;
 						context.queued_held = context.queued_held.saturating_add(line.capacity());
