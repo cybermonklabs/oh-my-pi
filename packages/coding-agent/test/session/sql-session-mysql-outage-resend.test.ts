@@ -51,10 +51,13 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isSessionStoreOutage, isSessionStoreWriteRefusal } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type {
-	SqlSessionStorage,
-	SqlSessionStorageClient,
-	SqlSessionStorageTransaction,
+import {
+	LEASE_REPLY_BOUND_MS,
+	type SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageReservedConnection,
+	type SqlSessionStorageResult,
+	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
 	type LeaseDb,
@@ -63,6 +66,7 @@ import {
 	reserveWrapped,
 	STILL,
 	TcpProxy,
+	transcript,
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
@@ -76,6 +80,9 @@ const REFUSED = "the append the store refused";
 const EARLIER = "refused: stored before the refusal";
 /** The text of the refused session's next append. */
 const LATER = "the refused session's next append";
+/** The session whose write's packet read stalls, and the session the next write goes to. */
+const STALLED_ID = "01a1f000-0000-7000-8000-000000000011";
+const NEXT_ID = "01a1f000-0000-7000-8000-000000000012";
 
 /** The codes of `error` and of every error it wraps, as the store's refusal check reads them. */
 function codesOf(error: unknown, depth = 0): string[] {
@@ -168,6 +175,12 @@ const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
 /** The store's read of a row's revision (`DialectQueries.storedRevision`): its size and its tag, without a lock. */
 const REVISION_READ = /^SELECT byte_len, .+? AS tag FROM \S+ WHERE path = (?:\?|\$1|\?1)$/;
 
+/** What the store sends on a reserved MySQL connection right before a read's snapshot transaction opens. */
+const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+
+/** The one read of a lost write's settle (`DialectQueries.settleRow`), in a transaction of its own. */
+const SETTLE_READ = /^SELECT 1 AS settled FROM /;
+
 /** What {@link plannedClient} does to the store's transactions, and what it counts of them. */
 interface Plan {
 	/** The refused session's file, once known. */
@@ -190,7 +203,7 @@ interface Plan {
 	pathReads: number;
 	/** Answers taken away after a commit. */
 	lost: number;
-	/** The errors the store's transactions threw. */
+	/** The errors the store's `transaction()` calls threw. */
 	thrown: Error[];
 }
 
@@ -211,6 +224,11 @@ function newPlan(): Plan {
  * `client`, run as `plan` says: each transaction is counted by what it binds; the first ones that bind
  * {@link REFUSED} commit and then report a lost connection (the server took the append, and its answer did not
  * come); statements that bind the refused file, or a read-back in a write transaction, can fail before they are sent.
+ * Where the client reserves connections, a store that claims sessions runs each fenced write on one of its own, from
+ * its `START TRANSACTION` to its `COMMIT` or `ROLLBACK`, not in `transaction()`: such a transaction is counted, and its
+ * `COMMIT`'s answer lost, the same way (one the store ends by closing its connection is not counted). A read's
+ * snapshot transaction (its isolation level set first) and a lost write's settle (its one read of the row) run on a
+ * reserved connection too; their statements are wrapped as statements outside a transaction.
  */
 function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionStorageClient {
 	interface Seen {
@@ -237,6 +255,44 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 			return executor.unsafe(query, values);
 		},
 	});
+	const reserved = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
+		let previous = "";
+		let opened = false;
+		let open: Seen | undefined;
+		return {
+			async unsafe(query, values) {
+				const before = previous;
+				previous = query;
+				if (query === "START TRANSACTION") {
+					opened = before !== MYSQL_SNAPSHOT_LEVEL;
+					return connection.unsafe(query, values);
+				}
+				if (opened) {
+					opened = false;
+					if (!SETTLE_READ.test(query)) open = { path: false, marker: false, earlier: false };
+				}
+				const seen = open;
+				if (seen === undefined || (query !== "COMMIT" && query !== "ROLLBACK")) {
+					return wrap(connection, seen).unsafe(query, values);
+				}
+				open = undefined;
+				let result: SqlSessionStorageResult;
+				try {
+					result = await connection.unsafe(query, values);
+				} finally {
+					if (seen.path) plan.pathTx++;
+					if (seen.marker) plan.markerTx++;
+					if (seen.earlier) plan.earlierTx++;
+				}
+				if (query === "COMMIT" && seen.marker && plan.loseAfterCommit > 0) {
+					plan.loseAfterCommit--;
+					plan.lost++;
+					throw closedError();
+				}
+				return result;
+			},
+		};
+	};
 	return {
 		options: client.options,
 		unsafe: (query, values) => wrap(client).unsafe(query, values),
@@ -259,7 +315,7 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 			}
 		},
 		end: () => client.end?.() ?? Promise.resolve(),
-		...reserveWrapped(client, connection => wrap(connection)),
+		...reserveWrapped(client, reserved),
 	};
 }
 
@@ -484,7 +540,8 @@ interface ReplayPlan {
 /**
  * `client` on `adapter`, run as `plan` says: a write that binds a line holding {@link LOST_MARK} commits and then, while
  * {@link ReplayPlan.lose} is above 0, reports a lost connection, as Bun's client gives one: MySQL's transaction, or a
- * `COMMIT` on a reserved connection (PostgreSQL's last round trip of a write).
+ * `COMMIT` on a reserved connection (PostgreSQL's last round trip of a write, and a MySQL fenced write's where the
+ * client reserves connections).
  */
 function replayClient(
 	client: SqlSessionStorageClient,
@@ -1374,6 +1431,99 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 			});
 			await other.close();
 			await refused.close();
+		});
+	}, 120_000);
+
+	// A write whose statement needs more than the pool's connections hold (the server's max_allowed_packet raised
+	// since they opened) reads each candidate connection's own value before it sends anything else. That read is part
+	// of the fence's wait: when the server stops answering it, the fence's bound closes the candidate, so the write
+	// keeps no connection of the pool, and a pool of one serves the next write. The read ran before the bound held the
+	// candidate: a stalled read outlived both of the write's attempts and kept the pool's one connection, so the next
+	// write waited for it and was refused too.
+	it("closes a connection whose max_allowed_packet read the server stops answering at the fence's bound, so a pool of one serves the next write", async () => {
+		await using db = await openLeaseDb("mysql", url);
+		await withMaxPacket(db, 256 * 1024, async () => {
+			const probe = /^SELECT @@SESSION\.max_allowed_packet AS session_packet$/;
+			let stalling = false;
+			let stalled = 0;
+			// While `stalling`, the server holds back the answer to a connection's packet read: it never comes, and the
+			// connection's close fails it, as a closed socket fails the statement in flight.
+			const stall = (connection: SqlSessionStorageReservedConnection): SqlSessionStorageReservedConnection => {
+				const closed = Promise.withResolvers<never>();
+				closed.promise.catch(() => undefined);
+				return {
+					async unsafe(query, values) {
+						if (!stalling || !probe.test(query)) return connection.unsafe(query, values);
+						stalled++;
+						return closed.promise;
+					},
+					release: () => connection.release(),
+					async close() {
+						closed.reject(closedError());
+						await connection.close();
+					},
+				};
+			};
+			const storage = await db.open({
+				lease: STILL,
+				poolMax: 1,
+				wrap: client => {
+					const reserve = client.reserve?.bind(client);
+					return {
+						options: client.options,
+						unsafe: (query, values) => client.unsafe(query, values),
+						transaction: callback => client.transaction(callback),
+						end: () => client.end?.() ?? Promise.resolve(),
+						...(reserve ? { reserve: async () => stall(await reserve()) } : {}),
+					};
+				},
+			});
+			const dir = path.join(db.dir.path(), "sessions", "-project-");
+			const file = path.join(dir, `2026-11-17T00-00-00-000Z_${STALLED_ID}.jsonl`);
+			const next = path.join(dir, `2026-11-17T00-00-00-000Z_${NEXT_ID}.jsonl`);
+			const release = await storage.acquireSessionClaim?.(STALLED_ID, file);
+			try {
+				// The pool's one connection opened under 256 KiB; after the raise, the large write needs another.
+				await storage.writeText(file, transcript(STALLED_ID, "before"));
+				await db.sql("SET GLOBAL max_allowed_packet = 67108864");
+				stalling = true;
+				const started = performance.now();
+				const stalledWrite = await storage.writeText(file, transcript(STALLED_ID, "x".repeat(300_000))).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				const stalledMs = performance.now() - started;
+				// The next write, while the server still holds back every packet read: it needs no other connection.
+				const nextStarted = performance.now();
+				const nextWrite = await storage.writeText(next, transcript(NEXT_ID, "the next write")).then(
+					() => "written",
+					(err: unknown) => (err instanceof Error ? `${err.name}: ${err.message}` : String(err)),
+				);
+				const nextMs = performance.now() - nextStarted;
+				console.log(
+					`write whose packet read stalls: refused after ${Math.round(stalledMs)} ms (${stalled} stalled read(s)); the next write: ${nextWrite} after ${Math.round(nextMs)} ms`,
+				);
+				expect({
+					stalledReads: stalled > 0,
+					stalledWriteIsOutage: isSessionStoreOutage(stalledWrite),
+					stalledWithinTwoBounds: stalledMs < 2 * LEASE_REPLY_BOUND_MS + 2000,
+					nextWrite,
+					nextWithinBound: nextMs < LEASE_REPLY_BOUND_MS,
+					nextStored: (await storedText(db, next)).includes("the next write"),
+				}).toEqual({
+					stalledReads: true,
+					stalledWriteIsOutage: true,
+					stalledWithinTwoBounds: true,
+					nextWrite: "written",
+					nextWithinBound: true,
+					nextStored: true,
+				});
+			} finally {
+				stalling = false;
+				release?.();
+				// A pool a stalled read still holds never drains: the store's close ends it.
+				await Promise.race([storage.drain().catch(() => undefined), Bun.sleep(5000)]);
+			}
 		});
 	}, 120_000);
 
