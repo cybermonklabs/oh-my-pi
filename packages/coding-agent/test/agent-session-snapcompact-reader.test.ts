@@ -18,7 +18,6 @@ import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
-import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -293,14 +292,48 @@ describe("snapcompact archive read by another model", () => {
 		const proxied: Model = { ...claude, baseUrl: "https://claude-proxy.example/v1" };
 		expect(snapcompact.frameDataBytesBudget(claude)).toBeGreaterThan(budget);
 		expect(snapcompact.frameDataBytesBudget(proxied)).toBe(budget);
-		// Incompressible filler: each frame's PNG approaches its raw size, so the variant outgrows the default budget.
-		const random = seededRandom(1);
-		const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789     ";
-		const filler = Array.from({ length: 8_000 }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
+		// Seed a stored Claude variant with valid PNGs of known size. This case checks the reader's send budget.
+		const shape = snapcompact.resolveShape(proxied);
+		const { cols, rows } = snapcompact.geometry(shape);
+		const width = shape.frameSize;
+		const height = Math.ceil(budget / (8 * width));
+		const frames = [1, 2, 3].map(color => ({
+			mimeType: "image/png" as const,
+			data: encodeRawPng(new Uint8Array(width * height * 3).fill(color), width, height, 3, 0).toString("base64"),
+			cols,
+			rows,
+			chars: 8,
+			variant: shape.variant,
+			lineRepeat: shape.lineRepeat,
+			columns: shape.columns,
+			stopwordDim: shape.stopwordDim,
+			detail: shape.imageDetail,
+		}));
 		const sessionManager = SessionManager.inMemory();
-		const seeded = await seedArchive(sessionManager, undefined, gpt, filler);
+		const seeded = await seedArchive(sessionManager);
+		const entry = sessionManager.getBranch().findLast(candidate => candidate.type === "compaction");
+		if (!entry) throw new Error("Expected the seeded compaction");
+		const text = snapcompact.textWithoutThinking(snapcompact.archiveSourceText(seeded.archive) ?? "");
+		const withoutThinking: snapcompact.ArchiveView = {
+			summary: `HISTORY\n${PLAIN_LEGEND}`,
+			archive: { frames, text, totalChars: text.length, truncatedChars: 0 },
+		};
+		await sessionManager.patchEntries([
+			{
+				entryId: entry.id,
+				entry: {
+					preserveData: {
+						...entry.preserveData,
+						[snapcompact.PRESERVE_KEY]: { ...seeded.archive, withoutThinking },
+					},
+				},
+			},
+		]);
+		expect(bytes(frames.map(frame => frame.data))).toBeGreaterThan(budget);
 		const reader = { ...startSession(sessionManager, gpt), ...seeded };
-		const bytes = (images: string[]) => images.reduce((sum, data) => sum + data.length, 0);
+		function bytes(images: readonly string[]): number {
+			return images.reduce((sum, data) => sum + data.length, 0);
+		}
 
 		// A proxy keeps the default budget: its copy of the variant drops the oldest frames past it.
 		await reader.session.setModel(proxied);
