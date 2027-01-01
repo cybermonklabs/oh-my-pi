@@ -21,7 +21,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { type LeaseDb, openLeaseDb, reserveWrapped, transcript, until } from "./sql-session-lease-fixture";
-import { type BeatEvent, dbControl, probedClient, tenth, serverStates } from "./sql-session-lease-probe";
+import { type BeatEvent, dbControl, probedClient, tenth, serverStates, serverLog } from "./sql-session-lease-probe";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const A = "01a2a555-7777-7000-8000-0000000001a0";
@@ -193,6 +193,7 @@ async function writeBeforeTheNextBeat() {
 	// sampler, the loop timer and this case's phases, from the moment it arms (sql-session-lease-probe.ts).
 	await using dbc = await dbControl(db, "SELECT 1", { tag: "gate next beat", timeoutMs: 60_000 });
 	await using sst = await serverStates(db, 25, dbc);
+	await using slg = await serverLog(db, dbc);
 	const beatTrace: BeatEvent[] = [];
 	// Its own client, connected before the beat: the fixture's admin connection is single.
 	const locker = new SQL(db.dsn, { max: 1 });
@@ -324,7 +325,7 @@ async function writeBeforeTheNextBeat() {
 				renewalSentAt: tenth(dbc.since(sentAt)),
 				fenceAt: fenceAt === undefined ? null : tenth(dbc.since(fenceAt)),
 				nextBeatAt: nextBeatAt === undefined ? null : tenth(dbc.since(nextBeatAt)),
-				db: await dbc.stop(), server: await sst.stop(),
+				db: await dbc.stop(), server: await sst.stop(), log: await slg.stop(),
 				beats: beatTrace,
 			}),
 		);

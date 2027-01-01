@@ -24,7 +24,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { openLeaseDb, reserveWrapped, until } from "./sql-session-lease-fixture";
-import { type BeatEvent, dbControl, probedClient, tenth, serverStates } from "./sql-session-lease-probe";
+import { type BeatEvent, dbControl, probedClient, tenth, serverStates, serverLog } from "./sql-session-lease-probe";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const A = "01a2a555-4043-7000-8000-0000000009a0";
@@ -60,6 +60,7 @@ async function waitBehindTableLock() {
 	// sampler, the loop timer and this case's phases, from the moment it arms (sql-session-lease-probe.ts).
 	await using dbc = await dbControl(db, "SELECT 1", { tag: "table-lock", timeoutMs: 45_000 });
 	await using sst = await serverStates(db, 25, dbc);
+	await using slg = await serverLog(db, dbc);
 	const beatTrace: BeatEvent[] = [];
 	const a = path.join(db.dir.path(), "sessions", `${A}.jsonl`);
 	const b = path.join(db.dir.path(), "sessions", `${B}.jsonl`);
@@ -168,7 +169,7 @@ async function waitBehindTableLock() {
 		}));
 		console.log(JSON.stringify({ opened, tableCleared, closed, before, after, waits: trace }));
 		console.log(
-			JSON.stringify({ probe: "table-lock", firstPassAt: tenth(dbc.since(sentAt)), db: await dbc.stop(), server: await sst.stop(), beats: beatTrace }),
+			JSON.stringify({ probe: "table-lock", firstPassAt: tenth(dbc.since(sentAt)), db: await dbc.stop(), server: await sst.stop(), log: await slg.stop(), beats: beatTrace }),
 		);
 		// Seen nothing is not a pass: A was waited for first, behind the table lock, B's lock opened before the
 		// table lock cleared, and the window closed on time.
