@@ -392,10 +392,14 @@ pub struct PromptEnv {
 	pub psvar:       Vec<BString>,
 	/// Depth of `$funcstack` (`%e`).
 	pub depth:       usize,
-	/// `lineno` (`%i`).
-	pub lineno:      u32,
-	/// The line in its file inside a function (`%I`); `None`: `%I` is `%i`.
-	pub flineno:     Option<u32>,
+	/// `lineno` (`%i`): below 0 once `%I` took it there.
+	pub lineno:      i64,
+	/// `%I`: the line in its file of the innermost level of the function
+	/// stack, which `%I` adds to `lineno`, and whether that level is an
+	/// eval, after which each `%I` takes 1 off `lineno` (zsh prompt.c
+	/// 840-841 decrements `lineno`, not the sum; [`Expansion::lowered`]);
+	/// `None`: `%I` is `%i`.
+	pub flineno:     Option<(i64, bool)>,
 	/// zsh's `scriptname` (`%N`).
 	pub scriptname:  BString,
 	/// zsh's `scriptfilename` or the defining file of the running
@@ -447,6 +451,9 @@ pub struct Expansion {
 	pub text:    Vec<u8>,
 	/// `txtattrmask` after the expansion.
 	pub txtattr: Zattr,
+	/// What its `%I` escapes took off zsh's `lineno` (in an eval, see
+	/// [`PromptEnv::flineno`]).
+	pub lowered: u32,
 }
 
 /// The leading decimal number at `fm[*i..]` (zsh `zstrtol(…, 10)` after a
@@ -483,6 +490,9 @@ struct Bv<'a> {
 	bang:       bool,
 	/// `txtattrmask`.
 	attrs:      Zattr,
+	/// zsh's `lineno` as `%i` shows it: [`PromptEnv::lineno`], less 1 for
+	/// each `%I` in an eval so far.
+	lineno:     i64,
 }
 
 impl Bv<'_> {
@@ -608,9 +618,11 @@ impl Bv<'_> {
 				percent: true,
 				bang: false,
 				attrs: self.attrs,
+				lineno: self.lineno,
 			};
-			let (col, attrs) = inner.finish();
+			let (col, attrs, lineno) = inner.finish();
 			self.attrs = attrs;
+			self.lineno = lineno;
 			let col = unmetafy(&strip_markers_metafied(&col));
 			let mut s: &[u8] = &col;
 			let atr = match_colour(Some(&mut s), fg, 0, &env.term, env.nearcolor);
@@ -628,13 +640,14 @@ impl Bv<'_> {
 		}
 	}
 
-	/// Expand the whole format; the buffer and the attributes left.
-	fn finish(mut self) -> (Vec<u8>, Zattr) {
+	/// Expand the whole format; the buffer, the attributes and zsh's
+	/// `lineno` left.
+	fn finish(mut self) -> (Vec<u8>, Zattr, i64) {
 		self.put(true, 0);
 		if self.dontcount != 0 {
 			self.buf.push(OUTPAR);
 		}
-		(self.buf, self.attrs)
+		(self.buf, self.attrs, self.lineno)
 	}
 
 	/// zsh `promptpath(p, npath, tilde)`.
@@ -1105,8 +1118,16 @@ impl Bv<'_> {
 					}
 				},
 				b'e' => self.addnum(env.depth),
-				b'I' => self.addnum(env.flineno.unwrap_or(env.lineno)),
-				b'i' => self.addnum(env.lineno),
+				b'I' => match env.flineno {
+					Some((base, eval)) => {
+						self.addnum(self.lineno + base);
+						if eval {
+							self.lineno -= 1;
+						}
+					},
+					None => self.addnum(self.lineno),
+				},
+				b'i' => self.addnum(self.lineno),
 				0 => return Some(0),
 				META => self.i += 1,
 				_ => {},
@@ -1601,9 +1622,11 @@ pub fn promptexpand_ns(s: &[u8], env: &PromptEnv) -> Expansion {
 		percent: env.percent,
 		bang: env.bang,
 		attrs: env.txtattr,
+		lineno: env.lineno,
 	};
-	let (text, txtattr) = bv.finish();
-	Expansion { text, txtattr }
+	let (text, txtattr, lineno) = bv.finish();
+	let lowered = u32::try_from(env.lineno - lineno).unwrap_or(0);
+	Expansion { text, txtattr, lowered }
 }
 
 /// The markers of a [`promptexpand_ns`] buffer removed, still metafied.
