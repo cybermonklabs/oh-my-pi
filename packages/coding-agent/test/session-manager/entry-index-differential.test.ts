@@ -3,7 +3,7 @@
  * copy of it), over seeded journals of forks, children before their parents, repeated ids, ids that are not strings,
  * parent cycles, missing parents, recovery copies, labels, leaf moves, `clear()` and `rebuild()`.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -328,6 +328,30 @@ function replay(seed: number, steps: number, make: () => Index = () => new Sessi
 }
 
 describe("SessionEntryIndex against the Map index it replaced", () => {
+	it("builds branch facts with one ID lookup per entry and stops at the first cycle", () => {
+		const entries: SessionEntry[] = Array.from({ length: 128 }, (_, position) => ({
+			type: "message",
+			id: `entry-${position}`,
+			parentId: position === 0 ? "entry-127" : `entry-${position - 1}`,
+			timestamp: new Date(STARTED).toISOString(),
+			message: { role: "user", content: "prompt", timestamp: STARTED },
+		}));
+		const index = new SessionEntryIndex();
+		index.rebuild(entries);
+		const hash = spyOn(Bun.hash, "xxHash32");
+		try {
+			expect(index.branchView()).toEqual(entries);
+			// One hash per distinct ID, plus the repeated ID that ends the walk.
+			expect(hash.mock.calls.length).toBeLessThanOrEqual(entries.length + 1);
+		} finally {
+			hash.mockRestore();
+		}
+		const { positions } = index.branchFacts();
+		expect(positions.get("entry-0")).toBe(0);
+		expect(positions.get("entry-127")).toBe(127);
+		expect(positions.get("absent")).toBeUndefined();
+	});
+
 	it("answers every read as the Map index does over generated journals", () => {
 		const totals = {
 			reads: 0,

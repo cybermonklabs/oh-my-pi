@@ -909,6 +909,7 @@ function grownHashSlots(old: Uint32Array): Uint32Array<ArrayBuffer> {
 class BranchPositionArray implements BranchPositions {
 	readonly #firstIndexOf: (id: unknown) => number;
 	#positions: Uint32Array;
+	#initialLength = 0;
 
 	constructor(firstIndexOf: (id: unknown) => number, logLength: number) {
 		this.#firstIndexOf = firstIndexOf;
@@ -919,10 +920,12 @@ class BranchPositionArray implements BranchPositions {
 		const at = this.#firstIndexOf(id);
 		// A log index past the array, of an entry inserted off the branch since it was built, reads undefined.
 		const position = at === -1 ? undefined : this.#positions[at];
-		return position ? position - 1 : undefined;
+		if (!position) return undefined;
+		// Initial positions count from the old leaf. Appended positions are larger and count from the root.
+		return position <= this.#initialLength ? this.#initialLength - position : position - 1;
 	}
 
-	set(id: string, position: number): void {
+	append(id: string, position: number): void {
 		const at = this.#firstIndexOf(id);
 		if (at === -1) return;
 		if (at >= this.#positions.length) {
@@ -931,6 +934,17 @@ class BranchPositionArray implements BranchPositions {
 			this.#positions = grown;
 		}
 		this.#positions[at] = position + 1;
+	}
+
+	/** Record a position during the leaf-to-root walk. False means the walk reached this ID before. */
+	recordFromLeaf(at: number, position: number): boolean {
+		if (this.#positions[at] !== 0) return false;
+		this.#positions[at] = position + 1;
+		return true;
+	}
+
+	finishFromLeaf(length: number): void {
+		this.#initialLength = length;
 	}
 }
 
@@ -971,7 +985,7 @@ interface BranchMemo extends BranchFacts {
 	};
 }
 
-/** The facts of {@link BranchMemo} found by a walk over `branch`, its positions set in `positions`, which hold none. */
+/** The facts of {@link BranchMemo} found by a walk over `branch`, with its positions already recorded. */
 function branchFactsOf(
 	branch: readonly SessionEntry[],
 	positions: BranchPositionArray,
@@ -981,7 +995,6 @@ function branchFactsOf(
 	let newestReset = -1;
 	for (let index = 0; index < branch.length; index++) {
 		const entry = branch[index]!;
-		positions.set(entry.id, index);
 		if (entry.type === "compaction") compactions.push(index);
 		else if (entry.type === "reset_boundary") newestReset = index;
 		if (isRolloverRequestEntry(entry)) requests.push(index);
@@ -1190,7 +1203,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 			const position = cache.branch.push(entry) - 1;
 			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
 			cache.fromCut?.view.push(entry);
-			cache.positions.set(entry.id, position);
+			cache.positions.append(entry.id, position);
 			if (entry.type === "compaction") cache.compactions.push(position);
 			const kind = keptWholeKindOf(entry);
 			if (kind) cache.newestKept[kind] = position;
@@ -1334,9 +1347,9 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	}
 
 	/** The log index plus one of the newest child of `parentId`, 0 for none. */
-	#newestChildOf(parentId: unknown): number {
+	#newestChildOf(parentId: unknown, parentIndex?: number): number {
 		if (parentId === null) return this.#newestRoot;
-		const parent = this.#firstIndexOf(parentId);
+		const parent = parentIndex ?? this.#firstIndexOf(parentId);
 		return parent !== -1 ? this.#newestChild[parent]! : (this.#waiting?.get(parentId) ?? 0);
 	}
 
@@ -1521,8 +1534,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	 * The branches at the parent of `entry` that make it a fork: its own and each sibling whose subtree holds a user
 	 * turn; undefined for fewer than two.
 	 */
-	#forkBranches(entry: SessionEntry): SessionEntry[] | undefined {
-		const newest = this.#newestChildOf(entry.parentId);
+	#forkBranches(entry: SessionEntry, newest = this.#newestChildOf(entry.parentId)): SessionEntry[] | undefined {
 		if (newest === 0 || this.#olderSibling[newest - 1] === 0) return undefined;
 		const branches = this.#childrenOf(entry.parentId).filter(
 			sibling => sibling === entry || this.#withUserTurn.has(sibling.id),
@@ -1692,19 +1704,29 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	#memo(): BranchMemo {
 		let memo = this.#branchCache;
 		if (memo === undefined || memo.generation !== this.#generation || !this.#branchLinksHold(memo)) {
-			const leaf = this.#leaf ? this.get(this.#leaf) : undefined;
-			const branch = leaf ? branchPath(leaf, this) : [];
-			let fork = -1;
-			for (let index = branch.length - 1; index >= 0 && fork === -1; index--) {
-				if (this.#forkBranches(branch[index]!)) fork = index;
+			const positions = new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length);
+			const branch: SessionEntry[] = [];
+			let id = this.#leaf;
+			let at = id ? this.#firstIndexOf(id) : -1;
+			let forkFromLeaf = -1;
+			while (id && at !== -1 && positions.recordFromLeaf(at, branch.length)) {
+				const entry: SessionEntry = this.#latest?.get(id) ?? this.#log[at]!;
+				const position = branch.push(entry) - 1;
+				id = entry.parentId;
+				at = id === null ? -1 : this.#firstIndexOf(id);
+				if (forkFromLeaf === -1 && this.#forkBranches(entry, this.#newestChildOf(id, at))) {
+					forkFromLeaf = position;
+				}
 			}
+			positions.finishFromLeaf(branch.length);
+			branch.reverse();
 			memo = this.#branchCache = {
 				leaf: this.#leaf,
 				generation: this.#generation,
 				linkEpoch: entryLinkEpoch,
 				branch,
-				...branchFactsOf(branch, new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length)),
-				fork,
+				...branchFactsOf(branch, positions),
+				fork: forkFromLeaf === -1 ? -1 : branch.length - 1 - forkFromLeaf,
 			};
 		}
 		return memo;
@@ -1717,8 +1739,7 @@ export class SessionEntryIndex implements SessionEntryLookup {
 	refreshBranchFacts(): void {
 		const memo = this.#branchCache;
 		if (memo !== undefined && memo.generation === this.#generation) {
-			const positions = new BranchPositionArray(id => this.#firstIndexOf(id), this.#log.length);
-			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch, positions) };
+			this.#branchCache = { ...memo, ...branchFactsOf(memo.branch, memo.positions) };
 		}
 	}
 

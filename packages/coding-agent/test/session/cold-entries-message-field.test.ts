@@ -4,7 +4,7 @@
  * same message object; a dropped mark is recorded again from it without a read of the record. The test runtime refuses
  * a direct write to it; outside a test, such a write is what a full rewrite persists, as for a whole entry.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { heapStats } from "bun:jsc";
 import * as path from "node:path";
 import { $ } from "bun";
@@ -302,6 +302,21 @@ describe("a direct write to the message field of a cold entry", () => {
 		if (entry?.type !== "message" || !isColdEntry(entry)) throw new Error(`Expected the cold reply ${id}`);
 		return entry;
 	}
+
+	it("checks a marked cold reply's message field once without materializing it", async () => {
+		const manager = await open();
+		const entry = coldReply(manager, "a2");
+		const before = manager.coldStoreStats().materializations;
+		const descriptor = spyOn(Object, "getOwnPropertyDescriptor");
+		try {
+			expect(assistantCacheTokens(entry)).toEqual({ cacheRead: 6, cacheWrite: 1 });
+			const reads = descriptor.mock.calls.filter(([target, key]) => target === entry && key === "message");
+			expect(reads).toHaveLength(1);
+		} finally {
+			descriptor.mockRestore();
+		}
+		expect(manager.coldStoreStats().materializations).toBe(before);
+	});
 
 	it("leaves no mark of the message it replaced: each reader reads the written one", async () => {
 		const entry = coldReply(await open(), "a2");
