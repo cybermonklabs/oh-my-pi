@@ -9649,7 +9649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
-		if (!end.stopTold && this.#stopHooksListen()) {
+		if (!end.stopTold && this.#stopHooksListen(end.reply)) {
 			end.stopTold = true;
 			this.#trackPostPromptTask(this.#continueFromStopHooks(end));
 			return;
@@ -9699,9 +9699,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		ended?.resolve();
 	}
 
-	/** Whether a stop pass reaches a handler: an abort ends a run without one, and a subagent's runs have none. */
-	#stopHooksListen(): boolean {
+	/**
+	 * Whether a stop pass reaches a handler at a run that ended with `reply`: an abort ends a run without one, also
+	 * while it waits to try again, and a subagent's runs have none.
+	 */
+	#stopHooksListen(reply: AssistantMessage | undefined): boolean {
 		return (
+			!(reply && this.isStoppedAttempt(reply)) &&
 			!this.#abortInProgress &&
 			!this.#isDisposed &&
 			this.#activeAgentPromptGeneration === this.#promptGeneration &&
@@ -9717,7 +9721,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns true when a hidden session_stop continuation turn was scheduled.
 	 */
 	async #emitSessionStopEvent(lastAssistantMessage: AssistantMessage | undefined, refused: boolean): Promise<boolean> {
-		if (!this.#extensionRunner || !this.#stopHooksListen()) {
+		if (!this.#extensionRunner || !this.#stopHooksListen(lastAssistantMessage)) {
 			this.#resetSessionStopContinuationState();
 			return false;
 		}
@@ -19968,10 +19972,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
 			this.#recovery.abortRetry();
+			const stoppedBefore = this.#activeAgentPromptGeneration !== this.#promptGeneration;
 			this.#promptGeneration++;
 			this.#abortGenerations++;
-			// `/compact` stops nothing of a run that only waits for outside work: its stop hooks still hear of its end.
-			if (options?.preserveCompaction && pausedRun) this.#activeAgentPromptGeneration = this.#promptGeneration;
+			// `/compact` stops nothing of a run that only waits for outside work: its stop hooks still hear of its end,
+			// unless an abort before it stopped the run.
+			if (options?.preserveCompaction && pausedRun && !stoppedBefore)
+				this.#activeAgentPromptGeneration = this.#promptGeneration;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
