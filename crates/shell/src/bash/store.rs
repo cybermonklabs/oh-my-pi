@@ -1914,7 +1914,9 @@ impl MiscKey {
 			| Self::CellsPlain
 			| Self::Getopts
 			| Self::Rlimits
-			| Self::ZftpStatus => false,
+			| Self::ZftpStatus
+			// MUTANT: a subshell does not copy the freeze.
+			| Self::ZshTtyFrozen => false,
 			Self::Umask
 			| Self::Argv0
 			| Self::ShellPid
@@ -1974,8 +1976,7 @@ impl MiscKey {
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked
 			| Self::Profile
-			| Self::HeldIgnored
-			| Self::ZshTtyFrozen => true,
+			| Self::HeldIgnored => true,
 		}
 	}
 }
