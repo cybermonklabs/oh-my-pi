@@ -19,6 +19,7 @@ mod builtins;
 mod comsub_bound;
 mod direnv;
 mod env_cwd;
+mod held_text_utils;
 mod output_completeness;
 mod output_drain;
 mod process_control;
