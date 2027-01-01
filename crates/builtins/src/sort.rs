@@ -1043,7 +1043,7 @@ pub fn read<T: Read>(
 	let room = settings
 		.input_limit
 		.saturating_sub(holding.held + fill.filled);
-	let fill = fit_keys(&buffer, fill, separator, settings, room)?;
+	let fill = fit_keys(&buffer, fill, separator, settings, usize::MAX)?;
 	// The keys come before the buffer splits, so a chunk whose text expands
 	// past the keys reserved for it can still end earlier.
 	let mut collation_keys = Vec::new();
