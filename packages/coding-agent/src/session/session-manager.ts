@@ -241,8 +241,10 @@ import {
 	visitSessionFile,
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
-// Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
+// Registers the compaction-change, cold-mark and date/cwd reminder record indexes before any manager creates its
+// indexes.
 import "./cold-mark-changes";
+import "./date-cwd-reminder";
 import {
 	type SessionEntryIndexHooks,
 	type SessionEntryIndexKind,

@@ -17,7 +17,13 @@ import type { Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
+import type { BranchFacts } from "./cold-entry-policy";
 import type { SessionEntry } from "./session-entries";
+import {
+	registerSessionEntryIndex,
+	type SessionEntryIndexHooks,
+	type SessionEntryIndexKind,
+} from "./session-entry-indexes";
 
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
@@ -83,6 +89,39 @@ function firstTurnDigest(message: UserMessage): string {
 	return Bun.hash(JSON.stringify([message.attribution ?? "", message.content])).toString(16);
 }
 
+/**
+ * The reminder records of a session's entries ({@link DATE_CWD_REMINDER_CUSTOM_TYPE}), as the session manager keeps them
+ * current ({@link SessionEntryIndexHooks}): a journal that starts reads them, not every entry. Kept whatever their
+ * branch; the reader places them on its own.
+ */
+export class DateCwdReminderRecords implements SessionEntryIndexHooks {
+	readonly #records = new Set<SessionEntry>();
+
+	note(entry: SessionEntry): void {
+		if (isReminderRecord(entry)) this.#records.add(entry);
+	}
+
+	changed(entry: SessionEntry): void {
+		if (isReminderRecord(entry)) this.#records.add(entry);
+		else this.#records.delete(entry);
+	}
+
+	records(): ReadonlySet<SessionEntry> {
+		return this.#records;
+	}
+}
+
+function isReminderRecord(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType === DATE_CWD_REMINDER_CUSTOM_TYPE;
+}
+
+/** The kind each session manager keeps a {@link DateCwdReminderRecords} of. */
+export const dateCwdReminderRecords: SessionEntryIndexKind<DateCwdReminderRecords> = {
+	id: "core.date-cwd-reminder-records",
+	create: () => new DateCwdReminderRecords(),
+};
+registerSessionEntryIndex(dateCwdReminderRecords);
+
 /** A journal kept as custom entries on the session's branch: fork, branch switch and resume read the right set. */
 export function createSessionDateCwdReminderJournal(sessionManager: {
 	getBranchView(): readonly SessionEntry[];
@@ -90,6 +129,9 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 	getSessionId(): string;
 	getLeafId(): string | null;
 	getEntry(id: string): SessionEntry | undefined;
+	/** With both, a load reads the reminder records the manager keeps, not the whole branch. */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	getBranchFacts?(): BranchFacts;
 }): DateCwdReminderJournal {
 	let session: string | undefined;
 	let leaf: string | null = null;
@@ -115,8 +157,22 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 		load: () => {
 			// The model's history starts after the latest `/clear`; earlier placements belong to a history it no longer sees.
 			const branch = sessionManager.getBranchView();
-			const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-			return branch.slice(start).flatMap(entry => placementOfEntry(entry) ?? []);
+			const records = sessionManager.entryIndex?.(dateCwdReminderRecords).records();
+			const facts = records && sessionManager.getBranchFacts?.();
+			if (!records || !facts) {
+				const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+				return branch.slice(start).flatMap(entry => placementOfEntry(entry) ?? []);
+			}
+			// The records on the branch after its newest reset, in branch order: a record is on it when the entry at its
+			// branch position is that record itself.
+			const placed: { at: number; placement: DateCwdReminderPlacement }[] = [];
+			for (const entry of records) {
+				const at = facts.positions.get(entry.id);
+				if (at === undefined || at <= facts.newestReset || branch[at] !== entry) continue;
+				const placement = placementOfEntry(entry);
+				if (placement) placed.push({ at, placement });
+			}
+			return placed.sort((left, right) => left.at - right.at).map(({ placement }) => placement);
 		},
 		record: placement => {
 			written.add(sessionManager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, placement));
