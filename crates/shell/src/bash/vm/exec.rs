@@ -133,7 +133,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				})
 			};
 			let winch = crate::bash::signal::Signal::Winch;
-			let winch_held = bash
+			let winch_held = false
+				&& bash
 				&& vp.pending_traps.iter().any(|sig| sig == winch)
 				&& vp.frames.iter().rev().find_map(|f| match f.kind {
 					FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } => Some(key),
