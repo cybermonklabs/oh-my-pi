@@ -187,6 +187,23 @@ export class SessionProviderBoundary {
 		});
 	}
 
+	/**
+	 * {@link buildTranscriptSessionContext} as work run in slices (`SessionManager.transcriptContextWork`). The run's
+	 * tool calls are copied now, so a call the run emits while the work waits between slices stays out as the branch's
+	 * later entries do.
+	 */
+	transcriptSessionContextWork(options?: TranscriptSessionContextOptions): Generator<void, SessionContext> {
+		const keepLive = options?.keepInFlightToolCalls === true && this.#host.agent.state.isStreaming;
+		return this.#host.sessionManager.transcriptContextWork({
+			collapseCompactedHistory: options?.collapseCompactedHistory,
+			transcriptHistoryMessages: options?.transcriptHistoryMessages,
+			transcriptRunningJobs: options?.transcriptRunningJobs,
+			includeLiveTranscript: options?.includeLiveTranscript,
+			inFlightToolCallIds: keepLive ? new Set(this.#host.runToolCallIds()) : undefined,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+		});
+	}
+
 	/** Obfuscates optional plaintext before a provider request. */
 	obfuscateText(text: string | undefined): string | undefined {
 		const obfuscator = this.#host.obfuscator();

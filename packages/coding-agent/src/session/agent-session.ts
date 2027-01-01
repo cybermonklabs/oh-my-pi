@@ -416,6 +416,7 @@ import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { TokenRateMeter } from "../utils/token-rate";
+import { drainWork, runSlicedWorkWhile } from "../utils/sliced-work";
 import { resumeCommand } from "../utils/resume-command";
 import {
 	formatCardTitle,
@@ -438,7 +439,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
-import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
+import { renderTranscriptMessagesWork, type TranscriptViewOptions } from "./transcript-view";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -1835,6 +1836,13 @@ interface CutRun {
 	/** Ends the subscription the session had, which only collects now. */
 	readonly unsubscribe: () => void;
 }
+
+/**
+ * Times a history read ({@link AgentSession.renderTranscript}) that runs in slices starts over, after an entry it reads
+ * changed in place or it failed between slices. The attempt after the last one reads in one pass, as every read did
+ * before the reads ran in slices, so a session whose entries change all the time still gets its text.
+ */
+const TRANSCRIPT_READ_RESTARTS = 3;
 
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
@@ -14135,10 +14143,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
 	}
 
-	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
+	/**
+	 * The whole transcript rendered per `options`, for `history://`. It runs in slices of the event loop
+	 * (`utils/sliced-work.ts`): a long session's cold entries each parse their record, and one pass over them held the
+	 * main thread for seconds. The text is of the moment the read starts: entries appended later are left out, and a
+	 * read starts over when an entry on the branch it walks changes in place, when the session's entries are replaced
+	 * (a switch, a close) or when a slice fails. After {@link TRANSCRIPT_READ_RESTARTS} starts it reads in one pass.
+	 * `signal` stops the read at its next pause and rejects with the signal's reason.
+	 */
+	async renderTranscript(options: TranscriptViewOptions, signal?: AbortSignal): Promise<string> {
+		for (let restarts = 0; restarts < TRANSCRIPT_READ_RESTARTS; restarts++) {
+			await this.settleInFlightMessagePersistence();
+			signal?.throwIfAborted();
+			const manager = this.sessionManager;
+			const entries = manager.getEntriesView();
+			const branch = manager.getBranchView();
+			const length = branch.length;
+			const leaf = branch[length - 1];
+			const changes = manager.changeCount;
+			const holds = () =>
+				signal?.aborted !== true &&
+				this.sessionManager === manager &&
+				manager.getEntriesView() === entries &&
+				(manager.changeCount === changes ||
+					// An entry changed in place: the read holds while the branch it walks is still the start of the
+					// branch and none of its entries is among those changed.
+					(length > 0 &&
+						manager.getBranchView()[length - 1] === leaf &&
+						manager.firstChangedSince(changes) >= length));
+			try {
+				const read = await runSlicedWorkWhile(this.#transcriptTextWork(options), holds);
+				if (read) return read.value;
+			} catch {
+				// A read can fail between its slices only by what happened in between (its store closed with the
+				// session); the next start, or the last one-pass read, answers as a read of that moment does.
+			}
+			signal?.throwIfAborted();
+		}
 		await this.settleInFlightMessagePersistence();
-		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
-		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+		signal?.throwIfAborted();
+		return drainWork(this.#transcriptTextWork(options));
+	}
+
+	/** The work of {@link renderTranscript}: the display transcript built, then rendered. */
+	*#transcriptTextWork(options: TranscriptViewOptions): Generator<void, string> {
+		const context = yield* this.#providerBoundary.transcriptSessionContextWork({ keepInFlightToolCalls: true });
+		const transcript = context.messages;
+		return (yield* renderTranscriptMessagesWork(transcript.length > 0 ? transcript : this.messages, options)).text;
 	}
 
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {

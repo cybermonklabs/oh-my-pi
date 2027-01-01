@@ -56,6 +56,28 @@ export function drainWork<T>(work: Iterator<void | typeof END_SLICE, T>): T {
 }
 
 /**
+ * Runs `work` in slices of {@link WORK_SLICE_MS}, one macrotask between them as {@link runSlicedWork} does, and
+ * resolves with its result. Before each slice after the first, `proceed` decides whether the work goes on: when it
+ * answers false the work is dropped there and the promise resolves undefined.
+ */
+export async function runSlicedWorkWhile<T>(
+	work: Iterator<void | typeof END_SLICE, T>,
+	proceed: () => boolean,
+): Promise<IteratorReturnResult<T> | undefined> {
+	for (;;) {
+		const start = performance.now();
+		let step = work.next();
+		while (!step.done && step.value !== END_SLICE && performance.now() - start < WORK_SLICE_MS) step = work.next();
+		if (step.done) return step;
+		await yieldMacrotask();
+		if (!proceed()) {
+			work.return?.();
+			return undefined;
+		}
+	}
+}
+
+/**
  * One event-loop turn through the immediate queue. Not a timer: `Bun.sleep(0)`
  * sits in the timer heap, which fake timers freeze, and work parked there
  * would never finish under a caller that only advances time at its own deadlines.

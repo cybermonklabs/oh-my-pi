@@ -503,7 +503,8 @@ interface LiveTranscript {
  * calls included, on its home thread. When the handle cannot build a live
  * transcript (a closed unwatched mirror, or a minimal handle without a home
  * RPC), fall back to the persisted session file with file provenance, and
- * back to `session.messages` when the file is not on disk yet.
+ * back to `session.messages` when the file is not on disk yet. `signal` stops
+ * the live read at its next pause.
  */
 async function renderLiveTranscript(
 	session: AgentSessionHandle,
@@ -511,9 +512,10 @@ async function renderLiveTranscript(
 	status: AgentRef["status"],
 	storage: SessionStorage | undefined,
 	options: TranscriptViewOptions,
+	signal: AbortSignal | undefined,
 ): Promise<LiveTranscript> {
 	if (typeof Reflect.get(session, "renderTranscript") === "function") {
-		const content = await session.renderTranscript(options);
+		const content = await session.renderTranscript(options, signal);
 		if (content !== null) return { content, note: "Source: live session" };
 	} else if (isAgentViewSession(session)) {
 		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
@@ -817,7 +819,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const notes: string[] = [];
 		let content: string;
 		if (ref.session) {
-			const live = await renderLiveTranscript(ref.session, ref.sessionFile, ref.status, storage, options);
+			const live = await renderLiveTranscript(
+				ref.session,
+				ref.sessionFile,
+				ref.status,
+				storage,
+				options,
+				context?.signal,
+			);
 			content = live.content;
 			notes.push(live.note);
 		} else {

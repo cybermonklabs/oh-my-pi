@@ -22,6 +22,7 @@ import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-native
 import { flattenLine, formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
 import { previewLine } from "../utils/render-utils";
+import { drainWork } from "../utils/sliced-work";
 import { isUserCompanionNotice } from "./queued-messages";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
@@ -221,7 +222,7 @@ export function renderTranscriptRecords(
 				break;
 		}
 	}
-	return renderTurns(builder.turns, options);
+	return drainWork(renderTurnsWork(builder.turns, options));
 }
 
 /**
@@ -233,10 +234,31 @@ export function renderTranscriptMessages(
 	messages: readonly AgentMessage[],
 	options: TranscriptViewOptions,
 ): TranscriptView {
+	return drainWork(renderTranscriptMessagesWork(messages, options));
+}
+
+/**
+ * Messages, blocks or lines the rendering walks between two points where it may pause: a pause costs a step, so a
+ * sync rendering does not pay one per message.
+ */
+const RENDER_PAUSE_STRIDE = 16;
+
+/**
+ * {@link renderTranscriptMessages} as work run in slices (`utils/sliced-work.ts`): it may pause between messages and
+ * between rendered blocks, so a rendering of a whole long session, whose cold messages each parse their record, leaves
+ * the event loop its turns. Messages are read as the walk reaches them: a caller that runs the loop between slices
+ * keeps them the ones of one moment.
+ */
+export function* renderTranscriptMessagesWork(
+	messages: readonly AgentMessage[],
+	options: TranscriptViewOptions,
+): Generator<void, TranscriptView> {
 	const builder = new TurnBuilder();
 	const omitThinking =
 		options.detail === "omit" || (typeof options.detail === "object" && options.detail.thinking === "omit");
+	let steps = 0;
 	for (let i = 0; i < messages.length; i++) {
+		if (++steps % RENDER_PAUSE_STRIDE === 0) yield;
 		const message = messages[i]!;
 		if (message.role === "custom" && message.attribution === "user" && isUserCompanionNotice(message)) {
 			// A turns= cutoff must not show the next prompt's attachment in the
@@ -296,7 +318,7 @@ export function renderTranscriptMessages(
 			}
 		}
 	}
-	return renderTurns(builder.turns, options);
+	return yield* renderTurnsWork(builder.turns, options);
 }
 
 /** Call arguments from the scanner's JSON; unparseable JSON or a non-object reads as none. */
@@ -354,12 +376,15 @@ class TurnBuilder {
 }
 
 /** `all` rendered per `options`: the most detailed rung that fits, else the tersest with blocks dropped. */
-function renderTurns(all: readonly Turn[], options: TranscriptViewOptions): TranscriptView {
+function* renderTurnsWork(all: readonly Turn[], options: TranscriptViewOptions): Generator<void, TranscriptView> {
 	const prompts = all.at(-1)?.number ?? 0;
 	const turns = selectTurns(all, prompts, options);
 	const ladder = ladderOf(options.detail);
 	let records = 0;
-	for (const turn of turns) for (const item of turn.items) records += itemRecords(item);
+	for (const turn of turns) {
+		yield;
+		for (const item of turn.items) records += itemRecords(item);
+	}
 	const view: TranscriptView = { turns: prompts, records, omitted: 0, detail: ladder[0], text: "" };
 	if (turns.length === 0) {
 		view.text =
@@ -377,9 +402,9 @@ function renderTurns(all: readonly Turn[], options: TranscriptViewOptions): Tran
 		// Room left after the heading and the longest caption this rung can print.
 		const room = options.budget - heading.length - captionOf(detail, records, options.budget).length - 2;
 		const final = index === ladder.length - 1;
-		const blocks = renderBlocks(turns, detail, clock, final ? Number.POSITIVE_INFINITY : room);
+		const blocks = yield* renderBlocksWork(turns, detail, clock, final ? Number.POSITIVE_INFINITY : room);
 		if (!blocks) continue;
-		const { lines, omitted } = dropToFit(blocks, room, markerChars);
+		const { lines, omitted } = yield* dropToFitWork(blocks, room, markerChars);
 		view.detail = detail;
 		view.omitted = omitted;
 		view.text = [heading, captionOf(detail, omitted, options.budget), ...lines].join("\n");
@@ -420,15 +445,16 @@ function ladderOf(request: TranscriptDetailRequest): TranscriptDetails[] {
 }
 
 /** The blocks of `turns` at `detail`; `undefined` once they outgrow `room`, so an oversized rung stops early. */
-function renderBlocks(
+function* renderBlocksWork(
 	turns: readonly Turn[],
 	detail: TranscriptDetails,
 	clock: Clock,
 	room: number,
-): Block[] | undefined {
+): Generator<void, Block[] | undefined> {
 	const blocks: Block[] = [];
 	let size = 0;
 	for (const block of blocksOf(turns, detail, clock)) {
+		if (blocks.length % RENDER_PAUSE_STRIDE === 0) yield;
 		size += block.text.length + 1;
 		if (size > room) return undefined;
 		blocks.push(block);
@@ -652,7 +678,11 @@ function indent(text: string): string {
  * each dropped run becomes one marker of at most `markerChars`. A block no
  * choice of drops could show is left out before any of them.
  */
-function dropToFit(blocks: readonly Block[], room: number, markerChars: number): { lines: string[]; omitted: number } {
+function* dropToFitWork(
+	blocks: readonly Block[],
+	room: number,
+	markerChars: number,
+): Generator<void, { lines: string[]; omitted: number }> {
 	const count = blocks.length;
 	let size = 0;
 	for (const block of blocks) size += block.text.length + 1;
@@ -671,9 +701,13 @@ function dropToFit(blocks: readonly Block[], room: number, markerChars: number):
 			if (least > room) return -1;
 			return Math.abs(index - middle) / count + (block.prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
 		});
+		yield;
 		const order = Array.from(blocks.keys()).sort((a, b) => distance[a] - distance[b]);
+		yield;
 		let gaps = 0;
+		let steps = 0;
 		for (const index of order) {
+			if (++steps % RENDER_PAUSE_STRIDE === 0) yield;
 			if (size + gaps * markerChars <= room) break;
 			dropped[index] = 1;
 			size -= blocks[index].text.length + 1;
@@ -684,6 +718,7 @@ function dropToFit(blocks: readonly Block[], room: number, markerChars: number):
 	}
 	const lines: string[] = [];
 	for (let index = 0; index < count;) {
+		if (lines.length % RENDER_PAUSE_STRIDE === 0) yield;
 		if (dropped[index] === 0) {
 			lines.push(blocks[index].text);
 			index++;

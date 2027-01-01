@@ -113,6 +113,7 @@ import {
 import {
 	type BuildSessionContextOptions,
 	buildBranchContext,
+	buildBranchContextWork,
 	isRolloverRequestEntry,
 	type RetainedPromptsSlot,
 	type SessionContext,
@@ -12585,7 +12586,40 @@ export class SessionManager {
 			// The entries the cut keeps, made whole just now: no write made them whole.
 			this.#coldStore?.takeHydrated(this.#owns);
 		}
-		const buildOptions = {
+		const buildOptions = this.#contextBuildOptions(options);
+		// A frame resolver can append to the live branch while the context is built.
+		const branch = options?.transcript
+			? this.getBranch()
+			: [...this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut)];
+		const context = buildBranchContext(branch, buildOptions);
+		// Applied: a hydration or a build that throws leaves the cut stale, so
+		// the next build applies it again instead of reading the entries it
+		// keeps through their accessors.
+		if (stale) this.#markColdCutApplied(stale);
+		return context;
+	}
+
+	/**
+	 * {@link buildSessionContext} with `{ transcript: true }` as work run in slices (`utils/sliced-work.ts`), for a
+	 * reader of the whole display transcript that must leave the event loop its turns. A stale cut is applied in full
+	 * before the first slice, so no build that runs between the slices applies it again; then the build walks the branch
+	 * as it was when the work started. Entries are read as the walk reaches them: the caller checks between slices that
+	 * none on that branch changed in place ({@link changeCount}, {@link firstChangedSince}).
+	 */
+	*transcriptContextWork(options?: Omit<SessionContextBuildOptions, "transcript">): Generator<void, SessionContext> {
+		const transcriptOptions: SessionContextBuildOptions = { ...options, transcript: true };
+		const stale = this.#staleColdBoundary(transcriptOptions);
+		if (stale) {
+			this.#applyColdBoundary(stale.boundary, "hydrate");
+			this.#coldStore?.takeHydrated(this.#owns);
+			this.#markColdCutApplied(stale);
+		}
+		const buildOptions = this.#contextBuildOptions(transcriptOptions);
+		return yield* buildBranchContextWork(this.getBranch(), buildOptions);
+	}
+
+	#contextBuildOptions(options: SessionContextBuildOptions | undefined) {
+		return {
 			resolveFrameData: (data: string) => this.resolveFrameData(data),
 			journal: this.#journal,
 			retainedPrompts: this.retainedPrompts,
@@ -12593,31 +12627,24 @@ export class SessionManager {
 			diagnosticTranscript:
 				options?.diagnosticTranscript || (options?.transcript && isToolArchive(this.#sessionFile)),
 		};
-		// A frame resolver can append to the live branch while the context is built.
-		const branch = options?.transcript
-			? this.getBranch()
-			: [...this.#index.modelBranchView(this.#bodyRevision, stale?.rules ?? this.#appliedCut)];
-		const context = buildBranchContext(branch, buildOptions);
-		if (stale) {
-			// Applied: a hydration or a build that throws leaves the cut stale, so
-			// the next build applies it again instead of reading the entries it
-			// keeps through their accessors.
-			this.#coldCutStale = false;
-			this.#appliedCut = { cut: stale.rules.cut, firstReadCompaction: stale.rules.firstReadCompaction };
-			this.#uncheckedChanges.clear();
-			if (this.#coldStoreTakesRecords()) {
-				// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
-				const entries = this.#entries;
-				const failed: SessionEntry[] = [];
-				for (let index = 0; index < entries.length; index++) {
-					if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
-				}
-				this.#recoolCandidates.clear();
-				for (const entry of failed) this.#recoolCandidates.add(entry);
-				this.#recooled = { entries, length: entries.length, kept: stale.rules.kept };
+	}
+
+	/** Record the cut `stale` as applied, and take the entries it leaves behind cold again. */
+	#markColdCutApplied(stale: { boundary: ColdBoundary; rules: ColdRules }): void {
+		this.#coldCutStale = false;
+		this.#appliedCut = { cut: stale.rules.cut, firstReadCompaction: stale.rules.firstReadCompaction };
+		this.#uncheckedChanges.clear();
+		if (this.#coldStoreTakesRecords()) {
+			// Every entry is decided here; one whose record could not be made stays a candidate for the next re-cool.
+			const entries = this.#entries;
+			const failed: SessionEntry[] = [];
+			for (let index = 0; index < entries.length; index++) {
+				if (belongsCold(stale.boundary, index) && !this.#recool(entries[index]!)) failed.push(entries[index]!);
 			}
+			this.#recoolCandidates.clear();
+			for (const entry of failed) this.#recoolCandidates.add(entry);
+			this.#recooled = { entries, length: entries.length, kept: stale.rules.kept };
 		}
-		return context;
 	}
 
 	/**
