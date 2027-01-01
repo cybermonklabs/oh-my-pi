@@ -866,7 +866,7 @@ async function checkWorktreeRegistration(tree: string): Promise<void> {
  *
  * Limits: git commands that are not omp's (a `git worktree prune`, a user's add), and omp builds without the native
  * lock, take no lock; the one retry is the only defence there. omp's native adds outside isolation (`omp worktree add`,
- * a PR checkout, `PendingWorktree` in omp-vcs) take no lock either until INFRA-3570/v19-pending-worktree-lock-sami. A
+ * a PR checkout, `PendingWorktree` in omp-vcs) take no lock either until the pending-worktree registration lock lands. A
  * start waits for the native lock with no deadline, and the run's abort signal does not stop that wait. The lock is
  * held only while a registration is written or deleted (crates/iso/src/rcopy.rs:127-138, the add and its check;
  * crates/vcs/src/git/mutate.rs:1974-2006, detachGitDir), not while a tree checks out, so an aborted run waits at most
