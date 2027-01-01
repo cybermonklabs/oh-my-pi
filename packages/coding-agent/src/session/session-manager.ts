@@ -175,7 +175,13 @@ import {
 	type UsageStatistics,
 	type WritableEntry,
 } from "./session-entries";
-import { readSessionHeaderIdSync, readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
+import {
+	readSessionHeaderIdSync,
+	readSessionHeaderPrefix,
+	SESSION_HEADER_READ_LIMIT,
+	sessionHeaderFromPrefix,
+	sessionHeaderIdFromPrefix,
+} from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type {
@@ -2089,6 +2095,58 @@ async function* startsNoted(
 	}
 }
 
+/** What one read of the header a store holds at a path found ({@link readStoredHeader}). */
+interface StoredHeaderRead {
+	/** The session id the header names; undefined when the store holds no row there, or no whole header. */
+	id: string | undefined;
+	/** The revision of the row the bytes came from; undefined on a store that compares no tags, or with no row. */
+	revision: JournalRevision | undefined;
+}
+
+/**
+ * The session id in the header the store holds at `file`, and the revision of the row those bytes came from, both
+ * from one read: a stored chunked read, whose start record names the revision of the row its bytes come from (a
+ * store without chunked reads gives the head alone). The read takes the first {@link SESSION_HEADER_PEEK_BYTES}; when
+ * they end inside the header, one more read takes up to {@link SESSION_HEADER_READ_LIMIT}, as the file reader does for
+ * a long header, and both answers come from that read. A read the storage's index answers with "no such path" is not
+ * taken as the store's answer: the index is read again for `file`, and the read runs once more. A path the store
+ * does not hold reads as no id.
+ */
+async function readStoredHeader(storage: SessionStorage, file: string): Promise<StoredHeaderRead> {
+	const readPrefix = (limit: number) =>
+		retryRacedRead(async (): Promise<{ prefix: Buffer; revision: JournalRevision | undefined }> => {
+			if (!storage.readChunks) {
+				const [head] = await readStoredSlices(storage, file, limit, 0);
+				return { prefix: Buffer.from(head, "utf8"), revision: undefined };
+			}
+			const bytes: Uint8Array[] = [];
+			let revision: JournalRevision | undefined;
+			for await (const item of storage.readChunks(file, 0, "stored", limit)) {
+				if (item instanceof Uint8Array) bytes.push(item);
+				else revision = item.journalRevision;
+			}
+			return { prefix: Buffer.concat(bytes), revision };
+		});
+	let refreshed = !storage.refresh;
+	for (let limit = SESSION_HEADER_PEEK_BYTES; ;) {
+		let read: { prefix: Buffer; revision: JournalRevision | undefined };
+		try {
+			read = await readPrefix(limit);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			if (refreshed) return { id: undefined, revision: undefined };
+			refreshed = true;
+			await storage.refresh?.({ paths: [file] });
+			continue;
+		}
+		const id = sessionHeaderIdFromPrefix(read.prefix);
+		if (id !== undefined || read.prefix.length < limit || limit >= SESSION_HEADER_READ_LIMIT) {
+			return { id, revision: read.revision };
+		}
+		limit = SESSION_HEADER_READ_LIMIT;
+	}
+}
+
 /** The stored bytes of a stored read's `items`, each item hashed into `hasher` as it passes. */
 async function* hashedStoredBytes(
 	items: AsyncIterable<SessionStorageChunk>,
@@ -3050,11 +3108,11 @@ export class SessionManager {
 			await this.flush();
 			if (this.#detachedWriterCloses?.size) await Promise.all(this.#detachedWriterCloses);
 			await this.#drainAndCloseWriter();
-			// The synchronous check below reads the store's view of the file: an unconfirmed key is reconciled first, and
-			// stays refused only while a request of it is ambiguous (CHAIN9 section 5; U1 Q1, r6 section 13, 22:27Z).
+			// An unconfirmed key is reconciled first, so the index the adoption and later writes use holds the key's
+			// settled state; a key whose request is still ambiguous stays refused. The check itself reads the store.
 			const file = this.#sessionFile;
 			if (file && this.#storage.isUnconfirmed?.(file)) await this.#storage.reconcile?.([file]);
-			this.verifyProjectJournal([]);
+			await this.verifyProjectJournal([]);
 		} catch (error) {
 			this.#moveWriter.thaw();
 			throw error;
@@ -3074,26 +3132,79 @@ export class SessionManager {
 		this.#expectFile(stored?.size ?? null, stored?.identity);
 	}
 
-	/** Verify the identity at the published (or rollback) path, including an unmaterialized draft. */
-	verifyProjectJournal(paths: readonly ProjectPathMove[], rollback = false): void {
+	/**
+	 * Verify the journal at the published (or rollback) path, including an unmaterialized draft. Returns the revision
+	 * of the row the check read, which the adoption pins; undefined on a store that compares no tags. File storage
+	 * reads the disk file. Any other storage is read through the store, never from its cached index: a draft passes
+	 * only where the store holds no row; a written session passes only where one read finds its own header and a
+	 * revision this manager's pin of the path names, when it holds one. A row another writer stored since the pin was
+	 * set is refused, unless a whole read finds exactly the bytes this manager last wrote or read there.
+	 */
+	async verifyProjectJournal(
+		paths: readonly ProjectPathMove[],
+		rollback = false,
+	): Promise<JournalRevision | undefined> {
 		if (rollback && this.#moveRollbackDirs?.some(dir => !fs.existsSync(dir))) {
 			throw new Error(`Cannot thaw session ${this.#sessionId}: its original directory was not restored`);
 		}
-		if (!this.#persist || !this.#sessionFile) return;
+		if (!this.#persist || !this.#sessionFile) return undefined;
 		const file = remapMovePath(this.#sessionFile, paths);
-		if (this.#expectedDiskSize === null && !this.#storage.existsSync(file)) return;
-		if (readSessionHeaderIdSync(file) !== this.#sessionId) {
-			throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
+		if (this.#storage instanceof FileSessionStorage) {
+			if (this.#expectedDiskSize === null && !this.#storage.existsSync(file)) return undefined;
+			if (readSessionHeaderIdSync(file) !== this.#sessionId) {
+				throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
+			}
+			return undefined;
 		}
+		if (this.#expectedDiskSize === null) {
+			const readRevision = this.#storage.comparesTags ? this.#storage.readStoredRevision : undefined;
+			const held = readRevision
+				? (await readRevision.call(this.#storage, file)) !== "absent"
+				: await existsReconciled(this.#storage, file);
+			if (held) {
+				throw new Error(
+					`Cannot move session ${this.#sessionId}: it stored nothing, but ${file} holds a transcript`,
+				);
+			}
+			return readRevision ? "absent" : undefined;
+		}
+		const { id, revision } = await readStoredHeader(this.#storage, file);
+		if (id !== this.#sessionId) throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
+		if (revision === undefined || revision === "absent") return revision;
+		if (
+			this.#storage.pinMatches?.(file, this, revision) === false &&
+			(!(await this.#provenSameBytes(revision.size)) || this.#storage.pinMatches(file, this, revision) !== true)
+		) {
+			throw new Error(
+				`Cannot move session ${this.#sessionId}: another writer changed ${file} after this session last wrote or read it`,
+			);
+		}
+		return revision;
 	}
 
-	/** Called only after verification, with all writers parked. The coordinator already moved the bytes. */
-	adoptProjectJournal(paths: readonly ProjectPathMove[]): void {
+	/**
+	 * Called only after verification, with all writers parked. The coordinator already moved the bytes. `verified` is
+	 * the revision the moved phase's check read at the new path: the next write is compared against it, its tag and
+	 * its size, under the row lock, and not against a size this store's index holds, which a refresh can move to
+	 * another writer's row. Without it (file storage, a store that compares no tags) the next write meets what the
+	 * store holds now.
+	 */
+	adoptProjectJournal(paths: readonly ProjectPathMove[], verified?: JournalRevision): void {
 		const map = (value: string): string => remapMovePath(value, paths);
 		const previousSessionFile = this.#sessionFile;
-		if (this.#sessionFile) {
-			this.#sessionFile = map(this.#sessionFile);
-			this.#expectStored(this.#sessionFile);
+		if (previousSessionFile) {
+			const next = map(previousSessionFile);
+			this.#assignSessionFile(next);
+			if (verified === undefined) this.#expectStored(next);
+			else if (verified === "absent") this.#expectFile(null);
+			else {
+				this.#expectFile(verified.size);
+				// A pin this manager holds of the path already names that revision (the check compared them) and
+				// stays, with the bytes it knows. Otherwise the pin is tag-only: the check read no more than the header.
+				if (this.#storage.pinMatches?.(next, this, verified) !== true) {
+					this.#storage.pinRevision?.(next, { size: verified.size, tag: verified.tag }, this);
+				}
+			}
 		}
 		this.#cwd = map(this.#cwd);
 		this.#sessionDir = map(this.#sessionDir);
@@ -5039,20 +5150,20 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether the row `refusal` (a pinned refusal at the size the pin names) found holds exactly the bytes this
-	 * manager's pin of its session file names ({@link SessionStorage.pinSameBytes}), beside the title the store held
-	 * there as this manager last read or wrote it ({@link #titleAsLeft}): another writer stored the same body again,
-	 * which changed nothing of this session's. Reads the row once, once this manager's own queued writes settled; on
-	 * `true` the pin names the revision that read returned, and the refusal is taken over. A pin that knows no bytes, a
-	 * read that fails, other bytes, another title and a title not known answer false.
+	 * Whether the row at this manager's session file holds exactly the bytes its pin of the file names
+	 * ({@link SessionStorage.pinSameBytes}), `size` of them, beside the title the store held there as this manager last
+	 * read or wrote it ({@link #titleAsLeft}): another writer stored the same body again, which changed nothing of this
+	 * session's. Reads the row once, once this manager's own queued writes settled; on `true` the pin names the revision
+	 * that read returned. A pin that knows no bytes, a read that fails, other bytes, another title and a title not known
+	 * answer false.
 	 */
-	async #sameBytesAgain(refusal: SessionWriteConflictError): Promise<boolean> {
+	async #provenSameBytes(size: number | null): Promise<boolean> {
 		const file = this.#sessionFile;
 		if (!file || !this.#storage.pinSameBytes || !this.#storage.pinToken) return false;
-		// Settled first (CHAIN9 section 8): an outcome that settles later must not change the pin under this read.
+		// Settled first: an outcome that settles later must not change the pin under this read.
 		await this.#settleBeforeAdopt(file);
-		// The slot's token before the read (CHAIN9 section 7): a pin that changes while the read runs is newer than it,
-		// and the read's revision never replaces it.
+		// The pin slot's token before the read: a pin that changes while the read runs is newer than it, and the
+		// read's revision never replaces it.
 		const token = this.#storage.pinToken(file, this);
 		let stored: StoredTranscriptPass;
 		try {
@@ -5061,13 +5172,19 @@ export class SessionManager {
 		} catch {
 			return false;
 		}
-		if (this.#sessionFile !== file || stored.revision === undefined || stored.size !== refusal.expectedSize) {
-			return false;
-		}
+		if (this.#sessionFile !== file || stored.revision === undefined || stored.size !== size) return false;
 		if (!this.#titleAsLeft(file, stored.title)) return false;
-		if (this.#storage.pinSameBytes(file, this, stored.revision, storedSha256Of(stored.fingerprint), token) !== true) {
-			return false;
-		}
+		return (
+			this.#storage.pinSameBytes(file, this, stored.revision, storedSha256Of(stored.fingerprint), token) === true
+		);
+	}
+
+	/**
+	 * Whether the row `refusal` (a pinned refusal at the size the pin names) found holds exactly the bytes this
+	 * manager's pin of its session file names ({@link #provenSameBytes}); on `true` the refusal is taken over.
+	 */
+	async #sameBytesAgain(refusal: SessionWriteConflictError): Promise<boolean> {
+		if (!(await this.#provenSameBytes(refusal.expectedSize))) return false;
 		this.#takenOverConflicts.add(refusal);
 		this.#storage.dropRecoveredRefusal?.(refusal);
 		return true;
