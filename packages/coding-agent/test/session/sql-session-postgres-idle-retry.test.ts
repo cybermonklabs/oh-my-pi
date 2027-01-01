@@ -25,8 +25,8 @@ const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const SERVER_IDLE_MS = 300;
 const STALL_MS = 800;
 const WRITE_OPENING = /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\b/;
-/** The first statement of the start-up table check: the columns of one of the store's tables. */
-const TABLE_COLUMNS = "FROM pg_catalog.pg_attribute a WHERE a.attrelid";
+/** The first statement of the start-up table check: the columns of one of the store's tables, by its select list. */
+const TABLE_COLUMNS = "SELECT a.attname AS name, a.atttypid::text AS type_oid, ";
 const ID = "01a2a555-9126-7000-8000-0000000000c1";
 
 function block(ms: number): void {

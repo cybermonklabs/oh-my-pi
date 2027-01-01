@@ -159,7 +159,8 @@ const HELD_LITERAL =
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
-const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2$/;
+const RELEASE =
+	/^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 AND claim_token = \$3$/;
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
 /** The heartbeat's lock bound, inside its one query; it sets no idle-in-transaction bound of its own. */
 const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500";
@@ -191,7 +192,7 @@ const SCHEMA = [
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, mime_type TEXT, created_ms BIGINT NOT NULL)',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_rhash ON "public".omp_session_files_refs (sha256)',
-	'CREATE TABLE IF NOT EXISTS "public".omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)',
+	'CREATE TABLE IF NOT EXISTS "public".omp_session_leases (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, claim_token TEXT)',
 	'CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON "public".omp_session_leases (holder)',
 ].join("; ");
 
@@ -223,6 +224,7 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 		pid: "bigint",
 		acquired_at: "bigint",
 		heartbeat_at: "bigint",
+		claim_token: "text",
 	},
 };
 /** The OID PostgreSQL gives each declared type. */
@@ -275,6 +277,8 @@ interface FakeServer {
 	ids: boolean;
 	/** A session table from before the added columns, with rows that lack `byte_len`. */
 	legacy: boolean;
+	/** Whether the lease table has `claim_token`: one from before it lacks it until the store's `ALTER TABLE` adds it. */
+	claimToken: boolean;
 	/** `setting` and `reset_val` of `default_transaction_read_only`. */
 	readOnly: { setting: string; reset_val: string };
 	/** Session rows: each path with its `byte_len`. */
@@ -430,13 +434,16 @@ function answer(
 		]);
 	}
 	if (sql.startsWith("CREATE TABLE ")) server.tables = true;
+	if (sql.startsWith('ALTER TABLE "public".omp_session_leases ADD COLUMN claim_token ')) server.claimToken = true;
 	if (sql.startsWith("CREATE INDEX IF NOT EXISTS omp_session_leases_holder ")) server.holderIndex = true;
 	if (sql.startsWith("SELECT attname AS column_name ")) {
 		const columns =
 			(server.legacy && table === "omp_session_files") || (table === "omp_session_files_ids" && !server.ids)
 				? {}
 				: (DECLARED[table] ?? {});
-		return reply(Object.keys(columns).map(column_name => ({ column_name })));
+		// A lease table from before the claim token lacks it until start-up adds it.
+		const names = Object.keys(columns).filter(column => server.claimToken || column !== "claim_token");
+		return reply(names.map(column_name => ({ column_name })));
 	}
 	if (sql.startsWith("SELECT i.indexrelid::text AS oid ")) {
 		if (!sql.endsWith("a.attname = 'holder'")) return reply([{ oid: "2" }]);
@@ -451,18 +458,20 @@ function answer(
 	}
 	if (sql.startsWith("SELECT a.attname AS name, ")) {
 		return reply(
-			Object.entries(DECLARED[table] ?? {}).map(([name, type]) => ({
-				name,
-				type_oid: TYPE_OIDS[type],
-				type_mod: -1,
-				type,
-				has_default: false,
-				generated: "",
-				identity: "",
-				text_oid: TYPE_OIDS.text,
-				bigint_oid: TYPE_OIDS.bigint,
-				bytea_oid: TYPE_OIDS.bytea,
-			})),
+			Object.entries(DECLARED[table] ?? {})
+				.filter(([name]) => server.claimToken || name !== "claim_token")
+				.map(([name, type]) => ({
+					name,
+					type_oid: TYPE_OIDS[type],
+					type_mod: -1,
+					type,
+					has_default: false,
+					generated: "",
+					identity: "",
+					text_oid: TYPE_OIDS.text,
+					bigint_oid: TYPE_OIDS.bigint,
+					bytea_oid: TYPE_OIDS.bytea,
+				})),
 		);
 	}
 	if (sql.startsWith("SELECT 'trigger' AS kind, ")) return reply([]);
@@ -837,6 +846,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		holderIndex: true,
 		ids: false,
 		legacy: false,
+		claimToken: true,
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
 		claimed: new Set(),
@@ -2098,6 +2108,7 @@ const OPERATIONS = {
 			await claiming(fake);
 			// Tables from before the added columns, with rows lacking byte_len and no holder index: start-up adds each.
 			fake.server.legacy = true;
+			fake.server.claimToken = false;
 			fake.server.holderIndex = false;
 			await claiming(fake);
 			// Tables an external migration owns: start-up only checks them.
@@ -2112,6 +2123,7 @@ const OPERATIONS = {
 			[/^SELECT i\.indexrelid::text AS oid FROM .* a\.attname = 'holder'$/, "read"],
 			[/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /, "read"],
 			[/^ALTER TABLE "public"\.omp_session_files ADD COLUMN /, "write"],
+			[/^ALTER TABLE "public"\.omp_session_leases ADD COLUMN claim_token TEXT$/, "write"],
 			[/^UPDATE "public"\.omp_session_files SET byte_len = /, "write"],
 			[/^CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON /, "write"],
 			[/^SELECT a\.attname AS name, /, "read"],
