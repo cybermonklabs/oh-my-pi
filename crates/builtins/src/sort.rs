@@ -781,7 +781,7 @@ impl ChunkCost {
 /// blank lines needs: a [`Line`] alone takes 24 bytes on a 64-bit host, so
 /// a share counted in input bytes alone held some 25 times its size.
 pub fn share(settings: &GlobalSettings, room: usize, chunks: usize) -> usize {
-	room / chunks.max(1) / ChunkCost::parsed(settings, 0).per_byte_at_most()
+	room / chunks.max(1) / ChunkCost::parsed(settings, 0).per_byte_at_most().min(1)
 }
 
 self_cell!(
