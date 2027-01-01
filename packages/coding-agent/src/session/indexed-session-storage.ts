@@ -3484,7 +3484,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	_retryAppend(path: string, line: string, handle: SessionWriteHandle): Promise<SessionWriteAnswer> {
 		if (!this.#takesReceipts) return Promise.reject(new SessionWriteHandleForeignError());
 		try {
-			return this.#answerRetry(this.#retried(handle, "append", [path], payloadDigest("append", line)));
+			const entry = this.#retried(handle, "append", [path], payloadDigest("append", line));
+			if (entry.state === "done") {
+				const { settled } = this._queueAppend(path, line, this._appendForWriter(path, line));
+				return settled.then(outcome => ({ ...outcome!, handle }));
+			}
+			return this.#answerRetry(entry);
 		} catch (err) {
 			return Promise.reject(err);
 		}
