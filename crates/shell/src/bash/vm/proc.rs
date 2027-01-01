@@ -3038,7 +3038,7 @@ impl DrainState {
 		};
 		match fd.and_then(|fd| crate::bash::fd::DrainHold::restored(fd, from)) {
 			Some(hold) => self.hold = Some(hold),
-			None => self.left = true,
+			None => self.left = from != crate::bash::fd::DrainFrom::Unkeyed,
 		}
 	}
 
