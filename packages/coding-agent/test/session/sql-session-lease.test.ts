@@ -742,6 +742,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				};
 				const renewsBoth = (round: Round) => round.renewed.has(ID) && round.renewed.has(OTHER_ID);
 				const rounds: Round[] = [];
+				/** PLANT: whether the first held beat's answer went back, and its release failed. */
+				let plantFailRelease = false;
+				let plantFailed = false;
 				/** When each beat began, its attempts that failed included. */
 				const beatStarts: number[] = [];
 				let onBeat: ((at: number) => void) | undefined;
@@ -813,6 +816,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 								firstHeld = round;
 								heldFirst.resolve(round);
 								await releaseFirst.promise;
+								plantFailRelease = true;
 							} else await releaseRest.promise;
 						}
 						if (round && adapter === "postgres") {
@@ -860,6 +864,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 										release: async () => {
 											try {
 												await connection.release();
+												// PLANT: the release after the first held answer fails after the connection went back.
+												if (plantFailRelease && !plantFailed) {
+													plantFailed = true;
+													throw new Error("PLANT: the client failed the release");
+												}
 											} finally {
 												giveBack();
 											}
