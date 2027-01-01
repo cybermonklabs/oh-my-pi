@@ -10,6 +10,3 @@
 # Bazel runs its target up to 3 times, and the test is known when it failed
 # on some attempts and passed on another, new when it failed on every
 # attempt, and a pass (with a notice) when its first attempt passed.
-//crates/shell:shell_test shell::tests::read_runaway::readarray_of_dev_zero_fails_at_the_input_limit  flaky: the Bazel build's peak grows 30 to 36 MiB at 4 CPUs, against a bound under 32 MiB (failed 4 of 10 runs; every run at 60 CPUs): the first session's cost, not a leak; the fix in release 2 measures the growth from after the first session starts
-//crates/shell:shell_test shell::tests::read_runaway::brief_wait_loop_cancel  flaky: the Bazel build's peak grows 30 to 37 MiB at 4 CPUs, against a bound under 32 MiB (failed 5 of 10 runs; every run at 60 CPUs): the first session's cost, not a leak; the fix in release 2 measures the growth from after the first session starts
-//crates/shell:shell_test shell::tests::read_runaway::brief_wait_loop  flaky: the Bazel build's peak grows 30 to 33 MiB at 4 CPUs, against a bound under 32 MiB (failed 7 of 10 runs; every run at 60 CPUs): the first session's cost, not a leak, as the growth is the same at 1.5 s and 60 s; the fix in release 2 measures the growth from after the first session starts
