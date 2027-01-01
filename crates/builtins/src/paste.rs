@@ -181,9 +181,6 @@ fn paste(
 					eof[i] = source
 						.at_end()
 						.map_err(|err| read_failed(&names[i], &err))?;
-					if !eof[i] {
-						break;
-					}
 				}
 			}
 			if eof.iter().all(|&ended| ended) {
