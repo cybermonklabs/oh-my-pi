@@ -16,6 +16,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -26,6 +27,8 @@ const OWNER = "Main";
 const MARKER = "OUTGOING-JOB-RESULT";
 /** The words of the warning for a result that missed its conversation, as AgentSession writes them. */
 const MISSED = "Background job job finished, but its result did not reach the conversation it belongs to.";
+/** The start of the result of a second job, beside the one {@link MARKER} marks. */
+const FIRST = "FIRST-JOB-RESULT";
 
 let session: AgentSession | undefined;
 let authStorage: AuthStorage | undefined;
@@ -412,6 +415,236 @@ describe("a background result of the conversation that is left", () => {
 		});
 		expect(mock.calls).toHaveLength(1);
 		expect(mostInOneRequest(mock)).toBe(0);
+	});
+
+	const SETTLING = {
+		"newSession()": (live: AgentSession) => live.newSession(),
+		"resetSessionContext()": (live: AgentSession) => live.resetSessionContext(),
+	} as const;
+	for (const [name, leave] of Object.entries(SETTLING)) {
+		it(`of a long job that ends while ${name} waits for another result's format step stays in the conversation left`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile } = await start(dir.path());
+			const manager = live.sessionManager;
+			// Each artifact waits for the test: the first while the transition waits for it, the second until the
+			// transition has gone on.
+			const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			let calls = 0;
+			const allocate = manager.allocateArtifactPath.bind(manager);
+			vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+				const call = calls++;
+				started[call]?.resolve();
+				await release[call]?.promise;
+				return allocate(...args);
+			});
+			jobs.register("task", "first", async () => `${FIRST}${"y".repeat(200_000)}`, { id: "first", ownerId: OWNER });
+			const gate = Promise.withResolvers<void>();
+			const text = `${MARKER}${"x".repeat(200_000)}`;
+			jobs.register("task", "outgoing", async () => gate.promise.then(() => text), { id: "job", ownerId: OWNER });
+			await started[0]!.promise;
+
+			const leaving = leave(live);
+			// The transition waits for the first result's format step by now: the second job ends during that wait.
+			await Bun.sleep(200);
+			gate.resolve();
+			await started[1]!.promise;
+			release[0]!.resolve();
+			expect(await leaving).toBeTruthy();
+			release[1]!.resolve();
+			await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+			await live.waitForIdle();
+			await live.prompt("next");
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			const outgoing = await Bun.file(outgoingFile).text();
+			const boundary = outgoing.indexOf('"reset_boundary"');
+			expect({
+				first: outgoing.split(FIRST).length - 1,
+				second: await copies(outgoingFile),
+				beforeBoundary: boundary < 0 || outgoing.indexOf(MARKER) < boundary,
+				next: live.sessionFile === outgoingFile ? 0 : await copies(live.sessionFile),
+				turns: mock.calls.length,
+				inRequest: mostInOneRequest(mock),
+			}).toEqual({ first: 1, second: 1, beforeBoundary: true, next: 0, turns: 1, inRequest: 0 });
+		});
+	}
+
+	/** Hold the wake turn of the next result in its wait for the extensions the startup deferred, until `release()`. */
+	function holdWake(live: AgentSession) {
+		const waiting = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		live.setDeferredExtensionLoader(async () => {
+			waiting.resolve();
+			await released.promise;
+		});
+		return { waiting: waiting.promise, release: () => released.resolve() };
+	}
+
+	// The transition's abort waits for the wake turn's preparation; once it ends, the wake finds the transition's window
+	// open and leaves its records to it.
+	for (const [name, leave] of Object.entries(LEAVE)) {
+		it(`whose wake turn is still being prepared when ${name} starts stays in the conversation left, once`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, otherFile, outgoingFile } = await start(dir.path());
+			const wake = holdWake(live);
+			jobs.register("task", "outgoing", async () => MARKER, { id: "job", ownerId: OWNER });
+			await wake.waiting;
+
+			const leaving = leave(live, otherFile);
+			await until(() => live.isSessionTransitioning);
+			wake.release();
+			expect(await leaving).toBe(true);
+			await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			expect({
+				outgoing: await copies(outgoingFile),
+				next: await copies(live.sessionFile),
+				turns: mock.calls.length,
+			}).toEqual({ outgoing: 1, next: 0, turns: 0 });
+		});
+	}
+
+	for (const [name, refuse] of Object.entries(REFUSED)) {
+		it(`whose wake turn is still being prepared gets its one turn when a switch is refused by ${name}`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, mock, outgoingFile } = await start(dir.path());
+			const wake = holdWake(live);
+			jobs.register("task", "outgoing", async () => MARKER, { id: "job", ownerId: OWNER });
+			await wake.waiting;
+
+			const refusal = refuse(live, dir.path());
+			await until(() => live.isSessionTransitioning);
+			wake.release();
+			expect(await refusal).toBe(false);
+			await until(() => mock.calls.length > 0);
+			await live.waitForIdle();
+			await Bun.sleep(200);
+			await live.waitForIdle();
+			await live.sessionManager.flush();
+
+			expect({
+				outgoing: await copies(outgoingFile),
+				turns: mock.calls.length,
+				inRequest: mostInOneRequest(mock),
+			}).toEqual({ outgoing: 1, turns: 1, inRequest: 1 });
+		});
+	}
+
+	for (const allocated of [false, true]) {
+		const where = allocated ? "writes its file" : "allocates its file";
+		it(`whose format step never ${where} holds newSession() 2 s at most, once, and its note says the conversation was left`, async () => {
+			using dir = TempDir.createSync("leave-result-");
+			const { live, jobs, outgoingFile, notices } = await start(dir.path());
+			const manager = live.sessionManager;
+			const formatting = Promise.withResolvers<void>();
+			const never = Promise.withResolvers<void>();
+			let file: string | undefined;
+			const allocate = manager.allocateArtifactPath.bind(manager);
+			vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+				if (!allocated) {
+					formatting.resolve();
+					await never.promise;
+				}
+				const reserved = await allocate(...args);
+				file = reserved.path;
+				return reserved;
+			});
+			vi.spyOn(artifacts, "writeArtifact").mockImplementation(async () => {
+				formatting.resolve();
+				await never.promise;
+				return 0;
+			});
+			jobs.register("task", "outgoing", async () => `${MARKER}${"x".repeat(200_000)}`, {
+				id: "job",
+				ownerId: OWNER,
+			});
+			await formatting.promise;
+			try {
+				const first = performance.now();
+				expect(await live.newSession()).toBe(true);
+				const firstMs = performance.now() - first;
+				const second = performance.now();
+				expect(await live.newSession()).toBe(true);
+				const secondMs = performance.now() - second;
+				// The warning comes once storage has confirmed the preview.
+				const warning = "Background job job finished while the conversation was being left;";
+				await until(() => notices.some(notice => notice.startsWith(warning)), 2_000).catch(() => {});
+
+				const outgoing = await Bun.file(outgoingFile).text();
+				const note = allocated
+					? `[Full output: ${file}, still being written when the conversation was left.]`
+					: "[Full output not saved: the conversation was left before its artifact was allocated.]";
+				expect({
+					firstWithinBound: firstMs > 1_500 && firstMs < 4_000,
+					secondAtOnce: secondMs < 1_000,
+					copies: await copies(outgoingFile),
+					noted: outgoing.includes(JSON.stringify(note).slice(1, -1)),
+					told: notices.filter(notice => notice.startsWith(warning)).length,
+				}).toEqual({ firstWithinBound: true, secondAtOnce: true, copies: 1, noted: true, told: 1 });
+			} finally {
+				never.resolve();
+			}
+		});
+	}
+
+	it("kept by a newSession() that the store refuses afterwards gets its one turn", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, outgoingFile } = await start(dir.path());
+		await queueResult(live, jobs, MARKER);
+		vi.spyOn(live.sessionManager, "isSavedForNewSession").mockReturnValue(false);
+
+		expect(
+			await live.newSession().then(
+				() => "new",
+				() => "refused",
+			),
+		).toBe("refused");
+		expect(live.sessionFile).toBe(outgoingFile);
+		await until(() => mock.calls.length > 0);
+		await live.waitForIdle();
+		await Bun.sleep(200);
+		await live.waitForIdle();
+		await live.sessionManager.flush();
+
+		expect({
+			outgoing: await copies(outgoingFile),
+			turns: mock.calls.length,
+			inRequest: mostInOneRequest(mock),
+		}).toEqual({ outgoing: 1, turns: 1, inRequest: 1 });
+	});
+
+	it("kept in a write that storage refuses, at a switch that is refused, reaches the conversation once", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, mock, notices } = await start(dir.path());
+		await queueResult(live, jobs, MARKER);
+		const manager = live.sessionManager;
+		const flush = manager.flush.bind(manager);
+		let refused = 0;
+		vi.spyOn(manager, "flush").mockImplementation(async () => {
+			if (refused === 0 && JSON.stringify(live.agent.state.messages).includes(MARKER)) {
+				refused++;
+				throw new Error("fixture refused the write");
+			}
+			return flush();
+		});
+
+		expect(await REFUSED["a person who says no to the folder question"](live, dir.path())).toBe(false);
+		await until(() => mock.calls.length > 0);
+		await live.waitForIdle();
+		// The job manager tries a refused delivery again 500 to 700 ms later.
+		await Bun.sleep(1_500);
+		await live.waitForIdle();
+
+		expect({
+			refused,
+			told: notices.filter(notice => notice.includes("could not be saved to the transcript")).length,
+			turns: mock.calls.length,
+			inRequest: mostInOneRequest(mock),
+		}).toEqual({ refused: 1, told: 1, turns: 1, inRequest: 1 });
 	});
 });
 
