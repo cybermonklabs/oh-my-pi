@@ -17,6 +17,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 	SessionWriteConflictError,
+	SessionWriteRefusalsError,
 	sessionTextLines,
 	type SessionLine,
 	type SessionStorage,
@@ -24,6 +25,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type SessionWriteRefusal,
 	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
@@ -1157,6 +1159,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * in-process session shares, another session's refused write is not this session's to report.
 	 */
 	readonly #drainErrors = new Map<string, Error>();
+	/**
+	 * The keys a failure was recorded under, in the order recorded, for a caller that catches it from a drain with no
+	 * path: that drain throws a single failure as itself, and the caller then names the session that was refused
+	 * ({@link refusalPath}). One error object can refuse several paths' writes (a driver that reuses one). Weak, so an
+	 * error nobody holds any more is forgotten with it.
+	 */
+	readonly #refusalPaths = new WeakMap<Error, string[]>();
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1644,9 +1653,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	static storeWaitLogMaxIntervalMs = 5 * 60_000;
 
 	/**
-	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
-	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
-	 * on `path` not reported before. A write still in flight on another path is never waited for, and a failure on
+	 * Without `path`: quiesce every pending backend op, then report every failure of a drain-tracked op on any path
+	 * not reported before: one as itself, several as a {@link SessionWriteRefusalsError}. With `path`: wait for the
+	 * ops queued on `path` alone, then report the first failure on `path` not reported before. A write still in flight on another path is never waited for, and a failure on
 	 * another path is never reported to `path`'s drain: every in-process session writes through one store, so one
 	 * session's refused write is no other session's to report, also while no write has landed since it. Either
 	 * wait says so while it lasts (see {@link waitSaying}).
@@ -1665,9 +1674,16 @@ export class IndexedSessionStorage implements SessionStorage {
 				...this.#pathPending.values(),
 				...this.#asyncWriteTail.values(),
 			]);
-			const first = this.#drainErrors.values().next().value;
+			// EVERY failure, not the first: the record is cleared here, so one thrown and the rest dropped would leave
+			// a refusal no later drain could report and no caller could name. One failure throws as itself, so a
+			// caller reading its class (a lease loss, a conflict) still sees it.
+			const failures: SessionWriteRefusal[] = Array.from(this.#drainErrors, ([key, error]) => ({
+				path: key,
+				error,
+			}));
 			this.#drainErrors.clear();
-			if (first) throw first;
+			if (failures.length === 1) throw failures[0].error;
+			if (failures.length > 1) throw new SessionWriteRefusalsError(failures);
 			return;
 		}
 		// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
@@ -1676,6 +1692,20 @@ export class IndexedSessionStorage implements SessionStorage {
 		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
 		await this._settlePath(path);
 		this.#throwFailureOf(path);
+	}
+
+	/** {@link SessionStorage.refusalPath}: the key this store recorded `error` under ({@link #refusalPaths}). */
+	refusalPath(error: unknown, drained?: string): string | undefined {
+		const paths = error instanceof Error ? this.#refusalPaths.get(error) : undefined;
+		if (!paths) return undefined;
+		return drained !== undefined && paths.includes(drained) ? drained : paths[0];
+	}
+
+	/** Record that `error` refused a write to `path` ({@link #refusalPaths}). */
+	#recordRefusalPath(error: Error, path: string): void {
+		const paths = this.#refusalPaths.get(error);
+		if (!paths) this.#refusalPaths.set(error, [path]);
+		else if (!paths.includes(path)) paths.push(path);
 	}
 
 	/** {@link SessionStorage.drainSessions}. */
@@ -3067,7 +3097,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			// A write the claim fence refused changed nothing, and its caller
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
-				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
+				for (const path of unique) {
+					if (this.#drainErrors.has(path)) continue;
+					this.#drainErrors.set(path, error);
+					// Whoever reports this failure, from whichever drain, can name the key it belongs to.
+					this.#recordRefusalPath(error, path);
+				}
 			}
 			throw error;
 		});

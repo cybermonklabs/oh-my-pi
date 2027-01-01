@@ -96,12 +96,16 @@ export interface StorageGuardWord {
 
 /**
  * What the exit coordinator's remote step did: whether the store drained and released its claims within the bound,
- * and how the adoption of each closed client's spooled entries ended (`heldPaths`: the paths still refused at exit).
+ * how the adoption of each closed client's spooled entries ended (`heldPaths`: the paths still refused at exit), and
+ * each write refusal the exit drain took, with the key the store recorded it under (`refused`; `path` is
+ * `undefined` for a refusal the store kept no key for). The drain takes a refusal out of the store's record, so one
+ * it took and did not return here would be reported to nobody.
  */
 export interface StorageExitOutcome {
 	readonly drained: boolean;
 	readonly released: boolean;
 	readonly spool: Readonly<Record<SpoolOutcome, number>> & { readonly heldPaths: readonly string[] };
+	readonly refused: readonly { readonly path: string | undefined; readonly message: string }[];
 }
 
 /** What the storage thread serves to each client. */
@@ -264,6 +268,9 @@ export const STORAGE_SPECIAL_METHODS: ReadonlySet<string> = new Set([
 	"waitForAppendAdmission",
 	// Its `files` is a callback: the client sends the list it returns.
 	"drainSessions",
+	// The store keys its answer by the error object, which never reaches a client: the thread sends the answer with
+	// the error ({@link carryRefusalPath}), and the client reads it back ({@link carriedRefusalPath}).
+	"refusalPath",
 ]);
 
 /**
@@ -330,6 +337,8 @@ const SPECIAL_UNHELD_METHODS: ReadonlySet<string> = new Set([
 	"claimSession",
 	"trackTranscriptDirectories",
 	"trackTranscriptIndex",
+	// The client answers it from the error the thread sent ({@link carriedRefusalPath}).
+	"refusalPath",
 ]);
 
 for (const name of [...STORAGE_ASYNC_METHODS, ...STORAGE_SPECIAL_METHODS]) {
@@ -360,3 +369,43 @@ export const STORAGE_MIRRORED_METHODS: readonly string[] = [
 	...STORAGE_ASYNC_METHODS,
 	...STORAGE_SPECIAL_METHODS,
 ];
+
+/** The hidden field that carries a store's {@link SessionStorage.refusalPath} answer for an error across the port. */
+const REFUSAL_PATH_FIELD = "sessionRefusalPath";
+
+/**
+ * On the storage thread: `error`, which a call of `store` rejected or threw, with the key the store recorded it under
+ * (`refusalPath`, asked with `drained`, the path of the drain call that reported it) in a hidden field that crosses
+ * the port. Two drains can reject with one error object, and their answers can differ (an error recorded under
+ * several keys names the drained one): an answer other than the one the error already carries goes on a copy of
+ * it, so each crossing carries its own. An error that takes no field (a frozen one) crosses without it, and the
+ * client answers `undefined` for it, as a store that kept no record does.
+ */
+export function carryRefusalPath(store: SessionStorage, error: unknown, drained?: string): unknown {
+	if (!(error instanceof Error) || typeof store.refusalPath !== "function") return error;
+	const path = store.refusalPath(error, drained);
+	if (path === undefined) return error;
+	const carried: unknown = Reflect.get(error, REFUSAL_PATH_FIELD);
+	const target: Error =
+		carried === undefined || carried === path
+			? error
+			: Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error));
+	try {
+		Object.defineProperty(target, REFUSAL_PATH_FIELD, {
+			value: path,
+			enumerable: false,
+			configurable: true,
+			writable: true,
+		});
+	} catch {
+		// A frozen or sealed error takes no field: it crosses without the key.
+	}
+	return target;
+}
+
+/** On a client: the key the store recorded `error` under, as the thread sent it with the error. */
+export function carriedRefusalPath(error: unknown): string | undefined {
+	if (!(error instanceof Error)) return undefined;
+	const path: unknown = Reflect.get(error, REFUSAL_PATH_FIELD);
+	return typeof path === "string" ? path : undefined;
+}
