@@ -6189,6 +6189,11 @@ export class SessionMaintenance {
 	 * ({@link MAX_SUMMARY_TOKENS}). `prepareCompaction` sizes the tail for a summary no larger than the reserve
 	 * floor, while a handoff may run to 64,000 tokens: on a low trigger over a large window a document that long
 	 * would land the compacted context over the band, or over the trigger.
+	 *
+	 * An estimate from what the preparation holds (the system prompt and tools, the kept messages and an empty
+	 * summary's wrapper), with no build of the compacted context: that build walks the whole model branch, which on a
+	 * session of some 380,000 entries held the thread 90 to 160 ms before each handoff request. The floor and the
+	 * recovery check after the commit take what the estimate misses.
 	 */
 	#handoffRoom(preparation: CompactionPreparation): number | undefined {
 		const contextWindow = this.#model?.contextWindow ?? 0;
@@ -6196,12 +6201,12 @@ export class SessionMaintenance {
 		const band = Math.floor(
 			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
 		);
-		const framing = this.#projectCompactedContextTokens({
-			summary: "",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: preparation.tokensBefore,
+		const wrapper = createCompactionSummaryMessage("", preparation.tokensBefore, new Date(0).toISOString(), {
 			method: "handoff",
 		});
+		const framing =
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) +
+			this.#countProjectedMessages([wrapper, ...preparation.recentMessages]);
 		return Math.max(MAX_SUMMARY_TOKENS, band - framing);
 	}
 
