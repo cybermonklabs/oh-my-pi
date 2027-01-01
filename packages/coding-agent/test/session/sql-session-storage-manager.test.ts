@@ -349,7 +349,9 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 	const table = `omp_rewrite_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const client = new RecordingSqlClient(raw);
 	const tableSql = adapter === "postgres" ? `"public".${table}` : table;
-	client.holdQueryPrefix = `INSERT INTO ${tableSql} (path, content, mtime_ms, title,`;
+	// PostgreSQL's upserts name their target `target` (a session table may be named `excluded`).
+	const upsertSql = adapter === "postgres" ? `${tableSql} AS target` : tableSql;
+	client.holdQueryPrefix = `INSERT INTO ${upsertSql} (path, content, mtime_ms, title,`;
 	const close = async (): Promise<void> => {
 		client.allowReplace.resolve();
 		if (adapter !== "sqlite") {
@@ -377,12 +379,12 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			sessionFile,
 			failures,
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
-			fullWrite: new RegExp(`^INSERT INTO ${tableSql} \\(path, content, mtime_ms, title,`),
+			fullWrite: new RegExp(`^INSERT INTO ${upsertSql} \\(path, content, mtime_ms, title,`),
 			// SQLite grows the session row with a plain upsert; PostgreSQL grows it inside its one append statement.
 			append: new RegExp(
-				`^(?:(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) VALUES|` +
+				`^(?:(?:WITH s AS \\()?INSERT INTO ${upsertSql} \\(path, content, mtime_ms, byte_len\\) VALUES|` +
 					`WITH size AS MATERIALIZED \\(SELECT byte_len FROM ${tableSql} WHERE path = .+? FOR UPDATE\\), ` +
-					`grown AS \\(INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) SELECT )`,
+					`grown AS \\(INSERT INTO ${upsertSql} \\(path, content, mtime_ms, byte_len\\) SELECT )`,
 			),
 			/**
 			 * Edit an entry in place and start `rewriteEntries()` (as `#markPendingRetryErrors` does); once its full write
