@@ -69,9 +69,22 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	 * for it. Recorded on the bus without a delivery: the test drives Main's turns itself.
 	 */
 	function childAwaitsPromise(): void {
-		bus.park({ from: "Child", to: "Main", body: "gate please" });
-		bus.park({ from: "Main", to: "Child", body: "accepted; it starts once the running gate ends", progress: true });
+		// Main runs here with no registry entry: its held message is bound to an address minted for it.
+		bus.park({ from: "Child", to: "Main", toAddress: registry.mintAddress(), body: "gate please" });
+		bus.park({
+			from: "Main",
+			to: "Child",
+			toAddress: addressOf("Child"),
+			body: "accepted; it starts once the running gate ends",
+			progress: true,
+		});
 		childAwaitsMain();
+	}
+
+	function addressOf(id: string): number {
+		const ref = registry.get(id);
+		if (!ref) throw new Error(`${id} is not registered`);
+		return ref.address;
 	}
 
 	/** A job of Main's that stays running until the test ends. */

@@ -1880,6 +1880,34 @@ function isPrivateSqliteDatabase(filename: unknown): boolean {
 }
 
 /**
+ * {@link SessionStorage.namespace} of a store on `table`: the SQLite file (through its links), or the server, port,
+ * database and schema a PostgreSQL or MySQL client reaches. Undefined when the client does not say them.
+ */
+function sqlStoreNamespace(
+	adapter: SqlSessionStorageAdapter,
+	client: SqlSessionStorageClient["options"],
+	sqliteFile: string | undefined,
+	schema: string | undefined,
+	table: string,
+): string | undefined {
+	if (adapter === "sqlite") {
+		if (!sqliteFile) return undefined;
+		let file = sqliteFile;
+		try {
+			file = fs.realpathSync(sqliteFile);
+		} catch {
+			// Not created yet: the path as given names it.
+		}
+		return `sqlite:${file}#${table}`;
+	}
+	const { hostname, port, database } = client;
+	if (typeof hostname !== "string" || typeof database !== "string" || hostname === "" || database === "") {
+		return undefined;
+	}
+	return `${adapter}://${hostname}:${String(port ?? "")}/${database}#${schema ?? ""}.${table}`;
+}
+
+/**
  * The call queue every store in this process shares for `client`'s database.
  * Bun's SQLite adapter runs each client's statements on one connection, so a
  * statement issued while another call's transaction is open would join that
@@ -3607,6 +3635,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/** {@link SessionStorage.releaseHeldClaims}, set as {@link claimSession} is: within the release's bound. */
 	readonly releaseHeldClaims: SessionStorage["releaseHeldClaims"];
 
+	/** {@link SessionStorage.namespace}: the database and table this store reads. */
+	get namespace(): string | undefined {
+		return this.#backend.namespace;
+	}
+
 	private constructor(backend: SqlSessionStorageBackend) {
 		super(backend);
 		this.#backend = backend;
@@ -4199,6 +4232,8 @@ interface LeaseFence {
 }
 
 class SqlSessionStorageBackend implements SessionStorageBackend {
+	/** {@link SessionStorage.namespace}: the database and table, the same for every client that reaches them. */
+	readonly namespace: string | undefined;
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
@@ -4345,6 +4380,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				? path.resolve(filename)
 				: undefined;
 		this.#sqlitePrivate = this.#adapter === "sqlite" && isPrivateSqliteDatabase(filename);
+		this.namespace = sqlStoreNamespace(this.#adapter, options.client.options, this.#sqliteFile, this.#schema, table);
 		if (options.claims === true) {
 			if (this.#adapter !== "sqlite") this.#gate = "row";
 			// A private database is this connection's alone: nobody else can open its sessions.

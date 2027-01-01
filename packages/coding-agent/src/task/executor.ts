@@ -77,7 +77,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { IrcBus } from "../irc/bus";
+import { boundForSession, IrcBus } from "../irc/bus";
 import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
@@ -553,6 +553,11 @@ export interface ExecutorOptions {
 	 * to the caller.
 	 */
 	launchReservation?: string;
+	/**
+	 * The address (`AgentRef.address`) the launch minted before anything could message it: the agent registers with
+	 * it, so a message held for the launch while it waited for a slot is its mail.
+	 */
+	agentAddress?: number;
 	parentToolCallId?: string;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
@@ -4076,19 +4081,37 @@ export interface IrcWakeTurnMonitorOptions {
 	onWakeJob?: (update: WakeJobUpdate) => void;
 }
 
-/** Sender + message id of one `irc:incoming` record that woke a turn. */
+/**
+ * Sender, where its answer goes and message id of one `irc:incoming` record that woke a turn. An agent of this process
+ * is answered at one address: its address when it sent (`IrcMessage.fromAddress`), else the holder's of its id as the
+ * turn ends, else none (no agent held the id then). Another instance's agent (`viaMesh`) is answered over the mesh.
+ */
 interface WakeSource {
 	from: string;
+	fromAddress?: number;
+	viaMesh?: boolean;
 	messageId?: string;
 }
 
-function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
+/**
+ * The agents that woke a turn, once each. Two agents that held one id in turn are two askers (each message carries
+ * its sender's address): each gets its answer, bound to its address. A message without its sender's address is from
+ * the agent that holds the id as the turn ends (`holderAddress`), and its answer is bound to that agent; a message
+ * another instance sent over the mesh is from that instance's agent, whatever agent here holds its id, this one
+ * included.
+ */
+function wakeSources(
+	records: AgentMessage[],
+	selfId: string,
+	holderAddress: (id: string) => number | undefined,
+): WakeSource[] {
+	const askers = new Set<string>();
 	const sources: WakeSource[] = [];
 	for (const record of records) {
 		if (record.role !== "custom") continue;
 		const details = record.details && typeof record.details === "object" ? record.details : undefined;
 		const from = details ? Reflect.get(details, "from") : undefined;
-		if (typeof from !== "string" || from === selfId || sources.some(source => source.from === from)) continue;
+		if (typeof from !== "string") continue;
 		// Automated wake-turn relays are answers, not wake sources: relaying one
 		// back would ping-pong two idle peers forever. A broadcast leg is not one
 		// either: it asks no one in particular, so relaying every woken peer's
@@ -4102,7 +4125,22 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		)
 			continue;
 		const messageId = details ? Reflect.get(details, "id") : undefined;
-		sources.push({ from, messageId: typeof messageId === "string" ? messageId : undefined });
+		const viaMesh = details ? Reflect.get(details, "viaMesh") === true : false;
+		// The agent's own message; another instance's agent with its id is another agent.
+		if (!viaMesh && from === selfId) continue;
+		const address = details ? Reflect.get(details, "fromAddress") : undefined;
+		// The asker: the address its message carries, else the agent that holds the id as the turn ends. The answer is
+		// bound to it, so an agent that takes the id while an earlier answer is delivered does not get this one.
+		const fromAddress = viaMesh ? undefined : typeof address === "number" ? address : holderAddress(from);
+		const asker = `${from}\0${viaMesh ? "mesh" : (fromAddress ?? "")}`;
+		if (askers.has(asker)) continue;
+		askers.add(asker);
+		sources.push({
+			from,
+			messageId: typeof messageId === "string" ? messageId : undefined,
+			...(viaMesh ? { viaMesh } : {}),
+			...(fromAddress !== undefined ? { fromAddress } : {}),
+		});
 	}
 	return sources;
 }
@@ -4135,17 +4173,33 @@ async function relayWakeTurnOutput(args: {
 	jobOwnerId: string | undefined;
 	/** Parent that still needs a failure notice when no job could carry it. */
 	failureOwnerId: string | undefined;
+	/** The address of the agent that held {@link failureOwnerId} as the turn started: the notice goes to it alone. */
+	failureOwnerAddress: number | undefined;
 }): Promise<void> {
 	const bus = IrcBus.global();
-	const sources = wakeSources(args.records, args.id);
-	if (args.failureOwnerId && !sources.some(source => source.from === args.failureOwnerId)) {
-		sources.push({ from: args.failureOwnerId });
+	const registry = AgentRegistry.global();
+	const sources = wakeSources(args.records, args.id, id => registry.get(id)?.address);
+	// The parent as the turn started gets its failure notice, unless it woke the turn itself; a message from an agent
+	// that held its id before, or from another instance's agent, is not its.
+	if (
+		args.failureOwnerId &&
+		!sources.some(source => source.from === args.failureOwnerId && source.fromAddress === args.failureOwnerAddress)
+	) {
+		const fromAddress = args.failureOwnerAddress;
+		sources.push({ from: args.failureOwnerId, ...(fromAddress !== undefined ? { fromAddress } : {}) });
 	}
 	if (sources.length === 0) return;
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
-		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
+		// A job carries the outcome to this process's agent of that id; another instance's agent of the id gets its own.
+		if (source.from === args.jobOwnerId && !source.viaMesh) continue;
+		// Only a message that reached the asker counts, not one to another agent with its id.
+		const alreadyMessaged = bus.sentSince(
+			args.id,
+			source.from,
+			args.turnStartTime,
+			source.viaMesh ? { viaMesh: true } : { address: source.fromAddress },
+		);
 		// A completed turn's answer would duplicate what the agent already sent
 		// this waker, so dedup stays. A failed/cancelled turn is a distinct
 		// lifecycle fact: `sentSince` cannot tell "already answered you" from
@@ -4155,12 +4209,29 @@ async function relayWakeTurnOutput(args: {
 		if (alreadyMessaged && !failed) continue;
 		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
 		if (!body) continue;
+		// The agent that asked, not another that took its id since: an agent of this process at its address, another
+		// instance's agent over the mesh alone.
+		const binding = source.viaMesh
+			? { remoteOnly: true }
+			: source.fromAddress !== undefined
+				? { toAddress: source.fromAddress }
+				: undefined;
+		if (!binding) {
+			// No agent held the id as the turn ended: an agent that takes it since did not ask.
+			logger.warn("IRC wake-turn relay failed", {
+				from: args.id,
+				to: source.from,
+				error: `No agent held "${source.from}" as the turn ended.`,
+			});
+			continue;
+		}
 		const receipt = await bus.send({
 			from: args.id,
 			to: source.from,
 			body,
 			replyTo: source.messageId,
 			wakeRelay: true,
+			...binding,
 		});
 		if (receipt.outcome === "failed") {
 			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
@@ -4440,17 +4511,28 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
-		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
+		// The parent as the turn starts: a failure notice goes to it alone.
+		const ownerAddress = ownerId === undefined ? undefined : AgentRegistry.global().get(ownerId)?.address;
+		// The parent as the turn starts woke it: a message it sent, not one from an agent that held its id before, and
+		// not one from another instance's agent, whatever its id. With no agent of the id, the message without an
+		// address is the parent's.
+		const ownerWoken = wakeSources(records, id, peer => AgentRegistry.global().get(peer)?.address).some(
+			source => source.from === ownerId && !source.viaMesh && source.fromAddress === ownerAddress,
+		);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
 		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
-		const registerWakeJob = (): void => {
+		// Whether the agent that holds the parent's id is the one at `expected`: a job or notice under the parent's id
+		// reaches that agent, so it is made only while it is the agent the turn owes it to.
+		const ownerHolds = (expected: number | undefined): boolean =>
+			ownerId !== undefined && AgentRegistry.global().get(ownerId)?.address === expected;
+		const registerWakeJob = (expected: number | undefined): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
-			if (!ownerId || !manager) return;
+			if (!ownerId || !manager || !ownerHolds(expected)) return;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
 				manager.register(
@@ -4525,21 +4607,23 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			signal: jobCancel.signal,
 			onProgress: progress => reportJobProgress?.(progress),
 			onToolResult: result => appendToolResult(tools, result),
-			onYieldAccepted: registerWakeJob,
+			// A yield reports to the parent as the turn started.
+			onYieldAccepted: () => registerWakeJob(ownerAddress),
 		});
 
 		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
-		if (ownerWoken) registerWakeJob();
+		if (ownerWoken) registerWakeJob(ownerAddress);
 		// Only a message_end from the agent loop proves the queued parent steer
 		// entered this turn. Receipt alone cannot claim a peer's earlier answer.
 		let ownerPrompted = false;
 		const unsubscribeParentSteer = session.subscribe(event => {
 			if (event.type !== "message_end" || !session.isParentIrcSteer(event.message)) return;
 			ownerPrompted = true;
-			registerWakeJob();
+			// The job answers the agent that sent the steer.
+			registerWakeJob(session.parentIrcSteerAddress(event.message));
 		});
 		// A focused-session user prompt is the operator driving this agent (#14428):
 		// like a parent follow-up, its message-result reply is the agent's new result.
@@ -4644,7 +4728,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
 					(userPrompted || ownerPrompted) && !usesYield(options.outputSchema) && result?.outputPath !== undefined;
-				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result) {
+				if (messageResult && !wakeJob && ownerId && session.asyncJobManager && result && ownerHolds(ownerAddress)) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
 						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
@@ -4688,12 +4772,14 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
+						alreadyMessaged:
+							ownerId !== undefined &&
+							IrcBus.global().sentSince(id, ownerId, turnStartTime, { address: ownerAddress }),
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 						else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
-					} else if (ownerId && session.asyncJobManager) {
+					} else if (ownerId && session.asyncJobManager && ownerHolds(ownerAddress)) {
 						// No execution slot is needed to report a turn that already stopped.
 						try {
 							session.asyncJobManager.publishFailed("task", id, text, { id, agentId: id, ownerId });
@@ -4720,6 +4806,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						finalizeError,
 						jobOwnerId: notifiedOwnerId,
 						failureOwnerId: unanswered && !notifiedOwnerId ? ownerId : undefined,
+						failureOwnerAddress: ownerAddress,
 					});
 				} catch (relayError) {
 					logger.warn("IRC wake-turn relay threw", {
@@ -6459,6 +6546,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
 					agentId: id,
+					agentAddress: options.agentAddress,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
 					enableLsp: lspEnabled,
@@ -6594,9 +6682,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
 			registry.syncSessionStatus(id, session);
 			if (options.rootSessionId !== undefined) registry.setHistory(id, { rootSessionId: options.rootSessionId });
-			// Messages parked while this agent waited for a spawn slot or was starting.
+			// Messages held while this agent waited for a spawn slot or was starting: those bound to this agent, which
+			// registered with the address its launch minted (`agentAddress`).
 			const bus = IrcBus.existing();
-			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
+			const own = registry.get(id);
+			if (bus && own) {
+				for (
+					let parked = bus.take(id, undefined, own.address);
+					parked;
+					parked = bus.take(id, undefined, own.address)
+				) {
+					const bound = boundForSession(parked, own);
+					if (bound) await session.deliverIrcMessage(bound);
+				}
+			}
 			const runRef = registry.get(id);
 			if (runRef) {
 				// Agent Hub kills bypass this run's caller signal: lifecycle.release()

@@ -4,8 +4,9 @@ import {
 	ASIDE_MESSAGE_DISCARD,
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { type IrcMessage } from "../irc/irc-types";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { IrcBus } from "../irc/bus";
+import { type IrcMessage, OPERATOR_SENDER_ID } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -26,6 +27,8 @@ export interface IrcBridgeHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
 	recordIdle(record: IdleRecord): void;
+	/** The address this agent takes messages for now (`AgentRef.address`), if the registry gave it one. */
+	deliveryAddress(): number | undefined;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -41,10 +44,71 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
+/**
+ * Whether `record` is an incoming IRC message bound to another address than `address` (`IrcMessage.toAddress`): one
+ * for a conversation its session has since left.
+ */
+export function isIrcRecordForOtherAddress(record: AgentMessage, address: number): boolean {
+	if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) return false;
+	const to = record.details.toAddress;
+	return typeof to === "number" && to !== address;
+}
+
+/** Longest quote of a dropped message in the notice its sender gets (see {@link noticeLeftConversation}). */
+const NOTICE_EXCERPT_MAX_CHARS = 280;
+
+/** Who sent `record` and what, for an IRC message or a parent steer; undefined for anything else. */
+function sentMessage(record: AgentMessage): { from: string; body: string; viaMesh: boolean } | undefined {
+	if (record.role === "user" && record.parentIrc) {
+		return { from: record.parentIrc.from, body: record.parentIrc.body, viaMesh: false };
+	}
+	if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) return undefined;
+	const { from, message, viaMesh, wakeRelay } = record.details;
+	// An automatic answer (a wake relay, or one of these notices) asks nothing: a notice of its loss would only loop.
+	if (typeof from !== "string" || typeof message !== "string" || wakeRelay === true) return undefined;
+	return { from, body: message, viaMesh: viaMesh === true };
+}
+
+/**
+ * Tells the sender of each of `records`, IRC messages and parent steers, that `recipient` dropped it unread because it
+ * started a new conversation. The notice is bound to no address, so it reaches the agent that holds the sender's id
+ * now, whatever conversation that agent is in. It is an answer: a `wait` of the sender ends on it, and a turn it wakes
+ * relays nothing back. A message the operator typed gets none, nor does an automatic answer.
+ */
+export function noticeLeftConversation(records: readonly AgentMessage[], recipient: string): void {
+	for (const record of records) {
+		const sent = sentMessage(record);
+		if (!sent || sent.from === OPERATOR_SENDER_ID) continue;
+		const text = sent.body.replace(/\s+/g, " ").trim();
+		const excerpt =
+			text.length <= NOTICE_EXCERPT_MAX_CHARS ? text : `${text.slice(0, NOTICE_EXCERPT_MAX_CHARS - 1)}…`;
+		const body = `Your message to ${recipient} was not delivered: ${recipient} started a new conversation before it read it: «${excerpt}»`;
+		IrcBus.global()
+			.send({
+				from: recipient,
+				to: sent.from,
+				body,
+				wakeRelay: true,
+				...(sent.viaMesh ? { remoteOnly: true } : { localOnly: true }),
+			})
+			.then(
+				receipt => {
+					if (receipt.outcome === "failed") {
+						logger.debug("Notice of a dropped message not delivered", { to: sent.from, error: receipt.error });
+					}
+				},
+				error => logger.warn("Notice of a dropped message failed", { to: sent.from, error: String(error) }),
+			);
+	}
+}
+
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
-	readonly #parentSteers = new WeakSet<AgentMessage>();
+	/** Each parent steer, with the address of the agent that sent it. */
+	readonly #parentSteers = new WeakMap<AgentMessage, number | undefined>();
+	/** Each parent steer bound to an address of this agent (`IrcMessage.toAddress`), with that address. */
+	readonly #steerAddresses = new WeakMap<AgentMessage, number>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -75,6 +139,11 @@ export class IrcBridge {
 	/** Identifies a consumed user-role steer as an actual parent IRC request, not another agent-authored steer. */
 	isParentSteer(message: AgentMessage): boolean {
 		return this.#parentSteers.has(message);
+	}
+
+	/** The address of the agent that sent the parent steer `message`: the agent that held the parent's id then. */
+	parentSteerAddress(message: AgentMessage): number | undefined {
+		return this.#parentSteers.get(message);
 	}
 
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
@@ -251,6 +320,38 @@ export class IrcBridge {
 		return removed;
 	}
 
+	/** Takes every queued record that `matches` out of every queue, in queue order. */
+	takeRecords(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		const taken: AgentMessage[] = [];
+		const keep = (queue: AgentMessage[]): AgentMessage[] =>
+			queue.filter(record => {
+				if (!matches(record)) return true;
+				taken.push(record);
+				return false;
+			});
+		this.#interrupts = keep(this.#interrupts);
+		this.#asides = keep(this.#asides);
+		this.#deferredWakes = keep(this.#deferredWakes);
+		this.#idleWakes = keep(this.#idleWakes);
+		return taken;
+	}
+
+	/** Whether `message` is a parent steer bound to another address of this agent than `address`. */
+	isSteerForOtherAddress(message: AgentMessage, address: number): boolean {
+		const to = this.#steerAddresses.get(message);
+		return to !== undefined && to !== address;
+	}
+
+	/** The address of this agent that `record` is bound to: an IRC message's `toAddress`, or a parent steer's. */
+	boundAddress(record: AgentMessage): number | undefined {
+		const steer = this.#steerAddresses.get(record);
+		if (steer !== undefined) return steer;
+		if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details))
+			return undefined;
+		const to = record.details.toAddress;
+		return typeof to === "number" ? to : undefined;
+	}
+
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
 	async deliver(msg: IrcMessage): Promise<"injected" | "woken"> {
 		if (this.#host.isDisposed()) throw new Error("Recipient session is disposed.");
@@ -258,7 +359,14 @@ export class IrcBridge {
 		const planModeIdle = !streaming && this.#host.planModeEnabled();
 		const registry = AgentRegistry.global();
 		const parentId = registry.get(msg.to)?.parentId;
-		const fromParent = parentId === msg.from;
+		// Another instance's agent is none of this process's agents, whatever its id.
+		const local = msg.viaMesh !== true;
+		// The agent that holds the parent's id as the message arrives, read once: listeners of the message's event may
+		// replace the parent, and the steer belongs to the agent checked here.
+		const parentAddress = parentId === undefined ? undefined : registry.get(parentId)?.address;
+		// From the parent: the agent that holds the parent's id now sent it (by the address the message carries, if any).
+		const fromParent =
+			local && parentId === msg.from && (msg.fromAddress === undefined || parentAddress === msg.fromAddress);
 		// A subagent's result answers its parent, and its run may be waiting on its
 		// own descendants, whose questions it must see in-run. Anyone else's
 		// message, or a broadcast leg, gets a turn of its own: a broadcast asks
@@ -266,7 +374,7 @@ export class IrcBridge {
 		let fromDescendant = false;
 		const seen = new Set<string>();
 		for (
-			let id = registry.get(msg.from)?.parentId;
+			let id = local ? registry.get(msg.from)?.parentId : undefined;
 			id !== undefined && !seen.has(id);
 			id = registry.get(id)?.parentId
 		) {
@@ -326,6 +434,12 @@ export class IrcBridge {
 			details: {
 				id: msg.id,
 				from: msg.from,
+				// This process's address of the sender: an automatic answer goes to that agent alone.
+				...(msg.fromAddress !== undefined ? { fromAddress: msg.fromAddress } : {}),
+				// The address of this agent the message was bound to: a new conversation of the agent does not take it.
+				...(msg.toAddress !== undefined ? { toAddress: msg.toAddress } : {}),
+				// Another instance's agent: an automatic answer goes back over the mesh alone.
+				...(msg.viaMesh ? { viaMesh: true } : {}),
 				...(msg.fromLabel ? { fromLabel: msg.fromLabel } : {}),
 				message: msg.body,
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
@@ -339,6 +453,11 @@ export class IrcBridge {
 		};
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
+		// A listener of the event can start a new conversation of this agent: the message is for the one it left.
+		const address = this.#host.deliveryAddress();
+		if (address !== undefined && isIrcRecordForOtherAddress(record, address)) {
+			throw new Error(`${msg.to} started a new conversation; the message was not delivered.`);
+		}
 		if (streaming) {
 			if (fromParent && !peerMessage) {
 				const steer: AgentMessage = {
@@ -349,7 +468,8 @@ export class IrcBridge {
 					timestamp: msg.ts,
 					steering: true,
 				};
-				this.#parentSteers.add(steer);
+				this.#parentSteers.set(steer, parentAddress);
+				if (msg.toAddress !== undefined) this.#steerAddresses.set(steer, msg.toAddress);
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);
@@ -358,9 +478,19 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
+			// Recorded when the window that holds it closes, in the conversation the agent is in then: only if that is
+			// the one the message was bound to. Else its sender is told.
+			let current = true;
 			this.#host.recordIdle({
-				make: () => this.#host.agent.appendMessage(record),
-				save: () => this.#host.sessionManager.appendCustomMessage(record),
+				make: () => {
+					const address = this.#host.deliveryAddress();
+					current = address === undefined || !isIrcRecordForOtherAddress(record, address);
+					if (current) this.#host.agent.appendMessage(record);
+					else noticeLeftConversation([record], msg.to);
+				},
+				save: () => {
+					if (current) this.#host.sessionManager.appendCustomMessage(record);
+				},
 			});
 			return "injected";
 		}

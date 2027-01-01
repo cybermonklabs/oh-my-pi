@@ -5,6 +5,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
+import { peerMessage } from "@oh-my-pi/pi-coding-agent/irc/mesh-link";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -115,6 +117,17 @@ describe("IRC", () => {
 	}
 
 	const send = (from: string, to: string, body: string) => bus.send({ from, to, body });
+	/** The address of the agent that holds `id` now: a delivery binds a message to it, so it reads as that agent. */
+	const readerOf = (id: string) => registry.get(id)?.address;
+	/** Another instance's agents, reached over a mesh whose `send` records each call. */
+	const mockMesh = () => {
+		const meshSend = vi.fn(async (peer: { pid: number; id?: string }, _from: string, _body: string) => ({
+			to: `${peer.pid}/${peer.id}`,
+			outcome: "injected" as const,
+		}));
+		vi.spyOn(mesh, "agentMesh").mockReturnValue({ send: meshSend } as never);
+		return meshSend;
+	};
 
 	describe("IrcBus", () => {
 		it("send delivers to a live recipient and reports the session outcome", async () => {
@@ -131,7 +144,83 @@ describe("IRC", () => {
 			expect(sub.delivered.map(msg => msg.body)).toEqual(["ping", "ping again"]);
 			expect(sub.delivered[0]?.from).toBe("0-Main");
 			expect(sub.delivered[0]?.id).toBeTruthy();
-			expect(bus.take("0-Sub")).toBeUndefined();
+			expect(bus.take("0-Sub", undefined, readerOf("0-Sub"))).toBeUndefined();
+		});
+
+		it("sends a remote-only message over the mesh alone, though an agent of this process holds the id", async () => {
+			const remote = `${process.pid + 1}/Peer`;
+			const meshSend = mockMesh();
+			const local = registerFake(remote);
+			const sub = registerFake("0-Sub");
+			const sent = await bus.send({ from: "0-A", to: remote, body: "answer", remoteOnly: true });
+			// Control: without remoteOnly, the agent here takes it.
+			await bus.send({ from: "0-A", to: remote, body: "local answer" });
+			// An id that names no other instance's agent reaches no agent.
+			const unreachable = await bus.send({ from: "0-A", to: "0-Sub", body: "answer", remoteOnly: true });
+			expect({
+				sent: sent.outcome,
+				unreachable: unreachable.outcome,
+				mesh: meshSend.mock.calls.map(([peer, , body]) => [peer, body]),
+				local: local.delivered.map(msg => msg.body),
+				sub: sub.delivered.length,
+			}).toEqual({
+				sent: "injected",
+				unreachable: "failed",
+				mesh: [[{ pid: process.pid + 1, id: "Peer" }, "answer"]],
+				local: ["local answer"],
+				sub: 0,
+			});
+		});
+
+		it("counts a send as sent to the agent it reached alone, not to another agent of its id", async () => {
+			const since = Date.now();
+			registerFake("0-S");
+			const first = readerOf("0-S");
+			await bus.send({ from: "0-A", to: "0-S", body: "hi" });
+			registry.unregister("0-S");
+			registerFake("0-S");
+			const second = readerOf("0-S");
+			bus.park({ from: "0-A", to: "0-P", toAddress: 7, body: "held" });
+			const remote = `${process.pid + 1}/Peer`;
+			mockMesh();
+			await bus.send({ from: "0-A", to: remote, body: "over the mesh" });
+			expect({
+				first: bus.sentSince("0-A", "0-S", since, { address: first }),
+				second: bus.sentSince("0-A", "0-S", since, { address: second }),
+				mesh: bus.sentSince("0-A", "0-S", since, { viaMesh: true }),
+				anyAgent: bus.sentSince("0-A", "0-S", since),
+				parked: bus.sentSince("0-A", "0-P", since, { address: 7 }),
+				parkedOther: bus.sentSince("0-A", "0-P", since, { address: 8 }),
+				remote: bus.sentSince("0-A", remote, since, { viaMesh: true }),
+				remoteHere: bus.sentSince("0-A", remote, since, { address: second }),
+				later: bus.sentSince("0-A", "0-S", Date.now() + 1000, { address: first }),
+			}).toEqual({
+				first: true,
+				second: false,
+				mesh: false,
+				anyAgent: true,
+				parked: true,
+				parkedOther: false,
+				remote: true,
+				remoteHere: false,
+				later: false,
+			});
+		});
+
+		it("stamps no address of an agent of this process on a message another instance sent over the mesh", async () => {
+			const sender = { pid: process.pid + 1, id: "Peer" };
+			const id = `${sender.pid}/${sender.id}`;
+			registerFake(id);
+			const recipient = registerFake("0-Sub");
+			await bus.send(peerMessage(sender, undefined, { to: "0-Sub", body: "status?" }));
+			// Control: the agent here that holds the id carries its address when it sends.
+			await bus.send({ from: id, to: "0-Sub", body: "local" });
+			expect(
+				recipient.delivered.map(msg => ({ body: msg.body, viaMesh: msg.viaMesh, fromAddress: msg.fromAddress })),
+			).toEqual([
+				{ body: "status?", viaMesh: true, fromAddress: undefined },
+				{ body: "local", viaMesh: undefined, fromAddress: readerOf(id) },
+			]);
 		});
 
 		it("relays only subagent-to-subagent traffic to the main UI", async () => {
@@ -186,7 +275,7 @@ describe("IRC", () => {
 			sub.setError(new Error("boom"));
 			const receipt = await send("0-Main", "0-Sub", "ping");
 			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom" });
-			expect((await bus.wait("0-Sub", {}, 5))?.body).toBe("ping");
+			expect((await bus.wait("0-Sub", {}, 5, undefined, { reader: readerOf("0-Sub") }))?.body).toBe("ping");
 		});
 
 		it("send revives a parked recipient through the lifecycle manager", async () => {
@@ -287,7 +376,7 @@ describe("IRC", () => {
 					await Promise.resolve();
 					expect(delivered).toBe(false);
 					expect(revive).not.toHaveBeenCalled();
-					expect(bus.take(id)).toBeUndefined();
+					expect(bus.take(id, undefined, readerOf(id))).toBeUndefined();
 				}
 			} finally {
 				dispose.resolve();
@@ -303,19 +392,19 @@ describe("IRC", () => {
 			expect(disposeLive).toHaveBeenCalledTimes(afterDetach ? 1 : 0);
 			expect(revive).toHaveBeenCalledTimes(afterDetach ? 1 : 0);
 			expect(registry.get(id)?.session).toBe(recipient.session);
-			expect(bus.take(id)).toBeUndefined();
+			expect(bus.take(id, undefined, readerOf(id))).toBeUndefined();
 		});
 
 		it("wait intercepts only matching sends, without leaving an inbox copy", async () => {
 			const main = registerFake("0-Main", "main");
 			registerFake("0-A");
 			registerFake("0-B");
-			const waiting = bus.wait("0-Main", { from: "0-B" }, 1_000);
+			const waiting = bus.wait("0-Main", { from: "0-B" }, 1_000, undefined, { reader: readerOf("0-Main") });
 			await send("0-A", "0-Main", "for the session");
 			expect(await send("0-B", "0-Main", "for the waiter")).toMatchObject({ outcome: "injected" });
 			expect(await waiting).toMatchObject({ from: "0-B", body: "for the waiter" });
 			expect(main.delivered.map(msg => msg.body)).toEqual(["for the session"]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("wait drains an already-pending mailbox message first", async () => {
@@ -327,9 +416,9 @@ describe("IRC", () => {
 			expect(receipt.outcome).toBe("failed");
 
 			// Resolves from the mailbox synchronously; the timeout never fires.
-			const msg = await bus.wait("0-Main", { from: "0-Sub" }, 5);
+			const msg = await bus.wait("0-Main", { from: "0-Sub" }, 5, undefined, { reader: readerOf("0-Main") });
 			expect(msg?.body).toBe("earlier");
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("wait does not leak the waiter after timeout or abort", async () => {
@@ -337,28 +426,28 @@ describe("IRC", () => {
 			registerFake("0-Sub");
 
 			// Timed-out waiter is removed: a later send goes to normal delivery.
-			expect(await bus.wait("0-Main", {}, 5)).toBeNull();
+			expect(await bus.wait("0-Main", {}, 5, undefined, { reader: readerOf("0-Main") })).toBeNull();
 			const afterTimeout = await send("0-Sub", "0-Main", "after timeout");
 			expect(afterTimeout.outcome).toBe("injected");
 			expect(main.delivered.map(msg => msg.body)).toEqual(["after timeout"]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 
 			// Aborted waiter is removed too: the dead waiter never consumes mail.
 			const controller = new AbortController();
-			const waiting = bus.wait("0-Main", {}, 1000, controller.signal);
+			const waiting = bus.wait("0-Main", {}, 1000, controller.signal, { reader: readerOf("0-Main") });
 			controller.abort(new Error("cancelled"));
 			await expect(waiting).rejects.toThrow("cancelled");
 			await send("0-Sub", "0-Main", "after abort");
 			expect(main.delivered.map(msg => msg.body)).toEqual(["after timeout", "after abort"]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("resolves waiters in FIFO order", async () => {
 			const main = registerFake("0-Main", "main");
 			registerFake("0-Sub");
 
-			const first = bus.wait("0-Main", {}, 1000);
-			const second = bus.wait("0-Main", {}, 1000);
+			const first = bus.wait("0-Main", {}, 1000, undefined, { reader: readerOf("0-Main") });
+			const second = bus.wait("0-Main", {}, 1000, undefined, { reader: readerOf("0-Main") });
 			await send("0-Sub", "0-Main", "one");
 			await send("0-Sub", "0-Main", "two");
 
@@ -366,7 +455,7 @@ describe("IRC", () => {
 			expect((await second)?.body).toBe("two");
 			// Both messages were consumed by waiters, none reached the session.
 			expect(main.delivered).toEqual([]);
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("mailbox drops the oldest message beyond the 100-message cap", async () => {
@@ -378,10 +467,10 @@ describe("IRC", () => {
 				await send("0-Sub", "0-Main", `msg-${i}`);
 			}
 
-			expect(bus.take("0-Main")?.body).toBe("msg-1");
-			for (let i = 2; i < 100; i++) bus.take("0-Main");
-			expect(bus.take("0-Main")?.body).toBe("msg-100");
-			expect(bus.take("0-Main")).toBeUndefined();
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))?.body).toBe("msg-1");
+			for (let i = 2; i < 100; i++) bus.take("0-Main", undefined, readerOf("0-Main"));
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))?.body).toBe("msg-100");
+			expect(bus.take("0-Main", undefined, readerOf("0-Main"))).toBeUndefined();
 		});
 
 		it("send surfaces the reviver's error message when revival fails", async () => {
@@ -396,7 +485,7 @@ describe("IRC", () => {
 			const receipt = await send("0-Main", "0-Parked", "wake up");
 			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
-			expect(bus.take("0-Parked")).toBeUndefined();
+			expect(bus.take("0-Parked", undefined, readerOf("0-Parked"))).toBeUndefined();
 		});
 	});
 
@@ -409,13 +498,21 @@ describe("IRC", () => {
 		 */
 		function registerIdleSubagent(
 			id: string,
-			opts: { parentId?: string; yields?: boolean; jobManager?: AsyncJobManager } = {},
+			/** `hold`: a delivery's wake turn waits for `runHeld()`. `fails`: every turn ends on a provider error. */
+			opts: {
+				parentId?: string;
+				yields?: boolean;
+				jobManager?: AsyncJobManager;
+				hold?: boolean;
+				fails?: boolean;
+			} = {},
 		) {
 			let observer: IrcWakeObserver | undefined;
 			const listeners: ((event: AgentSessionEvent) => void)[] = [];
 			const turns: Promise<void>[] = [];
 			const relays: Promise<void>[] = [];
-			const wake = (records: AgentMessage[]): void => {
+			const held: AgentMessage[][] = [];
+			const run = (records: AgentMessage[]): void => {
 				const finish = observer?.(records);
 				if (opts.yields) {
 					const event = {
@@ -432,6 +529,10 @@ describe("IRC", () => {
 				}
 				turns.push(Promise.resolve(finish?.()));
 			};
+			const wake = (records: AgentMessage[]): void => {
+				if (opts.hold) held.push(records);
+				else run(records);
+			};
 			const bridge = new IrcBridge({
 				isDisposed: () => false,
 				isStreaming: () => false,
@@ -442,6 +543,7 @@ describe("IRC", () => {
 					make?.();
 					save?.();
 				},
+				deliveryAddress: () => undefined,
 			} as unknown as IrcBridgeHost);
 			const session = {
 				...createSessionDefaults(),
@@ -455,11 +557,10 @@ describe("IRC", () => {
 				trackIrcReply: (pending: Promise<void>) => {
 					relays.push(pending);
 				},
-				getLastAssistantMessage: () => ({
-					role: "assistant",
-					content: [{ type: "text", text: "Not for me." }],
-					stopReason: "stop",
-				}),
+				getLastAssistantMessage: () =>
+					opts.fails
+						? { role: "assistant", content: [], stopReason: "error", errorMessage: "provider down" }
+						: { role: "assistant", content: [{ type: "text", text: "Not for me." }], stopReason: "stop" },
 				deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg),
 				asyncJobManager: opts.jobManager,
 			} as unknown as AgentSession;
@@ -467,6 +568,9 @@ describe("IRC", () => {
 			attachIrcWakeTurnMonitor(session, { id, agent: wakeAgent });
 			return {
 				wake,
+				runHeld: () => {
+					for (const records of held.splice(0)) run(records);
+				},
 				settled: async () => {
 					await Promise.all(turns);
 					await Promise.all(relays);
@@ -542,6 +646,305 @@ describe("IRC", () => {
 			peer.wake([incoming("p-1", "0-C", { progress: true })]);
 			await peer.settled();
 			expect(sender.delivered).toEqual([]);
+		});
+
+		it("answers a turn a bus message woke to the sender of that message, by the address the bus gave it, not to another agent that took its id since", async () => {
+			const asker = registerFake("0-C", "sub", "idle");
+			const peer = registerIdleSubagent("0-A", { hold: true });
+			const turn = async () => {
+				// A turn that starts in the millisecond of the last answer counts that answer as already sent in it.
+				await Bun.sleep(2);
+				peer.runHeld();
+				await peer.settled();
+			};
+			// The sender holds its id when each turn ends: each answer reaches it.
+			await bus.send({ from: "0-C", to: "0-A", body: "status?" });
+			await turn();
+			await bus.send({ from: "0-C", to: "0-A", body: "status again?" });
+			await turn();
+			expect(asker.delivered.map(msg => msg.body)).toEqual(["Not for me.", "Not for me."]);
+
+			await bus.send({ from: "0-C", to: "0-A", body: "and now?" });
+			registry.unregister("0-C");
+			const other = registerFake("0-C", "sub", "idle");
+			await turn();
+			expect({ asker: asker.delivered.length, other: other.delivered }).toEqual({ asker: 2, other: [] });
+		});
+
+		it("answers each of two agents that held the sender's id in turn, each at the address its message carries", async () => {
+			registerFake("0-C", "sub", "idle");
+			const first = registry.get("0-C")?.address;
+			registry.unregister("0-C");
+			const current = registerFake("0-C", "sub", "idle");
+			const second = registry.get("0-C")?.address;
+			const peer = registerIdleSubagent("0-A");
+			peer.wake([
+				incoming("d-old", "0-C", { fromAddress: first }),
+				incoming("d-new", "0-C", { fromAddress: second }),
+			]);
+			await peer.settled();
+			// The first asker no longer holds the id: its answer reaches no agent, and the agent that holds it gets its own.
+			expect({ first, second, delivered: current.delivered.map(msg => [msg.from, msg.replyTo]) }).toEqual({
+				first: expect.any(Number),
+				second: expect.any(Number),
+				delivered: [["0-A", "d-new"]],
+			});
+			expect(first).not.toBe(second);
+		});
+
+		it("sends one failure notice to the agent that holds the sender's id, for its message with its address and one without", async () => {
+			const sender = registerFake("0-C", "sub", "idle");
+			const address = registry.get("0-C")?.address;
+			const peer = registerIdleSubagent("0-A", { fails: true });
+			peer.wake([incoming("d-1", "0-C"), incoming("d-2", "0-C", { fromAddress: address })]);
+			await peer.settled();
+			expect(sender.delivered.map(msg => [msg.from, msg.replyTo, msg.body.includes("provider down")])).toEqual([
+				["0-A", "d-1", true],
+			]);
+		});
+
+		it("answers a message without its sender's address to the agent that held the id as the turn ended, not to one that takes it while an earlier answer is delivered", async () => {
+			const gate = Promise.withResolvers<void>();
+			const reached = Promise.withResolvers<void>();
+			const gated = makeFakeSession();
+			registry.register({
+				id: "0-G",
+				displayName: "task",
+				kind: "sub",
+				status: "idle",
+				session: {
+					...gated.session,
+					deliverIrcMessage: async (msg: IrcMessage) => {
+						reached.resolve();
+						await gate.promise;
+						return gated.session.deliverIrcMessage(msg);
+					},
+				} as unknown as AgentSession,
+			});
+			const asker = registerFake("0-C", "sub", "idle");
+			const address = registry.get("0-C")?.address;
+			const peer = registerIdleSubagent("0-A");
+			peer.wake([incoming("g-1", "0-G"), incoming("u-1", "0-C"), incoming("a-1", "0-C", { fromAddress: address })]);
+			await reached.promise;
+			// While the answer to 0-G is delivered, another agent takes 0-C's id.
+			registry.unregister("0-C");
+			const replacement = registerFake("0-C", "sub", "idle");
+			gate.resolve();
+			await peer.settled();
+			expect({
+				gated: gated.delivered.map(msg => msg.replyTo),
+				asker: asker.delivered.length,
+				replacement: replacement.delivered.map(msg => msg.replyTo),
+			}).toEqual({ gated: ["g-1"], asker: 0, replacement: [] });
+		});
+
+		it("answers a message without its sender's address to no agent that takes an id no agent held as the turn ended, and a message over the mesh over the mesh alone", async () => {
+			const gate = Promise.withResolvers<void>();
+			const reached = Promise.withResolvers<void>();
+			const gated = makeFakeSession();
+			registry.register({
+				id: "0-G",
+				displayName: "task",
+				kind: "sub",
+				status: "idle",
+				session: {
+					...gated.session,
+					deliverIrcMessage: async (msg: IrcMessage) => {
+						reached.resolve();
+						await gate.promise;
+						return gated.session.deliverIrcMessage(msg);
+					},
+				} as unknown as AgentSession,
+			});
+			const sends = vi.spyOn(bus, "send");
+			const meshSend = mockMesh();
+			const remote = `${process.pid + 1}/Peer`;
+			// An agent of this process can have an id shaped like another instance's address (a qualified id whose owner
+			// is a number): only how its message came says which it is.
+			const shaped = `${process.pid + 1}/Shape`;
+			const peer = registerIdleSubagent("0-A");
+			peer.wake([
+				incoming("g-1", "0-G"),
+				incoming("u-1", "0-C"),
+				incoming("s-1", shaped),
+				incoming("r-1", remote, { viaMesh: true }),
+			]);
+			await reached.promise;
+			// While the answer to 0-G is delivered, agents of this process take ids that no agent held as the turn ended.
+			const newcomers = ["0-C", shaped, remote].map(id => registerFake(id, "sub", "idle"));
+			gate.resolve();
+			await peer.settled();
+			expect({
+				gated: gated.delivered.map(msg => msg.replyTo),
+				newcomers: newcomers.flatMap(newcomer => newcomer.delivered.map(msg => msg.replyTo)),
+				sent: sends.mock.calls
+					.filter(([msg]) => msg.to !== "0-G")
+					.map(([msg]) => ({
+						to: msg.to,
+						replyTo: msg.replyTo,
+						toAddress: msg.toAddress,
+						remoteOnly: msg.remoteOnly,
+					})),
+				mesh: meshSend.mock.calls.map(([to]) => `${to.pid}/${to.id}`),
+			}).toEqual({
+				gated: ["g-1"],
+				newcomers: [],
+				sent: [{ to: remote, replyTo: "r-1", toAddress: undefined, remoteOnly: true }],
+				mesh: [remote],
+			});
+		});
+
+		it("answers a message another instance sent over the mesh over the mesh alone, though an agent of this process holds the sender's id", async () => {
+			const sender = { pid: process.pid + 1, id: "Peer" };
+			const local = registerFake(`${sender.pid}/${sender.id}`, "sub", "idle");
+			const meshSend = mockMesh();
+			const peer = registerIdleSubagent("0-A", { hold: true });
+			await bus.send(peerMessage(sender, undefined, { to: "0-A", body: "status?" }));
+			const sends = vi.spyOn(bus, "send");
+			peer.runHeld();
+			await peer.settled();
+			expect({
+				local: local.delivered.length,
+				sent: sends.mock.calls.map(([msg]) => ({
+					to: msg.to,
+					toAddress: msg.toAddress,
+					remoteOnly: msg.remoteOnly,
+				})),
+				mesh: meshSend.mock.calls.map(([to, , body]) => [to, body]),
+			}).toEqual({
+				local: 0,
+				sent: [{ to: `${sender.pid}/${sender.id}`, toAddress: undefined, remoteOnly: true }],
+				mesh: [[sender, "Not for me."]],
+			});
+		});
+
+		it("answers another instance's agent though the turn messaged an agent of this process with its id, and no agent the turn messaged itself", async () => {
+			const remote = `${process.pid + 1}/Peer`;
+			const other = `${process.pid + 1}/Other`;
+			const local = registerFake(remote, "sub", "idle");
+			const asker = registerFake("0-C", "sub", "idle");
+			const meshSend = mockMesh();
+			// The turn starts in the millisecond of these sends, so they count as sent in the turn.
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockReturnValue(now);
+			for (const to of [remote, other, "0-C"]) await bus.send({ from: "0-A", to, body: "on it" });
+			const peer = registerIdleSubagent("0-A");
+			peer.wake([
+				incoming("r-1", remote, { viaMesh: true }),
+				incoming("o-1", other, { viaMesh: true }),
+				incoming("c-1", "0-C"),
+			]);
+			await peer.settled();
+			expect({
+				mesh: meshSend.mock.calls.map(([to, , body]) => [`${to.pid}/${to.id}`, body]),
+				local: local.delivered.map(msg => msg.body),
+				asker: asker.delivered.map(msg => msg.body),
+			}).toEqual({
+				mesh: [
+					[other, "on it"],
+					[remote, "Not for me."],
+				],
+				local: ["on it"],
+				asker: ["on it"],
+			});
+		});
+
+		/** A parent under another instance's address (held by an agent of this process unless `absent`), with the job manager its children share. */
+		function parentUnderRemoteId(absent = false) {
+			const owner = `${process.pid + 1}/Peer`;
+			if (!absent) registerFake(owner, "sub", "idle");
+			const jobManager = new AsyncJobManager({});
+			const delivered: string[] = [];
+			jobManager.registerDeliverySink(owner, (_jobId, text) => {
+				delivered.push(text);
+			});
+			return { owner, jobManager, delivered };
+		}
+
+		it.each([false, true])(
+			"runs no job for the parent when only another instance's agent with the parent's id woke the turn, and answers that agent over the mesh (no agent here holds the id: %s)",
+			async absent => {
+				const { owner, jobManager, delivered } = parentUnderRemoteId(absent);
+				const meshSend = mockMesh();
+				try {
+					const child = registerIdleSubagent("0-A", { parentId: owner, jobManager });
+					child.wake([incoming("m-1", owner, { viaMesh: true })]);
+					await child.settled();
+					expect({
+						delivered,
+						mesh: meshSend.mock.calls.map(([to, , body]) => [`${to.pid}/${to.id}`, body]),
+					}).toEqual({
+						delivered: [],
+						mesh: [[owner, "Not for me."]],
+					});
+				} finally {
+					await jobManager.dispose();
+				}
+			},
+		);
+
+		it("gives the parent its job and another instance's agent with the parent's id its own answer when both woke the turn", async () => {
+			const { owner, jobManager, delivered } = parentUnderRemoteId();
+			const meshSend = mockMesh();
+			try {
+				const child = registerIdleSubagent("0-A", { parentId: owner, jobManager });
+				child.wake([
+					incoming("l-1", owner, { fromAddress: readerOf(owner) }),
+					incoming("m-1", owner, { viaMesh: true }),
+				]);
+				await child.settled();
+				expect({
+					delivered,
+					mesh: meshSend.mock.calls.map(([to, , body]) => [`${to.pid}/${to.id}`, body]),
+				}).toEqual({
+					delivered: [expect.stringContaining("Not for me.")],
+					mesh: [[owner, "Not for me."]],
+				});
+			} finally {
+				await jobManager.dispose();
+			}
+		});
+
+		it("runs no job for an agent that took the parent's id after the parent's message was queued, and answers it nothing", async () => {
+			const parent = registerFake("0-P", "sub", "idle");
+			const jobManager = new AsyncJobManager({});
+			const delivered: string[] = [];
+			jobManager.registerDeliverySink("0-P", (_jobId, text) => {
+				delivered.push(text);
+			});
+			try {
+				const child = registerIdleSubagent("0-A", { parentId: "0-P", jobManager, hold: true });
+				// Control: the parent that sent the message holds the id as the turn runs, and its job carries the answer.
+				await bus.send({ from: "0-P", to: "0-A", body: "status?" });
+				child.runHeld();
+				await child.settled();
+				expect(delivered).toEqual([expect.stringContaining("Not for me.")]);
+
+				await bus.send({ from: "0-P", to: "0-A", body: "status again?" });
+				registry.unregister("0-P");
+				const replacement = registerFake("0-P", "sub", "idle");
+				child.runHeld();
+				await child.settled();
+				expect({
+					jobs: delivered.length,
+					parent: parent.delivered.length,
+					replacement: replacement.delivered.length,
+				}).toEqual({ jobs: 1, parent: 0, replacement: 0 });
+			} finally {
+				await jobManager.dispose();
+			}
+		});
+
+		it("answers another instance's agent that has this agent's id over the mesh", async () => {
+			const sender = { pid: process.pid + 1, id: "Peer" };
+			const meshSend = mockMesh();
+			const peer = registerIdleSubagent(`${sender.pid}/${sender.id}`, { hold: true });
+			await bus.send(peerMessage(sender, undefined, { to: `${sender.pid}/${sender.id}`, body: "status?" }));
+			// Control: the agent's own message wakes no answer.
+			await bus.send({ from: `${sender.pid}/${sender.id}`, to: `${sender.pid}/${sender.id}`, body: "note to self" });
+			peer.runHeld();
+			await peer.settled();
+			expect(meshSend.mock.calls.map(([to, , body]) => [to, body])).toEqual([[sender, "Not for me."]]);
 		});
 	});
 
@@ -656,6 +1059,37 @@ describe("IRC", () => {
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(await session.agent.hasIrcInterrupts?.()).toBe(true);
 		});
+
+		it.each([false, true])(
+			"names the agent that sent a parent steer by its address (a listener of the message replaces the parent: %s)",
+			async replace => {
+				const { session } = realSession(true);
+				const steer = vi.spyOn(session.agent, "steer");
+				registerFake("0-Boss", "sub", "idle");
+				const sender = readerOf("0-Boss");
+				registry.register({ id: "0-Me", displayName: "task", kind: "sub", parentId: "0-Boss", session });
+				const recorded: unknown[] = [];
+				session.subscribe(event => {
+					if (event.type !== "irc_message") return;
+					recorded.push((event.message.details as { fromAddress?: number }).fromAddress);
+					if (!replace) return;
+					registry.unregister("0-Boss");
+					registerFake("0-Boss", "sub", "idle");
+				});
+				await session.deliverIrcMessage(
+					inbound("msg-s", "also check the mask path", { from: "0-Boss", fromAddress: sender }),
+				);
+				expect(readerOf("0-Boss") === sender).toBe(!replace);
+				const steered = steer.mock.calls.map(([message]) => message as AgentMessage);
+				expect({
+					recorded,
+					steered: steered.map(message => [
+						session.isParentIrcSteer(message),
+						session.parentIrcSteerAddress(message),
+					]),
+				}).toEqual({ recorded: [sender], steered: [[true, sender]] });
+			},
+		);
 
 		it("queues a mid-turn broadcast or progress note for the next boundary without interrupting a wait", async () => {
 			const { session, promptSpy } = realSession(true);

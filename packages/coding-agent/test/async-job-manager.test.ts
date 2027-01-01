@@ -161,7 +161,7 @@ describe("AsyncJobManager", () => {
 		});
 	});
 
-	test("a delivery retried after eviction keeps the snapshotted structured output, images, and native metadata", async () => {
+	test("a delivery retried after eviction keeps the snapshotted structured output, images, native metadata and agent address", async () => {
 		const image: ImageContent = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
 		let sinkCalls = 0;
 		const delivered: unknown[] = [];
@@ -176,7 +176,13 @@ describe("AsyncJobManager", () => {
 				]);
 				delivered.push({
 					jobId,
-					job: { id: job?.id, status: job?.status, agentId: job?.agentId, structured: job?.structured },
+					job: {
+						id: job?.id,
+						status: job?.status,
+						agentId: job?.agentId,
+						agentAddress: job?.agentAddress,
+						structured: job?.structured,
+					},
 					images: job?.latestDetails?.images,
 					details: message?.details?.jobs[0],
 				});
@@ -191,7 +197,7 @@ describe("AsyncJobManager", () => {
 				await reportProgress("rendered", { images: [image] });
 				return { text: "task done", structured: STRUCTURED };
 			},
-			{ id: "Foo-t1-2", agentId: "Foo-t1" },
+			{ id: "Foo-t1-2", agentId: "Foo-t1", agentAddress: 4 },
 		);
 		await manager.waitForAll();
 		await waitForJobEviction(manager, jobId);
@@ -201,7 +207,7 @@ describe("AsyncJobManager", () => {
 		expect(delivered).toEqual([
 			{
 				jobId: "Foo-t1-2",
-				job: { id: "Foo-t1-2", status: "completed", agentId: "Foo-t1", structured: STRUCTURED },
+				job: { id: "Foo-t1-2", status: "completed", agentId: "Foo-t1", agentAddress: 4, structured: STRUCTURED },
 				images: [image],
 				details: {
 					jobId: "Foo-t1-2",

@@ -36,9 +36,13 @@ export interface SpawnRunBody {
 	tools: TextTap;
 }
 
-/** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
+/**
+ * Launch-time identity an adopter checks: the pre-claimed agent id, the address (`AgentRef.address`) the agent
+ * registers with, and whether the run is job-detached.
+ */
 export interface SpawnIdentity {
 	agentId?: string;
+	address?: number;
 	detached: boolean;
 }
 

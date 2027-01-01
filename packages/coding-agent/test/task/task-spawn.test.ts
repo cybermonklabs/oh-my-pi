@@ -207,6 +207,38 @@ describe("task spawn routing", () => {
 		expect(runs.spy.mock.calls.map(([options]) => options.modelOverride)).toEqual([["openai/gpt-4.1-mini"]]);
 	});
 
+	it("runs a spawn with the address its job holds, and drops only the messages held for that launch when it ends unregistered", async () => {
+		const runs = mockGatedRuns();
+		const registry = AgentRegistry.global();
+		const { spawn } = await setup({}, { agentRegistry: registry, getAgentId: () => "Main" });
+		const job = await spawn("Spawnling");
+		await pollUntil(() => runs.started.includes("Spawnling"));
+		const launch = job.agentAddress;
+		if (launch === undefined) throw new Error("the spawn job has no launch address");
+		expect(runs.spy.mock.calls.map(([options]) => options.agentAddress)).toEqual([launch]);
+
+		// A message held for this launch, and one bound to another agent that took the id while the launch ran.
+		const bus = IrcBus.global();
+		bus.park({ from: "Main", to: "Spawnling", body: "for the launch", toAddress: launch });
+		const other = registry.register({
+			id: "Spawnling",
+			displayName: "Spawnling",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "parked",
+		});
+		bus.park({ from: "Main", to: "Spawnling", body: "for the other agent", toAddress: other.address });
+		// The run ends without registering its agent.
+		runs.release("Spawnling");
+		await job.promise;
+		// The job's end drops its held messages in a callback its promise ran before this one.
+		await Bun.sleep(0);
+
+		expect(bus.take("Spawnling", undefined, launch)).toBeUndefined();
+		expect(bus.take("Spawnling", undefined, other.address)).toMatchObject({ body: "for the other agent" });
+	});
+
 	it("owes the parent no reply once the spawn job of the child it messaged has delivered", async () => {
 		const runs = mockGatedRuns();
 		const registry = AgentRegistry.global();

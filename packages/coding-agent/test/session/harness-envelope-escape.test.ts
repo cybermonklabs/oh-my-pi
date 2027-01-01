@@ -66,6 +66,7 @@ async function deliveredText(streaming: boolean, delivery: Omit<IrcMessage, "id"
 			make?.();
 			save?.();
 		},
+		deliveryAddress: () => undefined,
 	} as unknown as IrcBridgeHost;
 	await new IrcBridge(host).deliver({ id: "m", ts: 1, ...delivery });
 	return modelText(received);

@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as recipientModule from "@oh-my-pi/pi-coding-agent/registry/message-recipient";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { toolSession } from "../helpers/ucodingagen7";
@@ -263,9 +264,12 @@ describe("write agent:// messaging", () => {
 	it("holds a message for a spawned agent that has not started yet, counting it as sent", async () => {
 		const manager = new AsyncJobManager({});
 		const start = Promise.withResolvers<string>();
+		// The launch's address: the agent registers with it, and the held message is bound to it.
+		const launch = registry.mintAddress();
 		manager.register("task", "Queued", async () => start.promise, {
 			id: "Queued",
 			agentId: "Queued",
+			agentAddress: launch,
 			ownerId: "Main",
 			queued: true,
 		});
@@ -274,8 +278,59 @@ describe("write agent:// messaging", () => {
 			const result = await new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
 			expect(result.isError).toBeFalsy();
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
-			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
+			expect(IrcBus.global().take("Queued", undefined, launch + 1)).toBeUndefined();
+			expect(IrcBus.global().take("Queued", undefined, launch)).toMatchObject({
+				from: "Main",
+				to: "Queued",
+				body: "use v2",
+			});
 		} finally {
+			start.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	it("holds no message for a spawn when the sender moves to another transcript while the name resolves", async () => {
+		const manager = new AsyncJobManager({});
+		const start = Promise.withResolvers<string>();
+		const launch = registry.mintAddress();
+		manager.register("task", "Queued", async () => start.promise, {
+			id: "Queued",
+			agentId: "Queued",
+			agentAddress: launch,
+			ownerId: "Main",
+			queued: true,
+		});
+		// A live Main with a transcript: a switch to another conversation gives it a new address.
+		registry.unregister("Main");
+		const main = { instanceKey: "main" } as unknown as AgentSession;
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: main,
+			sessionFile: "/tmp/main.jsonl",
+		});
+		const before = registry.get("Main")?.address;
+		const resolve = recipientModule.resolveMessageRecipient;
+		const move = vi.spyOn(recipientModule, "resolveMessageRecipient").mockImplementation(async query => {
+			const recipient = await resolve(query);
+			registry.attachSession("Main", main, "/tmp/moved.jsonl", undefined, true);
+			return recipient;
+		});
+		const session = { ...makeSession(), asyncJobManager: manager } as ToolSession;
+		try {
+			const result = new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
+			await expect(result).rejects.toThrow(
+				"Main moved to another transcript before the message was sent; nothing was sent. Send it again.",
+			);
+			expect({
+				moves: move.mock.calls.length,
+				moved: registry.get("Main")?.address !== before,
+				held: IrcBus.global().take("Queued", undefined, launch),
+			}).toEqual({ moves: 1, moved: true, held: undefined });
+		} finally {
+			move.mockRestore();
 			start.resolve("done");
 			await manager.dispose();
 		}
@@ -294,6 +349,8 @@ describe("write agent:// messaging", () => {
 		to: string;
 		/** Who got the message: `own:<id>`, `foreign:<id>`, `live:<id>`, `alias` (the main session), `held:<id>`. */
 		expected: string[];
+		/** The refusal the write throws, when it reaches no agent. */
+		refused?: string;
 	}
 
 	const routingCases: Record<string, RoutingCase> = {
@@ -332,7 +389,13 @@ describe("write agent:// messaging", () => {
 			to: "all",
 			expected: ["live:Scout"],
 		},
-		"a miss": { cold: ["Older7"], to: "Missing", expected: [] },
+		"a miss": {
+			cold: ["Older7"],
+			to: "Missing",
+			expected: [],
+			refused:
+				"No agent of this session is named Missing; check the subagent roster or read history:// for known peers.",
+		},
 	};
 
 	const routingRows = Object.entries(routingCases).flatMap(([name, row]) =>
@@ -404,10 +467,12 @@ describe("write agent:// messaging", () => {
 						} as unknown as AgentSession,
 					});
 				}
+				const launch = registry.mintAddress();
 				if (row.starting) {
 					manager.register("task", row.starting, async () => start.promise, {
 						id: row.starting,
 						agentId: row.starting,
+						agentAddress: launch,
 						ownerId: "Sender",
 						queued: true,
 					});
@@ -422,9 +487,14 @@ describe("write agent:// messaging", () => {
 					getSessionFile: () => (sender === "with a transcript" ? senderFile : null),
 					asyncJobManager: manager,
 				};
-				await new WriteTool(session).execute("routing", { path: `agent://${row.to}`, content: "fixture message" });
-				if (row.starting && IrcBus.global().take(row.starting)) got.push(`held:${row.starting}`);
-				expect(got).toEqual(row.expected);
+				const refused = await new WriteTool(session)
+					.execute("routing", { path: `agent://${row.to}`, content: "fixture message" })
+					.then(
+						() => undefined,
+						(error: Error) => error.message,
+					);
+				if (row.starting && IrcBus.global().take(row.starting, undefined, launch)) got.push(`held:${row.starting}`);
+				expect({ got, refused }).toEqual({ got: row.expected, refused: row.refused });
 			} finally {
 				start.resolve("done");
 				await manager.dispose();
@@ -483,6 +553,100 @@ describe("write agent:// messaging", () => {
 			expect(applied).toEqual([]);
 		},
 	);
+
+	it("applies a model control to no agent when another agent takes the id after the target resolved", async () => {
+		const caller = { instanceKey: "caller" } as unknown as AgentSession;
+		registry.register({
+			id: "Sender",
+			displayName: "Sender",
+			kind: "sub",
+			parentId: "Main",
+			status: "running",
+			session: caller,
+		});
+		const applied: string[] = [];
+		const worker = (name: string) => ({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub" as const,
+			parentId: "Sender",
+			parentSessionKey: "caller",
+			status: "running" as const,
+			session: {
+				applyAgentModelChange: async (change: { effort?: string }) => {
+					applied.push(name);
+					return { model: "test/model", effort: change.effort };
+				},
+			} as unknown as AgentSession,
+		});
+		registry.register(worker("first"));
+		const resolve = recipientModule.resolveMessageRecipient;
+		const swap = vi.spyOn(recipientModule, "resolveMessageRecipient").mockImplementation(async query => {
+			const recipient = await resolve(query);
+			registry.unregister("Worker");
+			registry.register(worker("second"));
+			return recipient;
+		});
+		try {
+			const session: ToolSession = {
+				...makeSession({ senderId: "Sender" }),
+				taskDepth: 1,
+				getAgentSession: () => caller,
+				isDisposed: () => false,
+			};
+			const result = new WriteTool(session).execute("control", { path: "agent://Worker/effort", content: "high" });
+			await expect(result).rejects.toThrow("Agent Worker changed before the write could be applied.");
+			expect(applied).toEqual([]);
+		} finally {
+			swap.mockRestore();
+		}
+	});
+
+	it("applies a model control to no agent when the target moves to another transcript while the model resolves", async () => {
+		const caller = { instanceKey: "caller" } as unknown as AgentSession;
+		registry.register({
+			id: "Sender",
+			displayName: "Sender",
+			kind: "sub",
+			parentId: "Main",
+			status: "running",
+			session: caller,
+		});
+		const applied: string[] = [];
+		const target = {
+			applyAgentModelChange: async () => {
+				applied.push("Worker");
+				return { model: "test/model" };
+			},
+		} as unknown as AgentSession;
+		registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "Sender",
+			parentSessionKey: "caller",
+			status: "running",
+			sessionFile: "/tmp/root/Worker.jsonl",
+			session: target,
+		});
+		// Depth 0: a model control names an agent kind the caller could spawn.
+		const session: ToolSession = {
+			...makeSession({ senderId: "Sender" }),
+			getAgentSession: () => caller,
+			isDisposed: () => false,
+		};
+		// The settings reload the model resolution awaits is when Worker moves: the session object it runs stays.
+		const reload = vi.spyOn(session.settings, "reloadFromDisk").mockImplementation(async () => {
+			registry.attachSession("Worker", target, "/tmp/root/Moved.jsonl", undefined, true);
+		});
+		try {
+			const result = new WriteTool(session).execute("control", { path: "agent://Worker/model", content: "task" });
+			await expect(result).rejects.toThrow("Agent Worker changed sessions before the write could be applied.");
+			expect({ reloads: reload.mock.calls.length, applied }).toEqual({ reloads: 1, applied: [] });
+		} finally {
+			reload.mockRestore();
+		}
+	});
 
 	it.each([true, false])(
 		"rejects a ?progress write whose name means all only after the scan (eager scan: %p)",

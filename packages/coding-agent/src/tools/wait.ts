@@ -7,7 +7,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, logger, MAX_TIMER_DELAY_MS, prompt } from "@oh-my-pi/pi-utils";
-import { IrcBus } from "../irc/bus";
+import { boundForSession, IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
@@ -123,19 +123,38 @@ interface WaitMessaging {
  * user turn once the wait returns; a wait result never carries a message, so
  * the model never mistakes one for tool output. The mail is `woke`, the
  * message that ended the wait, plus mailbox mail (a failed live hand-off,
- * which reaches the caller only through here). Returns the hand-off when a
- * message that ends a wait now waits for the caller: mail handed over here,
- * or a direct message already queued in its session. Peer broadcast legs and
- * progress notes queued there alone end nothing; they inject once the wait
- * returns. With no mail the check stays synchronous, so a wait registers its
- * bus waiter before a message sent right after the call can slip past it.
+ * which reaches the caller only through here). Each goes to the session of the
+ * agent that holds the caller's id now only when it is bound to that agent: a
+ * message that woke this wait, taken by another agent of the id since, is not
+ * its mail. Returns the hand-off when a message that ends a wait now waits for
+ * the caller: mail handed over here, or a direct message already queued in its
+ * session. Peer broadcast legs and progress notes queued there alone end
+ * nothing; they inject once the wait returns. With no mail the check stays
+ * synchronous, so a wait registers its bus waiter before a message sent right
+ * after the call can slip past it.
  */
 function handOffMail(messaging: WaitMessaging, woke?: IrcMessage): Promise<void> | undefined {
-	const inbox = messaging.registry.get(messaging.senderId)?.session;
-	if (!inbox) return undefined;
+	const holder = messaging.registry.get(messaging.senderId);
+	const inbox = holder?.session;
+	if (!holder || !inbox) return undefined;
 	const bus = IrcBus.global();
-	const mail = woke ? [woke] : [];
-	for (let msg = bus.take(messaging.senderId); msg; msg = bus.take(messaging.senderId)) mail.push(msg);
+	const mail: IrcMessage[] = [];
+	const wokeMail = woke && boundForSession(woke, holder);
+	if (wokeMail) mail.push(wokeMail);
+	else if (woke) {
+		logger.warn("IRC: a message that ended a wait is bound to another agent of the id; not handed over", {
+			agentId: messaging.senderId,
+			from: woke.from,
+		});
+	}
+	for (
+		let msg = bus.take(messaging.senderId, undefined, holder.address);
+		msg;
+		msg = bus.take(messaging.senderId, undefined, holder.address)
+	) {
+		const bound = boundForSession(msg, holder);
+		if (bound) mail.push(bound);
+	}
 	if (mail.length === 0) return inbox.hasIrcInterrupts() ? Promise.resolve() : undefined;
 	// Bus ids are snowflakes: they order messages sent within one millisecond.
 	mail.sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -697,11 +716,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const reportAbort = new AbortController();
 		// Only `busAbort` can reject this leg, and it fires once the wait has settled.
 		// Without a session to hand it to, a message the leg took would be lost.
-		const busLeg = messaging?.registry.get(messaging.senderId)?.session
-			? IrcBus.global()
-					.wait(messaging.senderId, { directOnly: true, repliesFrom: asked }, 0, busAbort.signal)
-					.catch(() => null)
-			: undefined;
+		const waiting = messaging?.registry.get(messaging.senderId);
+		const busLeg =
+			messaging && waiting?.session
+				? IrcBus.global()
+						.wait(messaging.senderId, { directOnly: true, repliesFrom: asked }, 0, busAbort.signal, {
+							reader: waiting.address,
+						})
+						.catch(() => null)
+				: undefined;
 		// A reply wait re-checks whether an agent asked can still answer on
 		// every block change (including an asked agent opening or closing a
 		// dialog that waits on the user), status change, and end of an asked

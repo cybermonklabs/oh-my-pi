@@ -14,7 +14,7 @@ import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { IrcBus } from "./bus";
+import { IrcBus, type IrcSend } from "./bus";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -344,20 +344,32 @@ export class AgentMesh {
 				pid: message.fromPid,
 				...(message.from === MAIN_AGENT_ID ? {} : { id: message.from }),
 			};
-			const fromLabel = this.label(sender);
 			try {
-				receipt = await IrcBus.global().send({
-					from: formatPeerAddress(sender),
-					...(fromLabel ? { fromLabel } : {}),
-					to: message.to,
-					body: message.body,
-					localOnly: true,
-					...(message.progress ? { progress: true } : {}),
-				});
+				receipt = await IrcBus.global().send(peerMessage(sender, this.label(sender), message));
 			} catch (error) {
 				receipt = { to: message.to, outcome: "failed", error: toError(error).message };
 			}
 		}
 		this.#emit({ t: "receipt", id: message.id, receipt });
 	}
+}
+
+/**
+ * The bus message for what another instance's agent `sender` sent over the mesh: for an agent of this process, and
+ * marked as from that instance (`viaMesh`), so an automatic answer goes back over the mesh alone.
+ */
+export function peerMessage(
+	sender: PeerAddress,
+	fromLabel: string | undefined,
+	message: { to: string; body: string; progress?: boolean },
+): IrcSend {
+	return {
+		from: formatPeerAddress(sender),
+		...(fromLabel ? { fromLabel } : {}),
+		to: message.to,
+		body: message.body,
+		localOnly: true,
+		viaMesh: true,
+		...(message.progress ? { progress: true } : {}),
+	};
 }

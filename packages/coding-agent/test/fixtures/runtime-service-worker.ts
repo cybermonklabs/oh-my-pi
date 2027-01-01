@@ -134,6 +134,23 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				},
 			);
 		}
+		case "registerSpawn": {
+			// A task job as the task tool registers one: for agent `args[2]`, with the address its launch minted.
+			const entry: Body = { finish: Promise.withResolvers() };
+			const id = manager(args[0]).register(
+				"task",
+				String(args[2]),
+				async ({ markRunning }) => {
+					markRunning();
+					return entry.finish.promise;
+				},
+				{ id: String(args[2]), ownerId: String(args[1]), agentId: String(args[2]), agentAddress: Number(args[3]) },
+			);
+			bodies.set(id, entry);
+			return id;
+		}
+		case "agentAddress":
+			return manager(args[0]).getJob(String(args[1]))?.agentAddress;
 		case "firstLine": {
 			const job = manager(args[0]).getJob(String(args[1]));
 			return (await job?.outputs?.readLines(0, { from: 1, max: 1 }))?.lines;

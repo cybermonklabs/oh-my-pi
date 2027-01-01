@@ -1928,6 +1928,7 @@ describe("ACP agent", () => {
 			session: null,
 			sessionFile: path.join(rootFile.slice(0, -".jsonl".length), `${id}.jsonl`),
 			generation: 0,
+			address: 0,
 			createdAt: 0,
 			lastActivity: 0,
 			history: { metrics: { tokens: 1, requests: 1, tools: 0, cost, durationMs: 0 } },
@@ -4330,8 +4331,12 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 	const delayedServer = { name: "delayed", command: process.execPath, args: [FIXTURE_PATH], env: [] };
 	const namesOf = (tools: unknown[] = []) => (tools as Array<{ name: string }>).map(tool => tool.name);
 
+	// The fixture is a child process: on a loaded host its start alone has taken over 12 s. The waits and the
+	// startup windows that must cover it allow for that; an unloaded start takes well under a second.
+	const FIXTURE_START_MS = 30_000;
+
 	// Real polling, not fake timers: the fixture is a child process racing MCPManager's own startup window.
-	async function pollUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+	async function pollUntil(predicate: () => boolean, timeoutMs = FIXTURE_START_MS): Promise<void> {
 		const deadline = Date.now() + timeoutMs;
 		while (!predicate()) {
 			if (Date.now() >= deadline) throw new Error("pollUntil timed out");
@@ -4372,11 +4377,11 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		} finally {
 			refreshSpy.mockRestore();
 		}
-	}, 15_000);
+	}, 60_000);
 
 	it("loads on-disk servers named in mcp.acpServers alongside the host's, host winning on a name clash (#16783)", async () => {
 		const harness = await createHarness();
-		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		cfgMcpStartupTimeoutMs.set(Settings.instance, FIXTURE_START_MS);
 		cfgMcpAcpServers.set(Settings.instance, ["delayed", "omp_acp_disk_16783"]);
 		const fixture = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
 		await Bun.write(
@@ -4400,11 +4405,11 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		} finally {
 			refreshSpy.mockRestore();
 		}
-	}, 15_000);
+	}, 60_000);
 
 	it("binds a slow server's tools before session/new returns when mcp.startupTimeoutMs covers it (#19253)", async () => {
 		const harness = await createHarness();
-		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		cfgMcpStartupTimeoutMs.set(Settings.instance, FIXTURE_START_MS);
 		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
 		try {
 			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
@@ -4412,7 +4417,7 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		} finally {
 			refreshSpy.mockRestore();
 		}
-	}, 15_000);
+	}, 60_000);
 
 	it("exposes record.mcpManager to the session and clears it on close (#23390)", async () => {
 		const harness = await createHarness();
