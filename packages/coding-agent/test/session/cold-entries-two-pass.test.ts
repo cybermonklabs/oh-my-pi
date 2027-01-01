@@ -1,5 +1,6 @@
 import { expect, it, vi } from "bun:test";
 import * as jsc from "bun:jsc";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -374,21 +375,37 @@ function wholeButCold(manager: SessionManager): string[] {
 		.map(entry => entry.id);
 }
 
+const activePlanRewrite = new AsyncLocalStorage<symbol>();
+const planRewrites = new Map<symbol, () => void>();
+let restorePlanRewriteSpy: (() => void) | undefined;
+
 async function openAfterPlan(file: string, change: () => void) {
-	const coldRules = coldEntryPolicy.coldRules;
+	const owner = Symbol();
 	let changed = false;
-	const spy = vi.spyOn(coldEntryPolicy, "coldRules").mockImplementation((...args) => {
-		const rules = coldRules(...args);
-		if (!changed) {
-			changed = true;
-			change();
-		}
-		return rules;
+	if (planRewrites.size === 0) {
+		const readColdRules = coldEntryPolicy.coldRules;
+		const spy = vi.spyOn(coldEntryPolicy, "coldRules").mockImplementation((...args) => {
+			const rules = readColdRules(...args);
+			const active = activePlanRewrite.getStore();
+			if (active !== undefined) planRewrites.get(active)?.();
+			return rules;
+		});
+		restorePlanRewriteSpy = () => spy.mockRestore();
+	}
+	planRewrites.set(owner, () => {
+		if (changed) return;
+		changed = true;
+		change();
 	});
 	try {
-		return { manager: await open(file), changed };
+		const manager = await activePlanRewrite.run(owner, () => open(file));
+		return { manager, changed };
 	} finally {
-		spy.mockRestore();
+		planRewrites.delete(owner);
+		if (planRewrites.size === 0) {
+			restorePlanRewriteSpy?.();
+			restorePlanRewriteSpy = undefined;
+		}
 	}
 }
 
