@@ -3731,6 +3731,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		this.#backend = backend;
 		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there.
 		backend.awaitOpen(() => this.pendingOpen());
+		// An exit's wait sees a streamed full write move on part by part.
+		backend.onStoredPart(path => this._noteStoredPart(path));
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
 		// The last release of a claim waits for this store's queued writes under it: on the claim's own paths, and on
@@ -4901,6 +4903,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	awaitOpen(pendingOpen: () => Promise<void> | undefined): void {
 		this.#pendingOpen = pendingOpen;
+	}
+
+	#storedPart: ((path: string) => void) | undefined;
+
+	/** Hear each time a transaction of a streamed full write's parts commits ({@link writeFullStream}), before the write lands whole. */
+	onStoredPart(notify: (path: string) => void): void {
+		this.#storedPart = notify;
 	}
 
 	/**
@@ -7577,6 +7586,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 				});
 				landed = true;
+				this.#storedPart?.(path);
 			};
 			for await (const part of utf8Parts(streamedHash ? hashedChunks(chunks, streamedHash) : chunks, PART_BYTES)) {
 				named.add(part.text);

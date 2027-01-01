@@ -2,8 +2,9 @@
  * What a session's close waits for on a SQL store, and what a process exit waits for. Every in-process session writes
  * through one store, so on a busy process another session has a write open at almost every moment: a close in a
  * running process waits for its own sessions' writes alone, since a wait for the whole store to be idle can last
- * without end. The exit, when no session goes on, waits for every write still queued on the store, for at most 7 s,
- * and names on stderr and in the log each file whose write it did not store.
+ * without end. The exit, when no session goes on, waits for every write still queued on the store, and names on stderr
+ * and in the log each file whose write it did not store: a user's exit for as long as the writes queued before it keep
+ * landing, until 7 s pass with none stored; a signal's for at most 7 s. A user's exit that waits 2 s says so.
  *
  * A write is held open at a real await of the store's write path: a transcript write first lands the blobs its content
  * names (`SqlBlobTier.land`), outside the store's one-call-at-a-time SQLite queue, so the held write keeps its path's
@@ -23,6 +24,8 @@ import { openLeaseDb, userTurn } from "./sql-session-lease-fixture";
 /** How long a step that should end may take before the case reports it held. Real time: SQLite has no fake timer. */
 const STEP_MS = 10_000;
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+/** The end of the line a user's exit prints once it waited 2 s for the store. */
+const EXIT_NOTICE = "press Ctrl+C to exit without them";
 
 type Outcome = "settled" | "held" | `rejected: ${string}`;
 
@@ -107,7 +110,9 @@ interface ExitRun {
 	stderr: string;
 	/** From the exit's start to the process's `exit` event, as the child measures it. */
 	tookMs: number;
-	stored: { a: string; b: string };
+	/** When the child ended, on this process's `performance.now()` clock. */
+	endedAt: number;
+	stored: { a: string; b: string; many: string[] };
 	files: { a: string; b: string };
 	/** The log file's text. */
 	log: string;
@@ -115,8 +120,24 @@ interface ExitRun {
 	leaseRows: number | undefined;
 }
 
-/** Run session-close-exit-child.ts (see there for `hold` and `scenario`) and read what its store holds. */
-async function runExit(hold: string, scenario: string, dsn?: string): Promise<ExitRun> {
+/** What a case does to a child started with `EXIT_CHILD_START=signal` (see session-close-exit-child.ts). */
+interface ExitSignals {
+	/** Send `signal` to the child; gives when, on this process's `performance.now()` clock. */
+	send(signal: NodeJS.Signals): number;
+	/** Whether the child's stderr holds `text` within `ms`. */
+	seen(text: string, ms: number): Promise<boolean>;
+}
+
+/**
+ * Run session-close-exit-child.ts (see there for `hold` and `scenario`) and read what its store holds. With `signals`,
+ * the child waits for a signal instead of exiting by itself, and `signals` sends it.
+ */
+async function runExit(
+	hold: string,
+	scenario: string,
+	dsn?: string,
+	options: { signals?: (child: ExitSignals) => Promise<void>; timeoutMs?: number } = {},
+): Promise<ExitRun> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "session-close-exit-"));
 	try {
 		const script = path.join(import.meta.dir, "session-close-exit-child.ts");
@@ -124,13 +145,48 @@ async function runExit(hold: string, scenario: string, dsn?: string): Promise<Ex
 		const child = Bun.spawn([process.execPath, script, dir, hold, scenario, ...(dsn ? [dsn] : [])], {
 			stdout: "pipe",
 			stderr: "pipe",
-			timeout: 30_000,
+			timeout: options.timeoutMs ?? 30_000,
+			env: { ...process.env, EXIT_CHILD_START: options.signals ? "signal" : "exit" },
 		});
-		const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+		let stderr = "";
+		const readers: Array<() => void> = [];
+		const reading = (async () => {
+			const decoder = new TextDecoder();
+			for await (const chunk of child.stderr) {
+				stderr += decoder.decode(chunk, { stream: true });
+				for (const wake of readers.splice(0)) wake();
+			}
+		})();
+		const signals: ExitSignals = {
+			send(signal) {
+				child.kill(signal);
+				return performance.now();
+			},
+			async seen(text, ms) {
+				const until = performance.now() + ms;
+				while (!stderr.includes(text)) {
+					const left = until - performance.now();
+					if (left <= 0 || child.exitCode !== null) return false;
+					const wake = Promise.withResolvers<void>();
+					readers.push(wake.resolve);
+					const timer = setTimeout(wake.resolve, left);
+					await wake.promise;
+					clearTimeout(timer);
+				}
+				return true;
+			},
+		};
+		const [code, endedAt] = await Promise.all([
+			child.exited,
+			child.exited.then(() => performance.now()),
+			options.signals?.(signals),
+		]);
+		await reading;
 		const files = (await Bun.file(path.join(dir, "files.json")).json()) as {
 			table: string;
 			a: string;
 			b: string;
+			many: string[];
 			log?: string;
 		};
 		const sql = new SQL(dsn ?? `sqlite://${path.join(dir, "sessions.db")}`);
@@ -151,11 +207,14 @@ async function runExit(hold: string, scenario: string, dsn?: string): Promise<Ex
 			const leaseCount = dsn
 				? ((await sql.unsafe(`SELECT COUNT(*) AS n FROM ${files.table}_leases`)) as Array<{ n: unknown }>)
 				: undefined;
+			const many: string[] = [];
+			for (const file of files.many) many.push(await stored(file));
 			return {
 				code,
 				stderr,
 				tookMs: Number(/exit took (\d+) ms/.exec(stderr)?.[1]),
-				stored: { a: await stored(files.a), b: await stored(files.b) },
+				endedAt,
+				stored: { a: await stored(files.a), b: await stored(files.b), many },
 				files: { a: files.a, b: files.b },
 				log: files.log ? await Bun.file(files.log).text() : "",
 				leaseRows: leaseCount === undefined ? undefined : Number(leaseCount[0]?.n),
@@ -190,9 +249,15 @@ describe("process exit while another session's write is queued", () => {
 					// once the mode's own session closed, and the entry another session still had queued is lost
 					// (measured on d4fa0562 on 2026-12-31 on SQLite; on PostgreSQL for a write under no held claim).
 					const run = await runExit(hold, scenario, dsn);
-					expect({ code: run.code, unstored: run.stderr.includes("did not store") }).toEqual({
+					expect({
+						code: run.code,
+						unstored: run.stderr.includes("did not store"),
+						notice: run.stderr.includes(EXIT_NOTICE),
+					}).toEqual({
 						code: 0,
 						unstored: false,
+						// A wait that ends within 2 s of the exit's start says nothing.
+						notice: hold === "4000",
 					});
 					expect(run.stored.a).toContain("A: the session the mode closes");
 					expect(run.stored.b).toContain("B: LAST ENTRY");
@@ -202,17 +267,21 @@ describe("process exit while another session's write is queued", () => {
 		}
 
 		it.skipIf(skip)(
-			`names the entry a store that never answers did not store, within 7 s, on ${adapter}`,
+			`names the entry a store that never answers did not store, once 7 s passed with nothing stored, on ${adapter}`,
 			async () => {
 				// If this regresses, an exit whose store holds a write for good either waits until postmortem's 10 s pass
-				// deadline, or longer, or ends without saying which session lost its last entry.
+				// deadline, or longer, or ends without saying which session lost its last entry, or waits without saying
+				// on what.
 				const run = await runExit("never", "close", dsn);
 				expect(run.code).toBe(0);
 				expect(run.stored.b).not.toContain("B: LAST ENTRY");
 				expect(run.tookMs).toBeGreaterThanOrEqual(6_900);
 				expect(run.tookMs).toBeLessThan(9_500);
 				expect(run.stderr).toContain(
-					`the session store did not store a write to ${run.files.b} within 7 s of exit`,
+					`saving the last entries of 1 session file to the session store; ${EXIT_NOTICE}`,
+				);
+				expect(run.stderr).toContain(
+					`the session store did not store a write to ${run.files.b}: it stored nothing queued before exit for 7 s`,
 				);
 				const logged = run.log
 					.split("\n")
@@ -232,19 +301,145 @@ describe("process exit while another session's write is queued", () => {
 			`stops waiting at 7 s for a session that goes on writing all through the exit, on ${adapter}`,
 			async () => {
 				// If this regresses, a session whose writes keep landing holds the exit past the 7 s bound (until
-				// postmortem's 10 s pass deadline, measured on d4fa0562 on PostgreSQL), or the exit does not wait for it.
+				// postmortem's 10 s pass deadline, measured on d4fa0562 on PostgreSQL, or for as long as it writes), or
+				// the exit does not wait for it. Its writes are all queued once the exit started.
 				const run = await runExit("none", "busy", dsn);
 				expect(run.code).toBe(0);
 				expect(run.tookMs).toBeGreaterThanOrEqual(6_900);
 				expect(run.tookMs).toBeLessThan(9_500);
 				expect(run.stderr).toContain(
-					`the session store did not store a write to ${run.files.b} within 7 s of exit`,
+					`the session store did not store a write to ${run.files.b}: it stored nothing queued before exit for 7 s`,
 				);
 				if (adapter === "postgres") expect(run.leaseRows).toBe(1);
 			},
 			30_000,
 		);
+
+		it.skipIf(skip)(
+			`stores a queue of writes to one file that takes longer than 7 s, while each of them lands, on ${adapter}`,
+			async () => {
+				// If this regresses, an exit stops waiting 7 s after it started, or once one file's whole queue took 7 s,
+				// and a slow store loses the entries a busy session still had queued (12 writes of 1 s each here).
+				const run = await runExit("1000", "queue", dsn, { timeoutMs: 60_000 });
+				expect({ code: run.code, unstored: run.stderr.includes("did not store") }).toEqual({
+					code: 0,
+					unstored: false,
+				});
+				const missing = Array.from({ length: 12 }, (_, i) => `B: QUEUED ${i} `).filter(
+					entry => !run.stored.b.includes(entry),
+				);
+				expect(missing).toEqual([]);
+				expect(run.tookMs).toBeGreaterThanOrEqual(11_000);
+			},
+			90_000,
+		);
+
+		it.skipIf(skip)(
+			`stores the last entries of 128 sessions on a store that takes 1 s per write, two at a time, on ${adapter}`,
+			async () => {
+				// If this regresses, an exit with many helper sessions on a slow store stops waiting at 7 s, and all but
+				// the first dozen or so lose their last entry.
+				const run = await runExit("1000", "many", dsn, { timeoutMs: 150_000 });
+				expect({ code: run.code, unstored: run.stderr.includes("did not store") }).toEqual({
+					code: 0,
+					unstored: false,
+				});
+				expect(run.stored.many.length).toBe(128);
+				const missing = run.stored.many.flatMap((content, i) => (content.includes(`M${i}: LAST ENTRY`) ? [] : [i]));
+				expect(missing).toEqual([]);
+			},
+			180_000,
+		);
+
+		it.skipIf(skip)(
+			`ends within 10 s of a SIGTERM while a queue of writes still lands, on ${adapter}`,
+			async () => {
+				// If this regresses, a supervisor's stop waits for a slow store as long as its writes land, past the
+				// deadline after which the supervisor kills the process.
+				let sentAt = 0;
+				const run = await runExit("1000", "queue", dsn, {
+					timeoutMs: 60_000,
+					signals: async child => {
+						expect(await child.seen("awaiting signal", 20_000)).toBe(true);
+						sentAt = child.send("SIGTERM");
+					},
+				});
+				expect(run.code).toBe(143);
+				expect(run.endedAt - sentAt).toBeGreaterThanOrEqual(6_500);
+				expect(run.endedAt - sentAt).toBeLessThan(10_000);
+				expect(run.stderr).toContain(
+					`the session store did not store a write to ${run.files.b} within 7 s of exit`,
+				);
+				expect(run.stderr).not.toContain(EXIT_NOTICE);
+				expect(run.stored.b).not.toContain("B: QUEUED 11 ");
+			},
+			90_000,
+		);
+
+		it.skipIf(skip)(
+			`ends within 10 s of a SIGTERM that comes while a user's exit waits for a queue that still lands, on ${adapter}`,
+			async () => {
+				// If this regresses, a supervisor that closes the input and then sends SIGTERM waits past its own
+				// deadline for as long as the writes queued before the exit land (12 writes of 2 s each here): the
+				// signal only joins the exit that is running.
+				let noticed = false;
+				let sentAt = 0;
+				const run = await runExit("2000", "queue", dsn, {
+					timeoutMs: 60_000,
+					signals: async child => {
+						expect(await child.seen("awaiting signal", 20_000)).toBe(true);
+						child.send("SIGINT");
+						noticed = await child.seen(EXIT_NOTICE, 4_000);
+						sentAt = child.send("SIGTERM");
+					},
+				});
+				expect(noticed).toBe(true);
+				expect([130, 143]).toContain(run.code);
+				expect(run.endedAt - sentAt).toBeGreaterThanOrEqual(6_500);
+				expect(run.endedAt - sentAt).toBeLessThan(10_000);
+				expect(run.stderr).toContain(
+					`the session store did not store a write to ${run.files.b} within 7 s of a stop signal`,
+				);
+				expect(run.stored.b).not.toContain("B: QUEUED 11 ");
+			},
+			90_000,
+		);
+
+		it.skipIf(skip)(
+			`ends at a second Ctrl+C while the exit waits for the store, on ${adapter}`,
+			async () => {
+				// If this regresses, a user who sees the exit wait and presses Ctrl+C again still waits until the wait
+				// ends by itself.
+				let noticed = false;
+				let sentAt = 0;
+				const run = await runExit("never", "close", dsn, {
+					signals: async child => {
+						expect(await child.seen("awaiting signal", 20_000)).toBe(true);
+						child.send("SIGINT");
+						noticed = await child.seen(EXIT_NOTICE, 4_000);
+						sentAt = child.send("SIGINT");
+					},
+				});
+				expect(noticed).toBe(true);
+				expect(run.endedAt - sentAt).toBeLessThan(1_500);
+				expect(run.stderr).toContain(`the exit did not wait for a write to ${run.files.b} (Ctrl+C)`);
+				expect(run.stored.b).not.toContain("B: LAST ENTRY");
+			},
+			30_000,
+		);
 	}
+
+	it("stores a streamed full write that takes longer than 7 s while its parts land, on sqlite", async () => {
+		// If this regresses, an exit stops waiting for one long streamed write (a session's rewrite: 40 MiB in three
+		// transactions of staged parts, about 3 s each here) 7 s after it started, and the rewrite is lost.
+		const run = await runExit("200", "stream", undefined, { timeoutMs: 60_000 });
+		expect({ code: run.code, unstored: run.stderr.includes("did not store") }).toEqual({
+			code: 0,
+			unstored: false,
+		});
+		expect(run.stored.b).toContain("BIG LAST LINE");
+		expect(run.tookMs).toBeGreaterThanOrEqual(7_500);
+	}, 90_000);
 });
 
 interface AfterRelease {
