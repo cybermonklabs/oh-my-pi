@@ -1003,9 +1003,16 @@ describe("ModelRegistry runtime discovery", () => {
 				await registry.refreshProvider("anthropic", "online");
 				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 
-				// Until the new endpoint answers, the catalog is offered, never the old endpoint's list.
+				// Until the new endpoint answers, the provider offers what a registry built then offers, never the old
+				// endpoint's list: its catalog in the first round, and in the second the new endpoint's roster that the
+				// first round's pass stored.
 				registry.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
-				expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+				const built = newRegistry(listing({}));
+				built.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
+				expect(offered(built, "anthropic")).toContain(
+					fullSnapshot ? "claude-gateway-only-4172" : "claude-opus-4-5",
+				);
+				expect(offered(registry, "anthropic")).toEqual(offered(built, "anthropic"));
 				await registry.refreshProvider("anthropic", "online");
 				expect(offered(registry, "anthropic")).toEqual(["claude-gateway-only-4172"]);
 
