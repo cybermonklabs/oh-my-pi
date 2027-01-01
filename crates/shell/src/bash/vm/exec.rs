@@ -2009,7 +2009,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				.as_ref()
 				.and_then(|z| z.exit_pending)
 				.filter(|_| vp.mode.dialect() == Dialect::Zsh)
-				.map_or(status, |(exit, _)| exit);
+				.map_or(status, |_| status);
 			report_jump(k, vp, cx, 0, Jump::Errexit);
 			exit_shell(k, vp, cx, status, Jump::Errexit);
 		} else if let Some(origin) = owned_exit
