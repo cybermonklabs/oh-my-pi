@@ -2741,6 +2741,12 @@ pub enum Atom {
 	/// run again takes them and evaluates nothing, so the arithmetic's own
 	/// assignments and `RANDOM` draws happen once.
 	Arith(Vec<i64>),
+	/// A zsh table read made once across replays (`$commands`, `=cmd`;
+	/// `read_once` in the zsh specials): its words once it
+	/// is done (`None` while a pass parks inside it), and `len`, the number
+	/// of atoms after this one that hold the answers it asked for. The log
+	/// keeps those answers, so no position is used twice.
+	Read { words: Option<Vec<BString>>, len: u32 },
 }
 
 /// Per-op scratch: expansion replay logs, staged progress and transient
