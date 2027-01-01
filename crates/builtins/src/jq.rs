@@ -882,7 +882,7 @@ def tonumber: tonumber_;
 		let mut held = bound;
 		if let Err(errs) = import(&modules, |p| {
 			let path = find_import(&linker, &p, ".json")?;
-			let data = read::json_array(fs, &path, limit.saturating_sub(held)).and_then(|data| {
+			let data = read::json_array(fs, &path, limit).and_then(|data| {
 				held = read::bind(held, &data, limit)?;
 				Ok(data)
 			});
