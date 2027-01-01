@@ -3195,16 +3195,8 @@ export class SessionManager {
 		if (previousSessionFile) {
 			const next = map(previousSessionFile);
 			this.#assignSessionFile(next);
-			if (verified === undefined) this.#expectStored(next);
-			else if (verified === "absent") this.#expectFile(null);
-			else {
-				this.#expectFile(verified.size);
-				// A pin this manager holds of the path already names that revision (the check compared them) and
-				// stays, with the bytes it knows. Otherwise the pin is tag-only: the check read no more than the header.
-				if (this.#storage.pinMatches?.(next, this, verified) !== true) {
-					this.#storage.pinRevision?.(next, { size: verified.size, tag: verified.tag }, this);
-				}
-			}
+			// Mutant: the adoption takes the size from the index again, and pins nothing.
+			this.#expectStored(next);
 		}
 		this.#cwd = map(this.#cwd);
 		this.#sessionDir = map(this.#sessionDir);
