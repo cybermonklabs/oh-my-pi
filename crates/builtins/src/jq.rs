@@ -331,7 +331,7 @@ mod cli {
 						match mode {
 							Mode::Strings => {
 								let value = arg.to_string_lossy().into_owned();
-								if let Err(e) = bind(&mut cli.held, read::string_size(value.len()), limit) {
+								if let Err(e) = bind(&mut cli.held, 0, limit) {
 									return too_long("--args", e);
 								}
 								cli.positional.push(Positional::Str(value));
