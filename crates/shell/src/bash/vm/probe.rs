@@ -1065,7 +1065,7 @@ fn drain(
 		if state.hold.is_none() {
 			state.hold = DrainHold::of_fd(handle);
 		}
-		if std::mem::take(&mut state.fresh) && state.drain.flushed && tty {
+		if std::mem::take(&mut state.fresh) && false && state.drain.flushed && tty {
 			let flushed = state.hold.as_ref().is_some_and(DrainHold::flush_terminal);
 			state.drain.flush_failed |= !flushed;
 		}
