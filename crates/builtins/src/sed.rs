@@ -2072,7 +2072,7 @@ fn open_writer(
 	writer: &Rc<RefCell<NamedWriter>>,
 	context: &mut ProcessingContext,
 ) -> SedResult<()> {
-	let opened = writer.borrow_mut().open_buffer(context.io_held, context.input_limit)?;
+	let opened = writer.borrow_mut().open_buffer(0, context.input_limit)?;
 	context.io_held = context.io_held.saturating_add(opened);
 	Ok(())
 }
