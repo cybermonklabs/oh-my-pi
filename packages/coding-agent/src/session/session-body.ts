@@ -579,6 +579,11 @@ export class FullBodies {
 			});
 			throw error;
 		}
+		// Set when the stream found its lines changed since they were measured. The store then replaced nothing, and the
+		// body it measured can be the one it already holds: a read-back that finds it proves nothing of this write, and
+		// the writer records the lines as they stand since, not as measured. Counted as stored, such a write left the
+		// writer expecting bytes the store never took.
+		let linesChanged = false;
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
@@ -601,6 +606,7 @@ export class FullBodies {
 						mayPublish,
 					);
 				} catch (err) {
+					if (err instanceof SessionBodyLinesChangedError) linesChanged = true;
 					if (!(err instanceof SessionWriteConflictError) && !(err instanceof SessionLeaseLostError)) {
 						logger.error("Session rewrite not stored: its spool cannot be used, and streaming it failed", {
 							session: measured.sessionId,
@@ -613,6 +619,7 @@ export class FullBodies {
 				}
 			},
 			isStored: async () => {
+				if (linesChanged) return false;
 				const stored = await digestStream(this.#storedChunks(path, measured.bytes));
 				return stored.bytes === measured.bytes && stored.hash === measured.hash;
 			},
