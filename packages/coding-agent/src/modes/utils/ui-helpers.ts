@@ -328,6 +328,15 @@ function sameViewKey(a: ViewKey, b: ViewKey): boolean {
 }
 
 /**
+ * Changes of the session a replay must start over for: a rewind or other branch selection, a patch,
+ * a reload. Appended entries are not among them.
+ */
+function rewriteMark(manager: AgentViewSession["sessionManager"]): string {
+	const own = manager as Partial<AgentSession["sessionManager"]>;
+	return `${own.bodyRevision}:${own.branchNavigationRevision}:${own.loadRevision}`;
+}
+
+/**
  * Main's view put aside by a focus change (see `RenderInitialMessagesOptions.focus`): its blocks
  * wait parked in the transcript, with the live maps and controller anchors that route into them.
  */
@@ -1473,6 +1482,7 @@ export class UiHelpers {
 				}
 			}
 			let replayEntryCount = session.sessionManager.getEntries().length;
+			let rewrites = rewriteMark(session.sessionManager);
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
 			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 			if (superseded()) return;
@@ -1519,7 +1529,12 @@ export class UiHelpers {
 				}
 				if (superseded()) return;
 				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
+				// The events of the entries saved while the start replay builds wait behind it and draw
+				// them: only a rewrite starts it over.
+				const changed = options.inRebuild
+					? rewriteMark(ctx.viewSession.sessionManager) !== rewrites
+					: entriesChanged;
+				if (!changed && passRendererSetVersion === this.#textRendererSetVersion) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
 					// A source keeps persisting entries faster than a full replay pass
@@ -1538,6 +1553,7 @@ export class UiHelpers {
 				// once more instead of letting a reentrant synchronous rebuild interleave.
 				context = buildContext();
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
+				rewrites = rewriteMark(ctx.viewSession.sessionManager);
 				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 				if (superseded()) return;
 				transcript.abort();
@@ -1571,6 +1587,7 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
+			if (!options.inRebuild) ctx.eventController?.replayCommitted?.(context);
 		} finally {
 			if (!committed) {
 				transcript.abort();
@@ -1584,7 +1601,7 @@ export class UiHelpers {
 			if (committed) this.#chatRenderedBeforeReplay = true;
 			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
 			// A reply that began while this replay or a discarded one built was drawn into blocks since dropped.
-			if (committed && !options.focus && ctx.viewSession === session && session.isStreaming)
+			if (committed && !options.focus && !options.inRebuild && ctx.viewSession === session && session.isStreaming)
 				void ctx.eventController?.restoreDroppedReply(session);
 		}
 	}

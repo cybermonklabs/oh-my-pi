@@ -7762,6 +7762,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {
+		if (options?.preserveExistingChat && !options.inRebuild) return this.#focusController.replayStart(options);
 		// A focus switch replays another session's transcript: claim that session's link schemes first.
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();

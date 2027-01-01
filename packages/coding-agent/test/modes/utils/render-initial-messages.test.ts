@@ -18,6 +18,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -704,7 +705,16 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 						attribution: "agent" as const,
 						timestamp: Date.now(),
 					};
-					sessionManager.appendCustomMessageEntry(msg.customType, msg.content, msg.display, undefined, "agent");
+					// Saved under its own timestamp, as the session saves it: a rebuild matches the entry to
+					// the event queued behind it by that.
+					sessionManager.appendCustomMessageEntry(
+						msg.customType,
+						msg.content,
+						msg.display,
+						undefined,
+						"agent",
+						message.timestamp,
+					);
 					messages.push(message);
 					await ctx.eventController.dispatchSessionEvent({ type: "message_start", message });
 					return true;
@@ -714,8 +724,20 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 		ctx.eventController = new EventController(ctx);
 		const helpers = new UiHelpers(ctx);
 		ctx.renderSessionContext = (context, options) => helpers.renderSessionContext(context, options);
+		let onFirstChunk: (() => void) | undefined;
 		ctx.renderSessionContextIncrementally = (context, options, renderChunk) =>
-			helpers.renderSessionContextIncrementally(context, options, renderChunk);
+			helpers.renderSessionContextIncrementally(context, options, () => {
+				const run = onFirstChunk;
+				onFirstChunk = undefined;
+				run?.();
+				renderChunk?.();
+			});
+		// As the mode routes it: the start replay is one link of the event dispatch chain.
+		const focus = new SessionFocusController(ctx);
+		ctx.renderInitialMessages = options =>
+			options?.preserveExistingChat && !options.inRebuild
+				? focus.replayStart(options)
+				: helpers.renderInitialMessages(options);
 		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 		ctx.rebuildChatFromMessages = () => {
 			ctx.shell.transcript.clear();
@@ -725,6 +747,10 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 		return {
 			ctx,
 			helpers,
+			/** Runs `action` once, at the first yield of the next incremental pass. */
+			atFirstChunk: (action: () => void) => {
+				onFirstChunk = action;
+			},
 			send: (marker: string) =>
 				actions!.sendMessage(
 					{
@@ -782,4 +808,35 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 		expect(count(text, "LATE_MESSAGE_END")).toBe(1);
 		expect(text.indexOf("SEED_127_END")).toBeLessThan(text.indexOf("LATE_MESSAGE_END"));
 	});
+
+	it.each([
+		{ name: "before", read: true },
+		{ name: "after", read: false },
+	])(
+		"draws a message saved while the start replay holds the event chain once, below the history (saved $name the replay read)",
+		async ({ read }) => {
+			const harness = await createExtensionDisplayHarness(128);
+			const events = harness.ctx.eventController;
+			let replay: Promise<void>;
+			if (read) {
+				// The start replay waits behind a busy chain; the message is saved and its event queued behind it.
+				const gate = Promise.withResolvers<void>();
+				void events.runSerialized(() => gate.promise);
+				replay = harness.ctx.renderInitialMessages({ preserveExistingChat: true });
+				harness.send("SAVED_DURING_REBUILD");
+				await drainMicrotasks();
+				gate.resolve();
+			} else {
+				harness.atFirstChunk(() => harness.send("SAVED_DURING_REBUILD"));
+				replay = harness.ctx.renderInitialMessages({ preserveExistingChat: true });
+			}
+			await replay;
+			await events.runSerialized(async () => {});
+
+			const text = harness.text();
+			expect(count(text, "SEED_127_END")).toBe(1);
+			expect(count(text, "SAVED_DURING_REBUILD")).toBe(1);
+			expect(text.indexOf("SEED_127_END")).toBeLessThan(text.indexOf("SAVED_DURING_REBUILD"));
+		},
+	);
 });

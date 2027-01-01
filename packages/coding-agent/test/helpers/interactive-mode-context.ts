@@ -47,6 +47,7 @@
 import { vi } from "bun:test";
 import type { FigureCell } from "../../src/ui/transcript/figures/svg";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
@@ -186,6 +187,7 @@ export function createSessionStub(
 		wakeSources: undefined,
 		waitForRunEnd: async () => {},
 		settleInFlightMessagePersistence: async () => {},
+		activeToolExecutionUpdates: () => [],
 		getAsyncJobSnapshot: () => null,
 		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
@@ -644,4 +646,35 @@ export function attachTerminal(
 		},
 	});
 	return term;
+}
+
+/**
+ * An extension runner whose one part in play is a tool approval's wait for the call's diff preview
+ * (`setToolApprovalPreviewWaiter`); pass it as the session's `extensionRunner` before the
+ * EventController is made. The rest answers as a runner with no extensions does.
+ */
+export function approvalPreviewRunner() {
+	let wait: ((toolCallId: string) => Promise<void>) | undefined;
+	const runner = {
+		setToolApprovalPreviewWaiter(waiter: (toolCallId: string) => Promise<void>) {
+			wait = waiter;
+			return () => {
+				if (wait === waiter) wait = undefined;
+			};
+		},
+		emit: async () => undefined,
+		getMessageRenderer: () => undefined,
+		getAssistantThinkingRenderers: () => undefined,
+		getAssistantTextRenderers: () => [],
+		getComposerShapes: () => [],
+		getCommand: () => undefined,
+	};
+	return {
+		extensionRunner: runner as unknown as ExtensionRunner,
+		/** Settles when the approval of `toolCallId` may ask. */
+		ask: (toolCallId: string): Promise<void> => {
+			if (!wait) throw new Error("no approval-preview waiter");
+			return wait(toolCallId);
+		},
+	};
 }
