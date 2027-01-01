@@ -27,6 +27,7 @@ import {
 	type Context,
 	type Effort,
 	type Model,
+	type OneshotRetryOptions,
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
@@ -98,6 +99,8 @@ export interface RunSmolscanOptions {
 	signal?: AbortSignal;
 	completeImpl?: SmolscanCompleteFn;
 	onAttempt?: (message: AssistantMessage) => void;
+	/** Added to the one repeat of a failed request. */
+	retry?: Pick<OneshotRetryOptions, "providerRetried" | "onRetry">;
 }
 
 /** One flattened transcript record cells are built from. */
@@ -979,6 +982,7 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 				},
 			),
 		{
+			...options.retry,
 			maxAttempts: 2,
 			signal: options.signal,
 			provider: options.smolModel.provider,
