@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 48;
+pub const FRAMES_VERSION: u32 = 63;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -286,6 +286,12 @@ struct ProcImage {
 	restore_opts:  Vec<BString>,
 	/// [`super::proc::VprocRare::chld_unreaped`].
 	chld_unreaped: Vec<Vpid>,
+	/// [`super::proc::VprocRare::arith_command`].
+	arith_command: Option<BString>,
+	/// [`super::proc::VprocRare::left_stages`].
+	left_stages:   Vec<super::proc::LeftStage>,
+	/// [`super::proc::VprocRare::trap_pipestatus`].
+	trap_pipestatus: Vec<(u32, Vec<i32>)>,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
@@ -736,6 +742,9 @@ impl Shell {
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
 				chld_unreaped: p.rare().chld_unreaped.clone(),
+				arith_command: p.rare().arith_command.clone(),
+				left_stages: p.left_stages().to_vec(),
+				trap_pipestatus: p.rare().trap_pipestatus.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -1086,12 +1095,18 @@ impl Shell {
 				|| !p.coprocs.is_empty()
 				|| !p.restore_opts.is_empty()
 				|| !p.chld_unreaped.is_empty()
+				|| p.arith_command.is_some()
+				|| !p.left_stages.is_empty()
+				|| !p.trap_pipestatus.is_empty()
 			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
 				rare.chld_unreaped = p.chld_unreaped;
+				rare.arith_command = p.arith_command;
+				rare.left_stages = p.left_stages;
+				rare.trap_pipestatus = p.trap_pipestatus;
 			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
