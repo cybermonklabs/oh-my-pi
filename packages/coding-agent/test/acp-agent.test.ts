@@ -82,6 +82,7 @@ import {
 	zSessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
+import { coldDirIn } from "./helpers/account-id";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
@@ -1897,6 +1898,47 @@ describe("ACP agent", () => {
 		expect(await Bun.file(archive).exists()).toBe(false);
 		expect(warnings()).toHaveLength(1);
 	});
+
+	it.skipIf(process.getuid === undefined)(
+		"shows one deferred warning when a loaded session uses a private fallback store for older entries",
+		async () => {
+			const harness = await createHarness();
+			const { sessionId, sessionManager } = await storeSession(harness, [
+				userMessage("older body ".repeat(4096)),
+				makeAssistantMessage("older reply"),
+			]);
+			const kept = sessionManager.appendMessage(userMessage("kept prompt"));
+			sessionManager.appendCompaction("compacted history", undefined, kept, 1024);
+			await sessionManager.close();
+
+			const tmp = path.join(harness.cwdB, "tmp");
+			const usualDir = coldDirIn(tmp);
+			await fs.promises.mkdir(usualDir, { recursive: true });
+			await fs.promises.chmod(usualDir, 0o755);
+			const tmpdir = spyOn(os, "tmpdir").mockReturnValue(tmp);
+			try {
+				vi.useFakeTimers();
+				await loadSession(harness, sessionId);
+				const loaded = harness.sessions.at(-1)!;
+				expect(loaded.sessionManager.coldStoreStats().storeBacking).toBe("fallback");
+
+				const warnings = () =>
+					chunkTexts(harness, sessionId).filter(text =>
+						text.includes("Older session entries will use a file in a fresh private temporary directory"),
+					);
+				expect(warnings()).toHaveLength(0);
+				await advanceBootstrapGuard();
+				expect(warnings()).toHaveLength(1);
+
+				await loadSession(harness, sessionId);
+				await advanceBootstrapGuard();
+				expect(warnings()).toHaveLength(1);
+				expectAcpNotifications(harness.updates);
+			} finally {
+				tmpdir.mockRestore();
+			}
+		},
+	);
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();

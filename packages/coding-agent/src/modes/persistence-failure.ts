@@ -1,6 +1,7 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import type { ColdStoreNotice } from "../session/cold-entry-store";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionStorageNotice } from "../session/session-manager";
 
@@ -52,8 +53,19 @@ export async function writeStderrLineFlushed(line: string): Promise<void> {
  * transcript write. Not truncated, because it names files and recovery commands
  * the user may need.
  */
-export function formatPersistenceNotice(notice: SessionStorageNotice): string {
+export function formatPersistenceNotice(notice: SessionStorageNotice | ColdStoreNotice): string {
 	let message: string;
+	if (notice.reason === "cold-store") {
+		const detail = replaceTabs(sanitizeText(notice.detail)).replace(/[\r\n]+/g, " ");
+		switch (notice.backing) {
+			case "primary":
+				return `Older session entries will use a new file in the usual temporary directory. Reason: ${detail}`;
+			case "fallback":
+				return `Older session entries will use a file in a fresh private temporary directory. Reason: ${detail}`;
+			case "memory":
+				return `Older session entries will be kept compressed in memory. Reason: ${detail}`;
+		}
+	}
 	if (notice.reason === "archive-recovery") {
 		message = `Session ${shortenPath(notice.sessionFile)} is open, but these archived artifacts are not restored: ${notice.unrestoredArtifacts.map(file => shortenPath(file)).join(", ")}. Could not restore ${notice.notRestored.join("; ")}. The archive sources are kept. Retry with \`${notice.restoreCommand}\`.`;
 	} else {
