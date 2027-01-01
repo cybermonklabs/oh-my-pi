@@ -11,8 +11,9 @@
  * asynchronous call.
  */
 import type { RpcMethod } from "../thread/rpc";
-import type { SessionStorage } from "./session-storage";
+import type { SessionCoordinationValue, SessionStorage } from "./session-storage";
 import type { ThreadErrorCopy } from "./storage-thread-errors";
+import type { SpoolEntry, SpoolOutcome } from "./storage-thread-spool";
 
 /** What the storage thread needs to open the one store: `resolveSessionStorage`'s inputs (`./session-storage-config`). */
 export interface StorageThreadOpenOptions {
@@ -89,11 +90,13 @@ export interface StorageGuardWord {
 }
 
 /**
- * What the exit coordinator's remote step did: whether the store drained and released its claims within the bound.
+ * What the exit coordinator's remote step did: whether the store drained and released its claims within the bound,
+ * and how the adoption of each closed client's spooled entries ended (`heldPaths`: the paths still refused at exit).
  */
 export interface StorageExitOutcome {
 	readonly drained: boolean;
 	readonly released: boolean;
+	readonly spool: Readonly<Record<SpoolOutcome, number>> & { readonly heldPaths: readonly string[] };
 }
 
 /** What the storage thread serves to each client. */
@@ -102,16 +105,39 @@ export type StorageServerApi = {
 	op: RpcMethod<[method: string, args: unknown[]], unknown>;
 	/** `waitForAppendAdmission`'s synchronous half: whether a wait is pending now. */
 	admissionPending: RpcMethod<[], boolean>;
-	/** Main's exit coordinator (R-exit): drain the store and release every claim it holds, within `boundMs` each. */
+	/**
+	 * Main's exit coordinator (R-exit): adopt every other client's spooled entries, drain the store and release every
+	 * claim it holds, within `boundMs` each.
+	 */
 	drainAndRelease: RpcMethod<[boundMs: number], StorageExitOutcome>;
+	/** A worker client's entries, before they count as made (`./storage-thread-spool`). */
+	spoolAccept: RpcMethod<
+		[path: string, entries: readonly SpoolEntry[], prefix: string | undefined, materialize: boolean],
+		void
+	>;
+	/**
+	 * A worker client says it spools, before anything else it sends (a notification): a drop that ends a path's
+	 * transcript generation then closes the client's spool of that path, spooled or not.
+	 */
+	spoolClient: RpcMethod<[], void>;
+	/** `SessionCoordination.put`: set (or with `undefined` delete) `key` of `table` for this client. */
+	coordPut: RpcMethod<[table: string, key: string, value: SessionCoordinationValue], void>;
+	/** `SessionCoordination.get`. */
+	coordGet: RpcMethod<[table: string, key: string], SessionCoordinationValue>;
+	/** `SessionCoordination.whenClear`. */
+	coordWhenClear: RpcMethod<[table: string, key: string], void>;
+	/** Deliver `topic` with `payload` to every other client (as `coordEvent`). */
+	coordPublish: RpcMethod<[topic: string, payload: SessionCoordinationValue], void>;
 	/** Liveness probe; served synchronously, so a thread that serves any frame answers it. */
 	ping: RpcMethod<[nonce: number], number>;
 	/** The store's blob tier, as an exported object ({@link STORAGE_BLOB_TIER_KIND}), or `undefined`. */
 	blobTier: RpcMethod<[], unknown>;
 };
 
-/** What clients serve; callbacks cross as remote functions, so nothing more is needed yet. */
-export type StorageClientApi = Record<never, never>;
+/** What clients serve: the coordination events other clients publish; callbacks cross as remote functions. */
+export type StorageClientApi = {
+	coordEvent: RpcMethod<[topic: string, payload: SessionCoordinationValue], void>;
+};
 
 /** The blob tier's optional members, which the client mirrors as the opened store has them. */
 export const BLOB_TIER_OPTIONAL_METHODS = [
@@ -236,6 +262,84 @@ export const STORAGE_UNSERVED_METHODS: ReadonlySet<string> = new Set([
 	"withSessionFileLockSync",
 	"deleteSessionWithArtifactsIf",
 ]);
+
+/** Where an asynchronous member names a transcript path in its arguments: an argument's index, or a list's. */
+export type StoragePathArgument = number | { readonly list: number };
+
+/**
+ * Where each asynchronous member a client sends (each of {@link STORAGE_ASYNC_METHODS}, and each asynchronous one of
+ * {@link STORAGE_SPECIAL_METHODS}) names transcript paths in its arguments; `[]` for one that names none. The storage
+ * thread holds a call that names a path a takeover of a closed client holds until that takeover ended
+ * (`./storage-thread-entry`, `closePeer`). Every asynchronous member has an entry (the module refuses to load
+ * otherwise), so a new one must say where its paths are.
+ */
+export const STORAGE_PATH_ARGUMENTS: Readonly<Record<string, readonly StoragePathArgument[]>> = {
+	confirmWrites: [0],
+	updateSessionTitle: [0],
+	readStoredSize: [0],
+	refresh: [],
+	load: [],
+	findPathsById: [],
+	findPathsNamedFor: [],
+	findPathsByIdPrefix: [],
+	refreshAndFindPathsById: [],
+	exists: [0],
+	readText: [0],
+	readTextSlices: [0],
+	readStoredSlices: [0],
+	readTextHeads: [{ list: 0 }],
+	readStoredHeads: [{ list: 0 }],
+	readTextFrom: [0],
+	readTextRefreshing: [0],
+	writeText: [0],
+	rename: [0, 1],
+	renameNoReplace: [0, 1],
+	unlink: [0],
+	deleteSessionWithArtifacts: [0],
+	sessionClaimHolder: [],
+	releaseHeldClaims: [],
+	drain: [0],
+	writeTextAtomic: [0],
+	writeLinesAtomic: [0],
+	acquireSessionClaim: [1],
+	readChunks: [0],
+	scanLines: [0],
+	waitForAppendAdmission: [],
+	drainSessions: [{ list: 0 }],
+};
+
+/**
+ * The members of {@link STORAGE_SPECIAL_METHODS} no client sends as an asynchronous `op` (it sends each with
+ * `callSync`, or answers it itself): none waits on a held path.
+ */
+const SPECIAL_UNHELD_METHODS: ReadonlySet<string> = new Set([
+	"openWriter",
+	"claimSession",
+	"trackTranscriptDirectories",
+	"trackTranscriptIndex",
+]);
+
+for (const name of [...STORAGE_ASYNC_METHODS, ...STORAGE_SPECIAL_METHODS]) {
+	if (!Object.hasOwn(STORAGE_PATH_ARGUMENTS, name) && !SPECIAL_UNHELD_METHODS.has(name)) {
+		throw new Error(`storage-thread-protocol: ${name} has no entry in STORAGE_PATH_ARGUMENTS`);
+	}
+}
+
+/** The transcript paths `args` of `method` name; `undefined` for a member with no entry (a synchronous one). */
+export function storagePathArguments(method: string, args: readonly unknown[]): string[] | undefined {
+	if (!Object.hasOwn(STORAGE_PATH_ARGUMENTS, method)) return undefined;
+	const paths: string[] = [];
+	for (const position of STORAGE_PATH_ARGUMENTS[method] ?? []) {
+		if (typeof position === "number") {
+			const arg = args[position];
+			if (typeof arg === "string") paths.push(arg);
+			continue;
+		}
+		const list = args[position.list];
+		if (Array.isArray(list)) for (const path of list) if (typeof path === "string") paths.push(path);
+	}
+	return paths;
+}
 
 /** Every member a client may mirror, in the order the capabilities list them. */
 export const STORAGE_MIRRORED_METHODS: readonly string[] = [
