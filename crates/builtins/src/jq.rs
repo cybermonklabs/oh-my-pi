@@ -1831,7 +1831,7 @@ mod read {
 		/// Count `value`, which the array keeps next.
 		pub fn add(&mut self, value: &Val, pos: &Position) {
 			let own = if self.into.is_none() { CONTAINER_BYTES } else { 0 };
-			let more = slot_size(value).saturating_add(own);
+			let more = own;
 			let into = self.into.get_or_insert_with(|| Rc::clone(&pos.collecting));
 			into.set(into.get().saturating_add(more));
 			self.size = self.size.saturating_add(more);
