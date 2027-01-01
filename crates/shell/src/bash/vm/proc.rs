@@ -504,10 +504,11 @@ pub struct VprocZsh {
 	/// `bin_emulate`) and a trap running in another mode; innermost last.
 	pub restores:           Vec<(u32, crate::bash::store::ZshScope)>,
 	/// zsh `exit_pending`: `exit N` ran inside a function: `(N, the call
-	/// depth then)` (zsh `exit_val`, `exit_level`). The functions return one
-	/// by one down from that depth (their `always` lists and `EXIT` traps
-	/// run; a call those lists make runs to its end), then the shell exits
-	/// with N.
+	/// depth the functions have returned to)` (zsh `exit_val`;
+	/// [`Self::exit_origin`] keeps zsh's `exit_level`). The functions
+	/// return one by one down from that depth (their `always` lists and
+	/// `EXIT` traps run; a call those lists make runs to its end, and its
+	/// caller then returns too), then the shell exits with N.
 	pub exit_pending:       Option<(i32, u32)>,
 	/// The diagnostic site a subshell of zsh code inherits (zsh forks keep
 	/// `scriptname`): its parent's script name and the script line its
@@ -582,6 +583,20 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// Where the `exit` behind [`Self::exit_pending`] ran: zsh's
+	/// `exit_level`, which the returns below it leave as it is, and the trap
+	/// whose return that `exit` forced (zsh `TRAP_STATE_FORCE_RETURN`).
+	#[serde(default)]
+	pub exit_origin:        Option<ExitOrigin>,
+	/// The error being unwound ([`super::exec::zsh_discard`]) came from a
+	/// `TRAPNAL` function's non-zero `return` (zsh `dotrapargs`), which sets
+	/// `retflag` beside `errflag`: `eval` ends the error, not the return.
+	#[serde(default)]
+	pub error_returns:      bool,
+	/// That error is an interrupt (zsh `ERRFLAG_INT`, after `TRAPINT` or
+	/// `TRAPQUIT`): neither `eval` nor `.` nor a trap ends it.
+	#[serde(default)]
+	pub error_interrupt:    bool,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -592,6 +607,26 @@ pub enum LastMath {
 	Int(i64),
 	/// A double, `f64::to_bits`.
 	Float(u64),
+}
+
+/// The `exit` a pending exit comes from ([`VprocZsh::exit_origin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitOrigin {
+	/// The function call depth the `exit` ran at (zsh `exit_level`).
+	pub level: u32,
+	/// The frame index of the trap the `exit` ran in, whose return it
+	/// forced; `None` outside a trap, in a `.` file in one (zsh `source`
+	/// makes `trap_state` inactive), and once that trap is over.
+	pub trap:  Option<u32>,
+	/// The trap frames running when the `exit` ran, less those that ended
+	/// since: a trap started later runs with zsh's `retflag` clear.
+	#[serde(default)]
+	pub traps: u32,
+	/// The status a `return` in that trap set before the `exit` (zsh
+	/// `trap_return`, which the `exit` keeps): the trap's forced return
+	/// has it; a function trap's 0 forces none.
+	#[serde(default)]
+	pub ret:   Option<i32>,
 }
 
 impl VprocZsh {
@@ -615,6 +650,9 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.exit_origin.is_none()
+			&& !self.error_returns
+			&& !self.error_interrupt
 	}
 }
 

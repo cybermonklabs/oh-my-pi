@@ -160,7 +160,9 @@ pub enum Control {
 	/// A frame was pushed (`eval`, `source`): wait for it to return.
 	Frame,
 	/// A frame was pushed (`mapfile`'s callback): wait for it to return,
-	/// then run the builtin again, [`Ctx::resumed`] one more.
+	/// then run the builtin again, [`Ctx::resumed`] one more, once what it
+	/// queued is written. None pushed: it runs again once that is written
+	/// (zsh `kill`'s messages, before the traps it runs).
 	Resume,
 	/// `wait`: wait for these children.
 	Wait(Wait),
@@ -257,6 +259,11 @@ pub struct Ctx<'a, 'c> {
 	/// Times the builtin ran again after a frame it pushed returned
 	/// ([`Control::Resume`]).
 	pub resumed:     u32,
+	/// What the command holds when the builtin runs again
+	/// ([`Control::Resume`]): the status its last run returned, and a
+	/// control transfer the frame it pushed left for the command's end
+	/// (zsh `kill`'s traps, [`zsh_kill::kill`]).
+	pub carried:     (i32, Option<super::proc::Transfer>),
 	/// The replay log entry of the argument whose arithmetic
 	/// [`Self::arith_argument`] replays, until [`Self::arith_end`].
 	pub arith_at:    Option<usize>,
@@ -287,6 +294,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
 			log_cursor: 0,
 			arrayref: Vec::new(),
 			resumed: 0,
+			carried: (0, None),
 			arith_at: None,
 		}
 	}

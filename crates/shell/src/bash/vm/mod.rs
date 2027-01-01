@@ -795,6 +795,13 @@ pub struct Kernel {
 	/// ([`exec::jump_out`]); the arm that takes the op's flow reads and
 	/// clears it. Not imaged: set and read within one op.
 	pub top_level_cleanup:  bool,
+	/// The zsh `return` the running op makes was not forced by a trap (zsh
+	/// `retflag` without `TRAP_STATE_FORCE_RETURN`: the end of a `kill`
+	/// whose trap returned, a bare `return` under `POSIX_TRAPS`): inside a
+	/// trap's text it ends that trap alone. The command's end sets it and
+	/// the arm that takes the op's flow reads and clears it
+	/// ([`exec::zsh_return_flow`]). Not imaged: set and read within one op.
+	pub zsh_plain_return:   bool,
 	/// Re-parsed `${ ;}` bodies ([`exec::NoforkUnits`]); not imaged.
 	pub nofork_units:       exec::NoforkUnits,
 	/// The functions each zsh word code digest (`.zwc`) holds, by path,
@@ -1130,6 +1137,7 @@ impl Kernel {
 			forward: crate::bash::SigSet::EMPTY,
 			program_in_place: false,
 			top_level_cleanup: false,
+			zsh_plain_return: false,
 			nofork_units: HashMap::new(),
 			zsh_dumps: parking_lot::Mutex::new(HashMap::new()),
 			spare_tree: crate::bash::syntax::Tree::default(),
@@ -4285,7 +4293,10 @@ impl Shell {
 	) -> Result<Option<(Vpid, Option<Signal>)>, StoreError> {
 		let platform = self.k.engine.config().platform;
 		if let Some(ignored) = trap {
-			if !ignored {
+			// A `CHLD` signal runs no trap: bash and zsh run that trap for
+			// the children their handler finds ended (`waitchld`,
+			// `update_job`), which the engine reports itself ([`owe_chld`]).
+			if !ignored && sig != Signal::Chld {
 				trapped(&mut self.k, &mut self.procs[own], sig, platform);
 			}
 			return Ok(None);
@@ -5916,6 +5927,22 @@ impl Vproc {
 				z.ptys.clone_from(&parent.ptys);
 				z.curses.clone_from(&parent.curses);
 				z.last_math = parent.last_math;
+				// zsh forks keep `exit_level`. The child has none of the
+				// parent's calls, so the level counts from the fork, and the
+				// parent's trap is not the child's.
+				let depth = self
+					.frames
+					.iter()
+					.filter(|f| matches!(f.kind, proc::FrameKind::Function { .. }))
+					.count();
+				z.exit_origin = parent.exit_origin.map(|o| proc::ExitOrigin {
+					level: o
+						.level
+						.saturating_sub(u32::try_from(depth).unwrap_or(u32::MAX)),
+					trap:  None,
+					traps: 0,
+					ret:   None,
+				});
 			}
 		}
 		// The session's terminal (a `zpty` slave) whatever the mode.

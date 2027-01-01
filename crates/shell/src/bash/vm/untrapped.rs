@@ -442,7 +442,7 @@ pub(super) fn init(
 		k.root.set_record(
 			cx.store,
 			KeyBuf::Trap(TrapKey::Signal(sig)),
-			Some(Record::Trap { mode, action: BString::default() }),
+			Some(Record::Trap { mode, action: BString::default(), parse: None }),
 		);
 	}
 	let own = if zsh {

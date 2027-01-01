@@ -53,6 +53,15 @@ impl Aliases {
 			&& self.reswords.is_empty()
 			&& !self.private
 	}
+
+	/// The table with no alias in it (the reserved words `disable -r`
+	/// turned off, `private`), or `None` when nothing is left.
+	pub fn without_aliases(mut self) -> Option<Self> {
+		self.regular.clear();
+		self.global.clear();
+		self.suffix.clear();
+		(!self.is_empty()).then_some(self)
+	}
 }
 
 impl AliasLookup for Aliases {

@@ -138,7 +138,14 @@ fn zsh_scope_sample() -> ZshScope {
 		sticky: Some(sticky_sample()),
 		restore_sticky: true,
 		traps: vec![
-			(TrapKey::Exit, Some(Record::Trap { mode: ModeId::Zsh, action: bytes(b"echo \xffbye") })),
+			(
+				TrapKey::Exit,
+				Some(Record::Trap {
+					mode:   ModeId::Zsh,
+					action: bytes(b"echo \xffbye"),
+					parse:  None,
+				}),
+			),
 			(TrapKey::Signal(Signal::Usr1), None),
 		],
 		lossy: LossyKind::SparseGaps.bit() | LossyKind::Shadowed.bit(),
@@ -269,10 +276,15 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 		(KeyBuf::Alias(bytes(b"l\xffl")), Record::Alias(bytes(b"ls -l \xfe"))),
 		(KeyBuf::Opt(OptId::Errexit), Record::Opt(true)),
 		(KeyBuf::Opt(OptId::Nullglob), Record::Opt(false)),
-		(KeyBuf::Trap(TrapKey::Exit), Record::Trap { mode: ModeId::Bash, action: bytes(b"") }),
+		(KeyBuf::Trap(TrapKey::Exit), Record::Trap {
+			mode:   ModeId::Bash,
+			action: bytes(b""),
+			parse:  None,
+		}),
 		(KeyBuf::Trap(TrapKey::Signal(Signal::Usr1)), Record::Trap {
 			mode:   ModeId::Bash,
 			action: bytes(b"echo \xff"),
+			parse:  None,
 		}),
 		(
 			KeyBuf::Job(JobId(1)),
