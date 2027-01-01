@@ -868,22 +868,51 @@ interface LeaseQueries {
 	 * delays claims.
 	 */
 	claimLock: Statement | undefined;
+	/** The held fence's lock: the session's lock, shared (see {@link held}). */
 	fenceLock: Statement | undefined;
+	/**
+	 * The lock of the fence of a write without a claim ({@link foreign}): the
+	 * session's lock, exclusive, which it waits for within the fence's bound.
+	 * Such a write passes its fence when the holder's row is stale to this
+	 * store, and a beat of the holder can renew that row before the write
+	 * commits, so the holder's next write skips its confirmation. Taken
+	 * shared, it let that next write of the holder commit, and then replaced
+	 * what that write committed. Exclusive, the held fence waits for it, and
+	 * reads the row once it has committed; and it waits for a held write in
+	 * flight, then reads the row that write left.
+	 */
+	foreignLock: Statement | undefined;
+	/**
+	 * PostgreSQL: the session locks of every fence of one write over several
+	 * sessions (a rename, a delete of several paths), taken in one statement
+	 * in the order of their keys, before the fences run: `shared[i]` says
+	 * whether the session bound as `@sid<i>` is claimed, so its fence takes
+	 * the lock shared ({@link fenceLock}), or not, so it takes it exclusively
+	 * ({@link foreignLock}); a key that two sessions share is taken
+	 * exclusively when either of them takes it so. Two writes whose fences
+	 * named the same two sessions in opposite orders, each holding the lock
+	 * of its first, deadlocked when either took one exclusively; in one order
+	 * of keys the second waits for the first, holding nothing. Each fence
+	 * then takes its own lock again, which it holds already.
+	 */
+	fenceLocks: ((shared: readonly boolean[]) => Statement) | undefined;
 	/**
 	 * PostgreSQL's held fence reads `@holder`'s row of `@sid` `FOR KEY SHARE`
 	 * until the write ends, after {@link fenceLock} and in a statement of its
 	 * own. A takeover needs the session's exclusive lock, so it waits for the
 	 * write and then sees what it committed. The heartbeat's update, which
 	 * takes the row `FOR NO KEY UPDATE`, does not wait for it, so the beat
-	 * renews a row while this store writes under it; a release or a sweep,
-	 * which delete the row, wait for the write. `FOR KEY SHARE` does not
+	 * renews a row while this store writes under it; a release, which deletes
+	 * the row, waits for the write, and the sweep, which takes its rows `FOR
+	 * UPDATE SKIP LOCKED`, leaves it. `FOR KEY SHARE` does not
 	 * recheck a row a takeover's update changed, since that update changes no
 	 * key, so the read cannot share a statement with the lock: it would read
 	 * the row from before the lock.
 	 *
 	 * A stated limit: PostgreSQL queues a shared lock request behind an
 	 * exclusive one that waits. A claimant of an older release waits for the
-	 * exclusive lock (this release only tries it), so while one waits behind
+	 * exclusive lock (this release only tries it), and so does a write
+	 * without a claim ({@link foreignLock}), so while one waits behind
 	 * a write in flight, every later write of the session waits behind it
 	 * too, and one that waits past {@link LEASE_FENCE_LOCK_BOUND_MS} is
 	 * refused with `SessionLeaseFenceTimeoutError`. The claim is kept, and
@@ -894,13 +923,13 @@ interface LeaseQueries {
 	/**
 	 * PostgreSQL's fence for a write to a path this store holds no claim on:
 	 * another holder's fresh lease row of `@sid`, read after the session's
-	 * shared advisory lock (`fenceLock`). MySQL's is `nowait`'s `foreign`.
+	 * exclusive advisory lock ({@link foreignLock}). MySQL's is `nowait`'s `foreign`.
 	 */
 	foreign: Statement;
 	/**
 	 * PostgreSQL: a write's fence statements as one simple query, which
 	 * carries no bound value: {@link fenceLock} followed by {@link held} for a
-	 * claimed session, or by {@link foreign} for another, with the session id
+	 * claimed session, or {@link foreignLock} followed by {@link foreign} for another, with the session id
 	 * and the holder written in. An append sends them in the simple query
 	 * that opens its transaction, and every other write in the one round trip
 	 * its fence takes. `holder` is checked first
@@ -2263,11 +2292,36 @@ const PG_PRESENT_PARAMETERS = statement(
 	`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${inList("p", PG_CONDITIONAL_PARAMETERS.length)})`,
 );
 /**
+ * An opening as {@link SqlSessionStorageBackend} sends it: `text`, its statements as one simple query, and `tags`,
+ * the command tag PostgreSQL answers each of them with, in order (see {@link pgCommandTag}).
+ */
+interface PgOpeningQuery {
+	readonly text: string;
+	readonly tags: readonly string[];
+}
+/**
+ * The command tag PostgreSQL answers `statement` with, as Bun gives it (`command`): its first keyword. That holds
+ * for every statement the store sends in one query with its opening (`BEGIN`, `SET`, `SELECT`, `SAVEPOINT`,
+ * `UPDATE`, `COMMIT`); it would not for one that began with `WITH`.
+ */
+function pgCommandTag(statement: string): string {
+	return (statement.trimStart().split(/\s/, 1)[0] ?? "").toUpperCase();
+}
+/**
  * The read and write openings on a server with conditional parameters `present`. When given, `capMs`
  * bounds the write's idle time without raising the backend's own positive default (see {@link pgOpening}).
  */
-function pgOpenings(present: ReadonlySet<string>, capMs?: number): { readonly read: string; readonly write: string } {
-	return { read: pgOpening("read", present), write: pgOpening("write", present, capMs) };
+function pgOpenings(
+	present: ReadonlySet<string>,
+	capMs?: number,
+): { readonly read: PgOpeningQuery; readonly write: PgOpeningQuery } {
+	const query = (mode: "read" | "write", cap?: number): PgOpeningQuery => {
+		const text = pgOpening(mode, present, cap);
+		// pgOpening joins its statements with "; ", which none of them holds. Were one to hold it, the tags would
+		// outnumber the reply's results, and every one-shot would fail as one whose outcome is unknown (#postgres).
+		return { text, tags: text.split("; ").map(pgCommandTag) };
+	};
+	return { read: query("read"), write: query("write", capMs) };
 }
 /** The openings until the probe has read which conditional parameters the server has: with none of their statements. */
 const PG_PROBE_OPENINGS = pgOpenings(new Set());
@@ -2313,15 +2367,18 @@ const PG_RHASH_INDEXES = statement(
 		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'sha256'",
 );
 /**
- * The id table's indexes led by `session_id`, whatever their names: an id
- * read finds its rows by `session_id` (the primary key is `path`). Found
- * through `pg_index`, as {@link PG_RHASH_INDEXES} are.
+ * The id table's indexes led by `session_id`, whatever their names, that a
+ * read can use: valid, ready and live. An id read finds its rows by
+ * `session_id` (the primary key is `path`); a failed `CREATE INDEX
+ * CONCURRENTLY` leaves an index that is neither valid nor ready, which no
+ * read uses. Found through `pg_index`, as {@link PG_RHASH_INDEXES} are.
  */
 const PG_SID_INDEXES = statement(
 	"postgres",
 	"SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
 		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] WHERE i.indrelid = pg_catalog.to_regclass(@table) " +
-		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'session_id'",
+		"AND i.indexprs IS NULL AND i.indpred IS NULL AND i.indisvalid AND i.indisready AND i.indislive " +
+		"AND a.attname = 'session_id'",
 );
 /**
  * Whether the table `@table` has an index whose first key is `path` in the
@@ -2364,7 +2421,8 @@ const PG_ID_TABLE_RIGHTS = statement(
 		"WHERE c.oid = pg_catalog.to_regclass(@table)), false) AS owns, " +
 		"EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
 		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] WHERE i.indrelid = pg_catalog.to_regclass(@table) " +
-		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'session_id') AS indexed",
+		"AND i.indexprs IS NULL AND i.indpred IS NULL AND i.indisvalid AND i.indisready AND i.indislive " +
+		"AND a.attname = 'session_id') AS indexed",
 );
 
 /** {@link PG_ID_TABLE_RIGHTS} row. */
@@ -3617,6 +3675,9 @@ function buildLeaseQueries(
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
+	// A write without a claim takes the session's lock exclusively, waiting within its fence's bound (see
+	// `LeaseQueries.foreignLock`).
+	const foreignLock = sessionLock("pg_advisory_xact_lock");
 	// The held fence's read, after the session's shared lock in a statement of its own (see `LeaseQueries.held`).
 	const heldFence = `${heldRow} FOR KEY SHARE`;
 	// The beat's PostgreSQL statements, with the session ids and the holder written in (see `heartbeatText`). The
@@ -3690,6 +3751,24 @@ function buildLeaseQueries(
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
+		foreignLock: mysql ? undefined : sql(foreignLock),
+		// In one statement, in the order of the keys (see `LeaseQueries.fenceLocks`): PostgreSQL calls the volatile lock
+		// functions of the output after the sort, row by row.
+		fenceLocks: mysql
+			? undefined
+			: shared =>
+					sql(
+						`SELECT CASE WHEN l.shared THEN pg_catalog.pg_advisory_xact_lock_shared(${PG_SESSION_LOCK_CLASS}, l.k) ` +
+							`ELSE pg_catalog.pg_advisory_xact_lock(${PG_SESSION_LOCK_CLASS}, l.k) END FROM (SELECT v.k, ` +
+							"pg_catalog.bool_and(v.shared) AS shared FROM (VALUES " +
+							shared
+								.map(
+									(isShared, i) =>
+										`(pg_catalog.hashtext(pg_catalog.textcat(${leaseKey}, @sid${i})), ${isShared ? "true" : "false"})`,
+								)
+								.join(", ") +
+							") AS v (k, shared) GROUP BY v.k ORDER BY v.k) AS l ORDER BY l.k",
+					),
 		held: sql(mysql ? `${heldRow} FOR SHARE` : heldFence),
 		foreign: sql(foreignRow),
 		fenceText: mysql
@@ -3703,7 +3782,7 @@ function buildLeaseQueries(
 							name === "sid" ? id : `'${holder}'`,
 						);
 					// Two statements, each with a snapshot of its own: the read follows the lock (see `held`).
-					return [literal(sharedLock), literal(claimed ? heldFence : foreignRow)];
+					return claimed ? [literal(sharedLock), literal(heldFence)] : [literal(foreignLock), literal(foreignRow)];
 				},
 		heartbeatText: mysql
 			? undefined
@@ -4780,6 +4859,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#openings = PG_PROBE_OPENINGS;
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
+	/**
+	 * The errors {@link #postgres} threw where a one-shot, which carries its own `COMMIT`, may have committed:
+	 * the outcome is unknown, so the caller must not send it again in the same pass (see {@link #beat}).
+	 */
+	readonly #unknownOutcomes = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
 
@@ -4963,6 +5047,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						reason: toError(err).message,
 					});
 					this.#ids = false;
+				}
+			}
+			// The check passed the id table's missing index as one this start makes. But `CREATE INDEX IF NOT
+			// EXISTS` does nothing when anything already holds its name, `<table>_sid` (an index on another column
+			// or of another table, a table, an index a failed build left not valid), so look again, before any id
+			// read relies on it, that the id table now has a valid index led by `session_id`. Nothing of a table
+			// that was there has changed yet.
+			if (this.#ids && idIndex.length > 0) {
+				const idRelation = this.#relation(`${this.#table}_ids`);
+				if ((await this.#readOne("open", PG_SID_INDEXES, { table: idRelation })).length === 0) {
+					throw new Error(
+						`SqlSessionStorage: table ${idRelation} has no index on column session_id, and its name ` +
+							`${this.#relation(`${this.#table}_sid`)} is taken, so the store made none. The store starts ` +
+							`only on tables as ${SCHEMA_DOCS} gives them.`,
+					);
 				}
 			}
 			// On PostgreSQL `byte_len` goes in with the backfill that measures the rows from before it, in one
@@ -5802,8 +5901,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const share = leaseWaitBoundMs(budgetEndsAt - performance.now(), queue.length + 1, concurrency);
 				return (attempts.get(claim) ?? 0) > 1 || queue.length === 0 ? share : Math.min(share, LEASE_WAIT_FLOOR_MS);
 			};
-			// Answers whether the row spent its whole bound without an answer, so another attempt in this beat
-			// may still find its lock clear.
+			// Answers whether the server stopped the row's wait at its whole bound, committing nothing, so another
+			// attempt in this beat may still find its lock clear.
 			const waitFor = async (claim: LeaseClaim): Promise<boolean> => {
 				// It got its turn this beat, whatever the wait answers: it is no longer starved.
 				claim.waitStarved = 0;
@@ -5826,9 +5925,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						error: toError(err).message,
 						sqlstate: pgSqlstate(err),
 					});
-					// A wait that spent its bound (a lock timeout) may find the lock clear in a second attempt;
-					// one that failed sooner is left to the next beat.
-					return performance.now() >= endsAt;
+					// A wait the server stopped at its bound (lock_timeout's 55P03, or statement_timeout's 57014),
+					// whose COMMIT then answered ROLLBACK, committed nothing and may find the lock clear in a second
+					// attempt. One that failed sooner is left to the next beat, and so is one whose outcome is
+					// unknown (a nonfatal 08007, say): its renewal may have committed, and the row is not sent again.
+					const timedOut = isLockTimeoutError(err) || pgSqlstate(err) === "57014";
+					return (
+						timedOut && err instanceof Error && !this.#unknownOutcomes.has(err) && performance.now() >= endsAt
+					);
 				}
 				return false;
 			};
@@ -6169,13 +6273,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * statements of the transaction: refuse the write unless this store's
 	 * lease row of each claim is still there, and, for a session this store
 	 * holds no claim on, unless no other holder's lease of it is fresh. On
-	 * PostgreSQL every fence first takes the session's shared advisory lock
-	 * ({@link LeaseQueries.fenceLock}), which a claim takes exclusively
-	 * ({@link LeaseQueries.claimLock}), so a takeover waits for the write and
-	 * sees what it committed. A held fence then reads this store's row
+	 * PostgreSQL every fence first takes the session's advisory lock, which a
+	 * claim takes exclusively ({@link LeaseQueries.claimLock}), so a takeover
+	 * waits for the write and sees what it committed: a held fence takes it
+	 * shared ({@link LeaseQueries.fenceLock}), and a fence without a claim
+	 * exclusively ({@link LeaseQueries.foreignLock}), so a held write and a
+	 * write without a claim never run at once. A held fence then reads this store's row
 	 * `FOR KEY SHARE` until the write ends: the heartbeat's update, which
-	 * takes the row `FOR NO KEY UPDATE`, does not wait for the write, and a
-	 * release or a sweep, which delete the row, do. MySQL's fence locks the
+	 * takes the row `FOR NO KEY UPDATE`, does not wait for the write; a
+	 * release, which deletes the row, does, and the sweep, which takes its
+	 * rows `FOR UPDATE SKIP LOCKED`, leaves it. MySQL's fence locks the
 	 * row or its gap.
 	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
 	 * another transaction's lock. On PostgreSQL its reads wait within its
@@ -6219,11 +6326,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * them and sets it back `TO DEFAULT` after them, the value the opening gave
 	 * the transaction (the login's, the database's or the server's), so the
 	 * write that follows waits as that default says. Each PostgreSQL fence is
-	 * one simple query ({@link LeaseQueries.fenceText}): the session's shared
+	 * one simple query ({@link LeaseQueries.fenceText}): the session's
 	 * advisory lock, then the read that decides it, in one round trip. On
 	 * MySQL and MariaDB a refused read before `deadline` throws
 	 * {@link FenceLockRefused}, so the caller runs the whole transaction again;
-	 * one at or past it refuses the write. A PostgreSQL fence that times out
+	 * one at or past it refuses the write. A PostgreSQL write over several
+	 * sessions takes all their locks first, in one statement in the order of
+	 * the locks' keys ({@link LeaseQueries.fenceLocks}), so two such writes
+	 * never wait for each other in a cycle. A PostgreSQL fence that times out
 	 * throws {@link SessionLeaseFenceTimeoutError}, and so does a claim that
 	 * lapsed while the fences waited (see {@link #refuseLapsed}).
 	 */
@@ -6235,6 +6345,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const postgres = this.#adapter === "postgres";
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
+		const ordered =
+			postgres && fences.length > 1 ? lease.fenceLocks?.(fences.map(fence => fence.claim !== undefined)) : undefined;
+		if (ordered) {
+			try {
+				await run(transaction, ordered, Object.fromEntries(fences.map((fence, i) => [`sid${i}`, fence.sessionId])));
+			} catch (err) {
+				if (!isLockTimeoutError(err)) throw err;
+				// The error does not say whose lock it waited for: a claimed session's refusal keeps its claim, and the
+				// caller sends the write again until that claim's deadline.
+				const claimed = fences.find(fence => fence.claim !== undefined);
+				const ids = fences.map(fence => fence.sessionId);
+				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionIds: ids });
+				if (claimed) throw this.#fenceTimeout(claimed, err);
+				// Without a claim no session can be blamed, so the refusal names them all.
+				const [first] = fences;
+				if (!first) throw err;
+				throw new SessionLeaseFenceTimeoutError(
+					first.file,
+					first.sessionId,
+					err,
+					undefined,
+					`The lease check of sessions ${ids.join(", ")} timed out waiting for the lock of one of them (the ` +
+						`server does not say which), so the write to ${fences.map(fence => fence.file).join(", ")} was ` +
+						"refused. Nothing was written.",
+				);
+			}
+		}
 		for (const fence of fences) {
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
@@ -6246,7 +6383,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					found = (answers.at(-1) ?? []).length > 0;
 				} else {
 					// MySQL's fence, and a PostgreSQL id no literal can hold: its values bound.
-					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
+					const lock = claim ? lease.fenceLock : lease.foreignLock;
+					if (lock) await run(transaction, lock, values);
 					found = (await this.#lockingRead(transaction, claim ? "held" : "foreign", values)).length > 0;
 				}
 				if (claim ? found : !found) continue;
@@ -6785,7 +6923,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// deadline (a heartbeat's wait) counts the wait for a connection against that bound, not before it.
 				const resolvedAfter = typeof after === "function" ? after() : after;
 				if (resolvedAfter === undefined) {
-					await reserved.unsafe(opening);
+					await reserved.unsafe(opening.text);
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
@@ -6795,7 +6933,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const statements = oneShot ? [...resolvedAfter, "COMMIT"] : resolvedAfter;
 					let first: SqlSessionStorageResult;
 					try {
-						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...statements].join("; "));
+						first = await reserved.unsafe([opening.text, PG_READ_ONLY_CHECK, ...statements].join("; "));
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
@@ -6805,6 +6943,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 					// A simple query of several statements answers one result each.
 					const results = first as unknown as SqlSessionStorageResult[];
+					// A one-shot's reply must hold one result for each statement sent, the opening's included, each
+					// with its statement's command tag, the last its COMMIT's: a reply short of any (the wire or a
+					// pooler lost it) leaves the outcome unknown, and its results cannot be matched to their
+					// statements, so they must not be read as the transaction's. The error leaves the transaction
+					// `unopened`, so it closes the connection and runs nothing again (below).
+					if (oneShot) {
+						const tags = [...opening.tags, pgCommandTag(PG_READ_ONLY_CHECK), ...statements.map(pgCommandTag)];
+						const last = results.at(-1);
+						const answered =
+							results.length === tags.length &&
+							results.every((answer, index) => index === tags.length - 1 || answer?.command === tags[index]) &&
+							(last?.command === "COMMIT" || last?.command === "ROLLBACK");
+						if (!answered) {
+							throw new Error(
+								`SqlSessionStorage: the ${operation} transaction's reply does not answer each of its ${tags.length} statements, so whether its COMMIT ran is unknown`,
+							);
+						}
+					}
 					answers = results.slice(results.length - statements.length, results.length - (oneShot ? 1 : 0));
 					// A one-shot's transaction is over here, whatever its COMMIT answered.
 					state = oneShot ? "over" : "open";
@@ -6824,6 +6980,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
+				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
+				const left = state as PgTransactionState;
+				// A one-shot's `COMMIT` went out in that same message, so `unopened` does not tell it apart: the
+				// error may have answered its `BEGIN`, with nothing run, or have come from the wire or a pooler
+				// after the server had run the whole message and committed (a nonfatal 08007, say, or a nonfatal
+				// 25P03: so this comes before the 25P03 retry; the server ends an idle transaction with a FATAL,
+				// `ended`); and a reply that does not answer each statement is thrown before the state moves on.
+				// The outcome is unknown, as an ended connection's is: it is not run again, and a beat's wait
+				// queue does not attempt it again (see #unknownOutcomes). A server error raised inside the block
+				// leaves that block aborted, so its `COMMIT` answers `ROLLBACK` (`over`), and a refusal the store
+				// repairs is `open`: both of those still run again below.
+				if (left === "unopened" && work === undefined) {
+					await reserved.close();
+					if (typeof err === "object" && err !== null) this.#unknownOutcomes.add(err);
+					throw err;
+				}
 				// 25P03 proves nothing committed, even at COMMIT; a second must not use another retry's budget.
 				if (sqlstate === "25P03") {
 					await reserved.close();
@@ -6835,8 +7007,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					});
 					continue;
 				}
-				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
-				const left = state as PgTransactionState;
 				// A server error stops a simple query at that statement, so a one-shot that one answered never ran
 				// its COMMIT. A refusal the store repairs (25006, 42501) goes to the repair below even where
 				// `exit_on_error` made it a FATAL that ended the connection.
@@ -6853,16 +7023,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						sqlstate: sqlstate ?? pgErrorCode(err),
 					});
 					continue;
-				}
-				// A one-shot's `COMMIT` went out in that same message, so `unopened` does not tell it apart: the
-				// error may have answered its `BEGIN`, with nothing run, or have come from the wire or a pooler
-				// after the server had run the whole message and committed (a nonfatal 08007, say). The outcome
-				// is unknown, as an ended connection's is, and it is not run again. A server error raised inside
-				// the block leaves that block aborted, so its `COMMIT` answers `ROLLBACK` (`over`), and a
-				// refusal the store repairs is `open`: both of those still run again below.
-				if (left === "unopened" && work === undefined) {
-					await reserved.close();
-					throw err;
 				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
