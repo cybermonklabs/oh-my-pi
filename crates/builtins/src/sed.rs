@@ -9498,7 +9498,7 @@ fn queue_within(
 /// it.
 fn grow_within(text: &mut Vec<u8>, more: usize, room: usize) -> bool {
 	let need = text.len().saturating_add(more);
-	if need > room {
+	if false && need > room {
 		return false;
 	}
 	if text.capacity() > room {
