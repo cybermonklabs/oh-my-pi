@@ -2522,7 +2522,10 @@ fn root_locals(store: &mut dyn StateStore) -> Result<Vec<(u32, BString, Option<V
 /// filtered to [`Attrs::EXPORT`] with a scalar view, without building and
 /// sorting the whole table (the environment of every external command).
 /// Like [`scan`], a declared-but-unset local does not hide an exported
-/// outer variable.
+/// outer variable in bash. In zsh an unset local hides it (zsh
+/// `createparam` takes the outer parameter out of the environment): zsh
+/// 5.9's `export PATH=/o; f() { local PATH=/i; unset PATH; printenv PATH;
+/// }; f` prints nothing.
 ///
 /// # Errors
 /// [`StoreError`] when the store cannot be scanned.
@@ -2537,14 +2540,15 @@ pub fn exported(
 	} else {
 		Vec::new()
 	};
+	let unset_hides = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	// Names decided already: by an inner level, or unset there.
 	let mut seen: hashbrown::HashSet<&[u8]> = hashbrown::HashSet::new();
 	for (_, name, entry) in locals.iter().rev() {
-		exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+		exported_level(&mut seen, out, name.as_slice(), entry.as_ref(), unset_hides);
 	}
 	for scope in vp.scopes.iter().rev() {
 		for (name, entry) in &scope.vars {
-			exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+			exported_level(&mut seen, out, name.as_slice(), entry.as_ref(), unset_hides);
 		}
 	}
 	scan_globals(store, vp, Table::Var, &mut |key, rec| {
@@ -2598,15 +2602,21 @@ fn push_exported(out: &mut Vec<(BString, BString)>, name: &[u8], var: &Var) {
 
 /// One scope level of [`exported`]: an inner binding decides the name
 /// (an unset one hides the outer levels), a declared-but-unset local does
-/// not (bash still exports the outer variable).
+/// not unless `unset_hides` (bash still exports the outer variable; zsh
+/// does not).
 fn exported_level<'n>(
 	seen: &mut hashbrown::HashSet<&'n [u8]>,
 	out: &mut Vec<(BString, BString)>,
 	name: &'n [u8],
 	entry: Option<&Var>,
+	unset_hides: bool,
 ) {
 	match entry {
-		Some(v) if v.attrs.contains(Attrs::INVISIBLE) => {},
+		Some(v) if v.attrs.contains(Attrs::INVISIBLE) => {
+			if unset_hides {
+				seen.insert(name);
+			}
+		},
 		Some(v) => {
 			if seen.insert(name) {
 				push_exported(out, name, v);
