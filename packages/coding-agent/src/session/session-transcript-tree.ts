@@ -145,7 +145,7 @@ export async function copyTranscriptTree(
 			if (!(await copyTranscript(storage, from, to))) continue;
 		} catch (err) {
 			failures.push({ from, to, error: toError(err) });
-			continue;
+			break;
 		}
 		copied.push({ from, to });
 	}
