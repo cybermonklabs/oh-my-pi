@@ -23,6 +23,7 @@ import { agedBlob, hashFor } from "./helpers/gc-blob-fixture";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, reserveWrapped } from "./session/sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./session/sql-statement-recorder";
+import { lostReplyClient, lostReplyFault } from "./session/sql-lost-reply-fault";
 
 let root: string;
 let settingsState: SettingsTestState | undefined;
@@ -599,6 +600,92 @@ describe("omp gc --blobs under SQL session storage", () => {
 				});
 			},
 			60_000,
+		);
+	}
+});
+
+// CHAIN9 design section 9: garbage collection takes a fresh-pass contract, and gc's backfill retries a stale reference.
+describe("omp gc --blobs after a lost reply", () => {
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		test.skipIf(!url)(
+			`OK8: a sweep whose reply is lost reports the table counts unknown; the next run reports its own pass, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const fault = lostReplyFault(
+					adapter,
+					query => /^\s*DELETE\b/i.test(query) && query.includes(`${db.table}_blobs`),
+				);
+				const store = await gcStore(db, [], { wrap: client => lostReplyClient(client, adapter, fault) });
+				await tableBlob(db, "kept");
+				await tableBlob(db, "orphan");
+				// gc sweeps the table only where it can identify the local blob directory; a named local copy makes one.
+				await localBlob("kept");
+				await store.writeText(sessionFile("keeps"), transcript("keeps", `blob:sha256:${hashFor("kept")}`));
+				await store.drain();
+				fault.armed = true;
+				const first = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				const afterFirst = await tableHashes(db);
+				await gcStore(db, []);
+				const second = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				expect({
+					lost: fault.lost,
+					firstUnknown: first.blobs?.tableCountsUnknown,
+					firstTable: first.blobs?.table,
+					firstErrors: first.blobs?.errors.map(error => error.split(":")[0]),
+					// Off SQLite the lost pass committed; on SQLite its COMMIT was refused busy (sql-lost-reply-fault.ts).
+					afterFirst,
+					secondUnknown: second.blobs?.tableCountsUnknown,
+					secondDeleted: second.blobs?.table?.deleted,
+					secondErrors: second.blobs?.errors,
+					final: await tableHashes(db),
+				}).toEqual({
+					lost: 1,
+					firstUnknown: true,
+					firstTable: undefined,
+					firstErrors: ["blob table"],
+					afterFirst: fault.committed ? [hashFor("kept")] : [hashFor("kept"), hashFor("orphan")].sort(),
+					secondUnknown: undefined,
+					secondDeleted: fault.committed ? 0 : 1,
+					secondErrors: [],
+					final: [hashFor("kept")],
+				});
+			},
+		);
+
+		test.skipIf(!url)(
+			`gc's backfill re-reads a session whose revision moved under a title-only update and writes its reference, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await gcStore(db, []);
+				const file = sessionFile("titled");
+				await tableBlob(db, "titled");
+				await directSession(db, file, transcript("titled", `blob:sha256:${hashFor("titled")}`));
+				// The title-only update lands between gc's read of the session and its first backfill call: that call
+				// meets a revision it did not read.
+				const backfill = store.blobTier.backfillReferences.bind(store.blobTier);
+				const calls: unknown[] = [];
+				spyOn(store.blobTier, "backfillReferences").mockImplementation(async (path, hashes, ...rest: unknown[]) => {
+					if (calls.length === 0) {
+						await store.updateSessionTitle(path, { title: "moved", updatedAt: new Date().toISOString() });
+					}
+					const answer = await (backfill as (...args: unknown[]) => Promise<unknown>)(path, hashes, ...rest);
+					calls.push(answer);
+					return answer as never;
+				});
+				const result = await runGcCommand({
+					flags: { agentDir: root, blobs: true, backfillRefs: true, apply: true },
+				});
+				expect({
+					calls,
+					backfill: result.blobs?.backfill,
+					refs: await refRows(db),
+				}).toEqual({
+					// Head: stale at the revision gc read, then written after gc read the session again.
+					calls: [false, true],
+					backfill: { sessions: 1, marked: true },
+					refs: [`${REFS_MARK.path} ${REFS_MARK.sha256}`, `${file} ${hashFor("titled")}`].sort(),
+				});
+			},
 		);
 	}
 });

@@ -321,7 +321,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const race = raceAfterFirstChunk(
 				reader,
 				rollout,
-				() => holder.writeText(rollout, body("b")),
+				() => holder.writeText(rollout, body("b")).then(() => {}),
 				// Past the head: the turns the input starts with are read by then.
 				1024 * 1024,
 			);

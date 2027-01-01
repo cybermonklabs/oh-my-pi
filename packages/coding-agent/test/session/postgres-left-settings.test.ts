@@ -313,7 +313,8 @@ async function dropTables(tables: CaseTables): Promise<void> {
 	await admin
 		?.unsafe(
 			`DROP TABLE IF EXISTS public.${table}_refs, public.${table}_blobs, public.${table}_parts, public.${table}, ` +
-				`public.${table}_ids, public.${leaseTable}`,
+				// The receipt table `<table>_reqs` too (CHAIN9 r6 section 4 and U5).
+				`public.${table}_ids, public.${table}_reqs, public.${leaseTable}`,
 		)
 		.catch(() => undefined);
 }
@@ -536,7 +537,7 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 					await held.unsafe("BEGIN");
 					const [me] = (await held.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid")) as Rows;
 					await held.unsafe(`SELECT path FROM public.${table} WHERE path = $1 FOR UPDATE`, [files.claimed]);
-					pending = writer.append(lines[2]);
+					pending = writer.append(lines[2]).then(() => {});
 					pending.then(
 						() => {
 							settled = true;
@@ -786,7 +787,12 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 		[
 			"blob_reference",
 			async () => {
-				await store().blobTier.reference(files.big, [BLOB_A_HASH]);
+				// The reference carries the revision of the transcript (CHAIN9 section 9a).
+				const at = await store().readStoredRevision!(files.big);
+				check(
+					(await store().blobTier.reference(files.big, [BLOB_A_HASH], at)) === true,
+					"the reference inserted at the current revision",
+				);
 				model.refs.add(`${files.big}\n${BLOB_A_HASH}`);
 			},
 		],
@@ -849,7 +855,15 @@ async function tablePresent(db: SQL, name: string): Promise<boolean> {
 async function presentTables(db: SQL, tables: CaseTables): Promise<string[]> {
 	const { table, leaseTable } = tables;
 	const present: string[] = [];
-	for (const name of [table, `${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, leaseTable]) {
+	for (const name of [
+		table,
+		`${table}_parts`,
+		`${table}_blobs`,
+		`${table}_refs`,
+		`${table}_ids`,
+		`${table}_reqs`,
+		leaseTable,
+	]) {
 		if (await tablePresent(db, name)) present.push(name);
 	}
 	return present;
@@ -1109,9 +1123,15 @@ async function repairlessCase(
 	const warn = vi.spyOn(logger, "warn");
 	try {
 		await harness.prime();
-		const storage = await SqlSessionStorage.create(storeOptions(harness.client, tables));
+		// Another store writes the session: a store deletes the receipts its own writes released in its next write, in a
+		// transaction of its own (CHAIN9 r6 section 4b), so the title's store, which wrote nothing, sends the title
+		// update first on the connections that follow.
+		const writer = await SqlSessionStorage.create(storeOptions(harness.client, tables));
 		const file = path.join(root?.path() ?? os.tmpdir(), tables.table, "repairless.jsonl");
-		await storage.writeText(file, transcript(crypto.randomUUID(), "before the title"));
+		await writer.writeText(file, transcript(crypto.randomUUID(), "before the title"));
+		const storage = await SqlSessionStorage.create(storeOptions(harness.client, tables));
+		// Its index holds the session before the connections change, as the writer's did.
+		await storage.load({ dirs: [path.dirname(file)] });
 		await harness.retire();
 		warn.mockClear();
 		const error = await storage.updateSessionTitle(file, TITLE).then(
@@ -1120,7 +1140,7 @@ async function repairlessCase(
 		);
 		await expectOutcome({ error, harness, warnings: repairWarnings(warn.mock.calls) });
 		if (error === undefined) expect(await adminTitle(db, tables, file)).toBe(TITLE.title);
-		await settle([storage]);
+		await settle([writer, storage]);
 	} finally {
 		warn.mockRestore();
 		await harness.end();
@@ -1277,6 +1297,14 @@ describe("SQL session store under a session setting another client left on Postg
 				const setting = leftSetting({ label: entry.name, setting: entry }, tables);
 				// Each ROLLBACK the store sends right after a failed statement, held past the left timeout before it goes.
 				const held: Array<{ failed: LeftError; reservation: LeftReservation }> = [];
+				const dir = path.join(root?.path() ?? os.tmpdir(), tables.table);
+				const src = sessionFile(dir, 1, crypto.randomUUID());
+				const dst = sessionFile(dir, 2, crypto.randomUUID());
+				// Another client's row of `dst`, committed after the move's row locks and before its UPDATE, as a peer's
+				// concurrent insert lands: a `dst` row there at the lock would refuse the no-replace move with EEXIST before
+				// any statement fails (Main, CHAIN9 r6 section 13, 2027-01-01, (a)), and this case needs the database's
+				// own refusal (23505) inside the move's transaction.
+				let takeDst = false;
 				const harness = leftClient({
 					url: STORE,
 					max: LEG === "direct" ? 1 : 2,
@@ -1287,28 +1315,33 @@ describe("SQL session store under a session setting another client left on Postg
 						// A real wait: the timeout it outlasts runs on the server's clock, which no fake timer moves.
 						await Bun.sleep(ROLLBACK_HOLD_MS);
 					},
+					beforeReserved: async query => {
+						// The move's UPDATE of its row's path (`renameRow`), the statement after its row locks.
+						if (!takeDst || !/^UPDATE \S+ SET path = \$\d+, mtime_ms = /.test(query)) return;
+						takeDst = false;
+						await needAdmin().unsafe(
+							`INSERT INTO public.${tables.table} (path, content, mtime_ms, byte_len) VALUES ($1, '', 1, 0)`,
+							[dst],
+						);
+					},
 				});
 				records.push(harness.record);
 				const seen: number[] = [];
 				try {
 					const primed = await within(harness.prime(), READ_BOUND_MS, "the left statement");
 					const before = LEG === "direct" ? primed : await secondClientRead(setting.value, seen);
-					const dir = path.join(root?.path() ?? os.tmpdir(), tables.table);
-					const src = sessionFile(dir, 1, crypto.randomUUID());
-					const dst = sessionFile(dir, 2, crypto.randomUUID());
-					const other = await SqlSessionStorage.create(storeOptions(harness.client, tables));
 					const mover = await SqlSessionStorage.create(storeOptions(harness.client, tables));
-					// The mover's view holds the directory before the other store writes `dst`, so only the database refuses
-					// the move: its UPDATE meets `dst`'s key (23505) inside the move's transaction.
+					// The mover's view holds the directory without `dst`, and the row lands after its row locks, so only the
+					// database refuses the move: its UPDATE meets `dst`'s key (23505) inside the move's transaction.
 					await mover.load({ dirs: [dir] });
 					await mover.writeText(src, transcript(crypto.randomUUID(), "moved onto a taken path"));
-					await other.writeText(dst, transcript(crypto.randomUUID(), "the taken path"));
+					takeDst = true;
 					const refused = await within(
 						rejection(mover.renameNoReplace(src, dst)),
 						STEP_BOUND_MS,
 						"move_no_replace",
 					);
-					await settle([other, mover]);
+					await settle([mover]);
 					const after =
 						LEG === "direct"
 							? await within(harness.readAfter(setting), READ_BOUND_MS, "the after-case read")

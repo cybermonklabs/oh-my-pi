@@ -375,8 +375,8 @@ bun cli.ts append-rt --tree <base tree> --admin-dsn "$ADMIN" [--fixture omp_harn
 Runs `append-rt.ts` in a clean environment: it starts the counting proxy in its own process, opens the
 tree's `SqlSessionStorage` through it as the CLI does (a pool of 2, a 5 s idle timeout, claims on), claims a
 session and warms the pool, then counts from each call to its return (`reset()` before, `counts()` after):
-one `writer.append` (the backend's `append`), and for N > 1, N `appendSync` calls and one `flush()` (one
-`appendBatch`), each size `--repeats` times in a row (at least 2); last, after the pool's idle timeout, one
+one `writer.append` (the backend's `append`), and for N > 1, N `appendSync` calls and one `flush()` (N
+appends, one after another), each size `--repeats` times in a row (at least 2); last, after the pool's idle timeout, one
 append on a new connection. Each measurement lists its round trips, the statements it prepared (Parse
 messages), new connections, client messages and statements; each size's `steadyRoundTrips` is the fewest
 round trips of a repeat that prepared nothing, the warm count without prepare round trips. Without

@@ -21,12 +21,14 @@ import {
 	isSessionStoreOutage,
 	type SessionStorage,
 	SessionWriteConflictError,
+	SessionWriteNotSentError,
 	SessionWriteOutcomeUnknownError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
+	type SqlSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
@@ -40,6 +42,8 @@ import {
 	STILL,
 	transcript as storedTranscript,
 } from "./sql-session-lease-fixture";
+import { journalWrite } from "./sql-chain9-fixture";
+import { lostReplyClient, lostReplyFault } from "./sql-lost-reply-fault";
 import { TestClient } from "./sql-transaction-recorder";
 
 let cleanup: AsyncDisposableStack;
@@ -115,10 +119,13 @@ function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
 	);
 }
 
-async function withSqliteStorage(run: (storage: SqlSessionStorage, client: SqlClient) => Promise<void>): Promise<void> {
+async function withSqliteStorage(
+	run: (storage: SqlSessionStorage, client: SqlClient) => Promise<void>,
+	wrap?: (client: SqlClient) => SqlSessionStorageClient,
+): Promise<void> {
 	const client = new SQL("sqlite::memory:");
 	try {
-		await run(await SqlSessionStorage.create({ client }), client);
+		await run(await SqlSessionStorage.create({ client: wrap ? wrap(client) : client }), client);
 	} finally {
 		await client.end();
 	}
@@ -210,6 +217,13 @@ describe("a print-mode session's first write", () => {
 
 	for (const acknowledgment of ["success", "lost reply"] as const) {
 		it(`drops a deleted --continue target after a sealed first SQL save (${acknowledgment})`, async () => {
+			// The lost reply is the store's own: its client loses the answer of the first save's COMMIT, and the store
+			// settles the save's request by its id (r6 sections 6 and 10, item 6). A failure raised above the store names
+			// no request, so nothing could settle it.
+			let target = "";
+			const fault = lostReplyFault("sqlite", (query, values) => target !== "" && journalWrite(target)(query, values), {
+				sqliteAfterCommit: true,
+			});
 			await withSqliteStorage(async (storage, client) => {
 				setDefaultSessionStorage(storage);
 				const cwd = testDir.join("project");
@@ -234,18 +248,15 @@ describe("a print-mode session's first write", () => {
 					const expected = transcript(manager);
 					expect(await readStoredSession(client, SESSION_TABLE, sessionFile)).toBeNull();
 					if (acknowledgment === "lost reply") {
-						const publish = storage.writeLinesAtomic.bind(storage);
-						vi.spyOn(storage, "writeLinesAtomic").mockImplementationOnce(async (file, lines, options) => {
-							await publish(file, lines, options);
-							throw new Error("The first publication's acknowledgment was lost.");
-						});
+						target = sessionFile;
+						fault.armed = true;
 					}
 
 					// The load cannot finish until seal has raised the terminal write barrier.
 					manager.seal();
 					releaseLoad.resolve();
 					await manager.close();
-					expect(failures).toEqual([]);
+					expect({ failures, lost: fault.lost }).toEqual({ failures: [], lost: acknowledgment === "lost reply" ? 1 : 0 });
 					expect(storedRecords(await readStoredSession(client, SESSION_TABLE, sessionFile))).toEqual(expected);
 
 					await storage.deleteSessionWithArtifacts(sessionFile);
@@ -265,7 +276,7 @@ describe("a print-mode session's first write", () => {
 					manager.seal();
 					await manager.close().catch(() => undefined);
 				}
-			});
+			}, client => lostReplyClient(client, "sqlite", fault));
 		});
 	}
 
@@ -356,9 +367,11 @@ describe("a print-mode session's first write", () => {
 				.spyOn(storage, "writeLinesAtomic")
 				.mockImplementationOnce(async (file, lines, options) => {
 					// The real store has passed its final commit guard and committed before the reply is held.
-					await publish(file, lines, options);
+					const answer = await publish(file, lines, options);
 					committed.resolve();
 					await releaseReply.promise;
+					// The store's answer names the request's outcome, which the session takes (r6 section 1).
+					return answer;
 				});
 			const saving = rejectionOf(manager.ensureOnDisk());
 			try {
@@ -549,10 +562,10 @@ function editAsSpoolFails(manager: SessionManager): void {
 }
 
 /**
- * A new session saved before its first reply: the save landed, its answer was lost, and the server is away. On
- * PostgreSQL and MySQL the store cannot see the save's transaction end with the server away, so the save's outcome is
- * unknown: the lost answer is its cause, and it is the refusal that answer was (see isSessionStoreOutage). SQLite has
- * no such wait (a failed COMMIT is followed by the store's own ROLLBACK), so the lost answer is the failure itself.
+ * A new session saved before its first reply: the save landed, its answer was lost, and the server is away. The store
+ * cannot settle the save's request by its id with the server away, so the save's outcome is unknown: the lost answer
+ * is its cause, and it is the refusal that answer was (see isSessionStoreOutage). On SQLite too: its journal writes
+ * take receipts, and the settle reads them (r6 sections 6 and 10, item 6).
  */
 async function saveWithoutAnswer(
 	store: LossyStore,
@@ -563,10 +576,6 @@ async function saveWithoutAnswer(
 	beforeSave?.(manager);
 	store.loseNextAnswer({ goesAway: true, asItLands: () => asItLands?.(manager) });
 	const failure = await rejectionOf(manager.ensureOnDisk());
-	if (store.db.adapter === "sqlite") {
-		expect(failure).toMatchObject({ message: "Connection closed" });
-		return manager;
-	}
 	expect(failure).toBeInstanceOf(SessionWriteOutcomeUnknownError);
 	const { cause } = failure as Error;
 	expect({ cause, outage: isSessionStoreOutage(failure) }).toMatchObject({
@@ -576,7 +585,11 @@ async function saveWithoutAnswer(
 	return manager;
 }
 
-/** A new session whose first reply was its first write: it landed, and only its answer was lost. */
+/**
+ * A new session whose first reply was its first write: it landed, and only its answer was lost. The server still
+ * answers, so the store settles the write's request by its id: its `done` receipt says it landed, and the flush
+ * resolves (r6 section 6; section 13, 2027-01-01 01:43Z, item 3).
+ */
 async function replyWithoutAnswer(
 	store: LossyStore,
 	asItLands?: (manager: SessionManager) => void,
@@ -585,7 +598,7 @@ async function replyWithoutAnswer(
 	manager.appendMessage(userMessage("the first turn"));
 	store.loseNextAnswer({ goesAway: false, asItLands: () => asItLands?.(manager) });
 	manager.appendMessage(assistantMessage("the first reply"));
-	expect(await rejectionOf(manager.flush())).toMatchObject({ message: "Connection closed" });
+	expect(await rejectionOf(manager.flush())).toBeUndefined();
 	return manager;
 }
 
@@ -606,7 +619,11 @@ async function openSubagentWithoutAnswer(store: LossyStore): Promise<SessionMana
 		}),
 	);
 	worker.appendMessage(userMessage("the first turn"));
-	expect(await rejectionOf(worker.flush())).toMatchObject({ message: "Failed to connect" });
+	// The first turn's append depends on the header's request, whose outcome is unknown: it is not sent, and its cause
+	// is that unknown (r6 section 13, 2026-12-31 23:35Z and 2027-01-01 02:44Z).
+	const refused = await rejectionOf(worker.flush());
+	expect(refused).toBeInstanceOf(SessionWriteNotSentError);
+	expect((refused as Error).cause).toBeInstanceOf(SessionWriteOutcomeUnknownError);
 	return worker;
 }
 
@@ -653,21 +670,32 @@ const ENDINGS: { ending: string; end: (manager: SessionManager) => Promise<void>
 	},
 ];
 
-/** What another writer can put at the file of a session whose own transcript there is `own`. */
-const OCCUPANTS: { occupant: string; content: (own: string, id: string) => string }[] = [
-	{
-		occupant: "another session",
-		content: () => storedTranscript("01a1f200-0000-7000-8000-0000000000ff", "their turn"),
-	},
-	{
-		occupant: "another writer's transcript of the same session id",
-		content: (_own, id) => storedTranscript(id, "their turn"),
-	},
-	{
-		occupant: "a transcript with the same header, entry ids and length but another text",
-		content: own => own.replace("the first turn", "another's turn"),
-	},
-];
+/**
+ * What another writer can put at the file of a session whose own transcript there is `own`, and what the session does
+ * once its first write's lost answer is settled by its id as landed (r6 section 6). That create pins the row it wrote
+ * (r6 section 13, 2027-01-01 01:43Z, A2), so a change of the same length is a pinned refusal and the session leaves
+ * the file to its writer (`moves off`, r6 section 7). A change of another length is the store's size refusal: this
+ * session's journal is read back and kept beside the other writer's entries (`merged`, as before), and another
+ * session's is left (`moves off`).
+ */
+const OCCUPANTS: { occupant: string; content: (own: string, id: string) => string; outcome: "moves off" | "merged" }[] =
+	[
+		{
+			occupant: "another session",
+			content: () => storedTranscript("01a1f200-0000-7000-8000-0000000000ff", "their turn"),
+			outcome: "moves off",
+		},
+		{
+			occupant: "another writer's transcript of the same session id",
+			content: (_own, id) => storedTranscript(id, "their turn"),
+			outcome: "merged",
+		},
+		{
+			occupant: "a transcript with the same header, entry ids and length but another text",
+			content: own => own.replace("the first turn", "another's turn"),
+			outcome: "moves off",
+		},
+	];
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a new session's first write that lands without its answer (${adapter})`, () => {
@@ -718,7 +746,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const manager = await saveWithoutAnswer(store);
 				const file = manager.getSessionFile() ?? "";
 				manager.appendMessage(userMessage("a turn while the server was away"));
-				expect(await rejectionOf(manager.flush())).toMatchObject({ message: "Failed to connect" });
+				// The turn's append depends on the save's request, whose outcome is unknown while the server is away: it
+				// is not sent (r6 section 13, 2026-12-31 23:35Z and 2027-01-01 02:44Z).
+				expect(await rejectionOf(manager.flush())).toBeInstanceOf(SessionWriteNotSentError);
 				const expected = transcript(manager);
 
 				store.away = false;
@@ -730,25 +760,22 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 30_000);
 		}
 
-		// If this regresses, an outage during the read-back counts as another writer's file: the session stores nothing
-		// more, moves to a second file, or has no recoveries left for the first real conflict after it.
-		it("keeps the session its id and entries through outages during the read-back, and through a later conflict", async () => {
+		// If this regresses, an outage before the store settles the first write counts as another writer's file: the
+		// session stores nothing more, moves to a second file, or has no recoveries left for the first real conflict after
+		// it. The store settles that write by its id and reads no bytes back to do it (r6 sections 6 and 11), so each
+		// outage here is met where the settle would run: the turn's append depends on that write, and is not sent.
+		it("keeps the session its id and entries through outages before its first write is settled, and through a later conflict", async () => {
 			const store = await openLossyStore(adapter, url ?? "");
 			const manager = await saveWithoutAnswer(store);
 			const id = manager.getSessionId();
 			const file = manager.getSessionFile() ?? "";
 			const notices: SessionPersistenceNotice[] = [];
 			manager.onPersistenceNotice(notice => notices.push(notice));
-			const refresh = store.storage.refresh.bind(store.storage);
 			const outages = ["outage 1", "outage 2", "outage 3", "outage 4"];
 			for (const text of outages) {
-				vi.spyOn(store.storage, "refresh").mockImplementationOnce(async scope => {
-					store.away = true;
-					await refresh(scope);
-				});
-				store.away = false;
+				store.away = true;
 				manager.appendMessage(userMessage(text));
-				expect(await rejectionOf(manager.flush())).toMatchObject({ message: "Failed to connect" });
+				expect(await rejectionOf(manager.flush())).toBeInstanceOf(SessionWriteNotSentError);
 			}
 
 			store.away = false;
@@ -832,8 +859,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 30_000);
 
 		// If this regresses, a session whose first write got no answer writes over the file another writer put there.
-		for (const { occupant, content } of OCCUPANTS) {
-			it(`is refused, and stays refused, where the file is ${occupant}`, async () => {
+		for (const { occupant, content, outcome } of OCCUPANTS) {
+			it(`keeps ${occupant} another writer put at its file once its first write is settled as landed: ${outcome}`, async () => {
 				const store = await openLossyStore(adapter, url ?? "");
 				const manager = await saveWithoutAnswer(store);
 				const id = manager.getSessionId();
@@ -851,29 +878,32 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await other.drain();
 
 				store.away = false;
-				const refusals: unknown[] = [];
+				const outcomes: unknown[] = [];
 				for (const text of ["the next turn", "the turn after it"]) {
 					manager.appendMessage(userMessage(text));
-					refusals.push(await rejectionOf(manager.flush()));
+					outcomes.push(await rejectionOf(manager.flush()));
 				}
 				const closing = await rejectionOf(manager.close());
+				const at = manager.getSessionFile() ?? "";
+				const stored = (await store.db.row(file))?.content;
+				const ours = ["the first turn", "the next turn", "the turn after it"];
 
 				expect({
-					refusedExpecting: refusals.map(
-						error => error instanceof SessionWriteConflictError && error.expectedSize,
-					),
-					closeRefused: closing instanceof Error,
-					notices,
-					id: manager.getSessionId(),
+					outcomes,
+					closing,
+					notices: notices.map(notice => notice.reason),
+					sameId: manager.getSessionId() === id,
 					paths: await store.db.paths(),
-					stored: (await store.db.row(file))?.content,
+					stored: outcome === "moves off" ? stored : messageTexts(storedRecords(stored ?? null)),
+					sibling: outcome === "moves off" ? messageTexts(storedRecords((await store.db.row(at))?.content ?? null)) : [],
 				}).toEqual({
-					refusedExpecting: [null, null],
-					closeRefused: true,
-					notices: [],
-					id,
-					paths: [file],
-					stored: theirs,
+					outcomes: [undefined, undefined],
+					closing: undefined,
+					notices: outcome === "moves off" ? ["replaced"] : [],
+					sameId: outcome === "merged",
+					paths: outcome === "moves off" ? [file, at].sort() : [file],
+					stored: outcome === "moves off" ? theirs : ["their turn", ...ours],
+					sibling: outcome === "moves off" ? ours : [],
 				});
 			}, 30_000);
 		}

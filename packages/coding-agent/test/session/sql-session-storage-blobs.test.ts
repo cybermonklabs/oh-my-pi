@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { entryRecordText } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
+import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { copyTranscript } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import {
 	BLOB_PART_DEPTH,
@@ -1189,8 +1190,9 @@ describe("session blobs in the SQL session storage", () => {
 				expect(await blobHashes(db)).toEqual([sha256(image)]);
 			});
 
-			// Lines a writer queues on a path before its next append starts go to the database in one batch of appends
-			// (`appendBatch`), which references the blobs its lines name as each line's own append does.
+			// Lines a writer queues on a path in one tick: each `appendSync` call is its own request (CHAIN9 r6 section 13,
+			// U4: no cross-call gathering, so each call's handle binds its own line), and each line's append references
+			// the blobs it names.
 			it("references the blobs every line of a batch of appends names, so deleting another session that names them keeps them", async () => {
 				// If this regresses, a session whose lines were stored in one batch (a busy session's, or a copy of
 				// another's transcript) keeps no reference to its images: deleting another session that names the same
@@ -1217,9 +1219,9 @@ describe("session blobs in the SQL session storage", () => {
 				// Queued in one tick: they join the path's batch before its append operation starts.
 				for (const line of lines) appendSync(line);
 				await writer.close();
-				// One batch stored every line: one statement inserted parts (PostgreSQL's append statement inserts them
-				// inside its `WITH`), where an append a line would have inserted one part each.
-				expect(queries.filter(query => /\bINSERT INTO \S*_parts \(/.test(query))).toHaveLength(1);
+				// One append a line (U4): one statement inserted each line's part (PostgreSQL's append statement inserts it
+				// inside its `WITH`).
+				expect(queries.filter(query => /\bINSERT INTO \S*_parts \(/.test(query))).toHaveLength(lines.length);
 				expect((await db.row(batched))?.content).toBe(lines.join(""));
 
 				await storage.unlink(source);
@@ -1535,7 +1537,7 @@ describe("session blobs in the SQL session storage", () => {
 					// The write holds the blob's row shared, its reference not committed (a build without
 					// references never gets here, and flushes first).
 					await Promise.race([gate?.paused(), flushing]);
-					deleting = storage.unlink(deleted);
+					deleting = storage.unlink(deleted).then(() => {});
 					// A real wait: the delete must not finish while the write's transaction is open on the server.
 					first = await Promise.race([
 						deleting.then(() => "deleted"),
@@ -1601,7 +1603,7 @@ describe("session blobs in the SQL session storage", () => {
 						try {
 							// The write holds the blob's row shared, its reference not inserted (or not committed).
 							await Promise.race([gate?.paused(), flushing]);
-							removing = other ? storage.rename(other, named) : storage.unlink(named);
+							removing = (other ? storage.rename(other, named) : storage.unlink(named)).then(() => {});
 							// A real wait: the remover must not finish while the write's transaction is open on the server.
 							first = await Promise.race([
 								removing.then(() => "removed"),
@@ -1665,7 +1667,7 @@ describe("session blobs in the SQL session storage", () => {
 					let early: string | undefined;
 					try {
 						await Promise.race([gate?.paused(), deletingP]);
-						deletingQ = storage.unlink(q);
+						deletingQ = storage.unlink(q).then(() => {});
 						// A real wait: what is measured is whether the second delete meets a lock of the first's on the server.
 						early = await Promise.race([
 							deletingQ.then(() => "deleted"),
@@ -1728,7 +1730,7 @@ describe("session blobs in the SQL session storage", () => {
 				let removing: Promise<void> | undefined;
 				try {
 					await Promise.race([gate?.paused(), writing]);
-					removing = storage.unlink(deleted);
+					removing = storage.unlink(deleted).then(() => {});
 					// A real wait: what is measured is whether the delete meets a lock of the write's on the server.
 					await Promise.race([removing, Bun.sleep(1000)]);
 				} finally {
@@ -1800,7 +1802,7 @@ describe("session blobs in the SQL session storage", () => {
 					let removing: Promise<void> | undefined;
 					try {
 						await Promise.race([gate?.paused(), writing]);
-						removing = storage.unlink(q);
+						removing = storage.unlink(q).then(() => {});
 						// A real wait: the delete must not finish while the write's transaction is open on the server.
 						first = await Promise.race([
 							removing.then(() => "removed"),
@@ -2181,10 +2183,11 @@ describe("session blobs in the SQL session storage", () => {
 			// A replacing rename whose destination another client creates after the rename read which rows there
 			// are, paused just before its UPDATE: on MySQL and MariaDB a destination with no row is not locked, and
 			// PostgreSQL locks no row that is not there, so the UPDATE meets the new row on the primary key (1062,
-			// 23505). `rename` replaces its destination, so it runs again, and the next attempt locks and replaces
-			// that row.
+			// 23505). The first attempt captured the destination as "absent" under its locks, and every later attempt
+			// compares that frozen expectation (CHAIN9 r6 section 3): the next attempt finds the other client's row and
+			// is refused (`SessionWriteConflictError`, not sent), so both rows stay.
 			it.skipIf(adapter === "sqlite")(
-				"replaces, through rename, a destination another client creates after the rename read which rows there are",
+				"refuses, through rename, a destination another client creates after the rename read which rows there are: the retry compares the frozen absent (CHAIN9 r6 section 3)",
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
@@ -2218,10 +2221,16 @@ describe("session blobs in the SQL session storage", () => {
 					}
 					const error = await renaming;
 					expect({
-						error: error instanceof Error ? error.message : error,
+						error: error instanceof Error ? error.name : error,
 						paths: await db.paths(),
+						src: (await db.row(src))?.content,
 						dst: (await db.row(dst))?.content,
-					}).toEqual({ error: undefined, paths: [dst], dst: moved });
+					}).toEqual({
+						error: SessionWriteConflictError.name,
+						paths: [src, dst],
+						src: moved,
+						dst: transcript(ID, "created meanwhile"),
+					});
 				},
 			);
 
@@ -2339,7 +2348,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						// The delete's lock reaches D, which the rename holds, before the UPDATE runs: the server reports it.
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 					} finally {
@@ -2402,7 +2411,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						// The range never reaches D: the delete ends without waiting.
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 					} finally {
@@ -2475,9 +2484,12 @@ describe("session blobs in the SQL session storage", () => {
 					let waitedForTheDelete = false;
 					try {
 						await Promise.race([gate?.paused(), deleting]);
-						renaming = renamer.rename(d, b).finally(() => {
-							settled = true;
-						});
+						renaming = renamer
+							.rename(d, b)
+							.finally(() => {
+								settled = true;
+							})
+							.then(() => {});
 						// The wait: the statement the rename has had in flight for 200 ms, and the server's own record that
 						// the rename's transaction, on its connection, waits for a lock.
 						const until = Date.now() + 3000;
@@ -2570,7 +2582,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						// The delete's lock must reach b-src, which the rename holds, before the UPDATE runs: the server
 						// reports the delete's transaction waiting on its own connection.
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
@@ -2641,7 +2653,7 @@ describe("session blobs in the SQL session storage", () => {
 					let deleteWaits = "none";
 					try {
 						await Promise.race([gate?.paused(), renaming]);
-						deleting = deleter.deleteSessionWithArtifacts(a);
+						deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 						deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 					} finally {
 						gate?.open();
@@ -2716,7 +2728,7 @@ describe("session blobs in the SQL session storage", () => {
 						let deleteWaits = "none";
 						try {
 							await Promise.race([gate?.paused(), renaming]);
-							deleting = deleter.deleteSessionWithArtifacts(a);
+							deleting = deleter.deleteSessionWithArtifacts(a).then(() => {});
 							deleteWaits = await lockWaitOf(db, trackedDeleter, deleting);
 						} finally {
 							gate?.open();
@@ -2797,8 +2809,8 @@ describe("session blobs in the SQL session storage", () => {
 								await writer.append(line);
 								await writer.close();
 							}),
-							outcome(() => other.writeText(after, rewritten)),
-							outcome(() => other.writeText(fresh, created)),
+							outcome(() => other.writeText(after, rewritten).then(() => {})),
+							outcome(() => other.writeText(fresh, created).then(() => {})),
 						]);
 						seen = {
 							before: (await db.row(before))?.content,
@@ -3054,14 +3066,17 @@ function mysqlStub(
 		const answered = special(sql, values);
 		if (answered) return answered;
 		if (sql.includes(" AS column_name FROM ")) {
-			const ids = String(values?.[0]).endsWith("_ids");
-			return (ids ? ["path", "session_id"] : columns).map(column_name => ({ column_name }));
+			const table = String(values?.[0]);
+			// The receipt table (CHAIN9 r6 section 4): one row per request.
+			if (table.endsWith("_reqs")) return ["request_id", "state", "result"].map(column_name => ({ column_name }));
+			return (table.endsWith("_ids") ? ["path", "session_id"] : columns).map(column_name => ({ column_name }));
 		}
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
 		// The blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
 		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
 			const table = String(values?.[0]);
 			if (table.endsWith("_ids")) return [{ name: "path" }];
+			if (table.endsWith("_reqs")) return [{ name: "request_id" }];
 			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
 		}
 		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
@@ -3072,5 +3087,12 @@ function mysqlStub(
 		return [];
 	};
 	const executor: SqlSessionStorageTransaction = { unsafe: async (sql, values) => answer(sql, values) };
-	return { options: { adapter: "mysql" }, unsafe: executor.unsafe, transaction: callback => callback(executor) };
+	return {
+		options: { adapter: "mysql" },
+		unsafe: executor.unsafe,
+		transaction: callback => callback(executor),
+		// Every journal write on MySQL runs on a reserved connection, its COMMIT handed over by the store (CHAIN9 r6
+		// section 4).
+		reserve: async () => ({ unsafe: executor.unsafe, release: () => {}, close: async () => {} }),
+	};
 }
