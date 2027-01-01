@@ -951,7 +951,7 @@ impl Tables {
 				// ends after one removal, and a later one gets its own
 				// `has no such feature`.
 				if let Some(list) = enables.as_deref_mut()
-					&& let Some(k) = list.iter().position(|fe| fe.matches(&al))
+					&& let Some(k) = list.iter().position(|fe| fe.matches(&al) || fe.printable() == al)
 				{
 					list.remove(k);
 					ret = 1;
