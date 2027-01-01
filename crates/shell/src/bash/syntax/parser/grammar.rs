@@ -722,6 +722,10 @@ impl Parser<'_> {
 			return Err(self.unexpected());
 		}
 		let blo = self.peek_tok()?.lo;
+		// bash's reader sets `function_bstart` as it takes the body's `{`.
+		if k == T::LBrace {
+			self.fn_brace = Some(self.peek_tok()?.line);
+		}
 		let body = self.shell_command_with_redirs(blo)?;
 		let f = self.t.funcdef(&[name], keyword, false, body);
 		Ok(self

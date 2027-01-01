@@ -13,12 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
 	Kernel,
-	proc::Vproc,
+	proc::{FrameKind, Vproc},
 	state::{self, Var},
 };
 use crate::bash::{
-	ir::Unit,
-	store::{Attrs, Key, MiscKey, OptId, Record, StateStore, StoreError, VarValue},
+	ir::{Part, Unit},
+	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, VarValue},
 };
 
 /// One push onto bash's call-stack arrays.
@@ -47,12 +47,21 @@ pub enum CallKind {
 		line: u32,
 		/// The arguments pushed onto `BASH_ARGV` (`extdebug` at the call).
 		argv: Option<Vec<BString>>,
+		/// Script line of the function's body ([`body_line`]): bash's
+		/// `function_line_number` while the call runs, which an interactive
+		/// shell counts its lines in the function from.
+		#[serde(default)]
+		body: u32,
 	},
 	/// A `.` file: a `source` level, and on `BASH_ARGV`/`BASH_ARGC` the file
 	/// name (no arguments) or, under `extdebug`, its arguments.
 	Source {
-		/// `BASH_SOURCE` entry: the file name as given.
+		/// `BASH_SOURCE` entry: the file name as given, or its full path
+		/// under `bash_source_fullpath`.
 		file:    BString,
+		/// The name as given when `file` is its full path: what the parser
+		/// names as its input and `BASH_ARGV` shows.
+		input:   Option<BString>,
 		/// `BASH_LINENO` entry: the line of the `.` command.
 		line:    u32,
 		/// What was pushed onto `BASH_ARGV`.
@@ -93,7 +102,7 @@ impl CallKind {
 /// Whether the running top-level script is a file: bash pushes the `main`
 /// level (`open_shell_script`) only then, not for a `-c` string or a script
 /// read from standard input.
-fn has_main(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreError> {
+pub(super) fn has_main(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreError> {
 	Ok(!matches!(
 		state::record(store, vp, Key::Misc(MiscKey::RunOrigin))?,
 		Some(Record::Misc(origin)) if matches!(origin.as_slice(), b"c" | b"s")
@@ -279,28 +288,251 @@ pub fn listed(
 }
 
 /// The file a function defined now records as its source (bash's
-/// `make_function_def`): `BASH_SOURCE[0]`, else `$0` (a `-c` string or a
-/// script on standard input).
+/// `make_function_def`): `BASH_SOURCE[0]` when the definition was parsed,
+/// else `main` in an interactive shell, else `$0` as it was when the
+/// definition was parsed ([`parsed_argv0`]: a `-c` string or a script on
+/// standard input).
+///
+/// bash parses a function's body with its definition, so a definition in
+/// the body records what that function recorded (its `BASH_SOURCE` entry
+/// before `bash_source_fullpath` resolves it at the call). Text bash parses
+/// as it runs (`eval`, `.`, a trap action, the text of a `$( )`, `<( )` or
+/// `${ }`, which bash parses again in its process) records the entry the
+/// call pushed.
 ///
 /// # Errors
 ///
-/// A store failure reading the run origin or `$0`.
+/// A store failure reading the run origin, `$0` or the function.
 pub fn definition_file(
 	k: &Kernel,
 	store: &mut dyn StateStore,
 	vp: &Vproc,
 ) -> Result<BString, StoreError> {
 	let innermost = vp.calls.iter().rev().find_map(|c| match &c.kind {
-		CallKind::Function { file, .. } | CallKind::Source { file, .. } => Some(file),
+		CallKind::Function { name, file, .. } => Some((Some(name), file)),
+		CallKind::Source { file, .. } => Some((None, file)),
 		CallKind::Args(_) => None,
 	});
-	if let Some(file) = innermost {
+	if let Some((name, file)) = innermost {
+		if let Some(name) = name
+			&& parsed_with_function(vp)
+			&& let Some(Record::Func { file, .. }) =
+				state::record(store, vp, Key::Func(bstr::BStr::new(name)))?
+		{
+			return Ok(file.clone());
+		}
 		return Ok(file.clone());
 	}
 	if has_main(store, vp)? {
 		return main_file(k, store, vp);
 	}
-	state::dollar0(store, vp, &k.argv0)
+	if interactive_shell(store, vp)? {
+		return Ok(BString::from("main"));
+	}
+	match parsed_argv0(store, vp)? {
+		Some(name) => Ok(name),
+		None => state::dollar0(store, vp, &k.argv0),
+	}
+}
+
+/// Whether the op `vp` runs now is code bash parsed with the definition of
+/// the function it runs in: the op is in a function's body and not in the
+/// body of a substitution there (bash parses a substitution's text again
+/// when it runs it).
+fn parsed_with_function(vp: &Vproc) -> bool {
+	let Some(frame) = vp.frames.last() else {
+		return false;
+	};
+	let Some(unit) = frame.unit.as_deref().filter(|u| u.root.is_some()) else {
+		return false;
+	};
+	let pc = frame.pc;
+	!unit.words.iter().flat_map(|w| &w.parts).any(|p| match p {
+		Part::Comsub { entry, .. } | Part::ProcSub { entry, .. } => {
+			let end = entry
+				.checked_sub(1)
+				.and_then(|i| unit.ops.get(i as usize))
+				.map_or(*entry, |jmp| jmp.a);
+			(*entry..end).contains(&pc)
+		},
+		_ => false,
+	})
+}
+
+/// Whether `vp` is an interactive shell (bash's `interactive_shell`).
+fn interactive_shell(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreError> {
+	Ok(matches!(
+		state::record(store, vp, Key::Misc(MiscKey::Interactive))?,
+		Some(Record::Misc(v)) if v.as_slice() == b"1"
+	))
+}
+
+/// The innermost script frame's record of the `$0` its command was parsed
+/// with ([`ScriptAux::argv0`]): `Some(None)` when `$0` is still that name,
+/// `None` when no script frame runs (a subshell running its parent's
+/// code).
+///
+/// [`ScriptAux::argv0`]: super::proc::ScriptAux::argv0
+pub fn script_argv0(vp: &Vproc) -> Option<Option<&BString>> {
+	vp.frames.iter().rev().find_map(|f| match &f.kind {
+		FrameKind::Script { aux, .. } => Some(aux.as_deref().and_then(|a| a.argv0.as_ref())),
+		_ => None,
+	})
+}
+
+/// `$0` as it was when the running code was parsed, when a `BASH_ARGV0`
+/// assignment changed it since (bash's `make_function_def` runs in the
+/// parser): the innermost script frame's record, or in a subshell without
+/// one, what its parent's was ([`MiscKey::ParsedArgv0`]).
+fn parsed_argv0(store: &mut dyn StateStore, vp: &Vproc) -> Result<Option<BString>, StoreError> {
+	if let Some(name) = script_argv0(vp) {
+		return Ok(name.cloned());
+	}
+	Ok(match state::record(store, vp, Key::Misc(MiscKey::ParsedArgv0))? {
+		Some(Record::Misc(name)) => Some(name.clone()),
+		_ => None,
+	})
+}
+
+/// A `BASH_ARGV0` assignment of `value` (bash's `assign_bash_argv0`): `$0`
+/// and the shell's name (`shell_name`) become `value`. The code parsed
+/// before it keeps the old `$0` for the functions it defines: each script
+/// frame records it, and a subshell also records it for the code of its
+/// parent it runs, unless an earlier assignment recorded it first.
+///
+/// # Errors
+///
+/// A store failure reading `$0` or the subshell's record.
+pub fn assign_argv0(
+	k: &mut Kernel,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	value: BString,
+) -> Result<(), StoreError> {
+	let old = state::dollar0(store, vp, &k.argv0)?;
+	for f in &mut vp.frames {
+		if let FrameKind::Script { aux, .. } = &mut f.kind {
+			aux.get_or_insert_with(Box::default)
+				.argv0
+				.get_or_insert_with(|| old.clone());
+		}
+	}
+	let forked = !matches!(vp.frames.first().map(|f| &f.kind), Some(FrameKind::Script { .. }));
+	if forked && state::record(store, vp, Key::Misc(MiscKey::ParsedArgv0))?.is_none() {
+		let rec = Some(Record::Misc(old));
+		state::store_record(&mut k.root, store, vp, KeyBuf::Misc(MiscKey::ParsedArgv0), rec);
+	}
+	let rec = Some(Record::Misc(value.clone()));
+	state::store_record(&mut k.root, store, vp, KeyBuf::Misc(MiscKey::Dollar0), rec);
+	let rec = Some(Record::Misc(value));
+	state::store_record(&mut k.root, store, vp, KeyBuf::Misc(MiscKey::ShellName), rec);
+	Ok(())
+}
+
+/// The name bash's messages start with (`get_name_for_error`): in a shell
+/// that is not interactive, `BASH_SOURCE[0]` when it is not empty (the
+/// innermost function's file, the `.` file being read, the script), else
+/// `$0` (after any `BASH_ARGV0` assignment). In an interactive shell, the
+/// last part of the name a `BASH_ARGV0` assignment gave it (`shell_name`;
+/// `bash` when empty); `None` before any, when it keeps its own name.
+///
+/// # Errors
+///
+/// A store failure reading the run origin or `$0`.
+pub fn error_name(
+	k: &Kernel,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<Option<BString>, StoreError> {
+	if interactive_shell(store, vp)? {
+		return Ok(match state::record(store, vp, Key::Misc(MiscKey::ShellName))? {
+			Some(Record::Misc(name)) if name.is_empty() => Some(BString::from("bash")),
+			Some(Record::Misc(name)) => Some(BString::from(base_pathname(name))),
+			_ => None,
+		});
+	}
+	let innermost = vp.calls.iter().rev().find_map(|c| match &c.kind {
+		CallKind::Function { file, .. } | CallKind::Source { file, .. } => Some(file.clone()),
+		CallKind::Args(_) => None,
+	});
+	let source = match innermost {
+		Some(file) => file,
+		None if has_main(store, vp)? => main_file(k, store, vp)?,
+		None => BString::default(),
+	};
+	if !source.is_empty() {
+		return Ok(Some(source));
+	}
+	state::dollar0(store, vp, &k.argv0).map(Some)
+}
+
+/// bash's `base_pathname`: what follows the last `/` of `name` (`/` stays).
+pub fn base_pathname(name: &[u8]) -> &[u8] {
+	if name == b"/" {
+		return name;
+	}
+	name.rsplit(|&c| c == b'/').next().unwrap_or(name)
+}
+
+/// bash's `set_shell_name`: the name a shell starts under, `bash` when it
+/// is empty or `-` (`PROGRAM`).
+pub fn startup_name(name: &[u8]) -> BString {
+	if name.is_empty() || name == b"-" {
+		BString::from("bash")
+	} else {
+		BString::from(name)
+	}
+}
+
+/// bash's `shell_name`: what a `BASH_ARGV0` assignment made it, else the
+/// name the shell started under ([`Kernel::own_name`]; a script's shell,
+/// whose `$0` is the script, records its `argv[0]` at startup). The
+/// prompt's `\s` shows its last part.
+///
+/// # Errors
+///
+/// A store failure reading the record.
+pub fn shell_name(
+	k: &Kernel,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<BString, StoreError> {
+	Ok(match state::record(store, vp, Key::Misc(MiscKey::ShellName))? {
+		Some(Record::Misc(name)) => name.clone(),
+		_ => k.own_name(vp),
+	})
+}
+
+/// The file of the innermost `.` level: what bash's parser names as its
+/// input (`yy_input_name`) while it reads that file, the name as given.
+pub fn source_file(vp: &Vproc) -> Option<&BString> {
+	vp.calls.iter().rev().find_map(|c| match &c.kind {
+		CallKind::Source { file, input, .. } => Some(input.as_ref().unwrap_or(file)),
+		_ => None,
+	})
+}
+
+/// bash's `yy_input_name` for the shell's own input: `-c` for the `-c`
+/// string, else `$0` as it was when the shell set its input up (the
+/// script's name, or standard input's: `with_input_from_buffered_stream`
+/// with `dollar_vars[0]`), which a later `BASH_ARGV0` assignment does not
+/// change.
+///
+/// # Errors
+///
+/// A store failure reading the run origin or the shell's name.
+pub fn own_input_name(
+	k: &Kernel,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<BString, StoreError> {
+	if matches!(
+		state::record(store, vp, Key::Misc(MiscKey::RunOrigin))?,
+		Some(Record::Misc(origin)) if origin.as_slice() == b"c"
+	) {
+		return Ok(BString::from("-c"));
+	}
+	main_file(k, store, vp)
 }
 
 /// bash's `get_bashargcv`: reading `BASH_ARGC`/`BASH_ARGV` outside any
@@ -329,12 +561,14 @@ fn init_argv(vp: &mut Vproc, args: impl FnOnce() -> Vec<BString>) {
 }
 
 /// Record a function call the frame just pushed made: `name` defined in
-/// `file`, called from `line` with `args`, which `BASH_ARGV` gets under
-/// `extdebug` (after the caller's positional parameters, once).
+/// `file` with its body on line `body` ([`body_line`]), called from `line`
+/// with `args`, which `BASH_ARGV` gets under `extdebug` (after the
+/// caller's positional parameters, once).
 ///
 /// # Errors
 ///
 /// A store failure reading `extdebug` or the positional parameters.
+#[expect(clippy::too_many_arguments, reason = "the parts of one call-stack level")]
 pub fn push_function(
 	k: &mut Kernel,
 	store: &mut dyn StateStore,
@@ -342,6 +576,7 @@ pub fn push_function(
 	name: BString,
 	file: BString,
 	line: u32,
+	body: u32,
 	args: &[BString],
 ) -> Result<(), StoreError> {
 	let argv = if state::option(&mut k.root, store, vp, OptId::Extdebug)? {
@@ -354,13 +589,24 @@ pub fn push_function(
 	};
 	let depth = vp.frames.len() as u32;
 	vp.calls
-		.push(Call { kind: CallKind::Function { name, file, line, argv }, depth });
+		.push(Call { kind: CallKind::Function { name, file, line, argv, body }, depth });
 	Ok(())
 }
 
-/// Record a `.` file the frame just pushed reads: `file` as given, from
-/// `line`, with arguments `args` (bash pushes the file name onto
-/// `BASH_ARGV` without arguments, the arguments under `extdebug`).
+/// bash's `function_line_number`: the body line of the innermost function
+/// call running (the `body` of its [`CallKind::Function`]); `None` outside
+/// any.
+pub fn function_line(vp: &Vproc) -> Option<u32> {
+	vp.calls.iter().rev().find_map(|c| match c.kind {
+		CallKind::Function { body, .. } => Some(body),
+		_ => None,
+	})
+}
+
+/// Record a `.` file the frame just pushed reads: `file` for `BASH_SOURCE`
+/// (`input` the name as given when that is its full path), from `line`,
+/// with arguments `args` (bash pushes the name as given onto `BASH_ARGV`
+/// without arguments, the arguments under `extdebug`).
 ///
 /// # Errors
 ///
@@ -369,14 +615,14 @@ pub fn push_source(
 	k: &mut Kernel,
 	store: &mut dyn StateStore,
 	vp: &mut Vproc,
-	file: BString,
+	(file, input): (BString, Option<BString>),
 	line: u32,
 	args: &[BString],
 	restore: Option<Box<SourceSave>>,
 	argzero: Option<BString>,
 ) -> Result<(), StoreError> {
 	let argv = if args.is_empty() {
-		Some(vec![file.clone()])
+		Some(vec![input.as_ref().unwrap_or(&file).clone()])
 	} else if state::option(&mut k.root, store, vp, OptId::Extdebug)? {
 		let base = state::positional(&k.root, store, vp)?;
 		init_argv(vp, || base);
@@ -385,8 +631,8 @@ pub fn push_source(
 		None
 	};
 	let depth = vp.frames.len() as u32;
-	vp.calls
-		.push(Call { kind: CallKind::Source { file, line, argv, restore, argzero }, depth });
+	let kind = CallKind::Source { file, input, line, argv, restore, argzero };
+	vp.calls.push(Call { kind, depth });
 	Ok(())
 }
 
@@ -445,13 +691,18 @@ pub fn source_line(vp: &Vproc, frames: usize) -> Option<u32> {
 	})
 }
 
-/// Script line of a function body (its `{`): where bash's DEBUG trap at the
+/// Script line of a function body: where bash's DEBUG trap at the
 /// function's entry and its RETURN trap report (`function_line_number`).
+/// bash sets it to `function_bstart` as the definition is read
+/// ([`Unit::fn_line`]: the line of the last function `{` read, which a
+/// nested definition moves); a body without that record, its `{`.
 pub fn body_line(u: &Unit) -> u32 {
-	u.ops
-		.first()
-		.and_then(|op| u.nodes.get(op.node as usize))
-		.map_or(u.line, |n| u.line + n.line)
+	u.fn_line.unwrap_or_else(|| {
+		u.ops
+			.first()
+			.and_then(|op| u.nodes.get(op.node as usize))
+			.map_or(u.line, |n| u.line + n.line)
+	})
 }
 
 /// Script line of a function's definition (`declare -F` under `extdebug`).
@@ -474,6 +725,7 @@ mod tests {
 				file: BString::from("f.sh"),
 				line: 3,
 				argv: argv.map(|a| a.iter().map(|s| BString::from(*s)).collect()),
+				body: 2,
 			},
 			depth,
 		}

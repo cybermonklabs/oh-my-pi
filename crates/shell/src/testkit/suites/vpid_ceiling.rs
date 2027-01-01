@@ -319,10 +319,11 @@ fn a_prompt_substitution_with_no_vpid_fails_as_an_expansion() {
 	init.env.push(("PS1".into(), "$ ".into()));
 	let input = "PS1='$(echo p)> '; false\necho \"st=$?\"\necho hi\n";
 	let got = interactive(init.clone(), Vpid::CEILING + 1, input);
-	assert_eq!(got, ("st=1\nhi\n".to_owned(), format!("$ {}", MESSAGE.repeat(3)), 0));
+	// The end of the input prints `exit` (bash's `handle_eof_input_unit`).
+	assert_eq!(got, ("st=1\nhi\n".to_owned(), format!("$ {}exit\n", MESSAGE.repeat(3)), 0));
 	// One left: the first prompt with the substitution takes it.
 	let got = interactive(init, Vpid::CEILING, "PS1='$(echo p)> '\necho hi\n");
-	assert_eq!(got, ("hi\n".to_owned(), format!("$ p> {MESSAGE}"), 0));
+	assert_eq!(got, ("hi\n".to_owned(), format!("$ p> {MESSAGE}exit\n"), 0));
 }
 
 /// zsh with `promptsubst` and a command substitution in `PS1`, with no vpid
@@ -389,5 +390,5 @@ fn a_file_substitution_needs_no_vpid() {
 	init.env.push(("PS1".into(), "$ ".into()));
 	let input = "PS1='$(< /dev/null)> '\necho one\necho hi\n";
 	let got = interactive(init, Vpid::CEILING + 1, input);
-	assert_eq!(got, ("one\nhi\n".to_owned(), "$ > > > ".to_owned(), 0));
+	assert_eq!(got, ("one\nhi\n".to_owned(), "$ > > > exit\n".to_owned(), 0));
 }

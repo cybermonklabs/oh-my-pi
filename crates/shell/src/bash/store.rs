@@ -1600,6 +1600,11 @@ pub enum TrapKey {
 	Return,
 }
 
+/// [`MiscKey::Interactive`] of an interactive shell's asynchronous
+/// subshell: no interactive shell (bash `interactive_shell`), yet `i` in
+/// `$-` (bash `forced_interactive`).
+pub const ASYNC_SUBSHELL: &[u8] = b"async";
+
 /// Miscellaneous scalar and list state.
 ///
 /// A store image (`MemStore::to_bytes`) and the frames keep a key by its index
@@ -1661,7 +1666,10 @@ pub enum MiscKey {
 	/// zsh `disable -p`: pattern operators disabled, by zsh's names (`*(`,
 	/// `<`, `^`, …; `Record::Words`).
 	ZshPatDisables,
-	/// Interactive shell (`1`/`0`).
+	/// Interactive shell (`1`/`0`), or [`ASYNC_SUBSHELL`]: the asynchronous
+	/// subshell of an interactive shell, which bash's `execute_in_subshell`
+	/// makes no interactive shell (`interactive_shell = 0`) while `$-` keeps
+	/// its `i` (`forced_interactive`).
 	Interactive,
 	/// `$0` once a script assigned `BASH_ARGV0`; diagnostics keep the
 	/// shell's name ([`MiscKey::Argv0`]), as bash's do.
@@ -1877,6 +1885,15 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// bash's `shell_name` once a `BASH_ARGV0` assignment set it
+	/// (`assign_bash_argv0`, `Record::Misc`): an interactive shell names its
+	/// messages by it (`get_name_for_error`). Absent before any assignment.
+	ShellName,
+	/// The `$0` a subshell's own code was parsed with, when a `BASH_ARGV0`
+	/// assignment changed `$0` since (`Record::Misc`): what a function that
+	/// code defines records as its file (bash's `make_function_def` runs in
+	/// the parser). Absent when `$0` is still that name.
+	ParsedArgv0,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1969,7 +1986,9 @@ impl MiscKey {
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked
 			| Self::Profile
-			| Self::HeldIgnored => true,
+			| Self::HeldIgnored
+			| Self::ShellName
+			| Self::ParsedArgv0 => true,
 		}
 	}
 }
