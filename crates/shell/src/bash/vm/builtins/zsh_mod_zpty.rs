@@ -559,8 +559,7 @@ fn newptycmd(
 		let msg = format!("can't create pty command {name}: resource temporarily unavailable");
 		if evallineno && !ctx.k.zsh_shinstdin(ctx.cx, ctx.vp) {
 			let (_, line) = ctx.k.zsh_site(ctx.cx, ctx.vp, ctx.line);
-			let utf8 =
-				crate::bash::vm::zsh::params::mb_in(ctx.k, ctx.cx.store, ctx.vp).unwrap_or(false);
+			let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
 			let diag = Diag::Usage { msg: msg.into() }.by(ctx.name);
 			let site = crate::bash::diag::ZshSite { prefix: b"(zpty)", line, utf8 };
 			let bytes = crate::bash::diag::render_zsh(&diag, site);

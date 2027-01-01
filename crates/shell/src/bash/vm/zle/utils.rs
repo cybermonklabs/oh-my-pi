@@ -626,11 +626,11 @@ pub fn showmsg(ed: &mut Editor, msg: &[u8]) {
 }
 
 /// zsh `nicedup` (`mb_niceformat` without flags): `s` with unprintable
-/// characters shown visibly, a newline as `\n`. zsh consults
-/// `PRINT_EIGHT_BIT` for characters above 0x7f that do not print; this
-/// takes the option's default (unset).
+/// characters shown visibly, a newline as `\n`. zsh consults the locale,
+/// and `PRINT_EIGHT_BIT` for characters above 0x7f that do not print;
+/// this takes a UTF-8 locale and the option's default (unset).
 pub fn nicedup(s: &[u8]) -> Vec<u8> {
-	niceformat(s, false, Charset { utf8: true, print_eight: false, ..Charset::default() })
+	niceformat(s, false, Charset { utf8: true, locale_utf8: true, ..Charset::default() })
 }
 
 /// zsh `handlefeep` (the `beep` widget): ask for a beep, which the core

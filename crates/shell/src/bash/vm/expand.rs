@@ -3303,8 +3303,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	fn transform(&mut self, p: &ParamIr, v: Val, op: u8) -> X<Val> {
+		// bash `ansic_shouldquote`/`ansic_quote` read the locale.
+		let utf8 = matches!(op, b'Q' | b'A' | b'K' | b'k')
+			&& super::locale::is_utf8(self.k, self.cx.store, self.vp);
+		let single = |s: &[u8]| quote::single(s, utf8);
 		Ok(match op {
-			b'Q' => map_val(v, quote::single),
+			b'Q' => map_val(v, single),
 			b'E' => map_val(v, crate::bash::ir::ansi_c),
 			b'U' => map_val(v, |s| BString::from(s.to_uppercase())),
 			b'L' => map_val(v, |s| BString::from(s.to_lowercase())),
@@ -3340,7 +3344,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					let mut out = BString::from("set --");
 					for it in &items {
 						out.push(b' ');
-						out.extend_from_slice(&quote::single(it));
+						out.extend_from_slice(&single(it));
 					}
 					Val::Str(out)
 				},
@@ -3357,7 +3361,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					// A scalar's `${x[@]@A}` is its `${x@A}`.
 					if whole && !matches!(var.value, VarValue::Str(_)) {
 						let mut out = Vec::new();
-						super::builtins::declare_line(&name, Some(&var), &mut out);
+						super::builtins::declare_line(&name, Some(&var), utf8, &mut out);
 						return Ok(Val::Str(BString::from(out)));
 					}
 					let value = match v {
@@ -3376,7 +3380,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 						Some(s) => {
 							out.extend_from_slice(&name);
 							out.push(b'=');
-							out.extend_from_slice(&quote::single(&s));
+							out.extend_from_slice(&single(&s));
 						},
 						None if !letters.is_empty() => out.extend_from_slice(&name),
 						None => return Ok(Val::Unset),
@@ -3399,7 +3403,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			b'K' | b'k' => {
 				// Without `[@]`/`[*]` these quote the value like `@Q`.
 				let (ParamRef::Var(name), Some(SubIr::At | SubIr::Star)) = (&p.param, &p.index) else {
-					return Ok(map_val(v, quote::single));
+					return Ok(map_val(v, single));
 				};
 				let Some(var) = state::lookup(&self.k.root, self.cx.store, self.vp, name)?.cloned()
 				else {
@@ -3407,7 +3411,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				};
 				// A scalar's one value, quoted as `@Q` quotes it.
 				if matches!(var.value, VarValue::Str(_)) {
-					return Ok(map_val(v, quote::single));
+					return Ok(map_val(v, single));
 				}
 				let assoc = matches!(var.value, VarValue::Assoc(_));
 				let pairs: Vec<(BString, BString)> = var.keys().into_iter().zip(var.values()).collect();
@@ -3421,12 +3425,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 							s.push(b' ');
 						}
 						if assoc {
-							s.extend_from_slice(&quote::assoc_key(k));
+							s.extend_from_slice(&quote::assoc_key(k, utf8));
 						} else {
 							s.extend_from_slice(k);
 						}
 						s.push(b' ');
-						s.extend_from_slice(&quote::declare(val));
+						s.extend_from_slice(&quote::declare(val, utf8));
 					}
 					if assoc && !pairs.is_empty() {
 						s.push(b' ');
@@ -4219,12 +4223,14 @@ pub fn compound_text(elems: &[CompoundElem]) -> BString {
 	text
 }
 
-/// One word of [`compound_text`]. A zsh value with a NUL byte (p10k's
-/// `typeset -a x=( $'a\0b' )`) stays raw inside single quotes: the
-/// `$'\0'` form [`quote::single`] would write ends the value when re-read.
+/// One word of [`compound_text`], text the declaration builtins re-read
+/// (any quoted form reads back as the same bytes, so the locale does not
+/// matter). A zsh value with a NUL byte (p10k's `typeset -a x=( $'a\0b' )`)
+/// stays raw inside single quotes: the `$'\0'` form [`quote::single`]
+/// would write ends the value when re-read.
 fn compound_quote(word: &[u8]) -> BString {
 	if !word.contains(&0) {
-		return quote::single(word);
+		return quote::single(word, true);
 	}
 	let mut out = Vec::with_capacity(word.len() + 2);
 	out.push(b'\'');

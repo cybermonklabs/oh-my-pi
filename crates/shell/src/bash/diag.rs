@@ -701,8 +701,9 @@ pub struct ZshSite<'a> {
 	/// zsh's `lineno` (relative to the function, the eval'd string, the
 	/// file); 0 prints no line.
 	pub line:   u32,
-	/// `MULTIBYTE` in a UTF-8 locale: names print UTF-8 characters as they
-	/// are (zsh `nicezputs`); otherwise every non-ASCII byte is `\M-x`.
+	/// The locale is UTF-8: names print UTF-8 characters as they are (zsh
+	/// `nicezputs` decodes with `mbrtowc`, whatever `MULTIBYTE` says);
+	/// otherwise every non-ASCII byte is `\M-x`.
 	pub utf8:   bool,
 }
 

@@ -77,13 +77,14 @@ fn strtoul(s: &[u8]) -> (usize, usize) {
 	(v, n)
 }
 
-/// The character classification builtins use: `MULTIBYTE` in a UTF-8
-/// locale, `PRINT_EIGHT_BIT`, and the interactive history character.
+/// The character classification builtins use: the locale, `MULTIBYTE`,
+/// `PRINT_EIGHT_BIT`, and the interactive history character.
 pub fn charset(ctx: &mut Ctx<'_, '_>) -> Result<Charset, super::Need> {
-	let utf8 = isset(ctx, ZshOpt::Multibyte)?
-		&& crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+	let locale_utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+	let utf8 = locale_utf8 && isset(ctx, ZshOpt::Multibyte)?;
 	let (bang, bang_special) = params::bang_quoting(&mut ctx.k.root, ctx.cx.store, ctx.vp);
-	Ok(Charset { utf8, print_eight: isset(ctx, ZshOpt::Printeightbit)?, bang, bang_special })
+	let print_eight = isset(ctx, ZshOpt::Printeightbit)?;
+	Ok(Charset { utf8, locale_utf8, print_eight, bang, bang_special })
 }
 
 /// Number of characters of `s` (bytes outside UTF-8; an invalid byte
@@ -244,8 +245,10 @@ pub fn prompt_env_for(
 	let singleline = zopt(ZshOpt::Singlelinezle)?;
 	let multibyte = zopt(ZshOpt::Multibyte)?;
 	let print_eight = zopt(ZshOpt::Printeightbit)?;
+	let locale_utf8 = crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
 	let charset = super::zsh_quote::Charset {
-		utf8: multibyte && crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp),
+		utf8: multibyte && locale_utf8,
+		locale_utf8,
 		print_eight,
 		..Charset::default()
 	};

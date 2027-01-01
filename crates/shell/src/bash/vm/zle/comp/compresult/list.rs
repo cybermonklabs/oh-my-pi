@@ -57,7 +57,7 @@ pub struct ListEnv {
 	pub listrowsfirst: bool,
 	/// `LIST_TYPES`.
 	pub listtypes:     bool,
-	/// Characters (`MULTIBYTE` in a UTF-8 locale, `PRINT_EIGHT_BIT`).
+	/// Characters (the locale, `MULTIBYTE`, `PRINT_EIGHT_BIT`).
 	pub cs:            Charset,
 }
 
@@ -65,7 +65,8 @@ impl ListEnv {
 	/// Read the environment from the shell.
 	pub fn get(ex: &mut Expander<'_, '_>) -> Self {
 		let (columns, lines) = comp::zterm_size(ex);
-		let utf8 = comp::isset(ex, ZshOpt::Multibyte) && locale::is_utf8(ex.k, ex.cx.store, ex.vp);
+		let locale_utf8 = locale::is_utf8(ex.k, ex.cx.store, ex.vp);
+		let utf8 = locale_utf8 && comp::isset(ex, ZshOpt::Multibyte);
 		Self {
 			columns,
 			lines,
@@ -74,6 +75,7 @@ impl ListEnv {
 			listtypes: comp::isset(ex, ZshOpt::Listtypes),
 			cs: Charset {
 				utf8,
+				locale_utf8,
 				print_eight: comp::isset(ex, ZshOpt::Printeightbit),
 				..Charset::default()
 			},
@@ -168,10 +170,11 @@ pub fn metastrwidth(s: &[u8], cs: Charset) -> i32 {
 	w
 }
 
-/// zsh `mb_niceformat(s, …)`'s output and width for metafied `s`.
+/// zsh `mb_niceformat(s, …)`'s output and width for metafied `s` (the
+/// locale's characters, [`Charset::locale_utf8`]).
 fn niceformatted(s: &[u8], cs: Charset) -> (Vec<u8>, i32) {
 	let shown = niceformat(&tok::unmetafy(s), false, cs);
-	let w = if cs.utf8 {
+	let w = if cs.locale_utf8 {
 		shown.chars().map(|c| wcwidth(c).max(0)).sum()
 	} else {
 		i32::try_from(shown.len()).unwrap_or(i32::MAX)

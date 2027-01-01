@@ -156,7 +156,7 @@ pub fn ps4(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, line: u32) -> Vec<u8
 }
 
 /// zsh's quoting of traced words: `quotedzputs` under the shell's
-/// `RC_QUOTES`, `MULTIBYTE` (in a UTF-8 locale) and `PRINT_EIGHT_BIT`.
+/// `RC_QUOTES`, locale and `PRINT_EIGHT_BIT`.
 #[derive(Clone, Copy)]
 pub struct ZshQuote {
 	rc: bool,
@@ -169,10 +169,12 @@ impl ZshQuote {
 		let mut opt = |o| state::zsh_option(&mut k.root, cx.store, vp, o).unwrap_or(false);
 		let (rc, mb, eight) =
 			(opt(ZshOpt::Rcquotes), opt(ZshOpt::Multibyte), opt(ZshOpt::Printeightbit));
-		let utf8 = mb && locale::is_utf8(k, cx.store, vp);
+		let locale_utf8 = locale::is_utf8(k, cx.store, vp);
 		let (bang, bang_special) =
 			crate::bash::vm::zsh::params::bang_quoting(&mut k.root, cx.store, vp);
-		Self { rc, cs: Charset { utf8, print_eight: eight, bang, bang_special } }
+		let cs =
+			Charset { utf8: mb && locale_utf8, locale_utf8, print_eight: eight, bang, bang_special };
+		Self { rc, cs }
 	}
 
 	/// Append `w` quoted.

@@ -117,10 +117,11 @@ struct CdState {
 }
 
 /// zsh `ZMB_nicewidth`: the screen width of `s` shown with unprintable
-/// characters made visible.
+/// characters made visible (the locale's characters, as `mb_niceformat`
+/// decodes them).
 pub(super) fn nicewidth(s: &[u8], cs: Charset) -> i64 {
 	let shown = niceformat(s, false, cs);
-	if cs.utf8 {
+	if cs.locale_utf8 {
 		shown.chars().map(|c| i64::from(wcwidth(c).max(0))).sum()
 	} else {
 		shown.len() as i64

@@ -675,7 +675,7 @@ mod tests {
 
 	fn fmt() -> Fmt {
 		Fmt {
-			cs:  Charset { utf8: true, print_eight: false, ..Charset::default() },
+			cs:  Charset { utf8: true, locale_utf8: true, ..Charset::default() },
 			rc:  false,
 			csh: false,
 		}

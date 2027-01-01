@@ -170,11 +170,13 @@ fn all_aliases(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(BString, BString)>, Need> {
 		.collect())
 }
 
+/// bash `print_alias`: the value through `sh_single_quote`, unprintable
+/// bytes as they are.
 fn alias_line(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
 	out.extend_from_slice(b"alias ");
 	out.extend_from_slice(name);
 	out.push(b'=');
-	out.extend_from_slice(&quote::single(value));
+	out.extend_from_slice(&quote::sh_single_quote(value));
 	out.push(b'\n');
 }
 

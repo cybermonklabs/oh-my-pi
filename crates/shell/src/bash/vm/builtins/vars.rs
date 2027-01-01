@@ -1611,8 +1611,9 @@ fn func_name_quoted(name: &[u8]) -> bool {
 		|| name.windows(2).any(|w| matches!(w, b"<(" | b">("))
 }
 
-/// `declare -p` text of one variable (no newline).
-pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
+/// `declare -p` text of one variable (no newline); `utf8`: the locale is
+/// UTF-8 ([`quote`]).
+pub fn declare_line(name: &[u8], var: Option<&Var>, utf8: bool, out: &mut Vec<u8>) {
 	out.extend_from_slice(b"declare -");
 	let letters = var.map_or_default(attr_letters);
 	if letters.is_empty() {
@@ -1627,7 +1628,7 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 	};
 	out.push(b'=');
 	match &var.value {
-		VarValue::Str(s) => out.extend_from_slice(&quote::declare(s)),
+		VarValue::Str(s) => out.extend_from_slice(&quote::declare(s, utf8)),
 		VarValue::Indexed(items) => {
 			out.push(b'(');
 			for (n, (i, v)) in items.iter().enumerate() {
@@ -1637,7 +1638,7 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 				out.push(b'[');
 				out.extend_from_slice(i.format_into(&mut NumBuffer::new()).as_bytes());
 				out.extend_from_slice(b"]=");
-				out.extend_from_slice(&quote::declare(v));
+				out.extend_from_slice(&quote::declare(v, utf8));
 			}
 			out.push(b')');
 		},
@@ -1645,9 +1646,9 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 			out.push(b'(');
 			for (key, v) in state::assoc_order_sized(items, var.attrs) {
 				out.push(b'[');
-				out.extend_from_slice(&quote::assoc_key(key));
+				out.extend_from_slice(&quote::assoc_key(key, utf8));
 				out.extend_from_slice(b"]=");
-				out.extend_from_slice(&quote::declare(v));
+				out.extend_from_slice(&quote::declare(v, utf8));
 				out.push(b' ');
 			}
 			out.push(b')');
@@ -1655,25 +1656,24 @@ pub fn declare_line(name: &[u8], var: Option<&Var>, out: &mut Vec<u8>) {
 	}
 }
 
-/// `name=value` as `set` prints it.
-fn set_line(name: &[u8], var: &Var, out: &mut Vec<u8>) {
+/// `name=value` as `set` prints it; `utf8`: the locale is UTF-8.
+fn set_line(name: &[u8], var: &Var, utf8: bool, posix: bool, out: &mut Vec<u8>) {
 	out.extend_from_slice(name);
 	out.push(b'=');
 	if let VarValue::Str(s) = &var.value {
-		// bash's `print_var_value`: `$'…'` for control bytes, `'…'` (a
-		// lone quote as `\'`) for shell metacharacters, else as is.
-		if s.iter().any(|&c| c < 0x20 || c == 0x7f) {
-			out.extend_from_slice(&quote::single(s));
-		} else if s.as_slice() == b"'" {
-			out.extend_from_slice(b"\\'");
+		// bash's `print_var_value`: `$'…'` for unprintable bytes or
+		// characters (not in POSIX mode), `'…'` (a lone quote as `\'`)
+		// for shell metacharacters, else as is.
+		if !posix && quote::ansic_shouldquote(s, utf8) {
+			out.extend_from_slice(&quote::ansic(s, utf8));
 		} else if has_shell_metas(s) {
-			out.extend_from_slice(&quote::single(s));
+			out.extend_from_slice(&quote::sh_single_quote(s));
 		} else {
 			out.extend_from_slice(s);
 		}
 	} else {
 		let mut line = Vec::new();
-		declare_line(b"", Some(var), &mut line);
+		declare_line(b"", Some(var), utf8, &mut line);
 		if let Some(eq) = line.iter().position(|&c| c == b'=') {
 			out.extend_from_slice(&line[eq + 1..]);
 		}
@@ -1947,6 +1947,8 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 	if functions {
 		return declare_functions(ctx, &o, kind, on, off);
 	}
+	// bash quotes listed values by the locale ([`crate::bash::vm::quote`]).
+	let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
 	if o.rest.is_empty() && kind == DeclareKind::Local {
 		// `local` / `local -p`: the current function's own variables.
 		let mut vars: Vec<(BString, Option<Var>)> =
@@ -1961,7 +1963,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				out.extend_from_slice(b"local -\n");
 				continue;
 			}
-			declare_line(name, var.as_ref(), &mut out);
+			declare_line(name, var.as_ref(), utf8, &mut out);
 			out.push(b'\n');
 		}
 		ctx.out(&out);
@@ -1972,9 +1974,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 		let mut out = Vec::new();
 		let filter = on.with(off);
 		// In POSIX mode `readonly`/`export` list as `readonly -a a=(…)`.
+		let posix_mode = ctx.option(OptId::Posix)?;
 		let posix_verb: Option<(&[u8], u8)> = match kind {
-			DeclareKind::Readonly if ctx.option(OptId::Posix)? => Some((b"readonly", b'r')),
-			DeclareKind::Export if ctx.option(OptId::Posix)? => Some((b"export", b'x')),
+			DeclareKind::Readonly if posix_mode => Some((b"readonly", b'r')),
+			DeclareKind::Export if posix_mode => Some((b"export", b'x')),
 			_ => None,
 		};
 		for (name, var) in &vars {
@@ -1983,7 +1986,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 			}
 			if let Some((verb, own)) = posix_verb {
 				let mut line = Vec::new();
-				declare_line(name, Some(var), &mut line);
+				declare_line(name, Some(var), utf8, &mut line);
 				// `declare -LETTERS rest`: drop the builtin's own letter.
 				let rest_at = line
 					.iter()
@@ -2003,10 +2006,10 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				out.extend_from_slice(&line[rest_at..]);
 				out.push(b'\n');
 			} else if o.has(b'p') || filter != Attrs::NONE || kind != DeclareKind::Declare {
-				declare_line(name, Some(var), &mut out);
+				declare_line(name, Some(var), utf8, &mut out);
 				out.push(b'\n');
 			} else if !var.attrs.contains(Attrs::INVISIBLE) {
-				set_line(name, var, &mut out);
+				set_line(name, var, utf8, posix_mode, &mut out);
 			}
 		}
 		if kind == DeclareKind::Declare && !o.has(b'p') && filter == Attrs::NONE {
@@ -2059,7 +2062,7 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				}
 			};
 			if let Some(var) = var {
-				declare_line(name, Some(&var), &mut out);
+				declare_line(name, Some(&var), utf8, &mut out);
 				out.push(b'\n');
 			} else {
 				ctx.out(&std::mem::take(&mut out));
@@ -3947,8 +3950,10 @@ pub fn shift(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if args.is_empty() {
 		let mut out = Vec::new();
+		let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+		let posix = ctx.option(OptId::Posix)?;
 		for (name, var) in all_vars(ctx, false)? {
-			set_line(&name, &var, &mut out);
+			set_line(&name, &var, utf8, posix, &mut out);
 		}
 		for (_, source, _) in all_functions(ctx)? {
 			out.extend_from_slice(&source);
@@ -4255,7 +4260,7 @@ mod tests {
 	#[test]
 	fn declare_p_formats_scalars_and_arrays() {
 		let mut out = Vec::new();
-		declare_line(b"x", Some(&Var::scalar("a\"b", Attrs::EXPORT)), &mut out);
+		declare_line(b"x", Some(&Var::scalar("a\"b", Attrs::EXPORT)), true, &mut out);
 		assert_eq!(out, b"declare -x x=\"a\\\"b\"");
 		let uu = Var {
 			attrs: Attrs::NONE,
@@ -4264,12 +4269,12 @@ mod tests {
 			),
 		};
 		out.clear();
-		declare_line(b"uu", Some(&uu), &mut out);
+		declare_line(b"uu", Some(&uu), true, &mut out);
 		assert_eq!(out, b"declare -a uu=([0]=\"\" [1]=\"kghfjk\" [3]=$'i\\n')");
 		let m =
 			Var { attrs: Attrs::NONE, value: VarValue::Assoc(vec![("k".into(), "v".into())].into()) };
 		out.clear();
-		declare_line(b"m", Some(&m), &mut out);
+		declare_line(b"m", Some(&m), true, &mut out);
 		assert_eq!(out, b"declare -A m=([k]=\"v\" )");
 	}
 }

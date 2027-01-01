@@ -1908,7 +1908,9 @@ impl Kernel {
 				prefix.clear();
 				zline = 0;
 			}
-			let utf8 = zsh::params::mb_in(self, cx.store, vp).unwrap_or(false);
+			// zsh `nicezputs` reads the locale's characters, whatever
+			// `MULTIBYTE` says.
+			let utf8 = locale::is_utf8(self, cx.store, vp);
 			return crate::bash::diag::render_zsh(diag, crate::bash::diag::ZshSite {
 				prefix: &prefix,
 				line: zline,

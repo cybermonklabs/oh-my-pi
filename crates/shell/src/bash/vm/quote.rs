@@ -1,6 +1,8 @@
-//! bash's quoting styles for re-input: `declare -p` values, `${x@Q}` and
-//! `alias` output, `printf %q`, file names in diagnostics, and the escaping
-//! of quoted text in patterns.
+//! bash's quoting styles for re-input: `declare -p` values, `${x@Q}`,
+//! `set` and `alias` output, `printf %q`, file names in diagnostics, and
+//! the escaping of quoted text in patterns. `utf8` is the locale's
+//! character set (bash's `mbrtowc`): outside a UTF-8 locale every byte
+//! above 0x7f is unprintable.
 
 use std::borrow::Cow;
 
@@ -9,11 +11,10 @@ use bstr::BString;
 use super::locale::{self, Charset};
 
 /// `"…"` with `"`, `\`, `$` and `` ` `` escaped, or `$'…'` when needed
-/// (`declare -p` values; a UTF-8 locale is assumed, so an invalid byte
-/// is octal-escaped).
-pub fn declare(b: &[u8]) -> BString {
-	if ansic_shouldquote(b, true) {
-		return BString::from(ansic(b, true));
+/// (`declare -p` values).
+pub fn declare(b: &[u8], utf8: bool) -> BString {
+	if ansic_shouldquote(b, utf8) {
+		return BString::from(ansic(b, utf8));
 	}
 	let mut out = Vec::with_capacity(b.len() + 2);
 	out.push(b'"');
@@ -27,22 +28,13 @@ pub fn declare(b: &[u8]) -> BString {
 	BString::from(out)
 }
 
-/// `'…'` with `'` as `'\''`, or `$'…'` when needed (`${x@Q}`, `alias`).
-pub fn single(b: &[u8]) -> BString {
-	if ansic_shouldquote(b, true) {
-		return BString::from(ansic(b, true));
+/// bash's `sh_quote_reusable` (`${x@Q}`, `${x@A}`): `$'…'` when needed,
+/// else [`sh_single_quote`].
+pub fn single(b: &[u8], utf8: bool) -> BString {
+	if ansic_shouldquote(b, utf8) {
+		return BString::from(ansic(b, utf8));
 	}
-	let mut out = Vec::with_capacity(b.len() + 2);
-	out.push(b'\'');
-	for &c in b {
-		if c == b'\'' {
-			out.extend_from_slice(b"'\\''");
-		} else {
-			out.push(c);
-		}
-	}
-	out.push(b'\'');
-	BString::from(out)
+	BString::from(sh_single_quote(b))
 }
 
 /// The UTF-8 character at the start of `s` (one byte when it is not a
@@ -150,9 +142,9 @@ pub fn sh_single_quote(s: &[u8]) -> Vec<u8> {
 /// An associative-array key as `declare -p` and `${a[@]@K}` print it (bash
 /// `assoc_to_assign`): `$'…'` when [`ansic_shouldquote`], double quotes
 /// when it has shell metacharacters or is `@` or `*`, else as it is.
-pub fn assoc_key(key: &[u8]) -> Cow<'_, [u8]> {
-	if has_shell_metas(key) || ansic_shouldquote(key, true) || matches!(key, b"@" | b"*") {
-		Cow::Owned(declare(key).into())
+pub fn assoc_key(key: &[u8], utf8: bool) -> Cow<'_, [u8]> {
+	if has_shell_metas(key) || ansic_shouldquote(key, utf8) || matches!(key, b"@" | b"*") {
+		Cow::Owned(declare(key, utf8).into())
 	} else {
 		Cow::Borrowed(key)
 	}
@@ -224,13 +216,18 @@ mod tests {
 		assert_eq!(sh_single_quote(b"a'b"), b"'a'\\''b'");
 	}
 
-	// Goldens: bash 5.3.20 `declare -p` and `${x@Q}`.
+	// Goldens: bash 5.3.20 `declare -p` and `${x@Q}`; the C locale ones
+	// bash 5.3.15.
 	#[test]
 	fn declare_and_single_match_bash() {
-		assert_eq!(declare(b"q\"$`\\x"), "\"q\\\"\\$\\`\\\\x\"");
-		assert_eq!(declare(b"x\ny"), "$'x\\ny'");
-		assert_eq!(declare(b""), "\"\"");
-		assert_eq!(single(b"a'b"), "'a'\\''b'");
-		assert_eq!(single(b"a\tb"), "$'a\\tb'");
+		assert_eq!(declare(b"q\"$`\\x", true), "\"q\\\"\\$\\`\\\\x\"");
+		assert_eq!(declare(b"x\ny", true), "$'x\\ny'");
+		assert_eq!(declare(b"", true), "\"\"");
+		assert_eq!(single(b"a'b", true), "'a'\\''b'");
+		assert_eq!(single(b"a\tb", true), "$'a\\tb'");
+		assert_eq!(declare("é".as_bytes(), true), "\"é\"");
+		assert_eq!(declare("é".as_bytes(), false), r"$'\303\251'");
+		assert_eq!(single("é".as_bytes(), false), r"$'\303\251'");
+		assert_eq!(single(b"'", true), "\\'");
 	}
 }

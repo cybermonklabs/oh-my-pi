@@ -1847,8 +1847,12 @@ impl P<'_> {
 				}
 			}
 			if !self.dolist(ml) {
-				let cs =
-					Charset { utf8: self.e.utf8, print_eight: self.e.print_eight, ..Charset::default() };
+				let cs = Charset {
+					utf8: self.e.utf8,
+					locale_utf8: self.e.utf8,
+					print_eight: self.e.print_eight,
+					..Charset::default()
+				};
 				let n = compresult::printfmt_in(disp, 0, None, false, cols, cs);
 				self.l().mlprinted = n;
 				return Ok(0);

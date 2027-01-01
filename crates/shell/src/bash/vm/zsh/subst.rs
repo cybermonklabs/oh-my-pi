@@ -3836,9 +3836,10 @@ fn finish(
 						untokenize(&mut raw);
 						let (bang, bang_special) =
 							params::bang_quoting(&mut ex.k.root, ex.cx.store, ex.vp);
+						let locale_utf8 = crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
 						let cs = zsh_quote::Charset {
-							utf8: opt(ex, ZshOpt::Multibyte)?
-								&& crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp),
+							utf8: locale_utf8 && opt(ex, ZshOpt::Multibyte)?,
+							locale_utf8,
 							print_eight: opt(ex, ZshOpt::Printeightbit)?,
 							bang,
 							bang_special,
@@ -3894,7 +3895,10 @@ fn finish(
 				s = substnamedir(ex, &s)?;
 			}
 			if p.mods & 2 != 0 {
-				s = text::nicedupstring(&s, p.mb);
+				// zsh `nicedupstring` (`mb_niceformat`) reads the locale's
+				// characters, whatever `MULTIBYTE` says.
+				let locale_utf8 = crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
+				s = text::nicedupstring(&s, locale_utf8);
 			}
 			Ok(s)
 		};
