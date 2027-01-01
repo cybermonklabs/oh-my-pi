@@ -442,6 +442,14 @@ does not await it leaves no unhandled rejection. A send made from a
 return, so a handler can await it: it resolves once accepted, and only the host
 reports how it ends.
 
+`ctx.hasPendingMessages()` says whether a message still waits for its turn: a
+queued steer or follow-up, an aside, another agent's message or a background
+result. An idle session starts a turn for one that waits, up to a second later,
+so that what arrives together gets one turn. An extension that must not send a
+message twice checks `ctx.isIdle()` and `ctx.hasPendingMessages()` together. An
+abort ends the run it stops at once (`agent_end` without `willContinue`), also
+when a waiting message gets the next turn.
+
 No turn starts while `/new`, `/clear`, a session switch or a reload replaces the
 conversation. A message that starts no turn is saved at once in the session that
 is being left. A message that asks for a turn (`triggerTurn`, or `"aside"` while
