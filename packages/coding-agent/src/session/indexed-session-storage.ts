@@ -3871,7 +3871,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// That is an earlier append it depends on that ended `void` (by its own settle or by the settle-first above), or
 		// `not sent` (a known refusal before its `COMMIT`; r6 section 13, 02:44Z). Sent anyway it would land after the
 		// gap the earlier line leaves, with no error of its own.
-		const lost = entry.dependsOn?.find(earlier => earlier.state === "void" || earlier.state === "refused");
+		const lost = entry.dependsOn?.find(earlier => earlier.state === "void");
 		if (lost) {
 			const refusal = new SessionWriteNotSentError(path, lost.error, entry.handle);
 			this.#refuse(entry, refusal);
