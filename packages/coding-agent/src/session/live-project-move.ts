@@ -114,9 +114,12 @@ async function apply(control: MoveControl): Promise<void> {
 	if (control.phase === "moved") {
 		if (realm.adopted) return;
 		realm.committed = true;
-		// Validate all persisted journals before changing a single manager's expectation or reopening anything.
-		for (const journal of realm.journals)
-			journal.verifyProjectJournal(realm.rebound.has(journal) ? [] : control.paths);
+		// Validate all persisted journals before changing a single manager's expectation or reopening anything. Every
+		// head is read before the first adoption, and nothing awaits between the last read and the adoptions.
+		const { rebound } = realm;
+		await Promise.all(
+			Array.from(realm.journals, journal => journal.verifyProjectJournal(rebound.has(journal) ? [] : control.paths)),
+		);
 		for (const artifacts of realm.artifacts) {
 			if (realm.rebound.has(artifacts)) continue;
 			artifacts.adoptProjectPaths(control.paths);
@@ -146,7 +149,8 @@ async function apply(control: MoveControl): Promise<void> {
 	}
 
 	if (realm.committed && !realm.adopted) throw new Error("Committed paths were not adopted; writers remain frozen");
-	for (const journal of realm.journals) journal.verifyProjectJournal([], !realm.committed);
+	const rollback = !realm.committed;
+	await Promise.all(Array.from(realm.journals, journal => journal.verifyProjectJournal([], rollback)));
 	for (const journal of realm.journals) journal.thawProjectJournal();
 	for (const artifacts of realm.artifacts) artifacts.projectMoveWriter.thaw();
 	for (const settings of realm.settings) settings.thawProjectWrites();

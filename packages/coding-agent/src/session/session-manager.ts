@@ -175,7 +175,12 @@ import {
 	type UsageStatistics,
 	type WritableEntry,
 } from "./session-entries";
-import { readSessionHeaderIdSync, readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
+import {
+	readSessionHeaderIdSync,
+	readSessionHeaderPrefix,
+	sessionHeaderFromPrefix,
+	sessionHeaderIdFromPrefix,
+} from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
@@ -2886,7 +2891,7 @@ export class SessionManager {
 			await this.flush();
 			if (this.#detachedWriterCloses?.size) await Promise.all(this.#detachedWriterCloses);
 			await this.#drainAndCloseWriter();
-			this.verifyProjectJournal([]);
+			await this.verifyProjectJournal([]);
 		} catch (error) {
 			this.#moveWriter.thaw();
 			throw error;
@@ -2906,17 +2911,33 @@ export class SessionManager {
 		this.#expectFile(stored?.size ?? null, stored?.identity);
 	}
 
-	/** Verify the identity at the published (or rollback) path, including an unmaterialized draft. */
-	verifyProjectJournal(paths: readonly ProjectPathMove[], rollback = false): void {
+	/**
+	 * Verify the identity at the published (or rollback) path, including an unmaterialized draft. File storage reads
+	 * the disk file; any other storage reads the head it stores, and that read is the only await.
+	 */
+	async verifyProjectJournal(paths: readonly ProjectPathMove[], rollback = false): Promise<void> {
 		if (rollback && this.#moveRollbackDirs?.some(dir => !fs.existsSync(dir))) {
 			throw new Error(`Cannot thaw session ${this.#sessionId}: its original directory was not restored`);
 		}
 		if (!this.#persist || !this.#sessionFile) return;
 		const file = remapMovePath(this.#sessionFile, paths);
 		if (this.#expectedDiskSize === null && !this.#storage.existsSync(file)) return;
-		if (readSessionHeaderIdSync(file) !== this.#sessionId) {
+		if ((await this.#storedSessionId(file)) !== this.#sessionId) {
 			throw new Error(`Cannot identify session ${this.#sessionId} at ${file}`);
 		}
+	}
+
+	/** The session id in the header stored at `file`; undefined when the store holds none there. */
+	async #storedSessionId(file: string): Promise<string | undefined> {
+		if (this.#storage instanceof FileSessionStorage) return readSessionHeaderIdSync(file);
+		let head: string;
+		try {
+			[head] = await readStoredSlices(this.#storage, file, SESSION_HEADER_PEEK_BYTES, 0);
+		} catch (err) {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		}
+		return sessionHeaderIdFromPrefix(Buffer.from(head, "utf8"));
 	}
 
 	/** Called only after verification, with all writers parked. The coordinator already moved the bytes. */
