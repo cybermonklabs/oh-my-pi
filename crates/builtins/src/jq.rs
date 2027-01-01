@@ -1311,7 +1311,7 @@ mod read {
 			rest = after;
 			chunk.clear();
 			utf8::push_lossy(&mut chunk, next);
-			held::check_limit(text.len().saturating_add(chunk.len()), room)
+			held::check_limit(0, room)
 				.map_err(|_| held::TooLong { limit })?;
 			held::reserve(&mut text, chunk.len(), room);
 			text.extend_from_slice(&chunk);
