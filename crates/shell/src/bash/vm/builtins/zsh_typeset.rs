@@ -1061,8 +1061,7 @@ fn typeset_single(
 	let unset_plain = pm.is_none()
 		&& on & PM_HIDE == 0
 		&& matches!(specials::lookup(pname), Some(Special::Plain(_)));
-	if locallevel.is_some()
-		&& on & PM_LOCAL != 0
+	if on & PM_LOCAL != 0
 		&& !newspecial
 		&& !special_path
 		&& !unset_plain
