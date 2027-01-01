@@ -336,6 +336,8 @@ interface FakeServer {
 	garbles: RegExp[];
 	/** How many heartbeat updates the server ran: in a one-shot each is committed with its message. */
 	renewals: number;
+	/** Messages the server runs to the end, `COMMIT` included, whose answer then lacks its last result, each once. */
+	truncates: RegExp[];
 }
 
 interface FakePostgres {
@@ -825,6 +827,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		ends: [],
 		garbles: [],
 		renewals: 0,
+		truncates: [],
 		...server,
 	};
 	const connections: Connection[] = [];
@@ -885,6 +888,14 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 					if (garbled >= 0) {
 						state.garbles.splice(garbled, 1);
 						throw serverError("08007", connection.number);
+					}
+					const truncated = state.truncates.findIndex(match => match.test(sql));
+					if (truncated >= 0) {
+						state.truncates.splice(truncated, 1);
+						return (answered as unknown as SqlSessionStorageResult[]).slice(
+							0,
+							-1,
+						) as unknown as SqlSessionStorageResult;
 					}
 					return answered;
 				} catch (err) {
@@ -2000,6 +2011,34 @@ describe("the lease", () => {
 		const garbled = fake.connections.find(connection => connection.closes > 0);
 		expect(sqls(garbled)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT), "COMMIT"]);
 		expect(ends(garbled)).toEqual({ releases: 0, closes: 1 });
+		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		debug.mockRestore();
+		release?.();
+	});
+
+	it("a heartbeat the server committed, whose answer lacks its COMMIT's result, is a failed beat: no result read as the COMMIT's, the claim kept, close(), one renewal in that beat", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage, release } = await beating();
+		// Read as the transaction's, the shifted results would put the held rows' read where the COMMIT's answer
+		// goes, and an empty result where the held rows' read goes: a claim lost that the server still holds.
+		const from = fake.server.renewals;
+		let renewalsInThatBeat: number | undefined;
+		const debug = vi.spyOn(logger, "debug").mockImplementation((...args: Parameters<typeof logger.debug>) => {
+			const [message, context] = args as unknown[];
+			const error = String((context as { error?: unknown } | undefined)?.error);
+			if (message === "SqlSessionStorage lease heartbeat failed" && error.includes("COMMIT answered nothing")) {
+				renewalsInThatBeat ??= fake.server.renewals - from;
+			}
+		});
+		fake.server.truncates.push(HEARTBEAT);
+		await until(() => renewalsInThatBeat !== undefined || repairs().length > 0, STATE_WAIT_MS, {
+			what: "the truncated heartbeat's beat to end",
+			pollMs: STATE_POLL_MS,
+		});
+		const closed = fake.connections.find(connection => connection.closes > 0);
+		expect(sqls(closed)).toEqual([expect.stringMatching(HEARTBEAT_ONE_SHOT)]);
+		expect(ends(closed)).toEqual({ releases: 0, closes: 1 });
 		expect({ renewalsInThatBeat, repairs: repairs() }).toEqual({ renewalsInThatBeat: 1, repairs: [] });
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
 		debug.mockRestore();
