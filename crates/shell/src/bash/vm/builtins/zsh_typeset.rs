@@ -1027,7 +1027,8 @@ fn typeset_single(
 	// ${(t)FPATH}` prints `scalar-tied-special`).
 	let pathext =
 		pname == b"PATHEXT" && ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows;
-	let pathext_ordinary = pathext
+	let pathext_ordinary = false
+		&& pathext
 		&& (on & PM_HIDE != 0
 			|| pm.as_ref().is_some_and(|p| {
 				p.scope != locallevel
