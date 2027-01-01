@@ -5957,6 +5957,16 @@ impl Vproc {
 		// Started from a context where `set -e` is ignored (the parent's op
 		// is a condition, or its frame runs in one): so is the child.
 		frame.ignore_errexit = self.frames.last().is_some_and(exec::errexit_ignored);
+		// zsh's fork copies `noerrexit`: from a function called from a
+		// condition (whose `doshfunc` cleared `NOERREXIT_RETURN`) the child
+		// keeps `ERR_RETURN` though `ERR_EXIT` is off.
+		if frame.ignore_errexit
+			&& self.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			&& let Some(top) = self.frames.len().checked_sub(1)
+			&& !zsh::errlevel::return_off(self, top, true)
+		{
+			vp.zsh.get_or_insert_with(Box::default).base_errreturn = true;
+		}
 		// bash's fork keeps `parse_and_execute_level`: a child started
 		// inside an `eval`, `.` or trap action (or a child of one) runs
 		// inside that level; one started inside a substitution's text keeps

@@ -97,7 +97,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 28;
 
 /// Opcodes.
 #[derive(
@@ -208,6 +208,12 @@ impl Op {
 	/// `0< file`), which outputs the file (bash's `$(< file)`); the shell
 	/// reads it itself ([`Unit::cat_exec`]).
 	pub const CAT: u8 = 1 << 4;
+	/// Flag on a zsh `FuncDef` or `CallAnon`: zsh parses its pipeline
+	/// complex (`par_simple`, `par_cmd`): `nocorrect` led it, or, on a
+	/// definition, redirections follow its braced body or come before it. A
+	/// `return` that leaves a chain going does not run it. Shares its bit
+	/// with the `Abort`-only [`Self::SYNTAX`].
+	pub const COMPLEX: u8 = 1 << 2;
 	/// Flag: inside a condition (`if`/`while` test, left of `&&`/`||`, `!`).
 	pub const COND: u8 = 1;
 	/// Flag on `Abort`: `strs[a + 1]` is the offending source line.
@@ -215,6 +221,10 @@ impl Op {
 	/// Flag on a background `Spawn`: zsh `&!`/`&|`, the job is disowned at
 	/// once (not in the job table).
 	pub const DISOWN: u8 = 1 << 7;
+	/// Flag on a zsh `CallAnon`: the function's body is an empty list,
+	/// which sets the status to 0 (`execlist`), also when a `return` left
+	/// a chain going and the body does not run.
+	pub const EMPTY: u8 = 1 << 3;
 	/// `Nop` operand `b` in a zsh unit: the end of a list (the DEBUG trap
 	/// point after it).
 	pub const LIST_END: u32 = 2;
@@ -240,6 +250,11 @@ impl Op {
 	/// Flag on `Abort`: `strs[a]` is a syntax error (otherwise it names an
 	/// unsupported construct).
 	pub const SYNTAX: u8 = 1 << 2;
+	/// Flag on a zsh `LIST_START` `Nop`: the list runs in an `if`/`while`/
+	/// `until` test or a `!` pipeline, where zsh's `noerrexit` gets
+	/// `NOERREXIT_RETURN` whatever it was (left of `&&`/`||` only where it
+	/// was 0). Shares its bit with the `Abort`-only [`Self::CONTEXT`].
+	pub const TEST: u8 = 1 << 1;
 	/// Flag on `FuncDef` and `CallAnon`: zsh `function -T`, the function
 	/// is defined traced (`PM_TAGGED_LOCAL`). Shares its bit with the
 	/// `ForIn`-only [`Self::MULTI`].
@@ -836,15 +851,19 @@ pub enum CaseIr {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cmd {
 	/// Prefix assignments.
-	pub assigns: Vec<AssignOp>,
+	pub assigns:   Vec<AssignOp>,
 	/// Word list (`lists` index).
-	pub words:   u32,
+	pub words:     u32,
 	/// Redirections (`redirs` index).
-	pub redirs:  Option<u32>,
+	pub redirs:    Option<u32>,
 	/// zsh: the command word is a reserved word of the `typeset` family
 	/// ([`crate::bash::syntax::Simple::typeset`]).
 	#[serde(default)]
-	pub typeset: bool,
+	pub typeset:   bool,
+	/// zsh: `nocorrect` led the command
+	/// ([`crate::bash::syntax::Simple::nocorrect`]), which makes it complex.
+	#[serde(default)]
+	pub nocorrect: bool,
 }
 
 /// One prefix assignment.

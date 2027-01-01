@@ -202,8 +202,8 @@ fn bang_before_read(ctx: &mut Ctx<'_, '_>, path: &BString) -> bool {
 /// the current directory first; a name with a `/` is used as is; else the
 /// file is looked up in `$PATH` (an empty or `.` entry is the current
 /// directory). Not found: `no such file or directory` (an error under
-/// `posixbuiltins`) and status 127; a syntax error in the file makes it
-/// 126; else the file's last status.
+/// `posixbuiltins`) and status 127; a syntax error in the file, or an
+/// error that stops it, makes it 126; else the file's last status.
 pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	// Even if the evaluation switched modes, the private option must
 	// never become a filename lookup.

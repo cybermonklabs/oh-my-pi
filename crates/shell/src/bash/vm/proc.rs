@@ -545,6 +545,26 @@ pub struct VprocZsh {
 	/// [`Self::exit_pending`] once the functions have returned).
 	#[serde(default)]
 	pub exit_from_function: bool,
+	/// zsh's `zexit` runs the `EXIT` trap inside the `exit` (or the return
+	/// of the function that ran it), with the `noerrexit` in effect there;
+	/// the engine unwinds the frames first, so [`super::exec::exit_shell`]
+	/// keeps it here for the trap's frame, which takes it.
+	#[serde(default)]
+	pub exit_noerrexit:     bool,
+	/// The `noerrexit` at the exit lacks `NOERREXIT_RETURN`: in a fork
+	/// that keeps [`Self::base_errreturn`], the trap's frame, once it is the
+	/// base frame, keeps that only with this set.
+	#[serde(default)]
+	pub exit_errreturn:     bool,
+	/// A fork from a function called from a condition: zsh's fork copies
+	/// `noerrexit` (`NOERREXIT_EXIT` without `NOERREXIT_RETURN`, which
+	/// `doshfunc` cleared) and `locallevel`, so `ERR_RETURN` applies in its
+	/// base frame and `ERR_EXIT` does not
+	/// ([`super::zsh::errlevel::return_off`],
+	/// [`super::zsh::errlevel::nested`]); in its EXIT trap action only where
+	/// the exit kept it ([`Self::exit_errreturn`]).
+	#[serde(default)]
+	pub base_errreturn:     bool,
 	/// zsh's `lastmathval`: the value of the last arithmetic evaluation,
 	/// which a user math function returns (zsh `callmathfunc`).
 	#[serde(default)]
@@ -582,6 +602,27 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// The failure checks of lists' failed last commands, held for each
+	/// list's end marker ([`super::exec::run_slice`]): zsh's `execlist` runs
+	/// them once the command is over (after a `[[ ]]`'s or `(( ))`'s
+	/// redirections, a `time` report) and after the DEBUG trap there. One
+	/// per frame at most: a trap that runs before the marker (a signal's)
+	/// holds its own lists' above. Dropped with the frame.
+	#[serde(default)]
+	pub list_checks:        Vec<ListChecks>,
+	/// The failure checks that wait for a trap frame to end: a DEBUG trap
+	/// after a list (no `DEBUG_BEFORE_CMD`) whose last command failed,
+	/// which `execlist` runs before the list's checks; a ZERR trap, after
+	/// which `ERR_EXIT` and `ERR_RETURN` are decided. One per trap frame
+	/// at most, dropped with the frame. Kept here, not in the trap frame,
+	/// so that `Frame` keeps its size.
+	#[serde(default)]
+	pub trap_checks:        Vec<TrapChecks>,
+	/// The returns, `break`s and `continue`s on their way out through the
+	/// lists of a frame ([`Unwind`]): one per frame at most, dropped with
+	/// the frame.
+	#[serde(default)]
+	pub unwinds:            Vec<Unwind>,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -609,12 +650,18 @@ impl VprocZsh {
 			&& self.curses.is_none()
 			&& self.zexit.is_none()
 			&& !self.exit_from_function
+			&& !self.exit_noerrexit
+			&& !self.exit_errreturn
+			&& !self.base_errreturn
 			&& self.last_math.is_none()
 			&& self.glob_hook.is_none()
 			&& !self.in_place
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.list_checks.is_empty()
+			&& self.trap_checks.is_empty()
+			&& self.unwinds.is_empty()
 	}
 }
 
@@ -2265,6 +2312,160 @@ pub enum ScriptKind {
 	Code(CodeKind),
 }
 
+/// The failure checks of a failed zsh command that wait
+/// ([`VprocZsh::trap_checks`], [`VprocZsh::list_checks`]): which of the
+/// ZERR trap, `ERR_EXIT` and `ERR_RETURN` the command's context allows
+/// (not in a condition, not already done for the list), whether an
+/// explicit `return` goes on once they are over, and the failed command's
+/// line (for the trap's `$LINENO`). Whether the trap is set and the options
+/// are on is read when they run, as `execlist` reads them after the DEBUG
+/// trap and after the ZERR trap. One `u32`, never 0 (a check is allowed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingChecks(std::num::NonZeroU32);
+
+impl PendingChecks {
+	const EXIT: u32 = 2;
+	const LINE_SHIFT: u32 = 4;
+	const RESUME: u32 = 8;
+	const RETURN: u32 = 4;
+	const ZERR: u32 = 1;
+
+	/// `None` when no check is allowed. A line past 2^28 - 1 is kept as
+	/// that.
+	#[must_use]
+	pub fn new(zerr: bool, exit: bool, ret: bool, line: u32) -> Option<Self> {
+		let bits = if zerr { Self::ZERR } else { 0 }
+			| if exit { Self::EXIT } else { 0 }
+			| if ret { Self::RETURN } else { 0 };
+		if bits == 0 {
+			return None;
+		}
+		Self::from_bits(bits, line)
+	}
+
+	fn from_bits(bits: u32, line: u32) -> Option<Self> {
+		let line = line.min(u32::MAX >> Self::LINE_SHIFT) << Self::LINE_SHIFT;
+		std::num::NonZeroU32::new(bits | line).map(Self)
+	}
+
+	/// The checks of the list an explicit `return` ends (zsh `execlist`
+	/// after `bin_break` set `retflag`): the ZERR trap and `ERR_EXIT`, then
+	/// the return goes on ([`Self::resume`]).
+	#[must_use]
+	pub fn returning(line: u32) -> Self {
+		Self::from_bits(Self::ZERR | Self::EXIT | Self::RESUME, line)
+			.expect("the check bits are not 0")
+	}
+
+	/// No check, only the unwind that waits at a list's end
+	/// ([`Self::resume`], [`VprocZsh::unwinds`]).
+	#[must_use]
+	pub fn resuming(line: u32) -> Self {
+		Self::from_bits(Self::RESUME, line).expect("the resume bit is not 0")
+	}
+
+	/// The ZERR trap may run.
+	#[must_use]
+	pub const fn zerr(self) -> bool {
+		self.0.get() & Self::ZERR != 0
+	}
+
+	/// `ERR_EXIT` may exit.
+	#[must_use]
+	pub const fn exit(self) -> bool {
+		self.0.get() & Self::EXIT != 0
+	}
+
+	/// `ERR_RETURN` may return.
+	#[must_use]
+	pub const fn ret(self) -> bool {
+		self.0.get() & Self::RETURN != 0
+	}
+
+	/// An explicit `return` waits for the checks: once they leave the
+	/// shell running, it goes on.
+	#[must_use]
+	pub const fn resume(self) -> bool {
+		self.0.get() & Self::RESUME != 0
+	}
+
+	/// The failed command's line.
+	#[must_use]
+	pub const fn line(self) -> u32 {
+		self.0.get() >> Self::LINE_SHIFT
+	}
+
+	/// The checks after the ZERR trap has run: `ERR_EXIT`, `ERR_RETURN`
+	/// and the return that waits.
+	#[must_use]
+	pub fn after_zerr(self) -> Option<Self> {
+		let bits = self.0.get() & (Self::EXIT | Self::RETURN | Self::RESUME);
+		if bits == 0 {
+			return None;
+		}
+		Self::from_bits(bits, self.line())
+	}
+
+	/// Both sets of checks, `self`'s line first.
+	#[must_use]
+	pub fn merge(self, other: Self) -> Self {
+		let line = if self.line() != 0 {
+			self.line()
+		} else {
+			other.line()
+		};
+		let mask = (1 << Self::LINE_SHIFT) - 1;
+		Self::from_bits((self.0.get() | other.0.get()) & mask, line).unwrap_or(self)
+	}
+}
+
+/// Failure checks of a zsh list's last command held for the list's end
+/// marker ([`VprocZsh::list_checks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListChecks {
+	/// The index of the command's frame.
+	pub frame:  u32,
+	/// The pc of the list's `LIST_END` marker in that frame.
+	pub end:    u32,
+	/// The checks.
+	pub checks: PendingChecks,
+}
+
+/// Failure checks that wait for a zsh trap frame to end
+/// ([`VprocZsh::trap_checks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrapChecks {
+	/// The index of the trap frame.
+	pub frame:  u32,
+	/// The checks.
+	pub checks: PendingChecks,
+}
+
+/// A zsh `return`, `ERR_RETURN`, `break` or `continue` on its way out
+/// through the lists of frame `frame` ([`VprocZsh::unwinds`]): zsh's
+/// `retflag` or `breaks`, with which each `execlist` it leaves runs its
+/// DEBUG trap after the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unwind {
+	/// The index of the frame whose lists end.
+	pub frame: u32,
+	/// What ends them.
+	pub kind:  UnwindKind,
+}
+
+/// What unwinds the lists ([`Unwind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnwindKind {
+	/// `return` (`explicit`) or `ERR_RETURN` with its status: the innermost
+	/// function, `${ ;}` or `.` file ends once its lists did; only an
+	/// explicit `return N` from a `TRAPNAL` function ends the code the
+	/// trap interrupted.
+	Return { status: i32, explicit: bool },
+	/// `break` (`cont` false) or `continue`, `n` loops out: the loop ends
+	/// (or goes on) once the lists in it did.
+	Break { n: u32, cont: bool },
+}
+
 /// What a [`ScriptKind::Code`] frame runs (its `zsh_eval_context` word).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodeKind {
@@ -2425,6 +2626,118 @@ impl FrameFlags {
 	}
 }
 
+/// The failure checks a frame's list skips for its next failed commands
+/// ([`Frame::err`]), in one byte. bash: a nested command already ran the
+/// ERR trap (`done`). zsh keeps two globals that `execlist` clears as
+/// each list starts, here per frame: a list start clears them in the
+/// frames it reaches and a frame that ends hands them to the one below.
+/// `donetrap` (`done`) is set once the ZERR checks ran; only the DEBUG
+/// trap's `execlist` puts it back, so a list start clears it down to the
+/// innermost DEBUG trap frame. `this_noerrexit` (`noerrexit`) is set by a
+/// compound command that ends (`execif`, `execcursh`, the loops, …) and by
+/// a `!` pipeline that ends its list; every trap action puts it back
+/// (`execsave`), so a list start clears it down to the innermost trap
+/// frame. `cleared` records such a clear by a list of a frame above (a
+/// function's, an `eval`'s) since the frame's current pipeline started
+/// (its own list's start, a `&&` or `||`): zsh sets `this_noerrexit` for a
+/// final `!` pipeline before it runs it, so a list the pipeline runs
+/// clears it again. `returning` is zsh's `retflag` while the `&&`/`||`
+/// chain of a list a `return` leaves goes on in the frame
+/// ([`super::zsh::errlevel::chain`]); `chain_checks` says that list has
+/// the checks after it (the return's own list, an `eval`'s).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrFlags(u8);
+
+impl ErrFlags {
+	const CHAIN_CHECKS: u8 = 16;
+	const CLEARED: u8 = 4;
+	const DONE: u8 = 1;
+	const NOERREXIT: u8 = 2;
+	/// No flag set.
+	pub const NONE: Self = Self(0);
+	const RETURNING: u8 = 8;
+
+	/// bash's ERR trap ran; zsh's `donetrap`.
+	#[must_use]
+	pub const fn done(self) -> bool {
+		self.0 & Self::DONE != 0
+	}
+
+	/// zsh's `this_noerrexit`.
+	#[must_use]
+	pub const fn noerrexit(self) -> bool {
+		self.0 & Self::NOERREXIT != 0
+	}
+
+	/// A list of a frame above cleared the flags since the current pipeline
+	/// started.
+	#[must_use]
+	pub const fn cleared(self) -> bool {
+		self.0 & Self::CLEARED != 0
+	}
+
+	/// Either flag that skips the checks.
+	#[must_use]
+	pub const fn skips(self) -> bool {
+		self.0 & (Self::DONE | Self::NOERREXIT) != 0
+	}
+
+	/// zsh's `retflag` while a list's chain goes on after a `return`.
+	#[must_use]
+	pub const fn returning(self) -> bool {
+		self.0 & Self::RETURNING != 0
+	}
+
+	/// The list whose chain goes on has its checks after it.
+	#[must_use]
+	pub const fn chain_checks(self) -> bool {
+		self.0 & Self::CHAIN_CHECKS != 0
+	}
+
+	/// Sets [`Self::returning`] and [`Self::chain_checks`].
+	pub const fn set_returning(&mut self, on: bool, checks: bool) {
+		self.set(Self::RETURNING, on);
+		self.set(Self::CHAIN_CHECKS, on && checks);
+	}
+
+	/// Sets [`Self::done`].
+	pub const fn set_done(&mut self, on: bool) {
+		self.set(Self::DONE, on);
+	}
+
+	/// Sets [`Self::noerrexit`].
+	pub const fn set_noerrexit(&mut self, on: bool) {
+		self.set(Self::NOERREXIT, on);
+	}
+
+	/// Sets [`Self::cleared`].
+	pub const fn set_cleared(&mut self, on: bool) {
+		self.set(Self::CLEARED, on);
+	}
+
+	const fn set(&mut self, bit: u8, on: bool) {
+		if on {
+			self.0 |= bit;
+		} else {
+			self.0 &= !bit;
+		}
+	}
+}
+
+/// An open compound command ([`Frame::enters`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entered {
+	/// Its syntax node.
+	pub node:   u32,
+	/// `$?` as it started, then as a command substitution in a `[[ ]]`
+	/// primary left it: the later primaries expand `$?` to it (bash and zsh
+	/// evaluate the expression as one command, so the status of a test in
+	/// it is no command's).
+	pub status: i32,
+	/// Start time, for its `CmdEnd` event (0 with events off).
+	pub start:  u64,
+}
+
 /// One activation: a unit, a pc and its loop, case, time and redirection
 /// stacks.
 pub struct Frame {
@@ -2433,8 +2746,8 @@ pub struct Frame {
 	pub pc:                u32,
 	pub kind:              FrameKind,
 	pub loops:             Vec<LoopRec>,
-	/// Open compound commands: (node, start time) for `CmdEnd`.
-	pub enters:            Vec<(u32, u64)>,
+	/// Open compound commands, innermost last.
+	pub enters:            Vec<Entered>,
 	/// `case` subjects, and whether an arm matched yet.
 	pub cases:             Vec<(BString, bool)>,
 	/// `time` starts.
@@ -2461,15 +2774,18 @@ pub struct Frame {
 	/// zsh: `ERR_EXIT` as it was when the DEBUG trap at this frame's list
 	/// marker ([`Self::debug_pc`]) started, put back when it ends.
 	pub debug_errexit:     bool,
-	/// A failing nested command already ran the ERR trap.
-	pub err_reported:      bool,
+	/// The failure checks the commands left in this frame's list skip
+	/// ([`ErrFlags`]): bash's ERR trap already run by a nested command;
+	/// zsh's `donetrap` and `this_noerrexit`.
+	pub err:               ErrFlags,
 	/// Called (function, `eval`, `source`, subshell) from a context where
 	/// `set -e` is ignored: an `if`/`while`/`until` condition, a `&&`/`||`
 	/// list except its last command, a `!` pipeline.
 	pub ignore_errexit:    bool,
 	/// Bits of a base frame ([`FrameFlags`]). One byte: it takes the padding
 	/// byte after `Frame`'s fields smaller than 8 B (two `u32`s, two
-	/// `Option<u32>`s and seven `bool`s: 31 B), so `Frame` keeps its size.
+	/// `Option<u32>`s, six `bool`s and [`ErrFlags`]: 31 B), so `Frame`
+	/// keeps its size.
 	pub flags:             FrameFlags,
 	/// The base frame of a child vproc: bash's `line_number` as it forked
 	/// the process, which the process names for what it waits for
@@ -2505,7 +2821,7 @@ impl Frame {
 			return_trap_local: false,
 			trace_local: false,
 			debug_errexit: false,
-			err_reported: false,
+			err: ErrFlags::NONE,
 			ignore_errexit: false,
 			flags: FrameFlags(0),
 			fork_line: None,
@@ -2627,6 +2943,14 @@ pub enum TryEnd {
 	Break { n: u32, cont: bool },
 	/// `exit n` from inside a function (zsh `exit_pending`).
 	Exit(i32),
+	/// `ERR_RETURN` in a trap's action text: only the action ends
+	/// (`dotrapargs` puts `retflag` back), once the always-lists in it ran.
+	TrapAction,
+	/// The try-list ran inside the chain a `return` left going
+	/// ([`ErrFlags::returning`]), so none of its lists ran; the
+	/// always-list runs with `retflag` cleared, and its end puts the chain
+	/// back (`checks`: [`ErrFlags::chain_checks`]).
+	Chain { checks: bool },
 }
 
 /// Bytes still to be written to an fd.

@@ -775,7 +775,7 @@ fn node_text(unit: &Unit, node: u32) -> BString {
 /// pc, or the command after the pc.
 fn boundary(unit: &Unit, frame: &Frame) -> u32 {
 	let pc = frame.pc;
-	if let Some(&(node, _)) = frame.enters.first() {
+	if let Some(&super::proc::Entered { node, .. }) = frame.enters.first() {
 		let leave = unit
 			.ops
 			.iter()
@@ -893,7 +893,7 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 		let node = vp.frames[base]
 			.enters
 			.first()
-			.map(|&(node, _)| node)
+			.map(|e| e.node)
 			.or_else(|| unit.ops.get(pc as usize).map(|op| op.node));
 		node.map(|n| exec::job_text(k, cx, vp, &unit, n))
 	} else {

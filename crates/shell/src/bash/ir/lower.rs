@@ -492,8 +492,9 @@ pub(crate) fn materialize(unit: &Unit, observed: bool) -> Option<Unit> {
 	let unit_root = body.root?;
 	let mut lower = Lower::new(body, base, features, None);
 	lower.deferred = true;
-	lower.command(st::Command::at(&tree, root)).ok()?;
-	lower.emit(Opcode::End, 0, 0, unit_root);
+	lower
+		.func_code(st::Command::at(&tree, root), unit_root)
+		.ok()?;
 	for word in &mut lower.unit.words {
 		word.classify();
 	}
@@ -685,6 +686,10 @@ struct Lower {
 	lines:         Lines,
 	/// Depth of condition contexts.
 	cond:          u32,
+	/// Depth of the condition contexts where zsh turns `ERR_RETURN` off
+	/// whatever `noerrexit` was: `if`/`while`/`until` tests and `!`
+	/// pipelines ([`Op::TEST`]).
+	test:          u32,
 	/// The next pipeline lowered is a background job's whole command
 	/// whose `!` does not invert the job's status (bash clears
 	/// `CMD_INVERT_RETURN` in an asynchronous child; zsh does not invert an
@@ -777,6 +782,7 @@ impl Lower {
 			base,
 			lines: Lines::default(),
 			cond: 0,
+			test: 0,
 			async_bang: false,
 			features,
 			text: false,
@@ -842,7 +848,13 @@ impl Lower {
 			// zsh `execlist` runs the DEBUG trap before (`DEBUG_BEFORE_CMD`)
 			// or after each list: a `Nop` with `b` 1 marks its start (`a` the
 			// end marker, where a skipped list goes), one with `b` 2 its end.
-			let start = zsh.then(|| self.emit(Opcode::Nop, 0, Op::LIST_START, ao_id));
+			let start = zsh.then(|| {
+				let pc = self.emit(Opcode::Nop, 0, Op::LIST_START, ao_id);
+				if self.test > 0 {
+					self.unit.ops[pc as usize].flags |= Op::TEST;
+				}
+				pc
+			});
 			if matches!(sep, syn::Sep::Amp | syn::Sep::Disown) {
 				let spawn = self.unit.spawns.len() as u32;
 				self.unit.spawns.push(SpawnIr {
@@ -946,6 +958,7 @@ impl Lower {
 		}
 		if p.bang() {
 			self.cond += 1;
+			self.test += 1;
 		}
 		if let Some(stage) = lone {
 			self.command_in(stage, fork)?;
@@ -974,6 +987,7 @@ impl Lower {
 		}
 		if p.bang() {
 			self.cond -= 1;
+			self.test -= 1;
 			// A background job's own `!` pipeline still runs as a condition
 			// (errexit stays off in it, bash's `CMD_IGNORE_RETURN`), but its
 			// status is not inverted ([`Self::async_bang`]).
@@ -1018,8 +1032,10 @@ impl Lower {
 
 	fn cond_list(&mut self, list: st::List<'_>) -> R {
 		self.cond += 1;
+		self.test += 1;
 		let res = self.list(list);
 		self.cond -= 1;
+		self.test -= 1;
 		res
 	}
 
@@ -1328,25 +1344,43 @@ impl Lower {
 				let func = self.unit.funcs.len() as u32 - 1;
 				let args = self.word_list(a.args())?;
 				let at = self.emit(Opcode::CallAnon, func, args, id);
+				let zsh = self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+				let empty =
+					matches!(a.body().kind(), st::CommandKind::Brace(l) if l.items().is_empty());
+				let f = &mut self.unit.ops[at as usize].flags;
 				if a.traced() {
-					self.unit.ops[at as usize].flags |= Op::TRACED;
+					*f |= Op::TRACED;
+				}
+				if zsh && a.nocorrect() {
+					*f |= Op::COMPLEX;
+				}
+				if zsh && empty {
+					*f |= Op::EMPTY;
 				}
 			},
 			st::CommandKind::FuncDef(f) => {
 				self.node(cid, NodeKind::FuncDef, cspan);
 				let func = self.funcdef(cmd, f)?;
 				let traced = if f.traced() { Op::TRACED } else { 0 };
+				let complex = if self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+					&& (f.nocorrect() || definition_redirected(f.body()))
+				{
+					Op::COMPLEX
+				} else {
+					0
+				};
+				let flags = traced | complex;
 				// zsh `execfuncdef`: names with expansions (`function f$$`)
 				// are expanded when the definition runs; `b` is their word
 				// list plus one, and that one op defines every name.
 				if let Some((t, root)) = zsh_funcdef_words(cspan, f, self.unit.mode) {
 					let list = self.word_list(st::At::new(&t, root).seq(0))?;
 					let pc = self.emit(Opcode::FuncDef, func, list + 1, id);
-					self.unit.ops[pc as usize].flags |= traced;
+					self.unit.ops[pc as usize].flags |= flags;
 					return Ok(());
 				}
 				let pc = self.emit(Opcode::FuncDef, func, 0, id);
-				self.unit.ops[pc as usize].flags |= traced;
+				self.unit.ops[pc as usize].flags |= flags;
 				// zsh `f g () { … }`: every name gets the body.
 				for name in f.extra_names() {
 					let mut more = self.unit.funcs[func as usize].clone();
@@ -1354,7 +1388,7 @@ impl Lower {
 					self.unit.funcs.push(more);
 					let at = self.unit.funcs.len() as u32 - 1;
 					let pc = self.emit(Opcode::FuncDef, at, 0, id);
-					self.unit.ops[pc as usize].flags |= traced;
+					self.unit.ops[pc as usize].flags |= flags;
 				}
 			},
 			st::CommandKind::Coproc(c) => {
@@ -1426,6 +1460,7 @@ impl Lower {
 			base:          self.base,
 			lines:         self.lines.clone(),
 			cond:          0,
+			test:          0,
 			async_bang:    false,
 			features:      self.features,
 			text:          false,
@@ -1433,8 +1468,7 @@ impl Lower {
 			arith:         false,
 			async_job:     false,
 		};
-		sub.command(cmd)?;
-		sub.emit(Opcode::End, 0, 0, root);
+		sub.func_code(cmd, root)?;
 		let mut body = sub.unit;
 		// Node records filled while lowering the body belong to both units.
 		// The body's table may have grown past this one: a unit of run-time
@@ -1451,6 +1485,25 @@ impl Lower {
 		}
 		body.seal_from(self.source_hash.clone());
 		Ok(body)
+	}
+
+	/// A function body's code, ended at node `root`: zsh parses a body not
+	/// in braces as a list of that one command (`par_simple`, `par_funcdef`:
+	/// `par_cmd` under a list code), so it gets a list's markers (its DEBUG
+	/// trap, its checks, its `this_noerrexit` clear); a braced body's own
+	/// lists have theirs.
+	fn func_code(&mut self, cmd: st::Command<'_>, root: u32) -> R {
+		let list = self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			&& !matches!(cmd.kind(), st::CommandKind::Brace(_));
+		let id = cmd.id().0;
+		let start = list.then(|| self.emit(Opcode::Nop, 0, Op::LIST_START, id));
+		self.command(cmd)?;
+		if let Some(start) = start {
+			let end = self.emit(Opcode::Nop, 0, Op::LIST_END, id);
+			self.patch_a(start, end);
+		}
+		self.emit(Opcode::End, 0, 0, root);
+		Ok(())
 	}
 
 	fn funcdef(&mut self, cmd: st::Command<'_>, f: st::FuncDef<'_>) -> Idx {
@@ -1587,10 +1640,13 @@ impl Lower {
 		}
 		let words = self.command_words(s.words())?;
 		let idx = self.unit.cmds.len() as u32;
-		self
-			.unit
-			.cmds
-			.push(Cmd { assigns, words, redirs, typeset: s.typeset() });
+		self.unit.cmds.push(Cmd {
+			assigns,
+			words,
+			redirs,
+			typeset: s.typeset(),
+			nocorrect: s.nocorrect(),
+		});
 		Ok(idx)
 	}
 
@@ -2149,6 +2205,30 @@ fn func_name(name: &[u8], mode: ModeId) -> BString {
 		}
 	}
 	BString::from(out)
+}
+
+/// Whether the redirections of zsh definition body `body` make zsh parse
+/// the definition's pipeline complex: those after a braced body (`par_cmd`
+/// once `par_simple` or `par_funcdef` read the `{ … }`), and those before
+/// the definition (`par_cmd` read them first, so `par_simple` gives back a
+/// set `cmplx` after the name). Those after another body are that
+/// command's own. The parser moved them all onto the body, wrapping a body
+/// that was not a group in one with the body's span, as its one command
+/// has ([`st::Tree::attach_function_redirs`]).
+fn definition_redirected(body: st::Command<'_>) -> bool {
+	let st::CommandKind::Brace(list) = body.kind() else {
+		return false;
+	};
+	let redirs = body.redirs();
+	if redirs.is_empty() {
+		return false;
+	}
+	let mut items = list.items().into_iter();
+	let wrapped = matches!(
+		(items.next(), items.next()),
+		(Some(item), None) if item.and_or().span() == body.span()
+	);
+	!wrapped || redirs.iter().any(|r| r.span().lo < body.span().lo)
 }
 
 /// The names of zsh definition `f` as words to expand when it runs, when

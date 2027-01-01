@@ -371,7 +371,7 @@ fn zsh_cmdstack(vp: &Vproc) -> Vec<&'static str> {
 			.filter(move |(_, op)| op.node == node)
 	};
 	let mut out = Vec::with_capacity(f.enters.len());
-	for &(node, _) in &f.enters {
+	for &super::proc::Entered { node, .. } in &f.enters {
 		let Some(kind) = unit.nodes.get(node as usize).map(|n| n.kind) else {
 			continue;
 		};
