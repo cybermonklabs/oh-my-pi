@@ -339,6 +339,18 @@ export function rpcSync<F extends (...args: never[]) => unknown>(fn: F): F {
 	return fn;
 }
 
+const kRpcNote = Symbol("rpc.note");
+
+/**
+ * Mark a function so a worker importing it calls it with a notification: the call returns at once with no answer,
+ * and the main thread runs it in the order of the link's frames. For a call whose caller needs no answer and must not
+ * wait for one, such as an unsubscribe. Only meaningful for functions the main thread sends to a worker.
+ */
+export function rpcNote<F extends (...args: never[]) => void>(fn: F): F {
+	Reflect.set(fn, kRpcNote, true);
+	return fn;
+}
+
 const kRpcLossy = Symbol("rpc.lossy");
 
 /**
@@ -397,7 +409,7 @@ function textErrorTag(error: unknown): ErrorTag {
 }
 
 type Tagged =
-	| { [TAG]: "fn"; id: number; sync: boolean; lossy: boolean }
+	| { [TAG]: "fn"; id: number; sync: boolean; lossy: boolean; note: boolean }
 	| { [TAG]: "sig"; id: number; aborted: boolean; reason: unknown }
 	| { [TAG]: "p"; id: number }
 	| { [TAG]: "obj"; kind: string; id: number; lossy: boolean }
@@ -714,6 +726,16 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 						this.#dispatch(frame.m, this.#decodeArgs(frame.a, frame.raw));
 						return;
 					}
+					// A function marked `rpcNote`: no one waits for what it returns.
+					if (frame.m === FN_METHOD) {
+						const result = this.#dispatch(frame.m, this.#decodeArgs(frame.a, frame.raw));
+						if (result instanceof Promise) {
+							result.catch((error: unknown) => {
+								logger.warn("RPC note function failed", { link: this.name, error });
+							});
+						}
+						return;
+					}
 					const handler = this.#notes.get(frame.m);
 					if (!handler) {
 						logger.warn("RPC notification has no handler", { link: this.name, method: frame.m });
@@ -909,6 +931,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 				id,
 				sync: Reflect.get(value, kRpcSync) === true,
 				lossy: Reflect.get(value, kRpcLossy) === true,
+				note: Reflect.get(value, kRpcNote) === true,
 			} satisfies Tagged;
 		}
 		if (typeof value === "symbol") {
@@ -1070,7 +1093,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 				return this.#decodeFields(record, visited);
 			}
 			case "fn":
-				return this.#importFunction(tagged.id, tagged.sync, tagged.lossy);
+				return this.#importFunction(tagged.id, tagged.sync, tagged.lossy, tagged.note);
 			case "sig":
 				return this.#importSignal(tagged.id, tagged.aborted, tagged.reason);
 			case "p":
@@ -1186,16 +1209,18 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return proxy;
 	}
 
-	#importFunction(id: number, sync: boolean, lossy: boolean): (...args: unknown[]) => unknown {
-		return this.#adopt(id, () =>
-			sync && this.#sync
-				? (...args: unknown[]): unknown => this.#requestSync(FN_METHOD, [id, ...args], lossy)
-				: (...args: unknown[]): Promise<unknown> => {
-						const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-						this.#request(FN_METHOD, [id, ...args], { resolve, reject }, lossy);
-						return promise;
-					},
-		);
+	#importFunction(id: number, sync: boolean, lossy: boolean, note: boolean): (...args: unknown[]) => unknown {
+		return this.#adopt(id, () => {
+			if (note) return (...args: unknown[]): void => this.#notifyRaw(FN_METHOD, [id, ...args], lossy);
+			if (sync && this.#sync) {
+				return (...args: unknown[]): unknown => this.#requestSync(FN_METHOD, [id, ...args], lossy);
+			}
+			return (...args: unknown[]): Promise<unknown> => {
+				const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+				this.#request(FN_METHOD, [id, ...args], { resolve, reject }, lossy);
+				return promise;
+			};
+		});
 	}
 
 	#importObject(kind: string, id: number, lossy: boolean): object {

@@ -9,6 +9,11 @@ export function yieldQueueStaleMessage(kind: string): string {
 export interface YieldDispatcher<P> {
 	/** Drop entries already delivered through another path. Called per-entry at flush time. */
 	isStale?(entry: P): boolean;
+	/**
+	 * Whether the entry may be taken now. A take leaves an entry that is not ready queued, in its place, for a later
+	 * take. Without it every entry is ready.
+	 */
+	isReady?(entry: P): boolean;
 	/** Produce one batched AgentMessage from non-stale entries. Return null to skip. */
 	build(survivors: P[]): AgentMessage | null;
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
@@ -31,6 +36,7 @@ type YieldFlushMode = "streaming" | "idle";
 interface StoredDispatcher {
 	isStale?: (entry: unknown) => boolean;
 	build: (survivors: unknown[]) => AgentMessage | null;
+	isReady?: (entry: unknown) => boolean;
 	skipIdleFlush?: boolean;
 }
 
@@ -71,6 +77,7 @@ export class YieldQueue {
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
 		const stored: StoredDispatcher = {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
+			...(dispatcher.isReady ? { isReady: entry => dispatcher.isReady?.(entry as P) ?? true } : {}),
 			build: survivors => dispatcher.build(survivors as P[]),
 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
 		};
@@ -118,6 +125,17 @@ export class YieldQueue {
 			if (entries.length > 0) return true;
 		}
 		return false;
+	}
+
+	/** The values queued for `kind`, in queue order, without taking them. */
+	entries<P>(kind: string): P[] {
+		return (this.#entries.get(kind) ?? []).map(entry => entry.value as P);
+	}
+
+	/** Whether {@link takeIdle} takes `kind`'s entries: its dispatcher does not skip the idle flush. */
+	takesIdle(kind: string): boolean {
+		const dispatcher = this.#dispatchers.get(kind);
+		return dispatcher !== undefined && !dispatcher.skipIdleFlush;
 	}
 
 	/**
@@ -265,11 +283,27 @@ export class YieldQueue {
 		}
 	}
 
+	/** Removes and returns the entries of `kind` a take may have now; one its dispatcher says is not ready stays. */
 	#drain(kind: string): StoredEntry[] {
 		const entries = this.#entries.get(kind);
 		if (!entries || entries.length === 0) return [];
-		this.#entries.delete(kind);
-		return entries;
+		const isReady = this.#dispatchers.get(kind)?.isReady;
+		const taken: StoredEntry[] = [];
+		const kept: StoredEntry[] = [];
+		for (const entry of entries) (!isReady || this.#ready(kind, isReady, entry) ? taken : kept).push(entry);
+		if (kept.length > 0) this.#entries.set(kind, kept);
+		else this.#entries.delete(kind);
+		return taken;
+	}
+
+	/** A readiness check that throws reads as ready: the build's stale check then decides, as for any entry. */
+	#ready(kind: string, isReady: (entry: unknown) => boolean, entry: StoredEntry): boolean {
+		try {
+			return isReady(entry.value);
+		} catch (error) {
+			logger.warn("Yield queue ready check failed", { kind, error: errorMessage(error) });
+			return true;
+		}
 	}
 
 	#build(kind: string, dispatcher: StoredDispatcher, entries: StoredEntry[]): BuiltMessage | null {

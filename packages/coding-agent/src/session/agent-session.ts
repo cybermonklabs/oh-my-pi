@@ -37,6 +37,7 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentTurnEndContext,
+	type AsideBoundary,
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
@@ -181,10 +182,13 @@ import {
 	CLOSED_ASYNC_DELIVERY,
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
+	type AsyncJobFilter,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
 	type JobNotify,
 	type NotifyBatch,
+	type QueuedDelivery,
+	type QueuedDeliveryVerdict,
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
@@ -394,6 +398,8 @@ import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
+import { RemoteAgentRegistry } from "../thread/services/agents-remote";
+import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -800,7 +806,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "./turn-recovery";
-import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
+import { type IdleDelivery, type YieldDispatcher, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
 export * from "./agent-session-types";
@@ -817,7 +823,7 @@ const TITLE_FORK_TIMEOUT_MS = 15_000;
 /** Cap on the judgment that decides whether a `title.refreshAfterPrompts` check regenerates the title. */
 const TITLE_DRIFT_JUDGE_TIMEOUT_MS = 15_000;
 
-import { StallGuard, stalledWaiters } from "./stalled-waiters";
+import { type StalledWaiter, StallGuard, stalledWaiters } from "./stalled-waiters";
 import { LoopGuards, type StreamGuardsHost, StreamingEditGuard } from "./stream-guards";
 import { AutoParallelCoordinator } from "./auto-parallel";
 import { LeftoverProcessTracker } from "./leftover-processes";
@@ -1547,6 +1553,75 @@ interface ToolCommandPromptDelivery {
 	routes: boolean;
 }
 
+/** A notice queued for the yield queue: a job's names the job's row generation; an unmanaged channel's does not. */
+type QueuedNotifyEntry = AsyncNotifyEntry & { generation?: number };
+
+/** The yield queue kinds of a job's results, then of its notices: a subagent worker claims these from main to take. */
+const JOB_RESULT_KINDS = [ASYNC_RESULT_MESSAGE_TYPE, "passive-job-result"] as const;
+const JOB_NOTIFY_KINDS = [ASYNC_NOTIFY_MESSAGE_TYPE, "passive-job-notify"] as const;
+
+/** Which of the queued job deliveries a take is about to take: every kind at a step boundary, else the idle ones. */
+type JobDeliveryTake = "aside" | "idle";
+
+/** Main's wake inputs of a subagent worker's session, read in one awaited round trip (see `#readMainWake`). */
+interface MainWakeRead {
+	readonly owner: OwnerWake;
+	readonly waiters: readonly StalledWaiter[];
+}
+
+/** Why a result's delivery may not go on: its job's row moved on, or a `wait` holds it back. */
+type ResultDeliveryBar = "closed" | "suppressed";
+
+/** Rejects a result's delivery the way the in-process checks do for the same `bar`. */
+function throwResultBar(bar: ResultDeliveryBar | undefined): void {
+	if (bar === "closed") throw new Error(CLOSED_ASYNC_DELIVERY);
+	if (bar === "suppressed") throw new Error(yieldQueueStaleMessage("async-result"));
+}
+
+/** A wave's members in delivery order, each with the receipt its delivery settles (see `#deliverWave`). */
+interface ClaimedWave {
+	readonly members: AsyncJob[];
+	readonly receipts: PromiseWithResolvers<void>[];
+}
+
+/** Main's delivery state of a wave's members, where `#deliverWave` judges the formatted wave. */
+interface WaveDeliveryState {
+	suppressed(jobId: string): boolean;
+	consumed(jobId: string): boolean;
+	pending(jobId: string): boolean;
+}
+
+/** Each answer read from the manager when it is asked, as a session on main's thread reads it. */
+function liveWaveState(manager: AsyncJobManagerApi): WaveDeliveryState {
+	return {
+		suppressed: jobId => manager.isDeliverySuppressed(jobId),
+		consumed: jobId => manager.isJobResultConsumed(jobId),
+		pending: jobId => manager.isDeliveryPending(jobId),
+	};
+}
+
+/** The same state on a subagent worker: every member's three answers, read from main together with awaited calls. */
+async function waveStateOnMain(
+	manager: RemoteAsyncJobManager,
+	members: readonly AsyncJob[],
+): Promise<WaveDeliveryState> {
+	const reads = await Promise.all(
+		members.map(member =>
+			Promise.all([
+				manager.isDeliverySuppressedAsync(member.id),
+				manager.isJobResultConsumedAsync(member.id),
+				manager.isDeliveryPendingAsync(member.id),
+			]),
+		),
+	);
+	const byId = new Map(members.map((member, index) => [member.id, reads[index]!]));
+	return {
+		suppressed: jobId => byId.get(jobId)?.[0] === true,
+		consumed: jobId => byId.get(jobId)?.[1] === true,
+		pending: jobId => byId.get(jobId)?.[2] === true,
+	};
+}
+
 /** What a run's preparation hands to its start: the handlers' messages, and what of the base prompt it still carries. */
 interface PreparedRunStart {
 	messages: readonly AgentMessage[];
@@ -1896,6 +1971,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
 	#runEnded: PromiseWithResolvers<void> | undefined;
 	#runCheckScheduled = false;
+	/** A subagent worker's run check is reading main's wake inputs (see `#checkRun`). */
+	#runCheckReading = false;
+	/** A run check was asked for while that read was in flight: read again once it lands. */
+	#runCheckAgain = false;
 	/** In-flight settle-callback flushes; the stranded-message drain after each may still start a loop. */
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -2174,6 +2253,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/** The last job `notify` batch's receive: the next one queues after it (see {@link AgentSession.#receiveJobNotify}). */
+	#jobNotifyReceipts: Promise<void> = Promise.resolve();
+	/**
+	 * On a subagent worker, main's answer for each queued job notice and result it claimed (see
+	 * {@link AgentSession.#claimQueuedOnMain}): a take takes an entry once it has one, and drops it unless main said take.
+	 */
+	readonly #takeVerdicts = new WeakMap<object, QueuedDeliveryVerdict>();
+	/** The claim main is answering now, if any: a second take waits for it instead of claiming the same entries. */
+	#claimRound: Promise<boolean> | undefined;
 	/**
 	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
 	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
@@ -2184,8 +2272,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
 	 */
 	readonly #waveQueued = new Map<string, number>();
+	/**
+	 * On a subagent worker, the wave whose first delivery is reading main's state, by delivery group: settles once it
+	 * has left its siblings' receipts, or gave up (see {@link AgentSession.#leadWaveOnMain}).
+	 */
+	readonly #waveLeads = new Map<string, Promise<void>>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
+	/** Counts passive closes; a worker's cutoff read that lands after a newer close leaves the cutoff alone. */
+	#passiveCloses = 0;
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
@@ -3304,6 +3399,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			})
 			.then(async preparation => {
+				// On a subagent worker main answers for the queued job deliveries this turn takes along.
+				const claim = this.#claimQueuedOnMain("idle");
+				if (claim) await claim;
 				// The records left the queues before the waits above, so a transition that committed meanwhile did not
 				// drop them, nor did a dispose.
 				if (
@@ -3888,7 +3986,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			promptGeneration: () => this.#promptGeneration,
-			hasWakeSources: () => this.#wakeSources() !== undefined,
+			// On a subagent worker an awaited read of main's answer; elsewhere read at once.
+			hasWakeSources: () =>
+				this.#readsWakeOnMain()
+					? this.#readMainWake().then(wake => this.#wakeSources(wake.owner) !== undefined)
+					: this.#wakeSources() !== undefined,
 			getActiveToolNames: () => this.getActiveToolNames(),
 			getEnabledToolNames: () => this.getEnabledToolNames(),
 			toolRegistry: () => this.#tools.registry,
@@ -4376,7 +4478,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			},
 			scheduleIdleFlush: run => {
-				this.#idleYieldFlush = run;
+				// On a subagent worker main answers for the queued job deliveries before the flush takes them.
+				this.#idleYieldFlush = () => this.#claimQueuedOnMain("idle")?.then(run) ?? run();
 				this.#openIdleDeliveryWindow();
 				this.#notifyWakeState();
 			},
@@ -4386,26 +4489,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and a job's before its result, when both inject at one boundary.
 		// A service belongs to a session id, as its completion does: its matches
 		// are dropped while another session holds the transcript.
-		const staleNotify = (entry: AsyncNotifyEntry & { generation?: number }): boolean => {
-			if (this.#isDisposed) return true;
-			if (entry.generation === undefined) {
-				return (
-					entry.owner !== undefined && !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId())
-				);
+		// A job's notice goes only while main's row of the job is the one it came from and names this agent. A
+		// subagent worker asks main for every entry a take is about to take, in one awaited call (see
+		// #claimQueuedOnMain), and the build reads that answer; elsewhere the build reads the row.
+		const notifyDispatch = (passive: boolean): YieldDispatcher<QueuedNotifyEntry> => {
+			if (this.#asyncJobManager instanceof RemoteAsyncJobManager) {
+				return {
+					isReady: entry =>
+						entry.generation === undefined ||
+						this.#takeVerdicts.has(entry) ||
+						this.#notifyStaleHere(entry, passive),
+					isStale: entry => this.#notifyStaleHere(entry, passive) || this.#takeVerdicts.get(entry)?.take === false,
+					build: buildAsyncNotifyBatchMessage,
+				};
 			}
-			const manager = this.#asyncJobManager;
-			const job = manager?.getJob(entry.id);
-			return !manager || !job || job.generation !== entry.generation || this.#staleJobDelivery(manager, job);
+			return {
+				isStale: entry => {
+					if (this.#notifyStaleHere(entry, passive)) return true;
+					if (entry.generation === undefined) return false;
+					const manager = this.#asyncJobManager;
+					const job = manager?.getJob(entry.id);
+					return !manager || !job || job.generation !== entry.generation || this.#staleJobDelivery(manager, job);
+				},
+				build: buildAsyncNotifyBatchMessage,
+			};
 		};
-		this.yieldQueue.register<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, {
-			isStale: staleNotify,
-			build: buildAsyncNotifyBatchMessage,
-		});
+		this.yieldQueue.register<QueuedNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, notifyDispatch(false));
 		// Observe-only work does not hold a run. In external hosts it can only ride a live step.
-		this.yieldQueue.register<AsyncNotifyEntry>("passive-job-notify", {
+		this.yieldQueue.register<QueuedNotifyEntry>("passive-job-notify", {
+			...notifyDispatch(true),
 			skipIdleFlush: this.backgroundLifecycle === "externalHost",
-			isStale: staleNotify,
-			build: buildAsyncNotifyBatchMessage,
 		});
 		this.yieldQueue.register<LaunchCompletionEntry>(LAUNCH_COMPLETION_MESSAGE_TYPE, {
 			isStale: entry =>
@@ -4434,12 +4547,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
-		this.agent.setAsideMessageProvider(boundary => {
-			// A passive result not yet presented when the final answer is ready belongs
-			// to explicit wait/proc inspection, not another model call at the stop boundary.
-			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
-				this.#closePassiveDeliveries();
-			}
+		const asideMessages = (boundary: AsideBoundary): AsideMessage[] => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
 			// one: that turn's text is its result.
@@ -4480,6 +4588,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			return thunks;
+		};
+		// On a subagent worker main answers for the queued job deliveries before the drain takes them (see
+		// #claimQueuedOnMain). The loop awaits the provider, so the drain still follows the answer.
+		const takeAsides = (boundary: AsideBoundary): AsideMessage[] | Promise<AsideMessage[]> => {
+			const claim = this.#claimQueuedOnMain("aside");
+			return claim ? claim.then(() => asideMessages(boundary)) : asideMessages(boundary);
+		};
+		this.agent.setAsideMessageProvider(boundary => {
+			if (boundary !== "stop" || this.backgroundLifecycle !== "externalHost") return takeAsides(boundary);
+			// A passive result not yet presented when the final answer is ready belongs
+			// to explicit wait/proc inspection, not another model call at the stop boundary.
+			if (!this.#readsWakeOnMain()) {
+				if (!this.#wakeSources()) this.#closePassiveDeliveries();
+				return takeAsides(boundary);
+			}
+			// A subagent worker's session: main's part of the wake is one awaited read, and the loop awaits the
+			// provider, so the drain below still follows the close.
+			return this.#readMainWake().then(
+				wake => {
+					if (!this.#wakeSources(wake.owner)) this.#closePassiveDeliveries();
+					return takeAsides(boundary);
+				},
+				(error: unknown) => {
+					// Nothing is closed: a passive result may still take a turn, as with a wake source.
+					logger.warn("Stop-boundary wake read failed", {
+						agentId: this.#agentId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					return takeAsides(boundary);
+				},
+			);
 		});
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.getToolCommandEntries = config.getToolCommandEntries ?? (() => []);
@@ -4679,14 +4818,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
 				batch => this.#receiveJobNotify(batch),
 			);
-			const dispatch = {
-				isStale: (entry: AsyncResultEntry) =>
-					entry.epoch !== this.#asyncDeliveryEpoch ||
-					manager.isDeliverySuppressed(entry.jobId) ||
-					manager.isJobResultConsumed(entry.jobId) ||
-					this.#staleJobDelivery(manager, entry.job),
-				build: (entries: AsyncResultEntry[]) => buildAsyncResultBatchMessage(entries, manager),
-			};
+			// A subagent worker asks main at the take, one awaited call for every entry (see #claimQueuedOnMain), and
+			// the build reads that answer; elsewhere the build reads main's manager directly.
+			const build = (entries: AsyncResultEntry[]) => buildAsyncResultBatchMessage(entries, manager);
+			const dispatch: YieldDispatcher<AsyncResultEntry> =
+				manager instanceof RemoteAsyncJobManager
+					? {
+							isReady: entry => this.#resultStaleHere(entry) || this.#takeVerdicts.has(entry),
+							isStale: entry => this.#resultStaleHere(entry) || this.#takeVerdicts.get(entry)?.take === false,
+							build,
+						}
+					: {
+							isStale: entry =>
+								entry.epoch !== this.#asyncDeliveryEpoch ||
+								manager.isDeliverySuppressed(entry.jobId) ||
+								manager.isJobResultConsumed(entry.jobId) ||
+								this.#staleJobDelivery(manager, entry.job),
+							build,
+						};
 			this.yieldQueue.register("async-result", dispatch);
 			this.yieldQueue.register("passive-job-result", {
 				...dispatch,
@@ -5641,6 +5790,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The running rows of {@link getAsyncJobSnapshot} (every owner's without an agent id). On a subagent worker main's
+	 * rows are awaited, so a run's end there does not park on main; elsewhere they are read at once.
+	 */
+	readRunningJobs(): AsyncJob[] | Promise<AsyncJob[]> {
+		const manager = this.#asyncJobManager;
+		if (!manager) return [];
+		const filter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		if (!(manager instanceof RemoteAsyncJobManager)) return manager.getRunningJobs(filter);
+		// `getRunningJobs` is `getAllJobs` narrowed to running rows.
+		return manager.getAllJobsAsync(filter).then(jobs => jobs.filter(job => job.status === "running"));
+	}
+
+	/**
+	 * `getAllJobs(filter)` of this session's manager (none without one). On a subagent worker main's rows are awaited,
+	 * so a run's end there does not park on main; elsewhere they are read at once.
+	 */
+	readJobs(filter?: AsyncJobFilter): AsyncJob[] | Promise<AsyncJob[]> {
+		const manager = this.#asyncJobManager;
+		if (!manager) return [];
+		return manager instanceof RemoteAsyncJobManager ? manager.getAllJobsAsync(filter) : manager.getAllJobs(filter);
+	}
+
+	/**
+	 * {@link wakeSources}, with main's part read by one awaited call on a subagent worker ({@link #readMainWake});
+	 * elsewhere read at once.
+	 */
+	readWakeSources(): WakeSources | undefined | Promise<WakeSources | undefined> {
+		if (!this.#readsWakeOnMain()) return this.#wakeSources();
+		return this.#readMainWake().then(wake => this.#wakeSources(wake.owner));
+	}
+
+	/**
 	 * Live widgets of this session's running async jobs (the owner scope of
 	 * {@link getAsyncJobSnapshot}), in job order. Reading a widget marks it
 	 * shown, which is what lets its spec be written.
@@ -5692,12 +5873,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run: the parent receives their results and may wait on or cancel them, and their `notify`
 	 * matches stop reaching this session. The open run is re-checked and ends once nothing else can
 	 * wake it. Eval cells and child agents stay: they cannot outlive this session. Returns the jobs
-	 * handed over. Called by the task executor when a subagent finishes (`task.pendingJobs`).
+	 * handed over. Called by the task executor when a subagent finishes (`task.pendingJobs`). The transfer is
+	 * awaited, so a subagent worker does not park on main for it while main's event loop is busy.
 	 */
-	handOffBashJobs(ownerId: string): HandedOffJob[] {
+	async handOffBashJobs(ownerId: string): Promise<HandedOffJob[]> {
 		const manager = this.#asyncJobManager;
-		if (!manager || !this.#agentId) return [];
-		const jobs = manager.transferJobs(this.#agentId, ownerId);
+		const agentId = this.#agentId;
+		if (!manager || !agentId) return [];
+		// A notice of a job that moves is dropped at its take: main answers there whether this agent still owns it.
+		const jobs = await manager.transferJobsAsync(agentId, ownerId);
 		if (jobs.length) this.#notifyWakeState();
 		return jobs;
 	}
@@ -5720,8 +5904,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * The transition also abandons an open run: nothing left can resume it, and the
 	 * transcript it belonged to is being replaced, so it closes without `agent_end`.
+	 *
+	 * On a subagent worker main closes and evicts the jobs: the returned promise settles once main has answered both
+	 * and this session has dropped its deliveries. Elsewhere all of it is done on return, and nothing is returned.
 	 */
-	#cancelOwnAsyncJobs(reason?: unknown): void {
+	#cancelOwnAsyncJobs(reason?: unknown): Promise<void> | undefined {
 		if (this.#runActive) this.#closeRun();
 		this.#asyncJobManager?.tailCursors.forgetReader(this.#agentId ?? "");
 		if (!this.#agentId) return;
@@ -5732,8 +5919,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
 		// With `bash.reapBackground` off, a shell child's row retires and its process keeps running.
 		const lifecycle = reapsBackground(this.backgroundLifecycle, this.settings) ? "interactive" : "externalHost";
+		if (manager instanceof RemoteAsyncJobManager) {
+			return this.#closeOwnJobsOnMain(manager, this.#agentId, lifecycle, reason);
+		}
 		manager?.closeOwnerJobs(this.#agentId, lifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });
+		this.#dropOwnDeliveries();
+	}
+
+	/**
+	 * {@link #cancelOwnAsyncJobs} on a subagent worker: main closes this agent's jobs and then evicts its finished
+	 * rows, each awaited, so the worker does not park on main while main's event loop is busy. The deliveries are
+	 * dropped after both answers, as after the blocking calls, and also when a call fails.
+	 */
+	async #closeOwnJobsOnMain(
+		manager: RemoteAsyncJobManager,
+		agentId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason: unknown,
+	): Promise<void> {
+		try {
+			await manager.closeOwnerJobsAsync(agentId, lifecycle, reason);
+		} catch (error) {
+			logger.warn("Failed to close an agent's async jobs on main", { agentId, error: String(error) });
+		}
+		try {
+			await manager.evictCompletedJobsAsync({ ownerId: agentId });
+		} catch (error) {
+			logger.warn("Failed to evict an agent's finished async jobs on main", { agentId, error: String(error) });
+		}
+		this.#dropOwnDeliveries();
+	}
+
+	#dropOwnDeliveries(): void {
 		// Invalidate this owner's in-flight/drained deliveries and open notify
 		// channels against the new generation, then drop any follow-up already
 		// queued, so a prior session's background job cannot inject into the next
@@ -5782,8 +6000,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: computeOwnerWake(manager, registry, this.#agentId);
 	}
 
-	#wakeSources(): WakeSources | undefined {
-		if (!this.#agentInitiatedTurnsSuppressed()) return this.#wakeSourcesOf(this.#ownerWake());
+	/**
+	 * Whether the owner wake and the stalled waiters live on main (a subagent worker's session): the stop pass and
+	 * the run check then read them with {@link #readMainWake} instead of blocking on main.
+	 */
+	#readsWakeOnMain(): boolean {
+		return readsOwnerWakeOnMain(this.#asyncJobManager, this.#agentRegistry);
+	}
+
+	/** {@link #readsWakeOnMain}: a subagent worker's session, whose run's end reads main's wake inputs by awaited calls. */
+	get readsWakeOnMain(): boolean {
+		return this.#readsWakeOnMain();
+	}
+
+	/**
+	 * Main's answers to {@link #ownerWake} and `stalledWaiters`, asked together and awaited: one round trip, during
+	 * which the worker keeps running. Only where {@link #readsWakeOnMain}; callers re-check their local state after it.
+	 */
+	async #readMainWake(): Promise<MainWakeRead> {
+		const manager = this.#asyncJobManager;
+		const registry = this.#agentRegistry;
+		const agentId = this.#agentId;
+		if (!(manager instanceof RemoteAsyncJobManager)) throw new Error("The owner wake is read on this thread");
+		const [owner, waiters] = await Promise.all([
+			manager.ownerWakeAsync(registry, agentId),
+			registry instanceof RemoteAgentRegistry && agentId ? registry.stalledWaitersAsync(agentId) : [],
+		]);
+		return { owner, waiters };
+	}
+
+	/** `owner`: main's answer read by {@link #readMainWake}; without it the wake is read now. */
+	#wakeSources(owner?: OwnerWake): WakeSources | undefined {
+		if (!this.#agentInitiatedTurnsSuppressed()) return this.#wakeSourcesOf(owner ?? this.#ownerWake());
 		// A queued peer message or `triggerTurn` aside gets its turn even so, unless a client that defers
 		// agent-initiated turns owns the turn lifecycle.
 		const queued =
@@ -5841,6 +6089,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.isStreaming || this.#postPromptTasks.size > 0 || this.hasWakeAfterTurn();
 	}
 
+	/** {@link hasPendingWake}, with main's part read by one awaited call on a subagent worker ({@link #readMainWake}). */
+	async hasPendingWakeAsync(): Promise<boolean> {
+		if (this.isStreaming || this.#postPromptTasks.size > 0) return true;
+		const pending = this.#wakeAfterTurn();
+		if (typeof pending === "boolean") return pending;
+		return hasOwnerWake(this.#readsWakeOnMain() ? (await this.#readMainWake()).owner : this.#ownerWake(), pending);
+	}
+
 	/** Part of the pending-wake decision the publisher can read without asking main. */
 	get pendingWake(): PendingWake {
 		if (this.isStreaming || this.#postPromptTasks.size > 0) return true;
@@ -5863,8 +6119,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before this agent acts. Without one, the agent stays idle once its turn ends until messaged.
 	 */
 	hasWakeAfterTurn(): boolean {
+		return this.#hasWakeAfterTurn();
+	}
+
+	/** {@link hasWakeAfterTurn}; `owner`: main's answer read by {@link #readMainWake}, else the wake is read now. */
+	#hasWakeAfterTurn(owner?: OwnerWake): boolean {
 		const pending = this.#wakeAfterTurn();
-		return typeof pending === "boolean" ? pending : hasOwnerWake(this.#ownerWake(), pending);
+		return typeof pending === "boolean" ? pending : hasOwnerWake(owner ?? this.#ownerWake(), pending);
 	}
 
 	#wakeAfterTurn(): PendingWake {
@@ -5881,16 +6142,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * once with a notice naming them, at most once per (waiter, ask) pair. Suppressed like
 	 * every automatic continuation: aborts, a successful `yield`, disposal, and suppressed
 	 * agent-initiated turns. Returns whether the notice turn was scheduled.
+	 *
+	 * `wake`: main's answers read by {@link #readMainWake}; the guards here run after that read. Without it the waiters
+	 * and the wake are read now.
 	 */
-	#continueForStalledWaiters(): boolean {
+	#continueForStalledWaiters(wake?: MainWakeRead): boolean {
 		const registry = this.#agentRegistry;
 		const agentId = this.#agentId;
 		if (!registry || !agentId || this.#isDisposed || this.#abortInProgress || this.#yieldTerminationPending) {
 			return false;
 		}
 		if (this.#agentInitiatedTurnsSuppressed()) return false;
-		const waiters = stalledWaiters(registry, agentId);
-		if (waiters.length === 0 || this.hasWakeAfterTurn()) return false;
+		const waiters = wake?.waiters ?? stalledWaiters(registry, agentId);
+		if (waiters.length === 0 || this.#hasWakeAfterTurn(wake?.owner)) return false;
 		const notice = this.#stallGuard.take(waiters);
 		if (!notice) return false;
 		this.agent.appendMessage({
@@ -6182,24 +6446,139 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Whether a delivery for `job` no longer belongs here, read against main's row of the job now. */
+	#staleJobDelivery(manager: AsyncJobManagerApi, job?: AsyncJob): boolean {
+		if (!job) return false;
+		return this.#jobDeliveryMovedOn(job, manager.getJob(job.id));
+	}
+
+	/** {@link #staleJobDelivery}, given `current`: the job's row as it was read. */
+	#jobDeliveryMovedOn(job: AsyncJob, current: AsyncJob | undefined): boolean {
+		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
+		return job.holdsRun === false && this.#passiveClosedAt(job.generation);
+	}
+
+	/** Whether an observed job of `generation` can no longer reach this external host's run ({@link #closePassiveDeliveries}). */
+	#passiveClosedAt(generation: number): boolean {
+		return this.backgroundLifecycle === "externalHost" && (!this.#runActive || generation <= this.#passiveCutoff);
+	}
+
+	/** A queued result this session drops without asking main: its session moved on, or its passive run closed. */
+	#resultStaleHere(entry: AsyncResultEntry): boolean {
+		if (entry.epoch !== this.#asyncDeliveryEpoch) return true;
+		const job = entry.job;
+		return job?.holdsRun === false && this.#passiveClosedAt(job.generation);
+	}
+
+	/** A queued notice this session drops without asking main; `passive` says it is of an observed job. */
+	#notifyStaleHere(entry: QueuedNotifyEntry, passive: boolean): boolean {
+		if (this.#isDisposed) return true;
+		if (entry.generation === undefined) {
+			return entry.owner !== undefined && !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId());
+		}
+		return passive && this.#passiveClosedAt(entry.generation);
+	}
+
+	/**
+	 * On a subagent worker, asks main whether each job notice and result queued here that `take` is about to take may
+	 * go into the transcript, in one awaited call, and keeps the answers the build reads (see
+	 * `AsyncJobManager.claimQueuedDeliveries`). These are the checks the yield queue would otherwise make by blocking
+	 * calls to main. An entry queued while main answers is asked about next; the promise settles once none is left
+	 * unanswered, so the take that follows it takes every entry. Undefined where there is nothing to ask.
+	 */
+	#claimQueuedOnMain(take: JobDeliveryTake): Promise<void> | undefined {
+		const manager = this.#asyncJobManager;
+		const ownerId = this.#agentId;
+		if (!(manager instanceof RemoteAsyncJobManager) || !ownerId) return undefined;
+		if (!this.#claimRound && this.#unclaimed(take).length === 0) return undefined;
+		return this.#claimRounds(manager, ownerId, take);
+	}
+
+	async #claimRounds(manager: RemoteAsyncJobManager, ownerId: string, take: JobDeliveryTake): Promise<void> {
+		for (;;) {
+			const pending = this.#claimRound;
+			if (pending) {
+				if (!(await pending)) return;
+				continue;
+			}
+			const unclaimed = this.#unclaimed(take);
+			if (unclaimed.length === 0) return;
+			const round: Promise<boolean> = manager
+				.claimQueuedDeliveriesAsync(
+					ownerId,
+					unclaimed.map(({ ask }) => ask),
+				)
+				.then(
+					verdicts => {
+						for (const [index, { entry }] of unclaimed.entries()) {
+							const verdict = verdicts[index];
+							if (verdict) this.#takeVerdicts.set(entry, verdict);
+						}
+						return true;
+					},
+					(error: unknown) => {
+						// Only a lost link to main rejects: the entries stay queued, unanswered.
+						logger.warn("Failed to claim queued job deliveries", { agentId: ownerId, error: String(error) });
+						return false;
+					},
+				)
+				.finally(() => {
+					if (this.#claimRound === round) this.#claimRound = undefined;
+				});
+			this.#claimRound = round;
+			if (!(await round)) return;
+		}
+	}
+
+	/** The queued job notices and results `take` takes that main has not answered for yet, each with its question. */
+	#unclaimed(take: JobDeliveryTake): { entry: object; ask: QueuedDelivery }[] {
+		const unclaimed: { entry: object; ask: QueuedDelivery }[] = [];
+		const taken = (kind: string): boolean => take === "aside" || this.yieldQueue.takesIdle(kind);
+		for (const kind of JOB_RESULT_KINDS) {
+			if (!taken(kind)) continue;
+			for (const entry of this.yieldQueue.entries<AsyncResultEntry>(kind)) {
+				if (this.#takeVerdicts.has(entry) || this.#resultStaleHere(entry)) continue;
+				unclaimed.push({ entry, ask: { kind: "result", jobId: entry.jobId, generation: entry.job?.generation } });
+			}
+		}
+		for (const kind of JOB_NOTIFY_KINDS) {
+			if (!taken(kind)) continue;
+			for (const entry of this.yieldQueue.entries<QueuedNotifyEntry>(kind)) {
+				if (entry.generation === undefined || this.#takeVerdicts.has(entry)) continue;
+				if (this.#notifyStaleHere(entry, kind === "passive-job-notify")) continue;
+				unclaimed.push({ entry, ask: { kind: "notice", jobId: entry.id, generation: entry.generation } });
+			}
+		}
+		return unclaimed;
+	}
+
+	/**
+	 * The checks a result's delivery makes against main's state, on a subagent worker: whether the job's row moved on
+	 * ({@link #staleJobDelivery}) and, unless `checkSuppressed` is false, whether a `wait` holds the result back. Both
+	 * are one awaited round trip; this session's own state is read after main answers.
+	 */
+	async #resultBarOnMain(
+		manager: RemoteAsyncJobManager,
+		jobId: string,
+		job: AsyncJob | undefined,
+		checkSuppressed = true,
+	): Promise<ResultDeliveryBar | undefined> {
+		const [current, suppressed] = await Promise.all([
+			job ? manager.getJobAsync(job.id) : undefined,
+			checkSuppressed ? manager.isDeliverySuppressedAsync(jobId) : false,
+		]);
+		if (job && this.#jobDeliveryMovedOn(job, current)) return "closed";
+		return suppressed ? "suppressed" : undefined;
+	}
+
 	/**
 	 * Delivery sink for async jobs owned by this agent: format the result
 	 * (spilling oversized output to an artifact), enqueue it as an async-result
 	 * follow-up, and settle only after the yield queue injects or discards it.
 	 * This keeps the job body recoverable through `proc://` while injection is pending.
 	 * A `/tan` job's completion takes {@link #deliverTanResult} instead.
+	 * On a subagent worker main calls this sink, and each check it makes against main's state is an awaited call.
 	 */
-	#staleJobDelivery(manager: AsyncJobManagerApi, job?: AsyncJob): boolean {
-		if (!job) return false;
-		const current = manager.getJob(job.id);
-		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
-		return (
-			job.holdsRun === false &&
-			this.backgroundLifecycle === "externalHost" &&
-			(!this.#runActive || job.generation <= this.#passiveCutoff)
-		);
-	}
-
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
@@ -6207,21 +6586,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		job?: AsyncJob,
 	): Promise<void> {
 		if (this.#isDisposed) return;
-		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+		// Snapshot the generation before the async format step: a `/new` during it
+		// bumps the epoch, so this delivery belongs to the replaced session and
+		// must not enqueue — the suppression marker alone is unreliable because
+		// job-id reuse clears it. On a worker the checks below are awaited as well.
+		const epoch = this.#asyncDeliveryEpoch;
+		const remote = manager instanceof RemoteAsyncJobManager ? manager : undefined;
+		if (remote) {
+			const bar = await this.#resultBarOnMain(remote, jobId, job);
+			if (this.#isDisposed) return;
+			throwResultBar(bar);
+		} else {
+			if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
+			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+		}
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
 			await this.#deliverTanResult(jobId, job, tanRequest);
 			return;
 		}
 		// A tangent's later turns answer messages the user sent it, in its card: never this agent.
-		if (job?.agentId !== undefined && this.#isTangent(job.agentId)) return;
-		// Snapshot the generation before the async format step: a `/new` during it
-		// bumps the epoch, so this delivery belongs to the replaced session and
-		// must not enqueue — the suppression marker alone is unreliable because
-		// job-id reuse clears it.
-		const epoch = this.#asyncDeliveryEpoch;
-		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
+		if (job?.agentId !== undefined) {
+			const tangent = this.#isTangent(job.agentId);
+			if (tangent instanceof Promise ? await tangent : tangent) return;
+		}
+		const group = job?.deliveryGroup;
+		if (job && group !== undefined) return this.#deliverWave(manager, job, group, text, epoch);
 		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
 		if (!entry) return;
 		const passive = job?.holdsRun === false;
@@ -6233,6 +6623,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await delivery;
 		} catch (error) {
+			if (remote) {
+				throwResultBar(await this.#resultBarOnMain(remote, jobId, job));
+				throw error;
+			}
 			if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
 			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 			throw error;
@@ -6253,10 +6647,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<AsyncResultEntry | undefined> {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
-			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
-			throw new Error(yieldQueueStaleMessage("async-result"));
+		if (manager instanceof RemoteAsyncJobManager) {
+			const bar = await this.#resultBarOnMain(manager, jobId, job, checkSuppressed);
+			if (this.#isDisposed) return;
+			if (epoch !== this.#asyncDeliveryEpoch) throw new Error(CLOSED_ASYNC_DELIVERY);
+			throwResultBar(bar);
+		} else {
+			if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
+				throw new Error(CLOSED_ASYNC_DELIVERY);
+			if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+				throw new Error(yieldQueueStaleMessage("async-result"));
+		}
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		return { jobId, result: formatted, job, durationMs, epoch };
 	}
@@ -6265,41 +6666,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A released `wake: "all"` wave queues one delivery per member; formatting each on its own could reorder them,
 	 * or split them across follow-ups when an artifact write outlasts the idle window. The first member to arrive
 	 * formats every member still owed and enqueues them together in registration order; the others take the
-	 * receipts it left them.
+	 * receipts it left them. On a subagent worker that first member's reads of main are awaited; a member that
+	 * arrives meanwhile waits until it has left its receipts (see {@link #leadWaveOnMain}).
 	 */
-	async #deliverWave(manager: AsyncJobManagerApi, job: AsyncJob, text: string, epoch: number): Promise<void> {
+	async #deliverWave(
+		manager: AsyncJobManagerApi,
+		job: AsyncJob,
+		group: string,
+		text: string,
+		epoch: number,
+	): Promise<void> {
 		// The release queues its members synchronously, so one microtask later every one of them is pending.
 		await Promise.resolve();
+		const remote = manager instanceof RemoteAsyncJobManager ? manager : undefined;
+		if (remote) {
+			// No await between the last look at the mark and the claim check below, or the lead it starts.
+			for (let lead = this.#waveLeads.get(group); lead; lead = this.#waveLeads.get(group)) await lead;
+		}
 		const claimed = this.#waveClaims.get(job.id);
 		if (claimed) {
 			this.#waveClaims.delete(job.id);
 			if (claimed.generation === job.generation) return claimed.receipt;
 		}
 		if (this.#isDisposed) return;
-		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
-		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
-		// Job rows list in registration order; this member reads as the row its delivery carries.
-		const members = manager
-			.getAllJobs({ ownerId: job.ownerId })
-			.filter(
-				member =>
-					member.id === job.id ||
-					(member.deliveryGroup === job.deliveryGroup &&
-						this.#waveClaims.get(member.id)?.generation !== member.generation &&
-						this.#waveQueued.get(member.id) !== member.generation &&
-						manager.isDeliveryPending(member.id) &&
-						!manager.isDeliverySuppressed(member.id)),
-			)
-			.map(member => (member.id === job.id ? job : member));
-		if (!members.includes(job)) members.unshift(job);
-		const receipts = members.map(member => {
-			const receipt = Promise.withResolvers<void>();
-			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
-			receipt.promise.catch(() => {});
-			if (member !== job)
-				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
-			return receipt;
-		});
+		const wave = remote
+			? await this.#leadWaveOnMain(remote, job, group)
+			: this.#claimWave(job, this.#waveMembers(manager, job));
+		if (!wave) return;
+		const { members, receipts } = wave;
 		const entries = await Promise.allSettled(
 			members.map(member => {
 				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
@@ -6309,12 +6703,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Receipts before `next` are settled or handed to the yield queue.
 		let next = 0;
 		try {
+			const state = remote ? await waveStateOnMain(remote, members) : liveWaveState(manager);
+			if (remote && (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch)) throw new Error(CLOSED_ASYNC_DELIVERY);
 			// Judged once, after every member formatted: a watch that began or ended mid-format must not split the wave.
 			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
 			// or comes back when the watch ends, and the next batch collects them together.
-			const deferred = members.some(
-				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
-			);
+			const deferred = members.some(member => state.suppressed(member.id) && !state.consumed(member.id));
 			for (; next < entries.length; next++) {
 				const settled = entries[next]!;
 				const index = next;
@@ -6333,7 +6727,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					continue;
 				}
 				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
-				if (manager.isDeliverySuppressed(entry.jobId)) {
+				if (state.suppressed(entry.jobId)) {
 					reject(new Error(yieldQueueStaleMessage("async-result")));
 					continue;
 				}
@@ -6350,8 +6744,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const member of members) {
 				const claim = this.#waveClaims.get(member.id);
 				if (claim?.generation !== member.generation) continue;
-				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
-					this.#waveClaims.delete(member.id);
+				if (!state.pending(member.id) || state.suppressed(member.id)) this.#waveClaims.delete(member.id);
 			}
 		} catch (error) {
 			// A manager read failed (a worker's RPC can time out): settle every receipt not yet handed off and drop its
@@ -6366,12 +6759,101 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return receipts[members.indexOf(job)]!.promise;
 	}
 
+	/** The wave `job` leads, read from main's manager now: itself, then each sibling still owed to this session. */
+	#waveMembers(manager: AsyncJobManagerApi, job: AsyncJob): AsyncJob[] {
+		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
+		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
+		// Job rows list in registration order; this member reads as the row its delivery carries.
+		return this.#waveMembersOf(
+			job,
+			manager.getAllJobs({ ownerId: job.ownerId }),
+			member => manager.isDeliveryPending(member.id) && !manager.isDeliverySuppressed(member.id),
+		);
+	}
+
+	/** {@link #waveMembers} over `rows`, where `owed` says whether main still owes a sibling's delivery. */
+	#waveMembersOf(job: AsyncJob, rows: readonly AsyncJob[], owed: (member: AsyncJob) => boolean): AsyncJob[] {
+		const members = rows
+			.filter(
+				member =>
+					member.id === job.id ||
+					(member.deliveryGroup === job.deliveryGroup &&
+						this.#waveClaims.get(member.id)?.generation !== member.generation &&
+						this.#waveQueued.get(member.id) !== member.generation &&
+						owed(member)),
+			)
+			.map(member => (member.id === job.id ? job : member));
+		if (!members.includes(job)) members.unshift(job);
+		return members;
+	}
+
+	/** A receipt per member of the wave `job` leads; each sibling's is left for its own delivery to take. */
+	#claimWave(job: AsyncJob, members: AsyncJob[]): ClaimedWave {
+		const receipts = members.map(member => {
+			const receipt = Promise.withResolvers<void>();
+			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
+			receipt.promise.catch(() => {});
+			if (member !== job)
+				this.#waveClaims.set(member.id, { generation: member.generation, receipt: receipt.promise });
+			return receipt;
+		});
+		return { members, receipts };
+	}
+
+	/**
+	 * {@link #waveMembers} and {@link #claimWave} on a subagent worker, where main's answers are awaited. The group's
+	 * mark goes up before the first await and comes down on every exit, so a member that arrives meanwhile neither
+	 * leads a second wave nor waits on a mark nobody clears. Undefined once the session is disposed.
+	 */
+	async #leadWaveOnMain(
+		manager: RemoteAsyncJobManager,
+		job: AsyncJob,
+		group: string,
+	): Promise<ClaimedWave | undefined> {
+		const lead = Promise.withResolvers<void>();
+		this.#waveLeads.set(group, lead.promise);
+		try {
+			const [suppressed, rows] = await Promise.all([
+				manager.isDeliverySuppressedAsync(job.id),
+				manager.getAllJobsAsync({ ownerId: job.ownerId }),
+			]);
+			// As in {@link #waveMembers}: a wait that began watching this member since the sink's check leaves it owed.
+			if (suppressed) throw new Error(yieldQueueStaleMessage("async-result"));
+			const siblings = rows.filter(row => row.id !== job.id && row.deliveryGroup === group);
+			const owed = await Promise.all(
+				siblings.map(async sibling => {
+					const [pending, held] = await Promise.all([
+						manager.isDeliveryPendingAsync(sibling.id),
+						manager.isDeliverySuppressedAsync(sibling.id),
+					]);
+					return pending && !held ? sibling.id : undefined;
+				}),
+			);
+			if (this.#isDisposed) return undefined;
+			const owedIds = new Set(owed);
+			return this.#claimWave(
+				job,
+				this.#waveMembersOf(job, rows, member => owedIds.has(member.id)),
+			);
+		} finally {
+			if (this.#waveLeads.get(group) === lead.promise) this.#waveLeads.delete(group);
+			lead.resolve();
+		}
+	}
+
 	/**
 	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or the shown
-	 * branch records its dispatch or its result.
+	 * branch records its dispatch or its result. On a subagent worker main's job rows are awaited.
 	 */
-	#isTangent(id: string): boolean {
-		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
+	#isTangent(id: string): boolean | Promise<boolean> {
+		const manager = this.#asyncJobManager;
+		const ranTangent = (jobs: readonly AsyncJob[]): boolean =>
+			jobs.some(job => job.request !== undefined && job.agentId === id);
+		if (manager instanceof RemoteAsyncJobManager) {
+			const ranOnMain = manager.getAllJobsAsync().then(ranTangent);
+			return ranOnMain.then(ran => ran || branchRecordsTangent(this.sessionManager, id));
+		}
+		if (manager && ranTangent(manager.getAllJobs())) return true;
 		return branchRecordsTangent(this.sessionManager, id);
 	}
 
@@ -8116,8 +8598,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The stop pass of a run that ends before the one at the bottom. As there, a wake source that resumes the run
 			// leaves the hooks to the loop that then ends it. Compaction may have replaced `activeMessages` meanwhile.
 			const endLoopAfterStopHooks = async (refused: boolean): Promise<void> => {
+				const wake = this.#readsWakeOnMain() ? await this.#readMainWake() : undefined;
 				const continues =
-					!this.#wakeSources() && (await this.#emitSessionStopEvent(this.agent.state.messages, msg, refused));
+					!this.#wakeSources(wake?.owner) &&
+					(await this.#emitSessionStopEvent(this.agent.state.messages, msg, refused));
 				endLoop(continues ? { continuing: true } : undefined);
 			};
 			if (!msg) {
@@ -8500,6 +8984,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await endLoopAfterStopHooks(!compactionResult.noMethodCompacted);
 				return;
 			}
+			// On a subagent worker, main's wake inputs, read once for the stalled-waiter and wake-source checks below.
+			let wake: MainWakeRead | undefined;
 			// A capped empty stop still has stopReason "stop"; built-in reminders
 			// must not restart it after recovery has declared the turn terminal.
 			if (msg.stopReason !== "error" && emptyOutputRecovery !== "terminal") {
@@ -8536,7 +9022,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// Ahead of the wake-source pause and the stop hooks: agents blocked on this one stay
 				// blocked once nothing wakes it (a subagent's job that waits on it included).
-				if (this.#continueForStalledWaiters()) {
+				if (this.#readsWakeOnMain()) wake = await this.#readMainWake();
+				if (this.#continueForStalledWaiters(wake)) {
 					maintenanceRoute("stalled-waiters-notice");
 					endLoop({ continuing: true });
 					return;
@@ -8545,7 +9032,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Something outside the model will resume the run (a background job, a child agent, a
 			// queued peer message): the run pauses until it does, so stop hooks wait for a loop that
 			// actually ends the run (the todo reminder above defers the same way).
-			if (this.#wakeSources()) {
+			if (!wake && this.#readsWakeOnMain()) wake = await this.#readMainWake();
+			if (this.#wakeSources(wake?.owner)) {
 				endLoop();
 				return;
 			}
@@ -9316,16 +9804,61 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A source that goes away without waking the run (a cancelled job, a delivery
 	 * that started no turn, a child that finished without writing) therefore ends
 	 * it here.
+	 *
+	 * On a subagent worker the wake inputs live on main and are read with one awaited
+	 * call at a time ({@link #readMainWake}). A check asked for while that read is in
+	 * flight reads again once it lands, since the change that asked may be newer than
+	 * main's answer; a read that lands decides only if the session is still quiet.
 	 */
 	#checkRun(): void {
-		if (!this.#runActive || this.#isDisposed) return;
-		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return;
-		if (this.#hasAdmittedRunSubmission() || this.#settleCallbackFlushes > 0) return;
+		if (!this.#runQuiet()) return;
+		if (!this.#readsWakeOnMain()) {
+			this.#decideRun();
+			return;
+		}
+		if (this.#runCheckReading) {
+			this.#runCheckAgain = true;
+			return;
+		}
+		this.#runCheckReading = true;
+		this.#readMainWake().then(
+			wake => this.#runCheckRead(wake),
+			(error: unknown) => {
+				logger.warn("Failed to read main's wake inputs for the run check", {
+					agentId: this.#agentId,
+					error: String(error),
+				});
+				this.#runCheckRead(undefined);
+			},
+		);
+	}
+
+	/** The worker's run check after main answered (`wake`), or after the read failed (nothing is decided). */
+	#runCheckRead(wake: MainWakeRead | undefined): void {
+		this.#runCheckReading = false;
+		if (this.#runCheckAgain) {
+			this.#runCheckAgain = false;
+			this.#checkRun();
+			return;
+		}
+		// The read yielded to the event loop: a loop, a prompt, an abort or a transition may have started meanwhile.
+		if (wake && this.#runQuiet()) this.#decideRun(wake);
+	}
+
+	/** Whether the open run can be decided now: nothing in flight can still resume or end it. */
+	#runQuiet(): boolean {
+		if (!this.#runActive || this.#isDisposed) return false;
+		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return false;
+		if (this.#hasAdmittedRunSubmission() || this.#settleCallbackFlushes > 0) return false;
 		// The close of the window decides what still gets a turn, and re-checks.
-		if (this.#resetWindowDepth > 0) return;
+		if (this.#resetWindowDepth > 0) return false;
 		// Transitions and `/compact` detach the agent while they abort and rebuild; the
 		// reconnect re-checks.
-		if (this.#unsubscribeAgent === undefined) return;
+		return this.#unsubscribeAgent !== undefined;
+	}
+
+	/** The run check's decision once {@link #runQuiet}; `wake`: main's answers on a subagent worker. */
+	#decideRun(wake?: MainWakeRead): void {
 		// The live loop ended while the agent was detached, so its `agent_end` never routed.
 		this.#loopEnd ??= {
 			event: { type: "agent_end", messages: [] },
@@ -9335,13 +9868,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		// An agent may start blocking on this one after its loop stopped (a paused run): the
 		// stall guard's notice turn then continues the run, as at the loop's end.
-		if (this.#lastTurnSettledCleanly() && this.#continueForStalledWaiters()) {
+		if (this.#lastTurnSettledCleanly() && this.#continueForStalledWaiters(wake)) {
 			// A stop-time notice, not outside work, resumes the run.
 			if (!this.#loopEnd.paused) this.#loopEnd = { ...this.#loopEnd, yielded: false };
 			this.#pauseLoop(this.#loopEnd);
 			return;
 		}
-		if (this.#wakeSources()) {
+		if (this.#wakeSources(wake?.owner)) {
 			this.#pauseLoop(this.#loopEnd, true);
 			return;
 		}
@@ -9364,7 +9897,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#closePassiveDeliveries(): void {
-		this.#passiveCutoff = this.#asyncJobManager?.latestGeneration ?? 0;
+		const manager = this.#asyncJobManager;
+		const close = ++this.#passiveCloses;
+		if (manager instanceof RemoteAsyncJobManager) {
+			// A subagent worker awaits main's newest generation, and closes every passive delivery until it lands. Main
+			// answers in order, so a delivery of a job registered after it served the read arrives after the answer.
+			const previous = this.#passiveCutoff;
+			this.#passiveCutoff = Number.POSITIVE_INFINITY;
+			void manager.latestGenerationAsync().then(
+				latest => {
+					if (this.#passiveCloses === close) this.#passiveCutoff = latest;
+				},
+				(error: unknown) => {
+					if (this.#passiveCloses === close) this.#passiveCutoff = previous;
+					logger.warn("Failed to read the newest job generation", { error: String(error) });
+				},
+			);
+		} else {
+			this.#passiveCutoff = manager?.latestGeneration ?? 0;
+		}
 		this.yieldQueue.clear("passive-job-result");
 		this.yieldQueue.clear("passive-job-notify");
 	}
@@ -9500,6 +10051,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void {
 		this.#runStateListeners.add(listener);
 		return () => this.#runStateListeners.delete(listener);
+	}
+
+	/** The transitions are this thread's own: {@link subscribeRunState} makes no call. */
+	async subscribeRunStateAsync(listener: (state: "running" | "idle") => void): Promise<() => void> {
+		return this.subscribeRunState(listener);
 	}
 
 	subscribeSpeculationState(listener: () => void): () => void {
@@ -11195,7 +11751,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// subagent session dispose (e.g. `release({ tombstone: true })` during an
 		// explicit hard kill) leaves `#ownedAsyncJobManager` undefined and must
 		// propagate a generic cancellation so its nested children stay terminal.
-		this.#cancelOwnAsyncJobs(manager ? ASYNC_JOB_MANAGER_SHUTDOWN_REASON : undefined);
+		const closing = this.#cancelOwnAsyncJobs(manager ? ASYNC_JOB_MANAGER_SHUTDOWN_REASON : undefined);
+		if (closing) await closing;
 		if (!manager) return;
 
 		try {
@@ -11685,7 +12242,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Results left queued by a finished run still belong before the reset boundary.
 		await this.#bash.flushPending();
 		this.#eval.flushPending();
-		this.#cancelOwnAsyncJobs();
+		const closing = this.#cancelOwnAsyncJobs();
+		if (closing) await closing;
 		this.#maintenance.cancelSpeculation();
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
@@ -12739,7 +13297,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
-		if (this.#projectMoveInput || this.#runActive || this.#wakeSources() || this.#collabReplica) return;
+		const idle = () => !this.#projectMoveInput && !this.#runActive && !this.#collabReplica;
+		if (!idle()) return;
+		// A subagent worker's session reads main's part of the wake with one awaited call (a session focused in the
+		// interactive mode runs this timer), and reads its own state again after it.
+		const wake = this.#readsWakeOnMain() ? await this.#readMainWake() : undefined;
+		if (!idle() || this.#wakeSources(wake?.owner)) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -15439,6 +16002,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			// Flush any pending bash messages before the new prompt
 			await this.#bash.flushPending();
+			// On a subagent worker main answers for the queued job deliveries the prompt takes along.
+			const claim = this.#claimQueuedOnMain("idle");
+			if (claim) await claim;
 			// Cancelled while the bash messages flushed: none of the setup below runs.
 			if (setupAbort.signal.aborted) return false;
 			this.#eval.flushPending();
@@ -16902,42 +17468,85 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * idle, injects between requests otherwise, and ends a blocked `wait`. The
 	 * manager routes managed channels to the current owner, including after handoff.
 	 * An unmanaged channel belongs only to the transcript that opened it.
+	 *
+	 * Which of the two a channel is comes from the job's row. A subagent worker's manager
+	 * answers from main, and opening a channel must not hold the worker while main is
+	 * busy: there the row is awaited, and batches sent before it lands wait for it, in order.
 	 */
 	openAsyncNotify(job: AsyncNotifySource): (batch: NotifyBatch) => void {
 		const manager = this.#asyncJobManager;
-		const row = manager?.getJob(job.id);
-		if (manager && row?.ownerId) {
-			const { id, command, pattern } = job;
-			const generation = row.generation;
-			return batch => manager.notifyJob({ ...batch, id, generation, command, pattern });
-		}
 		const epoch = this.#asyncDeliveryEpoch;
-		return batch => {
+		const unmanaged = (batch: NotifyBatch): void => {
 			if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch) return;
 			this.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, { ...job, ...batch });
 		};
+		if (!manager) return unmanaged;
+		const routeBy = (row: AsyncJob | undefined): ((batch: NotifyBatch) => void) => {
+			if (!row?.ownerId) return unmanaged;
+			const { id, command, pattern } = job;
+			const generation = row.generation;
+			return batch => manager.notifyJob({ ...batch, id, generation, command, pattern });
+		};
+		if (!(manager instanceof RemoteAsyncJobManager)) return routeBy(manager.getJob(job.id));
+		let route: ((batch: NotifyBatch) => void) | undefined;
+		const waiting: NotifyBatch[] = [];
+		void manager.getJobAsync(job.id).then(
+			row => {
+				route = routeBy(row);
+				for (const batch of waiting.splice(0)) route(batch);
+			},
+			(error: unknown) => {
+				// Only a lost link to main rejects; the job's owner can no longer be reached.
+				logger.warn("Failed to open a job's notify channel", { id: job.id, error: String(error) });
+				route = () => {};
+				waiting.length = 0;
+			},
+		);
+		return batch => {
+			if (route) route(batch);
+			else waiting.push(batch);
+		};
 	}
 
+	/**
+	 * A job's `notify` batch, routed here by the manager. On a subagent worker its row is awaited (the manager answers
+	 * from main), and its take asks main again (see #claimQueuedOnMain). Batches queue in the order they arrived: each
+	 * waits for the one before it, whatever order their reads land in. Main's manager is read at once.
+	 */
 	#receiveJobNotify(batch: JobNotify): void {
 		const manager = this.#asyncJobManager;
-		const row = manager?.getJob(batch.id);
+		if (!manager) return;
+		if (!(manager instanceof RemoteAsyncJobManager)) {
+			this.#queueJobNotify(manager, batch, manager.getJob(batch.id));
+			return;
+		}
+		const read = manager.getJobAsync(batch.id);
+		this.#jobNotifyReceipts = this.#jobNotifyReceipts
+			.then(async () => this.#queueJobNotify(manager, batch, await read))
+			.catch((error: unknown) => {
+				logger.warn("Failed to queue a job's notify batch", { id: batch.id, error: String(error) });
+			});
+	}
+
+	#queueJobNotify(manager: AsyncJobManagerApi, batch: JobNotify, row: AsyncJob | undefined): void {
 		if (
 			this.#isDisposed ||
-			!manager ||
 			!row ||
 			row.generation !== batch.generation ||
 			row.ownerId !== this.#agentId ||
-			this.#staleJobDelivery(manager, row)
+			this.#jobDeliveryMovedOn(row, row)
 		)
 			return;
-		this.yieldQueue.enqueue<AsyncNotifyEntry>(
-			row.holdsRun === false ? "passive-job-notify" : ASYNC_NOTIFY_MESSAGE_TYPE,
-			{
-				...batch,
-				type: "bash",
-				running: () => manager.getJob(batch.id)?.status === "running",
-			},
-		);
+		const remote = manager instanceof RemoteAsyncJobManager;
+		// A worker's take asked main whether the job still runs (see #claimQueuedOnMain); main reads its row.
+		const entry: QueuedNotifyEntry = {
+			...batch,
+			type: "bash",
+			running: () =>
+				remote ? this.#takeVerdicts.get(entry)?.running === true : manager.getJob(batch.id)?.status === "running",
+		};
+		const kind = row.holdsRun === false ? "passive-job-notify" : ASYNC_NOTIFY_MESSAGE_TYPE;
+		this.yieldQueue.enqueue<QueuedNotifyEntry>(kind, entry);
 	}
 
 	/**
@@ -19113,7 +19722,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
-			this.#cancelOwnAsyncJobs();
+			const closing = this.#cancelOwnAsyncJobs();
+			if (closing) await closing;
 			await Promise.all([
 				this.waitForIdle(),
 				this.waitForAdmittedSubmissions(),
@@ -19486,8 +20096,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					takenRecorded = true;
 				});
 			}
-			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
-			this.#cancelOwnAsyncJobs();
+			// On a subagent worker main's rows are awaited; `getRunningJobs` is `getAllJobs` narrowed to running rows.
+			const manager = this.#asyncJobManager;
+			const ownJobs = { ownerId: this.#agentId };
+			const jobs =
+				manager instanceof RemoteAsyncJobManager
+					? (await manager.getAllJobsAsync(ownJobs)).filter(job => job.status === "running").length
+					: (manager?.getRunningJobs(ownJobs).length ?? 0);
+			const closing = this.#cancelOwnAsyncJobs();
+			if (closing) await closing;
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
 			this.#closeAllProviderSessions("new session");
@@ -21615,6 +22232,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasQueuedFrom(from);
 	}
 
+	/** Both reads are this thread's own. */
+	async canAnswerAsync(from: string): Promise<boolean> {
+		return this.isStreaming || this.hasQueuedIrcFrom(from);
+	}
+
 	/** Senders with an IRC message still queued here for a turn of its own. */
 	queuedIrcSenders(): string[] {
 		return this.#irc.queuedSenders();
@@ -22743,7 +23365,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// results would otherwise land in the resumed transcript. Cancelled after the cwd and
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
-			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			const closing = switchingToDifferentSession ? this.#cancelOwnAsyncJobs() : undefined;
+			if (closing) await closing;
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
 
@@ -23262,7 +23885,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// Cancelled once the new session exists, so a work pool this stops records its discards in the session the
 				// user goes on with too, and before the bash transition ends, whose leftover scan passes over running jobs.
-				this.#cancelOwnAsyncJobs();
+				const closing = this.#cancelOwnAsyncJobs();
+				if (closing) await closing;
 				await this.#secrets.load(
 					branchReferences(this.sessionManager).secretIds,
 					this.#obfuscator?.getNamedSecrets(),
@@ -23435,7 +24059,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the
 				// branch, a work pool this stops would append its discards to the leaf this branch is
 				// pinned to, and the branch would refuse the changed session.
-				this.#cancelOwnAsyncJobs();
+				const closing = this.#cancelOwnAsyncJobs();
+				if (closing) await closing;
 				await this.#secrets.load(
 					branchReferences(this.sessionManager).secretIds,
 					this.#obfuscator?.getNamedSecrets(),

@@ -5,7 +5,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ThreadId } from "../identity";
-import { rpcSync } from "../rpc";
+import { rpcNote } from "../rpc";
 
 /** Fire-and-forget callback the other thread may implement asynchronously. */
 export type WireCallback<A extends unknown[]> = (...args: A) => void | Promise<void>;
@@ -21,6 +21,32 @@ export function ignoreSettle(result: unknown): void {
 /** Wrap an unsubscribe received from main as a plain sync one. */
 export function localUnsubscribe(unsubscribe: WireUnsubscribe): () => void {
 	return () => ignoreSettle(unsubscribe());
+}
+
+/**
+ * The unsubscribe of a subscription a worker opens on main with an awaited call (`open`), for the worker at once: it
+ * does not wait for main. Main serves a worker's frames in the order the worker sent them, so the subscription is in
+ * place on main before main serves any later call or notification of this worker. An unsubscribe before main answered
+ * runs once the answer lands. A failed open (a closed link) leaves nothing to undo; it is logged with `label`.
+ */
+export function openedOnMain(label: string, open: Promise<WireUnsubscribe>): () => void {
+	let closed = false;
+	let opened: WireUnsubscribe | undefined;
+	open.then(
+		unsubscribe => {
+			if (closed) ignoreSettle(unsubscribe());
+			else opened = unsubscribe;
+		},
+		(error: unknown) =>
+			logger.warn("Could not open a subscription on main", { subscription: label, error: String(error) }),
+	);
+	return () => {
+		if (closed) return;
+		closed = true;
+		const unsubscribe = opened;
+		opened = undefined;
+		if (unsubscribe) ignoreSettle(unsubscribe());
+	};
 }
 
 /**
@@ -41,7 +67,9 @@ export function releasingOnce(off: () => void): () => void {
 
 /**
  * Track a subscription a worker holds on a main object in `subscriptions` (released when
- * the worker exits); returns its unsubscribe, run-once and synchronous for the worker.
+ * the worker exits); returns its unsubscribe, run-once. The worker calls it with a
+ * notification (`rpcNote`): the call returns at once, and main runs it in the order of the
+ * worker's frames, so nothing the worker sends after it reaches the subscription.
  */
 export function trackWorkerSubscription(subscriptions: Set<() => void>, off: () => void): () => void {
 	const unsubscribe = releasingOnce(() => {
@@ -49,7 +77,7 @@ export function trackWorkerSubscription(subscriptions: Set<() => void>, off: () 
 		off();
 	});
 	subscriptions.add(unsubscribe);
-	return rpcSync(unsubscribe);
+	return rpcNote(unsubscribe);
 }
 
 /**

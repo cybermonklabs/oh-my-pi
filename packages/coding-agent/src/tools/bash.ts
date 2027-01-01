@@ -43,10 +43,11 @@ import {
 	formatAsyncJobLabel,
 	type NotifyPattern,
 	OutputNotifier,
-	promoteRunningForegroundJob,
+	promoteRunningForegroundJobAsync,
 	raceJobSettlement,
 	resolveAutoBackgroundWaitMs,
 } from "../async";
+import type { AsyncJobRegisterOptions, AsyncJobRun } from "../async/job-manager";
 import { LineJournal, runJobOutputs } from "../async/job-output";
 import { NotifyAllowance } from "../async/notify";
 import {
@@ -1675,7 +1676,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return text + formatOutputNotice(result.details?.meta);
 	}
 
-	#startManagedBashJob(options: {
+	/**
+	 * Registers the command as a foreground-backed job unless main's manager is at capacity: undefined, registering
+	 * nothing, at capacity. One awaited call does the check and the register on main, so a subagent worker does not
+	 * park on main for either, and no job lands between them.
+	 */
+	async #startManagedBashJob(options: {
 		seconds?: number;
 		maxTimeout: number;
 		command: string;
@@ -1707,7 +1713,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onAwaitingVerdict?: () => () => void;
 		/** Receives each raw output chunk once, for a client's live terminal card. */
 		liveOutput?: (chunk: string) => void;
-	}): ManagedBashJobHandle {
+		/** Refuse the job at the running-job cap instead of returning none (an `async` call). */
+		refuseAtCapacity?: boolean;
+	}): Promise<ManagedBashJobHandle | undefined> {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
 			throw new ToolError("Background job manager unavailable for this session.");
@@ -1766,223 +1774,224 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			awaitingApproval: () => verdictWait(deadline),
 		};
 
-		const jobId = manager.register(
-			"bash",
-			label,
-			async ({ jobId, signal: runSignal, reportProgress }) => {
-				// Records the job's progress and shows it on the call's card: plain output
-				// while the call still waits on it, the job frame (`details.async`) once
-				// backgrounded, so the card keeps filling and settles with the job.
-				const report = async (text: string, details: BashProgressDetails): Promise<void> => {
-					text = sanitizeOutput?.(text) ?? text;
-					const safe = toolSecrets?.transformResult({ content: [], details }, "bash");
-					details = (safe?.details ?? details) as BashProgressDetails;
-					latestText = text;
-					const reported = reportProgress(text, { ...details });
-					// `output` feeds job listings; the card already shows `text`.
-					const { output: _output, ...frame } = details;
-					options.onUpdate?.({
-						content: [{ type: "text", text }],
-						details: withLiveDetails(backgrounded ? frame : { ...latestProgressDetails, job: jobId }),
-					});
-					await reported;
-				};
-				const toolCommandFrames = new LiveFrames(() => {
-					void report(latestText, {
-						output: latestText,
-						async: { state: "running", jobId, type: "bash" },
-					});
-				}, TOOL_COMMAND_FRAME_MS);
-				// `#execute` refused the call when this session has no notify channel.
-				const notify = options.notify;
-				const emitNotify =
-					notify &&
-					this.session.openAsyncNotify?.({
-						id: jobId,
-						type: "bash",
-						command: observableCommand,
-						pattern: sanitizeOutput?.(notify.source) ?? notify.source,
-						running: () => manager.getJob(jobId)?.status === "running",
-					});
-				const notifier =
-					notify && emitNotify
-						? new OutputNotifier(
-								notify,
-								notifyTap,
-								batch => {
-									if (!sanitizeOutput) return emitNotify(batch);
-									const text = sanitizeOutput(batch.lines.join("\n"));
-									emitNotify({ ...batch, lines: text.split("\n") });
-								},
-								{ allowance: notifyAllowance },
-							)
-						: undefined;
-				// A cancelled job reports nothing more, even while its command is still shutting down.
-				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
-				const commandSignal = toolCommandSignal(runSignal);
-				const wallTimeStart = performance.now();
-				try {
-					const result = await executeBash(options.command, {
-						cwd: options.commandCwd,
-						env: options.sessionEnv,
-						minimize: !nativeShapingOff(this.session),
-						sessionKey: options.sessionId,
-						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
-						timeout: options.timeoutMs ?? 0,
-						deadline,
-						backgroundJobs: shellJobLaunch(this.session, {
-							sessionId: options.sessionId,
-							toolCallId: options.toolCallId,
-							cwd: options.commandCwd,
-							parentJobId: jobId,
-							seconds: options.seconds,
-							maxTimeout: options.maxTimeout,
-							deadline,
-							sanitize: sanitizeOutput,
+		const run: AsyncJobRun = async ({ jobId, signal: runSignal, reportProgress }) => {
+			// Records the job's progress and shows it on the call's card: plain output
+			// while the call still waits on it, the job frame (`details.async`) once
+			// backgrounded, so the card keeps filling and settles with the job.
+			const report = async (text: string, details: BashProgressDetails): Promise<void> => {
+				text = sanitizeOutput?.(text) ?? text;
+				const safe = toolSecrets?.transformResult({ content: [], details }, "bash");
+				details = (safe?.details ?? details) as BashProgressDetails;
+				latestText = text;
+				const reported = reportProgress(text, { ...details });
+				// `output` feeds job listings; the card already shows `text`.
+				const { output: _output, ...frame } = details;
+				options.onUpdate?.({
+					content: [{ type: "text", text }],
+					details: withLiveDetails(backgrounded ? frame : { ...latestProgressDetails, job: jobId }),
+				});
+				await reported;
+			};
+			const toolCommandFrames = new LiveFrames(() => {
+				void report(latestText, {
+					output: latestText,
+					async: { state: "running", jobId, type: "bash" },
+				});
+			}, TOOL_COMMAND_FRAME_MS);
+			// `#execute` refused the call when this session has no notify channel.
+			const notify = options.notify;
+			const emitNotify =
+				notify &&
+				this.session.openAsyncNotify?.({
+					id: jobId,
+					type: "bash",
+					command: observableCommand,
+					pattern: sanitizeOutput?.(notify.source) ?? notify.source,
+					running: () => manager.getJob(jobId)?.status === "running",
+				});
+			const notifier =
+				notify && emitNotify
+					? new OutputNotifier(
 							notify,
-							notifyAllowance,
-						}),
-						signal: runSignal,
-						gitGuard: cfgBashGitGuard.get(this.session.settings),
-						ovnfs: ovnfsCommand(this.session.settings),
-						// Bound to the job's own signal: the job outlives the call that started it.
-						filesystem: this.#urlFilesystem(
-							runSignal,
-							{
-								tier: options.approvalTier,
-								onWrite: noticeUrlWrites(notices),
-								toolCallId: options.toolCallId,
+							notifyTap,
+							batch => {
+								if (!sanitizeOutput) return emitNotify(batch);
+								const text = sanitizeOutput(batch.lines.join("\n"));
+								emitNotify({ ...batch, lines: text.split("\n") });
 							},
-							access,
-						).shellFilesystem(),
-						speech: sessionShellSpeech(this.session),
-						commands: this.#shellCommands(options.toolCommands, {
-							toolCallId: options.toolCallId,
-							// The job's own signal: the run outlives a call that returned when it was backgrounded.
-							lifetime: commandSignal,
-							context: toolContext,
-							recorder: toolCommandRecorder,
-							onChange: () => toolCommandFrames.request(),
-						}),
-						allocateArtifact: this.session.allocateOutputArtifact,
-						sanitizeOutput,
-						onChunk: chunk => {
-							outputModified = Date.now();
-							journal.push(chunk);
-							if (!sanitizeOutput || notifier) notifyTap.append(chunk);
-							if (backgrounded) notifier?.poll();
-							else notifier?.skip();
-						},
-						onRawChunk: options.liveOutput,
-						onPreview: text => {
-							if (sanitizeOutput) outputTap.updateSnapshot(text);
-							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
-						},
-						onTrace: cfgDisplayShellVisualization.get(this.session.settings)
-							? trace => {
-									liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
-										trace) as ShellTrace;
-									void report(latestText, {
-										output: latestText,
-										async: { state: "running", jobId, type: "bash" },
-									});
-								}
-							: undefined,
-						onMinimizedSave: originalText =>
-							saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-						streams,
-						onStart: probe => {
-							pids = probe;
-						},
-					}).finally(() => {
-						commandSignal.end();
-						toolCommandFrames.stop();
-						pids = NO_PIDS;
-						liveTrace = undefined;
-						journal.end();
-						outputTap.close();
-						if (notifyTap !== outputTap) notifyTap.close();
-						// The result that follows carries the job's last output, matches included.
-						notifier?.stop();
-					});
-					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
-					const wallTimeMs = performance.now() - wallTimeStart;
-					const rawResult = await this.#buildCompletedResult(result, options.timeoutSec, {
-						command: observableCommand,
-						cwd: observableCwd,
-						sanitizeOutput,
-						requestedTimeoutSec: options.requestedTimeoutSec,
-						notices,
-						wallTimeMs,
+							{ allowance: notifyAllowance },
+						)
+					: undefined;
+			// A cancelled job reports nothing more, even while its command is still shutting down.
+			if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
+			const commandSignal = toolCommandSignal(runSignal);
+			const wallTimeStart = performance.now();
+			try {
+				const result = await executeBash(options.command, {
+					cwd: options.commandCwd,
+					env: options.sessionEnv,
+					minimize: !nativeShapingOff(this.session),
+					sessionKey: options.sessionId,
+					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
+					timeout: options.timeoutMs ?? 0,
+					deadline,
+					backgroundJobs: shellJobLaunch(this.session, {
+						sessionId: options.sessionId,
 						toolCallId: options.toolCallId,
-						programmatic: options.context?.programmatic === true,
-						toolCommands: toolCommandRecorder.list(),
+						cwd: options.commandCwd,
+						parentJobId: jobId,
+						seconds: options.seconds,
+						maxTimeout: options.maxTimeout,
+						deadline,
+						sanitize: sanitizeOutput,
+						notify,
+						notifyAllowance,
+					}),
+					signal: runSignal,
+					gitGuard: cfgBashGitGuard.get(this.session.settings),
+					ovnfs: ovnfsCommand(this.session.settings),
+					// Bound to the job's own signal: the job outlives the call that started it.
+					filesystem: await this.#urlFilesystem(
+						runSignal,
+						{
+							tier: options.approvalTier,
+							onWrite: noticeUrlWrites(notices),
+							toolCallId: options.toolCallId,
+						},
 						access,
-					});
-					const finalResult = (toolSecrets?.transformResult(rawResult, "bash") ?? rawResult) as typeof rawResult;
-					const finalText = this.#extractTextResult(finalResult);
-					latestText = finalText;
-					const images = finalResult.content.filter((block): block is ImageContent => block.type === "image");
-					latestProgressDetails = {
-						...finalResult.details,
-						...(images.length > 0 ? { images } : {}),
-					};
-					// Hand the detailed result to the foreground auto-background
-					// waiter (which renders it, footer included) before deciding
-					// the job's terminal state.
-					completion.resolve({ kind: "completed", result: finalResult });
-					if (finalResult.isError === true) {
-						// A non-zero exit is a completed command that failed. Re-enter
-						// the failure path so the job manager records it as failed and
-						// delivers the error text, matching prior throw-based behavior.
-						throw new ToolError(finalText);
-					}
-					await report(finalText, {
-						...latestProgressDetails,
-						async: { state: "completed", jobId, type: "bash" },
-					});
-					return finalText;
-				} catch (error) {
-					const rawMessage = error instanceof Error ? error.message : String(error);
-					const message = sanitizeOutput?.(rawMessage) ?? rawMessage;
-					const failure = message === rawMessage ? error : new Error(message);
-					completion.resolve({ kind: "failed", error: failure });
-					// Only a cancel aborts the job's own signal (deadlines end in a timed-out result).
-					await report(message, {
-						...latestProgressDetails,
-						async: { state: runSignal.aborted ? "cancelled" : "failed", jobId, type: "bash" },
-					});
-					throw failure;
-				}
-			},
-			{
-				ownerId: this.session.getAgentId?.() ?? undefined,
-				foreground: true,
-				origin: "command",
-				// The run's own deadline, so job listings (wait, proc://) show when the command is killed.
-				deadlineAt: options.timeoutMs ? Date.now() + options.timeoutMs : undefined,
-				outputs: runJobOutputs(journal, streams, sanitizeOutput),
-				process: {
+					).shellFilesystemAsync(),
+					speech: sessionShellSpeech(this.session),
+					commands: this.#shellCommands(options.toolCommands, {
+						toolCallId: options.toolCallId,
+						// The job's own signal: the run outlives a call that returned when it was backgrounded.
+						lifetime: commandSignal,
+						context: toolContext,
+						recorder: toolCommandRecorder,
+						onChange: () => toolCommandFrames.request(),
+					}),
+					allocateArtifact: this.session.allocateOutputArtifact,
+					sanitizeOutput,
+					onChunk: chunk => {
+						outputModified = Date.now();
+						journal.push(chunk);
+						if (!sanitizeOutput || notifier) notifyTap.append(chunk);
+						if (backgrounded) notifier?.poll();
+						else notifier?.skip();
+					},
+					onRawChunk: options.liveOutput,
+					onPreview: text => {
+						if (sanitizeOutput) outputTap.updateSnapshot(text);
+						void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
+					},
+					onTrace: cfgDisplayShellVisualization.get(this.session.settings)
+						? trace => {
+								liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
+									trace) as ShellTrace;
+								void report(latestText, {
+									output: latestText,
+									async: { state: "running", jobId, type: "bash" },
+								});
+							}
+						: undefined,
+					onMinimizedSave: originalText =>
+						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
+					streams,
+					onStart: probe => {
+						pids = probe;
+					},
+				}).finally(() => {
+					commandSignal.end();
+					toolCommandFrames.stop();
+					pids = NO_PIDS;
+					liveTrace = undefined;
+					journal.end();
+					outputTap.close();
+					if (notifyTap !== outputTap) notifyTap.close();
+					// The result that follows carries the job's last output, matches included.
+					notifier?.stop();
+				});
+				if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
+				const wallTimeMs = performance.now() - wallTimeStart;
+				const rawResult = await this.#buildCompletedResult(result, options.timeoutSec, {
 					command: observableCommand,
 					cwd: observableCwd,
-					pids: () => pids(),
-					streams: sanitizeOutput ? undefined : streams,
-					outputModified: () => outputModified,
-					trace: () => liveTrace ?? latestProgressDetails?.trace,
-				},
-				intent: options.intent,
-				toolCallId: options.toolCallId,
-				widgetInputs: {
-					sources: () => (pipeSources ? [outputTap, ...pipeSources.list()] : [outputTap]),
-					brief: () => ({
-						kind: "bash",
-						command: observableCommand,
-						timeoutSec: options.timeoutSec,
-						intent: options.intent,
-					}),
-				},
+					sanitizeOutput,
+					requestedTimeoutSec: options.requestedTimeoutSec,
+					notices,
+					wallTimeMs,
+					toolCallId: options.toolCallId,
+					programmatic: options.context?.programmatic === true,
+					toolCommands: toolCommandRecorder.list(),
+					access,
+				});
+				const finalResult = (toolSecrets?.transformResult(rawResult, "bash") ?? rawResult) as typeof rawResult;
+				const finalText = this.#extractTextResult(finalResult);
+				latestText = finalText;
+				const images = finalResult.content.filter((block): block is ImageContent => block.type === "image");
+				latestProgressDetails = {
+					...finalResult.details,
+					...(images.length > 0 ? { images } : {}),
+				};
+				// Hand the detailed result to the foreground auto-background
+				// waiter (which renders it, footer included) before deciding
+				// the job's terminal state.
+				completion.resolve({ kind: "completed", result: finalResult });
+				if (finalResult.isError === true) {
+					// A non-zero exit is a completed command that failed. Re-enter
+					// the failure path so the job manager records it as failed and
+					// delivers the error text, matching prior throw-based behavior.
+					throw new ToolError(finalText);
+				}
+				await report(finalText, {
+					...latestProgressDetails,
+					async: { state: "completed", jobId, type: "bash" },
+				});
+				return finalText;
+			} catch (error) {
+				const rawMessage = error instanceof Error ? error.message : String(error);
+				const message = sanitizeOutput?.(rawMessage) ?? rawMessage;
+				const failure = message === rawMessage ? error : new Error(message);
+				completion.resolve({ kind: "failed", error: failure });
+				// Only a cancel aborts the job's own signal (deadlines end in a timed-out result).
+				await report(message, {
+					...latestProgressDetails,
+					async: { state: runSignal.aborted ? "cancelled" : "failed", jobId, type: "bash" },
+				});
+				throw failure;
+			}
+		};
+		const registerOptions: AsyncJobRegisterOptions = {
+			ownerId: this.session.getAgentId?.() ?? undefined,
+			foreground: true,
+			origin: "command",
+			// The run's own deadline, so job listings (wait, proc://) show when the command is killed.
+			deadlineAt: options.timeoutMs ? Date.now() + options.timeoutMs : undefined,
+			outputs: runJobOutputs(journal, streams, sanitizeOutput),
+			process: {
+				command: observableCommand,
+				cwd: observableCwd,
+				pids: () => pids(),
+				streams: sanitizeOutput ? undefined : streams,
+				outputModified: () => outputModified,
+				trace: () => liveTrace ?? latestProgressDetails?.trace,
 			},
-		);
+			intent: options.intent,
+			toolCallId: options.toolCallId,
+			widgetInputs: {
+				sources: () => (pipeSources ? [outputTap, ...pipeSources.list()] : [outputTap]),
+				brief: () => ({
+					kind: "bash",
+					command: observableCommand,
+					timeoutSec: options.timeoutSec,
+					intent: options.intent,
+				}),
+			},
+		};
+		// An `async` call is refused at the running-job cap; any other call runs in the foreground there.
+		const jobId = options.refuseAtCapacity
+			? await manager.registerAsync("bash", label, run, registerOptions)
+			: await manager.registerUnlessAtCapacity("bash", label, run, registerOptions);
+		if (jobId === undefined) return undefined;
 
 		return {
 			jobId,
@@ -2299,40 +2308,44 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const autoBgManager = this.session.asyncJobManager;
 		if (asyncRequested && !autoBgManager) throw new ToolError("async is unavailable in this session.");
+		// A tool command about to ask the user promotes the run to the background at once.
+		const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
+		const verdictHold = new VerdictHold();
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up. An `async` call
 		// is refused there: its caller asked not to wait for the command.
-		if (autoBgManager && (asyncRequested || (!pty && !autoBgManager.atCapacity))) {
+		const job =
+			autoBgManager && (asyncRequested || !pty)
+				? await this.#startManagedBashJob({
+						seconds: rawTimeout,
+						maxTimeout,
+						command,
+						commandCwd,
+						timeoutMs,
+						timeoutSec,
+						requestedTimeoutSec: rawTimeout,
+						notices: pendingNotices,
+						onUpdate,
+						notify,
+						approvalTier,
+						sessionId,
+						sessionEnv,
+						intent: this.session.getToolCallIntent?.(toolCallId),
+						toolCallId,
+						toolCommands: toolCommandNameList,
+						context: ctx,
+						onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
+						onAwaitingVerdict: () => verdictHold.acquire(),
+						liveOutput,
+						refuseAtCapacity: asyncRequested,
+					})
+				: undefined;
+		if (autoBgManager && job) {
 			const foregroundWaitMs = asyncRequested
 				? 0
 				: this.session.timedPromotion !== false
 					? resolveAutoBackgroundWaitMs(timeoutMs)
 					: undefined;
-			// A tool command about to ask the user promotes the run to the background at once.
-			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
-			const verdictHold = new VerdictHold();
-			const job = this.#startManagedBashJob({
-				seconds: rawTimeout,
-				maxTimeout,
-				command,
-				commandCwd,
-				timeoutMs,
-				timeoutSec,
-				requestedTimeoutSec: rawTimeout,
-				notices: pendingNotices,
-				onUpdate,
-				notify,
-				approvalTier,
-				sessionId,
-				sessionEnv,
-				intent: this.session.getToolCallIntent?.(toolCallId),
-				toolCallId,
-				toolCommands: toolCommandNameList,
-				context: ctx,
-				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
-				onAwaitingVerdict: () => verdictHold.acquire(),
-				liveOutput,
-			});
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
 			// finishing within the wait never surfaces as a background job.
@@ -2379,13 +2392,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// still report the abort. The request decides, not which signal won the race.
 			const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
 			if (waitResult.kind === "aborted" && !detachRequested) {
-				autoBgManager.cancel(job.jobId);
+				await autoBgManager.cancelAsync(job.jobId);
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}
 			// Main may have cancelled the row, or the command may have settled, while the wait reported:
 			// promote only a row that still runs in the foreground.
-			const promotion = promoteRunningForegroundJob(autoBgManager, job.jobId, {
+			const promotion = await promoteRunningForegroundJobAsync(autoBgManager, job.jobId, {
 				foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
 			});
 			if (promotion === "settled") {
@@ -2477,7 +2490,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}),
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),
-					filesystem: this.#urlFilesystem(
+					filesystem: await this.#urlFilesystem(
 						signal,
 						{
 							tier: approvalTier,
@@ -2485,7 +2498,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							toolCallId,
 						},
 						access,
-					).shellFilesystem(),
+					).shellFilesystemAsync(),
 					speech: sessionShellSpeech(this.session),
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {
