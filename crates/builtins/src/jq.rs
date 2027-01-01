@@ -2997,7 +2997,7 @@ fn real_main(
 			// stream reaches it (the slurp so far, a value that goes on into
 			// it): its load fails once both together pass the limit, and the
 			// read then fails as for input past the limit in it.
-			let beside = session.input.held.get();
+			let beside = 0;
 			let (name, loaded) = if name.as_os_str() == "-" {
 				(String::from("<stdin>"), read::read_beside(stdin, beside, limit))
 			} else {
