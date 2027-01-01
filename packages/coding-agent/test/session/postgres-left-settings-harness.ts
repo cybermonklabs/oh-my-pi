@@ -461,6 +461,15 @@ export interface LeftLogVerdict {
 
 const LOG_PREFIX = /^.*? pid=(\d+) app=(.*?) code=([0-9A-Z]{5}) ([A-Z0-9]+): {2}/;
 const EXECUTE = /^execute [^:]+: /;
+
+/** The text of a `statement:` or `execute` line, as the `STATEMENT` record of its `ERROR` gives it; else undefined. */
+function loggedText(record: { readonly level: string; readonly message: string }): string | undefined {
+	if (record.level !== "LOG") return undefined;
+	if (record.message.startsWith("statement: ")) return record.message.slice(11);
+	const execute = EXECUTE.exec(record.message);
+	return execute ? record.message.slice(execute[0].length) : undefined;
+}
+
 const DEBUG_PRINT_MESSAGES = ["parse tree:", "rewritten parse tree:", "plan:"];
 /**
  * The records PostgreSQL writes with a debug print's `LOG` record, in order:
@@ -515,8 +524,13 @@ function* logLines(log: string): Generator<ParsedLine> {
  * store's: both records are allowed and neither is in `errors`. Every other
  * line of those backends is flagged. Each
  * backend's `statement:` and `execute` lines, less those that begin with
- * `marker`, must number its recorded messages. Lines of other backends are
- * not read.
+ * `marker`, must number its recorded messages. A message of the store's
+ * that the server refused before it logged it (an extended-protocol `Parse`
+ * or `Bind` that fails, as a `SELECT` of a table the role may not read fails
+ * at `Bind`, logs no `execute` line) counts by the `STATEMENT` record of
+ * its `ERROR`: one whose text is not that of the `statement:` or `execute`
+ * line just before the `ERROR` on its backend (`DETAIL` records aside),
+ * which counted the message already. Lines of other backends are not read.
  */
 export function checkServerLog(
 	log: string,
@@ -535,15 +549,24 @@ export function checkServerLog(
 	const records = [...logLines(log)];
 	/** The `ERROR` records of the test's own messages, each with the `STATEMENT` record that names the message. */
 	const ownFailures = new Set<ParsedLine>();
+	/** The `STATEMENT` records of the store's messages the server refused before it logged them. */
+	const refused = new Set<ParsedLine>();
 	const lastError = new Map<number, ParsedLine>();
+	/** Per backend: the text of its last `statement:` or `execute` line, while no other record but `DETAIL` follows. */
+	const logged = new Map<number, string | undefined>();
 	for (const record of records) {
 		const error = lastError.get(record.pid);
 		lastError.delete(record.pid);
-		if (error && record.level === "STATEMENT" && record.message.startsWith(marker)) {
-			ownFailures.add(error);
-			ownFailures.add(record);
+		if (error && record.level === "STATEMENT") {
+			if (record.message.startsWith(marker)) {
+				ownFailures.add(error);
+				ownFailures.add(record);
+			} else if (logged.get(record.pid) !== record.message) {
+				refused.add(record);
+			}
 		}
 		if (record.level === "ERROR") lastError.set(record.pid, record);
+		else if (record.level !== "DETAIL") logged.set(record.pid, loggedText(record));
 	}
 	for (const parsed of records) {
 		const store = pids.get(parsed.pid);
@@ -551,7 +574,10 @@ export function checkServerLog(
 		const { message, ...line } = parsed;
 		const statement = line.level === "LOG" && message.startsWith("statement: ") ? message.slice(11) : undefined;
 		const own = statement?.startsWith(marker) === true;
-		if ((statement !== undefined || (line.level === "LOG" && EXECUTE.test(message))) && !own) {
+		if (
+			((statement !== undefined || (line.level === "LOG" && EXECUTE.test(message))) && !own) ||
+			refused.has(parsed)
+		) {
 			lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
 		}
 		if (line.level === "ERROR") errors.push(line);
