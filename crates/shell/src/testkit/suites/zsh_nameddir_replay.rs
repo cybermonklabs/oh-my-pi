@@ -91,3 +91,44 @@ fn a_named_directory_read_beside_a_parked_word_replays_in_order() {
 	}
 	assert_eq!(got, want, "(p_pending, row, Some((stdout, stderr)) or None if not done, runs)");
 }
+
+/// Each row: its name, its code, and what zsh 5.9 prints, in an
+/// interactive shell and in one that is not: a later word of the command
+/// changes what the name stands for while a `~name` before it waits.
+const LATER: [(&str, &str, &str); 3] = [
+	("mathfn", "mf() { d=/usr }; functions -M mf 0 0; d=/opt; echo ~d $(( mf() ))", "/usr 0\n"),
+	(
+		"ndassign",
+		"d=/opt; echo ~d ${nameddirs[d]::=/usr} $(echo x >> /runs/ndassign; echo hi)",
+		"/usr /usr hi\n",
+	),
+	(
+		"forloop",
+		"mf() { d=/usr }; functions -M mf 0 0; d=/opt; for x in ~d $(( mf() )); do echo $x; done",
+		"/usr\n0\n",
+	),
+];
+
+/// Every row of [`LATER`] prints zsh's output and runs its substitution
+/// once, in both shells, with every file-system answer at once and with
+/// every answer pending first.
+#[test]
+fn a_named_directory_takes_what_a_later_word_gave_it() {
+	let mut got = Vec::new();
+	let mut want = Vec::new();
+	for p_pending in [0.0, 1.0] {
+		for interactive in [false, true] {
+			for (row, code, out) in LATER {
+				let fs = world(p_pending);
+				let ran = run_bounded(&fs, code, interactive);
+				let subs = usize::from(code.contains("/runs/"));
+				got.push((p_pending, interactive, row, ran, runs(&fs, row)));
+				want.push((p_pending, interactive, row, Some((out.to_owned(), String::new())), subs));
+			}
+		}
+	}
+	assert_eq!(
+		got, want,
+		"(p_pending, interactive, row, Some((stdout, stderr)) or None if not done, runs)"
+	);
+}

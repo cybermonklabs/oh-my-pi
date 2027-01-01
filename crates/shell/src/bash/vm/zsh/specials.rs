@@ -1467,6 +1467,29 @@ pub(super) fn read_once(
 	ex: &mut Expander<'_, '_>,
 	read: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<BString>>,
 ) -> X<Vec<BString>> {
+	read_logged(ex, false, read)
+}
+
+/// [`read_once`], except that a later pass takes what the read finds
+/// again over the first pass's words, when it asks for nothing beyond
+/// the logged answers: a later word of the first pass may have changed
+/// what the read finds (`~d` before a math function that assigns `d`).
+///
+/// # Errors
+/// Whatever `read` returns.
+pub(super) fn read_again(
+	ex: &mut Expander<'_, '_>,
+	read: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<BString>>,
+) -> X<Vec<BString>> {
+	read_logged(ex, true, read)
+}
+
+/// [`read_once`], or [`read_again`] if `again_wins`.
+fn read_logged(
+	ex: &mut Expander<'_, '_>,
+	again_wins: bool,
+	read: impl FnOnce(&mut Expander<'_, '_>) -> X<Vec<BString>>,
+) -> X<Vec<BString>> {
 	use crate::bash::vm::proc::Atom;
 	if !ex.record {
 		return read(ex);
@@ -1484,6 +1507,7 @@ pub(super) fn read_once(
 			ex.log.extend(rest);
 			ex.cursor = end;
 			return match again {
+				Ok(found) if again_wins => Ok(found),
 				Ok(_) | Err(Stop::Probe(_)) => Ok(words),
 				Err(e) => Err(e),
 			};
