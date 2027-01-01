@@ -7067,7 +7067,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		});
 		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.
-		if (!done.refused) await AgentRegistry.global().setHistoryAsync(id, { outputPath: result.outputPath });
+		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
 		driver.publishing = false;
