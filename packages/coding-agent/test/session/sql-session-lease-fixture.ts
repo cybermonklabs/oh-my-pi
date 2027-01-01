@@ -406,9 +406,15 @@ export async function cliDatabase(
 /**
  * A stored session `id` for a CLI run in `dir`, written through `dsn`: the CLI's home, whose default model is a
  * loopback that fails any request (none at all with `model: false`), the session directory, the session's file,
- * and a DSN file naming `dsn`.
+ * and a DSN file naming `dsn`. With `agentMesh: false` the home turns cross-instance messaging off
+ * (`task.crossInstance`): the CLI then never joins the agent mesh, which would start the per-user daemon.
  */
-export async function cliSession(dir: TempDir, dsn: string, id: string, options: { model?: boolean } = {}) {
+export async function cliSession(
+	dir: TempDir,
+	dsn: string,
+	id: string,
+	options: { model?: boolean; agentMesh?: boolean } = {},
+) {
 	const cwd = dir.path();
 	const home = dir.join("home");
 	const sessionDir = dir.join("sessions");
@@ -439,14 +445,12 @@ export async function cliSession(dir: TempDir, dsn: string, id: string, options:
 			}),
 		);
 	}
-	await Bun.write(
-		path.join(agentDir, "config.yml"),
-		JSON.stringify(
-			options.model === false
-				? { retry: { enabled: false } }
-				: { modelRoles: { default: "loopback/default-model" }, retry: { enabled: false } },
-		),
-	);
+	const config: Record<string, unknown> =
+		options.model === false
+			? { retry: { enabled: false } }
+			: { modelRoles: { default: "loopback/default-model" }, retry: { enabled: false } };
+	if (options.agentMesh === false) config.task = { crossInstance: false };
+	await Bun.write(path.join(agentDir, "config.yml"), JSON.stringify(config));
 	const dsnFile = dir.join("dsn");
 	await Bun.write(dsnFile, `${dsn}\n`);
 	{

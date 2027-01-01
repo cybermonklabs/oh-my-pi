@@ -397,6 +397,9 @@ for (const kind of ["file", "sql"] as const) {
 				OMP_SESSION_STORAGE: kind,
 			};
 			if (fx.dsnFile) env.OMP_SESSION_SQL_DSN_FILE = fx.dsnFile;
+			// The mesh is not under test: joining it would start the per-user daemon, which
+			// outlives a quit by 3 to 18 s, past the file's end.
+			await Bun.write(path.join(fx.agentDir, "config.yml"), JSON.stringify({ task: { crossInstance: false } }));
 			const client = new RpcClient({
 				command: [process.execPath, CLI_ENTRY],
 				cwd: fx.cwd,

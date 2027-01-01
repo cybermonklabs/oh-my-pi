@@ -283,6 +283,9 @@ describe("implicit auto-resume model restoration", () => {
 					startup: { showSplash: false, setupWizard: false, changelogMode: "hidden", checkUpdate: false },
 					marketplace: { autoUpdate: "off" },
 					telemetry: { otlpExportEnabled: false },
+					// The mesh is not under test: joining it would start the per-user daemon, which
+					// outlives a quit by 3 to 18 s, past the file's end.
+					task: { crossInstance: false },
 				}),
 			);
 			await Bun.write(
