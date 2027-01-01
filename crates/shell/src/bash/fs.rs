@@ -422,6 +422,12 @@ pub trait File: Send {
 	) -> Poll<io::Result<(usize, Option<Mark>)>> {
 		self.poll_write_marked(cx, bytes)
 	}
+	/// The engine fds this object is made of (a zsh multio's tee, or the
+	/// cat of its inputs), each passed to `f`: whoever holds the object
+	/// holds them too. A host file holds none.
+	fn held_fds(&self, f: &mut dyn FnMut(&crate::bash::fd::FdRef)) {
+		let _ = f;
+	}
 	/// Duplicate (`n>&m` into an external, `exec 3>&1`).
 	fn dup(&self) -> io::Result<Box<dyn File>>;
 }

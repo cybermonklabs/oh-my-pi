@@ -585,6 +585,11 @@ pub fn zsh_return(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if arg.errored && zsh_return_returns(ctx) {
 		ctx.vp.zsh_state().return_error = true;
 	}
+	// At a trap action's own level it forces the return on past the action
+	// (`TRAP_STATE_FORCE_RETURN`), unless it is bare under `posixtraps`.
+	if arg.num.is_some() || !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixtraps)? {
+		crate::bash::vm::exec::force_trap_return(ctx.vp, status);
+	}
 	Ok(Outcome { status, control: Control::Return })
 }
 
