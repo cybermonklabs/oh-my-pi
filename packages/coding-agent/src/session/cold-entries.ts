@@ -28,6 +28,7 @@
  */
 import { isProxy } from "node:util/types";
 import { beginLoopDelegate, endLoopDelegate, isBunTestRuntime, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { entryBranchReferences } from "../atoms/branch-references";
 import { TOOL_COMMAND_TRANSPORT_TOOLS } from "../tools/tool-commands";
 import { BLOB_PREFIX, isBlobRef } from "./blob-store";
 import { semanticToolResult } from "./checkpoint-entries";
@@ -35,6 +36,7 @@ import {
 	admitColdMessageProxy,
 	approvedPlanFileOf,
 	COLD_APPROVED_PLAN_FILE,
+	COLD_BRANCH_REFERENCES,
 	COLD_CACHE_TOKENS,
 	COLD_CHECKPOINT_TOOL,
 	COLD_ENTRY_MARKS,
@@ -113,6 +115,7 @@ export const COLD_TOOL_CALLS_MAX_BYTES = 1024;
  * the packed mark within one UTF-16 unit.
  */
 export const COLD_TOOL_START_MAX_BYTES = 1024;
+const COLD_BRANCH_REFERENCES_MAX_BYTES = 1024;
 
 /** Fields that always stay data: the tree structure every walk reads. */
 const ENTRY_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set(["type", "id", "parentId", "timestamp", "activeLeafId"]);
@@ -210,7 +213,7 @@ const ENTRY_MARK_FIELDS: Readonly<Record<string, readonly string[]>> = {
 	message: ["type", "message"],
 };
 /** The message fields the marks of a message entry read. */
-const MESSAGE_MARK_FIELDS: readonly string[] = ["role", "customType", "attribution", "details"];
+const MESSAGE_MARK_FIELDS: readonly string[] = ["role", "customType", "attribution", "details", "richText"];
 
 /**
  * Make each of `keys` that is a writable data field of `target` refuse an assignment, and freeze its plain nested
@@ -794,6 +797,10 @@ function recordHoldsAsWritten(
 /** Record the marks of `entry` ({@link COLD_ENTRY_MARKS}) from what it holds or, cold, from what its accessors read. */
 function recordColdMarks(entry: SessionEntry): void {
 	const message: unknown = entry.type === "message" ? entry.message : undefined;
+	const references = entryBranchReferences(entry);
+	if (references === null || (references !== undefined && jsonFits(references, COLD_BRANCH_REFERENCES_MAX_BYTES))) {
+		setHiddenSlot(entry, COLD_BRANCH_REFERENCES, references);
+	}
 	if (entry.type === "custom_message") {
 		setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 		setHiddenSlot(entry, COLD_LIVE_VOICE_SCOPE, customMessageLiveVoiceScope(entry));

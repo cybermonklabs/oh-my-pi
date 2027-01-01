@@ -256,7 +256,7 @@ export interface SessionEntryBase {
  * mutable type the value is passed as (an `AgentMessage` parameter), an `as` or `any` cast, and a `defineProperty`
  * with a computed key.
  */
-type MarkInputMessageField = "role" | "customType" | "attribution" | "content" | "details" | "toolName" | "isError";
+type MarkInputMessageField = "role" | "customType" | "attribution" | "content" | "details" | "toolName" | "isError" | "richText";
 type MarkInputsReadonly<M> = M extends unknown
 	? Omit<M, MarkInputMessageField> & Readonly<Pick<M, Extract<keyof M, MarkInputMessageField>>>
 	: never;

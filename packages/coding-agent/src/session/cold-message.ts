@@ -1,5 +1,6 @@
 import { isProxy } from "node:util/types";
 import type { AssistantMessage, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type { AtomRefCounters } from "../atoms/session-refs";
 import { isEvalActivity } from "../eval/state";
 import type { SemanticCheckpointToolName } from "./checkpoint-entries";
 import type { ModeChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
@@ -102,6 +103,19 @@ function markSlots(entry: object): ColdEntryMarkSlots {
 	const again = (entry as ColdMarksAgainSlots)[COLD_MARKS_AGAIN];
 	if (again) again(entry);
 	return entry;
+}
+
+/** The references a cold message contributes to its branch, or null when it contributes none. */
+export type ColdBranchReferences = {
+	readonly atomRefs: Readonly<AtomRefCounters>;
+	readonly secretIds: readonly string[];
+} | null;
+
+export const COLD_BRANCH_REFERENCES = Symbol("omp.coldBranchReferences");
+
+/** References computed when the entry went cold, or undefined when its fields have to be read. */
+export function coldBranchReferencesMark(entry: SessionEntry): ColdBranchReferences | undefined {
+	return messageMark(entry, COLD_BRANCH_REFERENCES);
 }
 
 /**
@@ -533,7 +547,7 @@ export type ColdEntryMarkSlots = ColdCustomMessageSlots &
 	ColdModeChangeSlots &
 	ColdAssistantEntrySlots &
 	ColdToolResultSlots &
-	ColdToolStartSlots;
+	ColdToolStartSlots & { [COLD_BRANCH_REFERENCES]?: ColdBranchReferences };
 
 /**
  * Every mark a cold entry can carry, each set as the entry went cold (`convertToColdEntry` in `cold-entries.ts`) and
@@ -547,6 +561,7 @@ export type ColdEntryMarkSlots = ColdCustomMessageSlots &
  * them all ({@link dropColdMarks}).
  */
 export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
+	COLD_BRANCH_REFERENCES,
 	COLD_ROLLOVER_REQUEST,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,

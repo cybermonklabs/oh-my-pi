@@ -1,4 +1,5 @@
 import { skillPromptSecretIds } from "../secrets/session-secrets";
+import { type ColdBranchReferences, coldBranchReferencesMark } from "../session/cold-message";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { type AtomRefCounters, observeCustomMessage, observeRichText } from "./session-refs";
@@ -15,6 +16,30 @@ export interface BranchReferences {
 	readonly secretIds: readonly string[];
 }
 
+/** References contributed by one entry's fields, or undefined for an entry the branch walk ignores. */
+export function entryBranchReferences(entry: SessionEntry): ColdBranchReferences | undefined {
+	const atomRefs: AtomRefCounters = { image: 0, video: 0, audio: 0, attachment: 0 };
+	let ids: Iterable<string> | undefined;
+	if (entry.type === "custom_message") {
+		ids = skillPromptSecretIds(entry);
+		if (!ids) return undefined;
+	} else if (entry.type === "message" && entry.message.role === "custom") {
+		observeCustomMessage(atomRefs, entry.message);
+	} else if (entry.type === "message" && entry.message.role === "user") {
+		// A cold message without a mark may read its record for this field.
+		const { richText } = entry.message;
+		if (!richText) return null;
+		observeRichText(atomRefs, richText);
+		ids = collectSecretIdsFromRichText(richText);
+	} else {
+		return undefined;
+	}
+	const secretIds = ids ? [...ids] : [];
+	return secretIds.length === 0 && Object.values(atomRefs).every(value => value === 0)
+		? null
+		: { atomRefs, secretIds };
+}
+
 /** How far a branch view was walked, and what that part of it refers to. */
 interface ReferenceWalk {
 	readonly editRevision: number;
@@ -26,11 +51,9 @@ interface ReferenceWalk {
 const walks = new WeakMap<readonly SessionEntry[], ReferenceWalk>();
 
 /**
- * The {@link BranchReferences} of `session`'s active branch. A session asks for the secrets and for the wire IDs at
- * different moments of an open or a switch, and for the wire IDs again after each prune, and both need the rich text of
- * every user message, which an older message reads back from the cold store. So one walk answers both, and a later call
- * walks only the entries appended since, until the leaf moves (the manager then hands out another view) or an entry
- * changes in place.
+ * The {@link BranchReferences} of the active branch, using the references its older messages recorded when they went
+ * cold. One walk serves the session's wire IDs and secret IDs. Later calls walk the appended entries until the leaf
+ * moves or an entry changes in place.
  */
 export function branchReferences(session: Pick<SessionManager, "getBranchView" | "editRevision">): BranchReferences {
 	const branch = session.getBranchView();
@@ -48,17 +71,19 @@ export function branchReferences(session: Pick<SessionManager, "getBranchView" |
 	const { atomRefs, secretIds } = walk;
 	for (; walk.length < branch.length; walk.length++) {
 		const entry = branch[walk.length]!;
-		let ids: Iterable<string> | undefined;
-		if (entry.type !== "message") ids = skillPromptSecretIds(entry);
-		else if (entry.message.role === "custom") observeCustomMessage(atomRefs, entry.message);
-		else if (entry.message.role === "user") {
-			// Taken once: each access to a field of a cold message can parse its whole record again.
-			const { richText } = entry.message;
-			if (!richText) continue;
-			observeRichText(atomRefs, richText);
-			ids = collectSecretIdsFromRichText(richText);
-		}
-		if (ids) for (const id of ids) secretIds.add(id);
+		if (
+			entry.type !== "custom_message" &&
+			(entry.type !== "message" || (entry.message.role !== "user" && entry.message.role !== "custom"))
+		)
+			continue;
+		const mark = coldBranchReferencesMark(entry);
+		const references = mark === undefined ? entryBranchReferences(entry) : mark;
+		if (!references) continue;
+		atomRefs.image = Math.max(atomRefs.image, references.atomRefs.image);
+		atomRefs.video = Math.max(atomRefs.video, references.atomRefs.video);
+		atomRefs.audio = Math.max(atomRefs.audio, references.atomRefs.audio);
+		atomRefs.attachment = Math.max(atomRefs.attachment, references.atomRefs.attachment);
+		for (const id of references.secretIds) secretIds.add(id);
 	}
 	return { atomRefs: { ...atomRefs }, secretIds: [...secretIds] };
 }
