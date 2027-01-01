@@ -3770,9 +3770,12 @@ mod tests {
 		let (code, out, err) = run_jq_limited(".", &["-R", "-s", "."], &"ab\n".repeat(10), 256);
 		assert_eq!((code, out, err), (0, format!("\"{}\"\n", "ab\\n".repeat(10)), String::new()));
 
+		let meta = ["-n", "-L", ".", "\"m\" | modulemeta"];
+		assert_eq!(run_jq_limited(dir.path(), &meta, "", 64), (0, "null\n".into(), String::new()));
+
 		let tests = format!(".{}\n1\n1\n", " ".repeat(100));
-		let (_, out, _) = run_jq_limited(".", &["--run-tests"], &tests, 64);
-		assert!(out.contains("0 of 0 tests passed"), "{out}");
+		let (code, out, _) = run_jq_limited(".", &["--run-tests"], &tests, 64);
+		assert!(code == 0 && out.contains("0 of 0 tests passed"), "{code}: {out}");
 		let (code, out, err) = run_jq_limited(dir.path(), &["--run-tests", "big"], "", 64);
 		assert_eq!((code, out, err), (1, String::new(), format!("fopen: {too_long}\n")));
 		let (_, out, _) = run_jq_limited(".", &["--run-tests"], ".\n1\n1\n", 64);
@@ -4124,6 +4127,147 @@ mod tests {
 		let want = "jq: error: big: input exceeds 64 bytes, the most a read keeps\n";
 		let got = run_jq_limited(dir.path(), &["-n", "input", "big", "small"], "", 64);
 		assert_eq!(got, (2, String::new(), want.into()));
+	}
+
+	/// Contract: once a holder passes the limit, the run stops, also inside
+	/// a `try`: a `catch` handler does not run, so its `input` opens no
+	/// operand after the limit error and does not wait on an open, idle
+	/// standard input (`-`). With `big` past a 64-byte limit, `try input
+	/// catch input` does not open the operand `missing` after it, and `try
+	/// ([range(600)] | length) catch input`, whose array passes the limit,
+	/// does not open its operand `missing`: jq reports no failure to open
+	/// it. The stop is jaq-core's check for a cancel at each filter node
+	/// (`DataT::cancelled`), which sees [`read::Position::over`].
+	#[test]
+	fn a_catch_handler_reads_no_input_after_the_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("big"), "1 ".repeat(100)).unwrap();
+		let want = "jq: error: big: input exceeds 64 bytes, the most a read keeps\n";
+		let args = ["-n", "try input catch input", "big", "missing"];
+		assert_eq!(run_jq_limited(dir.path(), &args, "", 64), (2, String::new(), want.into()));
+		let args = ["-n", "try ([range(600)] | length) catch input", "missing"];
+		let want = "jq: error: input exceeds 64 bytes, the most a read keeps\n";
+		assert_eq!(run_jq_limited(dir.path(), &args, "", 64), (2, String::new(), want.into()));
+	}
+
+	/// Contract: the values of named and positional arguments (`--arg`,
+	/// `--argjson`, `--args`, `--jsonargs`) are held for the whole run, so
+	/// each counts against the limit as the same value read as input does
+	/// (`read::kept_size`), with the ones before it. Past the limit jq fails
+	/// with the named error, naming the option, and jq's status 2, before it
+	/// runs the program. At a 64-byte limit an array of eight numbers or a
+	/// string of 100 bytes does not fit, and at 1 KiB twenty short `--args`
+	/// do not fit together, where one fits, and at 600 bytes two such arrays
+	/// do not fit together, where one fits. A JSON text is checked against
+	/// the room left before it is parsed, so one that does not fit is past
+	/// the limit also when it would not parse (an unclosed array of 40
+	/// numbers at 64 bytes). Before, they counted nothing:
+	/// `--jsonargs '$ARGS.positional[0] | length' '[0,0,0,0,0,0,0,0]'` gave
+	/// `8` and status 0.
+	#[test]
+	fn argument_values_count_against_the_limit() {
+		let eight = "[0,0,0,0,0,0,0,0]";
+		let long = "x".repeat(100);
+		let unclosed = format!("[{}", "0,".repeat(40));
+		let too_long = |what: &str, limit: usize| {
+			format!("jq: {what}: input exceeds {limit} bytes, the most a read keeps\n")
+		};
+		for (args, want) in [
+			(
+				vec!["-n", "--jsonargs", "$ARGS.positional[0] | length", eight],
+				too_long("--jsonargs", 64),
+			),
+			(vec!["-n", "--argjson", "a", eight, "$a | length"], too_long("--argjson a", 64)),
+			(vec!["-n", "--arg", "a", long.as_str(), "$a | length"], too_long("--arg a", 64)),
+			(vec!["-n", "--argjson", "a", unclosed.as_str(), "$a"], too_long("--argjson a", 64)),
+		] {
+			assert_eq!(run_jq_limited(".", &args, "", 64), (2, String::new(), want), "{args:?}");
+		}
+		let mut args = vec!["-n", "$ARGS.positional | length", "--args"];
+		args.extend(std::iter::repeat_n("xxxxx", 20));
+		let want = (2, String::new(), too_long("--args", 1024));
+		assert_eq!(run_jq_limited(".", &args, "", 1024), want);
+		assert_eq!(run_jq_limited(".", &args[..4], "", 1024), (0, "1\n".into(), String::new()));
+		let args = ["-n", "--jsonargs", "$ARGS.positional | length", eight, eight];
+		let want = (2, String::new(), too_long("--jsonargs", 600));
+		assert_eq!(run_jq_limited(".", &args, "", 600), want);
+		assert_eq!(run_jq_limited(".", &args[..4], "", 600), (0, "1\n".into(), String::new()));
+		let args = ["-n", "--argjson", "a", eight, "$a | length"];
+		assert_eq!(run_jq_limited(".", &args, "", 4096), (0, "8\n".into(), String::new()));
+	}
+
+	/// Contract: the run holds its bound values (arguments, the files of
+	/// `--rawfile` and `--slurpfile`, data modules) for its whole length, so
+	/// they count against one limit with all else it holds: each file loads
+	/// within the room the values bound before it left, and the input, a
+	/// file operand's load and the arrays the filter builds count beside
+	/// them. At a 64 KiB limit a 24 KiB text file (48 KB as a string) and a
+	/// file of 1200 numbers (38 KB as values) each fit alone, but two of them
+	/// do not fit together (`--rawfile` twice, `--slurpfile` twice, two data
+	/// modules, status 3 as for any module that does not load); beside the
+	/// text file neither a slurp of 512 numbers, an array of 600 numbers nor
+	/// a 20 KiB operand (`-R -s`) fits, nor beside a data module a slurp of
+	/// 1000 numbers, where each fits alone. Before, each
+	/// file loaded within the whole limit and the input counted from none.
+	#[test]
+	fn bound_values_and_the_input_share_one_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		let text = "x".repeat(24 << 10);
+		let numbers = "0 ".repeat(1200);
+		for name in ["a.txt", "b.txt"] {
+			std::fs::write(dir.path().join(name), &text).unwrap();
+		}
+		for name in ["a.json", "b.json", "d1.json", "d2.json"] {
+			std::fs::write(dir.path().join(name), &numbers).unwrap();
+		}
+		std::fs::write(dir.path().join("f"), "f".repeat(20 << 10)).unwrap();
+		let limit = 64 << 10;
+		let too_long = "input exceeds 65536 bytes, the most a read keeps";
+		let slurp = "0\n".repeat(512);
+		let raw = ["--rawfile", "r", "a.txt"];
+		let with_raw = |args: &[&'static str]| -> Vec<&'static str> {
+			let (first, rest) = args.split_at(1);
+			first.iter().chain(&raw).chain(rest).copied().collect()
+		};
+		for (args, stdin, want) in [
+			(
+				vec!["-n", "--rawfile", "a", "a.txt", "--rawfile", "b", "b.txt", "$a, $b | length"],
+				"",
+				format!("jq: Bad JSON in --rawfile b b.txt: b.txt: {too_long}\n"),
+			),
+			(
+				vec!["-n", "--slurpfile", "a", "a.json", "--slurpfile", "b", "b.json", "$a, $b"],
+				"",
+				format!("jq: Bad JSON in --slurpfile b b.json: b.json: {too_long}\n"),
+			),
+			(with_raw(&["-s", "length"]), slurp.as_str(), format!("jq: error: <stdin>: {too_long}\n")),
+			(with_raw(&["-n", "[range(600)] | length"]), "", format!("jq: error: {too_long}\n")),
+			(with_raw(&["-R", "-s", "length", "f"]), "", format!("jq: error: f: {too_long}\n")),
+		] {
+			let got = run_jq_limited(dir.path(), &args, stdin, limit);
+			assert_eq!(got, (2, String::new(), want), "{args:?}");
+		}
+		let data = "import \"d1\" as $a; import \"d2\" as $b; [$a, $b] | length";
+		let (code, out, err) = run_jq_limited(dir.path(), &["-n", "-L", ".", data], "", limit);
+		assert_eq!((code, out.as_str()), (3, ""), "{err}");
+		assert!(err.contains(too_long), "{err}");
+		let more = "0\n".repeat(1000);
+		let args = ["-s", "-L", ".", "import \"d1\" as $a; length"];
+		let want = format!("jq: error: <stdin>: {too_long}\n");
+		assert_eq!(run_jq_limited(dir.path(), &args, &more, limit), (2, String::new(), want));
+		let got = run_jq_limited(dir.path(), &["-s", "length"], &more, limit);
+		assert_eq!(got, (0, "1000\n".into(), String::new()));
+		for (args, stdin, want) in [
+			(vec!["-n", "--rawfile", "a", "a.txt", "$a | length"], "", "24576\n"),
+			(vec!["-n", "--slurpfile", "a", "a.json", "$a | length"], "", "1200\n"),
+			(vec!["-n", "-L", ".", "import \"d1\" as $a; $a | length"], "", "1200\n"),
+			(vec!["-s", "length"], slurp.as_str(), "512\n"),
+			(vec!["-n", "[range(600)] | length"], "", "600\n"),
+			(vec!["-R", "-s", "length", "f"], "", "20480\n"),
+		] {
+			let got = run_jq_limited(dir.path(), &args, stdin, limit);
+			assert_eq!(got, (0, want.to_owned(), String::new()), "{args:?}");
+		}
 	}
 
 	/// Contract: the `-` operand and a FIFO operand whose writer sends one

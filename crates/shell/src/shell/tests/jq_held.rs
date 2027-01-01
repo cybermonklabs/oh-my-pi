@@ -5,9 +5,10 @@
 	reason = "one import list for the lane's rows; some rows are Unix-only"
 )]
 //! Rows of the in-process `jq`: an array whose values pass the input
-//! limit, a slurp, `[inputs]` and a `reduce` that keeps every value each
-//! fail with the named error and jq's status, within [`HELD_MAX`]; the
-//! same values one by one pass (controls). Each row runs at the small
+//! limit, a slurp, `[inputs]` and a `reduce` that keeps every value, and
+//! `--rawfile` and `--slurpfile` of a file past the limit, each fail with
+//! the named error and jq's status, within [`HELD_MAX`]; the same values
+//! one by one pass (controls). Each row runs at the small
 //! limit `alone!` sets ([`INPUT_MAX`], 4 MiB). Moved from E9's
 //! `read_runaway_held` and `read_runaway_utils_r5` (c0315fc5); the shared
 //! helpers are in `read_runaway_kit`.
@@ -136,6 +137,38 @@ fn p3_jq_reduce_of_numbers_into_an_array_by_add_past_the_limit_fails() {
 	assert_jq_fails_bounded(
 		r#"PATH=/definitely-missing; jq -n 'reduce inputs as $x ([]; . + [$x]) | length' n > /dev/null; echo "status=$?""#,
 	);
+}
+
+/// `jq --rawfile` of [`xs`] ([`PAST`] bytes, many times the limit): the
+/// file loads only up to the limit, so jq fails with the named error and
+/// [`JQ_ERROR_SYSTEM`], and the peak resident set grows by less than
+/// [`HELD_MAX`]. A load with no bound keeps the whole file, and its
+/// string, before the value is counted.
+#[test]
+fn jq_rawfile_of_a_file_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
+	assert_xs_fails(
+		r#"PATH=/definitely-missing; jq -n --rawfile a xs '$a | length' > /dev/null; echo "status=$?""#,
+		TOO_LONG,
+		Some(JQ_ERROR_SYSTEM),
+	);
+}
+
+/// `jq --slurpfile` of numbers whose text alone is [`PAST`] bytes: the
+/// file loads only up to the limit, so jq fails with the named error and
+/// [`JQ_ERROR_SYSTEM`], and the peak resident set grows by less than
+/// [`HELD_MAX`]. A load with no bound keeps the whole file and parses
+/// every number in it before the array is counted.
+#[test]
+fn jq_slurpfile_of_a_file_past_the_limit_fails() {
+	super::read_runaway_kit::alone!();
+	let dir = numbers(PAST / 2);
+	let measured = run_measured(
+		r#"PATH=/definitely-missing; jq -n --slurpfile a n '$a | length' > /dev/null; echo "status=$?""#,
+		Some(dir.path()),
+		WATCH_CAP,
+	);
+	assert_failed_bounded(&measured, TOO_LONG, Some(JQ_ERROR_SYSTEM));
 }
 
 /// The numbers of the streaming row: [`JQ_NUMBERS`]. Counted together,
