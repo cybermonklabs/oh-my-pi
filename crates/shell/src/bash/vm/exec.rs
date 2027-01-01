@@ -9467,7 +9467,8 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 		&& catcher.is_some_and(|i| {
 			matches!(vp.frames[i].kind, FrameKind::Script { what: ScriptKind::Source, .. })
 		})
-		&& !vp.frames.last().is_some_and(errexit_ignored)
+		// MUTANT: errexit in a . file also in a condition.
+		&& true
 		&& errexit_on(k, cx, vp)
 	{
 		unwind(&mut k.root, cx.store, vp, 0);
