@@ -371,6 +371,47 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 		expect(texts(bounded)[0]).toBe(first);
 	});
 
+	it("reads the details of no task result whose call started no running job", () => {
+		const path = new PathBuilder();
+		path.turn("oldest");
+		// An older task call whose saved result still says "running": its agent's job ended, or runs in another process.
+		path.add((id, parentId) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: T,
+			message: {
+				role: "toolResult",
+				toolCallId: "call-old",
+				toolName: "task",
+				content: [{ type: "text", text: "running" }],
+				details: { async: { state: "running", jobId: "job-old" } },
+				isError: false,
+				timestamp: 1,
+			},
+		}));
+		const old = path.entries.at(-1)!;
+		backgroundTurn(path, "task");
+		for (let index = 0; index < 10; index++) path.turn(`old${index}`);
+		const kept = path.turn("kept");
+		path.compaction(kept);
+		path.turn("after");
+		// A stowed result keeps its call id and tool name in memory; its details are a record read back from the store.
+		if (old.type !== "message") throw new Error("expected a stored message");
+		Object.defineProperty(old.message, "details", {
+			get: () => {
+				throw new Error("read cold details");
+			},
+		});
+
+		const bounded = build(path.entries, {
+			transcriptHistoryMessages: 2,
+			transcriptRunningJobs: { callIds: new Set(["call-0"]) },
+		});
+
+		expect(texts(bounded)[0]).toBe("background-prompt");
+	});
+
 	it("builds the same bounded transcript on main's mirror of a worker-homed session", () => {
 		const path = new PathBuilder();
 		path.turn("oldest");
