@@ -146,6 +146,25 @@ async function upgradeToNewer(): Promise<DaemonClient> {
 	return waitFor(() => probeDaemon(), "the re-exec'd daemon to answer");
 }
 
+/** Track the running daemon before an upgrade, so teardown owns its pid whatever the upgrade leaves. */
+async function trackRunningDaemon(): Promise<void> {
+	const running = await probeDaemon();
+	if (!running) throw new Error("No daemon answers");
+	harness.track(running.welcome.daemon.pid);
+	running.close();
+}
+
+/**
+ * After an accepted upgrade, wait for the in-place successor (Unix: same pid, new image) to answer. A
+ * test that ends on the upgrade otherwise tears down in the exec gap: the probe there finds no daemon,
+ * and the new image, idle timers held for the resume lease grace, outlives the file. On Windows the
+ * daemon exits instead, and nothing here starts a successor.
+ */
+async function awaitInPlaceSuccessor(): Promise<void> {
+	if (process.platform === "win32") return;
+	(await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer")).close();
+}
+
 async function logText(client: DaemonClient, id: string): Promise<string> {
 	return (await client.request({ op: "logs", unit: id, lines: 1_000, head: false, follow: false, timeoutMs: 0 })).text;
 }
@@ -170,6 +189,7 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 it("declines an upgrade as busy while a touch route is open, and accepts it once the route closes", async () => {
 	const route = await openDaemonTouch("step");
 	if (!route) throw new Error("Daemon touch route unavailable");
+	await trackRunningDaemon();
 	const newer = await wireClient("999.0.0+1");
 	try {
 		// A newer client must be able to tell "come back later" from "not newer".
@@ -182,6 +202,7 @@ it("declines an upgrade as busy while a touch route is open, and accepts it once
 			return result.reexec;
 		}, "the daemon to accept the upgrade");
 		await newer.closed;
+		await awaitInPlaceSuccessor();
 	} finally {
 		newer.close();
 	}
@@ -189,6 +210,7 @@ it("declines an upgrade as busy while a touch route is open, and accepts it once
 
 it("keeps a move's fence through publication instead of upgrading under its coordinator", async () => {
 	const client = await daemonClient();
+	harness.track(client.welcome.daemon.pid);
 	const { token } = await client.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", { profile: harness.dir });
 	const newer = await wireClient("999.0.0+1");
 	try {
@@ -197,6 +219,7 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 		await client.call(SESSION_LEASES_KIND, "endMove", { token });
 		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
 		await newer.closed;
+		await awaitInPlaceSuccessor();
 	} finally {
 		newer.close();
 	}

@@ -8,6 +8,7 @@ import * as touchClient from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
 import { __resetShellConfigCacheForTests } from "@oh-my-pi/pi-utils/procmgr";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { initRepo } from "./helpers/tcodingagen38";
 import { trackedFilesPrefix } from "./helpers/tracked-files";
 import { toolSession } from "./helpers/ucodingagen7";
@@ -178,6 +179,8 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 
 	it.skipIf(inheritedFlag || !python)("off: a Python write is still reported, through the preload hook", async () => {
 		await init("bash:\n  seccompTracking: false\n");
+		// The preload hook reports over the daemon's touch channel.
+		await using _daemon = await IsolatedDaemon.create();
 		const target = path.join(workspace, "py-out.txt");
 		const reported = Promise.withResolvers<void>();
 		const text = await run(
@@ -199,6 +202,7 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 			process.env.PI_DISABLE_SECCOMP_TRACKING = "1";
 			__resetShellConfigCacheForTests();
 			try {
+				await using _daemon = await IsolatedDaemon.create();
 				const target = path.join(workspace, "inherited-out.txt");
 				const reported = Promise.withResolvers<void>();
 				const text = await run(
