@@ -685,14 +685,19 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const validityMs = lease.expiryMs - lease.heartbeatMs;
 			const answerDelayMs = 5000;
 			let delaying = false;
+			/** When the last heartbeat answered at once was sent: the validity it gave ends `validityMs` later. */
+			let answeredSentAt = Number.NEGATIVE_INFINITY;
 			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
 			// The heartbeat reaches the database at once; only its answer is late.
 			const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
-						const delay = delaying && heartbeat.test(query);
+						const beat = heartbeat.test(query);
+						const delay = delaying && beat;
+						const sentAt = Date.now();
 						const result = await executor.unsafe(query, values);
 						if (delay) await Bun.sleep(answerDelayMs);
+						else if (beat) answeredSentAt = Math.max(answeredSentAt, sentAt);
 						return result;
 					},
 				});
@@ -717,9 +722,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 			const t0 = Date.now();
 			delaying = true;
-			// Within the validity the last answered heartbeat gave, a write goes out at once.
+			// Within the validity the last answered heartbeat gave, a write goes out at once: it ends before that
+			// heartbeat's send time plus the self-fence, and waits for no answer, which now comes 5 s late. The
+			// write's own statements take what the database takes; only a wait for validity would hold it that long.
 			await storage.writeText(first, transcript(ID, "early"));
-			expect(Date.now() - t0).toBeLessThan(1000);
+			expect(Date.now() - answeredSentAt).toBeLessThan(validityMs);
 
 			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
 			await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
