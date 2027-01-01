@@ -9,7 +9,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { cfgDisplayPinnedAgents } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayPinnedAgents, cfgSpellingAutocomplete } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
@@ -201,6 +201,9 @@ describe("InteractiveMode tray", () => {
 			name => (name === "tray" && trayFeature()) || (name === "jobs" && jobsFeature()),
 		);
 		vi.spyOn(term.frame.shell, "native").mockImplementation(() => native());
+		// Word completion is not under test: composer text would ask the per-user daemon's predictor, which outlives
+		// the file's end.
+		cfgSpellingAutocomplete.override(session.settings, "off");
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		return mode;
@@ -577,6 +580,8 @@ describe("InteractiveMode tray", () => {
 			features: ["tray"],
 			start: driver => term.frame.start({ resizeScrollback: "rebuild", native: true, driver }),
 		});
+		// Word completion is not under test, as in `open`.
+		cfgSpellingAutocomplete.override(session.settings, "off");
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		const turns = [session.prompt("main work"), agent.prompt("agent work")];
