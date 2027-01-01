@@ -239,7 +239,7 @@ pub fn prompt_env_for(
 	} else {
 		None
 	};
-	let (flineno, scriptfile) = script_file(ex)?;
+	let (flineno, scriptfile, depth) = script_file(ex)?;
 	let mut zopt = |o: ZshOpt| state::zsh_option(&mut ex.k.root, ex.cx.store, ex.vp, o);
 	let singleline = zopt(ZshOpt::Singlelinezle)?;
 	let multibyte = zopt(ZshOpt::Multibyte)?;
@@ -301,8 +301,8 @@ pub fn prompt_env_for(
 		host: params::getsparam(ex, b"HOST")?,
 		shlvl,
 		psvar: params::getaparam(ex, b"psvar")?.unwrap_or_default(),
-		depth: params::getaparam(ex, b"funcstack")?.map_or(0, |f| f.len()),
-		lineno,
+		depth,
+		lineno: i64::from(lineno),
 		flineno,
 		scriptname,
 		scriptfile,
@@ -326,40 +326,60 @@ pub fn prompt_env_for(
 	})
 }
 
-/// zsh's `%I` and `%x` sources: inside a function, the line in its file
-/// and the file it was defined in; else `None` and the running script
-/// file (zsh's `scriptfilename`, or `$0` for a `-c` string).
-fn script_file(ex: &mut Expander<'_, '_>) -> X<(Option<u32>, BString)> {
-	use crate::bash::vm::proc::{FrameKind, ScriptKind};
-	let mut in_function = None;
-	for f in ex.vp.frames.iter().rev() {
-		match &f.kind {
-			FrameKind::Function { .. } => {
-				in_function = Some(ex.line);
-				break;
-			},
-			FrameKind::Script { what: ScriptKind::Source | ScriptKind::Run, .. } => break,
-			_ => {},
-		}
+/// zsh's `%I`, `%x` and `%e` sources (prompt.c): inside a function or an
+/// eval run with `EVALLINENO` (the innermost level of the function stack,
+/// not a `.` file), out of a trap action run at that level (zsh
+/// `IN_EVAL_TRAP`), that level's line in its file ([`PromptEnv::flineno`])
+/// and that file; else `None` and the running script file (zsh's
+/// `scriptfilename`, or `$0` for a `-c` string). Last, the depth of the
+/// function stack.
+fn script_file(ex: &mut Expander<'_, '_>) -> X<(Option<(i64, bool)>, BString, usize)> {
+	use crate::bash::vm::{
+		proc::{FrameKind, ScriptKind},
+		zsh::specials::{LevelKind, funcstack_levels},
+	};
+	let in_eval_trap = ex
+		.vp
+		.frames
+		.iter()
+		.rev()
+		.find_map(|f| match f.kind {
+			FrameKind::Function { .. } => Some(false),
+			FrameKind::Script { what: ScriptKind::Trap { .. }, .. } => Some(true),
+			_ => None,
+		})
+		.unwrap_or(false);
+	let mut levels = funcstack_levels(ex);
+	let depth = levels.len();
+	if !in_eval_trap
+		&& let Some(top) = levels.pop()
+		&& top.kind != LevelKind::Source
+	{
+		return Ok((Some((top.flineno, top.kind == LevelKind::Eval)), top.file, depth));
 	}
-	Ok((in_function, scriptfilename(ex.k, ex.cx.store, ex.vp)?))
+	Ok((None, scriptfilename(ex.k, ex.cx.store, ex.vp)?, depth))
 }
 
 /// zsh's `scriptfilename` in `vp`: the file the innermost running function
 /// was defined in, else the file being sourced or run, else `zsh` for a
-/// `-c` string (zsh `parseopts`), else `$0` (standard input).
+/// `-c` string (zsh `parseopts`), else `$0` (standard input). A subshell,
+/// without its parent's frames, reads its parent's from the calls it
+/// inherited, and the run's from what the shell started with.
 ///
 /// # Errors
-/// A store failure reading `$0`.
+/// A store failure reading the run's origin, the script or `$0`.
 pub fn scriptfilename(
 	k: &crate::bash::vm::Kernel,
 	store: &mut dyn crate::bash::store::StateStore,
 	vp: &crate::bash::vm::proc::Vproc,
 ) -> Result<BString, crate::bash::store::StoreError> {
-	use crate::bash::vm::{
-		callstack::CallKind,
-		proc::{FrameKind, ScriptKind},
-		state,
+	use crate::bash::{
+		store::{Key, MiscKey, Record},
+		vm::{
+			callstack::CallKind,
+			proc::{FrameKind, ScriptKind},
+			state,
+		},
 	};
 	let mut seen_function = false;
 	for f in vp.frames.iter().rev() {
@@ -391,6 +411,32 @@ pub fn scriptfilename(
 			},
 			_ => {},
 		}
+	}
+	// The levels the parent had where this subshell started (none of its
+	// own frames: their calls were read above).
+	for c in vp.calls.iter().rev().filter(|c| c.depth == 0) {
+		match &c.kind {
+			CallKind::Function { file, .. } if !seen_function => {
+				seen_function = true;
+				if !file.is_empty() {
+					return Ok(file.clone());
+				}
+			},
+			CallKind::Source { file, .. } => return Ok(file.clone()),
+			_ => {},
+		}
+	}
+	// A subshell keeps zsh's `scriptfilename` also after `0=`: `zsh` for a
+	// `-c` string, the script (as the shell started it) for a script file.
+	match state::record(store, vp, Key::Misc(MiscKey::RunOrigin))? {
+		Some(Record::Misc(o)) if o.as_slice() == b"c" => return Ok(BString::from("zsh")),
+		Some(Record::Misc(o)) if o.is_empty() => {
+			return Ok(match state::record(store, vp, Key::Misc(MiscKey::Argv0))? {
+				Some(Record::Misc(script)) => script.clone(),
+				_ => k.argv0.clone(),
+			});
+		},
+		_ => {},
 	}
 	state::dollar0(store, vp, &k.argv0)
 }
@@ -439,10 +485,13 @@ pub fn expand_prompt_in(
 	} else {
 		s.to_vec()
 	};
-	let site = ex.k.zsh_site(ex.cx, ex.vp, ex.line);
+	let (scriptname, lineno) = ex.k.zsh_lineno(ex.cx, ex.vp, ex.line);
+	let site = (scriptname, u32::try_from(lineno).unwrap_or(0));
 	let mut env = prompt_env_for(ex, site, percent, bang, Some(&text))?;
+	env.lineno = lineno;
 	env.cmdstack = cmdstack;
 	let e = zsh_prompt::promptexpand_ns(&text, &env);
+	crate::bash::vm::callstack::lower(ex.vp, e.lowered);
 	if e.txtattr != env.txtattr {
 		let rec = (e.txtattr != 0).then(|| Record::Misc(BString::from(e.txtattr.to_string())));
 		state::store_record(

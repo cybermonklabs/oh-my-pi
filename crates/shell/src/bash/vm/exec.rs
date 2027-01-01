@@ -749,7 +749,8 @@ pub fn set_trap_line(vp: &mut Vproc, line: u32) {
 /// Record the command `op` starts (a simple command, `[[ ]]` or `(( ))`:
 /// the caller checked [`starts_command`]) as `BASH_COMMAND`; not while a
 /// trap action runs, nor in a DEBUG trap action's command substitution
-/// (bash keeps the trapped command).
+/// (bash keeps the trapped command). zsh sets `lineno` for it, back from
+/// what `%I` took off ([`super::callstack::command_started`]).
 fn note_command(vp: &mut Vproc, unit: &Arc<Unit>, op: Op) {
 	if !runs_no_debug_trap(vp)
 		&& (vp.trap_frames == 0
@@ -766,6 +767,7 @@ fn note_command(vp: &mut Vproc, unit: &Arc<Unit>, op: Op) {
 			vp.command = Some((Arc::clone(unit), op.node));
 		}
 	}
+	super::callstack::command_started(vp);
 }
 
 /// Whether `op` starts a command bash reports on its own (`BASH_COMMAND`,
@@ -4014,7 +4016,7 @@ pub fn start_zsh_sub(
 	let capture = Capture::default();
 	let mut fds = vp.fds.clone();
 	fds.set(1, Some(FdRef::mem(capture.clone())));
-	let mut child = vp.child_text(k, cx.store, text, line, fds);
+	let mut child = zsh_child_text(k, cx, vp, text, line, fds);
 	k.bang_kin_add(vp.vpid, child.vpid);
 	zsh_subshell_traps(k, cx, &mut child, false);
 	child.jobs = inherited_jobs(vp, vp.jobs.subshell);
@@ -4028,6 +4030,23 @@ pub fn start_zsh_sub(
 	k.spawned.push(Box::new(child));
 	sc.sub = Some(PendingSub::Fork { vpid, capture });
 	Flow::Block(WaitKey::Proc(vpid))
+}
+
+/// The child a zsh substitution runs `text` in, from `line`: zsh parses
+/// the text where `lineno` is (`getoutput`, `getproc`), less what `%I`
+/// escapes took off it, and the child's commands set `lineno` from there.
+fn zsh_child_text(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	text: &[u8],
+	line: u32,
+	fds: crate::bash::fd::FdTable,
+) -> Vproc {
+	let line = line.saturating_sub(super::callstack::numbered_lowered(vp));
+	let mut child = vp.child_text(k, cx.store, text, line, fds);
+	super::callstack::take_lowered(&mut child);
+	child
 }
 
 /// The direction of a zsh process substitution.
@@ -4066,7 +4085,7 @@ pub fn start_zsh_procsub(
 	let mut fds = vp.fds.clone();
 	fds.set(their_fd, Some(theirs));
 	let line = line_of(vp, 0);
-	let mut child = vp.child_text(k, cx.store, text, line, fds);
+	let mut child = zsh_child_text(k, cx, vp, text, line, fds);
 	child.outer_loops = fork_loops(vp, true);
 	sub_runs_no_debug_trap(vp, &mut child);
 	zsh_subshell_traps(k, cx, &mut child, false);
@@ -4666,6 +4685,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			// `Kernel::stamp`) starts the `CmdEnd` duration.
 			let start = if on { k.stamp(cx) } else { 0 };
 			top_frame(vp).enters.push((op.node, start));
+			if unit.mode.dialect() == Dialect::Zsh && top_frame(vp).scratch.is_none() {
+				// A compound command is a pipeline: zsh sets `lineno` for it
+				// before its words expand (`for`, `case`).
+				super::callstack::command_started(vp);
+			}
 			if on && let Some(node_kind) = unit.nodes.get(op.node as usize).map(|n| n.kind) {
 				k.emit_op_at(cx, vp, op.node, EventData::CmdStart { node_kind }, start);
 			}
@@ -4978,6 +5002,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			// bash records a definition's line at its end.
 			let end = (unit.line + end_line(unit, op.node)).saturating_sub(top_frame(vp).line_shift);
 			let line = compound_line(vp, end);
+			if unit.mode.dialect() == Dialect::Zsh && top_frame(vp).scratch.is_none() {
+				// A definition is a pipeline: zsh sets `lineno` for it (once:
+				// not again where a substitution in its names parked it).
+				super::callstack::command_started(vp);
+			}
 			if op.b != 0 {
 				return zsh_funcdef_expanded(k, vp, cx, unit, op, line);
 			}
@@ -4987,13 +5016,23 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 				k.diag(cx, vp, line, Diag::Usage { msg });
 				return Flow::Exit(2, Jump::Other);
 			}
+			let renumbered;
 			// zsh: defining `TRAPNAL` sets the trap (`localtraps` saves the
 			// old one).
-			if unit.mode.dialect() == Dialect::Zsh {
+			let f = if unit.mode.dialect() == Dialect::Zsh {
 				zsh_trap_funcdef(k, cx, vp, &f.name);
 				// zsh `execfuncdef`: a definition empties `$_`.
 				state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::LastArg), None);
-			}
+				match zsh_defined_body(k, cx, vp, &f.body) {
+					Some(body) => {
+						renumbered = ir::FuncIr { body: Arc::new(body), ..f.clone() };
+						&renumbered
+					},
+					None => f,
+				}
+			} else {
+				f
+			};
 			builtins::define_function(k, vp, cx, f, line, op.flags & Op::TRACED != 0)
 		},
 		Opcode::TimeStart => {
@@ -5075,6 +5114,75 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 	}
 }
 
+/// Function body `body` defined now, as zsh `execfuncdef` records it: on
+/// the line `shf->lineno` says (exec.c 5292-5296), the innermost function's
+/// or eval's `flineno` plus zsh's `lineno` at the definition, else that
+/// `lineno`. It differs from the line the body was parsed at only inside an
+/// eval (its text's lines count from 1; where `lineno` stays put, zsh
+/// `ineval`, it is the held line; `%I` lowers it): there a copy moved to
+/// start where that puts it (not before line 0: a definition line is
+/// unsigned). `None` elsewhere.
+pub(super) fn zsh_defined_body(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	body: &Unit,
+) -> Option<Unit> {
+	use super::{callstack, zsh::specials};
+	if !vp
+		.calls
+		.iter()
+		.any(|c| matches!(c.kind, callstack::CallKind::Eval { .. }))
+	{
+		return None;
+	}
+	let lowered;
+	let u = if body.deferred.is_some() {
+		lowered =
+			ir::materialize(body, k.mask.contains(crate::bash::event::EventKind::UnitCompiled))?;
+		&lowered
+	} else {
+		body
+	};
+	let now = callstack::definition_line(u);
+	let shift = vp.frames.last().map_or(0, |f| f.line_shift);
+	let lineno = k.zsh_lineno(cx, vp, now.saturating_sub(shift)).1;
+	let at = match specials::funcstack_levels_of(&k.argv0, vp).last() {
+		Some(l) if l.kind != specials::LevelKind::Source => l.flineno + lineno,
+		_ => lineno,
+	};
+	let at = u32::try_from(at).unwrap_or(0);
+	if at == now {
+		return None;
+	}
+	moved(u, i64::from(at) - i64::from(now))
+}
+
+/// `u` with its lines `by` later, as are those of the function bodies it
+/// defines (their definitions run with `u`'s lines). Where its first line
+/// would fall before 0 it starts at 0 and its nodes' lines move up the
+/// rest: those of a function body whose definition stays at 0 or later
+/// stay at it or later ([`zsh_defined_body`]); the nodes before it stop
+/// at 0.
+fn moved(u: &Unit, by: i64) -> Option<Unit> {
+	let mut u = u.clone();
+	let line = i64::from(u.line) + by;
+	if line < 0 {
+		let rest = u32::try_from(-line).ok()?;
+		u.line = 0;
+		for n in &mut u.nodes {
+			n.line = n.line.saturating_sub(rest);
+		}
+	} else {
+		u.line = u32::try_from(line).ok()?;
+	}
+	for f in &mut u.funcs {
+		f.body = Arc::new(moved(&f.body, by)?);
+	}
+	u.seal();
+	Some(u)
+}
+
 /// zsh `execfuncdef` of a definition whose names expand (`function f$$ {
 /// … }`, word list `op.b - 1`): the names are expanded (globbed), then
 /// each gets the body, its text naming it. An expansion error abandons the
@@ -5112,8 +5220,9 @@ fn zsh_funcdef_expanded(
 	vp.status = 0;
 	// zsh `execfuncdef`: a definition empties `$_`.
 	state::store_record(&mut k.root, cx.store, vp, KeyBuf::Misc(MiscKey::LastArg), None);
+	let body = zsh_defined_body(k, cx, vp, &f.body).map_or_else(|| f.body.clone(), Arc::new);
 	for name in names {
-		let one = ir::FuncIr { name, definition: f.definition.clone(), body: f.body.clone() };
+		let one = ir::FuncIr { name, definition: f.definition.clone(), body: body.clone() };
 		zsh_trap_funcdef(k, cx, vp, &one.name);
 		let flow = builtins::define_function(k, vp, cx, &one, line, op.flags & Op::TRACED != 0);
 		if !matches!(flow, Flow::Next) {

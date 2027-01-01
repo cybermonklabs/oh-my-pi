@@ -39,7 +39,7 @@ pub fn caller(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		.filter_map(|c| match &c.kind {
 			callstack::CallKind::Function { name, .. } => Some(name.clone()),
 			callstack::CallKind::Source { .. } => Some(BString::from("source")),
-			callstack::CallKind::Args(_) => None,
+			callstack::CallKind::Args(_) | callstack::CallKind::Eval { .. } => None,
 		})
 		.collect();
 	if files.len() > names.len() {
