@@ -10609,7 +10609,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// section 1, `replayed` read by the gate). A `replayed` answer after the swap ran is the settle's, after a
 			// lost COMMIT answer: the only attempt of the request that can have committed is this one, so its staging
 			// parts are the row's, and nothing is left to remove.
-			if (answer?.outcome === "replayed" && !swapRan) {
+			if (answer?.outcome === "replayed") {
 				await fenced(transaction => this.#deleteParts(transaction, staging)).catch(() => undefined);
 			}
 			return answer;
