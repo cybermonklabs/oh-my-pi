@@ -2888,7 +2888,7 @@ struct DeliverFirst<'p, 'w, R> {
 
 impl<R: io::Read> io::Read for DeliverFirst<'_, '_, R> {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		self.out.deliver_before_wait();
+		let _ = self.out;
 		self.read.read(buf)
 	}
 }
