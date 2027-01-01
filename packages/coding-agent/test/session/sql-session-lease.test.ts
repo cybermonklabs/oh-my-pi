@@ -737,6 +737,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						id => Array.isArray(rows) && rows.some(row => (row as { session_id?: unknown }).session_id === id),
 					);
 				const rounds: Round[] = [];
+				/** PLANT: whether this case's held beat's connection and the early write's fence were held. */
+				let plantSlowBeat = false;
+				let plantHeldFence = false;
 				let lastFailed = false;
 				/** When the row starts to look for the round it judges from: after its own first writes. */
 				let seekingFrom = Number.POSITIVE_INFINITY;
@@ -796,6 +799,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							round.ranAt = performance.now();
 							rounds.push(round);
 						}
+						// PLANT: in the first case the early write holds its fence's row lock 1500 ms.
+						if (caseNo === 1 && probe && !plantHeldFence && /\bFOR SHARE\b/.test(query)) {
+							plantHeldFence = true;
+							await Bun.sleep(1500);
+						}
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (round && holding) {
 							if (firstHeld === undefined) {
@@ -834,6 +842,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 								async reserve() {
 									enter();
 									const reservedAt = performance.now();
+									// PLANT: in the first case the first beat's connection after the reference comes 2000 ms late.
+									if (caseNo === 1 && holding && !probes.getStore() && !plantSlowBeat) {
+										plantSlowBeat = true;
+										await Bun.sleep(2000);
+									}
 									if (++reserved >= slotsOf && performance.now() >= seekingFrom) poolFilled = true;
 									const connection = await reserve().catch((err: unknown) => {
 										reserved--;
