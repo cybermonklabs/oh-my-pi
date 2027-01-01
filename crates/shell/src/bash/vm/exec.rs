@@ -9294,7 +9294,7 @@ fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool
 				},
 				None if remaining > 1 => {
 					f.loops.pop();
-					vp.status = left;
+					let _ = left;
 					truncate(vp, depth);
 					remaining -= 1;
 					continue;
