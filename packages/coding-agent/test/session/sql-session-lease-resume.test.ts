@@ -166,10 +166,11 @@ function contentionStop(host: string, pid: number): string {
 
 /**
  * Hold `sessionId`'s PostgreSQL session lock shared, in a transaction of another connection, until the returned
- * function runs. A claim tries that advisory lock before it touches the lease row, and the fence of a write made
- * without the session's claim holds it shared until the write's transaction ends; a claimed write's fence locks the
- * lease row instead. The lock is tried, not waited for, and the setup is bounded: a lock held exclusively elsewhere,
- * or a connection that does not answer within {@link LOCK_SETUP_MS}, fails the setup and closes its connection.
+ * function runs. A claim tries that advisory lock exclusively before it touches the lease row, and a claimed write's
+ * lease check holds it shared until the write's transaction ends (a write without the session's claim holds it
+ * exclusively, one of an older release shared). The lock is tried, not waited for, and the setup is bounded: a lock
+ * held exclusively elsewhere, or a connection that does not answer within {@link LOCK_SETUP_MS}, fails the setup and
+ * closes its connection.
  */
 async function holdSessionLock(db: LeaseDb, sessionId: string): Promise<() => Promise<void>> {
 	const client = new SQL(db.dsn, { max: 1 });
