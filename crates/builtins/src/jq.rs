@@ -3324,7 +3324,7 @@ fn binds(
 				let loaded = if raw {
 					read::raw_file(fs, &resolved, room)
 				} else {
-					read::json_array(fs, &resolved, room)
+					read::json_array(fs, &resolved, usize::MAX)
 				};
 				let loaded = loaded.and_then(|value| {
 					held = read::bind(held, &value, limit)?;
