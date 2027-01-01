@@ -623,7 +623,13 @@ mod filter {
 	/// ([`read::Position::over`]) and ends with jq's status for a system
 	/// error, 2, also when a `try` caught the error.
 	fn over_limit(session: &Session, more: usize) -> Result<(), CoreError<Val>> {
-		session.input.fits(more).map_err(|error| {
+		{
+		let pos = &session.input;
+		let own = pos.kept.total().saturating_add(pos.collecting.get());
+		let own = own.saturating_add(pos.bound.get()).saturating_add(more);
+		crate::held::check_limit(own, pos.limit)
+	}
+	.map_err(|error| {
 			session.input.over.set(Some(error));
 			CoreError::str(error)
 		})
