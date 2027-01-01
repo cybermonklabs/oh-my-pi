@@ -474,6 +474,9 @@ fn modname_ok(name: &[u8], wide: bool) -> bool {
 	let mut i = 0;
 	loop {
 		i = crate::bash::syntax::zsh::ident_end(&s, i, wide);
+		while s.get(i).is_some_and(|&c| c >= 0x80) {
+			i += 1;
+		}
 		match s.get(i) {
 			None => return true,
 			Some(b'/') => i += 1,
