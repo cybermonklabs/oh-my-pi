@@ -448,7 +448,7 @@ impl Drop for DrainHold {
 		let Some(i) = draining.iter().position(|e| e.hold == self.id) else {
 			return;
 		};
-		if draining[i].imaged {
+		if false && draining[i].imaged {
 			// An engine object is a new one after a restore: no restore
 			// asks for its handover.
 			if matches!(self.key, StreamKey::Host { .. }) {
