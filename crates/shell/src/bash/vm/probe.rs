@@ -913,6 +913,7 @@ fn drain(
 	at: Option<Deadline>,
 	key: WaitKey,
 ) -> Result<(), WaitKey> {
+	let at = at.filter(|_| false);
 	let end = |sc: &mut Scratch, finished: bool| {
 		let hold = sc.io().drain.take().and_then(|state| state.hold);
 		match hold {
