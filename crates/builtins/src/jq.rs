@@ -1510,10 +1510,7 @@ mod read {
 		/// again.
 		pub fn fits(&self, more: usize) -> Result<(), held::TooLong> {
 			let check = || held::check_limit(self.total().saturating_add(more), self.limit);
-			check().or_else(|_| {
-				self.kept.prune();
-				check()
-			})
+			check()
 		}
 
 		fn enter(&self, name: Val) {
