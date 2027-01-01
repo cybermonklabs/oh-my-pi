@@ -492,8 +492,9 @@ pub(crate) fn materialize(unit: &Unit, observed: bool) -> Option<Unit> {
 	let unit_root = body.root?;
 	let mut lower = Lower::new(body, base, features, None);
 	lower.deferred = true;
-	lower.command(st::Command::at(&tree, root)).ok()?;
-	lower.emit(Opcode::End, 0, 0, unit_root);
+	lower
+		.func_code(st::Command::at(&tree, root), unit_root)
+		.ok()?;
 	for word in &mut lower.unit.words {
 		word.classify();
 	}
@@ -1433,8 +1434,7 @@ impl Lower {
 			arith:         false,
 			async_job:     false,
 		};
-		sub.command(cmd)?;
-		sub.emit(Opcode::End, 0, 0, root);
+		sub.func_code(cmd, root)?;
 		let mut body = sub.unit;
 		// Node records filled while lowering the body belong to both units.
 		// The body's table may have grown past this one: a unit of run-time
@@ -1451,6 +1451,25 @@ impl Lower {
 		}
 		body.seal_from(self.source_hash.clone());
 		Ok(body)
+	}
+
+	/// A function body's code, ended at node `root`: zsh parses a body not
+	/// in braces as a list of that one command (`par_simple`, `par_funcdef`:
+	/// `par_cmd` under a list code), so it gets a list's markers (its DEBUG
+	/// trap, its checks, its `this_noerrexit` clear); a braced body's own
+	/// lists have theirs.
+	fn func_code(&mut self, cmd: st::Command<'_>, root: u32) -> R {
+		let list = self.unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+			&& !matches!(cmd.kind(), st::CommandKind::Brace(_));
+		let id = cmd.id().0;
+		let start = list.then(|| self.emit(Opcode::Nop, 0, Op::LIST_START, id));
+		self.command(cmd)?;
+		if let Some(start) = start {
+			let end = self.emit(Opcode::Nop, 0, Op::LIST_END, id);
+			self.patch_a(start, end);
+		}
+		self.emit(Opcode::End, 0, 0, root);
+		Ok(())
 	}
 
 	fn funcdef(&mut self, cmd: st::Command<'_>, f: st::FuncDef<'_>) -> Idx {

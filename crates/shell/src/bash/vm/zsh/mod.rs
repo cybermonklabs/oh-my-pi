@@ -9,6 +9,7 @@ pub mod arith;
 pub mod assoc_order;
 pub mod brace;
 pub mod cond;
+pub mod errlevel;
 pub mod math;
 pub mod modify;
 pub mod nameddir;
