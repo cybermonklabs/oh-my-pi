@@ -21,10 +21,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
 import { getLogsDir, localDay } from "./dirs";
-import { RotatingFileSink } from "./logger/rotating-file";
+import { type LogFileWrite, RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
-import { setTerminalOutputRedirectTarget } from "./terminal-output-guard";
+import { isTerminalOutputGuarded, setTerminalOutputRedirectTarget } from "./terminal-output-guard";
 import { drainModuleLoadEvents, type ModuleLoadEvent, stopModuleLoadTiming, timingModeIncludes } from "./timing-buffer";
 import { isRecord } from "./type-guards";
 
@@ -54,6 +54,8 @@ export function describeThrown(
 
 /** Severity names accepted by the centralized logger. */
 export type LogLevel = "error" | "warn" | "info" | "debug";
+
+export type { LogFileWrite } from "./logger/rotating-file";
 
 /** Structured log event forwarded to out-of-band sinks such as OpenTelemetry. */
 export interface LogEvent {
@@ -97,13 +99,27 @@ export function setLogForwarder(forwarder: LogForwarder | undefined): void {
 	logForwarder = forwarder;
 }
 
+/** Options of {@link emitForeign}. */
+export interface EmitForeignOptions {
+	/**
+	 * The record reports records that were lost (a count of them, or a failure that lost them): it
+	 * is written to the local transports whatever level `OMP_LOG_LEVEL` lets through, so a loss is
+	 * never filtered out with the records it counts.
+	 */
+	readonly lossReport?: boolean;
+}
+
 /**
  * Log a record another thread forwarded (see {@link setLogForwarder}): written
  * to the local transports with its own timestamp, then handed to the sinks. Its
  * context is taken as is; the caller's enclosing {@link withContext} is not
  * merged in. On a thread that forwards itself, the record is forwarded on.
+ *
+ * Returns where the record got with this process's log file ({@link LogFileWrite}): `"failed"`
+ * when the write threw or took less than the record, `"unknown"` when the record was buffered for
+ * a later batch, filtered out by the level, given to no file transport, or forwarded.
  */
-export function emitForeign(event: LogEvent): void {
+export function emitForeign(event: LogEvent, options?: EmitForeignOptions): LogFileWrite {
 	const forwarder = logForwarder;
 	if (forwarder) {
 		try {
@@ -111,14 +127,16 @@ export function emitForeign(event: LogEvent): void {
 		} catch {
 			// Forwarding is as best-effort as local writes.
 		}
-		return;
+		return "unknown";
 	}
+	let file: LogFileWrite = "failed";
 	try {
-		emitLocally(event.level, event.message, event.context, event.timestamp);
+		file = emitLocally(event.level, event.message, event.context, event.timestamp, options?.lossReport === true);
 	} catch {
-		// Silently ignore logging failures
+		// The write threw: `file` says the log file does not hold the record.
 	}
 	dispatchToSinks(event);
+	return file;
 }
 
 /** Forward one record logged on this thread; never throws. */
@@ -457,21 +475,90 @@ let exitFlushInstalled = false;
 /** Set once the process is exiting: every later record is written immediately. */
 let exiting = false;
 
-function flushOnExit(): void {
-	exiting = true;
-	flush();
+/**
+ * Run {@link flushForExit} on the process's `exit` event, from one listener however often this is
+ * called. Signal and fatal exits that bypass the event call flushForExit() through postmortem's
+ * exitProcess(). When a flush source says output was lost at exit, an exit that would report
+ * success exits 1.
+ */
+export function installExitFlush(): void {
+	if (exitFlushInstalled) return;
+	exitFlushInstalled = true;
+	process.on("exit", () => {
+		if (flushForExit() && !process.exitCode) process.exitCode = 1;
+	});
+}
+
+/**
+ * A source of records held outside this logger; see {@link registerFlushSource}. On the final
+ * flush it returns true when output it was handed was lost (lines stderr never took).
+ */
+export type FlushSource = (final: boolean) => boolean | undefined;
+
+/** Sources of records held outside this logger, each with the way its failure reaches stderr. */
+const flushSources = new Map<FlushSource, (line: string) => void>();
+/** A source is handing over its records: a flush it causes must not ask the sources again. */
+let drainingFlushSources = false;
+/** Whether the first {@link flushForExit} heard of lost output; undefined until it ran. */
+let exitOutputLost: boolean | undefined;
+
+/**
+ * Register a source of records held outside this logger (the native addon's queue, see
+ * `native-log.ts`). Every {@link flush} first asks each source to log what it holds, so those
+ * records are written with the rest. `final` is true on the process's last flush
+ * ({@link flushForExit}): nothing drains after it, so the source must stop holding records. A
+ * source that throws is reported in the log file, or through `writeStderr` when the file refuses
+ * the report and the TUI's terminal output guard does not hold fd 2 (the limit: under the guard a
+ * log file that refuses the report loses it). `writeStderr` writes one line to stderr and must not
+ * wait for it, so a full stderr pipe cannot hold a flush. Returns a disposer.
+ */
+export function registerFlushSource(source: FlushSource, writeStderr: (line: string) => void): () => void {
+	flushSources.set(source, writeStderr);
+	return () => {
+		flushSources.delete(source);
+	};
+}
+
+/** Ask every flush source to log what it holds; returns whether one said output was lost. */
+function drainFlushSources(final: boolean): boolean {
+	if (drainingFlushSources) return false;
+	drainingFlushSources = true;
+	let lost = false;
+	try {
+		for (const [source, writeStderr] of flushSources) {
+			try {
+				if (source(final) === true) lost = true;
+			} catch (error) {
+				// Its records are in no file: on the final flush that is output lost. Under the guard fd 2
+				// is the log file itself or /dev/null, so stderr is tried only when the guard is off.
+				if (final) lost = true;
+				const message = `a log source could not hand over its records: ${describeThrown(error, { useString: true }).message}`;
+				const file = emitForeign(
+					{ level: "error", message, context: undefined, timestamp: new Date() },
+					{ lossReport: true },
+				);
+				if (file === "failed" && !isTerminalOutputGuarded("stderr")) {
+					try {
+						writeStderr(`omp: ${message}`);
+					} catch {
+						// Nothing is left to report to.
+					}
+				}
+			}
+		}
+	} finally {
+		drainingFlushSources = false;
+	}
+	return lost;
 }
 
 /** Build a rotating file sink with process-local rotation and shared retention. */
 function makeFileTransport(dir?: string): RotatingFileSink {
 	const logsDir = ensureDir(dir ?? getLogsDir());
 	schedulePruneStaleProcessLogs(logsDir);
-	if (!exitFlushInstalled) {
-		exitFlushInstalled = true;
-		// Natural exit and process.exit(); signal and fatal exits that bypass the
-		// `exit` event flush through postmortem's exitProcess().
-		process.on("exit", flushOnExit);
-	}
+	// Natural exit and process.exit(); signal and fatal exits that bypass the
+	// `exit` event flush through postmortem's exitProcess().
+	installExitFlush();
 	// The sink opens (and creates) its file on the first batch written.
 	return new RotatingFileSink({
 		directory: logsDir,
@@ -502,12 +589,36 @@ function resolveLevelRank(): number {
 }
 
 /**
- * Write buffered file records to disk now. The file transport batches records
- * (one write per second or per 64 KiB) and writes `warn`/`error` records
+ * Write buffered file records to disk now, after the records the sources of
+ * {@link registerFlushSource} hold. The file transport batches records (one
+ * write per second or per 64 KiB) and writes `warn`/`error` records
  * immediately; process exit flushes on its own. Call this before handing the
  * log file to something that reads it in-process. Never throws.
  */
 export function flush(): void {
+	drainFlushSources(false);
+	flushTransports();
+}
+
+/**
+ * The process's last flush: every later record is written at once, each source of
+ * {@link registerFlushSource} hands over its records and stops holding any, and the buffered
+ * records are written. Runs on the `exit` event ({@link installExitFlush}), and from postmortem's
+ * exitProcess(), whose exit skips that event. Only the first call asks the sources; a later one
+ * writes what was buffered since. Returns whether a source said output was lost at exit, the first
+ * call's answer. Never throws.
+ */
+export function flushForExit(): boolean {
+	exiting = true;
+	if (exitOutputLost === undefined) {
+		exitOutputLost = false;
+		exitOutputLost = drainFlushSources(true);
+	}
+	flushTransports();
+	return exitOutputLost;
+}
+
+function flushTransports(): void {
 	try {
 		if (logForwarder) logForwarder.flush();
 		else activeTransports?.file?.flush();
@@ -551,25 +662,37 @@ function getLocalTransports(): LocalTransports {
 }
 
 /**
- * Write one record to the local transports. A `foreignTimestamp` marks a record
+ * Write one record to the local transports, and report where it got with the log file
+ * ({@link LogFileWrite}). A `foreignTimestamp` marks a record
  * another thread logged ({@link emitForeign}): it keeps that time and gets no
  * {@link withContext} fields of this call stack, while the file still rotates by
- * the current day so a late record cannot reopen an earlier day's file.
+ * the current day so a late record cannot reopen an earlier day's file. `ignoreLevel` writes the
+ * record whatever `OMP_LOG_LEVEL` lets through (a loss report). A record the level filters out, or
+ * with no transport to take it, reads `"unknown"`; a throw from the file write reaches the caller.
  */
 function emitLocally(
 	level: LogLevel,
 	message: string,
 	context: Record<string, unknown> | undefined,
 	foreignTimestamp?: Date,
-): void {
+	ignoreLevel = false,
+): LogFileWrite {
 	const transports = getLocalTransports();
 	const rank = LOG_LEVEL_RANK[level];
-	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
+	if ((rank > transports.levelRank && !ignoreLevel) || (!transports.file && !transports.console)) return "unknown";
 	const now = new Date();
 	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
 	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
-	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
-	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);
+	const file = transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now)) ?? "unknown";
+	if (transports.console) {
+		try {
+			fs.writeSync(1, `${line}${os.EOL}`);
+		} catch {
+			// The answer is about the log file: a console that fails after the file took the record
+			// must not turn it into one reported as lost.
+		}
+	}
+	return file;
 }
 
 /**

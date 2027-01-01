@@ -1613,6 +1613,25 @@ export declare class VcsRepo {
 }
 
 /**
+ * Take the records queued now and close the log: the process's last flush.
+ *
+ * The drain the threadsafe function asks for runs on an event loop turn that
+ * an exiting process never reaches, so every record logged from now on is
+ * written to stderr at once, as a line that says it was logged after the log
+ * closed.
+ */
+export declare function __ompCloseNativeLog(): Array<NativeLogRecord>
+
+/**
+ * Give stderr the exit's bounded time to take the lines the addon holds.
+ *
+ * The process exits: wait at most [`EXIT_WAIT`] in all (one deadline shared
+ * by every exit path) for stderr to take them. Returns what stderr never took
+ * whole since the process started. For omp's logger, after its last flush.
+ */
+export declare function __ompFinishNativeLogStderr(): NativeLogStderrLoss
+
+/**
  * Install the bounded Rayon global pool used by native parallel iterators,
  * and on Windows the bounded Tokio runtime napi-rs adopts for async exports.
  *
@@ -1637,11 +1656,57 @@ export declare class VcsRepo {
 export declare function __ompInstallTokioRuntime(): void
 
 /**
+ * Write the records still queued to stderr when no logger is registered to
+ * take them: the process, or the worker thread that loaded the addon, exits.
+ *
+ * The addon's JS loader calls this on the `exit` event. With a logger
+ * registered it does nothing: the logger's own exit flush takes the queue and
+ * calls [`finish_native_log_stderr`]. When `main_thread` is set the process
+ * exits, so no drain runs again: records logged from then on go to stderr at
+ * once, stderr gets a bounded time to take the lines it holds, and the result
+ * says what stderr never took whole (all zero otherwise).
+ */
+export declare function __ompNativeLogAtExit(mainThread: boolean): NativeLogStderrLoss
+
+/**
+ * Write `line` and a newline to stderr without waiting for stderr.
+ *
+ * The line joins the addon's bounded stderr queue, whose writer thread waits
+ * for stderr instead. For omp's logger, whose stderr lines must not hold the
+ * JavaScript thread on a full stderr pipe.
+ */
+export declare function __ompNativeLogWriteStderr(line: string): void
+
+/**
  * Points the addon at the directory holding downloaded wasm grammars
  * (`<dir>/<file>`). The loader (`native/loader-state.js`) calls this once
  * with `<natives dir>/grammars`; grammars then load lazily from it.
  */
 export declare function __ompSetGrammarDir(dir: string): void
+
+/**
+ * Deliver the `log` and `tracing` records of every crate in the addon to
+ * `callback`.
+ *
+ * The records arrive on the JavaScript thread, in batches. `level` is the
+ * most verbose level forwarded: `error`, `warn` or `info`. Records logged
+ * before this call (up to the queue's capacity) are delivered first. A later
+ * call replaces the callback.
+ *
+ * # Errors
+ * Returns an error for an unknown `level`, or when the threadsafe function
+ * cannot be created.
+ */
+export declare function __ompSetNativeLogSink(callback: (records: NativeLogRecord[]) => void, level: "error" | "warn" | "info"): void
+
+/**
+ * Take the records queued now, without waiting for a drain.
+ *
+ * For omp's logger when it flushes: a reader of the log file then finds the
+ * records logged before the flush. Drops come as count records in their
+ * place, as in a drain.
+ */
+export declare function __ompTakeNativeLogRecords(): Array<NativeLogRecord>
 
 /**
  * Release version stamped into this `.node` after linking.
@@ -4677,6 +4742,41 @@ export declare function mmrRerankIndices(contents: Array<string>, scores: Float6
  * names, as the shell resolves it; `null` for any other path or off Windows.
  */
 export declare function msysTmpAlias(path: string): string | null
+
+/** One record a Rust crate logged through `log` or `tracing`. */
+export interface NativeLogRecord {
+  /** `error`, `warn` or `info`. */
+  level: string
+  /** The logging crate's target, e.g. `fontdb`. */
+  target: string
+  /**
+   * The formatted message; a `tracing` event's other fields follow it as
+   * `name=value`.
+   */
+  message: string
+  /** When the record was logged, in milliseconds since the Unix epoch. */
+  timestampMs: number
+  /**
+   * Zero on every record but a count: how many records were logged at this
+   * point and dropped because the queue was full. A count record says so in
+   * its message.
+   */
+  dropped: number
+}
+
+/**
+ * What stderr never took whole of the lines the addon's stderr path was
+ * handed since the process started.
+ */
+export interface NativeLogStderrLoss {
+  /**
+   * Lines stderr did not take whole: still held when the exit stopped
+   * waiting, dropped from the full queue, or refused by a closed stderr.
+   */
+  lines: number
+  /** Those lines' bytes, newlines included. */
+  bytes: number
+}
 
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {

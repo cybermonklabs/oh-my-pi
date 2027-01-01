@@ -6037,6 +6037,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-util",
+ "tracing",
  "ttf-parser",
  "uiautomation",
  "unicode-bidi",
