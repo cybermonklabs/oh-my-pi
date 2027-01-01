@@ -669,7 +669,7 @@ pub fn perform(
 				None
 			} else {
 				at.or(kept).or_else(|| {
-					let t = earlier_timeout(sc, *fd).filter(|_| *span_parts)?;
+					let t = earlier_timeout(sc, *fd).filter(|_| false && *span_parts)?;
 					let at = Deadline(cx.host.now_ns().saturating_add(t));
 					sc.live = Live::ReadDeadline(at);
 					Some(at)
