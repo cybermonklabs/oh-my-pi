@@ -512,8 +512,9 @@ fn scratch_image(
 		Live::Open(_) => report
 			.lost
 			.push(Lost::Pending { vpid, kind: FileKind::Pipe }),
-		// An accept or a lock wait holds a socket or file of its own.
-		Live::Fd(_) => report
+		// An accept or a lock wait holds a socket or file of its own; a
+		// `select` wait, like a timed read, starts again.
+		Live::Fd(live) if live.holds_object() => report
 			.lost
 			.push(Lost::Pending { vpid, kind: FileKind::Socket }),
 		// A mutation (`mkdir`, a mapfile write) is not asked twice.
@@ -750,7 +751,20 @@ impl Shell {
 				zsh: p.zsh.clone(),
 				lineage: *p.lineage,
 				clock: p.clock,
-				blocked: p.blocked.as_ref().map(|b| (b.key.clone(), b.at)),
+				// A wait with a timeout loses its timer here: saved with a mark
+				// the count never holds, it runs again after the restore and
+				// arms a new one (else a wait on an idle in-memory pipe, whose
+				// mark the restore keeps, would never time out). A timed wait
+				// in any frame counts: one parked below the running op (a
+				// `zselect` under a trap's `read`) costs that op one retry,
+				// which finds nothing new and waits again.
+				blocked: p.blocked.as_ref().map(|b| {
+					let timed = p
+						.frames
+						.iter()
+						.any(|f| f.scratch.as_deref().is_some_and(|sc| sc.live.has_timer()));
+					(b.key.clone(), if timed { u64::MAX } else { b.at })
+				}),
 			});
 		}
 		let k = &self.k;
@@ -1120,7 +1134,9 @@ impl Shell {
 			// vprocs, jobs, in-memory pipes) keep their mark, so scheduling
 			// matches the plain run. Every other source (externals,
 			// callouts, tasks, fs, host files) was dropped or replaced by
-			// the restore: an `at` the count never holds retries it once.
+			// the restore: an `at` the count never holds retries it once. A
+			// wait with a timeout was saved with such an `at` (its timer is
+			// gone).
 			let blocked = p.blocked.map(|(key, at)| {
 				let exact = match &key {
 					WaitKey::Proc(_) | WaitKey::Job(_) => true,
@@ -1838,5 +1854,54 @@ mod tests {
 			.clone_from(&jobs);
 		rig.snapshot();
 		assert_eq!(rig.shell().procs[0].rare().chld_unreaped, jobs);
+	}
+
+	/// A snapshot of a `zselect` that waits (the wakes it registered, held
+	/// by its operation) loses no operation: the restored probe asks again,
+	/// as a timed read does. The one loss is the host's FIFO that
+	/// `exec 3<>ff` holds, which no image carries. Control: the `zselect`
+	/// is waiting then.
+	#[test]
+	fn a_waiting_zselect_is_no_lost_operation() {
+		use bstr::BString;
+
+		use super::{super::fdprobe::FdLive, FileKind, Live, Lost};
+		use crate::{
+			bash::{ModeId, ShellInit},
+			testkit::{MemFs, run::advance_or_blocked},
+		};
+		let fs = MemFs::new();
+		fs.add_dir("/tmp/wd");
+		fs.add_file("/tmp/wd/ff", b"", 0o010_644);
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new().with_fs(fs);
+		let mut store = MemStore::new();
+		let init = ShellInit {
+			mode: ModeId::Zsh,
+			argv0: "zsh".into(),
+			cwd: BString::from("/tmp/wd"),
+			..ShellInit::default()
+		};
+		let mut shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init).unwrap();
+		let id =
+			shell.submit(Script::command(&b"zmodload zsh/zselect; exec 3<>ff; zselect -r 3"[..]));
+		let stop = advance_or_blocked(&mut shell, &mut host, &mut store, id, Budget::default());
+		assert_eq!(stop, Stop::Blocked);
+		let waiting = shell.procs.iter().flat_map(|vp| &vp.frames).any(|f| {
+			f.scratch.as_deref().is_some_and(
+				|sc| matches!(&sc.live, Live::Fd(live) if matches!(**live, FdLive::Select { .. })),
+			)
+		});
+		assert!(waiting, "the zselect is not waiting");
+		shell.control().request_suspend();
+		let mut cx = Cx { host: &mut host, store: &mut store };
+		assert!(matches!(shell.step(&mut cx, Budget::default()), Step::SuspendReady));
+		let report = shell.externalize(&mut cx).unwrap();
+		assert!(
+			matches!(&report.lost[..], [Lost::Fd { fd: 3, kind: FileKind::Pipe, .. }]),
+			"{:?}",
+			report.lost
+		);
 	}
 }

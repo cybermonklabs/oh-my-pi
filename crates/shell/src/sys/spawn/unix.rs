@@ -77,7 +77,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	cell::RefCell,
-	ffi::{CString, OsStr, c_char},
+	ffi::{CStr, CString, OsStr, c_char},
 	fs, io,
 	io::Read as _,
 	os::{
@@ -1977,6 +1977,60 @@ static ERRNO_TEXT: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
 		.collect()
 });
 
+/// What the forked child of [`fork_redirs`] prints after an open's `diag`
+/// when `set -o noclobber` refuses the target ([`noclobber_open`]): bash's
+/// [`Diag::NoClobber`](crate::bash::diag::Diag::NoClobber) text.
+const NOCLOBBER_TEXT: &[u8] = b"cannot overwrite existing file";
+
+/// bash 5.3's `noclobber_open`, for an exclusive open step of the forked
+/// child of [`fork_redirs`] (only `set -o noclobber` asks one). A `stat`
+/// first: a regular file is refused; a name that leads nowhere opens with
+/// `O_EXCL` (`EEXIST`, a link there, is the refusal); any other target (a
+/// directory, a FIFO, a device) opens without `O_EXCL` or `O_TRUNC`, and
+/// must still be that file, and no regular file, once open. `Err(None)`
+/// is the refusal, `Err(Some(errno))` a failed open. Async-signal-safe.
+///
+/// # Safety
+///
+/// Only system calls: safe after a fork.
+unsafe fn noclobber_open(
+	path: &CStr,
+	flags: libc::c_int,
+	mode: libc::mode_t,
+) -> Result<i32, Option<i32>> {
+	let regular = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFREG;
+	let refusal = |e: i32| if e == libc::EEXIST { None } else { Some(e) };
+	let flags = flags & !libc::O_TRUNC & !libc::O_EXCL;
+	// SAFETY: a zeroed `stat` is a valid out-parameter.
+	let mut was = unsafe { std::mem::zeroed::<libc::stat>() };
+	// SAFETY: `path` is NUL-terminated and `was` is writable.
+	let looked = unsafe { libc::stat(path.as_ptr(), &raw mut was) } == 0;
+	if looked && regular(&was) {
+		return Err(None);
+	}
+	let excl = if looked { 0 } else { libc::O_EXCL };
+	// SAFETY: open(2) of a NUL-terminated path.
+	let fd = unsafe { libc::open(path.as_ptr(), flags | excl, libc::c_uint::from(mode)) };
+	if fd < 0 {
+		return Err(refusal(errno()));
+	}
+	if !looked {
+		return Ok(fd);
+	}
+	// SAFETY: as `was`.
+	let mut now = unsafe { std::mem::zeroed::<libc::stat>() };
+	// SAFETY: `fd` is the descriptor just opened; `now` is writable.
+	if unsafe { libc::fstat(fd, &raw mut now) } == 0
+		&& !regular(&now)
+		&& (now.st_dev, now.st_ino) == (was.st_dev, was.st_ino)
+	{
+		return Ok(fd);
+	}
+	// SAFETY: our own descriptor, not used after.
+	unsafe { libc::close(fd) };
+	Err(None)
+}
+
 /// One [`ChildRedir`] with its C path and flags, built before the fork.
 enum ChildStep {
 	Open { fds: Vec<i32>, path: CString, flags: libc::c_int, mode: libc::mode_t, diag: Vec<u8> },
@@ -2460,10 +2514,20 @@ fn fork_redirs(
 			for step in &steps {
 				match step {
 					ChildStep::Open { fds, path, flags, mode, diag } => {
-						let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
-						if fd < 0 {
-							child_fail(diag, errno(), 1, texts);
-						}
+						// Only `set -o noclobber` opens exclusively.
+						let fd = if *flags & libc::O_EXCL != 0 {
+							match noclobber_open(path, *flags, *mode) {
+								Ok(fd) => fd,
+								Err(None) => child_exit(&[diag, NOCLOBBER_TEXT, b"\n"], 1),
+								Err(Some(e)) => child_fail(diag, e, 1, texts),
+							}
+						} else {
+							let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
+							if fd < 0 {
+								child_fail(diag, errno(), 1, texts);
+							}
+							fd
+						};
 						for &target in fds {
 							if target != fd && libc::dup2(fd, target) < 0 {
 								child_fail(diag, errno(), 1, texts);

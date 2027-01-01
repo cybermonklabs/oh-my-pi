@@ -17,6 +17,7 @@ use strum::IntoEnumIterator;
 
 use super::expand::{quiet_error, run};
 use crate::bash::{
+	Platform,
 	fs::StatKind,
 	ids::{Dialect, IntrinsicId},
 	pattern::zsh::{PatFlags, Pattern, remnulargs, tokenize},
@@ -104,6 +105,8 @@ struct Job {
 	cdpath:    Vec<Vec<u8>>,
 	dvorak:    bool,
 	cwd:       BString,
+	/// The engine's path rules ([`probe::platform`]).
+	platform:  Platform,
 	/// The `branch` of zsh's code: `$name`, `=cmd`, or a word.
 	kind:      Kind,
 }
@@ -201,6 +204,7 @@ pub fn spckword(zw: &mut Zw<'_, '_>, mut s: Vec<u8>, cmd: bool, k: SpK) -> WResu
 		cdpath,
 		dvorak: zw.isset(ZshOpt::Dvorak),
 		cwd: zw.vp.cwd.clone(),
+		platform: probe::platform(zw.k),
 		kind: Kind::Word,
 	};
 	if job.s[0] == STRING && t == job.s.len() {
@@ -351,14 +355,16 @@ type Ans<T> = Result<T, Probe>;
 
 /// The host's answers so far.
 struct Fs<'a> {
-	look: &'a mut dyn FnMut(&Probe) -> Option<ProbeResult>,
-	cwd:  &'a [u8],
+	look:     &'a mut dyn FnMut(&Probe) -> Option<ProbeResult>,
+	cwd:      &'a [u8],
+	platform: Platform,
 }
 
 impl Fs<'_> {
 	/// `stat(path)` (raw bytes): whether it exists, and is a directory.
 	fn stat(&mut self, path: &[u8]) -> Ans<Option<bool>> {
-		let p = Probe::Stat { path: probe::absolute(self.cwd, path), follow: true };
+		let p =
+			Probe::Stat { path: probe::absolute_on(self.cwd, path, self.platform), follow: true };
 		match (self.look)(&p) {
 			Some(ProbeResult::Stat(st)) => Ok(st.map(|st| st.kind == StatKind::Dir)),
 			Some(_) => Ok(None),
@@ -371,7 +377,7 @@ impl Fs<'_> {
 	fn readdir(&mut self, path: &[u8]) -> Ans<Option<Vec<BString>>> {
 		let p = Probe::Fs {
 			seq: 0,
-			req: Box::new(FsReq::ReadDir { path: probe::absolute(self.cwd, path) }),
+			req: Box::new(FsReq::ReadDir { path: probe::absolute_on(self.cwd, path, self.platform) }),
 		};
 		match (self.look)(&p) {
 			Some(ProbeResult::Fs(Ok(FsAns::Names(n)))) => Ok(Some(n)),
@@ -406,7 +412,7 @@ fn ignored(pat: Option<&Arc<Pattern>>, env: &zpattern::CharEnvBuf, name: &[u8]) 
 /// The part of zsh `spckword` after the cheap checks: the best name for
 /// `job.guess`, and the word corrected with it.
 fn correct(job: &Job, look: &mut dyn FnMut(&Probe) -> Option<ProbeResult>) -> Ans<Vec<u8>> {
-	let mut fs = Fs { look, cwd: &job.cwd };
+	let mut fs = Fs { look, cwd: &job.cwd, platform: job.platform };
 	let s = &job.s;
 	let guess = &job.guess;
 	let mut d = 100;

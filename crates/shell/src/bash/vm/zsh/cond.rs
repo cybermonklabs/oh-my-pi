@@ -155,7 +155,7 @@ fn getstat(ctx: &Ctx<'_, '_>, s: &[u8], follow: bool) -> Result<Option<Stat>, Ne
 	if s.is_empty() {
 		return Ok(None);
 	}
-	let path = absolute(&ctx.vp.cwd, s);
+	let path = absolute(ctx.k, &ctx.vp.cwd, s);
 	match ctx.probe(Probe::Stat { path, follow })? {
 		ProbeResult::Stat(st) => Ok(st),
 		_ => Ok(None),
@@ -171,7 +171,7 @@ fn doaccess(ctx: &Ctx<'_, '_>, s: &[u8], m: u8) -> Result<bool, Need> {
 	if m == 0 {
 		return Ok(getstat(ctx, s, true)?.is_some());
 	}
-	let path = absolute(&ctx.vp.cwd, s);
+	let path = absolute(ctx.k, &ctx.vp.cwd, s);
 	Ok(ctx.probe(Probe::Access { path, mode: m })? == ProbeResult::Ok(true))
 }
 

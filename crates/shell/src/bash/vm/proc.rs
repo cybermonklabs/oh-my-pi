@@ -3565,6 +3565,18 @@ impl Live {
 			| Self::None => false,
 		}
 	}
+
+	/// Holds the timer of a wait with a timeout (`zselect -t`, `read -t`,
+	/// `sysread -t`, a lock's backoff, a `zftp` timeout), which a snapshot
+	/// drops: the restored op must ask again to arm a new one.
+	pub fn has_timer(&self) -> bool {
+		match self {
+			Self::Timer(_) | Self::ReadDeadline(_) | Self::ReadTimer(_) => true,
+			Self::Fd(live) => live.has_timer(),
+			Self::Zftp(live) => live.has_timer(),
+			_ => false,
+		}
+	}
 }
 
 // Size guards for the idle-vproc target (≤ 2,048 B back to back): an idle
