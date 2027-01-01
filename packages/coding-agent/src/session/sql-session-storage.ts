@@ -1465,6 +1465,8 @@ const LEASE_WAIT_FLOOR_MS = 500;
  * gets (PostgreSQL 18.7, measured 2026-12-31).
  */
 const LEASE_WAIT_STATEMENT_SLACK_MS = 50;
+/** PLANT: the first wait for B's row in the process holds its transaction 440 ms after its update. */
+let plantHeldB = 1;
 /**
  * The lock bound of one of a beat's waits, from `leftMs`, what is left of the
  * beat's budget ({@link leaseWaitBudgetMs}), with `rowsLeft` rows still to be
@@ -3728,11 +3730,16 @@ function buildLeaseQueries(
 					if (!Number.isSafeInteger(boundMs) || boundMs < 1) return undefined;
 					const ids = literals.join(", ");
 					// statement_timeout first: lock_timeout bounds each lock wait apart (see heartbeatWaitingText).
-					return [
+					const text = [
 						pgStatementBound(boundMs + LEASE_WAIT_STATEMENT_SLACK_MS),
 						`SET LOCAL lock_timeout = ${boundMs}`,
 						heartbeatWaitingUpdate(ids, `'${holder}'`),
 					];
+					if (plantHeldB > 0 && boundMs > 1 && sessionIds.includes("lease-table-lock-b")) {
+						plantHeldB--;
+						text.push("SELECT pg_catalog.pg_sleep(0.44)");
+					}
+					return text;
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
