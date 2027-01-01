@@ -1901,9 +1901,23 @@ impl Kernel {
 	/// ([`crate::bash::ChildRedir`]).
 	pub fn render_quiet(&mut self, cx: &mut Cx<'_>, vp: &Vproc, line: u32, diag: &Diag) -> Vec<u8> {
 		if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-			let (mut prefix, mut zline) = self.zsh_site(cx, vp, line);
+			let (mut prefix, mut zline) = self.zsh_lineno(cx, vp, line);
+			// The lexer counts the lines of what it parses (an eval's text
+			// from 1, zsh `parse_string`; a `.` file's): a syntax error there
+			// reports its own line also where running code does not set
+			// `lineno` (`ineval`), under the caller's name for an eval.
+			let parsing = matches!(
+				vp.frames.last().map(|f| &f.kind),
+				Some(FrameKind::Script { what: ScriptKind::Eval | ScriptKind::Source, .. })
+			);
+			if parsing
+				&& matches!(diag, Diag::Syntax { .. } | Diag::SyntaxContext { .. } | Diag::Eval { .. })
+				&& callstack::held_line(vp).is_some()
+			{
+				zline = i64::from(line);
+			}
 			if let Some(caller) = widget_caller_line(vp) {
-				zline = caller;
+				zline = i64::from(caller);
 			} else if self.zsh_shinstdin(cx, vp) {
 				prefix.clear();
 				zline = 0;
@@ -1952,10 +1966,25 @@ impl Kernel {
 	/// line `line` (zsh `zwarning`): the innermost function's name with the
 	/// line counted from its definition, `(eval)` with the line in the
 	/// eval'd text, a sourced file's name, the script's path, or `zsh` for a
-	/// `-c` string or standard input.
+	/// `-c` string or standard input. Inside an eval without `EVALLINENO`
+	/// the line is where that eval started ([`callstack::held_line`]). A
+	/// line `%I` took below 0 is 0 ([`Self::zsh_lineno`]).
 	fn zsh_site(&self, cx: &mut Cx<'_>, vp: &Vproc, line: u32) -> (BString, u32) {
+		let (name, line) = self.zsh_lineno(cx, vp, line);
+		(name, u32::try_from(line).unwrap_or(0))
+	}
+
+	/// [`Self::zsh_site`] with zsh's `lineno` as it is: each `%I` expanded
+	/// in an eval with `EVALLINENO` takes 1 off it until the next command
+	/// ([`callstack::lowered`]), also below 0 (`$LINENO`, `%i`, a
+	/// diagnostic's line).
+	pub(crate) fn zsh_lineno(&self, cx: &mut Cx<'_>, vp: &Vproc, line: u32) -> (BString, i64) {
 		let (name, base) = self.zsh_site_base(cx.store, vp);
-		(name, line.saturating_sub(base))
+		let line = match callstack::held_line(vp) {
+			Some(held) => held,
+			None => i64::from(line.saturating_sub(base)) - i64::from(callstack::lowered(vp)),
+		};
+		(name, line)
 	}
 
 	/// zsh `zwarning`'s `isset(SHINSTDIN) && !locallevel`: commands read
@@ -2020,6 +2049,10 @@ impl Kernel {
 				// The text of a command substitution run in a child vproc:
 				// zsh reports it under its parent's name.
 				FrameKind::Script { what: ScriptKind::Eval, .. } if i == 0 && vp.parent.is_some() => {},
+				// An eval without `EVALLINENO` (zsh `ineval`) keeps its
+				// caller's `scriptname`.
+				FrameKind::Script { what: ScriptKind::Eval, .. }
+					if callstack::eval_numbered(vp, i + 1) == Some(false) => {},
 				FrameKind::Script { what: ScriptKind::Eval, .. } => {
 					return site(named, BString::from("(eval)"), 0);
 				},

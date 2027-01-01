@@ -582,6 +582,13 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// zsh's `lineno` when this shell or subshell began to end, as zsh
+	/// counts it: where `exit` ran or `set -e` exited, the line a subshell
+	/// started on (its `execlist` puts back the `lineno` it began with).
+	/// Its EXIT trap holds it (zsh `IN_EVAL_TRAP`) once the frames are
+	/// gone ([`super::exec::start_trap_at`]), which takes it.
+	#[serde(default)]
+	pub exit_line:          Option<i64>,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -615,6 +622,7 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.exit_line.is_none()
 	}
 }
 
@@ -2965,6 +2973,19 @@ pub enum InlineStage {
 	Running,
 	/// It finished with this status.
 	Done(i32),
+	/// As [`Self::Running`] (mostly [`Self::Last1`]), and a list ran in it
+	/// with zsh's `exiting`: the EXIT trap runs as that list ends, or at the
+	/// latest as the stage ends, before its stdin goes back (zsh
+	/// `execlist`, exec.c 1597), once.
+	Exiting,
+	/// As [`Self::Running`], run in the shell by zsh's `last1` under sh
+	/// emulation, where the shell ends with the stage: it stays one after
+	/// `emulate zsh`.
+	Last1,
+	/// As [`Self::Last1`], and the EXIT trap that a list with `exiting`
+	/// ended with runs: the trap, and any its action sets, go with the
+	/// stage's frame.
+	Trapped,
 }
 
 /// Which replay log of a [`Scratch`] an expansion uses.
