@@ -21132,11 +21132,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return setSessionName.call(this.sessionManager, name, source, trigger);
 	}
 
-	/** Write pending bash output and every session entry to the session file, as {@link fork} does before copying it. */
+	/**
+	 * Write pending bash output and every session entry to the session file, as {@link fork} does before copying it.
+	 * Another reader (a fork in another terminal) opens the file next, so the flush waits until nothing is queued on it.
+	 */
 	async flushToDisk(): Promise<void> {
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
-		await this.sessionManager.flush();
+		await this.sessionManager.flush({ untilIdle: true });
 	}
 
 	/**
@@ -24788,9 +24791,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
 					let sourceSessionFile: string | undefined;
 					let origin: SessionBranchOrigin | undefined;
-					// Origin resolution and hydration both await storage, where a pending write can move the root.
+					// Origin resolution and hydration both await storage, where a pending write can move the root. The
+					// branch leaves the session next, so each flush waits until nothing is queued on its file.
 					do {
-						await this.sessionManager.flush();
+						await this.sessionManager.flush({ untilIdle: true });
 						sourceSessionFile = this.sessionFile;
 						sourceSessionId = this.sessionManager.getSessionId();
 						origin = isAutomaticForkTrigger(options.trigger)
@@ -24803,7 +24807,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							continue;
 						}
 						if (options.copyArtifacts && this.#isMainSession()) await this.hydratePersistedSubagents();
-						await this.sessionManager.flush();
+						await this.sessionManager.flush({ untilIdle: true });
 					} while (
 						this.sessionFile !== sourceSessionFile ||
 						this.sessionManager.getSessionId() !== sourceSessionId
@@ -24973,7 +24977,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();
-		await this.sessionManager.flush();
+		// The branch below leaves this session, which nothing writes afterwards.
+		await this.sessionManager.flush({ untilIdle: true });
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
