@@ -193,7 +193,7 @@ fn read_context(
 		format_args!("comm holds its lines within the limit"),
 	);
 	let mut read = |others: &[&mut Vec<u8>; 3]| {
-		reader.read_line(line, others.iter().map(|other| other.capacity()).sum())
+		reader.read_line(line, others.iter().map(|other| other.len()).sum())
 	};
 	let mut result = read(&others);
 	if result.as_ref().is_err_and(crate::held::is_too_long)
