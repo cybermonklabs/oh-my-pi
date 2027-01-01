@@ -354,7 +354,6 @@ fn start_held(ctx: &mut Ctx<'_, '_>, sig: Signal, status: i32) -> R {
 		if crate::bash::vm::exec::start_trap(ctx.k, ctx.vp, ctx.cx, TrapKey::Signal(sig)) {
 			return Ok(Outcome { status, control: Control::Resume });
 		}
-		ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Vpid(ctx.vp.vpid), sig);
 	}
 	finish(ctx.carried.1, status)
 }
