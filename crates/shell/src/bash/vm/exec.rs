@@ -9514,7 +9514,7 @@ fn zsh_exit(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 	let z = vp.zsh.get_or_insert_with(Box::default);
 	// An exit the `exit` builtin did not note (an error's) starts here, as
 	// does one with none pending before it.
-	if z.exit_pending.is_none() || z.exit_origin.is_none() {
+	if true {
 		z.exit_origin = Some(here);
 	}
 	z.exit_pending = Some((status, level));
