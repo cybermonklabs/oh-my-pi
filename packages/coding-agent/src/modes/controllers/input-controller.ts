@@ -638,9 +638,14 @@ export class InputController {
 	}
 
 	/** Clear the composer draft and its attachments, recording `historyText` (the submission) for Up. */
-	#clearDraft(historyText?: string, richText?: readonly RichTextPart[]): void {
+	#clearDraft(
+		historyText?: string,
+		richText?: readonly RichTextPart[],
+		images?: readonly ImageContent[],
+		imageLinks?: readonly (string | undefined)[],
+	): void {
 		if (historyText !== undefined && !shouldSkipHistory(historyText)) {
-			this.ctx.composer.addToHistory(historyText, richText);
+			this.ctx.composer.addToHistory(historyText, richText, images, imageLinks);
 		}
 		this.ctx.composer.setRichText([], []);
 	}
@@ -2428,7 +2433,7 @@ export class InputController {
 			return;
 		}
 		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);
-		this.#clearDraft(text, richText);
+		this.#clearDraft(text, richText, images, imageLinks);
 		try {
 			if (resume) {
 				await target.resume();
@@ -2876,8 +2881,9 @@ export class InputController {
 		} else {
 			const split = splitQueuedMessages(text);
 			if (split.length === 0 && options.images?.length) split.push("");
+			// Each item carries its document, as typed prompts do, so a dropped one is known to be in the input history.
 			for (const [index, item] of split.entries())
-				messages.push({ text: item, images: index === 0 ? options.images : undefined });
+				messages.push({ text: item, richText: [item], images: index === 0 ? options.images : undefined });
 		}
 		if (messages.length === 0) {
 			if (!options.original) this.#clearDraft();
@@ -2961,7 +2967,10 @@ export class InputController {
 			}
 		} catch (error) {
 			if (queuedCount === 0) {
-				restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+				// A prompt the session refused before its start it already handed back.
+				if (!isHandedBackPromptError(error)) {
+					restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+				}
 			} else {
 				this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
 			}

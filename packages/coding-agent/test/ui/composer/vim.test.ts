@@ -770,6 +770,15 @@ describe("composer Vim mode", () => {
 			expect(walk(editor, CTRL_R)).toEqual(["abc", "ab", "a"]);
 		});
 
+		// A prompt the session dropped and nobody typed goes into history while k and j are in it.
+		it("k and j keep their place in prompt history, and its edits, when a prompt arrives there", () => {
+			const editor = withHistory("current draft", "oldest", "older", "newest");
+			check(editor, ["k", "newest", "k", "older", "x", "lder", "j", "newest"]);
+			editor.composer.keepInHistory(["a prompt nobody typed"]);
+			check(editor, ["k", "lder", "k", "oldest", "j", "lder", "j", "newest"]);
+			check(editor, ["j", "a prompt nobody typed", "j", "current draft"]);
+		});
+
 		it("/ and ? open the host's history search and leave the draft and Normal mode alone", () => {
 			const editor = vimEditor("draft");
 			let opened = 0;

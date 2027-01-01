@@ -279,7 +279,9 @@ describe("interactive native input ingress", () => {
 		const h = await createHarness(holdInput(g));
 		h.editor.setText("/queue inspect the result");
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]"));
-		expect(h.session.followUp.mock.calls).toEqual([["inspect the result", undefined, { richText: undefined }]]);
+		expect(h.session.followUp.mock.calls).toEqual([
+			["inspect the result", undefined, { richText: ["inspect the result"] }],
+		]);
 		expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://original.png"/>');
 		expect(h.draft()).toEqual(ORIGINAL);
 	});

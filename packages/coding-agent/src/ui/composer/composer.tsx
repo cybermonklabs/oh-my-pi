@@ -1855,9 +1855,7 @@ export class Composer {
 		if (richText !== undefined) {
 			const safe = richTextToPlainCopy(richText).trim();
 			if (safe) this.#persistHistory?.(safe);
-			const document = AtomDocument.fromRichText(richText, this.#symbols);
-			const state = { document, images: [...images], links: images.map((_, i) => links?.[i]) };
-			if (document.text.trim()) this.#remember({ text: document.text, state });
+			this.keepInHistory(richText, images, links);
 			return;
 		}
 		if (!trimmed) return;
@@ -1866,8 +1864,27 @@ export class Composer {
 		this.#remember({ text });
 	}
 
+	/** Put `richText` and the `images` (and `links`) of its chips first in the input history, unsaved; false without text. */
+	keepInHistory(
+		richText: RichText,
+		images: readonly DraftImage[] = [],
+		links?: readonly (string | undefined)[],
+	): boolean {
+		const document = AtomDocument.fromRichText(richText, this.#symbols, images);
+		const state = { document, images: [...images], links: images.map((_, i) => links?.[i]) };
+		const kept = document.text.trim() !== "";
+		if (kept) this.#remember({ text: document.text, state });
+		return kept;
+	}
+
 	#remember(entry: HistoryEntry): void {
 		this.#entries.unshift(entry);
+		// Up and Down, or Vim's k and j, when they are browsing, stay on the entry they show, with its edits.
+		if (this.#historyIndex > -1) this.#historyIndex++;
+		if (this.#vimBrowse) this.#vimBrowse.at++;
+		const edits = [...this.#vimEdits];
+		this.#vimEdits.clear();
+		for (const [at, state] of edits) this.#vimEdits.set(at + 1, state);
 		if (this.#entries.length > HISTORY_LIMIT) this.#entries.pop();
 	}
 

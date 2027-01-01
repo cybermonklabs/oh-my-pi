@@ -29,6 +29,12 @@ const queue = (first = "ITEM ONE", later = FOLLOW_UPS) =>
 	[first, ...later].map((item, i) => `${i + 1}. ${item}`).join("\n");
 const QUEUE_LIST = `=>\n${queue()}`;
 const list = (first: string, later = FOLLOW_UPS) => `=>\n${queue(first, later)}`;
+/** A typed list as the session hands it back: each item with its text and its document. */
+const handedBack = (first: string, later = FOLLOW_UPS) => ({
+	text: first,
+	richText: [first],
+	followUps: later.map(text => ({ text, richText: [text] })),
+});
 
 function requestedPrompts(mock: MockModel): string[] {
 	return mock.calls.map(call => {
@@ -198,7 +204,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		await submitList(list(first));
 		expect(requestedPrompts(mock)).toEqual([]);
 		expect(session.getQueuedMessages().followUp).toEqual([]);
-		expect(dropped).toEqual([{ text: first, followUps: FOLLOW_UPS }]);
+		expect(dropped).toEqual([handedBack(first)]);
 		if (!skill) expect(showError).toHaveBeenCalledWith(expect.stringContaining("No API key found"));
 	});
 
@@ -220,7 +226,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		if (escape) expect(restored).toEqual([]);
 		expect(requestedPrompts(mock)).toEqual([]);
 		expect(session.getQueuedMessages().followUp).toEqual([]);
-		expect(dropped).toEqual([{ text: "ITEM ONE", followUps: FOLLOW_UPS }]);
+		expect(dropped).toEqual([handedBack("ITEM ONE")]);
 	});
 
 	it("keeps the follow-ups from a run that starts while the first item is in setup", async () => {
@@ -257,7 +263,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 			await submitList(list("/note hi"));
 			expect(queuedDuringCommand).toEqual([]);
 			expect(requestedPrompts(mock)).toEqual(throws ? [] : FOLLOW_UPS);
-			expect(dropped).toEqual(throws ? [{ text: "/note hi", followUps: FOLLOW_UPS }] : []);
+			expect(dropped).toEqual(throws ? [handedBack("/note hi")] : []);
 		},
 	);
 
@@ -269,7 +275,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		await submitList("=>\n1. ITEM ONE\n2. /note hi\n3. ITEM THREE");
 
 		expect(requestedPrompts(mock)).toEqual([]);
-		expect(dropped).toEqual([{ text: "ITEM ONE", followUps: ["/note hi", "ITEM THREE"] }]);
+		expect(dropped).toEqual([handedBack("ITEM ONE", ["/note hi", "ITEM THREE"])]);
 		expect(showError).toHaveBeenCalledWith(expect.stringContaining('"/note"'));
 	});
 });
