@@ -110,7 +110,9 @@ export class LeftoverProcessTracker {
 		this.#reported.clear();
 		const manager = this.#host.asyncJobManager();
 		if (manager && sessionId === this.#host.sessionManager.getSessionId()) {
-			await shellJobController(manager).terminate({ ownerId: this.#host.ownerId() });
+			// What the shell jobs leave past the wait is killed below as a leftover.
+			if (!(await shellJobController(manager).terminate({ ownerId: this.#host.ownerId() })))
+				logger.debug("Leftover processes: shell jobs still running after their cancel");
 		}
 		const leftovers = await this.#list(sessionId);
 		if (!leftovers?.length) return;
