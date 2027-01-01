@@ -352,9 +352,9 @@ export const mnemopiBackend: MemoryBackend = {
 		return { backend: "mnemopi", stored: 1, ids: [id] };
 	},
 
-	async preCompactionContext(messages, _settings, session, signal): Promise<string | undefined> {
+	async preCompactionContext(messages, _settings, session, signal, policy): Promise<string | undefined> {
 		const state = getMnemopiSessionState(session);
-		return await state?.recallForCompaction(messages, signal);
+		return await state?.recallForCompaction(messages, signal, policy);
 	},
 };
 

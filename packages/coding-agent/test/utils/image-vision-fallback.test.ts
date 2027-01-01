@@ -12,7 +12,7 @@ import {
 	describeAttachedImagesForTextModel,
 	ImageDescriptions,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { FetchRefusedError, TempDir } from "@oh-my-pi/pi-utils";
 import { observeGateWait } from "../helpers/pause-gate";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
@@ -626,5 +626,60 @@ describe("ImageDescriptions", () => {
 
 		expect(shown(await transform(imageContext(), textModel))).toContain("A red pixel.");
 		expect(stub.calls).toHaveLength(1);
+	});
+});
+
+describe("a guarded image description job (a remote compaction's)", () => {
+	const messages = [
+		{
+			role: "user" as const,
+			content: [{ type: "text" as const, text: "what is this?" }, image(RED_PNG_BASE64)],
+			timestamp: 1,
+		},
+	];
+	const guardOf = (complete: typeof completeSimple) => ({ complete, signal: new AbortController().signal });
+	/** A guarded completion that fails each request with `error`, counting them. */
+	const failing = (error: Error) => {
+		const asked = { count: 0 };
+		const complete = (async () => {
+			asked.count++;
+			throw error;
+		}) as typeof completeSimple;
+		return { asked, complete };
+	};
+
+	it("a refused description is thrown and not recorded: the next use asks for it again", async () => {
+		const stub = makeCompleteStub("A red pixel.");
+		const descriptions = new ImageDescriptions(() => makeDeps([textModel, visionModel], stub.fn));
+		const refusing = failing(new FetchRefusedError("a route that cannot read the compaction joined"));
+		const outcome = await descriptions.prepare(messages, textModel, undefined, guardOf(refusing.complete)).then(
+			() => "described",
+			(error: unknown) => error,
+		);
+		expect({
+			refused: outcome instanceof FetchRefusedError,
+			guarded: refusing.asked.count,
+			ordinary: stub.calls.length,
+		}).toEqual({ refused: true, guarded: 1, ordinary: 0 });
+		await descriptions.prepare(messages, textModel);
+		expect(stub.calls).toHaveLength(1);
+	});
+
+	it("control: an ordinary failure of a guarded description is recorded: the next use waits out its retry time", async () => {
+		const stub = makeCompleteStub("A red pixel.");
+		const descriptions = new ImageDescriptions(() => makeDeps([textModel, visionModel], stub.fn));
+		const broken = failing(new Error("the vision model is down"));
+		await descriptions.prepare(messages, textModel, undefined, guardOf(broken.complete));
+		await descriptions.prepare(messages, textModel);
+		expect({ guarded: broken.asked.count, ordinary: stub.calls.length }).toEqual({ guarded: 1, ordinary: 0 });
+	});
+
+	it("control: a guarded description that is admitted is made through the guard and kept for later uses", async () => {
+		const stub = makeCompleteStub("A red pixel.");
+		const guarded = makeCompleteStub("A red pixel, described under the guard.");
+		const descriptions = new ImageDescriptions(() => makeDeps([textModel, visionModel], stub.fn));
+		await descriptions.prepare(messages, textModel, undefined, guardOf(guarded.fn));
+		await descriptions.prepare(messages, textModel);
+		expect({ guarded: guarded.calls.length, ordinary: stub.calls.length }).toEqual({ guarded: 1, ordinary: 0 });
 	});
 });

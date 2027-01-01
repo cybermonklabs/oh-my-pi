@@ -1,3 +1,4 @@
+import { FetchRefusedError } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api } from "../types";
 import { callerAbortReason } from "./abort";
 import type { AbortSourceTracker } from "../utils/abort";
@@ -46,6 +47,8 @@ export interface FinalizeResult {
 	modelScoped: boolean;
 	/** A guard refused the attempt, so no provider judged it ({@link isHeldModelCall}). */
 	held?: true;
+	/** A fetch refused the request (`FetchRefusedError`): nothing was sent, and no replay may resend it. */
+	refused?: true;
 }
 
 /**
@@ -122,6 +125,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		message,
 		modelScoped: isModelScopedLimit(error),
 		...(isHeldModelCall(error) && { held: true }),
+		...(error instanceof FetchRefusedError && { refused: true }),
 	};
 }
 

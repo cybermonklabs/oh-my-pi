@@ -62,6 +62,9 @@ import {
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
+import { ownedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -1141,13 +1144,23 @@ export async function requestOpenAiRemoteCompaction(
 		rewriteOutputs?: boolean;
 		/** See `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: () => void | Promise<void>;
+		/** The send policy of a guarded compaction attempt (`SummaryOptions.attempt`); `fetch` is then unset. */
+		policy?: SendPolicy;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = withOpenAIVendorBaseUrl(model);
-	let fetchImpl: FetchImpl = vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
+	// The request's last step before it goes out is the send policy, inside the Bedrock signer when there is one.
+	const policy = opts?.policy;
+	let fetchImpl: FetchImpl = policy
+		? vendorRequestFetch(undefined, isRedirectedOpenAIModel(model), ownedFetch(policy, opts?.fetch))
+		: vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
 	model = await withResolvedHeaders(model, signal);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
+		({
+			model,
+			apiKey,
+			fetch: fetchImpl,
+		} = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal, policy));
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1259,13 +1272,15 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	await opts?.beforeDispatch?.();
-	assertModelCallAllowed(model);
-	const response = await fetchImpl(endpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
-		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+	// The hold's answer and the send are one step, and `fetchImpl` asks the send policy as the request goes out.
+	const response = await dispatchWhenOpen(opts?.beforeDispatch, signal, () => {
+		assertModelCallAllowed(model);
+		return fetchImpl(endpoint, {
+			method: "POST",
+			headers,
+			body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
+			signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+		});
 	});
 
 	if (!response.ok) {
@@ -1344,6 +1359,8 @@ export async function requestRemoteCompaction(
 		onPayload?: SimpleStreamOptions["onPayload"];
 		/** See `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: () => void | Promise<void>;
+		/** The send policy of a guarded compaction attempt (`SummaryOptions.attempt`); `fetch` is then unset. */
+		policy?: SendPolicy;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1378,13 +1395,16 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	await opts?.beforeDispatch?.();
-	if (opts?.model) assertModelCallAllowed(opts.model);
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(body),
-		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+	// The hold's answer and the send are one step, and the fetch asks the send policy as the request goes out.
+	const fetchImpl = opts?.policy ? ownedFetch(opts.policy, opts.fetch) : (opts?.fetch ?? fetch);
+	const response = await dispatchWhenOpen(opts?.beforeDispatch, signal, () => {
+		if (opts?.model) assertModelCallAllowed(opts.model);
+		return fetchImpl(endpoint, {
+			method: "POST",
+			headers,
+			body: stringifyJson(body),
+			signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+		});
 	});
 
 	if (!response.ok) {

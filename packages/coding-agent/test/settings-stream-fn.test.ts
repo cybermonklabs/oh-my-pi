@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
@@ -16,6 +16,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { type SendPolicy, SendRefusedError, UnownedTransportError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -24,6 +25,7 @@ import {
 	cfgProvidersMuseCodeStoreResponses,
 	cfgThinkingBudgetsLow,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
+import type { GuardedStreamFn } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import {
 	createSettingsAwareStreamFn,
 	resolveWebsocketPreference,
@@ -693,4 +695,104 @@ describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("prov
 			await cloud.stop();
 		}
 	});
+});
+
+describe("the settings chain's guarded form", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	/** A send policy that counts its asks; with `refuses`, it refuses the first and keeps that refusal. */
+	function countingPolicy(refuses: boolean) {
+		let refusal: SendRefusedError | undefined;
+		const counts = { admits: 0 };
+		const policy: SendPolicy = {
+			admit: () => {
+				counts.admits++;
+				if (refusal) throw refusal;
+				if (refuses) policy.refuse(new SendRefusedError("refused by the test's policy"));
+			},
+			admitCredential: () => {},
+			refuse: error => {
+				refusal ??= error;
+				throw refusal;
+			},
+			refusal: () => refusal,
+		};
+		return { policy, counts };
+	}
+
+	// A test that replaces the plain chain's base cannot send a guarded request to the default transport by mistake.
+	it("a caller's own base: the guarded form refuses each request and calls neither base", async () => {
+		const { fn, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated(), fn);
+		const { policy, counts } = countingPolicy(false);
+		let outcome: unknown = "sent";
+		try {
+			await wrapped.guarded?.(policy, stubModel, stubContext, undefined);
+		} catch (error) {
+			outcome = error;
+		}
+		expect(outcome).toBeInstanceOf(UnownedTransportError);
+		expect({ calls: calls.length, admits: counts.admits, refusal: policy.refusal() }).toEqual({
+			calls: 0,
+			admits: 0,
+			refusal: outcome as UnownedTransportError,
+		});
+	});
+
+	it("control: a guarded base given with the base takes each guarded request, with its policy and the settings", async () => {
+		const { fn, calls } = captureBase();
+		const seen: { policy: SendPolicy; options?: SimpleStreamOptions }[] = [];
+		const guardedBase: GuardedStreamFn = (policy, _model, _context, options) => {
+			seen.push({ policy, options });
+			return new AssistantMessageEventStream();
+		};
+		const settings = Settings.isolated({});
+		cfgThinkingBudgetsLow.set(settings, 777);
+		const wrapped = createSettingsAwareStreamFn(settings, fn, undefined, guardedBase);
+		const { policy } = countingPolicy(false);
+		await wrapped.guarded?.(policy, stubModel, stubContext, undefined);
+		expect({
+			calls: calls.length,
+			guarded: seen.length,
+			samePolicy: seen[0]?.policy === policy,
+			budgets: seen[0]?.options?.thinkingBudgets,
+		}).toEqual({ calls: 0, guarded: 1, samePolicy: true, budgets: { low: 777 } });
+	});
+
+	it.each([
+		{ refuses: true, fetches: 0 },
+		{ refuses: false, fetches: 1 },
+	])(
+		"the default base: a guarded request's send asks the policy (refuses: $refuses), and $fetches fetches go out",
+		async ({ refuses, fetches }) => {
+			const sent: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+				sent.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 400 });
+			}) as unknown as typeof fetch);
+			const model = buildModel({
+				id: "local-llama",
+				name: "Local Llama",
+				api: "openai-completions",
+				provider: "guarded-settings-test",
+				baseUrl: "http://127.0.0.1:9/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 1024,
+			}) as Model;
+			const wrapped = createSettingsAwareStreamFn(Settings.isolated());
+			const { policy, counts } = countingPolicy(refuses);
+			const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+			const stream = await wrapped.guarded?.(policy, model, context, { apiKey: "test-key" });
+			const result = await stream?.result();
+			expect({ admits: counts.admits, fetches: sent.length, stop: result?.stopReason }).toEqual({
+				admits: 1,
+				fetches,
+				stop: "error",
+			});
+			expect(policy.refusal()?.message).toBe(refuses ? "refused by the test's policy" : undefined);
+		},
+	);
 });
