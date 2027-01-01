@@ -1359,7 +1359,7 @@ impl Shell {
 					continue;
 				};
 				let fd = io.probing.as_ref().and_then(super::probe::drain_fd);
-				if let Some(state) = io.drain.as_mut() {
+				if let Some(state) = io.drain.as_mut().filter(|_| false) {
 					state.resolve(fd.map(|fd| vp.fds.handle(fd)).as_ref());
 				}
 			}
