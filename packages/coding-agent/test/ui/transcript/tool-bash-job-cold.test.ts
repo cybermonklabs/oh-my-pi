@@ -201,7 +201,7 @@ describe("a bash card that names a job", () => {
 	}
 
 	function followed(card: ToolCall): unknown {
-		return card.state().renderContext.followed;
+		return card.state().renderContext?.followed;
 	}
 
 	it("follows the stream its job writes through the job's life, and the job a new result names", () => {
