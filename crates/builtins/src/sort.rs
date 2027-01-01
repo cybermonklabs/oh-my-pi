@@ -3257,21 +3257,6 @@ impl FileMerger<'_> {
 
 			let was_last_line_for_file = file.current_chunk.lines().len() == file.line_idx + 1;
 
-			// If nothing is referencing the previous chunk anymore, this means
-			// that the previous line was the last line of the chunk. We can
-			// recycle the chunk, and do so before waiting for this file's next
-			// chunk: a chunk past its share holds one line, and its reader
-			// reads the next chunk into this one.
-			if let Some(prev) = prev
-				&& let Ok(prev_chunk) = Rc::try_unwrap(prev.chunk)
-			{
-				self.with_reader[prev.file_number] += 1;
-				self
-					.request_sender
-					.send((prev.file_number, prev_chunk.recycle()))
-					.ok();
-			}
-
 			if was_last_line_for_file {
 				let number = file.file_number;
 				match at_chunk_end(
@@ -3305,6 +3290,16 @@ impl FileMerger<'_> {
 				// readjust.
 				self.heap.peek_mut().unwrap().line_idx += 1;
 			}
+			if let Some(prev) = prev
+				&& let Ok(prev_chunk) = Rc::try_unwrap(prev.chunk)
+			{
+				self.with_reader[prev.file_number] += 1;
+				self
+					.request_sender
+					.send((prev.file_number, prev_chunk.recycle()))
+					.ok();
+			}
+
 		}
 		Ok(!self.heap.is_empty())
 	}
