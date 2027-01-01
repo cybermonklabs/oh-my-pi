@@ -1043,6 +1043,23 @@ interface AsyncDeliveryInFlight {
 	formatted?: { readonly entry: AsyncResultEntry | undefined };
 }
 
+/**
+ * A release of this agent's `wake: "all"` waves by a leave of the conversation or a close (`#releaseHeldWaves`): the
+ * results the job manager queued, once it answers, and those that reached the delivery sink before the session stopped
+ * its jobs.
+ */
+interface WaveRelease {
+	ids: readonly string[] | undefined;
+	readonly arrived: Set<string>;
+	/**
+	 * Set when the session stops its jobs: a result that reaches the sink from then on, the stop's own release of the
+	 * wave included, is retired with the delivery epoch the stop moves on, and does not count as arrived.
+	 */
+	closed: boolean;
+	/** Settles once every result the release queued has reached the sink. */
+	readonly allArrived: PromiseWithResolvers<void>;
+}
+
 /** A disposal's write of completed background results to the transcript, until storage confirms or refuses it. */
 interface KeptResultsWrite {
 	/** The jobs whose results the write carries. */
@@ -2384,6 +2401,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Maps job id to the queued job generation: a reused job id's new run is not the queued one.
 	 */
 	readonly #waveQueued = new Map<string, number>();
+	/** Releases of this agent's waves whose results have not all reached the sink yet ({@link #releaseHeldWaves}). */
+	readonly #waveReleases = new Set<WaveRelease>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
 
@@ -6116,6 +6135,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
 		// With `bash.reapBackground` off, a shell child's row retires and its process keeps running.
 		const lifecycle = reapsBackground(this.backgroundLifecycle, this.settings) ? "interactive" : "externalHost";
+		// A result a release of this agent's waves queued that has not reached the sink by now, the eviction below drops.
+		if (manager) this.#tellWaveResultsMissed(manager);
 		manager?.closeOwnerJobs(this.#agentId, lifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });
 		// Invalidate this owner's in-flight/drained deliveries and open notify
@@ -6603,6 +6624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		text: string,
 		job?: AsyncJob,
 	): Promise<void> {
+		const released = this.#heardReleasedResult(jobId);
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
 		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
@@ -6620,9 +6642,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
 		if (job?.deliveryGroup !== undefined) {
-			// A wave member reaching a session that is already disposing is dropped, as before; a dispose that begins
-			// while the wave formats keeps its members ({@link #deliverWave}).
-			if (this.#isDisposed) return;
+			// A wave member reaching a session that is already disposing is dropped, as before, unless the dispose
+			// released its wave ({@link #releaseHeldWaves}); a dispose that begins while the wave formats keeps its members
+			// ({@link #deliverWave}).
+			if (this.#isDisposed && !released) return;
 			return this.#deliverWave(manager, job, text, epoch);
 		}
 		const inFlight: AsyncDeliveryInFlight = { manager, jobId, text, job, epoch, kept: false };
@@ -6798,6 +6821,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const jobIds = this.#resultJobIds(message);
 		const files = this.#resultOutputFiles(message, left);
 		logger.warn("Completed background results missed the conversation they belong to", { jobIds, files });
+		this.#noticeResultsLeftOut(jobIds, files);
+		discardRecordReceipts([message], new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+	}
+
+	/** The warning that jobs' results did not reach the conversation they belong to, with the `files` that hold them. */
+	#noticeResultsLeftOut(jobIds: readonly string[], files: readonly string[]): void {
 		const where = files.length > 0 ? ` Full output: ${files.join(", ")}.` : "";
 		this.emitNotice(
 			"warning",
@@ -6806,7 +6835,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: `Background jobs ${jobIds.join(", ")} finished, but their results did not reach the conversation they belong to.${where}`,
 			RESULT_LEFT_OUT_NOTICE_SOURCE,
 		);
-		discardRecordReceipts([message], new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 	}
 
 	/** The files of `left` or of this session that hold the full output of `message`'s results: spills, subagent output. */
@@ -6863,17 +6891,142 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Before a leave or a move of the conversation keeps or sorts the results waiting for their turn: release what this
+	 * agent's waves hold ({@link #releaseHeldWaves}), then wait for the results still being formatted, both within the
+	 * one short wait a leave allows. Answers as {@link #settleAsyncDeliveriesInFlight}.
+	 */
+	async #settleBeforeLeaving(): Promise<boolean> {
+		const deadline = Date.now() + LEAVE_RESULT_DELAY_BOUND_MS;
+		await this.#releaseHeldWaves(deadline);
+		return this.#settleAsyncDeliveriesInFlight(undefined, Math.max(0, deadline - Date.now()));
+	}
+
+	/**
+	 * Release the results that this agent's `wake: "all"` waves hold for members still running, as the end of a wave's
+	 * window would, and wait until `deadline` at most for them to reach the delivery sink
+	 * ({@link #deliverAsyncJobResult}), where the keep or sort of a leave, or a close, that follows finds them. The stop
+	 * of the members still running would release them only after that keep, and the eviction after the stop would drop
+	 * them without a word. It ends the waves' batching: a member still running delivers alone when it ends, which the
+	 * leave keeps or tells of as any result of a job that ends during it; after a leave that does not go on, a released
+	 * result gets its turn alone. One that has not reached the sink when the leave stops the jobs is named in a notice
+	 * ({@link #tellWaveResultsMissed}), also once a job manager that answers only after the deadline does.
+	 */
+	async #releaseHeldWaves(deadline: number): Promise<void> {
+		const manager = this.#asyncJobManager;
+		const ownerId = this.#agentId;
+		if (!manager || !ownerId) return;
+		const release: WaveRelease = {
+			ids: undefined,
+			arrived: new Set(),
+			closed: false,
+			allArrived: Promise.withResolvers(),
+		};
+		this.#waveReleases.add(release);
+		let answer: Promise<string[]>;
+		try {
+			answer = manager.releaseOwnerWaves(ownerId);
+		} catch (error) {
+			answer = Promise.reject(error);
+		}
+		void answer.then(
+			ids => {
+				release.ids = ids;
+				// The leave stopped the jobs before the answer came: what had not arrived by then was dropped.
+				if (release.closed) this.#tellWaveResultsMissed(manager, release);
+				else this.#settleWaveRelease(release);
+			},
+			error => {
+				this.#waveReleases.delete(release);
+				release.allArrived.resolve();
+				logger.warn("The job manager did not release the results this agent's waves hold", {
+					error: String(error),
+				});
+				this.emitNotice(
+					"warning",
+					`Results of background jobs that a wave holds may not reach this conversation: their release failed: ${toError(error).message}`,
+					RESULT_LEFT_OUT_NOTICE_SOURCE,
+				);
+			},
+		);
+		try {
+			await withTimeout(
+				Promise.race([release.allArrived.promise, this.#processEnding.promise]),
+				Math.max(0, deadline - Date.now()),
+				"Timed out waiting for the results a wave held to reach the session",
+			);
+		} catch (error) {
+			logger.warn("Results released from a wave had not reached the session at the deadline of their wait", {
+				jobIds: release.ids?.filter(id => !release.arrived.has(id)),
+				error: String(error),
+			});
+		}
+		// The sink's wave step ({@link #deliverWave}) starts its format steps one microtask after the sink's call.
+		if (release.arrived.size > 0) await Bun.sleep(0);
+	}
+
+	/**
+	 * Note that `jobId`'s result reached the delivery sink for each wave release ({@link #releaseHeldWaves}) that waits
+	 * for it and is not closed; answers whether one of them released it.
+	 */
+	#heardReleasedResult(jobId: string): boolean {
+		let released = false;
+		for (const release of this.#waveReleases) {
+			if (release.closed) continue;
+			if (release.ids !== undefined && !release.ids.includes(jobId)) continue;
+			release.arrived.add(jobId);
+			released = true;
+			this.#settleWaveRelease(release);
+		}
+		return released;
+	}
+
+	/** Once every result `release` queued has reached the sink, nothing of it is owed a notice. */
+	#settleWaveRelease(release: WaveRelease): void {
+		if (release.ids === undefined || release.ids.some(id => !release.arrived.has(id))) return;
+		this.#waveReleases.delete(release);
+		release.allArrived.resolve();
+	}
+
+	/**
+	 * When the session stops its jobs (`only` undefined), or once a late answer comes (`only`): name in a notice each
+	 * result that a release of this agent's waves queued and that has not reached the sink, which the eviction drops. A
+	 * release the job manager has not answered yet is closed and left for its answer. A result a `wait` returned
+	 * reached the conversation that way.
+	 */
+	#tellWaveResultsMissed(manager: AsyncJobManagerApi, only?: WaveRelease): void {
+		const missed: string[] = [];
+		for (const release of only ? [only] : [...this.#waveReleases]) {
+			release.closed = true;
+			if (release.ids === undefined) continue;
+			this.#waveReleases.delete(release);
+			release.allArrived.resolve();
+			for (const id of release.ids) {
+				if (release.arrived.has(id)) continue;
+				try {
+					if (!only && manager.isJobResultConsumed(id)) continue;
+				} catch {
+					// A manager read failed (a worker's RPC can time out): name it rather than stay silent.
+				}
+				missed.push(id);
+			}
+		}
+		if (missed.length === 0) return;
+		logger.warn("Results released from a wave missed the conversation they belong to", { jobIds: missed });
+		this.#noticeResultsLeftOut(missed, []);
+	}
+
+	/**
 	 * Before a move onto `path` (an entry fork, a branch, a /btw branch, a rewind), each completed result still queued,
 	 * or held for the rewind, goes by where its launch, the tool call of its job, is. One still being formatted is
-	 * waited for first, a short while, as at a switch ({@link #settleAsyncDeliveriesInFlight}); one whose format step
-	 * outlasts that wait goes into this conversation without its artifact. One whose launch `path` holds too is handed
-	 * back, for {@link #carryResults} to queue after the move, where it gets its turn. One whose launch only the
-	 * conversation being left holds, or whose job recorded none, goes into that conversation now, with no turn, and is
-	 * stored before the move ({@link #storeKeptResults}). Answers also whether one kept here is owed a turn
-	 * ({@link #keepQueuedResults}): a move that fails gives it that turn ({@link #endMove}).
+	 * waited for first, a short while, as at a switch ({@link #settleBeforeLeaving}), and so is one a wave held; one
+	 * whose format step outlasts that wait goes into this conversation without its artifact. One whose launch `path`
+	 * holds too is handed back, for {@link #carryResults} to queue after the move, where it gets its turn. One whose
+	 * launch only the conversation being left holds, or whose job recorded none, goes into that conversation now, with
+	 * no turn, and is stored before the move ({@link #storeKeptResults}). Answers also whether one kept here is owed a
+	 * turn ({@link #keepQueuedResults}): a move that fails gives it that turn ({@link #endMove}).
 	 */
 	async #sortQueuedResults(path: readonly SessionEntry[]): Promise<SortedResults> {
-		const formattingKept = await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
+		const formattingKept = await this.#settleBeforeLeaving();
 		this.#carryResults(this.#heldForRewind.splice(0));
 		const launches = new Set(
 			path.flatMap(entry =>
@@ -12547,6 +12700,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #disposeOwnedAsyncJobs(): Promise<void> {
+		// A result a wave holds for a member still running is released first, while the sink still takes it: the cancel
+		// below would release it to no sink. A process that is ending waits for none of it.
+		await this.#releaseHeldWaves(
+			Date.now() + (this.#disposeProcessEnd === undefined ? LEAVE_RESULT_DELAY_BOUND_MS : 0),
+		);
 		// Unregister before cancelling: a job completing during teardown must
 		// dead-letter rather than enqueue a follow-up into a disposing session.
 		this.#unregisterAsyncDeliverySink?.();
@@ -13071,9 +13229,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Results left queued by a finished run still belong before the reset boundary.
 		await this.#bash.flushPending();
 		this.#eval.flushPending();
-		// A completed result still waiting for its turn, also one a wake turn or the IRC queue holds, stays before the reset
-		// boundary, with no turn; one still being formatted is waited for, a shorter while than a close waits.
-		await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
+		// A completed result still waiting for its turn, also one a wake turn or the IRC queue holds, or a wave, stays before
+		// the reset boundary, with no turn; one still being formatted is waited for, a shorter while than a close waits.
+		await this.#settleBeforeLeaving();
 		this.#keepWaitingWakeResults();
 		this.#keepIrcResults();
 		this.#keepQueuedResults();
@@ -20757,8 +20915,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
 			if (!options?.keepTurn) {
-				// One still being formatted at the bound goes into this conversation, as at a switch.
-				await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
+				// One still being formatted at the bound goes into this conversation, as at a switch; one a wave holds is
+				// released first.
+				await this.#settleBeforeLeaving();
 				this.#heldForRewind.push(...this.#takeResults(() => true));
 				this.#cancelOwnAsyncJobs();
 				this.#keepResultsStillFormatting();
@@ -21199,10 +21358,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
-			// A completed result still waiting for its turn, also one a wake turn or the IRC queue holds, stays in the
-			// conversation being left, with no turn; one still being formatted is waited for, a shorter while than a close
-			// waits.
-			const formattingKept = await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
+			// A completed result still waiting for its turn, also one a wake turn, the IRC queue or a wave holds, stays in
+			// the conversation being left, with no turn; one still being formatted is waited for, a shorter while than a
+			// close waits.
+			const formattingKept = await this.#settleBeforeLeaving();
 			const wakeKept = this.#keepWaitingWakeResults();
 			const ircKept = this.#keepIrcResults();
 			const queuedKept = this.#keepQueuedResults();
@@ -24447,9 +24606,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
 				await this.#advisors.drainAndDetachRecorders();
-				// A completed result still waiting for its turn stays in the conversation this switch leaves, with no turn;
-				// one still being formatted is waited for, a shorter while than a close waits.
-				const formattingKept = await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
+				// A completed result still waiting for its turn, or held by a wave, stays in the conversation this switch
+				// leaves, with no turn; one still being formatted is waited for, a shorter while than a close waits.
+				const formattingKept = await this.#settleBeforeLeaving();
 				// So does one that a wake turn holds, that waits in this switch's window, or that the IRC queues it took
 				// hold; the switch has moved the generation already.
 				const wakeKept = this.#keepWaitingWakeResults(previousSessionGeneration);

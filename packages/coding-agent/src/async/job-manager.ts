@@ -588,6 +588,13 @@ export interface AsyncJobManagerApi {
 	transferJobs(fromOwnerId: string, ownerId: string): HandedOffJob[];
 	/** Evict settled jobs matching the filter now; returns how many. */
 	evictCompletedJobs(filter?: AsyncJobFilter): number;
+	/**
+	 * Release now every push a wave of `ownerId` holds, as the end of the wave's window does, and end those waves'
+	 * batching: a member still running pushes alone when it settles. Answers the ids of the pushes it queued. A session
+	 * calls it before it leaves or moves its conversation, or closes: the stop of the members still running would
+	 * release the wave only after the session kept its waiting results, and the eviction after it drop them.
+	 */
+	releaseOwnerWaves(ownerId: string): Promise<string[]>;
 	/** The record an evicted job left behind; undefined for live or unknown ids, or a filter whose owner does not match. */
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined;
 	/** Records of evicted jobs matching the filter, most recently evicted first. */
@@ -689,6 +696,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #waveHoldMs: (runMs: number) => number;
 	/** Release timer of each wave holding pushes, keyed by owner and wave key. */
 	readonly #waveTimers = new Map<string, NodeJS.Timeout>();
+	/**
+	 * Waves, keyed as {@link #waveTimers}, whose batching {@link releaseOwnerWaves} ended while members still ran: each
+	 * such member pushes alone when it settles. A wave leaves the set once no member runs.
+	 */
+	readonly #endedWaves = new Set<string>();
 	#deliveryLoop: Promise<void> | undefined;
 	#deliveryQueueChanged = Promise.withResolvers<void>();
 	#disposed = false;
@@ -1338,6 +1350,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return evicted;
 	}
 
+	async releaseOwnerWaves(ownerId: string): Promise<string[]> {
+		const released: string[] = [];
+		// A snapshot: a push the release hands to an idle sink runs that sink at once, which may change the rows.
+		for (const job of Array.from(this.#jobs.values())) {
+			if (job.ownerId !== ownerId || job.waveHeldUntil === undefined) continue;
+			released.push(...this.#releaseWave(job, false));
+			if (this.#waveOpen(job)) this.#endedWaves.add(this.#waveKey(job));
+		}
+		return released;
+	}
+
 	getEvictedJob(id: string, filter?: AsyncJobFilter): EvictedJob | undefined {
 		const record = this.#evicted.get(id);
 		if (!record || (filter && record.ownerId !== filter.ownerId)) return undefined;
@@ -1934,7 +1957,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#holdWaveMember(settled: AsyncJob): void {
 		const until = Date.now() + this.#waveHoldMs(Math.max(0, (settled.endTime ?? Date.now()) - settled.startTime));
 		settled.waveHeldUntil = until;
-		if (!this.#waveOpen(settled)) {
+		const key = this.#waveKey(settled);
+		if (!this.#waveOpen(settled) || this.#endedWaves.has(key)) {
 			this.#releaseWave(settled);
 			return;
 		}
@@ -1944,13 +1968,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#notifyJobsChanged(member.id);
 			}
 		}
-		const key = `${settled.ownerId ?? ""}\0${settled.deliveryGroup}`;
 		clearTimeout(this.#waveTimers.get(key));
 		const timer = setTimeout(() => {
 			if (this.#waveTimers.get(key) === timer) this.#releaseWave(settled, false);
 		}, until - Date.now());
 		timer.unref();
 		this.#waveTimers.set(key, timer);
+	}
+
+	/** The key of `job`'s wave: its owner and wave key. */
+	#waveKey(job: AsyncJob): string {
+		return `${job.ownerId ?? ""}\0${job.deliveryGroup}`;
 	}
 
 	/** Jobs sharing `job`'s owner and wave key, in registration order. */
@@ -1961,13 +1989,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Queue every push `settled`'s wave holds back to back and re-arm their eviction. `settledRunning` is true when
-	 * `settled`'s own settle path is still on the stack and arms its eviction itself.
+	 * Queue every push `settled`'s wave holds back to back and re-arm their eviction; answers the ids of the pushes it
+	 * queued. `settledRunning` is true when `settled`'s own settle path is still on the stack and arms its eviction itself.
 	 */
-	#releaseWave(settled: AsyncJob, settledRunning = true): void {
-		const key = `${settled.ownerId ?? ""}\0${settled.deliveryGroup}`;
+	#releaseWave(settled: AsyncJob, settledRunning = true): string[] {
+		const key = this.#waveKey(settled);
 		clearTimeout(this.#waveTimers.get(key));
 		this.#waveTimers.delete(key);
+		if (!this.#waveOpen(settled)) this.#endedWaves.delete(key);
+		const queued: string[] = [];
 		for (const member of this.#waveMembers(settled)) {
 			if (member.waveHeldUntil === undefined) continue;
 			member.waveHeldUntil = undefined;
@@ -1975,10 +2005,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const consumed = this.#consumedJobResults.has(member.id);
 			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
 			if (deliverable && !this.isDeliveryPending(member.id)) {
-				this.#enqueueDelivery(
-					member.id,
-					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
-				);
+				const text = member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? "");
+				if (this.#enqueueDelivery(member.id, text)) queued.push(member.id);
 			}
 			// A job whose settle path is still running arms its own eviction.
 			if ((settledRunning && member === settled) || member.endTime === undefined) continue;
@@ -1991,16 +2019,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					: undefined,
 			);
 		}
+		return queued;
 	}
 
-	#enqueueDelivery(jobId: string, text: string): void {
+	/** Queue `jobId`'s push; false when it is acknowledged or a wave still holds it. */
+	#enqueueDelivery(jobId: string, text: string): boolean {
 		// Skip delivery if already acknowledged
 		if (this.isDeliverySuppressed(jobId)) {
-			return;
+			return false;
 		}
 		const job = this.#jobs.get(jobId);
 		// A held wave push goes out with the rest of its batch (see #releaseWave).
-		if (job?.waveHeldUntil !== undefined) return;
+		if (job?.waveHeldUntil !== undefined) return false;
 		this.#queueDelivery({
 			jobId,
 			text,
@@ -2029,6 +2059,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				: undefined,
 		});
 		this.#ensureDeliveryLoop();
+		return true;
 	}
 
 	#ensureDeliveryLoop(): void {
