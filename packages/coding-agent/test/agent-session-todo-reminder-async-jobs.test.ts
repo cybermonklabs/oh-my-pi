@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ExtensionEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentEndEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { assistantMessage, emitTurnEnd, useSessionHarness } from "./helpers/agent-session-8";
@@ -118,6 +119,20 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		expect(t.reminderAttempts).toEqual([1]);
 	});
 
+	it("tells extensions of the end when an abort stops a run that waits for an owned job", async () => {
+		const t = setup(true);
+		t.startJob("Main");
+
+		await t.stop();
+		expect(t.session.isRunActive).toBe(true);
+		await t.session.abort({ reason: USER_INTERRUPT_LABEL });
+		await t.session.waitForIdle();
+
+		expect(t.session.isRunActive).toBe(false);
+		expect(t.agentEnds()).toBe(1);
+		expect(t.extensionEnds.map(event => event.willContinue === true)).toEqual([true, false]);
+	});
+
 	it("does not defer for a running job owned by a different agent", async () => {
 		const t = setup(true);
 		t.startJob("OtherAgent");
@@ -128,7 +143,7 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		// continue never starts a loop, so the run ends once.
 		expect(t.pauses).toEqual([false]);
 		expect(t.agentEnds()).toBe(1);
-		expect(t.extensionEnds.map(event => event.willContinue)).toEqual([true, undefined]);
+		expect(t.extensionEnds.map(event => event.willContinue === true)).toEqual([true, false]);
 		expect(t.extensionEnds[0]).not.toHaveProperty("awaitingAsyncWork");
 	});
 

@@ -1181,6 +1181,8 @@ interface LoopEnd {
 	readonly yielded: boolean;
 	/** `agent_pause` was emitted for this loop. */
 	paused: boolean;
+	/** Extensions have this loop's `agent_end` without `willContinue`, after which none follows. */
+	endTold: boolean;
 }
 
 type PostPromptSkipReason = "aborted" | "stale-generation";
@@ -5985,13 +5987,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#wakeSources(): WakeSources | undefined {
 		if (!this.#agentInitiatedTurnsSuppressed()) return this.#wakeSourcesOf(this.#ownerWake());
-		// A queued peer message or `triggerTurn` aside gets its turn even so, unless a client that defers
-		// agent-initiated turns owns the turn lifecycle.
-		const queued =
+		return this.#queuedWakeDespiteSuppression() ? { jobs: [], agents: [], queued: true } : undefined;
+	}
+
+	/** A queued peer message or `triggerTurn` aside gets its turn although {@link #agentInitiatedTurnsSuppressed},
+	 *  unless a client that defers agent-initiated turns owns the turn lifecycle. */
+	#queuedWakeDespiteSuppression(): boolean {
+		return (
 			!this.#projectMoveInput &&
 			!this.#clientBridge?.deferAgentInitiatedTurns &&
-			(this.#irc.someWakeable(record => this.#strandedRecordWakes(record)) || this.#windowOwesTurn());
-		return queued ? { jobs: [], agents: [], queued: true } : undefined;
+			(this.#irc.someWakeable(record => this.#strandedRecordWakes(record)) || this.#windowOwesTurn())
+		);
 	}
 
 	#wakeSourcesOf(wake: OwnerWake): WakeSources | undefined {
@@ -9462,9 +9468,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
-		const end: LoopEnd = { event, activeMessages, yielded: !continuing, paused: false };
+		const end: LoopEnd = { event, activeMessages, yielded: !continuing, paused: false, endTold: false };
 		this.#loopEnd = end;
 		if (continuing) this.#pauseLoop(end);
+		// What was stopped has ended for an extension, whatever gets the next turn: with the run's own end it would
+		// hear of the stop only once the turn of a waiting message had begun, as of one turn that went on.
+		else if (this.#abortInProgress) this.#tellExtensionsLoopEnd(end);
 		this.#scheduleRunCheck();
 	}
 
@@ -9500,13 +9509,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			awaiting,
 			...(end.event.stop ? { stop: end.event.stop } : {}),
 		}).catch(error => logger.warn("agent_pause session event emission failed", { error: String(error) }));
-		void this.#notifyExtensionsLoopEnd(end.activeMessages, { awaiting });
+		this.#tellExtensionsLoopEnd(end, { awaiting });
+	}
+
+	/** Tells extensions of `end`: as a pause or as the end, and nothing after the end; see {@link #notifyExtensionsLoopEnd}. */
+	#tellExtensionsLoopEnd(end: LoopEnd, pause?: { awaiting: boolean }): void {
+		if (end.endTold) return;
+		end.endTold = pause === undefined;
+		void this.#notifyExtensionsLoopEnd(end.activeMessages, pause);
 	}
 
 	/**
 	 * Extensions keep one `agent_end` per stopped model loop: `pause` marks a loop whose
 	 * run goes on (`willContinue`, plus `awaitingAsyncWork` when only outside work resumes
-	 * it); without it the notification is the run's end.
+	 * it); without it the notification is the run's end, or the end of a loop that an abort stopped.
 	 */
 	async #notifyExtensionsLoopEnd(messages: AgentMessage[], pause?: { awaiting: boolean }): Promise<void> {
 		try {
@@ -9568,6 +9584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			activeMessages: [...this.agent.state.messages],
 			yielded: true,
 			paused: false,
+			endTold: false,
 		};
 		// An agent may start blocking on this one after its loop stopped (a paused run): the
 		// stall guard's notice turn then continues the run, as at the loop's end.
@@ -9589,7 +9606,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A subscriber may queue input from `agent_end` itself (a collab guest's steer racing
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
-		void this.#notifyExtensionsLoopEnd(end.activeMessages);
+		this.#tellExtensionsLoopEnd(end);
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -16486,7 +16503,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			abort: () => {
 				void this.abort();
 			},
-			hasPendingMessages: () => this.queuedMessageCount > 0,
+			hasPendingMessages: () => this.hasPendingMessages,
 			withdrawQueued: (tags, options) => this.withdrawQueued(tags, options),
 			withdrawsQueuedCards: true,
 			shutdown: () => {
@@ -18704,6 +18721,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A sender that offers its message until the session has it must not offer it again meanwhile.
 			this.#resetHeldSends.length
 		);
+	}
+
+	/**
+	 * Whether something delivered to this session still waits for the turn that gives it to the model, as an
+	 * extension's `ctx.hasPendingMessages()` reports it. Beside {@link queuedMessageCount}, which displays show and
+	 * which has no aside, that is what starts a turn by itself: an aside, a peer's message or a background result,
+	 * in the idle delivery window too, and a peer's message parked for a later run.
+	 */
+	get hasPendingMessages(): boolean {
+		if (this.queuedMessageCount > 0) return true;
+		if (this.#irc.hasDeferredWakes() && !this.#acpDefersAgentInitiatedTurns()) return true;
+		return this.#agentInitiatedTurnsSuppressed() ? this.#queuedWakeDespiteSuppression() : this.#hasQueuedWake();
 	}
 
 	/** Whether an empty submit should interrupt the streaming turn: displayable input is
