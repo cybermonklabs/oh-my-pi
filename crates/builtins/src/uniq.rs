@@ -19,6 +19,7 @@ use uucore::{
 };
 
 use crate::{
+	held,
 	host::{Host, StreamWriter, Utility, format_usage, matches_parser, strip_errno},
 	locale::shell_locale,
 };
@@ -61,6 +62,11 @@ struct UniqState {
 	ignore_case:     bool,
 	zero_terminated: bool,
 	is_c_locale:     bool,
+	/// The input's name in an error: its operand, or `-`.
+	input_name:      String,
+	/// The most bytes it holds at one time: the previous line and the next
+	/// ([`Host::input_limit`]).
+	input_limit:     usize,
 }
 
 #[derive(Default)]
@@ -93,18 +99,20 @@ impl UniqState {
 		let line_terminator = self.get_line_terminator();
 		let writer = &mut writer;
 
-		let mut current_buf = Vec::with_capacity(1024);
-		if !Self::read_line(&mut reader, &mut current_buf, line_terminator)? {
+		// The buffers start empty: their capacity counts against the limit
+		// ([`UniqState::read_line`]).
+		let mut current_buf = Vec::new();
+		if !self.read_line(&mut reader, &mut current_buf, &mut Vec::new(), line_terminator)? {
 			return Ok(());
 		}
 		let mut current_meta = LineMeta::default();
 		self.build_meta(&current_buf, &mut current_meta);
 
-		let mut next_buf = Vec::with_capacity(1024);
+		let mut next_buf = Vec::new();
 		let mut next_meta = LineMeta::default();
 
 		loop {
-			if !Self::read_line(&mut reader, &mut next_buf, line_terminator)? {
+			if !self.read_line(&mut reader, &mut next_buf, &mut current_buf, line_terminator)? {
 				break;
 			}
 
@@ -239,16 +247,47 @@ impl UniqState {
 		meta.key_end = key_end;
 	}
 
+	/// Reads the next line into `buffer`, without its terminator; `false` at
+	/// the end of the input. The line is input held beside `kept`, the
+	/// previous line, and both count by the memory they keep, their capacity:
+	/// past [`UniqState::input_limit`] together the read fails with `NAME:
+	/// input exceeds ...`. When the spare capacity of `kept` leaves the line
+	/// too little room, `kept` gives it back and the read goes on.
 	fn read_line(
+		&self,
 		reader: &mut impl BufRead,
 		buffer: &mut Vec<u8>,
+		kept: &mut Vec<u8>,
 		line_terminator: u8,
 	) -> PortResult<bool> {
+		let within = |buffer: &Vec<u8>, kept: &Vec<u8>| {
+			buffer.capacity() + kept.capacity() <= self.input_limit.saturating_add(1)
+		};
+		held::keep_within(
+			within(buffer, kept),
+			format_args!("uniq holds its lines within the limit"),
+		);
 		buffer.clear();
-		let bytes_read = reader
-			.read_until(line_terminator, buffer)
-			.map_err(|error| io_error("read error", error))?;
-		if bytes_read == 0 {
+		let mut read = |kept: &Vec<u8>| {
+			held::read_until_beside(reader, line_terminator, buffer, kept.capacity(), self.input_limit)
+		};
+		let mut result = read(&*kept);
+		if result.as_ref().is_err_and(held::is_too_long) && kept.capacity() > kept.len() {
+			kept.shrink_to_fit();
+			result = read(&*kept);
+		}
+		held::keep_within(
+			within(buffer, kept),
+			format_args!("uniq holds its lines within the limit"),
+		);
+		result.map_err(|error| {
+			if held::is_too_long(&error) {
+				format!("{}: {error}", self.input_name)
+			} else {
+				io_error("read error", error)
+			}
+		})?;
+		if buffer.is_empty() {
 			return Ok(false);
 		}
 		let _ = buffer.pop_if(|last| *last == line_terminator);
@@ -772,7 +811,7 @@ impl Utility for Uniq {
 fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 	let files = matches.get_many::<OsString>(ARG_FILES);
 	let (in_file_name, out_file_name) = files
-		.map(|fi| fi.map(AsRef::as_ref))
+		.map(|fi| fi.map(OsString::as_os_str))
 		.map_or_default(|mut fi| (fi.next(), fi.next()));
 
 	let uniq = UniqState {
@@ -789,6 +828,9 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 		ignore_case:     matches.get_flag(options::IGNORE_CASE),
 		zero_terminated: matches.get_flag(options::ZERO_TERMINATED),
 		is_c_locale:     is_c_locale(host),
+		input_name:      in_file_name
+			.map_or_else(|| "-".to_owned(), |name| name.to_string_lossy().into_owned()),
+		input_limit:     host.input_limit(),
 	};
 
 	if uniq.show_counts && uniq.all_repeated {
@@ -998,7 +1040,7 @@ mod tests {
 	use std::fs;
 
 	use super::Uniq;
-	use crate::host::run_util;
+	use crate::host::{run_util, run_util_limited};
 
 	fn uniq(argv: &[&str], stdin: &str) -> (i32, String, String) {
 		let (code, capture) = run_util::<Uniq>(argv, stdin, "/");
@@ -1078,5 +1120,39 @@ mod tests {
 			"uniq: --group is mutually exclusive with -c/-d/-D/-u\nTry 'uniq --help' for more \
 			 information.\n"
 		);
+	}
+
+	/// Contract: uniq holds the previous line and the next one; a line past
+	/// the limit fails with the named error and status 1, while short lines
+	/// far past it in all pass. Status 1 is GNU uniq's for a failed read: GNU
+	/// coreutils 9.5 src/uniq.c:449-451 `error (EXIT_FAILURE, errno,
+	/// _("error reading %s"), quoteaf (infile))`.
+	#[test]
+	fn a_line_past_the_limit_fails_with_the_named_error() {
+		let uniq = |stdin: &str| {
+			let (code, capture) = run_util_limited::<Uniq>(&[], stdin, "/", 9);
+			(code, capture.out(), capture.err())
+		};
+		let refused = "uniq: -: input exceeds 9 bytes, the most a read keeps\n";
+		assert_eq!(uniq("0123456789\n"), (1, String::new(), refused.to_owned()));
+		let many = "aaaa\n".repeat(10) + "bbbb\n";
+		assert_eq!(uniq(&many), (0, "aaaa\nbbbb\n".to_owned(), String::new()));
+		// The previous line counts: 4 bytes held beside a next line of 6.
+		let (code, out, err) = uniq("aaaa\nbbbbb\n");
+		assert_eq!((code, out.as_str(), err.as_str()), (1, "", refused));
+	}
+
+	/// Contract: the previous line and the next one count by the memory they
+	/// keep, their capacity, and the previous line gives back what it keeps
+	/// spare when the next line needs the room: a long line, `b`, `c`, then
+	/// another long line pass. Failure modes: the buffer of the first long
+	/// line, now holding `c`, kept its capacity beside the second long line
+	/// (`read_line` checks the bound, `held::keep_within`); or that capacity
+	/// refused the second line.
+	#[test]
+	fn spare_capacity_counts_and_is_given_back() {
+		let input = format!("{}\nb\nc\n{}\n", "1".repeat(40), "2".repeat(40));
+		let (code, capture) = run_util_limited::<Uniq>(&[], &input, "/", 64);
+		assert_eq!((code, capture.out(), capture.err()), (0, input, String::new()));
 	}
 }
