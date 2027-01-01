@@ -1661,6 +1661,57 @@ export class EventController {
 		this.#presentPendingReply(live);
 	}
 
+	/**
+	 * A replay discards the blocks it staged when it starts again or gives way to a newer one,
+	 * and a reply that began while it built had its view and its cards drawn there: forget those,
+	 * then mount that reply again, from the session's stream, or the request in flight. A view
+	 * still shown stays as it is, and so do the cards the replay drew. The stream is read as the
+	 * restore is queued: every event queued before it runs first, and every later one after it.
+	 */
+	restoreDroppedReply(session: AgentViewSession): Promise<void> {
+		const live = session.agent.state.streamMessage;
+		return this.runSerialized(async () => {
+			if (this.ctx.viewSession !== session) return;
+			this.#forgetDroppedBlocks();
+			const view = this.ctx.streaming;
+			if (view?.block.node.disposed) this.ctx.streaming = undefined;
+			else if (view || this.#pendingReply) return;
+			if (live?.role === "assistant") {
+				await this.handleEvent({ type: "message_start", message: live });
+				await this.syncAssistantMessage(live);
+			} else this.restorePendingReply(session);
+		});
+	}
+
+	/**
+	 * Drop every reference to a block a replay discarded. A call still routed to a dropped card
+	 * updates it unseen, and the reply's remount draws no card, read group or text for a call that
+	 * has one here. A call that finished in the meantime keeps its result for the card drawn again.
+	 */
+	#forgetDroppedBlocks(): void {
+		const dropped = (view: { readonly block: TranscriptBlock } | undefined) => view?.block.node.disposed === true;
+		const forgotten = new Set<string>();
+		for (const [toolCallId, tool] of this.#toolTimelineComponents) {
+			if (!dropped(tool)) continue;
+			this.#toolTimelineComponents.delete(toolCallId);
+			forgotten.add(toolCallId);
+		}
+		for (const [toolCallId, segment] of this.#postToolAssistantComponents) {
+			if (dropped(segment)) this.#postToolAssistantComponents.delete(toolCallId);
+		}
+		for (const [toolCallId, view] of this.#readToolCallAssistantComponents) {
+			if (dropped(view)) this.#readToolCallAssistantComponents.delete(toolCallId);
+		}
+		for (const block of this.#streamBlocks) if (block.node.disposed) this.#streamBlocks.delete(block);
+		for (const group of this.#closedReadGroups) if (dropped(group)) this.#closedReadGroups.delete(group);
+		if (dropped(this.#lastReadGroup)) this.#lastReadGroup = undefined;
+		if (dropped(this.#displaceablePollComponent)) this.#displaceablePollComponent = undefined;
+		if (dropped(this.#displaceableTodo?.tool)) this.#displaceableTodo = undefined;
+		if (dropped(this.#lastAssistantComponent)) this.#lastAssistantComponent = undefined;
+		if (dropped(this.#pendingReply)) this.#pendingReply = undefined;
+		if (forgotten.size > 0) this.#seedHeldCompletionsFromPendingResults(forgotten);
+	}
+
 	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
 	#repositionPendingReply(): void {
 		const trace = this.#pendingReply?.request.peek();
@@ -1862,10 +1913,11 @@ export class EventController {
 		this.#seedHeldCompletionsFromPendingResults();
 	}
 
-	/** Restore display state without replaying completion notifications or persistence. */
-	#seedHeldCompletionsFromPendingResults(): void {
+	/** Restore display state without replaying completion notifications or persistence; `only` limits it to those calls. */
+	#seedHeldCompletionsFromPendingResults(only?: ReadonlySet<string>): void {
 		const pending = this.ctx.viewSession.agent.getPendingToolResults();
 		for (const result of pending) {
+			if (only && !only.has(result.toolCallId)) continue;
 			this.#uncommittedToolResults.add(result.toolCallId);
 			if (this.#toolTimelineComponents.has(result.toolCallId) && !this.ctx.pendingTools.has(result.toolCallId)) {
 				continue;
