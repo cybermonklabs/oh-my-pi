@@ -1812,7 +1812,7 @@ fn resolve_named(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<super::Out
 		])));
 	}
 	let zerr = msgs.iter().any(|m| matches!(m, Msg::Err(_)));
-	if stays && !zerr {
+	if stays {
 		t.remove_auto(b'b', name);
 	}
 	run_hooks(ctx, &before, &t)?;
