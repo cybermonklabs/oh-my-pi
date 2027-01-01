@@ -12480,7 +12480,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// is absent, read with no gap lock.
 					await this.#expectRow(transaction, src, base);
 					try {
-						await this.#expectRow(
+						if (noReplace) await this.#expectRow(
 							transaction,
 							dst,
 							base,
