@@ -5351,7 +5351,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			const beaten = new Set(refreshed.map(row => row.session_id));
 			const alive = new Set([...beaten, ...held.map(row => row.session_id)]);
-			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
+			// PLANT (b): validity from the answer, not the send.
+			const validUntil = performance.now() + this.#expiryMs - this.#heartbeatMs;
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
 				if (!alive.has(claim.sessionId)) {

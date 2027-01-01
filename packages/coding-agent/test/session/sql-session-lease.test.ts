@@ -955,6 +955,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 										unsafe: watch(connection, reservedAt, carried).unsafe,
 										release: async () => {
 											try {
+												// PLANT: the first held beat's connection goes back one beat late.
+												if (carried.packets.some(packet => packet.round === firstHeld))
+													await Bun.sleep(lease.heartbeatMs);
 												await connection.release();
 											} catch (err) {
 												carried.failed = true;
