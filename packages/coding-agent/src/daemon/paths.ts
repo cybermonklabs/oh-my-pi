@@ -52,6 +52,15 @@ export function daemonLaunchClaimPath(): string {
 	return path.join(daemonDir(), "launch.claim");
 }
 
+/**
+ * Log of the daemons launched here, one `{ pid, startMark }` line each (`launch.ts`). A launcher appends to it only
+ * where it exists and no daemon removes it: whoever sets up the dir to stop every daemon started there creates it
+ * (the test preload, `test/preload-daemon.ts`).
+ */
+export function daemonLaunchLogPath(): string {
+	return path.join(daemonDir(), "launched.jsonl");
+}
+
 /** Last failed daemon start, read by clients to back off spawning (`start-failure.ts`). */
 export function daemonStartFailurePath(): string {
 	return path.join(daemonDir(), "start-failure.json");

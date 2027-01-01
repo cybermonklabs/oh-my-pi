@@ -65,8 +65,11 @@ await tool.execute("call-bg", {
 await Bun.sleep(300_000);
 `,
 		);
+		// This process's environment: without an `env`, Bun gives the worker the one this process started with, which
+		// lacks the daemon dir the test preload set, and the worker's bash tool would start the per-user daemon.
 		worker = Bun.spawn([process.execPath, path.join(dir, "worker.ts")], {
 			cwd: dir,
+			env: { ...process.env },
 			stdio: ["ignore", "ignore", "inherit"],
 		});
 

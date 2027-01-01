@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { Process } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { processStartTime } from "../../src/daemon/children";
 import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon } from "../../src/daemon/launch";
-import { daemonHandoverPath, daemonLaunchClaimPath } from "../../src/daemon/paths";
+import { daemonHandoverPath, daemonLaunchClaimPath, daemonLaunchLogPath } from "../../src/daemon/paths";
+import { DAEMON_DIR_ENV } from "../../src/daemon/protocol";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 let harness: IsolatedDaemon;
@@ -53,6 +57,112 @@ describe("claimDaemonLaunch", () => {
 		await daemon.exited;
 		const afterExit = await Promise.all(Array.from({ length: 8 }, () => claimDaemonLaunch(1_000)));
 		expect(afterExit.filter(Boolean)).toHaveLength(1);
+	});
+});
+
+describe("noteLaunchedDaemon", () => {
+	it("appends each launched daemon to the dir's launch log, and keeps no log where the dir has none", async () => {
+		const daemon = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+		harness.track(daemon.pid);
+		try {
+			await noteLaunchedDaemon(daemon.pid);
+			expect(await Bun.file(daemonLaunchLogPath()).exists()).toBe(false);
+			expect(await Bun.file(daemonLaunchClaimPath()).json()).toEqual({
+				pid: daemon.pid,
+				startedAt: processStartTime(daemon.pid),
+			});
+
+			await fs.writeFile(daemonLaunchLogPath(), "", { mode: 0o600 });
+			await noteLaunchedDaemon(daemon.pid);
+			await noteLaunchedDaemon(daemon.pid);
+			const launch = { pid: daemon.pid, startMark: Process.fromPid(daemon.pid)?.startMark };
+			expect(launch.startMark).toEqual(expect.any(String));
+			const lines = (await fs.readFile(daemonLaunchLogPath(), "utf8")).split("\n");
+			expect(lines.pop()).toBe("");
+			expect(lines.map(line => JSON.parse(line))).toEqual([launch, launch]);
+		} finally {
+			daemon.stdin.end();
+			await daemon.exited;
+		}
+	});
+
+	it("writes the log line and the claim in the dir the daemon was launched in, though the env moves on first", async () => {
+		const daemon = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+		harness.track(daemon.pid);
+		using other = TempDir.createSync("omp-launch-other-");
+		const launchDir = process.env[DAEMON_DIR_ENV];
+		const otherLog = path.join(other.path(), path.basename(daemonLaunchLogPath()));
+		await fs.writeFile(daemonLaunchLogPath(), "", { mode: 0o600 });
+		await fs.writeFile(otherLog, "", { mode: 0o600 });
+		try {
+			const noting = noteLaunchedDaemon(daemon.pid);
+			process.env[DAEMON_DIR_ENV] = other.path();
+			await noting;
+		} finally {
+			process.env[DAEMON_DIR_ENV] = launchDir;
+			daemon.stdin.end();
+			await daemon.exited;
+		}
+		expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(true);
+		expect((await fs.readFile(daemonLaunchLogPath(), "utf8")).split("\n").filter(Boolean)).toHaveLength(1);
+		expect(await fs.readdir(other.path())).toEqual([path.basename(otherLog)]);
+		expect(await fs.readFile(otherLog, "utf8")).toBe("");
+	});
+
+	/**
+	 * Runs `noteLaunchedDaemon` for its own pid in a child whose daemon dir is `dir`, after `setup`. The child's exit
+	 * code, or `"hung"` when it had not exited after 10 s (it is killed then): a blocked open holds its whole thread.
+	 */
+	async function noteInChild(dir: string, setup: string): Promise<number | "hung"> {
+		const launchModule = path.join(import.meta.dir, "..", "..", "src", "daemon", "launch.ts");
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`${setup}\nconst { noteLaunchedDaemon } = await import(${JSON.stringify(launchModule)});\nawait noteLaunchedDaemon(process.pid);`,
+			],
+			{ env: { ...process.env, [DAEMON_DIR_ENV]: dir }, stdio: ["ignore", "ignore", "ignore"] },
+		);
+		const result = await Promise.race([child.exited, Bun.sleep(10_000).then(() => "hung" as const)]);
+		if (result === "hung") child.kill("SIGKILL");
+		return result;
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"writes the claim without waiting on a FIFO in the launch log's place",
+		async () => {
+			using dir = TempDir.createSync("omp-launch-fifo-");
+			expect(Bun.spawnSync(["mkfifo", dir.join(path.basename(daemonLaunchLogPath()))]).exitCode).toBe(0);
+
+			expect(await noteInChild(dir.path(), "")).toBe(0);
+			expect(await fs.readFile(dir.join(path.basename(daemonLaunchClaimPath())), "utf8")).toContain('"pid"');
+		},
+	);
+
+	it("writes the claim when closing the launch log fails", async () => {
+		using dir = TempDir.createSync("omp-launch-close-");
+		const log = dir.join(path.basename(daemonLaunchLogPath()));
+		await fs.writeFile(log, "", { mode: 0o600 });
+		// Only the close of the descriptor opened on the log fails: other files the child opens close as usual.
+		const failClose = [
+			'const fs = require("node:fs");',
+			"const open = fs.openSync;",
+			"const close = fs.closeSync;",
+			"let logFd;",
+			"fs.openSync = (file, ...rest) => {",
+			"\tconst fd = open(file, ...rest);",
+			`\tif (require("node:path").basename(String(file)) === ${JSON.stringify(path.basename(log))}) logFd = fd;`,
+			"\treturn fd;",
+			"};",
+			"fs.closeSync = fd => {",
+			"\tclose(fd);",
+			'\tif (fd === logFd) throw new Error("close failed");',
+			"};",
+		].join("\n");
+
+		expect(await noteInChild(dir.path(), failClose)).toBe(0);
+		expect(await fs.readFile(dir.join(path.basename(daemonLaunchClaimPath())), "utf8")).toContain('"pid"');
+		expect((await fs.readFile(log, "utf8")).split("\n").filter(Boolean)).toHaveLength(1);
 	});
 });
 

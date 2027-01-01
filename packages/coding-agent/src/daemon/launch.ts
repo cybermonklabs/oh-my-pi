@@ -1,12 +1,15 @@
 /**
- * Records in the runtime dir that keep clients from launching redundant
- * daemons: the handover record of a daemon re-exec'ing in place, and the
- * launch claim that admits one starting daemon at a time.
+ * Records in the runtime dir about launching the daemon. The handover record of
+ * a daemon re-exec'ing in place and the launch claim, which admits one starting
+ * daemon at a time, keep clients from launching redundant daemons; the launch
+ * log, in a dir that keeps one, names every daemon launched there.
  */
+import { closeSync, constants as fsConstants, openSync, writeSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import { Process } from "@oh-my-pi/pi-natives";
 import { errorMessage, type FileLockHandle, isEnoent, isRecord, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { isSameProcess, processStartTime } from "./children";
-import { daemonHandoverPath, daemonLaunchClaimPath } from "./paths";
+import { daemonHandoverPath, daemonLaunchClaimPath, daemonLaunchLogPath } from "./paths";
 
 /** Attempts at the launch-claim lock, {@link CLAIM_LOCK_RETRY_MS} apart, before deferring to its holder. */
 const CLAIM_LOCK_ATTEMPTS = 25;
@@ -44,17 +47,55 @@ export async function liveHandover(): Promise<Handover | undefined> {
 }
 
 /**
- * Name the daemon just launched in the claim, which then holds until that
- * daemon starts (it removes the claim) or exits.
+ * Name the daemon just launched in the launch log, where the dir keeps one, and
+ * in the claim, which then holds until that daemon starts (it removes the
+ * claim) or exits. Both go to the dir the daemon was launched in: their paths
+ * are taken before anything here waits.
  */
 export async function noteLaunchedDaemon(pid: number): Promise<void> {
+	const claim = daemonLaunchClaimPath();
+	appendLaunchLog(daemonLaunchLogPath(), pid);
 	const startedAt = processStartTime(pid);
 	// Exited already, or unidentifiable: a reused pid must not hold the claim.
 	if (startedAt === undefined) return;
 	try {
-		await fs.writeFile(daemonLaunchClaimPath(), JSON.stringify({ pid, startedAt }), { mode: 0o600 });
+		await fs.writeFile(claim, JSON.stringify({ pid, startedAt }), { mode: 0o600 });
 	} catch (error) {
 		logger.debug("Could not name the launched daemon in the launch claim", { error: errorMessage(error) });
+	}
+}
+
+/**
+ * Append the launched daemon to the launch log at `log` as `{ pid, startMark }`,
+ * if that log exists: this creates none. It runs synchronously, so the line is
+ * there before the launcher goes on, and a dir without a log costs one failed
+ * open. Neither the open nor the write waits, also with a FIFO in the log's
+ * place, and no failure here reaches the caller. The mark is the kernel's
+ * record of the process's start (`Process.startMark`), read as the process is
+ * pinned: a reader compares it with no clock conversion.
+ */
+function appendLaunchLog(log: string, pid: number): void {
+	let fd: number;
+	try {
+		fd = openSync(log, fsConstants.O_WRONLY | fsConstants.O_APPEND | (fsConstants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		if (!isEnoent(error)) logger.warn("Could not open the daemon launch log", { log, error: errorMessage(error) });
+		return;
+	}
+	try {
+		const startMark = Process.fromPid(pid)?.startMark;
+		// Exited already, or no mark is known: a line without one could name another process.
+		if (!startMark) return;
+		// One write of one short line: the lines of launchers appending at once do not interleave.
+		writeSync(fd, `${JSON.stringify({ pid, startMark })}\n`);
+	} catch (error) {
+		logger.warn("Could not name the launched daemon in the launch log", { log, error: errorMessage(error) });
+	} finally {
+		try {
+			closeSync(fd);
+		} catch (error) {
+			logger.warn("Could not close the daemon launch log", { log, error: errorMessage(error) });
+		}
 	}
 }
 
