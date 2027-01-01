@@ -227,8 +227,9 @@ describe("worktree isolation helpers", () => {
 		it("retries path-unavailable backends and keeps isolation paths compact", async () => {
 			await withRcopyIsolation(async () => {
 				const unavailable = new Error("ISO_UNAVAILABLE: btrfs source is not a subvolume");
-				const { Btrfs, Rcopy } = natives.IsoBackendKind;
-				const isoResolve = vi.spyOn(natives, "isoResolve").mockResolvedValue(resolution(Btrfs, Rcopy));
+				// A copy backend for the fallback: an rcopy start must leave a registered checkout behind.
+				const { Btrfs, LinuxReflink } = natives.IsoBackendKind;
+				const isoResolve = vi.spyOn(natives, "isoResolve").mockResolvedValue(resolution(Btrfs, LinuxReflink));
 				const isoStart = vi
 					.spyOn(natives, "isoStart")
 					.mockRejectedValueOnce(unavailable)
@@ -241,8 +242,12 @@ describe("worktree isolation helpers", () => {
 				const handle = await ensureIsolation(repo, longTaskId);
 
 				expect(isoResolve).toHaveBeenCalledWith(null);
-				expect(isoStart.mock.calls.map(call => call[0])).toEqual([Btrfs, Rcopy]);
-				expect(handle).toMatchObject({ backend: Rcopy, fellBack: true, fallbackReason: unavailable.message });
+				expect(isoStart.mock.calls.map(call => call[0])).toEqual([Btrfs, LinuxReflink]);
+				expect(handle).toMatchObject({
+					backend: LinuxReflink,
+					fellBack: true,
+					fallbackReason: unavailable.message,
+				});
 				const isolationSegment = path.basename(path.dirname(handle.mergedDir));
 				expect(path.basename(handle.mergedDir)).toBe("m");
 				expect(isolationSegment).not.toContain(longTaskId);
@@ -569,6 +574,8 @@ describe("detachGitDir", () => {
 			let moduleCommit = "";
 			for (const backend of ["copy", "rcopy"]) {
 				if (backend === "copy") {
+					// A copy backend copies `.git` as it is; only rcopy registers a worktree, which its start checks.
+					vi.spyOn(natives, "isoResolve").mockResolvedValueOnce(resolution(natives.IsoBackendKind.LinuxReflink));
 					vi.spyOn(natives, "isoStart").mockImplementationOnce(async (_kind, source, destination) => {
 						await fs.cp(source, destination, { recursive: true });
 					});
