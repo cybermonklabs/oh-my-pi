@@ -12,6 +12,7 @@ import {
 	childKeyName,
 	joinSessionLines,
 	SCAN_LINES_READ_BYTES,
+	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -2586,7 +2587,9 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				const error = toError(err);
 				try {
-					if (await ready.isStored()) {
+					// A lease check that could not finish refused the write before its commit was sent, so nothing of it
+					// landed; and a read back can wait for the pool connection that the claim it waited for still holds.
+					if (!(error instanceof SessionLeaseFenceTimeoutError) && (await ready.isStored())) {
 						this.#dropFrame(path, mtimeMs);
 						return;
 					}
@@ -2730,10 +2733,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				// backend, or a commit/script whose reply was lost after deleting the
 				// transcript) leaves the transcript already gone. A later retry cannot read
 				// its id back, so purge with the captured content once the backend confirms
-				// the transcript is gone.
+				// the transcript is gone. A lease check that could not finish refused the delete before its commit was
+				// sent, so it removed nothing, and that read could wait for the connection its claim still holds.
 				let transcriptGone = false;
 				try {
-					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+					if (!(removeError instanceof SessionLeaseFenceTimeoutError)) {
+						transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+					}
 				} catch {}
 				if (!transcriptGone) throw removeError;
 			}
