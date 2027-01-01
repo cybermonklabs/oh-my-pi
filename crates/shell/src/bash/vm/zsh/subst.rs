@@ -33,7 +33,7 @@ use crate::bash::{
 	ir::{Opcode, RedirFdIr, RedirTargetIr, Unit, WordKind},
 	pattern::zsh::{Captures, SubFlags},
 	syntax::{
-		AliasLookup, NO_ALIASES, Parser,
+		AliasLookup, NO_ALIASES, Parser, Pos,
 		zsh::tok::{
 			BNULL, BNULLKEEP, DASH, DNULL, EQUALS, HAT, INANG, INBRACE, INBRACK, INPAR, INPARMATH,
 			MARKER, META, NULARG, OUTANGPROC, OUTBRACE, OUTBRACK, OUTPAR, OUTPARMATH, POUND, QSTRING,
@@ -351,6 +351,12 @@ fn once(
 /// ([`Stop::ZshSub`]); on the replay it is the logged output. `$(< word)`
 /// reads the file in the shell itself ([`read_subst`]).
 pub(super) fn getoutput(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
+	output_of(ex, body, "command substitution")
+}
+
+/// [`getoutput`] of `body`; `what` names the substitution in the error for
+/// a body that does not parse ([`parse_body`]).
+fn output_of(ex: &mut Expander<'_, '_>, body: &[u8], what: &str) -> X<Vec<u8>> {
 	if let Some((unit, word)) = read_subst_word(ex, body)? {
 		return read_subst(ex, &unit, word);
 	}
@@ -367,8 +373,71 @@ pub(super) fn getoutput(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
 			ex.vp.status = status;
 			Ok(out.to_vec())
 		},
-		_ => Err(Stop::ZshSub { text: BString::from(unmetafy(body)), here: false }),
+		Some(Atom::Done) => Err(parse_failed(ex, what)),
+		_ => {
+			parse_body(ex, body, what)?;
+			Err(Stop::ZshSub { text: BString::from(unmetafy(body)), here: false })
+		},
 	}
+}
+
+/// zsh `parse_string` of a substitution's body `body` (raw zsh source,
+/// metafied) before anything runs it (`getoutput`; `parsecmd` for `<(…)`,
+/// `>(…)` and `=(…)`), with the aliases then in effect and its lines
+/// numbered from the command's. A body that does not parse prints the
+/// parser's messages as a script's syntax error does
+/// ([`crate::bash::ir::syntax_unit`]), once across replays (`Done` in the
+/// substitution's place of the log), and fails ([`parse_failed`]): nothing
+/// of the body runs.
+fn parse_body(ex: &mut Expander<'_, '_>, body: &[u8], what: &str) -> X<()> {
+	use crate::bash::ir::Op;
+	let src = unmetafy(body);
+	let feat = features(ex.k, ex.cx.store, ex.vp)?;
+	let aliases = alias_table(ex.k, ex.cx, ex.vp)?;
+	let lookup: &dyn AliasLookup = aliases.as_ref().map_or(NO_ALIASES, |a| a);
+	let mut parser = Parser::new(&src, feat, lookup).with_pos(Pos { offset: 0, line: ex.line });
+	let err = loop {
+		match parser.next_command() {
+			None => return Ok(()),
+			Some(Ok(_)) => {},
+			Some(Err(e)) => break e,
+		}
+	};
+	let unit = crate::bash::ir::syntax_unit(&err, &src, ex.vp.mode, feat);
+	for op in &unit.ops {
+		let line = match op.code {
+			Opcode::Warn => op.b,
+			Opcode::Abort => op.node,
+			_ => continue,
+		};
+		let msg = unit.strs.get(op.a as usize).cloned().unwrap_or_default();
+		let d = if op.flags & Op::SYNTAX != 0 {
+			Diag::Syntax { msg }
+		} else {
+			Diag::Warning { msg }
+		};
+		ex.k.diag(ex.cx, ex.vp, line, d);
+		if op.flags & Op::CONTEXT != 0 {
+			let text = unit
+				.strs
+				.get(op.a as usize + 1)
+				.cloned()
+				.unwrap_or_default();
+			ex.k.diag(ex.cx, ex.vp, line, Diag::SyntaxContext { text });
+		}
+	}
+	note(ex, || Atom::Done);
+	Err(parse_failed(ex, what))
+}
+
+/// A substitution body that did not parse ([`parse_body`]): zsh
+/// `parse_string` makes a status of 0 a 1 (`tok == LEXERR && !lastval`),
+/// and the error `parse error in WHAT` sets `errflag`.
+fn parse_failed(ex: &mut Expander<'_, '_>, what: &str) -> Stop {
+	if ex.vp.status == 0 {
+		ex.vp.status = 1;
+	}
+	zerr(format!("parse error in {what}"))
 }
 
 /// zsh `getoutput`'s `simple_redir_name`: when command substitution `body`
@@ -779,6 +848,17 @@ fn stringsubst(
 		let w = list.node(n);
 		let c = at(w, i);
 		if (c == INANG || c == OUTANGPROC || (i == 0 && c == EQUALS)) && at(w, i + 1) == INPAR {
+			// zsh `getproc`, `getoutputfile`: a sublist `execsimple` runs has
+			// no job to hold the substitution (`thisjob == -1`).
+			if no_job(ex) {
+				let mut rest = tail(w, i).to_vec();
+				untokenize(&mut rest);
+				let mb = params::mb(ex)?;
+				let mut msg = b"process substitution ".to_vec();
+				msg.extend_from_slice(&text::nicedupstring(&rest, mb));
+				msg.extend_from_slice(b" cannot be used here");
+				return Err(zerr(msg));
+			}
 			let mut j = i + 1;
 			if !text::skipparens(INPAR, OUTPAR, w, &mut j) {
 				// zsh `parsecmd`: no closing parenthesis.
@@ -1000,6 +1080,55 @@ fn comsubst(
 	Ok((ln, after))
 }
 
+/// zsh's `thisjob == -1`: the op running expands the words of a sublist
+/// zsh runs through `execsimple`, with no job
+/// ([`crate::bash::ir::Op::NO_JOB`]).
+fn no_job(ex: &Expander<'_, '_>) -> bool {
+	ex.vp
+		.frames
+		.last()
+		.and_then(|f| f.unit.as_ref()?.ops.get(f.pc as usize).copied())
+		.is_some_and(crate::bash::ir::Op::no_job)
+}
+
+/// zsh `singsub` stopped by an error (`errflag`): the word `*s` holds then,
+/// metafied and tokenized. `failed`: the error arose in this word's own
+/// substitution; otherwise it came before the word, and `stringsubst`
+/// substitutes nothing (its `$` loop tests `errflag`): the word is whole.
+/// In the failing word, the process substitutions run first: one that fails
+/// there, or one that gives the node a new buffer, leaves `*s` whole. Then
+/// the first `$` or backquote substitution ends `*s` at its start (`*str =
+/// '\0'`, `str[-1] = '\0'` in `stringsubst`, `paramsubst`, `comsubst`),
+/// unless it is a `$'…'`, which gives the node a new buffer first.
+pub fn errflag_word(t: &[u8], failed: bool) -> &[u8] {
+	if !failed {
+		return t;
+	}
+	let procsub = (0..t.len()).any(|i| {
+		let c = t[i];
+		(c == INANG || c == OUTANGPROC || (i == 0 && c == EQUALS)) && at(t, i + 1) == INPAR
+	});
+	if procsub {
+		return t;
+	}
+	for (i, &c) in t.iter().enumerate() {
+		if c == STRING || c == QSTRING {
+			return if at(t, i + 1) == SNULL { t } else { head(t, i) };
+		}
+		if c == TICK || c == QTICK {
+			return head(t, i);
+		}
+	}
+	t
+}
+
+/// [`errflag_word`] as a scalar (zsh `untokenize` of it): raw bytes.
+pub fn errflag_scalar(t: &[u8], failed: bool) -> BString {
+	let mut w = errflag_word(t, failed).to_vec();
+	untokenize(&mut w);
+	BString::from(unmetafy(&w))
+}
+
 /// `<(…)`, `>(…)`, `=(…)`: the path the substitution's body is reachable
 /// at.
 fn procsubst(ex: &mut Expander<'_, '_>, c: u8, body: &[u8]) -> X<Vec<u8>> {
@@ -1010,9 +1139,12 @@ fn procsubst(ex: &mut Expander<'_, '_>, c: u8, body: &[u8]) -> X<Vec<u8>> {
 		OUTANGPROC => crate::bash::vm::exec::ZshProcSub::Output,
 		_ => return getoutputfile(ex, &b),
 	};
-	if let Some(Atom::Str(Some(p))) = replay(ex) {
-		return Ok(metafy(&p));
+	match replay(ex) {
+		Some(Atom::Str(Some(p))) => return Ok(metafy(&p)),
+		Some(Atom::Done) => return Err(parse_failed(ex, "process substitution")),
+		_ => {},
 	}
+	parse_body(ex, &b, "process substitution")?;
 	let Some(p) = crate::bash::vm::exec::start_zsh_procsub(ex.k, ex.vp, ex.cx, &unmetafy(&b), kind)
 	else {
 		return Err(Stop::ForkFailed);
@@ -1063,7 +1195,7 @@ fn getoutputfile(ex: &mut Expander<'_, '_>, body: &[u8]) -> X<Vec<u8>> {
 		s
 	} else {
 		let (status, sub_status) = (ex.vp.status, ex.sub_status);
-		let out = getoutput(ex, body)?;
+		let out = output_of(ex, body, "process substitution")?;
 		ex.vp.status = status;
 		ex.sub_status = sub_status.map(|_| 0);
 		out

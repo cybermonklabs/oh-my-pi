@@ -49,7 +49,10 @@ pub fn emit_assignment(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8],
 			.scratch
 			.as_ref()
 			.and_then(|scratch| scratch.exec.as_ref())
-		&& exec.stage == crate::bash::vm::proc::Stage::Expand
+		&& matches!(
+			exec.stage,
+			crate::bash::vm::proc::Stage::Expand | crate::bash::vm::proc::Stage::Assign
+		)
 		&& let Some(assign) = unit
 			.cmds
 			.get(op.a as usize)

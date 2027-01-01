@@ -19,7 +19,7 @@ pub use self::{
 		IN_MATH, LEXFLAGS_ACTIVE, LEXFLAGS_COMMENTS_KEEP, LEXFLAGS_COMMENTS_STRIP, LEXFLAGS_NEWLINE,
 		LEXFLAGS_ZLE, T as LexTok, ZleLex, ZleWords, bufferwords, bufferwords_zle, cmdname,
 		ctxtlex_ends, ident_end, iident, isident, mb_metacharlenconv, parse_subscript,
-		parse_subst_string, parsestr, skipparens, tokstring, zle_curcmd,
+		parse_subst_string, parse_word_string, parsestr, skipparens, tokstring, zle_curcmd,
 	},
 	text::{
 		body_text, command_text, function_text, function_text_expand, getjobtext, getpermtext,

@@ -3154,7 +3154,9 @@ pub struct ExecState {
 	pub tag:         CmdTag,
 	pub t0:          u64,
 	pub argv:        Vec<BString>,
-	/// The words are expanded (`argv`, `compound` are final).
+	/// The words are expanded (`argv`, `compound` are final). In
+	/// [`Stage::Assign`], false: the words after the redirections are still
+	/// to expand.
 	pub expanded:    bool,
 	/// argv indexes of compound-assignment words (`declare a=(…)`).
 	pub compound:    Vec<u32>,
@@ -3369,6 +3371,10 @@ pub enum Stage {
 	/// the fork's): resolve the name, as bash does in the shell before it
 	/// forks (hashing it), then finish; the command runs no further.
 	FailedLookup,
+	/// zsh: expand the assignments (prefix ones, a typeset-family builtin's
+	/// assignment arguments and the words after them) with the
+	/// redirections in place.
+	Assign,
 }
 
 /// What a command name resolved to.

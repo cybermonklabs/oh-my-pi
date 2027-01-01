@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use super::params::{self, opt};
 use crate::bash::{
 	diag::Diag,
-	pattern::zsh::{Captures, CharEnv, Disables, Opts, PatFlags, Pattern},
+	pattern::zsh::{Captures, CharEnv, Disables, Opts, PatFlags, Pattern, Span},
 	store::{Key, MiscKey, Record},
 	syntax::zsh::tok::{unmetafy, untokenize},
 	vm::{
@@ -186,6 +186,37 @@ pub fn matches(ex: &mut Expander<'_, '_>, pat: &Pattern, subject: &[u8]) -> X<bo
 		set_match_vars(ex, &s, &caps)?;
 	}
 	Ok(ok)
+}
+
+/// zsh `pattry` with `errflag` set (the rest of a `[[ ]]` or `case` after an
+/// error): `patmatch` stops at once (`while (scan && !errflag)`), so only a
+/// pattern that matches anything (`PAT_ANY`) or a pure string (`PAT_PURES`,
+/// compared without `patmatch`) can match. A pure string that matches under
+/// `(#m)` sets `MATCH`, `MBEGIN` and `MEND` to the whole subject, as that
+/// shortcut does (pattern.c 2398-2445); no other capture variable is set.
+/// `MEND` counts characters under multibyte and bytes without it
+/// (`CHARSUB`, pattern.c 2407).
+///
+/// # Errors
+/// A store failure setting the capture variables.
+pub fn matches_errflag(ex: &mut Expander<'_, '_>, pat: &Pattern, subject: &[u8]) -> X<bool> {
+	if pat.flags().contains(PatFlags::ANY) {
+		return Ok(true);
+	}
+	if pat.pure() != Some(subject) {
+		return Ok(false);
+	}
+	if pat.sets_match() {
+		let s = crate::bash::syntax::zsh::tok::metafy(subject);
+		let end = if opts(ex)?.multibyte {
+			bstr::ByteSlice::chars(subject).count()
+		} else {
+			subject.len()
+		};
+		let whole = Span { begin: 0, end, byte_begin: 0, byte_end: s.len() };
+		set_match_vars(ex, &s, &Captures { whole: Some(whole), groups: None })?;
+	}
+	Ok(true)
 }
 
 /// Set `MATCH MBEGIN MEND` (from `caps.whole`) and `match mbegin mend`
