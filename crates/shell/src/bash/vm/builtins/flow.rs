@@ -500,14 +500,27 @@ pub fn break_(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> R {
 	Ok(Outcome { status: 0, control: Control::Break { n, cont } })
 }
 
+/// zsh `bin_break`'s operands: the arguments after a leading `--`, the
+/// option break `execbuiltin` takes away.
+fn zsh_operands(args: &[BString]) -> &[BString] {
+	match args.first() {
+		Some(a) if a.as_slice() == b"--" => &args[1..],
+		_ => args,
+	}
+}
+
+/// zsh `bin_break`'s `implicit`: no count was given (`return`, `return
+/// --`), which under `POSIX_TRAPS` keeps a `return` from forcing a return
+/// from a trap.
+pub fn zsh_implicit(args: &[BString]) -> bool {
+	zsh_operands(args).is_empty()
+}
+
 /// zsh `bin_break`'s numeric argument (evaluated arithmetically, zsh
 /// `mathevali`), or `None` without one; `Err` is the outcome of a bad one
 /// (reported: an error, which abandons the command line).
 fn zsh_arg(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> Result<Option<i64>, Outcome> {
-	let args = match args.first() {
-		Some(a) if a.as_slice() == b"--" => &args[1..],
-		_ => args,
-	};
+	let args = zsh_operands(args);
 	match args {
 		[] => Ok(None),
 		[a] => match crate::bash::vm::expand::arith_value(ctx.k, ctx.cx, ctx.vp, a) {
@@ -575,6 +588,7 @@ pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if let Some(o) = crate::bash::vm::zle::reader::logout_on_exit(ctx, status)? {
 		return Ok(o);
 	}
+	crate::bash::vm::exec::note_zsh_exit(ctx.vp);
 	Ok(Outcome { status, control: Control::Exit(Jump::Exit) })
 }
 
@@ -610,6 +624,24 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			}
 			let keeps = crate::bash::vm::state::UnsetKeeps::OwnLocals;
 			crate::bash::vm::state::unset_var(&mut ctx.k.root, ctx.cx.store, ctx.vp, base, keeps);
+		}
+	}
+	// bash `wait_builtin`: a trap still owed as `wait` starts (one a `WINCH`
+	// trap holds) ends it at once, with 128 + the first such signal; outside
+	// posix mode not a `CHLD` (its trap runs after the wait).
+	if ctx.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+		&& ctx.vp.pending_traps != crate::bash::signal::SigSet::EMPTY
+	{
+		let platform = ctx.k.engine.config().platform;
+		let posix = ctx.option(OptId::Posix)?;
+		let first = ctx
+			.vp
+			.pending_traps
+			.iter()
+			.filter(|&sig| posix || sig != crate::bash::signal::Signal::Chld)
+			.min_by_key(|sig| sig.number(platform));
+		if let Some(sig) = first {
+			return done(sig.exit_status(platform));
 		}
 	}
 	let args = o.rest;

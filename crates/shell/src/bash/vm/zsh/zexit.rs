@@ -26,7 +26,7 @@ use crate::bash::{
 	vm::{
 		Cx, Kernel,
 		builtins::{Chunk, Ctx, Need, zsh_module},
-		exec::{pop_frame, push_script},
+		exec::{pop_frame, push_script, zsh_exit_val},
 		expand::Expander,
 		probe,
 		proc::{PendingWrite, ScriptKind, Slot, Vproc},
@@ -91,10 +91,14 @@ pub fn start(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
 		return false;
 	}
 	let depth = u32::try_from(vp.frames.len()).unwrap_or(u32::MAX);
+	// zsh `zexit` sets `lastval` to `exit_val` before the `EXIT` trap, which
+	// then puts its own `$?` back: the hooks see that, and the shell leaves
+	// with `exit_val` (an `exit` in the trap changed it).
 	let status = vp.status;
+	let exit = zsh_exit_val(vp).unwrap_or(status);
 	let z = vp.zsh.get_or_insert_with(Box::default);
 	let once = z.exit_pending.is_some() || z.exit_from_function;
-	z.zexit = Some(ZExit { status, exit: status, depth, step: Step::Zshexit, once, resumed: 0 });
+	z.zexit = Some(ZExit { status, exit, depth, step: Step::Zshexit, once, resumed: 0 });
 	push_script(vp, b"", 1, ScriptKind::Hook);
 	true
 }
@@ -128,6 +132,8 @@ pub fn reset(vp: &mut Vproc) {
 	if let Some(z) = vp.zsh.as_deref_mut() {
 		z.zexit = None;
 		z.exit_from_function = false;
+		z.exiting = None;
+		z.exit_pending = None;
 	}
 }
 
