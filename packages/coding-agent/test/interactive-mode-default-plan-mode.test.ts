@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -431,5 +431,102 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			m => m.appendModeChange("none"),
 		);
 		expect(decide(explicitMode)).toBe(false);
+	});
+
+	/** Runs startup after the session's own context build, with `between` after it; counts the model-context builds. */
+	async function startupBuilds(between: () => void = () => {}): Promise<number> {
+		await createHarness();
+		mode.sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
+		// As the session's creation builds it to restore the conversation.
+		mode.sessionManager.buildSessionContext();
+		between();
+		const builds = vi.spyOn(mode.sessionManager, "buildSessionContext");
+		await init();
+		expect(mode.planModeEnabled).toBe(true);
+		return builds.mock.calls.filter(([options]) => options === undefined).length;
+	}
+
+	it("builds the model context no more at startup while nothing changed since the session's own build", async () => {
+		expect(await startupBuilds()).toBe(0);
+	});
+
+	it("builds none at startup when entries were saved since the session's own build, as the activation record is", async () => {
+		const builds = await startupBuilds(() => {
+			mode.sessionManager.appendCustomEntry("session_activation", { reason: "resume" });
+			mode.sessionManager.appendThinkingLevelChange("high");
+		});
+		expect(builds).toBe(0);
+	});
+
+	/** The mode facts a build with no options gives. */
+	function builtFacts(manager: SessionManager) {
+		const { mode, modeData, models } = manager.buildSessionContext();
+		return { mode, modeData, hasModel: Object.keys(models).length > 0 };
+	}
+
+	const reply = (model: string) =>
+		({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		}) as AssistantMessage;
+	const prompt = (m: SessionManager) => m.appendMessage({ role: "user", content: "hi", timestamp: 1 });
+
+	for (const [name, fill] of [
+		["an empty branch", () => {}],
+		["a session from before model changes were saved", m => (prompt(m), m.appendMessage(reply("claude-sonnet-4-5")))],
+		["replies of the placeholder model only", m => (prompt(m), m.appendMessage(reply("<synthetic>")))],
+		["a model change that names no model", m => m.appendModelChange("", "default")],
+		["a model for this session only", m => m.appendModelChange("anthropic/claude-sonnet-4-5", "temporary")],
+		[
+			"the router's move to a fallback",
+			m =>
+				m.appendModelChange("openai/gpt-5", "fallback", {
+					fallback: { from: "anthropic/claude", trigger: "request-error" },
+				}),
+		],
+		[
+			"a plan pause",
+			m => (
+				m.appendModeChange("plan", { planFilePath: "local://PLAN.md" }),
+				m.appendModeChange("plan_paused", { at: 1 })
+			),
+		],
+		[
+			"a goal and its data",
+			m => (m.appendModeChange("plan"), m.appendModeChange("goal", { goal: { objective: "ship" } })),
+		],
+	] as [string, (m: SessionManager) => void][]) {
+		it(`reads the mode facts from the branch as a build gives them: ${name}`, () => {
+			const manager = SessionManager.inMemory(process.cwd());
+			fill(manager);
+			expect(manager.modeFacts()).toEqual(builtFacts(manager));
+		});
+	}
+
+	it("reads the mode of the branch the leaf moved to", () => {
+		const manager = SessionManager.inMemory(process.cwd());
+		const root = manager.appendModelChange("anthropic/claude-sonnet-4-5");
+		manager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
+		expect(manager.modeFacts()).toEqual({
+			mode: "plan",
+			modeData: { planFilePath: "local://PLAN.md" },
+			hasModel: true,
+		});
+		manager.branch(root);
+		expect(manager.modeFacts()).toEqual({ mode: "none", modeData: undefined, hasModel: true });
+		expect(manager.modeFacts()).toEqual(builtFacts(manager));
 	});
 });

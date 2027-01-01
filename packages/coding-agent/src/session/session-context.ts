@@ -688,10 +688,10 @@ function collapsedTranscriptStart(
 	compaction: CompactionEntry | null,
 	resetBoundaryIdx: number,
 ): number {
-	const compactionIdx = compaction ? path.findIndex(e => e.type === "compaction" && e.id === compaction.id) : -1;
+	const compactionIdx = compaction ? path.findLastIndex(e => e.type === "compaction" && e.id === compaction.id) : -1;
 	if (resetBoundaryIdx >= 0 && resetBoundaryIdx > compactionIdx) return resetBoundaryIdx + 1;
 	if (!compaction || compactionIdx < 0) return 0;
-	const firstKeptIdx = path.findIndex(
+	const firstKeptIdx = path.findLastIndex(
 		(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
 	);
 	if (firstKeptIdx >= 0) return firstKeptIdx;
@@ -877,14 +877,14 @@ export function buildBranchContext(
 			}
 		} else if (entry.type === "service_tier_change") {
 			serviceTier = coerceServiceTierByFamily(entry.serviceTier);
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
+		} else if (!hasExplicitDefaultModel && entry.type === "message" && entry.message.role === "assistant") {
 			// Legacy fallback: infer default model from assistant messages only
 			// when no explicit `model_change` (role=default) entry has been
 			// recorded yet. Newer sessions always record an explicit default
 			// model_change at the start of the conversation, so this branch is
 			// only used to keep pre-model_change sessions working.
 			// Claude Code's synthetic API errors retain their placeholder model in history, not as a selection.
-			if (!hasExplicitDefaultModel && entry.message.model !== "<synthetic>") {
+			if (entry.message.model !== "<synthetic>") {
 				models.default = `${entry.message.provider}/${entry.message.model}`;
 			}
 		} else if (entry.type === "compaction") {

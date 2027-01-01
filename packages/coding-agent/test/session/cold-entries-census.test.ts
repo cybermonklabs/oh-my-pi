@@ -197,4 +197,17 @@ describe("records that copy another entry's body", () => {
 		expect(resumed.buildSessionContext().modeData).toMatchObject({ goal: { status: "active" } });
 		expect(JSON.stringify(resumed.buildSessionContext().modeData)).toContain("m5 ");
 	});
+
+	it("reads the mode facts of a branch whose newest mode change is cold as a build gives them", async () => {
+		using dir = TempDir.createSync("@omp-cold-census-");
+		const resumed = await open(await writeSession(dir.path(), censusSession()));
+		cleanups.push(() => resumed.close());
+		// The branch that ends at the goal snapshot m1, which lies before the cut.
+		resumed.branch("m1");
+		expect(isColdEntry(resumed.getEntry("m1")!)).toBe(true);
+		const facts = resumed.modeFacts();
+		const { mode, modeData, models } = resumed.buildSessionContext();
+		expect(facts).toEqual({ mode, modeData, hasModel: Object.keys(models).length > 0 });
+		expect(JSON.stringify(facts.modeData)).toContain("m1 ");
+	});
 });

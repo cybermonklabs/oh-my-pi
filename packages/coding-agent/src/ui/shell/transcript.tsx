@@ -118,6 +118,8 @@ export interface TranscriptHost {
 	redescribe(node: UiNode): void;
 	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
 	renew(): void;
+	/** Paint `node`, a block about to be shown, as the next frame will. */
+	paintAhead?(node: UiNode): void;
 }
 
 const NOT_COMPACT: Accessor<boolean> = () => false;
@@ -415,6 +417,21 @@ export class Transcript {
 		this.#target.set(this.#shown);
 		staged.clear();
 		this.#repair = undefined;
+	}
+
+	/**
+	 * Steps that each paint one staged settled block as the next frame will ({@link TranscriptHost.paintAhead}), so
+	 * the commit's first frame finds the history painted. A live block is painted by the frames that show it. The steps
+	 * end when the stage is replaced or `stop` says so, before the next block.
+	 */
+	*paintStaged(stop?: () => boolean): Generator<void, void, void> {
+		const staged = this.#target.peek();
+		for (const block of staged === this.#shown ? [] : staged.peek()) {
+			if (this.#target.peek() !== staged || stop?.()) return;
+			if (block.node.disposed || !isSettled(block.node) || !this.#host?.paintAhead) continue;
+			this.#host.paintAhead(block.node);
+			yield;
+		}
 	}
 
 	/** Attach the running host (scrollback queries and replays). */

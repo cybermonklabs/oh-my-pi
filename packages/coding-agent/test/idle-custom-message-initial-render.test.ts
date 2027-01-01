@@ -8,6 +8,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { type ExtensionActions, ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -84,9 +85,14 @@ function createInteractiveTranscript(history: Message[] = []) {
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
 	ctx.renderSessionContext = helpers.renderSessionContext.bind(helpers);
 	ctx.renderSessionContextIncrementally = helpers.renderSessionContextIncrementally.bind(helpers);
-	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
 	const controller = new EventController(ctx);
 	ctx.eventController = controller;
+	const focus = new SessionFocusController(ctx);
+	// As the mode routes it: the start replay is one link of the event dispatch chain.
+	ctx.renderInitialMessages = options =>
+		options?.preserveExistingChat && !options.inRebuild
+			? focus.replayStart(options)
+			: helpers.renderInitialMessages(options);
 	created.subscribe(event => controller.dispatchSessionEvent(event));
 	ctx.present(() => jsx("text", { spans: [{ t: "WELCOME_BANNER" }] }));
 	return {
@@ -114,6 +120,27 @@ describe("idle display messages during initial transcript render", () => {
 		await h.ctx.renderInitialMessages({ preserveExistingChat: true });
 		if (timing === "after") await h.sendIdleDisplay("NOTICE");
 		expect(h.copiesOf("NOTICE")).toBe(1);
+		expect(h.copiesOf("WELCOME_BANNER")).toBe(1);
+	});
+
+	it("paints exactly once when its event waits in the dispatch chain ahead of the start replay", async () => {
+		await using h = createInteractiveTranscript();
+		const events = h.ctx.eventController;
+		const { promise: held, resolve: release } = Promise.withResolvers<void>();
+		const holding = events.runSerialized(() => held);
+		const { promise: arrived, resolve: arrive } = Promise.withResolvers<void>();
+		// Subscribed after the controller: its event is numbered in the chain by the time this runs.
+		h.created.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "custom") arrive();
+		});
+		const arrivals = events.viewArrivals;
+		const sent = h.sendIdleDisplay("EARLY_NOTICE");
+		await arrived;
+		expect(events.viewArrivals).toBeGreaterThan(arrivals);
+		const render = h.ctx.renderInitialMessages({ preserveExistingChat: true });
+		release();
+		await Promise.all([holding, sent, render]);
+		expect(h.copiesOf("EARLY_NOTICE")).toBe(1);
 		expect(h.copiesOf("WELCOME_BANNER")).toBe(1);
 	});
 
