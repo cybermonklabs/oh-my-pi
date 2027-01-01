@@ -9132,9 +9132,6 @@ fn substitute(
 	// the room before they are kept, so this check is a guard only. GNU sed
 	// fails as it reads that output, before either write (sed 4.9
 	// sed/execute.c:1156 `str_append`, :1176-1179).
-	if sub.print_flag || sub.write_file.is_some() {
-		check_held(pattern.held_len(), context)?;
-	}
 	if sub.print_flag {
 		write_chunk(output, context, pattern)?;
 	}
