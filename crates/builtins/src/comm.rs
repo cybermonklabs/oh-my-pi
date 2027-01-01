@@ -379,7 +379,7 @@ impl Utility for Comm {
 		};
 		let ending = LineEnding::from_zero_flag(self.matches.get_flag(options::ZERO_TERMINATED));
 		let order = LineOrder { collator: shell_collator(host), ending: ending.into() };
-		let limit = host.input_limit();
+		let limit = usize::MAX;
 		// Taken before the `LineReader`s below hold `&mut host.stdin`; a
 		// method borrow of `host` would otherwise conflict with them.
 		let mut stdout = host.stdout_writer();
