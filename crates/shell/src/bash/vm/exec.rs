@@ -9464,7 +9464,6 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 			&& !vp.frames.is_empty()
 		{
 			vp.status = before;
-			zsh_debug_done(k, vp, cx);
 		}
 	} else if let Some(i) = run
 		&& (state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Continueonerror).unwrap_or(false)
