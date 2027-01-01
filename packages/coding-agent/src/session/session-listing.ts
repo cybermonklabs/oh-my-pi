@@ -4104,7 +4104,9 @@ async function sessionHoldingId(
  * `refresh: false`, an answer the caller's check read
  * (`options.idRead`) stands in for the id read. A store that fails a load, or
  * its id read, fails the lookup; a directory that cannot be listed holds no
- * match, as in a listing.
+ * match, as in a listing. A file of a group the lookup reads that the store
+ * holds as unconfirmed (CHAIN9 section 5) fails it with
+ * `SessionIndexUnconfirmedError` before the group is read.
  */
 async function resolveWholeSessionId(
 	sessionArg: string,
@@ -4175,15 +4177,23 @@ async function resolveWholeSessionId(
 		...localFiles,
 		...(rows ?? []).filter(file => underOwnDir(file) && !listed.has(path.resolve(file))),
 	];
-	const local = await sessionHoldingId(
-		sessionArg,
-		[
-			localCandidates.filter(namedForId),
-			localCandidates.filter(file => !namedForId(file) && (unnamed(file) || rowed.has(path.resolve(file)))),
-		],
-		storage,
-		accept,
-	);
+	// A file the lookup reads that the store holds as unconfirmed (CHAIN9 section 5) may hold the id, as the primary its
+	// own orphaned-backup recovery promoted does when the move's answer is lost: the lookup fails until its settle
+	// decides, and never answers "not found" for it, as resolveExplicitSessionId's check of the table's rows does. Each
+	// group is checked when it is read, so a match in an earlier group stands.
+	const holding = async (groups: ReadonlyArray<readonly string[]>): Promise<SessionInfo | undefined> => {
+		for (const files of groups) {
+			const unconfirmed = files.find(file => storage.isUnconfirmed?.(file) === true);
+			if (unconfirmed !== undefined) throw new SessionIndexUnconfirmedError(unconfirmed);
+			const match = await sessionHoldingId(sessionArg, [files], storage, accept);
+			if (match) return match;
+		}
+		return undefined;
+	};
+	const local = await holding([
+		localCandidates.filter(namedForId),
+		localCandidates.filter(file => !namedForId(file) && (unnamed(file) || rowed.has(path.resolve(file)))),
+	]);
 	if (local) return { session: local, scope: "local" };
 	if (!globalToo) return undefined;
 	let others: string[] = [];
@@ -4202,12 +4212,7 @@ async function resolveWholeSessionId(
 			// Unlistable: nothing global to read.
 		}
 	}
-	const global = await sessionHoldingId(
-		sessionArg,
-		[others.filter(namedForId), others.filter(file => !namedForId(file))],
-		storage,
-		accept,
-	);
+	const global = await holding([others.filter(namedForId), others.filter(file => !namedForId(file))]);
 	return global ? { session: global, scope: "global" } : undefined;
 }
 

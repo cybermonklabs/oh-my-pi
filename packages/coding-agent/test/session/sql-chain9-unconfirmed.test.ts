@@ -17,6 +17,8 @@
  *   lets the typed error go up (the clear removes nothing in that pass); the backup recovery leaves out a primary whose
  *   newest backup is unconfirmed; `hasExactSessionId` lets the typed error go up (the resolve fails until the settle
  *   decides); the tombstone removal, through `existsReconciled`, clears a kill marker that settled present.
+ * - The session-id lookup (`resolveWholeSessionId`) meets the primary its own orphaned-backup promotion left unconfirmed:
+ *   it rejects with the typed error, never "not found", so a `--session-id` launch creates no second journal of the id.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -30,6 +32,7 @@ import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loade
 import {
 	recoverOrphanedBackups,
 	resolveExplicitSessionId,
+	resolveResumableSession,
 	SessionIdError,
 	sessionFilesForIdPrefix,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -818,6 +821,93 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					listed: [],
 				});
 			}, 60_000);
+		});
+
+		/**
+		 * The lookup behind `--session-id` (main.ts `findSessionIdTarget`: `resolveResumableSession` by the exact id, run
+		 * again with a refresh under the launch's claim in `SessionManager.createWithSessionId`) promotes an orphaned
+		 * backup of the id (`recoverOrphanedBackups`), a move request. The backup was put in the store directly, with no
+		 * id-table row, so the launch's first check (`resolveExplicitSessionId`) answered "create". Reply lost, settle
+		 * blocked: the move's keys are unconfirmed, and the promoted primary, a file the lookup reads for the id, may hold
+		 * it: the lookup rejects with the typed error, never "not found", and the launch creates no second journal of the
+		 * id; once the settle decides, the lookup finds the session. Reply heard (the control): the lookup finds the
+		 * promoted session and the launch resumes it.
+		 */
+		describe("Session-id lookup over a promoted orphaned backup", () => {
+			let settingsState: SettingsTestState | undefined;
+			beforeEach(() => {
+				settingsState = beginSettingsTest();
+			});
+			afterEach(() => {
+				restoreSettingsTestState(settingsState);
+				settingsState = undefined;
+			});
+			for (const arm of ["reply lost", "reply heard"] as const) {
+				it(`${arm}: ${arm === "reply lost" ? 'the lookup rejects with the typed error for the unconfirmed primary, never "not found"; the launch creates no second journal of the id' : "the lookup finds the promoted session and the launch resumes it"}`, async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					setAgentDir(db.dir.join("agent"));
+					const id = sessionId(40);
+					const cwd = db.dir.path();
+					const dir = path.join(getSessionsDir(), "-lookup-");
+					const primary = path.join(dir, `2026-12-31T00-00-00-000Z_${id}.jsonl`);
+					const backup = `${primary}.1700000000000.bak`;
+					const { store, fault } = await faulted(db, adapter, backup);
+					await store.writeText(backup, transcript(id, "the backed-up turn", "/l"));
+					await store.drain();
+					// Put in the store directly: no id-table row names the backup.
+					await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [backup]);
+					const checked = await nameOrValue(
+						resolveExplicitSessionId(id, { sessionDir: dir, resume: "local" }, store),
+					);
+					// What main.ts `findSessionIdTarget` asks under the launch's claim.
+					const byId = { exactId: true, refresh: true };
+					if (arm === "reply lost") {
+						fault.armed = true;
+						fault.blockSettle = true;
+					}
+					const previous = defaultSessionStorage();
+					setDefaultSessionStorage(store);
+					let looked: string | undefined;
+					let creation: string;
+					try {
+						creation = await nameOrValue(
+							SessionManager.createWithSessionId(cwd, dir, id, async () => {
+								const match = resolveResumableSession(id, cwd, dir, store, byId);
+								looked = await nameOrValue(match.then(found => found?.session.path ?? "not found"));
+								return (await match) !== undefined;
+							}).then(async created => {
+								if (created.status === "created") await created.manager.close();
+								return created.status;
+							}),
+						);
+					} finally {
+						setDefaultSessionStorage(previous);
+					}
+					const marked = store.isUnconfirmed?.(primary) === true;
+					if (arm === "reply lost") {
+						fault.blockSettle = false;
+						await store.settleRequests!([backup, primary]);
+					}
+					const settled = await nameOrValue(
+						resolveResumableSession(id, cwd, dir, store, byId).then(found => found?.session.path ?? "not found"),
+					);
+					// Every stored journal whose header names the id.
+					const holding: string[] = [];
+					for (const row of await db.sql(`SELECT path FROM ${db.table}`)) {
+						const stored = await db.row(String(row.path));
+						if (stored?.content.includes(`"id":"${id}"`)) holding.push(String(row.path));
+					}
+					expect({ checked, lost: fault.lost, marked, looked, creation, settled, holding }).toEqual({
+						checked: "create",
+						lost: arm === "reply lost" ? 1 : 0,
+						marked: arm === "reply lost",
+						looked: arm === "reply lost" ? SessionIndexUnconfirmedError.name : primary,
+						creation: arm === "reply lost" ? SessionIndexUnconfirmedError.name : "held",
+						settled: primary,
+						holding: [primary],
+					});
+				}, 60_000);
+			}
 		});
 	});
 }
