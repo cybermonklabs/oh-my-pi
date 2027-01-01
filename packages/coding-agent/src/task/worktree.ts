@@ -3,10 +3,22 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import type { VcsCommitAuthor, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	type FileLockHandle,
+	formatBytes,
+	getWorktreeDir,
+	isEisdir,
+	isEnoent,
+	isEnotdir,
+	logger,
+	Snowflake,
+	tryAcquireFileLock,
+} from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
@@ -734,10 +746,223 @@ async function detachSubmodules(sourceRoot: string, isolationRoot: string): Prom
 	}
 }
 
+/**
+ * The lock that the rcopy starts of one repository take, a file beside its git common dir. Each start registers its
+ * tree with `git worktree add` (in `isoStart`), then deletes that registration again (`detachGitDir`), and git takes
+ * no lock there: an add that reads a registration another add is still writing, or one a detach is deleting, dies
+ * (`fatal: failed to read .git/worktrees/m/commondir: Success`), and its subagent never starts.
+ *
+ * Limits: git commands that are not omp's, and older omp builds, take no lock; the one retry is the only defence
+ * there. omp's native adds outside isolation (`omp worktree add`, a PR checkout) take no lock either. The lock covers
+ * the whole checkout, so rcopy starts of one repository run one at a time. A hook that starts an isolated run of the
+ * same repository from inside a locked start (a `post-checkout` hook the add runs) waits for the lock, until that
+ * run's abort signal stops it; a caller with no signal waits as long as the holder lives. A native lock on
+ * registrations in another file does not exclude this one. `detachGitDir` reads the registration, deletes the tree's
+ * `.git`, then deletes the registration it read: an outside `git worktree prune` and `git worktree add` between those
+ * steps can give that name to another tree, and the detach deletes it. It also leaves a registration whose `gitdir`
+ * is relative (`worktree.useRelativePaths`) in place; a later rcopy start at that path can then fail (`missing but
+ * already registered worktree`) until a `git worktree prune`.
+ */
+const ISOLATED_START_LOCK = "omp-isolated-start";
+/** How long a start waits before it tries {@link ISOLATED_START_LOCK} again while another start holds it. */
+const ISOLATED_START_LOCK_POLL_MS = 50;
+
+/** Take the rcopy start lock of the repository whose git common dir is `commonDir`, as soon as no start holds it. */
+async function takeIsolatedStartLock(commonDir: string, signal: AbortSignal | undefined): Promise<FileLockHandle> {
+	const file = path.join(commonDir, ISOLATED_START_LOCK);
+	for (;;) {
+		signal?.throwIfAborted();
+		let lock: FileLockHandle | null;
+		try {
+			lock = tryAcquireFileLock(file, { removeOnRelease: true });
+		} catch (err) {
+			throw new Error(`isolation failed: could not take the isolated-start lock ${file}.lock: ${errorMessage(err)}`);
+		}
+		if (lock) return lock;
+		await scheduler.wait(ISOLATED_START_LOCK_POLL_MS, { signal });
+	}
+}
+
+/** Let go of the rcopy start lock; a lock file that could not be removed reads as not held, and is logged. */
+function releaseIsolatedStartLock(lock: FileLockHandle, commonDir: string): void {
+	try {
+		lock.release();
+	} catch (err) {
+		logger.warn("isolation: the isolated-start lock is let go, but its lock file could not be removed", {
+			commonDir,
+			error: errorMessage(err),
+		});
+	}
+}
+
+/** An rcopy start whose worktree registration went, or names another tree, once `git worktree add` returned. */
+class WorktreeRegistrationLost extends Error {}
+
+/**
+ * The error of the native rcopy start's own registration check (`check_registration`, crates/iso/src/rcopy.rs): its
+ * `git worktree add` exited 0, but the registration went, or names another tree. That check runs right after the add,
+ * under the native registration lock, and again once the tree is checked out, so it fails the start before
+ * {@link checkWorktreeRegistration} reads the tree.
+ */
+const NATIVE_REGISTRATION_LOST = /^WorktreeRegistrationLost: /;
+
+/**
+ * Whether rcopy's `git worktree add` died on a registration that another git command was writing or deleting. The
+ * add's own stderr (rcopy reports it as `git worktree add (exit <code>): <stderr>`) has a line of git's own that says
+ * so: it failed to read the `commondir`, `gitdir` or `HEAD` of a registration
+ * (`fatal: failed to read <path>: <error>`), or a registration, or a file in one, is missing
+ * (`fatal: <text> '<path>': No such file or directory`, or the path bare after `fatal: `). The path is
+ * `<commonDir>/worktrees/<id>…` as git spells the common dir: from the checkout (`.git`), or absolute, given or real.
+ * A wrong answer either way costs little, so the match stays simple. A false positive, such as a registration whose
+ * `commondir` stays unreadable, costs one more start: the cleanup removes only this run's own tree, never another
+ * tree's registration, and a second failure surfaces unchanged. A race that git reports otherwise, such as a lost
+ * registration that first shows as a failed `git apply` of the source's staged changes, is not retried: the start
+ * fails as it does without the retry. git's errno does not reach here, only its stderr, so there is no other key.
+ */
+async function isRegistrationRace(message: string, repoRoot: string, commonDir: string): Promise<boolean> {
+	const stderr = /^git worktree add \(exit [^)]*\): ([\s\S]*)$/.exec(message)?.[1];
+	if (stderr === undefined) return false;
+	// Windows paths as git prints them: forward slashes, and `\\?\D:\…` as `D:/…`, `\\?\UNC\server\…` as `//server/…`.
+	// Other verbatim paths (`\\?\Volume{…}\…`) keep their prefix, so they never match.
+	const plain = (text: string) =>
+		process.platform === "win32"
+			? text.replaceAll("\\", "/").replace(/\/\/\?\/(?:([a-z]:)|unc\/)/gi, (_, drive?: string) => drive ?? "//")
+			: text;
+	const [realRoot, realCommon] = await Promise.all(
+		[repoRoot, commonDir].map(dir => fs.realpath(dir).catch(() => dir)),
+	);
+	const spellings = new Set(
+		[path.relative(repoRoot, commonDir), path.relative(realRoot, realCommon), commonDir, realCommon]
+			.filter(dir => dir !== "")
+			.map(dir => `${RegExp.escape(plain(dir).replace(/\/+$/, ""))}/worktrees/`),
+	);
+	const text = plain(stderr);
+	const named = (...names: (string | undefined)[]) => names.every(name => name !== "." && name !== "..");
+	for (const registrations of spellings) {
+		const unread = new RegExp(
+			`^(?:fatal|error): failed to read ${registrations}([^/\\n]+)/(?:commondir|gitdir|HEAD): `,
+			"gm",
+		);
+		// The path is bare right after the prefix, or quoted after a space: `\1` closes the quote if one opened.
+		const missing = new RegExp(
+			`^(?:fatal|error): (?:[^'\\n]* (')|)${registrations}([^/\\n']+)(?:/([^/\\n']+))?\\1: No such file or directory\\r?$`,
+			"gm",
+		);
+		for (const [, id] of text.matchAll(unread)) if (named(id)) return true;
+		for (const [, , id, name] of text.matchAll(missing)) if (named(id, name)) return true;
+	}
+	return false;
+}
+
+/** Whether `a` and `b` name one file: by real path, else by device and inode. */
+async function namesOneFile(a: string, b: string): Promise<boolean> {
+	const [realA, realB] = await Promise.all([a, b].map(file => fs.realpath(file).catch(() => undefined)));
+	if (realA !== undefined && realA === realB) return true;
+	const [statA, statB] = await Promise.all([a, b].map(file => fs.stat(file, { bigint: true }).catch(() => undefined)));
+	return (
+		statA !== undefined &&
+		statB !== undefined &&
+		statA.ino !== 0n &&
+		statA.dev === statB.dev &&
+		statA.ino === statB.ino
+	);
+}
+
+/** `target` as git reads it from a file in `dir`: a relative path from the real path of `dir`. */
+async function resolveFrom(dir: string, target: string): Promise<string> {
+	return path.isAbsolute(target) ? target : path.resolve(await fs.realpath(dir), target);
+}
+
+/**
+ * Check that the tree `git worktree add` made at `tree` is registered as itself: its `.git` file names a registration
+ * (`gitdir: <admin>`), and that registration's `gitdir` names `<tree>/.git` back. Git's add exits 0 when a
+ * `git worktree prune` took the registration while the add ran, or another add then took its name; the tree would then
+ * read another tree's HEAD and index, or none.
+ */
+async function checkWorktreeRegistration(tree: string): Promise<void> {
+	const entry = path.join(tree, ".git");
+	const lost = (what: string) =>
+		new WorktreeRegistrationLost(
+			`isolation failed: the rcopy start of ${tree} lost its worktree registration: ${what}`,
+		);
+	let pointer: string;
+	try {
+		pointer = (await fs.readFile(entry, "utf8")).trim();
+	} catch (err) {
+		if (isEnoent(err)) throw lost(`${entry} is gone`);
+		if (isEisdir(err)) throw lost(`${entry} is a dir, not a registration's link`);
+		throw err;
+	}
+	if (!pointer.startsWith("gitdir:")) throw lost(`${entry} names no registration`);
+	const admin = await resolveFrom(tree, pointer.slice("gitdir:".length).trim());
+	let back: string;
+	try {
+		back = await resolveFrom(admin, (await fs.readFile(path.join(admin, "gitdir"), "utf8")).trim());
+	} catch (err) {
+		if (!isEnoent(err) && !isEnotdir(err)) throw err;
+		throw lost(`the registration ${admin} is gone`);
+	}
+	if (!(await namesOneFile(back, entry))) throw lost(`the registration ${admin} names ${back}, another tree`);
+}
+
+/**
+ * Materialise `mergedDir` from `repoRoot` with the backend `candidate`, and sever its git metadata from the source
+ * checkout. An rcopy start runs under the repository's start lock ({@link ISOLATED_START_LOCK}), checks the
+ * registration its add made ({@link checkWorktreeRegistration}), and starts once more when its add died on a
+ * registration race or its registration was lost; the cleanup before that removes only the tree it made.
+ */
+async function startIsolation(
+	candidate: IsoBackendKind,
+	repoRoot: string,
+	mergedDir: string,
+	sourceCommonDir: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const lock = candidate === IsoBackendKind.Rcopy ? await takeIsolatedStartLock(sourceCommonDir, signal) : undefined;
+	try {
+		for (let attempt = 1; ; attempt++) {
+			let started = false;
+			try {
+				await natives.isoStart(candidate, repoRoot, mergedDir);
+				started = true;
+				if (candidate === IsoBackendKind.Rcopy) await checkWorktreeRegistration(mergedDir);
+				break;
+			} catch (err) {
+				const message = errorMessage(err);
+				const lost =
+					err instanceof WorktreeRegistrationLost ||
+					(!started &&
+						candidate === IsoBackendKind.Rcopy &&
+						(NATIVE_REGISTRATION_LOST.test(message) ||
+							(await isRegistrationRace(message, repoRoot, sourceCommonDir))));
+				if (candidate !== IsoBackendKind.Rcopy || !lost || attempt > 1) throw err;
+				logger.warn("isolation: an rcopy start lost its worktree registration; it starts once more", {
+					mergedDir,
+					error: message,
+				});
+				// The tree this start made. A registration it lost stays: it may name another tree.
+				await fs.rm(mergedDir, { recursive: true, force: true });
+			}
+		}
+		// Sever the isolation's git metadata from the source checkout. Copy
+		// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
+		// pointer file (or the rcopy `git worktree add` registration) leaves
+		// the isolation sharing the source's HEAD/index/ref namespace, so a
+		// task's git operations would mutate the parent checkout and stack
+		// parallel task branches. Detaching gives each isolation a private,
+		// frozen repo that still borrows the source object DB via alternates.
+		await detachSubmodules(repoRoot, mergedDir);
+		await vcs.detachGitDir(mergedDir, sourceCommonDir);
+	} finally {
+		if (lock) releaseIsolatedStartLock(lock, sourceCommonDir);
+	}
+}
+
 export async function ensureIsolation(
 	baseCwd: string,
 	id: string,
 	preferred?: IsoBackendKind,
+	signal?: AbortSignal,
 ): Promise<IsolationHandle> {
 	const repoRoot = await getRepoRoot(baseCwd);
 	const sourceCommonDir = vcs.requireGit(repoRoot).info().commonDir;
@@ -762,16 +987,7 @@ export async function ensureIsolation(
 			await fs.mkdir(baseDir, { recursive: true });
 			await writeIsolationOwner(baseDir, id);
 			try {
-				await natives.isoStart(candidate, repoRoot, mergedDir);
-				// Sever the isolation's git metadata from the source checkout. Copy
-				// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
-				// pointer file (or the rcopy `git worktree add` registration) leaves
-				// the isolation sharing the source's HEAD/index/ref namespace, so a
-				// task's git operations would mutate the parent checkout and stack
-				// parallel task branches. Detaching gives each isolation a private,
-				// frozen repo that still borrows the source object DB via alternates.
-				await detachSubmodules(repoRoot, mergedDir);
-				await vcs.detachGitDir(mergedDir, sourceCommonDir);
+				await startIsolation(candidate, repoRoot, mergedDir, sourceCommonDir, signal);
 				// The slot is this run's while its workspace stands: another run with this id is refused it.
 				hold.markOpen();
 				opened = true;
