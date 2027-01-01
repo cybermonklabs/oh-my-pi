@@ -7,6 +7,7 @@ import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
 	exitWritesDeadline,
+	INDEX_HOUR_MS,
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
@@ -14,6 +15,7 @@ import {
 	type SessionStorageChunk,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
+	type SessionStorageIndexHour,
 	type SessionStorageReadTitle,
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
@@ -274,6 +276,14 @@ interface DialectQueries {
 	/** Warm the synchronous index from session rows only: path, size and time, never content or title. */
 	loadIndex: string;
 	/**
+	 * The session rows added up by the hour of their time (`hour`, {@link INDEX_HOUR_MS}): see
+	 * {@link SessionStorageIndexHour}. `paths` changes with the paths of the hour: a sum of their hashes, or on SQLite,
+	 * which has no hash of text, a number that changes when another connection commits anything.
+	 */
+	indexHours: string;
+	/** {@link loadIndex} of `count` of those hours, bound as `@h0` to `@h<count - 1>`, and of every hour after `@newest`. */
+	loadHours(count: number): Statement;
+	/**
 	 * {@link loadIndex} of the rows under the directory prefix `@dir` (a
 	 * directory and its separator, `@len` characters), in one read of the
 	 * directory's range (see `underDirectory` in {@link buildQueries}): on
@@ -292,6 +302,11 @@ interface DialectQueries {
 	loadPaths(count: number): Statement;
 	/** Each stored file whose path is `LIKE @pattern`, with `!` as the escape character. */
 	loadNamed: Statement;
+	/**
+	 * Path and title of each stored file whose title, in lower case, is `LIKE` each of `@w0` to `@w<count - 1>`, or holds
+	 * a character outside ASCII: the database folds its case and accents by other rules than the caller.
+	 */
+	titlesLike(count: number): Statement;
 	/**
 	 * PostgreSQL: the index `<table>_cpath` on `path COLLATE "C"`, which
 	 * {@link loadUnder} reads by; MySQL's and SQLite's `path` compares by code
@@ -986,6 +1001,9 @@ interface IndexRow {
 	byte_len: number | bigint | string | null;
 	mtime_ms: number | bigint | string;
 }
+
+/** A row of `DialectQueries.indexHours`; PostgreSQL and MySQL give a sum as decimal text. */
+type IndexHourRow = Record<"hour" | "paths" | keyof SessionStorageIndexHour, number | bigint | string>;
 
 /**
  * The title metadata columns of the session row a read takes them from, in
@@ -1741,6 +1759,7 @@ export type PgOperation =
 	| "findPathsById"
 	| "findPathsNamedFor"
 	| "findPathsByIdPrefix"
+	| "findTitles"
 	| "claim"
 	| "heartbeat"
 	| "release"
@@ -2447,6 +2466,8 @@ function buildQueries(
 	const position = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS integer)` : expr);
 	// PostgreSQL types a bare parameter from its first use; offsets past 2^31 need bigint.
 	const bigint = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS bigint)` : expr);
+	// A row's hour since the epoch, a whole number: `/` of two integers is one on PostgreSQL and SQLite, not on MySQL.
+	const hour = `mtime_ms ${mysql ? "DIV" : "/"} ${INDEX_HOUR_MS}`;
 	const rowColumns = "path, content, mtime_ms, title, title_source, title_updated_at, byte_len";
 	const rowValues = "@path, '', @mtime, @title, @title_source, @title_updated_at, @len";
 	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
@@ -2714,6 +2735,23 @@ function buildQueries(
 			}[adapter],
 		),
 		loadIndex: `SELECT path, mtime_ms, byte_len FROM ${table}`,
+		indexHours:
+			"SELECT hour, count(*) AS files, sum(byte_len) AS bytes, sum(past) AS offsets, sum(path_mark) AS paths " +
+			`FROM (SELECT ${hour} AS hour, byte_len, mtime_ms % ${INDEX_HOUR_MS} AS past, ` +
+			{
+				postgres: "pg_catalog.hashtext(path)",
+				mysql: "crc32(path)",
+				sqlite: "(SELECT data_version FROM pragma_data_version)",
+			}[adapter] +
+			` AS path_mark FROM ${table}` +
+			// PostgreSQL has no statistics on the hour. Without the fence it expects as many hours as times, and sorts every
+			// row with its path on disk instead of adding up in a small hash.
+			`${adapter === "postgres" ? " OFFSET 0" : ""}) AS f GROUP BY hour`,
+		loadHours: count =>
+			sql(
+				`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ${hour} > ${bigint("@newest")} ` +
+					`OR ${hour} IN (${Array.from({ length: count }, (_unused, n) => bigint(`@h${n}`)).join(", ")})`,
+			),
 		loadUnder: sql(
 			`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ` +
 				(adapter === "postgres"
@@ -2729,6 +2767,14 @@ function buildQueries(
 			`SELECT path, mtime_ms, byte_len FROM ${table} ` +
 				`WHERE path${adapter === "postgres" ? ' COLLATE "C"' : ""} LIKE @pattern ESCAPE '!'`,
 		),
+		titlesLike: count => {
+			const words = Array.from({ length: count }, (_unused, n) => `lower(title) LIKE @w${n}`).join(" AND ");
+			const characters = `${mysql ? "char_length" : "length"}(title)`;
+			return sql(
+				`SELECT path, title FROM ${table} WHERE title IS NOT NULL ` +
+					`AND (${byteLengthOf("title")} <> ${characters} OR (${words}))`,
+			);
+		},
 		createPathIndex:
 			adapter === "postgres" ? `CREATE INDEX IF NOT EXISTS ${name}_cpath ON ${table} (path COLLATE "C")` : undefined,
 		createPartsPathIndex:
@@ -4096,7 +4142,7 @@ function inList(prefix: string, count: number): string {
 }
 
 /** `items` bound as `@<prefix>0` … for an IN list built with the same prefix. */
-function listValues(prefix: string, items: readonly string[]): StatementValues {
+function listValues(prefix: string, items: readonly (string | number)[]): StatementValues {
 	return Object.fromEntries(items.map((item, index) => [`${prefix}${index}`, item]));
 }
 
@@ -4327,6 +4373,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #checkTables}), only by the prefix test, which scans the table.
 	 */
 	#scopeReads: "range" | "scan" = "range";
+	/** `paths` of each hour that the last {@link loadIndexChanges} read. */
+	#indexPaths: ReadonlyMap<number, string> = new Map();
 	/** The largest blob the table takes on this server, once read (see {@link maxBlobBytes}). */
 	#maxBlobBytes: Promise<number> | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
@@ -6560,6 +6608,49 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * {@link SessionStorageBackend.loadIndexChanges}: one statement adds the rows up by hour, and one reads the hours that
+	 * differ. The server scans the table for each, and sends only those sums and hours. The second also reads what was
+	 * written since the first: the hour that was the newest then, and any later one. Else a file written between the two
+	 * would be missing from its old hour and from the index until the next call.
+	 */
+	async loadIndexChanges(
+		held: ReadonlyMap<number, SessionStorageIndexHour>,
+	): Promise<{ hours: ReadonlySet<number>; rows: SessionStorageIndexEntry[] }> {
+		const stored = (await this.#exclusive(() =>
+			this.#readOne("loadIndex", this.#q.indexHours, {}),
+		)) as unknown as IndexHourRow[];
+		const hours = new Set(held.keys());
+		const paths = new Map<number, string>();
+		let newest = 0;
+		for (const row of stored) {
+			const hour = rowNumber(row.hour);
+			const sums = held.get(hour);
+			const hourPaths = String(row.paths);
+			paths.set(hour, hourPaths);
+			newest = Math.max(newest, hour);
+			if (
+				sums?.files === rowNumber(row.files) &&
+				sums.bytes === rowNumber(row.bytes) &&
+				sums.offsets === rowNumber(row.offsets) &&
+				this.#indexPaths.get(hour) === hourPaths
+			)
+				hours.delete(hour);
+			else hours.add(hour);
+		}
+		let rows: SessionStorageIndexEntry[] = [];
+		if (hours.size > BLOB_READ_BATCH) {
+			for (const hour of held.keys()) hours.add(hour);
+			rows = await this.loadIndex();
+		} else if (hours.size > 0) {
+			hours.add(newest);
+			const query = this.#q.loadHours(hours.size);
+			rows = await this.#indexRows("loadIndex", query, { ...listValues("h", [...hours]), newest });
+		}
+		this.#indexPaths = paths;
+		return { hours, rows };
+	}
+
+	/**
 	 * The stored files whose id row names `id`, in lower case, with their size
 	 * and time from the session table (a row whose file is gone is left out);
 	 * none for an id no row holds ({@link sessionIdRowKey}: PostgreSQL would
@@ -6579,6 +6670,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!this.#createTable) return [];
 		const pattern = `%!_${id.replace(/[!%_]/g, "!$&")}.jsonl`;
 		return this.#indexRows("findPathsNamedFor", this.#q.loadNamed, { pattern });
+	}
+
+	async findTitles(words: readonly string[]): Promise<Array<{ path: string; title: string }>> {
+		// Letters and digits only, so no word holds a wildcard of LIKE.
+		const patterns = [...new Set(words)].map(word => `%${word}%`);
+		const query = this.#q.titlesLike(patterns.length);
+		const rows = await this.#exclusive(() => this.#readOne("findTitles", query, listValues("w", patterns)));
+		return rows as unknown as Array<{ path: string; title: string }>;
 	}
 
 	/**

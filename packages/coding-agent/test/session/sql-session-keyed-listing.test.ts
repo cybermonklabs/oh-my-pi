@@ -4,7 +4,8 @@
  * search reads the heads of the later files together and only the continuing file in full; the ACP
  * lists read the store's paths and times once and the
  * modification-time groups needed for a page (`_omp/projects/list`: in each project directory one header, plus one for
- * each newer non-empty file that is no session). Each gives the answer a full listing gives, except the
+ * each newer non-empty file that is no session); and the archive's lists of every project read every path once in a
+ * process, then only what changed. Each gives the answer a full listing gives, except the
  * directory-level count, activity, and title rules a test below names. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and
  * `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
  */
@@ -16,13 +17,17 @@ import {
 	isEmptySession,
 	listAllSessions,
 	listProjectsByCwd,
+	listRecentProjects,
+	listRecentSessions,
 	listSessionPage,
 	listSessions,
 	sessionFilesForIdPrefix,
 	type SessionInfo,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { mapWithConcurrencyLimit } from "@oh-my-pi/pi-coding-agent/task/parallel";
+import { Longest, recordClient } from "../helpers/longest-value";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
@@ -554,6 +559,102 @@ describe("keyed reads of the session listings", () => {
 				expect(failedReads.batch).toBeGreaterThan(0);
 				expect(failedReads.single).toBeGreaterThan(0);
 			},
+		);
+
+		// If this regresses, each `archive.projects()` and `archive.sessions(project="*")` reads every path of the store
+		// again, or keeps showing what another process has since changed, moved or deleted.
+		it.skipIf(!url)(
+			`the archive's lists of every project read every path once, then only what other processes changed, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const writer = await db.open({ claims: false });
+				const PROJECTS = 6;
+				const EACH = 15;
+				const file = (project: number, n: number) =>
+					sessionPath(`${ROOT}/--p${project}--`, n, sessionId(project * EACH + n));
+				const text = (project: number, n: number) =>
+					sessionText(sessionId(project * EACH + n), n, { cwd: `/work/p${project}`, turns: [["m1", "hi", n]] });
+				/** Write `path` with the time `hours` after the base time, as a process with any clock does. */
+				const write = async (path: string, body: string, hours: number) => {
+					await writer.writeText(path, body);
+					await writer.drain();
+					const mtimeMs = BASE_MS + hours * 3_600_000;
+					await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, path]);
+				};
+				for (let project = 0; project < PROJECTS; project++) {
+					for (let n = 0; n < EACH; n++) await write(file(project, n), text(project, n), project * EACH + n);
+				}
+
+				let indexRows = 0;
+				const open = () =>
+					db.open({
+						claims: false,
+						load: false,
+						wrap: client =>
+							recordClient(client, new Longest(), undefined, (_query, rows) => {
+								for (const row of rows.flat() as object[]) if ("path" in row && "mtime_ms" in row) indexRows++;
+							}),
+					});
+				const store = await open();
+				const previous = defaultSessionStorage();
+				/** What both lists of `storage` show, and the paths they read for it. */
+				const lists = async (storage: SqlSessionStorage) => {
+					setDefaultSessionStorage(storage);
+					try {
+						indexRows = 0;
+						const sessions = await listRecentSessions({ limit: 5, sessionsRoot: ROOT });
+						const projects = await listRecentProjects(10, { sessionsRoot: ROOT });
+						return {
+							sessions: sessions.map(session => session.path),
+							projects: Object.fromEntries(projects.map(each => [each.cwd, each.sessionCount])),
+							read: indexRows,
+						};
+					} finally {
+						setDefaultSessionStorage(previous);
+					}
+				};
+
+				const first = await lists(store);
+				expect(first.sessions).toEqual([14, 13, 12, 11, 10].map(n => file(5, n)));
+				expect(first.read).toBe(PROJECTS * EACH);
+				expect(await lists(store)).toEqual({ ...first, read: 0 });
+
+				// A new turn, a delete, a new session, a session written by a clock that is days behind, and a move, which
+				// keeps the file's size and time.
+				const now = 200;
+				await write(
+					file(0, 3),
+					`${text(0, 3)}${JSON.stringify({ type: "custom", id: "c1", parentId: "m1" })}\n`,
+					now,
+				);
+				await writer.unlink(file(5, 14));
+				await write(file(7, 1), text(7, 1), now + 1);
+				await write(file(2, 30), text(2, 30), 3);
+				const last = await lists(store);
+				// A move stores the time its own index holds, which `write` has since changed.
+				await writer.refresh({ paths: [file(4, 14)] });
+				await writer.rename(file(4, 14), file(3, 20));
+				await writer.drain();
+
+				const after = await lists(store);
+				expect({ sessions: after.sessions, projects: after.projects }).toEqual({
+					sessions: [file(7, 1), file(0, 3), file(5, 13), file(5, 12), file(5, 11)],
+					projects: {
+						"/work/p0": EACH,
+						"/work/p1": EACH,
+						"/work/p2": EACH + 1,
+						"/work/p4": EACH + 1,
+						"/work/p5": EACH - 1,
+						"/work/p7": 1,
+					},
+				});
+				const whole = await lists(await open());
+				expect({ ...after, read: whole.read }).toEqual(whole);
+				// SQLite, in this process, tells only that another connection committed.
+				if (adapter === "sqlite") expect([last.read, after.read]).toEqual([whole.read, whole.read]);
+				else expect(Math.max(last.read, after.read)).toBeLessThan(10);
+			},
+			60_000,
 		);
 	}
 });

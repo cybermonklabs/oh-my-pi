@@ -64,6 +64,17 @@ export interface SessionStorageScopeWithIds {
 	found: SessionStorageIndexEntry[] | undefined;
 }
 
+/** The stretch of write times one {@link SessionStorageIndexHour} adds up, in milliseconds. */
+export const INDEX_HOUR_MS = 3_600_000;
+
+/** The files last written in one hour since the epoch, added up. */
+export interface SessionStorageIndexHour {
+	files: number;
+	bytes: number;
+	/** Each file's milliseconds past the hour: whole times would add up past 2^53. */
+	offsets: number;
+}
+
 /**
  * The key a session-store measurement run (`scripts/session-store-harness`) or `sql-session-scoped-load.test.ts`
  * puts its in-process listing counters under on `globalThis`, when it runs.
@@ -138,6 +149,16 @@ export interface SessionStorageBackend {
 	 * only when it sets {@link scopeReads}.
 	 */
 	loadIndex(scope?: SessionStorageBackendScope): Promise<Iterable<SessionStorageIndexEntry>>;
+	/**
+	 * Where the store differs from an index that holds `held`, its files by the hour of their time: those hours, and
+	 * every file the store holds in them. The sums decide, never a clock, so a write that another machine's clock dates
+	 * hours early counts too. A move keeps a file's size and time, so the backend also compares the paths with those of
+	 * its last call; the first call names every hour. Optional: without it
+	 * {@link IndexedSessionStorage.refreshChanged} reads every session.
+	 */
+	loadIndexChanges?(
+		held: ReadonlyMap<number, SessionStorageIndexHour>,
+	): Promise<{ hours: ReadonlySet<number>; rows: SessionStorageIndexEntry[] }>;
 	/**
 	 * How {@link loadIndex} reads a scope: `"range"` accepts bounded prefixes (SQL key ranges, or Redis cursor
 	 * scans with MATCH); `"scan"` reads each path by key but a directory only by reading past every row
@@ -324,6 +345,8 @@ export interface SessionStorageBackend {
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/** See {@link SessionStorage.findPathsNamedFor}. */
 	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[]>;
+	/** See {@link SessionStorage.findTitles}. */
+	findTitles?(words: readonly string[]): Promise<Array<{ path: string; title: string }>>;
 	/**
 	 * The stored files whose id row's id starts with `prefix`: see
 	 * {@link SessionStorage.findPathsByIdPrefix}, whose rule for `prefix` the
@@ -1246,6 +1269,45 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this.#loadIndex(scope);
 	}
 
+	/** {@link SessionStorage.refreshChanged}, by the backend's {@link SessionStorageBackend.loadIndexChanges}. */
+	async refreshChanged(): Promise<void> {
+		if (!this.#backend.loadIndexChanges) return this.refresh();
+		if (this.#deferredOpen) await this.pendingOpen();
+		const held = new Map<number, SessionStorageIndexHour>();
+		const hourOf = (mtimeMs: number): number => Math.floor(mtimeMs / INDEX_HOUR_MS);
+		for (const key of this.#index.keys()) {
+			const entry = this.#index.get(key);
+			if (!entry) continue;
+			const hour = hourOf(entry.mtimeMs);
+			const sums = held.get(hour) ?? { files: 0, bytes: 0, offsets: 0 };
+			sums.files++;
+			sums.bytes += entry.size;
+			sums.offsets += entry.mtimeMs - hour * INDEX_HOUR_MS;
+			held.set(hour, sums);
+		}
+		let changed: ReadonlySet<number> = new Set();
+		await this.#merge(
+			async () => {
+				const changes = await this.#backend.loadIndexChanges?.(held);
+				if (changes) changed = changes.hours;
+				return changes?.rows;
+			},
+			() => [...this.#index.keys()].filter(key => changed.has(hourOf(this.#index.get(key)?.mtimeMs ?? 0))),
+			() => this.#recordWhole(),
+		);
+	}
+
+	/**
+	 * Every path is loaded from now on: the scoped records answer nothing more, and would keep each path loaded by its
+	 * key before.
+	 */
+	#recordWhole(): void {
+		this.#loadedAll = true;
+		this.#loadedDirs.clear();
+		this.#loadedPaths.clear();
+		this.#loadedPrefixes.clear();
+	}
+
 	/**
 	 * {@link SessionStorage.load}: {@link refresh} of only the directories, paths and prefixes of `scope` not loaded
 	 * yet, a directory's spelled prefix ({@link spelledDirPrefix}) included.
@@ -1378,14 +1440,8 @@ export class IndexedSessionStorage implements SessionStorage {
 							...paths,
 						],
 			() => {
-				if (whole) {
-					// Every path is loaded from now on: the scoped records answer nothing more, and would keep each
-					// path loaded by its key before.
-					this.#loadedAll = true;
-					this.#loadedDirs.clear();
-					this.#loadedPaths.clear();
-					this.#loadedPrefixes.clear();
-				} else if (!this.#loadedAll) {
+				if (whole) this.#recordWhole();
+				else if (!this.#loadedAll) {
 					for (const dir of dirs) this.#loadedDirs.add(dir);
 					for (const file of paths) this.#loadedPaths.add(file);
 					for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
@@ -1930,6 +1986,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	async findPathsNamedFor(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		return this.#loadFound(() => this.#backend.findPathsNamedFor?.(id));
+	}
+
+	/** {@link SessionStorage.findTitles}, as the backend answers it; a title update still queued here is not among them. */
+	async findTitles(words: readonly string[]): Promise<Array<{ path: string; title: string }> | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return await this.#backend.findTitles?.(words);
 	}
 
 	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it, each file loaded as {@link findPathsById} loads it. */

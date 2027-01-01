@@ -13,6 +13,8 @@
 export interface WordQuery {
 	/** FTS5 MATCH expression: every term as a prefix phrase (`git-commit` → `"git commit"*`). */
 	match: string;
+	/** The letter and digit runs of every term, folded as indexed text is: a text that matches holds each of them. */
+	tokens: readonly string[];
 	/** Whether `text` holds every term the way the FTS5 index matches {@link match}. */
 	test(text: string): boolean;
 	/** Character range of the first place a term matches in `text`; `undefined` when none does. */
@@ -82,6 +84,7 @@ export function wordQuery(query: string): WordQuery | undefined {
 	const fastLocate = asciiPhraseRegex(folded);
 	return {
 		match: phrases.map(phrase => `"${phrase.join(" ")}"*`).join(" "),
+		tokens: folded.flat(),
 		test: text => {
 			const tokens = ftsTokens(ftsFold(text));
 			return folded.every(phrase => hasPhrasePrefix(tokens, phrase));

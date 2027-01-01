@@ -3410,7 +3410,8 @@ async function newestSessionFiles(
 	let files: string[];
 	try {
 		// One directory's files need only that directory; a pattern across project directories needs every session.
-		await storage.refresh?.(pattern.includes("/") ? undefined : { dirs: [root] });
+		if (slash < 0) await storage.refresh?.({ dirs: [root] });
+		else await (storage.refreshChanged ?? storage.refresh)?.call(storage);
 		if (!(storage instanceof FileSessionStorage)) {
 			files =
 				slash >= 0

@@ -20,6 +20,7 @@ import type {
 	ArchivePrompt,
 	ArchiveRecap,
 	ArchiveSession,
+	ArchiveSearchHit,
 	ArchiveSessionDetail,
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
@@ -37,6 +38,7 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
@@ -297,6 +299,51 @@ for (const backend of BACKENDS) {
 			async () => {
 				const sessions = await view<ArchiveSession[]>({ action: "sessions", project: "../lib" }, fx.app);
 				expect(sessions.map(session => session.id)).toEqual([fx.b.id]);
+			},
+			TIMEOUT_MS,
+		);
+
+		it(
+			"search finds a session by its title and its recap, in its project or in every one",
+			async () => {
+				// The index of messages reads transcripts on disk; the view waits for it only a moment.
+				if (backend.name === "file") await syncTranscriptIndex();
+				const search = async (query: string, scope: { project?: string } = {}) => {
+					const hits = await view<ArchiveSearchHit[]>({ action: "search", query, ...scope }, fx.app);
+					return hits.map(({ id, project: cwd, matches }) => ({
+						id,
+						cwd,
+						found: matches.map(match => match.source).filter(source => source === "title" || source === "recap"),
+					}));
+				};
+				expect({
+					own: await search("login"),
+					ownOfOther: await search("parser"),
+					every: await search("parser", { project: "*" }),
+					byRecap: await search("one pass", { project: "*" }),
+					none: await search("nothing of the kind", { project: "*" }),
+				}).toEqual({
+					own: [{ id: fx.a.id, cwd: fx.app, found: ["title", "recap"] }],
+					ownOfOther: [],
+					every: [{ id: fx.b.id, cwd: fx.lib, found: ["title", "recap"] }],
+					byRecap: [{ id: fx.b.id, cwd: fx.lib, found: ["recap"] }],
+					none: [],
+				});
+			},
+			TIMEOUT_MS,
+		);
+
+		// If this regresses, a model takes "no sessions" for an answer about messages that nothing searched.
+		it(
+			"search says when it did not look at messages",
+			async () => {
+				const session = toolSession(fx.app);
+				const result = await createArchivePrelude(session).invoke(
+					{ action: "search", query: "validates both fields", project: "*" },
+					{ session, toolCallId: "archive-storage" },
+				);
+				const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+				expect(text.includes("messages are not searched")).toBe(backend.name !== "file");
 			},
 			TIMEOUT_MS,
 		);

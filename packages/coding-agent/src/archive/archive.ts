@@ -17,6 +17,8 @@ import {
 	findSessionFiles,
 	listRecentProjects,
 	listRecentSessions,
+	listStatedSessionFiles,
+	parseSessionFileName,
 	readSessionInfo,
 	type SessionInfo,
 	type SessionStatus,
@@ -24,7 +26,7 @@ import {
 } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { visitEntriesFromFileStream } from "../session/session-loader";
-import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { localMinute, type TimeWindow } from "../session/time-window";
 import { syncTranscripts } from "../daemon/modules/transcripts";
 import {
@@ -122,6 +124,8 @@ const TRANSCRIPT_FRESH_MS = 30_000;
 const SHORT_ID_LENGTH = 13;
 const TRANSCRIPTS_LAG_NOTICE =
 	"Transcript index is still catching up: messages of recent or not yet indexed sessions may be missing.";
+const MESSAGES_NOT_SEARCHED_NOTICE =
+	"Only titles and recaps were searched: messages are not searched with session.storage: sql.";
 
 /** `none` when there are no records, else `header` then each record's lines; past `shown` records, an overflow note. */
 export function listing<T>(
@@ -174,11 +178,13 @@ export async function archiveSessions(scope: ArchiveScope): Promise<ArchiveView<
  * Sessions in scope whose indexed title, a journaled recap, or a user or assistant message holds every `query` term
  * as words, newest activity first. Within a window, recaps and messages must fall in it and a title match needs the
  * session active in it. Brings the transcript index up to date first, answering from what it holds (and saying so)
- * when that takes longer than {@link TRANSCRIPT_SYNC_WAIT_MS}.
+ * when that takes longer than {@link TRANSCRIPT_SYNC_WAIT_MS}. That index reads transcripts on disk, so on a storage
+ * that keeps none there the search looks at titles and recaps, and says so.
  */
 export async function archiveSearch(query: string, scope: ArchiveScope): Promise<ArchiveView<ArchiveSearchHit[]>> {
 	const words = wordQuery(query);
-	const caughtUp = words ? await transcriptsCaughtUp() : true;
+	const onDisk = defaultSessionStorage() instanceof FileSessionStorage;
+	const caughtUp = words && onDisk ? await transcriptsCaughtUp() : true;
 	const records = words ? await searchSessions(words, scope) : [];
 	const subject = `${scopeLabel(scope)} matching ${JSON.stringify(query)}`;
 	let text = listing(records, `No sessions ${subject}.`, `Sessions ${subject}, newest first:`, hit => {
@@ -193,18 +199,21 @@ export async function archiveSearch(query: string, scope: ArchiveScope): Promise
 		return lines;
 	});
 	if (!caughtUp) text += `\n${TRANSCRIPTS_LAG_NOTICE}`;
+	if (!onDisk) text += `\n${MESSAGES_NOT_SEARCHED_NOTICE}`;
 	return { text, records };
 }
 
 /** The newest `scope.limit` sessions matching `words`, each with its matches. */
 async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveScope): Promise<ArchiveSearchHit[]> {
+	const storage = defaultSessionStorage();
+	const onDisk = storage instanceof FileSessionStorage;
 	const matches = new Map<string, ArchiveMatch[]>();
 	const add = (session: string, match: ArchiveMatch) => {
 		const found = matches.get(session);
 		if (found) found.push(match);
 		else matches.set(session, [match]);
 	};
-	for (const [session, title] of listSessionTitles()) {
+	for (const [session, title] of onDisk ? listSessionTitles() : await storedTitles(storage, words)) {
 		if (words.test(title)) add(session, { source: "title", text: title, at: null });
 	}
 	for (const recap of listSessionRecaps({ cwd, window }).map(toArchiveRecap)) {
@@ -213,7 +222,7 @@ async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveS
 	const ids = transcriptSessionIds(words, cwd, window);
 	for (const session of matches.keys()) ids.add(session);
 	// The index knows every synced session's file; a directory scan would cost more than the search.
-	const files = indexedSessionFiles(ids, cwd);
+	const files = onDisk ? indexedSessionFiles(ids, cwd) : await storedSessionFiles(ids, cwd);
 	if (files.length === 0) return [];
 	const sessions = await sessionsWithRecaps(await listRecentSessions({ limit, files, window }));
 	const listed = sessions.map(session => session.id);
@@ -221,6 +230,27 @@ async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveS
 		add(match.sessionId, { source: match.role, text: match.snippet, at: new Date(match.at).toISOString() });
 	}
 	return sessions.map(session => ({ ...session, matches: matches.get(session.id) ?? [] }));
+}
+
+/** Titles that can match `words`, by session id, from a storage that keeps them beside its sessions. */
+async function storedTitles(storage: SessionStorage, words: WordQuery): Promise<Map<string, string>> {
+	const titles = new Map<string, string>();
+	for (const { path: file, title } of (await storage.findTitles?.(words.tokens)) ?? []) {
+		const id = parseSessionFileName(file)?.id;
+		if (id !== undefined) titles.set(id, title);
+	}
+	return titles;
+}
+
+/** The newest stored file named for each session of `ids`, in the project `cwd` or in every one. */
+async function storedSessionFiles(ids: ReadonlySet<string>, cwd: string | undefined): Promise<string[]> {
+	if (ids.size === 0) return [];
+	const files = new Map<string, string>();
+	for (const { file } of await listStatedSessionFiles({ sessionDir: cwd ? sessionDirForCwd(cwd) : undefined })) {
+		const id = parseSessionFileName(file)?.id;
+		if (id !== undefined && ids.has(id) && !files.has(id)) files.set(id, file);
+	}
+	return [...files.values()];
 }
 
 /**
