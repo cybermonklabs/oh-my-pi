@@ -563,6 +563,21 @@ export class SessionWriteOutcomeUnknownError extends Error {
 	}
 }
 
+/**
+ * A guarded full write's `mayPublish` answered false at the backend's admission of the swap (the point after which
+ * the swap is handed to the database): the backend sent nothing more of it (a block it held open was rolled back),
+ * so the old content stays. The publish answers refused, as for a guard that failed before the write began.
+ */
+export class SessionPublishRefusedError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`A guarded rewrite of ${path} was refused at the store's admission of the swap; the old content stays.`);
+		this.name = "SessionPublishRefusedError";
+		this.path = path;
+	}
+}
+
 /** The deadline (a `performance.now()` time) by which the read-back of a failed write must end, by its error. */
 const readBackDeadlines = new WeakMap<object, number>();
 
@@ -942,7 +957,10 @@ function mysqlErrnoRefusal(error: Error): StoreRefusal | undefined {
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
  * immediately before it makes the staged content visible at `path`. Failed
  * preconditions leave the target untouched. Backends MUST NOT yield between
- * the checks and publishing the write.
+ * the checks and publishing the write. The SQL store keeps this except on a
+ * client that defers a statement's start, and on a MySQL or MariaDB client
+ * without `reserve()`: there the `COMMIT` starts a job or more after the
+ * check (see `SqlSessionStorageTransaction` in sql-session-storage.ts).
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
