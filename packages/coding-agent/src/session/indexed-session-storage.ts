@@ -2198,6 +2198,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (options?.retry && this.#takesReceipts)
 			return this.#answerRetry(this.#retried(options.retry, "title", [path], digest));
 		let answer: SessionWriteAnswer | undefined;
+		// Its tokens are taken when the call is queued, before its turn (CHAIN9 section 7; r6 section 13, 14:07Z).
+		const tokens = this.#takeTokens("title", [path], options?.pinOwner);
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 			if (this.#takesReceipts) {
@@ -2210,11 +2212,18 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#index.set(path, { ...previous, mtimeMs });
 			this.#pushFrame(path, { mtimeMs, previous, relative: true, bytes: 0 });
 			if (this.#takesReceipts) {
-				const entry = this.#formRequest("title", [path], digest, options?.pinOwner, {
-					kind: "title",
-					path,
-					title: { title },
-				});
+				const entry = this.#formRequest(
+					"title",
+					[path],
+					digest,
+					options?.pinOwner,
+					{
+						kind: "title",
+						path,
+						title: { title },
+					},
+					tokens,
+				);
 				const outcome = await this.#enqueueRequest(entry, [{ path, mtimeMs }], { trackDrain: false }, base =>
 					this.#backend.updateSessionTitle(path, title, mtimeMs, base),
 				);
@@ -2950,6 +2959,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
+		// Its tokens are taken when the call is queued, before its turn (CHAIN9 section 7; r6 section 13, 14:07Z): a
+		// pin the owner adopts while the call waits refuses it at admission, never authorizes it.
+		const tokens = this.#takeTokens("write", [path], options?.pinOwner);
 		const reservation = this.#reserveAsyncWrite([path]);
 		// Preparation may fail without awaiting the turn; its predecessor's error has its own caller.
 		reservation.turn.catch(() => {});
@@ -2988,13 +3000,20 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (this.#takesReceipts) {
 				// No failure is read back by bytes on a store that takes receipts (CHAIN9 section 6): the request's
 				// outcome decides, and an unknown one stays the caller's to retry with its handle.
-				const entry = this.#formRequest("write", [path], this.#bodyDigest(ready), options?.pinOwner, {
-					kind: "write",
-					path,
-					bytes: ready.byteLength,
-					stored: ready.stored(),
-					title: { title: ready.title },
-				});
+				const entry = this.#formRequest(
+					"write",
+					[path],
+					this.#bodyDigest(ready),
+					options?.pinOwner,
+					{
+						kind: "write",
+						path,
+						bytes: ready.byteLength,
+						stored: ready.stored(),
+						title: { title: ready.title },
+					},
+					tokens,
+				);
 				const outcome = await this.#enqueueRequest(
 					entry,
 					[{ path, mtimeMs }],
@@ -3074,6 +3093,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		// A retry answers its request's outcome before the ENOENT and EEXIST preflights (CHAIN9 section 6).
 		if (options?.retry && this.#takesReceipts)
 			return this.#answerRetry(this.#retried(options.retry, "move", [src, dst], digest));
+		// Its tokens, the source's and the destination's (an empty slot too), are taken when the call is queued
+		// (CHAIN9 section 7; r6 section 13, 14:07Z).
+		const tokens = this.#takeTokens("move", [src, dst], pinOwner);
 		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
 			await reservation.turn;
@@ -3109,12 +3131,19 @@ export class IndexedSessionStorage implements SessionStorage {
 			});
 			this.#pushFrame(dst, dstFrame);
 			if (this.#takesReceipts) {
-				const request = this.#formRequest("move", [src, dst], digest, pinOwner, {
-					kind: "move",
-					src,
-					dst,
-					noReplace,
-				});
+				const request = this.#formRequest(
+					"move",
+					[src, dst],
+					digest,
+					pinOwner,
+					{
+						kind: "move",
+						src,
+						dst,
+						noReplace,
+					},
+					tokens,
+				);
 				const outcome = await this.#enqueueRequest(
 					request,
 					[
@@ -3149,6 +3178,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const digest = payloadDigest("unlink", path);
 		if (options?.retry && this.#takesReceipts)
 			return this.#answerRetry(this.#retried(options.retry, "remove", [path], digest));
+		// Its token is taken when the call is queued (CHAIN9 section 7; r6 section 13, 14:07Z).
+		const tokens = this.#takeTokens("remove", [path], options?.pinOwner);
 		const reservation = this.#reserveAsyncWrite([path]);
 		try {
 			await reservation.turn;
@@ -3162,10 +3193,17 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#index.delete(path);
 			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true, leaves: null });
 			if (this.#takesReceipts) {
-				const entry = this.#formRequest("remove", [path], digest, options?.pinOwner, {
-					kind: "remove",
-					paths: [path],
-				});
+				const entry = this.#formRequest(
+					"remove",
+					[path],
+					digest,
+					options?.pinOwner,
+					{
+						kind: "remove",
+						paths: [path],
+					},
+					tokens,
+				);
 				const outcome = await this.#enqueueRequest(
 					entry,
 					[{ path, mtimeMs: previous.mtimeMs }],
@@ -3216,7 +3254,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
 		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
 		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
-		const reservation = this.#reserveAsyncWrite(sessionPaths());
+		// Its tokens are taken when the call is queued (CHAIN9 section 7; r6 section 13, 14:07Z): the session path's and
+		// those of the target set known now that the owner pins.
+		const queued = sessionPaths();
+		const tokens = this.#takeTokens("remove", queued, options?.pinOwner);
+		const reservation = this.#reserveAsyncWrite(queued);
 		try {
 			await reservation.turn;
 			if (this.#takesReceipts) await this.#settleAhead(sessionPaths());
@@ -3253,7 +3295,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 
 			if (this.#takesReceipts) {
-				const entry = this.#formRequest("remove", paths, digest, options?.pinOwner, { kind: "remove", paths });
+				const entry = this.#formRequest(
+					"remove",
+					paths,
+					digest,
+					options?.pinOwner,
+					{ kind: "remove", paths },
+					tokens,
+				);
 				this.#deleteContent.set(entry, content);
 				const outcome = await this.#enqueueRequest(
 					entry,
@@ -3619,9 +3668,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Form a request at call time (CHAIN9 sections 1-3): a fresh id, the tokens of the slots it may update frozen now
-	 * (section 7), its handle, bound to this storage, its kind, paths and payload digest. Its expectations are formed
-	 * when its first attempt starts ({@link #runRequest}).
+	 * The tokens of the slots a request of `owner` may update (CHAIN9 section 7), taken when its call is queued, before
+	 * its turn (r6 section 13, 14:07Z): a delete the slots the owner pins among its paths, and its session path's
+	 * (the first); every other kind every slot it may update, an empty one too (a move's destination).
+	 */
+	#takeTokens(kind: RequestKind, paths: readonly string[], owner: object | undefined): Map<string, PinToken> {
+		const tokens = new Map<string, PinToken>();
+		if (owner === undefined || !this.comparesTags) return tokens;
+		const slots =
+			kind === "remove"
+				? paths.filter((path, index) => index === 0 || this.#pinOf(path, owner) !== undefined)
+				: paths;
+		for (const path of slots) tokens.set(path, this.#tokenOf(path, owner));
+		return tokens;
+	}
+
+	/**
+	 * Form a request (CHAIN9 sections 1-3): a fresh id, the tokens its call took when it was queued (`tokens`; a call
+	 * that forms its request in the same tick takes them here), its handle, bound to this storage, its kind, paths and
+	 * payload digest. Its expectations are formed when its first attempt starts ({@link #runRequest}).
 	 */
 	#formRequest(
 		kind: RequestKind,
@@ -3629,19 +3694,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		digest: string,
 		owner: object | undefined,
 		effect: RequestEffect,
+		tokens: Map<string, PinToken> = this.#takeTokens(kind, paths, owner),
 	): RequestEntry {
-		const tokens = new Map<string, PinToken>();
-		if (owner !== undefined && this.comparesTags) {
-			// A delete freezes the slots the owner pins among its paths, and its session path's; every other kind every
-			// slot it may update, an empty one too (a move's destination).
-			const slots =
-				effect.kind === "remove"
-					? paths.filter((path, index) => index === 0 || this.#pinOf(path, owner) !== undefined)
-					: effect.kind === "move"
-						? [effect.src, effect.dst]
-						: [effect.path];
-			for (const path of slots) tokens.set(path, this.#tokenOf(path, owner));
-		}
 		const expect = new Map<string, RequestExpectation>();
 		const terminal = Promise.withResolvers<JournalOutcome>();
 		const handle = new SessionWriteHandle(terminal.promise);
@@ -3846,7 +3900,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			onTargets: () => {
 				entry.frozenTargets = true;
 			},
-			frozenTargets: entry.frozenTargets,
+			// Read live: an attempt the backend runs again after a rollback before its `COMMIT` hand-off compares the
+			// set the first attempt froze (CHAIN9 section 3; r6 section 13, 14:07Z).
+			get frozenTargets() {
+				return entry.frozenTargets;
+			},
 		};
 		let answer: JournalOutcome | void | boolean;
 		try {
