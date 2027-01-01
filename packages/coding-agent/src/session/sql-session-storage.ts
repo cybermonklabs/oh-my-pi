@@ -4416,6 +4416,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#exitSettle: ClaimSettle | undefined;
 	#heartbeat: Timer | undefined;
 	#heartbeatRound = 0;
+	/** PLANT (a): heartbeats answered so far. */
+	#plantAnswered = 0;
 	#beating = false;
 	/** `performance.now()` from which this store's heartbeat attempts its next sweep of expired leases: an interval after the last. */
 	#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
@@ -5362,6 +5364,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				claim.lapsed ||= performance.now() > claim.validUntil;
 				claim.validUntil = Math.max(claim.validUntil, validUntil);
 			}
+			this.#plantAnswered++;
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {
 				this.#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
 				this.#leaseSweeping = true;
@@ -5599,6 +5602,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const held = await this.#ensureClaimed(claim, until).catch(refuseLocked);
 			if (!held) throw new SessionLeaseLostError(file, claim.sessionId);
 			if (this.#gate !== "row") continue;
+			if (this.#expiryMs === 4000 && this.#heartbeatMs === 1000) {
+				// PLANT (a): wait for the next heartbeat's answer, however late.
+				const answered = this.#plantAnswered;
+				while (this.#plantAnswered === answered) await Bun.sleep(LAPSE_POLL_MS);
+			}
 			while (claim.state === "held" && performance.now() > claim.validUntil && performance.now() < until) {
 				await Bun.sleep(LAPSE_POLL_MS);
 			}
