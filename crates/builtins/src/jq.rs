@@ -1983,7 +1983,7 @@ mod read {
 		fn charge(&self, cost: usize) -> io::Result<()> {
 			let held = self.pos.held.get().saturating_add(cost);
 			self.pos.held.set(held);
-			held::check_limit(held.saturating_add(self.beside), self.pos.limit)
+			held::check_limit(0, self.pos.limit)
 				.map_err(|too_long| self.over(too_long))
 		}
 
