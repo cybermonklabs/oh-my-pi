@@ -1066,7 +1066,7 @@ fn typeset_single(
 		&& !newspecial
 		&& !special_path
 		&& !unset_plain
-		&& (specials::lookup(pname).is_some() || pathext_ordinary)
+		&& (on & PM_HIDE != 0 && specials::lookup(pname).is_some() || pathext_ordinary)
 	{
 		flags |= PmFlags::ORDINARY.bits();
 	}
