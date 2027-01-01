@@ -1783,7 +1783,15 @@ mod unix {
 	/// A release reaches the FIFO its open waits on after the FIFO's name was
 	/// given to another FIFO: the helper's open ends, and a writer to the new
 	/// FIFO meets no release's end. The helper runs into its `open` and is
-	/// seen waiting there before the name is replaced and the open dropped.
+	/// seen waiting there for the FIFO's other end (`wait_for_partner` in its
+	/// wchan: `crate::tests::InOpen::ForTheOtherEnd`) before the name is
+	/// replaced and the open dropped: a helper seen only in `openat` may not
+	/// yet have looked up the name, and a name replaced then is the one it
+	/// opens (the row then fails with the helper's open still waiting, or
+	/// with `mkfifo` refused where its `O_CREAT` made a file), so that is
+	/// not counted. Where the kernel names no wait in a thread's wchan
+	/// (`crate::tests::fifo_end_waits_unseen`), the row checks nothing and
+	/// says so.
 	/// With a write-only open, whose helper reopens the pin, and with the
 	/// shell's `>` options (write, create, truncate), whose helper opens the
 	/// name before the name is replaced; through a handle and the facade,
@@ -1794,9 +1802,14 @@ mod unix {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_release_reaches_the_fifo_its_open_waits_on_after_the_name_was_replaced() {
+		use crate::tests::InOpen;
 		if crate::dir_handle::alone(
 			"dir_handle::tests::unix::a_release_reaches_the_fifo_its_open_waits_on_after_the_name_was_replaced",
 		) {
+			return;
+		}
+		if let Some(why) = crate::tests::fifo_end_waits_unseen() {
+			eprintln!("UNKNOWN: {why}; nothing was checked");
 			return;
 		}
 		let tree = Tree::new("fifo-waiting");
@@ -1839,14 +1852,16 @@ mod unix {
 							.unwrap_or_else(|_| panic!("{case}: the helper never started"));
 						let start = std::time::Instant::now();
 						loop {
-							match crate::tests::waits_in_open(tid) {
-								Some(true) => break,
-								Some(false) => {},
+							let seen = crate::tests::waits_in_open(tid);
+							match seen {
+								Some(InOpen::ForTheOtherEnd(_)) => break,
+								Some(_) => {},
 								None => panic!("{case}: /proc says nothing of the helper's thread"),
 							}
 							assert!(
 								start.elapsed() < HELPER_BOUND,
-								"{case}: the helper never waited in open"
+								"{case}: the helper was never seen waiting in open for the FIFO's other \
+								 end; last seen: {seen:?}"
 							);
 							std::thread::sleep(Duration::from_millis(1));
 						}
@@ -2009,7 +2024,10 @@ mod unix {
 			}
 			let tid = tid.recv_timeout(HELPER_BOUND).expect("the helper started");
 			let start = std::time::Instant::now();
-			while crate::tests::waits_in_open(tid) != Some(true) {
+			while !matches!(
+				crate::tests::waits_in_open(tid),
+				Some(crate::tests::InOpen::ForTheOtherEnd(_) | crate::tests::InOpen::Maybe)
+			) {
 				assert!(start.elapsed() < HELPER_BOUND, "the helper never waited in open");
 				std::thread::sleep(Duration::from_millis(1));
 			}

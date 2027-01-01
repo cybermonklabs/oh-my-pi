@@ -2473,20 +2473,149 @@ pub(crate) fn thread_id() -> libc::c_long {
 	unsafe { libc::syscall(libc::SYS_gettid) }
 }
 
-/// Whether the thread `tid` of this process waits in an `open`: its
-/// `/proc/self/task/<tid>/syscall` names `openat` (or, on x86_64, `open`,
-/// which musl's `open()` issues there). Where that file is not there
-/// (gVisor), its state is sleeping, which a thread waiting on a lock also
-/// shows, so there this does not prove the thread is in `open`. `None`
-/// when neither can be read.
+/// What `/proc` shows of a thread of this process in an `open`
+/// ([`waits_in_open`]).
 #[cfg(target_os = "linux")]
-pub(crate) fn waits_in_open(tid: libc::c_long) -> Option<bool> {
-	if let Ok(syscall) = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")) {
-		let number = syscall.split_whitespace().next()?;
-		return Some(number.parse::<libc::c_long>().is_ok_and(is_open_call));
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InOpen {
+	/// Not waiting in an `open`: its wchan names another wait, or is `0` on
+	/// a kernel that names a sleeping thread's wait ([`WCHAN_IS_GIVEN`]),
+	/// which is a thread that runs; or its `syscall` names another call.
+	No,
+	/// Waits in an `open` of a FIFO for the FIFO's other end: its wchan,
+	/// given here, names the kernel's wait for that end
+	/// ([`waits_for_a_fifo_end`]), and its `syscall`, where that file is
+	/// there, names an `open`. The open has looked up its path by then: it
+	/// waits on the FIFO the path named at its lookup.
+	ForTheOtherEnd(String),
+	/// The kernel names no wait (the wchan is `0`, empty or cannot be
+	/// read), and its `syscall` names `openat` (or, on x86_64, `open`, which
+	/// musl's `open()` issues there); where that file is not there either
+	/// (gVisor), its state is sleeping, which a thread waiting on a lock
+	/// also shows. A thread in `openat` that has not yet looked up its path
+	/// (asleep on a lock or a page there) shows this too, and a name
+	/// replaced then is the one it opens: a test whose checks need the
+	/// thread on the FIFO the name named does not count this
+	/// ([`fifo_end_waits_unseen`]).
+	Maybe,
+}
+
+/// What `/proc` shows of the thread `tid` of this process in an `open`
+/// ([`InOpen`]): its `/proc/self/task/<tid>/wchan`, and where the kernel
+/// names no wait there, its `syscall`, then its `stat`. `None` when none
+/// of the three can be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn waits_in_open(tid: libc::c_long) -> Option<InOpen> {
+	let syscall = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"));
+	let in_open = |syscall: &str| {
+		syscall
+			.split_whitespace()
+			.next()
+			.and_then(|number| number.parse::<libc::c_long>().ok())
+			.is_some_and(is_open_call)
+	};
+	let wchan = wchan_of(tid);
+	if !wchan.is_empty() && wchan != "0" {
+		let open = syscall.as_deref().map_or(true, in_open);
+		return Some(if open && waits_for_a_fifo_end(&wchan) {
+			InOpen::ForTheOtherEnd(wchan)
+		} else {
+			InOpen::No
+		});
 	}
+	if wchan == "0" && *WCHAN_IS_GIVEN {
+		return Some(InOpen::No);
+	}
+	let maybe = |yes: bool| if yes { InOpen::Maybe } else { InOpen::No };
+	if let Ok(syscall) = syscall {
+		return Some(maybe(in_open(&syscall)));
+	}
+	Some(maybe(state_of(tid)? == 'S'))
+}
+
+/// Why this process cannot see a thread of its own wait in a FIFO's `open`
+/// for the other end ([`InOpen::ForTheOtherEnd`]): this kernel names no
+/// sleeping thread's wait in its wchan ([`WCHAN_IS_GIVEN`]), so a thread
+/// in that wait shows [`InOpen::Maybe`] at most, as one before its lookup
+/// does. `None` where it can. A test whose checks need its helper on the
+/// FIFO its name named when the helper looked it up asks this first: where
+/// it is `Some`, the test prints it after `UNKNOWN:` and checks nothing,
+/// and the runners count that as a skip.
+#[cfg(target_os = "linux")]
+pub(crate) fn fifo_end_waits_unseen() -> Option<&'static str> {
+	(!*WCHAN_IS_GIVEN).then_some(
+		"this kernel names no sleeping thread's wait in /proc/self/task/<tid>/wchan, so the helper \
+		 cannot be seen waiting on the FIFO past its lookup of the name",
+	)
+}
+
+/// The `/proc/self/task/<tid>/wchan` of the thread `tid` of this process,
+/// trimmed; empty when it cannot be read.
+#[cfg(target_os = "linux")]
+fn wchan_of(tid: libc::c_long) -> String {
+	std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+		.map_or_default(|wchan| wchan.trim().to_owned())
+}
+
+/// The state letter in `/proc/self/task/<tid>/stat` of the thread `tid` of
+/// this process (`S` sleeping, `R` running, ...); `None` when it cannot be
+/// read.
+#[cfg(target_os = "linux")]
+fn state_of(tid: libc::c_long) -> Option<char> {
 	let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
-	Some(stat.rsplit_once(')')?.1.trim_start().starts_with('S'))
+	stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// Whether this kernel names a sleeping thread's wait in its wchan: seen
+/// once per process, of a thread made to sleep on a channel. It does when
+/// a wchan of that thread names a wait, within 10 seconds; it does not
+/// when the thread's wchan was `0`, empty or could not be read in 100
+/// samples taken while its `stat` said it slept, or when its `stat` cannot
+/// be read. A thread still on its way to its sleep does not count against
+/// the kernel. Where the kernel does not name waits, a wchan of `0` tells
+/// nothing.
+#[cfg(target_os = "linux")]
+static WCHAN_IS_GIVEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+	let (tid_tx, tid) = std::sync::mpsc::channel();
+	let (wake, woken) = std::sync::mpsc::channel::<()>();
+	let sleeper = std::thread::spawn(move || {
+		let _ = tid_tx.send(thread_id());
+		let _ = woken.recv();
+	});
+	let given = tid.recv().is_ok_and(|tid| {
+		let start = std::time::Instant::now();
+		let mut unnamed = 0;
+		loop {
+			let wchan = wchan_of(tid);
+			if !wchan.is_empty() && wchan != "0" {
+				return true;
+			}
+			match state_of(tid) {
+				None => return false,
+				Some('S') => unnamed += 1,
+				Some(_) => {},
+			}
+			if unnamed >= 100 || start.elapsed() > std::time::Duration::from_secs(10) {
+				return false;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	});
+	drop(wake);
+	let _ = sleeper.join();
+	given
+});
+
+/// Whether `wchan`, a thread's `/proc/self/task/<tid>/wchan`, is the wait
+/// of a FIFO's `open` for the other end: `wait_for_partner` (Linux 5.6 on),
+/// `pipe_wait` (which that function called before 5.6, and which a pipe's
+/// read and write also wait in: [`waits_in_open`] also needs the thread in
+/// an `open`), or `fifo_open` (where the compiler put the wait inline),
+/// with any suffix the compiler gave it (`wait_for_partner.isra.0`).
+#[cfg(target_os = "linux")]
+fn waits_for_a_fifo_end(wchan: &str) -> bool {
+	let name = wchan.split('.').next().unwrap_or(wchan);
+	matches!(name, "wait_for_partner" | "pipe_wait" | "fifo_open")
 }
 
 /// Whether the system call `number` opens a file by path: `openat`, and

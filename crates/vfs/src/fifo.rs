@@ -3944,17 +3944,22 @@ mod tests {
 	/// back before the drop (as in the test below), and the hook run when the
 	/// drop starts to wait moves the pinned FIFO's name away. A drop that
 	/// went on waiting would wait out its bound, as B has no reader. The
-	/// pinned FIFO takes its name back only once the helper is seen waiting in
-	/// `open(2)` of B ([`wait_in_open`]): a helper still on its way there
-	/// would open the pinned FIFO, which the drop's end completes, and the test
-	/// would pass whatever the drop's wait does. Linux only, as only `/proc`
-	/// shows that; without `/proc/self/task` it checks nothing and says so.
+	/// helper's open still waits when the drop returns: only B's reader,
+	/// opened after that, ends it. The pinned FIFO takes its name back only
+	/// once the helper is seen waiting in `open(2)` of B for B's other end
+	/// ([`wait_for_the_other_end`]: its wchan names that wait): a helper
+	/// still on its way there, in `openat` before its lookup too, would open
+	/// the pinned FIFO, which the drop's end completes, and the test would
+	/// pass whatever the drop's wait does. Linux only, as only `/proc` shows
+	/// that; where the kernel names no wait in a thread's wchan
+	/// ([`crate::tests::fifo_end_waits_unseen`]) it checks nothing and says
+	/// so.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_drop_stops_waiting_for_a_helper_once_the_name_moves_away() {
 		const LIMIT: Duration = Duration::from_secs(10);
-		if !Path::new("/proc/self/task").is_dir() {
-			eprintln!("UNKNOWN: no /proc/self/task shows the helper in open(2); nothing was checked");
+		if let Some(why) = crate::tests::fifo_end_waits_unseen() {
+			eprintln!("UNKNOWN: {why}; nothing was checked");
 			return;
 		}
 		let (_dir, path) = new_fifo();
@@ -3974,7 +3979,7 @@ mod tests {
 		let tid = swapped
 			.recv_timeout(LIMIT)
 			.expect("the helper never reached its open");
-		wait_in_open(tid, LIMIT);
+		wait_for_the_other_end(tid, LIMIT);
 		assert!(!shared.slot.lock().exited, "the helper did not wait on B");
 		fs::rename(&path, &other).unwrap();
 		fs::rename(&aside, &path).unwrap();
@@ -3986,6 +3991,7 @@ mod tests {
 			thread::sleep(Duration::from_millis(5));
 		}
 		let took = dropper.is_finished().then(|| start.elapsed());
+		let waiting = !shared.slot.lock().returned;
 		// Either way, a reader of B ends the helper's open.
 		let _reader = fs::OpenOptions::new()
 			.read(true)
@@ -4001,6 +4007,11 @@ mod tests {
 		assert!(
 			took < LEAVE_AFTER / 2,
 			"the drop took {took:?}: it waited for its bound after the name moved away"
+		);
+		assert!(
+			waiting,
+			"the helper's open had returned when the drop did: it was not on B, which only the \
+			 reader opened after the drop reaches"
 		);
 	}
 
@@ -4149,18 +4160,51 @@ mod tests {
 		assert_eq!(held, (false, false), "an end of the other FIFO stayed open");
 	}
 
-	/// Waits until the helper thread `tid` is seen waiting in `open(2)`
-	/// ([`crate::tests::waits_in_open`]), for at most `limit`: the event a
-	/// test needs before it changes what the name names under a helper past
-	/// its last check, as a helper still on its way would open what the name
-	/// names after the change. Where `/proc/self/task/<tid>/syscall` is not
-	/// there (gVisor), a sleeping thread counts: the helpers here have nothing
-	/// to sleep on between the hook that hands over `tid` and their open.
+	/// Waits until the helper thread `tid` is seen in `open(2)`
+	/// ([`crate::tests::waits_in_open`]), for at most `limit`: waiting there
+	/// for the FIFO's other end, or, where the kernel names no wait in a
+	/// thread's wchan, in `openat`, or where `/proc/self/task/<tid>/syscall`
+	/// is not there either (gVisor), sleeping, which a helper before its
+	/// lookup shows too ([`crate::tests::InOpen::Maybe`]). For a test whose
+	/// checks do not need the helper on the FIFO its name named at its
+	/// lookup; one whose checks do waits with [`wait_for_the_other_end`].
 	#[cfg(target_os = "linux")]
 	fn wait_in_open(tid: libc::c_long, limit: Duration) {
+		use crate::tests::InOpen;
 		let start = std::time::Instant::now();
-		while crate::tests::waits_in_open(tid) != Some(true) {
+		while !matches!(
+			crate::tests::waits_in_open(tid),
+			Some(InOpen::ForTheOtherEnd(_) | InOpen::Maybe)
+		) {
 			assert!(start.elapsed() < limit, "the helper was not seen in open(2) after {limit:?}");
+			thread::sleep(Duration::from_millis(1));
+		}
+	}
+
+	/// Waits until the helper thread `tid` is seen waiting in `open(2)` for
+	/// the FIFO's other end, its wchan naming that wait
+	/// ([`crate::tests::InOpen::ForTheOtherEnd`]), for at most `limit`: the
+	/// event a test needs before it changes what the name names under a
+	/// helper past its last check, as a helper still on its way, in `openat`
+	/// before its lookup too, would open what the name names after the
+	/// change. What is seen where the kernel names no wait
+	/// ([`crate::tests::InOpen::Maybe`]) does not count, as a helper before
+	/// its lookup shows it too: a test waits with this only where
+	/// [`crate::tests::fifo_end_waits_unseen`] is `None`, and fails here when
+	/// the wait is not seen by `limit`.
+	#[cfg(target_os = "linux")]
+	fn wait_for_the_other_end(tid: libc::c_long, limit: Duration) {
+		let start = std::time::Instant::now();
+		loop {
+			let seen = crate::tests::waits_in_open(tid);
+			if let Some(crate::tests::InOpen::ForTheOtherEnd(_)) = seen {
+				return;
+			}
+			assert!(
+				start.elapsed() < limit,
+				"the helper was not seen waiting in open(2) for the FIFO's other end after {limit:?}; \
+				 last seen: {seen:?}"
+			);
 			thread::sleep(Duration::from_millis(1));
 		}
 	}
@@ -4192,18 +4236,22 @@ mod tests {
 	/// reach the other FIFO, so it leaves the helper there and holds no end of
 	/// the pinned FIFO once it returns. A drop that waited for the helper
 	/// would wait until the other FIFO's reader opens, holding both ends of
-	/// the pinned FIFO. The other FIFO's reader then ends the helper. The name
-	/// is given back only once the helper is seen waiting in `open(2)`
-	/// ([`wait_in_open`]): a helper still on its way there would open the
-	/// pinned FIFO by then, which the drop's end completes, and the test would
-	/// pass with no bound. Linux only, as only `/proc` shows that; without
-	/// `/proc/self/task` it checks nothing and says so.
+	/// the pinned FIFO. The helper's open still waits when the drop returns:
+	/// the other FIFO's reader, opened after that, ends it. The name
+	/// is given back only once the helper is seen waiting in `open(2)` for the
+	/// other FIFO's other end ([`wait_for_the_other_end`]: its wchan names
+	/// that wait): a helper still on its way there, in `openat` before its
+	/// lookup too, would open the pinned FIFO by then, which the drop's end
+	/// completes, and the test would pass with no bound. Linux only, as only
+	/// `/proc` shows that; where the kernel names no wait in a thread's wchan
+	/// ([`crate::tests::fifo_end_waits_unseen`]) it checks nothing and says
+	/// so.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_drop_returns_while_its_helper_waits_on_a_fifo_moved_away_from_the_name() {
 		const LIMIT: Duration = Duration::from_secs(10);
-		if !Path::new("/proc/self/task").is_dir() {
-			eprintln!("UNKNOWN: no /proc/self/task shows the helper in open(2); nothing was checked");
+		if let Some(why) = crate::tests::fifo_end_waits_unseen() {
+			eprintln!("UNKNOWN: {why}; nothing was checked");
 			return;
 		}
 		let (_dir, path) = new_fifo();
@@ -4221,7 +4269,7 @@ mod tests {
 		let tid = tid.recv_timeout(LIMIT);
 		let peer_held = shared.slot.lock().peer_held;
 		assert_eq!(peer_held, Some(true), "the helper's probe could not swap the name");
-		wait_in_open(tid.expect("the helper never reached its open"), LIMIT);
+		wait_for_the_other_end(tid.expect("the helper never reached its open"), LIMIT);
 		assert!(!shared.slot.lock().exited, "the helper did not wait on the other FIFO");
 		fs::rename(&path, &other).unwrap();
 		fs::rename(&aside, &path).unwrap();
@@ -4231,6 +4279,7 @@ mod tests {
 			thread::sleep(Duration::from_millis(5));
 		}
 		let returned = dropper.is_finished().then(|| start.elapsed());
+		let waiting = !shared.slot.lock().returned;
 		let held = (has_reader(&path), has_writer(&path));
 		// Either way, a reader of the other FIFO ends the helper's open.
 		let _reader = fs::OpenOptions::new()
@@ -4244,5 +4293,10 @@ mod tests {
 		}
 		assert!(returned.is_some(), "the drop had not returned after {LIMIT:?}");
 		assert_eq!(held, (false, false), "the drop left an end of the pinned FIFO open");
+		assert!(
+			waiting,
+			"the helper's open had returned when the drop did: it was not on the other FIFO, which \
+			 only the reader opened after the drop reaches"
+		);
 	}
 }
