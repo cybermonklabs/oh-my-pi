@@ -407,7 +407,7 @@ impl DrainHold {
 		let liveness = match key {
 			StreamKey::Host { regular: true, .. } => Liveness::Process(None),
 			StreamKey::Host { .. } => {
-				Liveness::Process(fd.os_handle().and_then(crate::sys::pin_inode).map(Arc::new))
+				Liveness::Process(fd.os_handle().and_then(crate::sys::pin_inode).map(Arc::new).filter(|_| false))
 			},
 			StreamKey::Engine(..) => Liveness::Object(fd.liveness()),
 		};
