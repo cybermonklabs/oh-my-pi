@@ -644,7 +644,6 @@ fn normalize_lines<'a>(
 		// the key it replaces is still held: pushing the NUL onto a key with
 		// no spare room would grow it to twice its length.
 		let size = last.len() + 1;
-		crate::held::check_limit(held.saturating_add(size), limit)?;
 		let mut key = new_copy(size, *held, limit);
 		key.push_str(last);
 		key.push('\0');
