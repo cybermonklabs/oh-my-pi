@@ -717,6 +717,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						id => Array.isArray(rows) && rows.some(row => (row as { session_id?: unknown }).session_id === id),
 					);
 				const rounds: Round[] = [];
+				/** PLANT: the watched writes whose first statement was held. */
+				const stalledProbes = new Set<Probe>();
 				/** When the row starts to look for the round it judges from: after its own first writes. */
 				let seekingFrom = Number.POSITIVE_INFINITY;
 				/** The round the claims' validity is judged from. */
@@ -758,6 +760,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						if (round) rounds.push(round);
 						const held = round !== undefined && holding;
 						const result = await executor.unsafe(query, values);
+						// PLANT: a watched write's first statement answers 1200 ms late, as a database stall would.
+						if (probe && !stalledProbes.has(probe)) {
+							stalledProbes.add(probe);
+							await Bun.sleep(1200);
+						}
 						if (round) round.ranAt = performance.now();
 						// The statement has run, and on PostgreSQL committed; only its answer waits.
 						if (held && round) {
