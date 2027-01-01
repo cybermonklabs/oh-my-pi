@@ -62,7 +62,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	async function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
-		await Settings.init({ inMemory: true, cwd: dir.path() });
+		// Git integration is not under test: the status line would run `git status` in the runner's own checkout, and
+		// a read still running when the file ends outlives it.
+		await Settings.init({ inMemory: true, cwd: dir.path(), overrides: { "git.enabled": false } });
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
