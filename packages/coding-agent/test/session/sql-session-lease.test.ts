@@ -715,7 +715,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				if (!probe || probe.enteredAt !== undefined || ms !== pollMs) return sleep(ms);
 				const poll: Poll = { askedAt: performance.now() };
 				probe.polls.push(poll);
-				return sleep(ms).then(() => {
+				// PLANT: a lapse poll that would wake at or past one expiry from the write's start wakes 55 ms late.
+				return sleep(poll.askedAt + ms >= probe.startedAt + lease.expiryMs ? ms + 55 : ms).then(() => {
 					poll.wokeAt = performance.now();
 					setImmediate(() => {
 						poll.turnEndedAt = performance.now();
