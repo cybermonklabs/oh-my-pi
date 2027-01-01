@@ -1189,6 +1189,35 @@ fn no_fork(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
 	at_end && last && !counts_a_trap(k, cx, vp, bash).unwrap_or(true)
 }
 
+/// Whether zsh runs the `( … )` of `op` without a fork in a subshell: it is
+/// the last command ([`Unit::tails`]) of code a child runs as code it exits
+/// after, while no trap that counts is set ([`counts_a_trap`]): the text a
+/// `$( )`, `=( )` or `<( )` child runs ([`Vproc::child_text`]; `getoutput`:
+/// `execode(…, exiting)`), the body of a `( … )` (`execlist(state, 0, 1)`),
+/// and the body of a job, a pipeline stage or a coprocess zsh forks at once
+/// (`last1 = forked = 1`). zsh's `last1` then skips `execcmd_fork`, and with
+/// it the reset of the `EXIT` trap ([`trap::ZshFork::Enter`]).
+pub(super) fn zsh_unforked(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, op: Op) -> bool {
+	let [f] = vp.frames.as_slice() else {
+		return false;
+	};
+	let Some(u) = f.unit.as_ref() else {
+		return false;
+	};
+	let at_end = match &f.kind {
+		FrameKind::Script { src, pos, aux, what: ScriptKind::Eval, stdin: false } => {
+			(pos.0 as usize) >= src.len() && aux.as_ref().is_none_or(|a| a.pending.is_none())
+		},
+		FrameKind::Subshell | FrameKind::Stage | FrameKind::Job { .. } => true,
+		_ => false,
+	};
+	vp.parent.is_some()
+		&& at_end
+		&& u.tails.binary_search(&op.node).is_ok()
+		&& f.loops.iter().all(zsh_last_pass)
+		&& !counts_a_trap(k, cx, vp, false).unwrap_or(true)
+}
+
 /// Whether loop record `rec`, around a command zsh may run in place
 /// ([`Unit::tails`]), passes `last1` on: a `for` on its last word (its
 /// variables took the last), and a `try`'s always-list. A tail is only ever

@@ -249,6 +249,8 @@ pub struct VprocRare {
 	/// (its program's, a `wait` for a running job) empties it, and so does
 	/// the trap's end.
 	pub chld_unreaped: Vec<Vpid>,
+	/// bash's check of the traps owed (`run_pending_traps`), [`TrapRun`].
+	pub trap_run:      TrapRun,
 	/// The drive loop's park count (`crate::sys::work::parks`) when a retry
 	/// left the vproc parked on the same key, having made no progress.
 	#[cfg(any(test, feature = "test-support"))]
@@ -264,6 +266,7 @@ static NO_RARE: VprocRare = VprocRare {
 	rlimits: Vec::new(),
 	chld_held: 0,
 	chld_unreaped: Vec::new(),
+	trap_run: TrapRun::NONE,
 	#[cfg(any(test, feature = "test-support"))]
 	retried: None,
 };
@@ -329,6 +332,51 @@ impl Vproc {
 			self.rare_mut().chld_held = held;
 		}
 	}
+
+	/// bash's check of the traps owed ([`VprocRare::trap_run`]).
+	pub fn trap_run(&self) -> TrapRun {
+		self.rare().trap_run
+	}
+
+	/// Sets bash's check of the traps owed; a vproc without rare state
+	/// keeps none for none.
+	pub fn set_trap_run(&mut self, run: TrapRun) {
+		if self.rare.is_some() || run != TrapRun::NONE {
+			self.rare_mut().trap_run = run;
+		}
+	}
+
+	/// bash `set_trap_state` and `queue_sigchld_trap`: a trap is owed for
+	/// `sig`, and a check of the traps is due (`catch_flag`).
+	pub fn owe_trap(&mut self, sig: crate::bash::signal::Signal) {
+		self.pending_traps = self.pending_traps.with(sig);
+		if self.mode.dialect() == crate::bash::ids::Dialect::Bash {
+			self.rare_mut().trap_run.caught = true;
+		}
+	}
+}
+
+/// bash's check of the traps owed (`run_pending_traps`). A check starts
+/// when a trapped signal came since the last one started (`caught`, bash
+/// `catch_flag`): it runs the trap of each signal owed, in signal number
+/// order, each to its end. A check inside a trap's action starts only for
+/// a signal that came while it ran; the outer check goes on once that
+/// action is over, with the signals after its own (`after`, set when the
+/// action ends normally and a trap is still owed). A check that an `exit`
+/// or a `return` leaves goes on no more: what it still owed waits for the
+/// next signal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrapRun {
+	/// bash `catch_flag`: a trapped signal came since the last check began.
+	pub caught: bool,
+	/// The signal whose trap action the check ran last, once that action
+	/// ended normally: the check goes on after it.
+	pub after:  Option<crate::bash::signal::Signal>,
+}
+
+impl TrapRun {
+	/// No check owed.
+	pub const NONE: Self = Self { caught: false, after: None };
 }
 
 /// A forked vproc's `$RANDOM` generator and `$SECONDS` clock
@@ -504,10 +552,11 @@ pub struct VprocZsh {
 	/// `bin_emulate`) and a trap running in another mode; innermost last.
 	pub restores:           Vec<(u32, crate::bash::store::ZshScope)>,
 	/// zsh `exit_pending`: `exit N` ran inside a function: `(N, the call
-	/// depth then)` (zsh `exit_val`, `exit_level`). The functions return one
-	/// by one down from that depth (their `always` lists and `EXIT` traps
-	/// run; a call those lists make runs to its end), then the shell exits
-	/// with N.
+	/// depth the functions have returned to)` (zsh `exit_val`;
+	/// [`Self::exit_origin`] keeps zsh's `exit_level`). The functions
+	/// return one by one down from that depth (their `always` lists and
+	/// `EXIT` traps run; a call those lists make runs to its end, and its
+	/// caller then returns too), then the shell exits with N.
 	pub exit_pending:       Option<(i32, u32)>,
 	/// The diagnostic site a subshell of zsh code inherits (zsh forks keep
 	/// `scriptname`): its parent's script name and the script line its
@@ -582,6 +631,32 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// Where the `exit` behind [`Self::exit_pending`] ran: zsh's
+	/// `exit_level`, which the returns below it leave as it is, and the trap
+	/// whose return that `exit` forced (zsh `TRAP_STATE_FORCE_RETURN`).
+	#[serde(default)]
+	pub exit_origin:        Option<ExitOrigin>,
+	/// The error being unwound ([`super::exec::zsh_discard`]) came from a
+	/// `TRAPNAL` function's non-zero `return` (zsh `dotrapargs`), which sets
+	/// `retflag` beside `errflag`: `eval` ends the error, not the return.
+	#[serde(default)]
+	pub error_returns:      bool,
+	/// That error is an interrupt (zsh `ERRFLAG_INT`, after `TRAPINT` or
+	/// `TRAPQUIT`): neither `eval` nor `.` nor a trap ends it.
+	#[serde(default)]
+	pub error_interrupt:    bool,
+	/// With [`Self::error_interrupt`]: the error is an ordinary one as well
+	/// (zsh's `errflag` holds `ERRFLAG_ERROR` beside `ERRFLAG_INT`), as an
+	/// always-list that sets both `TRY_BLOCK_ERROR` and
+	/// `TRY_BLOCK_INTERRUPT` leaves it. It unwinds as the interrupt's.
+	#[serde(default)]
+	pub error_ordinary:     bool,
+	/// An `exit` (or a `return` outside any function) is ending the shell
+	/// (zsh `shell_exiting`): the status it leaves with (zsh `exit_val`),
+	/// which a later `exit` in the `EXIT` trap changes. An error or
+	/// `errexit` then ends the shell with it (zsh `realexit`).
+	#[serde(default)]
+	pub exiting:            Option<i32>,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -592,6 +667,26 @@ pub enum LastMath {
 	Int(i64),
 	/// A double, `f64::to_bits`.
 	Float(u64),
+}
+
+/// The `exit` a pending exit comes from ([`VprocZsh::exit_origin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitOrigin {
+	/// The function call depth the `exit` ran at (zsh `exit_level`).
+	pub level: u32,
+	/// The frame index of the trap the `exit` ran in, whose return it
+	/// forced; `None` outside a trap, in a `.` file in one (zsh `source`
+	/// makes `trap_state` inactive), and once that trap is over.
+	pub trap:  Option<u32>,
+	/// The trap frames running when the `exit` ran, less those that ended
+	/// since: a trap started later runs with zsh's `retflag` clear.
+	#[serde(default)]
+	pub traps: u32,
+	/// The status a `return` in that trap set before the `exit` (zsh
+	/// `trap_return`, which the `exit` keeps): the trap's forced return
+	/// has it; a function trap's 0 forces none.
+	#[serde(default)]
+	pub ret:   Option<i32>,
 }
 
 impl VprocZsh {
@@ -615,6 +710,11 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.exit_origin.is_none()
+			&& !self.error_returns
+			&& !self.error_interrupt
+			&& !self.error_ordinary
+			&& self.exiting.is_none()
 	}
 }
 
@@ -2242,6 +2342,11 @@ pub enum ScriptKind {
 		/// with `$?` as it was before the return (bash's `return` sets only
 		/// `return_catch_value`), and `status` is that `$?`. Two 32-bit
 		/// halves keep `Frame` within its size bound.
+		///
+		/// zsh, which has no RETURN trap, keeps here the `return N` (N ≠ 0)
+		/// an ERR trap runs for: read and set it only through
+		/// [`ScriptKind::zsh_zerr_return`] and
+		/// [`ScriptKind::set_zsh_zerr_return`].
 		return_target: Option<(u32, i32)>,
 		/// An ERR trap run by `set -e`, or an EXIT trap `exit_shell`
 		/// started: the shell exits with `status` when the trap ends.
@@ -2263,6 +2368,29 @@ pub enum ScriptKind {
 	/// (recorded in [`crate::bash::store::MiscKey::ZshCodeError`] for the
 	/// builtin, which runs again when the frame returns).
 	Code(CodeKind),
+}
+
+impl ScriptKind {
+	/// zsh (no RETURN trap there): an ERR trap that a `return N` (N ≠ 0) in
+	/// a function or `.` file started, kept in [`ScriptKind::Trap`]'s
+	/// `return_target` as `(1, N)` when no trap forced that return and
+	/// `(0, N)` when one did. `Some(plain)` for such a trap: unless the
+	/// options it left end the shell, the return goes on when it ends. Read
+	/// only on a zsh trap's frame (a bash RETURN trap's is its target).
+	pub const fn zsh_zerr_return(&self) -> Option<bool> {
+		match *self {
+			Self::Trap { return_target: Some((plain, _)), .. } => Some(plain != 0),
+			_ => None,
+		}
+	}
+
+	/// Mark a zsh ERR trap's frame as one `return status` started
+	/// ([`Self::zsh_zerr_return`]); `plain`: no trap forced that return.
+	pub fn set_zsh_zerr_return(&mut self, plain: bool, status: i32) {
+		if let Self::Trap { return_target, .. } = self {
+			*return_target = Some((u32::from(plain), status));
+		}
+	}
 }
 
 /// What a [`ScriptKind::Code`] frame runs (its `zsh_eval_context` word).
@@ -2611,7 +2739,25 @@ pub enum LoopKind {
 		always:  bool,
 		/// What ended the try-list early: resumed after the always-list.
 		pending: Option<TryEnd>,
+		/// The always-list's own `TRY_BLOCK_ERROR` and `TRY_BLOCK_INTERRUPT`
+		/// while it runs ([`TryFlags`]).
+		#[serde(default)]
+		flags:   TryFlags,
 	},
+}
+
+/// zsh `exectry` as the always-list starts: it saves the outer list's
+/// `try_errflag` and `try_interrupt`, sets them from `errflag`, clears
+/// `errflag` and saves `retflag`; after the list it sets `errflag` from
+/// them (non-zero: that kind of error) and puts the outer ones back.
+/// `TRY_BLOCK_ERROR` and `TRY_BLOCK_INTERRUPT` read and write `error` and
+/// `interrupt` (any integer); `returns`: the error came with the forced
+/// return of a `TRAPNAL` function (`retflag`, [`VprocZsh::error_returns`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TryFlags {
+	pub error:     i64,
+	pub interrupt: i64,
+	pub returns:   bool,
 }
 
 /// How a zsh try-list ended early (zsh `exectry`: the `errflag`,
@@ -3200,7 +3346,9 @@ pub struct ExecState {
 	/// The awaited frame was pushed by the builtin, which runs again when
 	/// it returns ([`Control::Resume`](super::builtins::Control::Resume)).
 	pub resume:      bool,
-	/// Times the builtin ran again after a frame it pushed returned.
+	/// Times the builtin ran again after a frame it pushed returned
+	/// ([`Self::resumes`], [`Self::count_resume`]), and in bit 31 the flag
+	/// [`Self::held_freed`]: read and change it only through those.
 	pub resumed:     u32,
 	/// A forked pipeline element's builtin or function was put one
 	/// subshell level down ([`super::exec::raise_element_level`]), once.
@@ -3226,6 +3374,38 @@ pub struct ExecState {
 	/// decided as it starts.
 	#[serde(default)]
 	pub no_fork:     NoFork,
+}
+
+impl ExecState {
+	/// The bit of [`Self::resumed`] that holds [`Self::held_freed`]: a flag
+	/// in the count keeps [`ExecState`] within its size bound, and the count
+	/// stops below it ([`Self::count_resume`]).
+	const HELD_FREED: u32 = 1 << 31;
+
+	/// Times the builtin ran again after a frame it pushed returned.
+	pub const fn resumes(&self) -> u32 {
+		self.resumed & !Self::HELD_FREED
+	}
+
+	/// One more run after a frame the builtin pushed returned. The count
+	/// stops at `2^31 - 1`, below the bit of [`Self::held_freed`].
+	pub const fn count_resume(&mut self) {
+		if self.resumes() < !Self::HELD_FREED {
+			self.resumed += 1;
+		}
+	}
+
+	/// zsh `kill`: the trap of the signal it sends the shell was set or
+	/// removed while its traps ran ([`super::exec::free_held_traps`]), so
+	/// the signals it still holds run none.
+	pub const fn held_freed(&self) -> bool {
+		self.resumed & Self::HELD_FREED != 0
+	}
+
+	/// Set [`Self::held_freed`]; the count stays.
+	pub const fn set_held_freed(&mut self) {
+		self.resumed |= Self::HELD_FREED;
+	}
 }
 
 /// How bash runs an `Exec`'s external without a fork of its own
@@ -3637,11 +3817,28 @@ pub const fn vproc_layout() -> [(&'static str, usize); 6] {
 mod tests {
 	use bstr::BString;
 
-	use super::{BGP_MAX, JobTable, Vproc};
+	use super::{BGP_MAX, ExecState, JobTable, Vproc};
 	use crate::bash::{
 		fd::FdTable,
-		ids::{JobId, Vpid},
+		ids::{CmdTag, JobId, RunId, Vpid},
 	};
+
+	// Failure mode: a count of builtin runs reaching bit 31 read as zsh
+	// `kill`'s held-freed flag, or the flag as runs.
+	#[test]
+	fn the_resume_count_stops_below_the_held_freed_bit() {
+		let tag = CmdTag { run: RunId(1), vpid: Vpid(1), seq: 1 };
+		let mut e = ExecState::new(tag, 0);
+		e.count_resume();
+		assert_eq!((e.resumes(), e.held_freed()), (1, false));
+		e.set_held_freed();
+		e.count_resume();
+		assert_eq!((e.resumes(), e.held_freed()), (2, true));
+		let mut full = ExecState::new(tag, 0);
+		full.resumed = u32::MAX >> 1;
+		full.count_resume();
+		assert_eq!((full.resumes(), full.held_freed()), (u32::MAX >> 1, false));
+	}
 
 	// Failure mode: past `BGP_MAX` the status of the smallest vproc number
 	// went, not the oldest kept (bash's circular `bgpids.storage` overwrites
