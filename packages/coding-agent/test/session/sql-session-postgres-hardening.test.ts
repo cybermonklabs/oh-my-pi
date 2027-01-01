@@ -1269,12 +1269,24 @@ describe.skipIf(!pgUrl)("the receipt table's own check constraint (r6 section 13
 						"pg_catalog.pg_get_constraintdef(k.oid) AS definition FROM pg_catalog.pg_constraint k " +
 						`WHERE k.conrelid = '${db.table}_reqs'::regclass AND k.contype = 'c'`,
 				)) as Array<{ version: string; definition: string }>;
-				const storage = await SqlSessionStorage.create({ client, table: db.table, claims: false });
+				// The start's answer is read, not awaited bare: a start that rejects fails the row's own assertion.
+				const starting = await SqlSessionStorage.create({ client, table: db.table, claims: false }).then(
+					(created): SqlSessionStorage | Error => created,
+					(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+				);
+				const storage = starting instanceof SqlSessionStorage ? starting : undefined;
 				const file = sessionPath(db);
-				await storage.writeText(file, transcript(ID, "on the store's own receipt table"));
-				await storage.drain();
+				if (storage) {
+					await storage.writeText(file, transcript(ID, "on the store's own receipt table"));
+					await storage.drain();
+				}
 				console.log(`row 1 on PostgreSQL ${check?.version}: ${check?.definition}`);
-				expect({ definition: check?.definition, stored: await storage.readText(file) }).toEqual({
+				expect({
+					started: starting instanceof Error ? starting.name : "ok",
+					definition: check?.definition,
+					stored: storage ? await storage.readText(file) : "not started",
+				}).toEqual({
+					started: "ok",
 					definition: quoted
 						? `CHECK (("state" = ANY (ARRAY['done'::"text", 'void'::"text"])))`
 						: RECEIPT_STATE_CHECK.definition,

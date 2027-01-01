@@ -99,16 +99,29 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								: SessionManager.open(file, dir, store, OPTIONS);
 						const whileBlocked = settled === "done" ? await nameOf(load()) : "not loaded";
 						fault.blockSettle = false;
-						const loaded = await load();
-						const entries = loaded.getEntries().filter(entry => JSON.stringify(entry).includes(X)).length;
-						const outcome = handle ? (await answerOf(handle.outcome)).answer : "no handle";
+						// The load's answer is read, not awaited bare: a load that rejects fails the row's own assertion.
+						const loading = await load().then(
+							(opened): SessionManager | Error => opened,
+							(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+						);
+						const loaded = loading instanceof SessionManager ? loading : undefined;
+						const entries = loaded
+							? loaded.getEntries().filter(entry => JSON.stringify(entry).includes(X)).length
+							: "not loaded";
+						// The load settles the request; a load that failed leaves it open, so its outcome is not waited for.
+						const outcome = !handle
+							? "no handle"
+							: loaded
+								? (await answerOf(handle.outcome)).answer
+								: "not read: the load failed";
 						// Read at the open, as the row states it. The owner's failed close holds its transcript (its held
 						// publication), which after the `void` is a successor the owner may send (r6 section 8), pinned by its
 						// create (r6 section 7 as amended 01:43Z): that later write is the owner's, not the load's.
 						const row = await db.row(file);
-						await loaded.close().catch(() => undefined);
+						await loaded?.close().catch(() => undefined);
 						expect({
 							closed: closed instanceof Error ? closed.name : String(closed),
+							loaded: loading instanceof Error ? loading.name : "ok",
 							handle: handle !== undefined,
 							whileBlocked,
 							entries,
@@ -116,6 +129,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							outcome,
 						}).toEqual({
 							closed: SessionWriteOutcomeUnknownError.name,
+							loaded: "ok",
 							handle: true,
 							whileBlocked: settled === "done" ? SessionWriteOutcomeUnknownError.name : "not loaded",
 							entries: settled === "done" ? 1 : 0,

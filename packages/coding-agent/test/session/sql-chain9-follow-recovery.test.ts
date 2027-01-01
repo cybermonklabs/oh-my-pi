@@ -418,15 +418,21 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					return writeLinesAtomic(file, lines, options);
 				},
 			});
-			const manager = await SessionManager.open(sessionFile, sessionDir, store, OPTIONS);
+			// The open's answer is read, not awaited bare: an open that rejects fails the row's own assertion.
+			const opening = await SessionManager.open(sessionFile, sessionDir, store, OPTIONS).then(
+				(opened): SessionManager | Error => opened,
+				(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+			);
+			const manager = opening instanceof SessionManager ? opening : undefined;
 			try {
 				const notices: string[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice.reason));
+				manager?.onPersistenceNotice(notice => notices.push(notice.reason));
 				const TURN = "the new session's first turn";
-				manager.appendMessage(userTurn(TURN));
-				const flushed = await answerName(manager.flush());
-				const at = manager.getSessionFile()!;
+				manager?.appendMessage(userTurn(TURN));
+				const flushed = manager ? await answerName(manager.flush()) : "not opened";
+				const at = manager?.getSessionFile() ?? sessionFile;
 				expect({
+					opened: opening instanceof Error ? opening.name : "ok",
 					raced,
 					flushed,
 					movedOff: at !== sessionFile,
@@ -434,6 +440,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					kept: (await db.row(sessionFile))?.content,
 					stored: count((await db.row(at))?.content, TURN),
 				}).toEqual({
+					opened: "ok",
 					raced: true,
 					flushed: "ok",
 					movedOff: true,
@@ -442,7 +449,72 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					stored: 1,
 				});
 			} finally {
-				await manager.close().catch(() => undefined);
+				await manager?.close().catch(() => undefined);
+			}
+		}, 60_000);
+
+		it("Second collision at open: another writer makes the row of the session's file, and then the row of the sibling the session moves to, each before its first write; the second collision is reported, as before: the open rejects with SessionWriteConflictError, the session does not move again, and both rows are kept", async () => {
+			await using db = await openLeaseDb(adapter, url!);
+			const store = await db.open({ lease: STILL });
+			const sessionDir = db.dir.join("sessions", "raced");
+			const sessionFile = path.join(sessionDir, "raced.jsonl");
+			const raced: string[] = [];
+			// Before the first whole write of the session's file, and then of the first sibling it writes, another writer
+			// makes that file's row.
+			const race = async (file: string): Promise<void> => {
+				if (raced.length === 0 ? file !== sessionFile : raced.length > 1 || raced.includes(file)) return;
+				if (path.dirname(file) !== sessionDir || !file.endsWith(".jsonl")) return;
+				raced.push(file);
+				const peer = await db.open({ claims: false });
+				await peer.writeText(file, OTHER_WRITERS_HEADER);
+				await peer.drain();
+			};
+			const writeTextAtomic = store.writeTextAtomic.bind(store);
+			Object.defineProperty(store, "writeTextAtomic", {
+				configurable: true,
+				value: async (file: string, content: string, options?: WriteTextAtomicOptions) => {
+					await race(file);
+					return writeTextAtomic(file, content, options);
+				},
+			});
+			const writeLinesAtomic = store.writeLinesAtomic.bind(store);
+			Object.defineProperty(store, "writeLinesAtomic", {
+				configurable: true,
+				value: async (file: string, lines: Iterable<SessionLine>, options?: WriteTextAtomicOptions) => {
+					await race(file);
+					return writeLinesAtomic(file, lines, options);
+				},
+			});
+			const opening = await SessionManager.open(sessionFile, sessionDir, store, OPTIONS).then(
+				(opened): SessionManager | Error => opened,
+				(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+			);
+			const manager = opening instanceof SessionManager ? opening : undefined;
+			try {
+				const notices: string[] = [];
+				manager?.onPersistenceNotice(notice => notices.push(notice.reason));
+				const TURN = "the new session's first turn";
+				manager?.appendMessage(userTurn(TURN));
+				const flushed = manager ? await answerName(manager.flush()) : "not opened";
+				const at = manager?.getSessionFile();
+				const sibling = raced[1];
+				expect({
+					opened: opening instanceof Error ? opening.name : "ok",
+					raced: raced.length,
+					flushed,
+					at: at === undefined ? "not opened" : at === sibling ? "the sibling" : "another file",
+					replaced: notices.filter(reason => reason === "replaced").length,
+					kept: [(await db.row(sessionFile))?.content, sibling && (await db.row(sibling))?.content],
+				}).toEqual({
+					opened: SessionWriteConflictError.name,
+					raced: 2,
+					flushed: "not opened",
+					at: "not opened",
+					replaced: 0,
+					kept: [OTHER_WRITERS_HEADER, OTHER_WRITERS_HEADER],
+				});
+			} finally {
+				await manager?.close().catch(() => undefined);
 			}
 		}, 60_000);
 	});
@@ -565,19 +637,19 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const { subagent } = follow;
 			const SECOND = "the subagent's second turn";
 			try {
+				// Wait only for the follow's read of the parent's copy (a flush waits for the follow it started); what
+				// the recovery did is then checked by the assertion below, not waited for.
+				let recovered = "";
 				await until(
 					async () => {
-						await subagent.flush().catch(() => undefined);
-						const at = subagent.getSessionFile()!;
-						return (
-							follow.target() !== undefined &&
-							at !== follow.target() &&
-							count((await db.row(at))?.content, follow.first) > 0
-						);
+						recovered = await answerName(subagent.flush());
+						return follow.target() !== undefined;
 					},
 					30_000,
-					{ what: "the subagent's publish after its recovery" },
+					{ what: "the follow's read of the parent's copy" },
 				);
+				const recoveredAt = subagent.getSessionFile()!;
+				const publishedFirst = count((await db.row(recoveredAt))?.content, follow.first) > 0;
 				const before = follow.statements();
 				subagent.appendMessage(userTurn(SECOND));
 				const flushed = await answerName(subagent.flush());
@@ -586,6 +658,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const content = (await db.row(landed))?.content;
 				expect({
 					read: follow.read(),
+					recovered,
+					movedOff: recoveredAt !== follow.target(),
+					publishedFirst,
 					flushed,
 					sentSql: sent > 0,
 					left: (await db.row(follow.target()!))?.content,
@@ -593,6 +668,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					replaced: follow.notices.filter(reason => reason === "replaced").length,
 				}).toEqual({
 					read: "absent",
+					recovered: "ok",
+					movedOff: true,
+					publishedFirst: true,
 					flushed: "ok",
 					sentSql: true,
 					left: "",
@@ -610,13 +688,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const { subagent } = follow;
 			try {
 				let refused = "";
+				// Wait only for the follow's read of the parent's copy (a flush waits for the follow it started); whether
+				// the create at the sibling is refused is then checked by the assertion below, not waited for.
 				await until(
 					async () => {
 						refused = await answerName(subagent.flush());
-						return follow.sibling() !== undefined && refused !== "ok";
+						return follow.target() !== undefined;
 					},
 					30_000,
-					{ what: "the refused create at the sibling" },
+					{ what: "the follow's read of the parent's copy" },
 				);
 				const before = follow.statements();
 				subagent.appendMessage(userTurn("the subagent's turn after the second collision"));
@@ -629,7 +709,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					// As at d74: a latched create is not refused in the client; each flush sends it, and the store refuses it.
 					sentAgain: sent > 0,
 					at: subagent.getSessionFile() === follow.sibling() ? "the sibling" : subagent.getSessionFile(),
-					sibling: (await db.row(follow.sibling()!))?.content,
+					sibling: follow.sibling() === undefined ? "no sibling" : (await db.row(follow.sibling()!))?.content,
 					left: (await db.row(follow.target()!))?.content,
 					replaced: follow.notices.filter(reason => reason === "replaced").length,
 				}).toEqual({
@@ -653,13 +733,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const { subagent } = follow;
 			try {
 				let refused = "";
+				// Wait only for the follow's read of the parent's copy (a flush waits for the follow it started); whether
+				// the create there is refused is then checked by the assertion below, not waited for.
 				await until(
 					async () => {
 						refused = await answerName(subagent.flush());
-						return follow.target() !== undefined && refused !== "ok";
+						return follow.target() !== undefined;
 					},
 					30_000,
-					{ what: "the refused create at the parent's copy" },
+					{ what: "the follow's read of the parent's copy" },
 				);
 				const stored = (await db.row(follow.target()!))?.content;
 				subagent.appendMessage(userTurn("the subagent's turn after the refusal"));

@@ -522,8 +522,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		/**
 		 * An append of a new line whose answer is lost and whose immediate settle is blocked, so its call rejects
 		 * `unknown`; with `rollBack` the attempt never commits (the settle answers `void`), else it commits (`done`).
+		 * With `guarded` off, a call that ends otherwise is returned (`first`) for the row to assert, not reported as
+		 * a setup that did not hold.
 		 */
-		async function undecidedAppend(db: LeaseDb, n: number, rollBack: boolean) {
+		async function undecidedAppend(db: LeaseDb, n: number, rollBack: boolean, { guarded = true } = {}) {
 			const s = session(n);
 			await seed(db, s.file, s.id);
 			const { store, fault } = await faulted(db, adapter, s.file);
@@ -534,10 +536,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			fault.blockSettle = true;
 			const first = await answerOf(writer.append(X));
 			await writer.close().catch(() => undefined);
-			if (first.answer !== SessionWriteOutcomeUnknownError.name || !first.handle) {
+			if (guarded && (first.answer !== SessionWriteOutcomeUnknownError.name || !first.handle)) {
 				throw new Error(`UNKNOWN: the append did not end unknown with a handle (${first.answer})`);
 			}
-			return { file: s.file, store, fault, X, handle: first.handle };
+			return { file: s.file, store, fault, X, first, handle: first.handle! };
 		}
 
 		// Drain (r6 section 13, 23:23Z): each request's outcome as it is at drain time; one still undecided stays
@@ -561,9 +563,17 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		it("Drain row 3: settlement blocked: drain rejects with SessionWriteOutcomeUnknownError carrying the handle", async () => {
 			await using db = await openLeaseDb(adapter, url!);
-			const lost = await undecidedAppend(db, 23, false);
+			// Settlement blocked is what this row tests: the append's own answer is asserted, not guarded.
+			const lost = await undecidedAppend(db, 23, false, { guarded: false });
 			const drained = await answerOf(lost.store.drain(lost.file));
-			expect({ drained: drained.answer, handle: drained.handle === lost.handle }).toEqual({
+			expect({
+				appended: lost.first.answer,
+				appendHandle: lost.first.handle !== undefined,
+				drained: drained.answer,
+				handle: drained.handle !== undefined && drained.handle === lost.first.handle,
+			}).toEqual({
+				appended: SessionWriteOutcomeUnknownError.name,
+				appendHandle: true,
 				drained: SessionWriteOutcomeUnknownError.name,
 				handle: true,
 			});
@@ -621,29 +631,43 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}
 			};
 			try {
-				const store = await SqlSessionStorage.create({
+				// The start's answer is read, not awaited bare: a start that rejects fails the row's own assertion.
+				const starting = await SqlSessionStorage.create({
 					client: lostReplyClient(client, adapter, fault),
 					table,
 					leaseTable: db.leaseTable,
 					claims: false,
-				});
-				await store.refresh();
-				// A receipt write: the first write's request leaves its `done` receipt.
-				const first = line(s.id, "the first line");
-				await store.writeText(s.file, first);
-				await store.drain();
-				// A settle: the append's COMMIT lands and its answer is lost; the settle at once finds its receipt.
+				}).then(
+					(created): SqlSessionStorage | Error => created,
+					(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+				);
+				const store = starting instanceof SqlSessionStorage ? starting : undefined;
 				const X = line("u5", "the append whose answer is lost");
-				fault.armed = true;
-				const writer = store.openWriter(s.file);
-				const appended = await answerOf(writer.append(X));
-				await writer.close().catch(() => undefined);
-				const row = await db.sql(`SELECT content FROM ${table} WHERE path = @1`, [s.file]);
-				const parts = await db.sql(`SELECT content FROM ${table}_parts WHERE path = @1 ORDER BY start_offset`, [
-					s.file,
-				]);
-				const content = String(row[0]?.content ?? "") + parts.map(part => String(part.content)).join("");
-				const states = (await db.sql(`SELECT state FROM ${table}_reqs`)).map(entry => String(entry.state));
+				let appended = "not started";
+				let content = "";
+				if (store) {
+					await store.refresh();
+					// A receipt write: the first write's request leaves its `done` receipt.
+					const first = line(s.id, "the first line");
+					await store.writeText(s.file, first);
+					await store.drain();
+					// A settle: the append's COMMIT lands and its answer is lost; the settle at once finds its receipt.
+					fault.armed = true;
+					const writer = store.openWriter(s.file);
+					appended = (await answerOf(writer.append(X))).answer;
+					await writer.close().catch(() => undefined);
+					const row = await db.sql(`SELECT content FROM ${table} WHERE path = @1`, [s.file]);
+					const parts = await db.sql(`SELECT content FROM ${table}_parts WHERE path = @1 ORDER BY start_offset`, [
+						s.file,
+					]);
+					content = String(row[0]?.content ?? "") + parts.map(part => String(part.content)).join("");
+				}
+				// The receipts are read from <table>_reqs by that name: a store that keeps them under another name
+				// leaves no such table, which the row reports instead of throwing.
+				const states = await db.sql(`SELECT state FROM ${table}_reqs`).then(
+					rows => rows.map(entry => String(entry.state)),
+					() => undefined,
+				);
 				const postgres =
 					adapter === "postgres"
 						? {
@@ -659,14 +683,16 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							}
 						: "not PostgreSQL";
 				expect({
+					started: starting instanceof Error ? starting.name : "ok",
 					length: table.length,
 					fired: fault.lost,
-					appended: appended.answer,
+					appended,
 					settles: fault.settles > 0,
 					stored: count(content, X),
-					done: states.includes("done"),
+					done: states ? states.includes("done") : "no <table>_reqs table",
 					postgres,
 				}).toEqual({
+					started: "ok",
 					length: 57,
 					fired: 1,
 					// The settle found the attempt's `done` receipt (r6 section 4).
@@ -801,7 +827,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const fresh = await store.readStoredRevision!(s.file);
 			if (fresh === "absent") throw new Error("the append left no row");
 			const second = await answerOf(writer.append(line("c", "the second append")));
-			await writer.close();
+			// The second append's answer is in the assertion; a close that rejects with it must not skip the assertion.
+			await writer.close().catch(() => undefined);
 			expect({
 				first: first.answer,
 				pin: pinned && { size: pinned.size, tag: pinned.tag },
