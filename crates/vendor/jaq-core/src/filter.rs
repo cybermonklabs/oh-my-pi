@@ -195,25 +195,42 @@ fn n_flat<'a, D: DataT>(child: INode<'a, D>, mut f: impl FnMut(Item<'a, D>) -> I
     Box::new(pull::FlatMap::new(child, move |x, _| Ok(f(x))))
 }
 
-fn n_collect<'a,D:DataT>(child: INode<'a,D>) -> INode<'a,D> {
-    struct Array<'a,D:DataT> { child: Option<INode<'a,D>>, values: Vec<D::V<'a>>, done: bool }
+/// `[f]`: the values `child` outputs, as one array. With `data`
+/// ([`DataT::CHECK_COLLECT`]), each value goes to [`DataT::collect`] before the
+/// array keeps it, and its error ends the array; the array made goes to
+/// [`DataT::collected`] before it is yielded.
+fn n_collect<'a,D:DataT>(child: INode<'a,D>, data: Option<D::Data<'a>>) -> INode<'a,D> {
+    struct Array<'a,D:DataT> { child: Option<INode<'a,D>>, values: Vec<D::V<'a>>, done: bool, data: Option<D::Data<'a>>, held: D::Held }
     impl<'a,D:DataT> NodeT<'a,Item<'a,D>> for Array<'a,D> {
         fn last(&self, _: bool) -> bool { true }
         fn resume(&mut self, input: Input<Item<'a,D>>) -> Action<'a,Item<'a,D>> {
             if self.done { return Action::Done }
             match input {
                 Input::Start => self.child.take().map_or(Action::Continue, Action::Descend),
-                Input::Item(Ok(Payload::Val(v))) => { self.values.push(v); Action::Continue },
+                Input::Item(Ok(Payload::Val(v))) => {
+                    if let Some(data) = &self.data {
+                        if let Err(e) = D::collect(data, &mut self.held, &v) {
+                            self.done = true;
+                            return Action::Yield(Err(Exn::from(e)));
+                        }
+                    }
+                    self.values.push(v);
+                    Action::Continue
+                },
                 Input::Item(Err(e)) => { self.done = true; Action::Yield(Err(e)) },
                 Input::Item(Ok(_)) => unreachable!(),
                 Input::End => {
                     self.done = true;
-                    Action::Yield(Ok(Payload::Val(core::mem::take(&mut self.values).into_iter().collect())))
+                    let array: D::V<'a> = core::mem::take(&mut self.values).into_iter().collect();
+                    if let Some(data) = &self.data {
+                        D::collected(data, core::mem::take(&mut self.held), &array);
+                    }
+                    Action::Yield(Ok(Payload::Val(array)))
                 },
             }
         }
     }
-    Box::new(Array { child: Some(child), values: Vec::new(), done: false })
+    Box::new(Array { child: Some(child), values: Vec::new(), done: false, data, held: Default::default() })
 }
 
 fn n_from<'a, D: DataT>(it: ValXs<'a, D::V<'a>>) -> INode<'a, D> {
@@ -360,7 +377,10 @@ fn build_run<'a, D: DataT>(id: Id, (ctx, input): Cv<'a, D>) -> Built<'a, D> {
     let cv = (ctx, input.unwrap());
     Built::Node(match &cv.0.lut().terms[id.0] {
         Ast::Recurse => Box::new(RecurseRun::new(cv.1)),
-        Ast::Arr(f) => n_collect(run_node(*f, (cv.0, cv.1))),
+        Ast::Arr(f) => {
+            let data = D::CHECK_COLLECT.then(|| cv.0.data.clone());
+            n_collect(run_node(*f, (cv.0, cv.1)), data)
+        },
         Ast::ObjSingle(k, v) => return binary(*v, *k, cv, |v, k| D::V::from_map([(k, v)])),
         Ast::ObjCat(l, r) => return binary(*r, *l, cv, |r, l| l + r),
         Ast::Neg(f) => n_map(run_node(*f, (cv.0, cv.1)), |it| match it {
@@ -425,6 +445,10 @@ fn build_run<'a, D: DataT>(id: Id, (ctx, input): Cv<'a, D>) -> Built<'a, D> {
                 },
                 other => Box::new(pull::Once::new(other)),
             })
+        },
+        Ast::Math(l, op, r) if D::CHECK_MATH => {
+            let (data, op) = (cv.0.data.clone(), *op);
+            return binary(*l, *r, cv, move |x, y| D::math(&data, op, x, y));
         },
         Ast::Math(l, op, r) => return binary(*l, *r, cv, move |x, y| op.run(x, y)),
         Ast::Cmp(l, op, r) => return binary(*l, *r, cv, move |x, y| x.cmp_op(*op, &y).map(D::V::from)),
@@ -651,6 +675,10 @@ fn single_index<'a, D: DataT>(
     // Prepare at most one binary operation, using the same operand ordering
     // as in value mode. Its non-atomic operands remain lazy driver nodes.
     let key = match &cv.0.lut().terms[i.0] {
+        Ast::Math(l, op, r) if D::CHECK_MATH => {
+            let (data, op) = (cv.0.data.clone(), *op);
+            binary(*l, *r, cv.clone(), move |x, y| D::math(&data, op, x, y))
+        },
         Ast::Math(l, op, r) => binary(*l, *r, cv.clone(), move |x, y| op.run(x, y)),
         Ast::Cmp(l, op, r) => binary(*l, *r, cv.clone(), move |x, y| x.cmp_op(*op, &y).map(D::V::from)),
         _ => atom(&cv.0, *i, || cv.1.clone()).map_or_else(|| Built::Node(run_node(*i, cv.clone())), Built::One),
@@ -684,11 +712,16 @@ fn path_update_node<'a, D: DataT>(id: Id, cv: Cv<'a, D>) -> INode<'a, D> {
         Ast::Assign(path, f) => (*path, *f, None),
         _ => unreachable!(),
     };
+    // With `DataT::CHECK_MATH`, `l op= r` computes through `DataT::math`, as
+    // `l op r` does.
+    let math = D::CHECK_MATH.then(|| cv.0.data.clone());
     let apply = move |cv, y: Value<'a,D>| {
+        let math = math.clone();
         update_node(path, cv, Updater::new(move |x| {
-            n_once(match op {
-                Some(Some(op)) => op.run(x, y.clone()).map_err(Exn::from),
-                Some(None) if x.as_bool() => Ok(x),
+            n_once(match (op, &math) {
+                (Some(Some(op)), Some(data)) => D::math(data, op, x, y.clone()).map_err(Exn::from),
+                (Some(Some(op)), None) => op.run(x, y.clone()).map_err(Exn::from),
+                (Some(None), _) if x.as_bool() => Ok(x),
                 _ => Ok(y.clone()),
             })
         }))
