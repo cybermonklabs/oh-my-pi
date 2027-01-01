@@ -9055,7 +9055,8 @@ fn always_end(vp: &mut Vproc) -> Flow {
 		// zsh `exit` in a function sets `retflag` beside `exit_pending`: the
 		// function returns with `endval` (what its `EXIT` trap reads), and
 		// the shell exits once the functions are done ([`zsh_exit_pending`]).
-		Some(TryEnd::Exit(_)) if exit_returns(vp) => Flow::Return(rec.status),
+		// MUTANT: a pending exit in a function does not return with endval.
+		Some(TryEnd::Exit(_)) if false && exit_returns(vp) => Flow::Return(rec.status),
 		Some(TryEnd::Exit(n)) => Flow::Exit(n, Jump::Other),
 	}
 }
