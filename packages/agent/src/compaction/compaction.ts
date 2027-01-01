@@ -32,6 +32,7 @@ import { getOpenAIResponsesLivePrefix } from "@oh-my-pi/pi-ai/providers/openai-r
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { isSendRefusal, type SendPolicy, UnownedTransportError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -717,6 +718,51 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
  */
+/**
+ * What a remote compaction call makes: provider-bound items that a model reads only when it can replay what `opaque`
+ * writes ({@link canReplayRemoteCompactionFrom}), or a `portable` summary that any model reads.
+ */
+export type RemoteCompactionFormat = { readonly opaque: Model } | "portable";
+
+/**
+ * One guarded remote compaction attempt ({@link SummaryOptions.attempt}): the caller owns the send policy of every
+ * request the call sends. Each remote request (V2 and V1 OpenAI compaction over HTTP or a socket, a compaction
+ * endpoint, Bedrock) asks {@link SendPolicy.admit} as its last step, and every request sent through a completion goes
+ * through {@link complete}, whose transport asks it too. A caller's own `fetch` or `completeImpl` beside an attempt is
+ * refused ({@link UnownedTransportError}), and a refusal ends the call at once: no retry, fallback or later method
+ * sends in its place.
+ */
+export interface RemoteAttempt {
+	readonly policy: SendPolicy;
+	/** The guarded completion: every request compact() would send through `completeImpl`. */
+	complete: <TApi extends Api>(
+		model: Model<TApi>,
+		ctx: Context,
+		options: SimpleStreamOptions,
+	) => Promise<AssistantMessage>;
+	/**
+	 * Binds the format the call's next requests make, so each later admission checks its readers against it. It
+	 * returns false, and keeps the previous binding, when a reader cannot read `format` now: compact() then makes no
+	 * request of that method.
+	 */
+	expect(format: RemoteCompactionFormat): boolean;
+}
+
+/**
+ * The format compact() tries first for `model` under `settings` ({@link RemoteCompactionFormat}): a provider-native
+ * method's when one applies, else a portable summary. A caller binds it before the history-bearing work that comes
+ * before compact() (image descriptions); compact() binds each method's own format again as it reaches it.
+ */
+export function remoteCompactionFormat(model: Model, settings: CompactionSettings): RemoteCompactionFormat {
+	const compactor = withOpenAIVendorBaseUrl(model);
+	if (settings.remoteEnabled === false) return "portable";
+	const native =
+		(settings.remoteStreamingV2Enabled !== false && shouldUseCompactionV2Streaming(compactor)) ||
+		shouldUseOpenAiRemoteCompaction(compactor) ||
+		shouldUseAnthropicNativeCompaction(compactor);
+	return native ? { opaque: compactor } : "portable";
+}
+
 export interface SummaryOptions {
 	promptOverride?: string;
 	extraContext?: string[];
@@ -735,6 +781,13 @@ export interface SummaryOptions {
 	 * it. Requests sent through `completeImpl` are held by that transport instead.
 	 */
 	beforeDispatch?: () => void | Promise<void>;
+	/**
+	 * A guarded remote compaction attempt ({@link RemoteAttempt}): each request the call sends asks its send policy as
+	 * its last step, after `beforeDispatch` and every await the request makes (a credential lookup, signing, a redirect
+	 * it does not follow): each HTTP request, retries included, each socket open and each request frame. compact()
+	 * binds each method's format ({@link RemoteAttempt.expect}) before the method's first request.
+	 */
+	attempt?: RemoteAttempt;
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
@@ -1108,6 +1161,7 @@ async function requestRemoteSummary(
 					apiKey: key,
 					onPayload: options.onPayload,
 					beforeDispatch: options.beforeDispatch,
+					policy: options.attempt?.policy,
 				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
@@ -1151,7 +1205,7 @@ function completeSummaryPrompt(
 		{
 			telemetry: options?.telemetry,
 			oneshotKind,
-			completeImpl: options?.completeImpl,
+			completeImpl: options?.attempt?.complete ?? options?.completeImpl,
 			retry: summaryOneshotRetry(options),
 		},
 	);
@@ -1489,7 +1543,7 @@ async function generateShortSummary(
 				{
 					telemetry: options?.telemetry,
 					oneshotKind: "compaction_short_summary",
-					completeImpl: options?.completeImpl,
+					completeImpl: options?.attempt?.complete ?? options?.completeImpl,
 					// Unlike the summary above, a failure here is swallowed and never
 					// reaches the candidate walk, so this request keeps provider retries.
 					retry: options?.oneshotRetry === false ? undefined : (options?.oneshotRetry ?? {}),
@@ -1518,6 +1572,8 @@ async function generateShortSummary(
 			}
 		}
 	} catch (err) {
+		// A refused request sent nothing, and its refusal ends the call: this summary is optional, the refusal is not.
+		if (isSendRefusal(err)) throw err;
 		outcome = signal?.aborted
 			? { kind: "aborted" }
 			: { kind: "failed", error: err instanceof Error ? err.message : String(err) };
@@ -1596,6 +1652,11 @@ export function canReplayRemoteCompaction(
 			isOpenAiRemoteCompactionApi(activeModel.api) &&
 			!retiredReaders(preserveData).includes(activeModel.id))
 	);
+}
+
+/** Whether `preserveData` holds a provider-bound native history, which {@link canReplayRemoteCompaction} limits. */
+export function holdsProviderBoundCompaction(preserveData: Record<string, unknown> | undefined): boolean {
+	return !!(getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData));
 }
 
 /** Ids of the provider's models that read a stored native history no more. */
@@ -2060,6 +2121,15 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	// A guarded attempt owns every transport of the call: a caller's own fetch or completion is not one.
+	const attempt = options?.attempt;
+	if (attempt && (options.fetch || options.completeImpl)) {
+		attempt.policy.refuse(
+			new UnownedTransportError(options.fetch ? "a caller-supplied fetch" : "a caller-supplied completion"),
+		);
+	}
+	/** Binds a method's format; a method whose format a reader cannot read makes no request. */
+	const admitsFormat = (format: RemoteCompactionFormat): boolean => attempt?.expect(format) ?? true;
 
 	// Spread `options` rather than copying fields by hand so newly added transport/cursor
 	// options (e.g. `isolateCompactionTransport`, `thinkingLevel`, `oneshotRetry`) can never
@@ -2224,7 +2294,8 @@ export async function compact(
 	if (
 		settings.remoteEnabled !== false &&
 		settings.remoteStreamingV2Enabled !== false &&
-		shouldUseCompactionV2Streaming(model)
+		shouldUseCompactionV2Streaming(model) &&
+		admitsFormat({ opaque: model })
 	) {
 		const previousRemoteCompaction = getCompactionV2PreserveData(previousPreserveData);
 		const previousReplacementHistory =
@@ -2471,6 +2542,7 @@ export async function compact(
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						policy: attempt?.policy,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2505,6 +2577,8 @@ export async function compact(
 			// OpenAI judged this history: it goes over no other protocol, to no summary endpoint and to no local summary.
 			// The caller's walk decides where the compaction goes on.
 			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err, true);
+			// A request the send policy refused was not sent: no V1 request is prepared or sent in its place.
+			if (isSendRefusal(err)) throw err;
 			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2524,7 +2598,12 @@ export async function compact(
 		}
 	}
 
-	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseOpenAiRemoteCompaction(model)) {
+	if (
+		!usedRemoteCompaction &&
+		settings.remoteEnabled !== false &&
+		shouldUseOpenAiRemoteCompaction(model) &&
+		admitsFormat({ opaque: model })
+	) {
 		const previousRemoteCompaction = getPreservedOpenAiRemoteCompactionData(previousPreserveData);
 		const previousV2Compaction = getCompactionV2PreserveData(previousPreserveData);
 		const previousReplacementHistory =
@@ -2547,6 +2626,7 @@ export async function compact(
 					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
 						fetch: summaryOptions.fetch,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						policy: attempt?.policy,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
@@ -2601,6 +2681,8 @@ export async function compact(
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
 			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err);
+			// A request the send policy refused was not sent: nothing is sent in its place.
+			if (isSendRefusal(err)) throw err;
 			// V1 `/responses/compact` is a single fetch with no retry of its own.
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2622,7 +2704,12 @@ export async function compact(
 	let nativeUsedTokens: number | undefined;
 	let nativeRetainedFiles: AnthropicCompactionFiles[] | undefined;
 	let nativeToolChanges: Record<string, unknown>[] | undefined;
-	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
+	if (
+		!usedRemoteCompaction &&
+		settings.remoteEnabled !== false &&
+		shouldUseAnthropicNativeCompaction(model) &&
+		admitsFormat({ opaque: model })
+	) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
 		// Natively when this provider wrote the previous summary, as text otherwise.
 		const previousSummaryMessage = createPreviousSummaryMessage(
@@ -2730,7 +2817,7 @@ export async function compact(
 					forceReasoningOff: summaryOptions.forceReasoningOff,
 					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
 					retryRateLimits: summaryOptions.retryRateLimits,
-					completeImpl: summaryOptions.completeImpl,
+					completeImpl: attempt?.complete ?? summaryOptions.completeImpl,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
 				},
@@ -2745,6 +2832,9 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			// A request the send policy refused was not sent: nothing goes to a summary endpoint or a local summary in
+			// its place.
+			if (isSendRefusal(err)) throw err;
 			// The Anthropic Messages provider loop retries pre-response transport
 			// failures itself; other hosts declaring the protocol are not assumed to.
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
@@ -2762,7 +2852,11 @@ export async function compact(
 	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
 		throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
 	}
-	if (!usedRemoteCompaction && nativeSummary === undefined) await ensureExtraContext();
+	if (!usedRemoteCompaction && nativeSummary === undefined) {
+		// The summaries below, the memory context they load and the short summary make a portable result.
+		admitsFormat("portable");
+		await ensureExtraContext();
+	}
 
 	// Generate summaries (can be parallel if both needed) and merge into one
 	let summary: string;

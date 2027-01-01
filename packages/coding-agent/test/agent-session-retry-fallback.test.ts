@@ -3011,9 +3011,18 @@ describe("AgentSession retry fallback", () => {
 				mode: undefined,
 				method: "remote",
 			},
-			{ name: "keeps an explicit /compact remote", primary: SONNET, mode: "remote" as const, method: "remote" },
-		])("$name", async ({ primary, mode, method }) => {
-			const run = fallbackRun(primary, { "compaction.methodOrder": ["remote", "soft"] });
+			{
+				name: "keeps an explicit /compact remote when a configured endpoint makes its result portable",
+				primary: SONNET,
+				mode: "remote" as const,
+				method: "remote",
+				endpoint: "https://compaction.example.test/summarize",
+			},
+		])("$name", async ({ primary, mode, method, endpoint }) => {
+			const run = fallbackRun(primary, {
+				"compaction.methodOrder": ["remote", "soft"],
+				...(endpoint ? { "compaction.remoteEndpoint": endpoint } : {}),
+			});
 			await turn(run.session, "First prompt");
 			await turn(run.session, "Second prompt");
 			expect(sel(run.session.model!)).toBe(CODEX_SOL);
@@ -3022,6 +3031,27 @@ describe("AgentSession retry fallback", () => {
 
 			expect(run.compact).toHaveBeenCalledTimes(1);
 			expect(compactionMethods(run)).toEqual([method]);
+		});
+
+		// The primary the fallback stands in for cannot read an OpenAI remote compaction, and no endpoint makes a
+		// portable one: the explicit mode's remote method is refused before its request is built, with a notice that
+		// names the reader and the compactor, and the mode's own fallback summarizes locally.
+		it("refuses the remote method of an explicit /compact remote for a Claude primary with no endpoint", async () => {
+			const run = fallbackRun(SONNET, { "compaction.methodOrder": ["remote", "soft"] });
+			await turn(run.session, "First prompt");
+			await turn(run.session, "Second prompt");
+			expect(sel(run.session.model!)).toBe(CODEX_SOL);
+			const events = recordEvents(run.session);
+
+			await run.session.compact(undefined, { mode: "remote" });
+
+			expect(run.compact.mock.calls.map(([preparation]) => preparation.settings.remoteEnabled)).toEqual([false]);
+			expect(compactionMethods(run)).toEqual(["soft"]);
+			expect(events("notice").map(event => event.message)).toContainEqual(
+				expect.stringMatching(
+					/^remote compaction failed \(.+ cannot read a remote compaction made by .+\); trying the next preferred method$/,
+				),
+			);
 		});
 
 		it.each([

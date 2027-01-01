@@ -1,3 +1,4 @@
+import { isSendRefusal, type SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "../utils/render-utils";
@@ -7,7 +8,14 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, MentalModelSummary, RecallOptions, RecallResponse, RetainResponse } from "./client";
+import {
+	HindsightApi,
+	type HindsightClientApi,
+	type MentalModelSummary,
+	type RecallOptions,
+	type RecallResponse,
+	type RetainResponse,
+} from "./client";
 import { HindsightAppendRetainer, type RetainTextMask } from "./append-retain";
 import type { HindsightConfig } from "./config";
 import {
@@ -606,7 +614,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * changes nothing. Aborted or superseded recalls record nothing. The `recall` tool calls
 	 * the client directly and does not use it.
 	 */
-	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
+	async recallForContext(query: string, signal?: AbortSignal, policy?: SendPolicy): Promise<RecallOutcome> {
 		const generation = this.#recallGeneration;
 		let context: string | null = null;
 		try {
@@ -617,6 +625,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				tags: this.recallTags,
 				tagsMatch: this.recallTagsMatch,
 				signal,
+				policy,
 			});
 			if (signal?.aborted || this.#recallGeneration !== generation) return { context: null, ok: false };
 			const results = response.results ?? [];
@@ -627,6 +636,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		} catch (err) {
 			// A cancelled turn (Esc) is not a failure.
 			if (signal?.aborted) return { context: null, ok: false };
+			// Nor is a request a guarded operation refused: it sent nothing, and the operation reads the refusal.
+			if (policy && isSendRefusal(err)) throw err;
 			const errorText = err instanceof Error ? err.message : String(err);
 			// A conversation reset or session switch since the request makes its failure stale.
 			const failure = this.#recallGeneration === generation ? memoryNoticeErrorText(errorText) : undefined;
@@ -1132,10 +1143,26 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		]);
 	}
 
-	async recallForCompaction(messages: HindsightMessage[], signal?: AbortSignal): Promise<string | undefined> {
+	/**
+	 * The recall a compaction summary reads. Under a remote compaction attempt's `policy`, the request answers to it,
+	 * and a refusal is thrown; a client on another thread, which the policy cannot reach, is not asked.
+	 */
+	async recallForCompaction(
+		messages: HindsightMessage[],
+		signal?: AbortSignal,
+		policy?: SendPolicy,
+	): Promise<string | undefined> {
 		const lastUser = messages.findLast(m => m.role === "user");
 		if (!lastUser) return undefined;
 		if (this.#skipRecallAfterFailure()) return undefined;
+		if (policy && !(this.client instanceof HindsightApi)) {
+			this.session.emitNotice(
+				"warning",
+				"Memory recall skipped for the remote compaction: its request goes out from another thread.",
+				HINDSIGHT_NOTICE_SOURCE,
+			);
+			return undefined;
+		}
 
 		const generation = this.#recallGeneration;
 		const query = composeRecallQuery(lastUser.content, messages, this.config.recallContextTurns);
@@ -1145,7 +1172,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
-		const { context } = await this.recallForContext(truncated, signal);
+		const { context } = await this.recallForContext(truncated, signal, policy);
 		if (signal?.aborted || this.#recallGeneration !== generation) return undefined;
 		return context ?? undefined;
 	}

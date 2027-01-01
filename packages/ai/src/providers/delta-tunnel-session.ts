@@ -5,6 +5,7 @@
  */
 import * as zlib from "node:zlib";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import {
 	decodeTunnelFrame,
 	encodeTunnelDeltaAsync,
@@ -69,10 +70,14 @@ export interface DeltaTunnelRequest {
 	body: Uint8Array;
 	signal?: AbortSignal;
 	/**
-	 * Runs as the last step before each attempt's frames go on the socket: after any wait for the connection, its
-	 * `HELLO` and the encoding. Throwing refuses the attempt with nothing sent, and keeps the socket.
+	 * Runs as the last step before the session opens a socket for the request and before each of its frames goes on
+	 * the socket: after any wait for the connection, its `HELLO` and the encoding. Throwing, or aborting the request,
+	 * refuses the attempt, which goes no other way. A refusal before the first frame sent nothing and keeps the
+	 * socket; a later one closes it.
 	 */
 	beforeSend?: () => void;
+	/** The request's `beforeDispatch`, asked again in the step the socket opens and in the step the frames go out. */
+	hold?: () => void | Promise<void>;
 }
 
 export interface DeltaTunnelResponse {
@@ -303,14 +308,38 @@ export class DeltaTunnelSession {
 		const signal = request.signal;
 		// Before RES_HEAD an abort drops the socket: the server cancels with it and nothing is left to drain.
 		const onAbort = (): void => this.close();
+		// The request's check, as the socket opens and as each frame goes out. A check that refuses, by a throw or by
+		// aborting the request, sent nothing: the socket need not close, and the request goes no other way.
+		let refusal: { error: unknown } | undefined;
+		const check =
+			request.beforeSend &&
+			((): void => {
+				signal?.removeEventListener("abort", onAbort);
+				try {
+					request.beforeSend?.();
+					signal?.throwIfAborted();
+				} catch (error) {
+					refusal = { error };
+					throw error;
+				}
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
 		try {
 			let limits: TunnelHello;
+			// Whether the hold let the request go: the socket's open starts only then.
+			let opening = false;
 			try {
-				await this.connection.connect(signal);
+				await dispatchWhenOpen(request.hold, signal, () => {
+					opening = true;
+					return this.connection.connect(signal, check);
+				});
 				signal?.addEventListener("abort", onAbort, { once: true });
 				limits = await this.#awaitHello();
 			} catch (error) {
+				if (refusal) throw refusal.error;
 				if (signal?.aborted) throw signal.reason ?? error;
+				// The hold refused the request: it goes no other way, HTTP included.
+				if (!opening) throw error;
 				if (this.#state === "closed") throw error;
 				throw new DeltaTunnelUnsentError("connect", "tunnel connection failed", { cause: error });
 			}
@@ -332,13 +361,6 @@ export class DeltaTunnelSession {
 				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
 					throw new DeltaTunnelUnsentError("too_large", "request payload exceeds the tunnel limit");
 				}
-				if (request.beforeSend) {
-					// A check that refuses by aborting the request: nothing is on the wire, so the socket need not close.
-					signal?.removeEventListener("abort", onAbort);
-					request.beforeSend();
-					signal?.throwIfAborted();
-					signal?.addEventListener("abort", onAbort, { once: true });
-				}
 				const seq = ++this.#seq;
 				const frames = tunnelRequestFrames(
 					seq,
@@ -358,16 +380,39 @@ export class DeltaTunnelSession {
 					if (frame.type === "req") wireBytes += tunnelRequestOverhead(seq, frame.header) + frame.chunk.length;
 					else if (frame.type === "req_more") wireBytes += tunnelRequestOverhead(seq) + frame.chunk.length;
 				}
-				options.onSend?.(wireBytes);
 				const [head, ...more] = frames as unknown as Record<string, unknown>[];
-				const events = this.connection.streamRequest({ send: head, more }, {});
+				// Frames the check let go: each goes on the socket right after its check.
+				let framesOut = 0;
+				const events = this.connection.streamRequest(
+					{
+						send: head,
+						more,
+						check:
+							check &&
+							((): void => {
+								check();
+								framesOut++;
+							}),
+					},
+					{},
+					undefined,
+					undefined,
+					undefined,
+					() => options.onSend?.(wireBytes),
+				);
 				let first: TunnelFrame;
 				try {
-					const next = await events.next();
+					// The hold's answer and the frames are one step: the stream sends before it awaits.
+					const next = await dispatchWhenOpen(request.hold, signal, () => events.next());
 					if (next.done) throw new ResponsesWebSocketTransportError("closed", "before-terminal", "tunnel closed");
 					first = next.value as unknown as TunnelFrame;
 				} catch (error) {
 					await events.return(undefined);
+					if (refusal) {
+						// A refusal after the first frame left part of the request on the socket.
+						if (framesOut > 0) this.close();
+						throw refusal.error;
+					}
 					if (signal?.aborted) throw signal.reason ?? error;
 					if (error instanceof ResponsesWebSocketTransportError) {
 						// Nothing left the socket, or the server refused the message itself.
