@@ -376,6 +376,29 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
 	});
 
+	it("counts a delivery of a kind that the session itself does not know", async () => {
+		const { waits } = await boundExtension();
+		// As an MCP server's changed resource: nothing but the idle flush gives it a turn.
+		session.yieldQueue.register<string>("resource-changed", {
+			build: names => ({
+				role: "custom",
+				customType: "resource-changed",
+				content: names.join(", "),
+				display: false,
+				timestamp: Date.now(),
+			}),
+			isStale: name => name === "gone",
+		});
+		await promptUntilIdle("Wait for the resource");
+		session.yieldQueue.enqueue("resource-changed", "gone");
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+		session.yieldQueue.enqueue("resource-changed", "the page");
+		expect(waits()).toEqual({ idle: true, pending: true, queued: false });
+		while (modelCalls < 2) await setImmediate();
+		await session.waitForIdle();
+		expect(waits()).toEqual({ idle: true, pending: false, queued: false });
+	});
+
 	it("after a user interrupt, counts another agent's message as pending and a job result not", async () => {
 		const { waits } = await boundExtension();
 		const job = Promise.withResolvers<string>();
