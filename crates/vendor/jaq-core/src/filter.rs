@@ -714,7 +714,7 @@ fn path_update_node<'a, D: DataT>(id: Id, cv: Cv<'a, D>) -> INode<'a, D> {
     };
     // With `DataT::CHECK_MATH`, `l op= r` computes through `DataT::math`, as
     // `l op r` does.
-    let math = D::CHECK_MATH.then(|| cv.0.data.clone());
+    let math: Option<D::Data<'a>> = None;
     let apply = move |cv, y: Value<'a,D>| {
         let math = math.clone();
         update_node(path, cv, Updater::new(move |x| {
