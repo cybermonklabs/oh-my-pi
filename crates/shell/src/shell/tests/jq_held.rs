@@ -115,8 +115,7 @@ fn p3_jq_slurp_of_numbers_whose_values_pass_the_limit_fails() {
 
 /// `jq -n '[inputs]'`, the documented spelling of a slurp: the array the
 /// filter builds holds every value `inputs` reads, so the values count
-/// together in it, each by what it takes kept, and past the limit the array
-/// fails. Before, nothing counted what an array keeps, and each value read
+/// together in it, each by its slot, and past the limit the array fails. Before, nothing counted what an array keeps, and each value read
 /// counted slot by digit: the values grew until the watchdog cancelled the
 /// run.
 #[test]
@@ -128,8 +127,8 @@ fn p3_jq_inputs_of_numbers_whose_values_pass_the_limit_fails() {
 }
 
 /// `jq -n 'reduce inputs as $x ([]; . + [$x])'`: the array `+` grows keeps
-/// every value `inputs` reads, so what it takes kept counts (omp-builtins'
-/// jq `read::math_size`), and past the limit the sum fails. Before, `+`
+/// every value `inputs` reads, so its slots count (omp-builtins' jq
+/// `read::Kept::sum`), and past the limit the sum fails. Before, `+`
 /// counted nothing: the array grew until the watchdog cancelled the run.
 #[test]
 fn p3_jq_reduce_of_numbers_into_an_array_by_add_past_the_limit_fails() {
