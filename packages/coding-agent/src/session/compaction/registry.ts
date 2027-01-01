@@ -173,6 +173,11 @@ export function resolveMethodSettings(
 	};
 }
 
+/** Whether `method` works on the history alone, so it can still run while no model provider answers. */
+export function runsWithoutProvider(method: CompactionMethod): boolean {
+	return method === "snapcompact" || method === "shake";
+}
+
 /** Whether server compaction has either a configured endpoint or an active native route. */
 export function canUseRemoteCompaction(model: Model | null | undefined, settings: EngineCompactionSettings): boolean {
 	return (

@@ -164,6 +164,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
+						maxAttempts: options?.maxHttpAttempts,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						fetch: options?.fetch,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
@@ -253,7 +254,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 		);
 	}
 	return withReplaySafeStreamRetry(model, context, options, streamAzureOpenAIResponsesOnce, {
-		retryProviderErrors: true,
+		retryProviderErrors: options?.maxHttpAttempts === undefined,
 		maxProviderErrorRetries: 1,
 	});
 };

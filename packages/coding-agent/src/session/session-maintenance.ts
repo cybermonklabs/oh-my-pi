@@ -62,13 +62,14 @@ import {
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
-import type {
-	AssistantMessage,
-	CodexCompactionContext,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
+import {
+	type AssistantMessage,
+	type CodexCompactionContext,
+	completeSimple,
+	type Context,
+	type Message,
+	type Model,
+	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
@@ -147,6 +148,7 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 	runSmolscanCompaction,
+	runsWithoutProvider,
 	type ShakeMode,
 	type ShakeResult,
 	type SpotlightCompactionRankResult,
@@ -154,6 +156,7 @@ import {
 } from "./compaction";
 import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
 import { setCompactionPresentation } from "./compaction/presentation";
+import { completeSideRequest, ProviderSilence, type RemoteRequest } from "./compaction/provider-silence";
 import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
@@ -263,6 +266,8 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
 const PROVIDER_COMPACT_RECOVERY_MAX_RETRIES = 2;
+/** How often a provider's own loop sends a request again: with the default settings, a pass's own loop goes on longer. */
+const PROVIDER_LOOP_RETRIES = 10;
 
 /** Both callers pass a fresh concatenation. Project each report as standalone output
  * so it gets its own head/tail allowance without changing live developer notices. */
@@ -523,6 +528,8 @@ type CompactionProjectionArgs = {
 interface SpeculationRun {
 	method: ArmedSpeculation["method"];
 	controller: AbortController;
+	/** The run's limit, which a pass that waits for the run goes on with. */
+	silence: ProviderSilence;
 	promise: Promise<void>;
 	contextTokensAtStart: number;
 	/** Provider/model identity (`${provider}/${id}`) captured when this run started. */
@@ -3322,6 +3329,7 @@ export class SessionMaintenance {
 		const run: SpeculationRun = {
 			method,
 			controller,
+			silence: new ProviderSilence(this.#host.settings),
 			promise: Promise.resolve(),
 			contextTokensAtStart: contextTokens,
 			modelKey: model ? `${model.provider}/${model.id}` : undefined,
@@ -3540,13 +3548,16 @@ export class SessionMaintenance {
 		if (method === "handoff") {
 			const liveMessages = this.#host.agent.state.messages;
 			const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
-			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-				model,
-				autoTriggered: true,
-				signal,
-				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
-				onAttempt,
-			});
+			const document = await run.silence.bound(signal, signal =>
+				this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
+					model,
+					autoTriggered: true,
+					signal,
+					...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
+					onAttempt,
+					silence: run.silence,
+				}),
+			);
 			if (!document) throw new Error("Speculative handoff returned no usable document");
 			const { summary, details } = handoffSummaryFromDocument(document, preparation);
 			armed = {
@@ -3591,9 +3602,11 @@ export class SessionMaintenance {
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
 					isolateCompactionTransport: true,
+					oneshotRetry: run.silence.retryOptions(),
 				},
 				candidates,
 				onAttempt,
+				run.silence,
 			);
 			armed = {
 				result: {
@@ -5556,6 +5569,8 @@ export class SessionMaintenance {
 		precomputedCandidates?: Model[],
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
+		/** The limit of the automatic pass this compaction is part of. */
+		silence?: ProviderSilence,
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
@@ -5578,9 +5593,9 @@ export class SessionMaintenance {
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
-			try {
+			const summarize = async (signal: AbortSignal, remote?: RemoteRequest): Promise<CompactionResult> => {
 				const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal);
-				return await compact(
+				return compact(
 					this.#host.obfuscatePreparationForProvider(preparation),
 					candidate,
 					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
@@ -5588,22 +5603,21 @@ export class SessionMaintenance {
 					signal,
 					{
 						...options,
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal),
+						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, remote),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
 							: undefined,
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
-						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-						// brackets compaction the same way it brackets the live
-						// agent turn — without this, multiple ollama-cloud
-						// subagents auto/manually compacting issued uncapped
-						// summary requests in parallel (chatgpt-codex review on
-						// #3751).
+						// The side transport brackets each summary request with the provider's concurrency cap
+						// (e.g. providers.ollama-cloud.maxConcurrency), as it brackets a live turn.
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
+							const message = await completeSideRequest(
+								this.#host.sideStreamFn,
+								requestModel,
+								requestContext,
+								requestOptions,
+								silence,
+							);
 							// One call per provider attempt, so a retried or failed one is billed too.
 							journal?.(message);
 							return message;
@@ -5611,6 +5625,9 @@ export class SessionMaintenance {
 						onRemoteUsage: journal,
 					},
 				);
+			};
+			try {
+				return silence ? await silence.bound(signal, summarize) : await summarize(signal);
 			} catch (error) {
 				const refused = walk.note(candidate, error);
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
@@ -5638,10 +5655,13 @@ export class SessionMaintenance {
 		convertToLlm: SummaryOptions["convertToLlm"],
 		telemetry: SummaryOptions["telemetry"],
 		signal: AbortSignal,
+		/** Follows each request that bypasses the side transport. */
+		remote?: RemoteRequest,
 	): SummaryOptions {
 		return {
 			// /pause holds remote compaction requests, which bypass the side transport, like every model request.
-			beforeDispatch: agentPauseGate.dispatchHold(signal),
+			beforeDispatch: agentPauseGate.dispatchHold(signal, remote?.sent),
+			onRemoteAnswer: remote?.answered,
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
@@ -7530,6 +7550,8 @@ export class SessionMaintenance {
 			idleTrigger?: IdleCompactionTrigger;
 			/** First method tried in this pass, for the idle divider's fallback label. */
 			fallbackFromMethod?: CompactionMethod;
+			/** The limit the earlier methods of this pass spent time of. */
+			silence?: ProviderSilence;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		// Each method below installs its abort controller, which an abort or the dispose's abort point aborts, with no
@@ -7565,9 +7587,11 @@ export class SessionMaintenance {
 				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
 			);
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
+		let silence = options.silence ?? new ProviderSilence(this.#host.settings);
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
 		const usable = (candidate: CompactionMethod) =>
+			(!silence.over || runsWithoutProvider(candidate)) &&
 			isCompactionMethodUsable(
 				candidate,
 				reason,
@@ -7594,6 +7618,7 @@ export class SessionMaintenance {
 				generation,
 				shouldAutoContinue,
 				terminalTextAnswer,
+				silence,
 				suppressContinuation,
 				options.detachPostCommit === true,
 				options.followupQuery,
@@ -7672,8 +7697,10 @@ export class SessionMaintenance {
 			const committed = await commitHeldSmolscan();
 			if (committed) return committed;
 			if (reason !== "threshold") return COMPACTION_CHECK_NONE;
-			// Past the first index, an earlier method ran and freed too little.
-			return startIndex === 0 ? COMPACTION_CHECK_NO_METHOD_COMPACTED : COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			// Past the first index, an earlier method ran and freed too little, unless the rest found no provider.
+			return startIndex === 0 || silence.over
+				? COMPACTION_CHECK_NO_METHOD_COMPACTED
+				: COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		}
 
 		// A speculative pass may have already produced this compaction's summary
@@ -7701,6 +7728,7 @@ export class SessionMaintenance {
 				)
 			) {
 				pendingSpec = liveSpec;
+				silence = liveSpec.silence;
 			} else {
 				const claimedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
 				armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
@@ -7719,6 +7747,7 @@ export class SessionMaintenance {
 						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
 					}),
 				methodIndex: methodIndex + 1,
+				silence,
 				heldSmolscan,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
@@ -8130,12 +8159,15 @@ export class SessionMaintenance {
 				const held = this.#heldHandoffModel(AUTO_HANDOFF_THRESHOLD_FOCUS);
 				const model = (held && (await this.#withKey(held))) ?? this.#model;
 				if (!model) throw new Error("No model selected for handoff");
-				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-					model,
-					autoTriggered: true,
-					betweenTurns,
-					signal: autoCompactionSignal,
-				});
+				handoffDocument = await silence.bound(autoCompactionSignal, signal =>
+					this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
+						model,
+						autoTriggered: true,
+						betweenTurns,
+						signal,
+						silence,
+					}),
+				);
 				if (autoCompactionSignal.aborted) {
 					await emitAuto(
 						{
@@ -8397,6 +8429,8 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
+				const silenceRetry = silence.retryOptions();
+				const summarized = preparation;
 				const walk = new RefusalWalk();
 				// Whether a candidate after `from` resolves a key now: a later candidate
 				// that can serve makes a provider resend of a rate limit pure latency.
@@ -8442,7 +8476,10 @@ export class SessionMaintenance {
 						// Only the last candidate of the last method owns summary retries. Other
 						// candidates keep the outer loop's existing fallback behavior. The policy
 						// uses the existing retry knobs exactly, replacing rather than multiplying
-						// the outer provider-retry budget once an inner retry actually runs.
+						// the outer provider-retry budget once an inner retry actually runs. The
+						// provider then makes one attempt per request, unless the knobs allow fewer
+						// retries than it makes itself: a rate limit its own loop outlasts would
+						// then fail the pass.
 						const summaryRetry: SummaryOptions["oneshotRetry"] =
 							method === "soft" && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
 								? {
@@ -8450,49 +8487,56 @@ export class SessionMaintenance {
 										baseDelayMs: retrySettings.baseDelayMs,
 										maxDelayMs:
 											retrySettings.maxDelayMs === 0 ? Number.MAX_SAFE_INTEGER : retrySettings.maxDelayMs,
-										onRetry: () => {
+										providerRetried: silenceRetry.providerRetried,
+										onRetry: info => {
 											summaryProviderRetried = true;
+											silenceRetry.onRetry(info);
 										},
 									}
 								: false;
 						try {
-							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
-							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
-								candidate,
-								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-								undefined,
-								autoCompactionSignal,
-								{
-									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-									extraContext: compactionPrep.hookContext,
-									loadExtraContext: compactionPrep.loadMemoryContext,
-									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, autoCompactionSignal),
-									initiatorOverride: "agent",
-									codexCompaction,
-									// On the final soft fallback, split summaries recover independently: a failed
-									// prefix does not repeat a successful history request. Other fallbacks and
-									// errors deferred by the inner policy remain owned by this outer loop.
-									oneshotRetry: summaryRetry,
-									retryRateLimits: nextCandidateUsable ? false : undefined,
-									// The session's side transport, as manual compaction uses: the live turns'
-									// per-request settings (thinking budgets, Kimi format, offline mode, credential
-									// redaction), so a native request re-issuing the turn matches its cached prefix.
-									// Wrapped so every provider attempt is journaled.
-									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const stream = await this.#host.sideStreamFn(
-											requestModel,
-											requestContext,
-											requestOptions,
-										);
-										const message = await stream.result();
-										journal?.(message);
-										return message;
+							compactResult = await silence.bound(autoCompactionSignal, async (signal, remote) => {
+								const convertToLlm = await this.#summaryConvertToLlm(summarized, candidate, signal);
+								return compact(
+									this.#host.obfuscatePreparationForProvider(summarized),
+									candidate,
+									this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+									undefined,
+									signal,
+									{
+										promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
+										extraContext: compactionPrep.hookContext,
+										loadExtraContext: compactionPrep.loadMemoryContext,
+										remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+										...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal, remote),
+										initiatorOverride: "agent",
+										codexCompaction,
+										// On the final soft fallback, split summaries recover independently: a failed
+										// prefix does not repeat a successful history request. Other fallbacks and
+										// errors deferred by the inner policy remain owned by this outer loop.
+										oneshotRetry: summaryRetry,
+										maxHttpAttempts:
+											summaryRetry && retrySettings.maxRetries >= PROVIDER_LOOP_RETRIES ? 1 : undefined,
+										retryRateLimits: nextCandidateUsable ? false : undefined,
+										// The session's side transport, as manual compaction uses: the live turns'
+										// per-request settings (thinking budgets, Kimi format, offline mode, credential
+										// redaction), so a native request re-issuing the turn matches its cached prefix.
+										// Wrapped so every provider attempt is journaled.
+										completeImpl: async (requestModel, requestContext, requestOptions) => {
+											const message = await completeSideRequest(
+												this.#host.sideStreamFn,
+												requestModel,
+												requestContext,
+												requestOptions,
+												silence,
+											);
+											journal?.(message);
+											return message;
+										},
+										onRemoteUsage: journal,
 									},
-									onRemoteUsage: journal,
-								},
-							);
+								);
+							});
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
@@ -8572,6 +8616,12 @@ export class SessionMaintenance {
 							const retryAfterMs = this.#host.parseRetryAfterMsFromError(
 								appendRetryAfterHint(message, getHeadersFromError(error)),
 							);
+							// A provider that repeated the request itself spent the budget. Only a stated wait,
+							// or a usage limit, which no provider repeats, has the request sent once more.
+							const providerSpentRetries =
+								silence.providerRetried &&
+								retryAfterMs === undefined &&
+								!AIError.is(id, AIError.Flag.UsageLimit);
 							// An input the summarizer cannot fit is deterministic: the same
 							// prompt fails identically every attempt, so the retry budget is
 							// pure latency and the next candidate (a larger window) is the
@@ -8580,6 +8630,7 @@ export class SessionMaintenance {
 							// coincidence alone.
 							const shouldRetry =
 								!summaryProviderRetried &&
+								!providerSpentRetries &&
 								retrySettings.enabled &&
 								attempt < retrySettings.maxRetries &&
 								!AIError.isHeldModelCall(error) &&
@@ -8651,7 +8702,10 @@ export class SessionMaintenance {
 									sessionId: this.#host.sessionId(),
 								}).until(Date.now() + delayMs, autoCompactionSignal);
 							} else {
-								await scheduler.wait(delayMs, { signal: autoCompactionSignal });
+								await silence.bound(autoCompactionSignal, signal => {
+									if (retryAfterMs === undefined) silence.countPause(delayMs);
+									return scheduler.wait(delayMs, { signal });
+								});
 							}
 						}
 					}
@@ -8797,7 +8851,11 @@ export class SessionMaintenance {
 					: reason === "incomplete"
 						? `Incomplete response recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`;
-			if (!compactionCommitted && methodIndex + 1 < methods.length) {
+			if (
+				!compactionCommitted &&
+				methodIndex + 1 < methods.length &&
+				(!silence.over || laterMethodUsable(methodIndex))
+			) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,
 					error: errorMessage,
@@ -9078,6 +9136,8 @@ export class SessionMaintenance {
 		activeModel: Model | undefined,
 		query: string | undefined,
 		signal: AbortSignal,
+		/** The limit of the automatic pass this compaction is part of. */
+		silence?: ProviderSilence,
 	): Promise<CompactionResult | undefined> {
 		const available = this.#host.modelRegistry.getAvailable();
 		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
@@ -9107,6 +9167,11 @@ export class SessionMaintenance {
 			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),
 			signal,
 			onAttempt: message => journal?.(message),
+			...(silence && {
+				retry: silence.retryOptions(),
+				completeImpl: (model, context, options = {}) =>
+					silence.complete(model, options, observed => completeSimple(model, context, observed)),
+			}),
 		});
 	}
 
@@ -9116,6 +9181,7 @@ export class SessionMaintenance {
 		generation: number,
 		autoContinue: boolean,
 		terminalTextAnswer: boolean,
+		silence: ProviderSilence,
 		suppressContinuation = false,
 		detachPostCommit = false,
 		followupQuery?: string,
@@ -9136,7 +9202,11 @@ export class SessionMaintenance {
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const branchEntries = this.#host.sessionManager.getModelBranch();
-			const result = held ?? (await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal));
+			const result =
+				held ??
+				(await silence.bound(signal, signal =>
+					this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal, silence),
+				));
 			if (signal.aborted) {
 				await emitAuto(
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },

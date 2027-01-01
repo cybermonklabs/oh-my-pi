@@ -62,7 +62,7 @@ Before the oneshot, the prepared context (handoff instruction, system prompt, an
 
 If a provider rejects explicit `toolChoice: "none"` because it supports only automatic tool choice, the function retries once with `toolChoice: "auto"`. Tools remain present for cache-prefix compatibility, but returned tool-call blocks are ignored; only text blocks are joined.
 
-Each tool-choice lane also opts into the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). This is separate from the session's `auto_retry_*` lifecycle.
+Each tool-choice lane also opts into the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). In an automatic pass it does not repeat what the provider repeated already, and the handoff runs under the pass's [limit on the time without an answer](./compaction.md#while-no-provider-answers). This is separate from the session's `auto_retry_*` lifecycle.
 
 ```ts
 await generateHandoffFromContext(context, model, {
