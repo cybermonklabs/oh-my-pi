@@ -5918,6 +5918,9 @@ export class SessionManager {
 					if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
 					// Before the read-back, which goes over the lines again: they may no longer give what was sent.
 					this.#noteUnansweredFirstPublish(sessionFile, body, error);
+					// A lease check that could not finish refused the body before its commit was sent, so it did not land;
+					// and the read could wait for the pool connection that the claim the check waited for still holds.
+					if (error instanceof SessionLeaseFenceTimeoutError) throw error;
 					let landed = false;
 					try {
 						landed = await this.#bodyMatchesStorage(sessionFile, body);
