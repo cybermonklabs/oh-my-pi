@@ -4993,7 +4993,7 @@ export class SessionManager {
 			return undefined;
 		}
 		// Before the adoption: the entries it takes are the ones this manager did not hold.
-		const proved = scan.grows() && readTitle !== undefined && this.#titleAsLeft(contested, readTitle.title);
+		const proved = scan.grows();
 		if (refusal && !proved) return this.#leavePinnedJournal(refusal);
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
