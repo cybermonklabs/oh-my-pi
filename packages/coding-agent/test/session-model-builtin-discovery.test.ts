@@ -27,6 +27,11 @@ const OPENAI = "https://api.openai.com/";
 const GATEWAY = "https://gateway.example.test";
 const GATEWAY_LIST = `${GATEWAY}/v1/pi/models`;
 const GATEWAY_ID = "gpt-discovered-only";
+// A models.yml discovery provider, as a local server is.
+const LOCAL = "http://localp.test";
+const LOCAL_LIST = `${LOCAL}/v1/models`;
+const LOCAL_ID = "local-m1";
+const LOCAL_MODEL = `localp/${LOCAL_ID}`;
 
 /** One text answer as a Messages API event stream. */
 function answer(id: string): Response {
@@ -164,7 +169,12 @@ describe("session model restore from a built-in provider's discovery", () => {
 	async function start(
 		setup: Setup,
 		sessionManager: SessionManager,
-		overrides: { hasUI?: boolean; modelRegistry?: ModelRegistry; settings?: Settings } = {},
+		overrides: {
+			hasUI?: boolean;
+			modelRegistry?: ModelRegistry;
+			settings?: Settings;
+			allowSessionModelFallback?: boolean;
+		} = {},
 	) {
 		const result = await createAgentSession({
 			...bareSessionOptions(),
@@ -175,6 +185,7 @@ describe("session model restore from a built-in provider's discovery", () => {
 			modelRegistry: overrides.modelRegistry ?? setup.modelRegistry,
 			settings: overrides.settings ?? Settings.isolated({ modelRoles: { default: DEFAULT } }),
 			hasUI: overrides.hasUI ?? true,
+			allowSessionModelFallback: overrides.allowSessionModelFallback,
 			extensions: [],
 			rules: [],
 			preloadedCustomToolPaths: [],
@@ -216,9 +227,12 @@ describe("session model restore from a built-in provider's discovery", () => {
 	}
 
 	/** Starts a session on the settings default, to switch from. */
-	async function liveSession(setup: Setup): Promise<AgentSession> {
+	async function liveSession(
+		setup: Setup,
+		overrides: { allowSessionModelFallback?: boolean } = {},
+	): Promise<AgentSession> {
 		const sessionsDir = setup.tempDir.join("sessions");
-		const { session } = await start(setup, SessionManager.create(setup.tempDir.path(), sessionsDir));
+		const { session } = await start(setup, SessionManager.create(setup.tempDir.path(), sessionsDir), overrides);
 		expect(modelKey(session)).toBe(DEFAULT);
 		return session;
 	}
@@ -467,6 +481,50 @@ describe("session model restore from a built-in provider's discovery", () => {
 			later: { seconds: 3, value: true, model: DEFAULT, asked: true },
 		});
 	}, 60_000);
+
+	test("a switch that may not fall back joins the list an earlier switch stopped waiting for, and restores the model", async () => {
+		// If this regresses, a switch to a session that may not fall back refuses at once within a minute of a switch that
+		// fell back after 3 s, while the list it needs is still on its way.
+		let localLists = 0;
+		const setup = await anthropicSetup({
+			providers: {
+				localp: {
+					baseUrl: LOCAL,
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "openai-models-list" },
+				},
+			},
+			route: url => {
+				if (!url.startsWith(LOCAL_LIST)) return undefined;
+				localLists++;
+				const list = Response.json({ data: [{ id: LOCAL_ID, context_length: 65_536 }] });
+				return new Promise(resolve => setTimeout(resolve, 6_000, list));
+			},
+		});
+		const passes = trackPasses(setup);
+		const session = await liveSession(setup, { allowSessionModelFallback: false });
+		// Its saved default is available, so the switch to it falls back.
+		const fallsBack = await writeSession(setup, [
+			[DEFAULT, "default"],
+			[LOCAL_MODEL, "plan"],
+		]);
+		const refuses = await writeSession(setup, [[LOCAL_MODEL, "default"]]);
+		vi.useFakeTimers();
+		const outcome = async (file: string) => {
+			const switched = await onFakeClock(() => session.switchSession(file));
+			const error = switched.error instanceof Error ? switched.error.message : switched.error;
+			return { seconds: switched.seconds, value: switched.value, error, model: modelKey(session) };
+		};
+		const first = await outcome(fallsBack);
+		const second = await outcome(refuses);
+		await onFakeClock(() => Promise.all(passes));
+		expect({ first, second, localLists }).toEqual({
+			first: { seconds: 3, value: true, error: undefined, model: DEFAULT },
+			second: { seconds: 3, value: true, error: undefined, model: LOCAL_MODEL },
+			localLists: 1,
+		});
+	}, 30_000);
 
 	test("a list that answers after 2 s restores the saved model", async () => {
 		const setup = await anthropicSetup({ listDelayMs: 2_000 });

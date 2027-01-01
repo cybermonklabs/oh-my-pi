@@ -2022,14 +2022,18 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * {@link refreshDiscoverableProviders} for a session-model restore, waiting at most `waitMs` (else the whole pass) and
-	 * skipping a provider whose last such refresh failed or outlasted its wait within {@link DISCOVERY_RETRY_INTERVAL_MS}.
-	 * The pass goes on in the background. Never rejects. Resolves whether it asked any provider.
+	 * {@link refreshDiscoverableProviders} for a session-model restore, waiting at most `waitMs` (else the whole pass).
+	 * A restore given `waitMs`, which can fall back, skips a provider whose last such refresh failed or outlasted its
+	 * wait within {@link DISCOVERY_RETRY_INTERVAL_MS}. A restore without it, which refuses without the saved model, asks
+	 * the provider anyway, and joins its pass while one still runs. The pass goes on in the background. Never rejects.
+	 * Resolves whether it asked any provider.
 	 */
 	async refreshForSessionModelRestore(providerIds: Iterable<string>, waitMs?: number): Promise<boolean> {
 		const now = Date.now();
 		const providers = [...providerIds].filter(
-			provider => (this.#restoreRefreshMissedAt.get(provider) ?? -Infinity) + DISCOVERY_RETRY_INTERVAL_MS <= now,
+			provider =>
+				waitMs === undefined ||
+				(this.#restoreRefreshMissedAt.get(provider) ?? -Infinity) + DISCOVERY_RETRY_INTERVAL_MS <= now,
 		);
 		if (providers.length === 0) return false;
 		const pass = this.refreshDiscoverableProviders(providers).then(
