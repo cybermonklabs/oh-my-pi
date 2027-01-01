@@ -24,7 +24,15 @@ export async function installPlugins(root: string, ...names: string[]): Promise<
 	for (const name of names) await pluginPackage(path.join(root, "node_modules", name), name);
 }
 
-export async function runBun(args: string[], cwd: string, env?: Record<string, string | undefined>) {
+/**
+ * Runs `bun` with `args`, by default in this process's environment: Bun gives a child spawned without an `env` the
+ * environment the process started with, which lacks the daemon dir the test preload set (test/preload.ts).
+ */
+export async function runBun(
+	args: string[],
+	cwd: string,
+	env: Record<string, string | undefined> = { ...process.env },
+) {
 	const child = Bun.spawn([process.execPath, ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [exitCode, stdout, stderr] = await Promise.all([
 		child.exited,
