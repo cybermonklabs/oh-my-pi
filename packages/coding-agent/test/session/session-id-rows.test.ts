@@ -955,7 +955,8 @@ describe("session id rows", () => {
 					return { left, statements: sent.filter(query => query.includes(ids)) };
 				};
 				// Each statement on the id table finds its rows by a key or a range of an index (an insert, of a row the
-				// delete put back, by its key); on PostgreSQL its plan, with sequential scans priced out, scans no
+				// delete put back, by its key; a read of the id rows of listed files, by the key of each session row the
+				// list finds); on PostgreSQL its plan, with sequential scans priced out, scans no
 				// table: no `Seq Scan`, and no index scan without an `Index Cond` (a walk of a whole index, which
 				// pricing sequential scans out may pick instead of a `Seq Scan`).
 				interface PlanNode {
@@ -975,7 +976,10 @@ describe("session id rows", () => {
 				const expectNoScan = async (statements: string[]): Promise<void> => {
 					expect(statements.length).toBeGreaterThan(0);
 					for (const query of statements) {
-						const keyed = /^INSERT INTO |WHERE (i\.)?path (= |>= |COLLATE "C" >= |IN \()/.test(query);
+						const keyed =
+							/^INSERT INTO |WHERE (i\.)?path (= |>= |COLLATE "C" >= |IN \()|ON i\.path = f\.path WHERE f\.path IN \(/.test(
+								query,
+							);
 						expect({ query, keyed }).toEqual({ query, keyed: true });
 					}
 					if (db.adapter !== "postgres") return;
