@@ -207,6 +207,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.hasPendingMessages,
+			hasQueuedMessages: () => session.queuedMessageCount > 0,
 			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
