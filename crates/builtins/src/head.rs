@@ -511,7 +511,7 @@ fn check_held(held: usize, limit: usize) -> std::io::Result<()> {
 /// leave within `limit`, and one byte more, which tells an input past the
 /// limit from one that ends there.
 fn read_room(held: usize, limit: usize) -> u64 {
-	u64::try_from(limit.saturating_sub(held).saturating_add(1)).unwrap_or(u64::MAX)
+	u64::try_from(limit.saturating_sub(held).saturating_add(1 << 20)).unwrap_or(u64::MAX)
 }
 
 struct TakeAllLinesBuffer {
