@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { renameExchange, renameNoReplace } from "../native/fs-publication.js";
+import { renameNoReplace } from "../native/fs-publication.js";
 import { evalScript, failureOf, useTempDirs } from "./helpers/tnatives1";
 
 const tempDir = useTempDirs();
@@ -113,66 +113,5 @@ describe("renameNoReplace", () => {
 		expect((error as Error).message).toContain(stage);
 		expect(await fs.lstat(parent).catch(() => undefined)).toBeUndefined();
 		expect(await Bun.file(stage).text()).toBe("staged");
-	});
-});
-
-// The marketplace cache converts a plain plugin directory into a link to a new copy by trading a prepared
-// link with it, so a reader of the version path never finds it missing.
-describe("renameExchange", () => {
-	test("importing the lazy subpath does not load an addon", async () => {
-		const wrapper = new URL("../native/fs-publication.js", import.meta.url).href;
-		const loader = new URL("../native/loader-state.js", import.meta.url).href;
-		const result = await evalScript(`
-			import { renameExchange } from ${JSON.stringify(wrapper)};
-			import { nativeAddonStatus } from ${JSON.stringify(loader)};
-			console.log(JSON.stringify({ callable: typeof renameExchange, addon: nativeAddonStatus() }));
-		`);
-
-		expect(result.exitCode).toBe(0);
-		expect(result.stderr).toBe("");
-		expect(JSON.parse(result.stdout)).toEqual({ callable: "function", addon: null });
-	});
-
-	test.skipIf(process.platform !== "linux")("trades a directory with a link to another directory", async () => {
-		const dir = tempDir("pi-rename-exchange-");
-		const key = path.join(dir, "key");
-		await Bun.write(path.join(key, "file.txt"), "old");
-		const before = await fs.stat(key);
-		await Bun.write(path.join(dir, "copy", "file.txt"), "new");
-		const link = path.join(dir, "link");
-		await fs.symlink("copy", link);
-
-		const result = await renameExchange(link, key);
-
-		// A filesystem without the flag reports so; this suite's temp directory must support it.
-		expect(result).toEqual({ outcome: "exchanged" });
-		expect(await fs.readlink(key)).toBe("copy");
-		expect(await Bun.file(path.join(key, "file.txt")).text()).toBe("new");
-		const moved = await fs.lstat(link);
-		expect([moved.isDirectory(), moved.dev, moved.ino]).toEqual([true, before.dev, before.ino]);
-		expect(await Bun.file(path.join(link, "file.txt")).text()).toBe("old");
-	});
-
-	test.skipIf(process.platform !== "linux")("rejects a missing name and leaves the other in place", async () => {
-		const dir = tempDir("pi-rename-exchange-");
-		const present = path.join(dir, "present");
-		await Bun.write(path.join(present, "file.txt"), "kept");
-
-		const error = await failureOf(renameExchange(present, path.join(dir, "missing")));
-
-		expect(error).toBeInstanceOf(Error);
-		expect((error as Error).message).toContain(present);
-		expect(await Bun.file(path.join(present, "file.txt")).text()).toBe("kept");
-	});
-
-	test.skipIf(process.platform === "linux")("reports unsupported and moves nothing off Linux", async () => {
-		const dir = tempDir("pi-rename-exchange-");
-		const first = path.join(dir, "first.txt");
-		const second = path.join(dir, "second.txt");
-		await Bun.write(first, "first");
-		await Bun.write(second, "second");
-
-		expect((await renameExchange(first, second)).outcome).toBe("unsupported");
-		expect([await Bun.file(first).text(), await Bun.file(second).text()]).toEqual(["first", "second"]);
 	});
 });

@@ -5449,46 +5449,6 @@ export interface RecordedFile {
 }
 
 /**
- * Trade the entries at `source` and `destination` in one step: afterwards
- * `source` names what `destination` named and the reverse. Both must exist;
- * either may be a file, a directory or a symlink, and a symlink is traded
- * itself, not followed. A reader of either name finds an entry there at every
- * moment.
- *
- * Resolves `exchanged` when the names traded, and `unsupported` when this
- * system cannot do it in one step: an operating system other than Linux, a
- * Linux kernel before 3.15 (`ENOSYS`), or a filesystem without
- * `RENAME_EXCHANGE` (`EINVAL`, `EOPNOTSUPP`). `EINVAL` also refuses an
- * exchange of a directory with its own subtree. Nothing moves then. Every
- * other failure rejects with the operating system's error, including a
- * missing name, another filesystem and a permission failure. Runs on the
- * libuv thread pool.
- */
-export declare function renameExchange(source: string, destination: string): Promise<RenameExchangeResult>
-
-/** What `renameExchange` did. */
-export declare enum RenameExchangeOutcome {
-  /** `source` and `destination` traded places in one step. */
-  Exchanged = 'exchanged',
-  /**
-   * This operating system, kernel or filesystem cannot trade two names in
-   * one step. Nothing moved.
-   */
-  Unsupported = 'unsupported',
-}
-
-/** What `renameExchange` resolves to. */
-export interface RenameExchangeResult {
-  outcome: RenameExchangeOutcome
-  /**
-   * For `unsupported` on Linux only: the type of the filesystem holding
-   * `destination`'s directory, from the mount table or else as its `statfs`
-   * magic number, when it can be read.
-   */
-  filesystem?: string
-}
-
-/**
  * Move `source` to `destination` in one rename that never replaces an
  * existing entry.
  *

@@ -20,13 +20,6 @@
 //! `ENOSYS` and `EINVAL` as an `unsupported` outcome instead, so its caller can
 //! choose what to do; every other error still rejects. Other operating systems
 //! have no such call here and always fail with [`io::ErrorKind::Unsupported`].
-//!
-//! `renameExchange` trades two existing names in one step, so a reader of
-//! either name always finds an entry there: Linux calls `renameat2(AT_FDCWD,
-//! source, AT_FDCWD, destination, RENAME_EXCHANGE)`. Every other operating
-//! system reports it as `unsupported` (macOS `renamex_np` with `RENAME_SWAP`
-//! is not wired up, as nothing here can test it), and so does a Linux kernel
-//! or filesystem that answers `ENOSYS`, `EINVAL` or `EOPNOTSUPP`.
 
 use std::{io, path::Path};
 
@@ -211,120 +204,6 @@ pub(crate) fn rename_no_replace(_source: &Path, _destination: &Path) -> io::Resu
 	Err(io::Error::new(io::ErrorKind::Unsupported, "no exclusive rename on this operating system"))
 }
 
-/// `RENAME_EXCHANGE` from the kernel's `<linux/fs.h>`.
-#[cfg(target_os = "linux")]
-const RENAME_EXCHANGE: libc::c_uint = 2;
-
-/// What `renameExchange` did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[napi(string_enum)]
-pub enum RenameExchangeOutcome {
-	/// `source` and `destination` traded places in one step.
-	#[napi(value = "exchanged")]
-	Exchanged,
-	/// This operating system, kernel or filesystem cannot trade two names in
-	/// one step. Nothing moved.
-	#[napi(value = "unsupported")]
-	Unsupported,
-}
-
-/// What `renameExchange` resolves to.
-#[napi(object, object_from_js = false)]
-pub struct RenameExchangeResult {
-	pub outcome:    RenameExchangeOutcome,
-	/// For `unsupported` on Linux only: the type of the filesystem holding
-	/// `destination`'s directory, from the mount table or else as its `statfs`
-	/// magic number, when it can be read.
-	pub filesystem: Option<String>,
-}
-
-/// Trade the entries at `source` and `destination` in one step: afterwards
-/// `source` names what `destination` named and the reverse. Both must exist;
-/// either may be a file, a directory or a symlink, and a symlink is traded
-/// itself, not followed. A reader of either name finds an entry there at every
-/// moment.
-///
-/// Resolves `exchanged` when the names traded, and `unsupported` when this
-/// system cannot do it in one step: an operating system other than Linux, a
-/// Linux kernel before 3.15 (`ENOSYS`), or a filesystem without
-/// `RENAME_EXCHANGE` (`EINVAL`, `EOPNOTSUPP`). `EINVAL` also refuses an
-/// exchange of a directory with its own subtree. Nothing moves then. Every
-/// other failure rejects with the operating system's error, including a
-/// missing name, another filesystem and a permission failure. Runs on the
-/// libuv thread pool.
-#[napi(js_name = "renameExchange")]
-pub fn rename_exchange_promise(
-	source: String,
-	destination: String,
-) -> task::Promise<RenameExchangeResult> {
-	task::blocking("fs_publication.rename_exchange", (), move |_| {
-		let (from, to) = (Path::new(&source), Path::new(&destination));
-		exchange_result(from, to).map_err(|error| {
-			Error::from_reason(format!("Exchanging {source} with {destination} failed: {error}"))
-		})
-	})
-}
-
-/// [`rename_exchange`] as `renameExchange` reports it: a missing capability is
-/// an outcome, every other failure an error.
-fn exchange_result(source: &Path, destination: &Path) -> io::Result<RenameExchangeResult> {
-	use RenameExchangeOutcome as Outcome;
-
-	match rename_exchange(source, destination) {
-		Ok(()) => Ok(RenameExchangeResult { outcome: Outcome::Exchanged, filesystem: None }),
-		Err(error) if exchange_unsupported(&error) => Ok(RenameExchangeResult {
-			outcome:    Outcome::Unsupported,
-			filesystem: if cfg!(target_os = "linux") { filesystem_type(destination) } else { None },
-		}),
-		Err(error) => Err(error),
-	}
-}
-
-/// Linux's answer when no rename here can trade two names: `ENOSYS` before
-/// kernel 3.15, and `EINVAL` or `EOPNOTSUPP` (the same value as `ENOTSUP` on
-/// Linux) from a filesystem without `RENAME_EXCHANGE`. Elsewhere
-/// [`rename_exchange`] reports [`io::ErrorKind::Unsupported`].
-fn exchange_unsupported(error: &io::Error) -> bool {
-	#[cfg(target_os = "linux")]
-	{
-		if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
-			return true;
-		}
-	}
-	error.kind() == io::ErrorKind::Unsupported
-}
-
-/// Trade `source` and `destination` in one `renameat2` call with
-/// `RENAME_EXCHANGE`, through `syscall(2)` for the reason
-/// [`rename_no_replace`] gives.
-#[cfg(target_os = "linux")]
-pub(crate) fn rename_exchange(source: &Path, destination: &Path) -> io::Result<()> {
-	let (source, destination) = (c_path(source)?, c_path(destination)?);
-	// SAFETY: both pointers are live NUL-terminated paths for the duration of
-	// the call, resolved against the working directory like rename(2); the
-	// only flag is the documented exchange request.
-	let result = unsafe {
-		libc::syscall(
-			libc::SYS_renameat2,
-			libc::AT_FDCWD,
-			source.as_ptr(),
-			libc::AT_FDCWD,
-			destination.as_ptr(),
-			RENAME_EXCHANGE,
-		)
-	};
-	if result != 0 {
-		return Err(io::Error::last_os_error());
-	}
-	Ok(())
-}
-
-/// No exchanging rename is wired up for this operating system.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn rename_exchange(_source: &Path, _destination: &Path) -> io::Result<()> {
-	Err(io::Error::new(io::ErrorKind::Unsupported, "no exchanging rename on this operating system"))
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 	use std::os::unix::ffi::OsStrExt as _;
@@ -493,58 +372,6 @@ mod tests {
 		assert!(unsupported(libc::EINVAL));
 		let failures = [libc::EEXIST, libc::EACCES, libc::EPERM, libc::EXDEV, libc::ENOENT];
 		for errno in failures {
-			assert!(!unsupported(errno), "errno {errno}");
-		}
-	}
-
-	/// The marketplace cache trades a prepared link with a plain directory: the
-	/// directory keeps its identity and contents under the other name, and the
-	/// link is traded itself, not followed.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn exchanges_a_directory_with_a_symlink() {
-		let root = tempfile::tempdir().expect("temp dir");
-		let directory = root.path().join("key");
-		fs::create_dir(&directory).expect("create directory");
-		fs::write(directory.join("file.txt"), b"old").expect("write old file");
-		let before = identity(&directory);
-		let copy = root.path().join("copy");
-		fs::create_dir(&copy).expect("create copy");
-		fs::write(copy.join("file.txt"), b"new").expect("write new file");
-		let link = root.path().join("link");
-		std::os::unix::fs::symlink("copy", &link).expect("create link");
-
-		rename_exchange(&link, &directory).expect("exchange");
-
-		assert_eq!(fs::read_link(&directory).expect("key is now the link"), Path::new("copy"));
-		assert_eq!(fs::read(directory.join("file.txt")).expect("read through link"), b"new");
-		assert_eq!(identity(&link), before);
-		assert_eq!(fs::read(link.join("file.txt")).expect("read old directory"), b"old");
-	}
-
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn refuses_to_exchange_with_a_missing_name() {
-		let root = tempfile::tempdir().expect("temp dir");
-		let present = root.path().join("present");
-		fs::create_dir(&present).expect("create directory");
-
-		let error = rename_exchange(&present, &root.path().join("missing")).expect_err("missing name");
-
-		assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
-		assert!(present.is_dir());
-	}
-
-	/// Only a missing capability may send the cache to its compatibility path.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn reports_only_a_missing_exchange_capability_as_unsupported() {
-		let unsupported = |errno| exchange_unsupported(&io::Error::from_raw_os_error(errno));
-
-		for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP] {
-			assert!(unsupported(errno), "errno {errno}");
-		}
-		for errno in [libc::EEXIST, libc::EACCES, libc::EPERM, libc::EXDEV, libc::ENOENT] {
 			assert!(!unsupported(errno), "errno {errno}");
 		}
 	}
