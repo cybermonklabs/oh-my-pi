@@ -878,6 +878,7 @@ pub fn make_local_array(
 		if let Special::TiedArray(t) = sp
 			&& t != Tie::ZshEvalContext
 			&& tied_array_value(ex, t)?.is_none()
+			&& false
 		{
 			mark_array_unset(ex, t, true)?;
 		}
