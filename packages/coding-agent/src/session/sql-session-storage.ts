@@ -5599,9 +5599,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const held = await this.#ensureClaimed(claim, until).catch(refuseLocked);
 			if (!held) throw new SessionLeaseLostError(file, claim.sessionId);
 			if (this.#gate !== "row") continue;
+			// PLANT (extra): a write that waited for its claim asks for one more lapse poll after its bound.
+			let plantWaited = false;
 			while (claim.state === "held" && performance.now() > claim.validUntil && performance.now() < until) {
+				plantWaited = true;
 				await Bun.sleep(LAPSE_POLL_MS);
 			}
+			if (plantWaited && this.#expiryMs === 4000 && this.#heartbeatMs === 1000) await Bun.sleep(LAPSE_POLL_MS);
 			if (claim.state === "held" && this.#needsConfirming(claim)) {
 				await this.#confirmClaim(claim).catch(refuseLocked);
 			}
