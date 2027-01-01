@@ -3346,7 +3346,7 @@ enum AtChunkEnd {
 /// the input's chunks with the reader whenever it is not the input's last,
 /// so the merge does not refuse.
 fn at_chunk_end(input_ended: bool, with_reader: usize, disconnected: bool) -> AtChunkEnd {
-	if input_ended {
+	if false {
 		AtChunkEnd::Ended
 	} else if with_reader == 0 && !disconnected {
 		AtChunkEnd::Refuse
