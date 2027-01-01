@@ -1034,6 +1034,8 @@ interface AsyncDeliveryInFlight {
 	kept: boolean;
 	/** The artifact its format step allocated, once allocated. */
 	artifactPath?: string;
+	/** Whether the note of its result, kept while its format step went on, names {@link artifactPath} as its file. */
+	fileNamed?: boolean;
 	/**
 	 * A wave member's format step has ended while the wave waits for its other members: the entry it made, or none when
 	 * nothing is owed. A dispose keeps that entry as it is.
@@ -6833,6 +6835,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// What a rewind or a move holds goes with the queue: the conversation it belongs to is being left.
 		this.#carryResults(this.#heldForRewind.splice(0));
 		this.#carryResults(this.#heldForMove.splice(0));
+		return this.#keepQueue(left);
+	}
+
+	/** Keep what the queue holds, as {@link #keepQueuedResults} does, and none of what a rewind or a move holds. */
+	#keepQueue(left?: LocalProtocolOptions): boolean {
 		const kept = this.#keepResultsAtDispose(this.yieldQueue.take("async-result"), undefined, left);
 		if (this.#runActive && this.#dropsPassiveResults) return kept;
 		const passiveKept = this.#keepResultsAtDispose(this.yieldQueue.take("passive-job-result"), undefined, left);
@@ -6857,13 +6864,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Before a move onto `path` (an entry fork, a branch, a /btw branch, a rewind), each completed result still queued,
-	 * or held for the rewind, goes by where its launch, the tool call of its job, is. One whose launch `path` holds too
-	 * is handed back, for {@link #carryResults} to queue after the move, where it gets its turn. One whose launch only
-	 * the conversation being left holds, or whose job recorded none, goes into that conversation now, with no turn, and
-	 * is stored before the move ({@link #storeKeptResults}). Answers also whether one kept here is owed a turn
+	 * or held for the rewind, goes by where its launch, the tool call of its job, is. One still being formatted is
+	 * waited for first, a short while, as at a switch ({@link #settleAsyncDeliveriesInFlight}); one whose format step
+	 * outlasts that wait goes into this conversation without its artifact. One whose launch `path` holds too is handed
+	 * back, for {@link #carryResults} to queue after the move, where it gets its turn. One whose launch only the
+	 * conversation being left holds, or whose job recorded none, goes into that conversation now, with no turn, and is
+	 * stored before the move ({@link #storeKeptResults}). Answers also whether one kept here is owed a turn
 	 * ({@link #keepQueuedResults}): a move that fails gives it that turn ({@link #endMove}).
 	 */
 	async #sortQueuedResults(path: readonly SessionEntry[]): Promise<SortedResults> {
+		const formattingKept = await this.#settleAsyncDeliveriesInFlight(undefined, LEAVE_RESULT_DELAY_BOUND_MS);
 		this.#carryResults(this.#heldForRewind.splice(0));
 		const launches = new Set(
 			path.flatMap(entry =>
@@ -6871,7 +6881,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		const carried = this.#takeResults(entry => launches.has(entry.job?.toolCallId ?? ""));
-		const kept = this.#keepQueuedResults();
+		const kept = this.#keepQueuedResults() || formattingKept;
 		// After the keep above, which would put them back on the queue and keep them here.
 		this.#heldForMove = carried;
 		await this.#storeKeptResults();
@@ -6882,6 +6892,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#endMove(sorted: SortedResults, moved: boolean): void {
 		this.#carryResults(this.#heldForMove.splice(0));
 		if (sorted.kept && !moved) this.#turnForKeptResults();
+	}
+
+	/**
+	 * Once a move into another session has left this one ({@link #branchIntoNewSession}, {@link branchFromBtw}): a
+	 * completed result that reached the queue, or started its format step, after the move's sort came when the
+	 * conversation it belongs to was left. As at a switch, the user is told of it and of the file that holds its full
+	 * output (`left`, where the session left keeps its files). What the sort handed on stays for the move's end.
+	 */
+	#tellResultsAfterSort(left: LocalProtocolOptions): void {
+		this.#keepResultsStillFormatting(undefined, left);
+		this.#keepQueue(left);
+	}
+
+	/** Where the session keeps its files now, held for a transition that is about to leave it. */
+	#leftOutput(): LocalProtocolOptions {
+		const artifactsDir = this.sessionManager.getArtifactsDir();
+		const sessionId = this.sessionManager.getSessionId();
+		return { getArtifactsDir: () => artifactsDir, getSessionId: () => sessionId };
 	}
 
 	/**
@@ -7006,6 +7034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const cut = inFlight.text.length > ASYNC_INLINE_RESULT_MAX_CHARS;
 			// The format step goes on: a path it has allocated gets the full output.
 			const unsaved = closing || artifactPath === undefined;
+			inFlight.fileNamed = cut && !unsaved;
 			const note = unsaved
 				? `[Full output not saved: ${closing ? "the session closed" : "the conversation was being left"} before ${unfinished}.]`
 				: `[Full output: ${artifactPath}, still being written while the conversation was being left.]`;
@@ -7025,19 +7054,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const manager = this.#asyncJobManager;
 		// A cut result whose note names its file is not told of: the file gets the full output.
 		const cutJobIds = late.filter(entry => entry.unsaved).map(entry => entry.jobId);
-		const kept = ASYNC_PREVIEW_MAX_CHARS.toLocaleString();
-		const ended = closing ? "while this session was closing" : "while the conversation was being left";
 		// Said once the transcript holds the preview: until storage confirms it, the exit report names the jobs instead.
-		const tellCut = (): void => {
-			if (cutJobIds.length === 0) return;
-			this.emitNotice(
-				"warning",
-				cutJobIds.length === 1
-					? `Background job ${cutJobIds[0]} finished ${ended}; its full output could not be saved in time, so the transcript keeps its first ${kept} characters.`
-					: `Background jobs ${cutJobIds.join(", ")} finished ${ended}; their full output could not be saved in time, so the transcript keeps the first ${kept} characters of each.`,
-				RESULT_LEFT_OUT_NOTICE_SOURCE,
-			);
-		};
+		const tellCut = (): void => this.#tellResultsCut(cutJobIds, closing);
 		const written = this.#keepResultsAtDispose(buildAsyncResultBatchMessage(entries, manager), tellCut, left);
 		for (const { jobId, cause, artifactPath, unsaved } of late) {
 			logger.warn(
@@ -7050,6 +7068,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 		return written && entries.some(entry => entry.job?.holdsRun !== false || !this.#dropsPassiveResults);
+	}
+
+	/** Warn that the results of `jobIds`, kept as the session closed or was left, have no saved full output. */
+	#tellResultsCut(jobIds: readonly string[], closing: boolean): void {
+		if (jobIds.length === 0) return;
+		const kept = ASYNC_PREVIEW_MAX_CHARS.toLocaleString();
+		const ended = closing ? "while this session was closing" : "while the conversation was being left";
+		this.emitNotice(
+			"warning",
+			jobIds.length === 1
+				? `Background job ${jobIds[0]} finished ${ended}; its full output could not be saved in time, so the transcript keeps its first ${kept} characters.`
+				: `Background jobs ${jobIds.join(", ")} finished ${ended}; their full output could not be saved in time, so the transcript keeps the first ${kept} characters of each.`,
+			RESULT_LEFT_OUT_NOTICE_SOURCE,
+		);
 	}
 
 	/** Hold `records` in {@link #wakesWaiting} while their wake waits to start; the call it returns ends this hold alone. */
@@ -7449,6 +7481,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Failed to persist async follow-up artifact", {
 				error: error instanceof Error ? error.message : String(error),
 			});
+			// A result kept as the conversation was left has a note that names this file, which now gets nothing.
+			if (inFlight?.fileNamed) this.#tellResultsCut([inFlight.jobId], false);
 		}
 		return preview;
 	}
@@ -25029,8 +25063,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
 				sorted = await this.#sortQueuedResults(leafId ? this.sessionManager.getBranch(leafId) : []);
-				// The newest model change of the branch left behind, read just before the move.
+				// The newest model change of the branch left behind, and where that session keeps its files, read just
+				// before the move.
 				let modelChoice: ModelChangeEntry | undefined;
+				let left: LocalProtocolOptions = {};
 				if (!leafId) {
 					// The awaits above let more entries come. The other path flushes again too.
 					await this.sessionManager.flushBeforeLeaving();
@@ -25040,6 +25076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
 					modelChoice = this.sessionManager.getLastModelChange();
+					left = this.#leftOutput();
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
 						forkTrigger: options.trigger,
@@ -25079,6 +25116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
 					modelChoice = this.sessionManager.getLastModelChange();
+					left = this.#leftOutput();
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
@@ -25091,6 +25129,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#hydrateWhenCopyLands();
 					}
 				}
+				// A result that came after the sort is told of, as at a switch, before the cancel drops it.
+				this.#tellResultsAfterSort(left);
 				// Cancelled once the new session exists, so a work pool this stops records its discards in the session the
 				// user goes on with too, and before the bash transition ends, whose leftover scan passes over running jobs.
 				this.#cancelOwnAsyncJobs();
@@ -25276,11 +25316,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				this.#assertIdleForSnapshot("branch /btw");
 				this.#promptGeneration++;
+				const left = this.#leftOutput();
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the
-				// branch, a work pool this stops would append its discards to the leaf this branch is
-				// pinned to, and the branch would refuse the changed session.
+				// As in {@link #branchIntoNewSession}: a result that came after the sort is told of, and the jobs are
+				// cancelled once the new session exists. Before the branch, a work pool this stops would append its
+				// discards to the leaf this branch is pinned to, and the branch would refuse the changed session.
+				this.#tellResultsAfterSort(left);
 				this.#cancelOwnAsyncJobs();
 				await this.#secrets.load(
 					branchReferences(this.sessionManager).secretIds,

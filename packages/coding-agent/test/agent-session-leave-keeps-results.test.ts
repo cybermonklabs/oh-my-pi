@@ -610,6 +610,42 @@ describe("a background result of the conversation that is left", () => {
 		});
 	}
 
+	it("whose note names its file, and whose write of that file then fails, is told of once", async () => {
+		using dir = TempDir.createSync("leave-result-");
+		const { live, jobs, outgoingFile, notices } = await start(dir.path());
+		const manager = live.sessionManager;
+		const writing = Promise.withResolvers<void>();
+		const failing = Promise.withResolvers<void>();
+		let file: string | undefined;
+		const allocate = manager.allocateArtifactPath.bind(manager);
+		vi.spyOn(manager, "allocateArtifactPath").mockImplementation(async (...args) => {
+			const reserved = await allocate(...args);
+			file = reserved.path;
+			return reserved;
+		});
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async () => {
+			writing.resolve();
+			await failing.promise;
+			throw new Error("the disk is full");
+		});
+		jobs.register("task", "outgoing", async () => `${MARKER}${"x".repeat(200_000)}`, { id: "job", ownerId: OWNER });
+		await writing.promise;
+		expect(await live.newSession()).toBe(true);
+		// The keep at the bound named the file: no warning then. The write fails after it.
+		failing.resolve();
+		const warning = "Background job job finished while the conversation was being left;";
+		await until(() => notices.some(notice => notice.startsWith(warning)), 2_000).catch(() => {});
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: OWNER } });
+		await Bun.sleep(200);
+
+		const note = `[Full output: ${file}, still being written while the conversation was being left.]`;
+		expect({
+			copies: await copies(outgoingFile),
+			noted: (await Bun.file(outgoingFile).text()).includes(JSON.stringify(note).slice(1, -1)),
+			told: notices.filter(notice => notice.startsWith(warning)).length,
+		}).toEqual({ copies: 1, noted: true, told: 1 });
+	});
+
 	it("kept by a newSession() that the store refuses afterwards gets its one turn", async () => {
 		using dir = TempDir.createSync("leave-result-");
 		const { live, jobs, mock, outgoingFile } = await start(dir.path());
