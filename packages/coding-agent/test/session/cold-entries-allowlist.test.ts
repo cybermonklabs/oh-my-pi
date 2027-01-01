@@ -22,7 +22,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 
-/** The message fields a cold message keeps as data while small: what the readers of every turn read. */
+/**
+ * The message fields a cold message keeps as data while small: what the readers of every turn read. A reply's `usage`
+ * lies in the store; the prompt-cache scan reads its two counters from a mark.
+ */
 const READ_EVERY_TURN = [
 	"role",
 	"stopReason",
@@ -33,7 +36,6 @@ const READ_EVERY_TURN = [
 	"provider",
 	"model",
 	"api",
-	"usage",
 	"responseId",
 	"customType",
 	"display",

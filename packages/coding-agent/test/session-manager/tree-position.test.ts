@@ -243,48 +243,82 @@ describe("SessionEntryIndex.treePosition", () => {
 	});
 
 	it.each([
-		{ shape: "a single line", forked: false, expected: undefined },
-		{ shape: "a fork near the root", forked: true, expected: { branch: { index: 2, count: 2 }, ahead: 0 } },
-	])("visits at most two entries per append on $shape, however long the branch", ({ forked, expected }) => {
-		const session = SessionManager.inMemory();
-		session.appendMessage(userMsg("prompt 1"));
-		const reply = session.appendMessage(assistantMsg("reply 1"));
-		if (forked) {
-			session.appendMessage(userMsg("prompt 2"));
-			session.branch(reply);
-			session.appendMessage(userMsg("prompt 2, asked again"));
-		}
-		const head = session.getEntries().length;
-		for (let turn = 3; turn <= 500; turn++) {
-			session.appendMessage(userMsg(`prompt ${turn}`));
-			session.appendMessage(assistantMsg(`reply ${turn}`));
-		}
+		{ shape: "a single line", forked: false, planted: false, lookups: 1, expected: undefined },
+		{
+			shape: "a fork near the root",
+			forked: true,
+			planted: false,
+			lookups: 2,
+			expected: { branch: { index: 2, count: 2 }, ahead: 0 },
+		},
+		{
+			shape: "a fork near the root, with two ids of one hash",
+			forked: true,
+			planted: true,
+			lookups: 2,
+			expected: { branch: { index: 2, count: 2 }, ahead: 0 },
+		},
+	])(
+		"reads at most two entries per append on $shape, and by id alone those its id lookups land on, however long the branch",
+		({ forked, planted, lookups, expected }) => {
+			const session = SessionManager.inMemory();
+			session.appendMessage(userMsg("prompt 1"));
+			const reply = session.appendMessage(assistantMsg("reply 1"));
+			if (forked) {
+				session.appendMessage(userMsg("prompt 2"));
+				session.branch(reply);
+				session.appendMessage(userMsg("prompt 2, asked again"));
+			}
+			const head = session.getEntries().length;
+			for (let turn = 3; turn <= 500; turn++) {
+				session.appendMessage(userMsg(`prompt ${turn}`));
+				session.appendMessage(assistantMsg(`reply ${turn}`));
+			}
 
-		// Replay the entries into an index as appends, reading the position after each as the status line does.
-		const visited = new Set<string>();
-		let counting = false;
-		const index = new SessionEntryIndex();
-		const visitsPerAppend: number[] = [];
-		for (const [position, entry] of session.getEntries().entries()) {
-			index.insert(
-				new Proxy(entry, {
-					get(target, key, receiver) {
-						if (counting) visited.add(target.id);
-						return Reflect.get(target, key, receiver);
-					},
-				}),
+			// Replay the entries into an index as appends, reading the position after each as the status line does.
+			const entries = renamed(session.getEntries(), planted ? PLANTED_IDS : new Map());
+			// Each id has a hash of its own but the planted two, which share one.
+			expect(new Set(entries.map(entry => Bun.hash.xxHash32(entry.id))).size).toBe(
+				entries.length - (planted ? 1 : 0),
 			);
-			visited.clear();
-			counting = true;
-			index.treePosition();
-			counting = false;
-			if (position >= head) visitsPerAppend.push(visited.size);
-		}
+			const visited = new Set<string>();
+			const idsRead = new Set<string>();
+			let counting = false;
+			const index = new SessionEntryIndex();
+			const visitsPerAppend: number[] = [];
+			const idOnlyPerAppend: number[] = [];
+			for (const [position, entry] of entries.entries()) {
+				index.insert(
+					new Proxy(entry, {
+						get(target, key, receiver) {
+							// A read of any field but the id is a visit, as a walk back to the fork reads each entry's parent. An
+							// entry whose id alone is read is counted apart: an id lookup reads the id of each entry its hash lands
+							// on, one more where two ids share a hash, and a scan of the ids reads every entry's.
+							if (counting) (key === "id" ? idsRead : visited).add(target.id);
+							return Reflect.get(target, key, receiver);
+						},
+					}),
+				);
+				visited.clear();
+				idsRead.clear();
+				counting = true;
+				index.treePosition();
+				counting = false;
+				if (position >= head) {
+					visitsPerAppend.push(visited.size);
+					idOnlyPerAppend.push([...idsRead].filter(id => !visited.has(id)).length);
+				}
+			}
 
-		expect(visitsPerAppend).toHaveLength(996);
-		expect(Math.max(...visitsPerAppend)).toBeLessThanOrEqual(2);
-		expect(index.treePosition()).toEqual(expected);
-	});
+			expect(visitsPerAppend).toHaveLength(996);
+			// The fork's entry and its sibling.
+			expect(Math.max(...visitsPerAppend)).toBeLessThanOrEqual(2);
+			// The entries of the lookups, the leaf's and on a fork its parent's, and the other planted id where a lookup
+			// lands on the hash the two share.
+			expect(Math.max(...idOnlyPerAppend)).toBeLessThanOrEqual(lookups + (planted ? 1 : 0));
+			expect(index.treePosition()).toEqual(expected);
+		},
+	);
 
 	it("reads the tree position after an off-branch user message without scanning back to the fork", () => {
 		const session = SessionManager.inMemory();
@@ -297,24 +331,30 @@ describe("SessionEntryIndex.treePosition", () => {
 			session.appendMessage(userMsg(`prompt ${turn}`));
 			session.appendMessage(assistantMsg(`reply ${turn}`));
 		}
+		const entries = renamed(session.getEntries(), OFF_BRANCH_PLANTED_IDS);
+		// Each id has a hash of its own but the planted two, which share one.
+		expect(new Set(entries.map(entry => Bun.hash.xxHash32(entry.id))).size).toBe(entries.length - 1);
 		const visited = new Set<string>();
+		const idsRead = new Set<string>();
 		let counting = false;
 		const counted = (entry: SessionEntry): SessionEntry =>
 			new Proxy(entry, {
 				get(target, key, receiver) {
-					if (counting) visited.add(target.id);
+					// As in the read per append above: a read of any field but the id is a visit, and an entry whose id alone
+					// is read is counted apart.
+					if (counting) (key === "id" ? idsRead : visited).add(target.id);
 					return Reflect.get(target, key, receiver);
 				},
 			});
 		const index = new SessionEntryIndex();
-		for (const entry of session.getEntries()) index.insert(counted(entry));
+		for (const entry of entries) index.insert(counted(entry));
 		const before = index.treePosition();
 
 		// A user message under the side branch, appended without moving the leaf.
 		const question = {
 			type: "message",
 			id: "side-question",
-			parentId: side,
+			parentId: entries[session.getEntries().findIndex(entry => entry.id === side)]!.id,
 			timestamp: new Date().toISOString(),
 			message: userMsg("a question on the side"),
 			activeLeafId: index.leafId(),
@@ -324,10 +364,13 @@ describe("SessionEntryIndex.treePosition", () => {
 		const after = index.treePosition();
 		counting = false;
 		expect(visited.size).toBeLessThanOrEqual(4);
+		// By id alone: the entries of its two id lookups, the fork's parent's and the leaf's, and the root, whose id shares
+		// the fork parent's hash.
+		expect([...idsRead].filter(id => !visited.has(id)).length).toBeLessThanOrEqual(3);
 		expect(after).toEqual(before);
 
 		const fresh = new SessionEntryIndex();
-		for (const entry of [...session.getEntries(), question]) fresh.insert(entry);
+		for (const entry of [...entries, question]) fresh.insert(entry);
 		fresh.setLeaf(index.leafId());
 		expect(after).toEqual(fresh.treePosition());
 	});
@@ -375,3 +418,83 @@ describe("SessionEntryIndex.treePosition", () => {
 		expect(counted(withTurns) - counted(withoutTurns)).toBeLessThan(8);
 	}, 60_000);
 });
+
+/**
+ * A chain of `count` entries with ids of eight hex digits, as `generateId` makes them, each the only child of the one
+ * before.
+ */
+function chainOf(count: number): SessionEntry[] {
+	const chain: SessionEntry[] = [];
+	for (let n = 0; n < count; n++) {
+		chain.push({
+			type: "custom",
+			customType: "test.tree-position.chain",
+			id: (0x10000000 + n * 7919).toString(16),
+			parentId: chain.at(-1)?.id ?? null,
+			timestamp: "2026-12-01T08:00:00.000Z",
+		});
+	}
+	return chain;
+}
+
+describe("SessionEntryIndex heap", () => {
+	it("keeps at most 60 bytes per entry for its ids and children over a 50,000-entry chain", () => {
+		const chain = chainOf(50_000);
+		// A Map from id to entry and a Map from parent id to an array of children kept about 210 bytes per entry.
+		indexBytesPerEntry(chain);
+		const counts = [indexBytesPerEntry(chain), indexBytesPerEntry(chain), indexBytesPerEntry(chain)];
+		expect(counts.sort((a, b) => a - b)[1]!).toBeLessThanOrEqual(60);
+	}, 60_000);
+
+	it("keeps at most 8 bytes per entry for the branch positions of a 150,000-entry branch", () => {
+		const count = 150_000;
+		const index = new SessionEntryIndex();
+		for (const entry of chainOf(count)) index.insert(entry);
+		// Built twice before the counted build, so the code it runs is compiled before it is counted; each kept, so the
+		// count is what the counted build adds. A table of id hashes and positions kept 2^18 slots of 8 bytes, 14 bytes
+		// an entry.
+		const held = [index.branchFacts()];
+		index.refreshBranchFacts();
+		held.push(index.branchFacts());
+		const counts: number[] = [];
+		for (let run = 0; run < 3; run++) {
+			Bun.gc(true);
+			const before = heapStats().heapSize;
+			index.refreshBranchFacts();
+			held.push(index.branchFacts());
+			Bun.gc(true);
+			counts.push((heapStats().heapSize - before) / count);
+		}
+		expect(new Set(held).size).toBe(held.length);
+		expect(held.at(-1)!.positions.get(index.leafId()!)).toBe(count - 1);
+		expect(counts.sort((a, b) => a - b)[1]!).toBeLessThanOrEqual(8);
+	}, 60_000);
+});
+
+/** Two ids of eight hex digits that `Bun.hash.xxHash32` gives one hash, planted after the fixture's first four entries. */
+const PLANTED_IDS: ReadonlyMap<number, string> = new Map([
+	[5, "09c8b8ce"],
+	[400, "0f9c366f"],
+]);
+
+/**
+ * `entries` with ids of eight hex digits made from their positions, but each position `planted` names, and each
+ * parent renamed with them.
+ */
+function renamed(entries: readonly SessionEntry[], planted: ReadonlyMap<number, string>): SessionEntry[] {
+	const ids = new Map<string, string>();
+	for (const [position, entry] of entries.entries()) {
+		ids.set(entry.id, planted.get(position) ?? (0x10000000 + position * 7919).toString(16));
+	}
+	return entries.map(entry => ({
+		...entry,
+		id: ids.get(entry.id)!,
+		parentId: entry.parentId === null ? null : ids.get(entry.parentId)!,
+	}));
+}
+
+/** The two ids of one hash, planted where the off-branch read looks an id up: the root and the fork's parent. */
+const OFF_BRANCH_PLANTED_IDS: ReadonlyMap<number, string> = new Map([
+	[0, "09c8b8ce"],
+	[1, "0f9c366f"],
+]);

@@ -1306,21 +1306,23 @@ describe("cold-entry marks and the session's change notices", () => {
 		}
 	});
 
-	// The message checked must be the one the entry's `message` accessor then reads: a slot that is a getter can give
-	// the check one message and the readers another.
-	it("records no mark again for an entry whose message slot is a getter giving different messages", () => {
+	// The message checked must be the one the entry's `message` field then holds: a field that is a getter can give the
+	// check one message and the readers another.
+	it("records no mark again for an entry whose message field is a getter giving different messages", () => {
 		using dir = TempDir.createSync("@omp-cold-mark-notices-");
 		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
 		try {
 			const entry = callTurn("ls", "eval");
 			expect(convertToColdEntry(entry, () => store, { imagesExternalized: true })).toBe(true);
-			const slot = Object.getOwnPropertySymbols(entry).find(symbol => symbol.description === "omp.coldMessage");
-			if (!slot) throw new Error("Expected a message slot");
-			const shell: unknown = Reflect.get(entry, slot);
+			const shell: unknown = Reflect.get(entry, "message");
 			const other = { role: "assistant", content: [{ type: "text", text: "other" }], timestamp: 1 };
 			Object.defineProperty(other, COLD_OWNER, { value: entry, configurable: true });
 			let reads = 0;
-			Object.defineProperty(entry, slot, { get: () => (reads++ % 2 === 0 ? other : shell), configurable: true });
+			Object.defineProperty(entry, "message", {
+				get: () => (reads++ % 2 === 0 ? other : shell),
+				enumerable: true,
+				configurable: true,
+			});
 			announce(entry);
 			expect(coldEvalCallMark(entry)).toBeUndefined();
 			expect(hasMarks(entry)).toBe(false);

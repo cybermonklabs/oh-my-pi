@@ -71,6 +71,7 @@
 - A model that failed in one session is skipped by the other sessions and subagents of the process until its cooldown ends, also after a resume. Refreshing the model list or picking the model no longer lifts the cooldown. A session with no other model is not held back by a cooldown whose end the provider did not state. A time the provider stated holds it, also after its own failure: the next prompt waits for that time within `retry.maxDelayMs`; past it, the prompt sends nothing and ends with the model and the time.
 - While a model cools, titles, `/btw`, compactions, handoffs, branch summaries, judges, advisors and extensions send nothing to it either: such a request ends at once with an error that names the model and the end of its cooldown, or goes to the caller's next model. An advisor keeps an update it could not send for its next review.
 - omp edits files with `hashline` patches by default (`edit.mode`), and Anthropic cache keepalive (`providers.anthropic.cacheKeepalive`) and idle compaction (`compaction.idleEnabled`) stay off until you turn them on.
+- Long resumed sessions hold about a quarter less heap for their older entries' indexes and cold records (measured at 550,000 entries).
 
 ### Fixed
 
