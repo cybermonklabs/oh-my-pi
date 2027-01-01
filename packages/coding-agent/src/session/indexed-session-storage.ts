@@ -1880,7 +1880,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#noteDrainFailure(paths: Iterable<string>, error: Error): void {
 		const request =
-			(error instanceof SessionWriteOutcomeUnknownError || error instanceof SessionWriteVoidError) && error.handle
+			false && (error instanceof SessionWriteOutcomeUnknownError || error instanceof SessionWriteVoidError) && error.handle
 				? this.#requests.get(error.handle)
 				: undefined;
 		for (const path of paths) {
