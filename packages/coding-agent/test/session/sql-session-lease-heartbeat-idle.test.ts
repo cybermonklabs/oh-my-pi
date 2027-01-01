@@ -910,6 +910,14 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// pass answered, unlock = the hold's timer fired, release = the locker's commit answered, all from the
 		// pass) and each wait statement (row, bound, ms, sqlstate).
 		const measAt = performance.now();
+		// STALL (release): the commit of the hold the target's first wait waits on lands 800 ms late.
+		let sawTargetWait = false;
+		let releaseStalled = false;
+		const releaseStall = (): Promise<void> => {
+			if (!sawTargetWait || releaseStalled) return Promise.resolve();
+			releaseStalled = true;
+			return Bun.sleep(800);
+		};
 		const tenth = (ms: number): number => Math.round(ms * 10) / 10;
 		const passes: Array<{ at: number; setupMs: number; answerMs: number; unlockMs: number; releaseMs: number }> =
 			[];
@@ -935,7 +943,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 						targetLocked = false;
 						const firedAt = performance.now();
 						pass.unlockMs = tenth(firedAt - passAt);
-						void unlock().then(() => {
+						void releaseStall().then(() => unlock()).then(() => {
 							pass.releaseMs = tenth(performance.now() - firedAt);
 						});
 					}, 120);
@@ -954,6 +962,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 						ms: -1,
 					} as { at: number; row: string; boundMs: number; ms: number; err?: string };
 					waits.push(wait);
+					if (wait.row === "target") sawTargetWait = true;
 					try {
 						return await connection.unsafe(query, values);
 					} catch (err) {
