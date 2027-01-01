@@ -680,7 +680,10 @@ fn zsh_return_flow(
 	// non-interactive shell at once (`zexit`): no always-list runs, nor
 	// `execlist`'s `errexit` handling (no `ZERR` trap).
 	if target.is_none() && input.is_none() {
-		exit_shell(k, vp, cx, status, Jump::Other);
+		// MUTANT: the always-lists run before a top-level return leaves.
+		if !run_always(k, vp, cx, 0, Some(TryEnd::Return(status)), false, false) {
+			exit_shell(k, vp, cx, status, Jump::Other);
+		}
 		return;
 	}
 	// `return` with a bad argument (zsh `bin_break` after `mathevali`'s
