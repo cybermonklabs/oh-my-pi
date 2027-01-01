@@ -209,8 +209,12 @@ async function sm1Result(
 		siblingHoldsSession: sibling !== undefined && seed.ids.every(id => siblingIds.has(id)),
 		siblingHoldsNew: siblingIds.has(wrote.added),
 		// The manager's records in the sibling follow A's leaf, one chain. `seed.known` holds
-		// every record of A, so A's compaction is not counted as the manager's.
-		siblingChain: sibling === undefined ? "no sibling" : chainFrom(siblingText, seed.known, seed.leaf),
+		// every record of A, so A's compaction is not counted as the manager's; B's leaf, where
+		// the session took it in before it left, is not either.
+		siblingChain:
+			sibling === undefined
+				? "no sibling"
+				: chainFrom(siblingText, siblingIds.has(leafB) ? new Set([...seed.known, leafB]) : seed.known, seed.leaf),
 		siblingMergedB: siblingIds.has(leafB),
 		edits: wrote.edited
 			? { leaf: siblingText.includes(EDIT_LEAF), shared: siblingText.includes(EDIT_SHARED) }
@@ -243,27 +247,13 @@ function sm1Expected(first: FirstWrite) {
 
 /**
  * SM1 where B has another size, the manager's store claims and the first write is not the drop: the size refusal
- * is recovered as it was before this change (the session reads the journal back, keeps B's entries and stores its
- * own there; nothing moves). Only that shape is asserted: the title and the in-place edits follow the recovery's
- * own rules, which this change leaves as they were. A store that claims nothing checks no append's size, so the other
- * store's bytes would stay under the session's writes: there the session leaves ({@link SM1_EXPECTED}).
+ * reads the journal back and takes B's entries in. B's whole write also removed the title the manager holds, so a
+ * whole write of what the manager holds would put that title back: the read proves nothing the manager may write
+ * whole, its pin serves appends alone (JournalPin.proved), its next whole write is refused, and the session leaves
+ * with B's entries ({@link SM1_EXPECTED}, the sibling holding B's leaf), the journal as B left it. A store that claims
+ * nothing checks no append's size: there the session leaves without the read.
  */
-const SM1_RECOVERED = {
-	journalBytes: "changed",
-	managerRecordInB: true,
-	journalHoldsB: true,
-	journalHoldsNew: true,
-	notices: [],
-	siblingHoldsSession: false,
-	siblingHoldsNew: false,
-	siblingChain: "no sibling",
-	siblingMergedB: false,
-	flush: "ok",
-	close: "ok",
-};
-
-/** Whether SM1's arm is the size refusal the session recovers in place ({@link SM1_RECOVERED}). */
-function sm1Recovered(claims: boolean, size: "same" | "other", first: FirstWrite): boolean {
+function sm1Merged(claims: boolean, size: "same" | "other", first: FirstWrite): boolean {
 	return claims && size === "other" && first !== "drop";
 }
 
@@ -426,12 +416,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							"SM1",
 							JSON.stringify({ adapter, claims, size, first, firstOutcome: wrote.firstOutcome, result }),
 						);
-						if (sm1Recovered(claims, size, first)) {
-							const { journalTitle: _title, edits: _edits, ...shape } = result;
-							expect(shape).toEqual(SM1_RECOVERED);
-						} else {
-							expect(result).toEqual(sm1Expected(first));
-						}
+						expect(result).toEqual({ ...sm1Expected(first), siblingMergedB: sm1Merged(claims, size, first) });
 					}, 120_000);
 				}
 			}

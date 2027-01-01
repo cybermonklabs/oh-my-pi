@@ -523,6 +523,7 @@ function unknownOutcome(pin: Pin, landed: LandedRevision | undefined): Pin {
 		tag: pin.tag,
 		...(pin.stored ? { stored: pin.stored } : {}),
 		...(pin.title ? { title: pin.title } : {}),
+		...(pin.proved === false ? { proved: false as const } : {}),
 	};
 	const held = (pin.landed ?? []).filter(
 		each => !(landed && each.text === landed.text && sameRevision(each.pin, landed.pin)),
@@ -1333,6 +1334,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					...(revision.stored ? { stored: revision.stored } : {}),
 					...(revision.title ? { title: revision.title } : {}),
 					...(revision.unknown ? { unknown: revision.unknown } : {}),
+					...(revision.proved === false ? { proved: false as const } : {}),
 				});
 			};
 			this.unpinRevision = (path, owner) => {
@@ -1354,7 +1356,9 @@ export class IndexedSessionStorage implements SessionStorage {
 				const pin = pins?.get(owner);
 				if (!pins || !pin || revision === "absent") return undefined;
 				const known = pin.unknown ?? pin;
-				if (known.stored === undefined) return undefined;
+				// A pin that does not hold the row's contents proves nothing by them: the same bytes again prove only
+				// that the row is still one the owner did not account for.
+				if (known.stored === undefined || known.proved === false) return undefined;
 				if (known.size !== revision.size || storedDigest(known.stored) !== storedSha256) return false;
 				pins.set(owner, {
 					size: revision.size,
@@ -2838,8 +2842,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePaths(
 					paths,
 					() =>
-						this.#withBase(sessionPath, deleteBase(options), options?.pinOwner, base =>
-							this.#backend.remove(paths, prefix, base),
+						this.#withBase(
+							sessionPath,
+							deleteBase(options),
+							options?.pinOwner,
+							base => this.#backend.remove(paths, prefix, base),
+							{ replaces: false },
 						),
 					{ trackDrain: false },
 				);
@@ -3029,7 +3037,11 @@ export class IndexedSessionStorage implements SessionStorage {
 							lines[0].frame.previous?.size ?? 0,
 							base,
 						),
-					{ sends: text, stored: (_, pin, counted, left) => storedAfterAppend(pin, text, counted, left) },
+					{
+						sends: text,
+						replaces: false,
+						stored: (_, pin, counted, left) => storedAfterAppend(pin, text, counted, left),
+					},
 				);
 				if (counted) this.#uncount(path, lines[0].frame, counted);
 				for (const queued of lines) queued.settled.resolve();
@@ -3049,6 +3061,7 @@ export class IndexedSessionStorage implements SessionStorage {
 					this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0, base),
 				{
 					sends: queued.line,
+					replaces: false,
 					stored: (_, pin, counted, left) => storedAfterAppend(pin, queued.line, counted, left),
 				},
 			);
@@ -3098,7 +3111,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * names) and a refusal keep the pin, and a refusal of the pin itself is marked `pinned`. Any other failure leaves
 	 * its outcome unknown: the pin matches nothing until the owner's next write reads the row and finds it untouched,
 	 * or, for an append (`sends`, the text it appends), finds the revision it told before its commit and sends that
-	 * text again first ({@link #settleUnknown}); `stored` then has no result.
+	 * text again first ({@link #settleUnknown}); `stored` then has no result. A write that `replaces` the row's bytes
+	 * or title (all but an append and a removal) is sent with a tag no row has where the owner's pin does not hold the
+	 * row's contents ({@link JournalPin.proved}): it is refused as a pinned refusal, and the row stays as the other
+	 * writer left it.
 	 */
 	async #withBase<T>(
 		path: string,
@@ -3109,6 +3125,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			wrote = () => true,
 			stored = () => undefined,
 			sends,
+			replaces = true,
 		}: {
 			wrote?: (result: T) => boolean;
 			stored?: (
@@ -3118,6 +3135,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				left: JournalRevision,
 			) => Bun.CryptoHasher | undefined;
 			sends?: string;
+			replaces?: boolean;
 		} = {},
 	): Promise<T> {
 		// The owner's pin as the write found it, and the base the write is compared against: the pin itself, or, after a
@@ -3128,16 +3146,23 @@ export class IndexedSessionStorage implements SessionStorage {
 			({ base: pin, entry } = await this.#settleUnknown(path, owner, entry, sends));
 		}
 		const local = pin !== entry;
+		// A pin that does not hold the row's contents (or, after a write of unknown outcome, whose pin before it did
+		// not) lets no write replace them: not on the pin's own tag or a base the settle admitted from it, and not on a
+		// tag the caller read for itself (the held send's, {@link SessionStorage.pinMatches}), which would land on the
+		// row this owner did not prove.
+		const unproved = replaces && ((entry?.unknown ?? entry)?.proved === false || pin?.proved === false);
 		let base: JournalWriteBase | undefined =
 			pin && callerBase?.expectedTag === undefined && callerBase?.expectedSize !== null
 				? {
 						...callerBase,
 						expectedSize: pin.size,
-						expectedTag: pin.tag,
+						expectedTag: unproved ? NO_JOURNAL_TAG : pin.tag,
 						pinned: true,
 						...(pin.resent !== undefined ? { resent: pin.resent } : {}),
 					}
-				: callerBase;
+				: unproved && callerBase?.expectedTag !== undefined
+					? { ...callerBase, expectedTag: NO_JOURNAL_TAG }
+					: callerBase;
 		// Each path the write changes, with the revision it leaves there and the title metadata it sets there (none
 		// told: as it was), as the backend told them before the commit, and the owner's pin of it then, which a pin
 		// the owner takes after it (a read it adopts) replaces.
@@ -3158,7 +3183,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		): Pin | undefined => {
 			if (left.revision === "absent") return undefined;
 			const title = left.title ?? pin?.title;
-			return { ...left.revision, stored: stored(at, pin, result, left.revision), ...(title ? { title } : {}) };
+			// An append from a pin that does not hold the row's contents adds to them: it holds them no better.
+			const proved = pin?.proved === false && !replaces && at === path ? { proved: false as const } : {};
+			return {
+				...left.revision,
+				stored: stored(at, pin, result, left.revision),
+				...(title ? { title } : {}),
+				...proved,
+			};
 		};
 		let result: T;
 		try {

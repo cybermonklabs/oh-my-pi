@@ -8,7 +8,8 @@
  * - LR1m: a manager's resend after a lost append, then another store stores the same bytes again: the whole write
  *   stays in place (the pin's digest is the row's).
  * - LR2r: a manager restored to a snapshot from before a lost append: its next append does not extend the row that
- *   append left; it goes to a sibling, and the journal keeps what the store holds.
+ *   append left; it is refused, and the read back takes that append's record in as another writer's (it proves the row
+ *   only grew), so the append lands after it, each turn once.
  * - LR2b: an atomic batch whose COMMIT answer is lost with an error no adapter names, whose read back and repair are
  *   refused: the next append keeps none of the batch on the session's path.
  * - LR3: two lost answers, then an append of a fresh line alone: it is refused, and the row keeps each line once.
@@ -357,7 +358,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		for (const arm of ["LR1m", "LR2r", "LR2p"] as const) {
 			const what = {
 				LR1m: "LR1m: a manager's resend after a lost append, then another store's same bytes again: the whole write stays in place",
-				LR2r: "LR2r: a manager restored to a snapshot from before a lost append goes to a sibling; the journal keeps what the store holds",
+				LR2r: "LR2r: a manager restored to a snapshot from before a lost append takes that append's record in as another writer's, then appends after it",
 				LR2p: "LR2p control: another store's same-length change after the lost append stays as it is",
 			}[arm];
 			it(
@@ -427,6 +428,23 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								rewrite: "ok",
 								samePath: true,
 							});
+						} else if (arm === "LR2r") {
+							// The restored pin is the one from before the lost append, so the next append is refused at the
+							// larger size. The read back proves the row is the bytes and title that pin held, then one record
+							// this manager does not hold: it takes that record in as another writer's, beside the session's
+							// path, and the write goes again in place. The second turn follows the restored leaf, the seed.
+							const parentOf = (turn: string) =>
+								journal.content
+									.split("\n")
+									.filter(text => text.includes(turn))
+									.map(text => (JSON.parse(text) as { parentId?: string | null }).parentId);
+							expect({
+								flush,
+								stayed: at === file,
+								firstOnce: journal.content.split(firstTurn).length - 1,
+								secondParents: parentOf(secondTurn),
+								index: store.statSync(file).size === journal.byteLen,
+							}).toEqual({ flush: "ok", stayed: true, firstOnce: 1, secondParents: ["m1"], index: true });
 						} else {
 							expect({
 								flush,
@@ -442,8 +460,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								journalExact: true,
 								secondInJournal: false,
 								secondWritten: true,
-								// The restored manager took the first turn back; after the other store's change, it still holds it.
-								firstWritten: arm === "LR2p",
+								// After the other store's change, the manager still holds the first turn.
+								firstWritten: true,
 								index: true,
 							});
 						}
@@ -791,6 +809,49 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						source: undefined,
 						tag: adopt ? adopted.tag : typeof revision === "object" ? revision.tag : "UNKNOWN: no row",
 					});
+				},
+				60_000,
+			);
+		}
+
+		for (const proved of [false, true]) {
+			it(
+				proved
+					? "LR7 control: after a lost append from a pin that holds the row's contents and its resend, a whole write lands"
+					: "LR7: after a lost append from a pin a read back did not prove and its resend, a whole write is refused",
+				async () => {
+					await using db = await openLeaseDb(adapter, url!);
+					const peer = await db.open({ claims: false });
+					const file = await seed(db, peer);
+					const { store, fault } = await loseNextCommit(db, file, adapter);
+					const owner = {};
+					const row = await pinRow(db, store, file, owner);
+					// The pin a read back leaves where it proved nothing (JournalPin.proved): the revision, not the contents.
+					if (!proved) {
+						const pin = store.pinnedRevision!(file, owner)!;
+						store.pinRevision!(file, { ...pin, proved: false }, owner);
+					}
+					const A = line("a1", "the append whose answer was lost");
+					const B = line("b1", "the line the resend adds");
+					fault.armed = true;
+					const lost = await appendAll(store, file, owner, [A]);
+					if (fault.lost !== 1 || !(await db.row(file))!.content.includes(A)) {
+						throw new Error(`UNKNOWN: the append did not land with its answer lost (${lost})`);
+					}
+					const resend = await appendAll(store, file, owner, [A, B]);
+					const resent = (await db.row(file))!.content;
+					if (resend !== "ok" || resent !== row.content + A + B) {
+						throw new Error(`UNKNOWN: the resend did not land on the revision the lost append told (${resend})`);
+					}
+					const rewritten = `${resent.replace(SEED_TURN, "the owner's whole write")}`;
+					store.writeTextSync(file, rewritten, { pinOwner: owner });
+					const whole = refusal(await outcome(store.drain(file)));
+					const after = (await db.row(file))!.content;
+					expect({ whole, kept: after === resent, replaced: after === rewritten }).toEqual(
+						proved
+							? { whole: "ok", kept: false, replaced: true }
+							: { whole: "refused", kept: true, replaced: false },
+					);
 				},
 				60_000,
 			);
