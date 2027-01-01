@@ -3041,11 +3041,8 @@ fn test_ends(f: &Frame, rec: &LoopRec, status: i32) -> bool {
 /// `continue` leaves it for a loop further out, with `status` in it: the
 /// last body's for a test that ends it ([`test_ends`]), else `status`.
 fn left_loop_status(f: &Frame, rec: &LoopRec, status: i32) -> i32 {
-	if test_ends(f, rec, status) {
-		rec.status
-	} else {
-		status
-	}
+	let _ = (f, rec);
+	status
 }
 
 /// bash `break N` / `continue N`: leave N - 1 loops, at most as many as
