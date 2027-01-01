@@ -2873,7 +2873,7 @@ fn zmodload_features(
 		for (iarg, fe) in fes.iter().enumerate() {
 			// The sign as zsh reads it, after `tokenize` and `remnulargs`
 			// worked on the argument in place: `\-x` has none.
-			let want = match fe.s.first() {
+			let want = match args[iarg].first() {
 				Some(b'-') => Some(false),
 				Some(b'+') => Some(true),
 				_ => None,
