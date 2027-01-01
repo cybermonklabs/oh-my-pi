@@ -2,8 +2,8 @@
  * `omp --resume` of a session another omp process holds, on SQL session
  * storage, through the CLI's own `createSessionManager` in real processes.
  * An explicit open waits up to 35 s for another holder's lease to go or expire.
- * Live-holder cases use a lease whose expiry and self-fence outlast the row,
- * so delayed heartbeat renewal cannot change a held-session case into a takeover.
+ * Live-holder cases use a lease whose expiry and heartbeat interval outlast
+ * the row, so delayed heartbeat renewal cannot change a held-session case into a takeover.
  * The resume moves to a minted id before `session_start` sees the held one.
  * A killed holder's lease expires, so the resume keeps its id. Under
  * `OMP_SESSION_EXCLUSIVE=1` the process exits non-zero instead of moving the id.
@@ -797,7 +797,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const session = await storedSession(db);
-				// The holder's self-fence must outlast the row despite explicit database lease aging.
+				// The holder's heartbeat interval outlasts the case: only the test's aging makes its row stale.
 				const heldConfig = liveHolder(session.config);
 				await using holder = await LeaseProcess.start(heldConfig, db.dir.join("holder"));
 				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
