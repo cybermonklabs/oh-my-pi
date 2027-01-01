@@ -177,6 +177,7 @@ import {
 } from "./role-models";
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
+	buildBranchContext,
 	buildSessionContext,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
@@ -401,6 +402,19 @@ function findUsageAnchorIndex(branchEntries: readonly SessionEntry[], compaction
 		return index;
 	}
 	return -1;
+}
+
+/**
+ * Whether a walk back along parent links from the entries projected after `branch`'s leaf reaches all of `branch`.
+ * `branch` is the model branch: a path from the root, each entry's parent the one before it, its ids unique. The walk
+ * stops at an empty parent id, and at an id it met already, which a branch entry with a projected entry's id is.
+ */
+function projectionWalksWholeBranch(branch: readonly SessionEntry[], projectedIds: readonly string[]): boolean {
+	if (!branch.at(-1)?.id) return false;
+	for (const entry of branch) {
+		if (projectedIds.includes(entry.id)) return false;
+	}
+	return true;
 }
 
 /** Provider replay state a thinking drop is measured against; read once per shake pass. */
@@ -6171,7 +6185,15 @@ export class SessionMaintenance {
 				message: args.followingMessage,
 			});
 		}
-		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
+		// `projected` is already the path, root to leaf, with its shakes applied: build it as it stands, with no index of
+		// its entries and no walk of their parent links. Where a walk would stop short of the root (an empty leaf id, or
+		// a branch entry with a projected entry's id), the walking build runs, so the projection keeps its result there.
+		const rebuilt = projectionWalksWholeBranch(
+			branch,
+			projected.slice(branch.length).map(entry => entry.id),
+		)
+			? buildBranchContext(projected, this.#contextBuildOptions)
+			: buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
 
@@ -6209,8 +6231,9 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Current branch context tokens in the same `buildSessionContext` +
-	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
+	 * Current branch context tokens in the same `buildBranchContext` +
+	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}. `branch` is the model
+	 * branch (or a snapshot of it): ordered root to leaf, with its shakes applied.
 	 */
 	#projectCurrentBranchContextTokens(
 		branch: readonly SessionEntry[] = this.#host.sessionManager.getModelBranchView(),
@@ -6221,7 +6244,7 @@ export class SessionMaintenance {
 			this.#host.settings.revision,
 		);
 		if (branch.length === 0) return nonMessageTokens;
-		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptions);
+		const current = buildBranchContext(branch, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(current.messages);
 	}
 
@@ -6249,9 +6272,7 @@ export class SessionMaintenance {
 		const firstKeptIdx = firstKeptEntryId ? branch.findIndex(entry => entry.id === firstKeptEntryId) : -1;
 		const keptEntries = firstKeptIdx >= 0 ? branch.slice(firstKeptIdx) : [];
 		const keptContext =
-			keptEntries.length > 0
-				? buildSessionContext(keptEntries, undefined, undefined, this.#contextBuildOptions)
-				: undefined;
+			keptEntries.length > 0 ? buildBranchContext(keptEntries, this.#contextBuildOptions) : undefined;
 		const keptTokens = keptContext
 			? this.#countProjectedMessages(keptContext.messages)
 			: this.#countProjectedMessages(preparation.recentMessages);
@@ -6274,7 +6295,7 @@ export class SessionMaintenance {
 	/**
 	 * Project `tokensAfter` for a notes-backed rollover from the same
 	 * reconstruction the commit will perform. The rollover details cause
-	 * `buildSessionContext` to retain the user-attributed request and injected
+	 * `buildBranchContext` to retain the user-attributed request and injected
 	 * notebook in addition to the summary and kept tail. Pure projection: the
 	 * synthetic entry never reaches the journal, and the value remains a local
 	 * estimate, not provider-billed usage.
