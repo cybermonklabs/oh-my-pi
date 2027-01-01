@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 50;
+pub const FRAMES_VERSION: u32 = 51;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -433,6 +433,9 @@ struct ScratchImage {
 	redir_done:   usize,
 	redir_target: Option<BString>,
 	redir_more:   Vec<(u32, BString)>,
+	/// The words of a zsh command done before the pass parked
+	/// ([`ScratchZsh::words`]).
+	kept_words:   Option<super::proc::KeptWords>,
 	probes:       Vec<(Probe, ProbeResult)>,
 	/// The probe in flight and the bytes an fd read has taken so far: a
 	/// restored `read`/`select` neither loses them nor repeats its prompt
@@ -548,6 +551,7 @@ fn scratch_image(
 		redir_more: io
 			.and_then(|io| io.zsh.as_ref())
 			.map_or_default(|z| z.more.clone()),
+		kept_words: io.and_then(|io| io.zsh.as_ref()).and_then(|z| z.words),
 		probes: sc.probes().to_vec(),
 		probing: sc.probing().cloned(),
 		input: io.map_or_default(|io| io.input.clone()),
@@ -1218,6 +1222,7 @@ impl Shell {
 						let io = if img.redir_done == 0
 							&& img.redir_target.is_none()
 							&& img.redir_more.is_empty()
+							&& img.kept_words.is_none()
 							&& img.probes.is_empty()
 							&& img.probing.is_none()
 							&& img.input.is_empty()
@@ -1238,8 +1243,12 @@ impl Shell {
 								search: None,
 								input: img.input,
 								walk: None,
-								zsh: (!img.redir_more.is_empty()).then(|| {
-									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })
+								zsh: (!img.redir_more.is_empty() || img.kept_words.is_some()).then(|| {
+									Box::new(ScratchZsh {
+										more: img.redir_more,
+										words: img.kept_words,
+										..ScratchZsh::default()
+									})
 								}),
 								var_fds: img.var_fds.map(Box::new),
 								// Not imaged ([`ScratchIo::child`],

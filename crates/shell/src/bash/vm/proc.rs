@@ -3007,18 +3007,38 @@ pub struct ScratchZsh {
 	/// The results so far of the `StatAll` probe in flight (zsh's `$fpath`
 	/// search).
 	pub stats:     Vec<Option<crate::bash::fs::Stat>>,
+	/// The words of the command a pass parked in after it finished them
+	/// ([`KeptWords`]).
+	pub words:     Option<KeptWords>,
 }
 
 impl ScratchZsh {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { zglob, multio, more, hist_lock, stats } = self;
+		let Self { zglob, multio, more, hist_lock, stats, words } = self;
 		*zglob = None;
 		multio.clear();
 		more.clear();
 		*hist_lock = None;
 		stats.clear();
+		*words = None;
 	}
+}
+
+/// Where a zsh command's words go on after a pass parked in word `words`:
+/// the words before it are done, their fields in the command's `argv`
+/// (and `globs`, `compound`, `keywords`, `arrayref`), and the next pass
+/// starts at that word, at position `at` of the replay log. A word that is
+/// done is not expanded again, so it keeps the value it read before a
+/// later word changed it (`echo "$i" $(( i++ )) $(cmd)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptWords {
+	/// The words done.
+	pub words:      u32,
+	/// The replay log's length when word `words` began.
+	pub at:         u32,
+	/// The last command substitution's status in the words done.
+	pub sub_status: Option<i32>,
 }
 
 /// Progress of a pipeline's last stage run in the current shell.

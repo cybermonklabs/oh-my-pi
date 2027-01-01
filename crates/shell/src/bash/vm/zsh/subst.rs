@@ -279,11 +279,28 @@ fn saved(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Atom>> {
 /// # Errors
 /// A store failure, a read-only parameter.
 pub fn begin_pass(ex: &mut Expander<'_, '_>) -> X<()> {
-	if !ex.record || ex.cursor != 0 || !ex.log.iter().any(|a| matches!(a, Atom::Wrote { .. })) {
+	if ex.cursor != 0 {
 		return Ok(());
 	}
-	let undo: Vec<(BString, Atom, Option<BString>)> = ex
-		.log
+	begin_pass_at(ex, 0)
+}
+
+/// [`begin_pass`] for a pass that starts at position `from` of the log (a
+/// zsh command's words that go on at the word that parked): what is logged
+/// before it is of words done in an earlier pass, which are not expanded
+/// again, and their assignments stay.
+///
+/// # Errors
+/// A store failure, a read-only parameter.
+pub fn begin_pass_at(ex: &mut Expander<'_, '_>, from: usize) -> X<()> {
+	if !ex.record
+		|| !ex.log[from..]
+			.iter()
+			.any(|a| matches!(a, Atom::Wrote { .. }))
+	{
+		return Ok(());
+	}
+	let undo: Vec<(BString, Atom, Option<BString>)> = ex.log[from..]
 		.iter()
 		.rev()
 		.filter_map(|a| match a {

@@ -13,12 +13,13 @@
 //! `ls` hashed by the fill and read none of it. The read's answers stay in
 //! the log: a directory listed again later in the command is listed
 //! again, and the table holds what the read filled at the end even where
-//! the next pass emptied it (it puts `$PATH` back).
+//! the next pass emptied it (it puts `$PATH` back). A command whose word
+//! parks goes on at that word: the words before it keep what they read.
 
 use crate::{
 	bash::{Budget, ModeId, Script, ShellInit},
 	testkit::{
-		FakeHost, MemFs, Rig,
+		FakeHost, Fault, MemFs, Rig,
 		fault::skeleton_init,
 		run::{Stop, advance_or_blocked, wait_runnable},
 	},
@@ -253,4 +254,97 @@ fn a_commands_read_beside_a_parked_word_replays_in_order() {
 		got, want,
 		"(p_pending, row, table, Some((stdout, stderr)) or None if not done, runs)"
 	);
+}
+
+/// Each row: its name (the file its substitutions write), its code, and
+/// what zsh 5.9 prints on a tree like [`world`].
+const KEPT: [(&str, &str, &str); 11] = [
+	(
+		"incr",
+		r#"i=3; echo "$i" $(( i++ )) $(echo x >> /runs/incr; echo x); print i=$i"#,
+		"3 3 x\ni=4\n",
+	),
+	("plus", "x=1; echo ${x} $((x+=1)) $(echo y >> /runs/plus; echo y) $x", "1 2 y 2\n"),
+	(
+		"two",
+		"i=1; echo $i $(( i++ )) $(echo a >> /runs/two; echo a) $i $(( i++ )) $(echo b >> \
+		 /runs/two; echo b) $i",
+		"1 1 a 2 2 b 3\n",
+	),
+	("read", "i=5; echo $i $(( i *= 2 )) $(< /etc/motd) $i", "5 10 hello 10\n"),
+	("name", "i=1; ${:-echo} $i $(( i++ )) $(echo n >> /runs/name; echo n) $i", "1 1 n 2\n"),
+	(
+		"quoted",
+		r#"i=1; echo "$i" "$(( i++ ))" "$(echo q >> /runs/quoted; echo q)" "$i""#,
+		"1 1 q 2\n",
+	),
+	(
+		"globs",
+		"i=1; echo /bin1/l* $i $(( i++ )) $(echo g >> /runs/globs; echo g) $i",
+		"/bin1/ls 1 1 g 2\n",
+	),
+	(
+		"motd",
+		"i=1; echo $(< /etc/motd) $i $(( i++ )) $(echo m >> /runs/motd; echo m) $i",
+		"hello 1 1 m 2\n",
+	),
+	("assign", "echo ${x::=a} $(echo b >> /runs/assign; echo b) $x", "a b a\n"),
+	("status", "$(exit 3) ${commands[nosuch]}; echo $?", "3\n"),
+	("statuses", "false; echo $? $(exit 3) $? $(true) $?", "1 3 0\n"),
+];
+
+/// [`run_bounded`] with a snapshot after every op and at every other park
+/// (the store and frames imaged, a new engine restored from them): its
+/// output, or `None` when it was not done after [`MAX_OPS`] turns, and the
+/// snapshots taken.
+fn run_snapshotted(fs: &MemFs, src: &str) -> (Option<(String, String)>, u32) {
+	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	let mut rig = Rig::new(FakeHost::new().with_fs(fs.clone()), init);
+	let script = Script::command(src.as_bytes().to_vec());
+	let done = rig
+		.run_turns(script, Fault::Snapshot { every: 1 }, MAX_OPS)
+		.is_ok();
+	let out = done.then(|| {
+		(
+			String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
+			String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
+		)
+	});
+	(out, rig.snapshots)
+}
+
+/// A zsh command whose word parks (a command substitution, a file read, a
+/// file-system answer that is pending) goes on at that word: the words
+/// before it keep what they read, as in zsh, where an arithmetic
+/// assignment in a later word does not reach an earlier word's read of the
+/// same variable. Every substitution runs once, also when the shell is
+/// imaged and restored at each park.
+#[test]
+fn a_word_done_before_a_parked_word_keeps_what_it_read() {
+	let mut got = Vec::new();
+	let mut want = Vec::new();
+	let mut snapshots = 0;
+	for p_pending in [0.0, 1.0] {
+		for snap in [false, true] {
+			for (row, code, out) in KEPT {
+				let fs = world(p_pending);
+				let src = format!("PATH=/bin1:/bin2\n{code}");
+				let ran = if snap {
+					let (ran, taken) = run_snapshotted(&fs, &src);
+					snapshots += taken;
+					ran
+				} else {
+					run_bounded(&fs, &src)
+				};
+				let subs = code.matches("/runs/").count();
+				got.push((p_pending, snap, row, ran, runs(&fs, row)));
+				want.push((p_pending, snap, row, Some((out.to_owned(), String::new())), subs));
+			}
+		}
+	}
+	assert_eq!(
+		got, want,
+		"(p_pending, snapshots, row, Some((stdout, stderr)) or None if not done, runs)"
+	);
+	assert!(snapshots > 0, "no snapshot landed");
 }

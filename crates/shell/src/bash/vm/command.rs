@@ -21,8 +21,8 @@ use super::{
 	probe::{self, Search, absolute, candidates},
 	proc::{
 		AssignValue, Awaited, BangStage, BusySpawn, CommandName, DeferPhase, ExecAs, ExecState,
-		Frame, FrameKind, JobLookup, JobState, Live, PathSearch, PendingWrite, Prefix, Probe,
-		ProbeResult, Scratch, Slot, Stage, Target, Transfer, Vproc,
+		Frame, FrameKind, JobLookup, JobState, KeptWords, Live, PathSearch, PendingWrite, Prefix,
+		Probe, ProbeResult, Scratch, Slot, Stage, Target, Transfer, Vproc,
 	},
 	state::{self, Level, Scope, Var, VarMap},
 	xtrace,
@@ -157,6 +157,20 @@ fn st(vp: &mut Vproc) -> &mut ExecState {
 		.exec
 		.as_deref_mut()
 		.expect("Exec state is created first")
+}
+
+/// The words a parked zsh pass finished ([`KeptWords`]); [`expanding`]
+/// starts the next pass where the log stood at the word that parked.
+fn kept_words(vp: &mut Vproc) -> Option<KeptWords> {
+	scratch(vp).io.as_deref()?.zsh.as_deref()?.words
+}
+
+/// Forget the words a parked zsh pass finished: the pass is done, or the
+/// op does not come back to it.
+fn drop_kept_words(sc: &mut Scratch) {
+	if let Some(z) = sc.io.as_deref_mut().and_then(|io| io.zsh.as_deref_mut()) {
+		z.words = None;
+	}
 }
 
 /// Most word buffers [`Scratch::spare_words`] keeps.
@@ -1035,31 +1049,57 @@ fn expand(
 		// The fields reuse the buffers of earlier words (no allocation per
 		// word in steady state).
 		let mut pool = std::mem::take(&mut scratch(vp).spare_words);
-		pool_words(&mut pool, &mut argv);
+		// zsh: a pass that parked kept the fields of the words it finished
+		// and goes on at the word it parked in ([`KeptWords`]).
+		let kept = kept_words(vp);
+		if kept.is_none() {
+			pool_words(&mut pool, &mut argv);
+			compound.clear();
+			globs.clear();
+		}
 		// One slot per word (a recycled vector has them already): a first
 		// push would reserve four, 72 bytes of slack in every parked
 		// one-word command (idle vproc ≤ 2,048 B back to back). Splitting grows
 		// it.
 		argv.reserve_exact(words.len());
-		compound.clear();
-		globs.clear();
 		let mut decls: Vec<DeclArg> = Vec::new();
 		// `set -k`: assignment-like words anywhere on the line are
 		// assignments, expanded after the prefix ones.
 		let keyword = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Keyword)
 			.unwrap_or(false);
 		let mut keywords = std::mem::take(&mut st(vp).keywords);
-		keywords.clear();
+		// The kept ones stay aside from the clear below.
+		let mut kept_arrayref = kept.map(|_| std::mem::take(&mut st(vp).arrayref));
+		let (start, sub_status) = kept.map_or((0, None), |kw| (kw.words as usize, kw.sub_status));
+		// The substitution may still run: the pass parks again before a word.
+		let mut mark = kept;
+		// The lengths of the vectors when the word in `mark` began: a park in
+		// it drops what it pushed (a brace alternative's fields).
+		let mut len = None;
+		let fi = vp.frames.len() - 1;
 		let mut arrayref = std::mem::take(&mut st(vp).arrayref);
 		arrayref.clear();
 		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
-			keywords.clear();
-			arrayref.clear();
+			if let Some(kept) = kept_arrayref.take() {
+				arrayref = kept;
+			} else {
+				keywords.clear();
+				arrayref.clear();
+			}
+			ex.sub_status = sub_status;
 			ex.pool = std::mem::take(&mut pool);
 			// zsh `KSH_TYPESET`, read at the first argument that needs it.
 			let mut ksh_typeset = None;
-			for &w in words {
+			for (i, &w) in words.iter().enumerate().skip(start) {
+				// A declaration's elements are not kept: a park after one
+				// starts over.
+				mark = (zsh && decls.is_empty()).then(|| KeptWords {
+					words:      i as u32,
+					at:         ex.cursor as u32,
+					sub_status: ex.sub_status,
+				});
+				len = Some([argv.len(), globs.len(), compound.len(), keywords.len(), arrayref.len()]);
 				let word = &unit.words[w as usize];
 				if zsh && zsh_magic_word(ex, unit, word, &mut argv, &mut globs, &mut ksh_typeset)? {
 					continue;
@@ -1092,7 +1132,30 @@ fn expand(
 		});
 		if let Err(flow) = res {
 			// A `${ ;}` may have pushed its frame: the state is not on top.
+			if let Some(sc) = vp.frames[fi].scratch.as_deref_mut() {
+				// A park comes back to this op, which goes on at the word.
+				if let Some(mark) = mark.filter(|_| matches!(flow, Flow::Block(_) | Flow::Call))
+					&& let Some(e) = sc.exec.as_deref_mut()
+				{
+					let mut arrayref = kept_arrayref.unwrap_or(arrayref);
+					if let Some([na, ng, nc, nk, nr]) = len {
+						argv.truncate(na);
+						globs.truncate(ng);
+						compound.truncate(nc);
+						keywords.truncate(nk);
+						arrayref.truncate(nr);
+					}
+					(e.argv, e.compound, e.globs) = (argv, compound, globs);
+					(e.keywords, e.arrayref) = (keywords, arrayref);
+					sc.io().zsh().words = Some(mark);
+				} else {
+					drop_kept_words(sc);
+				}
+			}
 			return Some(flow);
+		}
+		if kept.is_some() {
+			drop_kept_words(scratch(vp));
 		}
 		for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
 			if !elem_globs.is_empty() {

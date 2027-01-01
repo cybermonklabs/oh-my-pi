@@ -3438,9 +3438,22 @@ pub fn expanding<T>(
 	let shell = k
 		.redirs_in_child
 		.then(|| redir::enter_child(k, vp, cx, &mut sc));
+	// zsh: the words of a command that parked go on at the word that parked,
+	// where the log stood then; what is logged before it is of words that
+	// are done ([`KeptWords`](super::proc::KeptWords)).
+	let from = match slot {
+		Slot::Words => sc
+			.io
+			.as_deref()
+			.and_then(|io| io.zsh.as_deref())
+			.and_then(|z| z.words),
+		_ => None,
+	}
+	.map_or(0, |w| (w.at as usize).min(log.len()));
 	let res = {
 		let mut ex = Expander::new(k, cx, vp, &mut log, record, line);
-		let r = super::zsh::subst::begin_pass(&mut ex).and_then(|()| f(&mut ex));
+		ex.cursor = from;
+		let r = super::zsh::subst::begin_pass_at(&mut ex, from).and_then(|()| f(&mut ex));
 		let st = ex.sub_status;
 		r.map(|v| (v, st))
 	};
