@@ -5677,7 +5677,6 @@ impl ReadLineCursor {
 		give_back: impl FnOnce() -> Option<usize>,
 	) -> io::Result<Option<(Vec<u8>, bool)>> {
 		self.buffer.clear();
-		keep_room(&mut self.buffer, limit.saturating_sub(beside));
 		let (reader, separator, line) = (&mut self.reader, self.separator, &mut self.buffer);
 		let mut read = crate::held::read_until_beside(reader, separator, line, beside, limit);
 		let mut beside = beside;
@@ -5691,7 +5690,6 @@ impl ReadLineCursor {
 		if read? == 0 {
 			return Ok(None);
 		}
-		keep_room(&mut self.buffer, limit.saturating_sub(beside));
 		let terminated = self.buffer.last() == Some(&self.separator);
 		if terminated {
 			self.buffer.pop();
@@ -5731,7 +5729,7 @@ impl<'a> IOChunk<'a> {
 	/// [`ProcessingContext::input_held`]: crate::sed::command::ProcessingContext::input_held
 	pub fn held_len(&self) -> usize {
 		match &self.content {
-			IOChunkContent::Owned { content, .. } => content.capacity(),
+			IOChunkContent::Owned { content, .. } => content.len(),
 			#[cfg(unix)]
 			IOChunkContent::SliceInput { .. } => 0,
 		}
@@ -5977,7 +5975,6 @@ fn line_reader_slice_input(
 ) -> io::Result<LineReader<'static>> {
 	let mut data = Vec::new();
 	crate::held::read_to_end(&mut file, &mut data, limit)?;
-	data.shrink_to_fit();
 	// SAFETY: the heap buffer of `data` is never mutated or reallocated from
 	// here on, and it lives in the same variant as the cursor borrowing it.
 	let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
@@ -6057,7 +6054,7 @@ impl<'a> LineReader<'a> {
 	pub fn held(&self) -> usize {
 		match self {
 			#[cfg(unix)]
-			LineReader::SliceInput { _data: data, .. } => data.capacity(),
+			LineReader::SliceInput { _data: data, .. } => data.len(),
 			LineReader::ReadInput(_) => 0,
 			#[cfg(unix)]
 			LineReader::Unread { .. } => 0,
@@ -9469,7 +9466,7 @@ const fn room(held: usize, limit: usize) -> usize {
 /// spaces ([`held_apart`]).
 fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
 	pattern
-		.saturating_add(context.hold.content.capacity())
+		.saturating_add(context.hold.content.len())
 		.saturating_add(held_apart(context))
 }
 
