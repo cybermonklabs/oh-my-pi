@@ -2283,6 +2283,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#appliedTurnBudgetOrder = 0;
 	/** Counts user interrupts that suppressed auto-resume; see {@link TaggedInputEffects.resumeAtInterrupt}. */
 	#userInterruptCount = 0;
+	/** What waited at an interrupt with `holdQueuedMessages`: until new input resumes the session, it starts no run. */
+	readonly #heldByInterrupt = new WeakSet<AgentMessage>();
 	/** Extension asides sent with `triggerTurn` (see {@link #strandedRecordWakes}). */
 	readonly #turnRequestingAsides = new WeakSet<AgentMessage>();
 	/** `triggerTurn` asides sent but not yet queued, folded or prompted (see {@link #admitTurnRequestingAside}). */
@@ -3165,6 +3167,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether a stranded IRC/aside record starts a turn, or folds into context when no earlier record starts one. */
 	#strandedRecordWakes(record: AgentMessage): boolean {
+		// The interrupt asked for an idle agent, so the record waits for the next turn, also one that asked for its own.
+		if (this.#advisors.autoResumeSuppressed && this.#heldByInterrupt.has(record)) return false;
 		// An extension aside sent with `triggerTurn` asked for a turn, the way a steer or follow-up
 		// with `triggerTurn` does, so neither plan mode nor a user interrupt, before or after the
 		// send, folds it: a user who does not want that turn interrupts it once it runs.
@@ -3417,6 +3421,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
 		if (wakeRecords.length === 0) return false;
 		if (this.#queueDrainPauseDepth > 0) {
+			this.#irc.queueAside(wakeRecords);
+			return false;
+		}
+		// A user's stop held these records (e.g. in the idle delivery window): they wait for the next run, as asides.
+		if (this.#advisors.autoResumeSuppressed && wakeRecords.every(record => this.#heldByInterrupt.has(record))) {
 			this.#irc.queueAside(wakeRecords);
 			return false;
 		}
@@ -11813,7 +11822,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		options: { acceptTerminalEmptyStop?: boolean; onDropped?: () => void } | undefined,
 	): void {
-		if (this.#clientBridge?.deferAgentInitiatedTurns) {
+		// A user's stop held it: like a message that waited for a deferred turn, the next run takes it.
+		if (
+			this.#clientBridge?.deferAgentInitiatedTurns ||
+			(this.#advisors.autoResumeSuppressed && this.#heldByInterrupt.has(message))
+		) {
 			this.#queueHiddenNextTurnMessage(message, false);
 			return;
 		}
@@ -18338,10 +18351,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		if (this.isStreaming) return false;
+		if (!this.#advisors.autoResumeSuppressed) return true;
 		// A deliberate user interrupt holds follow-ups until explicit input resumes the
-		// session. A queued steer may still wake it; the drain starts with queued input
-		// regardless of the existing context tail.
-		if (this.agent.peekSteeringQueue().length > 0 || !this.#advisors.autoResumeSuppressed) return true;
+		// session. A queued steer may still wake it, unless the interrupt held that too; the
+		// drain starts with queued input regardless of the existing context tail.
+		if (this.agent.peekSteeringQueue().some(message => !this.#heldByInterrupt.has(message))) return true;
 		// A tagged follow-up lifts the suppression only when it reaches the transcript, so one queued
 		// after the interrupt may still wake the session.
 		return this.#canWakeForTaggedFollowUp(this.agent.peekFollowUpQueue());
@@ -20799,6 +20813,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * A user's stop while no run streams (ACP `session/cancel` between turns): input that already waits, such as a
+	 * peer message in the idle delivery window, starts no run of its own. The next run takes it. Without waiting
+	 * input nothing changes.
+	 */
+	holdWaitingInput(): void {
+		this.#holdWaitingInput();
+	}
+
+	/** Holds what waits now until new input resumes the session: it starts no run of its own, as after an interrupt. */
+	#holdWaitingInput(): void {
+		const waiting = [
+			...this.agent.peekUndeliveredQueuedMessages(),
+			...this.agent.peekSteeringQueue(),
+			...this.#irc.peekPending(),
+			// A wake that prepares its turn, or waits for a compaction, holds its records in no queue; a stop puts them back.
+			...[...this.#parkedIrcWakes].flat(),
+			// A new or switched session holds records and sends until its window closes; a refused one keeps them.
+			...this.#resetIrcRecords.flatMap(held => held.records),
+			...this.#resetHeldSends.map(held => held.message),
+			// A switch that is rolled back puts back the queued messages and the records it took.
+			...this.#heldQueuedMessages,
+			...[...this.#ircRollbackSnapshots].flatMap(snapshot => [
+				...snapshot.interrupts,
+				...snapshot.asides,
+				...snapshot.deferredWakes,
+				...snapshot.idleWakes,
+			]),
+		];
+		if (waiting.length === 0) return;
+		if (!this.#advisors.autoResumeSuppressed) {
+			this.#advisors.autoResumeSuppressed = true;
+			this.#userInterruptCount++;
+		}
+		for (const message of waiting) this.#heldByInterrupt.add(message);
+	}
+
+	/**
 	 * Abort current operation and wait for agent to become idle.
 	 *
 	 * `reason` rides the agent's `AbortController` and surfaces verbatim on the aborted assistant
@@ -20814,6 +20865,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		 * queued input resumes the session, so it lifts the interrupt's auto-resume suppression.
 		 */
 		deliverQueuedMessages?: boolean;
+		/**
+		 * Leave the session idle after a user interrupt: steering, asides and peer messages that wait now start no
+		 * run of their own, as they otherwise would. The next run takes them. For a client whose stop means that
+		 * nothing goes on (ACP `session/cancel`).
+		 */
+		holdQueuedMessages?: boolean;
 		/**
 		 * Let running tools that can (auto-background bash/eval) move into background jobs instead
 		 * of being killed. Interrupts that carry queued user input set it: the user is redirecting
@@ -20846,6 +20903,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
+		// Input that arrives while the run unwinds came after the stop, so only what waits here is held. The abort puts
+		// back what the run had dequeued and not recorded yet.
+		if (userInterrupt && options?.holdQueuedMessages) this.#holdWaitingInput();
 		// Nothing awaits from here to the agent's abort below, so every run that streams meanwhile is one that abort
 		// stops, also one that a listener this fires (a queue change, a signal) starts or swaps in. A compaction that
 		// such a listener starts must see that run stopped.

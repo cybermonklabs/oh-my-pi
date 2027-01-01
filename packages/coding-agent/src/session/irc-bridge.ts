@@ -123,6 +123,11 @@ export class IrcBridge {
 		return this.hasWakeable() || this.hasDeferredWakes();
 	}
 
+	/** Every undelivered record that {@link hasPending} counts. */
+	peekPending(): AgentMessage[] {
+		return [...this.#interrupts, ...this.#asides, ...this.#deferredWakes, ...this.#idleWakes];
+	}
+
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
 		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
