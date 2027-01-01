@@ -1885,7 +1885,7 @@ pub fn param_state(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<ModParam>
 	let found = if t.provider(&feature).is_some() {
 		Some(ModParam::Present(ParamState::default()))
 	} else if t.auto(b'p', name).is_some() {
-		Some(ModParam::Stub(stub.module.clone()))
+		None
 	} else {
 		msgs.push(Msg::Err(zfmt("autoloading module {} failed to define parameter: {}", &[
 			&stub.module,
