@@ -313,7 +313,7 @@ pub fn exec(
 				// ([`zsh_builtin_miss`]).
 				if cmd.redirs.is_some()
 					&& unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
-					&& let Some(name) = zsh_builtin_miss(k, cx, vp)
+					&& let Some(name) = zsh_builtin_miss(k, cx, vp).filter(|_| false)
 				{
 					k.diag(cx, vp, line, zsh_no_such_builtin(name));
 					let s = st(vp);
