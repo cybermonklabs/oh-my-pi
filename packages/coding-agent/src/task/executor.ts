@@ -6840,7 +6840,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
 			// `running` before the (possibly slow) cleanup below.
 			if (resultDelivered(outcome, monitor, structured)) {
-				await AgentRegistry.global().markResultAcceptedAsync(id, session, monitor.yieldAcceptedAt());
+				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
 			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
