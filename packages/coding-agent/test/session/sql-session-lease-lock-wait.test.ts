@@ -179,14 +179,20 @@ async function rowOlderThan(db: LeaseDb, ms: number): Promise<void> {
 	});
 }
 
-/** A store that holds no claim on the session. At the closed gate its write stops in its transaction, admitted. */
+/**
+ * A store that holds no claim on the session. At the closed gate its write stops in its transaction, admitted: its
+ * fence answered and took the session's shared lock, and the gate holds the write before its own statement on the
+ * session table, so the transaction stays open with that lock. A gate on the fence's answer instead would hold a
+ * lease check, which the store's reply bound gives up on, ending the transaction and its lock. The lease table's
+ * name starts with the session table's and a `_`, where no word boundary is, so no fence statement matches.
+ */
 async function openOlderWriter(db: LeaseDb, lease = STILL): Promise<{ older: SqlSessionStorage; gate: GatedClient }> {
-	const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
+	const sessionWrite = new RegExp(`\\b${db.table}\\b`);
 	let gate: GatedClient | undefined;
 	const older = await db.open({
 		lease,
 		wrap: client => {
-			gate = gatedClient(client, foreignFence);
+			gate = gatedClient(client, sessionWrite, "before");
 			return gate.client;
 		},
 	});
