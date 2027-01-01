@@ -39,6 +39,7 @@ import {
 	type SessionClaimHolder,
 	type SessionClaimOptions,
 	SessionLeaseFenceTimeoutError,
+	type SessionLeaseFenceTimeoutReason,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
@@ -898,10 +899,16 @@ interface LeaseQueries {
 	 * refreshed; with `skipLocked` it locks only the rows no other transaction
 	 * locks (`FOR NO KEY UPDATE SKIP LOCKED`), so it never waits for a write's
 	 * held fence, and a row that `heldBy` finds and it did not refresh was
-	 * locked. `heartbeatText` is PostgreSQL's `heartbeat` and `heldBy` with the
-	 * holder and the session ids written in as {@link fenceText} writes them,
-	 * for a heartbeat's one simple query; `undefined` when one is not of its
-	 * form.
+	 * locked. PostgreSQL's refreshes a row only when it gets the session's
+	 * exclusive advisory lock at its try (`claimLock`'s), as a confirmation
+	 * does, and holds it until it commits: a write without a claim that an
+	 * older build let through on the expired row holds that lock shared, and
+	 * until it ends the row is not refreshed, so once it lapses the next held
+	 * fence asks for a confirmation; and no such write starts on the row's
+	 * old heartbeat while the update waits for a later row's lock. `heartbeatText`
+	 * is PostgreSQL's `heartbeat` and `heldBy` with the holder and the session
+	 * ids written in as {@link fenceText} writes them, for a heartbeat's one
+	 * simple query; `undefined` when one is not of its form.
 	 */
 	heartbeat(count: number, skipLocked?: boolean): Statement;
 	heartbeatText: ((holder: string, sids: readonly string[], skipLocked: boolean) => string[] | undefined) | undefined;
@@ -910,54 +917,111 @@ interface LeaseQueries {
 	/**
 	 * PostgreSQL's session lock beside the lease row, keyed by the lease
 	 * table and `@sid` (two tables are two claim domains, so the same session
-	 * id in each takes a different lock). A claim, and the confirmation of a
-	 * lapsed one, try it exclusively without queuing. A fence takes it shared
-	 * only for a session it does not hold: a missing row cannot be locked, so
-	 * without the advisory lock an insert would not wait. The key is a 32-bit
-	 * hash: a collision only delays claims.
+	 * id in each takes a different lock). A claim, the confirmation of a
+	 * lapsed one and a heartbeat's refresh of a row try it exclusively without
+	 * queuing. A fence takes it shared only for a session it does not hold:
+	 * a missing row cannot be locked, so without the advisory lock an insert
+	 * would not wait. The key is a 32-bit hash: a collision only delays claims.
 	 */
 	claimLock: Statement | undefined;
 	fenceLock: Statement | undefined;
 	/**
+	 * PostgreSQL: the session's advisory lock (as {@link claimLock}) taken
+	 * exclusively, waiting within the fence's `lock_timeout`, before
+	 * {@link held} when a write runs again after it confirmed its claim. A
+	 * write without a claim holds the lock shared until it ends, so none is
+	 * open while the write runs: the confirmation's answer can reach the store
+	 * more than one expiry after it committed, when such a write may have been
+	 * let through on the expired row and the database clock may show the row
+	 * fresh again. MySQL's and MariaDB's is `nowait`'s `heldExclusive`.
+	 */
+	exclusiveLock: Statement | undefined;
+	/**
+	 * PostgreSQL: the fence's lock bound as a write whose fences take two or more sessions' advisory locks sets it, in
+	 * place of `SET LOCAL lock_timeout`: it sets `lock_timeout` for the rest of the transaction (`set_config`'s local
+	 * form, in each row) and returns one row per session id of `@sids`, a text array: its place in the array from 1
+	 * (`ord`) and its advisory lock key (`k`), as {@link claimLock} computes it, in the same round trip, so the write
+	 * takes those locks in the order of their keys. One bound value and three columns whatever the count: a directory
+	 * delete of many sessions fits.
+	 */
+	fenceBound: Statement | undefined;
+	/**
 	 * PostgreSQL's held fence reads `@holder`'s row of `@sid` under `FOR SHARE`
-	 * until the write ends. A takeover waits for the row lock, and the held
-	 * fence takes no advisory lock. MySQL's fence is `nowait`'s `held`.
+	 * until the write ends, with `lapsed` 1 when its heartbeat is older than
+	 * the expiry less one heartbeat interval on the database clock (or ahead
+	 * of it at all) once the lock is granted, after any wait for
+	 * another transaction's lock: a write without a claim may have been let
+	 * through on the expired row, so the store confirms the claim before the
+	 * write runs. A takeover waits for the row lock, and the held fence takes
+	 * no advisory lock. MySQL's fence is `nowait`'s `held`, of the same form,
+	 * whose `NOWAIT` never waits.
 	 */
 	held: Statement;
 	/**
 	 * PostgreSQL's fence for a write to a path this store holds no claim on:
 	 * another holder's fresh lease row of `@sid`, read after the session's
-	 * shared advisory lock (`fenceLock`). MySQL's is `nowait`'s `foreign`.
+	 * shared advisory lock (`fenceLock`), without a lock, so such a row
+	 * refuses the write at once. MySQL's is `nowait`'s `foreign`.
 	 */
 	foreign: Statement;
 	/**
+	 * PostgreSQL's fence for a write without a claim that `foreign` let
+	 * through: the lease row of `@sid` under `FOR NO KEY UPDATE`, which waits
+	 * for a held fence's `FOR SHARE` until that write ends, and `refuses` 1
+	 * when the row, read once the lock is granted, is another holder's fresh lease. So
+	 * a held write that stays open past its row's expiry and a write without
+	 * a claim never run at once. MySQL's is `nowait`'s `foreignLock`.
+	 */
+	foreignLock: Statement;
+	/**
 	 * PostgreSQL: a write's fence statements as an append sends them, in the
 	 * simple query that opens its transaction, which carries no bound value:
-	 * {@link held} for a claimed session, else {@link fenceLock} followed by
-	 * {@link foreign}, with the session id and holder written as string literals.
+	 * {@link held} for a claimed session (`held`), after {@link exclusiveLock}
+	 * for a write that runs again after it confirmed its claim (`exclusive`),
+	 * else {@link fenceLock} followed by {@link foreign} (`foreign`), with the
+	 * session id and holder written as string literals.
 	 * Only the store's own identifiers go in, each checked
 	 * first against its form: `sid` a canonical session id
 	 * (`CANONICAL_SESSION_ID_RE`) and `holder` a holder token
 	 * ({@link HOLDER_RE}), neither of which can hold a quote; `undefined`
 	 * when one fails, and the write binds them instead, in statements of their
 	 * own. The rows of the last statement decide the fence, as those of
-	 * `held` and `foreign` do.
+	 * `held` and `foreign` do. `foreignLockText` is {@link foreignLock} written
+	 * the same way, which the append sends next when `foreign` let it through.
 	 */
-	fenceText: ((claimed: boolean, sid: string, holder: string) => string[] | undefined) | undefined;
+	fenceText:
+		| ((form: "held" | "exclusive" | "foreign", sid: string, holder: string) => string[] | undefined)
+		| undefined;
+	foreignLockText: ((sid: string, holder: string) => string | undefined) | undefined;
 	/**
 	 * MySQL's and MariaDB's lease locks, by the form the store found at
 	 * start-up: the claim's `lock` of the row, the fences' `held` and
 	 * `foreign` (share-locked: a plain read would fix the transaction's
-	 * snapshot before the session row lock), and a lock of this store's row
-	 * before the release deletes it. Each refuses at once (`NOWAIT`: errno
-	 * 3572 on MySQL 8, 1205 on MariaDB) instead of waiting for another
-	 * transaction's lock, and the store throws that transaction away and runs
-	 * it again within its bound (see {@link retryLockRefusals}): the one
-	 * transaction-scoped bound MySQL has
-	 * on a row lock wait. Unset on PostgreSQL.
+	 * snapshot before the session row lock), `heldExclusive`, the held fence
+	 * of a write that runs again after it confirmed its claim (`FOR UPDATE`,
+	 * which a write without a claim's share lock refuses until that write
+	 * ends, see {@link exclusiveLock}), the `foreignLock` a write
+	 * without a claim takes after `foreign` (`FOR UPDATE`, which a held
+	 * fence's share lock refuses until that write ends), and a lock of this
+	 * store's row before the release deletes it. Each refuses at once
+	 * (`NOWAIT`: errno 3572 on MySQL 8, 1205 on MariaDB) instead of waiting
+	 * for another transaction's lock, and the store throws that transaction
+	 * away and runs it again within its bound (see {@link retryLockRefusals}):
+	 * the one transaction-scoped bound MySQL has on a row lock wait. Unset on
+	 * PostgreSQL.
 	 */
 	nowait:
-		| Record<MysqlLockForm, { lock: Statement; held: Statement; foreign: Statement; releaseLock: Statement }>
+		| Record<
+				MysqlLockForm,
+				{
+					lock: Statement;
+					held: Statement;
+					heldExclusive: Statement;
+					foreign: Statement;
+					foreignLock: Statement;
+					releaseLock: Statement;
+				}
+		  >
 		| undefined;
 	/**
 	 * MariaDB's `insert`, whose lock wait ends after `seconds` (rounded up to
@@ -1021,6 +1085,23 @@ interface SweepMarkerRow {
 interface LeaseLockRow {
 	holder: string;
 	stale: number | bigint | string;
+}
+
+/** `lease.held` row: `lapsed` 1 when the row's heartbeat is lapsed on the database clock (see {@link LeaseQueries.held}). */
+interface LeaseHeldRow {
+	holder: string;
+	lapsed: number | bigint | string;
+}
+
+/** `lease.foreignLock` row: `refuses` 1 when the locked row is another holder's fresh lease. */
+interface LeaseRefusalRow {
+	refuses: number | bigint | string;
+}
+
+/** `lease.fenceBound` row: a session's place in the bound's array from 1 (`ord`) and its advisory lock key (`k`). */
+interface FenceKeyRow {
+	ord: number | bigint | string;
+	k: number | bigint | string;
 }
 
 /** `lease.probe` row. */
@@ -1411,9 +1492,10 @@ export function pgLockTimeoutMs(ms: number): number {
  * How long a write's fence, or the confirmation of its lapsed claim before
  * it, waits for another transaction's lock of the lease row, which a
  * takeover's update or a heartbeat in flight can hold.
- * On PostgreSQL a fence that waited this long refuses the write as a
- * temporary refusal and keeps the claim; on MySQL and MariaDB it refuses
- * the write as held by the other process.
+ * A fence that waited this long leaves ownership unconfirmed: on every
+ * engine it refuses the write for now (`lock-wait`) and keeps any claim.
+ * Only a fence that completes and finds the row missing or naming
+ * another holder loses a claim.
  */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
@@ -1424,6 +1506,13 @@ const LEASE_FENCE_LOCK_BOUND_MS = 2000;
  * cannot keep a row locked if it stalls before COMMIT.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
+/**
+ * How much later than this host's `Date.now()` a heartbeat the database wrote by then can read. PostgreSQL
+ * writes its clock in milliseconds cast to `bigint`, which rounds half up, where `Date.now()` truncates: a
+ * heartbeat written less than 1 ms before `Date.now()` is read can read 1 ms after it. MySQL and MariaDB write
+ * `NOW(3)`; there the same 1 ms covers any rounding up, or is 1 ms of caution.
+ */
+const LEASE_CLOCK_ROUNDING_MS = 1;
 interface SessionIdRow {
 	session_id: string;
 }
@@ -1464,7 +1553,7 @@ export interface UnconfirmedLeaseRelease {
 	/**
 	 * Milliseconds since the epoch, by this host's clock, by which the row is expired and another store may take the
 	 * session over: when the release stopped waiting, or when a heartbeat this store sent before the release answered
-	 * later than that (it refreshed the row), plus the lease's expiry and 1 ms.
+	 * later than that (it refreshed the row), plus the lease's expiry and 2 ms (see {@link LEASE_CLOCK_ROUNDING_MS}).
 	 */
 	expiresBy: number;
 }
@@ -1542,6 +1631,29 @@ class OwnLeaseLocked extends Error {
 		super("SqlSessionStorage: a claim waited past its bound for a lock of this store's own lease", { cause });
 	}
 }
+
+/**
+ * A held fence found its claim lapsed: its lease row on the database clock (see {@link LeaseQueries.held}), or this
+ * process has seen no refresh of the row within the expiry less one interval ({@link LeaseClaim.validUntil}). A write
+ * without a claim may have been let through on the expired row and still be open. The write's transaction is thrown
+ * away, having changed nothing, the claim is confirmed, and the write runs again under the session's exclusive lock
+ * (see {@link LeaseQueries.exclusiveLock}). Never leaves the store.
+ */
+class ClaimLapsed extends Error {
+	constructor(readonly fence: LeaseFence) {
+		super("SqlSessionStorage: a held fence found its claim lapsed");
+	}
+}
+/**
+ * `fences` in the order a PostgreSQL write takes their lease rows' locks: by session id, one order for every write, so
+ * no two writes each hold one row's lock while they wait for the other's.
+ */
+function inLockOrder(fences: readonly LeaseFence[]): LeaseFence[] {
+	return [...fences].sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
+}
+
+/** The cause of a refusal by a lease row a held fence found lapsed again after the write confirmed its claim. */
+const CLAIM_LAPSED_AGAIN = "the lease row was lapsed again after its claim was confirmed";
 /** The cause of a refusal by the session's advisory lock, whose try gives no error of its own. */
 const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
 /**
@@ -1591,8 +1703,6 @@ const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
 const LEASE_WAIT_POLL_MS = 1000;
 /** How often a SQLite claim tries a lock another process holds again, within {@link SQLITE_CLAIM_RELEASE_WINDOW_MS}. */
 const SQLITE_CLAIM_RETRY_MS = 5;
-/** How often a write waiting for its claim's heartbeat to be confirmed again looks. */
-const LAPSE_POLL_MS = 50;
 /**
  * Largest part a full write, or a batch of appends, stores: a batch's short
  * lines share a part and a long one spans several. A line appended alone is
@@ -1971,7 +2081,11 @@ function isPgReadOnlyRefusal(error: unknown): boolean {
  */
 type PgTransactionState = "unopened" | "open" | "over" | "ended" | "refused";
 interface PgFirstTrip {
-	readonly statements: readonly string[];
+	/**
+	 * The statements after the opening and the read-only check. A function is called at each attempt's send, so a
+	 * value it writes in (the client's clock under a `client_time` store fault) is written again for a run-again.
+	 */
+	readonly statements: readonly string[] | (() => readonly string[]);
 	readonly commits?: boolean;
 }
 /**
@@ -2584,6 +2698,7 @@ function buildQueries(
 	name: string,
 	leaseName: string,
 	leaseExpiryMs: number,
+	leaseHeartbeatMs: number,
 	schema?: string,
 ): DialectQueries {
 	// PostgreSQL statements name every table with its schema: the opening sets search_path to pg_catalog, pg_temp.
@@ -3290,6 +3405,7 @@ function buildQueries(
 						relation(foldIdentifier(leaseName)),
 						leaseName,
 						leaseExpiryMs,
+						leaseHeartbeatMs,
 					),
 		ids: {
 			createTable: mysql
@@ -3423,6 +3539,7 @@ function buildLeaseQueries(
 	resolvedLeases: string,
 	leaseName: string,
 	expiryMs: number,
+	heartbeatMs: number,
 ): LeaseQueries {
 	const sql = (template: string): Statement => statement(adapter, template);
 	const mysql = adapter === "mysql";
@@ -3444,33 +3561,75 @@ function buildLeaseQueries(
 	// subtracting `now` from a `bigint` heartbeat near its maximum overflows.
 	const future = `${now} + ${Math.trunc(expiryMs)}`;
 	const stale = (column: string) => `(${column} < ${expired} OR ${column} > ${future})`;
+	// A heartbeat lapsed on the database clock: older than the expiry less one heartbeat interval, or ahead of the
+	// clock at all. The database clock writes every heartbeat, so a row ahead of it means that clock went back: past
+	// one expiry ahead the row was expired to every other store, and a write without a claim may have been let through
+	// on it, which its fall back within the expiry would not end. A held fence that finds its row lapsed has its claim
+	// confirmed first.
+	const lapsed = (column: string) =>
+		`(${column} < ${now} - ${Math.trunc(expiryMs - heartbeatMs)} OR ${column} > ${now})`;
 	const columns = "session_id, holder, host, pid, acquired_at, heartbeat_at";
 	const values = `@sid, @holder, @host, @pid, ${now}, ${now}`;
 	const sessions = (count: number): string => Array.from({ length: count }, (_, index) => `@sid${index}`).join(", ");
 	// The lock is per lease table: its qualified name as PostgreSQL resolves it, as a literal, goes before the session
 	// id, so two spellings of one table take one lock.
 	const leaseKey = `'${resolvedLeases.replace(/'/g, "''")}:'`;
-	const sessionLock = (fn: string): string =>
-		`SELECT pg_catalog.${fn}(${PG_SESSION_LOCK_CLASS}, pg_catalog.hashtext(pg_catalog.textcat(${leaseKey}, @sid)))`;
+	const lockKey = (sid: string): string => `pg_catalog.hashtext(pg_catalog.textcat(${leaseKey}, ${sid}))`;
+	const sessionLockOf = (fn: string, sid: string): string =>
+		`pg_catalog.${fn}(${PG_SESSION_LOCK_CLASS}, ${lockKey(sid)})`;
+	const sessionLock = (fn: string): string => `SELECT ${sessionLockOf(fn, "@sid")}`;
 	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
 	// A `session_match` store fault matches a lease by its session alone; `no_fence` has fences that pass whatever
 	// the row says (sql-store-fault.ts).
 	const ownedBy = sessionMatch ? "" : " AND holder = @holder";
 	const holderIs = (holder: string): string => (sessionMatch ? "" : `holder = ${holder} AND `);
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid${ownedBy}`;
+	const heldCheck =
+		`SELECT holder, CASE WHEN ${lapsed("heartbeat_at")} THEN 1 ELSE 0 END AS lapsed FROM ${leases} ` +
+		`WHERE session_id = @sid${ownedBy}`;
 	const foreignRow =
 		fault === "no_fence" || sessionMatch
 			? `SELECT holder FROM ${leases} WHERE session_id = @sid AND FALSE`
 			: `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
+	// MySQL's and MariaDB's `foreignLock`: the row under `FOR UPDATE NOWAIT`, and whether another holder's fresh lease
+	// refuses. Under a store fault it refuses nothing and locks nothing, as PostgreSQL's does (see `foreignLock`).
+	const foreignCheck =
+		fault === "no_fence" || sessionMatch
+			? "SELECT 0 AS refuses"
+			: `SELECT CASE WHEN holder <> @holder AND NOT ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS refuses ` +
+				`FROM ${leases} WHERE session_id = @sid FOR UPDATE NOWAIT`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
-	const heldFence = fault === "no_fence" ? "SELECT CAST(@holder AS text) AS holder" : `${heldRow} FOR SHARE`;
+	const exclusiveLock = sessionLock("pg_advisory_xact_lock");
+	// The row's age is read once its share lock is granted, by the outer query (PostgreSQL does not pull up a subquery
+	// that locks rows): a fence that waited for another transaction's lock while its row lapsed finds it lapsed.
+	const heldFence =
+		fault === "no_fence"
+			? "SELECT CAST(@holder AS text) AS holder, 0 AS lapsed"
+			: `SELECT holder, CASE WHEN ${lapsed("heartbeat_at")} THEN 1 ELSE 0 END AS lapsed FROM (SELECT holder, ` +
+				`heartbeat_at FROM ${leases} WHERE session_id = @sid${ownedBy} FOR SHARE) AS held`;
+	// As for `heldFence`, `refuses` is read once the row's lock is granted: a write that waited while another holder's
+	// row came back within the expiry (ahead of a clock that went back) finds it fresh. Under a store fault it refuses
+	// nothing and locks nothing, as `foreignRow` then finds nothing and a write without a claim takes no row lock:
+	// `no_fence` has fences that pass whatever, `session_match` counts any holder as this store.
+	const foreignLock =
+		fault === "no_fence" || sessionMatch
+			? "SELECT 0 AS refuses"
+			: `SELECT CASE WHEN holder <> @holder AND NOT ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS refuses FROM ` +
+				`(SELECT holder, heartbeat_at FROM ${leases} WHERE session_id = @sid FOR NO KEY UPDATE) AS row_lock`;
+	// A row is refreshed only when the session's exclusive advisory lock is free at its one try, and the update holds
+	// it until it commits: a write without a claim, which an older build may have let through on the expired row,
+	// holds it shared until it ends, so none is open then, and none starts before the refresh is seen. The try goes
+	// with every row, however fresh: the update tests each row before it waits for that row's lock, and in a batch a
+	// row updated first is seen only once the update's waits for later rows end.
+	const confirmed = sessionLockOf("pg_try_advisory_xact_lock", "session_id");
 	const heldOf = (holder: string, sids: string): string =>
 		`SELECT session_id FROM ${leases} WHERE ${holderIs(holder)}session_id IN (${sids})`;
 	const beatOf = (holder: string, sids: string, skipLocked: boolean): string =>
 		skipLocked
 			? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE ${holderIs(holder)}session_id IN (` +
-				`${heldOf(holder, sids)} FOR NO KEY UPDATE SKIP LOCKED) RETURNING session_id`
-			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE ${holderIs(holder)}session_id IN (${sids}) RETURNING session_id`;
+				`${heldOf(holder, sids)} FOR NO KEY UPDATE SKIP LOCKED) AND ${confirmed} RETURNING session_id`
+			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE ${holderIs(holder)}session_id IN (${sids}) AND ${confirmed} ` +
+				"RETURNING session_id";
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3532,18 +3691,36 @@ function buildLeaseQueries(
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid${ownedBy}`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
+		exclusiveLock: mysql ? undefined : sql(exclusiveLock),
+		fenceBound: mysql
+			? undefined
+			: sql(
+					`SELECT pg_catalog.set_config('lock_timeout', '${LEASE_FENCE_LOCK_BOUND_MS}', true) AS bound, s.ord, ` +
+						`${lockKey("s.sid")} AS k FROM unnest(CAST(@sids AS text[])) WITH ORDINALITY AS s (sid, ord)`,
+				),
 		held: sql(heldFence),
 		foreign: sql(foreignRow),
+		foreignLock: sql(foreignLock),
 		fenceText: mysql
 			? undefined
-			: (claimed, sid, holder) => {
+			: (form, sid, holder) => {
 					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
 					const literal = (template: string): string =>
 						template
 							.replaceAll("@sid", `'${sid}'`)
 							.replaceAll("@holder", `'${holder}'`)
 							.replaceAll(`@${CLIENT_NOW}`, String(Date.now()));
-					return claimed ? [literal(heldFence)] : [literal(sharedLock), literal(foreignRow)];
+					if (form === "foreign") return [literal(sharedLock), literal(foreignRow)];
+					return form === "exclusive" ? [literal(exclusiveLock), literal(heldFence)] : [literal(heldFence)];
+				},
+		foreignLockText: mysql
+			? undefined
+			: (sid, holder) => {
+					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
+					return foreignLock
+						.replaceAll("@sid", `'${sid}'`)
+						.replaceAll("@holder", `'${holder}'`)
+						.replaceAll(`@${CLIENT_NOW}`, String(Date.now()));
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
@@ -3551,14 +3728,18 @@ function buildLeaseQueries(
 			? {
 					mysql: {
 						lock: sql(`${lockRow} FOR UPDATE NOWAIT`),
-						held: sql(`${heldRow} FOR SHARE NOWAIT`),
+						held: sql(`${heldCheck} FOR SHARE NOWAIT`),
+						heldExclusive: sql(`${heldCheck} FOR UPDATE NOWAIT`),
 						foreign: sql(`${foreignRow} FOR SHARE NOWAIT`),
+						foreignLock: sql(foreignCheck),
 						releaseLock: sql(`${heldRow} FOR UPDATE NOWAIT`),
 					},
 					mariadb: {
 						lock: sql(`${lockRow} FOR UPDATE NOWAIT`),
-						held: sql(`${heldRow} LOCK IN SHARE MODE NOWAIT`),
+						held: sql(`${heldCheck} LOCK IN SHARE MODE NOWAIT`),
+						heldExclusive: sql(`${heldCheck} FOR UPDATE NOWAIT`),
 						foreign: sql(`${foreignRow} LOCK IN SHARE MODE NOWAIT`),
+						foreignLock: sql(foreignCheck),
 						releaseLock: sql(`${heldRow} FOR UPDATE NOWAIT`),
 					},
 				}
@@ -3610,6 +3791,11 @@ function buildLeaseQueries(
 /** The `session_id` of each row of a lease sweep statement's result. */
 function sessionIds(rows: SqlSessionStorageResult): string[] {
 	return (rows as unknown as Array<{ session_id: string }>).map(row => row.session_id);
+}
+
+/** Whether a held fence's row is lapsed on the database clock (its `lapsed` column, see {@link LeaseQueries.held}). */
+function isLapsed(row: LeaseHeldRow): boolean {
+	return rowNumber(row.lapsed) === 1;
 }
 
 function rowNumber(value: number | bigint | string): number {
@@ -4483,20 +4669,18 @@ interface LeaseClaim {
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
 	heldRound: number;
 	/**
-	 * `performance.now()` until which the claim is proven: the send time of the
-	 * last heartbeat (or claim statement) the database answered, plus the
-	 * expiry less one heartbeat interval. A claim past it is lapsed, not lost:
-	 * its writes wait for the next answered heartbeat, and on PostgreSQL then
-	 * for a confirmation (see {@link lapsed}).
+	 * The confirmation in flight of the claim whose lease row a held fence found lapsed on the database clock, which
+	 * every write that meets the lapse shares (see the store's `#confirmClaim`).
+	 */
+	confirming: Promise<void> | undefined;
+	/**
+	 * `performance.now()` until which this process knows its row fresh: the send time of the last claim statement,
+	 * heartbeat or confirmation that refreshed the row, plus the expiry less one interval. Past it a held fence
+	 * confirms the claim before it writes, as for a row lapsed on the database clock: the local clock may add a
+	 * confirmation, never a refusal. So a database clock that steps back after the row expired does not make the row
+	 * look fresh to this process while a write without a claim, let through on the expired row, is open.
 	 */
 	validUntil: number;
-	/**
-	 * Whether a heartbeat was answered only after {@link validUntil} had passed. The row may have been expired before
-	 * it, and a write without a claim that was let through then can still be open.
-	 */
-	lapsed: boolean;
-	/** The confirmation of the lapsed claim in flight, which every write that needs one shares. */
-	confirming: Promise<void> | undefined;
 	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
@@ -4718,7 +4902,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#expiryMs = lease.expiryMs;
 		this.#heartbeatMs = lease.heartbeatMs;
 		this.#schema = this.#adapter === "postgres" ? PG_SCHEMA : undefined;
-		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, this.#schema);
+		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, lease.heartbeatMs, this.#schema);
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = maxBlobBytes;
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
@@ -4893,9 +5077,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lockedOut: false,
 				attempt: undefined,
 				heldRound: 0,
-				validUntil: Number.POSITIVE_INFINITY,
-				lapsed: false,
 				confirming: undefined,
+				validUntil: Number.POSITIVE_INFINITY,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lock,
 				after: this.#releases.get(leaseId),
@@ -5331,13 +5514,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		sessionId: string,
 		failure: Pick<UnconfirmedLeaseRelease, "reason" | "error">,
 	): UnconfirmedLeaseRelease {
-		const report: UnconfirmedLeaseRelease = { sessionId, ...failure, expiresBy: Date.now() + this.#expiryMs + 1 };
+		const report: UnconfirmedLeaseRelease = { sessionId, ...failure, expiresBy: this.#expiresByNow() };
 		this.#unconfirmed.set(sessionId, report);
 		logger.warn("SqlSessionStorage release not confirmed; the lease row expires on its own", {
 			...report,
 			expiresBy: new Date(report.expiresBy).toISOString(),
 		});
 		return report;
+	}
+
+	/**
+	 * When a row this store refreshed by now is expired: the row counts as expired 1 ms past its heartbeat plus the
+	 * expiry (`read`), and {@link LEASE_CLOCK_ROUNDING_MS} more covers a heartbeat the database wrote later than
+	 * `Date.now()` reads it.
+	 */
+	#expiresByNow(): number {
+		return Date.now() + this.#expiryMs + 1 + LEASE_CLOCK_ROUNDING_MS;
 	}
 
 	/** {@link SqlSessionStorage.unconfirmedReleases}. */
@@ -5490,8 +5682,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lease = this.#q.lease;
 		if (!lease) return true;
 		const values = { sid: claim.sessionId, holder: this.#holder, host: os.hostname(), pid: process.pid };
-		let sentAt = performance.now();
 		let held = false;
+		let sentAt = performance.now();
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
@@ -5515,6 +5707,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									this.#mysqlLocks === "mariadb" && lease.insertWithin
 										? lease.insertWithin(Math.max(0, deadline - performance.now()) / 1000)
 										: lease.insert;
+								sentAt = performance.now();
 								await run(transaction, row ? lease.take : insert, values);
 								held = true;
 							}),
@@ -5649,20 +5842,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * idle, and the update's row locks last only while the server runs it. The
 	 * update skips a row another transaction locks, such as this store's own
 	 * write behind its held fence, so that write cannot hold up the other
-	 * claims. The claims whose rows it skipped get one more update, in a
+	 * claims, and refreshes a row only under the session's exclusive advisory
+	 * lock, tried once (see {@link LeaseQueries.heartbeat}). The claims whose
+	 * rows it skipped or left as they were get one more update, in a
 	 * transaction of their own that waits for their rows within the bound: a
 	 * row whose write ends within it is refreshed as the write ends, and a
-	 * claim whose row stays locked keeps its validity as it is, neither
-	 * refreshed nor lost, for a later beat to settle. A session id that
+	 * claim whose row stays locked, or whose lock try fails, is neither
+	 * refreshed nor lost, for a later beat, or the
+	 * confirmation its next write asks for, to settle. A session id that
 	 * cannot be written in sends the bounds and the update, its values bound,
 	 * as statements of their own, under the same bound for idleness. A
 	 * heartbeat whose one query ended its connection with no answer, or that
 	 * the server ended for idleness (SQLSTATE 25P03), runs once more within the
-	 * same beat, on a new connection, from its opening (see {@link #postgres});
-	 * its claims' validity still counts from the first attempt's send.
+	 * same beat, on a new connection, from its opening (see {@link #postgres}).
 	 * A heartbeat whose transaction or COMMIT answer is lost otherwise is a
 	 * failed beat: it leaves every claim as it is until another database
 	 * answer proves it held or lost, and the next beat runs on a new connection.
+	 * A beat that refreshed a claim's row moves its local validity
+	 * ({@link LeaseClaim.validUntil}) from the beat's send; no beat marks a
+	 * claim lapsed by this process's clock: a write asks the lease row (see
+	 * {@link LeaseQueries.held}), and confirms first past that validity.
 	 */
 	async #beat(): Promise<void> {
 		const lease = this.#q.lease;
@@ -5671,23 +5870,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (live.length === 0) return;
 		this.#beating = true;
 		const round = ++this.#heartbeatRound;
-		const sentAt = performance.now();
 		try {
 			const values: Record<string, string> = { holder: this.#holder };
 			for (const [index, claim] of live.entries()) values[`sid${index}`] = claim.sessionId;
 			let refreshed: SessionIdRow[] = [];
 			let held: SessionIdRow[] = [];
 			if (this.#adapter === "postgres") {
+				const sentAt = performance.now();
 				[refreshed, held] = await this.#pgBeat(
 					lease,
 					live.map(claim => claim.sessionId),
 					true,
 				);
+				this.#extendValidity(live, refreshed, sentAt);
 				const done = new Set(refreshed.map(row => row.session_id));
-				const locked = held.map(row => row.session_id).filter(id => !done.has(id));
-				if (locked.length > 0) {
+				const left = held.map(row => row.session_id).filter(id => !done.has(id));
+				if (left.length > 0) {
 					try {
-						const [late] = await this.#pgBeat(lease, locked, false);
+						const lateSentAt = performance.now();
+						const [late] = await this.#pgBeat(lease, left, false);
+						this.#extendValidity(live, late, lateSentAt);
 						refreshed = [...refreshed, ...late];
 					} catch (err) {
 						logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
@@ -5697,29 +5899,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// Two statements on their own, in no transaction: a lock wait timeout of the update (with
 				// `innodb_rollback_on_timeout` ON or OFF) fails this heartbeat alone, and leaves no transaction
 				// for the read after it to run outside. The read takes no lock.
+				const sentAt = performance.now();
 				await run(this.#client, lease.heartbeat(live.length), values);
 				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as SessionIdRow[];
 				held = refreshed;
+				// The update answered without error: it refreshed every row its holder still has.
+				this.#extendValidity(live, refreshed, sentAt);
 			}
-			const beaten = new Set(refreshed.map(row => row.session_id));
-			const alive = new Set([...beaten, ...held.map(row => row.session_id)]);
-			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
+			const alive = new Set([...refreshed, ...held].map(row => row.session_id));
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
-				if (!alive.has(claim.sessionId)) {
-					this.#markLost(claim);
-					continue;
-				}
-				if (!beaten.has(claim.sessionId)) continue;
-				claim.lapsed ||= performance.now() > claim.validUntil;
-				claim.validUntil = Math.max(claim.validUntil, validUntil);
+				if (!alive.has(claim.sessionId)) this.#markLost(claim);
 			}
 			// A beat sent before a claim's release that answers after the release stopped waiting refreshed its row.
-			const answeredAt = Date.now();
 			for (const claim of live) {
 				const report = this.#unconfirmed.get(claim.sessionId);
 				if (report && alive.has(claim.sessionId)) {
-					report.expiresBy = Math.max(report.expiresBy, answeredAt + this.#expiryMs + 1);
+					report.expiresBy = Math.max(report.expiresBy, this.#expiresByNow());
 				}
 			}
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {
@@ -5745,20 +5941,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
+	/** Move the local validity of each of `claims` whose row `rows` name as refreshed by a statement sent at `sentAt`. */
+	#extendValidity(claims: readonly LeaseClaim[], rows: readonly SessionIdRow[], sentAt: number): void {
+		const ids = new Set(rows.map(row => row.session_id));
+		const until = sentAt + this.#expiryMs - this.#heartbeatMs;
+		for (const claim of claims) if (ids.has(claim.sessionId)) claim.validUntil = Math.max(claim.validUntil, until);
+	}
+
 	async #pgBeat(
 		lease: LeaseQueries,
 		ids: readonly string[],
 		skipLocked: boolean,
 	): Promise<[SessionIdRow[], SessionIdRow[]]> {
-		const texts = lease.heartbeatText?.(this.#holder, ids, skipLocked);
-		if (texts) {
+		const texts = (): readonly string[] | undefined => lease.heartbeatText?.(this.#holder, ids, skipLocked);
+		if (texts()) {
 			return this.#postgres(
 				"heartbeat",
 				"write",
 				async (_transaction, answers) =>
 					[answers.at(-3) ?? [], answers.at(-2) ?? []] as [SessionIdRow[], SessionIdRow[]],
 				{
-					statements: [`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`, ...texts],
+					// Written at each run's send: under a `client_time` store fault a run-again writes the clock of its own.
+					statements: () => {
+						const written = texts();
+						if (!written) throw new Error("SqlSessionStorage: a heartbeat could not be written in again");
+						return [`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`, ...written];
+					},
 					commits: true,
 				},
 			);
@@ -5883,7 +6091,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#lockingRead(
 		executor: SqlSessionStorageTransaction,
-		which: "lock" | "held" | "foreign",
+		which: "lock" | "held" | "heldExclusive" | "foreign" | "foreignLock",
 		values: StatementValues,
 	): Promise<SqlSessionStorageResult> {
 		const lease = this.#q.lease;
@@ -5891,6 +6099,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#adapter === "mysql") return run(executor, this.#mysqlForms(lease)[which], values);
 		if (which === "lock")
 			throw new Error("SqlSessionStorage: PostgreSQL claims in one statement, with no lease lock");
+		if (which === "heldExclusive")
+			throw new Error("SqlSessionStorage: PostgreSQL takes the session's exclusive lock before its held fence");
 		return run(executor, lease[which], values);
 	}
 
@@ -5931,20 +6141,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Before a write's transaction: wait for each claim's statement, refusing
-	 * a claim another holder has; then, while a claim is lapsed (its last
-	 * answered heartbeat too old to prove it), wait for the next one to be
-	 * answered. The lapse wait ends one expiry after the write's start, or at
-	 * the bound its session set ({@link boundLeaseWait}); a claim statement
-	 * this write starts gets that deadline for its lock waits, bounded as
+	 * a claim another holder has. A claim statement this write starts gets a
+	 * deadline for its lock waits, one expiry after the write's start or the
+	 * bound its session set ({@link boundLeaseWait}), bounded as
 	 * {@link #runClaim} bounds them (on MySQL 8 a new lease row's insert can
 	 * wait past it), and one already running when the write comes (started by
 	 * the claim or by an earlier write) is waited for until it answers, within
-	 * its own bounds. A longer wait would hold the write for an outage; past
-	 * it a held claim's write runs, and the lease row it checks decides, while
-	 * a claim still unanswered behind a lock of this store's own lease refuses
-	 * the write as a timed out fence does. On PostgreSQL the write of a lapsed
-	 * claim confirms it first, after either end of that wait (see
-	 * {@link #confirmClaim}), and is refused the same way while it cannot.
+	 * its own bounds. A longer wait would hold the write for an outage; a
+	 * claim still unanswered behind a lock of this store's own lease refuses
+	 * the write as a timed out fence does (`claim-unanswered`). This process's
+	 * clock never refuses a held claim's write: the write's fence asks the
+	 * lease row, and past the claim's local validity it confirms the claim
+	 * first (see {@link #lapsedFor}).
 	 */
 	async #awaitClaims(fences: readonly LeaseFence[]): Promise<void> {
 		for (const fence of fences) {
@@ -5955,31 +6163,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#leaseWaitBounds.get(file) ?? Number.POSITIVE_INFINITY,
 			);
 			const refuseLocked = (err: unknown): never => {
-				throw err instanceof OwnLeaseLocked ? this.#fenceTimeout(fence, err.cause) : err;
+				throw err instanceof OwnLeaseLocked ? this.#fenceTimeout(fence, err.cause, "claim-unanswered") : err;
 			};
 			const held = await this.#ensureClaimed(claim, until).catch(refuseLocked);
 			if (!held) throw new SessionLeaseLostError(file, claim.sessionId);
-			if (this.#gate !== "row") continue;
-			while (claim.state === "held" && performance.now() > claim.validUntil && performance.now() < until) {
-				await Bun.sleep(LAPSE_POLL_MS);
-			}
-			if (claim.state === "held" && this.#needsConfirming(claim)) {
-				await this.#confirmClaim(claim).catch(refuseLocked);
-			}
-			if (claim.state === "lost") throw new SessionLeaseLostError(file, claim.sessionId);
 		}
 	}
 
 	/**
-	 * Whether a write without a claim, let through while `claim`'s row was expired, can still be open. Only on
-	 * PostgreSQL does such a write leave the row unlocked, so that a heartbeat passes it; on MySQL and MariaDB it
-	 * share-locks the row, and the heartbeat's update waits for it.
+	 * Prove again that no write without a claim let through on the lapsed `claim`'s expired row is still open, once for
+	 * every write whose fence found the row lapsed at the same time.
 	 */
-	#needsConfirming(claim: LeaseClaim): boolean {
-		return this.#q.lease?.claimLock !== undefined && (claim.lapsed || performance.now() > claim.validUntil);
-	}
-
-	/** Prove again that no other write of the lapsed `claim`'s session is open, once for every write that waits. */
 	#confirmClaim(claim: LeaseClaim): Promise<void> {
 		claim.confirming ??= this.#refreshUnderClaimLock(claim).finally(() => {
 			claim.confirming = undefined;
@@ -5991,25 +6185,51 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Refresh the lapsed `claim`'s row under the session's exclusive advisory lock. A write without a claim holds that
 	 * lock shared until it ends, so none is open then, and a later one finds the row fresh. The row is only updated,
 	 * never inserted or taken over: once it is gone or names another holder, that holder may have written, and the claim
-	 * is lost. Throws {@link OwnLeaseLocked} when a lock outlasts {@link LEASE_FENCE_LOCK_BOUND_MS}.
+	 * is lost. Throws {@link OwnLeaseLocked} when a lock, or the wait for a connection of the PostgreSQL pool, outlasts
+	 * {@link LEASE_FENCE_LOCK_BOUND_MS}. MySQL and MariaDB have no advisory lock: see {@link #refreshUnderRowLock}.
 	 */
 	async #refreshUnderClaimLock(claim: LeaseClaim): Promise<void> {
 		const lease = this.#q.lease;
-		if (!lease?.claimLock) return;
+		if (!lease) return;
+		if (!lease.claimLock) return this.#refreshUnderRowLock(lease, claim);
 		const values = { sid: claim.sessionId, sid0: claim.sessionId, holder: this.#holder };
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
-		const answer = await this.#underClaimLock(lease.claimLock, lease.heartbeat(1), values, deadline).catch(
+		const answer = await this.#underClaimLock(lease.claimLock, lease.heartbeat(1), values, deadline, deadline).catch(
 			(err: unknown) => {
-				throw isLockTimeoutError(err) ? new OwnLeaseLocked(err) : err;
+				if (isLockTimeoutError(err)) throw new OwnLeaseLocked(err);
+				// No connection of the pool came free within the bound: the confirmation stays unanswered.
+				throw claimPoolOut(err);
 			},
 		);
 		if (!answer) throw new OwnLeaseLocked(new Error(SESSION_LOCK_BUSY));
-		if (!answer.wrote) {
-			this.#markLost(claim);
-			return;
-		}
-		claim.lapsed = performance.now() > answer.sentAt + this.#expiryMs - this.#heartbeatMs;
+		if (!answer.wrote) return this.#markLost(claim);
 		claim.validUntil = Math.max(claim.validUntil, answer.sentAt + this.#expiryMs - this.#heartbeatMs);
+	}
+
+	/**
+	 * MySQL and MariaDB: refresh the lapsed `claim`'s row under its exclusive row lock (`nowait`'s `lock`), tried again
+	 * in a new transaction while refused, within {@link LEASE_FENCE_LOCK_BOUND_MS}. A write without a claim share-locks
+	 * the row until it ends (an older build's `foreign`), so none is open once the lock is taken. As on PostgreSQL the
+	 * row is only updated: gone or another holder's, it loses the claim. Throws {@link OwnLeaseLocked} past the bound.
+	 */
+	async #refreshUnderRowLock(lease: LeaseQueries, claim: LeaseClaim): Promise<void> {
+		const values = { sid: claim.sessionId, sid0: claim.sessionId, holder: this.#holder };
+		let wrote = false;
+		let sentAt = performance.now();
+		await retryLockRefusals(LEASE_FENCE_LOCK_BOUND_MS, () =>
+			this.#client.transaction(async transaction => {
+				wrote = false;
+				const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
+				if (row?.holder !== this.#holder) return;
+				sentAt = performance.now();
+				await run(transaction, lease.heartbeat(1), values);
+				wrote = true;
+			}),
+		).catch((err: unknown) => {
+			throw isLockTimeoutError(err) ? new OwnLeaseLocked(err) : err;
+		});
+		if (!wrote) return this.#markLost(claim);
+		claim.validUntil = Math.max(claim.validUntil, sentAt + this.#expiryMs - this.#heartbeatMs);
 	}
 
 	/** {@link SessionStorage.boundLeaseWait}. */
@@ -6019,16 +6239,61 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * A write's refusal by a lease check that waited past its bound: under a claim, `SessionManager` sends it again. A
+	 * A write's refusal by a lease check that could not finish: under a claim, `SessionManager` sends it again. A
 	 * claim that stopped waiting for something that is no lock (an earlier release of its session, or a connection of
 	 * the pool) met no lock, so the message names what it waited for.
 	 */
-	#fenceTimeout({ claim, sessionId, file, startedAt }: LeaseFence, cause: unknown): SessionLeaseFenceTimeoutError {
+	#fenceTimeout(
+		{ claim, sessionId, file, startedAt }: LeaseFence,
+		cause: unknown,
+		reason: SessionLeaseFenceTimeoutReason,
+	): SessionLeaseFenceTimeoutError {
 		const message =
 			cause instanceof ClaimWaitOut
 				? `The claim of session ${sessionId} stopped waiting at its bound because ${cause.message}, so the write to ${file} was refused. Nothing was written.`
 				: undefined;
-		return new SessionLeaseFenceTimeoutError(file, sessionId, cause, claim && startedAt + this.#expiryMs, message);
+		return new SessionLeaseFenceTimeoutError(
+			file,
+			sessionId,
+			cause,
+			claim && startedAt + this.#expiryMs,
+			message,
+			reason,
+		);
+	}
+
+	/**
+	 * Run `attempt`, one fenced write from the opening of its transaction: when a held fence finds its claim lapsed
+	 * ({@link ClaimLapsed}), confirm the claim ({@link #confirmClaim}) and run the write again, whose fence of that
+	 * claim then takes the session's lock exclusively and holds it until the write ends
+	 * ({@link #exclusiveAfterConfirmation}), and checks only the row (`attempt`'s `confirmed`, see {@link #lapsedFor}).
+	 * Each fence is confirmed once per write: a row found lapsed again after its confirmation, or a confirmation that
+	 * could not take its lock within its bound, refuses the write as a claim with no answer; a confirmation that found
+	 * the row gone or another holder's refuses it as lost. A confirmation the process's clock alone asked for, on a row
+	 * still fresh, can refuse the write so too: a write without a claim that holds the session's lock past the bound
+	 * keeps the database from confirming the claim, and the store never writes on a claim it could not confirm.
+	 */
+	async #confirmingLapses(attempt: (confirmed: ReadonlySet<LeaseFence>) => Promise<void>): Promise<void> {
+		const confirmed = new Set<LeaseFence>();
+		for (;;) {
+			try {
+				return await attempt(confirmed);
+			} catch (err) {
+				if (!(err instanceof ClaimLapsed)) throw err;
+				const { fence } = err;
+				const { claim } = fence;
+				if (!claim || confirmed.has(fence)) {
+					throw this.#fenceTimeout(fence, new Error(CLAIM_LAPSED_AGAIN), "claim-unanswered");
+				}
+				confirmed.add(fence);
+				await this.#confirmClaim(claim).catch((confirmErr: unknown) => {
+					throw confirmErr instanceof OwnLeaseLocked
+						? this.#fenceTimeout(fence, confirmErr.cause, "claim-unanswered")
+						: confirmErr;
+				});
+				if (claim.state === "lost") throw new SessionLeaseLostError(fence.file, claim.sessionId);
+			}
+		}
 	}
 
 	/**
@@ -6037,9 +6302,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * lease row of each claim is still there, and, for a session this store
 	 * holds no claim on, unless no other holder's lease of it is fresh. A held
 	 * fence share-locks the lease row until the write ends, so a takeover waits
-	 * and sees what the write committed. For a session this store does not
-	 * hold, PostgreSQL's fence takes the shared advisory lock instead, and
-	 * MySQL's fence locks the row or its gap.
+	 * and sees what the write committed; a held fence that finds its claim
+	 * lapsed throws the transaction away, and the write runs again once its
+	 * claim is confirmed, its held fence then taking the session's lock
+	 * exclusively until the write ends (see {@link #confirmingLapses}).
+	 * For a session this store does not hold, PostgreSQL's fence takes the
+	 * shared advisory lock, and both dialects then lock the row
+	 * ({@link LeaseQueries.foreignLock}) in a mode a held fence's share lock
+	 * holds off until that write ends; MySQL's also locks the row's gap.
 	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
 	 * another transaction's lock. On PostgreSQL its reads wait within its
 	 * `lock_timeout`, in one attempt; a timeout leaves ownership unconfirmed,
@@ -6049,10 +6319,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * away, and the write runs again from its start within that bound, so no
 	 * statement of the write ever runs after a refusal in the same
 	 * transaction, which MariaDB with `innodb_rollback_on_timeout` ON has
-	 * already rolled back (see {@link retryLockRefusals}); past the bound it
-	 * refuses the write: another process holds the session. A SQLite claim has
-	 * no lease row: `BEGIN IMMEDIATE` already keeps every other writer out,
-	 * and its OS lock keeps every other claimant.
+	 * already rolled back (see {@link retryLockRefusals}); past the bound
+	 * the fence refuses the write as PostgreSQL's does, held or without a
+	 * claim, and keeps any claim. A SQLite claim has no lease row: `BEGIN IMMEDIATE`
+	 * already keeps every other writer out, and its OS lock keeps every other
+	 * claimant.
 	 */
 	async #fencedTransaction(
 		operation: PgOperation,
@@ -6062,82 +6333,171 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const lease = this.#q.lease;
 		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work, lane);
-		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
-		for (;;) {
-			try {
-				await this.#transaction(
-					operation,
-					async transaction => {
-						await this.#runFences(transaction, lease, fences, deadline);
-						await work(transaction);
-					},
-					lane,
-				);
-				return;
-			} catch (err) {
-				if (!(err instanceof FenceLockRefused)) throw err;
-				await Bun.sleep(NOWAIT_RETRY_MS);
+		return this.#confirmingLapses(async confirmed => {
+			const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
+			for (;;) {
+				try {
+					await this.#transaction(
+						operation,
+						async transaction => {
+							await this.#runFences(transaction, lease, fences, deadline, confirmed);
+							await work(transaction);
+						},
+						lane,
+					);
+					return;
+				} catch (err) {
+					if (!(err instanceof FenceLockRefused)) throw err;
+					// Two writes without a claim of one session each hold `foreign`'s share lock when they ask for
+					// `foreignLock`'s, and each refuses the other: a random wait keeps them from doing so in step.
+					await Bun.sleep(NOWAIT_RETRY_MS * (0.5 + Math.random()));
+				}
 			}
-		}
+		});
 	}
 
 	/**
 	 * The fence statements of {@link #fencedTransaction}. On PostgreSQL they alone
-	 * run under the fence's lock bound: `SET LOCAL lock_timeout` sets it before
-	 * them and sets it back `TO DEFAULT` after them, the value the opening gave
+	 * run under the fence's lock bound, which the first of them sets
+	 * ({@link #takeSessionLocks}), and `SET LOCAL lock_timeout TO DEFAULT` sets
+	 * back after them, to the value the opening gave
 	 * the transaction (the login's, the database's or the server's), so the
 	 * write that follows waits as that default says. On MySQL and MariaDB a
 	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
 	 * caller runs the whole transaction again; one at or past it refuses the
-	 * write. A PostgreSQL read that times out throws {@link SessionLeaseFenceTimeoutError},
-	 * and so does a claim that lapsed while the fences waited (see {@link #refuseLapsed}).
+	 * write. A read that waited past its bound throws {@link SessionLeaseFenceTimeoutError}
+	 * (`lock-wait`), which keeps any claim, and a held row lapsed on the database clock throws
+	 * {@link ClaimLapsed}. A held fence of a write that runs again after it confirmed its claim takes the session's
+	 * lock exclusively first ({@link #exclusiveAfterConfirmation}): PostgreSQL's advisory lock, and MySQL's row lock in
+	 * the fence's own read. PostgreSQL takes every advisory lock of the write before any lease row's lock, then the
+	 * rows' locks in session-id order ({@link inLockOrder}); MySQL's `NOWAIT` reads wait for no lock, in the fences'
+	 * order. A write without a claim is refused at once by another holder's fresh row that `foreign`
+	 * reads, before `foreignLock` waits for any lock.
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
 		lease: LeaseQueries,
 		fences: readonly LeaseFence[],
 		deadline: number,
+		confirmed: ReadonlySet<LeaseFence>,
 	): Promise<void> {
 		const postgres = this.#adapter === "postgres";
-		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
-		for (const fence of fences) {
+		if (postgres) await this.#takeSessionLocks(transaction, lease, fences, confirmed);
+		for (const fence of postgres ? inLockOrder(fences) : fences) {
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
 			try {
 				if (claim) {
-					if ((await this.#lockingRead(transaction, "held", values)).length > 0) continue;
+					const exclusive = this.#exclusiveAfterConfirmation(fence, confirmed);
+					const which = exclusive && !postgres ? "heldExclusive" : "held";
+					const [row] = (await this.#lockingRead(transaction, which, values)) as LeaseHeldRow[];
+					if (row) {
+						if (this.#lapsedFor(fence, row, confirmed)) throw new ClaimLapsed(fence);
+						continue;
+					}
 				} else {
-					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
-					if ((await this.#lockingRead(transaction, "foreign", values)).length === 0) continue;
+					// PostgreSQL took the session's shared advisory lock first, with the write's other advisory locks.
+					if ((await this.#lockingRead(transaction, "foreign", values)).length === 0) {
+						const [row] = (await this.#lockingRead(transaction, "foreignLock", values)) as LeaseRefusalRow[];
+						if (!row || rowNumber(row.refuses) !== 1) continue;
+					}
 				}
 			} catch (err) {
 				if (!isLockTimeoutError(err)) throw err;
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
-				if (postgres) throw this.#fenceTimeout(fence, err);
+				throw this.#fenceTimeout(fence, err, "lock-wait");
 			}
 			throw this.#fenceRefusal(fence);
 		}
-		this.#refuseLapsed(fences);
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
+	}
+
+	/**
+	 * PostgreSQL: the first of {@link #runFences}'s statements. It sets the fence's lock bound (`lock_timeout`) and
+	 * takes every advisory lock the write's fences need, before any lease row's lock: shared for a session the write
+	 * holds no claim on ({@link LeaseQueries.fenceLock}), exclusive for one whose claim it confirmed
+	 * ({@link #exclusiveAfterConfirmation}), none for another held session. Two or more go in the order of their keys,
+	 * which the bound's statement returns ({@link LeaseQueries.fenceBound}), one request per key in its strongest mode.
+	 * So every write takes them in one order, and no write waits for one while it holds a row's lock: no two writes each
+	 * hold a lock the other waits for. A request that waits past the bound refuses the write for its fence, as `lock-wait`.
+	 */
+	async #takeSessionLocks(
+		transaction: SqlSessionStorageTransaction,
+		lease: LeaseQueries,
+		fences: readonly LeaseFence[],
+		confirmed: ReadonlySet<LeaseFence>,
+	): Promise<void> {
+		const requests: Array<{ fence: LeaseFence; exclusive: boolean; key: number }> = [];
+		for (const fence of fences) {
+			const exclusive = this.#exclusiveAfterConfirmation(fence, confirmed);
+			if (!fence.claim || exclusive) requests.push({ fence, exclusive, key: 0 });
+		}
+		const byKey = requests.length > 1 && lease.fenceBound !== undefined;
+		if (!byKey || !lease.fenceBound) {
+			await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
+		} else {
+			const sids = requests.map(({ fence }) => fence.sessionId);
+			const rows = (await run(transaction, lease.fenceBound, { sids })) as FenceKeyRow[];
+			const answered = new Set<number>();
+			for (const row of rows) {
+				const index = rowNumber(row.ord) - 1;
+				const request = requests[index];
+				if (!request || answered.has(index))
+					throw new Error("SqlSessionStorage: the fence's bound gave a stray row");
+				request.key = rowNumber(row.k);
+				answered.add(index);
+			}
+			if (answered.size !== requests.length) {
+				throw new Error("SqlSessionStorage: the fence's bound gave no lock key for every session");
+			}
+			// The strongest request of a key first; a later one of the same key (another session's, whose key collides)
+			// is then already held.
+			requests.sort((a, b) => a.key - b.key || Number(b.exclusive) - Number(a.exclusive));
+		}
+		for (const [index, { fence, exclusive, key }] of requests.entries()) {
+			if (byKey && index > 0 && requests[index - 1]?.key === key) continue;
+			const lock = exclusive ? lease.exclusiveLock : lease.fenceLock;
+			if (!lock) continue;
+			try {
+				await run(transaction, lock, { sid: fence.sessionId, holder: this.#holder });
+			} catch (err) {
+				if (!isLockTimeoutError(err)) throw err;
+				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
+				throw this.#fenceTimeout(fence, err, "lock-wait");
+			}
+		}
+	}
+
+	/**
+	 * Whether a held fence that found its row `row` must confirm the claim before it writes: the row lapsed on the
+	 * database clock, or this process has seen no refresh of it within the expiry less one interval
+	 * ({@link LeaseClaim.validUntil}). After this write confirmed the fence's claim (`confirmed`), only the row decides,
+	 * read under the session's exclusive lock ({@link #exclusiveAfterConfirmation}): the local clock adds a
+	 * confirmation, never a refusal.
+	 */
+	#lapsedFor(fence: LeaseFence, row: LeaseHeldRow, confirmed: ReadonlySet<LeaseFence>): boolean {
+		if (isLapsed(row)) return true;
+		const { claim } = fence;
+		return claim !== undefined && !confirmed.has(fence) && performance.now() > claim.validUntil;
+	}
+
+	/**
+	 * Whether a held fence takes the session's lock exclusively and holds it until the write ends
+	 * ({@link LeaseQueries.exclusiveLock}): when the write runs again after it confirmed the fence's claim. The
+	 * confirmation proved no write without a claim open when it committed, but its answer can reach a blocked thread
+	 * more than one expiry later: by then such a write may have been let through on the expired row, and the database
+	 * clock may have stepped back so that the row reads fresh again. The lock proves it again while the write runs.
+	 */
+	#exclusiveAfterConfirmation(fence: LeaseFence, confirmed: ReadonlySet<LeaseFence>): boolean {
+		return fence.claim !== undefined && confirmed.has(fence);
 	}
 
 	/** A fence's refusal of a write: its claim, if this store holds one, is lost. */
 	#fenceRefusal({ claim, sessionId, file }: LeaseFence): SessionLeaseLostError {
 		if (claim) this.#markLost(claim);
 		return new SessionLeaseLostError(file, sessionId);
-	}
-
-	/**
-	 * Refuse a write for now when a claim of `fences` lapsed before its fence was answered: the row the fence found can
-	 * have been expired during that wait, and a write without a claim let through.
-	 */
-	#refuseLapsed(fences: readonly LeaseFence[]): void {
-		for (const fence of fences) {
-			if (!fence.claim || !this.#needsConfirming(fence.claim)) continue;
-			throw this.#fenceTimeout(fence, new Error("the claim lapsed before its lease check was answered"));
-		}
 	}
 
 	/**
@@ -6148,11 +6508,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * ({@link #postgres}'s `after`) of the opening, the read-only read and,
 	 * for a store that claims sessions, the fence under its lock bound (`SET
 	 * LOCAL lock_timeout = 2000`, the fence statements with the session id and
-	 * the holder written in, see {@link LeaseQueries.fenceText}, then `SET
+	 * the holder written in, see {@link LeaseQueries.fenceText}, with the
+	 * session's exclusive lock before the held fence when the append runs
+	 * again after it confirmed its claim, then `SET
 	 * LOCAL lock_timeout TO DEFAULT`, so the append waits for the session
 	 * row's lock as the login's default says); `work` sends the second, the
 	 * append statement ({@link DialectQueries.pgAppend}); `COMMIT` is the
-	 * third. Within its bound the fence refuses as {@link #runFences} does,
+	 * third. A write without a claim that `foreign` lets through sends one
+	 * more, before the append: `foreignLock` written the same way, then the
+	 * bound set back. Within its bound the fence refuses as {@link #runFences} does,
 	 * and a fence whose wait passed it refuses the write the same way. A fence
 	 * of a session id that is not canonical runs as {@link #fencedTransaction}
 	 * runs it, its values bound, in round trips of its own.
@@ -6165,43 +6529,68 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lease = this.#q.lease;
 		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work);
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
-		let after: string[] = [];
-		if (lease && fence) {
-			const text = lease.fenceText?.(fence.claim !== undefined, fence.sessionId, this.#holder);
-			if (!text) return this.#fencedTransaction(operation, fences, work);
-			after = [
-				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
-				...text,
-				"SET LOCAL lock_timeout TO DEFAULT",
-			];
-		}
-		return this.#retryConflicts(async () => {
-			let fenced = false;
-			try {
-				await this.#postgres(
-					operation,
-					"write",
-					async (transaction, answers) => {
-						fenced = true;
-						if (fence) {
-							// The fence's last statement, before the bound goes back: a held row, or another holder's.
-							const found = (answers.at(-2) ?? []).length > 0;
-							if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
-							this.#refuseLapsed([fence]);
-						}
-						await work(transaction);
-					},
-					{ statements: after },
-					() => {
-						fenced = false;
-					},
-				);
-			} catch (err) {
-				// In the first round trip only the fence waits for a lock.
-				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
-				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
-				throw this.#fenceTimeout(fence, err);
+		const bound = `SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`;
+		// The fence's statements, with the session id, the holder and, under a `client_time` store fault, the client's
+		// clock written in. Each run of the transaction writes them again at its send, a run `#postgres` starts again on
+		// its own (after an idle end or a lost connection) included: a confirmation or a heartbeat refreshes the row, and
+		// the run after it reads the row against the clock of its own send. `undefined` when a value cannot be written in.
+		const fenceStatements = (exclusive: boolean): { after: string[]; lockText?: string } | undefined => {
+			if (!lease || !fence) return { after: [] };
+			if (!fence.claim) {
+				const text = lease.fenceText?.("foreign", fence.sessionId, this.#holder);
+				const lockText = lease.foreignLockText?.(fence.sessionId, this.#holder);
+				return text && lockText ? { after: [bound, ...text], lockText } : undefined;
 			}
+			const text = lease.fenceText?.(exclusive ? "exclusive" : "held", fence.sessionId, this.#holder);
+			return text && { after: [bound, ...text, "SET LOCAL lock_timeout TO DEFAULT"] };
+		};
+		if (!fenceStatements(false) || !fenceStatements(true)) return this.#fencedTransaction(operation, fences, work);
+		return this.#confirmingLapses(confirmed => {
+			const exclusive = fence !== undefined && this.#exclusiveAfterConfirmation(fence, confirmed);
+			return this.#retryConflicts(async () => {
+				const send = (): readonly string[] => {
+					const written = fenceStatements(exclusive);
+					if (!written) throw new Error("SqlSessionStorage: an append's fence could not be written in again");
+					return written.after;
+				};
+				let working = false;
+				try {
+					await this.#postgres(
+						operation,
+						"write",
+						async (transaction, answers) => {
+							if (fence?.claim) {
+								// The held fence, before the bound goes back: this store's row, and whether it lapsed.
+								const [row] = (answers.at(-2) ?? []) as unknown as LeaseHeldRow[];
+								if (!row) throw this.#fenceRefusal(fence);
+								if (this.#lapsedFor(fence, row, confirmed)) throw new ClaimLapsed(fence);
+							} else if (fence) {
+								// Another holder's fresh row refuses at once; else the row's lock decides, as it stands.
+								if ((answers.at(-1) ?? []).length > 0) throw this.#fenceRefusal(fence);
+								const lockText = lease?.foreignLockText?.(fence.sessionId, this.#holder);
+								if (!lockText)
+									throw new Error("SqlSessionStorage: an append's row lock could not be written in again");
+								const results = (await transaction.unsafe(
+									`${lockText}; SET LOCAL lock_timeout TO DEFAULT`,
+								)) as unknown as SqlSessionStorageResult[];
+								const [row] = (results[0] ?? []) as unknown as LeaseRefusalRow[];
+								if (row && rowNumber(row.refuses) === 1) throw this.#fenceRefusal(fence);
+							}
+							working = true;
+							await work(transaction);
+						},
+						{ statements: send },
+						() => {
+							working = false;
+						},
+					);
+				} catch (err) {
+					// Before the append only the fence waits for a lock.
+					if (!fence || working || !isLockTimeoutError(err)) throw err;
+					logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
+					throw this.#fenceTimeout(fence, err, "lock-wait");
+				}
+			});
 		});
 	}
 
@@ -6607,7 +6996,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
-					const sent = after.commits ? [...after.statements, "COMMIT"] : after.statements;
+					const statements = typeof after.statements === "function" ? after.statements() : after.statements;
+					const sent = after.commits ? [...statements, "COMMIT"] : statements;
 					let first: SqlSessionStorageResult;
 					try {
 						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...sent].join("; "));

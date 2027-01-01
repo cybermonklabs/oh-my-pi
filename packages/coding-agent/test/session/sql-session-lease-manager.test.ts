@@ -1161,11 +1161,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 
-		it("pauses its writes through a 25 s outage past its self-fence, then claims again, writes what it kept and keeps its id", async () => {
+		it("keeps its writes through a 25 s outage past its claim's lapse, then confirms the claim, writes what it kept and keeps its id", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const proxy = TcpProxy.for(url ?? "");
 			try {
-				// The real timings: a 30 s expiry, a 10 s heartbeat, a 20 s self-fence.
+				// The real timings: a 30 s expiry, a 10 s heartbeat, a lapse at 20 s.
 				const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease: undefined });
 				const file = sessionFile(db);
 				await storage.writeText(file, transcript(ID, "before"));
@@ -1194,7 +1194,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("fences itself on a frozen network: past its self-fence it sends no write at all", async () => {
+		it("sends its write on a frozen network past its claim's lapse, and the write lands once the row confirms the claim", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const proxy = TcpProxy.for(url ?? "");
 			try {
@@ -1205,17 +1205,23 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await manager.flush();
 
 				proxy.freeze();
-				// Past the self-fence (the expiry less one heartbeat) and inside the expiry.
+				// Past the lapse on the database clock (the expiry less one heartbeat) and inside the expiry.
 				await Bun.sleep(SHORT.expiryMs - SHORT.heartbeatMs + 300);
 				const queued = proxy.queuedToUpstreamBytes();
-				manager.appendMessage(userTurn("held back by the self-fence"));
+				manager.appendMessage(userTurn("sent through the frozen network"));
 				await Bun.sleep(400);
 				const sent = proxy.queuedToUpstreamBytes() - queued;
 				proxy.thaw();
 				await manager.flush();
 
-				expect({ sent, id: manager.getSessionId(), notices }).toEqual({ sent: 0, id: ID, notices: [] });
-				expect((await db.row(file))?.content).toContain("held back by the self-fence");
+				// This process's clock holds nothing back: the lease row decides once the write reaches it, and the write
+				// confirms the claim it finds lapsed before it lands.
+				expect({ sent: sent > 0, id: manager.getSessionId(), notices }).toEqual({
+					sent: true,
+					id: ID,
+					notices: [],
+				});
+				expect((await db.row(file))?.content).toContain("sent through the frozen network");
 				await manager.close();
 			} finally {
 				proxy.stop();
@@ -1526,7 +1532,9 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
 		const confirmationCommitted = Promise.withResolvers<void>();
 		const deliverConfirmation = Promise.withResolvers<void>();
-		let blockHeartbeats = false;
+		// Timer heartbeats are blocked from the start, before the manager claims: a beat already past the block when
+		// it began could refresh the row after the test saw it expire, and leave no lapse to confirm.
+		let blockHeartbeats = true;
 		let delayConfirmation = false;
 		let heartbeatCommits = 0;
 		const storage = await db.open({
@@ -1537,7 +1545,10 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 					return {
 						async unsafe(query, values) {
 							const heartbeat = query.includes(" SET heartbeat_at = ");
-							if (heartbeat && blockHeartbeats) {
+							// The confirmation's own refresh goes through; a timer heartbeat does not. A heartbeat takes the
+							// session's lock at its one try and refreshes a lapsed row, so one let through before the append
+							// would leave no lapse to confirm.
+							if (heartbeat && blockHeartbeats && !confirming) {
 								throw Object.assign(new Error("Heartbeat disconnected"), {
 									code: "ERR_POSTGRES_CONNECTION_CLOSED",
 								});
@@ -1582,12 +1593,10 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		const olderTurn = "turn saved by the older writer";
 		let olderWrite: Promise<unknown> = Promise.resolve();
 		try {
-			blockHeartbeats = true;
 			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > SHORT.expiryMs, 10_000, {
 				what: "the lease row to expire before confirmation",
 			});
 			delayConfirmation = true;
-			blockHeartbeats = false;
 			manager.appendMessage(userTurn(pending));
 			await confirmationCommitted.promise;
 			const firstWrite = storage.confirmWrites(file).then(
@@ -1682,7 +1691,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 							async unsafe(query, values) {
 								const checksHolder =
 									holder !== undefined &&
-									query.includes("SELECT holder FROM ") &&
+									/SELECT holder(, CASE WHEN .* END AS lapsed)? FROM /.test(query) &&
 									query.includes(db.leaseTable) &&
 									query.includes("FOR SHARE") &&
 									(values?.includes(ID) || query.includes(`'${ID}'`)) &&
