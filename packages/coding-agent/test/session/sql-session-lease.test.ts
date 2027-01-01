@@ -61,6 +61,12 @@ const PAST_EXPIRY = BEATING.expiryMs + 60_000;
 /** How far past its wait a claim behind a stalled lock may answer: the lock bound and a little room. */
 const LOCK_SLACK_MS = 3500;
 
+/** The errno of the lock wait that ended a fence: PostgreSQL's `lock_timeout`, MySQL 8's or MariaDB's `NOWAIT` refusal. */
+function lockRefusalErrno(db: LeaseDb): string | number {
+	if (db.server === "mariadb") return 1205;
+	return db.adapter === "postgres" ? "55P03" : 3572;
+}
+
 /**
  * Session {@link ID} claimed by a store whose next write stalls inside its
  * transaction, right after its fence locked the lease row, until
@@ -2704,7 +2710,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 60_000);
 
-		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
+		it("refuses a write past the fence's lock bound for now and keeps the claim", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -2728,47 +2734,44 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await unlock();
 			}
 			expect({
-				refused: adapter === "postgres" ? isSessionStoreOutage(outcome) : outcome instanceof SessionLeaseLostError,
+				refused: isSessionStoreOutage(outcome),
 				withinBound: elapsedMs < LOCK_SLACK_MS,
 				lost: storage.sessionClaimLost?.(ID),
-			}).toEqual({ refused: true, withinBound: true, lost: adapter !== "postgres" });
-			if (adapter === "postgres") expect(outcome).toMatchObject({ cause: { errno: "55P03" } });
+			}).toEqual({ refused: true, withinBound: true, lost: false });
+			// The lock wait that ended the fence: PostgreSQL's lock_timeout, MySQL 8's and MariaDB's NOWAIT refusal.
+			expect(outcome).toMatchObject({ cause: { errno: lockRefusalErrno(db) } });
 			await storage.drain().catch(() => undefined);
 			expect((await db.row(file))?.content).toBe(transcript(ID, "before"));
 			release?.();
 		}, 30_000);
 
-		it.skipIf(adapter !== "postgres")(
-			"refuses an append past the fence's lock bound while keeping the claim and writing nothing",
-			async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
-				const storage = await db.open({ lease: STILL });
-				const file = sessionFile(db);
-				const release = await storage.acquireSessionClaim?.(ID, file);
-				const warm = '{"type":"late","id":"l0"}\n';
-				await storage.writeText(file, transcript(ID, "before"));
-				const writer = storage.openWriter(file);
-				await writer.append(warm);
-				const stored = transcript(ID, "before") + warm;
-				const unlock = await db.lockLeaseRow(ID);
-				const started = performance.now();
-				let error: unknown;
-				try {
-					error = await rejection(writer.append('{"type":"late","id":"l1"}\n'));
-				} finally {
-					await unlock();
-				}
-				const waitedMs = performance.now() - started;
-				expect(isSessionStoreOutage(error)).toBe(true);
-				expect(error).toMatchObject({ cause: { errno: "55P03" } });
-				expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
-				expect(storage.sessionClaimLost?.(ID)).toBe(false);
-				await writer.close().catch(() => undefined);
-				expect((await db.row(file))?.content).toBe(stored);
-				release?.();
-			},
-			30_000,
-		);
+		it("refuses an append past the fence's lock bound while keeping the claim and writing nothing", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			const warm = '{"type":"late","id":"l0"}\n';
+			await storage.writeText(file, transcript(ID, "before"));
+			const writer = storage.openWriter(file);
+			await writer.append(warm);
+			const stored = transcript(ID, "before") + warm;
+			const unlock = await db.lockLeaseRow(ID);
+			const started = performance.now();
+			let error: unknown;
+			try {
+				error = await rejection(writer.append('{"type":"late","id":"l1"}\n'));
+			} finally {
+				await unlock();
+			}
+			const waitedMs = performance.now() - started;
+			expect(isSessionStoreOutage(error)).toBe(true);
+			expect(error).toMatchObject({ cause: { errno: lockRefusalErrno(db) } });
+			expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
+			expect(storage.sessionClaimLost?.(ID)).toBe(false);
+			await writer.close().catch(() => undefined);
+			expect((await db.row(file))?.content).toBe(stored);
+			release?.();
+		}, 30_000);
 
 		it.skipIf(adapter !== "postgres")(
 			"opens, claims, heartbeats, writes and releases as a login that owns none of the tables",
@@ -3196,7 +3199,7 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				secondRelease?.();
 			}, 30_000);
 
-			it("keeps the share lock of a write to a session its store holds no claim on after its lock read met another transaction's lock, so a claim waits for the write", async () => {
+			it("keeps the exclusive row lock of a write to a session its store holds no claim on after its lock read met another transaction's lock, so a claim waits for the write", async () => {
 				await using db = await openLeaseDb("mysql", url ?? "");
 				await expectSetting(db);
 				const file = sessionFile(db);
@@ -3207,7 +3210,7 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				await dead.drain();
 				await db.ageLease(ID, STILL.expiryMs + 60_000);
 				let gate: GatedClient | undefined;
-				const foreignFence = new RegExp(`FROM ${db.leaseTable} WHERE session_id = \\? AND holder <> `);
+				const foreignFence = new RegExp(`FROM ${db.leaseTable} WHERE session_id = .* AND holder <> `);
 				const writer = await db.open({
 					lease: STILL,
 					wrap: client => {

@@ -511,8 +511,11 @@ const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
 /**
  * A content write to `path` was refused because its lease check on session
  * `sessionId` waited past its bound for another transaction's lock of the
- * lease row (PostgreSQL's `lock_timeout`, SQLSTATE 55P03, the `cause`), or
- * because the write's claim did so while the row still names this process. The
+ * lease row (the `cause`: PostgreSQL's `lock_timeout`, SQLSTATE 55P03; on
+ * MySQL and MariaDB, for a write under a claim, the last refusal of its
+ * `NOWAIT` lock, errno 3572 or 1205), or for the lease table's metadata lock
+ * (MySQL's run-time bound, errno 3024), or because the write's claim did so
+ * while the row still names this process. The
  * check did not complete, so ownership is unconfirmed rather than lost: the
  * write changed nothing and the claim stands. It is a temporary store refusal
  * ({@link isSessionStoreOutage}): `SessionManager` keeps the session's id and
