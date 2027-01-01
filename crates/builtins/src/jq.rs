@@ -2825,7 +2825,7 @@ impl Session {
 	/// Whether the run stops: a cancel, or a holder past the input limit
 	/// ([`read::Position::over`]).
 	fn stopped(&self) -> bool {
-		self.cancelled() || self.input.over.get().is_some()
+		self.cancelled()
 	}
 
 	/// Writes what the program sends to stderr.
