@@ -3,9 +3,11 @@
 //! `zshexit` hooks and `zsh_directory_name` run in the current shell.
 //! Expected output comes from `/bin/zsh -f -c` 5.9 with the same files.
 
+use std::sync::{Arc, Mutex};
+
 use crate::{
-	bash::{ModeId, Script, ShellInit},
-	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+	bash::{ModeId, Script, ShellInit, SpawnSpec},
+	testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init},
 };
 
 /// Run `src` as `zsh -f -c src` with `/tmp/pz/sf.zsh` (prints its
@@ -272,6 +274,144 @@ fn misc_started_as_sh_has_no_zsh_only_specials_and_no_ties() {
 			0
 		)
 	);
+}
+
+/// Run `src` as zsh with an external `p` in `/aa` and `/cc`: stdout, and
+/// for each external started, in order, the value of `name` in its
+/// environment (`-` where it has none).
+fn zsh_env(src: &str, name: &'static str) -> (String, Vec<String>) {
+	let fs = MemFs::new();
+	for d in ["aa", "cc"] {
+		fs.add_file(&format!("/{d}/p"), b"", 0o755);
+	}
+	let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+	let log = Arc::clone(&seen);
+	let host = FakeHost::new()
+		.with_fs(fs)
+		.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+			let v = spec
+				.env
+				.get(name.as_bytes())
+				.map_or_else(|| "-".to_owned(), ToString::to_string);
+			log.lock().expect("env log").push(v);
+			Err(std::io::Error::other("spawned"))
+		}));
+	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	let mut rig = Rig::new(host, init);
+	rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+	let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+	let env = seen.lock().expect("env log").clone();
+	(out, env)
+}
+
+/// zsh 5.9 keeps the scalar of a special tie through `unset` (of either
+/// side), unset, with its flags: a later value is exported again (zsh's
+/// `unsetparam_pm` keeps the node of a special). After `export PATH=/aa;
+/// unset PATH`, `PATH=/cc` (also `path=(/cc)`, `PATH+=/cc`, `typeset
+/// PATH=/cc`, the assignment in a function, a second `unset`) gives
+/// `${(t)PATH}` `scalar-tied-export-special`, and an external started
+/// then gets `PATH=/cc`; so do `FPATH`, `MANPATH` and `CDPATH`, the
+/// exported local `PATH` of a function (the global one stays unexported),
+/// and an arithmetic assignment (`(( MANPATH = 5 ))` keeps the scalar).
+/// While unset it stays out of the environment, `typeset -p PATH` prints
+/// nothing with status 0, and `export PATH` or `typeset PATH` leaves it
+/// unset. The join removed the scalar's binding at the unset, so the new
+/// value was not exported (`scalar-tied-special`, no `PATH` in the
+/// external's environment; the arithmetic assignment made an
+/// `integer-tied-special`), `typeset -p PATH` failed with `no such
+/// variable` and `export PATH` set it, empty. The controls: an assignment
+/// with no unset before it, and an unset of a `PATH` that `typeset +x`
+/// left unexported. One assertion holds every case.
+#[test]
+fn an_unset_tie_scalar_keeps_its_export_flag() {
+	let x = "scalar-tied-export-special\n";
+	let cases: [(&str, &str, &str, &[&str]); 18] = [
+		// Controls.
+		("PATH", "export PATH=/aa; PATH=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		(
+			"PATH",
+			"typeset +x PATH; PATH=/aa; unset PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			"scalar-tied-special\n",
+			&["-"],
+		),
+		// The export flag kept.
+		("PATH", "export PATH=/aa; unset PATH; PATH=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset path; PATH=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset PATH; path=(/cc); print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset PATH; PATH+=/cc; print -r -- ${(t)PATH}; p", x, &["/cc"]),
+		("PATH", "export PATH=/aa; unset PATH; typeset PATH=/cc; print -r -- ${(t)PATH}; p", x, &[
+			"/cc",
+		]),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; g() { PATH=/cc; }; g; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; unset PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+		(
+			"FPATH",
+			"PATH=/cc; export FPATH=/aa; unset FPATH; FPATH=/bb; print -r -- ${(t)FPATH}; p",
+			x,
+			&["/bb"],
+		),
+		(
+			"MANPATH",
+			"PATH=/cc; export MANPATH=/aa; unset manpath; MANPATH=/bb; print -r -- ${(t)MANPATH}; p",
+			x,
+			&["/bb"],
+		),
+		(
+			"CDPATH",
+			"PATH=/cc; export CDPATH=/aa; unset cdpath; CDPATH=/bb; print -r -- ${(t)CDPATH}; p",
+			x,
+			&["/bb"],
+		),
+		(
+			"PATH",
+			"typeset +x PATH; PATH=/aa; f() { local PATH=/aa; export PATH; unset PATH; PATH=/cc; p; \
+			 }; f; /aa/p; print -r -- ${(t)PATH}",
+			"scalar-tied-special\n",
+			&["/cc", "-"],
+		),
+		(
+			"MANPATH",
+			"PATH=/cc; export MANPATH=/aa; unset MANPATH; (( MANPATH = 5 )); print -r -- \
+			 ${(t)MANPATH} $MANPATH; p",
+			"scalar-tied-export-special 5\n",
+			&["5"],
+		),
+		// While unset.
+		("PATH", "export PATH=/aa; unset PATH; /cc/p", "", &["-"]),
+		("PATH", "export PATH=/aa; unset PATH; p; print -r -- st=$?", "st=127\n", &[]),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; typeset -p PATH; print -r -- st=$? x${(t)PATH}x ${+PATH}; \
+			 export PATH; print -r -- x${(t)PATH}x ${+PATH}; typeset PATH; print -r -- ${+PATH}",
+			"st=0 xx 0\nxx 0\n0\n",
+			&[],
+		),
+		(
+			"PATH",
+			"export PATH=/aa; unset PATH; export PATH; PATH=/cc; print -r -- ${(t)PATH}; p",
+			x,
+			&["/cc"],
+		),
+	];
+	let seen: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(name, src, ..)| zsh_env(src, name))
+		.collect();
+	let want: Vec<(String, Vec<String>)> = cases
+		.iter()
+		.map(|(_, _, out, env)| ((*out).to_owned(), env.iter().map(|&e| e.to_owned()).collect()))
+		.collect();
+	assert_eq!(seen, want, "two controls, then the kept export flag, then the unset scalar");
 }
 
 #[test]
