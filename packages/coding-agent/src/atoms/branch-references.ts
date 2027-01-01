@@ -28,7 +28,13 @@ export function entryBranchReferences(entry: SessionEntry): ColdBranchReferences
 	} else if (entry.type === "message" && entry.message.role === "user") {
 		// A cold message without a mark may read its record for this field.
 		const { richText } = entry.message;
-		if (!richText) return null;
+		if (
+			!richText ||
+			typeof richText === "string" ||
+			(Array.isArray(richText) && richText.every(part => typeof part === "string"))
+		) {
+			return null;
+		}
 		observeRichText(atomRefs, richText);
 		ids = collectSecretIdsFromRichText(richText);
 	} else {
