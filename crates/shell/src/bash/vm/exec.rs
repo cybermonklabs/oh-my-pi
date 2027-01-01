@@ -9768,7 +9768,7 @@ fn zsh_discard(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, status: i32) {
 	}
 	// The error ends here; its forced return goes on only past `eval`.
 	set_error_flags(vp, false, false);
-	if let Some(exit) = exits {
+	if let Some(exit) = exits.filter(|_| false) {
 		unwind(&mut k.root, cx.store, vp, lowest);
 		zsh_exit(k, vp, cx, exit);
 		return;
