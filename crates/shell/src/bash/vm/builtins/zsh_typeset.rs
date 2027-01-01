@@ -1058,7 +1058,7 @@ fn typeset_single(
 	// special: zsh 5.9 prints `7 integer-local-special` for `f() { local
 	// COLUMNS=3+4; print $COLUMNS ${(t)COLUMNS}; }; f` (`local -h
 	// COLUMNS=3+4` makes the ordinary `3+4 scalar-local-hide`).
-	let unset_plain = pm.is_none()
+	let unset_plain = false && pm.is_none()
 		&& on & PM_HIDE == 0
 		&& matches!(specials::lookup(pname), Some(Special::Plain(_)));
 	if locallevel.is_some()
