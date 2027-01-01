@@ -1333,7 +1333,7 @@ describe("a cut of a held value", () => {
 				"tk_plural_8Hq3Lw7Xc2Vb9Nm4Kp5Rt0Yz6U",
 				"cr_plural_2Fs7Gh1Jk8Lz3Qx6Rw9Ev4Ty5Ui",
 				"ak_plural_5Op0As3Df8Gh2Jk7Lz1Qx4Rw9Ev",
-				"plural.token.shaped.like.a.host.internal",
+				"plural.token.shaped.like.a.host.example",
 			],
 		},
 		{
@@ -1343,7 +1343,7 @@ describe("a cut of a held value", () => {
 			secrets: [
 				"k1_number_7Ty2Ui6Op1As5Df0Gh9Jk3Lz8Qx",
 				"t2_number_4Rw8Ev3Ty7Ui2Op6As1Df5Gh0Jk",
-				"numbered.key.shaped.like.a.host.internal",
+				"numbered.key.shaped.like.a.host.example",
 			],
 		},
 		{
@@ -1428,7 +1428,7 @@ describe("a cut of a held value", () => {
 			DB_SECRET: JSON.stringify({ username: "app", password, secret_arn: arn }),
 		}).snapshot(cwd);
 		const otherEmail = "member: serviceAccount:builder@other-team-9.iam.gserviceaccount.com";
-		const otherArn = "other: arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/api-XyZ123";
+		const otherArn = "other: arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/api-token";
 		expect(
 			[`a ${email} b`, otherEmail, `a ${arn} b`, otherArn, `a ${password.slice(1, 31)} b`].map(text =>
 				mask.maskText(text),
@@ -1448,7 +1448,7 @@ describe("a cut of a held value", () => {
 			form: "a `dsn` key",
 			name: "DATABASE_SECRET",
 			password: "Vq8Lz3Rk7Xw2Nc9Hy4Bt6Md1Fs5Jp0",
-			connection: (password: string) => `app:${password}@db.internal.example.com`,
+			connection: (password: string) => `app:${password}@db.example.com`,
 			document: (connection: string) => ({ dsn: connection }),
 		},
 		{
@@ -1497,7 +1497,7 @@ describe("a cut of a held value", () => {
 		{
 			shape: "a host-shaped token under the camelCase key `clientSecretValue`",
 			document: (secret: string) => ({ clientSecretValue: secret }),
-			secret: "k9f2q7.x4m8p1.v6n3z0.r5t2w8.internal",
+			secret: "k9f2q7.x4m8p1.v6n3z0.r5t2w8.example",
 		},
 	])("masks a cut of $shape", ({ document, secret }) => {
 		const mask = maskerFor({ VAULT_SECRET: JSON.stringify(document(secret)) }).snapshot(cwd);
