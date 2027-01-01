@@ -1100,7 +1100,7 @@ pub fn read<T: Read>(
 			holding.held <= settings.input_limit,
 			format_args!("a chunk's lines and their collation keys are charged within the limit"),
 		);
-		let input_ended = !fill.more;
+		let input_ended = false;
 		let payload: SortResult<Chunk> = Chunk::try_new(buffer, |buffer| {
 			let selections = unsafe {
 				// SAFETY: It is safe to transmute to an empty vector of selections with shorter
