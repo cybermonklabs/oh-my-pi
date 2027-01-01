@@ -19,10 +19,13 @@ type SqlClient = InstanceType<typeof SQL>;
  *
  * Tests of durability, or of recovery after a crash, a kill or the end of a process, keep SQLite's default (FULL):
  * they open their database with `new SQL(…)`, or with `durable: true` in the lease fixture (`openLeaseDb`).
- * Other adapters open as `new SQL(target)` opens them.
+ * Other adapters open as `new SQL(target)` opens them. `max`, when given, is the client's pool width.
  */
-export function openTestSqlClient(target: string | { adapter: "sqlite"; filename: string }): SqlClient {
-	const client = typeof target === "string" ? new SQL(target) : new SQL(target);
+export function openTestSqlClient(
+	target: string | { adapter: "sqlite"; filename: string },
+	{ max }: { max?: number } = {},
+): SqlClient {
+	const client = typeof target === "string" ? new SQL(target, max === undefined ? {} : { max }) : new SQL(target);
 	// On SQLite, `execute()` runs the statement at once, so the pragma holds before the caller's first statement.
 	if (client.options.adapter === "sqlite") void client.unsafe("PRAGMA synchronous = OFF").execute();
 	return client;
