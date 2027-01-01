@@ -49,3 +49,15 @@ export class SessionIndexScopeError extends Error {
 		this.path = path;
 	}
 }
+
+/**
+ * A session-storage configuration the process refuses to start with, or a store opened on its first use that
+ * refuses as a start-up would. It lives here, not in `./session-storage-config`, so the session storage thread
+ * names it (and rebuilds it by name, `./storage-thread-errors`) without loading the configuration's module graph.
+ */
+export class SessionStorageConfigError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "SessionStorageConfigError";
+	}
+}
