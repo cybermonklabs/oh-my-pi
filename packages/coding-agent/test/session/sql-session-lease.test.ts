@@ -8,6 +8,7 @@
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -680,58 +681,282 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		);
 
 		it("ends a claim's validity at its heartbeat's send time plus the self-fence, however late the answer", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const lease = { expiryMs: 4000, heartbeatMs: 500 };
+			// A beat's validity lasts the self-fence, expiry - heartbeat, from the moment the store reads its clock to
+			// send the beat. The row starts one write half a beat before that end and one half a beat after it, while
+			// every later beat's answer is held back: the first must go out at once and the second must wait the whole
+			// of its bound, one expiry. A fence a beat shorter holds the first, and one a beat longer, or counted from
+			// the answer, lets the second go. Real timers: the subject is the store's clock against its own bounds.
+			const lease = { expiryMs: 4000, heartbeatMs: 1000 };
 			const validityMs = lease.expiryMs - lease.heartbeatMs;
-			const answerDelayMs = 5000;
-			let delaying = false;
-			const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
-			// The heartbeat reaches the database at once; only its answer is late.
-			const lateAnswers = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
-				const late = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			/** How many cases the row sets up before it gives up on its own schedule (see `missed`). */
+			const cases = 2;
+			const sleepUntil = async (at: number): Promise<void> => {
+				while (performance.now() < at) await Bun.sleep(at - performance.now());
+			};
+			/** A write under watch: when the row started it, and when it first asked the client for the database. */
+			type Probe = { startedAt: number; enteredAt?: number; first?: string };
+			const probes = new AsyncLocalStorage<Probe>();
+			/**
+			 * One periodic beat: when it asked for its connection (PostgreSQL) or sent its update (MySQL, MariaDB),
+			 * whether its answer renewed both claims, when its statement had run, and when the store had its answer.
+			 */
+			type Round = { startedAt: number; renewed?: boolean; ranAt?: number; answeredAt?: number };
+			const r = (ms: number | undefined) => (ms === undefined ? undefined : Math.round(ms * 10) / 10);
+
+			const runCase = async (caseNo: number) => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
+				const heldBy = new RegExp(`SELECT session_id FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE holder = `);
+				// A periodic beat's update: on PostgreSQL the one query that also commits it, which a claim's
+				// confirmation (its own update, in a transaction of its own) is not; on MySQL and MariaDB the update,
+				// which the beat follows with its read of the rows it holds.
+				const periodic = (query: string) =>
+					heartbeat.test(query) && (adapter !== "postgres" || /\bCOMMIT\b/.test(query));
+				const renewsBoth = (rows: unknown) =>
+					[ID, OTHER_ID].every(
+						id => Array.isArray(rows) && rows.some(row => (row as { session_id?: unknown }).session_id === id),
+					);
+				const rounds: Round[] = [];
+				/** When the row starts to look for the round it judges from: after its own first writes. */
+				let seekingFrom = Number.POSITIVE_INFINITY;
+				/** The round the claims' validity is judged from. */
+				const reference = Promise.withResolvers<Round>();
+				/** From the reference's answer on, the store gets each periodic answer only when the row lets it. */
+				let holding = false;
+				const firstHeld = Promise.withResolvers<Round>();
+				let firstHeldTaken = false;
+				const releaseFirst = Promise.withResolvers<void>();
+				const releaseRest = Promise.withResolvers<void>();
+				// On PostgreSQL every transaction of the store waits for a connection at the pool's gate, which holds one
+				// back only while every connection of the pool is reserved. When none has been since the row began to
+				// look for its reference, a round's request for its connection is its start.
+				let reserved = 0;
+				let poolFilled = false;
+				/** A round that renewed both claims, answered in time for the early write, with no wait at the gate. */
+				const answered = (round: Round) => {
+					round.answeredAt = performance.now();
+					if (holding || round.startedAt < seekingFrom || !round.renewed || poolFilled) return;
+					if (round.answeredAt >= round.startedAt + validityMs - lease.heartbeatMs / 2) return;
+					holding = true;
+					reference.resolve(round);
+				};
+				const enter = () => {
+					const probe = probes.getStore();
+					if (probe && probe.enteredAt === undefined) probe.enteredAt = performance.now();
+				};
+				const watch = (
+					executor: SqlSessionStorageTransaction,
+					reservedAt?: number,
+				): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
-						const delay = delaying && heartbeat.test(query);
+						if (reservedAt === undefined) enter();
+						const probe = probes.getStore();
+						if (probe && probe.first === undefined) probe.first = query.slice(0, 80);
+						const round: Round | undefined = periodic(query)
+							? { startedAt: reservedAt ?? performance.now() }
+							: undefined;
+						if (round) rounds.push(round);
+						const held = round !== undefined && holding;
 						const result = await executor.unsafe(query, values);
-						if (delay) await Bun.sleep(answerDelayMs);
+						if (round) round.ranAt = performance.now();
+						// The statement has run, and on PostgreSQL committed; only its answer waits.
+						if (held && round) {
+							if (firstHeldTaken) await releaseRest.promise;
+							else {
+								firstHeldTaken = true;
+								firstHeld.resolve(round);
+								await releaseFirst.promise;
+							}
+						}
+						if (round && adapter === "postgres") {
+							round.renewed = renewsBoth((result as unknown as unknown[]).at(-3));
+							answered(round);
+						} else if (adapter !== "postgres" && heldBy.test(query)) {
+							const open = rounds.at(-1);
+							if (open && open.answeredAt === undefined) {
+								open.renewed = renewsBoth(result);
+								answered(open);
+							}
+						}
 						return result;
 					},
 				});
-				return {
-					options: client.options,
-					unsafe: late(client).unsafe,
-					transaction: callback => client.transaction(transaction => callback(late(transaction))),
-					end: () => client.end?.() ?? Promise.resolve(),
-					...reserveWrapped(client, late),
-				};
+				const storage = await db.open({
+					lease,
+					wrap: client => {
+						const slotsOf =
+							typeof client.options.max === "number" ? client.options.max : Number.POSITIVE_INFINITY;
+						const reserve = client.reserve?.bind(client);
+						return {
+							options: client.options,
+							unsafe: watch(client).unsafe,
+							transaction: callback => {
+								enter();
+								return client.transaction(transaction => callback(watch(transaction, performance.now())));
+							},
+							end: () => client.end?.() ?? Promise.resolve(),
+							...(reserve && {
+								async reserve() {
+									enter();
+									const reservedAt = performance.now();
+									if (++reserved >= slotsOf && performance.now() >= seekingFrom) poolFilled = true;
+									const connection = await reserve().catch((err: unknown) => {
+										reserved--;
+										throw err;
+									});
+									let given = false;
+									const giveBack = () => {
+										if (!given) reserved--;
+										given = true;
+									};
+									return {
+										unsafe: watch(connection, reservedAt).unsafe,
+										release: async () => {
+											try {
+												await connection.release();
+											} finally {
+												giveBack();
+											}
+										},
+										close: async () => {
+											try {
+												await connection.close();
+											} finally {
+												giveBack();
+											}
+										},
+									};
+								},
+							}),
+						};
+					},
+				});
+				const first = sessionFile(db);
+				const second = sessionFile(db, OTHER_ID);
+				const releases = [
+					await storage.acquireSessionClaim?.(ID, first),
+					await storage.acquireSessionClaim?.(OTHER_ID, second),
+				];
+				try {
+					await storage.writeText(first, transcript(ID, "one"));
+					await storage.writeText(second, transcript(OTHER_ID, "two"));
+					seekingFrom = performance.now();
+					// The beats are the store's: one that renews both claims within an expiry is not the row's to excuse.
+					const ref = await Promise.race([reference.promise, Bun.sleep(lease.expiryMs).then(() => undefined)]);
+					if (!ref) throw new Error("no beat renewed both claims, answered in time, within an expiry");
+
+					// Half a beat before the reference's validity ends, a write goes out at once.
+					const earlyAt = ref.startedAt + validityMs - lease.heartbeatMs / 2;
+					await sleepUntil(earlyAt);
+					const early: Probe = { startedAt: performance.now() };
+					const earlyWrite = probes.run(early, () => storage.writeText(first, transcript(ID, "early")));
+					const earlyDone = earlyWrite.then(
+						() => undefined,
+						(err: unknown) => err,
+					);
+					// Half a beat after it, and half a beat before the expiry from the same send, a write waits its bound.
+					const lateAt = ref.startedAt + validityMs + lease.heartbeatMs / 2;
+					await sleepUntil(lateAt);
+					const late: Probe = { startedAt: performance.now() };
+					const lateWrite = probes.run(late, () => storage.writeText(second, transcript(OTHER_ID, "late")));
+					const lateDone = lateWrite.then(
+						() => undefined,
+						(err: unknown) => err,
+					);
+					// The first held beat's answer goes to the store once the validity of that beat's own send has ended,
+					// while the late write still waits: a validity counted from the answer would let it go.
+					const heldRound = await Promise.race([firstHeld.promise, lateDone.then(() => undefined)]);
+					let releasedAt: number | undefined;
+					if (heldRound) {
+						await sleepUntil(heldRound.startedAt + validityMs);
+						releasedAt = performance.now();
+					}
+					releaseFirst.resolve();
+					const lateError = await lateDone;
+					releaseRest.resolve();
+					const earlyError = await earlyDone;
+					if (earlyError) throw earlyError;
+					if (lateError) throw lateError;
+					const taken = heldRound ? rounds.find(round => round.startedAt > heldRound.startedAt) : undefined;
+					const rel = (ms: number | undefined) => r(ms === undefined ? undefined : ms - ref.startedAt);
+					// What the row's own schedule missed: a timer of its own that woke past its window, or a held answer it
+					// could let go only after the late write's bound.
+					const missed = [
+						early.startedAt >= ref.startedAt + validityMs
+							? `the early write started at ${rel(early.startedAt)} ms`
+							: "",
+						late.startedAt >= ref.startedAt + lease.expiryMs
+							? `the late write started at ${rel(late.startedAt)} ms`
+							: "",
+						releasedAt !== undefined && releasedAt >= late.startedAt + lease.expiryMs
+							? `the held answer, its statement run at ${rel(heldRound?.ranAt)} ms, went back at ${rel(releasedAt)} ms`
+							: "",
+					].filter(Boolean);
+					const lateEntered = late.enteredAt ?? Number.NEGATIVE_INFINITY;
+					const lateWaited = lateEntered - late.startedAt >= lease.expiryMs;
+					console.log(
+						JSON.stringify({
+							row: "selffence",
+							adapter,
+							case: caseNo,
+							reference: { started: 0, ran: rel(ref.ranAt), answered: rel(ref.answeredAt) },
+							early: { started: rel(early.startedAt), entered: rel(early.enteredAt), first: early.first },
+							late: { started: rel(late.startedAt), entered: rel(late.enteredAt), first: late.first },
+							held: heldRound && {
+								started: rel(heldRound.startedAt),
+								ran: rel(heldRound.ranAt),
+								released: rel(releasedAt),
+							},
+							taken: rel(taken?.startedAt),
+							missed,
+						}),
+					);
+					if (missed.length > 0) return { missed };
+					return {
+						missed,
+						verdict: {
+							// Inside the reference's validity the write went out before that validity ended.
+							earlyWentOut: (early.enteredAt ?? Number.POSITIVE_INFINITY) < ref.startedAt + validityMs,
+							// Past it, the write waited one expiry from its start; the store's own bound ends it.
+							lateWaited,
+							// And that wait began before the expiry from the reference's send: a fence that ran to the expiry
+							// would have let it go at once.
+							lateCheckedInTime: !lateWaited || lateEntered - lease.expiryMs < ref.startedAt + lease.expiryMs,
+							// The store took the held answer while the late write waited: its next beat went out.
+							heldAnswerTaken: taken !== undefined && taken.startedAt < lateEntered,
+							stored: [(await db.row(first))?.content, (await db.row(second))?.content].map(
+								(content, index) => content?.includes(index === 0 ? "early" : "late") ?? false,
+							),
+						},
+					};
+				} finally {
+					releaseFirst.resolve();
+					releaseRest.resolve();
+					for (const release of releases) release?.();
+				}
 			};
-			const storage = await db.open({ lease, wrap: lateAnswers });
-			const first = sessionFile(db);
-			const second = sessionFile(db, OTHER_ID);
-			const releases = [
-				await storage.acquireSessionClaim?.(ID, first),
-				await storage.acquireSessionClaim?.(OTHER_ID, second),
-			];
-			await storage.writeText(first, transcript(ID, "one"));
-			await storage.writeText(second, transcript(OTHER_ID, "two"));
-			await Bun.sleep(lease.heartbeatMs * 3);
 
-			const t0 = Date.now();
-			delaying = true;
-			// Within the validity the last answered heartbeat gave, a write goes out at once.
-			await storage.writeText(first, transcript(ID, "early"));
-			expect(Date.now() - t0).toBeLessThan(1000);
-
-			// Every heartbeat sent from t0 on is answered 5 s late, so validity ends by t0 + 3.5 s + 0.5 s.
-			await Bun.sleep(t0 + validityMs + lease.heartbeatMs + 200 - Date.now());
-			const late = storage.writeText(second, transcript(OTHER_ID, "late"));
-			// By now a heartbeat sent after t0 has been answered; its answer did not extend the validity.
-			await Bun.sleep(t0 + lease.heartbeatMs + answerDelayMs + 1000 - Date.now());
-			expect((await db.row(second))?.content).not.toContain("late");
-			delaying = false;
-			await late;
-			expect((await db.row(second))?.content).toContain("late");
-			for (const release of releases) release?.();
-		}, 30_000);
+			const missed: string[] = [];
+			for (let caseNo = 1; ; caseNo++) {
+				const outcome = await runCase(caseNo);
+				// The store is judged once, in the first case whose own schedule held; a case is set up again only
+				// when the row measured that its own timer or hold came late.
+				if (outcome.verdict) {
+					expect(outcome.verdict).toEqual({
+						earlyWentOut: true,
+						lateWaited: true,
+						lateCheckedInTime: true,
+						heldAnswerTaken: true,
+						stored: [true, true],
+					});
+					return;
+				}
+				missed.push(...outcome.missed);
+				if (caseNo >= cases) {
+					throw new Error(`UNKNOWN: the row's own schedule missed in every case: ${missed.join("; ")}`);
+				}
+			}
+		}, 60_000);
 
 		it("keeps its claim when its own heartbeat's answer is slow: on PostgreSQL the heartbeat's query commits before its answer comes back; on MySQL the heartbeat runs outside a transaction and holds no lock", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
