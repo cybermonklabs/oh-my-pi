@@ -1,0 +1,245 @@
+/**
+ * Messages and RPC tables between the session storage thread (`./storage-thread-entry`) and its clients (main's
+ * `./remote-session-storage` client, and one per subagent worker).
+ *
+ * One storage thread owns the process's one PostgreSQL or MySQL/MariaDB session store: its pool, its claims and
+ * lease heartbeat, its index and its per-path write order. Every thread that uses sessions is a client over a
+ * `MessageChannel` of its own ({@link StorageClientEnds}), so a worker's storage traffic never passes through main's
+ * event loop. A client's synchronous `SessionStorage` calls block on the storage thread (never on main), which
+ * answers them from the store's in-memory index. The storage thread never calls a client synchronously, so no wait
+ * can deadlock: a callback a caller passes (a claim's `onLost`, a write's `onPublished`) reaches it as an
+ * asynchronous call.
+ */
+import type { RpcMethod } from "../thread/rpc";
+import type { SessionStorage } from "./session-storage";
+import type { ThreadErrorCopy } from "./storage-thread-errors";
+
+/** What the storage thread needs to open the one store: `resolveSessionStorage`'s inputs (`./session-storage-config`). */
+export interface StorageThreadOpenOptions {
+	/** The connection string. It never leaves the process: the thread opens its own `Bun.SQL` client from it. */
+	readonly dsn: string;
+	readonly poolMax: number;
+	readonly idleTimeoutSeconds: number;
+	readonly createTable: boolean;
+	/** `omp --no-session`: open the database on the store's first use (`SqlSessionStorage.createOnFirstUse`). */
+	readonly openOnFirstUse: boolean;
+	/** The variable or setting that named the connection-string file, for the refusal a failed open is reported with. */
+	readonly source: string;
+	/** The path of that file (never the connection string), for the same refusal. */
+	readonly dsnFile: string;
+}
+
+/**
+ * One client's ends of its storage link: frames go both ways on `framePort`; the storage thread posts sync replies
+ * to `replyPort` and bumps `counter` (index 0) after each; `death` (shared by every client) reads non-zero once the
+ * storage thread is dead.
+ */
+export interface StorageClientEnds {
+	readonly framePort: MessagePort;
+	readonly replyPort: MessagePort;
+	readonly counter: SharedArrayBuffer;
+	readonly death: SharedArrayBuffer;
+	/** A label for logs, e.g. `main` or `w3`. */
+	readonly client: string;
+}
+
+/** The storage thread's ends of one client's link (see {@link StorageClientEnds}). */
+export interface StorageServerEnds {
+	readonly type: "session-storage-client";
+	readonly client: string;
+	readonly framePort: MessagePort;
+	readonly replyPort: MessagePort;
+	readonly counter: SharedArrayBuffer;
+}
+
+/** Raw first message main posts to the storage thread. */
+export interface StorageThreadInit {
+	readonly type: "session-storage-init";
+	readonly options: StorageThreadOpenOptions;
+	/** Set non-zero by the storage thread on its own fatal error path, and by main when it finds the thread dead. */
+	readonly death: SharedArrayBuffer;
+}
+
+/** The optional `SessionStorage` members the opened store has, and its flags; a client mirrors exactly these. */
+export interface StorageCapabilities {
+	readonly methods: readonly string[];
+	readonly defersSyncPublish: boolean;
+	readonly idLookupFallback: SessionStorage["idLookupFallback"];
+	readonly blobTier: boolean;
+	readonly blobTierMethods: readonly string[];
+}
+
+/** Raw message the storage thread posts once the store is open (or failed to open). */
+export type StorageThreadReady =
+	| { readonly type: "session-storage-ready"; readonly capabilities: StorageCapabilities }
+	| { readonly type: "session-storage-failed"; readonly error: ThreadErrorCopy };
+
+/** Raw message main posts to tell the storage thread a client is gone (its worker ended). */
+export interface StorageClientClosed {
+	readonly type: "session-storage-client-closed";
+	readonly client: string;
+}
+
+/**
+ * A commit guard on the wire: the storage thread reads `word[0] === 1` at each publication fence of an atomic write.
+ * The client sets it to 0 once the caller's guard answers false (see `RemoteSessionStorage`).
+ */
+export interface StorageGuardWord {
+	readonly word: Int32Array;
+}
+
+/**
+ * What the exit coordinator's remote step did: whether the store drained and released its claims within the bound.
+ */
+export interface StorageExitOutcome {
+	readonly drained: boolean;
+	readonly released: boolean;
+}
+
+/** What the storage thread serves to each client. */
+export type StorageServerApi = {
+	/** Run `method` of the store with `args` (sync or async, as the client called it). */
+	op: RpcMethod<[method: string, args: unknown[]], unknown>;
+	/** `waitForAppendAdmission`'s synchronous half: whether a wait is pending now. */
+	admissionPending: RpcMethod<[], boolean>;
+	/** Main's exit coordinator (R-exit): drain the store and release every claim it holds, within `boundMs` each. */
+	drainAndRelease: RpcMethod<[boundMs: number], StorageExitOutcome>;
+	/** Liveness probe; served synchronously, so a thread that serves any frame answers it. */
+	ping: RpcMethod<[nonce: number], number>;
+	/** The store's blob tier, as an exported object ({@link STORAGE_BLOB_TIER_KIND}), or `undefined`. */
+	blobTier: RpcMethod<[], unknown>;
+};
+
+/** What clients serve; callbacks cross as remote functions, so nothing more is needed yet. */
+export type StorageClientApi = Record<never, never>;
+
+/** The blob tier's optional members, which the client mirrors as the opened store has them. */
+export const BLOB_TIER_OPTIONAL_METHODS = [
+	"referencesComplete",
+	"markReferencesComplete",
+	"backfillReferences",
+	"referenced",
+	"referenceRoots",
+	"blobParts",
+] as const;
+
+/** Exported object kinds on a storage link. */
+export const STORAGE_WRITER_KIND = "session-storage.writer";
+export const STORAGE_SNAPSHOT_KIND = "session-storage.snapshot";
+export const STORAGE_ITERATOR_KIND = "session-storage.iterator";
+export const STORAGE_BLOB_TIER_KIND = "session-storage.blob-tier";
+
+export type StorageWriterProtocol = {
+	appendSync: RpcMethod<[line: string], void>;
+	append: RpcMethod<[line: string], void>;
+	flush: RpcMethod<[], void>;
+	flushSync: RpcMethod<[], void>;
+	isOpen: RpcMethod<[], boolean>;
+	removedWithDirectory: RpcMethod<[], boolean>;
+	close: RpcMethod<[], void>;
+	getError: RpcMethod<[], Error | undefined>;
+};
+
+export type StorageSnapshotProtocol = {
+	observe: RpcMethod<[dir: string], void>;
+	invalidate: RpcMethod<[], void>;
+	isCurrent: RpcMethod<[], boolean>;
+};
+
+export type StorageIteratorProtocol = {
+	next: RpcMethod<[], { done: boolean; value?: unknown }>;
+	return: RpcMethod<[], void>;
+};
+
+export type StorageBlobTierProtocol = {
+	store: RpcMethod<[hash: string, data: Uint8Array, mimeType: string | undefined], void>;
+	call: RpcMethod<[method: string, args: unknown[]], unknown>;
+};
+
+/** Every synchronous member of `SessionStorage` a client sends with `callSync`. */
+export const STORAGE_SYNC_METHODS: ReadonlySet<string> = new Set([
+	"ensureDirSync",
+	"existsSync",
+	"existsConfirmedSync",
+	"writeTextSync",
+	"writeLinesSync",
+	"statSync",
+	"listFilesSync",
+	"listDirsSync",
+	"listsNothingSync",
+	"isLoaded",
+	"holdPath",
+	"releasePath",
+	"listPrefixSync",
+	"listUnderSync",
+	"listAllSync",
+	"readTextSync",
+	"readTextRangeSync",
+	"updateSessionOwner",
+	"sessionClaimLost",
+	"boundLeaseWait",
+	"isSessionOwnedElsewhere",
+	"retargetWriterClaim",
+]);
+
+/** Every asynchronous member a client forwards with `call` as is. */
+export const STORAGE_ASYNC_METHODS: ReadonlySet<string> = new Set([
+	"confirmWrites",
+	"updateSessionTitle",
+	"readStoredSize",
+	"refresh",
+	"load",
+	"findPathsById",
+	"findPathsNamedFor",
+	"findPathsByIdPrefix",
+	"refreshAndFindPathsById",
+	"exists",
+	"readText",
+	"readTextSlices",
+	"readStoredSlices",
+	"readTextHeads",
+	"readStoredHeads",
+	"readTextFrom",
+	"readTextRefreshing",
+	"writeText",
+	"rename",
+	"renameNoReplace",
+	"unlink",
+	"deleteSessionWithArtifacts",
+	"sessionClaimHolder",
+	"releaseHeldClaims",
+	"drain",
+]);
+
+/** Members the client implements itself or through a dedicated wire shape (see `RemoteSessionStorage`). */
+export const STORAGE_SPECIAL_METHODS: ReadonlySet<string> = new Set([
+	"writeTextAtomic",
+	"writeLinesAtomic",
+	"openWriter",
+	"claimSession",
+	"acquireSessionClaim",
+	"trackTranscriptDirectories",
+	"trackTranscriptIndex",
+	"readChunks",
+	"scanLines",
+	"waitForAppendAdmission",
+	// Its `files` is a callback: the client sends the list it returns.
+	"drainSessions",
+]);
+
+/**
+ * Members no client of the thread offers, whatever the store has: each takes a callback the store calls
+ * synchronously, which the storage thread cannot call back into a client (it never calls a client synchronously).
+ * The SQL store implements neither; a store that did would make {@link assertStorageServable} refuse it.
+ */
+export const STORAGE_UNSERVED_METHODS: ReadonlySet<string> = new Set([
+	"withSessionFileLockSync",
+	"deleteSessionWithArtifactsIf",
+]);
+
+/** Every member a client may mirror, in the order the capabilities list them. */
+export const STORAGE_MIRRORED_METHODS: readonly string[] = [
+	...STORAGE_SYNC_METHODS,
+	...STORAGE_ASYNC_METHODS,
+	...STORAGE_SPECIAL_METHODS,
+];
