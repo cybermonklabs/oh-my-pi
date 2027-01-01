@@ -10444,7 +10444,7 @@ export class SessionManager {
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		// A chunk whose request's outcome is unknown was handed over but is not proven stored (CHAIN9 section 8: the
 		// session stays latched while it is unknown).
-		const unproven = this.#unknownAppends.size > 0 || !this.#allEntriesHandedToStorage();
+		const unproven = !this.#allEntriesHandedToStorage();
 		if (this.#diskFailure && unproven && !this.#holdsEveryEntry()) throw this.#diskFailure;
 	}
 
