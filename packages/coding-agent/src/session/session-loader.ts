@@ -170,6 +170,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	yieldEveryEntries?: number;
 	/** Called once for every malformed JSONL record skipped by the stream. */
 	onMalformedRecord?: () => void;
+	/** Report the absolute byte range of a parse batch before visiting its values. */
+	onParseBatch?: (start: number, end: number, values: number) => void;
 	/** Rethrow missing source instead of visiting nothing (fork backstop). */
 	throwIfMissing?: boolean;
 	/**
@@ -611,9 +613,11 @@ class TranscriptRecordParser {
 	stopped = false;
 	/** Valid and malformed records consumed. */
 	#recordsSeen = 0;
+	#parsedTotal = 0;
 	readonly #visit: (entry: FileEntry) => void | boolean;
 	readonly #maxRecords: number;
 	readonly #onMalformedRecord: (() => void) | undefined;
+	readonly #onParseBatch: VisitEntriesFromFileStreamOptions["onParseBatch"];
 	readonly #sink = new ConcatSink();
 	readonly #decoder = new TextDecoder();
 	#sawFirstLine = false;
@@ -621,11 +625,12 @@ class TranscriptRecordParser {
 
 	constructor(
 		visit: (entry: FileEntry) => void | boolean,
-		options: Pick<VisitEntriesFromFileStreamOptions, "maxRecords" | "onMalformedRecord">,
+		options: Pick<VisitEntriesFromFileStreamOptions, "maxRecords" | "onMalformedRecord" | "onParseBatch">,
 	) {
 		this.#visit = visit;
 		this.#maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
 		this.#onMalformedRecord = options.onMalformedRecord;
+		this.#onParseBatch = options.onParseBatch;
 	}
 
 	/** Take the next chunk and visit the entries it completes. */
@@ -669,6 +674,7 @@ class TranscriptRecordParser {
 		if (!slot) return;
 		this.titleSlot ??= titleUpdateFromSlot(slot);
 		this.#sink.consume(newline + 1);
+		this.#parsedTotal += newline + 1;
 	}
 
 	#skipMalformed(payload: boolean): void {
@@ -692,6 +698,7 @@ class TranscriptRecordParser {
 		let consumed = 0;
 		const advance = (count: number): void => {
 			consumed += count;
+			this.#parsedTotal += count;
 			buffer = buffer.subarray(count);
 		};
 		// Bound the native parse itself, not just the subsequent visitor calls.
@@ -710,6 +717,7 @@ class TranscriptRecordParser {
 			const text = isUtf8(input) ? input : withReplacements(input);
 			const { values, error, read: readText, done } = Bun.JSONL.parseChunk(text);
 			const read = text === input ? readText : placeInBytes(input, text, readText);
+			this.#onParseBatch?.(this.#parsedTotal, this.#parsedTotal + read, values.length);
 			if (input.length >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(values, input, read);
 			for (const value of values) {
 				const entry = value as FileEntry;
@@ -864,7 +872,7 @@ export async function visitEntriesFromFileStream(
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
-	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk"> = {},
+	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk" | "onParseBatch"> = {},
 ): SessionTitleUpdate | undefined {
 	const parser = new TranscriptRecordParser(visit, options);
 	const run = (steps: Generator<number, void>): void => {
@@ -1272,7 +1280,7 @@ export async function visitSessionFile(
 	filePath: string,
 	storage: SessionStorage,
 	visit: (entry: FileEntry) => void | boolean,
-	options: LoadSessionOptions = {},
+	options: LoadSessionOptions & Pick<VisitEntriesFromFileStreamOptions, "onParseBatch"> = {},
 ): Promise<SessionFileVisit> {
 	let size: number;
 	let sourceIdentity: string | undefined;
@@ -1318,6 +1326,7 @@ export async function visitSessionFile(
 			{
 				storage,
 				throwIfMissing: true,
+				onParseBatch: options.onParseBatch,
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},

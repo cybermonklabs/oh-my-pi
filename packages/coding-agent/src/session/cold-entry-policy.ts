@@ -31,6 +31,32 @@ import {
 	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "./session-entries";
 
+/** Start planning when more than this many parsed bytes have yet to be offered to the cold store. */
+export const PLAN_AFTER_UNCOOLED_BYTES = 16 * 1024 * 1024;
+
+/** An upper bound on bytes parsed since the end of the last entry offered to the cold store. */
+export class UncooledByteCount {
+	#start = 0;
+	#end = 0;
+	#values = 0;
+	readonly #endAt: number[] = [];
+
+	noteBatch(start: number, end: number, values: number): void {
+		this.#start = start;
+		this.#end = end;
+		this.#values = values;
+	}
+
+	notePushed(): void {
+		// Only a record alone in its batch has a known end. The start bounds every other record's end from below.
+		this.#endAt.push(this.#values === 1 ? this.#end : this.#start);
+	}
+
+	uncooled(cooled: number): number {
+		return this.#end - (cooled > 0 ? this.#endAt[cooled - 1]! : 0);
+	}
+}
+
 /** What an entry's kind says about where it lies. */
 export interface ColdKind {
 	/** It stays whole wherever it lies. */
