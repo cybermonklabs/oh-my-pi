@@ -893,10 +893,14 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 		// out, and under a deadline-only order
 		// a row that times out keeps its low validUntil and so keeps the front: the single slot never reaches
 		// the target. The target's own lock clears inside the bound, so a beat that does reach it renews it.
-		// One wait per beat (budget 250 ms), five beats per expiry: capacity is five waits an expiry, and three
-		// rows are contended, so a fair order can reach each within its expiry. A deadline-only order cannot: a
-		// held row times out, keeps its low validUntil, keeps the front, and the one slot never rotates off it.
-		const paced = { expiryMs: 2500, heartbeatMs: 500 };
+		// One wait per beat (budget 250 ms), and three rows are contended, so a fair order reaches the target at
+		// every third beat. A deadline-only order never does: a held row times out, keeps its low validUntil,
+		// keeps the front, and the one slot never rotates off it.
+		// The expiry is ten beats, so that one database stall does not fail the row. A stall of up to 800 ms (WAL
+		// writes of up to 823 ms were measured on the test cluster) can fail the target's turn, which costs a
+		// whole rotation (three beats), and hold up the first passes of two beats: eight beats in all, two short
+		// of the expiry.
+		const paced = { expiryMs: 5000, heartbeatMs: 500 };
 		const olderIds = Array.from(
 			{ length: 2 },
 			(_, index) => `01a2a555-9191-7000-8000-0000000008${String(index).padStart(2, "0")}`,
@@ -921,6 +925,7 @@ describe.skipIf(!URL_ENV)("a beat that waits for several rows", () => {
 				if (armed && !targetLocked && query.includes("SKIP LOCKED")) {
 					targetLocked = true;
 					const passAt = performance.now();
+					await Bun.sleep(150); // PLANT (a): a slow lock setup
 					const unlock = await db.lockLeaseRow(targetId);
 					armedLocks++;
 					const pass = {
