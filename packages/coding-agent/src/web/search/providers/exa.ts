@@ -7,7 +7,7 @@
  * them into a combined `answer` string on the SearchResponse.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
-import { $env, asRecord } from "@oh-my-pi/pi-utils";
+import { asRecord } from "@oh-my-pi/pi-utils";
 import { settings } from "../../../config/settings";
 import { normalizeMcpToolPayload } from "../../../exa/mcp-client";
 import { readMcpJsonRpcResponse } from "../../../mcp/json-rpc";
@@ -307,10 +307,9 @@ function buildExaMcpArgs(params: ExaSearchParams): Record<string, unknown> {
 	return args;
 }
 
+/** Keyless Exa MCP search: `searchExa` takes it only when no Exa key resolved. */
 async function callExaMcpSearch(params: ExaSearchParams): Promise<ExaSearchResponse> {
 	const query = new URLSearchParams();
-	const apiKey = $env.EXA_API_KEY;
-	if (apiKey) query.set("exaApiKey", apiKey);
 	query.set("tools", "web_search_exa");
 	const fetchImpl = params.fetch ?? fetch;
 	await waitForExaSearchSlot(params.signal);

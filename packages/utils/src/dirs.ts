@@ -18,6 +18,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
+import { __resetNativesDirForTests, getNativesDir } from "@oh-my-pi/pi-natives/natives-dir";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import packageJson from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
@@ -735,6 +736,7 @@ export function __resetProfileSnapshotForTests(): void {
 export function __resetDirsFromEnvForTests(): void {
 	activeProfile = readProfileFromEnvSafe();
 	__resetProfileSnapshotForTests();
+	__resetNativesDirForTests();
 	refreshDirsFromEnv();
 }
 
@@ -1595,14 +1597,10 @@ export function getNativeGrammarsDir(): string {
 }
 
 /**
- * Get the natives directory: `PI_NATIVES_DIR`, else `<OMP_DOWNLOAD_ROOT>/natives`, else the usual
- * cache root; relative values are ignored.
+ * The natives directory, one answer per process and the same for every profile: the addon loader resolves it with
+ * this function, so the grammars the agent downloads are the ones the addon loads.
  */
-export function getNativesDir(): string {
-	return (
-		resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ?? downloadSubdir("natives") ?? dirs.rootSubdir("natives", "cache")
-	);
-}
+export { getNativesDir };
 
 /** Get the stats database path (~/.omp/stats.db). */
 export function getStatsDbPath(): string {

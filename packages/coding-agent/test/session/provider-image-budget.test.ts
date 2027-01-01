@@ -612,7 +612,7 @@ describe("provider context image budgets", () => {
 		expect(clampProviderContextImageBytes(context, model)).toBe(context);
 	});
 
-	const frame = (fill: string) => image(fill.repeat(1_600_000));
+	const frame = (fill: string) => image(fill.repeat(3_000_000));
 	it.each([
 		["ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: "https://anthropic-proxy.example/v1" }],
 		[
@@ -632,9 +632,9 @@ describe("provider context image budgets", () => {
 			expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
 			Object.assign(Bun.env, reroute);
 			expect(clampProviderContextImageBytes(context, ANTHROPIC_MODEL)).toBe(context);
-			// The proxy's 3 MB frame budget keeps only the newest frame.
+			// The proxy's default 5.7 MB frame budget keeps only the newest frame.
 			expect(imageData(capArchiveFrameBytes(context, ANTHROPIC_MODEL))).toEqual([
-				"C".repeat(1_600_000),
+				"C".repeat(3_000_000),
 				HALF_ANTHROPIC_IMAGE_BUDGET,
 				HALF_ANTHROPIC_IMAGE_BUDGET,
 			]);

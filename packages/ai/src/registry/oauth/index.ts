@@ -149,6 +149,19 @@ export function unregisterOAuthProviders(sourceId: string): void {
 }
 
 /**
+ * The login whose refresher owns `credentials` stored under `provider`: the login recorded on the credential
+ * (`loginProvider`) when it refreshes on its own, else `provider`. An earlier omp also recorded logins that never
+ * refresh (`refresh "none"`, such as `zai-coding-plan`); those keep refreshing through the provider they are stored
+ * under, as a new sign-in of such a login does, which records none. An unknown recorded login is returned as is.
+ */
+function refreshLoginId(provider: string, credentials: OAuthCredentials | undefined): string {
+	const recorded = credentials?.loginProvider;
+	if (!recorded || recorded === provider) return provider;
+	const def = customOAuthProviders.get(recorded) ?? getProviderDefinition(recorded);
+	return def && !def.refreshToken ? provider : recorded;
+}
+
+/**
  * Refresh a built-in OAuth grant, cancelling provider work when refresh ownership ends.
  */
 export async function refreshOAuthToken(
@@ -165,9 +178,12 @@ export async function refreshOAuthToken(
 	}
 	// A paused provider never starts a token exchange, even for an SDK caller holding an old credential.
 	assertProviderEnabled(provider);
-	const def = getProviderDefinition(provider);
+	// A grant stored under another provider (`store-as`) refreshes through the
+	// login that minted it: its client id and token endpoint own the grant.
+	const loginProvider = refreshLoginId(provider, credentials);
+	const def = getProviderDefinition(loginProvider);
 	if (!def?.login) {
-		throw new AIError.OAuthError(`Unknown OAuth provider: ${provider}`, {
+		throw new AIError.OAuthError(`Unknown OAuth provider: ${loginProvider}`, {
 			kind: "validation",
 			provider,
 		});
@@ -178,9 +194,9 @@ export async function refreshOAuthToken(
 }
 
 /**
- * Refresh `credentials` through the login that owns `provider`: an extension's registered
- * OAuth provider, else the built-in one ({@link refreshOAuthToken}). This is the local token
- * exchange AuthStorage runs when no store or caller refresh hook owns the credential.
+ * Refresh `credentials` through the login that owns them ({@link refreshLoginId}): an extension's registered
+ * OAuth provider, else the built-in one ({@link refreshOAuthToken}). This is the local token exchange
+ * AuthStorage runs when no store or caller refresh hook owns the credential.
  */
 export async function refreshProviderOAuthToken(
 	provider: OAuthProviderId,
@@ -188,7 +204,7 @@ export async function refreshProviderOAuthToken(
 	signal?: AbortSignal,
 	reason?: OAuthRefreshReason,
 ): Promise<OAuthCredentials> {
-	const custom = customOAuthProviders.get(provider);
+	const custom = customOAuthProviders.get(refreshLoginId(provider, credentials));
 	if (!custom) return refreshOAuthToken(provider, credentials, signal, reason);
 	if (!custom.refreshToken) {
 		throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {
@@ -292,4 +308,13 @@ export function getOAuthProviders(): OAuthProviderInfo[] {
 /** Provider id that stores `providerId`'s credentials: login aliases (`openai-codex-device`) map to their target (`openai-codex`). */
 export function getOAuthCredentialProvider(providerId: string): string {
 	return getOAuthProviders().find(provider => provider.id === providerId)?.storeCredentialsAs ?? providerId;
+}
+
+/**
+ * Whether this omp can refresh the grant stored under `provider`. A grant refreshes through the login that minted it
+ * (`loginProvider`, else `provider`); one minted by a login this omp does not know, such as a later omp's, does not.
+ */
+export function refreshesStoredLogin(provider: string, credential: Pick<OAuthCredentials, "loginProvider">): boolean {
+	const { loginProvider } = credential;
+	return !loginProvider || loginProvider === provider || getOAuthCredentialProvider(loginProvider) === provider;
 }

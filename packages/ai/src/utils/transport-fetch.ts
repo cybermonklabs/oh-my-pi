@@ -6,6 +6,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { piNativeTunnelUrl } from "../providers/pi-native-client";
+import { reportRequestHeld } from "./idle-iterator";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -122,16 +123,25 @@ export function bindHeldDispatchSlot(
 }
 
 /**
- * Awaits `hold` for one attempt; a held attempt waits without the provider slot its request holds. It is refused when
- * a guard holds `model` by then: a model can start to cool while the attempt waits.
+ * Awaits `hold` for one attempt; a held attempt waits without the provider slot its request holds, and off the clock of
+ * a pre-response timeout behind `signal`. It is refused when a guard holds `model` by then: a model can start to cool
+ * while the attempt waits.
  */
-async function awaitHold(model: Model<Api>, hold: (() => void | Promise<void>) | undefined): Promise<void> {
+export async function awaitDispatchHold(
+	model: Model<Api>,
+	hold: (() => void | Promise<void>) | undefined,
+	signal: AbortSignal | null | undefined,
+): Promise<void> {
 	const held = hold?.();
 	if (!held) return;
 	const entry = hold ? heldDispatchSlots.get(hold) : undefined;
 	const takeAgain = entry?.requests === 1 ? entry.slot?.yield() : undefined;
-	await held;
-	await takeAgain?.();
+	const wait = (async (): Promise<void> => {
+		await held;
+		await takeAgain?.();
+	})();
+	reportRequestHeld(signal, wait);
+	await wait;
 	assertModelCallAllowed(model);
 }
 
@@ -230,7 +240,7 @@ export function transportFetch(
 			// when the caller aborts; a fetch that ignores the signal would send anyway.
 			const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 			signal?.throwIfAborted();
-			await awaitHold(model, hold);
+			await awaitDispatchHold(model, hold, signal);
 			signal?.throwIfAborted();
 			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
 			init = withInferenceUserAgent(input, init);

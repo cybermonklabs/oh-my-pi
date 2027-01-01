@@ -24,7 +24,7 @@ use crate::desktop::{backend::DeliveryMode, control, keys::KeyName, types::Targe
 /// libX11, and only these ignored tests need it.
 macro_rules! xlib {
 	($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
-		#[allow(non_snake_case)]
+		#[allow(non_snake_case, reason = "the fields keep the Xlib function names")]
 		struct Xlib {
 			$($name: unsafe extern "C" fn($($ty),*) -> $ret,)*
 		}
@@ -32,8 +32,9 @@ macro_rules! xlib {
 			static XLIB: std::sync::LazyLock<Xlib> = std::sync::LazyLock::new(|| {
 				// SAFETY: the name is NUL-terminated; the handle stays open for the
 				// process lifetime, as the resolved functions do.
-				let handle =
-					unsafe { libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+				let handle = unsafe {
+					libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
+				};
 				assert!(!handle.is_null(), "libX11.so.6 loads");
 				Xlib {
 					$($name: {
@@ -55,7 +56,7 @@ macro_rules! xlib {
 			&XLIB
 		}
 		$(
-			#[allow(non_snake_case)]
+			#[allow(non_snake_case, reason = "the wrappers keep the Xlib function names")]
 			unsafe fn $name($($arg: $ty),*) -> $ret {
 				// SAFETY: the caller upholds the Xlib function's contract.
 				unsafe { (xlib().$name)($($arg),*) }

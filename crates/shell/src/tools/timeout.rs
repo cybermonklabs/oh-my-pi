@@ -431,9 +431,15 @@ impl Timeout {
 		let now = turn.now;
 		self.phase = match std::mem::replace(&mut self.phase, Phase::Exit(0)) {
 			Phase::Start(opts) => {
-				self
-					.child
-					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "", true);
+				self.child.start(
+					api,
+					turn,
+					&self.call,
+					opts.command.clone(),
+					Placement::Attached,
+					"",
+					true,
+				);
 				if self.child.status.is_some() {
 					// Nothing was found to run.
 					self.ended(&opts)

@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 use xutf::{GeneralCategoryGroup, Ucd};
 
 use super::{

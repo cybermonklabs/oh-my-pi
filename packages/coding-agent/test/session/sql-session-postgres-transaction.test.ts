@@ -626,10 +626,10 @@ function answer(
 	}
 
 	if (sql.startsWith(`INSERT INTO ${BLOBS} `)) {
-		// Values hash, bytes, byte_len, MIME type, creation time.
+		// Values hash, bytes, byte_len, MIME type; the creation time is the server's clock, as the statement reads it.
 		if (server.blobs.has(first)) return reply([]);
 		const content = bound[1] instanceof Uint8Array ? bound[1] : new Uint8Array();
-		server.blobs.set(first, { content, byteLen: Number(bound[2]), createdMs: Number(bound[4]) });
+		server.blobs.set(first, { content, byteLen: Number(bound[2]), createdMs: Date.now() });
 		return reply([{ sha256: first }]);
 	}
 	if (sql.startsWith(`SELECT sha256, byte_len FROM ${BLOBS} `)) {
@@ -646,7 +646,8 @@ function answer(
 		);
 	}
 	if (OLD_BLOBS.test(sql)) {
-		const before = Number(bound.at(-1));
+		// The grace is the last value; the age is judged by the server's clock.
+		const before = Date.now() - Number(bound.at(-1));
 		return reply(stored.filter(({ blob }) => blob.createdMs < before).map(({ sha256 }) => ({ sha256 })));
 	}
 	if (sql.startsWith(`SELECT sha256 FROM ${BLOBS} `)) return reply(stored.map(({ sha256 }) => ({ sha256 })));
@@ -668,7 +669,8 @@ function answer(
 		return reply(
 			[...server.blobs]
 				.filter(
-					([hash, blob]) => blob.createdMs < Number(bound[0]) && !server.refs.some(ref => ref.sha256 === hash),
+					([hash, blob]) =>
+						blob.createdMs < Date.now() - Number(bound[0]) && !server.refs.some(ref => ref.sha256 === hash),
 				)
 				.map(([sha256, blob]) => ({ sha256, byte_len: blob.byteLen })),
 		);
@@ -2337,7 +2339,7 @@ const OPERATIONS = {
 			// A reference a session deleted without its references left, and an image nothing references.
 			fake.server.refs.push({ path: GONE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
-			expect(await storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)).toEqual({
+			expect(await storage.blobTier.sweep(new Set(), -60_000, true)).toEqual({
 				candidates: 2,
 				deleted: 2,
 				bytes: ICON.byteLength + IMAGE.byteLength,

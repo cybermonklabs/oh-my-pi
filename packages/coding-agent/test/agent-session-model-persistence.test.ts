@@ -501,9 +501,9 @@ describe("AgentSession model persistence", () => {
 		});
 	});
 
-	/** A valid 800x500 RGB PNG of noise deflate cannot shrink: ~1.6 MB of base64, decodable by the send path's image checks. */
+	/** A valid 1000x800 RGB PNG of noise deflate cannot shrink: ~3.2 MB of base64, decodable by the send path's image checks. */
 	function framePng(seed: number): string {
-		const pixels = new Uint32Array((800 * 500 * 3) / 4);
+		const pixels = new Uint32Array((1000 * 800 * 3) / 4);
 		let state = seed;
 		for (let i = 0; i < pixels.length; i++) {
 			// xorshift32, so every run encodes the same bytes.
@@ -512,10 +512,10 @@ describe("AgentSession model persistence", () => {
 			state ^= state << 5;
 			pixels[i] = state;
 		}
-		return encodeRawPng(new Uint8Array(pixels.buffer), 800, 500, 3).toString("base64");
+		return encodeRawPng(new Uint8Array(pixels.buffer), 1000, 800, 3).toString("base64");
 	}
 
-	/** Appends a 4.8 MB three-frame archive: over the 3 MB default, inside half of Anthropic's 120 MB inline-image budget. */
+	/** Appends a 9.6 MB three-frame archive: over the 5.7 MB default, inside half of Anthropic's 120 MB inline-image budget. */
 	function appendFrameArchive(sessionManager: SessionManager, firstKeptEntryId: string): void {
 		const frames = [0x40, 0x80, 0xc0].map(seed => ({
 			data: framePng(seed),

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import type { TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -13,6 +14,8 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 
 import { dictationEditor, dictationOptions } from "./helpers/Ucodingagen26";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+import { acrossPause } from "./helpers/pause-gate";
 
 const ZERO_USAGE = {
 	input: 0,
@@ -172,6 +175,22 @@ describe("STTController cloud transcription", () => {
 		stt.dispose();
 		expect(requestSignal?.aborted).toBe(true);
 		await stopping;
+	});
+
+	it("holds the clip's transcription until /pause ends", async () => {
+		const sent: boolean[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				sent.push(agentPauseGate.paused);
+				return Response.json({ text: "held transcript" });
+			}),
+		);
+		const { stt, editor, options, samples } = capture();
+		await stt.toggle(editor, options);
+		samples(new Float32Array([0.25]));
+		const counts = await acrossPause(sent, () => stt.toggle(editor, options));
+		expect(counts).toEqual({ paused: 0, resumed: 1, budgets: 0 });
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("held transcript");
 	});
 
 	it("keeps the mic off after a hold that begins and ends while the previous clip is transcribing", async () => {

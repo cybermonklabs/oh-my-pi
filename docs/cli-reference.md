@@ -249,15 +249,15 @@ Related flags for headless runs:
 - `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
-By default, print and JSON runs stay open for ordinary commands and eval cells
-that move to the background, and for background subagents. A result can start
-another turn in the same session. Text mode prints the answer of the last turn.
-Use `--max-time` to bound unattended runs.
+By default (`async.printWake: false`), print and JSON runs return once their
+prompts are answered. Slow `bash` and `eval` calls stay in the foreground instead
+of moving to the background on a timer.
 
-With `async.printWake: false`, print and JSON runs return once their prompts are
-answered. Slow `bash` and `eval` calls stay in the foreground instead of moving
-to the background on a timer. `--wait-async` restores the default behavior for
-one run.
+With `async.printWake: true`, or `--wait-async` for one run, print and JSON runs
+stay open for ordinary commands and eval cells that move to the background, and
+for background subagents. A result can start another turn in the same session.
+Text mode prints the answer of the last turn. Use `--max-time` to bound
+unattended runs.
 
 When a shell command returns, any jobs it leaves running (such as `cmd &` or
 `nohup cmd &`) get their own job IDs. They do not keep a non-interactive run

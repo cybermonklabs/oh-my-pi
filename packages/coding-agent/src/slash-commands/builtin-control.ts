@@ -7,7 +7,7 @@ import { VibeSessionRegistry } from "../vibe/runtime";
 import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
-import type { SlashCommandSpec } from "./types";
+import type { LiveCallStatus, SlashCommandLiveHost, SlashCommandRuntime, SlashCommandSpec } from "./types";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { InteractiveModeContext } from "../modes/types";
@@ -15,6 +15,75 @@ import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
+
+/** The service of a call and the voice asked for, as far as they are known. */
+function describeLiveSource({ provider, voice }: { provider?: string; voice?: string }): string {
+	return [provider, voice && `voice ${voice}`].filter(Boolean).join(", ");
+}
+
+function describeLiveCall(status: LiveCallStatus): string {
+	if (status.state === "off") return "No live call is open.";
+	const source = describeLiveSource(status);
+	return `Live call ${status.state} since ${status.since.toISOString()}: ${source ? `${source}, ` : ""}microphone ${status.muted ? "muted" : "on"}.`;
+}
+
+/** Starts the host's live call and answers how that ended; an abort of `signal` while it connects stops it. */
+async function openLiveCall(
+	live: SlashCommandLiveHost,
+	signal: AbortSignal | undefined,
+): Promise<{ line: string; failed: boolean }> {
+	const stop = (): void => void live.stop();
+	signal?.addEventListener("abort", stop, { once: true });
+	try {
+		const status = await live.open();
+		if (status.state === "off") {
+			return { line: "Live call did not start: The live call was stopped while it connected", failed: true };
+		}
+		const source = describeLiveSource(status);
+		return { line: source ? `Live call open: ${source}.` : "Live call open.", failed: false };
+	} catch (error) {
+		return { line: `Live call did not start: ${errorMessage(error)}`, failed: true };
+	} finally {
+		signal?.removeEventListener("abort", stop);
+	}
+}
+
+/** `/live [on|off|status]` outside the terminal, each answered in one line that a chat bridge can post. */
+async function handleLiveText(args: string, runtime: SlashCommandRuntime) {
+	const { live, signal } = runtime;
+	if (!live) {
+		return usage("Live voice is not available here: only RPC mode and the interactive terminal run /live.", runtime);
+	}
+	const status = live.status();
+	switch (args.trim().toLowerCase() || "status") {
+		case "on": {
+			if (status.state !== "off") {
+				await runtime.output(`A live call is already ${status.state} (since ${status.since.toISOString()}).`);
+				return commandConsumed();
+			}
+			// A connect can take a minute: an RPC prompt leaves its input queue free for `/live off` and `abort`.
+			if (runtime.runCommandInBackground) {
+				runtime.runCommandInBackground(async () => {
+					await runtime.output((await openLiveCall(live, signal)).line);
+				});
+				return commandConsumed();
+			}
+			const { line, failed } = await openLiveCall(live, signal);
+			if (failed) return usage(line, runtime);
+			await runtime.output(line);
+			return commandConsumed();
+		}
+		case "off":
+			await live.stop();
+			await runtime.output(status.state === "off" ? "No live call is open." : "Live call ended.");
+			return commandConsumed();
+		case "status":
+			await runtime.output(describeLiveCall(status));
+			return commandConsumed();
+		default:
+			return usage("Usage: /live [on|off|status]", runtime);
+	}
+}
 
 /** Advisors with review work they can still run (not parked, yielded, or quota-paused). */
 function advisorUnsettledCount(session: AgentSessionHandle): number {
@@ -144,7 +213,11 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "live",
 		icon: "voice",
-		description: "Start realtime voice mode (Codex or Stencil Cloud)",
+		description: "Start realtime voice mode (Codex, Stencil Cloud or OpenAI API)",
+		acpDescription: "Start, end or report the live voice call",
+		acpInputHint: "[on|off|status]",
+		hostFeature: "live",
+		handle: (command, runtime) => handleLiveText(command.args, runtime),
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
 			await runtime.ctx.handleLiveCommand();

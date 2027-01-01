@@ -2738,6 +2738,447 @@ setInterval(() => {}, 1_000);
 		]);
 	});
 
+	describe("the answer names what the language server changed", () => {
+		const original = "export const old = 1;\n";
+		const renamed = "export const renamed = 1;\n";
+
+		/** Run one LSP tool call; the text of its answer, or the error it rejected with. */
+		async function outcome(params: LspParams): Promise<string> {
+			try {
+				return textResult(await new LspTool(makeLspSession(cwd)).execute("lsp", params));
+			} catch (err) {
+				return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+			}
+		}
+
+		/**
+		 * A fake clock for `AbortSignal.timeout` until `restore`: the deadline of a call made with
+		 * `timeout: 30` elapses at `expire`, every other bound at `elapse` (and one made later at once).
+		 */
+		function fakeTimeouts() {
+			const reason = new DOMException("The operation timed out.", "TimeoutError");
+			const deadline = new AbortController();
+			const bounds: AbortController[] = [];
+			let elapsed = false;
+			const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+				if (ms === 30_000) return deadline.signal;
+				const bound = new AbortController();
+				if (elapsed) bound.abort(reason);
+				bounds.push(bound);
+				return bound.signal;
+			});
+			return {
+				expire: () => deadline.abort(reason),
+				elapse: () => {
+					elapsed = true;
+					for (const bound of bounds) bound.abort(reason);
+				},
+				restore: () => spy.mockRestore(),
+			};
+		}
+
+		/** Writes `n.ts` and `c.ts`; returns `n.ts` and two edits of it that rename `old`, one failing partway. */
+		async function writeFiles() {
+			const target = path.join(cwd, "n.ts");
+			await Bun.write(target, original);
+			await Bun.write(path.join(cwd, "c.ts"), "export const c = 1;\n");
+			const edit: WorkspaceEdit = { changes: { [fileToUri(target)]: [textEdit(13, 16, "renamed")] } };
+			// The text edit, then a move of n.ts onto c.ts, which exists: the move fails.
+			const failsPartway: WorkspaceEdit = {
+				documentChanges: [
+					{ textDocument: { uri: fileToUri(target), version: null }, edits: [textEdit(13, 16, "renamed")] },
+					{ kind: "rename", oldUri: fileToUri(target), newUri: fileToUri(path.join(cwd, "c.ts")) },
+				],
+			};
+			return { target, edit, failsPartway };
+		}
+
+		/**
+		 * A server whose one code action, "Fix it", is only the command `fix.it`. It carries the
+		 * command out by sending `edit` back, if any, and answers the command once the client has
+		 * answered that edit, if `answers`.
+		 */
+		function commandOnlyServer(edit: WorkspaceEdit | undefined, answers: boolean): FakeLspServer {
+			useServers({ "fake-lsp": FAKE_TS });
+			let command: RpcMessage | undefined;
+			return fakeServer({ codeActionProvider: true }, (message, server) => {
+				if (message.method === "textDocument/didOpen") {
+					server.send({
+						method: "textDocument/publishDiagnostics",
+						params: { uri: documentUri(message.params), version: 1, diagnostics: [] },
+					});
+				} else if (message.method === "textDocument/codeAction") {
+					server.reply(message, [{ title: "Fix it", command: "fix.it" }]);
+				} else if (message.method === "workspace/executeCommand") {
+					command = message;
+					if (edit) server.send({ id: "server-edit", method: "workspace/applyEdit", params: { edit } });
+				} else if (message.id === "server-edit" && message.method === undefined && command) {
+					if (answers) server.reply(command, null);
+				} else return false;
+				return true;
+			});
+		}
+
+		const fixIt = (file: string, timeout?: number): LspParams => ({
+			action: "code_actions",
+			file,
+			line: 1,
+			apply: true,
+			query: "Fix it",
+			timeout,
+		});
+
+		it("a command-only code action names the files its server's edit changed", async () => {
+			const { target, edit } = await writeFiles();
+			commandOnlyServer(edit, true);
+
+			const text = await outcome(fixIt(target));
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe(
+				'Applied "Fix it":\n  Workspace edit:\n    Applied 1 edit(s) to n.ts\n  Executed command(s):\n    fix.it',
+			);
+		});
+
+		it("a command whose server's edit fails partway names the change it made, then the failure", async () => {
+			const { target, failsPartway } = await writeFiles();
+			commandOnlyServer(failsPartway, true);
+
+			const text = await outcome(fixIt(target));
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe(
+				'Applied "Fix it":\n  Workspace edit:\n    Applied 1 edit(s) to n.ts\n' +
+					"    The rest of the server's edit failed: rename target already exists: c.ts\n" +
+					"  Executed command(s):\n    fix.it",
+			);
+		});
+
+		it("a command-only code action past its deadline names its server's edit, and asks to read before a retry", async () => {
+			const { target, edit } = await writeFiles();
+			// The server applies its edit and never answers the command.
+			const server = commandOnlyServer(edit, false);
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(fixIt(target, 30));
+				await server.waitForReply("server-edit", 10_000);
+				clock.expire();
+				text = await call;
+			} finally {
+				clock.restore();
+			}
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe(
+				"ToolError: LSP code_actions timed out after 30s on fake-lsp. Before the call stopped waiting for the command fix.it, the code action made these changes, which stay: Applied 1 edit(s) to n.ts. Its server may still apply more edits for it. Read the files it names, or that the server may still change, before any retry: a retry can apply the change twice.",
+			);
+		});
+
+		/**
+		 * An edit of n.ts, then of c.ts, whose write of `held` holds until `release` (and then fails
+		 * with ENOSPC, if `fails`); `holding` settles once that write began. The started client has
+		 * n.ts open; once c.ts is written the server stops reading, so the refresh of n.ts after the
+		 * edit waits until the bounds elapse.
+		 */
+		async function heldWrite(held: "n.ts" | "c.ts", fails = false) {
+			const { target } = await writeFiles();
+			const other = path.join(cwd, "c.ts");
+			const edited = "export const d = 1;\n";
+			const twoFiles: WorkspaceEdit = {
+				documentChanges: [
+					{ textDocument: { uri: fileToUri(target), version: null }, edits: [textEdit(13, 16, "renamed")] },
+					{ textDocument: { uri: fileToUri(other), version: null }, edits: [textEdit(13, 14, "d")] },
+				],
+			};
+			const server = commandOnlyServer(twoFiles, false);
+			const client = await startClient();
+			await lspClient.ensureFileOpen(client, target);
+			void stallAfter(client, other, edited);
+			const heldPath = path.join(cwd, held);
+			const write = Bun.write.bind(Bun);
+			const holding = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(Bun, "write").mockImplementation(async (destination, input) => {
+				if (destination === heldPath) {
+					holding.resolve();
+					await release.promise;
+					if (fails) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+				}
+				return write(destination as string, input as string);
+			});
+			return { target, other, edited, client, server, holding: holding.promise, release: () => release.resolve() };
+		}
+
+		it("a command past its deadline names all of an edit its server began, once the edit's files are written", async () => {
+			const { target, other, edited, holding, release } = await heldWrite("c.ts");
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(fixIt(target, 30));
+				await holding;
+				clock.expire();
+				// A call that does not wait for the edit's writes answers in this time, naming n.ts alone.
+				await Bun.sleep(200);
+				release();
+				// The refresh after the writes waits for the bounds: a call that waited for it would not answer.
+				text = await call;
+			} finally {
+				release();
+				clock.elapse();
+				clock.restore();
+			}
+
+			expect(await Bun.file(other).text()).toBe(edited);
+			expect(text).toBe(
+				"ToolError: LSP code_actions timed out after 30s on fake-lsp. Before the call stopped waiting for the command fix.it, the code action made these changes, which stay: Applied 1 edit(s) to n.ts; Applied 1 edit(s) to c.ts. Its server may still apply more edits for it. Read the files it names, or that the server may still change, before any retry: a retry can apply the change twice.",
+			);
+		});
+
+		it("a command whose server exits while its edit is written stays a failure when the deadline passes meanwhile", async () => {
+			const { target, other, edited, client, server, holding, release } = await heldWrite("c.ts");
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(fixIt(target, 30));
+				await holding;
+				// The exit fails the command at once; then the deadline passes before c.ts is written.
+				server.exit(7);
+				await client.proc.exited;
+				clock.expire();
+				release();
+				text = await call;
+			} finally {
+				release();
+				clock.elapse();
+				clock.restore();
+			}
+
+			expect(await Bun.file(other).text()).toBe(edited);
+			expect(text).toBe(
+				"LSP error: LSP server exited unexpectedly (code 7). Before the command fix.it failed, the code action made these changes, which stay: Applied 1 edit(s) to n.ts; Applied 1 edit(s) to c.ts.",
+			);
+		});
+
+		it("a command whose server exits before its edit changed anything stays a failure when the deadline passes meanwhile", async () => {
+			const { target, client, server, holding, release } = await heldWrite("n.ts", true);
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(fixIt(target, 30));
+				await holding;
+				server.exit(7);
+				await client.proc.exited;
+				// The deadline passes; then the held write of n.ts fails, so the edit changed nothing.
+				clock.expire();
+				release();
+				text = await call;
+			} finally {
+				release();
+				clock.elapse();
+				clock.restore();
+			}
+
+			expect(await Bun.file(target).text()).toBe(original);
+			expect(text).toBe("LSP error: LSP server exited unexpectedly (code 7). The command fix.it failed.");
+		});
+
+		it("a command-only code action past its deadline before any edit says the server may still edit", async () => {
+			const { target } = await writeFiles();
+			// The server neither edits nor answers the command.
+			const server = commandOnlyServer(undefined, false);
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(fixIt(target, 30));
+				await server.waitFor("workspace/executeCommand", 10_000);
+				clock.expire();
+				text = await call;
+			} finally {
+				clock.restore();
+			}
+
+			expect(await Bun.file(target).text()).toBe(original);
+			expect(text).toBe(
+				"ToolError: LSP code_actions timed out after 30s on fake-lsp. The call did not wait for the command fix.it; its server may still apply edits for it. Read the files it names, or that the server may still change, before any retry: a retry can apply the change twice.",
+			);
+		});
+
+		/** A server that answers a rename with `edit`; returns its client, with `target` open. */
+		async function renameServer(target: string, edit: WorkspaceEdit): Promise<LspClient> {
+			useServers({ "fake-lsp": FAKE_TS });
+			fakeServer({ renameProvider: true }, (message, server) => {
+				if (message.method !== "textDocument/rename") return false;
+				server.reply(message, edit);
+				return true;
+			});
+			const client = await startClient();
+			await lspClient.ensureFileOpen(client, target);
+			return client;
+		}
+
+		/** Once `target` holds `text`, the server stops reading: a later refresh of the file waits. */
+		function stallAfter(client: LspClient, target: string, text: string): Promise<void> {
+			const stalled = Promise.withResolvers<void>();
+			vi.spyOn(client.proc.stdin, "flush").mockImplementation(() => {
+				if (fs.readFileSync(target, "utf8") !== text) return Promise.resolve(0);
+				stalled.resolve();
+				return Promise.withResolvers<number>().promise;
+			});
+			return stalled.promise;
+		}
+
+		const renameOld = (file: string, timeout?: number): LspParams => ({
+			action: "rename",
+			file,
+			line: 1,
+			symbol: "old",
+			new_name: "renamed",
+			timeout,
+		});
+
+		it("a rename that fails partway names the change it made, which stays", async () => {
+			const { target, failsPartway } = await writeFiles();
+			await renameServer(target, failsPartway);
+
+			const text = await outcome(renameOld(target));
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe(
+				"LSP error: rename target already exists: c.ts. Before it failed, the workspace edit made these changes, which stay: Applied 1 edit(s) to n.ts.",
+			);
+		});
+
+		it("a rename that fails partway is not taken for a server without rename support", async () => {
+			const { target } = await writeFiles();
+			const taken = path.join(cwd, "not supported.ts");
+			await Bun.write(taken, "export const taken = 1;\n");
+			await renameServer(target, {
+				documentChanges: [
+					{ textDocument: { uri: fileToUri(target), version: null }, edits: [textEdit(13, 16, "renamed")] },
+					{ kind: "rename", oldUri: fileToUri(target), newUri: fileToUri(taken) },
+				],
+			});
+
+			const text = await outcome(renameOld(target));
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe(
+				"LSP error: rename target already exists: not supported.ts. Before it failed, the workspace edit made these changes, which stay: Applied 1 edit(s) to n.ts.",
+			);
+		});
+
+		it("a rename that fails partway while its deadline passes names the failure and the change it made", async () => {
+			const { target, failsPartway } = await writeFiles();
+			const client = await renameServer(target, failsPartway);
+			const stalled = stallAfter(client, target, renamed);
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(renameOld(target, 30));
+				await stalled;
+				// The deadline passes while the refresh after the failure waits; then every other bound elapses too.
+				clock.expire();
+				clock.elapse();
+				text = await call;
+			} finally {
+				clock.restore();
+			}
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe(
+				"LSP error: rename target already exists: c.ts. Before it failed, the workspace edit made these changes, which stay: Applied 1 edit(s) to n.ts.",
+			);
+		});
+
+		it("a rename whose deadline passes after its files are written answers with them, not with a retry", async () => {
+			const { target, edit } = await writeFiles();
+			const client = await renameServer(target, edit);
+			// Once the rename is on disk the server stops reading, so the refresh of n.ts waits.
+			const stalled = stallAfter(client, target, renamed);
+			const clock = fakeTimeouts();
+			let text: string;
+			try {
+				const call = outcome(renameOld(target, 30));
+				await stalled;
+				// The deadline passes while the refresh waits; then every other bound elapses too.
+				clock.expire();
+				clock.elapse();
+				text = await call;
+			} finally {
+				clock.restore();
+			}
+
+			expect(await Bun.file(target).text()).toBe(renamed);
+			expect(text).toBe("Applied rename:\n  Applied 1 edit(s) to n.ts");
+		});
+
+		it("a server's move of a folder journals the files in it, never through a link", async () => {
+			const dir = path.join(cwd, "d");
+			fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
+			fs.mkdirSync(path.join(cwd, "outside"));
+			fs.writeFileSync(path.join(dir, "sub", "a.ts"), original);
+			fs.writeFileSync(path.join(cwd, "outside", "o.ts"), "export const o = 1;\n");
+			// A link out of the folder, and one to an ancestor that a walk through links never leaves.
+			fs.symlinkSync("../outside", path.join(dir, "out"));
+			fs.symlinkSync("..", path.join(dir, "sub", "up"));
+			const changes: FileChangeReport[] = [];
+
+			const { applied } = await applyWorkspaceEdit(
+				{ documentChanges: [{ kind: "rename", oldUri: fileToUri(dir), newUri: fileToUri(path.join(cwd, "e")) }] },
+				cwd,
+				{ recordFileChange: change => changes.push(change) },
+			);
+
+			expect(applied).toEqual(["Renamed d → e"]);
+			expect(changes.map(change => ({ ...change, path: path.relative(cwd, change.path) }))).toEqual([
+				{ path: path.join("d", "sub", "a.ts"), tool: "lsp", before: original, after: null },
+				{ path: path.join("e", "sub", "a.ts"), tool: "lsp", before: null, after: original },
+			]);
+		});
+
+		it("a server's delete of a folder holding two links to itself ends at once", async () => {
+			const dir = path.join(cwd, "d");
+			fs.mkdirSync(dir);
+			fs.writeFileSync(path.join(dir, "a.ts"), original);
+			fs.symlinkSync(".", path.join(dir, "l1"));
+			fs.symlinkSync(".", path.join(dir, "l2"));
+			// A walk that follows the links finds 2^n paths at depth n, and its memory grows without end.
+			// No fake clock can stop that walk, so the journaled delete runs in a process of its own,
+			// which stops 5 s after it starts.
+			const script = path.join(cwd, "delete.ts");
+			const lsp = path.join(import.meta.dir, "../../src/lsp");
+			fs.writeFileSync(
+				script,
+				[
+					`import { applyWorkspaceEdit } from ${JSON.stringify(path.join(lsp, "edits.ts"))};`,
+					`import { fileToUri } from ${JSON.stringify(path.join(lsp, "uri.ts"))};`,
+					'setTimeout(() => { console.log("still pending 5 s after the delete began"); process.exit(3); }, 5_000);',
+					"const journal = [];",
+					`const edit = { documentChanges: [{ kind: "delete", uri: fileToUri(${JSON.stringify(dir)}), options: { recursive: true } }] };`,
+					`const { applied } = await applyWorkspaceEdit(edit, ${JSON.stringify(cwd)}, { recordFileChange: change => journal.push(change.path) });`,
+					'console.log([...applied, ...journal].join("\\n"));',
+					"process.exit(0);",
+				].join("\n"),
+			);
+			const child = Bun.spawn([process.execPath, script], { cwd, stdout: "pipe", stderr: "pipe" });
+			const guard = setTimeout(() => child.kill("SIGKILL"), 60_000);
+			const [exitCode, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
+			clearTimeout(guard);
+
+			expect({ exitCode, stdout: stdout.trim(), stderr: exitCode === 0 ? "" : stderr.trim() }).toEqual({
+				exitCode: 0,
+				stdout: `Deleted d\n${path.join(dir, "a.ts")}`,
+				stderr: "",
+			});
+			expect(fs.existsSync(dir)).toBe(false);
+		}, 70_000);
+	});
+
 	it("reconciles an open document from disk before a semantic query after an external edit", async () => {
 		const file = path.join(cwd, "target.py");
 		const original = "def target():\n    return 1\ndef wrong():\n    return 2\nvalue = target()\n";

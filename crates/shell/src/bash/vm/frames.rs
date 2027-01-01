@@ -1242,8 +1242,11 @@ impl Shell {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })
 								}),
 								var_fds: img.var_fds.map(Box::new),
-								// Not imaged ([`ScratchIo::child`]).
+								// Not imaged ([`ScratchIo::child`],
+								// [`ScratchIo::gave_turn`], [`ScratchIo::counts`]).
 								child: None,
+								gave_turn: false,
+								counts: None,
 							}))
 						};
 						Some(Box::new(Scratch {

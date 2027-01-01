@@ -19,13 +19,15 @@ const extension: Extension = {
 	raw: server,
 };
 
-/** A manager that holds one tool of a server that is not connected. */
-function disconnected(dormant: true | undefined): MCPRuntimeSource {
+const TOOL = { mcpServerName: "apify", mcpToolName: "run_actor", description: "Run an actor." };
+
+/** A manager that holds `tools` of a server that is not connected. */
+function disconnected(dormant: true | undefined, tools = [TOOL]): MCPRuntimeSource {
 	return {
 		getConnectionStatus: () => "disconnected",
 		describeServer: () => ({ dormant }),
 		getConnection: () => undefined,
-		getTools: () => [{ mcpServerName: "apify", mcpToolName: "run_actor", description: "Run an actor." }],
+		getTools: () => tools,
 	};
 }
 
@@ -34,6 +36,8 @@ describe("/extensions row of an MCP server that is not connected", () => {
 		const dormant = snapshotMcpRuntime(server, disconnected(true));
 		expect(dormant.tools.map(tool => tool.name)).toEqual(["run_actor"]);
 		expect(rowHint(extension, dormant, undefined)).toContain("1 tool · starts on first use");
+		const neverConnected = rowHint(extension, snapshotMcpRuntime(server, disconnected(true, [])), undefined);
+		expect(neverConnected).toContain("not started · no tools yet");
 
 		expect(rowHint(extension, snapshotMcpRuntime(server, disconnected(undefined)), undefined)).toContain(
 			"unavailable",

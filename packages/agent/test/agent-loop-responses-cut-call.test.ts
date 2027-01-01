@@ -2,7 +2,8 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
-import type { Message } from "@oh-my-pi/pi-ai";
+import { type Message, streamSimple } from "@oh-my-pi/pi-ai";
+import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createUserMessage } from "./helpers";
 
@@ -31,7 +32,7 @@ const added = (item: Ev, output_index = 0): Ev => ({
 	output_index,
 	item: { ...item, status: "in_progress" },
 });
-const itemDone = (item: Ev, status: string, output_index = 0): Ev => ({
+const itemDone = (item: Ev, status?: string, output_index = 0): Ev => ({
 	type: "response.output_item.done",
 	output_index,
 	item: { ...item, status },
@@ -53,10 +54,10 @@ const argsDone = (args: string): Ev => ({
 	arguments: args,
 });
 const completed: Ev = { type: "response.completed", response: { id: "resp_1", status: "completed" } };
-const cutByOutputLimit: Ev = {
+const cutByOutputLimit = (output?: Ev[]): Ev => ({
 	type: "response.incomplete",
-	response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" } },
-};
+	response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output },
+});
 const answer: Ev[] = [
 	itemDone(
 		{
@@ -69,6 +70,25 @@ const answer: Ev[] = [
 	),
 	completed,
 ];
+
+const sse = (events: Ev[]) =>
+	new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+
+/** What omp's own auth gateway sends its client when the provider answers `turn`. */
+async function relayed(turn: Ev[]): Promise<Ev[]> {
+	const upstream = streamSimple(
+		model,
+		{ messages: [createUserMessage("go")] },
+		{ apiKey: "test", fetch: async () => sse(turn) },
+	);
+	const body = await new Response(encodeStream(upstream, model.id)).text();
+	return body
+		.split("\n")
+		.filter(line => line.startsWith("data: {"))
+		.map(line => JSON.parse(line.slice("data: ".length)));
+}
 
 /** Runs the loop over the Responses adapter: the first request gets `turn`, each later one a plain answer. */
 async function runTurn(turn: Ev[]) {
@@ -96,12 +116,7 @@ async function runTurn(turn: Ev[]) {
 			model,
 			apiKey: "test",
 			convertToLlm: all => all as Message[],
-			fetch: async () => {
-				const events = requests++ === 0 ? turn : answer;
-				return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-					headers: { "content-type": "text/event-stream" },
-				});
-			},
+			fetch: async () => sse(requests++ === 0 ? turn : answer),
 		},
 	).result();
 	const first = messages.find(message => message.role === "assistant");
@@ -109,10 +124,15 @@ async function runTurn(turn: Ev[]) {
 }
 
 describe("a Responses turn that the output limit cut", () => {
-	it.each<[string, Ev[]]>([
+	const cut: [string, Ev[]][] = [
 		[
 			"a custom call whose item ended incomplete after its input.done",
-			[added(patchCall), ...inputDone(patch), itemDone({ ...patchCall, input: patch }, "incomplete")],
+			[
+				added(patchCall),
+				...inputDone(patch),
+				itemDone({ ...patchCall, input: patch }, "incomplete"),
+				cutByOutputLimit(),
+			],
 		],
 		[
 			"a function call whose item ended incomplete with arguments that parse",
@@ -121,17 +141,53 @@ describe("a Responses turn that the output limit cut", () => {
 				argsDelta(readArgs),
 				argsDone(readArgs),
 				itemDone({ ...readCall, arguments: readArgs }, "incomplete"),
+				cutByOutputLimit(),
 			],
 		],
-		["a function call with a blank arguments.done and no arguments", [added(readCall), argsDone("")]],
-	])("does not run %s", async (_name, turn) => {
-		expect(await runTurn([...turn, cutByOutputLimit])).toEqual({ executed: [], stopReason: "length" });
+		[
+			"a function call with a blank arguments.done and no arguments",
+			[added(readCall), argsDone(""), cutByOutputLimit()],
+		],
+		[
+			"a function call without an item that the response lists incomplete",
+			[
+				added(readCall),
+				argsDelta(readArgs),
+				argsDone(readArgs),
+				cutByOutputLimit([{ ...readCall, arguments: readArgs, status: "incomplete" }]),
+			],
+		],
+		[
+			"a function call whose item states no status after a blank arguments.done",
+			[added(readCall), argsDone(""), itemDone({ ...readCall, arguments: readArgs }), cutByOutputLimit()],
+		],
+		[
+			"two calls that share an item id, the second with the first's arguments",
+			[
+				added(readCall),
+				argsDelta(readArgs),
+				added({ ...readCall, call_id: "call_2" }, 1),
+				argsDone(readArgs),
+				cutByOutputLimit(),
+			],
+		],
+	];
+	it.each(cut)("does not run %s", async (_name, turn) => {
+		expect(await runTurn(turn)).toEqual({ executed: [], stopReason: "length" });
+	});
+	it.each(cut)("does not run, behind omp's own gateway, %s", async (_name, turn) => {
+		expect(await runTurn(await relayed(turn))).toEqual({ executed: [], stopReason: "length" });
 	});
 
-	it.each<[string, Ev[], string]>([
+	const finished: [string, Ev[], string][] = [
 		[
 			"a custom call whose item ended completed",
-			[added(patchCall), ...inputDone(patch), itemDone({ ...patchCall, input: patch }, "completed")],
+			[
+				added(patchCall),
+				...inputDone(patch),
+				itemDone({ ...patchCall, input: patch }, "completed"),
+				cutByOutputLimit(),
+			],
 			JSON.stringify({ input: patch }),
 		],
 		[
@@ -141,16 +197,31 @@ describe("a Responses turn that the output limit cut", () => {
 				argsDelta(readArgs),
 				argsDone(readArgs),
 				itemDone({ ...readCall, arguments: readArgs }, "completed"),
+				cutByOutputLimit([{ ...readCall, arguments: readArgs, status: "completed" }]),
 			],
 			readArgs,
 		],
 		[
 			"a function call whose blank arguments.done followed whole arguments",
-			[added(readCall), argsDelta(readArgs), argsDone("")],
+			[added(readCall), argsDelta(readArgs), argsDone(""), cutByOutputLimit()],
 			readArgs,
 		],
-	])("runs %s", async (_name, turn, args) => {
-		expect(await runTurn([...turn, cutByOutputLimit])).toEqual({ executed: [args], stopReason: "toolUse" });
+		[
+			"a function call whose item ended completed after a blank arguments.done",
+			[
+				added(readCall),
+				argsDone(""),
+				itemDone({ ...readCall, arguments: readArgs }, "completed"),
+				cutByOutputLimit(),
+			],
+			readArgs,
+		],
+	];
+	it.each(finished)("runs %s", async (_name, turn, args) => {
+		expect(await runTurn(turn)).toEqual({ executed: [args], stopReason: "toolUse" });
+	});
+	it.each(finished)("runs, behind omp's own gateway, %s", async (_name, turn, args) => {
+		expect(await runTurn(await relayed(turn))).toEqual({ executed: [args], stopReason: "toolUse" });
 	});
 });
 

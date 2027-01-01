@@ -254,7 +254,7 @@ export const cfgBashDirenvLoadTimeoutMs = register({
 export const cfgBashSeccompTracking = register({
 	id: "bash.seccompTracking",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "shell",
 		group: "Bash",

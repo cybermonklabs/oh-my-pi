@@ -32,6 +32,7 @@ export interface AssistantMessageRequest {
 }
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
+import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { WireTools } from "./wire-tools";
 import type { AgentTelemetryConfig } from "./telemetry";
@@ -426,6 +427,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
+
+	/**
+	 * Sends each per-call message that repeats the previous main request's bytes at its position as history, so
+	 * prompt caching treats it like the rest of the history. Applied to main requests only.
+	 */
+	repeatedPerCallMessages?: RepeatedPerCallMessages;
 
 	/**
 	 * The committed tool head for `model`, or undefined to normalize the live tools. A request
@@ -1418,6 +1425,8 @@ export interface AgentTool<
 // AgentContext is like Context but uses AgentTool
 export interface AgentContext {
 	systemPrompt: string[];
+	/** When an extension last deliberately replaced the leading system prompt; see `Context.systemPromptReplacedAt`. */
+	systemPromptReplacedAt?: number;
 	messages: AgentMessage[];
 	tools?: AgentTool<any>[];
 	/**

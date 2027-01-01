@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock } from "../native/index.js";
 import { useTempDirs } from "./helpers/tnatives1";
@@ -30,3 +32,117 @@ test("FileLock binds release to one native owner", async () => {
 	expect(finalOwner.acquired).toBe(true);
 	finalOwner.release();
 });
+
+test("FileLock taken with removeOnRelease removes its lock file as it is released, and only then", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-native-lock-"));
+	const lockPath = path.join(root, "resource.lock");
+	const heldHasFile = process.platform !== "win32";
+	try {
+		const owner = FileLock.tryAcquire(lockPath, { removeOnRelease: true });
+		const ownerAcquired = owner.acquired;
+		const refused = FileLock.tryAcquire(lockPath, { removeOnRelease: true });
+		const refusedAcquired = refused.acquired;
+		refused.release();
+		const afterRefusal = await Bun.file(lockPath).exists();
+		owner.release();
+		const afterRelease = await Bun.file(lockPath).exists();
+		const kept = FileLock.tryAcquire(lockPath);
+		const keptAcquired = kept.acquired;
+		kept.release();
+
+		expect({
+			ownerAcquired,
+			refusedAcquired,
+			afterRefusal,
+			afterRelease,
+			keptAcquired,
+			withoutTheOption: await Bun.file(lockPath).exists(),
+		}).toEqual({
+			ownerAcquired: true,
+			refusedAcquired: false,
+			afterRefusal: heldHasFile,
+			afterRelease: false,
+			keptAcquired: true,
+			withoutTheOption: heldHasFile,
+		});
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("FileLock.isHeld with removeOnRelease sees a lease taken with it, as the probe without options does", () => {
+	const lockPath = path.join(tempDir("pi-native-lock-"), "resource.lock");
+	const free = FileLock.isHeld(lockPath, { removeOnRelease: true });
+	const owner = FileLock.tryAcquire(lockPath, { removeOnRelease: true });
+	const acquired = owner.acquired;
+	const held = {
+		withTheOption: FileLock.isHeld(lockPath, { removeOnRelease: true }),
+		withoutOptions: FileLock.isHeld(lockPath),
+	};
+	owner.release();
+	const released = FileLock.isHeld(lockPath, { removeOnRelease: true });
+
+	expect({ free, acquired, held, released }).toEqual({
+		free: false,
+		acquired: true,
+		held: { withTheOption: true, withoutOptions: true },
+		released: false,
+	});
+});
+
+// If this regresses, a release whose lock file the filesystem refuses to remove says nothing, and the file stays
+// with no error naming it; or the release keeps the lock, so the path stays held.
+test.skipIf(process.platform === "win32")(
+	"FileLock taken with removeOnRelease lets go of its lock and throws, naming the file and the errno, when it cannot remove its file",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-native-lock-"));
+		const lockPath = path.join(root, "resource.lock");
+		try {
+			const owner = FileLock.tryAcquire(lockPath, { removeOnRelease: true });
+			const ownerAcquired = owner.acquired;
+			// The dir cannot be written, so its files cannot be removed.
+			await fs.chmod(root, 0o500);
+			const probe = path.join(root, "probe");
+			const writable = await Bun.write(probe, "").then(
+				() => true,
+				() => false,
+			);
+			if (writable)
+				throw new Error(`UNKNOWN: this user may write in ${root} at mode 0500, so no removal is refused`);
+
+			const released = (() => {
+				try {
+					owner.release();
+					return "released";
+				} catch (err) {
+					return err instanceof Error ? err.message : String(err);
+				}
+			})();
+
+			const afterRelease = {
+				fileKept: await Bun.file(lockPath).exists(),
+				held: FileLock.isHeld(lockPath),
+			};
+			// The file that stayed reads as not held, and the next holder takes it.
+			const next = FileLock.tryAcquire(lockPath);
+			const nextAcquired = next.acquired;
+			next.release();
+			expect({
+				ownerAcquired,
+				namesFileAndErrno: released.includes(`the lock file ${lockPath} could not be removed (EACCES: `),
+				saysReleased: released.includes("the lock is released"),
+				afterRelease,
+				nextAcquired,
+			}).toEqual({
+				ownerAcquired: true,
+				namesFileAndErrno: true,
+				saysReleased: true,
+				afterRelease: { fileKept: true, held: false },
+				nextAcquired: true,
+			});
+		} finally {
+			await fs.chmod(root, 0o700);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+);

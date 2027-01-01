@@ -135,6 +135,15 @@ function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
 	return parts.join(", ");
 }
 
+/** How a lazy server that waits for its first use gets started; undefined for any other server. */
+function dormantHint(manager: MCPManager, name: string): string | undefined {
+	const server = manager.describeServer(name);
+	if (!server?.dormant) return undefined;
+	const count = server.tools.length;
+	if (count === 0) return `no tools yet, /mcp reconnect ${name} loads them`;
+	return `${count} tool${count === 1 ? "" : "s"}, starts on first use`;
+}
+
 /**
  * Sorted union of every known MCP server name: user and project config plus runtime-discovered servers.
  * `includeDisabledOnly` covers names only in `userConfig.disabledServers` (and built-in drops);
@@ -567,6 +576,7 @@ export class MCPCommandController {
 				// Timeouts and errors fall through to the status check.
 			}
 			const state = manager.getConnectionStatus(name);
+			const dormant = state === "disconnected" ? dormantHint(manager, name) : undefined;
 			if (state === "connected") {
 				// Connection may complete after initial reload; rebind runtime MCP tools now.
 				try {
@@ -584,8 +594,8 @@ export class MCPCommandController {
 				}
 			} else if (state === "connecting") {
 				status.set(fg("muted", `◌ "${safeName}" is still connecting...`));
-			} else if (manager.describeServer(name)?.dormant) {
-				status.set(fg("muted", `○ "${safeName}" starts on first use`));
+			} else if (dormant) {
+				status.set(fg("muted", `○ "${safeName}" is not started · ${dormant}`));
 			} else if (suppressDisconnectedWarning) {
 				status.set(fg("muted", `◌ Connection check complete for "${safeName}"`));
 			} else {
@@ -758,15 +768,8 @@ export class MCPCommandController {
 			return text ? fg("dim", ` (${text})`) : "";
 		};
 		const statusOf = (name: string): string => {
-			const server = manager?.describeServer(name);
-			if (server?.dormant) {
-				const count = server.tools.length;
-				const hint =
-					count > 0
-						? `${count} tool${count === 1 ? "" : "s"}, starts on first use`
-						: `no tools yet, /mcp reconnect ${name} loads them`;
-				return fg("muted", ` ○ not started · ${hint}`);
-			}
+			const dormant = manager && dormantHint(manager, name);
+			if (dormant) return fg("muted", ` ○ not started · ${dormant}`);
 			return (
 				stateLabel(manager?.getConnectionStatus(name) ?? "disconnected", LIST_STATUS, "muted") + runtimeOf(name)
 			);
@@ -986,12 +989,12 @@ export class MCPCommandController {
 		if (enabled) {
 			await this.#connectEnabledMCPServer(name);
 			const state = await this.#waitForServerConnectionWithAnimation(name);
+			const manager = this.#ctx.mcpManager;
+			const dormant = state === "disconnected" && manager ? dormantHint(manager, name) : undefined;
 			const status = stateLabel(state, {
 				connected: "Connected",
 				connecting: "Connecting",
-				disconnected: this.#ctx.mcpManager?.describeServer(name)?.dormant
-					? "Starts on first use"
-					: "Not connected yet",
+				disconnected: dormant ? `Not started · ${dormant}` : "Not connected yet",
 			});
 			this.#showLines([
 				"",

@@ -3,8 +3,9 @@
  * `display.historyReplayMessages` stored messages from before the latest compaction's kept region,
  * from a turn's first entry, plus the collapsed transcript. A replay that entries persisted mid-replay
  * restart while the session streams runs synchronously; it is bounded the same way, and each new
- * entry reaches the chat exactly once. A rewind truncates the chat in place only while the window
- * keeps its start, and a running background task keeps its card when its call is older than the window.
+ * entry reaches the chat exactly once. A rewind truncates the chat in place only while the new window
+ * opens on a person's prompt still on screen, a window that opens at a card inside a run draws no totals
+ * for that run, and a running background task keeps its card when its call is older than the window.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -100,19 +101,19 @@ function liveChat(manager: SessionManager) {
 		runToolCallIds: () => new Set(),
 	});
 	const helpers = new UiHelpers(ctx);
-	const passes: { sync: boolean; messages: readonly AgentMessage[] }[] = [];
+	const passes: { sync: boolean; messages: readonly AgentMessage[]; clipped?: boolean }[] = [];
 	let onFirstChunk: (() => void) | undefined;
 	Object.assign(ctx, {
 		addMessageToChat: helpers.addMessageToChat.bind(helpers),
 		renderSessionContext: (context: SessionContext, options: Parameters<UiHelpers["renderSessionContext"]>[1]) => {
-			passes.push({ sync: true, messages: context.messages });
+			passes.push({ sync: true, messages: context.messages, clipped: context.clipped });
 			helpers.renderSessionContext(context, options);
 		},
 		renderSessionContextIncrementally: (
 			context: SessionContext,
 			options: Parameters<UiHelpers["renderSessionContextIncrementally"]>[1],
 		) => {
-			passes.push({ sync: false, messages: context.messages });
+			passes.push({ sync: false, messages: context.messages, clipped: context.clipped });
 			return helpers.renderSessionContextIncrementally(context, options, () => {
 				const run = onFirstChunk;
 				onFirstChunk = undefined;
@@ -298,4 +299,99 @@ describe("UiHelpers with a bounded transcript window", () => {
 			expect(chat.text().includes("START_BACKGROUND_END")).toBe(pending);
 		},
 	);
+
+	/** An agent's card a run took as its input. */
+	const card = (manager: SessionManager, label: string) =>
+		manager.appendCustomMessageEntry("envoy-message", `${label}_CARD_END`, true);
+
+	it("replays a rewind whose new window opens at a card, though its first prompt is still on screen", async () => {
+		await initSettings({ "display.historyReplayMessages": 1 });
+		const manager = SessionManager.inMemory();
+		card(manager, "OLDEST");
+		manager.appendMessage(reply("OLDEST_REPLY_END"));
+		card(manager, "OLDER");
+		manager.appendMessage(reply("OLDER_REPLY_END"));
+		const keptPrompt = manager.appendMessage({ role: "user", content: "KEPT_A_PROMPT_END", timestamp: Date.now() });
+		manager.appendMessage(reply("KEPT_A_REPLY_END"));
+		const cutPrompt = manager.appendMessage({ role: "user", content: "KEPT_B_PROMPT_END", timestamp: Date.now() });
+		manager.appendMessage(reply("KEPT_B_REPLY_END"));
+		manager.appendCompaction("The older turns.", "compacted", keptPrompt, 1000);
+		manager.appendMessage({ role: "user", content: "AFTER_PROMPT_END", timestamp: Date.now() });
+		manager.appendMessage(reply("AFTER_REPLY_END"));
+		const chat = liveChat(manager);
+		await chat.helpers.renderInitialMessages();
+		expect(chat.text()).toContain("OLDER_REPLY_END");
+		expect(chat.text()).not.toContain("OLDEST_REPLY_END");
+
+		// Back over the compaction: the whole path is the new window, from the oldest card on.
+		const truncated = chat.helpers.truncateTranscriptFromMessage(rewindPastPrompt(manager, cutPrompt));
+		if (!truncated) await chat.helpers.renderInitialMessages({ clearTerminalHistory: true });
+
+		expect(truncated).toBe(false);
+		expect(chat.text()).toContain("OLDEST_REPLY_END");
+		expect(chat.text()).toContain("KEPT_A_REPLY_END");
+		expect(chat.text()).not.toContain("KEPT_B_PROMPT_END");
+	});
+
+	it("draws no totals for a run whose start lies before a window that opens at a card inside it", async () => {
+		await initSettings({ "display.historyReplayMessages": 2 });
+		const manager = SessionManager.inMemory();
+		const usage = { ...ZERO_USAGE, input: 10, output: 1, totalTokens: 11 };
+		manager.appendMessage({ role: "user", content: "HUMAN_PROMPT_END", timestamp: Date.now() });
+		for (let index = 0; index < 10; index++) {
+			card(manager, `STEP_${index}`);
+			manager.appendMessage(
+				reply(`STEP_${index}_CALL`, {
+					content: [{ type: "toolCall", id: `call-${index}`, name: "read", arguments: {} }],
+					stopReason: "toolUse",
+					usage,
+				}),
+			);
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: `call-${index}`,
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: `STEP_${index}_RESULT_END` }],
+				timestamp: Date.now(),
+			});
+		}
+		manager.appendMessage(reply("RUN_DONE_END", { usage }));
+		const kept = manager.appendMessage({ role: "user", content: "KEPT_PROMPT_END", timestamp: Date.now() });
+		manager.appendMessage(reply("KEPT_REPLY_END", { usage }));
+		manager.appendCompaction("The older turns.", "compacted", kept, 1000);
+		const chat = liveChat(manager);
+
+		await chat.helpers.renderInitialMessages();
+
+		expect(chat.passes.map(pass => pass.clipped)).toEqual([true]);
+		const [first] = chat.passes[0]!.messages;
+		expect(first?.role === "custom" && String(first.content)).toMatch(/^STEP_\d_CARD_END$/);
+		expect(chat.text()).not.toContain("STEP_0_CARD_END");
+		const totals = (label: string) => {
+			const message = chat.passes[0]!.messages.find(
+				candidate =>
+					candidate.role === "assistant" &&
+					candidate.content.some(part => part.type === "text" && part.text === label),
+			);
+			const block = message && chat.ctx.transcriptBlocks.get(message);
+			const entry = block && chat.ctx.transcriptEntry(block);
+			if (entry?.kind !== "assistant") throw new Error(`no drawn reply ${label}`);
+			return entry.view.turnUsage.peek();
+		};
+		// The run's tally covers only the steps in view: no totals rather than a part of them.
+		expect(totals("RUN_DONE_END")).toBeUndefined();
+		// Control: the turn that starts in view gets its totals.
+		expect(totals("KEPT_REPLY_END")).toMatchObject({ input: 10, output: 1 });
+	});
+
+	it("does not mark a window clipped that opens at a person's prompt", async () => {
+		await initSettings({ "display.historyReplayMessages": 2 });
+		const { manager } = shortHistory();
+		const chat = liveChat(manager);
+
+		await chat.helpers.renderInitialMessages();
+
+		expect(chat.passes.map(pass => pass.clipped)).toEqual([undefined]);
+	});
 });

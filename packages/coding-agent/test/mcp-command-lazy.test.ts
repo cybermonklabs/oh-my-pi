@@ -100,6 +100,12 @@ describe("/mcp on a lazy server", () => {
 	});
 
 	it("enabling the server again leaves it dormant and says when it starts", async () => {
+		const first = await openSession();
+		await first.run("/mcp disable apify");
+		expect(await first.run("/mcp enable apify")).toContain(
+			"Status: Not started · no tools yet, /mcp reconnect apify loads them",
+		);
+
 		const { configs } = await loadAllMCPConfigs(env.projectDir);
 		cache.set("apify", configs.apify!, [{ name: TOOL_NAME, inputSchema: { type: "object", properties: {} } }]);
 		const { manager, run } = await openSession();
@@ -108,7 +114,7 @@ describe("/mcp on a lazy server", () => {
 		expect(toolsOf(manager)).toEqual([]);
 		const enabled = await run("/mcp enable apify");
 
-		expect(enabled).toContain("Status: Starts on first use");
+		expect(enabled).toContain("Status: Not started · 1 tool, starts on first use");
 		expect(enabled).not.toContain("Could not connect");
 		expect(toolsOf(manager)).toEqual([TOOL_NAME]);
 		expect(fs.existsSync(starts)).toBe(false);
