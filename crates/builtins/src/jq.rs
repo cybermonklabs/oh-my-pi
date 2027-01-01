@@ -595,7 +595,7 @@ mod filter {
 		/// The array `[f]` made counts from now on while a value holds it
 		/// ([`read::Kept::collected`]).
 		fn collected<'a>(data: &Self::Data<'a>, held: read::Collected, array: &Self::V<'a>) {
-			data.session.input.kept.collected(array, held);
+			let _ = (data, array, held);
 		}
 
 		/// An array that `+` makes of two (`reduce inputs as $x ([]; . +
