@@ -2270,7 +2270,7 @@ mod read {
 					break;
 				}
 			}
-			if self.slurped.is_none() {
+			if self.slurped.is_some() {
 				self.reader.pos.held.set(0);
 			}
 			match self.slurped.take() {
