@@ -6111,7 +6111,7 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	// `return` (zsh's `implicit`), which `POSIX_TRAPS` keeps from forcing a
 	// return from a trap ([`Kernel::zsh_plain_return`]).
 	let unforced = match (&control, &e.target) {
-		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Kill))) => Some(true),
+		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Kill))) => None,
 		(Some(Transfer::Return(_)), Some(Target::Intrinsic(IntrinsicId::Return)))
 			if builtins::flow::zsh_implicit(e.argv.get(1..).unwrap_or_default()) =>
 		{
