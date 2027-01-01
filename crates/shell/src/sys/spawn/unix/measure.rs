@@ -22,11 +22,14 @@
 //! **Protocol.** The spawner execs the helper with `time FD PATH ARGV...`
 //! (`FD` in decimal), the program's environment, and the program's fds,
 //! placement, mask and dispositions; `FD` is the write end of a pipe above
-//! every fd of the program. The helper
+//! every fd of the program. Where the program ignores `SIGCHLD`, the helper
+//! gets `+FD` and `SIGCHLD` at its default instead, so that it can wait. The
+//! helper
 //! 1. marks `FD` close-on-exec and blocks every signal but `SIGTSTP`, `SIGTTIN`
 //!    and `SIGTTOU`;
-//! 2. `vfork`s a child that unblocks every signal and execs `PATH` with `ARGV`,
-//!    reporting a failed exec on a close-on-exec pipe;
+//! 2. `vfork`s a child that ignores `SIGCHLD` again after a `+FD`, unblocks
+//!    every signal and execs `PATH` with `ARGV`, reporting a failed exec on a
+//!    close-on-exec pipe;
 //! 3. writes the exec's errno (0: the program runs) as a native `i32`, and
 //!    closes every fd below `FD`, so the pipes the program holds end with it;
 //! 4. waits for the program and writes its `struct rusage`;
@@ -36,10 +39,13 @@
 //! The helper leads or joins the group the program would have and the
 //! program shares it, so signals to the group reach the program itself; the
 //! helper holds them blocked and reports once the program is gone. The
-//! terminal stops it with the program, as they stop GNU time. Spawns that
-//! signal the pid alone ([`super::Place::Inherit`]), ignore `SIGCHLD` (the
-//! helper could not wait) or apply redirections in the child skip the
-//! helper.
+//! terminal stops it with the program, as they stop GNU time. A spawn that
+//! signals the pid alone ([`super::Place::Inherit`]) signals the program
+//! through a pidfd instead ([`super::Measured`]), and kills it with the
+//! helper. A spawn whose child applies redirections skips the helper: that
+//! child is a background job's lone command whose open may wait for a
+//! FIFO's other end ([`super::fork_redirs`]), and the spawner would wait
+//! with it for the helper's report of the exec.
 
 use std::{
 	fs::File,
@@ -51,6 +57,7 @@ use std::{
 use bstr::BString;
 
 use super::{Place, Program, Seccomp, Source, State, best_exec, lower_priority, reap};
+use crate::bash::Signal;
 
 /// Where the image loads; the code itself is position-independent.
 const BASE: u64 = 0x40_0000;
@@ -75,18 +82,24 @@ std::arch::global_asm!(
 	"__omp_time_helper:",
 	// Frame (rbx): exec errno +0, signal set +8, wait status +16, rusage
 	// +24, zeroed sigaction (SIG_DFL) +168, zeroed rlimit and empty signal
-	// set +200, exec pipe +216.
+	// set +200, exec pipe +216, ignoring sigaction (SIG_IGN) +224.
 	"mov r12, rsp",
 	"and rsp, -16",
-	"sub rsp, 224",
+	"sub rsp, 256",
 	"mov rbx, rsp",
 	"mov rdi, rbx",
 	"xor eax, eax",
-	"mov ecx, 28",
+	"mov ecx, 32",
 	"rep stosq",
-	// r13 = FD, parsed from argv[1].
+	"mov qword ptr [rbx + 224], 1",
+	// r13 = FD, parsed from argv[1]; ebp = 1 after a leading `+` (the
+	// program ignores SIGCHLD).
 	"mov rsi, [r12 + 16]",
 	"xor r13d, r13d",
+	"xor ebp, ebp",
+	"cmp byte ptr [rsi], 43",
+	"sete bpl",
+	"add rsi, rbp",
 	".Lomp_parse:",
 	"movzx eax, byte ptr [rsi]",
 	"test eax, eax",
@@ -245,9 +258,20 @@ std::arch::global_asm!(
 	"cmp rax, -4",
 	"je .Lomp_reap",
 	"jmp .Lomp_fail",
-	// The vfork child: empty mask, execve(argv[2], &argv[3], envp); on
-	// failure write the errno to the exec pipe.
+	// The vfork child: SIGCHLD ignored again after a `+`, empty mask,
+	// execve(argv[2], &argv[3], envp); on failure write the errno to the
+	// exec pipe.
 	".Lomp_child:",
+	"test ebp, ebp",
+	"jz .Lomp_keep",
+	// rt_sigaction(SIGCHLD, SIG_IGN, NULL, 8)
+	"mov eax, 13",
+	"mov edi, 17",
+	"lea rsi, [rbx + 224]",
+	"xor edx, edx",
+	"mov r10d, 8",
+	"syscall",
+	".Lomp_keep:",
 	"mov eax, 14",
 	"mov edi, 2",
 	"lea rsi, [rbx + 200]",
@@ -284,18 +308,25 @@ std::arch::global_asm!(
 	"__omp_time_helper:",
 	// x19 = argc's address; frame (x20) as on x86-64.
 	"mov x19, sp",
-	"sub sp, sp, #224",
+	"sub sp, sp, #256",
 	"mov x20, sp",
 	"mov x0, x20",
-	"mov x1, #28",
+	"mov x1, #32",
 	".Lomp_zero:",
 	"str xzr, [x0], #8",
 	"subs x1, x1, #1",
 	"b.ne .Lomp_zero",
-	// x21 = FD, parsed from argv[1].
+	"mov x0, #1",
+	"str x0, [x20, #224]",
+	// x21 = FD, parsed from argv[1]; x24 = 1 after a leading `+` (the
+	// program ignores SIGCHLD).
 	"ldr x1, [x19, #16]",
 	"mov x21, #0",
 	"mov x3, #10",
+	"ldrb w2, [x1]",
+	"cmp w2, #43",
+	"cset x24, eq",
+	"add x1, x1, x24",
 	".Lomp_parse:",
 	"ldrb w2, [x1], #1",
 	"cbz w2, .Lomp_parsed",
@@ -452,9 +483,19 @@ std::arch::global_asm!(
 	"cmn x0, #4",
 	"b.eq .Lomp_reap",
 	"b .Lomp_fail",
-	// The vfork child: empty mask, execve(argv[2], &argv[3], envp); on
-	// failure write the errno to the exec pipe.
+	// The vfork child: SIGCHLD ignored again after a `+`, empty mask,
+	// execve(argv[2], &argv[3], envp); on failure write the errno to the
+	// exec pipe.
 	".Lomp_child:",
+	"cbz x24, .Lomp_keep",
+	// rt_sigaction(SIGCHLD, SIG_IGN, NULL, 8)
+	"mov x0, #17",
+	"add x1, x20, #224",
+	"mov x2, #0",
+	"mov x3, #8",
+	"mov x8, #134",
+	"svc #0",
+	".Lomp_keep:",
 	"mov x0, #2",
 	"add x1, x20, #200",
 	"mov x2, #0",
@@ -655,15 +696,20 @@ impl Report {
 			fds.pop();
 			return (direct(fds), None);
 		};
+		// A program that ignores `SIGCHLD`: the helper waits with it at its
+		// default, and its child ignores it again (`+FD`).
+		let chld = Signal::Chld;
+		let fd = if prog.ign.contains(chld) {
+			format!("+{}", self.target)
+		} else {
+			self.target.to_string()
+		};
 		let mut argv = Vec::with_capacity(prog.argv.len() + 3);
-		argv.extend([
-			BString::from("time"),
-			BString::from(self.target.to_string()),
-			BString::from(prog.path),
-		]);
+		argv.extend([BString::from("time"), BString::from(fd), BString::from(prog.path)]);
 		argv.extend_from_slice(prog.argv);
 		let image = Some(helper.fd.as_raw_fd());
-		let wrapped = Program { path: &helper.path, argv: &argv, image, ..*prog };
+		let ign = prog.ign.without(chld);
+		let wrapped = Program { path: &helper.path, argv: &argv, image, ign, ..*prog };
 		// The helper carries the filter: it reaches the program it execs.
 		let launched = best_exec(state, &wrapped, fds, place, seccomp);
 		// Only the helper holds the write end now: its exit ends the pipe.

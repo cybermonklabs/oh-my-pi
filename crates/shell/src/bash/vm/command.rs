@@ -2760,6 +2760,12 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		st(vp).raised = true;
 		exec::raise_element_level(vp);
 	}
+	// zsh closes its internal descriptors before a builtin it forked as a
+	// simple command; the zpty masters are such
+	// ([`builtins::zsh_mod_zpty::close_masters`]).
+	if matches!(target, Target::Intrinsic(_)) && exec::zsh_forked_builtin(vp) {
+		builtins::zsh_mod_zpty::close_masters(vp);
+	}
 	match target {
 		Target::Function(fname) => call_function(k, vp, cx, op, line, fname),
 		Target::Intrinsic(id) => run_builtin(k, vp, cx, line, id),
@@ -2985,13 +2991,22 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				},
 			};
 			let mut sigmask_ign = SigSet::EMPTY;
+			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 			for (key, record) in traps {
 				if let (
 					crate::bash::store::KeyBuf::Trap(crate::bash::store::TrapKey::Signal(sig)),
 					Record::Trap { action, .. },
 				) = (key, record)
 					&& action.is_empty()
-				{
+					// zsh `settrap` ignores neither in its process
+					// (signals.c:940-945): it handles `CHLD` itself, and
+					// `WINCH` stays as it was, so its programs start with
+					// them at their defaults.
+					&& !(zsh
+						&& matches!(
+							sig,
+							crate::bash::signal::Signal::Chld | crate::bash::signal::Signal::Winch
+						)) {
 					sigmask_ign = sigmask_ign.with(sig);
 				}
 			}
@@ -3088,6 +3103,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					.and_then(|z| z.ctty.0.as_ref())
 					.and_then(crate::bash::fd::FdRef::os_handle),
 				on_busy: on_busy(k, vp.vpid, child_redirs),
+				measured: vp.timed(),
 			};
 			let mut pending = cx.host.spawn(spec);
 			let mut tcx = Context::from_waker(&k.waker);
@@ -5667,7 +5683,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				_ => None,
 			};
 			if let Some(usage) = usage {
-				vp.count_usage(&usage);
+				vp.count_usage(&usage, true);
 			}
 			let killed = match exit {
 				Some(ExitStatus::Signaled(sig)) => Some(sig),

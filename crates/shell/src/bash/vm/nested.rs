@@ -627,6 +627,7 @@ fn fresh_shell(
 			MiscKey::LoadedBuiltins,
 			MiscKey::ForeignEnv,
 			MiscKey::HardIgnored,
+			MiscKey::ZshPpid,
 		]
 		.map(KeyBuf::Misc),
 	);

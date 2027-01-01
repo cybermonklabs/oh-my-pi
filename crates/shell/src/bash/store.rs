@@ -1877,6 +1877,10 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// zsh's `ppid` in a zpty command's subshell and its forks: the pid of
+	/// the shell that ran `zpty` (zpty.c:348) (`Record::Misc`, decimal;
+	/// absent: the host's parent). A nested shell starts without it.
+	ZshPpid,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1946,6 +1950,7 @@ impl MiscKey {
 			| Self::ZshSigngam
 			| Self::ZshTcpSessions
 			| Self::ZshProcsubstPid
+			| Self::ZshPpid
 			| Self::ZshErrno
 			| Self::ZshRlimits
 			| Self::ZshSched

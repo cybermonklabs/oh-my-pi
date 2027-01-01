@@ -115,9 +115,10 @@ pub struct Vproc {
 	/// Private input of a source loader in this command tree, if any.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 	/// Resource usage of the externals this vproc waited for and of its
-	/// ended child vprocs ([`crate::bash::ProcUsage`]); boxed on the first
-	/// one, so an idle vproc pays a pointer. Not imaged.
-	pub usage:           Option<Box<crate::bash::host::ProcUsage>>,
+	/// ended child vprocs, and whether its externals run measured
+	/// ([`Usage`]); boxed on the first of those, so an idle vproc pays a
+	/// pointer. Not imaged.
+	pub usage:           Option<Box<Usage>>,
 	/// `set -x` nesting this vproc starts at, beyond the first level (bash's
 	/// `indirection_level`): its parent's, plus one in a command
 	/// substitution.
@@ -620,9 +621,31 @@ impl VprocZsh {
 
 impl Vproc {
 	/// Count `usage` (a waited-for external's, an ended child's) into
-	/// [`Self::usage`].
-	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage) {
-		self.usage.get_or_insert_default().add(usage);
+	/// [`Self::usage`], and, when it is part of the pipelines timed now
+	/// (`timed`: an external this vproc waited for, or a child forked
+	/// inside a zsh `time`, [`Usage::timed`]), into each `time` still open
+	/// in its frames ([`TimeMark::usage`]).
+	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage, timed: bool) {
+		self
+			.usage
+			.get_or_insert_default()
+			.counted
+			.get_or_insert_default()
+			.add(usage);
+		if timed {
+			for mark in self.frames.iter_mut().flat_map(|f| f.times.iter_mut()) {
+				mark.usage.add(usage);
+			}
+		}
+	}
+
+	/// Whether this vproc's externals run measured
+	/// ([`crate::bash::SpawnSpec::measured`]): inside a zsh `time` of its
+	/// own, or forked inside one ([`Usage::timed`]).
+	pub fn timed(&self) -> bool {
+		self.usage.as_deref().is_some_and(|u| u.timed)
+			|| (self.mode.dialect() == crate::bash::ids::Dialect::Zsh
+				&& self.frames.iter().any(|f| !f.times.is_empty()))
 	}
 
 	/// zsh: a `( … )` the root runs in place of itself
@@ -2514,6 +2537,18 @@ impl Frame {
 	}
 }
 
+/// What [`Vproc::usage`] holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+	/// Resource usage of the externals the vproc waited for and of its
+	/// ended child vprocs (what a reaped process's parent counts as its
+	/// children's); `None` before the first.
+	pub counted: Option<crate::bash::host::ProcUsage>,
+	/// Forked inside a zsh `time` (or from a vproc that was): its
+	/// externals run measured, as the timed pipeline's stages.
+	pub timed:   bool,
+}
+
 /// Where a `time`d pipeline started: the monotonic clock and the CPU times
 /// of the shell and its children (all in ns), for the report at its end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2527,6 +2562,15 @@ pub struct TimeMark {
 	/// The vproc's [`OwnTraps::reset_pending`] when the `time` started: a
 	/// jump out reports it only while that is unchanged.
 	pub reset_traps: bool,
+	/// Resource usage of the externals the vproc waited for since, and of
+	/// its child vprocs that ended since ([`Vproc::count_usage`]): what
+	/// zsh's report prints. Not imaged, as [`Vproc::usage`].
+	#[serde(skip)]
+	pub usage:       crate::bash::host::ProcUsage,
+	/// The user and system CPU times of the shell's process alone, without
+	/// its children's; `None` in a restored image (not imaged).
+	#[serde(skip)]
+	pub own:         Option<[u64; 2]>,
 }
 
 /// An fd slot saved by a redirection, restored when it ends.

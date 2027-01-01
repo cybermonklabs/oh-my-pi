@@ -640,6 +640,10 @@ impl crate::bash::Host for NativeHost {
 		Ok(CpuTimes { user_ns, sys_ns, child_user_ns, child_sys_ns })
 	}
 
+	fn shell_usage(&self) -> io::Result<crate::bash::ShellUsage> {
+		crate::sys::shell_usage()
+	}
+
 	fn event(&mut self, ev: &Event<'_>) -> Verdict {
 		if let Some(w) = self.events.as_mut() {
 			// A broken event sink must not change what the script does.
