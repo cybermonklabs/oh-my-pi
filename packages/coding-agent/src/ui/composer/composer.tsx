@@ -1519,7 +1519,8 @@ export class Composer {
 		} else if (this.#historyIndex === -1 && !older) return;
 		const from = this.#historyIndex;
 		const to = older ? Math.min(from + count, this.#entries.length - 1) : Math.max(from - count, -1);
-		if (to === from) return;
+		// At a full history's limit, the entry shown may have left the list: k has nothing older to go to.
+		if (older ? to <= from : to === from) return;
 		this.#recall(to, older ? "up" : "down");
 		if (to === -1) this.#vimBrowse = null;
 		else {
@@ -1843,9 +1844,15 @@ export class Composer {
 
 	/**
 	 * Remember a prompt for Up/Down recall (and in the history store). The text of the last
-	 * submission the app received recalls as that draft, chips and attachments included.
+	 * submission the app received recalls as that draft, chips and attachments included; other
+	 * rich text recalls with the `images` (and their `links`) its chips stand for.
 	 */
-	addToHistory(text: string, richText?: RichText): void {
+	addToHistory(
+		text: string,
+		richText?: RichText,
+		images: readonly DraftImage[] = [],
+		links?: readonly (string | undefined)[],
+	): void {
 		const trimmed = text.trim();
 		const submitted = this.#submitted;
 		if (submitted && submitted.sent.trim() === trimmed) {
@@ -1858,8 +1865,7 @@ export class Composer {
 		if (richText !== undefined) {
 			const safe = richTextToPlainCopy(richText).trim();
 			if (safe) this.#persistHistory?.(safe);
-			const document = AtomDocument.fromRichText(richText, this.#symbols);
-			if (document.text.trim()) this.#remember({ text: document.text, state: { document, images: [], links: [] } });
+			this.keepInHistory(richText, images, links);
 			return;
 		}
 		if (!trimmed) return;
@@ -1868,8 +1874,29 @@ export class Composer {
 		this.#remember({ text });
 	}
 
+	/** Put `richText` and the `images` (and `links`) of its chips first in the input history, unsaved; false without text. */
+	keepInHistory(
+		richText: RichText,
+		images: readonly DraftImage[] = [],
+		links?: readonly (string | undefined)[],
+	): boolean {
+		const document = AtomDocument.fromRichText(richText, this.#symbols, images);
+		const state = { document, images: [...images], links: images.map((_, i) => links?.[i]) };
+		const kept = document.text.trim() !== "";
+		if (kept) this.#remember({ text: document.text, state });
+		return kept;
+	}
+
 	#remember(entry: HistoryEntry): void {
 		this.#entries.unshift(entry);
+		// Up and Down, or Vim's k and j, when they are browsing, stay on the entry they show, with its edits.
+		// An entry the limit pushed out stays one past the oldest, however many more arrive.
+		if (this.#historyIndex > -1) this.#historyIndex = Math.min(this.#historyIndex + 1, HISTORY_LIMIT);
+		if (this.#vimBrowse) this.#vimBrowse.at = Math.min(this.#vimBrowse.at + 1, HISTORY_LIMIT);
+		const edits = [...this.#vimEdits];
+		this.#vimEdits.clear();
+		// An edit of the entry the limit pushes out goes with it.
+		for (const [at, state] of edits) if (at + 1 < HISTORY_LIMIT) this.#vimEdits.set(at + 1, state);
 		if (this.#entries.length > HISTORY_LIMIT) this.#entries.pop();
 	}
 
