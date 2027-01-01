@@ -11,6 +11,12 @@ import * as path from "node:path";
 import { storedSessionHeader, storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	openPostgresAdmin,
+	POSTGRES_ADMIN_URL,
+	type PostgresAdmin,
+	skipsWithoutAdmin,
+} from "../helpers/postgres-admin";
 import { SQL } from "bun";
 import { openRvRig, type RvRig } from "./rv-m4-helpers";
 
@@ -183,6 +189,56 @@ async function idRow(rig: RvRig, file: string): Promise<string | undefined | str
 	return rows[0] ? String(rows[0].session_id) : undefined;
 }
 
+/** Whether the run has said why the id-rule cases' store logs in as the admin URL's login. */
+let saidWhyAdmin = false;
+
+/** The login `url` logs in as: its user, or the one the driver fills in when it names none (PGUSER, the OS user). */
+async function sessionUser(url: string): Promise<string> {
+	await using plain = new SQL(url, { max: 1 });
+	const [row] = (await plain.unsafe("SELECT session_user AS login")) as Array<{ login: string }>;
+	return String(row?.login);
+}
+
+/**
+ * The URL the id-rule cases' store logs in with, and the login it logs in as. `max_stack_depth` is a superuser
+ * setting, so it is the store's own URL when its login may set it: a superuser, or a login that holds SET on it. The
+ * admin grants SET on it to a login without it (PostgreSQL 15 added that grant; the store needs 16 or later), and
+ * `grants` revokes it when it is disposed. If the grant is refused, it is the admin URL (a superuser of the same
+ * database), and the run says why once.
+ */
+async function smallStackLogin(
+	admin: PostgresAdmin,
+	grants: AsyncDisposableStack,
+): Promise<{ url: string; login: string }> {
+	const login = await sessionUser(URL_ENV);
+	// True for a superuser too.
+	const [row] = (await admin.unsafe(
+		"SELECT pg_catalog.has_parameter_privilege($1, 'max_stack_depth', 'SET') AS held",
+		[login],
+	)) as Array<{ held: boolean }>;
+	if (row?.held) return { url: URL_ENV, login };
+	const quoted = `"${login.replaceAll('"', '""')}"`;
+	// Registered before the GRANT, so a GRANT that commits while the client sees an error is revoked too. A REVOKE of
+	// a grant that does not exist, or by a login that may not grant it, changes nothing and raises nothing (checked on
+	// PostgreSQL 16 and 18).
+	grants.defer(async () => {
+		await admin.unsafe(`REVOKE SET ON PARAMETER max_stack_depth FROM ${quoted}`);
+	});
+	try {
+		await admin.unsafe(`GRANT SET ON PARAMETER max_stack_depth TO ${quoted}`);
+		return { url: URL_ENV, login };
+	} catch (err) {
+		if (!saidWhyAdmin) {
+			saidWhyAdmin = true;
+			console.warn(
+				`rv-m4 id rule: the store logs in with the admin URL, not as ${login}: the admin may not grant SET on max_stack_depth (${String(err)})`,
+			);
+		}
+		const [self] = (await admin.unsafe("SELECT session_user AS login")) as Array<{ login: string }>;
+		return { url: POSTGRES_ADMIN_URL ?? "", login: String(self?.login) };
+	}
+}
+
 describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 	const original = getAgentDir();
 	let agentDir: TempDir | undefined;
@@ -195,10 +251,26 @@ describe.skipIf(!URL_ENV)("rv-m4 id rule in the append statement", () => {
 		agentDir?.removeSync();
 	});
 
+	// The admin URL lets the store's login set max_stack_depth, or stands in for it (see smallStackLogin); without that
+	// URL these cases are skipped.
+	const test = it.skipIf(skipsWithoutAdmin("rv-m4-idfuzz, the id-rule cases on the smallest stack"));
 	for (const claims of [false, true]) {
-		it(`gives storedSessionId of the stored bytes for every body and split (claims ${claims})`, async () => {
-			// A server that parses JSON on the smallest stack PostgreSQL allows: no append may fail on it.
-			await using rig = await openRvRig(URL_ENV, { claims, connection: { max_stack_depth: "100kB" } });
+		test(`gives storedSessionId of the stored bytes for every body and split (claims ${claims})`, async () => {
+			// A server that parses JSON on the smallest stack PostgreSQL allows: no append may fail on it. The rig closes
+			// first, then the grant goes, then the admin's connection ends.
+			await using admin = openPostgresAdmin();
+			await using grants = new AsyncDisposableStack();
+			const { url, login } = await smallStackLogin(admin, grants);
+			await using rig = await openRvRig(url, { claims, connection: { max_stack_depth: "100kB" } });
+			// The rig's own session: its login, whether it runs over TLS, and its stack. Through TLS the proxy reads no
+			// statement, so every case counts as the statement's own answer, never as a fallback.
+			const [session] = (await rig.client.unsafe(
+				"SELECT session_user AS login, pg_catalog.current_setting('max_stack_depth') AS stack, " +
+					"(SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()) AS ssl",
+			)) as Array<{ login: string; stack: string; ssl: boolean }>;
+			const proxyReads = rig.proxy.everSimple.length + rig.proxy.everParsed.length > 0;
+			console.log(`RVFUZZ-LOGIN ${JSON.stringify({ label: LABEL, claims, ...session, proxyReads })}`);
+			expect({ login: session?.login, stack: session?.stack }).toEqual({ login, stack: "100kB" });
 			let index = 0;
 			const mismatches: unknown[] = [];
 			const tally = { cases: 0, decided: 0, fallback: 0, errors: 0 };

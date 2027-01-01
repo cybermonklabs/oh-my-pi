@@ -31,6 +31,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { __saveDirsForTests, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { dropRoleOnDispose, giveLoginPassword, POSTGRES_ADMIN_URL, skipsWithoutAdmin } from "../helpers/postgres-admin";
 import { SQL } from "bun";
 import {
 	DB_NOW,
@@ -2941,10 +2942,16 @@ describe("session blobs in the SQL session storage", () => {
 				await resumed.close();
 			});
 
-			it.skipIf(adapter !== "postgres")(
+			it.skipIf(
+				adapter !== "postgres" ||
+					skipsWithoutAdmin("sql-session-storage-blobs, the blob table case that makes a login"),
+			)(
 				"refuses to start on a blob table it cannot write: a column of another type, no primary key, no INSERT grant",
 				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					// The case's own statements run as the admin URL's login: they make a role, and the store's login
+					// may have no CREATEROLE. The stores open as the store's login.
+					await using db = await openLeaseDb(adapter, url ?? "", { adminUrl: POSTGRES_ADMIN_URL });
+					await using drops = new AsyncDisposableStack();
 					await (await db.open()).drain();
 					const blobs = `${db.table}_blobs`;
 					const refusal = async () => String(await rejection(db.open({ createTable: false })));
@@ -2962,6 +2969,12 @@ describe("session blobs in the SQL session storage", () => {
 					await db.sql(`CREATE ROLE ${role} LOGIN`);
 					const client = new SQL(Object.assign(new URL(db.dsn), { username: role }).toString());
 					try {
+						// The fixture's own client runs as the admin URL's login: it drops the role when the case ends,
+						// whatever failed.
+						const admin = { unsafe: (query: string, values?: unknown[]) => db.sql(query, values) };
+						dropRoleOnDispose(drops, admin, role);
+						// A server that asks for a password (scram-sha-256 over TLS) asks the role for its URL's.
+						await giveLoginPassword(admin, role, db.dsn);
 						await db.sql(`GRANT USAGE ON SCHEMA public TO ${role}`);
 						await db.sql(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${others} TO ${role}`);
 						await db.sql(`GRANT SELECT ON ${blobs} TO ${role}`);
@@ -2974,9 +2987,6 @@ describe("session blobs in the SQL session storage", () => {
 						expect(refused).toContain("no DELETE privilege for the store's login");
 					} finally {
 						await client.end();
-						await db.sql(`REVOKE ALL ON ${others}, ${blobs} FROM ${role}`);
-						await db.sql(`REVOKE ALL ON SCHEMA public FROM ${role}`);
-						await db.sql(`DROP ROLE IF EXISTS ${role}`);
 					}
 				},
 			);

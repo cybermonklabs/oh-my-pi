@@ -24,6 +24,7 @@ import type { MySqlTestIsolation } from "../helpers/sql-session-storage";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
+import { dropRoleOnDispose, giveLoginPassword, skipsWithoutAdmin } from "../helpers/postgres-admin";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const POSTGRES_ADMIN_URL = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL;
@@ -743,7 +744,9 @@ describe("session id rows", () => {
 		);
 	}
 
-	it.skipIf(!POSTGRES_URL || !POSTGRES_ADMIN_URL)(
+	it.skipIf(
+		!POSTGRES_URL || skipsWithoutAdmin("session-id-rows, as a PostgreSQL login that may not make the id table"),
+	)(
 		"opens without the id table as a PostgreSQL login that may not make it, sending no statement it would refuse",
 		async () => {
 			await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
@@ -759,6 +762,8 @@ describe("session id rows", () => {
 			const client = new SQL(url.toString());
 			const sent: string[] = [];
 			try {
+				// A server that asks for a password (scram-sha-256 over TLS) asks the role for its URL's.
+				await giveLoginPassword(admin, role, url.toString());
 				await admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${tables.join(", ")} TO ${role}`);
 				expect(
 					(await admin.unsafe(`SELECT has_schema_privilege('${role}', 'public', 'CREATE') AS can`)) as unknown[],
@@ -794,10 +799,16 @@ describe("session id rows", () => {
 					text: `${header(ID_A)}${turn("a login without CREATE")}`,
 				});
 			} finally {
-				await client.end();
-				await admin.unsafe(`DROP OWNED BY ${role}`);
-				await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
-				await admin.end();
+				// Each step runs even if one before it throws; the stack runs the last deferred first: the client's end,
+				// then the role's objects and grants, the role, and the admin's connection.
+				await using steps = new AsyncDisposableStack();
+				steps.defer(async () => {
+					await admin.end();
+				});
+				dropRoleOnDispose(steps, admin, role);
+				steps.defer(async () => {
+					await client.end();
+				});
 			}
 		},
 		60_000,

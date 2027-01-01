@@ -36,6 +36,13 @@ import {
 	until,
 	type WireRecord,
 } from "./sql-session-lease-fixture";
+import {
+	dropRoleOnDispose,
+	giveLoginPassword,
+	openPostgresAdmin,
+	type PostgresAdmin,
+	skipsWithoutAdmin,
+} from "../helpers/postgres-admin";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 // The heartbeat runs on the store's own interval timer, in real time; the
@@ -470,12 +477,45 @@ function urlAs(db: LeaseDb, role: string): string {
 
 /**
  * The statements that make login `role` and make the test's own login a member of it, so the test may act as
- * the role with SET ROLE and the clean-up may end the role's connections and drop what it owns: a login with
- * CREATEROLE and no superuser holds only ADMIN OPTION on a role it makes (PostgreSQL 16 and later), and SET
- * ROLE, pg_terminate_backend and DROP OWNED BY need membership in the role.
+ * the role with SET ROLE and end the role's connections. {@link makeLogin} sends them through the admin URL, as
+ * the test's own login may have no CREATEROLE.
  */
 function createLogin(role: string): string[] {
 	return [`CREATE ROLE ${role} LOGIN`, `GRANT ${role} TO CURRENT_USER`];
+}
+
+/**
+ * Make login `role` through `admin` with {@link createLogin}'s statements, `member` (the test's own login) being
+ * the member they name, not the admin, a superuser that needs no membership. Give the role the password
+ * `loginUrl` carries when it has none. When `drops` is given, the role is dropped when it is disposed, from the
+ * moment it exists.
+ */
+async function makeLogin(
+	admin: PostgresAdmin,
+	drops: AsyncDisposableStack | undefined,
+	role: string,
+	member: string,
+	loginUrl?: string,
+): Promise<void> {
+	for (const statement of createLogin(role)) {
+		await admin.unsafe(statement.replace(/ TO CURRENT_USER$/, ` TO "${member.replaceAll('"', '""')}"`));
+		if (drops && statement.startsWith("CREATE ROLE ")) dropRoleOnDispose(drops, admin, role);
+	}
+	if (loginUrl !== undefined) await giveLoginPassword(admin, role, loginUrl);
+}
+
+/** Run each of `statements` with `run`, each even if one before it throws; then throw what failed. */
+async function runEach(run: (statement: string) => Promise<unknown>, statements: readonly string[]): Promise<void> {
+	const failed: unknown[] = [];
+	for (const statement of statements) await run(statement).catch((err: unknown) => failed.push(err));
+	if (failed.length === 1) throw failed[0];
+	if (failed.length > 1)
+		throw new AggregateError(failed, `${failed.length} of ${statements.length} statements failed`);
+}
+
+/** The login `url` names: for the store's URL, the test's own login. */
+function loginOf(url: string): string {
+	return decodeURIComponent(new URL(url).username);
 }
 
 /** Session {@link ID}'s path in `db`'s directory. */
@@ -507,7 +547,9 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	const n = noCreateDatabases++;
 	const database = `omp_nocreate_${process.pid}_${n}`;
 	const agent = `nocreate_agent_${process.pid}_${n}`;
-	const admin = new SQL(pgUrl ?? "");
+	// The test's own login makes the database, which it then owns; the admin URL makes the login.
+	const store = new SQL(pgUrl ?? "");
+	const admin = openPostgresAdmin();
 	const dir = TempDir.createSync("@omp-sql-nocreate-");
 	const urlFor = (role: string): string => {
 		const url = new URL(pgUrl ?? "");
@@ -517,24 +559,38 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	};
 	const owner = new SQL(urlFor(new URL(pgUrl ?? "").username));
 	const cleanUp = async () => {
-		await owner.end();
-		await admin.unsafe(
-			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid()`,
-		);
-		await admin.unsafe(`DROP DATABASE IF EXISTS ${database}`);
-		await admin.unsafe(`DROP ROLE IF EXISTS ${agent}`);
-		await admin.end();
-		dir.removeSync();
+		// Each step runs even if one before it throws. The stack runs the last deferred first: the owner's
+		// connection ends, then the database goes, then the login (its grants were in that database), the
+		// clients and the directory.
+		await using steps = new AsyncDisposableStack();
+		steps.defer(() => dir.removeSync());
+		steps.defer(async () => {
+			await admin.end();
+		});
+		steps.defer(async () => {
+			await store.end();
+		});
+		steps.defer(async () => {
+			await admin.unsafe(`DROP ROLE IF EXISTS ${agent}`);
+		});
+		steps.defer(async () => {
+			// FORCE ends the connections still open to it (PostgreSQL 13 and later; the store needs 16 or later).
+			await store.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+		});
+		steps.defer(async () => {
+			await owner.end();
+		});
 	};
-	await admin.unsafe(`CREATE DATABASE ${database}`);
+	await store.unsafe(`CREATE DATABASE ${database}`);
 	try {
 		await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
 		for (const table of without) await owner.unsafe(`DROP TABLE ${table}`);
 		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, IDS_TABLE, LEASE_TABLE].filter(
 			table => !without.includes(table),
 		);
+		// The clean-up drops the login, after the database that holds its grants.
+		await makeLogin(admin, undefined, agent, loginOf(pgUrl ?? ""), urlFor(agent));
 		for (const statement of [
-			...createLogin(agent),
 			`GRANT CONNECT ON DATABASE ${database} TO ${agent}`,
 			`GRANT USAGE ON SCHEMA public TO ${agent}`,
 			`GRANT SELECT, INSERT, UPDATE, DELETE ON ${kept.join(", ")} TO ${agent}`,
@@ -583,7 +639,10 @@ function outcome(opening: Promise<{ drain(): Promise<void> }>): Promise<string> 
 	);
 }
 
-describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
+// Each case makes a login through the admin URL, and is skipped without it.
+describe.skipIf(
+	!pgUrl || skipsWithoutAdmin("sql-session-postgres-hardening, OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL"),
+)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 	it("lets a login with row access on owner-made tables, and no CREATE on public, open the store and run a turn", async () => {
 		await using login = await noCreateLogin();
 		// Start-up looks for the tables first and makes none that exists, so the login needs no CREATE on
@@ -776,7 +835,14 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 });
 
 describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects", () => {
-	it("never runs a function or an operator another login planted in public", async () => {
+	/**
+	 * `it` for a case that makes a login, which it makes through the admin URL, as the test's own login may have no
+	 * CREATEROLE; skipped without OMP_TEST_SQL_POSTGRES_ADMIN_URL.
+	 */
+	const test = it.skipIf(
+		skipsWithoutAdmin("sql-session-postgres-hardening, the planted-object cases that make a login"),
+	);
+	test("never runs a function or an operator another login planted in public", async () => {
 		// A database of its own: `public.*(numeric,integer)`, `public.=(oid,regclass)`, `public.convert_to` and
 		// `public.substr` must be the very names the store's statements would meet, so no suffix can set them
 		// apart. In a database shared with other test workers, their own unqualified SQL (the lease fixture's
@@ -788,7 +854,11 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		const log = `public.shadow_log_${process.pid}`;
 		await db.sql(`CREATE TABLE ${log} (what TEXT)`);
 		await db.sql(`GRANT INSERT, SELECT ON ${log} TO PUBLIC`);
-		for (const statement of createLogin(attacker)) await db.sql(statement);
+		// The admin URL makes the attacker, and when the case ends drops what the attacker made and the attacker, in
+		// the case's own database, whatever failed; the case is skipped without it.
+		await using admin = openPostgresAdmin(new URL(scratch.dsn).pathname.slice(1));
+		await using drops = new AsyncDisposableStack();
+		await makeLogin(admin, drops, attacker, loginOf(db.dsn), urlAs(db, attacker));
 		await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${attacker}`);
 		const planter = new SQL(urlAs(db, attacker));
 		const record = (what: string) => `INSERT INTO ${log} VALUES ('${what}')`;
@@ -840,8 +910,6 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			expect((await db.sql(`SELECT what FROM ${log} ORDER BY what`)).map(row => row.what)).toEqual([]);
 		} finally {
 			await planter.end();
-			await db.sql(`DROP OWNED BY ${attacker}`);
-			await db.sql(`DROP ROLE ${attacker}`);
 			await db.sql(`DROP TABLE IF EXISTS ${log}`);
 		}
 	}, 60_000);
@@ -939,6 +1007,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		afterWrite?(db: LeaseDb): string[];
 		named: string[];
 		opens?: true;
+		/** Logins its statements act as with SET ROLE, made through the admin URL before they run. */
+		logins?: string[];
 	}
 	/** Another login, which plants a table of its own beside the store's. */
 	const planter = `planted_planter_${process.pid}`;
@@ -1023,11 +1093,11 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		},
 		{
 			name: "a foreign key of another login's table that references it, with a delete trigger",
+			logins: [planter],
 			// A delete from the session table fires the key's cascade on the other table, and so that table's trigger.
 			statements: (db, log) => [
 				plantedLogger(log),
 				`GRANT EXECUTE ON FUNCTION public.planted_logged_${process.pid}(text) TO PUBLIC`,
-				...createLogin(planter),
 				`GRANT USAGE, CREATE ON SCHEMA public TO ${planter}`,
 				`GRANT REFERENCES ON ${db.table} TO ${planter}`,
 				`SET ROLE ${planter}; CREATE TABLE public.planted_fkref_${process.pid} (path text REFERENCES ${db.table} (path) ON DELETE CASCADE); CREATE FUNCTION public.planted_fkref_trg_${process.pid}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM public.planted_logged_${process.pid}('referencing table trigger'); RETURN OLD; END $$; CREATE TRIGGER planted BEFORE DELETE ON public.planted_fkref_${process.pid} FOR EACH ROW EXECUTE FUNCTION public.planted_fkref_trg_${process.pid}(); RESET ROLE`,
@@ -1052,19 +1122,24 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 	];
 
 	for (const plant of PLANTS) {
-		it(`${plant.opens ? "opens" : "refuses to open"} on tables with ${plant.name}, and runs none of its code`, async () => {
+		test(`${plant.opens ? "opens" : "refuses to open"} on tables with ${plant.name}, and runs none of its code`, async () => {
 			await using db = await openLeaseDb("postgres", pgUrl ?? "");
 			const log = `public.planted_log_${process.pid}`;
 			// The store runs as a login with row access only, not as the scratch server's
 			// superuser, which no row-level security policy binds.
 			const storeRole = `planted_store_${process.pid}`;
+			// The admin URL makes the logins, as the test's own login may have no CREATEROLE, and drops them when the
+			// case ends, whatever failed; the case is skipped without it.
+			await using admin = openPostgresAdmin();
+			await using drops = new AsyncDisposableStack();
 			await db.sql(`CREATE TABLE ${log} (what TEXT)`);
 			await db.sql(`GRANT INSERT ON ${log} TO PUBLIC`);
 			try {
 				// The store made the tables as this login, which owns them, and plants as their owner.
 				await (await db.open()).drain();
+				for (const login of plant.logins ?? []) await makeLogin(admin, drops, login, loginOf(db.dsn));
 				for (const statement of plant.statements(db, log)) await db.sql(statement);
-				for (const statement of createLogin(storeRole)) await db.sql(statement);
+				await makeLogin(admin, drops, storeRole, loginOf(db.dsn), urlAs(db, storeRole));
 				await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${storeRole}`);
 				await db.sql(
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
@@ -1120,21 +1195,17 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 					ran,
 				}).toEqual({ outcome: plant.opens ? "opened (write landed; delete landed)" : "names it", ran: [] });
 			} finally {
-				await db.sql(
-					`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table} CASCADE`,
+				// Each drop runs even if one before it throws.
+				await runEach(
+					statement => db.sql(statement),
+					[
+						`DROP TABLE IF EXISTS ${db.leaseTable}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table} CASCADE`,
+						`DROP TABLE IF EXISTS public.planted_parted_${process.pid}, public.planted_parent_${process.pid}, public.planted_other_${process.pid}, public.planted_fkref_${process.pid} CASCADE`,
+						`DROP TABLE IF EXISTS ${log}`,
+						`DROP FUNCTION IF EXISTS public.planted_to_ts_${process.pid}(bigint), public.planted_trigger_${process.pid}(), public.planted_policy_${process.pid}(), public.planted_child_${process.pid}(), public.planted_key_${process.pid}(text), public.planted_logged_${process.pid}(text), public.planted_fkref_trg_${process.pid}() CASCADE`,
+						`DROP TYPE IF EXISTS public.planted_ts_${process.pid} CASCADE`,
+					],
 				);
-				await db.sql(
-					`DROP TABLE IF EXISTS public.planted_parted_${process.pid}, public.planted_parent_${process.pid}, public.planted_other_${process.pid}, public.planted_fkref_${process.pid} CASCADE`,
-				);
-				await db.sql(`DROP TABLE IF EXISTS ${log}`);
-				await db.sql(
-					`DROP FUNCTION IF EXISTS public.planted_to_ts_${process.pid}(bigint), public.planted_trigger_${process.pid}(), public.planted_policy_${process.pid}(), public.planted_child_${process.pid}(), public.planted_key_${process.pid}(text), public.planted_logged_${process.pid}(text), public.planted_fkref_trg_${process.pid}() CASCADE`,
-				);
-				await db.sql(`DROP TYPE IF EXISTS public.planted_ts_${process.pid} CASCADE`);
-				for (const role of [storeRole, planter]) {
-					await db.sql(`DROP OWNED BY ${role}`).catch(() => undefined);
-					await db.sql(`DROP ROLE IF EXISTS ${role}`);
-				}
 			}
 		}, 30_000);
 	}
