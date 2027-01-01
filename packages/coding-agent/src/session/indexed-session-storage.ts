@@ -4099,7 +4099,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			stored: Bun.CryptoHasher | undefined,
 			title: JournalTitle | undefined,
 		): Pin | undefined => {
-			if (!left || left.tag === undefined) return tagless(held, left, held?.stored ? stored : undefined);
+			if (!left || left.tag === undefined) return undefined;
 			if (!held || left.size < 0) return undefined;
 			const kept = title ?? held.title;
 			if (held.stored) {
@@ -4119,7 +4119,6 @@ export class IndexedSessionStorage implements SessionStorage {
 			effect: Extract<RequestEffect, { kind: "write" }>,
 			left: RequestRevision,
 		): Pin | undefined => {
-			if (left.tag === undefined) return tagless(undefined, left);
 			if (entry.expect.get(effect.path) !== "absent") return undefined;
 			if (!effect.stored || left.size !== effect.bytes) return { size: left.size, tag: NO_JOURNAL_TAG };
 			return {
