@@ -69,6 +69,8 @@ import {
 	hydrateColdEntry,
 	hydrateKeptEntries,
 	isColdEntry,
+	planKeyOf,
+	policyShellOf,
 	setOwnField,
 	wholeTargetsOf,
 } from "./cold-entries";
@@ -88,9 +90,11 @@ import {
 	type KeptWholeKind,
 	keptWholeKindOf,
 	newestKeptOnPath,
+	PLAN_AFTER_UNCOOLED_BYTES,
 	type ReadCompactions,
 	readCompactions,
 	streamedKeptStart,
+	UncooledByteCount,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
 import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice } from "./cold-entry-store";
@@ -1935,7 +1939,25 @@ export interface ColdStoreStats {
 	storeBacking: ColdStoreBacking | null;
 	/** Bytes of the compressed blocks of records the store keeps in memory. */
 	compressedBytes: number;
+	/** How the metadata pass matched the body pass, or null when the load ran in one pass. */
+	loadPlan: LoadPlanStats | null;
 }
+
+interface LoadPlanStats {
+	readonly entries: number;
+	readonly disagreements: number;
+	readonly abandoned: boolean;
+	readonly stoppedAt: number | null;
+}
+
+interface LoadPlan {
+	readonly migrationMode: number;
+	/** Advisory keys by position in the body pass, taken before migration assigns ids. */
+	readonly keys: Uint32Array;
+	readonly cold: Uint8Array;
+}
+
+const NEEDS_PLAN = Symbol("needsLoadPlan");
 
 /** Options of {@link SessionManager.buildSessionContext}. */
 export interface SessionContextBuildOptions extends BuildSessionContextOptions {
@@ -1957,6 +1979,7 @@ interface LoadedTranscript extends SessionFileVisit {
 	/** The entry indexes, noted in the load's pass ({@link SessionManager.entryIndex}). */
 	entryIndexes: EntryIndexes;
 	coldStore: ColdEntryStore | undefined;
+	plan: LoadPlanStats | undefined;
 	/** Whether a migration changed the entries, so the file needs a rewrite. */
 	migrated: boolean;
 	/** Whether stale replay metadata was stripped from an assistant entry. */
@@ -3058,6 +3081,7 @@ export class SessionManager {
 	readonly #coldStoreEnabled: boolean;
 	/** The store new cold entries go to; created when the first entry turns cold. */
 	#coldStore: ColdEntryStore | undefined;
+	#loadPlan: LoadPlanStats | undefined;
 	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
 	#coldStoreBytesChecked = 0;
 	#unsubscribeColdStoreNotice: (() => void) | undefined;
@@ -7410,6 +7434,7 @@ export class SessionManager {
 		this.#journal = {};
 		this.#index.clear();
 		this.#resetColdCut(undefined, false);
+		this.#loadPlan = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#editsUnpublished = false;
@@ -9129,22 +9154,15 @@ export class SessionManager {
 		this.#index = loaded.index;
 		this.#entryIndexes = loaded.entryIndexes;
 		this.#resetColdCut(loaded.coldStore, false);
+		this.#loadPlan = loaded.plan;
 		warnRepairedMessages(loaded.repairedMessages);
 	}
 
 	/**
-	 * Stream the session at `filePath` into memory one entry at a time, so the
-	 * transcript is never held whole: each entry is migrated, its usage
-	 * completed, adapted for a fork and indexed. When the stream reaches a
-	 * compaction, the entries before its kept start that are not kept whole by
-	 * kind are written to a new cold store; the entries since stay whole until
-	 * a later compaction or the end of the stream decides, so a session with no
-	 * compaction and no other branch writes nothing. After the stream the cut
-	 * is computed for the leaf, the entries it keeps whole are made whole
-	 * again, stale replay metadata is stripped (after any load-time pass, so
-	 * from what the passes left), every other entry still whole goes to the
-	 * store (an entry off the leaf's path, or one a pass or the stripping made
-	 * whole), and the whole entries' blob references are resolved.
+	 * Start in one pass, offering older entries to the cold store as compactions move the cut. If the parsed bytes
+	 * past the last entry offered exceed the limit, discard that pass. A pass over the entry metadata then plans
+	 * which bodies to store as the next pass reads them. The final boundary decides which entries stay whole,
+	 * including when the transcript changed between the two reads.
 	 *
 	 * A full rewrite or delete that replaced the transcript mid-read
 	 * (`SessionReadConflictError`) makes the whole load run again from its
@@ -9154,6 +9172,7 @@ export class SessionManager {
 	 * the next one.
 	 */
 	#loadTranscript(filePath: string, options: TranscriptLoadOptions): Promise<LoadedTranscript> {
+		let planned = false;
 		return retryRacedRead(async () => {
 			// A current-version file whose first entry has no id may predate ids
 			// altogether; only a pass over every entry tells (see migrateToCurrentVersion).
@@ -9161,7 +9180,11 @@ export class SessionManager {
 			// says nothing about the one read next.
 			let unindexed: boolean | undefined;
 			for (;;) {
-				const loaded = await this.#streamTranscript(filePath, options, unindexed);
+				const loaded = await this.#streamTranscript(filePath, options, unindexed, planned);
+				if (loaded === NEEDS_PLAN) {
+					planned = true;
+					continue;
+				}
 				if (loaded) return loaded;
 				unindexed = await this.#transcriptIsUnindexed(filePath, options);
 			}
@@ -9173,12 +9196,14 @@ export class SessionManager {
 		filePath: string,
 		options: TranscriptLoadOptions,
 		visit: (entry: FileEntry) => void | boolean,
+		onParseBatch?: (start: number, end: number, values: number) => void,
 	): Promise<SessionFileVisit> {
 		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
 		return visitSessionFile(filePath, this.#storage, visit, {
 			throwIfMissing: options.throwIfMissing,
 			contentSnapshotBytes: options.contentSnapshotBytes,
 			refresh: options.refresh,
+			onParseBatch,
 		});
 	}
 
@@ -9193,6 +9218,58 @@ export class SessionManager {
 		return count.unindexed;
 	}
 
+	/** Find the cold positions from policy fields alone, in the order the body pass inserts them. */
+	async #planTranscript(
+		filePath: string,
+		options: TranscriptLoadOptions,
+		unindexed: boolean | undefined,
+	): Promise<LoadPlan | undefined> {
+		let header: SessionHeader | undefined;
+		let migration: SessionEntryMigration | undefined;
+		let needsIndexCheck = false;
+		const count = unindexed === undefined ? undefined : new UnindexedCount();
+		const keys: number[] = [];
+		const shells: SessionEntry[] = [];
+		const index = new SessionEntryIndex();
+		await this.#visitTranscript(filePath, { ...options, contentSnapshotBytes: undefined }, raw => {
+			if (!header) {
+				header = raw as SessionHeader;
+				return;
+			}
+			if (!migration) {
+				if (SessionManager.#needsIndexCheck(header, raw, unindexed)) {
+					needsIndexCheck = true;
+					return false;
+				}
+				migration = new SessionEntryMigration(header, unindexed ?? false);
+				migration.migrate(header);
+			}
+			if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
+			const shell = policyShellOf(raw);
+			const key = planKeyOf(shell);
+			// Migrate the shell itself. A legacy kept index can name a future record and update this shell later.
+			migration.migrate(shell);
+			if (raw.type === "session" && options.fork) return;
+			keys.push(key);
+			shells.push(shell);
+			index.insert(shell);
+		});
+		if (needsIndexCheck) return undefined;
+		if (count && count.unindexed !== unindexed) throw new SessionReadConflictError(filePath);
+		index.settleLeaf(shells);
+		const path = index.branchView();
+		const rules = coldRules(path, undefined, index.branchFacts());
+		return {
+			migrationMode: (migration ?? new SessionEntryMigration(header, unindexed ?? false)).mode,
+			keys: Uint32Array.from(keys),
+			cold: coldBoundaryUnder(shells, path, rules).cold,
+		};
+	}
+
+	static #needsIndexCheck(header: SessionHeader, first: FileEntry, unindexed: boolean | undefined): boolean {
+		return unindexed === undefined && (header.version ?? 1) >= 2 && (first.type === "session" || lacksEntryId(first));
+	}
+
 	/**
 	 * One streamed pass of {@link #loadTranscript}. Returns undefined, having
 	 * kept nothing, when `unindexed` is still unknown and the file needs it.
@@ -9205,7 +9282,14 @@ export class SessionManager {
 		filePath: string,
 		options: TranscriptLoadOptions,
 		unindexed: boolean | undefined,
-	): Promise<LoadedTranscript | undefined> {
+		planned: boolean,
+	): Promise<LoadedTranscript | typeof NEEDS_PLAN | undefined> {
+		const plan = planned ? await this.#planTranscript(filePath, options, unindexed) : undefined;
+		if (planned && !plan) return undefined;
+		let active = plan;
+		let stoppedAt: number | null = null;
+		const uncooled = !planned && this.#coldStoreEnabled ? new UncooledByteCount() : undefined;
+		let needsPlan = false;
 		const fork = options.fork;
 		let header: SessionHeader | undefined;
 		let migration: SessionEntryMigration | undefined;
@@ -9244,6 +9328,11 @@ export class SessionManager {
 			cooled: 0,
 			unsanitized: [],
 		};
+		const stopPlan = (position: number): void => {
+			active = undefined;
+			stoppedAt = position;
+			intake.cooled = position;
+		};
 		const openStore = () => {
 			intake.store ??= ColdEntryStore.open(this.#blobs);
 			return intake.store;
@@ -9268,15 +9357,12 @@ export class SessionManager {
 					return;
 				}
 				if (!migration) {
-					if (
-						unindexed === undefined &&
-						(header.version ?? 1) >= 2 &&
-						(raw.type === "session" || lacksEntryId(raw))
-					) {
+					if (SessionManager.#needsIndexCheck(header, raw, unindexed)) {
 						needsIndexCheck = true;
 						return false;
 					}
 					migration = startMigration(header);
+					if (active && migration.mode !== active.migrationMode) stopPlan(0);
 				}
 				// An entry with an id already contradicts a body without ids.
 				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
@@ -9289,6 +9375,7 @@ export class SessionManager {
 				// (readRecordDigest) keep none.
 				const base =
 					raw.type === "session" || migration.needed || fork ? undefined : readRecordDigest(loadedForm(raw));
+				const key = active ? planKeyOf(policyShellOf(raw)) : undefined;
 				migration.migrate(raw);
 				if (raw.type === "session" && fork) return;
 				const entry = raw as SessionEntry;
@@ -9310,11 +9397,19 @@ export class SessionManager {
 					intake.unsanitized.push(entry);
 				}
 				entries.push(entry);
+				uncooled?.notePushed();
 				index.insert(entry);
 				noteEntry(indexes, entry, entries.length - 1);
 				// Before the entry can go cold: the blobs it names, which the open writes back and references.
 				if (named) collectBlobRefNames(entry, named);
-				if (this.#coldStoreEnabled && entry.type === "compaction") {
+				if (active) {
+					const position = entries.length - 1;
+					if (position >= active.keys.length || active.keys[position] !== key) stopPlan(position);
+					else if (active.cold[position] === 1) {
+						convertToColdEntry(entry, openStore, { imagesExternalized: true, paced: true });
+					}
+				}
+				if (!active && this.#coldStoreEnabled && entry.type === "compaction") {
 					const keptStart = streamedKeptStart(entries, entry, intake.cooled, id => index.has(id));
 					for (; intake.cooled < keptStart; intake.cooled++) {
 						const older = entries[intake.cooled]!;
@@ -9322,8 +9417,21 @@ export class SessionManager {
 						convertToColdEntry(older, openStore, { imagesExternalized: true, paced: true });
 					}
 				}
+				if (uncooled && uncooled.uncooled(intake.cooled) > PLAN_AFTER_UNCOOLED_BYTES) {
+					needsPlan = true;
+					return false;
+				}
 			};
-			const visited = await this.#visitTranscript(filePath, options, visit);
+			const visited = await this.#visitTranscript(
+				filePath,
+				options,
+				visit,
+				uncooled ? (start, end, values) => uncooled.noteBatch(start, end, values) : undefined,
+			);
+			if (needsPlan) {
+				intake.store?.close();
+				return NEEDS_PLAN;
+			}
 			if (needsIndexCheck) {
 				intake.store?.close();
 				return undefined;
@@ -9332,10 +9440,24 @@ export class SessionManager {
 				throw new SessionReadConflictError(filePath);
 			}
 			if (header && !migration) migration = startMigration(header);
+			if (active && entries.length < active.keys.length) stopPlan(entries.length);
 			index.settleLeaf(entries);
 			const boundary = this.#coldStoreEnabled
 				? coldBoundary(entries, index.branchView(), undefined, index.branchFacts())
 				: undefined;
+			let planStats: LoadPlanStats | undefined;
+			if (plan && boundary) {
+				let disagreements = 0;
+				for (let position = 0; position < Math.min(entries.length, plan.keys.length); position++) {
+					if (plan.cold[position] !== boundary.cold[position]) disagreements++;
+				}
+				planStats = {
+					entries: plan.keys.length,
+					disagreements,
+					abandoned: stoppedAt !== null && stoppedAt < plan.keys.length,
+					stoppedAt,
+				};
+			}
 			if (boundary) hydrateKeptEntries(entries, boundary, { resolveBlobs: false });
 			// Prune records, then patch records, apply after migration, to targets
 			// made whole without their images (wholeTargetsOf); convertColdEntries
@@ -9386,6 +9508,7 @@ export class SessionManager {
 				index,
 				entryIndexes: indexes,
 				coldStore: intake.store,
+				plan: planStats,
 				migrated: migration?.needed ?? false,
 				sanitized,
 				repairedMessages,
@@ -12030,6 +12153,7 @@ export class SessionManager {
 		this.#index.clear();
 		if (this.#closeLeftColdStore) this.#releaseColdStore();
 		this.#resetColdCut(undefined, false);
+		this.#loadPlan = undefined;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 		// With its entries gone there is nothing left to send.
@@ -14156,6 +14280,7 @@ export class SessionManager {
 			storeInMemory: store?.inMemory ?? false,
 			storeBacking: store?.backing ?? null,
 			compressedBytes: store?.compressedBytes ?? 0,
+			loadPlan: this.#loadPlan ?? null,
 		};
 	}
 
@@ -14887,6 +15012,7 @@ export class SessionManager {
 		manager.#countedUsageEdits = manager.#entryChanges.usageEdits;
 		manager.#entryIndexes = loaded.entryIndexes;
 		manager.#resetColdCut(loaded.coldStore, false);
+		manager.#loadPlan = loaded.plan;
 		if (options?.repairInterruptedTail) {
 			const repairedFrom = history.length;
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());

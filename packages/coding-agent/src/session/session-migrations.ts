@@ -97,11 +97,14 @@ export class SessionEntryMigration {
 		const version = header?.version ?? 1;
 		this.#v1ToV2 = version < 2 || unindexed;
 		this.#v2ToV3 = version < 3;
+		this.mode = (this.#v1ToV2 ? 1 : 0) | (this.#v2ToV3 ? 2 : 0);
 		this.needed = version < CURRENT_SESSION_VERSION || unindexed;
 	}
 
 	/** Whether this session needs any migration; {@link migrate} is a no-op otherwise. */
 	readonly needed: boolean;
+	/** The migrations selected by the original header and the presence of entry ids. */
+	readonly mode: number;
 
 	/** Migrate the next entry in file order, the header first. */
 	migrate(entry: FileEntry): void {
