@@ -4032,6 +4032,15 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// `POSIXLY_CORRECT=y` and turns `expand_aliases` on (off sets it back
 /// to the interactive shell's default).
 fn change_option(ctx: &mut Ctx<'_, '_>, opt: OptId, on: bool) {
+	// bash's `change_flag`: `set -v` sets the echo with the flag, also where
+	// a `${ }` or a trap action left them apart.
+	if opt == OptId::Verbose {
+		if let Err(err) = crate::bash::vm::verbose::set(&mut ctx.k.root, ctx.cx.store, ctx.vp, on, on)
+		{
+			ctx.k.fail(err);
+		}
+		return;
+	}
 	ctx.set_option(opt, on);
 	// bash 5.3's `array_expand_once` and `assoc_expand_once` are one
 	// variable under two names.

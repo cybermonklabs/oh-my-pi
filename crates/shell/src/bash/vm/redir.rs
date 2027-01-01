@@ -656,6 +656,8 @@ fn target_text(
 				// replays the expansion; the walk's answers are cached).
 				let glob = !state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
 				let (mut fields, globs) = expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| {
+					// bash brace-expands the target first (`Word::reread`).
+					ex.brace_rereads(unit, &[*w])?;
 					let mut out = Vec::new();
 					let mut globs = Vec::new();
 					if glob {

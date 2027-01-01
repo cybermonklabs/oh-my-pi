@@ -152,7 +152,8 @@ pub fn start(
 				Ok(ProbeResult::Bytes(Ok(head))) => {
 					let prefix = &head[..head.len().min(80)];
 					let first = prefix.split(|&c| c == b'\n').next().unwrap_or(prefix);
-					if first.contains(&0) {
+					// bash's `check_binary_file`; zsh reads the script as it is.
+					if first.contains(&0) && args.mode.dialect() != Dialect::Zsh {
 						let text = message(&dollar0, name, b"cannot execute binary file");
 						return reply(vp, 2, text, 126);
 					}
@@ -171,18 +172,24 @@ pub fn start(
 				},
 				Ok(_) => BString::default(),
 			};
-			if head.len() < max || probe::dev_fd(&path).is_some() {
-				(head, false, "")
+			let mut text = if head.len() < max || probe::dev_fd(&path).is_some() {
+				head
 			} else {
 				match command_probe(k, cx, vp, &Probe::Read { path }) {
 					Err(key) => return Some(Flow::Block(key)),
-					Ok(ProbeResult::Bytes(Ok(text))) => (text, false, ""),
+					Ok(ProbeResult::Bytes(Ok(text))) => text,
 					Ok(ProbeResult::Bytes(Err(msg))) => {
 						return reply(vp, 2, message(&args.shell_name, name, &msg), 126);
 					},
-					Ok(_) => (BString::default(), false, ""),
+					Ok(_) => BString::default(),
 				}
+			};
+			// bash's `shell_getc` drops each NUL byte it reads from a
+			// script; zsh keeps them.
+			if args.mode.dialect() != Dialect::Zsh {
+				text.retain(|&c| c != 0);
 			}
+			(text, false, "")
 		},
 	};
 	// Bash rewrites an inherited `$PWD` only in the POSIX mode it starts in,
@@ -280,6 +287,12 @@ pub fn start_script(
 		script_file: true,
 		async_int,
 	};
+	// The shell it starts reads the file through `shell_getc`, which drops
+	// each NUL byte (only the first line's made it a binary file).
+	if text.contains(&0) {
+		let text: Vec<u8> = text.iter().copied().filter(|&c| c != 0).collect();
+		return launch(k, vp, cx, &new, &text, false);
+	}
 	launch(k, vp, cx, &new, text, false)
 }
 
@@ -460,6 +473,9 @@ fn launch(
 		*s = stdin;
 	}
 	child.frames.push(Frame::new(None, 0, kind));
+	// A shell of its own: its EXIT trap traces at the level its input was
+	// read at ([`super::xtrace::level`]).
+	super::xtrace::own_input(&mut child);
 	if k.mask.contains(crate::bash::event::EventKind::UnitCompiled)
 		&& k.trace_sources.len() < crate::bash::trace::history::HISTORY_EVENTS
 	{

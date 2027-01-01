@@ -176,6 +176,7 @@ impl Parser<'_> {
 		self.compound.clear();
 		self.alias_uses.clear();
 		self.warnings.clear();
+		self.echo_marks.clear();
 		self.docs.clear();
 		self.pending.clear();
 		loop {

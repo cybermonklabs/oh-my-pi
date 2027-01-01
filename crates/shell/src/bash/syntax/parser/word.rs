@@ -4,7 +4,7 @@
 
 use alloc::{boxed::Box, vec::Vec};
 
-use super::{PResult, Parser, SmallBytes, TextMode, lex::unmatched_error};
+use super::{EchoMark, PResult, Parser, SmallBytes, TextMode, lex::unmatched_error};
 use crate::bash::syntax::{
 	ast::{CaseMode, ComsubKind, ReplaceMode, Special},
 	span::Span,
@@ -1056,22 +1056,28 @@ impl<'s> Parser<'s> {
 	/// `$(` seen: parse the command substitution.
 	fn dollar_paren(&mut self) -> PResult<Id<Part>> {
 		let lo = self.off().saturating_sub(2);
-		let (body, text) = self.comsub(b')', false)?;
-		Ok(self
-			.t
-			.comsub(ComsubKind::Dollar, body, &text, Span::new(lo, self.off())))
+		let (body, text) = self
+			.comsub(b')', false)
+			.inspect_err(|_| self.quiet(Span::new(lo, self.off())))?;
+		let span = Span::new(lo, self.off());
+		self.quiet(span);
+		Ok(self.t.comsub(ComsubKind::Dollar, body, &text, span))
 	}
 
 	/// `${ ` / `${|` seen (`value`: `${|`): a nofork command substitution.
 	fn funsub(&mut self, value: bool) -> PResult<Id<Part>> {
 		let lo = self.off().saturating_sub(if value { 3 } else { 2 });
-		let (body, text) = self.comsub(b'}', value)?;
+		let (body, text) = self
+			.comsub(b'}', value)
+			.inspect_err(|_| self.quiet(Span::new(lo, self.off())))?;
 		let kind = if value {
 			ComsubKind::ValueSub
 		} else {
 			ComsubKind::NoFork
 		};
-		Ok(self.t.comsub(kind, body, &text, Span::new(lo, self.off())))
+		let span = Span::new(lo, self.off());
+		self.quiet(span);
+		Ok(self.t.comsub(kind, body, &text, span))
 	}
 
 	/// `<(` / `>(` at the cursor.
@@ -1079,8 +1085,22 @@ impl<'s> Parser<'s> {
 		let lo = self.off();
 		self.bump();
 		self.bump();
-		let (body, _) = self.comsub(b')', false)?;
-		Ok(self.t.procsub(output, body, Span::new(lo, self.off())))
+		let (body, _) = self
+			.comsub(b')', false)
+			.inspect_err(|_| self.quiet(Span::new(lo, self.off())))?;
+		let span = Span::new(lo, self.off());
+		self.quiet(span);
+		Ok(self.t.procsub(output, body, span))
+	}
+
+	/// A construct bash reads with `parse_comsub` ended at `span`: the
+	/// lines that start inside it are not echoed under `set -v`
+	/// ([`EchoMark::Quiet`]), also when it does not parse (`span` then
+	/// ends where the parser stopped).
+	pub(super) fn quiet(&mut self, span: Span) {
+		self
+			.echo_marks
+			.push(EchoMark::Quiet { lo: span.lo, hi: span.hi });
 	}
 
 	/// `"${a+'$('\'}"`: between the literal quotes of a `${…}` word inside

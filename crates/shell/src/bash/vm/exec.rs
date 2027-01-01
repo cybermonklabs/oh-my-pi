@@ -22,6 +22,7 @@ use super::{
 	},
 	redir,
 	state::{self, Level, Root, Scope, Var, VarMap},
+	verbose,
 };
 use crate::bash::{
 	diag::Diag,
@@ -1614,6 +1615,21 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		},
 		_ => (false, false),
 	};
+	// `set -v`: the input this frame reads goes to standard error as it is
+	// read ([`verbose`]); a zsh string goes whole, before it parses.
+	let echo = if verbose::on(&mut k.root, cx.store, vp) {
+		verbose::echoes(vp, snapped || snapshot)
+	} else {
+		verbose::Echo::None
+	};
+	if snapshot
+		&& echo == verbose::Echo::Whole
+		&& let Some(Frame { kind: FrameKind::Script { src, .. }, .. }) = vp.frames.last()
+	{
+		let mut text = src.to_vec();
+		text.push(b'\n');
+		verbose::write(vp, text);
+	}
 	let (feat, mut aliases) = if snapped {
 		(Features::NONE, None)
 	} else {
@@ -1747,6 +1763,15 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				top_frame(vp).scratch = Some(sc);
 				return Some(key);
 			}
+		}
+		// The lines after the last command (blank or comments) are read on
+		// the way to the end of the input.
+		if echo == verbose::Echo::Lines
+			&& let FrameKind::Script { src, pos, .. } = &top_frame(vp).kind
+		{
+			let bash = mode.dialect() == Dialect::Bash;
+			let rest = verbose::lines(src, pos.0 as usize, src.len(), &[], bash);
+			verbose::write(vp, rest);
 		}
 		let frame = top_frame(vp);
 		let (status, source, cancel, return_target, exit, returned) = match frame.kind {
@@ -1886,6 +1911,14 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 	// A command came, so a parser read it.
 	let resume = parser.as_ref().expect("a command was parsed").resume();
 	let next = resume.pos;
+	// What bash's echo prints apart from plain lines ([`EchoMark`]); zsh
+	// echoes each line as it reads it.
+	let marks = match &parser {
+		Some(p) if echo == verbose::Echo::Lines && mode.dialect() == Dialect::Bash => {
+			p.echo_marks().to_vec()
+		},
+		_ => Vec::new(),
+	};
 	let read = (history && !zhist).then(|| input_lines(src, pos.0 as usize, next.offset as usize));
 	// zsh `hend`: the event joins the history; `:p` and `histverify` keep
 	// it from running, an expansion shows the line first.
@@ -1948,6 +1981,21 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			return super::zle::reader::before_run(k, vp, cx, at, [hist, jobtext, permtext]);
 		}
 	}
+	// The lines read to get the command: to its end, or to the line of a
+	// syntax error that ends the input there (bash reads no further).
+	if echo == verbose::Echo::Lines
+		&& let FrameKind::Script { src, pos, .. } = &top_frame(vp).kind
+	{
+		let to = match &res {
+			Err(e) if !e.recovered => src
+				.get(e.span.lo as usize..)
+				.and_then(|rest| rest.iter().position(|&c| c == b'\n'))
+				.map_or(src.len(), |i| e.span.lo as usize + i + 1),
+			_ => next.offset as usize,
+		};
+		let lines = verbose::lines(src, pos.0 as usize, to, &marks, mode.dialect() == Dialect::Bash);
+		verbose::write(vp, lines);
+	}
 	let frame = top_frame(vp);
 	let FrameKind::Script { src, pos, aux, .. } = &mut frame.kind else {
 		return None;
@@ -1960,7 +2008,7 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 		));
 	} else if let Some(a) = aux {
 		a.pending = None;
-		if a.parse.is_none() && !a.no_line {
+		if a.parse.is_none() && !a.no_line && !a.fc_edit {
 			*aux = None;
 		}
 	}
@@ -2400,6 +2448,10 @@ fn read_script_line(
 		_ => return None,
 	};
 	let mut text = data;
+	// bash's `shell_getc` drops each NUL byte it reads; zsh keeps them.
+	if vp.mode.dialect() != Dialect::Zsh {
+		text.retain(|&c| c != 0);
+	}
 	if zhist && !text.is_empty() {
 		match hz::expand(k, cx, vp, &mut sc, &text) {
 			Err(key) => {
@@ -2506,6 +2558,8 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	if f.kind == FrameKind::NoFork {
 		pass_reply(root, store, vp);
 	}
+	// `${ ;}` puts back `set -v`, a trap action the echo it started with.
+	verbose::popped(root, store, vp, &f.kind);
 	// A zsh function's caller gets its `OPTIND` back without
 	// `POSIX_BUILTINS`, decided before the function's options go (zsh
 	// `doshfunc`), restored once its locals have.
@@ -3810,6 +3864,12 @@ pub fn start_sub(
 		return Flow::Call;
 	}
 	let Sub { unit, entry, form, text, line } = sub;
+	// What the shell queued writes before the child does: bash writes it
+	// before it forks, as the here-documents its parse of the text echoes
+	// again under `set -v` ([`super::verbose::reread`]).
+	if form == ComsubForm::Fork && !vp.out.is_empty() {
+		let _ = flush_out(k, vp);
+	}
 	let first = unit
 		.ops
 		.get(entry as usize)
@@ -3887,8 +3947,6 @@ pub fn start_sub(
 				{
 					child.status = 0;
 				}
-				// A re-parsed one counts its `eval`-like frame instead.
-				child.trace_base += 1;
 				child
 			};
 			if let Some(shell) = shell {
@@ -3914,6 +3972,10 @@ pub fn start_sub(
 					k.fail(err);
 				}
 			}
+			// bash's `$( )` child runs with `set -v` off (subst.c:7347).
+			if vp.mode.dialect() == Dialect::Bash {
+				verbose::off(&mut k.root, cx.store, &mut child);
+			}
 			// bash keeps job control and the job list in `$( )`: `jobs`
 			// lists the parent's jobs, `fg` finds no current job. bash 5.3
 			// drops the finished jobs it would not report there first,
@@ -3923,6 +3985,11 @@ pub fn start_sub(
 			child.outer_loops = fork_loops(vp, true);
 			sub_runs_no_debug_trap(vp, &mut child);
 			child.jobs.comsub = super::proc::Comsub::Own;
+			// Its text is input of its own, one level deeper than the shell
+			// (a re-parsed one's first frame does not count again); its EXIT
+			// trap traces at that level ([`super::xtrace::level`]).
+			child.trace_base += 1;
+			super::xtrace::own_input(&mut child);
 			if child.mode.dialect() != Dialect::Zsh {
 				drop_finished_jobs(k, cx, vp, &mut child);
 			}
@@ -3981,6 +4048,9 @@ pub fn start_sub(
 				frame.redirs.push(vec![Saved { fd: 1, prev }].into());
 			}
 			vp.frames.push(frame);
+			// bash runs the body with `set -v` off (subst.c:7010) and puts
+			// back the flag alone as it ends ([`verbose::popped`]).
+			verbose::off(&mut k.root, cx.store, vp);
 			sc.sub = Some(PendingSub::NoFork { capture, value: form == ComsubForm::Value });
 			Flow::Call
 		},
@@ -4242,6 +4312,13 @@ pub fn start_procsub(
 	child.jobs.comsub = super::proc::Comsub::Own;
 	if bash {
 		drop_finished_jobs(k, cx, vp, &mut child);
+		// Its process runs with `set -v` off (subst.c:6437).
+		verbose::off(&mut k.root, cx.store, &mut child);
+		// Its text is input of its own (`parse_and_execute`), traced one
+		// level deeper than the shell, its EXIT trap too
+		// ([`super::xtrace::level`]).
+		child.trace_base += 1;
+		super::xtrace::own_input(&mut child);
 	}
 	zsh_subshell_traps(k, cx, &mut child, false);
 	// bash's `process_substitute` calls `setup_async_signals` too: without
@@ -6150,6 +6227,7 @@ fn for_in(
 			state::positional(&ex.k.root, ex.cx.store, ex.vp)?
 		} else {
 			let mut items = Vec::new();
+			ex.brace_rereads(unit, &unit.lists[op.a as usize])?;
 			for &w in &unit.lists[op.a as usize] {
 				ex.fields_glob(unit, &unit.words[w as usize], &mut items, &mut globs)?;
 			}
@@ -8506,6 +8584,9 @@ fn push_trap(
 	});
 	if let Some(frame) = vp.frames.last_mut() {
 		frame.flags.set_frozen(frozen);
+	}
+	if key == TrapKey::Debug && bash {
+		verbose::debug_trap(&mut k.root, cx.store, vp);
 	}
 	if let Some(saved) = restore {
 		super::mode::set_mode(&mut k.root, cx.store, vp, trap_mode);

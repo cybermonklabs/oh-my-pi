@@ -16,7 +16,7 @@
 
 use bstr::BString;
 
-use crate::bash::{invocation::ShellArgs, store::OptId, zshopt::ZshOpt};
+use crate::bash::invocation::ShellArgs;
 
 /// Whether the shell command line `argv` (`argv[0]` is `sh`, `bash` or
 /// `zsh`) is for the program on `PATH` rather than the engine's own shell:
@@ -24,30 +24,13 @@ use crate::bash::{invocation::ShellArgs, store::OptId, zshopt::ZshOpt};
 /// - an interactive shell (`-i`, or one reading its commands from a terminal:
 ///   `terminal` says the run's stdin and stderr are one): its user's startup
 ///   files, prompt, line editor and history are the program's;
-/// - `--pretty-print` and `-v` (`-o verbose`), which a nested shell does not
-///   do: it would run the script without printing it;
+/// - `--pretty-print`, which a nested shell does not do: it would run the
+///   script without printing it;
 /// - a command line the engine's parser rejects or refuses (restricted mode,
 ///   `-D`, `--dump-strings`, an option of another shell version): the program
 ///   runs it or reports it in its own words.
 pub(super) fn needs_program(argv: &[BString], terminal: bool) -> bool {
-	ShellArgs::parse(argv)
-		.map_or(true, |args| args.pretty_print || args.is_interactive(terminal) || verbose(&args))
-}
-
-/// Whether `args` leave the shell printing its input as it reads it: the
-/// last `-v`/`+v` (`-o verbose`, zsh's `VERBOSE`) turned it on.
-fn verbose(args: &ShellArgs) -> bool {
-	let bash = args
-		.options
-		.iter()
-		.rev()
-		.find(|(opt, _)| *opt == OptId::Verbose);
-	let zsh = args
-		.zsh_options
-		.iter()
-		.rev()
-		.find(|(opt, _)| *opt == ZshOpt::Verbose);
-	bash.is_some_and(|&(_, on)| on) || zsh.is_some_and(|&(_, on)| on)
+	ShellArgs::parse(argv).map_or(true, |args| args.pretty_print || args.is_interactive(terminal))
 }
 
 #[cfg(test)]
@@ -71,6 +54,12 @@ mod tests {
 			&["bash", "-euxo", "pipefail", "-c", ":"],
 			&["bash", "-o", "posix", "-n", "script.sh"],
 			&["bash", "-v", "+v", "-c", ":"],
+			// The engine echoes its input under `-v` (`-o verbose`, zsh's
+			// `VERBOSE`) as bash and zsh do.
+			&["bash", "-vc", ":"],
+			&["bash", "--verbose", "script.sh"],
+			&["sh", "-o", "verbose", "-c", ":"],
+			&["zsh", "-fvc", ":"],
 			&["bash", "-lc", ":"],
 			&["bash", "--norc", "--noprofile", "--login", "--posix", "-c", ":"],
 			&["bash", "-O", "extglob", "-c", ":"],
@@ -121,10 +110,6 @@ mod tests {
 			&["bash", "-r", "-c", ":"][..],
 			&["bash", "--restricted"],
 			&["bash", "--pretty-print", "script.sh"],
-			&["bash", "-vc", ":"],
-			&["bash", "--verbose", "script.sh"],
-			&["sh", "-o", "verbose", "-c", ":"],
-			&["zsh", "-fvc", ":"],
 			&["bash", "--dump-strings", "script.sh"],
 			&["bash", "-D", "script.sh"],
 			&["bash", "--no-such-option"],

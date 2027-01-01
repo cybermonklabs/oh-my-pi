@@ -1059,6 +1059,7 @@ fn expand(
 			ex.pool = std::mem::take(&mut pool);
 			// zsh `KSH_TYPESET`, read at the first argument that needs it.
 			let mut ksh_typeset = None;
+			ex.brace_rereads(unit, words)?;
 			for &w in words {
 				let word = &unit.words[w as usize];
 				if zsh && zsh_magic_word(ex, unit, word, &mut argv, &mut globs, &mut ksh_typeset)? {

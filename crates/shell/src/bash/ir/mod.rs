@@ -75,6 +75,7 @@
 pub mod asm;
 mod brace;
 mod lower;
+mod reread;
 
 use std::{
 	ops::Deref,
@@ -97,7 +98,7 @@ use crate::bash::{
 
 /// IR version; part of the frames header. Raised with every change to a
 /// serialized IR type.
-pub const IR_VERSION: u32 = 27;
+pub const IR_VERSION: u32 = 36;
 
 /// Opcodes.
 #[derive(
@@ -547,6 +548,12 @@ pub struct Word {
 	/// Brace expansion: the `words` indices of the alternatives (in order),
 	/// used instead of the word while `braceexpand` is on.
 	pub braces: Option<Box<[u32]>>,
+	/// `strs` indices of the substitution texts bash's brace expansion of
+	/// the word parses again, in order (`brace_gobbler`): under `set -v` each
+	/// parse echoes the here-documents in it, before any word of the
+	/// command expands. Only texts that may hold a here-document.
+	#[serde(default)]
+	pub reread: Option<Box<[u32]>>,
 	/// Expansion class (where tilde-prefixes expand, splitting, globbing).
 	pub kind:   WordKind,
 	/// Set by [`Unit::seal`]: only `Lit`/`Quoted` parts, no `~` in the
@@ -660,6 +667,12 @@ pub enum Part {
 		text:   BString,
 		/// Inside double quotes.
 		quoted: bool,
+		/// The `$( )` and `${ }` texts (`strs` indices) in the text that may
+		/// hold a here-document, which bash parses as it extracts the
+		/// `$(( ))` (`extract_delimited_string`), echoing the
+		/// here-documents under `set -v`. `None` for `$[ ]`.
+		#[serde(default)]
+		reread: Option<Box<[u32]>>,
 	},
 	/// `<(…)` / `>(…)`.
 	ProcSub {
@@ -667,6 +680,9 @@ pub enum Part {
 		entry:  u32,
 		/// `>(…)`.
 		output: bool,
+		/// `strs` index of the body's source text, which bash parses again
+		/// in the shell as it expands it (`xparse_dolparen`).
+		text:   u32,
 	},
 	/// `(…)` of a declaration-builtin argument (`declare -a a=(1 2)`).
 	Compound(Vec<ElemIr>),
@@ -693,6 +709,11 @@ pub enum Part {
 	/// ([`crate::bash::syntax::Part::Zsh`]), expanded at run time by the zsh
 	/// expander (zsh `subst.c`), which also runs its substitutions.
 	Zsh(BString),
+	/// No text: the substitution texts (`strs` indices) bash parses again
+	/// as it extracts the double-quoted string this part starts
+	/// (`string_extract_double_quoted`), echoing their here-documents
+	/// under `set -v`.
+	Reread(Box<[u32]>),
 }
 
 /// Form of a command substitution.
@@ -723,6 +744,28 @@ pub struct ParamIr {
 	/// Written `${…}` (bash names an unset unbraced positional `$9` in
 	/// `set -u` errors, a braced one `9`).
 	pub braced:   bool,
+	/// Substitution texts bash parses again as it expands this `${…}`
+	/// (`strs` indices; only those that may hold a here-document).
+	#[serde(default)]
+	pub reread:   Option<Box<ParamReread>>,
+}
+
+/// The substitution texts a `${…}` parses again, each parse echoing the
+/// here-documents in it under `set -v`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamReread {
+	/// Those of the operator words, as `parameter_brace_expand` extracts
+	/// them (`extract_dollar_brace_string`): not the subscript's, which it
+	/// skips, nor a `${ }` outside double quotes, which it counts as a
+	/// nested `${`.
+	pub whole: Box<[u32]>,
+	/// Those of a `-`, `=` or `+` word expanded as if double-quoted,
+	/// which `parameter_brace_expand_rhs` extracts as a double-quoted
+	/// string first.
+	pub rhs:   Box<[u32]>,
+	/// Those of a `/` pattern, which `parameter_brace_patsub` steps over
+	/// to find the replacement (`skip_to_delim`).
+	pub pat:   Box<[u32]>,
 }
 
 impl ParamIr {

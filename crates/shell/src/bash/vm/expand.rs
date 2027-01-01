@@ -223,6 +223,10 @@ pub struct Expander<'e, 'c> {
 	/// which bash does not expand as an assignment's value
 	/// (`a=([0]=${v:-a:~u})` keeps `~u`).
 	indexed_element: bool,
+	/// Whether brace expansion applies to the words of the command being
+	/// expanded, as bash decides it before any of them expands
+	/// ([`Self::brace_rereads`]); `None`: read the option at each word.
+	braces:          Option<bool>,
 }
 
 /// The cached value of `IFS` for one expansion (shared with the field
@@ -316,6 +320,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			assign_operand: false,
 			rhs_word: false,
 			indexed_element: false,
+			braces: None,
 		}
 	}
 
@@ -463,8 +468,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 			}
 		}
 		if let Some(alts) = &w.braces
-			&& state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Braceexpand)?
-		{
+			&& match self.braces {
+				Some(on) => on,
+				None => state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Braceexpand)?,
+			} {
 			for &alt in &**alts {
 				self.fields_into(unit, &unit.words[alt as usize], out, globs.as_deref_mut())?;
 			}
@@ -1246,13 +1253,20 @@ impl<'e, 'c> Expander<'e, 'c> {
 				if param_reparsed(unit, p) && super::killed::reports_due(self.vp) {
 					super::killed::expanded(self.k, self.cx, self.vp, self.line);
 				}
+				if let Some(r) = &p.reread {
+					self.reread(unit, &r.whole)?;
+				}
 				self.param(unit, p, sink, inq || p.quoted, rhs)?;
 			},
+			Part::Reread(texts) => self.reread(unit, texts)?,
 			Part::Comsub { entry, kind, quoted, text } => {
 				let out = self.comsub(unit, *entry, *kind, *text)?;
 				sink.value(&out, inq || *quoted);
 			},
-			Part::Arith { text, quoted } => {
+			Part::Arith { text, quoted, reread } => {
+				if let Some(texts) = reread {
+					self.reread(unit, texts)?;
+				}
 				let v = match self.arith(text) {
 					// posix mode: an arithmetic expansion error exits a
 					// non-interactive shell (subst.c `expand_word_error` path).
@@ -1265,13 +1279,19 @@ impl<'e, 'c> Expander<'e, 'c> {
 				};
 				sink.value(v.format_into(&mut NumBuffer::new()).as_bytes(), inq || *quoted);
 			},
-			Part::ProcSub { entry, output } => {
+			Part::ProcSub { entry, output, text } => {
 				// Logged, so a replay after a command substitution parks does
 				// not start it twice.
 				let path = if let Some(Atom::Str(Some(p))) = self.replay() {
 					p
 				} else {
 					super::killed::expanded(self.k, self.cx, self.vp, self.line);
+					self.reecho(unit, *text)?;
+					// Written before the child writes, as bash does before it
+					// forks ([`super::exec::start_sub`]).
+					if !self.vp.out.is_empty() {
+						let _ = super::exec::flush_out(self.k, self.vp);
+					}
 					let Some(p) =
 						super::exec::start_procsub(self.k, self.vp, self.cx, unit, *entry, *output)
 					else {
@@ -1315,7 +1335,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// [`Stop::Sub`] to start it. `text` (`None` for a backquote) is what
 	/// bash re-parses in the shell first, through `shell_getc`
 	/// (`xparse_dolparen`): the background jobs a signal killed are reported
-	/// then ([`super::killed::expanded`]).
+	/// then ([`super::killed::expanded`]), and under `set -v` the
+	/// here-documents in it are echoed again ([`Self::reecho`]).
 	fn comsub(
 		&mut self,
 		unit: &Arc<Unit>,
@@ -1350,15 +1371,134 @@ impl<'e, 'c> Expander<'e, 'c> {
 			self.cursor += usize::from(atom.is_some());
 			atom
 		};
+		// bash echoes the here-documents of the text as it parses it, before
+		// it forks: once, logged before the output, so a run again before the
+		// child started (a held signal parked the op) finds the echo done.
+		let doc = self.vp.mode.dialect() == crate::bash::ids::Dialect::Bash
+			&& text
+				.and_then(|i| unit.strs.get(i as usize))
+				.is_some_and(|t| t.windows(2).any(|w| w == b"<<"));
+		let echoed = doc && self.record && matches!(atom, Some(Atom::Done));
+		let atom = if echoed { self.replay() } else { atom };
 		if let Some(Atom::Sub { out, status }) = atom {
 			self.sub_status = Some(status);
 			self.vp.status = status;
 			Ok(out)
 		} else {
-			if text.is_some() {
+			if let Some(i) = text {
 				super::killed::expanded(self.k, self.cx, self.vp, self.line);
+				if doc && !echoed {
+					self.reecho(unit, i)?;
+					self.note(|| Atom::Done);
+				}
 			}
 			Err(Stop::Sub { unit: Arc::clone(unit), entry, form, text })
+		}
+	}
+
+	/// Under `set -v`, echo the here-documents of substitution text `strs`
+	/// entry `i` of `unit` as bash's parse of it does
+	/// ([`super::verbose::reread`]).
+	fn reecho(&mut self, unit: &Arc<Unit>, i: u32) -> X<()> {
+		if self.vp.mode.dialect() != crate::bash::ids::Dialect::Bash
+			|| !super::verbose::on(&mut self.k.root, self.cx.store, self.vp)
+		{
+			return Ok(());
+		}
+		let Some(text) = unit.strs.get(i as usize) else {
+			return Ok(());
+		};
+		let feat = super::exec::features(self.k, self.cx.store, self.vp)?;
+		super::verbose::write(self.vp, super::verbose::reread(text, feat));
+		Ok(())
+	}
+
+	/// Run `f`, an echo of here-documents ([`Self::reecho`]), once per
+	/// expansion: a side effect in a recorded one ([`Self::effect`]), so a
+	/// run again after the expansion parked (a substitution, a wait for
+	/// `$!`'s job, a held signal) does not echo again; in one that is not,
+	/// only where nothing is logged after it yet.
+	fn echo_once(&mut self, f: impl FnOnce(&mut Self) -> X<()>) -> X<()> {
+		if self.record {
+			return self.effect(f);
+		}
+		if self.cursor < self.log.len() {
+			return Ok(());
+		}
+		f(self)
+	}
+
+	/// [`Self::reecho`] for each of substitution texts `texts`, which bash
+	/// parses again as it extracts the text holding them (a double-quoted
+	/// string, a `${…}`, a word it brace-expands), once per expansion
+	/// ([`Self::echo_once`]).
+	fn reread(&mut self, unit: &Arc<Unit>, texts: &[u32]) -> X<()> {
+		if texts.is_empty() || self.vp.mode.dialect() != crate::bash::ids::Dialect::Bash {
+			return Ok(());
+		}
+		self.echo_once(|s| {
+			for &i in texts {
+				s.reecho(unit, i)?;
+			}
+			Ok(())
+		})
+	}
+
+	/// bash brace-expands the words of a command (`words`, `words`
+	/// indices) before any of them expands: whether it does is decided
+	/// there, once, for every word ([`Self::braces`]; a `${ set +B; }` in
+	/// an earlier word changes nothing, and a run again after a park follows
+	/// the first pass, [`Atom::Branch`]). The scan of each word with a `{`
+	/// parses the substitutions it meets again ([`Word::reread`]): under
+	/// `set -v` each parse echoes their here-documents, once.
+	pub fn brace_rereads(&mut self, unit: &Arc<Unit>, words: &[u32]) -> X<()> {
+		if self.vp.mode.dialect() != crate::bash::ids::Dialect::Bash
+			|| !words.iter().any(|&w| {
+				let w = &unit.words[w as usize];
+				w.braces.is_some() || w.reread.is_some()
+			}) {
+			return Ok(());
+		}
+		let on = self.brace_decision()?;
+		self.braces = Some(on);
+		if !on
+			|| !words
+				.iter()
+				.any(|&w| unit.words[w as usize].reread.is_some())
+		{
+			return Ok(());
+		}
+		self.echo_once(|s| {
+			for &w in words {
+				for &i in unit.words[w as usize].reread.iter().flatten() {
+					s.reecho(unit, i)?;
+				}
+			}
+			Ok(())
+		})
+	}
+
+	/// `braceexpand` as the first pass of the expansion read it: logged, and
+	/// taken from the log on a run again.
+	fn brace_decision(&mut self) -> X<bool> {
+		if let Some(atom) = self.replay() {
+			if let Atom::Branch(on) = atom {
+				return Ok(on);
+			}
+			self.cursor -= 1;
+		}
+		let on = state::option(&mut self.k.root, self.cx.store, self.vp, OptId::Braceexpand)?;
+		self.note(|| Atom::Branch(on));
+		Ok(on)
+	}
+
+	/// The `-`, `=` or `+` word of `${…}` `p` expanded as if double-quoted:
+	/// bash extracts it as a double-quoted string first
+	/// (`parameter_brace_expand_rhs`), parsing its substitutions again.
+	fn rhs_reread(&mut self, unit: &Arc<Unit>, p: &ParamIr) -> X<()> {
+		match &p.reread {
+			Some(r) if !r.rhs.is_empty() => self.reread(unit, &r.rhs),
+			_ => Ok(()),
 		}
 	}
 
@@ -1494,6 +1634,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					// empty `"$@"`).
 					self.push(sink, v, quoted, rhs)?;
 				} else {
+					self.rhs_reread(unit, p)?;
 					self.op_word(unit, &unit.words[*word as usize], sink, quoted)?;
 				}
 			},
@@ -1546,6 +1687,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					// `x=${v:=a:~root}` keeps `a:~root`. In double quotes it is
 					// double-quoted text, a `${w:-~u}` in it too (5.3.20:
 					// `"${v:=${w:-~root}}"` assigns `~root`).
+					self.rhs_reread(unit, p)?;
 					let w = &unit.words[*word as usize];
 					let value = if quoted {
 						self.scalar_tilde(unit, w, true, Tilde::Off)?
@@ -1755,6 +1897,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 				self.push(sink, out, quoted, rhs)?;
 			},
 			OpIr::Replace { mode, pat, rep } => {
+				if let Some(r) = &p.reread {
+					self.reread(unit, &r.pat)?;
+				}
 				let v = self.value(unit, p)?;
 				if matches!(v, Val::Unset) {
 					self.check_unset(unit, p)?;
@@ -2388,8 +2533,13 @@ impl<'e, 'c> Expander<'e, 'c> {
 		// associative array's keyed value is (`declare -A c=([k]=${v:-a:~root})`
 		// is `a:/root`).
 		let outer = std::mem::replace(&mut self.indexed_element, !assoc);
+		// Its elements' brace expansion is decided as they expand, apart
+		// from the command's words around a `declare a=(…)`, which bash
+		// decided before any of them expanded.
+		let braces = self.braces;
 		let done = self.compound_each(unit, elems, out, globs, assoc);
 		self.indexed_element = outer;
+		self.braces = braces;
 		done
 	}
 
@@ -2406,6 +2556,23 @@ impl<'e, 'c> Expander<'e, 'c> {
 		mut globs: Option<&mut Vec<(u32, BString)>>,
 		assoc: bool,
 	) -> X<()> {
+		// bash brace-expands the unkeyed elements before it expands them
+		// (`expand_words_no_vars`): it decides brace expansion once for all
+		// of them ([`Self::brace_rereads`]), and its parse of a word with a
+		// `{` echoes the here-documents in it ([`Word::reread`]).
+		if elems.iter().any(|e| {
+			e.key.is_none() && {
+				let w = &unit.words[e.value as usize];
+				w.braces.is_some() || w.reread.is_some()
+			}
+		}) {
+			let plain: Vec<u32> = elems
+				.iter()
+				.filter(|e| e.key.is_none())
+				.map(|e| e.value)
+				.collect();
+			self.brace_rereads(unit, &plain)?;
+		}
 		// One word's fields and glob entries, reused across elements.
 		let mut words = Vec::new();
 		let mut word_globs = Vec::new();
@@ -2804,6 +2971,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			indirect: false,
 			quoted:   p.quoted,
 			braced:   p.braced,
+			reread:   p.reread.clone(),
 		}))
 	}
 
@@ -3222,6 +3390,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			indirect: false,
 			quoted:   p.quoted,
 			braced:   p.braced,
+			reread:   None,
 		};
 		let v = self.value(unit, &direct)?;
 		// bash looks a special variable up once more after its value.

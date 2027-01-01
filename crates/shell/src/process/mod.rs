@@ -209,6 +209,8 @@ pub fn read_script(
 	file
 		.read_to_end(&mut text)
 		.map_err(|err| ScriptError::new(dollar0, &path, &strerror(&err), 126))?;
+	// bash's `shell_getc` drops each NUL byte it reads from a script.
+	text.retain(|&c| c != 0);
 	Ok((path, text))
 }
 

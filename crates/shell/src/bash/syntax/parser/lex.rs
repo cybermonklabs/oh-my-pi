@@ -1234,6 +1234,10 @@ impl<'s> Parser<'s> {
 		let mut text = Vec::new();
 		let mut line = Vec::new();
 		let delim = &doc.delim[..];
+		// Where `set -v` echoes the lines as read ([`EchoMark::Doc`]).
+		let lo = self.in_source().then(|| self.off());
+		// The end of a delimiter line whose rest bash pushes back as input.
+		let mut read_to = None;
 		loop {
 			let line_start = self.mark();
 			line.clear();
@@ -1241,6 +1245,7 @@ impl<'s> Parser<'s> {
 				self.doc_eof_warning(doc, at_line);
 				break;
 			}
+			let line_end = self.off();
 			let mut body: &[u8] = &line;
 			if doc.strip && !body.is_empty() {
 				if body.len() == delim.len() + 1
@@ -1263,7 +1268,9 @@ impl<'s> Parser<'s> {
 				&& body.starts_with(delim)
 				&& body[delim.len()..].contains(&self.lx.eof_token)
 			{
-				// bash pushes the rest of the line back as input.
+				// bash pushes the rest of the line back as input; `read_a_line`
+				// read it all, and the echo shows it.
+				read_to = Some(line_end);
 				let tabs = line.len() - body.len();
 				let back = tabs + delim.len();
 				if self.reset(line_start) {
@@ -1275,6 +1282,16 @@ impl<'s> Parser<'s> {
 				break;
 			}
 			text.extend_from_slice(body);
+		}
+		if let Some(lo) = lo
+			&& self.in_source()
+		{
+			let hi = read_to.unwrap_or_else(|| self.off());
+			let mark = super::EchoMark::Doc { lo, hi, unquoted: !doc.quoted, strip: doc.strip };
+			self.echo_marks.push(mark);
+		}
+		if let Some(kept) = &mut self.kept_docs {
+			kept.push((text.clone(), doc.delim.clone()));
 		}
 		text
 	}
