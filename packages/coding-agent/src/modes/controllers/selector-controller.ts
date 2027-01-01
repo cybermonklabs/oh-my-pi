@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
+import { legacyTextToRichText } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -82,6 +82,7 @@ import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { defaultSessionStorage } from "../../session/session-storage";
 import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
+import { restoreAheadOfDraft } from "../../slash-commands/helpers/draft";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
@@ -1950,25 +1951,10 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
-				// Read at the write: what was typed or attached since Enter, the abort and the move included.
-				const later = options.mergeDraft
-					? {
-							richText: composer.richText(),
-							images: composer.pendingImages.slice(),
-							links: composer.pendingImageLinks.slice(),
-						}
-					: undefined;
-				if (later && (later.richText.length > 0 || later.images.length > 0) && restoredRich) {
-					// The prompt the turn took, then whatever was typed or attached since Enter.
-					composer.setRichText(
-						later.richText.length > 0
-							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
-							: restoredRich,
-						[...restoredImages, ...later.images],
-						[...restoredImages.map(() => undefined), ...later.links],
-					);
-				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
-				else if (!later) composer.setDraft(result.editorText ?? "", result.editorImages);
+				// What was typed or attached since Enter, the abort and the move included, goes behind the prompt.
+				if (restoredRich && options.mergeDraft) restoreAheadOfDraft(composer, restoredRich, restoredImages);
+				else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
+				else if (!options.mergeDraft) composer.setDraft(result.editorText ?? "", result.editorImages);
 				if (turn === "retry") composer.submit();
 			}
 			done();

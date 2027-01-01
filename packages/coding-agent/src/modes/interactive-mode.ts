@@ -147,6 +147,7 @@ import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { claimLoginExpiryNotices } from "../session/login-expiry";
+import { restoreAheadOfDraft } from "../slash-commands/helpers/draft";
 import { collectStoredAccounts } from "../slash-commands/helpers/usage-accounts";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
@@ -3767,20 +3768,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
 		this.#clearSubmissionRow();
 		if (!submission.customType && !preserveDraft) {
-			// Keep anything typed or attached since Enter cleared the draft, after the recovered input.
-			const composer = this.composer;
-			const restored = recoveredPrompt(submission);
-			const later = composer.richText();
-			const images = [...restored.images, ...composer.pendingImages];
-			const links = [...restored.images.map((_, i) => restored.links?.[i]), ...composer.pendingImageLinks];
 			this.rebuildChatFromMessages();
-			composer.setRichText(
-				later.length
-					? [restored.richText, "\n", shiftImageAtoms(later, restored.images.length)]
-					: restored.richText,
-				images,
-				links,
-			);
+			// Keep anything typed or attached since Enter cleared the draft, after the recovered input.
+			const restored = recoveredPrompt(submission);
+			restoreAheadOfDraft(this.composer, restored.richText, restored.images, restored.links);
 		}
 		this.updateEditorBorderColor();
 		return true;
@@ -3845,11 +3836,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!this.composer.text().trim()) {
-			const restored = recoveredPrompt(prompt);
-			this.composer.setRichText(restored.richText, restored.images, restored.links);
-		}
+		// The drop arrives asynchronously: a draft typed meanwhile goes behind the prompt.
+		const restored = recoveredPrompt(prompt);
+		restoreAheadOfDraft(this.composer, restored.richText, restored.images, restored.links);
 	}
 
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean {

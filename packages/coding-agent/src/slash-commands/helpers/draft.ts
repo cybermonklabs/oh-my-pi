@@ -30,6 +30,24 @@ export function restoreDetachedDraft(
 	);
 }
 
+/**
+ * Put a prompt that comes back (taken back, cancelled or dropped before it was sent) in front of
+ * what the editor holds: the prompt, a line break, the held text, then the images of both.
+ */
+export function restoreAheadOfDraft(
+	composer: Composer,
+	rich: RichText,
+	images: readonly ImageContent[] = [],
+	imageLinks?: readonly (string | undefined)[],
+): void {
+	const later = composer.richText();
+	composer.setRichText(
+		later.length > 0 ? [rich, "\n", shiftImageAtoms(later, images.length)] : rich,
+		[...images, ...composer.pendingImages],
+		[...images.map((_, i) => imageLinks?.[i]), ...composer.pendingImageLinks],
+	);
+}
+
 /** A text-only command gives a draft with images back instead of running without them; returns whether it refused. */
 export function refuseImages(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): boolean {
 	const images = runtime.input?.images;

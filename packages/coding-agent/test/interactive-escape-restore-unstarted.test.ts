@@ -777,3 +777,64 @@ describe("Esc before the model answers, with a message arriving while an extensi
 		}
 	});
 });
+
+describe("Esc before the prompt reaches the branch, with new text in the editor", () => {
+	it("puts the dropped prompt in front of text typed while it waited", async () => {
+		const { h } = await openMode();
+		try {
+			// The prompt's setup waits on its key lookup; Esc drops it there, before the branch has it.
+			const lookup = Promise.withResolvers<void>();
+			const getApiKey = h.modelRegistry.getApiKey.bind(h.modelRegistry);
+			const held = vi.spyOn(h.modelRegistry, "getApiKey").mockImplementation(async (...args) => {
+				await lookup.promise;
+				return getApiKey(...args);
+			});
+			const dropped = vi.spyOn(h.mode, "restoreDroppedPrompt");
+			h.mode.composer.setText(PROMPT);
+			h.mode.composer.submit();
+			await until(() => held.mock.calls.length > 0);
+			h.mode.composer.insertText("typed while it waits");
+			pressKey(h.mode.shell, "escape");
+			lookup.resolve();
+			await until(() => dropped.mock.calls.length > 0);
+			await h.session.waitForIdle();
+
+			expect(h.mode.composer.text()).toBe(`${PROMPT}\ntyped while it waits`);
+			expect(branchMessages(h)).toEqual([]);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("puts a dropped prompt and its image in front of the text and image typed meanwhile", async () => {
+		const { h } = await openMode();
+		try {
+			h.mode.composer.insertText("typed while it waits");
+			h.mode.composer.attachImage(IMAGE);
+			h.mode.restoreDroppedPrompt({ text: PROMPT, images: [{ ...IMAGE, data: "BBBB" }] });
+
+			expect(h.mode.composer.text().startsWith(`${PROMPT}\ntyped while it waits`)).toBe(true);
+			expect(h.mode.composer.pendingImages.map(image => image.data)).toEqual(["BBBB", "AAAA"]);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("puts a dropped prompt and its follow-ups in front of the text typed meanwhile", async () => {
+		const { h } = await openMode();
+		try {
+			h.mode.composer.insertText("typed while it waits");
+			h.mode.restoreDroppedPrompt({ text: PROMPT, followUps: ["first follow-up", "second follow-up"] });
+
+			const text = h.mode.composer.text();
+			const order = [PROMPT, "first follow-up", "second follow-up", "\ntyped while it waits"].map(part => {
+				expect(occurrences(text, part)).toBe(1);
+				return text.indexOf(part);
+			});
+			expect(order).toEqual(order.toSorted((a, b) => a - b));
+			expect(text.endsWith("\ntyped while it waits")).toBe(true);
+		} finally {
+			await h.dispose();
+		}
+	});
+});
