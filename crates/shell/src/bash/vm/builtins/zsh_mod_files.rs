@@ -24,6 +24,7 @@ use super::{
 	zsh_quote::{Charset, niceformat},
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	fs::{PwEntry, PwQuery, Stat, StatKind},
 	ids::{IntrinsicId, Platform},
 	vm::{
@@ -170,8 +171,8 @@ pub(super) fn errmsg(e: &FsErr) -> String {
 }
 
 /// `s` as zsh's `nicezputs` shows it in a message.
-pub(super) fn nice(cs: Charset, s: &[u8]) -> String {
-	String::from_utf8_lossy(&niceformat(s, false, cs)).into_owned()
+pub(super) fn nice(cs: Charset, s: &[u8]) -> Vec<u8> {
+	niceformat(s, false, cs)
 }
 
 /// A user's argument as the file system sees it (relative to the vproc's
@@ -304,7 +305,7 @@ fn mkdir(
 		if let Some(m) = octal(s) {
 			mode = m;
 		} else {
-			ctx.usage(format!("invalid mode `{}'", nice(cs, s)));
+			ctx.usage(bformat!("invalid mode `{}'", raw(&nice(cs, s))));
 			return Ok(1);
 		}
 	}
@@ -392,7 +393,7 @@ fn domkdir(
 		}
 	}
 	let msg = err.map_or_else(String::new, |e| errmsg(&e));
-	ctx.usage(format!("cannot make directory `{}': {msg}", nice(cs, path)));
+	ctx.usage(bformat!("cannot make directory `{}': {msg}", raw(&nice(cs, path))));
 	Ok(1)
 }
 
@@ -423,7 +424,7 @@ fn rmdir(
 	for arg in args {
 		let path = host_path(ctx, arg);
 		if let Err(e) = q.op(FsReq::Rmdir { path })? {
-			ctx.usage(format!("cannot remove directory `{}': {}", nice(cs, arg), errmsg(&e)));
+			ctx.usage(bformat!("cannot remove directory `{}': {}", raw(&nice(cs, arg)), errmsg(&e)));
 			err = 1;
 		}
 	}
@@ -484,7 +485,7 @@ impl Recursive<'_, '_> {
 					Some(e) => {
 						err |= 1;
 						if !self.noerr {
-							ctx.usage(format!("{}: {}", nice(self.cs, arg), errmsg(&e)));
+							ctx.usage(bformat!("{}: {}", raw(&nice(self.cs, arg)), errmsg(&e)));
 						}
 					},
 				}
@@ -526,7 +527,7 @@ impl Recursive<'_, '_> {
 		// zsh changes into the directory first.
 		if let Err(e) = self.q.op(FsReq::Access { path: rp.into(), mode: 4 })? {
 			if !self.noerr {
-				ctx.usage(format!("{}: {}", nice(self.cs, arg), errmsg(&e)));
+				ctx.usage(bformat!("{}: {}", raw(&nice(self.cs, arg)), errmsg(&e)));
 			}
 			return Ok(1);
 		}
@@ -534,7 +535,7 @@ impl Recursive<'_, '_> {
 		match self.q.names(FsReq::ReadDir { path: rp.into() })? {
 			Err(e) => {
 				if !self.noerr {
-					ctx.usage(format!("{}: {}", nice(self.cs, arg), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(self.cs, arg)), errmsg(&e)));
 				}
 				err = 1;
 			},
@@ -590,7 +591,7 @@ impl Recursive<'_, '_> {
 		if let Err(e) = self.q.op(FsReq::Rmdir { path: rp.into() })?
 			&& !force
 		{
-			ctx.usage(format!("{}: {}", nice(self.cs, arg), errmsg(&e)));
+			ctx.usage(bformat!("{}: {}", raw(&nice(self.cs, arg)), errmsg(&e)));
 			return Ok(1);
 		}
 		Ok(0)
@@ -625,7 +626,7 @@ impl Recursive<'_, '_> {
 								return Ok(0);
 							}
 							let e = FsErr::of(&io::ErrorKind::IsADirectory.into());
-							ctx.usage(format!("{}: {}", nice(cs, arg), errmsg(&e)));
+							ctx.usage(bformat!("{}: {}", raw(&nice(cs, arg)), errmsg(&e)));
 							return Ok(1);
 						}
 						if interact {
@@ -656,7 +657,7 @@ impl Recursive<'_, '_> {
 		match res {
 			Ok(()) => Ok(0),
 			Err(e) => {
-				ctx.usage(format!("{}: {}", nice(cs, arg), errmsg(&e)));
+				ctx.usage(bformat!("{}: {}", raw(&nice(cs, arg)), errmsg(&e)));
 				Ok(1)
 			},
 		}
@@ -738,7 +739,7 @@ fn chmod(
 	args: &[BString],
 ) -> Result<i32, Need> {
 	let Some(mode) = octal(&args[0]) else {
-		ctx.usage(format!("invalid mode `{}'", nice(cs, &args[0])));
+		ctx.usage(bformat!("invalid mode `{}'", raw(&nice(cs, &args[0]))));
 		return Ok(1);
 	};
 	let mut r = Recursive { q, cs, noerr: false, recurse: ops.isset(b'R'), rec: Rec::Chmod(mode) };
@@ -790,7 +791,7 @@ fn chown(
 					if let Some(n) = getnumeric(user) {
 						n
 					} else {
-						ctx.usage(format!("{}: no such user", nice(cs, user)));
+						ctx.usage(bformat!("{}: no such user", raw(&nice(cs, user))));
 						return Ok(1);
 					}
 				},
@@ -805,7 +806,7 @@ fn chown(
 							pw = q.user(PwQuery::Uid(id))?.cloned();
 						}
 						let Some(pw) = pw else {
-							ctx.usage(format!("{}: no such user", nice(cs, user)));
+							ctx.usage(bformat!("{}: no such user", raw(&nice(cs, user))));
 							return Ok(1);
 						};
 						let mut r = Recursive {
@@ -830,7 +831,7 @@ fn chown(
 				if let Some(n) = getnumeric(g) {
 					Some(n)
 				} else {
-					ctx.usage(format!("{}: no such group", nice(cs, g)));
+					ctx.usage(bformat!("{}: no such group", raw(&nice(cs, g))));
 					return Ok(1);
 				}
 			},
@@ -914,7 +915,7 @@ fn ln(
 				// `ln -h` onto a symbolic link to a directory: never into it.
 				if args.len() > 2 {
 					let e = FsErr::of(&io::ErrorKind::NotADirectory.into());
-					ctx.usage(format!("{}: {}", nice(cs, last), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(cs, last)), errmsg(&e)));
 					return Ok(1);
 				}
 				if f.force {
@@ -922,7 +923,7 @@ fn ln(
 					have_dir = false;
 				} else {
 					let e = FsErr::of(&io::ErrorKind::AlreadyExists.into());
-					ctx.usage(format!("{}: {}", nice(cs, last), errmsg(&e)));
+					ctx.usage(bformat!("{}: {}", raw(&nice(cs, last)), errmsg(&e)));
 					return Ok(1);
 				}
 			}
@@ -969,14 +970,14 @@ fn domove(
 			Ok(_) => None,
 		};
 		if let Some(e) = failed {
-			ctx.usage(format!("{}: {}", nice(cs, p), errmsg(&e)));
+			ctx.usage(bformat!("{}: {}", raw(&nice(cs, p)), errmsg(&e)));
 			return Ok(1);
 		}
 	}
 	if let Ok(st) = q.stat(&qbuf, false)? {
 		let mut doit = f.force;
 		if st.kind == StatKind::Dir {
-			ctx.usage(format!("{}: cannot overwrite directory", nice(cs, qn)));
+			ctx.usage(bformat!("{}: cannot overwrite directory", raw(&nice(cs, qn))));
 			return Ok(1);
 		}
 		if f.interactive {
@@ -1014,7 +1015,7 @@ fn domove(
 		} else {
 			p
 		};
-		ctx.usage(format!("`{}': {}", nice(cs, errfile), errmsg(&e)));
+		ctx.usage(bformat!("`{}': {}", raw(&nice(cs, errfile)), errmsg(&e)));
 		return Ok(1);
 	}
 	Ok(0)

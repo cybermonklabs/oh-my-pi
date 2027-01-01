@@ -5,7 +5,7 @@ use bstr::{BStr, BString, ByteSlice};
 
 use super::{Control, Ctx, Need, Outcome, R, Wait, done, number, opts};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::{EventData, WaitKey},
 	fs::{FileKind, FsPoll, StatKind},
 	ids::Vpid,
@@ -64,7 +64,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		[p, path, rest @ ..] if p.as_slice() == b"-p" => (Some(path), rest),
 		[dd, rest @ ..] if dd.as_slice() == b"--" => (None, rest),
 		[opt, ..] if opt.len() > 1 && opt[0] == b'-' => {
-			ctx.err(Diag::Usage { msg: format!("-{}: invalid option", opt[1] as char).into() });
+			ctx.err(Diag::Usage { msg: bformat!("-{}: invalid option", raw(&[opt[1]])) });
 			ctx.builtin_usage();
 			return done(2);
 		},
@@ -98,7 +98,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			if path.is_none() && (search_arg.is_some() || posix) {
 				let utf8 = locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
 				let name = quote::printable_filename(file, utf8, false);
-				ctx.err(Diag::Usage { msg: format!("{}: file not found", name.as_bstr()).into() });
+				ctx.err(Diag::Usage { msg: bformat!("{}: file not found", raw(&name)) });
 				ctx.usage_error = true;
 				return done(1);
 			}
@@ -113,7 +113,7 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let text = match ctx.probe(Probe::Read { path: path.clone() })? {
 		ProbeResult::Bytes(Ok(text)) => text,
 		ProbeResult::Bytes(Err(msg)) if msg.as_slice() == b"Is a directory" => {
-			ctx.err(Diag::Usage { msg: format!("{}: is a directory", shown.as_bstr()).into() });
+			ctx.err(Diag::Usage { msg: bformat!("{}: is a directory", raw(&shown)) });
 			return done(1);
 		},
 		// bash's `file_error`: a `report_error` (`set -e` exits at once).
@@ -144,9 +144,7 @@ fn source_text(
 	// binary file (`EX_BINARY_FILE`).
 	let nuls = text.find_iter(b"\0").count();
 	if nuls > 256 {
-		ctx.err(Diag::Usage {
-			msg: format!("{}: cannot execute binary file", shown.as_bstr()).into(),
-		});
+		ctx.err(Diag::Usage { msg: bformat!("{}: cannot execute binary file", raw(&shown)) });
 		return done(126);
 	}
 	let restore = source_args(ctx, rest, true)?;
@@ -605,7 +603,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				crate::bash::vm::state::lookup_declared(&ctx.k.root, ctx.cx.store, ctx.vp, base)?
 					.is_some_and(|v| v.attrs.contains(crate::bash::store::Attrs::READONLY));
 			if readonly {
-				ctx.usage(format!("{}: cannot unset: readonly variable", base.as_bstr()));
+				ctx.usage(bformat!("{}: cannot unset: readonly variable", raw(&base)));
 				return done(1);
 			}
 			let keeps = crate::bash::vm::state::UnsetKeeps::OwnLocals;
@@ -636,7 +634,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if a.first().is_some_and(u8::is_ascii_digit) {
 			let Some(pid) = number(a).and_then(|n| u32::try_from(n).ok()) else {
 				// bash returns at once on a malformed pid.
-				ctx.usage(format!("`{}': not a pid or valid job spec", a.as_bstr()));
+				ctx.usage(bformat!("`{}': not a pid or valid job spec", raw(&a)));
 				if list.is_empty() {
 					return done(1);
 				}
@@ -681,7 +679,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				},
 			}
 		} else {
-			ctx.usage(format!("`{}': not a pid or valid job spec", a.as_bstr()));
+			ctx.usage(bformat!("`{}': not a pid or valid job spec", raw(&a)));
 			status = 1;
 		}
 	}
@@ -721,9 +719,9 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 		} else if numbered && empty && rest == b"-" {
 			ctx.usage("no previous job");
 		} else if numbered {
-			ctx.usage(format!("{}: no such job", word.as_bstr()));
+			ctx.usage(bformat!("{}: no such job", raw(&word)));
 		} else {
-			ctx.usage(format!("job not found: {}", rest.as_bstr()));
+			ctx.usage(bformat!("job not found: {}", raw(&rest)));
 		}
 	}
 	Ok(found)
@@ -963,7 +961,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 					}
 				},
 				None if a.starts_with(b"%") => super::jobs::no_such_job(ctx, a),
-				None => ctx.usage(format!("`{}': not a pid or valid job spec", a.as_bstr())),
+				None => ctx.usage(bformat!("`{}': not a pid or valid job spec", raw(&a))),
 			}
 		}
 	}

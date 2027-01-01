@@ -7,20 +7,23 @@
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{misc::fixunmeta, yank::Paste};
 use crate::bash::{
 	syntax::zsh::tok::{metafy, unmetafy},
 	vm::{
-		builtins::zsh_prompt::Cap,
+		builtins::{
+			zsh_prompt::Cap,
+			zsh_quote::{Charset, nice_width, niceformat},
+		},
 		zle::{
 			display,
 			exec::{self, Await, Got, WResult, Zw, then},
 			keymap::Bind,
 			utils,
 		},
-		zsh::{subst::strmetasort, wcwidth::wcwidth},
+		zsh::subst::strmetasort,
 	},
 	zshopt::ZshOpt,
 };
@@ -70,11 +73,9 @@ fn zw_int(v: &[u8]) -> i64 {
 }
 
 /// zsh `ZMB_nicewidth`: the columns `s` takes as `nicezputs` prints it.
-fn nicewidth(s: &[u8]) -> i64 {
-	utils::nicedup(s)
-		.chars()
-		.map(|c| i64::from(wcwidth(c).max(0)))
-		.sum()
+fn nicewidth(s: &[u8], cs: Charset) -> i64 {
+	let shown = niceformat(s, false, cs);
+	i64::try_from(nice_width(&shown, cs)).unwrap_or(i64::MAX)
 }
 
 /// The layout zsh `listlist` computes.
@@ -215,7 +216,7 @@ fn layout(data: &[Vec<u8>], lens: &[i64], cols: i64, packed: bool, rowsfirst: bo
 }
 
 /// The list as zsh `listlist` prints it (no trailing newline).
-fn list_text(data: &[Vec<u8>], lens: &[i64], l: &Layout, rowsfirst: bool) -> Vec<u8> {
+fn list_text(data: &[Vec<u8>], lens: &[i64], l: &Layout, rowsfirst: bool, cs: Charset) -> Vec<u8> {
 	let mut out = Vec::new();
 	let pad = |out: &mut Vec<u8>, col: usize, len: i64| {
 		let w = if l.pack {
@@ -229,7 +230,7 @@ fn list_text(data: &[Vec<u8>], lens: &[i64], l: &Layout, rowsfirst: bool) -> Vec
 	};
 	if l.ncols == 0 {
 		for (i, p) in data.iter().enumerate() {
-			out.extend_from_slice(&utils::nicedup(p));
+			out.extend_from_slice(&niceformat(p, false, cs));
 			if i + 1 < data.len() {
 				out.push(b'\n');
 			}
@@ -239,7 +240,7 @@ fn list_text(data: &[Vec<u8>], lens: &[i64], l: &Layout, rowsfirst: bool) -> Vec
 	if rowsfirst {
 		let mut col = 1;
 		for (i, p) in data.iter().enumerate() {
-			out.extend_from_slice(&utils::nicedup(p));
+			out.extend_from_slice(&niceformat(p, false, cs));
 			if col == l.ncols {
 				col = 0;
 				if i + 1 < data.len() {
@@ -256,7 +257,7 @@ fn list_text(data: &[Vec<u8>], lens: &[i64], l: &Layout, rowsfirst: bool) -> Vec
 		let mut p = line;
 		let mut col = 1;
 		while p < data.len() {
-			out.extend_from_slice(&utils::nicedup(&data[p]));
+			out.extend_from_slice(&niceformat(&data[p], false, cs));
 			if col == l.ncols {
 				break;
 			}
@@ -287,7 +288,8 @@ pub fn listlist(zw: &mut Zw<'_, '_>, items: Vec<BString>, next: ListDone) -> WRe
 		coll.as_ref(),
 	);
 	let data: Vec<Vec<u8>> = data.iter().map(|s| unmetafy(s)).collect();
-	let lens: Vec<i64> = data.iter().map(|p| nicewidth(p) + 2).collect();
+	let cs = utils::nice_charset(&zw.ed.ls);
+	let lens: Vec<i64> = data.iter().map(|p| nicewidth(p, cs) + 2).collect();
 	let (cols, lines) = term_size(zw);
 	let packed = zw.isset(ZshOpt::Listpacked);
 	let rowsfirst = zw.isset(ZshOpt::Listrowsfirst);
@@ -300,7 +302,7 @@ pub fn listlist(zw: &mut Zw<'_, '_>, items: Vec<BString>, next: ListDone) -> WRe
 	let num = data.len();
 	let max = zw.getiparam(b"LISTMAX");
 	let nlines = i64::try_from(l.nlines).unwrap_or(i64::MAX);
-	let p = Print { data, lens, l, rowsfirst, clearflag, lines, next };
+	let p = Print { data, lens, l, rowsfirst, cs, clearflag, lines, next };
 	let ask =
 		(max > 0 && i64::try_from(num).unwrap_or(i64::MAX) > max) || (max == 0 && nlines > lines);
 	if !ask {
@@ -358,6 +360,8 @@ struct Print {
 	lens:      Vec<i64>,
 	l:         Layout,
 	rowsfirst: bool,
+	/// The character set the items print in ([`utils::nice_charset`]).
+	cs:        Charset,
 	/// zsh `clearflag` as `listlist` set it.
 	clearflag: bool,
 	/// zsh `zterm_lines`.
@@ -374,7 +378,7 @@ fn print_list(zw: &mut Zw<'_, '_>, p: Print) -> WResult {
 	} else {
 		0
 	};
-	let mut out = list_text(&p.data, &p.lens, &p.l, p.rowsfirst);
+	let mut out = list_text(&p.data, &p.lens, &p.l, p.rowsfirst, p.cs);
 	let mut clear = p.clearflag;
 	if clear {
 		let n = nlines + i64::from(zw.zle.display.nlnct) - 1;
@@ -749,7 +753,7 @@ pub fn whereis(zw: &mut Zw<'_, '_>) -> WResult {
 			let Some(name) = name else {
 				return WResult::Done(1);
 			};
-			let mut msg = BString::from(utils::nicedup(&name));
+			let mut msg = BString::from(utils::nicedup(&name, &zw.ed.ls));
 			let km = zw.ed.keymap.clone();
 			let mut found = 0usize;
 			// zsh `scanfindfunc` over `scankeymap(curkeymap, 1, …)`: the

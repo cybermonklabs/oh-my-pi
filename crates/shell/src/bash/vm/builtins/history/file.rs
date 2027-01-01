@@ -27,6 +27,7 @@ use super::{
 	words::lex_words,
 };
 use crate::bash::{
+	diag::{self, bformat},
 	pattern::zsh::{CharEnv, PatFlags, Pattern},
 	syntax::zsh::tok::{metafy, unmetafy},
 };
@@ -444,14 +445,14 @@ pub fn readhistfile(
 		match lockhistfile(steps, l, o, &fn_, true)? {
 			Lock::Ok => {},
 			Lock::Permanent => {
-				r.warn(format!(
+				r.warn(bformat!(
 					"locking failed for {}: {}: reading anyway",
-					fn_.to_str_lossy(),
+					diag::raw(&fn_),
 					lock_errno(l)
 				));
 			},
 			Lock::Failed => {
-				r.err(format!("locking failed for {}: {}", fn_.to_str_lossy(), lock_errno(l)));
+				r.err(bformat!("locking failed for {}: {}", diag::raw(&fn_), lock_errno(l)));
 				return Ok(());
 			},
 		}
@@ -463,7 +464,7 @@ pub fn readhistfile(
 		},
 		_ => {
 			if err {
-				r.err(format!("can't read history file {}", fn_.to_str_lossy()));
+				r.err(bformat!("can't read history file {}", diag::raw(&fn_)));
 			}
 		},
 	}
@@ -654,7 +655,7 @@ pub fn savehistfile(
 		}
 	} else {
 		if lockhistfile(steps, l, o, &fn_, true)? != Lock::Ok {
-			r.err(format!("locking failed for {}: {}", fn_.to_str_lossy(), lock_errno(l)));
+			r.err(bformat!("locking failed for {}: {}", diag::raw(&fn_), lock_errno(l)));
 			return Ok(());
 		}
 		first = Some(0);
@@ -704,9 +705,9 @@ pub fn savehistfile(
 							} else {
 								"history not saved"
 							};
-							r.err(format!(
+							r.err(bformat!(
 								"rewriting {} would change its ownership -- {what}",
-								fn_.to_str_lossy()
+								diag::raw(&fn_)
 							));
 							err = false;
 						}
@@ -797,7 +798,7 @@ pub fn savehistfile(
 					l.flock = false;
 				}
 			} else {
-				r.err(format!("can't rename {}.new to $HISTFILE", fn_.to_str_lossy()));
+				r.err(bformat!("can't rename {}.new to $HISTFILE", diag::raw(&fn_)));
 				ok = false;
 				err = false;
 			}
@@ -821,9 +822,9 @@ pub fn savehistfile(
 	if !ok && err {
 		let e = errno.map_or_else(|| "file exists".to_owned(), |e| e.msg.to_str_lossy().into_owned());
 		if tmpfile.is_some() {
-			r.err(format!("failed to write history file {}.new: {e}", fn_.to_str_lossy()));
+			r.err(bformat!("failed to write history file {}.new: {e}", diag::raw(&fn_)));
 		} else {
-			r.err(format!("failed to write history file {}: {e}", fn_.to_str_lossy()));
+			r.err(bformat!("failed to write history file {}: {e}", diag::raw(&fn_)));
 		}
 	}
 	unlockhistfile(steps, l, &fn_)?;

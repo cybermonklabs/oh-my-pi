@@ -407,7 +407,11 @@ pub fn start(argv: &[BString], whole_stdin: bool) -> Start {
 				.first()
 				.cloned()
 				.unwrap_or_else(|| BString::from("bash"));
-			let _ = io::stderr().write_all(&err.render(&name));
+			let shown = err.render_env(&name, |var| {
+				std::env::var_os(String::from_utf8_lossy(var).as_ref())
+					.map(std::ffi::OsString::into_encoded_bytes)
+			});
+			let _ = io::stderr().write_all(&shown);
 			return Start::Exit(err.status());
 		},
 	};

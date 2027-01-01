@@ -4,13 +4,13 @@
 
 use std::fmt::Write as _;
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 use strum::IntoEnumIterator;
 
 use super::{Ctx, R, done};
 use crate::bash::{
 	ControlHandle, Platform, SigTarget, Signal, Vpid,
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	vm::proc::{JobLookup, JobState},
 };
 
@@ -74,7 +74,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			let attached = &first[2..];
 			let spec = if attached.is_empty() {
 				let Some(spec) = args.get(1) else {
-					ctx.usage(format!("{}: option requires an argument", first.as_bstr()));
+					ctx.usage(bformat!("{}: option requires an argument", raw(&first)));
 					return done(2);
 				};
 				i = 2;
@@ -149,15 +149,15 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						status = 1;
 						continue;
 					},
-					TargetError::NoSuchJob => format!("{}: no such job", arg.as_bstr()),
+					TargetError::NoSuchJob => bformat!("{}: no such job", raw(&arg)),
 					TargetError::NotAnId => {
 						// bash `sh_badpid`.
-						format!("`{}': not a pid or valid job spec", arg.as_bstr())
+						bformat!("`{}': not a pid or valid job spec", raw(&arg))
 					},
-					TargetError::NoSuchProcess => format!("({}) - No such process", arg.as_bstr()),
-					TargetError::GroupGone(pid) => format!("({pid}) - No such process"),
+					TargetError::NoSuchProcess => bformat!("({}) - No such process", raw(&arg)),
+					TargetError::GroupGone(pid) => bformat!("({pid}) - No such process"),
 					TargetError::Host(e) => {
-						format!("({}) - {}", arg.as_bstr(), crate::bash::diag::strerror(&e))
+						bformat!("({}) - {}", raw(&arg), crate::bash::diag::strerror(&e))
 					},
 				};
 				ctx.usage(msg);

@@ -1,6 +1,6 @@
 //! Names: aliases, `type`, `command -v`, `compgen`, `hash`.
 
-use std::{collections::HashMap, io::Write};
+use std::collections::HashMap;
 
 use bstr::{BStr, BString, ByteSlice};
 
@@ -11,7 +11,7 @@ use super::{
 	vars::{Lhs, all_functions},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	host::{ResolveCtx, Resolved, Via},
 	ids::IntrinsicId,
 	pattern::PatOpts,
@@ -170,11 +170,13 @@ fn all_aliases(ctx: &mut Ctx<'_, '_>) -> Result<Vec<(BString, BString)>, Need> {
 		.collect())
 }
 
+/// bash `print_alias`: the value through `sh_single_quote`, unprintable
+/// bytes as they are.
 fn alias_line(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
 	out.extend_from_slice(b"alias ");
 	out.extend_from_slice(name);
 	out.push(b'=');
-	out.extend_from_slice(&quote::single(value));
+	out.extend_from_slice(&quote::sh_single_quote(value));
 	out.push(b'\n');
 }
 
@@ -643,8 +645,8 @@ pub fn compgen(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let actions = unique;
 	for c in *b"FC" {
 		if o.has(c) {
-			let msg = format!("warning: -{} option may not work as you expect", char::from(c));
-			ctx.err(Diag::Warning { msg: msg.into() });
+			let msg = bformat!("warning: -{} option may not work as you expect", raw(&[c]));
+			ctx.err(Diag::Warning { msg });
 		}
 	}
 	let dialect = ctx.vp.mode.dialect();
@@ -893,11 +895,11 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					quote::printable_filename(&path, utf8, true),
 					quote::printable_filename(&name, utf8, true),
 				);
-				writeln!(out, "builtin hash -p {} {}", p.as_bstr(), n.as_bstr())
+				bformat!("builtin hash -p {} {}\n", raw(&p), raw(&n))
 			} else {
-				writeln!(out, "{hits:4}\t{}", path.as_bstr())
+				bformat!("{hits:4}\t{}\n", raw(&path))
 			};
-			line.expect("writing to a Vec cannot fail");
+			out.extend_from_slice(&line);
 		}
 		ctx.out(&out);
 		return done(0);
@@ -943,16 +945,14 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if o.has(b't') {
 			match found {
 				Some(p) if reusable => {
-					writeln!(out, "builtin hash -p {} {}", p.as_bstr(), name.as_bstr())
-						.expect("writing to a Vec cannot fail");
+					out.extend_from_slice(&bformat!("builtin hash -p {} {}\n", raw(&p), raw(&name)));
 				},
 				Some(p) if single => {
 					out.extend_from_slice(&p);
 					out.push(b'\n');
 				},
 				Some(p) => {
-					writeln!(out, "{}\t{}", name.as_bstr(), p.as_bstr())
-						.expect("writing to a Vec cannot fail");
+					out.extend_from_slice(&bformat!("{}\t{}\n", raw(&name), raw(&p)));
 				},
 				None => {
 					ctx.out(&std::mem::take(&mut out));

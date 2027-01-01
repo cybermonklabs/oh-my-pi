@@ -20,6 +20,7 @@ use bstr::{BString, ByteSlice};
 
 use super::{Ctx, R, done, zsh_args::Ops};
 use crate::bash::{
+	diag::{bformat, raw},
 	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	vm::{Cx, Kernel, proc::Vproc, state},
 };
@@ -306,13 +307,13 @@ pub fn zprof(ctx: &mut Ctx<'_, '_>, ops: &Ops) -> R {
 		ctx.store_record(KeyBuf::Misc(MiscKey::ZshZprof), Some(p.encode()));
 		return done(0);
 	}
-	ctx.out(report(&p).as_bytes());
+	ctx.out(&report(&p));
 	done(0)
 }
 
 /// The `zprof` listing.
-fn report(p: &Prof) -> String {
-	use std::{cmp::Ordering, fmt::Write};
+fn report(p: &Prof) -> Vec<u8> {
+	use std::cmp::Ordering;
 
 	let desc = |a: f64, b: f64| b.partial_cmp(&a).unwrap_or(Ordering::Equal);
 	// zsh's lists are newest first.
@@ -325,15 +326,16 @@ fn report(p: &Prof) -> String {
 	}
 	let mut arcs: Vec<usize> = (0..p.arcs.len()).rev().collect();
 	arcs.sort_by(|&a, &b| desc(p.arcs[a].time, p.arcs[b].time));
-	let mut out = String::from(
+	let mut out = Vec::from(
 		"num  calls                time                       self            \
-		 name\n-----------------------------------------------------------------------------------\n",
+		 name\n-----------------------------------------------------------------------------------\n"
+			.as_bytes(),
 	);
-	let fline = |out: &mut String, i: usize| {
+	// Names are written as they are (zsh `printf("%s")`).
+	let fline = |out: &mut Vec<u8>, i: usize| {
 		let f = &p.funcs[i];
-		let _ = writeln!(
-			out,
-			"{:>2}) {:>4}       {} {}  {}%  {} {}  {}%  {}",
+		out.extend_from_slice(&bformat!(
+			"{:>2}) {:>4}       {} {}  {}%  {} {}  {}%  {}\n",
 			nums[i],
 			f.calls,
 			f2(f.time, 8),
@@ -342,13 +344,12 @@ fn report(p: &Prof) -> String {
 			f2(f.self_, 8),
 			f2(f.self_ / d(f.calls), 8),
 			f2(f.self_ / total * 100.0, 6),
-			f.name.as_bstr()
-		);
+			raw(&f.name)
+		));
 	};
-	let aline = |out: &mut String, a: &Parc, other: usize, calls: i64| {
-		let _ = writeln!(
-			out,
-			"    {:>4}/{:<4}  {} {}  {}%  {} {}             {} [{}]",
+	let aline = |out: &mut Vec<u8>, a: &Parc, other: usize, calls: i64| {
+		out.extend_from_slice(&bformat!(
+			"    {:>4}/{:<4}  {} {}  {}%  {} {}             {} [{}]\n",
 			a.calls,
 			calls,
 			f2(a.time, 8),
@@ -356,19 +357,22 @@ fn report(p: &Prof) -> String {
 			f2(a.time / total * 100.0, 6),
 			f2(a.self_, 8),
 			f2(a.self_ / d(a.calls), 8),
-			p.funcs[other].name.as_bstr(),
+			raw(&p.funcs[other].name),
 			nums[other]
-		);
+		));
 	};
 	for &i in &fs {
 		fline(&mut out, i);
 	}
 	fs.sort_by(|&a, &b| desc(p.funcs[a].time, p.funcs[b].time));
 	for &i in &fs {
-		out.push_str(concat!(
-			"\n-------------------------------------------",
-			"----------------------------------------\n\n",
-		));
+		out.extend_from_slice(
+			concat!(
+				"\n-------------------------------------------",
+				"----------------------------------------\n\n",
+			)
+			.as_bytes(),
+		);
 		for &ai in &arcs {
 			let a = &p.arcs[ai];
 			if a.to == i {
@@ -432,7 +436,7 @@ mod tests {
 				 outer [2]\n 1)    2           3.00     1.50   75.00%      3.00     1.50   75.00%  \
 				 inner\n"
 			);
-		assert_eq!(report(&p), want);
+		assert_eq!(report(&p), want.as_bytes());
 	}
 
 	#[test]

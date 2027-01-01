@@ -21,7 +21,7 @@
 
 use std::{fmt::Write as _, io};
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BString, ByteSlice};
 
 use super::{
 	Ctx, R, done,
@@ -29,6 +29,7 @@ use super::{
 	zsh_mod_util::{zsh_errmsg, zstrtol},
 };
 use crate::bash::{
+	diag::{self, bformat},
 	host::Rlimit,
 	store::{Key, KeyBuf, MiscKey, Record},
 };
@@ -516,21 +517,21 @@ fn resource(ctx: &mut Ctx<'_, '_>, s: &[u8]) -> Option<usize> {
 		if let Ok(n) = usize::try_from(n) {
 			return Some(n);
 		}
-		ctx.usage(format!("no such resource: {}", s.as_bstr()));
+		ctx.usage(bformat!("no such resource: {}", diag::raw(&s)));
 		return None;
 	}
 	let mut found = None;
 	for (i, r) in RESINFO.iter().enumerate() {
 		if r.name.as_bytes().starts_with(s) {
 			if found.is_some() {
-				ctx.usage(format!("ambiguous resource specification: {}", s.as_bstr()));
+				ctx.usage(bformat!("ambiguous resource specification: {}", diag::raw(&s)));
 				return None;
 			}
 			found = Some(i);
 		}
 	}
 	if found.is_none() {
-		ctx.usage(format!("no such resource: {}", s.as_bstr()));
+		ctx.usage(bformat!("no such resource: {}", diag::raw(&s)));
 	}
 	found
 }
@@ -578,7 +579,7 @@ pub fn limit(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 /// warning otherwise.
 fn limit_value(ctx: &mut Ctx<'_, '_>, lim: usize, s: &[u8]) -> Option<u64> {
 	let scaling = |ctx: &mut Ctx<'_, '_>, rest: &[u8]| {
-		ctx.usage(format!("unknown scaling factor: {}", rest.as_bstr()));
+		ctx.usage(bformat!("unknown scaling factor: {}", diag::raw(&rest)));
 		None
 	};
 	if lim >= NLIMITS {
@@ -728,7 +729,7 @@ fn ulimit_in(ctx: &mut Ctx<'_, '_>, st: &mut State, args: &[BString]) -> i32 {
 						};
 						let (n, rest) = zstrtol(number);
 						if !rest.is_empty() {
-							ctx.usage(format!("invalid number: {}", number.as_bstr()));
+							ctx.usage(bformat!("invalid number: {}", diag::raw(&number)));
 							return 1;
 						}
 						#[allow(clippy::cast_possible_truncation, reason = "zsh's (int) cast")]
@@ -751,7 +752,7 @@ fn ulimit_in(ctx: &mut Ctx<'_, '_>, st: &mut State, args: &[BString]) -> i32 {
 					},
 					_ => {
 						let Some(r) = find_resource(c) else {
-							ctx.usage(format!("bad option: -{}", BStr::new(&[c])));
+							ctx.usage_shown(format_args!("bad option: -{}", diag::zchar(c)));
 							return 1;
 						};
 						res = Some(r);
@@ -812,7 +813,7 @@ fn ulimit_in(ctx: &mut Ctx<'_, '_>, st: &mut State, args: &[BString]) -> i32 {
 			} else {
 				let (v, rest) = zstrtorlimt(arg);
 				if !rest.is_empty() {
-					ctx.usage(format!("invalid number: {}", arg.as_bstr()));
+					ctx.usage(bformat!("invalid number: {}", diag::raw(&arg)));
 					return 1;
 				}
 				match RESINFO.get(res) {

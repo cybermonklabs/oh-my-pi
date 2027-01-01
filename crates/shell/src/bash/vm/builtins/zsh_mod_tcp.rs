@@ -21,6 +21,7 @@ use super::{
 	zsh_mod_system::{atoi, errmsg, fd_probe, set_errno, setiparam},
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	socket::{IpFamily, ListenStage, SockAddr},
 	store::{Key, KeyBuf, MiscKey, Record},
 	vm::{
@@ -192,7 +193,7 @@ pub fn ztcp(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	if let Some(d) = ops.arg(b'd').map(<[u8]>::to_vec) {
 		targetfd = atoi(&d);
 		if targetfd == 0 {
-			ctx.usage(format!("{} is an invalid argument to -d", BStr::new(&d)));
+			ctx.usage(bformat!("{} is an invalid argument to -d", raw(&d)));
 			return done(1);
 		}
 	}
@@ -204,11 +205,11 @@ pub fn ztcp(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		let fd = atoi(arg);
 		let sess = sessions(ctx)?.into_iter().find(|s| s.fd == fd);
 		if fd == 0 {
-			ctx.usage(format!("{} is an invalid argument to -c", arg.as_bstr()));
+			ctx.usage(bformat!("{} is an invalid argument to -c", raw(&arg)));
 			return done(1);
 		}
 		let Some(sess) = sess else {
-			ctx.usage(format!("fd {} not found in tcp table", arg.as_bstr()));
+			ctx.usage(bformat!("fd {} not found in tcp table", raw(&arg)));
 			return done(1);
 		};
 		if sess.kind == SessionKind::Zftp && !force {
@@ -280,7 +281,7 @@ pub fn ztcp(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return done(1);
 		}
 		let Some(sess) = sessions(ctx)?.into_iter().find(|s| s.fd == lfd) else {
-			ctx.usage(format!("fd {} is not registered as a tcp connection", arg.as_bstr()));
+			ctx.usage(bformat!("fd {} is not registered as a tcp connection", raw(&arg)));
 			return done(1);
 		};
 		if sess.kind != SessionKind::Listen {
@@ -325,7 +326,7 @@ pub fn ztcp(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let addrs = match fd_probe(ctx, FdProbe::Resolve { host: host.clone(), family: IpFamily::V4 })? {
 		FdAnswer::Addrs(a) if !a.is_empty() => a,
 		_ => {
-			ctx.usage(format!("host resolution failure: {}", host.as_bstr()));
+			ctx.usage(bformat!("host resolution failure: {}", raw(&host)));
 			return done(1);
 		},
 	};
@@ -356,7 +357,7 @@ pub fn ztcp(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	if verbose {
 		// zsh prints the port as it holds it, in network byte order.
 		let shown = i32::from(port.to_be());
-		ctx.out(format!("{}:{shown} is now on fd {fd}\n", host.as_bstr()).as_bytes());
+		ctx.out(&bformat!("{}:{shown} is now on fd {fd}\n", raw(&host)));
 	}
 	done(0)
 }

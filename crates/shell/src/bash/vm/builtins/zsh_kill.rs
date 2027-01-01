@@ -6,7 +6,7 @@
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{
 	Ctx, R, done,
@@ -14,7 +14,10 @@ use super::{
 	zsh_args::isset,
 };
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, diag, vm::proc::JobState, zshopt::ZshOpt,
+	ControlHandle, Platform, SigTarget, Signal, diag,
+	diag::{bformat, raw},
+	vm::proc::JobState,
+	zshopt::ZshOpt,
 };
 
 /// zsh `SIGCOUNT`: the signals `kill -l` lists (`$signals[2,32]`).
@@ -95,11 +98,11 @@ fn list(ctx: &mut Ctx<'_, '_>, args: &[BString], platform: Platform) -> R {
 			if let Some(n) = sig_number(name, platform, true) {
 				ctx.out(format!("{n}\n").as_bytes());
 			} else {
-				ctx.usage(format!("unknown signal: SIG{}", name.as_bstr()));
+				ctx.usage(bformat!("unknown signal: SIG{}", raw(&name)));
 				status += 1;
 			}
 		} else if !rest.is_empty() {
-			ctx.usage(format!("unknown signal: SIG{}", rest.as_bstr()));
+			ctx.usage(bformat!("unknown signal: SIG{}", raw(&rest)));
 			status += 1;
 		} else {
 			let mut sig = i64::from(v as i32);
@@ -132,7 +135,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if a1.is_some_and(|c| c.is_ascii_digit()) {
 			let (v, end) = zstrtol(&a[1..]);
 			if 1 + end != a.len() {
-				ctx.usage(format!("invalid signal number: {}", a.as_bstr()));
+				ctx.usage(bformat!("invalid signal number: {}", raw(&a)));
 				return done(1);
 			}
 			sig = v;
@@ -153,7 +156,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				rest = &rest[1..];
 				let (v, end) = zstrtol(n);
 				if end != n.len() {
-					ctx.usage(format!("invalid signal number: {}", n.as_bstr()));
+					ctx.usage(bformat!("invalid signal number: {}", raw(&n)));
 					return done(1);
 				}
 				sig = v;
@@ -179,7 +182,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				} else if let Some(n) = sig_number(name, platform, false) {
 					n
 				} else {
-					ctx.usage(format!("unknown signal: SIG{}", name.as_bstr()));
+					ctx.usage(bformat!("unknown signal: SIG{}", raw(&name)));
 					ctx.usage("type kill -l for a list of signals");
 					return done(1);
 				};
@@ -214,7 +217,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	for arg in rest {
 		let is_job = arg.first() == Some(&b'%');
 		if !is_job && !isanum(arg) {
-			ctx.usage(format!("illegal pid: {}", arg.as_bstr()));
+			ctx.usage(bformat!("illegal pid: {}", raw(&arg)));
 			status += 1;
 			continue;
 		}
@@ -225,7 +228,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				continue;
 			}
 			// `EINVAL`.
-			ctx.usage(format!("kill {} failed: invalid argument", arg.as_bstr()));
+			ctx.usage(bformat!("kill {} failed: invalid argument", raw(&arg)));
 			status += 1;
 			continue;
 		};
@@ -276,7 +279,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			) => Some("no such process".to_owned()),
 		};
 		if let Some(msg) = failed {
-			ctx.usage(format!("kill {} failed: {msg}", arg.as_bstr()));
+			ctx.usage(bformat!("kill {} failed: {msg}", raw(&arg)));
 			status += 1;
 		}
 	}

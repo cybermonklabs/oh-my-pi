@@ -2,11 +2,11 @@
 //! `strmatch` loadable (bash `builtins/{builtin,enable,times,ulimit}.def`,
 //! `examples/loadables/strmatch.c`).
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Ctx, R, doc_table::TABLE, done, help::STRMATCH, io::invalid_number, opts};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	host::Rlimit,
 	ids::IntrinsicId,
 	pattern::PatOpts,
@@ -156,7 +156,7 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				loaded_list.remove(i);
 				disabled.retain(|d| d != name);
 			} else if names.iter().any(|&(n, _)| n.as_bytes() == name.as_slice()) {
-				ctx.usage(format!("{}: not dynamically loaded", name.as_bstr()));
+				ctx.usage(bformat!("{}: not dynamically loaded", raw(&name)));
 				status = 1;
 			} else {
 				ctx.err(Diag::NotABuiltin { name: name.clone() });
@@ -191,18 +191,17 @@ fn load(ctx: &mut Ctx<'_, '_>, file: &[u8], names: &[BString], disable: bool) ->
 	let mut any = false;
 	for name in names {
 		if name.contains(&b'/') {
-			ctx.usage(format!("{}: builtin names may not contain slashes", name.as_bstr()));
+			ctx.usage(bformat!("{}: builtin names may not contain slashes", raw(&name)));
 			continue;
 		}
 		if name.as_slice() != STRMATCH.name.as_bytes() {
 			let utf8 = locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
 			ctx.err(Diag::Unsupported {
-				what: format!(
+				what: bformat!(
 					"cannot open shared object {}: dynamic loading of `{}'",
-					quote::printable_filename(file, utf8, false).as_bstr(),
-					name.as_bstr()
-				)
-				.into(),
+					raw(&quote::printable_filename(file, utf8, false)),
+					raw(&name)
+				),
 			});
 			continue;
 		}
@@ -255,7 +254,7 @@ fn no_options<'a>(
 	match args.first() {
 		Some(a) if a.as_slice() == b"--" => Ok(&args[1..]),
 		Some(a) if a.len() > 1 && a[0] == b'-' => {
-			ctx.usage(format!("-{}: invalid option", char::from(a[1])));
+			ctx.usage(bformat!("-{}: invalid option", raw(&[a[1]])));
 			ctx.out_fd(2, usage);
 			Err(2)
 		},
@@ -414,7 +413,7 @@ pub fn ulimit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						.find(|l| l.opt == c)
 						.filter(|l| supported(ctx, l))
 					else {
-						ctx.usage(format!("-{}: invalid option", char::from(c)));
+						ctx.usage(bformat!("-{}: invalid option", raw(&[c])));
 						ctx.builtin_usage();
 						return done(2);
 					};
@@ -513,7 +512,7 @@ fn limit_one(
 				.and_then(|s| s.parse::<u64>().ok())
 				.and_then(|v| v.checked_mul(l.factor));
 			let Some(value) = value else {
-				ctx.usage(format!("{}: limit out of range", arg.as_bstr()));
+				ctx.usage(bformat!("{}: limit out of range", raw(&arg)));
 				return false;
 			};
 			Some(value)

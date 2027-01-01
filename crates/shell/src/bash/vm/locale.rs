@@ -89,6 +89,15 @@ pub fn charset_root(
 	Ok(cs)
 }
 
+/// [`charset_of`] the first of `LC_ALL`, `LC_CTYPE` and `LANG` that `get`
+/// finds set and not empty (a new shell's environment); bytes when none is.
+pub fn charset_env(get: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Charset {
+	CTYPE_VARS
+		.iter()
+		.find_map(|name| get(name).filter(|v| !v.is_empty()))
+		.map_or(Charset::Bytes, |v| charset_of(&v))
+}
+
 /// Whether the shell's locale is UTF-8 ([`charset`] is [`Charset::Utf8`]).
 pub fn is_utf8(k: &mut Kernel, store: &mut dyn StateStore, vp: &Vproc) -> bool {
 	charset(k, store, vp) == Charset::Utf8

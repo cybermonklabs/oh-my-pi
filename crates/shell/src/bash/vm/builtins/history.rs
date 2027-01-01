@@ -22,7 +22,7 @@ use bstr::{BString, ByteSlice};
 
 use super::{Control, Ctx, Outcome, R, done, number, opts};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::Dialect,
 	store::{Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError},
 	vm::{
@@ -416,7 +416,7 @@ pub fn fc(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 					break;
 				},
 				c => {
-					ctx.usage(format!("-{}: invalid option", char::from(c)));
+					ctx.usage(bformat!("-{}: invalid option", raw(&[c])));
 					ctx.builtin_usage();
 					return done(2);
 				},
@@ -526,7 +526,7 @@ fn delete(ctx: &mut Ctx<'_, '_>, mut list: List, arg: &BString) -> R {
 		.position(|&c| c == b'-')
 		.map(|i| i + lead);
 	let out_of_range = |ctx: &mut Ctx<'_, '_>, what: &[u8]| {
-		ctx.usage(format!("{}: history position out of range", what.as_bstr()));
+		ctx.usage(bformat!("{}: history position out of range", raw(&what)));
 		done(1)
 	};
 	let (start, end) = if let Some(dash) = dash {
@@ -543,7 +543,7 @@ fn delete(ctx: &mut Ctx<'_, '_>, mut list: List, arg: &BString) -> R {
 		(start, end)
 	} else {
 		let Some(n) = number(arg) else {
-			ctx.usage(format!("{}: invalid number", arg.as_bstr()));
+			ctx.usage(bformat!("{}: invalid number", raw(&arg)));
 			return done(1);
 		};
 		let Some(at) = position(arg, n, &list) else {

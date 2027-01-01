@@ -14,6 +14,7 @@ use super::{
 	wflags, zle_mut,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	vm::builtins::{
 		Control, Ctx, Need, Outcome, R, done,
 		zsh_args::{Ops, isset},
@@ -56,11 +57,11 @@ pub fn zle(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	};
 	let (o, min, max) = OPNS[i];
 	if args.len() < min {
-		ctx.usage(format!("not enough arguments for -{}", char::from(o)));
+		ctx.usage(bformat!("not enough arguments for -{}", raw(&[o])));
 		return done(1);
 	}
 	if max.is_some_and(|m| args.len() > m) {
-		ctx.usage(format!("too many arguments for -{}", char::from(o)));
+		ctx.usage(bformat!("too many arguments for -{}", raw(&[o])));
 		return done(1);
 	}
 	match o {
@@ -86,9 +87,9 @@ fn active(ctx: &Ctx<'_, '_>) -> bool {
 }
 
 /// `name` for a message (zsh `%s` of `zwarnnam`: `nicezputs`).
-fn nice(ctx: &mut Ctx<'_, '_>, s: &[u8]) -> Result<String, Need> {
+fn nice(ctx: &mut Ctx<'_, '_>, s: &[u8]) -> Result<Vec<u8>, Need> {
 	let cs = charset(ctx)?;
-	Ok(String::from_utf8_lossy(&niceformat(s, false, cs)).into_owned())
+	Ok(niceformat(s, false, cs))
 }
 
 /// zsh `bin_zle_list`.
@@ -186,12 +187,12 @@ fn delete(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			Ok(()) => {},
 			Err(BindError::NoSuch) => {
 				let n = nice(ctx, a)?;
-				ctx.usage(format!("no such widget `{n}'"));
+				ctx.usage(bformat!("no such widget `{n}'", n = raw(&n)));
 				ret = 1;
 			},
 			Err(BindError::Protected) => {
 				let n = nice(ctx, a)?;
-				ctx.usage(format!("widget name `{n}' is protected"));
+				ctx.usage(bformat!("widget name `{n}' is protected", n = raw(&n)));
 				ret = 1;
 			},
 		}
@@ -206,12 +207,12 @@ fn link(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Ok(()) => done(0),
 		Err(BindError::NoSuch) => {
 			let n = nice(ctx, &args[0])?;
-			ctx.usage(format!("no such widget `{n}'"));
+			ctx.usage(bformat!("no such widget `{n}'", n = raw(&n)));
 			done(1)
 		},
 		Err(BindError::Protected) => {
 			let n = nice(ctx, &args[1])?;
-			ctx.usage(format!("widget name `{n}' is protected"));
+			ctx.usage(bformat!("widget name `{n}' is protected", n = raw(&n)));
 			done(1)
 		},
 	}
@@ -224,7 +225,7 @@ fn new(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let r = Arc::make_mut(&mut zle_mut(ctx.k, ctx.cx, ctx.vp).widgets).define(&args[0], w);
 	if r.is_err() {
 		let n = nice(ctx, &args[0])?;
-		ctx.usage(format!("widget name `{n}' is protected"));
+		ctx.usage(bformat!("widget name `{n}' is protected", n = raw(&n)));
 		return done(1);
 	}
 	done(0)
@@ -251,7 +252,7 @@ fn complete(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		.is_some_and(|w| w.flags & wflags::ISCOMP != 0);
 	if !iscomp {
 		let n = nice(ctx, &args[1])?;
-		ctx.usage(format!("invalid widget `{n}'"));
+		ctx.usage(bformat!("invalid widget `{n}'", n = raw(&n)));
 		return done(1);
 	}
 	let w = Widget {
@@ -261,7 +262,7 @@ fn complete(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let r = Arc::make_mut(&mut zle_mut(ctx.k, ctx.cx, ctx.vp).widgets).define(&args[0], w);
 	if r.is_err() {
 		let n = nice(ctx, &args[0])?;
-		ctx.usage(format!("widget name `{n}' is protected"));
+		ctx.usage(bformat!("widget name `{n}' is protected", n = raw(&n)));
 		return done(1);
 	}
 	done(0)
@@ -490,7 +491,7 @@ fn flags(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			b"vichange" => None,
 			_ => {
 				let n = nice(ctx, f)?;
-				ctx.usage(format!("invalid flag `{n}' given to zle -f"));
+				ctx.usage(bformat!("invalid flag `{n}' given to zle -f", n = raw(&n)));
 				ret = 1;
 				continue;
 			},
@@ -532,7 +533,7 @@ fn fd(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			fd = n;
 		} else {
 			let n = nice(ctx, a)?;
-			ctx.usage(format!("Bad file descriptor number for -F: {n}"));
+			ctx.usage(bformat!("Bad file descriptor number for -F: {n}", n = raw(&n)));
 			return done(1);
 		}
 	}
@@ -611,7 +612,7 @@ fn transform(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		0 => done(0),
 		2 => {
 			let n = nice(ctx, &args[0])?;
-			ctx.usage(format!("-T: no such transformation '{n}'"));
+			ctx.usage(bformat!("-T: no such transformation '{n}'", n = raw(&n)));
 			done(1)
 		},
 		b => {
@@ -700,7 +701,7 @@ fn call(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				b'w' => setbindk = true,
 				_ => {
 					let n = nice(ctx, a)?;
-					ctx.usage(format!("unknown option: {n}"));
+					ctx.usage(bformat!("unknown option: {n}", n = raw(&n)));
 					return done(1);
 				},
 			}

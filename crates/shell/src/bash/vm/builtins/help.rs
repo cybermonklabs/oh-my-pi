@@ -9,6 +9,7 @@ use super::{
 	done, misc, number, opts,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	pattern::{PatOpts, glob::glob_pattern_p},
 	store::OptId,
 	vm::locale,
@@ -208,8 +209,9 @@ pub fn help(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	}
 	if found == 0 {
 		let p = pattern.as_bstr();
-		ctx.usage(format!(
-			"no help topics match `{p}'.  Try `help help' or `man -k {p}' or `info {p}'."
+		ctx.usage(bformat!(
+			"no help topics match `{p}'.  Try `help help' or `man -k {p}' or `info {p}'.",
+			p = raw(p)
 		));
 		return done(1);
 	}

@@ -90,8 +90,12 @@ pub struct LineState {
 	/// `isset(COMBININGCHARS)`, as [`pre_widget`] last saw it: zero-width
 	/// characters stay with the character before them.
 	pub combining:      bool,
-	/// `isset(PRINTEIGHTBIT)`, as [`pre_widget`] last saw it ([`showmsg`]).
+	/// `isset(PRINTEIGHTBIT)`, as [`pre_widget`] or [`refresh_charset`]
+	/// last saw it ([`showmsg`], [`nicedup`]).
 	pub print_eight:    bool,
+	/// The locale is UTF-8, as [`refresh_charset`] last saw it
+	/// ([`showmsg`], [`nicedup`]; zsh decodes with `mbrtowc`).
+	pub locale_utf8:    bool,
 	/// zsh `hist_skip_flags & HIST_FOREIGN` (`set-local-history`):
 	/// history motions skip other sessions' events.
 	pub localhistory:   bool,
@@ -121,6 +125,7 @@ impl LineState {
 			yankcs:         0,
 			combining:      false,
 			print_eight:    false,
+			locale_utf8:    true,
 			localhistory:   false,
 			isearch:        (0, 0),
 			isearch_active: false,
@@ -134,6 +139,15 @@ impl Default for LineState {
 	fn default() -> Self {
 		Self::new()
 	}
+}
+
+/// Read the locale and `PRINT_EIGHT_BIT` for the messages a widget shows
+/// ([`showmsg`], [`nicedup`]).
+pub fn refresh_charset(zw: &mut Zw<'_, '_>) {
+	let locale_utf8 = crate::bash::vm::locale::is_utf8(zw.k, zw.cx.store, zw.vp);
+	let print_eight = zw.isset(ZshOpt::Printeightbit);
+	zw.ed.ls.locale_utf8 = locale_utf8;
+	zw.ed.ls.print_eight = print_eight;
 }
 
 /// What zsh's `execzlefunc` does to this state before an internal
@@ -571,12 +585,7 @@ pub fn zlecharasstring(c: char) -> Vec<u8> {
 /// `\uXXXX`).
 fn wcs_nicechar(c: char, print_eight: bool, out: &mut Vec<u8>) {
 	let n = u32::from(c);
-	let printable = if n < 0x80 {
-		(0x20..0x7f).contains(&n)
-	} else {
-		wcwidth(c) >= 0 && n >= 0xa0
-	};
-	if !printable && (n < 0x80 || !print_eight) {
+	if !crate::bash::vm::wctype::iswprint(n) && (n < 0x80 || !print_eight) {
 		if n >= 0x1_0000 {
 			out.extend_from_slice(format!("\\U{n:08x}").as_bytes());
 		} else if n >= 0x100 {
@@ -589,11 +598,21 @@ fn wcs_nicechar(c: char, print_eight: bool, out: &mut Vec<u8>) {
 	out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
-/// The text zsh `showmsg` prints for `msg` (UTF-8 bytes): every
-/// character shown with `wcs_nicechar` (a byte that does not decode with
-/// `nicechar`), newlines kept as line breaks.
-pub fn format_msg(msg: &[u8], print_eight: bool) -> BString {
+/// The text zsh `showmsg` prints for `msg`: every character shown with
+/// `wcs_nicechar` (a byte that does not decode with `nicechar`; outside a
+/// UTF-8 locale no byte above 0x7f decodes), newlines kept as line breaks.
+pub fn format_msg(msg: &[u8], locale_utf8: bool, print_eight: bool) -> BString {
 	let mut out = Vec::with_capacity(msg.len());
+	if !locale_utf8 {
+		for &b in msg {
+			if b == b'\n' {
+				out.push(b);
+			} else {
+				nicechar_sel(b, false, print_eight, &mut out);
+			}
+		}
+		return BString::from(out);
+	}
 	for chunk in msg.utf8_chunks() {
 		for c in chunk.valid().chars() {
 			if c == '\n' {
@@ -615,7 +634,7 @@ pub fn format_msg(msg: &[u8], print_eight: bool) -> BString {
 /// queued ([`Editor::msg`]) and the display code prints it the same way
 /// before anything else is drawn (`display::show_msg`).
 pub fn showmsg(ed: &mut Editor, msg: &[u8]) {
-	let m = format_msg(msg, ed.ls.print_eight);
+	let m = format_msg(msg, ed.ls.locale_utf8, ed.ls.print_eight);
 	match &mut ed.msg {
 		Some(prev) => {
 			prev.push(b'\n');
@@ -626,11 +645,20 @@ pub fn showmsg(ed: &mut Editor, msg: &[u8]) {
 }
 
 /// zsh `nicedup` (`mb_niceformat` without flags): `s` with unprintable
-/// characters shown visibly, a newline as `\n`. zsh consults
-/// `PRINT_EIGHT_BIT` for characters above 0x7f that do not print; this
-/// takes the option's default (unset).
-pub fn nicedup(s: &[u8]) -> Vec<u8> {
-	niceformat(s, false, Charset { utf8: true, print_eight: false, ..Charset::default() })
+/// characters shown visibly, a newline as `\n`, in the locale and with
+/// `PRINT_EIGHT_BIT` as `ls` last saw them ([`refresh_charset`]).
+pub fn nicedup(s: &[u8], ls: &LineState) -> Vec<u8> {
+	niceformat(s, false, nice_charset(ls))
+}
+
+/// The character set of [`nicedup`].
+pub fn nice_charset(ls: &LineState) -> Charset {
+	Charset {
+		utf8: ls.locale_utf8,
+		locale_utf8: ls.locale_utf8,
+		print_eight: ls.print_eight,
+		..Charset::default()
+	}
 }
 
 /// zsh `handlefeep` (the `beep` widget): ask for a beep, which the core
@@ -1160,8 +1188,11 @@ mod tests {
 
 	#[test]
 	fn messages_and_bindings() {
-		assert_eq!(format_msg(b"a\x01b\n\x7f", false), "a^Ab\n^?");
-		assert_eq!(format_msg("\u{85}é".as_bytes(), false), "\\M-^Eé");
+		assert_eq!(format_msg(b"a\x01b\n\x7f", true, false), "a^Ab\n^?");
+		assert_eq!(format_msg("\u{85}é".as_bytes(), true, false), "\\M-^Eé");
+		assert_eq!(format_msg("\u{85}é\u{fdd0}".as_bytes(), true, true), "\u{85}é\u{fdd0}");
+		assert_eq!(format_msg("\u{fdd0}".as_bytes(), true, false), "\\ufdd0");
+		assert_eq!(format_msg("é\n".as_bytes(), false, false), "\\M-C\\M-)\n");
 		assert_eq!(bindztrdup(b"\x1bx", false), b"\"^[x\"");
 		// `\` becomes `\\`; quoting doubles the pending backslashes and
 		// escapes `$`: five backslashes in all.

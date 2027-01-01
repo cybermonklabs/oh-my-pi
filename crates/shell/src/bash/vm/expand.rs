@@ -13,7 +13,11 @@
 //!
 //! Pathname expansion (pollable `read_dir`) is a separate stage of `Exec`.
 
-use std::{borrow::Cow, fmt::NumBuffer, sync::Arc};
+use std::{
+	borrow::Cow,
+	fmt::{self, NumBuffer},
+	sync::Arc,
+};
 
 use bstr::{BStr, BString, ByteSlice};
 
@@ -24,7 +28,7 @@ use super::{
 	state::{self, Level, Var, VarEdit},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	engine::{Refusal, TextError},
 	event::WaitKey,
 	ir::{
@@ -289,6 +293,13 @@ enum Sink<'o> {
 }
 
 impl<'e, 'c> Expander<'e, 'c> {
+	/// [`crate::bash::diag::shown`] of `args` (a zsh message with a `%c`)
+	/// by this vproc's locale and `PRINT_EIGHT_BIT`.
+	pub fn zsh_shown(&mut self, args: fmt::Arguments<'_>) -> BString {
+		let (utf8, print_eight) = self.k.zsh_nice_mode(self.cx.store, self.vp);
+		crate::bash::diag::shown(utf8, print_eight, args)
+	}
+
 	pub const fn new(
 		k: &'e mut Kernel,
 		cx: &'e mut Cx<'c>,
@@ -1537,7 +1548,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 						}
 						shown.push(b']');
 						return Err(Stop::Fail(Diag::Usage {
-							msg: format!("{}: bad array subscript", shown.as_bstr()).into(),
+							msg: bformat!("{}: bad array subscript", diag::raw(&shown)),
 						}));
 					}
 					// bash expands the word as an assignment's value with no
@@ -2181,11 +2192,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 					&& key.is_empty()
 				{
 					if matches!(p.op, OpIr::Length) {
-						let msg = format!("[{}]: bad array subscript", word_source(unit, *w).as_bstr());
-						return Err(Stop::Fail(Diag::Usage { msg: msg.into() }));
+						let msg =
+							bformat!("[{}]: bad array subscript", diag::raw(&word_source(unit, *w)));
+						return Err(Stop::Fail(Diag::Usage { msg }));
 					}
 					return self.read_atom(|ex| {
-						let msg = format!("{}: bad array subscript", name.as_bstr()).into();
+						let msg = bformat!("{}: bad array subscript", diag::raw(&name));
 						ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Usage { msg });
 						Ok(Val::Unset)
 					});
@@ -2217,8 +2229,9 @@ impl<'e, 'c> Expander<'e, 'c> {
 						return Ok(Val::Unset);
 					}
 					if before {
-						let msg = format!("[{}]: bad array subscript", word_source(unit, *w).as_bstr());
-						return Err(Stop::Fail(Diag::Usage { msg: msg.into() }));
+						let msg =
+							bformat!("[{}]: bad array subscript", diag::raw(&word_source(unit, *w)));
+						return Err(Stop::Fail(Diag::Usage { msg }));
 					}
 				}
 				let list = match &p.index {
@@ -2326,7 +2339,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			if key.is_empty() {
 				let src = word_source(unit, elems[i - 2].value);
 				self.read_atom(|ex| {
-					let msg = format!("{}: bad array subscript", src.as_bstr()).into();
+					let msg = bformat!("{}: bad array subscript", diag::raw(&src));
 					ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Usage { msg });
 					Ok(Val::Unset)
 				})?;
@@ -3037,8 +3050,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 		// circular one warns and reads unset.
 		match state::deref(&self.k.root, self.cx.store, self.vp, name)? {
 			state::Deref::Circular => {
-				let msg =
-					BString::from(format!("warning: {}: circular name reference", name.as_bstr()));
+				let msg = bformat!("warning: {}: circular name reference", diag::raw(&name));
 				self
 					.k
 					.diag(self.cx, self.vp, self.line, Diag::Warning { msg });
@@ -3134,7 +3146,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 	/// ([`Self::sub_looks`]).
 	fn warn_bad_sub(&mut self, name: &[u8]) {
 		for _ in 0..self.sub_looks {
-			let msg = format!("{}: bad array subscript", name.as_bstr()).into();
+			let msg = bformat!("{}: bad array subscript", diag::raw(&name));
 			self
 				.k
 				.diag(self.cx, self.vp, self.line, Diag::Usage { msg });
@@ -3303,8 +3315,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	fn transform(&mut self, p: &ParamIr, v: Val, op: u8) -> X<Val> {
+		// bash `ansic_shouldquote`/`ansic_quote` read the locale.
+		let utf8 = matches!(op, b'Q' | b'A' | b'K' | b'k')
+			&& super::locale::is_utf8(self.k, self.cx.store, self.vp);
+		let single = |s: &[u8]| quote::single(s, utf8);
 		Ok(match op {
-			b'Q' => map_val(v, quote::single),
+			b'Q' => map_val(v, single),
 			b'E' => map_val(v, crate::bash::ir::ansi_c),
 			b'U' => map_val(v, |s| BString::from(s.to_uppercase())),
 			b'L' => map_val(v, |s| BString::from(s.to_lowercase())),
@@ -3340,7 +3356,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					let mut out = BString::from("set --");
 					for it in &items {
 						out.push(b' ');
-						out.extend_from_slice(&quote::single(it));
+						out.extend_from_slice(&single(it));
 					}
 					Val::Str(out)
 				},
@@ -3357,7 +3373,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 					// A scalar's `${x[@]@A}` is its `${x@A}`.
 					if whole && !matches!(var.value, VarValue::Str(_)) {
 						let mut out = Vec::new();
-						super::builtins::declare_line(&name, Some(&var), &mut out);
+						super::builtins::declare_line(&name, Some(&var), utf8, &mut out);
 						return Ok(Val::Str(BString::from(out)));
 					}
 					let value = match v {
@@ -3376,7 +3392,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 						Some(s) => {
 							out.extend_from_slice(&name);
 							out.push(b'=');
-							out.extend_from_slice(&quote::single(&s));
+							out.extend_from_slice(&single(&s));
 						},
 						None if !letters.is_empty() => out.extend_from_slice(&name),
 						None => return Ok(Val::Unset),
@@ -3399,7 +3415,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			b'K' | b'k' => {
 				// Without `[@]`/`[*]` these quote the value like `@Q`.
 				let (ParamRef::Var(name), Some(SubIr::At | SubIr::Star)) = (&p.param, &p.index) else {
-					return Ok(map_val(v, quote::single));
+					return Ok(map_val(v, single));
 				};
 				let Some(var) = state::lookup(&self.k.root, self.cx.store, self.vp, name)?.cloned()
 				else {
@@ -3407,7 +3423,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 				};
 				// A scalar's one value, quoted as `@Q` quotes it.
 				if matches!(var.value, VarValue::Str(_)) {
-					return Ok(map_val(v, quote::single));
+					return Ok(map_val(v, single));
 				}
 				let assoc = matches!(var.value, VarValue::Assoc(_));
 				let pairs: Vec<(BString, BString)> = var.keys().into_iter().zip(var.values()).collect();
@@ -3421,12 +3437,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 							s.push(b' ');
 						}
 						if assoc {
-							s.extend_from_slice(&quote::assoc_key(k));
+							s.extend_from_slice(&quote::assoc_key(k, utf8));
 						} else {
 							s.extend_from_slice(k);
 						}
 						s.push(b' ');
-						s.extend_from_slice(&quote::declare(val));
+						s.extend_from_slice(&quote::declare(val, utf8));
 					}
 					if assoc && !pairs.is_empty() {
 						s.push(b' ');
@@ -4219,24 +4235,14 @@ pub fn compound_text(elems: &[CompoundElem]) -> BString {
 	text
 }
 
-/// One word of [`compound_text`]. A zsh value with a NUL byte (p10k's
-/// `typeset -a x=( $'a\0b' )`) stays raw inside single quotes: the
-/// `$'\0'` form [`quote::single`] would write ends the value when re-read.
+/// One word of [`compound_text`], text the declaration builtins re-read:
+/// bash's `sh_single_quote`, every byte raw inside single quotes, as bash
+/// quotes each element of a declaration's compound value (its `set -x`
+/// shows them so, after [`super::xtrace::ctlesc`]). Raw bytes also keep a
+/// zsh value with a NUL byte whole (p10k's `typeset -a x=( $'a\0b' )`),
+/// which a `$'\0'` form would end when re-read.
 fn compound_quote(word: &[u8]) -> BString {
-	if !word.contains(&0) {
-		return quote::single(word);
-	}
-	let mut out = Vec::with_capacity(word.len() + 2);
-	out.push(b'\'');
-	for &c in word {
-		if c == b'\'' {
-			out.extend_from_slice(b"'\\''");
-		} else {
-			out.push(c);
-		}
-	}
-	out.push(b'\'');
-	BString::from(out)
+	BString::from(quote::sh_single_quote(word))
 }
 
 /// Whether `IFS` holds character `c` (one byte, or with `wide` one UTF-8

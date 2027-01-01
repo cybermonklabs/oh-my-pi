@@ -32,7 +32,7 @@ use super::{
 	text::word_list,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::Platform,
 	store::{Attrs, Key, KeyBuf, MiscKey, Record, Table, VarValue},
 	syntax::zsh::tok::span,
@@ -796,8 +796,7 @@ pub fn make_local(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], scope: us
 	}
 	let Some(mut z) = state::scope_zsh(ex.cx.store, ex.vp, scope)? else {
 		return Err(Stop::Fail(Diag::Unsupported {
-			what: format!("local zsh special `{}' outside a zsh function", bstr::BStr::new(name))
-				.into(),
+			what: bformat!("local zsh special `{}' outside a zsh function", raw(name)),
 		}));
 	};
 	let mut attrs = Attrs::ZSH_LOCAL_SPECIAL;
@@ -1812,7 +1811,7 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 		Special::Functions => return set_functions(ex, value),
 		Special::Username | Special::Commands => {
 			return Err(Stop::Fail(Diag::Unsupported {
-				what: format!("assigning to zsh special `{}'", bstr::BStr::new(name)).into(),
+				what: bformat!("assigning to zsh special `{}'", raw(name)),
 			}));
 		},
 		_ => return Err(Stop::Fail(Diag::Readonly { name: BString::from(name) })),
@@ -1913,7 +1912,7 @@ fn set_id(ex: &Expander<'_, '_>, sp: Special, want: i64) -> X<()> {
 /// `invalid value`; an unknown name is `no such option`.
 fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
 	if value != b"on" && value != b"off" {
-		let msg = BString::from(format!("invalid value: {}", bstr::BStr::new(value)));
+		let msg = bformat!("invalid value: {}", raw(value));
 		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
 		return Ok(());
 	}
@@ -1935,7 +1934,7 @@ fn set_option(ex: &mut Expander<'_, '_>, name: &[u8], value: &[u8]) -> X<()> {
 			&& on
 			&& !crate::bash::vm::jobctl::enable_monitor(ex.k, ex.cx, ex.vp))
 	{
-		let msg = BString::from(format!("can't change option: {}", bstr::BStr::new(name)));
+		let msg = bformat!("can't change option: {}", raw(name));
 		ex.k.diag(ex.cx, ex.vp, ex.line, Diag::Warning { msg });
 		return Ok(());
 	}

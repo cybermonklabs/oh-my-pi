@@ -622,7 +622,9 @@ pub fn describe_key_briefly(zw: &mut Zw<'_, '_>) -> WResult {
 		let bound = zw.zle.keymaps.lookup(&zw.ed.keymap, &seq).cloned();
 		match (bound, got) {
 			(Some(Bind::Str(s)), _) => msg.extend_from_slice(&super::utils::bindztrdup(&s, false)),
-			(_, Got::Key(Some(name))) => msg.extend_from_slice(&super::utils::nicedup(&name)),
+			(_, Got::Key(Some(name))) => {
+				msg.extend_from_slice(&super::utils::nicedup(&name, &zw.ed.ls));
+			},
 			_ => msg.extend_from_slice(b"undefined-key"),
 		}
 		super::utils::showmsg(zw.ed, &msg);

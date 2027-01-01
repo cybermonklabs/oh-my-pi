@@ -6,12 +6,12 @@
 
 use std::io::Write as _;
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Chunk, Control, Ctx, Need, Outcome, R, Wait, dirstack, done, number, opts};
 use crate::bash::{
 	ControlHandle, Platform,
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::{EventData, WaitKey},
 	ids::{JobId, Vpid},
 	signal::{SigTarget, Signal},
@@ -80,7 +80,7 @@ pub fn spec(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<u32, Bad> {
 		rest
 	} else {
 		ctx.err(Diag::Warning {
-			msg: format!("warning: {}: job specification requires leading `%'", word.as_bstr()).into(),
+			msg: bformat!("warning: {}: job specification requires leading `%'", raw(&word)),
 		});
 		word
 	};
@@ -88,7 +88,7 @@ pub fn spec(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<u32, Bad> {
 		JobLookup::Job(n) if ctx.vp.jobs.get(n).is_some() => Ok(n),
 		JobLookup::Ambiguous => {
 			let name = rest.strip_prefix(b"?").unwrap_or(rest);
-			ctx.usage(format!("{}: ambiguous job spec", name.as_bstr()));
+			ctx.usage(bformat!("{}: ambiguous job spec", raw(&name)));
 			Err(Bad::Ambiguous)
 		},
 		JobLookup::Job(_) | JobLookup::None => Err(Bad::Missing),
@@ -97,7 +97,7 @@ pub fn spec(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<u32, Bad> {
 
 /// `NAME: WORD: no such job` (bash `sh_badjob`).
 pub fn no_such_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) {
-	ctx.usage(format!("{}: no such job", word.as_bstr()));
+	ctx.usage(bformat!("{}: no such job", raw(&word)));
 }
 
 /// bash `printable_job_status` of a job in `jobs`' one line; `long` is

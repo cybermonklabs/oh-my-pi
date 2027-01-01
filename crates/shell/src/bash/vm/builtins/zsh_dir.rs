@@ -24,6 +24,7 @@ use super::{
 	zsh_typeset::PM_EXPORTED,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	fs::{Stat, StatKind, plain_windows_path},
 	ids::Platform,
 	store::{Key, MiscKey, Record},
@@ -387,7 +388,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 		return Ok(match try_chdir(ctx, cd, None, dest)? {
 			Ok(p) => Some(p),
 			Err(msg) => {
-				ctx.usage(format!("{}: {}", errtext(&msg), shown));
+				ctx.usage(bformat!("{}: {}", errtext(&msg), raw(&shown)));
 				None
 			},
 		});
@@ -449,7 +450,7 @@ fn do_chdir(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, dest: &[u8]) -> Result<Option<BS
 		}
 	}
 	let msg = eno.unwrap_or_else(|| BString::from("No such file or directory"));
-	ctx.usage(format!("{}: {}", errtext(&msg), shown));
+	ctx.usage(bformat!("{}: {}", errtext(&msg), raw(&shown)));
 	Ok(None)
 }
 
@@ -521,7 +522,7 @@ fn get_dest(ctx: &mut Ctx<'_, '_>, cd: &mut Cd, argv: &[BString]) -> Result<Opti
 		},
 		[old, new, ..] => {
 			let Some(u) = cd.pwd.find(old.as_slice()) else {
-				ctx.usage(format!("string not in pwd: {}", old.as_bstr()));
+				ctx.usage(bformat!("string not in pwd: {}", raw(&old)));
 				return Ok(None);
 			};
 			let mut d = BString::from(head(&cd.pwd, u));

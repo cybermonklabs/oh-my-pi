@@ -90,6 +90,7 @@ mod lineage;
 mod mem_fds;
 mod modes;
 mod nested_shell;
+mod nonprint_quote;
 mod orphan_jobs;
 mod pid_signal_subshell;
 mod procsub;

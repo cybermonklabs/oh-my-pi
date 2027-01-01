@@ -14,10 +14,11 @@
 
 use std::sync::Arc;
 
-use bstr::{BStr, BString};
+use bstr::BString;
 
 use super::{Ctx, R, done, zsh_args::Ops};
 use crate::bash::{
+	diag::{bformat, raw},
 	store::{Attrs, Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
 	vm::{
 		expand::{Expander, X},
@@ -285,7 +286,7 @@ pub fn echoti(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		None => {},
 	}
 	let Some(t) = ti.str(s).filter(|t| !t.is_empty()) else {
-		ctx.usage(format!("no such terminfo capability: {}", BStr::new(s)));
+		ctx.usage(bformat!("no such terminfo capability: {}", raw(s)));
 		return done(1);
 	};
 	if rest.len() > 9 {

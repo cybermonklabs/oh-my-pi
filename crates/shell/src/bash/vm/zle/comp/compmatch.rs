@@ -30,7 +30,8 @@ use xutf::{Utf8Decoder, Utf8Step};
 pub use self::{
 	join::join_clines,
 	parse::{
-		mb_patmatchindex, mb_patmatchrange, parse_cmatcher, patmatchrange, pattern_range_to_string,
+		Warning, mb_patmatchindex, mb_patmatchrange, parse_cmatcher, patmatchrange,
+		pattern_range_to_string,
 	},
 };
 use super::{

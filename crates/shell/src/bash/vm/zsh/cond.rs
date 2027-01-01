@@ -20,7 +20,7 @@ use std::sync::Arc;
 use bstr::{BString, ByteSlice};
 
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	fs::{FileKind, Stat, StatKind},
 	ir::{CondIr, Op as IrOp, Opcode, Part, Unit, Word},
 	pattern::zsh::{Captures, PatFlags},
@@ -241,7 +241,7 @@ const fn prefix_arity(name: &[u8]) -> (usize, Option<usize>) {
 
 /// `unknown condition: NAME`.
 fn unknown(name: &[u8]) -> Diag {
-	Diag::Usage { msg: format!("unknown condition: {}", name.as_bstr()).into() }
+	Diag::Usage { msg: bformat!("unknown condition: {}", diag::raw(&name)) }
 }
 
 /// zsh `getconddef(infix, name, 1)`: the module providing condition
@@ -304,7 +304,7 @@ fn module_cond(
 	}
 	if regex {
 		// The standard regex condition is missing: a hard error.
-		let d = Diag::Usage { msg: format!("{} not available for regex", name.as_bstr()).into() };
+		let d = Diag::Usage { msg: bformat!("{} not available for regex", diag::raw(&name)) };
 		return Ok(Res::Zerr(if fromtest { d.by(ctx.name) } else { d }));
 	}
 	if let Some(first) = args.first()
@@ -346,7 +346,7 @@ fn run_module_cond(
 		},
 		_ => {
 			warn(ctx, fromtest, Diag::Unsupported {
-				what: format!("condition `-{}' of module {module}", name.as_bstr()).into(),
+				what: bformat!("condition `-{}' of module {module}", diag::raw(&name)),
 			});
 			return Ok(Res::St(2));
 		},
@@ -415,13 +415,13 @@ fn primary(
 			let (a, b) = if fromtest {
 				let Some(a) = test_int(l) else {
 					warn(ctx, true, Diag::Usage {
-						msg: format!("integer expression expected: {}", l.as_bstr()).into(),
+						msg: bformat!("integer expression expected: {}", diag::raw(&l)),
 					});
 					return Ok(Res::St(2));
 				};
 				let Some(b) = test_int(r) else {
 					warn(ctx, true, Diag::Usage {
-						msg: format!("integer expression expected: {}", r.as_bstr()).into(),
+						msg: bformat!("integer expression expected: {}", diag::raw(&r)),
 					});
 					return Ok(Res::St(2));
 				};
@@ -929,7 +929,7 @@ enum Perr {
 	/// `YYERROR`: `parse error` or `argument expected`.
 	Yy,
 	/// `COND_ERROR`: zsh's message, printed without the command name.
-	Cond(String),
+	Cond(BString),
 }
 
 /// zsh's test-mode condition parser over the `test` arguments.
@@ -1142,7 +1142,7 @@ fn fold(mut chain: Vec<Node>, make: fn(Vec<Node>) -> Node) -> Node {
 /// `par_cond_double`: `-c b`, or an unknown `-name b`.
 fn double(a: &[u8], b: &[u8]) -> Result<Node, Perr> {
 	if a.first() != Some(&b'-') || a.len() < 2 {
-		return Err(Perr::Cond(format!("parse error: condition expected: {}", a.as_bstr())));
+		return Err(Perr::Cond(bformat!("parse error: condition expected: {}", diag::raw(&a))));
 	}
 	if a.len() == 2 && UNARY.contains(&a[1]) {
 		return Ok(Node::Prim { op: CondOp::Unary(a[1]), l: b.into(), r: BString::default() });
@@ -1161,13 +1161,13 @@ fn triple(a: &[u8], b: &[u8], c: &[u8]) -> Result<Node, Perr> {
 	if a.first() == Some(&b'-') && a.len() > 1 {
 		return Ok(Node::Mod { name: a.into(), infix: false, args: vec![b.into(), c.into()] });
 	}
-	Err(Perr::Cond(format!("condition expected: {}", b.as_bstr())))
+	Err(Perr::Cond(bformat!("condition expected: {}", diag::raw(&b))))
 }
 
 /// `par_cond_multi`: `-name args…`.
 fn multi(a: &[u8], args: Vec<BString>) -> Result<Node, Perr> {
 	if a.first() != Some(&b'-') || a.len() < 2 {
-		return Err(Perr::Cond(format!("condition expected: {}", a.as_bstr())));
+		return Err(Perr::Cond(bformat!("condition expected: {}", diag::raw(&a))));
 	}
 	Ok(Node::Mod { name: a.into(), infix: false, args })
 }
@@ -1252,7 +1252,7 @@ pub fn test(ctx: &mut Ctx<'_, '_>, args: &[BString], bracket: bool) -> R {
 	let node = match p.cond() {
 		Ok(n) if p.tok != Tok::LexErr => n,
 		Err(Perr::Cond(msg)) => {
-			ctx.diag(Diag::Usage { msg: msg.into() });
+			ctx.diag(Diag::Usage { msg });
 			return done(2);
 		},
 		_ => {
@@ -1282,7 +1282,7 @@ pub fn test(ctx: &mut Ctx<'_, '_>, args: &[BString], bracket: bool) -> R {
 mod tests {
 	use super::*;
 
-	fn parse(args: &[&str]) -> Result<(Node, bool), String> {
+	fn parse(args: &[&str]) -> Result<(Node, bool), BString> {
 		let argv: Vec<BString> = args.iter().map(|a| BString::from(*a)).collect();
 		let mut p = TestParser {
 			args:   &argv,

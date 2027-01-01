@@ -5,18 +5,21 @@
 //! Ported from zsh 5.9 `Src/Modules/termcap.c` (MIT-style licence, Copyright
 //! (c) 1992-1997 Paul Falstad and the zsh development group).
 
-use bstr::{BStr, BString};
+use bstr::BString;
 
 use super::{
 	Ctx, R, done,
 	zsh_args::Ops,
 	zsh_mod_terminfo::{atoi, current_term, held_term},
 };
-use crate::bash::vm::{
-	expand::{Expander, X},
-	zsh::{
-		params::PValue,
-		terminfo_db::{self, TermInfo},
+use crate::bash::{
+	diag::{bformat, raw},
+	vm::{
+		expand::{Expander, X},
+		zsh::{
+			params::PValue,
+			terminfo_db::{self, TermInfo},
+		},
 	},
 };
 
@@ -57,7 +60,7 @@ pub fn echotc(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		None => {},
 	}
 	let Some(t) = ti.tc_str(s).filter(|t| !t.is_empty() && t[0] != 0) else {
-		ctx.usage(format!("no such capability: {}", BStr::new(s)));
+		ctx.usage(bformat!("no such capability: {}", raw(s)));
 		return done(1);
 	};
 	// The arguments the string takes: a `%` before `d 2 3 . +` (the byte

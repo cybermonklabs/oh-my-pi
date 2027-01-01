@@ -5,7 +5,7 @@ use bstr::BString;
 
 use super::{Ctx, Need, R, assign, done};
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	store::Attrs,
 	vm::{
 		is_ident,
@@ -37,7 +37,7 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		Some(a) if a.as_slice() == b"--" => &args[1..],
 		// getopts takes no options (bash's `internal_getopt` with none).
 		Some(a) if a.len() > 1 && a[0] == b'-' => {
-			ctx.err(Diag::Usage { msg: format!("-{}: invalid option", char::from(a[1])).into() });
+			ctx.err(Diag::Usage { msg: bformat!("-{}: invalid option", raw(&[a[1]])) });
 			ctx.out_fd(2, USAGE);
 			return done(2);
 		},

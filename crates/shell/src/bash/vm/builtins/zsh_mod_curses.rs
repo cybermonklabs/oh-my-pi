@@ -30,6 +30,7 @@ use self::screen::{A_BLINK, A_BOLD, A_DIM, A_REVERSE, A_STANDOUT, A_UNDERLINE, C
 use super::{Control, Ctx, Need, Outcome, R, done, zsh_args::zx};
 use crate::bash::{
 	FdRef, OsHandle, SetWhen, TermFlag, Termios,
+	diag::{self, bformat},
 	event::WaitKey,
 	vm::{
 		exec::Jump,
@@ -402,15 +403,15 @@ pub fn zcurses(ctx: &mut Ctx<'_, '_>, _ops: &super::zsh_args::Ops, args: &[BStri
 		return done(1);
 	};
 	let Some(&(name, min, max)) = SUBS.iter().find(|s| s.0.as_bytes() == sub.as_slice()) else {
-		ctx.usage(format!("unknown subcommand: {sub}"));
+		ctx.usage(bformat!("unknown subcommand: {sub}", sub = diag::raw(&sub)));
 		return done(1);
 	};
 	if rest.len() < min {
-		ctx.usage(format!("too few arguments for subcommand: {sub}"));
+		ctx.usage(bformat!("too few arguments for subcommand: {sub}", sub = diag::raw(&sub)));
 		return done(1);
 	}
 	if max.is_some_and(|m| rest.len() > m) {
-		ctx.usage(format!("too many arguments for subcommand: {sub}"));
+		ctx.usage(bformat!("too many arguments for subcommand: {sub}", sub = diag::raw(&sub)));
 		return done(1);
 	}
 	let Some(mut c) = take(ctx.vp) else {
@@ -492,7 +493,7 @@ fn run(ctx: &mut Ctx<'_, '_>, c: &mut Curses, name: &str, args: &[BString]) -> R
 		"input" => input(ctx, c, args),
 		"timeout" => with_win(ctx, c, &args[0], |ctx, c, w| {
 			let Some(to) = strtol_whole(&args[1]) else {
-				ctx.usage(format!("timeout requires an integer: {}", args[1]));
+				ctx.usage(bformat!("timeout requires an integer: {}", diag::raw(&args[1])));
 				return done(1);
 			};
 			c.wins[w].timeout = to as i32;
@@ -523,7 +524,7 @@ fn window(ctx: &mut Ctx<'_, '_>, c: &Curses, name: &[u8]) -> Option<usize> {
 	} else {
 		ZcErr::Undefined
 	};
-	ctx.usage(format!("{}: {}", err.text(), name.as_bstr()));
+	ctx.usage(bformat!("{}: {}", err.text(), diag::raw(&name)));
 	None
 }
 
@@ -658,7 +659,7 @@ fn addwin(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString]) -> R {
 	};
 	if let Some(e) = err {
 		// zsh `zerrnam`: the rest of the command line is abandoned.
-		ctx.usage(format!("{}: {name}", e.text()));
+		ctx.usage(bformat!("{}: {name}", e.text(), name = diag::raw(&name)));
 		return Ok(Outcome { status: 1, control: Control::DiscardAll });
 	}
 	let (nl, nc, by, bx) = (atoi(&args[1]), atoi(&args[2]), atoi(&args[3]), atoi(&args[4]));
@@ -670,7 +671,7 @@ fn addwin(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString]) -> R {
 				ZcErr::Undefined
 			};
 			// zsh names the new window here, not the parent.
-			ctx.usage(format!("{}: {name}", e.text()));
+			ctx.usage(bformat!("{}: {name}", e.text(), name = diag::raw(&name)));
 			return done(1);
 		};
 		c.subwin(name.clone(), p, nl, nc, by, bx)
@@ -678,7 +679,7 @@ fn addwin(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString]) -> R {
 		c.newwin(name.clone(), nl, nc, by, bx)
 	};
 	if made.is_none() {
-		ctx.usage(format!("failed to create window `{name}'"));
+		ctx.usage(bformat!("failed to create window `{name}'", name = diag::raw(&name)));
 		return done(1);
 	}
 	done(0)
@@ -690,11 +691,11 @@ fn delwin(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString]) -> R {
 		return done(1);
 	};
 	if c.wins[w].permanent {
-		ctx.usage(format!("window `{}' can't be deleted", args[0]));
+		ctx.usage(bformat!("window `{}' can't be deleted", diag::raw(&args[0])));
 		return done(1);
 	}
 	if !c.wins[w].children.is_empty() {
-		ctx.usage(format!("window `{}' has subwindows, delete those first", args[0]));
+		ctx.usage(bformat!("window `{}' has subwindows, delete those first", diag::raw(&args[0])));
 		return done(1);
 	}
 	c.delwin(w);
@@ -750,10 +751,10 @@ fn colorget(ctx: &mut Ctx<'_, '_>, c: &mut Curses, spec: &[u8]) -> Option<i16> {
 	let (f, b) = (color(fg), color(bg));
 	if f == -2 || b == -2 {
 		if f == -2 {
-			ctx.usage(format!("foreground color `{}' not known", fg.as_bstr()));
+			ctx.usage(bformat!("foreground color `{}' not known", diag::raw(&fg)));
 		}
 		if b == -2 {
-			ctx.usage(format!("background color `{}' not known", bg.as_bstr()));
+			ctx.usage(bformat!("background color `{}' not known", diag::raw(&bg)));
 		}
 		return None;
 	}
@@ -789,7 +790,10 @@ fn attr(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString], bg: bool) -> R 
 			match colorget(ctx, c, a) {
 				None => ret = 1,
 				Some(p) if bg && p >= 256 => {
-					ctx.usage(format!("bg color pair {a} has index ({p}) too large (max 255)"));
+					ctx.usage(bformat!(
+						"bg color pair {a} has index ({p}) too large (max 255)",
+						a = diag::raw(&a)
+					));
 					ret = 1;
 				},
 				Some(p) if bg => pair = p,
@@ -806,7 +810,7 @@ fn attr(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString], bg: bool) -> R 
 			};
 			match ATTRS.iter().find(|(n, _)| n.as_bytes() == name) {
 				None => {
-					ctx.usage(format!("attribute `{}' not known", name.as_bstr()));
+					ctx.usage(bformat!("attribute `{}' not known", diag::raw(&name)));
 					ret = 1;
 				},
 				Some(&(_, bit)) => {
@@ -844,7 +848,7 @@ fn scroll(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString]) -> R {
 		},
 		n => {
 			let Some(n) = strtol_whole(n) else {
-				ctx.usage(format!("scroll requires `on', `off' or integer: {}", args[1]));
+				ctx.usage(bformat!("scroll requires `on', `off' or integer: {}", diag::raw(&args[1])));
 				return done(1);
 			};
 			let flag = c.wins[w].scroll_flag;
@@ -1314,7 +1318,7 @@ fn mouse_cmd(ctx: &mut Ctx<'_, '_>, c: &mut Curses, args: &[BString]) -> R {
 		if name != b"motion" {
 			// zsh passes a character where it formats a string (and
 			// crashes); the text is what it means to show.
-			ctx.usage(format!("unrecognised mouse command: {a}"));
+			ctx.usage(bformat!("unrecognised mouse command: {a}", a = diag::raw(&a)));
 			return done(1);
 		}
 		if c.mouse_moves != on {

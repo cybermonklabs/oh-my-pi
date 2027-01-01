@@ -28,7 +28,7 @@ use super::{
 	zsh_quote::{niceformat, quotedzputs},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::{Dialect, IntrinsicId, UnitId},
 	store::{Attrs, Key, KeyBuf, MiscKey, Record, Table},
 	syntax::zsh::tok::{head, tail},
@@ -171,11 +171,7 @@ fn print_alias(
 		if flags & LIST != 0 {
 			if a.name.contains(&b'=') {
 				ctx.diag(Diag::Usage {
-					msg: format!(
-						"invalid alias '{}' encountered while printing aliases",
-						a.name.as_bstr()
-					)
-					.into(),
+					msg: bformat!("invalid alias '{}' encountered while printing aliases", raw(&a.name)),
 				});
 				return Ok(());
 			}
@@ -453,7 +449,7 @@ pub fn unhash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	let mut returnval = 0;
 	for n in args {
 		if !remove(ctx, ht, n)? && (func != Func::Unset || !posix) {
-			ctx.usage(format!("no such hash table element: {}", n.as_bstr()));
+			ctx.usage(bformat!("no such hash table element: {}", raw(&n)));
 			returnval = 1;
 		}
 	}
@@ -623,12 +619,12 @@ fn hash_dirs(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		if let Some(eq) = arg.find_byte(b'=') {
 			let (name, dir) = (head(arg, eq), tail(arg, eq + 1));
 			if isset(ctx, ZshOpt::Restricted)? {
-				ctx.usage(format!("restricted: {}", dir.as_bstr()));
+				ctx.usage(bformat!("restricted: {}", raw(&dir)));
 				returnval = 1;
 				continue;
 			}
 			if user_end(name, 0) != name.len() {
-				ctx.usage(format!("invalid character in directory name: {}", name.as_bstr()));
+				ctx.usage(bformat!("invalid character in directory name: {}", raw(&name)));
 				returnval = 1;
 				continue;
 			}
@@ -645,7 +641,7 @@ fn hash_dirs(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			match zx(ctx, |ex| nameddir::getnameddir(ex, arg))? {
 				Ok(Some(_)) => {},
 				Ok(None) => {
-					ctx.usage(format!("no such directory name: {}", arg.as_bstr()));
+					ctx.usage(bformat!("no such directory name: {}", raw(&arg)));
 					returnval = 1;
 				},
 				Err(d) => return super::zsh_args::zerr(ctx, d),
@@ -716,7 +712,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		if let Some(eq) = arg.find_byte(b'=') {
 			let (name, path) = (head(arg, eq), tail(arg, eq + 1));
 			if isset(ctx, ZshOpt::Restricted)? {
-				ctx.usage(format!("restricted: {}", path.as_bstr()));
+				ctx.usage(bformat!("restricted: {}", raw(&path)));
 				returnval = 1;
 				continue;
 			}
@@ -740,7 +736,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				print_cmd(ctx, arg, &p, true, 0, &mut out)?;
 			}
 		} else {
-			ctx.usage(format!("no such command: {}", arg.as_bstr()));
+			ctx.usage(bformat!("no such command: {}", raw(&arg)));
 			returnval = 1;
 		}
 	}
@@ -1193,9 +1189,7 @@ fn check_autoload(ctx: &mut Ctx<'_, '_>, ops: &Ops, name: &[u8]) -> Result<i32, 
 	);
 	let cwd = ctx.vp.cwd.clone();
 	let not_found = |ctx: &mut Ctx<'_, '_>| {
-		ctx.diag(Diag::Usage {
-			msg: format!("{}: function definition file not found", BStr::new(name)).into(),
-		});
+		ctx.diag(Diag::Usage { msg: bformat!("{}: function definition file not found", raw(name)) });
 	};
 	if !file.is_empty() {
 		let found = {
@@ -1294,15 +1288,15 @@ fn load_stub(
 		},
 		Err(_) => {
 			ctx.diag(Diag::Usage {
-				msg: format!("{}: function definition file not found", BStr::new(name)).into(),
+				msg: bformat!("{}: function definition file not found", raw(name)),
 			});
 			return Ok(false);
 		},
 	};
 	if ksh {
 		let what =
-			format!("loading the ksh-style autoload function {} without running it", BStr::new(name));
-		ctx.diag(Diag::Unsupported { what: what.into() });
+			bformat!("loading the ksh-style autoload function {} without running it", raw(name));
+		ctx.diag(Diag::Unsupported { what });
 		return Ok(false);
 	}
 	let def =
@@ -1361,7 +1355,7 @@ fn copy_function(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(1);
 	};
 	let Some(mut rec) = ctx.function(old)? else {
-		ctx.usage(format!("no such function: {}", old.as_bstr()));
+		ctx.usage(bformat!("no such function: {}", raw(&old)));
 		return done(1);
 	};
 	if matches!(&rec, Record::Func { attrs, .. } if attrs.contains(Attrs::ZSH_UNDEFINED)) {
@@ -1450,7 +1444,7 @@ fn math_functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		let name = &args[0];
 		let ident = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
 		if name.is_empty() || name[0].is_ascii_digit() || !name.iter().all(ident) {
-			ctx.usage(format!("-M {}: bad math function name", name.as_bstr()));
+			ctx.usage(bformat!("-M {}: bad math function name", raw(&name)));
 			return done(1);
 		}
 		let mut rest = args[1..].iter();
@@ -1458,7 +1452,7 @@ fn math_functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			if let Some(n) = zstrtol(a).filter(|&n| n >= 0) {
 				min = i32::try_from(n).unwrap_or(i32::MAX);
 			} else {
-				ctx.usage(format!("-M: invalid min number of arguments: {}", a.as_bstr()));
+				ctx.usage(bformat!("-M: invalid min number of arguments: {}", raw(&a)));
 				return done(1);
 			}
 			if string && min != 1 {
@@ -1470,7 +1464,7 @@ fn math_functions(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				if let Some(n) = zstrtol(a).filter(|&n| n >= -1 && (n == -1 || n >= i64::from(min))) {
 					max = i32::try_from(n).unwrap_or(i32::MAX);
 				} else {
-					ctx.usage(format!("-M: invalid max number of arguments: {}", a.as_bstr()));
+					ctx.usage(bformat!("-M: invalid max number of arguments: {}", raw(&a)));
 					return done(1);
 				}
 				if string && max != 1 {
@@ -1932,7 +1926,7 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 		if universe.contains(a) {
 			set(&mut disabled, a);
 		} else {
-			ctx.usage(format!("no such hash table element: {}", a.as_bstr()));
+			ctx.usage(bformat!("no such hash table element: {}", raw(&a)));
 			returnval = 1;
 		}
 	}
@@ -1961,7 +1955,7 @@ fn pat_enables(ctx: &mut Ctx<'_, '_>, args: &[BString], enabling: bool) -> R {
 		if let Some(d) = Disables::from_name(a) {
 			cur = if enabling { cur - d } else { cur | d }
 		} else {
-			ctx.usage(format!("invalid pattern: {}", a.as_bstr()));
+			ctx.usage(bformat!("invalid pattern: {}", raw(&a)));
 			ret = 1;
 		}
 	}

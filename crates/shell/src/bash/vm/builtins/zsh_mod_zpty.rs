@@ -36,7 +36,7 @@ use super::{
 };
 use crate::bash::{
 	ControlHandle, FdFlags, FdRef, SetWhen, SigTarget, Signal, TermFlag, TtyInfo, Vpid,
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	event::EventData,
 	store::Attrs,
 	syntax::{NO_ALIASES, ParseError, Parser, Pos},
@@ -377,7 +377,7 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return done(1);
 		};
 		let Some(i) = find(ctx.vp, name) else {
-			ctx.usage(format!("no such pty command: {name}"));
+			ctx.usage(bformat!("no such pty command: {name}", name = raw(&name)));
 			return done(1);
 		};
 		// The working copy must own the hold so dropping it closes the slave.
@@ -407,7 +407,7 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			if let Some(i) = find(ctx.vp, name) {
 				delete(ctx, i);
 			} else {
-				ctx.usage(format!("no such pty command: {name}"));
+				ctx.usage(bformat!("no such pty command: {name}", name = raw(&name)));
 				ret = 1;
 			}
 		}
@@ -419,7 +419,7 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return done(1);
 		};
 		let Some(i) = find(ctx.vp, name) else {
-			ctx.usage(format!("no such pty command: {name}"));
+			ctx.usage(bformat!("no such pty command: {name}", name = raw(&name)));
 			return done(1);
 		};
 		let mut cmd = table_mut(ctx.vp).cmds[i].clone();
@@ -438,7 +438,7 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return done(1);
 		}
 		if find(ctx.vp, name).is_some() {
-			ctx.usage(format!("pty command name already used: {name}"));
+			ctx.usage(bformat!("pty command name already used: {name}", name = raw(&name)));
 			return done(1);
 		}
 		return newptycmd(ctx, name, rest, o(b'e'), o(b'b'));
@@ -556,13 +556,16 @@ fn newptycmd(
 	// `(zpty)`, under which it parsed the text. Checked before the pty
 	// opens, so a host without one reports the same.
 	if ctx.k.vpids_left() == 0 {
-		let msg = format!("can't create pty command {name}: resource temporarily unavailable");
+		let msg = bformat!(
+			"can't create pty command {name}: resource temporarily unavailable",
+			name = raw(name)
+		);
 		if evallineno && !ctx.k.zsh_shinstdin(ctx.cx, ctx.vp) {
 			let (_, line) = ctx.k.zsh_site(ctx.cx, ctx.vp, ctx.line);
-			let utf8 =
-				crate::bash::vm::zsh::params::mb_in(ctx.k, ctx.cx.store, ctx.vp).unwrap_or(false);
-			let diag = Diag::Usage { msg: msg.into() }.by(ctx.name);
-			let site = crate::bash::diag::ZshSite { prefix: b"(zpty)", line, utf8 };
+			let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+			let print_eight = ctx.zsh_option(crate::bash::zshopt::ZshOpt::Printeightbit)?;
+			let diag = Diag::Usage { msg }.by(ctx.name);
+			let site = crate::bash::diag::ZshSite { prefix: b"(zpty)", line, utf8, print_eight };
 			let bytes = crate::bash::diag::render_zsh(&diag, site);
 			ctx.out_fd(2, &bytes);
 		} else {
@@ -724,7 +727,7 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
 			// went, and it would wait for the reply to a command it never
 			// sent.
 			ProbeResult::Bytes(Err(msg)) => {
-				ctx.usage(msg.to_string());
+				ctx.usage(msg);
 				return done(1);
 			},
 			// An input probe answers nothing else; nothing was written.

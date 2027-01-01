@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
 	bash::{
-		diag::Diag,
+		diag::{Diag, bformat, raw},
 		store::{Key, KeyBuf, MiscKey, Record},
 		vm::{
 			expand::{Expander, X},
@@ -245,7 +245,7 @@ pub fn pcre_match(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	let start = if ops.hasarg(b'n') {
 		let n = ops.arg(b'n').unwrap_or_default();
 		let Some(n) = getposint(n) else {
-			ctx.usage(format!("integer expected: {}", n.as_bstr()));
+			ctx.usage(bformat!("integer expected: {}", raw(&n)));
 			return done(1);
 		};
 		n
@@ -325,7 +325,7 @@ pub fn cond_pcre_match(
 		Ok(re) => re,
 		Err(e) => {
 			ctx.diag(Diag::Usage {
-				msg: format!("failed to compile regexp /{}/: {}", r.as_bstr(), e.message()).into(),
+				msg: bformat!("failed to compile regexp /{}/: {}", raw(&r), e.message()),
 			});
 			return Ok(Ok(false));
 		},

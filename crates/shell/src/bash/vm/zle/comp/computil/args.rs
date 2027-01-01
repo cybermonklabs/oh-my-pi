@@ -23,6 +23,7 @@ use super::{
 	setsparam, warn,
 };
 use crate::bash::{
+	diag::{bformat, raw},
 	pattern::zsh::{PatFlags, Pattern, tokenize},
 	store::MiscKey,
 	syntax::zsh::tok,
@@ -256,11 +257,6 @@ struct Record {
 // ---- helpers
 // ------------------------------------------------------------------
 
-/// `s` for a message.
-pub(super) fn lossy(s: &[u8]) -> String {
-	String::from_utf8_lossy(s).into_owned()
-}
-
 /// zsh `rembslashcolon`: drop the backslash of each `\:`.
 fn rembslashcolon(s: &[u8]) -> BString {
 	let mut out = Vec::with_capacity(s.len());
@@ -446,7 +442,7 @@ fn set_name(p: &[u8]) -> (BString, bool) {
 /// zsh `parse_cadef`: the definitions of every set; `Err` with the
 /// warning to print (`None`: fail quietly).
 #[expect(clippy::too_many_lines, reason = "a faithful port of one C function")]
-fn parse_cadef(args: &[BString]) -> Result<Vec<Cadef>, Option<String>> {
+fn parse_cadef(args: &[BString]) -> Result<Vec<Cadef>, Option<BString>> {
 	// The auto-description, `%d` replaced by the argument's description.
 	let ad = args[0]
 		.windows(2)
@@ -579,7 +575,7 @@ fn parse_cadef(args: &[BString]) -> Result<Vec<Cadef>, Option<String>> {
 			i += 1;
 			continue;
 		}
-		let invalid = |what: &str| Err(Some(format!("{what}: {}", lossy(spec))));
+		let invalid = |what: &str| Err(Some(bformat!("{what}: {}", raw(spec))));
 		let p: &[u8] = spec;
 		let mut k = 0;
 		let not = at(p, 0) == b'!';
@@ -1760,7 +1756,7 @@ pub fn comparguments(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		return warn(ctx, "not enough arguments");
 	};
 	if a0.len() != 2 || a0[0] != b'-' {
-		return warn(ctx, format!("invalid argument: {}", lossy(a0)));
+		return warn(ctx, bformat!("invalid argument: {}", raw(a0)));
 	}
 	let o = a0[1];
 	let rec: Option<Record> = load(ctx, MiscKey::ZshCompArguments)?;
@@ -1777,7 +1773,7 @@ pub fn comparguments(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		b's' | b'M' | b'n' => (1, Some(1)),
 		b'a' => (0, Some(0)),
 		b'W' => (3, Some(3)),
-		_ => return warn(ctx, format!("invalid option: {}", lossy(a0))),
+		_ => return warn(ctx, bformat!("invalid option: {}", raw(a0))),
 	};
 	let n = args.len() - 1;
 	if n < min {

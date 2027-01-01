@@ -17,7 +17,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BStr, BString};
 
 use super::{
 	math::{
@@ -27,7 +27,7 @@ use super::{
 	params,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{Diag, bformat, raw},
 	ids::ModeId,
 	store::{Attrs, Key, MiscKey, Record, StateStore, StoreError},
 	syntax::zsh::tok,
@@ -47,7 +47,7 @@ impl From<MathError> for Stop {
 	/// A math error aborts the command, printed with zsh's text (zsh
 	/// `zerr` in `math.c`).
 	fn from(e: MathError) -> Self {
-		Self::Fail(Diag::BadMathExpr { msg: e.to_string().into() })
+		Self::Fail(Diag::BadMathExpr { msg: crate::bash::diag::bytes_of(&e) })
 	}
 }
 
@@ -166,15 +166,15 @@ impl<'x, 'e, 'c> ShellEnv<'x, 'e, 'c> {
 		}
 		if next(self.ex).is_none() {
 			if !matches!(rec, Some(Record::Func { .. })) {
-				let msg = format!("no such function: {}", func.as_bstr());
-				return Err(Stop::Fail(Diag::BadMathExpr { msg: msg.into() }));
+				let msg = bformat!("no such function: {}", raw(&func));
+				return Err(Stop::Fail(Diag::BadMathExpr { msg }));
 			}
 			if self.assigned {
-				let what = format!(
+				let what = bformat!(
 					"math function {} called after an assignment in the same expression",
-					BStr::new(name)
+					raw(name)
 				);
-				return Err(Stop::Fail(Diag::Unsupported { what: what.into() }));
+				return Err(Stop::Fail(Diag::Unsupported { what }));
 			}
 			// The value before the call: what the function returns when it
 			// evaluates nothing.
@@ -286,8 +286,17 @@ impl Env for ShellEnv<'_, '_, '_> {
 	}
 
 	fn warn(&mut self, warning: Warning) {
-		let d = Diag::Warning { msg: warning.to_string().into() };
+		let d = Diag::Warning { msg: crate::bash::diag::bytes_of(&warning) };
 		self.ex.k.diag(self.ex.cx, self.ex.vp, self.ex.line, d);
+	}
+
+	fn illegal_character(&mut self, c: u8) -> Stop {
+		// zsh writes the byte as a `%c` (`wcs_nicechar` of a signed
+		// `char`), not through `nicezputs`.
+		let msg = self
+			.ex
+			.zsh_shown(format_args!("{}", MathError::IllegalCharacter { c }));
+		Stop::Fail(Diag::ZshShown { msg })
 	}
 
 	/// The user math functions (`functions -M`), then those of loaded (or

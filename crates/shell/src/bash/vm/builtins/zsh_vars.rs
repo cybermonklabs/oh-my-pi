@@ -22,7 +22,7 @@ use super::{
 	zsh_typeset::{PM_ARRAY, PRINT_NAMEONLY, pm_type, print_params},
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	fs::FileKind,
 	ids::ModeId,
 	store::{Attrs, StateStore, StoreError, VarValue},
@@ -111,12 +111,12 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				};
 				match ZshOpt::lookup(&name) {
 					None => {
-						ctx.usage(format!("no such option: {}", name.as_bstr()));
+						ctx.usage(bformat!("no such option: {}", diag::raw(&name)));
 						failed = true;
 					},
 					Some((opt, inv)) => {
 						if !options::dosetopt(ctx, opt, action != inv)? {
-							ctx.usage(format!("can't change option: {}", name.as_bstr()));
+							ctx.usage(bformat!("can't change option: {}", diag::raw(&name)));
 							failed = true;
 						}
 					},
@@ -144,12 +144,12 @@ pub fn set(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			} else {
 				match ZshOpt::letter(c, mode) {
 					None => {
-						ctx.usage(format!("bad option: -{}", char::from(c)));
+						ctx.usage_shown(format_args!("bad option: -{}", diag::zchar(c)));
 						failed = true;
 					},
 					Some((opt, inv)) => {
 						if !options::dosetopt(ctx, opt, action != inv)? {
-							ctx.usage(format!("can't change option: -{}", char::from(c)));
+							ctx.usage_shown(format_args!("can't change option: -{}", diag::zchar(c)));
 							failed = true;
 						}
 					},
@@ -250,7 +250,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		if sub.is_some_and(|sub| !sub.ends_with(b"]"))
 			|| !params::isident(name, params::wide_idents_ctx(ctx))
 		{
-			ctx.usage(format!("{}: invalid parameter name", s.as_bstr()));
+			ctx.usage(bformat!("{}: invalid parameter name", diag::raw(&s)));
 			returnval = 1;
 			continue;
 		}
@@ -278,7 +278,7 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) -> 
 		})?;
 		match r {
 			Ok(Some(false)) => {
-				ctx.usage(format!("{}: invalid element for unset", s.as_bstr()));
+				ctx.usage(bformat!("{}: invalid element for unset", diag::raw(&s)));
 				returnval = 1;
 			},
 			Ok(_) => {},
@@ -535,7 +535,8 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				result = Some((b"?".into(), Some(optbuf)));
 			} else {
 				let sign = if s[0] == b'+' { '+' } else { '-' };
-				ctx.diag(Diag::Usage { msg: format!("bad option: {sign}{}", char::from(opch)).into() });
+				let msg = ctx.zsh_shown(format_args!("bad option: {sign}{}", diag::zchar(opch)));
+				ctx.diag(Diag::ZshShown { msg });
 				result = Some((b"?".into(), Some(BString::default())));
 			}
 			break 'run 0;
@@ -554,10 +555,11 @@ pub fn getopts(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						result = Some((b":".into(), Some(optbuf)));
 					} else {
 						let sign = if s[0] == b'+' { '+' } else { '-' };
-						ctx.diag(Diag::Usage {
-							msg: format!("argument expected after {sign}{} option", char::from(opch))
-								.into(),
-						});
+						let msg = ctx.zsh_shown(format_args!(
+							"argument expected after {sign}{} option",
+							diag::zchar(opch)
+						));
+						ctx.diag(Diag::ZshShown { msg });
 						result = Some((b"?".into(), Some(BString::default())));
 					}
 					break 'run 0;
@@ -672,7 +674,7 @@ fn read_input(
 			// Input past `EngineConfig::input_limit`: reported, and nothing is
 			// kept.
 			ProbeResult::Bytes(Err(msg)) => {
-				ctx.diag(Diag::Usage { msg: msg.to_string().into() });
+				ctx.diag(Diag::Usage { msg });
 				return Ok((Vec::new(), true, false));
 			},
 			_ => return Ok((data, true, false)),
@@ -834,7 +836,7 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		if let Some(n) = a.to_str().ok().and_then(|s| s.parse::<usize>().ok()) {
 			nchars = n;
 		} else {
-			ctx.usage(format!("number expected after -k: {}", a.as_bstr()));
+			ctx.usage(bformat!("number expected after -k: {}", diag::raw(&a)));
 			return done(1);
 		}
 	}
@@ -876,7 +878,7 @@ pub fn read(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		if let Some(fd) = u.to_str().ok().and_then(|s| s.parse::<i32>().ok()) {
 			fd
 		} else {
-			ctx.usage(format!("number expected after -u: {}", u.as_bstr()));
+			ctx.usage(bformat!("number expected after -u: {}", diag::raw(&u)));
 			return done(1);
 		}
 	} else {

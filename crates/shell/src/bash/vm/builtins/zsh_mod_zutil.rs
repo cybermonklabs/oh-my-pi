@@ -13,7 +13,7 @@
 
 use std::cmp::Ordering;
 
-use bstr::{BStr, BString};
+use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -22,7 +22,7 @@ use super::{
 	zsh_print, zsh_quote,
 };
 use crate::bash::{
-	diag::Diag,
+	diag::{self, Diag, bformat},
 	event::EventData,
 	pattern::zsh::{Disables, Opts as PatOpts, PatFlags, tokenize},
 	store::{Key, KeyBuf, MiscKey, Record},
@@ -604,7 +604,7 @@ pub fn zstyle(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		Some(a) if a.first() == Some(&b'-') => match a.get(1) {
 			Some(&oc) if oc != b'-' => {
 				if a.len() > 2 {
-					ctx.usage(format!("invalid argument: {}", BStr::new(a)));
+					ctx.usage(bformat!("invalid argument: {}", diag::raw(a)));
 					return done(1);
 				}
 				if oc == b'L' {
@@ -637,7 +637,7 @@ pub fn zstyle(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		b't' | b'T' => (2, None),
 		b'g' => (1, Some(3)),
 		_ => {
-			ctx.usage(format!("invalid option: {}", BStr::new(&args[0])));
+			ctx.usage(bformat!("invalid option: {}", diag::raw(&args[0])));
 			return done(1);
 		},
 	};
@@ -799,7 +799,7 @@ fn zstyle_set(ctx: &mut Ctx<'_, '_>, args: &[BString], eval: bool) -> R {
 	let opts = match compiled {
 		Ok((true, o)) => o,
 		Ok((false, _)) => {
-			ctx.usage(format!("invalid pattern: {}", BStr::new(pat)));
+			ctx.usage(bformat!("invalid pattern: {}", diag::raw(pat)));
 			return done(1);
 		},
 		Err(d) => {
@@ -1082,8 +1082,8 @@ pub fn zformat(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 		ctx.usage("not enough arguments");
 		return done(1);
 	};
-	if a0.first() != Some(&b'-') || a0.len() != 2 || a0[1] == 0 {
-		ctx.usage(format!("invalid argument: {}", BStr::new(a0)));
+	if a0.first() != Some(&b'-') || a0.len() != 2 || crate::bash::syntax::zsh::tok::is_meta(a0[1]) {
+		ctx.usage(bformat!("invalid argument: {}", diag::raw(a0)));
 		return done(1);
 	}
 	let opt = a0[1];
@@ -1104,7 +1104,7 @@ pub fn zformat(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 					|| ap[0].is_ascii_digit()
 					|| ap.get(1) != Some(&b':')
 				{
-					ctx.usage(format!("invalid argument: {}", BStr::new(ap)));
+					ctx.usage(bformat!("invalid argument: {}", diag::raw(ap)));
 					return done(1);
 				}
 				specs[usize::from(ap[0])] = Some(&ap[2..]);
@@ -1161,7 +1161,7 @@ pub fn zformat(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			fin(0, failed)
 		},
 		_ => {
-			ctx.usage(format!("invalid option: -{}", char::from(opt)));
+			ctx.usage_shown(format_args!("invalid option: -{}", diag::zchar(opt)));
 			done(1)
 		},
 	}
@@ -1683,7 +1683,7 @@ pub fn zregexparse(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		let extglob = ctx.zsh_option(ZshOpt::Extendedglob)?;
 		if !parsed {
 			match p.cur() {
-				Some(a) => ctx.usage(format!("invalid regex : {}", BStr::new(a))),
+				Some(a) => ctx.usage(bformat!("invalid regex : {}", diag::raw(a))),
 				None => ctx.usage("not enough regex arguments"),
 			}
 			return done(3);
@@ -2007,10 +2007,10 @@ pub fn zparseopts(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 				z.arrs.len() - 1
 			}))
 		} else if p < o.len() {
-			ctx.usage(format!("invalid option description: {}", BStr::new(orig)));
+			ctx.usage(bformat!("invalid option description: {}", diag::raw(orig)));
 			return done(1);
 		} else if defarr.is_none() && assoc.is_none() {
-			ctx.usage(format!("no default array defined: {}", BStr::new(orig)));
+			ctx.usage(bformat!("no default array defined: {}", diag::raw(orig)));
 			return done(1);
 		} else {
 			defarr
@@ -2026,7 +2026,7 @@ pub fn zparseopts(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			q += 1;
 		}
 		if z.get_desc(&name).is_some() {
-			ctx.usage(format!("option defined more than once: {}", BStr::new(&name)));
+			ctx.usage(bformat!("option defined more than once: {}", diag::raw(&name)));
 			return done(1);
 		}
 		let single = (name.len() == 1).then(|| name[0]);
@@ -2037,7 +2037,7 @@ pub fn zparseopts(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			sopts[usize::from(c)] = Some(d);
 		}
 		if flags & ZOF_MAP != 0 && z.map_desc(d).is_none() {
-			ctx.usage(format!("cyclic option mapping: {}", BStr::new(orig)));
+			ctx.usage(bformat!("cyclic option mapping: {}", diag::raw(orig)));
 			return done(1);
 		}
 	}
@@ -2071,9 +2071,9 @@ pub fn zparseopts(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 					|| pp.get(k + 1).is_some_and(|n| n.first() != Some(&b'-'))
 				{
 					let Some(n) = pp.get(k + 1) else {
-						ctx.usage(format!(
+						ctx.usage(bformat!(
 							"missing argument for option: -{}",
-							BStr::new(&z.descs[d].name)
+							diag::raw(&z.descs[d].name)
 						));
 						return done(1);
 					};
@@ -2095,9 +2095,9 @@ pub fn zparseopts(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 			let Some(d) = sopts[usize::from(c)] else {
 				if fail {
 					if c == b'-' {
-						ctx.usage(format!("bad option: -{}", BStr::new(&o[j..])));
+						ctx.usage(bformat!("bad option: -{}", diag::raw(&o[j..])));
 					} else {
-						ctx.usage(format!("bad option: -{}", char::from(c)));
+						ctx.usage_shown(format_args!("bad option: -{}", diag::zchar_meta(c)));
 					}
 					return done(1);
 				}
@@ -2112,9 +2112,9 @@ pub fn zparseopts(ctx: &mut Ctx<'_, '_>, _ops: &Ops, args: &[BString]) -> R {
 					|| pp.get(k + 1).is_some_and(|n| n.first() != Some(&b'-'))
 				{
 					let Some(n) = pp.get(k + 1) else {
-						ctx.usage(format!(
+						ctx.usage(bformat!(
 							"missing argument for option: -{}",
-							BStr::new(&z.descs[d].name)
+							diag::raw(&z.descs[d].name)
 						));
 						return done(1);
 					};
