@@ -9,6 +9,7 @@
 
 ### Added
 
+- Extensions can read the branch with its branch-local edits applied with `ctx.sessionManager.getModelBranch()`: a tool result or other block that a shake or the per-turn stale-result prune dropped holds what the model gets in its place, while `getBranch()` returns the stored original. Like `getBranch()`, it also lists the entries before the newest compaction and `/clear`, and it does not apply the changes made to each request as it is sent.
 - An ACP client can give a message its own ID, `_meta["dev.theorem.legion/messageId"]` on `session/prompt` and `_session/steering`: the saved row of the message keeps it as `tag`, and two messages with the same words that arrive in the same millisecond are then both saved. The answer to `initialize` has the key in its `_meta` where the agent stores its sessions.
 - Set `session.captureProviderRequests: true` to keep screened HTTP and Responses WebSocket request bytes for replay, with a capture status on the assistant turn. An interrupt keeps every reply that ended before it in the journal, also while a capture settles.
 - A `before_agent_start` handler can set `replaceSystemPromptPrefix` with its `systemPrompt`. When the override differs from the previous run's, a prefix-bound OpenAI Responses, Azure OpenAI Responses or OpenAI Codex model replays no reasoning from the replies before it, also after a resume and in side requests and remote compaction. A `before_provider_request` hook that changes such a request's previous response ID (adds one, swaps it or removes it) makes the request fail.

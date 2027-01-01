@@ -1527,6 +1527,8 @@ For durable extension state:
 
 Entries before the latest compaction, and entries off the current branch (which `getEntries()` returns too), keep their large values (message content, tool `details`, summaries) out of memory and read them on access. So rebuilding from types, roles, ids, timestamps, `stopReason`, `toolCallId` and your extension's own `custom` data reads nothing back, while a large value of an older entry is read back when you touch it ([cold store](./session.md#older-entry-bodies-the-cold-store)). Never change an entry object you read: values read from an older entry are frozen (a write into them throws), and a change made in place is not persisted.
 
+`ctx.sessionManager.getModelBranch()` returns the active branch with its branch-local edits applied. A shake, and the stale-result prune that runs each turn, append such an edit instead of changing an entry: a tool result, thinking block, image or other block they drop or shorten keeps its original in `getBranch()`, and holds what the model gets in its place in `getModelBranch()`. It is still the whole branch: it lists the entries before the newest compaction's kept start (its `firstKeptEntryId`) and before the newest `/clear` (a `reset_boundary` entry), which the model no longer has, so to ask whether the model still holds something, look only after that boundary. The changes omp makes to each request as it sends it (image eviction, `context` handlers, masking) are not applied. omp builds the next request from the entries it returns: never change them. Rebuild state and show history from `getBranch()`.
+
 Example reconstruction pattern:
 
 ```ts
