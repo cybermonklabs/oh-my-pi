@@ -354,6 +354,13 @@ async function measureLinesAsync(lines: Iterable<string>): Promise<MeasuredLines
 }
 
 /**
+ * What a streamed full write ({@link streamLines}) throws when the lines it read again are not the bytes they
+ * measured: the lines changed between the two passes, and the backend replaced nothing. It says nothing of the
+ * store or of the stored transcript, so a write of the same session's lines as they stand later may land.
+ */
+export class SessionBodyLinesChangedError extends Error {}
+
+/**
  * The UTF-8 bytes of `lines` ({@link encodeLines}) for a backend's streamed
  * write, read from the lines again. The stream fails at its end, so the
  * backend replaces nothing, when they are not the bytes `measured` holds:
@@ -369,7 +376,9 @@ async function* streamLines(lines: Iterable<string>, measured: MeasuredLines): A
 		yield chunk;
 	}
 	if (bytes !== measured.bytes || hasher.digest("hex") !== measured.hash) {
-		throw new Error(`The lines of a session rewrite changed after they were measured (${measured.bytes} bytes)`);
+		throw new SessionBodyLinesChangedError(
+			`The lines of a session rewrite changed after they were measured (${measured.bytes} bytes)`,
+		);
 	}
 }
 

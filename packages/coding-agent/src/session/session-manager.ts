@@ -263,6 +263,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
+import { SessionBodyLinesChangedError } from "./session-body";
 import { forgetExternalizedBlobs, persistedEntryText } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
@@ -3498,11 +3499,12 @@ export class SessionManager {
 		}
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
-		// permission refusal, a conflict or any other failure of a live session
-		// does not end when another session's write lands: it leaves the queue,
-		// and its own next append retries, as before. A held transcript leaves
-		// it in #sendHeld.
-		if (isSessionStoreOutage(error)) this.#joinStoreQueue();
+		// write whose lines changed between the store's two passes counts as
+		// one: it replaced nothing. A permission refusal, a conflict or any
+		// other failure of a live session does not end when another session's
+		// write lands: it leaves the queue, and its own next append retries, as
+		// before. A held transcript leaves it in #sendHeld.
+		if (isSessionStoreOutage(error) || error instanceof SessionBodyLinesChangedError) this.#joinStoreQueue();
 		else if (!this.#heldBasis) this.#leaveStoreQueue();
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
@@ -5451,6 +5453,11 @@ export class SessionManager {
 				return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 			}
 			if (error instanceof SessionLeaseFenceTimeoutError) throw error;
+			// The store fails a write whose lines changed between its passes before it replaces anything: there is
+			// nothing to read back, and nothing indeterminate. The caller latches it as the refusal it is
+			// (#noteDiskFailure keeps the session queued for the next landed write), and a held copy's send keeps its
+			// hold (#appendHeld).
+			if (error instanceof SessionBodyLinesChangedError) throw error;
 			this.#noteUnansweredFirstPublish(target, body, error);
 			const recoveryErrors = [toError(error)];
 			try {
@@ -10922,6 +10929,9 @@ export class SessionManager {
 					: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
 				await this.#storage.drain(sessionFile);
 			} catch (error) {
+				// The lines changed between the store's two passes over them (its streamed fallback), so it replaced
+				// nothing: the hold stays, and the next landed write sends the body as it stands then.
+				if (error instanceof SessionBodyLinesChangedError) return;
 				if (!(error instanceof SessionWriteConflictError)) throw error;
 				// A file is there after all, which a copy appends to.
 				if (this.#keepsStored()) return await this.#appendHeld(sessionFile, stale);
@@ -10943,8 +10953,9 @@ export class SessionManager {
 
 	/**
 	 * Append the entries of a held copy that the stored file lacks, as its close does ({@link #publishAuthoritativeBody}).
-	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing: the copy stays
-	 * held, and the next write that lands on the store sends it again.
+	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing, nor does a whole
+	 * body whose lines changed between the store's passes (a copy moved to a sibling writes one): the copy stays held,
+	 * and the next write that lands on the store sends it again.
 	 */
 	async #appendHeld(sessionFile: string, stale: () => boolean): Promise<void> {
 		const refusal = this.#diskFailure;
@@ -10957,6 +10968,11 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			if (stale()) {
 				this.#diskFailure ??= refusal;
+				return;
+			}
+			// A whole body whose lines changed between the store's passes replaced nothing: the copy stays held.
+			if (error instanceof SessionBodyLinesChangedError) {
+				this.#diskFailure = refusal;
 				return;
 			}
 			if (this.#durable?.confirmed !== this.#entries.length) {
