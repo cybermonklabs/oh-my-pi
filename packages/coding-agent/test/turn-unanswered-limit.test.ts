@@ -347,16 +347,23 @@ describe("a turn while no provider answers", () => {
 		expect(session.isStreaming).toBe(false);
 	});
 
-	it.each<[string, (session: AgentSession) => Promise<unknown>]>([
-		["a person stopped", session => session.abort()],
-		["a new session cut off", session => session.newSession()],
-	])("counts anew in the turn after one that %s", async (_name, cutOff) => {
+	const askAgain = (session: AgentSession) => session.prompt("second question");
+	const retryByHand = async (session: AgentSession) => {
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+	};
+
+	it.each<[string, (session: AgentSession) => Promise<unknown>, (session: AgentSession) => Promise<unknown>]>([
+		["a person stopped", session => session.abort(), askAgain],
+		["a person stopped and then retried", session => session.abort(), retryByHand],
+		["a new session cut off", session => session.newSession(), askAgain],
+	])("counts anew in the turn after one that %s", async (_name, cutOff, goOn) => {
 		let back = false;
 		const { session } = await start((input, init) => (back ? answered() : refused(input, init)), LIMIT);
 		let over: Promise<unknown> | undefined;
 		await timeOnFakeClock(() => session.prompt("first question"), GIVE_UP, { 1.5: () => (over = cutOff(session)) });
 		await over;
-		await timeOnFakeClock(() => session.prompt("second question"), GIVE_UP, { 1.5: () => (back = true) });
+		await timeOnFakeClock(() => goOn(session), GIVE_UP, { 1.5: () => (back = true) });
 		expect(outcome(session)).toMatchObject({ stopReason: "stop", text: expect.stringContaining("word1") });
 	});
 
