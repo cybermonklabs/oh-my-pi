@@ -79,6 +79,8 @@ const CASE_TIMEOUT_MS = 45_000;
  * runs, so two in a row are about one run in 2000.
  */
 const CASES = 2;
+/** PLANT: how many cases still get one late COMMIT of B's release. */
+let stallsLeft = 1;
 
 /** A row lock or the table lock, held on a client of its own until the returned function lets it go. */
 async function holdLock(client: SQL, statement: string): Promise<() => Promise<void>> {
@@ -267,6 +269,11 @@ async function waitBehindTableLock(caseNo: number): Promise<Case> {
 		// Real time sets this window against the server's own timeouts, which fake timers cannot drive.
 		await sleepUntil(sentAt + OPENS_AT_MS);
 		const openAsked = since();
+		// PLANT: B's release COMMIT lands 515 ms late, as a stalled COMMIT did, in this file's first case only.
+		if (stallsLeft > 0) {
+			stallsLeft--;
+			await Bun.sleep(515);
+		}
 		await unlockB();
 		unlockB = undefined;
 		const opened = since();
