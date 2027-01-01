@@ -296,7 +296,7 @@ fn module_cond(
 	// no condition, and `evalcond` returns 2 (its `unknown condition`
 	// muted by the error).
 	match conddef(ctx, bare, infix)? {
-		Err(d) => return Ok(Res::Zerr(d, 2)),
+		Err(d) => return Ok(Res::Zerr(d, 1)),
 		Ok(Some(module)) => {
 			if !infix && !fits(bare) {
 				warn(ctx, fromtest, unknown(&name));
