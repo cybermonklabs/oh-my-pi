@@ -4286,7 +4286,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	): void {
 		for (const { path, mtimeMs } of frames) {
 			if (how === "failed") this.#failFrame(path, mtimeMs);
-			else if (how === "marked" || !result) this.#markFrame(path, mtimeMs);
+			else if (how === "marked" || !result) this.#failFrame(path, mtimeMs);
 			else if (entry.effect.kind === "move") {
 				this.#landFrame(path, mtimeMs, path === entry.effect.src ? null : resultEntry(result.dst, mtimeMs));
 			} else if (entry.effect.kind === "remove") this.#landFrame(path, mtimeMs, null);
