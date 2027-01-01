@@ -717,6 +717,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						id => Array.isArray(rows) && rows.some(row => (row as { session_id?: unknown }).session_id === id),
 					);
 				const rounds: Round[] = [];
+				/** PLANT: the watched writes whose start was held. */
+				const slowStarts = new Set<Probe>();
 				/** When the row starts to look for the round it judges from: after its own first writes. */
 				let seekingFrom = Number.POSITIVE_INFINITY;
 				/** The round the claims' validity is judged from. */
@@ -790,14 +792,26 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						return {
 							options: client.options,
 							unsafe: watch(client).unsafe,
-							transaction: callback => {
+							transaction: async callback => {
 								enter();
+								// PLANT: a watched write's transaction starts 3292 ms after it asks.
+								const probe = probes.getStore();
+								if (probe && !slowStarts.has(probe)) {
+									slowStarts.add(probe);
+									await Bun.sleep(3292);
+								}
 								return client.transaction(transaction => callback(watch(transaction, performance.now())));
 							},
 							end: () => client.end?.() ?? Promise.resolve(),
 							...(reserve && {
 								async reserve() {
 									enter();
+									// PLANT: a watched write's connection comes 3292 ms after it asks.
+									const probe = probes.getStore();
+									if (probe && !slowStarts.has(probe)) {
+										slowStarts.add(probe);
+										await Bun.sleep(3292);
+									}
 									const reservedAt = performance.now();
 									if (++reserved >= slotsOf && performance.now() >= seekingFrom) poolFilled = true;
 									const connection = await reserve().catch((err: unknown) => {
