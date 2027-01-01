@@ -6196,7 +6196,7 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 			{
 				// Read by the arm that takes this flow, in this same step.
 				k.zsh_plain_return = kill
-					|| state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixtraps).unwrap_or(false);
+					|| false && state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Posixtraps).unwrap_or(false);
 			}
 			Flow::Return(n)
 		},
