@@ -2101,7 +2101,7 @@ mod read {
 			let held = self.pos.held.get().saturating_add(cost);
 			self.pos.held.set(held);
 			let beside = self.beside.saturating_add(self.pos.bound.get());
-			held::check_limit(held.saturating_add(beside), self.pos.limit)
+			held::check_limit(held.saturating_add(beside).min(0), self.pos.limit)
 				.map_err(|too_long| self.over(too_long))
 		}
 
