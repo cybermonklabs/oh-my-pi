@@ -184,8 +184,6 @@ pub struct Expander<'e, 'c> {
 	pub cursor:      usize,
 	/// Record atoms (the expansion may park).
 	pub record:      bool,
-	/// zsh: how deep in values logged once across replays the expansion is.
-	pub once_depth:  u32,
 	/// Script line, for `$LINENO` and diagnostics.
 	pub line:        u32,
 	/// Status of the last command substitution (`$?` of `x=$(…)`).
@@ -306,7 +304,6 @@ impl<'e, 'c> Expander<'e, 'c> {
 			log,
 			cursor: 0,
 			record,
-			once_depth: 0,
 			line,
 			sub_status: None,
 			arith_cmd: None,
