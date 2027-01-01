@@ -44,12 +44,20 @@ export function releasingOnce(off: () => void): () => void {
  * the worker exits); returns its unsubscribe, run-once and synchronous for the worker.
  */
 export function trackWorkerSubscription(subscriptions: Set<() => void>, off: () => void): () => void {
+	return rpcSync(trackWorkerRelease(subscriptions, off));
+}
+
+/**
+ * {@link trackWorkerSubscription} whose unsubscribe a worker calls without waiting for main: the call posts its
+ * request and returns, for code inside a turn (see {@link localUnsubscribe}).
+ */
+export function trackWorkerRelease(subscriptions: Set<() => void>, off: () => void): () => void {
 	const unsubscribe = releasingOnce(() => {
 		subscriptions.delete(unsubscribe);
 		off();
 	});
 	subscriptions.add(unsubscribe);
-	return rpcSync(unsubscribe);
+	return unsubscribe;
 }
 
 /**

@@ -504,6 +504,8 @@ export interface AgentSessionConfig {
 	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Brings {@link getMcpServerInstructions}' answer up to date; resolves whether it changed (see `SessionTools`). */
+	refreshMcpServerInstructions?: () => Promise<boolean>;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
 	/** Installs or clears a host-owned MCP manager; see {@link AgentSession.setHostMcpManager}. */

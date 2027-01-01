@@ -286,6 +286,11 @@ interface SessionToolsOptions {
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
+	 * Brings what {@link getMcpServerInstructions} answers up to date; resolves whether it changed. A subagent worker
+	 * answers from its copy of main's instructions, so every step boundary refreshes that copy without waiting for it.
+	 */
+	refreshMcpServerInstructions?: () => Promise<boolean>;
+	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
 	 * while `eval` is top-level; read at every apply.
 	 */
@@ -830,7 +835,10 @@ export class SessionTools {
 	/** See {@link turnPromptPrepared}. */
 	#turnPromptPrepared = false;
 	#headSignature: string | undefined;
-	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
+	/**
+	 * A tool-surface apply committed, or a refresh changed the MCP server instructions, since
+	 * {@link takeStepNotices} last looked.
+	 */
 	#stepNoticesDue = false;
 	/** Full enabled set, including tools demoted from the model-visible surface. */
 	#enabledToolNames = new Set<string>();
@@ -866,6 +874,7 @@ export class SessionTools {
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	readonly #modelInstructions: SessionToolsOptions["modelInstructions"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
+	readonly #refreshMcpServerInstructions: SessionToolsOptions["refreshMcpServerInstructions"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
 	 * outside the refresh frame prevents wrappers from retaining rollback maps
@@ -950,6 +959,7 @@ export class SessionTools {
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
 		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
+		this.#refreshMcpServerInstructions = options.refreshMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
 		this.#toolCommands = options.toolCommands;
@@ -2840,6 +2850,7 @@ export class SessionTools {
 	 * {@link takeEvalPreludeNotice}.
 	 */
 	takeMcpInstructionsNotice(): CustomMessage<McpInstructionsNoticeDetails> | undefined {
+		this.#refreshMcpInstructions();
 		const known = new Map(this.#promptSurface.mcpInstructions);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE) continue;
@@ -2853,6 +2864,8 @@ export class SessionTools {
 			for (const server of details.removed) if (typeof server === "string") known.delete(server);
 		}
 		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
+		// After this notice the model knows `live`, whether or not anything was new.
+		this.#mcpInstructionsSeen = live;
 		const announced = [...live]
 			.filter(([server, instructions]) => known.get(server) !== instructions)
 			.map(([server, instructions]) => ({ server, instructions }));
@@ -2870,6 +2883,40 @@ export class SessionTools {
 	}
 
 	/**
+	 * The MCP server instructions as this session's last notice read them: what its model knows of them since then.
+	 * Undefined before the first notice, which the prompt takes.
+	 */
+	#mcpInstructionsSeen: ReadonlyMap<string, string> | undefined;
+
+	/**
+	 * Starts a refresh of the MCP server instructions without waiting for it: a step reads the instructions as they
+	 * are, and a change the refresh finds is told at the next step boundary, or with the next prompt. The sessions of a
+	 * subagent worker share one copy of the instructions, and any of them can bring a change into it, so a refresh's
+	 * own answer does not tell whether this session has seen a change: once it lands, the copy is compared with what
+	 * this session's last notice read.
+	 */
+	#refreshMcpInstructions(): void {
+		this.#refreshMcpServerInstructions?.().then(
+			() => {
+				if (this.#mcpInstructionsUnseen()) this.#stepNoticesDue = true;
+			},
+			error => {
+				logger.debug("MCP server instructions refresh failed", { error: String(error) });
+			},
+		);
+	}
+
+	/** Whether the instructions differ from what this session's last notice read ({@link #mcpInstructionsSeen}). */
+	#mcpInstructionsUnseen(): boolean {
+		const seen = this.#mcpInstructionsSeen;
+		if (!seen) return false;
+		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
+		if (live.size !== seen.size) return true;
+		for (const [server, instructions] of live) if (seen.get(server) !== instructions) return true;
+		return false;
+	}
+
+	/**
 	 * Hidden notices for the tool-surface changes committed since the last delivery,
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
@@ -2878,7 +2925,11 @@ export class SessionTools {
 	 * tool-surface apply or held prompt change happened since the last call.
 	 */
 	takeStepNotices(): CustomMessage[] {
-		if (!this.#stepNoticesDue) return [];
+		if (!this.#stepNoticesDue) {
+			// The instructions notice refreshes them when notices are due; a boundary without any refreshes them here.
+			this.#refreshMcpInstructions();
+			return [];
+		}
 		this.#stepNoticesDue = false;
 		const baseDelivered = this.#turnSystemPromptOverride === undefined;
 		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);

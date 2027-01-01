@@ -44,7 +44,7 @@ import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
-import { trackWorkerSubscription } from "./support";
+import { trackWorkerRelease, trackWorkerSubscription } from "./support";
 import type { ThreadService, WorkerPeer } from "../services";
 import { MCP_MANAGER_KIND, type McpManagerProtocol, type McpToolsReply, RemoteMCPManager } from "./mcp-remote";
 import { toWorkerTelemetryConfig } from "./telemetry";
@@ -406,6 +406,8 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
 		trackToolCall: (manager, scope, toolCallId) =>
 			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
+		trackToolCallAsync: (manager, scope, toolCallId) =>
+			trackWorkerRelease(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
 		onToolsChanged: (manager, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
