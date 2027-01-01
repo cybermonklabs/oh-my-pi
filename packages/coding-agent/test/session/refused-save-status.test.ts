@@ -21,7 +21,7 @@ import {
 	SessionWriteConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { drive, elapse } from "../helpers/fake-clock";
+import { drive, elapse, until } from "../helpers/fake-clock";
 import { assistant, type FullDisk, fsError, installFullDisk, nextTurn } from "../helpers/refusing-session-stores";
 
 const HELD_OPEN = "Holding a session transcript a refused close could not save";
@@ -80,16 +80,17 @@ function logged(spy: Warn, message: string): Array<Record<string, unknown>> {
 async function storedSession(
 	dir: TempDir,
 	name: string,
-): Promise<{ manager: SessionManager; file: string; disk: FullDisk }> {
+): Promise<{ manager: SessionManager; file: string; disk: FullDisk; storage: FileSessionStorage }> {
 	const sessionDir = dir.join(name);
 	const disk = installFullDisk(target => target.startsWith(sessionDir + path.sep), false);
-	const manager = SessionManager.create(dir.path(), sessionDir, new FileSessionStorage(), {
+	const storage = new FileSessionStorage();
+	const manager = SessionManager.create(dir.path(), sessionDir, storage, {
 		suppressBreadcrumb: true,
 	});
 	manager.appendMessage(assistant(`${name}: first answer`));
 	await manager.ensureOnDisk();
 	await manager.flush();
-	return { manager, file: manager.getSessionFile() as string, disk };
+	return { manager, file: manager.getSessionFile() as string, disk, storage };
 }
 
 /** Land one write on the file store, which sends the sessions it refused, and close it. */
@@ -153,6 +154,145 @@ describe("a held transcript says how it stands", () => {
 		await elapse(300_000);
 		expect(logged(warn, HELD_UNSENT)).toHaveLength(1);
 		disk.full = false;
+	});
+
+	it("sends itself on its own tick when no write woke it, and lands once the store takes writes again", async () => {
+		vi.useFakeTimers();
+		// A period far longer than the 1 ms nudges `drive` gives the clock while a write runs, however many it takes.
+		SessionManager.heldTranscriptEscalateMs = 60_000;
+		const dir = tempDir();
+		const { manager, file, disk } = await drive(storedSession(dir, "tick"));
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		disk.full = true;
+		manager.appendMessage(assistant("tick: refused answer"));
+		manager.seal();
+		await expect(drive(manager.close())).rejects.toThrow();
+		expect(manager.holdsTranscript()).toBe(true);
+
+		// The store takes writes again, and nothing else writes to it: no landed write wakes the hold.
+		disk.full = false;
+		await elapse(60_000);
+		const [still] = logged(warn, HELD_UNSENT);
+		expect(still).toMatchObject({ reason: "held-unsent", sessionFile: file });
+		// Under a frozen clock no wait can be bounded by time: this one fails on the runner's timeout.
+		await drive(until(() => !manager.holdsTranscript(), "the send of the hold's own tick"));
+		expect(fs.readFileSync(file, "utf8")).toContain("tick: refused answer");
+		expect(logged(warn, HOLD_RESOLVED).at(-1)).toMatchObject({
+			outcome: "published",
+			holdId: still?.holdId,
+			checks: Number(still?.checks) + 1,
+		});
+		// The first tick sent it: a later one, which `drive`'s nudges could reach, would say the hold again.
+		expect(logged(warn, HELD_UNSENT)).toHaveLength(1);
+	});
+
+	it("sends nothing on a tick that a landed write came before, and sends on the next quiet tick", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, as in the previous row.
+		SessionManager.heldTranscriptEscalateMs = 60_000;
+		const dir = tempDir();
+		const { manager, file, disk } = await drive(storedSession(dir, "woken"));
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		disk.full = true;
+		manager.appendMessage(assistant("woken: refused answer"));
+		manager.seal();
+		await expect(drive(manager.close())).rejects.toThrow();
+		const refusedAtClose = disk.refused;
+
+		// Another session's write lands while the disk still refuses this one: it wakes the hold, and the store refuses
+		// that send too. The other session's close waits for it.
+		await drive(landAWrite(dir));
+		expect(disk.refused).toBeGreaterThan(refusedAtClose);
+		expect(manager.holdsTranscript()).toBe(true);
+
+		await elapse(60_000);
+		const [first] = logged(warn, HELD_UNSENT);
+		expect(Number(first?.checks)).toBeGreaterThanOrEqual(1);
+		// The store takes writes again before the next tick. The tick above had a wake since the one before, so it sent
+		// nothing: the next tick finds the checks it found.
+		disk.full = false;
+		await elapse(60_000);
+		const [, second] = logged(warn, HELD_UNSENT);
+		expect(second).toMatchObject({ holdId: first?.holdId, checks: first?.checks });
+		// That one had no wake since, so it sends.
+		await drive(until(() => !manager.holdsTranscript(), "the send of the second tick"));
+		expect(fs.readFileSync(file, "utf8")).toContain("woken: refused answer");
+		expect(logged(warn, HOLD_RESOLVED).at(-1)).toMatchObject({
+			outcome: "published",
+			holdId: first?.holdId,
+			checks: Number(first?.checks) + 1,
+		});
+		// No later tick was needed: `drive`'s nudges could reach one, and it would say the hold again before it sent.
+		expect(logged(warn, HELD_UNSENT)).toHaveLength(2);
+	});
+
+	it("counts no send of the live session before its close as a wake of the hold", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, as in the rows above.
+		SessionManager.heldTranscriptEscalateMs = 60_000;
+		const dir = tempDir();
+		const { manager, file, disk } = await drive(storedSession(dir, "before"));
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		disk.full = true;
+		manager.appendMessage(assistant("before: refused answer"));
+		await drive(manager.flush().catch(() => undefined));
+		// The store refused the live session for an outage: a landed write sends it again, and the store refuses that.
+		const refusedLive = disk.refused;
+		await drive(landAWrite(dir));
+		expect(disk.refused).toBeGreaterThan(refusedLive);
+		manager.seal();
+		await expect(drive(manager.close())).rejects.toThrow();
+		expect(manager.holdsTranscript()).toBe(true);
+
+		// The hold began after that send: its first tick had no wake, and sends.
+		disk.full = false;
+		await elapse(60_000);
+		await drive(until(() => !manager.holdsTranscript(), "the send of the hold's first tick"));
+		expect(fs.readFileSync(file, "utf8")).toContain("before: refused answer");
+		expect(logged(warn, HOLD_RESOLVED).at(-1)).toMatchObject({ outcome: "published", sessionFile: file });
+		expect(logged(warn, HELD_UNSENT)).toHaveLength(1);
+	});
+
+	it("leaves a tick's send to a close that still runs, which sends the hold when it ends", async () => {
+		vi.useFakeTimers();
+		// Far beyond `drive`'s nudges, as in the rows above.
+		SessionManager.heldTranscriptEscalateMs = 60_000;
+		const dir = tempDir();
+		const { manager, file, disk, storage } = await drive(storedSession(dir, "closing"));
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		spyOn(logger, "error").mockImplementation(() => {});
+		// The close's teardown waits on the store's drain. Once the hold has begun, that wait lasts until the gate opens.
+		const gate = Promise.withResolvers<void>();
+		const drain = storage.drain.bind(storage);
+		storage.drain = () => (manager.holdsTranscript() ? gate.promise.then(drain) : drain());
+		disk.full = true;
+		manager.appendMessage(assistant("closing: refused answer"));
+		manager.seal();
+		const closing = manager.close();
+		closing.catch(() => {});
+		await drive(until(() => manager.holdsTranscript(), "the refused close's hold"));
+
+		// Two ticks while the close runs: a send the first started would have looked at the store before the second.
+		disk.full = false;
+		await elapse(60_000);
+		await elapse(60_000);
+		const [first, second] = logged(warn, HELD_UNSENT);
+		expect(first).toMatchObject({ checks: 0 });
+		expect(second).toMatchObject({ holdId: first?.holdId, checks: 0 });
+
+		// The close ends, and sends the hold the first tick left to it.
+		gate.resolve();
+		await expect(drive(closing)).rejects.toThrow();
+		await drive(until(() => !manager.holdsTranscript(), "the send the close's end took from the tick"));
+		expect(fs.readFileSync(file, "utf8")).toContain("closing: refused answer");
+		expect(logged(warn, HOLD_RESOLVED).at(-1)).toMatchObject({
+			outcome: "published",
+			holdId: first?.holdId,
+			checks: 1,
+		});
 	});
 
 	for (const owner of [

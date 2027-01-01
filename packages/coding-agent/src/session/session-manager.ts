@@ -2901,8 +2901,9 @@ export class SessionManager {
 	 */
 	#heldBasis: StoredTranscriptState | undefined;
 	/**
-	 * How often a held transcript that nothing wakes says it is still held (see {@link #armHeldEscalation}): a send runs
-	 * only when another write lands on the store, so a quiet hold would otherwise report nothing at all.
+	 * How often a held transcript that nothing wakes says it is still held, and sends itself once (see
+	 * {@link #armHeldEscalation}): a send otherwise runs only when another write lands on the store, so a quiet hold
+	 * would report nothing at all, and would wait for good once nothing else writes.
 	 */
 	static heldTranscriptEscalateMs = 300_000;
 	/** Names the current hold in its lines: one process can hold one path twice, so the path does not name it. */
@@ -2913,6 +2914,8 @@ export class SessionManager {
 	#heldChecks = 0;
 	/** The timer that says a hold is still open while no write lands to drive a send; ends with the hold. */
 	#heldEscalation: NodeJS.Timeout | undefined;
+	/** Whether a send of this session started since the hold's timer last ticked (see {@link #armHeldEscalation}). */
+	#heldWoken = false;
 	/** How often one line names the live sessions whose entries the store has not accepted (see {@link #reportUnsent}). */
 	static unsentEntriesReportMs = 60_000;
 	/**
@@ -5454,9 +5457,9 @@ export class SessionManager {
 			}
 			if (error instanceof SessionLeaseFenceTimeoutError) throw error;
 			// The store fails a write whose lines changed between its passes before it replaces anything: there is
-			// nothing to read back, and nothing indeterminate. The caller latches it as the refusal it is
-			// (#noteDiskFailure keeps the session queued for the next landed write), and a held copy's send keeps its
-			// hold (#appendHeld).
+			// nothing to read back. A close latches it as the refusal it is (#noteDiskFailure keeps the session queued
+			// for the next landed write), a held copy's send keeps its hold (#appendHeld), and a live session's repair
+			// latches it as indeterminate, as it does every failure of the repair.
 			if (error instanceof SessionBodyLinesChangedError) throw error;
 			this.#noteUnansweredFirstPublish(target, body, error);
 			const recoveryErrors = [toError(error)];
@@ -10651,6 +10654,8 @@ export class SessionManager {
 	 * have crossed that send, and none can cross the next, which starts after them.
 	 */
 	#sendOnce(): Promise<void> {
+		// A wake of this session: the hold's next tick sends nothing of its own (see #armHeldEscalation).
+		this.#heldWoken = true;
 		if (this.#storeSend)
 			return this.#storeSend.then(() =>
 				this.#heldBasis && this.#keepsStored() ? (this.#storeSend ?? this.#sendOnce()) : undefined,
@@ -10742,6 +10747,7 @@ export class SessionManager {
 		this.#heldSince = Date.now();
 		this.#heldId = crypto.randomUUID();
 		this.#heldChecks = 0;
+		this.#heldWoken = false;
 		this.#armHeldEscalation();
 		logger.warn("Holding a session transcript a refused close could not save", this.#heldStatus("held-open"));
 	}
@@ -10768,15 +10774,25 @@ export class SessionManager {
 	}
 
 	/**
-	 * Say again, while nothing lands on the store, that a transcript is still held: the sends that would report it run
-	 * only when another write lands, so a hold nothing wakes would say nothing. The timer never keeps the process
-	 * alive, and ends with the hold.
+	 * Say again, while nothing lands on the store, that a transcript is still held, and send it once when nothing sent
+	 * it since the last tick: the sends that would report and save it run only when another write lands, so a hold
+	 * nothing wakes would say nothing, and a hold whose last send was refused (or replaced nothing, its lines having
+	 * changed while the store streamed them) would wait for good once nothing else writes to the store. A send that
+	 * still runs is not joined, and a close that runs takes the send when it ends, as it takes a landed write's. The
+	 * timer never keeps the process alive, and ends with the hold.
 	 */
 	#armHeldEscalation(): void {
 		if (this.#heldEscalation !== undefined) return;
 		const timer = setInterval(() => {
 			if (this.#heldBasis === undefined) return;
 			logger.warn("A held session transcript has not reached the store", this.#heldStatus("held-unsent"));
+			const woken = this.#heldWoken || this.#storeSend !== undefined;
+			if (!woken) {
+				if (this.#runningCloses > 0) this.#wokeWhileClosing = true;
+				else void this.#sendOnce();
+			}
+			// Cleared after this tick's own send, which is no wake: the next tick looks again.
+			this.#heldWoken = false;
 		}, SessionManager.heldTranscriptEscalateMs);
 		timer.unref?.();
 		this.#heldEscalation = timer;
