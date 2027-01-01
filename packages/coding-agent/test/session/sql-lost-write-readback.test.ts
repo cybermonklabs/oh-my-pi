@@ -1,11 +1,11 @@
 /**
  * After a write whose COMMIT's answer was lost, the store waits for the write's transaction to end, and the caller's
  * read-back of the write then runs within the same deadline: nothing after that deadline decides the write's
- * outcome. The staging set of a streamed write that lost its answer goes on its own once that deadline passed, so it
- * neither holds the read-back nor takes a connection of the store's small pool from it; and a read-back whose answer
- * arrives at or past the deadline is as late as one the timer cut. On PostgreSQL the wait queues at the pool's lane
- * gate as a bulk write: behind a full lane it still ends at its deadline, and a slot the gate gives it after that
- * goes back at once, with no statement sent on it.
+ * outcome. A streamed write whose lost answer its request's receipt settles as done sends no removal of its staging
+ * set: its own swap took the set into the row (CHAIN9 sections 1 and 4). A read-back whose answer arrives at or past
+ * the deadline is as late as one the timer cut. On PostgreSQL the wait queues at the pool's lane gate as a bulk
+ * write: behind a full lane it still ends at its deadline, and a slot the gate gives it after that goes back at
+ * once, with no statement sent on it.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -27,156 +27,142 @@ import { LEASE_BACKENDS, openLeaseDb, STILL, until } from "./sql-session-lease-f
 
 /** The store's wait for a lost write's transaction (`LEASE_CLAIM_LOCK_BOUND_MS`), and slack for the batch to settle. */
 const SETTLE_BY_MS = 5_650;
-/** How long the answer of the staging set's removal is kept from the store in the held case. */
-const CLEANUP_HOLD_MS = 8_000;
 
 const LOST = { postgres: "ERR_POSTGRES_CONNECTION_CLOSED", mysql: "ERR_MYSQL_CONNECTION_CLOSED" } as const;
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	if (adapter === "sqlite") continue;
 	const dialect = adapter as "postgres" | "mysql";
-	for (const held of [false, true]) {
-		it.skipIf(!url)(
-			held
-				? `a streamed batch that lost its COMMIT's answer is read back and kept by the deadline while its staging set's removal stalls (${adapter})`
-				: `control: a streamed batch that lost its COMMIT's answer is read back and kept when its staging set goes at once (${adapter})`,
-			async () => {
-				// If this regresses, the removal of the write's staging set holds the batch past the store's deadline,
-				// so a batch the store kept fails as indeterminate, leaves memory, and the next write removes it from the
-				// store too. Or the removal is sent while the read-back still runs, and takes a connection of the
-				// store's pool from it.
-				await using db = await openLeaseDb(dialect, url ?? "");
-				await using cleanup = new AsyncDisposableStack();
-				useAgentDir(cleanup, db.dir.join("agent"));
-				const cleanupSeen = Promise.withResolvers<void>();
-				const letCleanupGo = Promise.withResolvers<void>();
-				const marker = "kept-after-a-lost-answer";
-				let armed = false;
-				let lostAt: number | undefined;
-				let cleanupAt: number | undefined;
-				let settledAt: number | undefined;
-				let cleanupSent = false;
-				const swap = (query: string) =>
-					/^UPDATE\s/i.test(query) && query.includes(`${db.table}_parts`) && / SET path = /i.test(query);
-				// The removal's first statement: PostgreSQL's DELETE; on MySQL and MariaDB the look for the set's parts
-				// that comes before a DELETE (one that finds no row still locks a gap there), which finds none once the
-				// swap committed.
-				const stagingDelete = (query: string, params: readonly unknown[] | undefined) =>
-					(/^DELETE\s/i.test(query) || query.startsWith("SELECT 1 AS found FROM ")) &&
-					query.includes(`${db.table}_parts`) &&
-					(params ?? []).some(value => typeof value === "string" && value.includes("#staging-"));
-				const lose = (): never => {
-					lostAt = performance.now();
-					throw Object.assign(new Error("the swap's COMMIT answer was lost"), { code: LOST[dialect] });
-				};
-				const executor = (
-					target: SqlSessionStorageTransaction,
-					state: { swapped: boolean },
-				): SqlSessionStorageTransaction => ({
-					unsafe: async (query, params) => {
-						if (armed && lostAt !== undefined && !cleanupSent && stagingDelete(query, params)) {
-							cleanupSent = true;
-							cleanupAt = performance.now();
-							cleanupSeen.resolve();
-							if (held) await Promise.race([letCleanupGo.promise, Bun.sleep(CLEANUP_HOLD_MS)]);
-						}
-						const result = await target.unsafe(query, params);
-						if (armed && swap(query)) state.swapped = true;
-						// PostgreSQL's COMMIT is the store's own statement: it runs, and its answer is lost.
-						if (state.swapped && query === "COMMIT" && lostAt === undefined) lose();
+	it.skipIf(!url)(
+		`a streamed batch that lost its COMMIT's answer is settled by its receipt and kept by the deadline, and sends no removal of its staging set (${adapter})`,
+		async () => {
+			// A receipt store settles a lost COMMIT answer by the request's receipt (CHAIN9 sections 1 and 4), not by a
+			// byte read-back (r6 section 11 removes it). The only attempt of the request that can have committed is the
+			// one whose answer was lost, and its swap took the staging set into the row, so no removal of the set goes.
+			// This row replaces the earlier pair (a removal that went at once, and one that stalled): every removal
+			// the store sends is counted here. If this regresses, the store sends a removal after the settle, and the
+			// batch's answer waits for it.
+			await using db = await openLeaseDb(dialect, url ?? "");
+			await using cleanup = new AsyncDisposableStack();
+			useAgentDir(cleanup, db.dir.join("agent"));
+			const marker = "kept-after-a-lost-answer";
+			let armed = false;
+			let lostAt: number | undefined;
+			let cleanupSent = false;
+			// The batch's staging set: the path its first staged part goes in.
+			let batchStaging: string | undefined;
+			const swap = (query: string) =>
+				/^UPDATE\s/i.test(query) && query.includes(`${db.table}_parts`) && / SET path = /i.test(query);
+			const stagedPart = (query: string, params: readonly unknown[] | undefined) =>
+				/^INSERT INTO \S+_parts /i.test(query) &&
+				typeof params?.[0] === "string" &&
+				params[0].includes("#staging-");
+			// The removal of the batch's own staging set: PostgreSQL's DELETE; on MySQL and MariaDB the look for the
+			// set's parts that comes before a DELETE (one that finds no row still locks a gap there). A later streamed
+			// write's swap also looks for staging sets, other writes' stale ones, by a range of their names: not this.
+			const stagingDelete = (query: string, params: readonly unknown[] | undefined) =>
+				(/^DELETE\s/i.test(query) || query.startsWith("SELECT 1 AS found FROM ")) &&
+				query.includes(`${db.table}_parts`) &&
+				batchStaging !== undefined &&
+				(params ?? []).includes(batchStaging);
+			const lose = (): never => {
+				lostAt = performance.now();
+				throw Object.assign(new Error("the swap's COMMIT answer was lost"), { code: LOST[dialect] });
+			};
+			const observe = (query: string, params: readonly unknown[] | undefined): void => {
+				if (!armed) return;
+				if (batchStaging === undefined && stagedPart(query, params)) batchStaging = String(params?.[0]);
+				if (lostAt !== undefined && stagingDelete(query, params)) cleanupSent = true;
+			};
+			const executor = (
+				target: SqlSessionStorageTransaction,
+				state: { swapped: boolean },
+			): SqlSessionStorageTransaction => ({
+				unsafe: async (query, params) => {
+					observe(query, params);
+					const result = await target.unsafe(query, params);
+					if (armed && swap(query)) state.swapped = true;
+					// PostgreSQL's COMMIT is the store's own statement: it runs, and its answer is lost.
+					if (state.swapped && query === "COMMIT" && lostAt === undefined) lose();
+					return result;
+				},
+			});
+			const store = await db.open({
+				lease: STILL,
+				wrap: client => ({
+					options: client.options,
+					unsafe: (query, params) => {
+						observe(query, params);
+						return client.unsafe(query, params);
+					},
+					end: () => client.end?.() ?? Promise.resolve(),
+					// A MySQL-family transaction's COMMIT is the driver's: it runs, and its answer is lost.
+					transaction: async work => {
+						const state = { swapped: false };
+						const result = await client.transaction(transaction => work(executor(transaction, state)));
+						if (state.swapped && lostAt === undefined) lose();
 						return result;
 					},
-				});
-				const store = await db.open({
-					lease: STILL,
-					wrap: client => ({
-						options: client.options,
-						unsafe: (query, params) => client.unsafe(query, params),
-						end: () => client.end?.() ?? Promise.resolve(),
-						// A MySQL-family transaction's COMMIT is the driver's: it runs, and its answer is lost.
-						transaction: async work => {
-							const state = { swapped: false };
-							const result = await client.transaction(transaction => work(executor(transaction, state)));
-							if (state.swapped && lostAt === undefined) lose();
-							return result;
-						},
-						reserve: async () => {
-							const connection = await client.reserve!();
-							const state = { swapped: false };
-							return {
-								...executor(connection, state),
-								release: () => connection.release(),
-								close: () => connection.close(),
-							};
-						},
-					}),
-				});
-				const cwd = db.dir.join("project");
-				fs.mkdirSync(cwd, { recursive: true });
-				const manager = SessionManager.create(
-					cwd,
-					SessionManager.getDefaultSessionDir(cwd, undefined, store),
-					store,
-					{
-						suppressBreadcrumb: true,
+					reserve: async () => {
+						const connection = await client.reserve!();
+						const state = { swapped: false };
+						return {
+							...executor(connection, state),
+							release: () => connection.release(),
+							close: () => connection.close(),
+						};
 					},
+				}),
+			});
+			const cwd = db.dir.join("project");
+			fs.mkdirSync(cwd, { recursive: true });
+			const manager = SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, undefined, store), store, {
+				suppressBreadcrumb: true,
+			});
+			cleanup.defer(() => manager.close().catch(() => undefined));
+			await manager.ensureOnDisk();
+			manager.appendCustomEntry("before-the-batch", {});
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("UNKNOWN: the session has no file");
+			const notices: string[] = [];
+			manager.onPersistenceError(error => notices.push(error.name));
+			armed = true;
+			const batch = manager
+				.appendEntriesAtomically(() => manager.appendCustomEntry(marker, {}))
+				.then(
+					() => "resolved",
+					(error: Error) => error.name,
 				);
-				cleanup.defer(() => manager.close().catch(() => undefined));
-				await manager.ensureOnDisk();
-				manager.appendCustomEntry("before-the-batch", {});
-				await manager.flush();
-				const file = manager.getSessionFile();
-				if (!file) throw new Error("UNKNOWN: the session has no file");
-				const notices: string[] = [];
-				manager.onPersistenceError(error => notices.push(error.name));
-				armed = true;
-				const batch = manager
-					.appendEntriesAtomically(() => manager.appendCustomEntry(marker, {}))
-					.then(
-						() => "resolved",
-						(error: Error) => error.name,
-					)
-					.finally(() => {
-						settledAt = performance.now();
-					});
-				try {
-					// The removal goes at the store's deadline: wait past it.
-					const reached = await Promise.race([
-						cleanupSeen.promise.then(() => true),
-						Bun.sleep(SETTLE_BY_MS + 5_000).then(() => false),
-					]);
-					if (!reached || lostAt === undefined) {
-						throw new Error("UNKNOWN: the swap's answer was not lost, or its staging set's removal was not sent");
-					}
-					if (!((await db.row(file))?.content ?? "").includes(marker)) {
-						throw new Error("UNKNOWN: the swap did not commit before its answer was lost");
-					}
-					const left = Math.max(0, SETTLE_BY_MS - (performance.now() - lostAt));
-					const atDeadline = await Promise.race([batch, Bun.sleep(left).then(() => "pending")]);
-					letCleanupGo.resolve();
-					await batch;
-					const inMemory = manager.getEntries().some(entry => JSON.stringify(entry).includes(marker));
-					manager.appendCustomEntry("after-the-batch", {});
-					await manager.flush();
-					const storedAfterNextWrite = ((await db.row(file))?.content ?? "").includes(marker);
-					// The removal was sent once the read-back was over: the batch had settled.
-					const cleanupAfterReadBack =
-						cleanupAt !== undefined && settledAt !== undefined && cleanupAt >= settledAt;
-					expect({ atDeadline, inMemory, storedAfterNextWrite, notices, cleanupAfterReadBack }).toEqual({
-						atDeadline: "resolved",
-						inMemory: true,
-						storedAfterNextWrite: true,
-						notices: [],
-						cleanupAfterReadBack: true,
-					});
-				} finally {
-					letCleanupGo.resolve();
-					await batch;
+			try {
+				await until(() => lostAt !== undefined, SETTLE_BY_MS, { what: "the swap's COMMIT answer to be lost" });
+				if (!((await db.row(file))?.content ?? "").includes(marker)) {
+					throw new Error("UNKNOWN: the swap did not commit before its answer was lost");
 				}
-			},
-			30_000,
-		);
-	}
+				const outcome = await batch;
+				// Measured from the lost answer, as the store's own deadline runs from it.
+				const byDeadline = performance.now() - (lostAt ?? 0) <= SETTLE_BY_MS;
+				const inMemory = manager.getEntries().some(entry => JSON.stringify(entry).includes(marker));
+				manager.appendCustomEntry("after-the-batch", {});
+				await manager.flush();
+				const storedAfterNextWrite = ((await db.row(file))?.content ?? "").includes(marker);
+				// `staged`: the batch's staging set was seen, so a removal of it could have been counted.
+				const staged = batchStaging !== undefined;
+				expect({ outcome, byDeadline, inMemory, storedAfterNextWrite, notices, staged, cleanupSent }).toEqual({
+					outcome: "resolved",
+					byDeadline: true,
+					inMemory: true,
+					storedAfterNextWrite: true,
+					notices: [],
+					staged: true,
+					cleanupSent: false,
+				});
+			} finally {
+				await batch;
+			}
+		},
+		30_000,
+	);
 }
 
 for (const late of [false, true]) {

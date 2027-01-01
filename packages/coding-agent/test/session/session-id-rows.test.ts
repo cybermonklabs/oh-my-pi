@@ -752,7 +752,16 @@ describe("session id rows", () => {
 			await db.sql(`DROP TABLE ${ids}`);
 			const admin = new SQL(POSTGRES_ADMIN_URL ?? "");
 			const role = `id_rows_agent_${process.pid}`;
-			const tables = [db.table, `${db.table}_parts`, `${db.table}_blobs`, `${db.table}_refs`, db.leaseTable];
+			// The receipt table too: every journal write commits a receipt there (CHAIN9 section 4; U5, r6 section 13,
+			// 21:42Z), and start-up refuses a table the login may not read, insert into or delete from.
+			const tables = [
+				db.table,
+				`${db.table}_parts`,
+				`${db.table}_blobs`,
+				`${db.table}_refs`,
+				`${db.table}_reqs`,
+				db.leaseTable,
+			];
 			await admin.unsafe(`CREATE ROLE ${role} LOGIN`);
 			const url = new URL(db.dsn);
 			url.username = role;
@@ -815,7 +824,16 @@ describe("session id rows", () => {
 			const [seen] = (await db.sql("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
 			const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
 			const secret = Bun.randomUUIDv7();
-			const tables = [db.table, `${db.table}_parts`, `${db.table}_blobs`, `${db.table}_refs`, db.leaseTable];
+			// The receipt table too: every journal write commits a receipt there (CHAIN9 section 4; U5, r6 section 13,
+			// 21:42Z), and `CREATE TABLE IF NOT EXISTS` needs CREATE on it even where it exists.
+			const tables = [
+				db.table,
+				`${db.table}_parts`,
+				`${db.table}_blobs`,
+				`${db.table}_refs`,
+				`${db.table}_reqs`,
+				db.leaseTable,
+			];
 			await db.sql(`CREATE USER ${account} IDENTIFIED BY '${secret}'`);
 			const url = new URL(db.dsn);
 			url.username = user;

@@ -433,11 +433,6 @@ const HELD_AND_STORED = {
 	heldAtEnd: false,
 };
 
-/** What each line whose append {@link replayClient} takes the answer of holds. */
-/** What {@link replayClient} does to the store's writes, and what it counts of them. */
-/** An entry line of the replay rows. */
-/** The entry ids of `text`, line by line. */
-/** Append `lines` to `file` through one writer of `storage`, in one batch: "acknowledged", or the error's name. */
 describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another session's landed write", () => {
 	const url = MYSQL_URL ?? "";
 

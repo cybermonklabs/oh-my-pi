@@ -73,7 +73,9 @@ function stem(id: string): string {
 
 async function seed(storage: SessionStorage, root: string): Promise<void> {
 	const write = (id: string, cwd: string, ...parents: string[]): Promise<void> =>
-		storage.writeText(path.join(root, ...parents, `${stem(id)}.jsonl`), transcript(id, `prompt of ${id}`, cwd)).then(() => {});
+		storage
+			.writeText(path.join(root, ...parents, `${stem(id)}.jsonl`), transcript(id, `prompt of ${id}`, cwd))
+			.then(() => {});
 	await write(IN_BUCKET, "/project/a", "--project-a--");
 	await write(LOOSE, "/project/b");
 	await write(SUBAGENT_OF_LOOSE, "/project/b", stem(LOOSE));

@@ -10556,9 +10556,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.blobs.land(named.hashes);
 			const sid = this.#ids ? storedSessionId(head) : undefined;
 			// The swap is the request's one transaction (CHAIN9 section 1): the staging before it carries no receipt.
+			// `swapRan`: an attempt got past the receipt gate (which runs before this work) and ran the swap.
+			let swapRan = false;
 			const answer = await this.#journal(path, base, (journal, outcome) =>
 				this.#withBlobRefs(named.hashes, allowGone =>
 					fenced(async transaction => {
+						swapRan = true;
 						this.#wrote(path);
 						await this.#expectRow(transaction, path, base, expectedSize === null);
 						// The session's size as this write finds it under the row lock: the size check's, or, for a write
@@ -10602,8 +10605,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}, journal),
 				),
 			);
-			// A replayed swap ran no work: this attempt's staging set is no part of the row (CHAIN9 section 1).
-			if (answer?.outcome === "replayed") {
+			// A swap the receipt gate answered ran no work: this attempt's staging set is no part of the row (CHAIN9
+			// section 1, `replayed` read by the gate). A `replayed` answer after the swap ran is the settle's, after a
+			// lost COMMIT answer: the only attempt of the request that can have committed is this one, so its staging
+			// parts are the row's, and nothing is left to remove.
+			if (answer?.outcome === "replayed" && !swapRan) {
 				await fenced(transaction => this.#deleteParts(transaction, staging)).catch(() => undefined);
 			}
 			return answer;

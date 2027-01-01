@@ -1926,61 +1926,46 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 30_000);
 
-		// A lookup's session bounds are set back to the values the session had, not to the server's defaults, and a
-		// client without reserve() sets none: the pool's connection keeps the run limit its owner set (875 ms; MariaDB
-		// 0.875 s). The lookup set it back to DEFAULT (0), and without reserve() a set-back that failed left the
-		// lookup's own bound on the pool's connection.
-		for (const reserving of [true, false]) {
-			it.skipIf(adapter !== "mysql")(
-				`keeps the run limit a pooled connection had across an acquire's holder lookup, ${reserving ? "on a reserved connection" : "on a client without reserve()"}`,
-				async () => {
-					await using db = await openLeaseDb(adapter, url ?? "");
-					const holder = await db.open({ lease: STILL });
-					const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
-					// A statement that sets a bound back to the server's default fails.
-					const failingDefault = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-						async unsafe(query, values) {
-							if (query.trim().endsWith("= DEFAULT")) throw new Error("the set-back to DEFAULT failed");
-							return executor.unsafe(query, values);
-						},
+		// A lookup's session bounds are set back to the values the session had, not to the server's defaults: the
+		// pool's connection keeps the run limit its owner set (875 ms; MariaDB 0.875 s). The lookup set it back to
+		// DEFAULT (0). The arm on a client without reserve() is gone: such a client is refused at start-up on MySQL and
+		// MariaDB (CHAIN9 section 4, r6:202-203); the refusal's row is in sql-session-postgres-transaction.test.ts ("a
+		// MySQL client without reserve() is refused at open").
+		it.skipIf(adapter !== "mysql")(
+			"keeps the run limit a pooled connection had across an acquire's holder lookup, on a reserved connection",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(ID, sessionFile(db));
+				let raw: SqlSessionStorageClient | undefined;
+				const other = await db.open({
+					lease: STILL,
+					poolMax: 1,
+					wrap: client => {
+						raw = client;
+						return client;
+					},
+				});
+				if (!raw) throw new Error("UNKNOWN: the store's client was not wrapped");
+				const limit = db.server === "mariadb" ? "max_statement_time" : "max_execution_time";
+				const set = db.server === "mariadb" ? 0.875 : 875;
+				try {
+					await raw.unsafe(`SET SESSION ${limit} = ${set}`);
+					const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 500 });
+					const [row] = (await raw.unsafe(`SELECT @@SESSION.${limit} AS run_limit`)) as Array<{
+						run_limit: unknown;
+					}>;
+					expect({ taken: taken ?? null, runLimit: Number(row?.run_limit) }).toEqual({
+						taken: null,
+						runLimit: set,
 					});
-					let raw: SqlSessionStorageClient | undefined;
-					const other = await db.open({
-						lease: STILL,
-						poolMax: 1,
-						wrap: client => {
-							raw = client;
-							if (reserving) return client;
-							return {
-								options: client.options,
-								unsafe: failingDefault(client).unsafe,
-								transaction: callback =>
-									client.transaction(transaction => callback(failingDefault(transaction))),
-								end: () => client.end?.() ?? Promise.resolve(),
-							};
-						},
-					});
-					if (!raw) throw new Error("UNKNOWN: the store's client was not wrapped");
-					const limit = db.server === "mariadb" ? "max_statement_time" : "max_execution_time";
-					const set = db.server === "mariadb" ? 0.875 : 875;
-					try {
-						await raw.unsafe(`SET SESSION ${limit} = ${set}`);
-						const taken = await other.acquireSessionClaim?.(ID, sessionFile(db), { waitMs: 500 });
-						const [row] = (await raw.unsafe(`SELECT @@SESSION.${limit} AS run_limit`)) as Array<{
-							run_limit: unknown;
-						}>;
-						expect({ taken: taken ?? null, runLimit: Number(row?.run_limit) }).toEqual({
-							taken: null,
-							runLimit: set,
-						});
-					} finally {
-						release?.();
-						await holder.drain();
-					}
-				},
-				30_000,
-			);
-		}
+				} finally {
+					release?.();
+					await holder.drain();
+				}
+			},
+			30_000,
+		);
 
 		// A claim another caller of this store shares stays unanswered, not lost, when a refused acquire's wait cuts its
 		// statement. Behind a lock of the lease table, the claim's read of the store's own lease row (the lookup after a
@@ -2840,7 +2825,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		);
 
 		it.skipIf(adapter !== "mysql")(
-			"opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX",
+			"opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the seven tables and no ALTER or INDEX",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const user = `lease_agent_${process.pid}`;
@@ -2855,9 +2840,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
 				const ids = `${db.table}_ids`;
+				const reqs = `${db.table}_reqs`;
 				const options = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
-				// Another user makes the six tables and their indexes from docs/session.md, the id table with its
-				// session_id index among them; this user gets row access and CREATE on each, which
+				// Another user makes the seven tables and their indexes from docs/session.md, the id table with its
+				// session_id index among them, and the receipt table every journal write commits a receipt in (CHAIN9
+				// section 4; its name U5, r6 section 13, 21:42Z); this user gets row access and CREATE on each, which
 				// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
 				// server refuses any statement that needs one.
 				for (const statement of [
@@ -2873,11 +2860,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						`PRIMARY KEY (path, sha256), INDEX ${db.table}_rhash (sha256))${options}`,
 					`CREATE TABLE ${ids} (path VARCHAR(512) NOT NULL PRIMARY KEY, session_id VARCHAR(255) NOT NULL, ` +
 						`INDEX ${db.table}_sid (session_id))${options}`,
+					`CREATE TABLE ${reqs} (request_id VARCHAR(32) CHARACTER SET ascii NOT NULL PRIMARY KEY, ` +
+						`state VARCHAR(4) NOT NULL, result TEXT NULL)${options}`,
 					`CREATE TABLE ${db.leaseTable} (session_id VARCHAR(512) NOT NULL PRIMARY KEY, holder VARCHAR(64) NOT NULL, ` +
 						"host VARCHAR(255) NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, " +
 						`heartbeat_at BIGINT NOT NULL, INDEX ${db.leaseTable}_holder (holder))${options}`,
 					`CREATE USER ${account} IDENTIFIED BY '${secret}'`,
-					...[db.table, parts, blobs, refs, ids, db.leaseTable].map(
+					...[db.table, parts, blobs, refs, ids, reqs, db.leaseTable].map(
 						table => `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON ${table} TO ${account}`,
 					),
 				]) {
@@ -3258,8 +3247,12 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 	);
 }
 
-/** `client`, whose start-up read of the server's version answers `reported` instead. */
+/**
+ * `client`, whose start-up read of the server's version answers `reported` instead. Its `reserve()` goes through:
+ * a MySQL or MariaDB client without one is refused at start-up before any version check (CHAIN9 section 4).
+ */
 function reportingVersion(client: SqlSessionStorageClient, reported: string): SqlSessionStorageClient {
+	const reserve = client.reserve?.bind(client);
 	return {
 		options: client.options,
 		unsafe: (query, values) =>
@@ -3268,6 +3261,7 @@ function reportingVersion(client: SqlSessionStorageClient, reported: string): Sq
 				: client.unsafe(query, values),
 		transaction: callback => client.transaction(callback),
 		end: () => client.end?.() ?? Promise.resolve(),
+		...(reserve ? { reserve } : {}),
 	};
 }
 

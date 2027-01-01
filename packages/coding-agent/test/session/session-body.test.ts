@@ -607,7 +607,10 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			const held = releasedAfter(holdFirstSpoolWrite(tmp));
 			let allowed = true;
 			const rewrite = storage.writeLinesAtomic(target, serialized(), { commitGuard: () => allowed });
-			const first = await firstOf(held.reached, rewrite.then(() => {}));
+			const first = await firstOf(
+				held.reached,
+				rewrite.then(() => {}),
+			);
 			// Another writer takes the session over while the body is spooled.
 			allowed = false;
 			held.release();
@@ -712,7 +715,10 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			await storage.writeText(target, "previous body\n");
 			const held = releasedAfter(holdFirstSpoolWrite(tmp));
 			const rewrite = storage.writeLinesAtomic(target, serialized());
-			const first = await firstOf(held.reached, rewrite.then(() => {}));
+			const first = await firstOf(
+				held.reached,
+				rewrite.then(() => {}),
+			);
 			// Called while the rewrite's body is spooled, with no commit guard and no expected size.
 			const write = storage.writeTextAtomic(target, later);
 			held.release();
@@ -747,10 +753,17 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			const publishing = releasedAfter(backend.holdNextStream());
 
 			const rewrite = storage.writeLinesAtomic(target, lines);
-			const prepared = await firstOf(preparing.reached, rewrite.then(() => {}));
+			const prepared = await firstOf(
+				preparing.reached,
+				rewrite.then(() => {}),
+			);
 			const whilePreparing = storage.writeText(target, "B\n");
 			preparing.release();
-			const published = await firstOf(publishing.reached, rewrite.then(() => {}), "publishing");
+			const published = await firstOf(
+				publishing.reached,
+				rewrite.then(() => {}),
+				"publishing",
+			);
 			const whilePublishing = storage.writeText(target, "C\n");
 			publishing.release();
 			const outcomes = await Promise.allSettled([rewrite, whilePreparing, whilePublishing]);
@@ -836,7 +849,10 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			await storage.writeText(target, "previous\n");
 
 			const rewrite = storage.writeLinesAtomic(target, lines);
-			const prepared = await firstOf(first.promise, rewrite.then(() => {}));
+			const prepared = await firstOf(
+				first.promise,
+				rewrite.then(() => {}),
+			);
 			// Fails while the first rewrite is still held, and reports it to its own caller only.
 			const failed = await rejectionOf(storage.writeLinesAtomic(target, ["middle\n"]));
 			const later = storage.writeTextAtomic(target, "C\n");
@@ -880,7 +896,10 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
 		const rewrite = storage.writeLinesAtomic(target, handed, { expectedSize: null });
-		const first = await firstOf(held.reached, rewrite.then(() => {}));
+		const first = await firstOf(
+			held.reached,
+			rewrite.then(() => {}),
+		);
 		handed[0] = titleSlot("Changed by the caller");
 		handed[2] = "last line changed by the caller\n";
 		held.release();
@@ -950,7 +969,10 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
 		const rewrite = storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
-		const first = await firstOf(held.reached, rewrite.then(() => {}));
+		const first = await firstOf(
+			held.reached,
+			rewrite.then(() => {}),
+		);
 		held.release();
 		await rewrite;
 

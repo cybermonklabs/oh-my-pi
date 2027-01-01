@@ -1005,27 +1005,33 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		return row && { ...row, mtime_ms: Number(row.mtime_ms) };
 	};
 
-	// If this regresses, a title update on MySQL that another client already applied, which MySQL counts as no
-	// changed row, fails as if the session were gone.
-	it("stores a title update whose row another client already set to every value it sets", async () => {
+	// A title update that MySQL or MariaDB counts as 0 changed rows matched no row: every update sets a new write_id,
+	// so a row it matched always counts as changed, and that count is the request's own answer (CHAIN9 section 4,
+	// decision 7). The earlier row here had another client set the row to every value the update sets first, and
+	// expected the update stored; the store read the row's title columns to find that. CHAIN9 removes that read (r6
+	// section 11), and the case cannot arise: the update locks its row in its own transaction, so another client waits
+	// for the lock, and only the store knows its write_id. The row a title update finds holding every value it sets,
+	// write_id included, is the store's own update run once more in the same transaction; on a real server that count
+	// is refused as gone, and the attempt's first run rolls back with it. If this regresses, a title update whose
+	// count says no row matched answers success, or leaves part of its transaction's work in the row.
+	it("refuses as gone a title update the server counts as 0 changed rows, and rolls back the whole attempt", async () => {
 		await using db = connect();
-		const peer = db.connect();
 		const storage = await SqlSessionStorage.create({
-			client: racingTitleUpdate(db.client, async (update, query, values) => {
-				await peer.unsafe(query, values);
+			client: racingTitleUpdate(db.client, async update => {
+				await update();
 				return update();
 			}),
 			table: db.table,
 		});
 		const path = "/sessions/p/same-title.jsonl";
 		await storage.writeText(path, "session\n");
-		await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" });
-		expect(await titleRowOf(db, path)).toEqual({
-			title: "New",
-			title_source: "user",
-			title_updated_at: "t2",
-			mtime_ms: storage.statSync(path).mtimeMs,
-		});
+		const before = await titleRowOf(db, path);
+		if (!before) throw new Error("UNKNOWN: the session's row is not stored");
+		const refused = await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" }).then(
+			() => "stored",
+			(error: NodeJS.ErrnoException) => error.code ?? error.name,
+		);
+		expect({ refused, row: await titleRowOf(db, path) }).toEqual({ refused: "ENOENT", row: before });
 	}, 60_000);
 
 	// If this regresses, a title update on MySQL that matched no row reports the title stored when another client
@@ -1074,104 +1080,59 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		}, 60_000);
 	}
 
-	for (const reserved of [false, true]) {
-		const phases = reserved ? ["isolation", "opening", "read", "commit"] : ["opening", "read", "commit"];
-		for (const phase of phases) {
-			it(`surfaces a ${phase} failure and allows the next write and chunked read with a one-connection ${reserved ? "reserved" : "transaction-only"} client`, async () => {
-				await using db = connect();
-				const client = db.connect({ max: 1 });
-				const failure = new Error(`injected snapshot ${phase} failure`);
-				let armed = false;
-				const exec = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
-					const fails =
-						armed &&
-						((phase === "isolation" && query.startsWith("SET TRANSACTION ")) ||
-							(phase === "opening" && query === "START TRANSACTION") ||
-							(phase === "read" && query.startsWith("SELECT start_offset, content")) ||
-							(phase === "commit" && query === "COMMIT"));
-					if (fails && phase === "commit") throw failure;
-					const result = await executor.unsafe(query, values);
-					if (fails) throw failure;
-					return result;
-				};
-				const wrapped: SqlSessionStorageClient = {
-					options: client.options,
-					unsafe: (query, values) => client.unsafe(query, values),
-					transaction: callback =>
-						client.transaction(async transaction => {
-							if (!reserved && armed && phase === "opening") throw failure;
-							await callback({ unsafe: (query, values) => exec(transaction, query, values) });
-							if (!reserved && armed && phase === "commit") throw failure;
-						}),
-					...(reserved
-						? reserveWrapped(client, connection => ({
-								unsafe: (query, values) => exec(connection, query, values),
-							}))
-						: {}),
-				};
-				const storage = await SqlSessionStorage.create({ client: wrapped, table: db.table });
-				const file = "/sessions/p/snapshot-failure.jsonl";
-				const before = versionBody(FIRST);
-				const after = versionBody(SECOND);
-				await storage.writeText(file, before);
-				const read = async (): Promise<string> => {
-					const chunks: Uint8Array[] = [];
-					for await (const chunk of storage.readChunks(file)) chunks.push(chunk);
-					return Buffer.concat(chunks).toString("utf8");
-				};
-
-				armed = true;
-				await expect(within(read(), "the failed snapshot read")).rejects.toBe(failure);
-				armed = false;
-				await within(storage.writeText(file, after), "the write after the failed snapshot");
-				expect({
-					streamed: await within(read(), "the read after the failed snapshot"),
-					stored: await db.stored(file),
-				}).toEqual({ streamed: after, stored: after });
-			}, 60_000);
-		}
-	}
-
-	it("returns a transaction-only client's connection after an early stop and preserves its default isolation", async () => {
-		await using db = connect();
-		const client = await readCommitted(db);
-		const storage = await SqlSessionStorage.create({
-			client: {
+	// The arms on a transaction-only client (no reserve()) and its early-stop row are gone: such a client is refused
+	// at start-up on MySQL and MariaDB (CHAIN9 section 4, r6:202-203); the refusal's row is in
+	// sql-session-postgres-transaction.test.ts ("a MySQL client without reserve() is refused at open").
+	for (const phase of ["isolation", "opening", "read", "commit"]) {
+		it(`surfaces a ${phase} failure and allows the next write and chunked read with a one-connection reserved client`, async () => {
+			await using db = connect();
+			const client = db.connect({ max: 1 });
+			const failure = new Error(`injected snapshot ${phase} failure`);
+			let armed = false;
+			const exec = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
+				const fails =
+					armed &&
+					((phase === "isolation" && query.startsWith("SET TRANSACTION ")) ||
+						(phase === "opening" && query === "START TRANSACTION") ||
+						(phase === "read" && query.startsWith("SELECT start_offset, content")) ||
+						(phase === "commit" && query === "COMMIT"));
+				if (fails && phase === "commit") throw failure;
+				const result = await executor.unsafe(query, values);
+				if (fails) throw failure;
+				return result;
+			};
+			const wrapped: SqlSessionStorageClient = {
 				options: client.options,
 				unsafe: (query, values) => client.unsafe(query, values),
-				transaction: callback => client.transaction(callback),
-			},
-			table: db.table,
-		});
-		const file = "/sessions/p/fallback-early.jsonl";
-		const before = versionBody(FIRST);
-		const after = versionBody(SECOND);
-		await storage.writeText(file, before);
-		const read = storage.readChunks(file)[Symbol.asyncIterator]();
-		try {
-			const first = await within(read.next(), "the transaction-only read's first chunk");
-			expect(Buffer.from(first.value ?? []).toString("utf8")).toBe(
-				serializeTitleSlot({ title: FIRST.title, source: "user", updatedAt: "t1" }),
-			);
-		} finally {
-			await within(read.return?.(undefined) ?? Promise.resolve(undefined), "the transaction-only read's close");
-		}
-		await within(storage.writeText(file, after), "the write after a transaction-only early stop");
-		const chunks: Uint8Array[] = [];
-		await within(
-			(async () => {
+				transaction: callback =>
+					client.transaction(transaction =>
+						callback({ unsafe: (query, values) => exec(transaction, query, values) }),
+					),
+				...reserveWrapped(client, connection => ({
+					unsafe: (query, values) => exec(connection, query, values),
+				})),
+			};
+			const storage = await SqlSessionStorage.create({ client: wrapped, table: db.table });
+			const file = "/sessions/p/snapshot-failure.jsonl";
+			const before = versionBody(FIRST);
+			const after = versionBody(SECOND);
+			await storage.writeText(file, before);
+			const read = async (): Promise<string> => {
+				const chunks: Uint8Array[] = [];
 				for await (const chunk of storage.readChunks(file)) chunks.push(chunk);
-			})(),
-			"the complete transaction-only read",
-		);
-		const [level] = (await client.unsafe("SELECT @@SESSION.transaction_isolation AS level")) as Array<{
-			level: string;
-		}>;
-		expect({ streamed: Buffer.concat(chunks).toString("utf8"), level: level?.level }).toEqual({
-			streamed: after,
-			level: "READ-COMMITTED",
-		});
-	}, 60_000);
+				return Buffer.concat(chunks).toString("utf8");
+			};
+
+			armed = true;
+			await expect(within(read(), "the failed snapshot read")).rejects.toBe(failure);
+			armed = false;
+			await within(storage.writeText(file, after), "the write after the failed snapshot");
+			expect({
+				streamed: await within(read(), "the read after the failed snapshot"),
+				stored: await db.stored(file),
+			}).toEqual({ streamed: after, stored: after });
+		}, 60_000);
+	}
 
 	// If this regresses, a chunked read of a MySQL session from inside its title slot, on a server whose
 	// transactions run at READ COMMITTED, lays the title of one version over the bytes of another that a full write

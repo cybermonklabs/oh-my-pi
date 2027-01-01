@@ -1821,6 +1821,35 @@ describe("SQL session store under a session setting another client left on Postg
 			expect(verdict.counts).toEqual([{ pid: 46, lines: 3, messages: 2 }]);
 		});
 
+		// A bound SELECT that a login may not run fails at Bind, where PostgreSQL starts a SELECT's executor, before any
+		// `execute` line: the ERROR's STATEMENT record is that message's only line. This is the receipt read a CHAIN9
+		// journal write sends first (r6 section 4) on a backend without rights. If this regresses, every such backend's
+		// count is one short of its messages.
+		test("counts the STATEMENT record of a bound SELECT that failed before its execute line as that message's line", async () => {
+			const { log, openings } = await load();
+			const failedRead = "SELECT state, result FROM public.t_reqs WHERE request_id = $1";
+			const records = [
+				"2026-11-20 03:36:19.267 UTC pid=46 app=omp-session-store code=42501 ERROR:  permission denied for table t_reqs",
+				`2026-11-20 03:36:19.267 UTC pid=46 app=omp-session-store code=42501 STATEMENT:  ${failedRead}`,
+			];
+			const withFailure = afterOpening(log, records);
+			const counted = checkServerLog(withFailure, new Map([[46, { messages: 4 }]]), openings, FIXTURE_MARKER);
+			expect(counted.flagged).toEqual([]);
+			expect(counted.counts).toEqual([]);
+			expect(counted.errors.map(line => [line.pid, line.code])).toEqual([[46, "42501"]]);
+			// The control: the same log checked against the three messages the backend had before the failed read.
+			const short = checkServerLog(withFailure, new Map([[46, { messages: 3 }]]), openings, FIXTURE_MARKER);
+			expect(short.counts).toEqual([{ pid: 46, lines: 4, messages: 3 }]);
+		});
+
+		test("counts once a statement the server logged and then failed, whose STATEMENT record repeats it", async () => {
+			const { log, openings, lineOf } = await load();
+			// Pid 64's opening is logged, fails (42704), and its STATEMENT record repeats the opening's text.
+			expect(lineOf(/pid=64 .* STATEMENT: /)).not.toBe("");
+			const verdict = checkServerLog(log, new Map([[64, { messages: 2 }]]), openings, FIXTURE_MARKER);
+			expect(verdict.counts).toEqual([]);
+		});
+
 		test("accepts a parse tree line only on a backend of a debug print case", async () => {
 			const { log, openings } = await load();
 			const records = [debugLog, debugDetail, debugStatement(openings)];
