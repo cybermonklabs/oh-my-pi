@@ -9041,7 +9041,7 @@ fn always_end(vp: &mut Vproc) -> Flow {
 			// The functions return for the `exit` with the error set: their
 			// `EXIT` traps do not run.
 			Some(TryEnd::Exit(n)) => {
-				vp.zsh_state().exit_error = true;
+				// MUTANT: the exit goes on without its error.
 				Flow::Exit(n, Jump::Other)
 			},
 			// The error abandons the loops with the rest.
