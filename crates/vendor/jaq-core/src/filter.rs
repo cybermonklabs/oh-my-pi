@@ -377,7 +377,7 @@ fn build_run<'a, D: DataT>(id: Id, (ctx, input): Cv<'a, D>) -> Built<'a, D> {
             n_collect(run_node(*f, (cv.0, cv.1)), data)
         },
         Ast::ObjSingle(k, v) => return binary(*v, *k, cv, |v, k| D::V::from_map([(k, v)])),
-        Ast::ObjCat(l, r) if D::CHECK_MATH => {
+        Ast::ObjCat(l, r) if D::CHECK_MATH && false => {
             let data = cv.0.data.clone();
             return binary(*r, *l, cv, move |r, l| D::math(&data, crate::ops::Math::Add, l, r));
         },
