@@ -3496,6 +3496,8 @@ impl Shell {
 		}
 		if self.procs[i].mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			owed = 1;
+			let platform = self.k.engine.config().platform;
+			self.procs[i].zsh_job_ended(vpid, status, platform);
 		}
 		let job = background.then_some(vpid);
 		for _ in 0..owed {
@@ -4290,6 +4292,13 @@ impl Shell {
 			}
 			return Ok(None);
 		}
+		// zsh's handler takes `SIGCHLD` and `SIGWINCH` with no trap too
+		// (`init_signals`): a `wait` that waits reads it as the last signal.
+		if matches!(sig, Signal::Chld | Signal::Winch)
+			&& self.procs[own].mode.dialect() == crate::bash::ids::Dialect::Zsh
+		{
+			note_wait_signal(&mut self.procs[own], sig);
+		}
 		// Without job control bash holds an `INT` while it waits for a job,
 		// and while it reads a command substitution ([`Self::waits`]).
 		let waits = self.waits(i, n);
@@ -5010,6 +5019,10 @@ pub fn owe_chld(
 	forked: bool,
 ) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	// Any child's end is a `SIGCHLD` to zsh, whose handler then takes it.
+	if zsh {
+		note_wait_signal(p, Signal::Chld);
+	}
 	if zsh && job.is_none() {
 		return;
 	}
@@ -5209,11 +5222,84 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 	}
 }
 
+/// zsh: `sig` reaches `p` while its `wait` builtin waits, a signal zsh's
+/// handler takes (a trapped one, `SIGCHLD`, `SIGWINCH`): the handler sets
+/// `last_signal` ([`proc::ZshWait::signal`]), for the innermost wait.
+fn note_wait_signal(p: &mut Vproc, sig: Signal) {
+	if let Some(frame) = p.wait_builtin_frame() {
+		let frame = u32::try_from(frame).unwrap_or(u32::MAX);
+		p.zsh_state().wait.signal = Some(proc::WaitSignal { sig, frame });
+	}
+}
+
+/// zsh: a `wait` builtin starts, or goes on to its next operand (its
+/// frame not yet among `p`'s). An outermost one starts with no signal. One
+/// a trap runs inside another `wait` leaves the signal the shell took last
+/// to that one: zsh's `last_signal` stays as it is, and the inner wait
+/// reads it only once a signal woke it.
+pub fn zsh_wait_begins(p: &mut Vproc) {
+	let outer = p.wait_builtin_frame().map(|f| u32::try_from(f).unwrap_or(u32::MAX));
+	let Some(z) = p.zsh.as_mut() else {
+		return;
+	};
+	match (outer, z.wait.signal.as_mut()) {
+		(None, _) => z.wait.signal = None,
+		(Some(outer), Some(w)) => w.frame = w.frame.min(outer),
+		(Some(_), None) => {},
+	}
+	p.trim_zsh();
+}
+
+/// zsh: a `wait` builtin blocks (jobs.c `waitforpid`'s `last_signal = -1`
+/// before `signal_suspend`; `zwaitjob` reads only what a signal that woke
+/// it set): the signal taken so far is no longer the last, for any wait.
+pub fn zsh_wait_blocks(p: &mut Vproc) {
+	if let Some(z) = p.zsh.as_mut() {
+		z.wait.signal = None;
+	}
+	p.trim_zsh();
+}
+
+/// zsh: a pass of the `wait` builtin on top of `p`'s frames, as it wakes
+/// (jobs.c `zwaitjob`, `waitforpid`, once `signal_suspend` returns). The
+/// trap of a signal that came while it waited ran inside it; the wait ends
+/// with 128 + that signal's number if the last signal the shell took since
+/// it blocked is a signal still trapped (`sigtrapped[last_signal] &
+/// ZSIG_TRAPPED`), whether or not its child ended meanwhile. `SIGCHLD` (a
+/// child ended while the trap ran: the trap's own program, subshell,
+/// command substitution or pipeline, or a job), an untrapped `SIGWINCH` or
+/// no signal: `None`, the wait goes on. The signal stays: a `wait` that the
+/// trap ran is done with leaves it to the outer one, which reads it too. One
+/// that came while an outer `wait` waited is not this one's until it blocks
+/// ([`zsh_wait_begins`]).
+pub fn wait_signal(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc) -> Option<Signal> {
+	let top = u32::try_from(p.frames.len().checked_sub(1)?).unwrap_or(u32::MAX);
+	let w = p.zsh.as_ref()?.wait.signal.filter(|w| w.frame >= top)?;
+	let sig = Some(w.sig).filter(|&s| s != Signal::Chld)?;
+	let key = crate::bash::store::TrapKey::Signal(sig);
+	let trapped = match state::record(cx.store, p, crate::bash::store::Key::Trap(key)) {
+		Ok(Some(Record::Trap { action, .. })) => Ok(!action.is_empty()),
+		Ok(_) => {
+			let platform = k.engine.config().platform;
+			builtins::trap::find_func_trap(cx.store, p, key, platform, |_, _| ()).map(|f| f.is_some())
+		},
+		Err(err) => Err(err),
+	};
+	match trapped {
+		Ok(trapped) => trapped.then_some(sig),
+		Err(err) => {
+			k.fail(err);
+			None
+		},
+	}
+}
+
 /// A signal reaches vproc `p`, whose trap for it has an action (bash
 /// `trap_handler`): the trap is due, at once unless `p` waits for its
-/// foreground command (bash runs it once the command has ended), and a
+/// foreground command (bash runs it once the command has ended). A bash
 /// `wait` builtin `p` is in ends with 128 + the signal's number (then the
-/// trap runs); `SIGCHLD` ends none.
+/// trap runs); `SIGCHLD` ends none. zsh runs the trap inside the `wait`,
+/// which decides once it is over ([`wait_signal`]).
 fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::ids::Platform) {
 	p.pending_traps = p.pending_traps.with(sig);
 	release_held_chld(p);
@@ -5225,7 +5311,9 @@ fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::id
 	if !p.waiting_foreground() {
 		p.blocked = None;
 	}
-	if sig != Signal::Chld {
+	if p.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		note_wait_signal(p, sig);
+	} else if sig != Signal::Chld {
 		interrupt_wait(p, sig.exit_status(platform));
 	}
 }

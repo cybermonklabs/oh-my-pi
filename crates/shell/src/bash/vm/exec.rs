@@ -1773,6 +1773,15 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 				what: ScriptKind::Trap { key: TrapKey::Signal(crate::bash::signal::Signal::Int), .. },
 				..
 			});
+		// zsh's `INT` and `QUIT` function traps set `ERRFLAG_INT`, not
+		// `ERRFLAG_ERROR` (`dotrapargs`), which `zwaitjob` does not see.
+		let int_quit = matches!(frame.kind, FrameKind::Script {
+			what: ScriptKind::Trap {
+				key: TrapKey::Signal(crate::bash::signal::Signal::Int | crate::bash::signal::Signal::Quit),
+				..
+			},
+			..
+		});
 		// A zsh function trap (`TRAPZERR`, …) runs above a trap frame
 		// without text.
 		let func_trap = status.is_some() && empty_src;
@@ -1822,8 +1831,10 @@ fn next_command(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<WaitK
 			// zsh `dotrapargs`: a function trap that `return`s non-zero
 			// forces a return from the interrupted code, with the error flag
 			// set; one that falls off its end with a non-zero status does
-			// not (`trapreturn` is set only by `return`).
-			zsh_discard(k, vp, cx, trap_status);
+			// not (`trapreturn` is set only by `return`). A `wait` it ran
+			// inside ends with its own status, but for `INT` and `QUIT`.
+			let status = if int_quit { None } else { super::command::zsh_wait_error_status(k, vp, cx) };
+			zsh_discard(k, vp, cx, status.unwrap_or(trap_status));
 		} else if let Some(status) = status {
 			vp.status = status;
 			if let Some((target, returns)) = return_target {

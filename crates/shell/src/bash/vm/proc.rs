@@ -582,6 +582,43 @@ pub struct VprocZsh {
 	/// job is one).
 	#[serde(default)]
 	pub chld_own:           Option<Vpid>,
+	/// zsh's state of the `wait` builtin and of the jobs that end
+	/// ([`ZshWait`]).
+	#[serde(default)]
+	pub wait:               ZshWait,
+}
+
+/// zsh's `last_signal` as the `wait` builtin reads it, and `lastval2`
+/// ([`VprocZsh::wait`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZshWait {
+	/// zsh's `last_signal` as `zwaitjob` and `waitforpid` read it once
+	/// `signal_suspend` returns: the last signal zsh's handler took since
+	/// the `wait` began to block, a trapped one or `SIGCHLD` (a child of the
+	/// shell ended), `SIGWINCH`. A trap runs inside the wait; once it is
+	/// over, the wait ends with 128 + the signal if it is a signal still
+	/// trapped, else it waits on ([`super::wait_signal`]).
+	#[serde(default)]
+	pub signal:   Option<WaitSignal>,
+	/// zsh's `lastval2`: the status of the last job that ended (jobs.c
+	/// `update_job`: a background job, a forked command or pipeline; not a
+	/// command substitution), which `wait` gives for a job spec, and for a
+	/// pid whose status is gone ([`Vproc::zsh_job_ended`]).
+	#[serde(default)]
+	pub lastval2: i32,
+}
+
+/// A signal the shell took while a `wait` builtin waited
+/// ([`ZshWait::signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitSignal {
+	/// The signal.
+	pub sig:   crate::bash::signal::Signal,
+	/// The frame, by index, of the innermost `wait` that waited then
+	/// ([`Vproc::wait_builtin_frame`]). A `wait` a trap runs inside it
+	/// leaves the signal to it until it blocks itself (zsh checks
+	/// `last_signal` only once a signal woke the wait).
+	pub frame: u32,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -615,6 +652,8 @@ impl VprocZsh {
 			&& self.died_of.is_none()
 			&& self.chld_jobs.is_empty()
 			&& self.chld_own.is_none()
+			&& self.wait.signal.is_none()
+			&& self.wait.lastval2 == 0
 	}
 }
 
@@ -1925,7 +1964,13 @@ impl Vproc {
 	/// Whether the `wait` builtin is waiting for its jobs (bash's
 	/// `this_shell_builtin == wait_builtin` while it waits).
 	pub fn in_wait_builtin(&self) -> bool {
-		self.frames.iter().any(|frame| {
+		self.wait_builtin_frame().is_some()
+	}
+
+	/// The innermost frame, by index, whose `wait` builtin waits for its
+	/// jobs ([`Self::in_wait_builtin`]).
+	pub fn wait_builtin_frame(&self) -> Option<usize> {
+		self.frames.iter().rposition(|frame| {
 			frame
 				.scratch
 				.as_ref()
@@ -1939,6 +1984,51 @@ impl Vproc {
 						&& !e.wait_for.is_empty()
 				})
 		})
+	}
+
+	/// zsh `update_job`: child `vpid` of this vproc ended with `status`.
+	/// Once the job it is a process of is done, `lastval2` is that job's
+	/// status ([`ZshWait::lastval2`]): a background job's once it is done; a
+	/// pipeline's once each of its processes ended (its last one's, for the
+	/// stages of a command the shell does not keep a process list of); else
+	/// the child's own. A command substitution's child is none of zsh's jobs
+	/// (`cmdoutpid`).
+	pub fn zsh_job_ended(&mut self, vpid: Vpid, status: i32, platform: crate::bash::Platform) {
+		let mut ended = Some(status);
+		for sc in self.frames.iter().filter_map(|f| f.scratch.as_deref()) {
+			if matches!(sc.sub, Some(PendingSub::Fork { vpid: v, .. }) if v == vpid) {
+				return;
+			}
+			let procs = sc.pipeline.as_deref().map(|p| &p.procs);
+			if let Some(procs) = procs.filter(|procs| procs.list.iter().any(|p| p.vpid == vpid)) {
+				let done = procs
+					.list
+					.iter()
+					.all(|p| !matches!(p.state, ProcState::Running | ProcState::Stopped(_)));
+				ended = done.then(|| procs_status(procs, platform));
+				break;
+			}
+			if sc.children.iter().any(|&(v, _)| v == vpid) {
+				ended = (sc.children.last().map(|&(v, _)| v) == Some(vpid)).then_some(status);
+				break;
+			}
+		}
+		if let Some(job) = self.jobs.by_vpid(vpid) {
+			ended = match job.state {
+				JobState::Done(s) => Some(s),
+				_ => None,
+			};
+		}
+		if let Some(status) = ended {
+			self.zsh_lastval2(status);
+		}
+	}
+
+	/// zsh `update_job`'s `lastval2 = val`: a job of this vproc (a program
+	/// it ran, [`Self::zsh_job_ended`]) ended with `status`.
+	pub fn zsh_lastval2(&mut self, status: i32) {
+		self.zsh_state().wait.lastval2 = status;
+		self.trim_zsh();
 	}
 
 	/// The innermost frame running a `CHLD` trap action, by index.
@@ -3198,9 +3288,12 @@ pub struct ExecState {
 	/// one, not the last (`command builtin export` is `command`'s).
 	pub prefix:      Prefix,
 	/// The awaited frame was pushed by the builtin, which runs again when
-	/// it returns ([`Control::Resume`](super::builtins::Control::Resume)).
+	/// it returns ([`Control::Resume`](super::builtins::Control::Resume));
+	/// or zsh's `wait` runs again once the child it waits for is done with
+	/// ([`Wait::resume`](super::builtins::Wait::resume)).
 	pub resume:      bool,
-	/// Times the builtin ran again after a frame it pushed returned.
+	/// Times the builtin ran again after a frame it pushed returned; for
+	/// zsh's `wait`, the operand it goes on with.
 	pub resumed:     u32,
 	/// A forked pipeline element's builtin or function was put one
 	/// subshell level down ([`super::exec::raise_element_level`]), once.

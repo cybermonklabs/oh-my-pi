@@ -185,6 +185,10 @@ pub struct Wait {
 	/// the terminal and continue it
 	/// ([`PendingWrite::then_foreground`](super::proc::PendingWrite::then_foreground)).
 	pub fg:       Option<(Vpid, Option<crate::bash::ids::JobId>)>,
+	/// zsh's `wait` with operands waits for one at a time (`bin_fg`): once
+	/// this child is done with, the builtin runs again from this operand
+	/// ([`Ctx::resumed`]), with the status so far ([`Ctx::waited`]).
+	pub resume:   Option<u32>,
 }
 
 /// `name` and the subscript of a `name[subscript]` variable reference.
@@ -257,6 +261,8 @@ pub struct Ctx<'a, 'c> {
 	/// Times the builtin ran again after a frame it pushed returned
 	/// ([`Control::Resume`]).
 	pub resumed:     u32,
+	/// The status the `wait` it returned left ([`Wait::resume`]).
+	pub waited:      i32,
 	/// The replay log entry of the argument whose arithmetic
 	/// [`Self::arith_argument`] replays, until [`Self::arith_end`].
 	pub arith_at:    Option<usize>,
@@ -287,6 +293,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
 			log_cursor: 0,
 			arrayref: Vec::new(),
 			resumed: 0,
+			waited: 0,
 			arith_at: None,
 		}
 	}
