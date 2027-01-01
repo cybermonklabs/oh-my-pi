@@ -714,7 +714,6 @@ impl Session {
 		};
 		// The builtin utilities hold input within the engine's own limit.
 		let tools = ToolConfig {
-			input_limit: engine_config.input_limit,
 			..ToolConfig::from_env(&env, vfs.clone(), extras)
 		};
 		let mut host = PiHost::with_sessions(fs, runtime.clone(), sessions, term_grace);
