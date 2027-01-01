@@ -18,6 +18,7 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SPECULATION_LEAD_MIN_TOKENS } from "@oh-my-pi/pi-coding-agent/session/speculation-lead";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -838,6 +839,36 @@ describe("async speculative compaction", () => {
 		expect(session.compactSpy).toHaveBeenCalledTimes(1);
 		await session.turnAt(window - 10_000);
 		expect(session.compactSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("tries a pass that failed at the window again once per minimum lead, not at every step", async () => {
+		let barriers = 0;
+		const shake = shakeFreeingALittle();
+		const window = 200_000;
+		const session = deadEndSession({ window, barrier: () => barriers++, shake });
+		await session.first();
+		await session.turnAt(window - 10_000);
+		// The second retry lands just under the window and fails there too: a dead end at 199,000.
+		const deadEnd = window - 1_000;
+		await session.turnAt(deadEnd);
+		expect(session.compactSpy).toHaveBeenCalledTimes(3);
+		// The context goes on past the window in steps of 500, as a provider that cuts the input short lets it.
+		const retriedAt: number[] = [];
+		const end = deadEnd + 3 * (SPECULATION_LEAD_MIN_TOKENS + 500);
+		for (let tokens = deadEnd + 500; tokens <= end; tokens += 500) {
+			const before = [session.compactSpy.mock.calls.length, barriers, shake.mock.calls.length];
+			await session.turnAt(tokens);
+			const after = [session.compactSpy.mock.calls.length, barriers, shake.mock.calls.length];
+			// A step that retries nothing neither waits for the store nor shakes.
+			if (after[0] > before[0]) retriedAt.push(tokens);
+			else expect(after).toEqual(before);
+		}
+		expect(retriedAt).toHaveLength(3);
+		const gaps = retriedAt.map((tokens, i) => tokens - (i === 0 ? deadEnd : retriedAt[i - 1]!));
+		for (const gap of gaps) {
+			expect(gap).toBeGreaterThanOrEqual(SPECULATION_LEAD_MIN_TOKENS);
+			expect(gap).toBeLessThan(SPECULATION_LEAD_MIN_TOKENS + 500);
+		}
 	});
 
 	it("neither waits for the store nor trims before each request after a dead end", async () => {
