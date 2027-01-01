@@ -4547,7 +4547,7 @@ fn materialize_stdin(
 		if let Some(reader) = stdin.take() {
 			let separator = settings.line_ending.into();
 			let limit = settings.input_limit;
-			let copied = spool_records(reader, &mut temp, separator, settings.input_room(), limit);
+			let copied = spool_records(reader, &mut temp, separator, usize::MAX, limit);
 			copied.map_err(|error| {
 				if held::is_too_long(&error) {
 					SortError::too_long(limit).named(OsStr::new(STDIN_FILE))
