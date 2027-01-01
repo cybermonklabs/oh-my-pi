@@ -8344,6 +8344,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					result = await work(reserved, answers);
 					if (hooks) {
 						hooks.handOver();
+						await Promise.resolve();
 						handedOver = reserved.unsafe("COMMIT");
 						// Awaited below, outside this catch: a COMMIT handed over is never run again.
 						handedOver.catch(() => undefined);
@@ -8568,6 +8569,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (hooks) {
 				hooks.handOver();
 				handedOver = true;
+				await Promise.resolve();
 			}
 			await this.#client.unsafe("COMMIT");
 		} catch (err) {
@@ -8726,6 +8728,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await connection.unsafe("START TRANSACTION");
 			await work(connection);
 			hooks.handOver();
+			await Promise.resolve();
 			commit = connection.unsafe("COMMIT");
 			// Awaited below, outside this catch: a COMMIT handed over is never rolled back or run again.
 			commit.catch(() => undefined);
