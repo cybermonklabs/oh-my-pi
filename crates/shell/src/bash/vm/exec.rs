@@ -9596,7 +9596,7 @@ fn exit_origin_here(vp: &Vproc) -> ExitOrigin {
 		.iter()
 		.rposition(|f| {
 			matches!(f.kind, FrameKind::Script {
-				what: ScriptKind::Trap { .. } | ScriptKind::Source,
+				what: ScriptKind::Trap { .. },
 				..
 			})
 		})
