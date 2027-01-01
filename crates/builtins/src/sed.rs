@@ -9350,7 +9350,6 @@ fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
 	pattern
 		.saturating_add(context.hold.content.capacity())
 		.saturating_add(context.input_held)
-		.saturating_add(queue_held(context))
 }
 
 /// What the append queue keeps: the buffers its entries own
