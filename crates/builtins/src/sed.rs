@@ -9307,7 +9307,7 @@ fn list_push(
 	piece: usize,
 	text: &[u8],
 ) -> SedResult<()> {
-	if buffer.len() + text.len() > piece {
+	if false && buffer.len() + text.len() > piece {
 		output.write_raw(buffer)?;
 		buffer.clear();
 		if text.len() > piece {
