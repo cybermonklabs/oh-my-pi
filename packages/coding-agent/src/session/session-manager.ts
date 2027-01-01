@@ -97,7 +97,7 @@ import {
 	UncooledByteCount,
 } from "./cold-entry-policy";
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
-import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice, paceCollection } from "./cold-entry-store";
+import { ColdEntryStore, type ColdStoreBacking, type ColdStoreNotice, CollectionPacer } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction";
 import type { Journal } from "./compaction-summary-entry";
 import { EntryChanges } from "./entry-changes";
@@ -9184,14 +9184,15 @@ export class SessionManager {
 			// says nothing about the one read next.
 			let unindexed: boolean | undefined;
 			for (;;) {
-				const loaded = await this.#streamTranscript(filePath, options, unindexed, planned);
+				const collection = planned ? new CollectionPacer(process.memoryUsage().heapUsed) : undefined;
+				const loaded = await this.#streamTranscript(filePath, options, unindexed, collection);
 				if (loaded === NEEDS_PLAN) {
 					planned = true;
 					continue;
 				}
 				if (loaded) {
-					// Reclaim temporary parse and plan data before the rest of session startup.
-					if (loaded.plan) Bun.gc(true);
+					// The transcript load has released its temporary parse and plan data.
+					collection?.finish();
 					return loaded;
 				}
 				unindexed = await this.#transcriptIsUnindexed(filePath, options);
@@ -9231,6 +9232,7 @@ export class SessionManager {
 		filePath: string,
 		options: TranscriptLoadOptions,
 		unindexed: boolean | undefined,
+		collection: CollectionPacer,
 	): Promise<LoadPlan | undefined> {
 		let header: SessionHeader | undefined;
 		let migration: SessionEntryMigration | undefined;
@@ -9239,14 +9241,6 @@ export class SessionManager {
 		const keys: number[] = [];
 		const shells: SessionEntry[] = [];
 		const index = new SessionEntryIndex();
-		let collectedThrough = 0;
-		const collectParsedBodies = (_start: number, end: number): void => {
-			// The pass keeps only shells, but discarded bodies can fill the heap
-			// between automatic collections.
-			if (end - collectedThrough < 64 * 1024 * 1024) return;
-			Bun.gc(true);
-			collectedThrough = end;
-		};
 		await this.#visitTranscript(
 			filePath,
 			{ ...options, contentSnapshotBytes: undefined },
@@ -9273,7 +9267,10 @@ export class SessionManager {
 				shells.push(shell);
 				index.insert(shell);
 			},
-			collectParsedBodies,
+			(start, end) => {
+				collection.noteParsed(end - start);
+				collection.pace(end - start);
+			},
 		);
 		if (needsIndexCheck) return undefined;
 		if (count && count.unindexed !== unindexed) throw new SessionReadConflictError(filePath);
@@ -9303,10 +9300,12 @@ export class SessionManager {
 		filePath: string,
 		options: TranscriptLoadOptions,
 		unindexed: boolean | undefined,
-		planned: boolean,
+		collection: CollectionPacer | undefined,
 	): Promise<LoadedTranscript | typeof NEEDS_PLAN | undefined> {
-		const plan = planned ? await this.#planTranscript(filePath, options, unindexed) : undefined;
+		const planned = collection !== undefined;
+		const plan = collection ? await this.#planTranscript(filePath, options, unindexed, collection) : undefined;
 		if (planned && !plan) return undefined;
+		const coldWrite = { imagesExternalized: true, paced: true };
 		let active = plan;
 		let stoppedAt: number | null = null;
 		const uncooled = !planned && this.#coldStoreEnabled ? new UncooledByteCount() : undefined;
@@ -9356,7 +9355,10 @@ export class SessionManager {
 			intake.cooled = position;
 		};
 		const openStore = () => {
-			intake.store ??= ColdEntryStore.open(this.#blobs);
+			if (!intake.store) {
+				intake.store = ColdEntryStore.open(this.#blobs);
+				intake.store.setLoadCollection(collection);
+			}
 			return intake.store;
 		};
 		const startMigration = (current: SessionHeader): SessionEntryMigration => {
@@ -9428,13 +9430,13 @@ export class SessionManager {
 					const position = entries.length - 1;
 					if (position >= active.keys.length || active.keys[position] !== key) stopPlan(position);
 					else if (active.cold[position] === 1) {
-						convertToColdEntry(entry, openStore, { imagesExternalized: true, paced: true });
+						convertToColdEntry(entry, openStore, coldWrite);
 					}
 				}
 				// A planned batch that keeps bodies also allocates temporary parse and key data.
 				// Count the batch once, even when it has no cold writes to pace collection.
 				if (wholeBatchBytes > 0 && !isColdEntry(entry)) {
-					paceCollection(wholeBatchBytes);
+					collection?.pace(wholeBatchBytes);
 					wholeBatchBytes = 0;
 				}
 				if (!active && this.#coldStoreEnabled && entry.type === "compaction") {
@@ -9442,7 +9444,7 @@ export class SessionManager {
 					for (; intake.cooled < keptStart; intake.cooled++) {
 						const older = entries[intake.cooled]!;
 						if (coldKindOf(older).wholeByKind) continue;
-						convertToColdEntry(older, openStore, { imagesExternalized: true, paced: true });
+						convertToColdEntry(older, openStore, coldWrite);
 					}
 				}
 				if (uncooled && uncooled.uncooled(intake.cooled) > PLAN_AFTER_UNCOOLED_BYTES) {
@@ -9459,6 +9461,7 @@ export class SessionManager {
 					: plan
 						? (start, end) => {
 								wholeBatchBytes = end - start;
+								collection?.noteParsed(wholeBatchBytes);
 							}
 						: undefined,
 			);
@@ -9512,7 +9515,7 @@ export class SessionManager {
 				if (rules && belongsColdUnder(rules, target, onPath)) {
 					replayed.delete(target);
 					noteChanged(indexes, [target]);
-					convertToColdEntry(target, openStore, { imagesExternalized: true, paced: true });
+					convertToColdEntry(target, openStore, coldWrite);
 				}
 			}
 			// Patches can change a turn's content. Strip stale replay metadata once its content is final.
@@ -9522,7 +9525,7 @@ export class SessionManager {
 					sanitized = true;
 					noteChanged(indexes, [entry]);
 				}
-				if (wasCold) convertToColdEntry(entry, openStore, { imagesExternalized: true, paced: true });
+				if (wasCold) convertToColdEntry(entry, openStore, coldWrite);
 			}
 			noteChanged(indexes, replayed);
 			// A replayed patch or prune and a repair changed them from their lines: no base until this manager writes them.
@@ -9543,12 +9546,13 @@ export class SessionManager {
 				entries.filter(entry => !isColdEntry(entry)),
 				this.#blobs,
 				fork ? undefined : filePath,
-				{ collected: named, transcript: entries },
+				{ collected: named, transcript: entries, ownsEntries: !options.preloaded },
 			);
 			if (intake.store && !entries.some(isColdEntry)) {
 				intake.store.close();
 				intake.store = undefined;
 			}
+			intake.store?.setLoadCollection(undefined);
 			return {
 				...visited,
 				header: visited.invalidHeader ? undefined : header,

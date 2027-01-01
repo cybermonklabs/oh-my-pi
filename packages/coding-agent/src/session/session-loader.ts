@@ -1826,7 +1826,7 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
  * Answers whether it wrote a blob to the local store.
  */
 async function restoreTierBlobs(
-	sites: readonly BlobRefSite[],
+	sites: readonly BlobRefSite[] | (() => readonly BlobRefSite[]),
 	blobStore: BlobStore,
 	writeBack: boolean,
 	sessionPath?: string,
@@ -1835,7 +1835,7 @@ async function restoreTierBlobs(
 	const tier = blobStore.tier;
 	if (!tier) return false;
 	const mimeTypes = new Map(collected);
-	addBlobRefNames(sites, mimeTypes);
+	addBlobRefNames(typeof sites === "function" ? sites() : sites, mimeTypes);
 	if (mimeTypes.size === 0) return false;
 	const extensionOf = (hash: string): string | undefined => {
 		const mimeType = mimeTypes.get(hash);
@@ -1912,6 +1912,10 @@ async function restoreTierBlobs(
  * `transcript`, every entry of the session with `entries` among them (a
  * streamed load's cold entries too), is where the active snapcompact archive
  * is found; only `entries` are walked for references.
+ *
+ * Set `ownsEntries` when only this load can reach the entries until resolution
+ * finishes. It can reuse the tier lookup's sites, which remain current across the
+ * await. Entries a caller can edit are scanned again after the tier lookup.
  */
 export async function resolveBlobRefsInEntries(
 	entries: FileEntry[],
@@ -1920,12 +1924,14 @@ export async function resolveBlobRefsInEntries(
 	options?: {
 		collected?: ReadonlyMap<string, string | undefined>;
 		transcript?: readonly FileEntry[];
+		ownsEntries?: boolean;
 	},
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
-	const sites = blobRefSites(sessionEntries);
-	await restoreTierBlobs(sites, blobStore, true, sessionPath, options?.collected);
-	await resolveBlobRefs(sites, blobStore);
+	const findSites = () => blobRefSites(sessionEntries);
+	const sites = options?.ownsEntries ? findSites() : undefined;
+	await restoreTierBlobs(sites ?? findSites, blobStore, true, sessionPath, options?.collected);
+	await resolveBlobRefs(sites ?? findSites(), blobStore);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }
 
@@ -1961,7 +1967,7 @@ export function resolveBlobRefsInEntriesSync(
 		if (containsBlobRef(data)) unresolved = true;
 	}
 	if (!unresolved || !blobStore.tier) return;
-	void restoreTierBlobs(blobRefSites(sessionEntries), blobStore, false)
+	void restoreTierBlobs(() => blobRefSites(sessionEntries), blobStore, false)
 		.then(restored => {
 			if (!onRestored) return resolveBlobRefs(blobRefSites(sessionEntries), blobStore);
 			if (restored) onRestored();

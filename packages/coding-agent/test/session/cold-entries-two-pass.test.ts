@@ -1,10 +1,11 @@
 import { expect, it, vi } from "bun:test";
+import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { coldEntryForPersistence, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import * as coldEntryPolicy from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
-import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { ColdEntryStore, paceCollection } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { CONTEXT_NOTES_ENTRY_TYPE, MAX_CONTEXT_NOTES_BYTES } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import {
 	type CompactionEntry,
@@ -210,6 +211,88 @@ function expectSameTranscript(actual: SessionManager, expected: SessionManager):
 	}
 }
 
+async function countLoadCollections<T>(load: () => Promise<T>, coldStoreHeapUsed?: number) {
+	const collections: string[] = [];
+	const full = vi.spyOn(Bun, "gc").mockImplementation(force => {
+		collections.push(force === true ? "full" : "engine-chosen");
+		return 0;
+	});
+	const eden = vi.spyOn(jsc, "edenGC").mockImplementation(() => {
+		collections.push("eden");
+		return 0;
+	});
+	const usage = process.memoryUsage();
+	const heap = vi
+		.spyOn(process, "memoryUsage")
+		.mockReturnValue({ ...usage, heapUsed: coldStoreHeapUsed ?? 1024 * MIB });
+	try {
+		if (coldStoreHeapUsed !== undefined) {
+			// Give the existing store-wide pacer a known full-collection threshold before the load starts.
+			paceCollection(Number.MAX_SAFE_INTEGER);
+			expect(collections.at(-1)).toBe("full");
+			collections.length = 0;
+		}
+		heap.mockReturnValue({ ...usage, heapUsed: 1024 * MIB });
+		return { loaded: await load(), collections };
+	} finally {
+		heap.mockRestore();
+		eden.mockRestore();
+		full.mockRestore();
+		// Return the store-wide pacer to a budget measured on the real heap.
+		if (coldStoreHeapUsed !== undefined) paceCollection(Number.MAX_SAFE_INTEGER);
+	}
+}
+
+it.each([
+	[300, ["eden", "eden"]],
+	[360, ["eden", "eden", "full"]],
+])("paces a planned load on a large live heap with %i historical entries", async (count, expected) => {
+	using dir = TempDir.createSync("@omp-load-collections-");
+	const file = await writeSession(dir.path(), userChain("whole-", count, BODY));
+	const { loaded: manager, collections } = await countLoadCollections(() => open(file));
+	try {
+		expect(loadPlan(manager)).toEqual({ entries: count, disagreements: 0, abandoned: false, stoppedAt: null });
+		expect(collections).toEqual(expected);
+	} finally {
+		await manager.close();
+	}
+});
+
+it("makes no forced collection for a streamed load that stays below the plan gate", async () => {
+	using dir = TempDir.createSync("@omp-stream-collections-");
+	const file = await writeSession(dir.path(), userChain("whole-", 136, BODY));
+	const { loaded: manager, collections } = await countLoadCollections(() => open(file));
+	try {
+		expect(loadPlan(manager)).toBeNull();
+		expect(collections).toEqual([]);
+	} finally {
+		await manager.close();
+	}
+});
+
+it("adds no forced collection when frequent compactions keep the scout below its gate", async () => {
+	using dir = TempDir.createSync("@omp-compact-collections-");
+	const entries: SessionEntry[] = [];
+	let parentId: string | null = null;
+	for (let group = 0; group < 5; group++) {
+		const messages = userChain(`block-${group}-`, 80, BODY, parentId);
+		const kept = messages[79]!;
+		const cut = compaction(`compact-${group}`, kept.id, kept.id);
+		entries.push(...messages, cut);
+		parentId = cut.id;
+	}
+	const file = await writeSession(dir.path(), entries);
+	const { loaded: manager, collections } = await countLoadCollections(() => open(file), 1024 * MIB);
+	try {
+		expect(loadPlan(manager)).toBeNull();
+		expect(manager.coldStoreStats().coldEntries).toBeGreaterThan(300);
+		expect(collections).toContain("eden");
+		expect(collections).not.toContain("full");
+	} finally {
+		await manager.close();
+	}
+});
+
 it("bounds whole bodies during a streamed load with one late compaction", async () => {
 	using dir = TempDir.createSync("@omp-cold-two-pass-");
 	const entries = lateCompaction();
@@ -354,6 +437,23 @@ it("hydrates a short branch appended after the plan is made", async () => {
 		await expectColdOffContext(manager, file);
 	} finally {
 		await manager.close();
+	}
+});
+
+it("paces hydration after a stale plan using the live heap of the current load", async () => {
+	using dir = TempDir.createSync("@omp-replan-collections-");
+	const file = await writeSession(dir.path(), lateCompaction());
+	const { loaded, collections } = await countLoadCollections(
+		() => openAfterPlan(file, () => appendRecords(file, [user("short-branch", "u399")])),
+		32 * MIB,
+	);
+	try {
+		expect(loaded.changed).toBe(true);
+		expect(loaded.manager.coldStoreStats().hydrations).toBe(400);
+		expect(collections).toContain("eden");
+		expect(collections).not.toContain("full");
+	} finally {
+		await loaded.manager.close();
 	}
 });
 

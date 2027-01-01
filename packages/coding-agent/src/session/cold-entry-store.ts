@@ -90,34 +90,55 @@ const COLLECT_AFTER_RECORD_BYTES = 16 * 1024 * 1024;
  * against 18 s with a full collection every 16 MiB.
  */
 const FULL_COLLECTION_HEAP_DIVISOR = 4;
-/** Record bytes counted since the last collection the pacing ran, across stores. */
-let recordBytesSinceCollection = 0;
-/** Record bytes counted since the last full collection the pacing ran. */
-let recordBytesSinceFullCollection = 0;
-/** Record bytes after which the pacing runs its next full collection ({@link FULL_COLLECTION_HEAP_DIVISOR}). */
-let fullCollectionAfterBytes = COLLECT_AFTER_RECORD_BYTES;
+/** Pace collections by the bytes a transcript load or the cold store processes. */
+export class CollectionPacer {
+	#bytesSinceCollection = 0;
+	#bytesSinceFullCollection = 0;
+	#parsedBytesSinceCollection = 0;
+	#fullCollectionAfterBytes: number;
 
-/**
- * Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, collect and count again: a full collection once
- * the bytes since the last full one reach {@link fullCollectionAfterBytes}, else an eden collection, which takes the
- * young garbage a record read leaves at a cost that follows that garbage rather than the live heap. The eden
- * collection is asked for by name: `Bun.gc(false)` lets the engine choose the scope, and it may choose a full one.
- */
-export function paceCollection(bytes: number): void {
-	recordBytesSinceCollection += bytes;
-	recordBytesSinceFullCollection += bytes;
-	if (recordBytesSinceCollection < COLLECT_AFTER_RECORD_BYTES) return;
-	recordBytesSinceCollection = 0;
-	if (recordBytesSinceFullCollection < fullCollectionAfterBytes) {
-		jsc.edenGC();
-		return;
+	constructor(heapUsed = 0) {
+		this.#fullCollectionAfterBytes = Math.max(COLLECT_AFTER_RECORD_BYTES, heapUsed / FULL_COLLECTION_HEAP_DIVISOR);
 	}
-	recordBytesSinceFullCollection = 0;
-	Bun.gc(true);
-	fullCollectionAfterBytes = Math.max(
-		COLLECT_AFTER_RECORD_BYTES,
-		process.memoryUsage().heapUsed / FULL_COLLECTION_HEAP_DIVISOR,
-	);
+
+	pace(bytes: number): void {
+		this.#bytesSinceCollection += bytes;
+		this.#bytesSinceFullCollection += bytes;
+		if (this.#bytesSinceCollection >= COLLECT_AFTER_RECORD_BYTES) {
+			this.#collect(this.#bytesSinceFullCollection >= this.#fullCollectionAfterBytes);
+		}
+	}
+
+	noteParsed(bytes: number): void {
+		this.#parsedBytesSinceCollection += bytes;
+	}
+
+	/** Reclaim the temporary data from a substantial final batch after the load releases it. */
+	finish(): void {
+		if (this.#parsedBytesSinceCollection >= COLLECT_AFTER_RECORD_BYTES / 2) this.#collect(true);
+	}
+
+	#collect(full: boolean): void {
+		this.#bytesSinceCollection = 0;
+		this.#parsedBytesSinceCollection = 0;
+		if (!full) {
+			// Bun.gc(false) lets the engine choose the scope, which can be a full collection.
+			jsc.edenGC();
+			return;
+		}
+		this.#bytesSinceFullCollection = 0;
+		Bun.gc(true);
+		this.#fullCollectionAfterBytes = Math.max(
+			COLLECT_AFTER_RECORD_BYTES,
+			process.memoryUsage().heapUsed / FULL_COLLECTION_HEAP_DIVISOR,
+		);
+	}
+}
+
+/** Count record reads and writes across cold stores. */
+const coldStoreCollection = new CollectionPacer();
+export function paceCollection(bytes: number): void {
+	coldStoreCollection.pace(bytes);
 }
 
 /** Where one entry's record lives, read from the entry's hidden slots. */
@@ -245,6 +266,7 @@ export class ColdEntryStore {
 	readonly #notices: ColdStoreNotice[] = [];
 	/** A cold entry can keep the store alive after its manager is collected. */
 	readonly #noticeListeners = new Set<WeakRef<(notice: ColdStoreNotice) => void>>();
+	#loadCollection: CollectionPacer | undefined;
 	#closed = false;
 	/** Bytes handed out to records. */
 	#bytes = 0;
@@ -407,6 +429,15 @@ export class ColdEntryStore {
 		return this.#blobs;
 	}
 
+	/** Share the in-flight load's collection budget until the store is handed over to the session. */
+	setLoadCollection(collection: CollectionPacer | undefined): void {
+		this.#loadCollection = collection;
+	}
+
+	paceRecord(bytes: number): void {
+		(this.#loadCollection ?? coldStoreCollection).pace(bytes);
+	}
+
 	/**
 	 * The record parsed fresh and unfrozen, its blob references resolved when
 	 * `resolveBlobs`. Its bytes count toward the next paced collection
@@ -417,7 +448,8 @@ export class ColdEntryStore {
 	parse(record: ColdRecord, resolveBlobs: boolean, onRestored?: () => void): Record<string, unknown> {
 		const entry = JSON.parse(this.#read(record).toString("utf8")) as Record<string, unknown>;
 		if (resolveBlobs) resolveBlobRefsInEntriesSync([entry as unknown as SessionEntry], this.#blobs, onRestored);
-		paceCollection(record.length);
+		this.#loadCollection?.noteParsed(record.length);
+		this.paceRecord(record.length);
 		return entry;
 	}
 

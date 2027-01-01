@@ -66,7 +66,7 @@ import {
 	releaseColdMessageProxy,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
-import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
+import type { ColdEntryStore, ColdRecord } from "./cold-entry-store";
 import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesDataIsValid } from "./context-notes";
 import type { EntryPatchTargets } from "./entry-patches";
 import {
@@ -1265,7 +1265,7 @@ export function convertToColdEntry(
 		if (!kept) store.forgetMaterialized(record);
 	}
 	if (REFUSES_MARK_FIELD_WRITES) refuseMarkFieldWrites(entry);
-	if (options?.paced) paceCollection(data.length);
+	if (options?.paced) store.paceRecord(data.length);
 	return true;
 }
 
