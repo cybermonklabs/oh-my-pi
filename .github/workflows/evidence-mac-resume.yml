@@ -1,0 +1,326 @@
+# macOS arm64 resume check of an omp candidate build, with its control.
+#
+# Each resume leg starts `omp --resume <fixture>` in a pseudo-terminal (the TUI draws) in an isolated HOME, lets it
+# run for `seconds`, then quits it (.github/evidence-mac-resume/pty_check.py). The fixture is a synthetic compacted
+# session (made-up text) whose compaction carries the resume record of 18.18.6's writer
+# (.github/evidence-mac-resume/fixture/, written by evidence-mac-resume-fixture.yml). omp
+# 18.18.6-sami.20261226-233647 reads such a session from the compaction's cut on and exits in its interactive start
+# with "Cannot walk a branch past the newest compaction's cut".
+#   PASS: alive at the deadline, no such error, and the drawn screen shows the session's last messages.
+#   FAIL: it exited by itself before the deadline, or printed that error.
+# Legs: the candidate (the `mise-darwin-arm64` artifact of the build run `run_id`, checked against its .sha256
+# sidecar) without plugins and with @sjawhar/pi-envoy 40.4.2 and @sjawhar/pi-dispatch 8.4.2 installed as omp plugins
+# (npm, in $HOME/.omp/plugins); and the control, release `control_tag`'s darwin-arm64 asset, the same two ways. The
+# control without plugins must read FAIL, or the fixture is wrong and the run fails.
+# The lifecycle job runs packages/coding-agent/test/bash-job-lifecycle.test.ts on macOS from the source of
+# `source_commit` (host addon built on the runner), `rounds` times.
+#
+# Re-run for another build run (GitHub dispatches only a workflow file that ran before; a push ran this one):
+#   gh workflow run evidence-mac-resume.yml -R cybermonklabs/oh-my-pi --ref evidence/mac-resume-compacted \
+#     -f run_id=<Build sami branch run id> [-f lifecycle=false]
+name: evidence, mac resume check
+
+run-name: >-
+  ${{ format('mac resume check: build run {0}{1}', inputs.run_id || '53106992665',
+  (github.event_name == 'push' || inputs.lifecycle) && format(' + lifecycle on {0}', inputs.source_commit || '6792cea5910cba8cd181071a2132a8dfdb6b4d37') || '') }}
+
+on:
+  push:
+    branches: [evidence/mac-resume-compacted]
+    paths:
+      - .github/evidence-mac-resume/fixture/**
+      - .github/evidence-mac-resume/pty_check.py
+      - .github/workflows/evidence-mac-resume.yml
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Build sami branch run id whose mise-darwin-arm64 artifact is the candidate"
+        required: true
+        default: "53106992665"
+        type: string
+      control_tag:
+        description: "Release whose darwin-arm64 asset is the control (must FAIL)"
+        default: v18.18.6-sami.20261226-233647
+        type: string
+      seconds:
+        description: "Seconds the TUI runs before the check quits it"
+        default: "30"
+        type: string
+      lifecycle:
+        description: "Also run bash-job-lifecycle.test.ts on macOS from source_commit"
+        default: false
+        type: boolean
+      source_commit:
+        description: "Tree for the lifecycle job: a full 40-character id"
+        default: 6792cea5910cba8cd181071a2132a8dfdb6b4d37
+        type: string
+      rounds:
+        description: "Rounds of the lifecycle test"
+        default: "4"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUN_ID: ${{ inputs.run_id || '53106992665' }}
+  CONTROL_TAG: ${{ inputs.control_tag || 'v18.18.6-sami.20261226-233647' }}
+  CHECK_SECONDS: ${{ inputs.seconds || '30' }}
+  PROJECT_DIR: /Users/runner/omp-resume-project
+  MARKER: FIXTURE-TAIL-7F3A
+
+jobs:
+  resume:
+    name: resume ${{ matrix.build }} / ${{ matrix.plugins }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [candidate, control]
+        plugins: [none, envoy-dispatch]
+    steps:
+      - name: Runner
+        run: |
+          uname -a
+          sw_vers
+          echo "arch: $(uname -m)"
+          [ "$(uname -m)" = arm64 ]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: kit
+          persist-credentials: false
+      - name: Fixture (checked against its sha256)
+        run: |
+          mkdir -p "$RUNNER_TEMP/fixture"
+          gunzip -c kit/.github/evidence-mac-resume/fixture/session.jsonl.gz > "$RUNNER_TEMP/fixture/session.jsonl"
+          cd "$RUNNER_TEMP/fixture"
+          shasum -a 256 -c "$GITHUB_WORKSPACE/kit/.github/evidence-mac-resume/fixture/session.jsonl.sha256"
+          wc -c session.jsonl
+      - name: The candidate (build run ${{ env.RUN_ID }}, artifact mise-darwin-arm64)
+        if: matrix.build == 'candidate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run view "$RUN_ID" -R "$GITHUB_REPOSITORY" --json headSha,headBranch,workflowName,conclusion,url \
+            | tee "$RUNNER_TEMP/build-run.json"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n mise-darwin-arm64 -D "$RUNNER_TEMP/dl"
+          ls -la "$RUNNER_TEMP/dl"
+          set -- "$RUNNER_TEMP"/dl/*-darwin-arm64.tar.gz
+          [ "$#" = 1 ] && [ -f "$1" ] || { echo "::error::expected one *-darwin-arm64.tar.gz, found: $*"; exit 1; }
+          tgz=$1
+          [ -f "$tgz.sha256" ] || { echo "::error::no sidecar $tgz.sha256"; exit 1; }
+          want=$(awk '{print $1; exit}' "$tgz.sha256")
+          have=$(shasum -a 256 "$tgz" | awk '{print $1}')
+          echo "ARCHIVE $(basename "$tgz") sha256 $have (sidecar $want)"
+          [ "$want" = "$have" ] || { echo "::error::archive sha256 $have differs from its sidecar $want"; exit 1; }
+          echo "TGZ=$tgz" >> "$GITHUB_ENV"
+          echo "TGZ_SHA256=$have" >> "$GITHUB_ENV"
+          echo "TGZ_SIDECAR=matches" >> "$GITHUB_ENV"
+      - name: The control (release ${{ env.CONTROL_TAG }}, darwin-arm64 asset)
+        if: matrix.build == 'control'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "{\"release\": \"$CONTROL_TAG\"}" > "$RUNNER_TEMP/build-run.json"
+          gh release download "$CONTROL_TAG" -R "$GITHUB_REPOSITORY" -p '*-darwin-arm64.tar.gz' -D "$RUNNER_TEMP/dl"
+          ls -la "$RUNNER_TEMP/dl"
+          set -- "$RUNNER_TEMP"/dl/*-darwin-arm64.tar.gz
+          [ "$#" = 1 ] && [ -f "$1" ] || { echo "::error::expected one *-darwin-arm64.tar.gz, found: $*"; exit 1; }
+          have=$(shasum -a 256 "$1" | awk '{print $1}')
+          echo "ARCHIVE $(basename "$1") sha256 $have (release asset, no sidecar)"
+          echo "TGZ=$1" >> "$GITHUB_ENV"
+          echo "TGZ_SHA256=$have" >> "$GITHUB_ENV"
+          echo "TGZ_SIDECAR=none" >> "$GITHUB_ENV"
+      - name: Unpack, omp --version
+        env:
+          HOME: ${{ runner.temp }}/home
+        run: |
+          mkdir -p "$HOME" "$RUNNER_TEMP/omp" "$RUNNER_TEMP/tmp"
+          tar -xzf "$TGZ" -C "$RUNNER_TEMP/omp"
+          find "$RUNNER_TEMP/omp" -maxdepth 3 | sort
+          omp=$(find "$RUNNER_TEMP/omp" -type f -path '*/bin/omp' | head -n 1)
+          [ -x "$omp" ] || { echo "::error::no bin/omp in the archive"; exit 1; }
+          file "$omp"
+          version=$("$omp" --version 2>&1)
+          echo "VERSION $version"
+          echo "OMP=$omp" >> "$GITHUB_ENV"
+          echo "OMP_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Plugins @sjawhar/pi-envoy 40.4.2 and @sjawhar/pi-dispatch 8.4.2
+        if: matrix.plugins == 'envoy-dispatch'
+        env:
+          HOME: ${{ runner.temp }}/home
+        run: |
+          mkdir -p "$HOME/.omp/plugins"
+          cd "$HOME/.omp/plugins"
+          printf '%s\n' '{"name":"omp-plugins","private":true,"dependencies":{"@sjawhar/pi-envoy":"40.4.2","@sjawhar/pi-dispatch":"8.4.2"}}' > package.json
+          npm install --no-audit --no-fund --registry=https://registry.npmjs.org/
+          for p in @sjawhar/pi-envoy @sjawhar/pi-dispatch; do
+            echo "INSTALLED $p $(node -p "require('./node_modules/$p/package.json').version")"
+          done
+          cd "$PROJECT_DIR" 2>/dev/null || mkdir -p "$PROJECT_DIR"
+          "$OMP" plugin list 2>&1 || echo "omp plugin list exited $?"
+      - name: Resume the fixture in a pty for ${{ env.CHECK_SECONDS }} s
+        run: |
+          mkdir -p "$PROJECT_DIR" "$RUNNER_TEMP/run" "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP/fixture/session.jsonl" "$RUNNER_TEMP/run/session.jsonl"
+          # A clean environment: no runner token or variable reaches omp. The key is a dummy; the check sends no prompt.
+          env -i HOME="$RUNNER_TEMP/home" USER="$USER" LOGNAME="$USER" SHELL=/bin/bash \
+            PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin TMPDIR="$RUNNER_TEMP/tmp/" \
+            TERM=xterm-256color LANG=en_US.UTF-8 ANTHROPIC_API_KEY=sk-ant-dummy-not-a-key \
+            python3 kit/.github/evidence-mac-resume/pty_check.py --omp "$OMP" --session "$RUNNER_TEMP/run/session.jsonl" \
+              --cwd "$PROJECT_DIR" --marker "$MARKER" --seconds "$CHECK_SECONDS" --out "$RUNNER_TEMP/out"
+      - name: Verdict against this leg's expectation
+        env:
+          BUILD: ${{ matrix.build }}
+          PLUGINS: ${{ matrix.plugins }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          out = os.path.join(os.environ["RUNNER_TEMP"], "out")
+          v = json.load(open(os.path.join(out, "verdict.json")))
+          build, plugins = os.environ["BUILD"], os.environ["PLUGINS"]
+          expect = {"candidate": "PASS", "control": "FAIL" if plugins == "none" else "any"}[build]
+          met = expect == "any" or v["verdict"] == expect
+          meta = {
+              "build": build, "plugins": plugins, "expect": expect, "met": met, "verdict": v["verdict"],
+              "version": os.environ.get("OMP_VERSION"), "archive": os.path.basename(os.environ["TGZ"]),
+              "archive_sha256": os.environ["TGZ_SHA256"], "sidecar": os.environ["TGZ_SIDECAR"],
+              "source": json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "build-run.json"))),
+              "alive_at_deadline": v["alive_at_deadline"], "exited_after_seconds": v["exited_after_seconds"],
+              "exit_code": v["exit_code"], "error_seen": v["error_seen"], "marker_seen": v["marker_seen"],
+              "key_lines": v["key_lines"],
+          }
+          json.dump(meta, open(os.path.join(out, "leg.json"), "w"), indent=2)
+          print(json.dumps(meta, indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f"### {build} / {plugins}: {v['verdict']} (expected {expect}: {'met' if met else 'NOT MET'})\n\n")
+              s.write(f"- version: `{meta['version']}`\n- archive: `{meta['archive']}` sha256 `{meta['archive_sha256']}` (sidecar: {meta['sidecar']})\n")
+              s.write(f"- alive at {v['seconds']} s: {v['alive_at_deadline']}; exited after: {v['exited_after_seconds']} s, code {v['exit_code']}; error seen: {v['error_seen']}; marker seen: {v['marker_seen']}\n\n")
+              s.write("```\n" + "\n".join((v["key_lines"] or v["last_lines"])[:20]) + "\n```\n\n")
+          raise SystemExit(0 if met else 1)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: resume-${{ matrix.build }}-${{ matrix.plugins }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+
+  summary:
+    name: summary
+    needs: resume
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: resume-*
+          path: legs
+      - name: Table
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          rows = []
+          for path in sorted(glob.glob("legs/*/leg.json")):
+              m = json.load(open(path))
+              rows.append(f"| {m['build']} | {m['plugins']} | {m['verdict']} | {m['expect']} | {'met' if m['met'] else 'NOT MET'} | `{m['version']}` | `{m['archive_sha256']}` | {m['exited_after_seconds']} | {m['error_seen']} | {m['marker_seen']} |")
+          legs = len(rows)
+          text = ["| build | plugins | verdict | expected | | version | archive sha256 | exited after s | error | marker |",
+                  "|---|---|---|---|---|---|---|---|---|---|", *rows]
+          if legs != 4:
+              text.append(f"\nUNKNOWN: {legs} of 4 legs reported")
+          print("\n".join(text))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("\n".join(text) + "\n")
+          raise SystemExit(0 if legs == 4 and all("| met |" in r for r in rows) else 1)
+          PY
+
+  lifecycle:
+    name: bash-job-lifecycle.test.ts on macOS (${{ inputs.source_commit || '6792cea5910cba8cd181071a2132a8dfdb6b4d37' }})
+    if: github.event_name == 'push' || inputs.lifecycle
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit || '6792cea5910cba8cd181071a2132a8dfdb6b4d37' }}
+      ROUNDS: ${{ inputs.rounds || '4' }}
+      OMP_NATIVE_BUILD_BACKEND: cargo
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-natives
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - name: Toolchain (the tree's rust-toolchain.toml channel, minimal profile)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' tree/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: bun (the tree's .bun-version), checked against the release's SHASUMS256.txt
+        run: |
+          v=$(tr -d '[:space:]' < tree/.bun-version)
+          base=https://github.com/oven-sh/bun/releases/download/bun-v$v
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o bun-darwin-aarch64.zip "$base/bun-darwin-aarch64.zip"
+          curl -fsSL --retry 3 -o SHASUMS256.txt "$base/SHASUMS256.txt"
+          grep ' bun-darwin-aarch64.zip$' SHASUMS256.txt | shasum -a 256 -c -
+          unzip -q -o bun-darwin-aarch64.zip
+          mkdir -p "$HOME/.bun/bin"
+          install -m 0755 bun-darwin-aarch64/bun "$HOME/.bun/bin/bun"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          "$HOME/.bun/bin/bun" --version
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - name: Build the host addon (bun run build:native, cargo backend)
+        working-directory: tree
+        run: |
+          s=$(date +%s)
+          bun run build:native
+          echo "ADDON built in $(($(date +%s) - s)) s"
+          ls -l packages/natives/native/*.node
+          shasum -a 256 packages/natives/native/*.node
+      - name: Rounds
+        working-directory: tree/packages/coding-agent
+        run: |
+          mkdir -p "$RUNNER_TEMP/lifecycle"
+          for r in $(seq 1 "$ROUNDS"); do
+            rc=0
+            bun test test/bash-job-lifecycle.test.ts --timeout 60000 > "$RUNNER_TEMP/lifecycle/round-$r.log" 2>&1 || rc=$?
+            echo "round $r exit $rc: $(grep -E '^ *[0-9]+ (pass|fail|skip)' "$RUNNER_TEMP/lifecycle/round-$r.log" | tr '\n' ' ')"
+            echo "$rc" > "$RUNNER_TEMP/lifecycle/round-$r.rc"
+          done
+          python3 - <<'PY'
+          import glob, os, re
+          rows = {}
+          rounds = sorted(glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "lifecycle", "round-*.log")))
+          for log in rounds:
+              for line in open(log, encoding="utf-8", errors="replace"):
+                  m = re.match(r"^\((pass|fail|skip|todo)\) (.*?)(?: \[[0-9.]+m?s\])?$", line.strip())
+                  if m:
+                      rows.setdefault(m.group(2), []).append(m.group(1))
+          out = [f"| test | passes of {len(rounds)} | results |", "|---|---|---|"]
+          for name, results in rows.items():
+              out.append(f"| {name} | {results.count('pass')}/{len(rounds)} | {' '.join(results)} |")
+          if not rows:
+              out.append("| UNKNOWN: no (pass)/(fail) line in any round | | |")
+          print("\n".join(out))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f"### bash-job-lifecycle.test.ts on macOS, {os.environ['SOURCE_COMMIT']}\n\n" + "\n".join(out) + "\n")
+          bad = not rows or any(r.count("pass") != len(rounds) for r in rows.values() if "skip" not in r)
+          raise SystemExit(1 if bad else 0)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lifecycle-logs
+          path: ${{ runner.temp }}/lifecycle/
+          retention-days: 30
