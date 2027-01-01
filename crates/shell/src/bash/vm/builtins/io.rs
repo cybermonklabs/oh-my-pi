@@ -16,7 +16,7 @@ use crate::bash::{
 		is_ident,
 		locale::{self, Charset},
 		probe,
-		proc::{AssignValue, LoopKind, PendingWrite, Probe, ProbeResult, Vproc},
+		proc::{AssignValue, LoopKind, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
 		state::{self, Level, Var},
 	},
 };
@@ -591,6 +591,13 @@ fn read_line(
 			squeeze_nul: st.mb.is_empty(),
 			escapes: (!raw && st.mb.is_empty() && ascii_whole(cs)).then_some(b'\n'),
 			span_parts: true,
+			// Without `-r` a backslash before the delimiter continues the line,
+			// so the rest of a refused line runs past it.
+			on_limit: if raw {
+				OnLimit::Drain
+			} else {
+				OnLimit::DrainContinued
+			},
 		};
 		let answer = match ctx.probe(probe) {
 			Ok(a) => a,
@@ -928,6 +935,7 @@ pub fn select_next(
 			squeeze_nul: false,
 			escapes:     None,
 			span_parts:  false,
+			on_limit:    OnLimit::Drain,
 		};
 		// zsh pages the menu: each page moves `more` on, so a part run again
 		// after a wait computes it again from the loop's `more`.
