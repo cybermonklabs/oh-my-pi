@@ -125,16 +125,24 @@ import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, isSoftToolRequirement } fr
 
 /**
  * What one call does, as later calls of its batch see it ({@link EarlierToolCall.effect}): the tool's declared
- * effect, else its approval tier asked with the call's arguments and no context, else `exec`. A throwing approval
- * counts as `write`, which every later call waits for, rather than taking down the whole batch. An unknown tool
- * runs nothing: `read`.
+ * effect (for the call's arguments, when it depends on them), else its approval tier asked with the call's arguments
+ * and no context, else `exec`. A throwing effect or approval counts as `write`, which every later call waits for,
+ * rather than taking down the whole batch. An unknown tool runs nothing: `read`.
  */
 export function resolveToolEffect(
 	tool: AgentTool<any, any, any> | undefined,
 	args: Record<string, unknown>,
 ): ToolEffect {
 	if (!tool) return "read";
-	if (tool.effect) return tool.effect;
+	const { effect } = tool;
+	if (typeof effect === "function") {
+		try {
+			return effect(args);
+		} catch {
+			return "write";
+		}
+	}
+	if (effect) return effect;
 	const approval = tool.approval;
 	let decision: ToolApprovalDecision | undefined;
 	try {

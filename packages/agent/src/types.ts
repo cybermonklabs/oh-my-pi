@@ -1311,9 +1311,10 @@ export interface AgentTool<
 	docTopics?(): Readonly<Record<string, string>>;
 	/**
 	 * What this tool's calls do, as later calls of their batch see it through
-	 * {@link ToolCallContext.earlierSettled}. Omitted: the call's approval tier, asked with its arguments.
+	 * {@link ToolCallContext.earlierSettled}: one effect for every call, or the effect of a call's (prepared)
+	 * arguments. Omitted: the call's approval tier, asked with its arguments.
 	 */
-	effect?: ToolEffect;
+	effect?: ToolEffect | ((args: Record<string, unknown>) => ToolEffect);
 
 	/**
 	 * Declares the bounded, validated effect of a finalized call that may execute

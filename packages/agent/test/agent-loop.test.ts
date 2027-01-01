@@ -1242,6 +1242,22 @@ describe("agentLoop with AgentMessage", () => {
 			args: callArgs,
 			effect: "write",
 		},
+		{
+			label: "a declared effect of the call's args over the approval tier",
+			spec: { effect: args => (args === callArgs ? "read" : "write"), approval: "exec" },
+			args: callArgs,
+			effect: "read",
+		},
+		{
+			label: "write when the declared effect throws",
+			spec: {
+				effect: () => {
+					throw new Error("unparseable args");
+				},
+				approval: "read",
+			},
+			effect: "write",
+		},
 		{ label: "exec without an approval", spec: {}, effect: "exec" },
 		{
 			label: "write when the approval throws",

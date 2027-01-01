@@ -1,0 +1,253 @@
+/**
+ * A bash call after earlier calls of its batch that it must follow (a write, say) waits for them before its command
+ * starts. That wait ends at the call's own time limit or when a steering message arrives, and the command then does
+ * not start. A message to another agent (`write agent://<id>`) changes no file, so a command does not wait for it.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	type AgentEvent,
+	type AgentMessage,
+	type AgentToolContext,
+	agentLoop,
+	type EarlierToolCall,
+	type ToolCallContext,
+} from "@oh-my-pi/pi-agent-core";
+import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+
+const temporaryDirectories: string[] = [];
+
+beforeEach(() => {
+	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
+});
+
+afterEach(async () => {
+	IrcBus.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
+	await Promise.all(temporaryDirectories.splice(0).map(directory => removeWithRetries(directory)));
+});
+
+async function tempDirectory(): Promise<string> {
+	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-after-earlier-")));
+	temporaryDirectories.push(directory);
+	return directory;
+}
+
+function createSession(directory: string, extra: Partial<ToolSession> = {}): ToolSession {
+	return {
+		cwd: directory,
+		hasUI: false,
+		skills: [],
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+		getClientBridge: () => undefined,
+		getArtifactsDir: () => path.join(directory, "artifacts"),
+		allocateOutputArtifact: async () => ({ id: "test", path: path.join(directory, "artifacts", "test.log") }),
+		...extra,
+	} as unknown as ToolSession;
+}
+
+/** The earlier call of the batch: a write of a file that finishes when `finished` settles. */
+const earlierWrite: EarlierToolCall = {
+	id: "write-1",
+	name: "write",
+	tool: undefined,
+	args: { path: "notes.txt", content: "x" },
+	effect: "write",
+};
+
+/** The context of the batch's second call, behind {@link earlierWrite}. */
+function behindEarlierWrite(finished: Promise<void>, steeringSignal?: AbortSignal): AgentToolContext {
+	const toolCall: ToolCallContext = {
+		batchId: "batch",
+		index: 1,
+		total: 2,
+		toolCalls: [
+			{ id: "write-1", name: "write" },
+			{ id: "bash-1", name: "bash" },
+		],
+		earlierSettled: matches => (matches(earlierWrite) ? finished : undefined),
+		steeringSignal,
+	};
+	return { toolCall } as AgentToolContext;
+}
+
+function resultText(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+}
+
+/**
+ * `promise`'s outcome, or `"still waiting"` once `ms` passed first. Real time: the calls run real shell commands, and
+ * a bash time limit is whole seconds, so a fake clock would stand still under the shell's own timers.
+ */
+function within<T>(promise: Promise<T>, ms: number): Promise<T | "still waiting"> {
+	return Promise.race([promise, Bun.sleep(ms).then(() => "still waiting" as const)]);
+}
+
+describe.skipIf(process.platform === "win32")("a bash call behind an earlier call of its batch", () => {
+	it("starts its command once the earlier call finishes", async () => {
+		const directory = await tempDirectory();
+		const finished = Promise.withResolvers<void>();
+		const run = new BashTool(createSession(directory)).execute(
+			"bash-1",
+			{ command: "echo ran > marker", timeout: 30 },
+			undefined,
+			undefined,
+			behindEarlierWrite(finished.promise),
+		);
+		// The control: the command waits for the write.
+		expect(await within(run, 300)).toBe("still waiting");
+		expect(await Bun.file(path.join(directory, "marker")).exists()).toBe(false);
+
+		finished.resolve();
+		const result = await run;
+
+		expect(result.isError).toBeFalsy();
+		expect(await Bun.file(path.join(directory, "marker")).text()).toBe("ran\n");
+	});
+
+	it("ends the wait at its time limit when the earlier call does not finish, and does not start its command", async () => {
+		const directory = await tempDirectory();
+		const started = performance.now();
+		const run = new BashTool(createSession(directory)).execute(
+			"bash-1",
+			{ command: "echo ran > marker", timeout: 1 },
+			undefined,
+			undefined,
+			behindEarlierWrite(new Promise<void>(() => {})),
+		);
+
+		const outcome = await within(
+			run.then(
+				() => "answered",
+				(error: Error) => error,
+			),
+			10_000,
+		);
+
+		expect(outcome).toBeInstanceOf(Error);
+		const message = (outcome as Error).message;
+		expect(message).toContain("Command not started");
+		expect(message).toContain("within 1s");
+		expect(message).toContain("write notes.txt");
+		expect(performance.now() - started).toBeGreaterThanOrEqual(900);
+		expect(await Bun.file(path.join(directory, "marker")).exists()).toBe(false);
+	});
+
+	it("ends the wait when a steering message arrives, and does not start its command", async () => {
+		const directory = await tempDirectory();
+		const steering = new AbortController();
+		const run = new BashTool(createSession(directory)).execute(
+			"bash-1",
+			{ command: "echo ran > marker", timeout: 300 },
+			undefined,
+			undefined,
+			behindEarlierWrite(new Promise<void>(() => {}), steering.signal),
+		);
+		expect(await within(run, 200)).toBe("still waiting");
+
+		steering.abort("steer");
+		const outcome = await within(
+			run.then(
+				() => "answered",
+				(error: Error) => error,
+			),
+			5_000,
+		);
+
+		expect(outcome).toBeInstanceOf(Error);
+		const message = (outcome as Error).message;
+		expect(message).toContain("Command not started");
+		expect(message).toContain("message arrived");
+		expect(message).toContain("write notes.txt");
+		expect(await Bun.file(path.join(directory, "marker")).exists()).toBe(false);
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a bash call after a message to another agent in its batch", () => {
+	it("runs its command without waiting for the message to be answered", async () => {
+		const directory = await tempDirectory();
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null });
+		const delivered = Promise.withResolvers<"injected">();
+		const received: IrcMessage[] = [];
+		registry.register({
+			id: "Helper",
+			displayName: "Helper",
+			kind: "sub",
+			parentId: "Main",
+			status: "running",
+			// The delivery does not settle until the test ends: the message's answer waits its full second.
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					received.push(message);
+					return delivered.promise;
+				},
+			} as unknown as AgentSession,
+		});
+		const session = createSession(directory, { getAgentId: () => "Main", agentRegistry: registry });
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "write-1",
+							name: "write",
+							arguments: { path: "agent://Helper", content: "go on" },
+						},
+						{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "echo ran", timeout: 30 } },
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const events: AgentEvent[] = [];
+		const stream = agentLoop(
+			[{ role: "user", content: "Message the helper, then run the command", timestamp: Date.now() }],
+			{ systemPrompt: [""], messages: [], tools: [new WriteTool(session), new BashTool(session)] },
+			{
+				model: mock.model,
+				convertToLlm: (all: AgentMessage[]) =>
+					all.filter(
+						message => message.role === "user" || message.role === "assistant" || message.role === "toolResult",
+					) as Message[],
+				getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
+			},
+			undefined,
+			mock.stream,
+		);
+		try {
+			for await (const event of stream) events.push(event);
+		} finally {
+			delivered.resolve("injected");
+		}
+		const messages = await stream.result();
+		const result = (id: string) =>
+			messages.find(
+				(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === id,
+			);
+		const ended = (id: string) =>
+			events.findIndex(event => event.type === "tool_execution_end" && event.toolCallId === id);
+
+		expect(received.map(message => message.body)).toEqual(["go on"]);
+		expect(resultText(result("bash-1")!)).toContain("ran");
+		// The command ended while the message still waited for its answer.
+		expect(ended("bash-1")).toBeGreaterThanOrEqual(0);
+		expect(ended("bash-1")).toBeLessThan(ended("write-1"));
+	});
+});

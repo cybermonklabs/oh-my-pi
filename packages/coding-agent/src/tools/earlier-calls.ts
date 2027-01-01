@@ -118,3 +118,52 @@ export function earlierCalls(
 	const settled = context?.toolCall?.earlierSettled?.(matches);
 	return settled && signal ? untilAborted(signal, settled) : settled;
 }
+
+/** How a bounded wait for earlier calls ended ({@link earlierCallsUntil}), with the calls still running when it ended early. */
+export type EarlierCallsWait =
+	| { readonly kind: "settled" }
+	| { readonly kind: "elapsed" | "steer"; readonly pending: readonly EarlierToolCall[] };
+
+/**
+ * {@link earlierCalls} for a call that has a time limit of its own: the wait also ends once `limitMs` passes (none
+ * when undefined) and once a steering message arrives (the call's `steeringSignal`), so a call behind one that never
+ * ends still answers. An early end names the matching earlier calls still running then. `undefined` outside a batch
+ * or when none matches, so the caller can stay synchronous.
+ *
+ * @throws The abort reason, through the returned promise, when `signal` aborts first.
+ */
+export function earlierCallsUntil(
+	context: AgentToolContext | undefined,
+	signal: AbortSignal | undefined,
+	matches: (call: EarlierToolCall) => boolean,
+	limitMs: number | undefined,
+): Promise<EarlierCallsWait> | undefined {
+	const toolCall = context?.toolCall;
+	if (!toolCall?.earlierSettled) return undefined;
+	const matched: EarlierToolCall[] = [];
+	const settled = toolCall.earlierSettled(call => {
+		if (!matches(call)) return false;
+		matched.push(call);
+		return true;
+	});
+	if (!settled) return undefined;
+	// Each matched call's own end, to name those still running when the wait ends early.
+	const finished = new Set<string>();
+	for (const call of matched) {
+		void toolCall.earlierSettled(other => other.id === call.id)?.then(() => finished.add(call.id));
+	}
+	const { promise: endedEarly, resolve: endEarly } = Promise.withResolvers<"elapsed" | "steer">();
+	const timer = limitMs === undefined ? undefined : setTimeout(() => endEarly("elapsed"), limitMs);
+	const steering = toolCall.steeringSignal;
+	const onSteer = () => endEarly("steer");
+	if (steering?.aborted) onSteer();
+	else steering?.addEventListener("abort", onSteer, { once: true });
+	const wait = Promise.race([
+		settled.then((): EarlierCallsWait => ({ kind: "settled" })),
+		endedEarly.then((kind): EarlierCallsWait => ({ kind, pending: matched.filter(call => !finished.has(call.id)) })),
+	]).finally(() => {
+		clearTimeout(timer);
+		steering?.removeEventListener("abort", onSteer);
+	});
+	return signal ? untilAborted(signal, wait) : wait;
+}
