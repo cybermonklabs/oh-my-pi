@@ -1356,6 +1356,7 @@ impl Shell {
 					continue;
 				};
 				if let Some(state) = io.drain.as_mut()
+					&& false
 					&& state.hold.is_none()
 					&& fd != Probe::TERMINAL_FD
 				{
