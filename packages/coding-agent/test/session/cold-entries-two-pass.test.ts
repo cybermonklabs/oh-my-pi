@@ -402,6 +402,29 @@ it("preserves the late-compacted transcript and context with no hydration", asyn
 	}
 });
 
+it("plans a remote compaction that keeps entries after its replay point", async () => {
+	using dir = TempDir.createSync("@omp-cold-two-pass-");
+	const entries = [
+		...userChain("u", 600, BODY),
+		{ ...compaction("compact", "u599", ""), providerReplayThroughEntryId: "u499" },
+		user("tail-1", "compact"),
+		user("tail-2", "tail-1"),
+	];
+	const file = await writeSession(dir.path(), entries);
+	const manager = await open(file);
+	try {
+		const { coldEntries, hydrations } = manager.coldStoreStats();
+		expect({ coldEntries, hydrations, plan: loadPlan(manager) }).toEqual({
+			coldEntries: 500,
+			hydrations: 0,
+			plan: { entries: entries.length, disagreements: 0, abandoned: false, stoppedAt: null },
+		});
+		await expectColdOffContext(manager, file);
+	} finally {
+		await manager.close();
+	}
+});
+
 it("hydrates a short branch selected after single-pass cooling", async () => {
 	using dir = TempDir.createSync("@omp-cold-two-pass-");
 	const file = await writeSession(dir.path(), [
