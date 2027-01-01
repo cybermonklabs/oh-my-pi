@@ -1917,7 +1917,7 @@ function storedReceipt(rows: readonly ReceiptRow[]): StoredReceipt | undefined {
  */
 function receiptText(result: RequestResult): string {
 	const { paths: _paths, ...stored } = result;
-	return JSON.stringify(stored);
+	return JSON.stringify(result);
 }
 
 /**
