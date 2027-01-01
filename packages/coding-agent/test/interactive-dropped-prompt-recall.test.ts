@@ -301,25 +301,49 @@ describe("a prompt the session drops before sending it", () => {
 		expect(transcript).not.toContain("input history");
 	});
 
-	it("still hands back a follow-up whose key lookup fails once, in front of text typed meanwhile", async () => {
-		const { h } = await openMode();
-		const reached = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(h.modelRegistry, "getApiKey").mockImplementation(async () => {
-			reached.resolve();
-			await release.promise;
-			return undefined;
-		});
-		h.mode.composer.setText("old draft");
-		pressKey(h.mode.shell, "ctrl+q");
-		await reached.promise;
-		h.mode.composer.setText("new draft");
-		release.resolve();
-		await until(() => h.mode.composer.text().includes("old draft"));
-		await h.session.waitForIdle();
+	describe("when its key lookup fails", () => {
+		/** Send "old draft" by `key`, fail its key lookup after `typed` went into the editor. */
+		async function failedLookup(key: "Enter" | "the follow-up key", typed: string): Promise<ModeHarness> {
+			const { h } = await openMode();
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(h.modelRegistry, "getApiKey").mockImplementation(async () => {
+				reached.resolve();
+				await release.promise;
+				return undefined;
+			});
+			h.mode.composer.setText("old draft");
+			if (key === "Enter") h.mode.composer.submit();
+			else pressKey(h.mode.shell, "ctrl+q");
+			await reached.promise;
+			if (typed) h.mode.composer.setText(typed);
+			release.resolve();
+			await until(() => transcriptText(h.mode.shell).includes("No API key"));
+			await h.session.waitForIdle();
+			await h.term.settle();
+			return h;
+		}
 
-		expect(h.mode.composer.text().match(/old draft/g)).toHaveLength(1);
-		expect(h.mode.composer.text()).toContain("new draft");
+		for (const key of ["Enter", "the follow-up key"] as const) {
+			it(`hands a prompt sent with ${key} back to an empty editor once`, async () => {
+				const h = await failedLookup(key, "");
+
+				expect(h.mode.composer.text().match(/old draft/g)).toHaveLength(1);
+				expect(transcriptText(h.mode.shell)).toContain("No API key");
+			});
+
+			it(`leaves text typed after ${key} alone and says the prompt is in the input history`, async () => {
+				const h = await failedLookup(key, "new draft");
+
+				expect(editor(h)).toEqual({ text: "new draft", images: [] });
+				const transcript = transcriptText(h.mode.shell);
+				expect(transcript).toContain("No API key");
+				expect(transcript).toContain(MAIN_STATUS);
+				h.mode.composer.setText("");
+				pressKey(h.mode.shell, "up");
+				expect(h.mode.composer.text()).toBe("old draft");
+			});
+		}
 	});
 
 	it("still sends an Enter held for an image that loads after the drop", async () => {

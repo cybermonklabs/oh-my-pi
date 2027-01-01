@@ -1079,6 +1079,15 @@ class AgentStartPolicyChangedError extends Error {
 class PromptPreflightError extends Error {}
 
 /**
+ * Whether a prompt failed with `error` after the session handed it to the drop handler
+ * ({@link AgentSession.setPromptDropped}; a synthetic or withdrawn prompt is not handed back),
+ * so a caller must not give it back a second time.
+ */
+export function isHandedBackPromptError(error: unknown): boolean {
+	return error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError;
+}
+
+/**
  * A user prompt was dropped before reaching the agent or session file.
  *
  * `refusal` is the cost-gate refusal of the prompt's own dispatch, when the gate refused it, and
@@ -15043,7 +15052,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			turnError = error;
 			if (options?.synthetic) this.#recheckPlanReference();
-			if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
+			if (isHandedBackPromptError(error)) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
 			}
 			throw error;

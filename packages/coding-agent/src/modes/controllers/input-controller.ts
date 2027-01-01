@@ -40,7 +40,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
-import { PromptDroppedError } from "../../session/agent-session";
+import { isHandedBackPromptError, PromptDroppedError } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -647,7 +647,8 @@ export class InputController {
 
 	/**
 	 * Hands a failed submission back to the editor (images first, then the collapsed text so
-	 * chip tokens survive) and reports the error, so the user can retry the draft.
+	 * chip tokens survive) and reports the error, so the user can retry the draft. A prompt the
+	 * session already handed back (`restoreDroppedPrompt`) is not given back again.
 	 */
 	#restoreFailedSubmission(
 		rich: RichText,
@@ -655,7 +656,7 @@ export class InputController {
 		imageLinks: readonly (string | undefined)[] | undefined,
 		error: unknown,
 	): void {
-		restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
+		if (!isHandedBackPromptError(error)) restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
 		this.ctx.showError(error instanceof Error ? error.message : String(error));
 	}
 
@@ -3115,13 +3116,11 @@ export class InputController {
 			return;
 		}
 
-		// Hand the message back on dispatch failure (model/API-key validation,
-		// queue rejection): restore both text AND pending images so an image-only
-		// or text+image draft can be retried, mirroring the main submit error path.
-		const restoreOnError = (error: unknown) => {
-			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-		};
+		// Hand the message back on dispatch failure (queue rejection; a model or API-key refusal the
+		// session hands back itself): restore both text AND pending images so an image-only or
+		// text+image draft can be retried, as the main submit error path does.
+		const restoreOnError = (error: unknown) =>
+			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 
 		if (this.ctx.session.isStreaming) {
 			this.ctx.composer.addToHistory(text, richText, images, imageLinks);
